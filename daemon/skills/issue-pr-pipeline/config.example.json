@@ -1,0 +1,17 @@
+{
+  "work_dir": "/absolute/path/to/pipeline-workdir",
+  "agent_cli": "pi",
+  "spec_model": "",
+  "coding_model": "",
+  "review_model": "",
+  "max_rounds": 3,
+  "merge_policy": "auto-if-green",
+  "cleanup_after_merge": false,
+  "repos": {
+    "OWNER/NAME": {
+      "main_repo_path": "/absolute/path/to/local/checkout",
+      "base_branch": "dev",
+      "project": "PROJECT_SLUG"
+    }
+  }
+}

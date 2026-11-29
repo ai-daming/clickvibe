@@ -21,6 +21,16 @@
 
 预设配置模板见 [`presets/`](presets/)。
 
+## 常驻 Daemon（`daemon/`）
+
+`daemon/` 是从 `issue-pipeline` 整体吸收迁入的 Python 常驻自治引擎（GitHub Issues 自动抓单、SQLite WAL 持久化、进程恢复对账、多服务器独立部署），可独立于 DSH 和 Node.js 运行。入口与文档：
+
+- 本地搭建、配置解析、`--status` 核对入口：[`daemon/README.md`](daemon/README.md)；
+- 回归测试：`cd daemon && python3 -m unittest discover -s tests`（详见 daemon README）；
+- Linux 部署与 systemd：单元模板 [`daemon/deploy/clickvibe-daemon.service`](daemon/deploy/clickvibe-daemon.service)，含有界停机、reload/restart 与接管/回退语义；
+- 面向本仓库 `v2` 分支的执行器示例：[`daemon/docs/runner-example-clickvibe.json`](daemon/docs/runner-example-clickvibe.json)；
+- 迁移接管离线演练：`daemon/scripts/migration-smoke.py`。
+
 ## 开发与校验
 
 ```sh
@@ -28,3 +38,5 @@ pnpm run build
 pnpm run check
 pnpm test
 ```
+
+TypeScript 侧校验命令在 v2 分支以 `package.json` 现有脚本为准（`typecheck`、`build`、`test`、`lint`、`format:check`、`check:size`、`check:layers`）；迁入的 Python 检查见 daemon README，二者在 CI 中分开运行（`.github/workflows/ci.yml`）。
