@@ -1,9 +1,17 @@
-import { readFile, readdir } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 
 const root = process.cwd()
-const layer = { infra: 0, github: 1, agent: 2, workflow: 3 }
+const layer = {
+  core: 0,
+  config: 1,
+  store: 1,
+  drivers: 2,
+  packs: 3,
+  engine: 4,
+  host: 5,
+}
 
 async function collect(directory) {
   const entries = await readdir(path.join(root, directory), { withFileTypes: true })
@@ -34,7 +42,7 @@ for (const file of await collect('src')) {
     const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier)).split('/')[1]
     const targetLayer = layer[target]
     if (targetLayer !== undefined && targetLayer > sourceLayer) {
-      failures.push(`${file}: layer ${sourceLayer} may not import ${target} layer ${targetLayer}`)
+      failures.push(`${file}: layer ${sourceDomain}(${sourceLayer}) may not import ${target}(${targetLayer})`)
     }
   }
 }

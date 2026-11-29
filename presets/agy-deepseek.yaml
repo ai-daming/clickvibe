@@ -1,0 +1,18 @@
+version: 2
+roles:
+  planner:
+    driver: acp
+    preset: agy
+    model: gemini-4-neon
+    thoughtLevel: high
+    mode: plan
+    permission: allow
+  executor:
+    driver: dsh
+    mode: auto
+    permission: allow
+  reviewer:
+    driver: inherit
+maxReviewRounds: 3
+maxConcurrency: 2
+defaultPack: general-dag

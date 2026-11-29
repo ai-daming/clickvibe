@@ -1,20 +1,18 @@
-/** Responsive shell that owns the occupied panel layout. */
 import React from 'react'
-import { resolveDesktopPanelWidth, resolvePanelLayout } from '../panel-layout.ts'
 import { createPortal } from 'react-dom'
-import { panelState } from '../panel-state.ts'
-import { PanelContent } from './project-panel.tsx'
+import { ClickVibePanel } from '../panel.tsx'
+import { PANEL_MIN, resolveDesktopPanelWidth, resolvePanelLayout } from '../panel-layout.ts'
+import { panelPrefs, setPanelOpen } from '../panel-state.ts'
 
 /**
- * shell.overlay gives us a stable lifecycle anchor. The visible panel is
- * portalled to body while #root gives up the same width, matching the proven
- * better-sidebar layout-push pattern without covering the conversation.
+ * Anchors inside shell.overlay while portalling to document.body and pushing #root
+ * via --cv-sidebar-width so ClickVibe sits cleanly beside the DSH conversation.
  */
 export function OccupiedPanel() {
   const [portalHost, setPortalHost] = React.useState<HTMLDivElement | null>(null)
   const [viewportWidth, setViewportWidth] = React.useState(() => window.innerWidth)
   const [desktopWidth, setDesktopWidth] = React.useState(() =>
-    resolveDesktopPanelWidth(window.innerWidth, panelState.desktopWidth),
+    resolveDesktopPanelWidth(window.innerWidth, panelPrefs.desktopWidth),
   )
   const layout = resolvePanelLayout(viewportWidth, desktopWidth)
   const layoutRef = React.useRef(layout)
@@ -43,12 +41,12 @@ export function OccupiedPanel() {
 
   React.useEffect(() => {
     let frame: number | null = null
-    const measure = () => {
-      frame = null
-      setViewportWidth(window.innerWidth)
-    }
     const onResize = () => {
-      if (frame === null) frame = requestAnimationFrame(measure)
+      if (frame !== null) return
+      frame = requestAnimationFrame(() => {
+        frame = null
+        setViewportWidth(window.innerWidth)
+      })
     }
     window.addEventListener('resize', onResize)
     return () => {
@@ -84,11 +82,25 @@ export function OccupiedPanel() {
     })
   }
 
+  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    event.currentTarget.setAttribute('data-dragging', '')
+    dragRef.current = { x: event.clientX, width: layoutRef.current.panelWidth }
+    document.body.setAttribute('data-cv-panel-dragging', '')
+  }
+
+  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return
+    scheduleDragWidth(resolveDesktopPanelWidth(window.innerWidth, drag.width - (event.clientX - drag.x)))
+  }
+
   const finishDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current
     if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return
-    const pending = pendingWidthRef.current
-    const width = pending ?? resolveDesktopPanelWidth(window.innerWidth, drag.width - (event.clientX - drag.x))
+    const width =
+      pendingWidthRef.current ?? resolveDesktopPanelWidth(window.innerWidth, drag.width - (event.clientX - drag.x))
     if (dragFrameRef.current !== null) {
       cancelAnimationFrame(dragFrameRef.current)
       dragFrameRef.current = null
@@ -99,46 +111,42 @@ export function OccupiedPanel() {
     event.currentTarget.removeAttribute('data-dragging')
     dragRef.current = null
     document.body.removeAttribute('data-cv-panel-dragging')
-    panelState.desktopWidth = width
+    panelPrefs.desktopWidth = width
     setDesktopWidth(width)
   }
 
-  const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+  const onResizerKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const delta = event.key === 'ArrowLeft' ? 24 : event.key === 'ArrowRight' ? -24 : 0
+    if (delta === 0) return
     event.preventDefault()
-    event.currentTarget.setPointerCapture(event.pointerId)
-    event.currentTarget.setAttribute('data-dragging', '')
-    dragRef.current = { x: event.clientX, width: layoutRef.current.panelWidth }
-    document.body.setAttribute('data-cv-panel-dragging', '')
-  }
-  const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current
-    if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return
-    scheduleDragWidth(resolveDesktopPanelWidth(window.innerWidth, drag.width - (event.clientX - drag.x)))
+    const next = resolveDesktopPanelWidth(window.innerWidth, layoutRef.current.panelWidth + delta)
+    panelPrefs.desktopWidth = next
+    setDesktopWidth(next)
   }
 
-  return (
+  if (!portalHost) return null
+
+  return createPortal(
     <>
-      {portalHost
-        ? createPortal(
-            <>
-              {!layout.mobile && (
-                <div
-                  className="cv-panel-resizer"
-                  role="separator"
-                  aria-label="调整 ClickVibe 面板宽度"
-                  aria-orientation="vertical"
-                  aria-valuenow={layout.panelWidth}
-                  onPointerDown={onPointerDown}
-                  onPointerMove={onPointerMove}
-                  onPointerUp={finishDrag}
-                  onPointerCancel={finishDrag}
-                />
-              )}
-              <PanelContent />
-            </>,
-            portalHost,
-          )
-        : null}
-    </>
+      {!layout.mobile ? (
+        <div
+          className="cv-panel-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整 ClickVibe 面板宽度"
+          aria-valuemin={PANEL_MIN}
+          aria-valuemax={Math.max(PANEL_MIN, Math.round(viewportWidth * 0.7))}
+          aria-valuenow={layout.panelWidth}
+          tabIndex={0}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={finishDrag}
+          onPointerCancel={finishDrag}
+          onKeyDown={onResizerKeyDown}
+        />
+      ) : null}
+      <ClickVibePanel onClose={() => setPanelOpen(false)} />
+    </>,
+    portalHost,
   )
 }

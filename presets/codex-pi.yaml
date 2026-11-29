@@ -1,0 +1,15 @@
+version: 2
+roles:
+  planner:
+    driver: codex
+    mode: plan
+    permission: allow
+  executor:
+    driver: pi
+    mode: auto
+    permission: allow
+  reviewer:
+    driver: inherit
+maxReviewRounds: 3
+maxConcurrency: 2
+defaultPack: general-dag

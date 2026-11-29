@@ -1,18 +1,5 @@
-/**
- * tsdown build for clickvibe:
- * - lib/index.js — the host-half plugin (ESM node),
- * - lib/client.js — the browser client bundle (CJS closure factory),
- *   registering with the package-name id `clickvibe` via
- *   window.__ModuleLoader__.load({ id, factory }).
- *
- * The client bundle replicates the official DSH client-bundle preset
- * (packages/client/tsdown.client.ts): externals resolve through the loader
- * module table at runtime (react, cordis, the dsh client packages); anything
- * else is inlined into the bundle.
- */
 import type { UserConfig } from 'tsdown'
 
-/** Module specifiers the web shell shares into the frozen module table. */
 const CLIENT_EXTERNALS = [
   'react',
   'react/jsx-runtime',
@@ -24,23 +11,19 @@ const CLIENT_EXTERNALS = [
   '@deepseek-ai/dsh-client-runtime/client',
 ]
 
-/** The host-half build: plain ESM node module. */
 const hostConfig: UserConfig = {
-  entry: { index: 'src/index.ts', invariant: 'src/invariant.ts' },
+  entry: { index: 'src/index.ts' },
   outDir: 'lib',
   format: 'esm',
   platform: 'node',
   fixedExtension: false,
   dts: false,
   sourcemap: true,
-  // clean stays off: the build script removes lib/ wholesale before tsc, so
-  // a tsdown clean here would wipe the lib/types declarations tsc just emitted.
   clean: false,
-  external: [/^@deepseek-ai\/.*/],
+  external: [/^@deepseek-ai\/.*/, /^node:.*/],
   noExternal: [],
 }
 
-/** The browser client bundle: CJS closure registered via the module loader. */
 const clientConfig: UserConfig = {
   entry: { client: 'src/client/index.tsx' },
   outDir: 'lib',

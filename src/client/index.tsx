@@ -1,24 +1,50 @@
-/** ClickVibe client composition root. */
-// Type references that load the SlotMap augmentations for the slots this
-// bundle registers into (shell.overlay, sidebar.footer.action). Importing
-// a named type from each package's /client face forces TS to load its
-// client d.ts, whose `declare module '@deepseek-ai/dsh-client-ui-slots'`
-// merges the slot names.
+import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { LayoutController } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SidebarFooterActionOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
-import { submitBoundIssueOrganization } from './issue-organizer-runtime.ts'
-import type { IssueOrganizerInputActions } from './issue-organizer.ts'
-import { PANEL_ID, panelState, setClientContext, setPanelOpen, usePanelOpen } from './panel-state.ts'
+import { readDshWorkspaces, setClientContext } from './dsh-bridge.ts'
+import { isPanelOpen, openComposerWithSeed, PANEL_ID, setPanelOpen, usePanelState } from './panel-state.ts'
 import { installStyles } from './styles.ts'
 import { OccupiedPanel } from './views/occupied-panel.tsx'
 
 export type _SlotLoaders = [typeof LayoutController, SidebarFooterActionOwnerProps]
 
 export const name = 'clickvibe-client'
-
 export const inject = ['slots']
+
+function SidebarToggleButton(props: { wide: boolean }) {
+  const snap = usePanelState()
+  return (
+    <button
+      type="button"
+      className="cv-toggle"
+      title="ClickVibe 2.0 事项与异步交付面板"
+      onClick={() => setPanelOpen(!isPanelOpen())}
+    >
+      <span>{props.wide ? 'ClickVibe' : 'CV'}</span>
+      {snap.pendingDecisionCount > 0 ? <span className="cv-toggle-badge">{snap.pendingDecisionCount}</span> : null}
+    </button>
+  )
+}
+
+function ComposerWishButton(props: { input?: { readonly draft?: string } }) {
+  return (
+    <button
+      type="button"
+      className="cv-composer-trigger"
+      title="把当前想法沉淀为 ClickVibe 事项或 GitHub Issue"
+      onClick={() => {
+        const { activeWorkspace } = readDshWorkspaces()
+        openComposerWithSeed({
+          prompt: props.input?.draft?.trim() || undefined,
+          workspace: activeWorkspace?.path,
+        })
+      }}
+    >
+      ✦ 发起事项
+    </button>
+  )
+}
 
 export function apply(ctx: ClientContext): void {
   const slots = ctx.get('slots')
@@ -26,32 +52,21 @@ export function apply(ctx: ClientContext): void {
   setClientContext(ctx)
 
   ctx.effect(() => {
-    const disposers: (() => void)[] = [installStyles()]
+    const disposers: Array<() => void> = [installStyles()]
 
     disposers.push(
       slots.inject('conversation.input.left', () =>
-        slots.register(
-          { name: 'conversation.input.left', id: 'clickvibe-issue-organizer', order: 20 },
-          ({ inputActions }: { inputActions: IssueOrganizerInputActions }) => (
-            <button
-              type="button"
-              className="cv-issue-organizer"
-              onClick={() =>
-                void submitBoundIssueOrganization(inputActions).catch((error) => window.alert(String(error)))
-              }
-            >
-              整理 Issue
-            </button>
-          ),
-        ),
+        slots.register({ name: 'conversation.input.left', id: `${PANEL_ID}-composer-wish`, order: 20 }, (props) => (
+          <ComposerWishButton input={props.input} />
+        )),
       ),
     )
 
     disposers.push(
       slots.inject('shell.overlay', () =>
         slots.register({ name: 'shell.overlay', id: PANEL_ID, order: 20 }, () => {
-          const open = usePanelOpen()
-          if (!open) return null
+          const snap = usePanelState()
+          if (!snap.open) return null
           return <OccupiedPanel />
         }),
       ),
@@ -60,15 +75,14 @@ export function apply(ctx: ClientContext): void {
     disposers.push(
       slots.inject('sidebar.footer.action', () =>
         slots.register({ name: 'sidebar.footer.action', id: PANEL_ID, order: 20 }, (props: { wide: boolean }) => (
-          <button className="cv-toggle" title="ClickVibe" onClick={() => setPanelOpen(!panelState.open)}>
-            {props.wide ? 'ClickVibe' : 'CV'}
-          </button>
+          <SidebarToggleButton wide={props.wide} />
         )),
       ),
     )
 
     return () => {
       for (const dispose of disposers) dispose()
+      setClientContext(null)
     }
-  }, 'clickvibe: styles, issue organizer, panel and toggle')
+  }, 'clickvibe-v2: native DSH styles, composer trigger, occupied panel, and sidebar toggle')
 }
