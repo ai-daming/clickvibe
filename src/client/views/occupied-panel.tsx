@@ -1,8 +1,8 @@
 import React from 'react'
 import { createPortal } from 'react-dom'
-import { ClickVibePanel } from '../panel.tsx'
 import { PANEL_MIN, resolveDesktopPanelWidth, resolvePanelLayout } from '../panel-layout.ts'
 import { panelPrefs, setPanelOpen } from '../panel-state.ts'
+import { DaemonOverview } from './daemon-overview.tsx'
 
 /**
  * Anchors inside shell.overlay while portalling to document.body and pushing #root
@@ -145,7 +145,7 @@ export function OccupiedPanel() {
           onKeyDown={onResizerKeyDown}
         />
       ) : null}
-      <ClickVibePanel onClose={() => setPanelOpen(false)} />
+      <DaemonOverview onClose={() => setPanelOpen(false)} />
     </>,
     portalHost,
   )

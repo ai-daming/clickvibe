@@ -14,7 +14,7 @@ from pipeline.app import build_components
 from pipeline.channels.feishu.listener import listener_process
 from pipeline.delivery import deliver_one
 from pipeline.event_worker import process_one
-from pipeline.manual_merge import check_waiting
+from pipeline.manual_merge import check_waiting, poll_manual_candidates
 from pipeline.process_identity import is_alive
 from pipeline.recovery import reconcile_stopped
 from pipeline.spec_recovery import recover_spec
@@ -23,15 +23,21 @@ from pipeline.service_lock import service_lock
 
 
 def run_service(config):
+    bots=config.get('bots') or {}
     stop=threading.Event()
     def request_stop(*_): stop.set()
     signal.signal(signal.SIGTERM,request_stop)
     signal.signal(signal.SIGINT,request_stop)
     components=build_components(config,os.environ)
     components['task_history'].prepare(hold=True)
-    for name in config['bots']:
+    for name in bots:
         components['task_history'].prepare(bot=name,hold=True)
     components['tasks'].recover_bindings()
+    control_api = None
+    from pipeline.api import start_control_api
+    control_api, control_port = start_control_api(config, os.environ, components, components['tasks'])
+    if control_api is not None:
+        print(f'control API listening on port {control_port}', file=sys.stderr, flush=True)
     components['events'].recover_event_claims(set(),retry_safe=True)
     components['events'].recover_message_claims(set(),retry_window=3540)
     if components['intakes']:
@@ -51,7 +57,7 @@ def run_service(config):
         p=ctx.Process(target=listener_process,args=(name,config['bots'][name],config['database']),daemon=True)
         p.start()
         return p
-    for name in config['bots']:
+    for name in bots:
         listeners[name]={'process':start_listener(name),'retry_at':0,'failures':0}
     github_verify=components['development_worker'].verify_merge
     initial_ids={j['id'] for j in components['tasks'].running_jobs()}
@@ -87,6 +93,10 @@ def run_service(config):
 
     def check_manual_merges():
         check_waiting(components['tasks'],components['events'],github_verify,details=components['development_worker'].details,watch=components['watch'])
+        try:
+            poll_manual_candidates(components['tasks'],components['github'])
+        except Exception as exc:
+            print(f'manual candidates: {type(exc).__name__}',file=sys.stderr,flush=True)
         stop.wait(30)
         return None
     def update_progress():
@@ -100,10 +110,11 @@ def run_service(config):
         return result
     actions=[('manual-merge',check_manual_merges),
              ('progress',update_progress),
-             ('reactions',update_reactions),
-             ('event',lambda:process_one(components['events'],'event',components['dispatcher'].receive,on_reconcile=notify_event_problem)),
-             ('outbox',lambda:deliver_one(components['events'],'outbox',components['channel'].send,retry_window=3540)),
              ('recovery',recover)]
+    if bots:
+        actions.extend([('reactions',update_reactions),
+                        ('event',lambda:process_one(components['events'],'event',components['dispatcher'].receive,on_reconcile=notify_event_problem)),
+                        ('outbox',lambda:deliver_one(components['events'],'outbox',components['channel'].send,retry_window=3540))])
     if components['discovery_routes']:
         def scan_issues():
             for route in components['discovery_routes']:
@@ -128,6 +139,16 @@ def run_service(config):
         stop.wait(components['poll_interval_seconds'])
         return None
     actions.append(('issue-watch',watch_issues))
+    def wake_dependencies():
+        """#199：有限依赖扫描——只重读 dependency_gates 中待唤醒任务的事实；
+        唤醒是持久条件更新，外部合并也只唤醒一次。"""
+        try:
+            components['dependency_watcher'].tick()
+        except Exception as exc:
+            print(f'dependency wake: {type(exc).__name__}',file=sys.stderr,flush=True)
+        stop.wait(15)
+        return None
+    actions.append(('dependency-wake',wake_dependencies))
     def restore_task_history():
         for ident in components['task_history'].pending():
             if stop.is_set(): break
@@ -136,10 +157,11 @@ def run_service(config):
                 print(f'task history {ident}: {type(exc).__name__}',file=sys.stderr,flush=True)
         stop.wait(1)
         return None
-    actions.append(('task-history',restore_task_history))
-    if components['manual_postmerge']:
-        actions.append(('manual-postmerge',components['manual_postmerge'].run_one))
-    if components['intakes']:
+    if bots:
+        actions.append(('task-history',restore_task_history))
+        if components['manual_postmerge']:
+            actions.append(('manual-postmerge',components['manual_postmerge'].run_one))
+    if bots and components['intakes']:
         def promote_intakes():
             for intake in components['intakes'].ready_intakes():
                 components['dispatcher'].intake.promote_ready(intake)
@@ -150,7 +172,7 @@ def run_service(config):
             for intake in components['intakes'].recovery_pending():
                 try:
                     client=components['channel'].clients[(intake['bot'],intake['tenant'])]
-                    messages=read_history(client,intake,bot_open_id=config['bots'][intake['bot']]['open_id'])
+                    messages=read_history(client,intake,bot_open_id=bots[intake['bot']]['open_id'])
                     components['intakes'].import_history(intake['id'],messages)
                 except Exception as exc:
                     print(f'intake history recovery: {type(exc).__name__}',file=sys.stderr,flush=True)
@@ -189,6 +211,9 @@ def run_service(config):
                     item['retry_at']=0
     finally:
         stop.set()
+        if control_api is not None:
+            try: control_api.shutdown()
+            except Exception: pass
         for item in listeners.values():
             if item['process'].is_alive(): item['process'].terminate()
         for item in listeners.values(): item['process'].join(timeout=5)

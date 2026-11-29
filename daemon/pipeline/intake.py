@@ -281,8 +281,14 @@ class IntakeStore:
             db.execute("UPDATE intakes SET state='promotion_unknown' WHERE id=? AND state='promoting'",(ident,))
 
     def recover_promotions(self):
+        """Startup recovery for the inherited (non-DSH) promotion path. DSH
+        intakes freeze through their durable dsh_promotions attempt instead;
+        rewriting them to 'promotion_unknown' here would reopen frozen
+        content (promotion_unknown was writable for DSH appends), so they are
+        explicitly excluded and restored by the DSH migration."""
         with self.connect() as db:
-            db.execute("UPDATE intakes SET state='promotion_unknown' WHERE state='promoting'")
+            db.execute("UPDATE intakes SET state='promotion_unknown' "
+                       "WHERE state='promoting' AND channel!='dsh'")
 
     def messages(self,ident):
         with self.connect() as db:

@@ -8,13 +8,19 @@ from pipeline.intake_model import parse_result
 from pipeline.read_retry import ReadOperationError,run_read
 
 
-def interpret(config,text,history,run=subprocess.run,active=False,repository=None,attachments=None):
+def interpret(config,text,history,run=subprocess.run,active=False,repository=None,attachments=None,role=None,routed_argv=None):
+    """``role`` is the explicit intake entry (backend/model/thinking); without
+    it the inherited legacy intake path runs exactly as before. ``routed_argv``
+    is the non-pi backend argv from role_agent (read-only posture preserved
+    there: codex --sandbox read-only, claude --permission-mode plan)."""
     try:
         settings=json.loads(Path(config['config']).read_text(encoding='utf-8'))
         command=[settings.get('agent_cli','pi'),'-p','--mode','json',*(['--no-tools'] if active else ['--tools','read,grep,find,ls']),
                  '--no-session','--no-extensions',
                  '--no-skills','--no-context-files','--no-mcp']
-        if settings.get('spec_model'): command.extend(['--model',settings['spec_model']])
+        model=role.get('model') if role else settings.get('spec_model')
+        if model: command.extend(['--model',model])
+        if routed_argv: command=list(routed_argv)
         mode=('当前需求可能已进入分析或开发；不要承诺已经暂停、完成或实施。' if active else '')
         prompt=(mode+'你只做只读调查，不写文件或操作 GitHub。根据需要读取项目相关代码和用户提供的附件（包括图片）；有 readable_path 时读取提取的正文，read_error 表示无法完整提取。'
                 '没读到或无法理解的材料不要声称已理解。代码与既有实现是事实，不是用户已确认的新要求。'

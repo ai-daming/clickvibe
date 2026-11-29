@@ -38,14 +38,22 @@ WORK_ROOT="$(jq -r .work_dir "$CONFIG")"
 AGENT_CLI="$(jq -r '.agent_cli // "pi"' "$CONFIG")"
 MAX_ROUNDS="$(jq -r '.max_rounds // 3' "$CONFIG")"
 MERGE_POLICY="$(jq -r '.merge_policy // "manual"' "$CONFIG")"
+[ -n "${PIPELINE_MERGE_POLICY:-}" ] && MERGE_POLICY="$PIPELINE_MERGE_POLICY"
 CLEANUP_AFTER_MERGE="$(jq -r '.cleanup_after_merge // false' "$CONFIG")"
 SPEC_MODEL="$(jq -r '.spec_model // empty' "$CONFIG")"
 CODING_MODEL="$(jq -r '.coding_model // empty' "$CONFIG")"
 REVIEW_MODEL="$(jq -r '.review_model // empty' "$CONFIG")"
+# Daemon RoleRouter (#191): per-role env overrides win over the config file;
+# they are set per launch, so settings are hot at the next execution only.
+# A set-but-empty override means "backend default model" (no --model flag);
+# an unset variable keeps the legacy config file value.
+[ "${PIPELINE_SPEC_MODEL+set}" = set ] && SPEC_MODEL="$PIPELINE_SPEC_MODEL"
+[ "${PIPELINE_CODING_MODEL+set}" = set ] && CODING_MODEL="$PIPELINE_CODING_MODEL"
+[ "${PIPELINE_REVIEW_MODEL+set}" = set ] && REVIEW_MODEL="$PIPELINE_REVIEW_MODEL"
 
 GRILL_MD="${SKILLS_DIR}/grill/SKILL.md"
 PR_ANALYZE_MD="${SKILLS_DIR}/pr-analyze/SKILL.md"
-command -v "$AGENT_CLI" >/dev/null 2>&1 || { echo "ERROR: 找不到 agent CLI: ${AGENT_CLI}" >&2; exit 1; }
+# AGENT_CLI 仅在走 legacy（未显式路由）分支时必需；显式角色路由不需要它存在。
 for req in "$GRILL_MD" "$PR_ANALYZE_MD"; do
   [ -f "$req" ] || { echo "ERROR: 缺少兄弟 skill 文件: $req（需与 grill、pr-analyze 同处一个 daming-skills 检出）" >&2; exit 1; }
 done
@@ -109,7 +117,8 @@ mkdir -p "${LOGS}"
 emit_event() { # stage, status, detail
   [ -n "${PIPELINE_EVENT_FILE:-}" ] || return 0
   jq -nc --arg issue "$ISSUE_REF" --arg stage "$1" --arg status "$2" --arg detail "${3:-}" \
-    '{version:1, issue:$issue, stage:$stage, status:$status, detail:$detail}' >> "$PIPELINE_EVENT_FILE" || {
+    --argjson ts "$(date +%s)" \
+    '{version:1, ts:$ts, issue:$issue, stage:$stage, status:$status, detail:$detail}' >> "$PIPELINE_EVENT_FILE" || {
       echo "WARN: unable to record pipeline event" >&2; return 1; }
 }
 
@@ -187,16 +196,63 @@ run_agent() { # $1=template $2=session $3=cwd $4=log
   esac
   local -a model_args=()
   if [ -n "$model" ]; then model_args=(--model "$model"); fi
+  # Explicit stage routing (#191): a non-pi PIPELINE_*_BACKEND routes through
+  # pipeline/role_agent.py; unset or "pi" keeps the exact legacy pi argv.
+  local -a routed_args=()
+  local role_backend="" role_thinking=""
+  case "$2" in
+    spec)   role_backend="${PIPELINE_SPEC_BACKEND:-}";   role_thinking="${PIPELINE_SPEC_THINKING:-}" ;;
+    coding) role_backend="${PIPELINE_CODING_BACKEND:-}"; role_thinking="${PIPELINE_CODING_THINKING:-}" ;;
+    review) role_backend="${PIPELINE_REVIEW_BACKEND:-}"; role_thinking="${PIPELINE_REVIEW_THINKING:-}" ;;
+  esac
+  if [ -n "$role_backend" ]; then
+    if [ "$role_backend" = "dsh" ]; then
+      echo 'ERROR: 显式 dsh 角色在独立 daemon 上不可执行（需要宿主转发）；拒绝执行，不回退 legacy' >&2
+      return 1
+    fi
+    local role_agent_py="${SKILL_DIR}/../../pipeline/role_agent.py"
+    [ -f "$role_agent_py" ] || { echo "ERROR: 缺少角色路由适配器: $role_agent_py" >&2; return 1; }
+    routed_args=(python3 "$role_agent_py" --backend "$role_backend")
+    [ -n "$model" ] && routed_args+=(--model "$model")
+    [ -n "$role_thinking" ] && routed_args+=(--thinking "$role_thinking")
+    if [ "$role_backend" = "acp" ]; then
+      [ -n "${PIPELINE_ACP_BRIDGE:-}" ] || { echo 'ERROR: acp 角色未配置 bridge（backends.acp.bridge）' >&2; return 1; }
+      routed_args+=(--bridge "$PIPELINE_ACP_BRIDGE")
+    fi
+  fi
   local session_id="mm${issue}-$2"
   if [ -n "${PIPELINE_SESSION_SCOPE:-}" ]; then session_id="${PIPELINE_SESSION_SCOPE}-$2"; fi
   local invocation; invocation="$(mktemp "${TMPDIR:-/tmp}/ipp-agent-events.XXXXXX")"
   CURRENT_OUTPUT="${WORK}/.agent-current-output.md"
   : > "$CURRENT_OUTPUT"
   local agent_status=0
-  ( cd "$3" && "$AGENT_CLI" --mode json ${model_args[@]+"${model_args[@]}"} --session-id "$session_id" "$(cat "$prompt")" ) | tee "$invocation" | stream_filter || agent_status=$?
+  if [ "${#routed_args[@]}" -gt 0 ]; then
+    ( cd "$3" && "${routed_args[@]}" --prompt-file "$prompt" ) | tee "$invocation" | stream_filter || agent_status=$?
+  else
+    command -v "$AGENT_CLI" >/dev/null 2>&1 || { echo "ERROR: 找不到 agent CLI: ${AGENT_CLI}" >&2; return 1; }
+    ( cd "$3" && "$AGENT_CLI" --mode json ${model_args[@]+"${model_args[@]}"} --session-id "$session_id" "$(cat "$prompt")" ) | tee "$invocation" | stream_filter || agent_status=$?
+  fi
   printf '\n'  # 确保流结束后后续 echo 另起一行
   # 从事件流提取全部助手正文（含末尾输出契约行）写入日志
   cat "$invocation" >> "$evlog"
+  # Emit per-call model usage evidence into the stage event stream (#192).
+  # Real timestamp from the assistant message (Pi ms -> s) when known, else the
+  # observed wall time; backend defaults to native Pi and is honored when the
+  # runtime adapter communicates PIPELINE_BACKEND. Optional and best-effort:
+  # missing or malformed telemetry never breaks the pipeline, and no usage
+  # object means no event (nothing synthesized).
+  jq -c --arg backend "${role_backend:-${PIPELINE_BACKEND:-pi}}" --arg launch_model "$model" --argjson now "$(date +%s)" '
+    select(.type == "message_end" and .message.role == "assistant")
+    | (.usage // .message.usage // null) as $u
+    | select(($u|type) == "object")
+    | (.message.timestamp // null) as $ms
+    | (((.message.model // "") | select(type == "string" and length > 0))
+       // (($u.model // "") | select(type == "string" and length > 0))
+       // (if ($launch_model|type) == "string" then $launch_model else "" end)
+       // "") as $m
+    | {usage:$u, backend:$backend, model:$m,
+       ts:(if ($ms|type) == "number" and $ms > 0 then ($ms/1000|floor) else $now end)}' "$invocation" 2>/dev/null \
+    | while IFS= read -r usage_line; do emit_event usage "$2" "$usage_line" || true; done || true
   jq -r 'select(.type == "message_end" and .message.role == "assistant") | .message.content[]? | select(.type == "text") | .text, ""' "$invocation" > "$CURRENT_OUTPUT"
   cat "$CURRENT_OUTPUT" >> "$4"
   local model_error
@@ -482,7 +538,28 @@ cmd_coding() {
   state_set "CODING_START_BASE=${CODING_BASE}"
   state_set "CODING_START_REMOTE=${CODING_REMOTE_BRANCH}"
   publish_snapshot "coding-round-${round}-start"
-  run_agent "$template" coding "${WORK}/wt" "${LOGS}/round${round}-coding-output.md" || { echo "ERROR: Coding Agent 失败" >&2; return 1; }
+  CURRENT_OUTPUT="${LOGS}/round${round}-coding-output.md"
+  if [ "${PIPELINE_WAVE_ENGINE:-0}" = "1" ] && [ "$round" = "1" ]; then
+    # Wave 并发引擎 (#197)：接管 coding 阶段的实施（计划/并发 worker/确定性汇入）。
+    # 锁、worktree、push/PR 创建契约与后续 review/merge 权威全部保持不变。
+    # gh 命令使用规范仓库名 $REPO（不是本地路径）；config 模型回退随 env 传入。
+    export PIPELINE_WAVE_CODING_BASE="$CODING_BASE"
+    export PIPELINE_WAVE_REMOTE="$CODING_REMOTE_BRANCH"
+    # #198: the Wave review gate inherits the same budget/model authority
+    [ -n "$MAX_ROUNDS" ] && export PIPELINE_REVIEW_MAX_ROUNDS="$MAX_ROUNDS"
+    [ -n "$REVIEW_MODEL" ] && export PIPELINE_REVIEW_MODEL="$REVIEW_MODEL"
+    [ -n "$SPEC_MODEL" ] && export PIPELINE_SPEC_MODEL="$SPEC_MODEL"
+    [ -n "$CODING_MODEL" ] && export PIPELINE_CODING_MODEL="$CODING_MODEL"
+    # wave_agent.py 直接读取 PIPELINE_AGENT_CLI；显式后端路由不受影响。
+    export PIPELINE_AGENT_CLI="$AGENT_CLI"
+    PYTHONPATH="${PIPELINE_PYTHONPATH:-$(cd "$SKILL_DIR/../.." && pwd)}" \
+    "${PIPELINE_PYTHON:-python3}" -m pipeline.wave_coding --work "$WORK" --wt "${WORK}/wt" \
+      --git-repo "$MAIN_REPO" --gh-repo "$REPO" --branch "$BRANCH" \
+      --base "$BASE" --issue "$ISSUE_REF" --output "$CURRENT_OUTPUT" \
+      || { echo "ERROR: Wave engine 失败" >&2; return 1; }
+  else
+    run_agent "$template" coding "${WORK}/wt" "$CURRENT_OUTPUT" || { echo "ERROR: Coding Agent 失败" >&2; return 1; }
+  fi
   CODING_RESULT="$(final_line "$CURRENT_OUTPUT")"
   local pr; pr="$(printf '%s\n' "$CODING_RESULT" | sed -nE 's/^PIPELINE_RESULT: PR=([0-9]+)[[:space:]]*$/\1/p')"
   if [ -n "$pr" ]; then state_set "PR=${pr}"; fi
@@ -512,6 +589,92 @@ cmd_coding() {
   [[ "$CODING_RESULT" =~ ^PIPELINE_RESULT:\ PR=[0-9]+$ || "$CODING_RESULT" = 'PIPELINE_RESULT: PUSHED' ]]
 }
 
+wave_pr_review() { # Wave-only final PR review gate (#198); $1=round $2=pr [$PR_REVIEW_RECOVER=1 → --recover]
+  local round="$1" pr="$2"
+  # #191 role env precedence: REVIEW_MODEL already reflects any explicit
+  # PIPELINE_REVIEW_MODEL override applied at config load; MAX_ROUNDS is the
+  # inherited review budget (no new settings).
+  export PIPELINE_REVIEW_MAX_ROUNDS="$MAX_ROUNDS"
+  [ -n "$REVIEW_MODEL" ] && export PIPELINE_REVIEW_MODEL="$REVIEW_MODEL"
+  export PIPELINE_AGENT_CLI="$AGENT_CLI"
+  CURRENT_OUTPUT="${LOGS}/round${round}-review-output.md"
+  : > "$CURRENT_OUTPUT"
+  local result_json="${WORK}/.pr-review-result.json"
+  : > "$result_json"   # 旧机器结果必须先清空：失败进程绝不沿用旧 JSON 批准
+  local recover_flag=""
+  [ -n "${PR_REVIEW_RECOVER:-}" ] && recover_flag="--recover"
+  unset PR_REVIEW_RECOVER || true
+  local rc=0
+  PYTHONPATH="${PIPELINE_PYTHONPATH:-$(cd "$SKILL_DIR/../.." && pwd)}" \
+  "${PIPELINE_PYTHON:-python3}" -m pipeline.review_pr \
+    --work "$WORK" --wt "${WORK}/wt" --git-repo "$MAIN_REPO" --gh-repo "$REPO" \
+    --branch "$BRANCH" --base "$BASE" --issue "$ISSUE_REF" \
+    --pr "$pr" --round "$round" --output "$result_json" \
+    --output-md "$CURRENT_OUTPUT" ${recover_flag} || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    state_set "VERDICT=WAIT"
+    echo "ERROR: PR review 进程失败（rc=${rc}）；旧机器结果不予采纳" >&2
+    return 1
+  fi
+  if [ ! -s "$result_json" ]; then
+    state_set "VERDICT=WAIT"
+    echo "ERROR: PR review 未产生机器结果（rc=${rc}）" >&2
+    return 1
+  fi
+  # The JSON tuple is the exact frozen evidence from the persisted report;
+  # run.sh never recomputes it.
+  local jverdict jpr jbase jhead jcontract
+  jverdict="$(jq -r '.VERDICT // empty' "$result_json")"
+  jpr="$(jq -r '.REVIEW_PR // empty' "$result_json")"
+  jbase="$(jq -r '.REVIEW_BASE // empty' "$result_json")"
+  jhead="$(jq -r '.REVIEW_HEAD // empty' "$result_json")"
+  jcontract="$(jq -r '.REVIEW_CONTRACT // empty' "$result_json")"
+  # #198/#191 accepted-guard: ONE fresh typed live read-back immediately
+  # before any state/approval publication — exact PR number, owned head
+  # branch, target base name, 40-hex base/head OIDs, OPEN, same-repo — plus
+  # the full accepted legacy contract. Any absent/different value = WAIT;
+  # nothing is reused from an earlier call.
+  local live_json live_live=0
+  live_json="$(gh pr view "$pr" --repo "$REPO" --json number,baseRefName,baseRefOid,headRefName,headRefOid,state,isCrossRepository 2>/dev/null || true)"
+  if [ -n "${live_json}" ] && jq -e \
+      --arg pr "${jpr:-${pr}}" --arg head "${jhead}" --arg base_name "${BASE}" \
+      --arg base "${jbase}" --arg branch "${BRANCH}" \
+      'type=="object" and .number==($pr|tonumber) and (.state|ascii_upcase)=="OPEN"
+         and .isCrossRepository==false and .headRefName==$branch
+         and .baseRefName==$base_name and .headRefOid==$head and .baseRefOid==$base
+         and (.headRefOid|test("^[0-9a-fA-F]{40}$")) and (.baseRefOid|test("^[0-9a-fA-F]{40}$"))' \
+      <<<"${live_json}" >/dev/null; then
+    live_live=1
+  fi
+  local live_contract
+  live_contract="$(contract_fingerprint)"
+  if [ "${live_live}" != 1 ]; then
+    state_set "VERDICT=WAIT"
+    echo "ERROR: PR 活读不一致或缺字段（number/base/head/state），不予采纳旧结论" >&2
+    return 1
+  fi
+  if [ -n "${jcontract}" ] && [ "${jcontract}" != "${live_contract}" ]; then
+    state_set "VERDICT=WAIT"
+    echo "ERROR: 契约已变化（${jcontract} -> ${live_contract}）；不予采纳旧结论" >&2
+    return 1
+  fi
+  state_set "REVIEW_PR=${jpr:-$pr}"
+  state_set "REVIEW_BASE=${jbase}"
+  state_set "REVIEW_HEAD=${jhead}"
+  state_set "REVIEW_ROUND=${round}"
+  state_set "REVIEW_CONTRACT=${jcontract}"
+  [ -n "$jhead" ] && state_set "CODING_HEAD=${jhead}"
+  state_set "VERDICT=${jverdict:-MISSING}"
+  # Manual-policy approval evidence (#191): the exact reviewed tuple, and the
+  # lowercase handoff is NOT a review round metric.
+  if [ "$jverdict" = "APPROVE" ] && [ "$MERGE_POLICY" = manual ]; then
+    emit_event review approved "$(jq -nc --arg pr "${jpr:-$pr}" --arg head "$jhead" --arg base "$jbase" --arg round "$round" --arg contract "$jcontract" '{pr:$pr,head:$head,base:$base,round:($round|tonumber),contract:$contract}')" || true
+  fi
+  post_issue_trace "review-round-${round}" "$CURRENT_OUTPUT" "REVIEW_${round}_POSTED" || true
+  echo "REVIEW (wave) round ${round} => PIPELINE_VERDICT: ${jverdict:-缺失输出契约}"
+  [ "$jverdict" = "APPROVE" ] || return 1
+}
+
 cmd_review() {
   require_contract || return 1
   local round="${3:-$(current_round)}"
@@ -519,6 +682,12 @@ cmd_review() {
   local pr; pr="$(state_last PR)"
   [ -n "$pr" ] || { echo "ERROR: state 无 PR 号，先跑 coding" >&2; exit 2; }
   state_set "VERDICT=MISSING"
+  if [ "${PIPELINE_WAVE_ENGINE:-0}" = "1" ]; then
+    # Wave-only final PR gate (#198): strong-model review + session-routed
+    # hotfix in pipeline.review_pr; legacy standalone review path untouched.
+    wave_pr_review "$round" "$pr"
+    return
+  fi
   local review_head final_head review_base final_base review_contract pr_base
   review_contract="$(contract_fingerprint)"
   pr_base="$(gh pr view "$pr" --repo "$REPO" --json baseRefName --jq .baseRefName)" || return 1
@@ -567,6 +736,13 @@ cmd_review() {
   state_set "REVIEW_ROUND=${round}"
   state_set "REVIEW_CONTRACT=${review_contract}"
   state_set "VERDICT=${verdict:-MISSING}"
+  # Manual-policy approval evidence (#191): machine-readable, captured from the
+  # actual run (not from user body); the API verifies live values again later.
+  # Only the manual policy arms an approval candidate; auto-if-green merges in
+  # the same run and never registers one.
+  if [ "$verdict" = APPROVE ] && [ "$MERGE_POLICY" = manual ]; then
+    emit_event review approved "$(jq -nc --arg pr "$pr" --arg head "$review_head" --arg base "$review_base" --arg round "$round" --arg contract "$review_contract" '{pr:$pr,head:$head,base:$base,round:($round|tonumber),contract:$contract}')" || true
+  fi
   case "$verdict" in
     CHANGES_REQUIRED) cp "$CURRENT_OUTPUT" "${LOGS}/round${round}-review-feedback.md" ;;
   esac
@@ -605,7 +781,48 @@ cmd_finish() {
   if [ "$force" != "1" ] && { [ "$(state_last REVIEW_PR)" != "$pr" ] || [ "$(state_last REVIEW_ROUND)" != "$round" ] || [ "$(state_last REVIEW_CONTRACT)" != "$(contract_fingerprint)" ]; }; then
     echo "ERROR: 当前 PR、head 或契约与审查结果不一致，请重新审查" >&2; return 1
   fi
+  # API-approved manual merge (#191): the local reviewed evidence must still
+  # exactly match the approved candidate captured at review time; updated local
+  # evidence must never bypass the originally reviewed candidate.
+  if [ -n "${PIPELINE_APPROVED_HEAD:-}" ]; then
+    if [ "$(state_last REVIEW_PR)" != "${PIPELINE_APPROVED_PR:-}" ] \
+       || [ "$(state_last REVIEW_HEAD)" != "$PIPELINE_APPROVED_HEAD" ] \
+       || [ "$(state_last REVIEW_BASE)" != "${PIPELINE_APPROVED_BASE:-}" ] \
+       || [ "$(state_last REVIEW_CONTRACT)" != "${PIPELINE_APPROVED_CONTRACT:-}" ] \
+       || [ "$(state_last REVIEW_ROUND)" != "${PIPELINE_APPROVED_ROUND:-}" ]; then
+      echo "ERROR: 本地审查记录与已批准证据不一致，拒绝合并" >&2; return 1
+    fi
+  fi
   require_not_manual || return 1
+  # #191 extra CI guard: only for the explicitly routed auto-if-green policy
+  # (env); legacy config-driven merges keep the prior path untouched. Accept
+  # only a successfully parsed array with all buckets pass — including an
+  # empty array, solely when gh itself succeeded; any gh failure or malformed
+  # output is unknown and never green. Re-read exact head/base after success.
+  if [ "$force" != "1" ] && [ "${PIPELINE_MERGE_POLICY:-}" = "auto-if-green" ]; then
+    local checks_json gh_rc=0 ci_ok=0
+    checks_json="$(gh pr checks "$pr" --repo "$REPO" --required --json name,state,bucket)" || gh_rc=$?
+    if [ "$gh_rc" -ne 0 ]; then
+      echo "CI_UNKNOWN: required checks 读取失败，按未知处理，不自动合并" >&2; return 9
+    fi
+    if ! jq -e 'type=="array"' <<<"$checks_json" >/dev/null; then
+      echo "CI_UNKNOWN: required checks 输出无法解析，不自动合并" >&2; return 9
+    fi
+    if jq -e 'length>0 and all(.[]; .bucket=="pass")' <<<"$checks_json" >/dev/null; then
+      ci_ok=1
+    elif jq -e 'length==0' <<<"$checks_json" >/dev/null; then
+      echo "CI_NONE: provider 明确无 required checks；继续本地绿门合并" >&2
+      ci_ok=1
+    else
+      echo "CI_NOT_GREEN: required checks 未全部通过，不自动合并" >&2; return 10
+    fi
+    if [ "$ci_ok" = 1 ]; then
+      local ci_head ci_base
+      ci_head="$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)" || return 1
+      ci_base="$(gh pr view "$pr" --repo "$REPO" --json baseRefOid --jq .baseRefOid)" || return 1
+      [ "$ci_head" = "$head" ] && [ "$ci_base" = "$current_base" ] || { echo "REFS_MOVED: CI 期间 PR head/base 已变化，重新同步审查" >&2; return 8; }
+    fi
+  fi
   local merge_status=0
   if [ -n "${PIPELINE_MERGE_GUARD:-}" ]; then
     "$PIPELINE_MERGE_GUARD" "$REPO" "$pr" "$head" || merge_status=$?
@@ -637,6 +854,34 @@ EOF
   fi
 }
 
+handle_approve() { # $1=pr $2=round （verdict=APPROVE 时的共享处理：manual 等待 / auto-if-green 合并）
+  local pr="$1" round="$2" finish_status
+  if [ "$MERGE_POLICY" = "manual" ]; then
+    set_pipeline_label pipeline/blocked
+    { printf '🤖 流水线自动生成 · 阶段：review\n\n审查通过（第 %s 轮）。按 manual 策略等维护者合并：`./run.sh finish %s %s`（带红合并 FORCE=1）。报告：issue-%s/logs/round%s-review-output.md\n' "$round" "$ISSUE_REF" "$round" "$issue" "$round" \
+      | gh pr comment "$pr" --repo "$REPO" --body-file - 2>/dev/null \
+      || echo "WARN: PR 回写失败，结论仅在本地" >&2; }
+    echo "REVIEW_APPROVED: 审查通过。按 manual 策略等你拍板合并： ./run.sh finish ${ISSUE_REF} ${round}（带红合并 FORCE=1）" >&2
+    exit 6
+  fi
+  emit_event merge started "$pr"
+  if cmd_finish loop "$issue" "$round"; then exit 0; else finish_status=$?; fi
+  if [ "$finish_status" = 7 ] || [ "$finish_status" = 8 ]; then
+    set_pipeline_label pipeline/blocked
+    printf '主分支或 PR 反复变化，保留现场；详情见本地日志。\n' > "${WORK}/.blocked.md"
+    post_issue_trace sync-blocked "${WORK}/.blocked.md" SYNC_BLOCKED_POSTED || true
+    publish_snapshot sync-blocked
+    echo "主分支或 PR 已变化，保留现场；重新同步后重跑 loop" >&2
+    exit 5
+  fi
+  set_pipeline_label pipeline/blocked
+  { printf '🤖 流水线自动生成 · 阶段：merge\n\n审查通过但门禁未绿，已挂起；带红合并需维护者拍板后 FORCE=1 ./run.sh finish %s %s。归因见审查报告。\n' "$ISSUE_REF" "$round" \
+    | gh pr comment "$pr" --repo "$REPO" --body-file - 2>/dev/null \
+    || echo "WARN: PR 回写失败" >&2; }
+  echo "MERGE_GATE: 门禁未绿，已挂起；带红合并需用户拍板后 FORCE=1 重跑 finish" >&2
+  exit 6
+}
+
 cmd_loop() {
   # 全自动循环：在两个人工关口自动停（决策包未决、合并红门）
   # 铁律：任何停机状态必须在 GitHub 留痕（无人值守时终端不可靠）；回写失败仅警告不中断
@@ -659,9 +904,32 @@ cmd_loop() {
       && state_set "LOOP_STARTED=1" || true
   }
   publish_snapshot loop-start
-  local round pr verdict sync_attempts=0 finish_status coding_status
+  local round pr verdict sync_attempts=0 coding_status
   round="$(next_round)"
   while [ "$round" -le "$MAX_ROUNDS" ]; do
+    # Guarded resume (#198, Wave engine only): durable PR + CODING_HEAD +
+    # CODING_BASE goes through the Python PR recovery gate BEFORE any Wave
+    # republish (which would reject a current final repair head anyway).
+    # Post-ready base/contract drift => blocked; never an unrelated legacy agent.
+    local pr_state resume_verdict
+    if [ "${PIPELINE_WAVE_ENGINE:-0}" = "1" ]; then
+      pr_state="$(state_last PR)"
+      if [ -n "$pr_state" ] && [ -n "$(state_last CODING_HEAD)" ] && [ -n "$(state_last CODING_BASE)" ]; then
+        echo "=== ROUND ${round}: PR gate recovery (PR #${pr_state}) ==="
+        PR_REVIEW_RECOVER=1 wave_pr_review "$round" "$pr_state" || true
+        resume_verdict="$(state_last VERDICT)"
+        if [ "$resume_verdict" = "APPROVE" ]; then
+          publish_snapshot "review-round-${round}"
+          handle_approve "$pr_state" "$round"
+        fi
+        set_pipeline_label pipeline/blocked
+        printf 'PR gate recovery 未通过（%s），保留现场；报告见本地日志。\n' "${resume_verdict:-无}" > "${WORK}/.blocked.md"
+        post_issue_trace pr-recovery-blocked "${WORK}/.blocked.md" PR_RECOVERY_BLOCKED_POSTED || true
+        publish_snapshot pr-recovery-blocked
+        echo "PR_RECOVERY_BLOCKED: 保留现场等人工" >&2
+        exit 4
+      fi
+    fi
     emit_event coding started "$round"
     echo "=== ROUND ${round}: coding ==="
     if cmd_coding loop "$issue" "$round"; then coding_status=0; else coding_status=$?; fi
@@ -704,38 +972,12 @@ cmd_loop() {
     fi
     publish_snapshot "review-round-${round}"
     verdict="$(state_last VERDICT)"
-    emit_event review "$verdict" "$round"
+    # Wave route already emits dated per-attempt stage='review' verdict events
+    # from the gate (#192); the generic shell-final event stays legacy-only.
+    [ "${PIPELINE_WAVE_ENGINE:-0}" = "1" ] || emit_event review "$verdict" "$round"
     case "$verdict" in
       APPROVE)
-        if [ "$MERGE_POLICY" = "manual" ]; then
-          set_pipeline_label pipeline/blocked
-          { printf '🤖 流水线自动生成 · 阶段：review\n\n审查通过（第 %s 轮，pr-analyze 协议）。按 manual 策略等维护者合并：`./run.sh finish %s %s`（带红合并 FORCE=1）。报告：issue-%s/logs/round%s-review-output.md\n' "$round" "$ISSUE_REF" "$round" "$issue" "$round" \
-            | gh pr comment "$pr" --repo "$REPO" --body-file - 2>/dev/null \
-            || echo "WARN: PR 回写失败，结论仅在本地" >&2; }
-          echo "REVIEW_APPROVED: 审查通过。按 manual 策略等你拍板合并： ./run.sh finish ${ISSUE_REF} ${round}（带红合并 FORCE=1）" >&2
-          exit 6
-        fi
-        emit_event merge started "$pr"
-        if cmd_finish loop "$issue" "$round"; then exit 0; else finish_status=$?; fi
-        if [ "$finish_status" = 7 ] || [ "$finish_status" = 8 ]; then
-          sync_attempts=$((sync_attempts+1))
-          if [ "$sync_attempts" -lt "$MAX_ROUNDS" ]; then
-            echo "主分支或 PR 已变化，重新同步并审查（${sync_attempts}/${MAX_ROUNDS}）"
-            continue
-          fi
-          set_pipeline_label pipeline/blocked
-          printf '主分支或 PR 反复变化，达到 %s 次同步尝试上限；保留现场。\n' "$MAX_ROUNDS" > "${WORK}/.blocked.md"
-          post_issue_trace sync-blocked "${WORK}/.blocked.md" SYNC_BLOCKED_POSTED || true
-          publish_snapshot sync-blocked
-          echo "主分支或 PR 反复变化，达到重试上限；保留现场" >&2
-          exit 5
-        fi
-        set_pipeline_label pipeline/blocked
-        { printf '🤖 流水线自动生成 · 阶段：merge\n\n审查通过但门禁未绿，已挂起；带红合并需维护者拍板后 FORCE=1 ./run.sh finish %s %s。归因见审查报告。\n' "$ISSUE_REF" "$round" \
-          | gh pr comment "$pr" --repo "$REPO" --body-file - 2>/dev/null \
-          || echo "WARN: PR 回写失败" >&2; }
-        echo "MERGE_GATE: 门禁未绿，已挂起；带红合并需用户拍板后 FORCE=1 重跑 finish" >&2
-        exit 6 ;;
+        handle_approve "$pr" "$round" ;;
       CHANGES_REQUIRED)
         echo "round ${round} 打回，反馈保存在本地，进入 round $((round+1))"
         round=$((round+1)) ;;
@@ -800,6 +1042,19 @@ cmd_cleanup() {
   local wt="${WORK}/wt"
   if [ -d "$wt" ]; then
     remove_owned_worktree "$wt"
+  fi
+  # Wave 执行的 run-*/w<digits>-… 与 assemble-w<digits>* 工作树（本 issue 自有）。
+  # 仅通过 remove_owned_worktree 安全移除（拒绝脏/忽略文件，绝不 force），
+  # 日志、patch、pi-sessions 等证据全部保留。
+  local waves_parent wt_path
+  if [ -d "${WORK}/waves" ]; then
+    waves_parent="$(cd "${WORK}/waves" && pwd -P)"
+    while IFS= read -r wt_path; do
+      case "$wt_path" in
+        "$waves_parent"/run-*/w[0-9]*-*) remove_owned_worktree "$wt_path" ;;
+        "$waves_parent"/run-*/assemble-w[0-9]*) remove_owned_worktree "$wt_path" ;;
+      esac
+    done < <(git -C "$MAIN_REPO" worktree list --porcelain | sed -n 's/^worktree //p')
   fi
   local pr; pr="$(state_last PR)"
   if [ -n "$pr" ]; then

@@ -88,9 +88,10 @@ def merge_if_current(db_path, job_id, merge, expected_repo=None, read_issue=None
                 db.execute("UPDATE tasks SET state='unknown',revision=revision+1 WHERE id=?",(row['task_id'],))
             message=('PR 已合并，但合并期间 Issue 内容发生变化；这些变化未确认纳入，需要核对后继续。' if changed
                      else 'PR 已合并，但合并后无法核对 Issue 变化或待处理消息；需要核对是否有未纳入的需求。')
-            key=hashlib.sha256(f"merge-issue-reconcile:{job_id}".encode()).hexdigest()[:40]
-            db.execute('INSERT OR IGNORE INTO outbox(app,tenant,id,root,payload) VALUES(?,?,?,?,?)',
-                       (row['bot'],row['tenant'],key,current['root'],json.dumps({'text':message},ensure_ascii=False)))
+            if current['root']:
+                key=hashlib.sha256(f"merge-issue-reconcile:{job_id}".encode()).hexdigest()[:40]
+                db.execute('INSERT OR IGNORE INTO outbox(app,tenant,id,root,payload) VALUES(?,?,?,?,?)',
+                           (row['bot'],row['tenant'],key,current['root'],json.dumps({'text':message},ensure_ascii=False)))
         db.execute('UPDATE jobs SET merge_in_progress=0 WHERE id=?',(job_id,))
         db.execute('COMMIT')
         return result

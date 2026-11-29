@@ -32,9 +32,18 @@ def validate(config):
         discovery=project.get('auto_discovery')
         if discovery is None or discovery is False: continue
         if not isinstance(discovery,dict): raise ValueError(f'project {name} auto_discovery must be an object')
+        channel=discovery.get('channel','feishu')
+        if channel not in ('feishu','dsh'):
+            raise ValueError(f'project {name} discovery channel must be feishu or dsh')
         bot=discovery.get('bot'); chat=discovery.get('chat')
-        if bot not in bots or bots[bot]['groups'].get(chat)!=name:
-            raise ValueError(f'project {name} discovery group must map to this project')
+        if channel=='dsh':
+            if bot or chat:
+                raise ValueError(f'project {name} dsh discovery must not specify bot or chat')
+            bot=tenant=chat=''
+        else:
+            if bot not in bots or bots[bot]['groups'].get(chat)!=name:
+                raise ValueError(f'project {name} discovery group must map to this project')
+            tenant=bots[bot]['tenant']
         selected=discovery.get('repositories',repos)
         if not isinstance(selected,list) or not selected:
             raise ValueError(f'project {name} discovery repositories must be a nonempty list')
@@ -45,5 +54,5 @@ def validate(config):
             canonical=allowed[repo.casefold()]; key=canonical.casefold()
             if key in discovery_repos: raise ValueError('repository has multiple discovery routes')
             discovery_repos.add(key)
-            routes.append({'project':name,'repo':canonical,'bot':bot,'tenant':bots[bot]['tenant'],'chat':chat})
-    return {**config, 'workers':workers,'poll_interval_seconds':interval,'discovery_routes':routes}
+            routes.append({'project':name,'repo':canonical,'channel':channel,'bot':bot,'tenant':tenant,'chat':chat})
+    return {**config, 'bots':bots, 'workers':workers,'poll_interval_seconds':interval,'discovery_routes':routes}

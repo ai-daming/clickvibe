@@ -16,13 +16,15 @@ class SummaryQuestion(Exception):
     pass
 
 
-def summarize(config, intake, records, attachments, run=subprocess.run, existing_issues=None):
+def summarize(config, intake, records, attachments, run=subprocess.run, existing_issues=None, role=None, routed_argv=None):
     stage='读取项目配置'
     try:
         settings=json.loads(Path(config['config']).read_text(encoding='utf-8'))
         command=[settings.get('agent_cli','pi'),'-p','--mode','json','--tools','read,grep,find,ls','--no-session','--no-extensions',
                  '--no-skills','--no-context-files','--no-mcp']
-        if settings.get('spec_model'): command.extend(['--model',settings['spec_model']])
+        model=role.get('model') if role else settings.get('spec_model')
+        if model: command.extend(['--model',model])
+        if routed_argv: command=list(routed_argv)
         conversation=[]
         if intake.get('initial_reply'):
             conversation.append({'sender':'assistant','text':intake['initial_reply']})

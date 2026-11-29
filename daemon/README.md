@@ -22,6 +22,27 @@ Python 服务可独立部署到受支持的 Linux 并通过 systemd 常驻运行
 | Agent 会话 | 由 agent CLI（`pi`）自身会话存储持有，会话 ID 按 `session_scope` 命名 | 恢复/热修沿用原会话 |
 | 凭据 | 每项目独立 `gh_config_dir`（`GH_CONFIG_DIR`）+ 进程环境变量（bot 的 `app_secret_env`） | 不写入数据库、不入库 |
 
+## 控制面 HTTP API + SSE（#189）
+
+配置文件中可选的 `control_api` 节点启用同宿主控制面（缺省整个 HTTP 服务不启动，保持旧行为）：
+
+```json
+"control_api": {
+  "node_id": "fusion-node-a",
+  "host": "127.0.0.1",
+  "port": 7857,
+  "token_env": "DAEMON_CONTROL_TOKEN",
+  "capacity": 4,
+  "event_retention": 10000
+}
+```
+
+- `node_id` 仅允许 `[A-Za-z0-9._-]`；`token_env` 指向保存 Bearer Token 的环境变量名（不落盘、不序列化），缺失时服务启动失败（有意报错而非静默降级）；`host` 默认仅绑定 `127.0.0.1`。
+- 端点：`GET /api/v1/node/info`、`GET /api/v1/tasks`、`GET /api/v1/tasks/{id}`、`POST /api/v1/tasks/{id}/reply`、`POST /api/v1/tasks/{id}/actions/{resume|resolve_unmerged|approve_merge|cancel|retry_discovery}`、`GET /api/v1/events/stream`（SSE）。所有端点要求 Bearer；未知路径/任务返回 404，状态不匹配或动作未接入返回 409（`approve_merge` 在 #191 前固定 `action_unavailable`）。
+- SSE 事件持久化在 `api_events` 表（单调递增 id，重启延续），按 `event_retention` 保留窗口；重连用 `Last-Event-ID`（优先）或 `?after=`；游标早于保留边界时服务端发 `resync`，客户端需重拉快照。事件类型：`task.updated`、`attention.changed`、`progress_runs.updated`、`node.heartbeat`。调度观察采用轮询 SQLite（约 0.5s），不承诺未观测到的瞬态。
+- 可重放写端点支持可选 `Idempotency-Key`（按 method+route 作用域 + payload 哈希）：相同重放返回首次结果（`Idempotent-Replay: true`），不同 payload 返回 409 `idempotency_key_conflict`；崩溃遗留的 pending key 同样 409，绝不盲目重放未知副作用。
+- 已知限制：`reply` 仅落库（dsh 任务不发飞书，写入后触发重新分析）；`retry_discovery` 在远端结果未知时只返回 202 reconcile、绝不重发；`cancel` 仅在单个事务内取消尚未启动的排队工作，运行中/结果未确认的在途工作拒绝并保留槽位待对账；仓库归属按配置中已声明的项目仓库显式确定（节点内去重），无分布式锁。
+
 ## 本地开发
 
 ```sh
@@ -37,7 +58,7 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -k Spec
 
 准备本地配置：复制 `config.example.json` 为 `config.json`（被 `.gitignore` 忽略，不得提交真实值）。`database`、`gh_config_dir`、项目 `config`（执行器 run.sh 配置，可从 `skills/issue-pr-pipeline/config.example.json` 复制）均使用真实存在的绝对路径；机器人密钥通过环境变量注入，不写入配置文件。`skills/pr-analyze/config.json` 同理。
 
-启动与查询（无飞书机器人时 `bots` 传空对象即可启动核心调度，飞书为可选适配器）：
+启动与查询（无飞书机器人时 `bots` 传空对象或直接省略即可启动核心调度：不校验飞书密钥、不初始化飞书 Client、不启动长连接监听进程，飞书为可选适配器）：
 
 ```sh
 .venv/bin/python -m pipeline --config /absolute/path/config.json          # 常驻运行
@@ -50,8 +71,21 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -k Spec
 - `--resume-merged TASK`：确认 PR 已合并后，针对仍开放的原 Issue 重新 Spec；
 - `--resolve-unmerged JOB`：确认结果不明的合并请求实际未合并后使用；
 - `--attach-issue TASK OWNER/REPO#ISSUE`、`--bind-thread TASK ROOT THREAD`：确认 Issue / 话题已创建后绑定；
-- `--retry-discovery OWNER/REPO#ISSUE`、`--discovery-root OWNER/REPO#ISSUE ROOT`：核对飞书发送实际结果后重试或登记；
+- `--retry-discovery OWNER/REPO#ISSUE`、`--discovery-root OWNER/REPO#ISSUE ROOT`：核对飞书发送实际结果后重试或登记（仅 feishu 渠道 discovery 使用）；
 - `--retry-event BOT TENANT EVENT`、`--retry-message BOT TENANT MESSAGE`：核对后重试待核对事件/消息。
+
+### 无飞书的 auto_discovery（DSH 渠道）
+
+不需要飞书群的项目可在 `auto_discovery` 中使用 `"channel": "dsh"`（不得再写 `bot`/`chat`）：
+
+```json
+{"repositories": ["example/project"], "identity": "example-github-user",
+ "gh_config_dir": "/absolute/path/to/github-profile",
+ "config": "/absolute/path/to/pipeline-config.json",
+ "auto_discovery": {"channel": "dsh", "repositories": ["example/project"]}}
+```
+
+DSH 路由扫描到新 Issue 后直接创建任务并入队进入 Spec，不发送飞书群首条消息、不绑定话题，全程无需飞书密钥、Client 或长连接；游标推进、任务创建与去重（重启后同一 Issue 不重复入队）与 feishu 渠道共用同一套原子 SQLite 流程。Spec 的追问、阻塞原因、待核对标记与完成通知写入数据库 `dsh_spec_outcomes` 表（task_id / revision / kind / text / created_at），供控制面读取，不写 outbox、不做远端发送。
 
 ### 面向 ClickVibe v2 的执行器（runner）示例
 
@@ -61,7 +95,7 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -k Spec
 
 支持目标是常规 x86_64/arm64 Linux + Python 3.11+ 与 systemd，以专用服务账号运行（部署目录、`.venv`、状态与配置目录归该账号所有；配置与密钥文件收紧权限并独立存放）。[`deploy/clickvibe-daemon.service`](deploy/clickvibe-daemon.service) 是单元模板，要点：
 
-1. 部署目录存放 daemon 代码与其 `.venv`；`ExecStart` 使用 venv 内 Python 以绝对路径启动：`python -m pipeline --config /etc/clickvibe/config.json`。配置一律用绝对路径解析（`--config` 与其中的 `database`、`gh_config_dir`、项目执行器 `config`），不依赖相对路径推断。
+1. 部署目录存放 daemon 代码与其 `.venv`；`ExecStart` 使用 venv 内 Python 以绝对路径启动：`python -m pipeline --config /etc/clickvibe/config.json`。配置一律用绝对路径解析（`--config` 与其中的 `database`、`gh_config_dir`、项目执行器 `config`），不依赖相对路径推断。**#198 审查门禁协议**：reviewer 运行时从应用源码位置加载规范的 `skills/clickvibe-pr-analyze/`（`pipeline/review_runtime.py` 按 `parents[2]/skills/clickvibe-pr-analyze` 解析，保留唯一一份根协议副本）。因此部署必须是完整仓库检出；若只拷贝 `daemon/` 子树，必须同时把 `skills/clickvibe-pr-analyze/` 放到部署目录旁的 `skills/clickvibe-pr-analyze/`（如 `/opt/clickvibe/skills/clickvibe-pr-analyze/`，与 `/opt/clickvibe/daemon/` 平级），否则审查门禁启动即保持（不猜测协议）。
 2. 密钥通过 `EnvironmentFile` 注入（root:0600，不入库）；机器人 `app_secret_env` 指向的环境变量由此提供，项目 GitHub 凭据在各项目 `gh_config_dir` 下以对应身份登录。
 3. **PATH**：daemon 通过 shell 调用 `git`、`gh`、`jq` 与 agent CLI（默认 `pi`）。systemd 默认 PATH 较短，若工具装在非标准位置，在单元中扩展 `Environment=PATH=...`。使用 `pi` 后端时，目标环境需提供其 Node.js 运行时——daemon 是独立 Python 服务，Node.js 只随执行器后端需要，无需 DSH。
 4. **reload/restart**：服务没有 SIGHUP 热重载路径；配置变更一律 `systemctl restart clickvibe-daemon`（停止后重新启动，启动时核对进行中的进程与执行事件）。`ExecReload` 故意未配置，`systemctl reload` 会失败。
@@ -77,7 +111,7 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -k Spec
 3. **路径引用**：数据库与工作树中可能嵌入绝对路径（`database`、`gh_config_dir`、`work_dir`、执行事件里的路径等）。优先保持相同的路径布局迁移；若布局改变，启动前显式核对并修正这些引用，不要假定服务会自动改写。
 4. **启新**：新 daemon 配置指向备份副本启动；启动时恢复绑定并逐个核对进行中的 job/spec：有完整结果的按结果收敛，无法确认的进入 reconcile，等待 `--status` 核对后用上文恢复命令显式放行；既有任务因此继续或进入可核对状态，不会重复领单，也不假定自动回队。
 5. **核对**：`--status` 确认任务无重复领单、待核对项符合预期。
-6. **回退**：回退代码时优先保留已停止的新服务**最新状态**：停新服务后，让旧代码沿用当前最新的兼容数据库与现有工作路径/工作树（两侧代码对状态的读写契约一致，本仓 daemon 与源仓基线逐字节一致；`scripts/migration-smoke.py` 的回读阶段即按此方式验证）。不要默认回滚到切换前快照：那会丢掉切换后的去重记录与进度，并可能重放已确认的外部写入。仅当切换前快照之后确无副作用，或已对 GitHub/飞书与工作区逐项对账确认后，才恢复该快照；无论用哪种，都保留最新状态供审计。
+6. **回退**：回退代码时优先保留已停止的新服务**最新状态**：停新服务后，让旧代码沿用当前最新的兼容数据库与现有工作路径/工作树（两侧代码对状态的读写契约一致，运行时源码按 #186 迁移时与源仓基线逐字节一致；`scripts/migration-smoke.py` 的回读阶段即按此方式验证）。不要默认回滚到切换前快照：那会丢掉切换后的去重记录与进度，并可能重放已确认的外部写入。仅当切换前快照之后确无副作用，或已对 GitHub/飞书与工作区逐项对账确认后，才恢复该快照；无论用哪种，都保留最新状态供审计。
 
 不要让新旧两个服务同时认领同一个 Issue：同一 `database` 路径只有一个服务进程（flock 保证，但仅限同一路径；并排副本不互斥），不同数据库路径对应不同工作现场，切换前先核对旧任务的工作树与 GitHub 状态。
 

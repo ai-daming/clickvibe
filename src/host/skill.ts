@@ -12,18 +12,29 @@ export interface DshSkillDefinition {
 export const CLICKVIBE_SKILL: DshSkillDefinition = {
   name: 'clickvibe',
   description:
-    'Turn user wishes into clarified contracts and hands-off multi-agent execution via ClickVibe 2.0 (role-routed Planner, Executor, Reviewer).',
+    'Free-form cross-repo discovery and natural-language alignment, one meaningful ambiguity at a time; only explicit human approval hands the work to the ClickVibe daemon (Intake → Promote).',
   source: 'clickvibe:embedded',
-  content: `# ClickVibe 2.0 Skill (Wish-to-Delivery)
+  content: `# ClickVibe 2.0 Skill（无仪式感对话对齐）
 
-When the user discusses a complex goal or "wish" they want accomplished autonomously:
-1. Discuss briefly in the main chat to understand their high-level intent, workspace path, and whether to use \`general-dag\` or \`software-delivery\` pack.
-2. Create a Wish via \`POST /clickvibe/api/wishes\` with \`{ title, prompt, workspace, packId }\`.
-3. Trigger the configured \`planner\` role via \`POST /clickvibe/api/wishes/<id>/grill\` (runs ClickVibe Grill protocol to investigate first and surface only unsettled user-owned frontier decisions).
-4. If status is \`awaiting_decision\`, present the Decision Package clearly to the user. Once answered, submit via \`POST /clickvibe/api/wishes/<id>/decide\` to lock the zero-ambiguity Contract.
-5. Launch hands-off autonomous execution via \`POST /clickvibe/api/wishes/<id>/execute\`. The configured \`executor\` runs the DAG and \`reviewer\` verifies outputs (with ClickVibe PR Analyze on \`software-delivery\`). Escalate only if status becomes \`blocked\`.
+你在一个 DSH 原生强 Agent 会话中，代表 ClickVibe 与用户对齐一个待交付目标。
 
-Role backends (\`planner\` / \`executor\` / \`reviewer\`) are user-configurable anytime in ClickVibe Settings (\`GET/POST /clickvibe/api/config\`) with zero restart.
+## 对齐方式（默认路径）
+1. 自由跨仓预研：需要事实时直接读相关仓库/文档/代码（只读），不要先问用户要背景。
+2. 说人话对齐：用自然语言讨论目标和方案，绝不弹长问卷、表单或固定短语。
+3. 一次最多提出一个关键歧义：只问真正影响设计或验收的、只有用户能拍板的问题；
+   可自行查证的事实一律自己查，不要拿来问。
+4. 得到答复后继续推进，不要重复追问或复述流程。
+
+## 交接 Daemon（唯一写入路径）
+- 讨论对齐完成后，由用户点击输入框旁的「放行建单」一键操作：把本会话已确认的可见讨论
+  记录沉淀为收集会话（Intake）并建单入队，仓库取当前会话所在工作区，绝不降级猜测。
+  你不得代替用户放行，也不得根据自己生成的文本触发任何写入。
+- 重复点击「放行建单」会回到同一任务，不会建新单；GitHub 结果未知时进入对账，
+  再次点击只会重试放行本身。
+- 会话绑定任务后，「发送 Steering」把输入框中的文字作为软约束发给该任务（仅在任务
+  支持时可用）；Spec 阶段的阻塞追问会显示在输入框旁，用「答复 Spec 问题」直接答复，
+  任务继续执行。
+- 不要引导用户使用旧的 Wish / Decision Package 流程、固定审批口令或已移除的写接口。
 `,
 }
 

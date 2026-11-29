@@ -5,6 +5,10 @@
 # paths below with the real locations before `systemctl enable`:
 #   - /opt/clickvibe/daemon        deployment directory (this daemon/ tree,
 #                                  with its .venv owned by the service user)
+#   - /opt/clickvibe/skills/clickvibe-pr-analyze
+#                                  canonical #198 review protocol (root
+#                                  skills/ dir); required NEXT TO the daemon
+#                                  dir unless the full repo is deployed as-is
 #   - /etc/clickvibe/config.json   service config (copy of config.example.json
 #                                  with real values; never commit it)
 #   - /etc/clickvibe/daemon.env    secret environment file, root:root 0600:

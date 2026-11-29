@@ -5,19 +5,23 @@ from pipeline.reporting import merge_report
 
 
 class DevelopmentWorker:
-    def __init__(self, tasks, outbox, runner, guard, verify_merge, workers=2, details=None, watch=None):
+    def __init__(self, tasks, outbox, runner, guard, verify_merge, workers=2, details=None, watch=None, repo_cap=None):
         self.tasks,self.outbox,self.runner=tasks,outbox,runner
         self.guard,self.verify_merge,self.workers,self.details=guard,verify_merge,workers,details
-        self.watch=watch
+        self.watch,self.repo_cap=watch,repo_cap
 
     def run_one(self, worker):
-        job=self.tasks.claim(worker,self.workers)
+        job=self.tasks.claim(worker,self.workers,self.repo_cap)
         if not job: return None
         task=self.tasks.task(job['task_id'])
         if self.watch:
             try: self.watch.check(task['id'])
             except Exception as exc:
                 self.tasks.defer_job(job['id'],worker,True,type(exc).__name__); return 'retry'
+            # #199：preflight —— 初始 claim 后 body 编辑可能新增依赖 gate；
+            # 有活动门时绝不开工。
+            if self.tasks.has_active_gate(task['id']):
+                self.tasks.defer_job(job['id'],worker,True,'dependency gate active'); return 'retry'
             current=self.tasks.task(task['id'])
             if current['revision']!=job['revision'] or current['state']!='running':
                 self.tasks.defer_job(job['id'],worker,False); return 'superseded'
@@ -33,6 +37,8 @@ class DevelopmentWorker:
                 self.tasks.mark_external_merged_with_changes(task['id'],task['pr'],key)
                 self.tasks.defer_job(job['id'],worker,False); return 'superseded'
         def notify(text,key):
+            if task['channel']=='dsh':
+                return  # durable run logs and task/job state cover development on DSH
             message_id=hashlib.sha256(f"{job['id']}:{key}".encode()).hexdigest()[:40]
             self.outbox.queue_message(task['bot'],task['tenant'],message_id,task['root'],{'text':text})
         def event(e):
@@ -47,6 +53,12 @@ class DevelopmentWorker:
             status=result['status']
         except Exception:
             status='unknown'; result={'status':'unknown'}
+        if status=='waiting' and result.get('approval'):
+            # Reviewed manual candidate (#191): captured from the actual run;
+            # persisted in the same finish_job transaction as the slot release.
+            candidate=result['approval']
+        else:
+            candidate=None
         if self.tasks.merge_pending(job['id']):
             if status=='merged':
                 self.tasks.mark_merged_issue_uncertain(job['id'],worker,'（合并结果核对未完成）')
@@ -70,5 +82,6 @@ class DevelopmentWorker:
                 message+='如需重试，请回复“恢复”，我会先核对是否可以安全继续。'
         message_id=hashlib.sha256(f"{job['id']}:result".encode()).hexdigest()[:40]
         envelope=(task['bot'],task['tenant'],message_id,task['root'],{'text':message})
-        self.tasks.finish_job(job['id'],worker,status,pr=result.get('pr'),message=envelope,known_stopped=completed)
+        self.tasks.finish_job(job['id'],worker,status,pr=result.get('pr'),message=envelope,known_stopped=completed,
+                              candidate=candidate)
         return status

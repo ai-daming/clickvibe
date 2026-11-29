@@ -2,6 +2,8 @@
 import hashlib
 import json
 
+from pipeline.issue_dependencies import refresh_gate
+
 
 def mirrored_notes(db,task_id):
     return {f"渠道回复（{row['sender']}）：\n\n{row['text']}" for row in
@@ -26,6 +28,9 @@ def apply_snapshot(db, task_id, encoded, expected_version=None, identity=None):
     if expected_version is not None and watch['version']!=expected_version: return 'retry'
     task=db.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()
     if not task: return 'untracked'
+    # #199：快照/版本变更的同一事务内按最新正文刷新依赖 gate
+    # （增删改声明都会正确地建/重置/清門；旧库无 gate 行为不变）。
+    refresh_gate(db, task_id, json.loads(encoded).get('body') or '')
     old_snapshot=watch['snapshot']
     if identity:
         notes=mirrored_notes(db,task_id)
@@ -67,6 +72,17 @@ def apply_snapshot(db, task_id, encoded, expected_version=None, identity=None):
     return 'closed' if target=='closed' else 'changed'
 
 
+def initialize_in_txn(db, task_id, snapshot, identity):
+    """DB-level watch initialization + #199 gate refresh inside the CALLER's
+    transaction, so admission and the watch row commit atomically (batch
+    admission reuses this; an existing active watch is never re-initialized)."""
+    encoded=semantic_snapshot(snapshot,identity,mirrored_notes(db,task_id))
+    db.execute('''INSERT INTO issue_watches(task_id,snapshot,tracking) VALUES(?,?,1)
+        ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot,tracking=1
+        WHERE issue_watches.tracking=0''',(task_id,encoded))
+    refresh_gate(db, task_id, snapshot.get('body') or '')
+
+
 class IssueWatch:
     def __init__(self,store,github,projects):
         self.store,self.github,self.projects=store,github,projects
@@ -93,10 +109,10 @@ class IssueWatch:
     def initialize(self,task_id,snapshot):
         task=self.store.task(task_id)
         with self.store.connection() as db:
-            encoded=semantic_snapshot(snapshot,self.projects[task['project']]['identity'],mirrored_notes(db,task_id))
-            db.execute('''INSERT INTO issue_watches(task_id,snapshot,tracking) VALUES(?,?,1)
-                ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot,tracking=1
-                WHERE issue_watches.tracking=0''',(task_id,encoded))
+            db.execute('BEGIN IMMEDIATE')
+            initialize_in_txn(db, task_id, snapshot,
+                              self.projects[task['project']]['identity'])
+            db.execute('COMMIT')
 
     def spec_context(self,task_id):
         """Return the last checked Issue content, without automation traces."""
@@ -147,6 +163,9 @@ class IssueWatch:
 
     def active(self):
         with self.store.connection() as db:
-            return [row['task_id'] for row in db.execute('''SELECT w.task_id FROM issue_watches w
-                JOIN tasks t ON t.id=w.task_id WHERE w.tracking=1 AND t.state!='closed' AND t.thread IS NOT NULL
+            gate_exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_gates'").fetchone()
+            gated=(' OR EXISTS (SELECT 1 FROM dependency_gates g WHERE g.task_id=t.id AND g.woken=0)'
+                   if gate_exists else '')
+            return [row['task_id'] for row in db.execute(f'''SELECT w.task_id FROM issue_watches w
+                JOIN tasks t ON t.id=w.task_id WHERE w.tracking=1 AND t.state!='closed' AND (t.thread IS NOT NULL{gated})
                 AND (t.state!='merged' OR coalesce(json_extract(w.snapshot,'$.state'),'open')!='closed')''')]

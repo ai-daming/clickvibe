@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from pipeline.errors import MessageEditLimit
+from pipeline.core import run_key
 
 
 def _message_parts(text, limit=1800):
@@ -190,27 +191,30 @@ class ProgressReporter:
         active={}
         for task_id,phase,run in self._active():
             task=self.tasks.task(task_id)
-            if not task or not task['root'] or not run['log_path']:
+            dsh=bool(task) and task['channel']=='dsh'
+            if not task or (not task['root'] and not dsh) or not run['log_path']:
                 continue
             with self.tasks.connection() as db:
                 previous=db.execute('SELECT id FROM progress_runs WHERE task_id=? AND phase=? AND run_path=? ORDER BY rowid DESC LIMIT 1',
                                     (task_id,phase,run['log_path'])).fetchone()
-                key=previous['id'] if previous else hashlib.sha256(json.dumps([task_id,phase,run['log_path']],ensure_ascii=False).encode()).hexdigest()[:40]
+                key=previous['id'] if previous else run_key(task_id,phase,run['log_path'])
                 db.execute('INSERT OR IGNORE INTO progress_runs(id,task_id,phase,run_path) VALUES(?,?,?,?)',
                            (key,task_id,phase,run['log_path']))
-                sent=db.execute('SELECT payload,state FROM outbox WHERE app=? AND tenant=? AND id=?',
-                                (task['bot'],task['tenant'],key)).fetchone()
-                legacy=sent and json.loads(sent['payload']).get('format')!='markdown'
-                needs_queue=sent is None
-                if legacy and sent['state']=='sent':
-                    next_id=hashlib.sha256((key+':markdown').encode()).hexdigest()[:40]
-                    db.execute('UPDATE progress_runs SET finished=1 WHERE id=?',(key,))
-                    db.execute('INSERT OR IGNORE INTO progress_runs(id,task_id,phase,run_path) VALUES(?,?,?,?)',
-                               (next_id,task_id,phase,run['log_path']))
-                    key=next_id
-                    needs_queue=True
+                sent=None; needs_queue=False
+                if not dsh:
+                    sent=db.execute('SELECT payload,state FROM outbox WHERE app=? AND tenant=? AND id=?',
+                                    (task['bot'],task['tenant'],key)).fetchone()
+                    legacy=sent and json.loads(sent['payload']).get('format')!='markdown'
+                    needs_queue=sent is None
+                    if legacy and sent['state']=='sent':
+                        next_id=hashlib.sha256((key+':markdown').encode()).hexdigest()[:40]
+                        db.execute('UPDATE progress_runs SET finished=1 WHERE id=?',(key,))
+                        db.execute('INSERT OR IGNORE INTO progress_runs(id,task_id,phase,run_path) VALUES(?,?,?,?)',
+                                   (next_id,task_id,phase,run['log_path']))
+                        key=next_id
+                        needs_queue=True
             active[key]=(task,phase,run)
-            if needs_queue:
+            if needs_queue and not dsh:
                 label='执行进度' if phase=='开发与审查' else phase
                 self.messages.queue_message(task['bot'],task['tenant'],key,task['root'],{'text':f"{task['issue']}：{label}进度已建立。",'format':'markdown'})
         with self.tasks.connection() as db:
@@ -218,6 +222,13 @@ class ProgressReporter:
         for row in rows:
             task=self.tasks.task(row['task_id'])
             if not task: continue
+            if task['channel']=='dsh':
+                # DSH progress is durable in progress_runs; no remote update, just lifecycle close-out.
+                current=active.get(row['id'])
+                if not current or current[2]['state']=='reconcile':
+                    with self.tasks.connection() as db:
+                        db.execute('UPDATE progress_runs SET finished=1 WHERE id=?',(row['id'],))
+                continue
             with self.messages.connect() as db:
                 sent=db.execute('SELECT state,remote_id,payload FROM outbox WHERE app=? AND tenant=? AND id=?',
                                 (task['bot'],task['tenant'],row['id'])).fetchone()

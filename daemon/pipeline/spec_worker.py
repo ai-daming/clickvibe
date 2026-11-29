@@ -4,17 +4,21 @@ from pipeline.runner import RunnerError
 
 
 class SpecWorker:
-    def __init__(self, store, pipeline, runner, limit=None, watch=None):
-        self.store,self.pipeline,self.runner,self.limit,self.watch=store,pipeline,runner,limit,watch
+    def __init__(self, store, pipeline, runner, limit=None, watch=None, repo_cap=None):
+        self.store,self.pipeline,self.runner,self.limit,self.watch,self.repo_cap=store,pipeline,runner,limit,watch,repo_cap
 
     def run_one(self, worker):
-        task=self.store.claim_spec(worker) if self.limit is None else self.store.claim_spec(worker,self.limit)
+        task=self.store.claim_spec(worker) if self.limit is None else self.store.claim_spec(worker,self.limit,self.repo_cap)
         if task is None: return None
         result=None
         if self.watch:
             try: self.watch.check(task['id'])
             except Exception as exc:
                 self.store.defer_spec(task['id'],worker,task['revision'],type(exc).__name__); return 'retry'
+            # #199：preflight —— 初始 claim 后 body 编辑可能新增依赖 gate；
+            # 有活动门时不开 Spec。
+            if self.store.has_active_gate(task['id']):
+                self.store.defer_spec(task['id'],worker,task['revision'],'dependency gate active'); return 'retry'
             current=self.store.task(task['id'])
             if current['revision']!=task['revision'] or current['state']!='spec':
                 self.store.finish_spec(task['id'],worker,task['revision']); return 'superseded'
@@ -42,5 +46,5 @@ class SpecWorker:
             self.store.mark_spec_uncertain(task['id'],worker,task['revision'],
                                            known_stopped=result is not None or getattr(exc,'known_stopped',False))
             detail=str(exc) if isinstance(exc,RunnerError) and getattr(exc,'known_stopped',False) else type(exc).__name__
-            self.pipeline.channel.reply(task,f"Spec 执行中断，结果待核对（{detail}）。如需重试，请回复“恢复”，我会先核对是否可以安全继续。",f"spec-uncertain-{task['id']}-{task['revision']}")
+            self.pipeline.notify(task,f"Spec 执行中断，结果待核对（{detail}）。如需重试，请回复“恢复”，我会先核对是否可以安全继续。",f"spec-uncertain-{task['id']}-{task['revision']}",'reconcile')
             return 'reconcile'

@@ -44,6 +44,6 @@ def recover_spec(store,pipeline,is_alive,task_ids=None,watch=None):
                 store.finish_spec(ident,claim['worker'],claim['revision'])
                 results.append((ident,'superseded')); continue
             store.mark_spec_uncertain(ident,claim['worker'],claim['revision'],known_stopped=bool(claim['pid'] and claim['process_marker']))
-            pipeline.channel.reply(task,'Spec 执行结果待核对，请查看执行记录。',f"spec-recovery-{ident}-{claim['revision']}")
+            pipeline.notify(task,'Spec 执行结果待核对，请查看执行记录。',f"spec-recovery-{ident}-{claim['revision']}",'reconcile')
             results.append((ident,'reconcile'))
     return results

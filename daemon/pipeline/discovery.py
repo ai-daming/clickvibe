@@ -4,6 +4,8 @@ import json
 import hashlib
 import time
 from pipeline.channels.feishu.client import DeliveryError
+from pipeline.issue_dependencies import extract_marker, refresh_gate
+from pipeline.sub_issues import marker_pending
 
 
 def utc_now():
@@ -36,9 +38,13 @@ def resolve_unknown(store, issue, root=None):
 
 
 class Discovery:
-    def __init__(self, store, github, channel, routes, clock=utc_now, watch=None):
+    def __init__(self, store, github, channel, routes, clock=utc_now, watch=None, auto_enabled=None):
         self.store, self.github, self.channel, self.routes, self.clock, self.watch = store, github, channel, routes, clock, watch
+        # Optional per-repo override hook (#191): repo(casefolded) -> bool;
+        # a repo explicitly disabled via the repo config is never admitted.
+        self.auto_enabled=auto_enabled
         self.enabled={(r['project'],r['repo'].casefold(),r['bot'],r['tenant'],r['chat']) for r in routes}
+        self.dsh_repos={r['repo'].casefold() for r in routes if r.get('channel')=='dsh'}
         with store.connection() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS discovery_cursors (
@@ -69,6 +75,11 @@ class Discovery:
             db.execute("UPDATE tasks SET binding_state='unknown' WHERE id IN (SELECT task_id FROM discoveries WHERE state='unknown') AND thread IS NULL")
 
     def scan(self, route):
+        # A repo-level auto_discovery override also stops polling the route;
+        # repos without a configured route can never be hot-activated (no
+        # channel routing exists for them).
+        if self.auto_enabled is not None and not self.auto_enabled(route['repo'].casefold()):
+            return
         with self.store.connection() as db:
             cursor=db.execute('SELECT * FROM discovery_cursors WHERE repo=?',(route['repo'],)).fetchone()
         upper=self.clock()
@@ -97,6 +108,11 @@ class Discovery:
             for row in rows:
                 if (row['project'],row['repo'].casefold(),row['bot'],row['tenant'],row['chat']) not in self.enabled:
                     continue
+                # A repo-level discovery override gates only NEW admissions;
+                # already-admitted in-flight rows (task/root_sent) keep going.
+                if row['state']=='pending' and self.auto_enabled is not None \
+                        and not self.auto_enabled(row['repo'].casefold()):
+                    continue
                 if row['state']!='pending':
                     db.execute('COMMIT'); return dict(row)
                 exists=db.execute('SELECT id FROM tasks WHERE lower(issue)=lower(?) LIMIT 1',(row['issue'],)).fetchone()
@@ -104,6 +120,12 @@ class Discovery:
                     db.execute("UPDATE discoveries SET state='duplicate',task_id=? WHERE issue=?",(exists['id'],row['issue']))
                     continue
                 payload=json.loads(row['payload'])
+                # #199: a managed batch child carries an opaque durable marker.
+                # Before its batch row is verified/published it must not be
+                # queued; the row stays pending and is re-examined next tick.
+                marker=extract_marker(payload.get('body') or '')
+                if marker and marker_pending(self.store, marker, row['repo']):
+                    continue
                 creating=db.execute("SELECT channel,bot,tenant,request_message FROM tasks WHERE project=? AND state='creating'",(row['project'],)).fetchall()
                 busy=False
                 for pending in creating:
@@ -119,9 +141,14 @@ class Discovery:
                 if busy: continue
                 text=f"GitHub Issue：{row['issue']}\nGitHub 作者：{payload.get('author') or '未知'}\n标题：{payload.get('title') or ''}"
                 request_id='github:'+row['issue'].lower()
+                channel='dsh' if row['repo'].casefold() in self.dsh_repos else 'feishu'
                 cur=db.execute('''INSERT INTO tasks(channel,bot,tenant,chat,request_message,requester,initiator,project,request_text,issue,repository,state)
-                    VALUES('feishu',?,?,?,?,?,?,?,?,?,?,'spec')''',
-                    (row['bot'],row['tenant'],row['chat'],request_id,'','github',row['project'],text,row['issue'],row['repo']))
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?, 'spec')''',
+                    (channel,row['bot'],row['tenant'],row['chat'],request_id,'','github',row['project'],text,row['issue'],row['repo']))
+                # #199: declared Depends-on pins the task behind a durable gate
+                # in the same transaction as admission; the task keeps its
+                # normal spec state (the gate, not the state, is the guard).
+                refresh_gate(db,cur.lastrowid,payload.get('body') or '')
                 db.execute("UPDATE discoveries SET state='task',task_id=? WHERE issue=?",(cur.lastrowid,row['issue']))
                 db.execute('COMMIT')
                 return {**dict(row),'state':'task','task_id':cur.lastrowid}
@@ -153,6 +180,21 @@ class Discovery:
                 db.execute('COMMIT')
             return None
         if self.watch: self.watch.initialize(task['id'],snapshot)
+        if row['repo'].casefold() in self.dsh_repos:
+            # DSH admission needs no Feishu root/thread: durable binding marks the task Spec-eligible.
+            with self.store.connection() as db:
+                db.execute('BEGIN IMMEDIATE')
+                cur=db.execute("UPDATE tasks SET binding_state='bound' WHERE id=? AND binding_state='unbound'",
+                               (task['id'],))
+                if cur.rowcount != 1:
+                    db.execute('ROLLBACK')
+                    self._transition(row['issue'],row['state'],row['state'],error='binding in progress',
+                                     next_attempt=time.time()+60)
+                    return None
+                db.execute("UPDATE discoveries SET state='done',error=NULL WHERE issue=? AND state=?",
+                           (row['issue'],row['state']))
+                db.execute('COMMIT')
+            return self.store.task(task['id'])
         key=hashlib.sha256(row['issue'].lower().encode()).hexdigest()[:32]
         if row['state']=='task':
             self._transition(row['issue'],'task','root_sending')
