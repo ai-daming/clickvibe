@@ -857,24 +857,29 @@ EOF
 handle_approve() { # $1=pr $2=round （verdict=APPROVE 时的共享处理：manual 等待 / auto-if-green 合并）
   local pr="$1" round="$2" finish_status
   if [ "$MERGE_POLICY" = "manual" ]; then
-    set_pipeline_label pipeline/blocked
+    set_pipeline_label pipeline/blocked || exit $?
     { printf '🤖 流水线自动生成 · 阶段：review\n\n审查通过（第 %s 轮）。按 manual 策略等维护者合并：`./run.sh finish %s %s`（带红合并 FORCE=1）。报告：issue-%s/logs/round%s-review-output.md\n' "$round" "$ISSUE_REF" "$round" "$issue" "$round" \
       | gh pr comment "$pr" --repo "$REPO" --body-file - 2>/dev/null \
       || echo "WARN: PR 回写失败，结论仅在本地" >&2; }
     echo "REVIEW_APPROVED: 审查通过。按 manual 策略等你拍板合并： ./run.sh finish ${ISSUE_REF} ${round}（带红合并 FORCE=1）" >&2
     exit 6
   fi
-  emit_event merge started "$pr"
+  emit_event merge started "$pr" || exit $?
   if cmd_finish loop "$issue" "$round"; then exit 0; else finish_status=$?; fi
   if [ "$finish_status" = 7 ] || [ "$finish_status" = 8 ]; then
-    set_pipeline_label pipeline/blocked
-    printf '主分支或 PR 反复变化，保留现场；详情见本地日志。\n' > "${WORK}/.blocked.md"
+    # Legacy bounded resync: surface drift to cmd_loop for the bounded retry;
+    # Wave recovery reaches handle_approve separately and keeps its hold.
+    if [ "${PIPELINE_WAVE_ENGINE:-0}" != "1" ]; then
+      return "$finish_status"
+    fi
+    set_pipeline_label pipeline/blocked || exit $?
+    printf '主分支或 PR 反复变化，保留现场；详情见本地日志。\n' > "${WORK}/.blocked.md" || exit $?
     post_issue_trace sync-blocked "${WORK}/.blocked.md" SYNC_BLOCKED_POSTED || true
-    publish_snapshot sync-blocked
+    publish_snapshot sync-blocked || exit $?
     echo "主分支或 PR 已变化，保留现场；重新同步后重跑 loop" >&2
     exit 5
   fi
-  set_pipeline_label pipeline/blocked
+  set_pipeline_label pipeline/blocked || exit $?
   { printf '🤖 流水线自动生成 · 阶段：merge\n\n审查通过但门禁未绿，已挂起；带红合并需维护者拍板后 FORCE=1 ./run.sh finish %s %s。归因见审查报告。\n' "$ISSUE_REF" "$round" \
     | gh pr comment "$pr" --repo "$REPO" --body-file - 2>/dev/null \
     || echo "WARN: PR 回写失败" >&2; }
@@ -975,9 +980,16 @@ cmd_loop() {
     # Wave route already emits dated per-attempt stage='review' verdict events
     # from the gate (#192); the generic shell-final event stays legacy-only.
     [ "${PIPELINE_WAVE_ENGINE:-0}" = "1" ] || emit_event review "$verdict" "$round"
+    # Legacy APPROVE drift: map finish BASE/HEAD_MOVED onto the bounded sync
+    # case below (retry + exhausted logging); handle_approve exits itself on
+    # success (0), manual hold (6) and non-drift gate failures (6).
+    if [ "$verdict" = "APPROVE" ]; then
+      local approve_rc=0
+      if handle_approve "$pr" "$round"; then :; else approve_rc=$?; fi
+      if [ "$approve_rc" = 7 ]; then verdict=BASE_MOVED
+      elif [ "$approve_rc" = 8 ]; then verdict=HEAD_MOVED; fi
+    fi
     case "$verdict" in
-      APPROVE)
-        handle_approve "$pr" "$round" ;;
       CHANGES_REQUIRED)
         echo "round ${round} 打回，反馈保存在本地，进入 round $((round+1))"
         round=$((round+1)) ;;
