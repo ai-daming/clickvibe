@@ -1,0 +1,1884 @@
+openapi: 3.1.0
+info:
+  title: Daemon Control API & SSE
+  version: 0.2.0
+  description: |
+    单一契约文件，钉死 Daemon 的全部 Control API 端点、请求/响应 Schema、错误码、
+    Bearer Token 鉴权以及 SSE 事件格式。Python 服务与 TypeScript 客户端共用本契约与样本。
+
+    ## 身份模型
+    - **Repo**：`{owner}/{repo}` 为规范标识（即 GitHub canonical owner/repo）。配置写操作按 canonical owner 校验归属。
+    - **Task**：`node_id`（Daemon 节点名，全局唯一）+ `local_id`（节点内唯一）。组合 `(node_id, local_id)`
+      是任务的全局稳定标识；`global_task_id` 约定为 `"{node_id}:{local_id}"`，跨节点不会冲突。
+      两个不同节点可以各自存在 `local_id: "t-42"`，示例见 `GET /tasks/{id}`。
+    - **Issue**：`{owner}/{repo}` + `number`。
+
+    ## 游标（cursor）区分
+    存在两种互不兼容的游标，字段名与取值空间均不同，禁止混用：
+    - **分页游标 `next_cursor`**：`GET /tasks` 列表分页用，opaque 字符串。
+    - **事件游标 `stream_cursor`**：每节点单调递增的 durable 整数（字符串形式），SSE 补齐用。
+      `GET /tasks` 快照响应携带 `stream_cursor`，表示"快照覆盖到的事件边界"；
+      客户端在订阅 SSE 时传 `after=<stream_cursor>`，严格只收快照之后的事件，不漏不重。
+      重连时传 `Last-Event-ID`（或 query `after`，两者同时给出时 **`Last-Event-ID` 头优先**）。
+      事件 id 为单节点持久化单调整数，服务重启后延续，不存在 epoch 语义；若事件保留窗口被清空
+      （gap），服务端发 `resync` 控制帧，客户端重新拉快照（取新 `stream_cursor`）并重连。
+      分页游标不受事件 id 或重启影响。
+
+    ## 未接入动作（explicit unknown remote outcome）
+    `approve_merge` 等动作在底层尚未接入前返回 `409`，`error.code = "action_unavailable"`，
+    与"动作合法但任务当前状态不允许"的 `error.code = "invalid_state"` 区分。
+    收到未在本契约中定义的 `action` 取值时返回 `400 error.code = "invalid_action"`。
+
+    ## 幂等与待核对（reconcile）
+    所有可重放写端点（intakes、messages、promote、reply、actions、batch sub-issues）支持
+    `Idempotency-Key` 头。同一 key 重复提交：
+    - payload 与首次请求完全一致 → 返回首次结果（响应头 `Idempotent-Replay: true`），
+      终态结果直接返回；GitHub 侧结果未知的（超时等）返回 `202 status: "reconcile"`，
+      语义为"限定范围的对账读取"，**绝不产生第二次外部写**。
+    - payload 不一致 → 返回 `409 error.code = "idempotency_key_conflict"`，不执行新操作。
+    订阅、`GET /tasks`、`GET /stats`、`PUT config`（幂等替换，无需 key）不在幂等范围。
+
+servers:
+  - url: http://{host}:{port}
+    variables:
+      host: { default: 127.0.0.1 }
+      port: { default: "7857" }
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: node
+  - name: config
+  - name: intake
+  - name: tasks
+  - name: actions
+  - name: issues
+  - name: events
+  - name: stats
+
+paths:
+  /api/v1/node/info:
+    get:
+      operationId: getNodeInfo
+      tags: [node]
+      summary: '节点名、版本、健康状态、并发槽位、托管 Repo、可用后端/模型'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NodeInfo" }
+              example:
+                node_id: "fusion-node-a"
+                version: "0.1.0"
+                healthy: true
+                slots: { used: 2, capacity: 4 }
+                repos: ["clickvibe/fusion", "clickvibe/infra"]
+                backends:
+                  - { name: "pi", models: ["pi-1-large"], available: true }
+                  - { name: "codex", models: ["gpt-5.1-codex"], available: true }
+                  - { name: "claude", models: ["claude-sonnet-4-5"], available: false }
+                  - { name: "acp", models: [], available: false }
+                  - { name: "dsh", models: [], available: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/repos/{owner}/{repo}/config:
+    parameters:
+      - $ref: "#/components/parameters/Owner"
+      - $ref: "#/components/parameters/Repo"
+    get:
+      operationId: getRepoConfig
+      tags: [config]
+      summary: '读取该 Repo 的生效配置（四角色 × effective 值 + provenance）'
+      description: |
+        #196 additive：成功响应携带强 ETag 头（canonical sorted JSON raw `overrides` 的
+        quoted SHA-256）；PUT 可选 If-Match 头做乐观并发控制，不匹配返回 412 conflict。
+      responses:
+        "200":
+          description: OK
+          headers:
+            ETag:
+              description: '强 ETag：canonical sorted JSON raw overrides 的 quoted SHA-256'
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RepoConfig" }
+              example:
+                role_models:
+                  intake: { backend: "pi", model: "pi-1-large", thinking: "high", source: "repo" }
+                  orchestrator: { backend: "codex", model: "gpt-5.1-codex", thinking: "medium", source: "node" }
+                  worker: { backend: "codex", model: "gpt-5.1-codex", thinking: "low", source: "global" }
+                  reviewer: { backend: "claude", model: "claude-sonnet-4-5", thinking: "high", source: "repo" }
+                merge_policy: "auto-if-green"
+                auto_discovery: { enabled: true, poll_seconds: 60 }
+                concurrency: { slots: 4 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      operationId: putRepoConfig
+      tags: [config]
+      summary: |
+        全量替换该 Repo 的角色覆盖（热生效）。语义：
+        - `role_models` 提供某角色条目 → 写入 repo 级 override（backend/model/thinking 可任选组合）；
+        - 某角色条目为 `null` 或缺席 → **清除**该角色的 repo override，回落到 node → global 继承链；
+        - 其余字段（merge_policy 等）同样为全量替换，缺席即恢复继承默认。
+        仅允许 canonical repo owner 范围内的配置；越权返回 404（不泄露存在性）。
+        #196 additive：可选 If-Match 头（quoted 强 ETag，canonical sorted JSON raw
+        `overrides` 的 SHA-256，来自 GET）；不匹配返回 412 conflict，不做隐式覆盖。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RepoConfigUpsert" }
+            example:
+              role_models:
+                intake: { backend: "pi", model: "pi-1-large", thinking: "high" }
+                orchestrator: null
+                worker: null
+                reviewer: { backend: "claude", model: "claude-sonnet-4-5", thinking: "high" }
+              merge_policy: "manual"
+              concurrency: { slots: 2 }
+      responses:
+        "200":
+          description: '更新后的完整生效配置（含每项 provenance）'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RepoConfig" }
+              example:
+                role_models:
+                  intake: { backend: "pi", model: "pi-1-large", thinking: "high", source: "repo" }
+                  orchestrator: { backend: "codex", model: "gpt-5.1-codex", thinking: "medium", source: "node" }
+                  worker: { backend: "pi", model: "pi-1-large", thinking: "medium", source: "global" }
+                  reviewer: { backend: "claude", model: "claude-sonnet-4-5", thinking: "high", source: "repo" }
+                merge_policy: "manual"
+                auto_discovery: { enabled: true, poll_seconds: 60 }
+                concurrency: { slots: 2 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "412":
+          description: 'If-Match 与当前 raw overrides 的 ETag 不匹配：未写入，重新 GET 后重试'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: { code: "conflict", message: "etag mismatch; refetch and retry" }
+        "409":
+          description: 与该 Repo 的进行中变更冲突（如并发 PUT）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: { code: "conflict", message: "config is being modified concurrently" }
+
+  /api/v1/intakes:
+    post:
+      operationId: createIntake
+      tags: [intake]
+      summary: '创建收集会话（channel: dsh 时必须绑定 dsh_session_id）'
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IntakeCreate" }
+            examples:
+              dsh:
+                value:
+                  channel: "dsh"
+                  dsh_session_id: "dsh-2024-001"
+                  repo: "clickvibe/fusion"
+              feishu:
+                value:
+                  channel: "feishu"
+                  repo: "clickvibe/fusion"
+      responses:
+        "201":
+          description: Created
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Intake" }
+              example:
+                id: "intake-9f2c"
+                channel: "dsh"
+                dsh_session_id: "dsh-2024-001"
+                repo: "clickvibe/fusion"
+                status: "collecting"
+                messages: []
+                created_at: "2026-02-14T08:00:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/IdempotencyConflict" }
+
+  /api/v1/intakes/{id}/messages:
+    parameters:
+      - $ref: "#/components/parameters/IntakeId"
+    post:
+      operationId: appendIntakeMessage
+      tags: [intake]
+      summary: '追加讨论内容/附件引用'
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IntakeMessageIn" }
+            example:
+              author: "alice"
+              text: "第一批需求确认：登录改用 OAuth，见附件截图"
+              attachments:
+                - { name: "login.png", url: "https://files.example/login.png" }
+      responses:
+        "201":
+          description: Created
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IntakeMessage" }
+              example:
+                seq: 3
+                author: "alice"
+                text: "第一批需求确认：登录改用 OAuth，见附件截图"
+                attachments:
+                  - { name: "login.png", url: "https://files.example/login.png" }
+                created_at: "2026-02-14T08:05:00Z"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: '会话已 promote（closed）或幂等 key 冲突'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                closed:
+                  value: { error: { code: "invalid_state", message: "intake already promoted" } }
+                conflict:
+                  $ref: "#/components/examples/IdempotencyConflictExample"
+
+  /api/v1/intakes/{id}/promote:
+    parameters:
+      - $ref: "#/components/parameters/IntakeId"
+    post:
+      operationId: promoteIntake
+      tags: [intake]
+      summary: |
+        人明确放行后：查重 → 创建 GitHub Issue（或挂父 Issue 为 Sub-Issue）→ 入队。
+        幂等：相同 Idempotency-Key + 相同 payload 重放返回首次结果（终态直接返回；
+        GitHub 侧结果未知时重放仍返回 202 reconcile —— 重试只是限定范围的对账，不产生第二次外部写）。
+        父链接一经确定即稳定，后续任务状态变化不改变 `parent_issue`。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PromoteRequest" }
+            examples:
+              standalone:
+                value:
+                  title: "feat: OAuth 登录"
+                  parent_issue: null
+                  assignee_node: "fusion-node-a"
+              subissue:
+                value:
+                  title: "feat: OAuth 登录"
+                  parent_issue: { owner: "clickvibe", repo: "fusion", number: 187 }
+      responses:
+        "201":
+          description: '已创建 Issue 并入队（终态）'
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PromoteResult" }
+              example:
+                intake_id: "intake-9f2c"
+                status: "enqueued"
+                task: { node_id: "fusion-node-a", local_id: "t-42", global_task_id: "fusion-node-a:t-42" }
+                issue: { owner: "clickvibe", repo: "fusion", number: 201, url: "https://github.com/clickvibe/fusion/issues/201" }
+                parent_issue: null
+        "202":
+          description: |
+            GitHub 侧结果未知（超时等），任务进入 `reconcile` 状态。
+            客户端用相同 Idempotency-Key 重试（仍返回 202，不二次创建），
+            或对该 task 用 `retry_discovery` 核对；核对完成后经 SSE `task.updated` 获得终态。
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PromoteResult" }
+              example:
+                intake_id: "intake-9f2c"
+                status: "reconcile"
+                task: { node_id: "fusion-node-a", local_id: "t-43", global_task_id: "fusion-node-a:t-43" }
+                issue: null
+                parent_issue: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: '幂等 key 冲突 / 父 Issue 不存在 / intake 已 promote'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                idempotency_key_conflict:
+                  $ref: "#/components/examples/IdempotencyConflictExample"
+                parent_missing:
+                  value: { error: { code: "invalid_state", message: "parent issue clickvibe/fusion#999 not found" } }
+
+  /api/v1/tasks:
+    get:
+      operationId: listTasks
+      tags: [tasks]
+      summary: '本节点任务快照（Sub-Issue 关系、Wave 进度、reconcile 状态；含收集中的 intakes 与 Attention 汇总；跨节点聚合由 DSH 完成）'
+      description: |
+        本端点为**单节点**视图（跨节点聚合由 DSH 层完成）。看板（#194）通过本快照即可发现：
+        - 本节点所有任务及其实时状态（含 `blocked` / `awaiting_reply` / `reconcile` / `ready_to_merge` 等）；
+        - 收集中的收集会话（`intakes[]`，status=collecting）；
+        - 需人介入汇总（`attention[]`，从各任务的 question/block/unmerged 等推导）。
+        快照同时携带 `stream_cursor`：客户端以此订阅 SSE（`after=<stream_cursor>`），
+        保证快照与事件流无缝衔接、不漏更新。
+      parameters:
+        - name: repo
+          in: query
+          schema: { $ref: "#/components/schemas/RepoRef" }
+          example: "clickvibe/fusion"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/TaskStatus" }
+        - name: intake_id
+          in: query
+          description: |
+            可选的精确 lookup（十进制正整数）：用于宿主转发前的归属校验（ownership）。必须与 `repo`
+            同时提供。提供时 `intakes[]` 仅返回该 id 的唯一记录（含冻结/终态：`promoting` / `promoted`
+            / `closed`，状态真实反映 DB 状态），且仍受 `repo` 过滤约束，绝不泄漏其他 repo；不提供时
+            保持默认的 collecting-only 快照，tasks/attention 不受影响。历史终态记录只能通过本参数显式查询。
+          schema: { type: string, pattern: "^[1-9][0-9]{0,18}$", description: '正十进制整数，≤ 9223372036854775807（SQLite INTEGER 上限）' }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          description: 上一页响应中的 next_cursor（分页游标，与 stream_cursor 无关）
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskList" }
+              example:
+                tasks:
+                  - node_id: "fusion-node-a"
+                    local_id: "t-42"
+                    global_task_id: "fusion-node-a:t-42"
+                    repo: "clickvibe/fusion"
+                    channel: "dsh"
+                    status: "running"
+                    issue: { owner: "clickvibe", repo: "fusion", number: 201, url: "https://github.com/clickvibe/fusion/issues/201" }
+                    parent_issue: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+                    available_actions: ["steer", "cancel"]
+                    revision: 173
+                    updated_at: "2026-02-14T08:12:00Z"
+                intakes:
+                  - id: "intake-9f2c"
+                    channel: "dsh"
+                    dsh_session_id: "dsh-2024-001"
+                    repo: "clickvibe/fusion"
+                    status: "collecting"
+                    message_count: 3
+                    created_at: "2026-02-14T08:00:00Z"
+                attention:
+                  - task: "fusion-node-a:t-42"
+                    level: "awaiting_reply"
+                    reason: "Spec 阻塞问题 q-3 等待答复"
+                    since: "2026-02-14T08:15:00Z"
+                next_cursor: "eyJvIjoxMn0"
+                snapshot_revision: 172
+                stream_cursor: "1042"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/tasks/{id}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    get:
+      operationId: getTask
+      tags: [tasks]
+      summary: '任务详情（阶段/事件时间线、Spec 修订与 diff、阻塞原因、PR/SHA/审查证据、等待与依赖）'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+              examples:
+                running:
+                  summary: '节点 A 上运行中的任务（含时间线与 Spec 修订）'
+                  value:
+                    node_id: "fusion-node-a"
+                    local_id: "t-42"
+                    global_task_id: "fusion-node-a:t-42"
+                    repo: "clickvibe/fusion"
+                    channel: "dsh"
+                    dsh_session_id: "dsh-2024-001"
+                    status: "running"
+                    phase: "worker"
+                    timeline:
+                      - { phase: "orchestrator", event: "promoted", ts: "2026-02-14T08:01:00Z" }
+                      - { phase: "intake", event: "contract_v3_frozen", ts: "2026-02-14T08:06:00Z" }
+                      - { phase: "worker", event: "wave_started", ts: "2026-02-14T08:07:00Z" }
+                    spec:
+                      revision: 3
+                      diff_ref: "git://fusion-node-a/t-42/spec.diff@v3"
+                    wave_progress: { wave: 2, turn: 7, file: "src/auth/oauth.ts", bash: "uv run pytest -k oauth", tokens: { input: 15230, output: 1421, cache: 4096 } }
+                    issue: { owner: "clickvibe", repo: "fusion", number: 201, url: "https://github.com/clickvibe/fusion/issues/201" }
+                    parent_issue: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+                    available_actions: ["steer", "cancel"]
+                    revision: 173
+                    updated_at: "2026-02-14T08:12:00Z"
+                awaitingReply:
+                  summary: 'awaiting_reply：Spec 阻塞问题等待人答复（区别于 blocked 执行失败）'
+                  value:
+                    node_id: "fusion-node-a"
+                    local_id: "t-44"
+                    global_task_id: "fusion-node-a:t-44"
+                    repo: "clickvibe/fusion"
+                    channel: "feishu"
+                    status: "awaiting_reply"
+                    question:
+                      question_id: "q-3"
+                      question: "GitHub 凭据用 GitHub App installation token 还是 PAT？"
+                    timeline:
+                      - { phase: "intake", event: "question_raised", ts: "2026-02-14T08:15:00Z" }
+                    wait: { reason: "spec_question", since: "2026-02-14T08:15:00Z" }
+                    available_actions: ["reply", "cancel"]
+                    revision: 180
+                    updated_at: "2026-02-14T08:15:00Z"
+                sameLocalOtherNode:
+                  summary: '节点 B 上的任务 —— 与节点 A 相同 local_id（t-42），靠 node_id 区分；ready_to_merge 含 PR 审查证据'
+                  value:
+                    node_id: "fusion-node-b"
+                    local_id: "t-42"
+                    global_task_id: "fusion-node-b:t-42"
+                    repo: "clickvibe/infra"
+                    channel: "feishu"
+                    status: "ready_to_merge"
+                    issue: { owner: "clickvibe", repo: "infra", number: 88, url: "https://github.com/clickvibe/infra/issues/88" }
+                    pr:
+                      number: 91
+                      url: "https://github.com/clickvibe/infra/pull/91"
+                      head_sha: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+                      merged: false
+                      review:
+                        rounds: 2
+                        verdict: "approve"
+                        evidence:
+                          - { sha: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0", verdict: "request_changes", summary: "第一轮：缺并发保护", report_url: "https://github.com/clickvibe/infra/pull/91#issuecomment-1" }
+                          - { sha: "b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2", verdict: "approve", summary: "第二轮：已修复", report_url: "https://github.com/clickvibe/infra/pull/91#issuecomment-2" }
+                    merge_policy: "manual"
+                    dependency:
+                      depends_on: []
+                    available_actions: ["approve_merge", "cancel"]
+                    revision: 41
+                    updated_at: "2026-02-14T09:02:00Z"
+                unmerged:
+                  summary: 'blocked：审查失败待裁决（区别于 awaiting_reply）'
+                  value:
+                    node_id: "fusion-node-b"
+                    local_id: "t-45"
+                    global_task_id: "fusion-node-b:t-45"
+                    repo: "clickvibe/infra"
+                    channel: "feishu"
+                    status: "blocked"
+                    block_reason: "reviewer 第 2 轮 request_changes，改动未合并"
+                    pr:
+                      number: 93
+                      url: "https://github.com/clickvibe/infra/pull/93"
+                      head_sha: "c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3"
+                      merged: false
+                      review:
+                        rounds: 2
+                        verdict: "unmerged"
+                    wait: { reason: "human_decision", since: "2026-02-14T10:00:00Z" }
+                    available_actions: ["resolve_unmerged", "retry_discovery", "cancel"]
+                    revision: 55
+                    updated_at: "2026-02-14T10:00:00Z"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/tasks/{id}/steer:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    post:
+      operationId: steerTask
+      tags: [actions]
+      summary: '运行中注入软约束'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SteerRequest" }
+            examples:
+              steering:
+                value: { kind: "steering", text: "日志统一走 pino，不要 console.log" }
+              scope_change:
+                value: { kind: "scope_change", text: "本期不做移动端，跳过 responsive 相关验收" }
+      responses:
+        "202":
+          description: 已排队注入
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SteerResult" }
+              example: { task: "fusion-node-a:t-42", kind: "steering", accepted_at: "2026-02-14T08:10:00Z" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: '任务状态不允许 steer'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: { code: "invalid_state", message: "task is not running", current_status: "blocked" }
+
+  /api/v1/tasks/{id}/reply:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    post:
+      operationId: replyTask
+      tags: [actions]
+      summary: '提交 Spec 阻塞问题答复（解除 awaiting_reply）'
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReplyRequest" }
+            example:
+              question_id: "q-3"
+              answer: "用 GitHub App 的 installation token，不要 PAT"
+      responses:
+        "202":
+          description: 已送达
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActionResult" }
+              example: { task: "fusion-node-a:t-44", action: "reply", accepted: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: '无此未决问题或任务非 awaiting_reply / 幂等 key 冲突'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                no_question:
+                  value: { error: { code: "invalid_state", message: "unknown pending question q-3" } }
+                key_conflict:
+                  $ref: "#/components/examples/IdempotencyConflictExample"
+
+  /api/v1/tasks/{id}/actions/{action}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+      - $ref: "#/components/parameters/Action"
+    post:
+      operationId: runTaskAction
+      tags: [actions]
+      summary: |
+        执行任务动作：resume / resolve_unmerged / approve_merge / cancel / retry_discovery。
+        - `approve_merge` 尚未接入（#191）前：`409 error.code = "action_unavailable"`（动作名合法，后端未实现）。
+        - 动作与任务当前状态不匹配：`409 error.code = "invalid_state"`（如 awaiting_reply 不能 resolve_unmerged）。
+        - `resolve_unmerged`：即 `--resolve-unmerged` 意图 —— 确认 PR 实际未合并、保留工作区并恢复 Spec 继续，不做 keep/discard 二选一裁决。
+        - `retry_discovery` 仅在确认远端**没有**发生发送（no remote send）后重新排队既有发现流程；远端结果未知（unknown remote outcome）一律进入 `reconcile` 对账，绝不重发。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+            examples:
+              resolve_unmerged:
+                value: { note: "已确认 PR 确未合并：保留工作区，恢复 Spec 继续" }
+              cancel:
+                value: { reason: "需求方向变了" }
+              retry_discovery:
+                value: { note: "对账 discovery 远端发送是否实际发生（非 promote）" }
+      responses:
+        "200":
+          description: '动作执行成功，返回最新任务'
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Task" }
+              example:
+                node_id: "fusion-node-a"
+                local_id: "t-42"
+                global_task_id: "fusion-node-a:t-42"
+                repo: "clickvibe/fusion"
+                channel: "dsh"
+                status: "running"
+                action: "resume"
+                issue: { owner: "clickvibe", repo: "fusion", number: 201, url: "https://github.com/clickvibe/fusion/issues/201" }
+                parent_issue: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+                available_actions: ["steer", "cancel"]
+                revision: 173
+                updated_at: "2026-02-14T08:12:00Z"
+        "202":
+          description: |
+            动作已受理，结果经 SSE `task.updated` 异步送达（如 retry_discovery 对账中、cancel 停机中）。
+            相同 Idempotency-Key 重试仍返回 202 且不重复执行。
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActionResult" }
+              example: { task: "fusion-node-a:t-43", action: "retry_discovery", accepted: true, reconcile: true }
+        "400":
+          description: 未知 action 或非法请求体
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                invalid_action:
+                  value: { error: { code: "invalid_action", message: "unknown action 'purge'" } }
+                bad_body:
+                  $ref: "#/components/examples/BadRequestExample"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: '动作不可用（未接入）或与当前状态不匹配 / 幂等 key 冲突'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                action_unavailable:
+                  summary: '动作名合法但后端尚未接入'
+                  value: { error: { code: "action_unavailable", message: "approve_merge is not wired yet (planned in #191)" } }
+                invalid_state:
+                  summary: '动作与任务状态不匹配'
+                  value: { error: { code: "invalid_state", message: "resolve_unmerged requires a job awaiting merge reconciliation", current_status: "running" } }
+                idempotency_key_conflict:
+                  $ref: "#/components/examples/IdempotencyConflictExample"
+
+  /api/v1/issues/{owner}/{repo}/{num}/tree:
+    parameters:
+      - $ref: "#/components/parameters/Owner"
+      - $ref: "#/components/parameters/Repo"
+      - $ref: "#/components/parameters/IssueNumber"
+    get:
+      operationId: getIssueTree
+      tags: [issues]
+      summary: '读取原生 Sub-Issues 树及各子项流水线状态与依赖'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssueTree" }
+              examples:
+                basic:
+                  summary: '浅层树（既有的最小形状）'
+                  value:
+                    issue: { owner: "clickvibe", repo: "fusion", number: 187 }
+                    children:
+                      - issue: { owner: "clickvibe", repo: "fusion", number: 201 }
+                        depends_on: []
+                        task: { node_id: "fusion-node-a", local_id: "t-42", global_task_id: "fusion-node-a:t-42" }
+                        status: "running"
+                      - issue: { owner: "clickvibe", repo: "fusion", number: 202 }
+                        depends_on: [201]
+                        task: null
+                        status: null
+                emitted:
+                  summary: '实际发射形状：issue.title、嵌套原生 children、已验证 merged 与 waiting_dependency、不可达子项'
+                  value:
+                    issue: { owner: "clickvibe", repo: "fusion", number: 187, title: "feat: wave orchestration" }
+                    children:
+                      - issue: { owner: "clickvibe", repo: "fusion", number: 201, title: "feat: OAuth 登录" }
+                        depends_on: []
+                        task: { node_id: "fusion-node-a", local_id: "t-42", global_task_id: "fusion-node-a:t-42" }
+                        status: "waiting_dependency"
+                        dependency_error: "dependency cycle at #201"
+                      - issue: { owner: "clickvibe", repo: "fusion", number: 202, title: "chore: CI 缓存" }
+                        depends_on: [201]
+                        task: null
+                        status: "merged"
+                      - issue: { owner: "clickvibe", repo: "fusion", number: 204, title: "" }
+                        depends_on: []
+                        task: null
+                        status: null
+                        unavailable_reason: "not_found"
+                    summary:
+                      children: 3
+                      merged: 1
+                      running: 0
+                      waiting: 1
+                      unavailable: 1
+        "400":
+          description: '非法输入（issue number 必须为正整数）'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: { code: "bad_request", message: "issue number must be positive" }
+        "409":
+          description: '运行时冲突：仓库解析到多个已配置项目（resolve_project 歧义）'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: { code: "conflict", message: "repository maps to multiple configured projects" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503":
+          description: '读取/服务不可用：GitHub issue 或 sub-issue 读取失败（不可用项不隐藏可用兄弟节点）'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                issue_read_failed:
+                  value: { error: { code: "unavailable", message: "issue could not be read" } }
+                subissue_read_failed:
+                  value: { error: { code: "unavailable", message: "sub-issue read failed: parent link timeout" } }
+
+  /api/v1/issues/{owner}/{repo}/{num}/sub-issues/batch:
+    parameters:
+      - $ref: "#/components/parameters/Owner"
+      - $ref: "#/components/parameters/Repo"
+      - $ref: "#/components/parameters/IssueNumber"
+    post:
+      operationId: batchCreateSubIssues
+      tags: [issues]
+      summary: '批量创建原生 Sub-Issues 并写入 Depends-on 依赖；稳定父链接，幂等'
+      description: |
+        幂等：相同 key + 相同 payload 重放返回首次结果。部分失败时返回 `202` + `reconcile` 明细：
+        已确认项与待核对项分开列出。对账时客户端以**相同 payload + 相同 Idempotency-Key** 重放，仅 reconcile 其中 pending 的 ref：已确认项原样保留；远端结果未知期间禁止第二次创建，只有确认远端无写入的条目才可无风险地重新变为可创建。
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchSubIssuesRequest" }
+            example:
+              items:
+                - { ref: "item-oauth", title: "feat: OAuth 登录", body: "见 intake-9f2c", depends_on: [] }
+                - { ref: "item-ci", title: "chore: CI 缓存", body: "", depends_on: [] }
+                - { ref: "item-docs", title: "docs: 更新 README", body: "", depends_on_refs: ["item-oauth"] }
+      responses:
+        "201":
+          description: 全部创建成功
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchSubIssuesResult" }
+              example:
+                parent_issue: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+                created:
+                  - { ref: "item-oauth", title: "feat: OAuth 登录", issue: { owner: "clickvibe", repo: "fusion", number: 201, url: "https://github.com/clickvibe/fusion/issues/201" }, depends_on: [] }
+                  - { ref: "item-ci", title: "chore: CI 缓存", issue: { owner: "clickvibe", repo: "fusion", number: 202, url: "https://github.com/clickvibe/fusion/issues/202" }, depends_on: [] }
+                  - { ref: "item-docs", title: "docs: 更新 README", issue: { owner: "clickvibe", repo: "fusion", number: 203, url: "https://github.com/clickvibe/fusion/issues/203" }, depends_on: [201] }
+        "202":
+          description: '部分创建成功（部分对账）：pending 明细只含待核对项；以相同 payload + 相同 key 重放进行 reconcile，保留已确认项，不二次创建'
+          headers:
+            Idempotent-Replay:
+              $ref: "#/components/headers/IdempotentReplay"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchSubIssuesResult" }
+              example:
+                parent_issue: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+                created:
+                  - { ref: "item-oauth", title: "feat: OAuth 登录", issue: { owner: "clickvibe", repo: "fusion", number: 201, url: "https://github.com/clickvibe/fusion/issues/201" }, depends_on: [] }
+                pending_verification:
+                  - { ref: "item-ci", title: "chore: CI 缓存", reason: "github_timeout", depends_on: [] }
+                  - { ref: "item-docs", title: "docs: 更新 README", reason: "depends_on_unverified", depends_on_refs: ["item-oauth"] }
+        "503":
+          description: '读取/服务不可用：GitHub 或父链接读取失败，结果未知'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: { code: "unavailable", message: "github read failed: timeout" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: '幂等 key 冲突或依赖引用无法解析'
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              examples:
+                idempotency_key_conflict:
+                  $ref: "#/components/examples/IdempotencyConflictExample"
+                dep_unresolved:
+                  value: { error: { code: "invalid_state", message: "depends_on_refs references unknown ref 'nope'" } }
+
+  /api/v1/events/stream:
+    get:
+      operationId: streamEvents
+      tags: [events]
+      summary: 'SSE 实时事件流（含断线确定性重放与快照衔接）'
+      description: |
+        线上传输格式为 `text/event-stream` 原始帧字符串；每帧三行：`id`、`event`、`data`（data 为 JSON 字符串）。
+        各事件类型的 data 结构经 `x-event-data-schemas` 绑定到类型化 Schema，样例帧均可解析并匹配对应 Schema。
+
+        **游标与重放**：事件 id 为每节点持久化单调递增整数，服务重启后延续（无 epoch）。
+        - 首订：先 `GET /tasks` 取快照，记下 `stream_cursor`，再订阅 `GET /events/stream?after=<stream_cursor>`，严格只收快照后事件；
+        - 重连：携带 `Last-Event-ID` 头或 `?after=` query，**同时给出时 `Last-Event-ID` 头优先**；服务端按 id 升序确定性重放缺失事件；
+        - gap（id 早于保留窗口）：不重放，发送 `event: resync`，`data.reason = "gap"` 并给出提示；客户端重新 `GET /tasks`
+          取新快照与新 `stream_cursor`，再以 `after=<新 stream_cursor>` 重连。分页游标 `next_cursor` 独立，
+          不受事件 id、gap 或重启影响。
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: 最后成功收到的事件 id，用于确定性重放
+          schema: { type: string, example: "1041" }
+        - name: after
+          in: query
+          required: false
+          description: '与 Last-Event-ID 等价；两者同时出现时 Last-Event-ID 头优先'
+          schema: { type: string, example: "1041" }
+      responses:
+        "200":
+          description: SSE 流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: '原始 SSE 帧：id / event / data 三行，data 为 JSON 字符串'
+              x-event-data-schemas:
+                task.updated: { $ref: "#/components/schemas/TaskUpdatedData" }
+                wave.progress: { $ref: "#/components/schemas/WaveProgressData" }
+                attention.changed: { $ref: "#/components/schemas/AttentionChangedData" }
+                node.heartbeat: { $ref: "#/components/schemas/HeartbeatData" }
+                resync: { $ref: "#/components/schemas/ResyncData" }
+              examples:
+                taskUpdated:
+                  summary: 'task.updated（id=1042；携带 Last-Event-ID: 1041 重连时最先重放此帧）'
+                  value: "id: 1042\nevent: task.updated\ndata: {\"revision\": 173, \"task\": {\"node_id\": \"fusion-node-a\", \"local_id\": \"t-42\", \"global_task_id\": \"fusion-node-a:t-42\", \"repo\": \"clickvibe/fusion\", \"channel\": \"dsh\", \"status\": \"running\", \"issue\": {\"owner\": \"clickvibe\", \"repo\": \"fusion\", \"number\": 201}, \"parent_issue\": {\"owner\": \"clickvibe\", \"repo\": \"fusion\", \"number\": 187}, \"available_actions\": [\"steer\", \"cancel\"], \"revision\": 173, \"updated_at\": \"2026-02-14T08:12:00Z\"}}\n\n"
+                waveProgress:
+                  summary: 'wave.progress（Wave 实时进度）'
+                  value: "id: 1043\nevent: wave.progress\ndata: {\"task\": \"fusion-node-a:t-42\", \"wave\": 2, \"turn\": 7, \"file\": \"src/auth/oauth.ts\", \"bash\": \"uv run pytest -k oauth\", \"tokens\": {\"input\": 15230, \"output\": 1421, \"cache\": 4096}}\n\n"
+                attentionChanged:
+                  summary: 'attention.changed（需人介入：awaiting_reply）'
+                  value: "id: 1044\nevent: attention.changed\ndata: {\"task\": \"fusion-node-a:t-44\", \"attention\": {\"level\": \"awaiting_reply\", \"question_id\": \"q-3\", \"question\": \"GitHub 凭据用哪种？\"}, \"ts\": \"2026-02-14T08:15:00Z\"}\n\n"
+                heartbeat:
+                  summary: 'node.heartbeat'
+                  value: "id: 1045\nevent: node.heartbeat\ndata: {\"node_id\": \"fusion-node-a\", \"slots\": {\"used\": 2, \"capacity\": 4}, \"ts\": \"2026-02-14T08:15:30Z\"}\n\n"
+                resync:
+                  summary: 'resync 控制帧：指示客户端重新拉快照并以新 stream_cursor 重连'
+                  value: "id: 1046\nevent: resync\ndata: {\"reason\": \"gap\", \"message\": \"re-fetch GET /tasks snapshot and reconnect with after=<snapshot.stream_cursor>\"}\n\n"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/v1/stats:
+    get:
+      operationId: getStats
+      tags: [stats]
+      summary: '人机时间比、吞吐、Lead time、Review、阻塞原因、负载与成本统计（含原始分子/分母，支持跨节点聚合）'
+      description: |
+        `range` 仅支持 `7d` 与 `30d`。窗口按 UTC 整日对齐：`7d` = 最近 7 个完整自然日（不含今日），
+        `to` 为基准日 00:00 UTC。所有计数均为窗口内去重的事件计数，无歧义；所有速率字段在分母为 0 时为 null，
+        同时返回原始分子/分母，便于跨节点自行聚合。
+      parameters:
+        - name: range
+          in: query
+          required: false
+          schema: { type: string, enum: ["7d", "30d"], default: "7d" }
+        - name: repo
+          in: query
+          schema: { $ref: "#/components/schemas/RepoRef" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+              example:
+                range: "7d"
+                window: { from: "2026-02-07T00:00:00Z", to: "2026-02-14T00:00:00Z", days: 7 }
+                human_machine:
+                  human_wait_seconds: 24840
+                  machine_run_seconds: 80100
+                  ratio: 0.31
+                throughput:
+                  merged_count: 10
+                  completed_count: 12
+                  days: 7
+                  per_day: 1.7
+                  daily: [ { date: "2026-02-08", merged: 2, completed: 2 }, { date: "2026-02-09", merged: 1, completed: 2 } ]
+                lead_time:
+                  total_seconds: 396000
+                  sample_count: 10
+                  avg_seconds: 39600
+                review:
+                  total_rounds: 14
+                  reviewed_count: 10
+                  first_pass_count: 6
+                  first_pass_rate: 0.6
+                  avg_rounds: 1.4
+                blocked:
+                  reason_counts: { spec_question: 4, review_failed: 3, dependency: 2 }
+                nodes:
+                  - node_id: "fusion-node-a"
+                    slot_used_seconds: 267840
+                    capacity_slot_seconds: 483840
+                    avg_slot_util: 0.55
+                breakdown:
+                  - { phase: "worker", role: "worker", backend: "codex", model: "gpt-5.1-codex", input_tokens: 2400000, output_tokens: 310000, cache_tokens: 810000, cost_usd: 9.8 }
+                  - { phase: "reviewer", role: "reviewer", backend: "claude", model: "claude-sonnet-4-5", input_tokens: 900000, output_tokens: 95000, cache_tokens: 210000, cost_usd: null }
+                cost:
+                  known_usd: 9.8
+                  known_count: 1
+                  unknown_count: 1
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque-token
+      description: '所有端点（含 SSE）要求 Authorization: Bearer <token> 头，缺失或错误返回 401。'
+
+  parameters:
+    Owner:
+      name: owner
+      in: path
+      required: true
+      schema: { type: string, example: "clickvibe" }
+    Repo:
+      name: repo
+      in: path
+      required: true
+      schema: { type: string, example: "fusion" }
+    IssueNumber:
+      name: num
+      in: path
+      required: true
+      schema: { type: integer, example: 187 }
+    IntakeId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, example: "intake-9f2c" }
+    TaskId:
+      name: id
+      in: path
+      required: true
+      description: '全局任务标识 "{node_id}:{local_id}"，如 fusion-node-a:t-42'
+      schema:
+        $ref: "#/components/schemas/GlobalTaskId"
+    Action:
+      name: action
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/TaskAction" }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: '客户端生成的幂等键；同 key 不同 payload 返回 409 idempotency_key_conflict'
+      schema: { type: string, example: "9c1f7e2a-promote" }
+
+  headers:
+    IdempotentReplay:
+      description: 'true 表示本次响应是同 key 同 payload 的重放（终态）而非新执行'
+      schema: { type: string, enum: ["true"] }
+
+  schemas:
+    RepoRef:
+      type: string
+      description: 'canonical owner/repo'
+      example: "clickvibe/fusion"
+    GlobalTaskId:
+      type: string
+      pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*:[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+      example: "fusion-node-a:t-42"
+    IssueRef:
+      type: object
+      required: [owner, repo, number]
+      properties:
+        owner: { type: string }
+        repo: { type: string }
+        number: { type: integer }
+        url: { type: string, format: uri }
+        title: { type: string, description: 'Issue 标题（tree 端点返回；远端不可达时为空字符串）' }
+      example: { owner: "clickvibe", repo: "fusion", number: 187, url: "https://github.com/clickvibe/fusion/issues/187" }
+
+    TaskStatus:
+      type: string
+      enum: [queued, spec, running, review, blocked, awaiting_reply, waiting_dependency, ready_to_merge, merged, failed, cancelled, reconcile, unknown]
+      description: |
+        线状态机：
+        - `queued` → `spec`（合同/澄清）→ `running` → `review` → `ready_to_merge` → `merged`（仅在 GitHub PR 已验证合并后）；
+        - `awaiting_reply`：Spec 阻塞问题等待人答复（由 `reply` 解除）；
+        - `blocked`：执行/审查失败，需人裁决（如 unmerged，由 `resolve_unmerged` / `retry_discovery` 处理）；
+        - `waiting_dependency`：等待依赖任务完成；
+        - `reconcile`：外部（GitHub）写结果未知，对账中；`unknown`：远端状态未知待探测；
+        - `failed` / `cancelled` 终态。不存在 attention/done 等别名状态；
+          "需人介入"以 `attention.changed` 事件与 GET /tasks 的 `attention[]` 汇总表达。
+    TaskAction:
+      type: string
+      enum: [resume, resolve_unmerged, approve_merge, cancel, retry_discovery]
+    AvailableAction:
+      description: '当前状态可执行的动作或操作入口（动作名与 TaskAction 一致，另含 steer / reply）'
+      type: string
+      enum: [resume, resolve_unmerged, approve_merge, cancel, retry_discovery, steer, reply]
+
+    MergePolicy:
+      type: string
+      enum: [auto-if-green, manual]
+    Channel:
+      type: string
+      enum: [feishu, dsh]
+    SteerKind:
+      type: string
+      enum: [steering, scope_change]
+    Backend:
+      type: string
+      enum: [pi, codex, claude, acp, dsh]
+    Role:
+      type: string
+      enum: [intake, orchestrator, worker, reviewer]
+    Provenance:
+      type: string
+      enum: [global, node, repo]
+      description: '生效来源：global=全节点共享默认；node=节点级覆盖；repo=repo 级覆盖'
+
+    NodeInfo:
+      type: object
+      required: [node_id, version, healthy, slots, repos, backends]
+      properties:
+        node_id: { type: string, example: "fusion-node-a" }
+        version: { type: string }
+        healthy: { type: boolean }
+        slots:
+          type: object
+          required: [used, capacity]
+          properties:
+            used: { type: integer }
+            capacity: { type: integer }
+        repos: { type: array, items: { $ref: "#/components/schemas/RepoRef" } }
+        backends:
+          type: array
+          description: '本节点可见的全部后端（枚举见 Backend）；available=false 表示已配置但当前不可探测/不可用'
+          items:
+            type: object
+            required: [name, models, available]
+            properties:
+              name: { $ref: "#/components/schemas/Backend" }
+              models: { type: array, items: { type: string } }
+              available: { type: boolean }
+
+    RoleOverride:
+      type: object
+      description: '角色级覆盖；backend/model/thinking 可为任意非空子集；显式 model 空串表示使用 backend 默认（与继承缺席字段不同）'
+      properties:
+        backend: { $ref: "#/components/schemas/Backend" }
+        model: { type: string }
+        thinking: { type: string, example: "high" }
+    RoleModelEntry:
+      type: object
+      required: [backend, model, thinking, source]
+      description: '生效值 + provenance（global/node/repo 继承链）'
+      properties:
+        backend: { $ref: "#/components/schemas/Backend" }
+        model: { type: string }
+        thinking: { type: string }
+        source: { $ref: "#/components/schemas/Provenance" }
+      example: { backend: "pi", model: "pi-1-large", thinking: "high", source: "repo" }
+    RepoConfigUpsert:
+      type: object
+      description: |
+        PUT 为全量替换：缺席角色/字段即清除 override，回落 node → global 继承。
+        响应中的 `overrides`（见 RepoConfig）为 repo 层原始部分覆盖文档（parse_upsert
+        校验通过的确认字段，含「缺席即继承」语义，不含任何凭据），供调用方基于原始
+        覆盖做差异合并；PUT 请求体即该原始文档本身，不包含 overrides 嵌套字段。
+      properties:
+        role_models:
+          type: object
+          description: '角色名（intake/orchestrator/worker/reviewer）→ override；null 表示清除该角色覆盖'
+          additionalProperties:
+            anyOf:
+              - $ref: "#/components/schemas/RoleOverride"
+              - type: "null"
+        merge_policy: { $ref: "#/components/schemas/MergePolicy" }
+        auto_discovery:
+          type: object
+          properties:
+            enabled: { type: boolean }
+            poll_seconds: { type: integer, minimum: 10 }
+        concurrency:
+          type: object
+          properties:
+            slots: { type: integer, minimum: 1 }
+    RepoConfig:
+      allOf:
+        - $ref: "#/components/schemas/RepoConfigUpsert"
+        - type: object
+          properties:
+            role_models:
+              type: object
+              additionalProperties: { $ref: "#/components/schemas/RoleModelEntry" }
+            overrides:
+              type: object
+              description: 'repo 层原始覆盖文档（响应专用；原始 exact 字段，含缺席即继承；无凭据）；供调用方做差异合并，不属于 PUT 请求 schema'
+              properties:
+                role_models:
+                  type: object
+                  additionalProperties:
+                    anyOf:
+                      - type: object
+                        properties:
+                          backend: { type: string }
+                          model: { type: string, description: '显式空串 = 使用 backend 默认' }
+                          thinking: { type: string }
+                      - type: "null"
+                merge_policy: { $ref: "#/components/schemas/MergePolicy" }
+                auto_discovery:
+                  type: object
+                  properties:
+                    enabled: { type: boolean }
+                    poll_seconds: { type: integer }
+                concurrency:
+                  type: object
+                  properties:
+                    slots: { type: integer, minimum: 1 }
+
+    IntakeCreate:
+      type: object
+      required: [channel, repo]
+      properties:
+        channel: { $ref: "#/components/schemas/Channel" }
+        dsh_session_id:
+          type: string
+          description: 'channel=dsh 时必填（服务端校验，缺失返回 400）'
+        repo: { $ref: "#/components/schemas/RepoRef" }
+    IntakeMessageIn:
+      type: object
+      required: [author, text]
+      properties:
+        author: { type: string }
+        text: { type: string }
+        attachments:
+          type: array
+          items:
+            type: object
+            required: [name, url]
+            properties:
+              name: { type: string }
+              url: { type: string, format: uri }
+    IntakeMessage:
+      allOf:
+        - $ref: "#/components/schemas/IntakeMessageIn"
+        - type: object
+          required: [seq, created_at]
+          properties:
+            seq: { type: integer, description: '会话内单调递增序号' }
+            created_at: { type: string, format: date-time }
+    Intake:
+      type: object
+      required: [id, channel, repo, status, messages, created_at]
+      properties:
+        id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        dsh_session_id: { type: string }
+        repo: { $ref: "#/components/schemas/RepoRef" }
+        status: { type: string, enum: [collecting, promoted, closed] }
+        messages: { type: array, items: { $ref: "#/components/schemas/IntakeMessage" } }
+        created_at: { type: string, format: date-time }
+    IntakeSummary:
+      type: object
+      description: 'GET /tasks 快照中的收集会话摘要（供看板发现）。默认仅 collecting；带 intake_id 精确查询时状态真实（含 promoting，用于宿主 Promote 重试授权）'
+      required: [id, channel, repo, status, created_at]
+      properties:
+        id: { type: string }
+        channel: { $ref: "#/components/schemas/Channel" }
+        dsh_session_id: { type: string }
+        repo: { $ref: "#/components/schemas/RepoRef" }
+        status: { type: string, enum: [collecting, promoting, promoted, closed] }
+        message_count: { type: integer }
+        created_at: { type: string, format: date-time }
+
+    PromoteRequest:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string }
+        parent_issue:
+          anyOf:
+            - $ref: "#/components/schemas/IssueRef"
+            - type: "null"
+          description: '提供时新 Issue 挂为该父 Issue 的原生 Sub-Issue；父链接创建后稳定不变'
+        assignee_node: { type: string, description: '指定执行节点；缺省由调度选择' }
+    TaskIdentity:
+      type: object
+      required: [node_id, local_id, global_task_id]
+      properties:
+        node_id: { type: string, description: 'Daemon 节点名，全局唯一' }
+        local_id: { type: string, description: '节点内唯一；不同节点可重复' }
+        global_task_id: { $ref: "#/components/schemas/GlobalTaskId" }
+    PromoteResult:
+      type: object
+      required: [intake_id, status, task, issue, parent_issue]
+      properties:
+        intake_id: { type: string }
+        status: { type: string, enum: [enqueued, reconcile], description: 'reconcile=GitHub 侧结果未知，对账中' }
+        task:
+          anyOf:
+            - $ref: "#/components/schemas/TaskIdentity"
+            - type: "null"
+        issue:
+          anyOf:
+            - $ref: "#/components/schemas/IssueRef"
+            - type: "null"
+        parent_issue:
+          anyOf:
+            - $ref: "#/components/schemas/IssueRef"
+            - type: "null"
+          description: '稳定父链接；即使后续任务状态变化也不变'
+
+    WaveProgress:
+      type: object
+      properties:
+        wave: { type: integer }
+        turn: { type: integer }
+        file: { type: string, description: '最近读写的文件' }
+        bash: { type: string, description: '最近执行的命令' }
+        tokens:
+          type: object
+          required: [input, output]
+          properties:
+            input: { type: integer }
+            output: { type: integer }
+            cache: { type: integer }
+    Question:
+      type: object
+      required: [question_id, question]
+      description: 'awaiting_reply 时的 Spec 阻塞问题'
+      properties:
+        question_id: { type: string }
+        question: { type: string }
+    PullRequest:
+      type: object
+      description: 'GitHub PR 及审查证据；merged=true 仅在服务端已验证 GitHub 侧合并完成后置位'
+      required: [number, url, head_sha, merged]
+      properties:
+        number: { type: integer }
+        url: { type: string, format: uri }
+        head_sha: { type: string, example: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0" }
+        merged: { type: boolean }
+        review:
+          type: object
+          properties:
+            rounds: { type: integer }
+            verdict: { type: string, enum: [approve, request_changes, unmerged] }
+            evidence:
+              type: array
+              description: '按轮次的审查证据（SHA + 结论 + 报告链接）；与当前验证过的 PR/head 或任务修订不一致的轮次标记 historical=true，永不授予动作'
+              items:
+                type: object
+                required: [sha, verdict]
+                properties:
+                  sha: { type: string }
+                  verdict: { type: string, enum: [approve, request_changes, unmerged] }
+                  summary: { type: string }
+                  report_url: { type: string, format: uri }
+                  round: { type: integer }
+                  historical: { type: boolean }
+        reports:
+          type: array
+          description: '附加审查报告链接'
+          items: { type: string, format: uri }
+    TimelineEntry:
+      type: object
+      required: [phase, event, ts]
+      properties:
+        phase: { $ref: "#/components/schemas/Role" }
+        event: { type: string, example: "wave_started" }
+        ts: { type: string, format: date-time }
+    ReviewFinding:
+      type: object
+      properties:
+        severity: { type: string }
+        files: { type: array, items: { type: string } }
+        summary: { type: string }
+        location: { type: string }
+        contract_anchor: { type: string }
+    ReviewStatus:
+      type: object
+      description: '检查/测试的脱敏结果'
+      properties:
+        command: { type: string }
+        status: { type: string }
+        exit: { type: integer }
+    ReviewReport:
+      type: object
+      description: '脱敏后的单轮审查报告（#198）；不含原始过程/分析、工作区路径、会话文件路径等私有内容'
+      required: [scope, round, verdict]
+      properties:
+        scope: { type: string, enum: [wave, pr] }
+        wave: { type: integer, description: 'scope=wave 时的 Wave 序号' }
+        pr: { type: integer, description: 'scope=pr 时的 PR 号' }
+        round: { type: integer }
+        verdict: { type: string, enum: [approve, request_changes, unmerged] }
+        base: { type: string }
+        head: { type: string }
+        contract: { type: string, description: '审查时的完整旧版审批指纹' }
+        task_revision: { type: integer, description: '报告对应的 Spec 任务修订号；与当前不一致即历史' }
+        updated_at: { type: string }
+        historical:
+          type: boolean
+          description: 'true = 与当前验证过的 PR/head 或任务修订不一致的历史记录；不代表当前结论，也永不授予权限动作'
+        report:
+          type: object
+          description: '结构化报告脱敏投影'
+          properties:
+            approved: { type: boolean }
+            findings: { type: array, items: { $ref: "#/components/schemas/ReviewFinding" } }
+            checks: { type: array, items: { $ref: "#/components/schemas/ReviewStatus" } }
+            tests: { type: array, items: { $ref: "#/components/schemas/ReviewStatus" } }
+            contract_acceptance: { type: string, nullable: true, description: '契约验收逐项核对结果' }
+            post_review_drift:
+              type: array
+              nullable: true
+              items: { type: string }
+              description: '审查后冻结上下文漂移清单；空 = 已核对且未漂移'
+            hold_reason: { type: string, nullable: true }
+            unroutable:
+              type: array
+              nullable: true
+              items:
+                type: object
+                properties:
+                  finding: { type: string }
+                  file: { type: string }
+                  reason: { type: string }
+            hotfix:
+              type: array
+              nullable: true
+              description: '热修实际动作列表（journal 原始体不上投影）'
+              items:
+                type: object
+                properties:
+                  session_id: { type: string }
+                  chunk: { type: string }
+                  resumed: { type: boolean }
+                  head: { type: string }
+                  round: { type: integer }
+        markdown: { type: string, description: '后端生成的归档 Markdown 原文（前端按纯文本安全渲染）' }
+    TaskReview:
+      type: object
+      description: '任务级审查历史；Wave 轮次在前（无 PR 时仅 Wave），PR 历史轮次保留且 historical 标记'
+      required: [history]
+      properties:
+        history:
+          type: array
+          items: { $ref: "#/components/schemas/ReviewReport" }
+    WaitInfo:
+      type: object
+      required: [reason, since]
+      properties:
+        reason: { type: string, enum: [spec_question, human_decision, dependency, reconcile] }
+        since: { type: string, format: date-time }
+    DependencyInfo:
+      type: object
+      required: [depends_on]
+      properties:
+        depends_on:
+          type: array
+          description: '阻塞本任务的依赖任务全局 ID'
+          items: { $ref: "#/components/schemas/GlobalTaskId" }
+    Task:
+      allOf:
+        - $ref: "#/components/schemas/TaskIdentity"
+        - type: object
+          required: [repo, channel, status, available_actions, revision, updated_at]
+          properties:
+            repo: { $ref: "#/components/schemas/RepoRef" }
+            channel: { $ref: "#/components/schemas/Channel" }
+            dsh_session_id: { type: string }
+            status: { $ref: "#/components/schemas/TaskStatus" }
+            action:
+              description: '最近一次受理的显式动作（actions 端点触发时）'
+              anyOf:
+                - $ref: "#/components/schemas/TaskAction"
+                - type: "null"
+            phase:
+              anyOf:
+                - $ref: "#/components/schemas/Role"
+                - type: "null"
+              description: '当前所处流水线阶段（角色之一）'
+            timeline:
+              type: array
+              description: '阶段/事件时间线'
+              items: { $ref: "#/components/schemas/TimelineEntry" }
+            spec:
+              anyOf:
+                - type: object
+                  required: [revision]
+                  properties:
+                    revision: { type: integer, description: '当前 Spec/契约修订号' }
+                    diff_ref: { type: string, description: '该修订的 diff 引用' }
+                - type: "null"
+            question:
+              anyOf:
+                - $ref: "#/components/schemas/Question"
+                - type: "null"
+            block_reason:
+              anyOf:
+                - type: string
+                - type: "null"
+              description: 'blocked 状态下的阻塞原因'
+            wave_progress:
+              anyOf:
+                - $ref: "#/components/schemas/WaveProgress"
+                - type: "null"
+            issue:
+              anyOf:
+                - $ref: "#/components/schemas/IssueRef"
+                - type: "null"
+            parent_issue:
+              anyOf:
+                - $ref: "#/components/schemas/IssueRef"
+                - type: "null"
+              description: '稳定父链接（创建时确定，不随状态变化）'
+            pr:
+              anyOf:
+                - $ref: "#/components/schemas/PullRequest"
+                - type: "null"
+            review:
+              anyOf:
+                - $ref: "#/components/schemas/TaskReview"
+                - type: "null"
+              description: '任务级审查记录（#198）：Wave 轮次在前，PR 历史轮次保持可查且标记 historical；仅任务详情返回（快照/SSE 不含完整报告体）'
+            wait:
+              anyOf:
+                - $ref: "#/components/schemas/WaitInfo"
+                - type: "null"
+            dependency:
+              anyOf:
+                - $ref: "#/components/schemas/DependencyInfo"
+                - type: "null"
+            merge_policy:
+              anyOf:
+                - $ref: "#/components/schemas/MergePolicy"
+                - type: "null"
+            available_actions: { type: array, items: { $ref: "#/components/schemas/AvailableAction" } }
+            revision: { type: integer, description: '任务级单调版本号，随每次状态/进度变化递增' }
+            updated_at: { type: string, format: date-time }
+    AttentionSummary:
+      type: object
+      description: 'GET /tasks 快照中的需人介入汇总（从任务状态/问题/裁决推导）'
+      required: [task, level, reason, since]
+      properties:
+        task: { $ref: "#/components/schemas/GlobalTaskId" }
+        level: { type: string, enum: [awaiting_reply, blocked, reconcile, ready_to_merge] }
+        reason: { type: string }
+        since: { type: string, format: date-time }
+    TaskList:
+      type: object
+      required: [tasks, next_cursor, snapshot_revision, stream_cursor]
+      properties:
+        tasks: { type: array, items: { $ref: "#/components/schemas/Task" } }
+        intakes:
+          type: array
+          description: '收集中的收集会话（看板发现入口）'
+          items: { $ref: "#/components/schemas/IntakeSummary" }
+        attention:
+          type: array
+          description: '需人介入汇总'
+          items: { $ref: "#/components/schemas/AttentionSummary" }
+        next_cursor:
+          anyOf:
+            - type: string
+            - type: "null"
+          description: '分页游标；null 表示到底。与 stream_cursor 互不兼容'
+        snapshot_revision:
+          type: integer
+          description: '快照版本'
+        stream_cursor:
+          type: string
+          description: '快照覆盖到的事件边界（节点级单调 id）；订阅 SSE 时传 after=<此值>，不漏不重'
+
+    SteerRequest:
+      type: object
+      required: [kind, text]
+      properties:
+        kind: { $ref: "#/components/schemas/SteerKind" }
+        text: { type: string, minLength: 1 }
+    SteerResult:
+      type: object
+      required: [task, kind, accepted_at]
+      properties:
+        task: { $ref: "#/components/schemas/GlobalTaskId" }
+        kind: { $ref: "#/components/schemas/SteerKind" }
+        accepted_at: { type: string, format: date-time }
+
+    ReplyRequest:
+      type: object
+      required: [question_id, answer]
+      properties:
+        question_id: { type: string }
+        answer: { type: string, minLength: 1 }
+    ActionRequest:
+      type: object
+      description: '按 action 可选；cancel/retry_discovery/resolve_unmerged 可带 note'
+      properties:
+        reason: { type: string }
+        note: { type: string }
+    ActionResult:
+      type: object
+      required: [task, action, accepted]
+      properties:
+        task: { $ref: "#/components/schemas/GlobalTaskId" }
+        action: { type: string }
+        accepted: { type: boolean }
+        reconcile: { type: boolean, default: false, description: 'true=结果待对账（外部侧未知），经 SSE task.updated 收终态' }
+
+    IssueTreeNode:
+      type: object
+      description: 'Sub-Issues 树节点；status 为共享 TaskView 投影（gate-aware）。已外部验证 merged 的子项可覆盖本地过期/stale 状态（即便本地投影不再是 merged）；本地 task 存在时保持精确 local identity（global_task_id），不存在时为 null'
+      required: [issue, depends_on]
+      properties:
+        issue: { $ref: "#/components/schemas/IssueRef" }
+        depends_on:
+          type: array
+          description: '依赖的子 Issue number（Depends-on）'
+          items: { type: integer }
+        task:
+          anyOf:
+            - $ref: "#/components/schemas/TaskIdentity"
+            - type: "null"
+        status:
+          anyOf:
+            - $ref: "#/components/schemas/TaskStatus"
+            - type: "null"
+        dependency_error:
+          type: string
+          description: 'Depends-on 解析错误或 waiting_dependency 时依赖门的错误信息'
+        unavailable_reason:
+          type: string
+          enum: [not_found, unknown]
+          description: '子项不可达原因：not_found=已确认不存在；unknown=远端读取结果未知'
+        children:
+          type: array
+          description: '嵌套的原生子树（最多预取 2 层；更深层由客户端跟进）。更深层不可用时本子项仍保留'
+          items: { $ref: "#/components/schemas/IssueTreeNode" }
+
+    IssueTree:
+      type: object
+      required: [issue, children]
+      properties:
+        issue: { $ref: "#/components/schemas/IssueRef" }
+        children:
+          type: array
+          items: { $ref: "#/components/schemas/IssueTreeNode" }
+        summary:
+          type: object
+          description: '仅根节点返回；统计直接子项（不含嵌套层）'
+          required: [children, merged, running, waiting, unavailable]
+          properties:
+            children: { type: integer, description: '去重后的直接子项数' }
+            merged: { type: integer, description: 'status=merged 的子项数（已验证合并）' }
+            running: { type: integer, description: 'status∈{running, review} 的子项数' }
+            waiting: { type: integer, description: 'status=waiting_dependency 的子项数' }
+            unavailable: { type: integer, description: 'unavailable_reason 非空的子项数' }
+
+    BatchSubIssuesRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [ref, title]
+            properties:
+              ref: { type: string, description: '批次内稳定的条目引用；请求内唯一，用于依赖解析与对账回显' }
+              title: { type: string }
+              body: { type: string }
+              depends_on: { type: array, items: { type: integer }, description: '已知子 Issue number（GitHub number）' }
+              depends_on_refs: { type: array, items: { type: string }, description: '引用本批次内其他条目的 ref，创建后解析为 number' }
+    CreatedSubIssue:
+      type: object
+      required: [ref, title, issue, depends_on]
+      properties:
+        ref: { type: string }
+        title: { type: string }
+        issue: { $ref: "#/components/schemas/IssueRef" }
+        depends_on: { type: array, items: { type: integer } }
+    PendingSubIssue:
+      type: object
+      description: '部分对账：待核对项（以相同 payload + 相同 Idempotency-Key 重放 reconcile；远端结果未知期间禁止二次创建）'
+      required: [ref, title, reason]
+      properties:
+        ref: { type: string }
+        title: { type: string }
+        reason: { type: string, enum: [github_timeout, depends_on_unverified] }
+        depends_on: { type: array, items: { type: integer } }
+        depends_on_refs: { type: array, items: { type: string } }
+    BatchSubIssuesResult:
+      type: object
+      required: [parent_issue, created]
+      properties:
+        parent_issue: { $ref: "#/components/schemas/IssueRef" }
+        created: { type: array, items: { $ref: "#/components/schemas/CreatedSubIssue" } }
+        pending_verification:
+          type: array
+          description: '仅 202 响应出现'
+          items: { $ref: "#/components/schemas/PendingSubIssue" }
+
+    SSEEvent:
+      type: string
+      description: '单条 SSE 原始帧字符串（id/event/data 三行）。data 的 JSON 结构按 event 类型对应 x-event-data-schemas'
+    TaskUpdatedData:
+      type: object
+      required: [revision, task]
+      properties:
+        revision: { type: integer }
+        task: { $ref: "#/components/schemas/Task" }
+    WaveProgressData:
+      type: object
+      required: [task, wave, turn, tokens]
+      properties:
+        task: { $ref: "#/components/schemas/GlobalTaskId" }
+        wave: { type: integer }
+        turn: { type: integer }
+        file: { type: string }
+        bash: { type: string }
+        tokens:
+          type: object
+          required: [input, output]
+          properties:
+            input: { type: integer }
+            output: { type: integer }
+            cache: { type: integer }
+    AttentionChangedData:
+      type: object
+      required: [task, attention, ts]
+      properties:
+        task: { $ref: "#/components/schemas/GlobalTaskId" }
+        attention:
+          type: object
+          required: [level]
+          properties:
+            level: { type: string, enum: [awaiting_reply, blocked, reconcile, ready_to_merge] }
+            question_id: { type: string }
+            question: { type: string }
+        ts: { type: string, format: date-time }
+    HeartbeatData:
+      type: object
+      required: [node_id, slots, ts]
+      properties:
+        node_id: { type: string }
+        slots:
+          type: object
+          properties:
+            used: { type: integer }
+            capacity: { type: integer }
+        ts: { type: string, format: date-time }
+    ResyncData:
+      type: object
+      required: [reason, message]
+      properties:
+        reason: { type: string, enum: [gap, epoch_reset], description: 'gap=超出保留窗口；epoch_reset=持久 id 被重置（罕见运维事件）' }
+        message: { type: string, description: '固定指示：重新 GET /tasks 取快照，并以 snapshot.stream_cursor 经 after= 重连' }
+
+    DailyThroughput:
+      type: object
+      required: [date, merged, completed]
+      properties:
+        date: { type: string, format: date }
+        merged: { type: integer }
+        completed: { type: integer }
+    NodeSlotStat:
+      type: object
+      required: [node_id, slot_used_seconds, capacity_slot_seconds, avg_slot_util]
+      properties:
+        node_id: { type: string }
+        slot_used_seconds: { type: number, description: '窗口内实际占用槽位秒数（分子）' }
+        capacity_slot_seconds: { type: number, description: '窗口内槽位容量秒数（分母）' }
+        avg_slot_util:
+          anyOf:
+            - type: number
+            - type: "null"
+          description: '分母为 0 时为 null'
+    BreakdownEntry:
+      type: object
+      required: [phase, role, backend, model, input_tokens, output_tokens, cache_tokens]
+      properties:
+        phase: { $ref: "#/components/schemas/Role" }
+        role: { $ref: "#/components/schemas/Role" }
+        backend: { $ref: "#/components/schemas/Backend" }
+        model: { type: string }
+        input_tokens: { type: integer }
+        output_tokens: { type: integer }
+        cache_tokens: { type: integer }
+        cost_usd:
+          anyOf:
+            - type: number
+            - type: "null"
+          description: '无法计价（未知单价）时为 null，计入 cost.unknown_count'
+    Stats:
+      type: object
+      required: [range, window, human_machine, throughput, lead_time, review, blocked, nodes, breakdown, cost]
+      properties:
+        range: { type: string, enum: ["7d", "30d"] }
+        window:
+          type: object
+          required: [from, to, days]
+          properties:
+            from: { type: string, format: date-time, description: 'UTC' }
+            to: { type: string, format: date-time, description: 'UTC，基准日 00:00' }
+            days: { type: integer }
+        human_machine:
+          type: object
+          required: [human_wait_seconds, machine_run_seconds]
+          description: '原始分子/分母（秒），跨节点可直接相加'
+          properties:
+            human_wait_seconds: { type: number, description: '窗口内人等待/介入时长（分子）' }
+            machine_run_seconds: { type: number, description: '窗口内机器运行时长（分母）' }
+            ratio:
+              anyOf:
+                - type: number
+                - type: "null"
+              description: 'human_wait / machine_run；分母为 0 时为 null'
+        throughput:
+          type: object
+          required: [merged_count, completed_count, days]
+          properties:
+            merged_count: { type: integer, description: '窗口内已验证合并（merged）的任务数' }
+            completed_count: { type: integer, description: '窗口内完成（merged+failed+cancelled 终态落地）的任务数' }
+            days: { type: integer, description: '窗口天数（分母）' }
+            per_day:
+              anyOf:
+                - type: number
+                - type: "null"
+            daily: { type: array, items: { $ref: "#/components/schemas/DailyThroughput" } }
+        lead_time:
+          type: object
+          required: [total_seconds, sample_count]
+          description: '从入队到 merged 的 lead time 原始分子/样本数'
+          properties:
+            total_seconds: { type: number }
+            sample_count: { type: integer, description: '分母' }
+            avg_seconds:
+              anyOf:
+                - type: number
+                - type: "null"
+        review:
+          type: object
+          required: [total_rounds, reviewed_count]
+          properties:
+            total_rounds: { type: integer, description: '审查轮次总数（分子）' }
+            reviewed_count: { type: integer, description: '完成审查的任务数（分母）' }
+            first_pass_count: { type: integer, description: '首轮即 approve 的任务数' }
+            first_pass_rate:
+              anyOf:
+                - type: number
+                - type: "null"
+              description: 'first_pass_count / reviewed_count；分母为 0 时为 null'
+            avg_rounds:
+              anyOf:
+                - type: number
+                - type: "null"
+        blocked:
+          type: object
+          required: [reason_counts]
+          properties:
+            reason_counts:
+              type: object
+              description: '按阻塞原因的计数（awaiting_reply/blocked 的原因分布）'
+              additionalProperties: { type: integer }
+        nodes: { type: array, items: { $ref: "#/components/schemas/NodeSlotStat" } }
+        breakdown: { type: array, items: { $ref: "#/components/schemas/BreakdownEntry" } }
+        cost:
+          type: object
+          required: [known_usd, known_count, unknown_count]
+          description: '可计价条目求和 + 明确的未知计数；跨节点可直接聚合'
+          properties:
+            known_usd: { type: number, description: '可计价条目成本之和' }
+            known_count: { type: integer }
+            unknown_count: { type: integer, description: 'cost_usd 为 null 的条目数' }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [bad_request, invalid_action, invalid_state, action_unavailable, idempotency_key_conflict, not_found, unauthorized, conflict, unavailable]
+            message: { type: string }
+            current_status: { type: string, description: '409 invalid_state 时的任务/会话当前状态' }
+
+  responses:
+    BadRequest:
+      description: '请求非法（参数、枚举、必填缺失）'
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          examples:
+            invalid_body:
+              $ref: "#/components/examples/BadRequestExample"
+    Unauthorized:
+      description: '缺失或无效 Bearer token'
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error: { code: "unauthorized", message: "missing bearer token" }
+    NotFound:
+      description: '资源不存在（repo / intake / task / issue）'
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example:
+            error: { code: "not_found", message: "task fusion-node-a:t-42 not found" }
+    IdempotencyConflict:
+      description: '相同 Idempotency-Key 但 payload 不一致'
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          examples:
+            conflict:
+              $ref: "#/components/examples/IdempotencyConflictExample"
+
+  examples:
+    BadRequestExample:
+      value: { error: { code: "bad_request", message: "channel 'dsh' requires dsh_session_id" } }
+    IdempotencyConflictExample:
+      value:
+        error:
+          code: "idempotency_key_conflict"
+          message: "Idempotency-Key '9c1f7e2a-promote' was already used with a different payload"

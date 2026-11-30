@@ -1,18 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { DshLlmServiceLike } from './config/models.ts'
-import { ConfigStore } from './config/store.ts'
-import { AcpDriver } from './drivers/acp-driver.ts'
-import { CliAgentDriver } from './drivers/cli-driver.ts'
-import { DshSubagentDriver, type DshSubagentServiceLike } from './drivers/dsh-driver.ts'
-import { RoleRouter } from './drivers/router.ts'
-import { WishEngine } from './engine/wish-engine.ts'
-import { API_PREFIX, handleClickVibeHttp } from './host/http.ts'
+import type { DshSubagentServiceLike } from './drivers/dsh-driver.ts'
+import { DaemonProxy } from './host/daemon-proxy.ts'
+import { handleDaemonHttp } from './host/daemon-http.ts'
 import { loadClickVibeSkills } from './host/skill.ts'
-import { GeneralDagPack } from './packs/general-dag/index.ts'
-import { SoftwareDeliveryPack } from './packs/software-delivery/index.ts'
-import { SqliteWishStore } from './store/sqlite-store.ts'
+import { API_PREFIX } from './host/http.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -34,12 +27,17 @@ declare module '@deepseek-ai/cordis' {
 export const name = 'clickvibe'
 export const inject = ['webServer']
 
+/**
+ * Fusion v2 composition root (#193).
+ *
+ * The host no longer instantiates WishEngine, RoleRouter or a writable SQLite
+ * store: task execution lives in external daemon nodes. This process is a
+ * multi-node control console client: it aggregates node snapshots, proxies
+ * per-node SSE streams, exposes read-only legacy history, and routes repo
+ * writes to the single owning node. Legacy code and exports remain available
+ * for direct tests/consumers but nothing in this root drives them.
+ */
 export function apply(ctx: Context): void {
-  const configStore = new ConfigStore()
-  const dbPath = path.join(configStore.homeDir, 'state.sqlite')
-  const wishStore = new SqliteWishStore(dbPath)
-  wishStore.reconcileInterruptedRuns()
-
   let activeSubagents: DshSubagentServiceLike | undefined
   let activeLlm: DshLlmServiceLike | undefined
   if (typeof ctx.inject === 'function') {
@@ -57,22 +55,6 @@ export function apply(ctx: Context): void {
     })
   }
 
-  const router = new RoleRouter(
-    () => configStore.load(),
-    [
-      new AcpDriver(),
-      new DshSubagentDriver(() => activeSubagents),
-      new CliAgentDriver('pi'),
-      new CliAgentDriver('codex'),
-      new CliAgentDriver('claude'),
-    ],
-  )
-
-  const engine = new WishEngine(wishStore, router, () => configStore.load(), [
-    new GeneralDagPack(),
-    new SoftwareDeliveryPack(path.join(configStore.homeDir, 'pr-reports')),
-  ])
-
   if (typeof ctx.inject === 'function') {
     ctx.inject(['skills'], (skillsCtx) => {
       const skills = loadClickVibeSkills()
@@ -86,20 +68,18 @@ export function apply(ctx: Context): void {
   }
 
   ctx.effect(() => {
+    const proxy = new DaemonProxy()
     const disposeRoute = ctx.webServer.register({
       kind: 'prefix',
       path: API_PREFIX,
       handler: (req, res) =>
-        handleClickVibeHttp(req, res, {
-          configStore,
-          engine,
-          hasDshSubagents: () => activeSubagents !== undefined,
+        handleDaemonHttp(req, res, proxy, {
           getDshLlm: () => activeLlm,
+          hasDshSubagents: () => activeSubagents !== undefined,
         }),
     })
     return () => {
       disposeRoute()
-      wishStore.close()
     }
   })
 }
@@ -107,11 +87,19 @@ export function apply(ctx: Context): void {
 export { probeEnvironment } from './config/probe.ts'
 export { defaultClickVibeConfig, resolveRoleBinding } from './config/schema.ts'
 export { ConfigStore } from './config/store.ts'
+export { loadDaemonNodes } from './config/daemon-nodes.ts'
+export type { DaemonNodeConfig, DaemonNodesConfig } from './config/daemon-nodes.ts'
 export { AcpDriver } from './drivers/acp-driver.ts'
 export { CliAgentDriver } from './drivers/cli-driver.ts'
 export { DshSubagentDriver } from './drivers/dsh-driver.ts'
 export { RoleRouter } from './drivers/router.ts'
 export { WishEngine } from './engine/wish-engine.ts'
+export { DaemonProxy, DaemonNodeClient } from './host/daemon-proxy.ts'
+export { handleDaemonHttp } from './host/daemon-http.ts'
+export { handleNodesHttp } from './host/daemon-nodes-http.ts'
+export type { DaemonHttpDeps } from './host/daemon-http-shared.ts'
+export { readLegacyHistory, readLegacyWishDetail } from './host/legacy-wishes.ts'
+export { handleClickVibeHttp } from './host/http.ts'
 export { loadClickVibeSkills } from './host/skill.ts'
 export { GeneralDagPack } from './packs/general-dag/index.ts'
 export { SoftwareDeliveryPack } from './packs/software-delivery/index.ts'

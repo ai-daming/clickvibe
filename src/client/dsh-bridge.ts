@@ -42,6 +42,31 @@ interface UiSessionServiceLike {
 }
 
 let clientCtx: ClientContext | null = null
+
+interface OpenSessionOutcome {
+  ok: boolean
+  error?: string
+}
+
+/**
+ * Opens an already-existing DSH session (e.g. a task's dsh_session_id) without
+ * creating a new workspace/session — unlike openWishInDshConversation. Usable
+ * only when the host exposes uiWorkspace.openSession; callers must treat the
+ * result as "maybe unsupported" and show the reason.
+ */
+export async function openExistingDshSession(sessionId: string): Promise<OpenSessionOutcome> {
+  if (!clientCtx) return { ok: false, error: '当前未连接到 DSH 客户端上下文' }
+  const uiWorkspace = clientCtx.get('uiWorkspace') as UiWorkspaceServiceLike | undefined
+  if (typeof uiWorkspace?.openSession !== 'function') {
+    return { ok: false, error: '当前 DSH 宿主未提供 openSession 服务，无法直接打开已有会话' }
+  }
+  try {
+    uiWorkspace.openSession(sessionId)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: `打开会话失败：${err instanceof Error ? err.message : String(err)}` }
+  }
+}
 const ctxListeners = new Set<() => void>()
 
 export function setClientContext(value: ClientContext | null): void {

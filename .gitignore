@@ -18,3 +18,21 @@ pnpm-debug.log*
 
 # ClickVibe agent artifacts (not source changes)
 .clickvibe/review-result.json
+
+# Python daemon (daemon/, migrated from issue-pipeline in #186)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Daemon runtime state: SQLite database, WAL sidecars, other local databases
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Local private config copies (tracked examples stay committed)
+daemon/config.json
+daemon/skills/issue-pr-pipeline/config.json
+daemon/skills/pr-analyze/config.json

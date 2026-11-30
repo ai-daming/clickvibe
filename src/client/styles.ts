@@ -19,7 +19,7 @@ body[data-cv-panel-dragging] #root.cv-panel-host-open, body[data-cv-panel-draggi
 
 .cv-toggle { position: relative; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); border-radius: 6px; padding: 3px 8px; font-size: var(--dsw-font-xxs-12-font-size, 12px); font-weight: 500; cursor: pointer; color: var(--dsw-alias-label-primary); }
 .cv-toggle:hover { background: var(--dsw-alias-interactive-bg-hover-solid); }
-.cv-toggle-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--dsw-alias-state-warn-label); color: #fff; font-size: 10px; font-weight: 700; line-height: 1; }
+.cv-toggle-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--dsw-alias-state-error-primary, #d93025); color: #fff; font-size: 10px; font-weight: 700; line-height: 1; }
 
 .cv-composer-trigger { border: 0; border-radius: 6px; padding: 4px 8px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: var(--dsw-font-xxs-12-font-size, 12px); white-space: nowrap; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
 .cv-composer-trigger:hover { background: var(--dsw-alias-interactive-bg-hover-solid); color: var(--dsw-alias-label-primary); }
@@ -120,6 +120,39 @@ body[data-cv-panel-dragging] #root.cv-panel-host-open, body[data-cv-panel-draggi
 .cv-task-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .cv-task-title { font-size: 12px; font-weight: 600; }
 .cv-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+
+/* #194 global kanban: compact stacked lanes for the narrow panel. */
+.cv-board { display: flex; flex-direction: column; gap: 10px; }
+.cv-lane { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 8px; background: var(--dsw-alias-bg-base); display: flex; flex-direction: column; gap: 6px; }
+.cv-lane-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); text-transform: uppercase; letter-spacing: 0.02em; }
+.cv-lane-head-attention { color: var(--dsw-alias-state-warning-primary, var(--dsw-alias-label-primary)); }
+.cv-lane-head-running { color: var(--dsw-alias-state-business-primary); }
+.cv-lane-head-merged { color: var(--dsw-alias-state-success-primary, var(--dsw-alias-label-primary)); }
+.cv-lane-head-terminal { color: var(--dsw-alias-label-caption); }
+.cv-task-card { width: 100%; text-align: left; cursor: pointer; color: var(--dsw-alias-label-primary); font: inherit; transition: border-color 120ms ease, background 120ms ease; }
+.cv-task-card:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-solid); }
+.cv-task-card:disabled { cursor: not-allowed; opacity: 0.6; }
+.cv-task-card[data-stale='true'] { opacity: 0.75; border-style: dashed; }
+/* Card wrapper: process-opening button plus direct link row as siblings. */
+.cv-card-process-btn { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; text-align: left; background: none; border: none; padding: 0; color: var(--dsw-alias-label-primary); font: inherit; cursor: pointer; }
+.cv-card-process-btn:hover .cv-task-title { color: var(--dsw-alias-state-business-primary); }
+.cv-card-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 5px; font-size: 11px; }
+.cv-card-links a { color: var(--dsw-alias-state-business-primary); }
+.cv-card-link-btn { border: 1px solid var(--dsw-alias-border-l2); border-radius: 999px; padding: 1px 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.cv-card-link-btn:hover { color: var(--dsw-alias-label-primary); }
+.cv-reply-input { width: 100%; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 6px 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; resize: vertical; }
+
+/* Wide panel: the four explicit lanes go side by side; the ancillary
+   terminal/unknown group spans the full row. Narrow panel stays stacked. */
+@container (min-width: 760px) {
+  .cv-board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: start; }
+  .cv-lane-terminal { grid-column: 1 / -1; }
+}
+
+/* Long commands/paths from wave events and reconcile fallbacks must wrap
+   inside the narrow process panel instead of blowing out the layout. */
+.cv-process .cv-hint { overflow-wrap: anywhere; word-break: break-word; }
+.cv-process .cv-mono { overflow-wrap: anywhere; }
 
 .cv-live-console { border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-markdown-code-block, var(--cv-surface-subtle)); padding: 8px 10px; max-height: 220px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5; display: flex; flex-direction: column; gap: 4px; }
 .cv-log-status { color: var(--dsw-alias-state-business-primary); font-weight: 600; }

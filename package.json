@@ -19,8 +19,7 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib/index.js",
-    "lib/client.js",
+    "lib/*.js",
     "lib/types/**/*.d.ts",
     "src",
     "skills",

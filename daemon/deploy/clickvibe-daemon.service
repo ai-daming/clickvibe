@@ -1,0 +1,69 @@
+# ClickVibe daemon (issue-pipeline service) — systemd unit template.
+#
+# Template for the supported Linux deployment. Copy to
+# /etc/systemd/system/clickvibe-daemon.service and replace the deployment
+# paths below with the real locations before `systemctl enable`:
+#   - /opt/clickvibe/daemon        deployment directory (this daemon/ tree,
+#                                  with its .venv owned by the service user)
+#   - /opt/clickvibe/skills/clickvibe-pr-analyze
+#                                  canonical #198 review protocol (root
+#                                  skills/ dir); required NEXT TO the daemon
+#                                  dir unless the full repo is deployed as-is
+#   - /etc/clickvibe/config.json   service config (copy of config.example.json
+#                                  with real values; never commit it)
+#   - /etc/clickvibe/daemon.env    secret environment file, root:root 0600:
+#                                  each bot's app_secret_env names one variable
+#                                  defined here; per-project GitHub credentials
+#                                  live in that project's gh_config_dir (logged
+#                                  in with `gh auth login` as the project
+#                                  identity) — nothing is stored in the
+#                                  database or the repository.
+#
+# Shutdown contract, matching pipeline/__main__.py as implemented:
+#   - On SIGTERM the main loop sets a cooperative stop event; scheduler
+#     threads stop between loop iterations (they are Python daemon threads,
+#     so an in-flight step is NOT guaranteed to drain), and the Feishu
+#     listener child processes are terminated and joined (5s timeout each).
+#   - systemd's default cgroup stop also signals remaining subprocesses
+#     (executor run.sh / agent CLI children), so a mid-step executor run can
+#     be interrupted at any point.
+#   - On the next start the service inspects recorded process markers and
+#     execution events. Steps with complete results converge; outcomes that
+#     cannot be confirmed (create/push/merge) are marked for reconciliation
+#     and stay in that state until an explicit operator command (--status,
+#     then --resume-spec / --resume-job / --resume-merged /
+#     --resolve-unmerged as applicable). Nothing is re-executed blindly and
+#     stopped/unknown work does not automatically requeue.
+#   - TimeoutStopSec bounds the graceful wait before systemd escalates to
+#     SIGKILL; pick a window that fits your operator expectations for
+#     in-flight work. The SQLite WAL state stays recoverable either way.
+#   - There is no SIGHUP reload path: configuration changes take effect via
+#     `systemctl restart clickvibe-daemon` (stop, then start with startup
+#     reconciliation), not `reload`.
+
+[Unit]
+Description=ClickVibe daemon (issue delivery pipeline)
+Documentation=file:/opt/clickvibe/daemon/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=clickvibe
+Group=clickvibe
+WorkingDirectory=/opt/clickvibe/daemon
+# Secrets are injected via the environment file; keep it outside git.
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/clickvibe/daemon.env
+# The daemon shells out to git, gh, jq and the configured agent CLI (default
+# `pi`, which needs its own Node.js runtime). If those live outside the
+# systemd default PATH, extend it here, e.g.:
+# Environment=PATH=/opt/clickvibe/tools/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/clickvibe/daemon/.venv/bin/python -m pipeline --config /etc/clickvibe/config.json
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
