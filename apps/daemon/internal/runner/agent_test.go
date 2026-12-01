@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 )
 
 func writeScript(t *testing.T, dir, name, body string) string {
@@ -103,6 +104,21 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
 	}
 }
 
+func TestCLIPreservesUsageWhenAgentFails(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "pi", `#!/bin/sh
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","usage":{"input":4,"output":2}}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","usage":{"input":8,"output":3}}}'
+`)
+	res, err := CLI{}.Run(context.Background(), AgentRequest{
+		Role: config.Role{Backend: "pi"}, WorkDir: dir, ReadOnly: true,
+	}, Hooks{})
+	if err == nil || res.Usage != (Usage{In: 12, Out: 5}) {
+		t.Fatalf("failed run = %+v, %v; want an error with the reported usage", res, err)
+	}
+}
+
 func TestCLIRunACPRawFallback(t *testing.T) {
 	dir := t.TempDir()
 	bin := writeScript(t, dir, "fakeacp", `#!/bin/sh
@@ -191,5 +207,203 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
 	}})
 	if err != nil || result.Text != "done" || len(streamed) != 2 || strings.Contains(strings.Join(streamed, ","), "do-not-stream") {
 		t.Fatalf("run with large stderr and metadata-only streaming: result=%+v %v progress=%v", result, err, streamed)
+	}
+}
+
+// TestTraceNormalization covers classification of raw stdout events into
+// normalized NDJSON types with the entire native event preserved as detail,
+// and all stderr delivered as raw lines.
+func TestTraceNormalization(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "pi", `#!/bin/sh
+echo '{"type":"tool_execution_start","toolName":"read","args":{"path":"/tmp/a.go"}}'
+echo '{"type":"tool_execution_start","toolName":"bash","args":{"command":"ls"}}'
+echo '{"type":"tool_execution_start","toolName":"edit","args":{"path":"/tmp/a.go"}}'
+echo 'not json noise'
+echo 'boom stderr' >&2
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"final answer"}],"usage":{"input":5,"output":2}}}'
+`)
+	var entries []runlog.Entry
+	res, err := CLI{}.Run(context.Background(), AgentRequest{
+		Role: config.Role{Backend: "pi"}, WorkDir: dir, ReadOnly: true,
+	}, Hooks{Trace: func(e runlog.Entry) error {
+		entries = append(entries, e)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "final answer" {
+		t.Fatalf("text = %q", res.Text)
+	}
+	byType := map[string][]runlog.Entry{}
+	for _, e := range entries {
+		byType[e.Type] = append(byType[e.Type], e)
+	}
+	for _, typ := range []string{"file_read", "bash", "file_edit", "message", "stderr", "result"} {
+		if len(byType[typ]) == 0 {
+			t.Fatalf("missing trace type %q in %d entries", typ, len(entries))
+		}
+	}
+	// Native event preserved verbatim as detail.
+	var msgDetail map[string]any
+	d, ok := byType["message"][0].Detail.(json.RawMessage)
+	if !ok {
+		t.Fatalf("message detail type %T", byType["message"][0].Detail)
+	}
+	if err := json.Unmarshal(d, &msgDetail); err != nil {
+		t.Fatalf("message detail not valid json: %v", err)
+	}
+	if msgDetail["type"] != "message_end" {
+		t.Fatalf("native detail lost: %s", d)
+	}
+	if byType["message"][0].TokensIn != 5 || byType["message"][0].TokensOut != 2 {
+		t.Fatalf("message tokens = %+v", byType["message"][0])
+	}
+	// All stderr as raw lines.
+	var stderrRaw []string
+	for _, e := range byType["stderr"] {
+		s, ok := e.Detail.(string)
+		if !ok {
+			t.Fatalf("stderr detail type %T", e.Detail)
+		}
+		stderrRaw = append(stderrRaw, s)
+	}
+	if !contains(stderrRaw, "boom stderr") {
+		t.Fatalf("stderr raw lines missing: %v", stderrRaw)
+	}
+	// Non-JSON stdout line normalized as turn with raw detail.
+	noise := false
+	for _, e := range byType["turn"] {
+		if s, ok := e.Detail.(string); ok && s == "not json noise" {
+			noise = true
+		}
+	}
+	if !noise {
+		t.Fatalf("non-json stdout line not traced as turn: %+v", byType["turn"])
+	}
+	// Trace errors abort promptly.
+	if _, err := (CLI{}).Run(context.Background(), AgentRequest{
+		Role: config.Role{Backend: "pi"}, WorkDir: dir, ReadOnly: true,
+	}, Hooks{Trace: func(runlog.Entry) error { return fmt.Errorf("trace sink down") }}); err == nil || !strings.Contains(err.Error(), "trace sink down") {
+		t.Fatalf("trace error not propagated: %v", err)
+	}
+}
+
+// TestAgentRequestEnvNoTokenLeak verifies exact explicit overrides land in the
+// child, stale inherited CLICKVIBE_* worker context and bearer tokens are
+// stripped, only the daemon-private socket CLICKVIBE_* variable is allowed,
+// and protected overrides are rejected.
+func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CLICKVIBE_TASK_ID", "stale-task")
+	t.Setenv("CLICKVIBE_PARENT_RUN_ID", "stale-run")
+	t.Setenv("CLICKVIBE_DAEMON_TOKEN", "secret-token")
+	t.Setenv("GH_TOKEN", "gh-secret")
+	t.Setenv("MY_OVERRIDE", "parent-value")
+	writeScript(t, dir, "pi", `#!/bin/sh
+printf '%s\n' "worker=${CLICKVIBE_WORKER_ENDPOINT-}" "task=${CLICKVIBE_TASK_ID-}" "parent=${CLICKVIBE_PARENT_RUN_ID-}" "bearer=${CLICKVIBE_DAEMON_TOKEN-}" "gh=${GH_TOKEN-}" "override=${MY_OVERRIDE-}" > env.txt
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}],"usage":{"input":1,"output":1}}}'
+`)
+	res, err := CLI{}.Run(context.Background(), AgentRequest{
+		Role:    config.Role{Backend: "pi"},
+		WorkDir: dir, ReadOnly: true,
+		Env: map[string]string{
+			"CLICKVIBE_WORKER_ENDPOINT": "/tmp/clickvibe-testing",
+			"MY_OVERRIDE":               "child-value",
+		},
+	}, Hooks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "ok" {
+		t.Fatalf("text = %q", res.Text)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "env.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childEnv := string(raw)
+	if !strings.Contains(childEnv, "worker=/tmp/clickvibe-testing") {
+		t.Fatalf("worker endpoint env override missing:\n%s", childEnv)
+	}
+	if !strings.Contains(childEnv, "override=child-value") {
+		t.Fatalf("exact override missing:\n%s", childEnv)
+	}
+	if strings.Contains(childEnv, "override=parent-value") {
+		t.Fatalf("override did not replace inherited value:\n%s", childEnv)
+	}
+	for _, leaked := range []string{"secret-token", "gh-secret", "stale-task", "stale-run"} {
+		if strings.Contains(childEnv, leaked) {
+			t.Fatalf("leaked %q in child env:\n%s", leaked, childEnv)
+		}
+	}
+	if _, err := (CLI{}).Run(context.Background(), AgentRequest{
+		Role: config.Role{Backend: "pi"}, WorkDir: dir, ReadOnly: true,
+		Env: map[string]string{"CLICKVIBE_DAEMON_TOKEN": "sneaky"},
+	}, Hooks{}); err == nil || !strings.Contains(err.Error(), "refusing protected child env override") {
+		t.Fatalf("token override not rejected: %v", err)
+	}
+	if _, err := (CLI{}).Run(context.Background(), AgentRequest{
+		Role: config.Role{Backend: "pi"}, WorkDir: dir, ReadOnly: true,
+		Env: map[string]string{"CLICKVIBE_UNRECOGNIZED_CONTEXT": "sneaky"},
+	}, Hooks{}); err == nil || !strings.Contains(err.Error(), "refusing protected child env override") {
+		t.Fatalf("worker context override not rejected: %v", err)
+	}
+}
+
+func TestCodexLeadGrantsStableTaskWorkerRoot(t *testing.T) {
+	root := t.TempDir()
+	for _, resume := range []bool{false, true} {
+		endpoint := filepath.Join(root, fmt.Sprintf("lead-%t", resume))
+		args, err := buildArgv("codex", AgentRequest{
+			Role: config.Role{Backend: "codex"}, Resume: resume, SessionID: "session-started",
+			Env: map[string]string{"CLICKVIBE_WORKER_ENDPOINT": endpoint, "CLICKVIBE_WORKER_ROOT": root},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, arg := range args {
+			if arg == "exec" && (i < 2 || args[i-2] != "--add-dir" || args[i-1] != root) {
+				t.Fatalf("task root is not an exec-global writable directory: %v", args)
+			}
+		}
+		if !contains(args, root) || contains(args, endpoint) || contains(args, "sandbox_workspace_write.network_access=true") {
+			t.Fatalf("unsafe or missing Lead configuration: %v", args)
+		}
+	}
+	args, err := buildArgv("codex", AgentRequest{ReadOnly: true})
+	if err != nil || contains(args, "--add-dir") {
+		t.Fatalf("readonly reviewer has an unexpected endpoint grant: %v, %v", args, err)
+	}
+}
+
+func TestCLINotifiesConfirmedSessionBeforeResult(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "codex", `#!/bin/sh
+echo '{"type":"thread.started","thread_id":"real-thread"}'
+echo '{"type":"thread.started","thread_id":"real-thread"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ready"}}'
+`)
+	var observed []string
+	result, err := CLI{}.Run(context.Background(), AgentRequest{
+		Role: config.Role{Backend: "codex"}, WorkDir: dir, SessionID: "provisional",
+	}, Hooks{
+		Session: func(id string) error {
+			observed = append(observed, id)
+			return nil
+		},
+		Trace: func(event runlog.Entry) error {
+			if event.Type == "message" {
+				observed = append(observed, "message")
+			}
+			return nil
+		},
+	})
+	if err != nil || result.SessionID != "real-thread" || strings.Join(observed, ",") != "real-thread,message" {
+		t.Fatalf("session ordering: result=%+v err=%v events=%v", result, err, observed)
 	}
 }

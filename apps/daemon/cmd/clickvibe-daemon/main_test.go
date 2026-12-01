@@ -78,8 +78,8 @@ func seedAndHold(t *testing.T, database, marker string) {
 	if err != nil || !ok {
 		t.Fatalf("seed claim: claimed=%t, err=%v", ok, err)
 	}
-	if _, err := db.UpdateTask(ctx, task.ID, store.Evaluating, func(task *store.Task) error {
-		task.State = store.Executing
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.State = store.Running
 		task.PendingEffect = smokeEffect
 		return nil
 	}); err != nil {

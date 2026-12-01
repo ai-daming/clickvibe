@@ -9,6 +9,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -67,12 +69,12 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 	}
 	switch kind {
 	case "push":
-		if task.State != store.Executing {
+		if task.State != store.Running {
 			return store.ErrConflict
 		}
 		return e.recoverPush(ctx, task, repo, head)
 	case "create_pr":
-		if task.State != store.Executing {
+		if task.State != store.Running {
 			return store.ErrConflict
 		}
 		pr, exists, err := e.GitHub.FindPR(ctx, repo, task.Branch)
@@ -121,9 +123,15 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 		return fmt.Errorf("GitHub did not confirm the recorded push completed")
 	}
 	if exists {
-		// A known older reviewed candidate can fast-forward, but an unrelated
-		// branch is never treated as safe to overwrite or adopt.
-		if got != task.ReviewedSHA || task.PRNumber == 0 {
+		// After a rejected or manually reopened review ReviewedSHA is cleared.
+		// The report still identifies the previous reviewed branch head.
+		prior := task.ReviewedSHA
+		if prior == "" && task.ReviewReport != "" {
+			if verdict, err := review.Parse(task.ReviewReport); err == nil {
+				prior = verdict.Baseline
+			}
+		}
+		if got != prior || task.PRNumber == 0 {
 			return fmt.Errorf("a different commit now occupies the recorded branch")
 		}
 	}
@@ -159,10 +167,31 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	parent, err := e.latestRun(ctx, task.ID, roleLead)
+	if err != nil {
+		return err
+	}
 	for {
+		var writer *runlog.Writer
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, func() error {
+			record := store.Run{TaskID: task.ID, Role: roleMerge, Label: "guarded merge", Backend: "github"}
+			if parent != nil {
+				record.ParentRunID = &parent.ID
+			}
+			var err error
+			writer, err = runlog.Open(waitCtx, e.Store, e.LogRoot, *task, record, "")
+			if err != nil {
+				return err
+			}
 			return e.update(waitCtx, task, func(t *store.Task) { t.PendingEffect = "merge:" + t.ReviewedSHA })
 		})
+		if writer != nil {
+			record := writer.Run
+			record.Summary = fmt.Sprintf("Merged PR #%d at %s", pr.Number, task.ReviewedSHA)
+			if err := finishRun(waitCtx, writer, record, err); err != nil {
+				return err
+			}
+		}
 		if err == nil {
 			return e.confirmMerge(ctx, task, pr)
 		}

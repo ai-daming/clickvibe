@@ -11,7 +11,7 @@ type RepoLimit struct {
 	Limit int
 }
 
-const taskActive = "state IN ('evaluating','executing','reviewing','merging')"
+const taskActive = "state IN ('running','reviewing','merging')"
 
 func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 	var count int
@@ -62,7 +62,7 @@ func (s *Store) Claim(ctx context.Context, capacity int, limits []RepoLimit) (Ta
 		if err != nil {
 			return err
 		}
-		selected.State = Evaluating
+		selected.State = Running
 		if selected.ResumeState != "" {
 			selected.State, selected.ResumeState = selected.ResumeState, ""
 		}

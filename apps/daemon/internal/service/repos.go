@@ -43,19 +43,27 @@ func (r Repos) All(ctx context.Context) ([]config.Repo, error) {
 }
 
 type hotConfig struct {
-	MergePolicy           string           `json:"merge_policy"`
-	Roles                 config.Roles     `json:"roles"`
-	Admission             config.Admission `json:"admission"`
-	FeedbackChannels      []string         `json:"feedback_channels"`
-	MaxConcurrencyPerRepo int              `json:"max_concurrency_per_repo"`
-	Enabled               bool             `json:"enabled"`
+	MergePolicy            string           `json:"merge_policy"`
+	Roles                  config.Roles     `json:"roles"`
+	Admission              config.Admission `json:"admission"`
+	FeedbackChannels       []string         `json:"feedback_channels"`
+	MaxConcurrencyPerRepo  int              `json:"max_concurrency_per_repo"`
+	MaxWorkersPerTask      int              `json:"max_workers_per_task"`
+	MaxTaskDurationMinutes int              `json:"max_task_duration_minutes"`
+	MaxWorkerCallsPerTask  int              `json:"max_worker_calls_per_task"`
+	MaxLeadResumes         int              `json:"max_lead_resumes"`
+	Enabled                bool             `json:"enabled"`
 }
 
 func persistedConfig(repo config.Repo) ([]byte, error) {
 	return json.Marshal(hotConfig{
 		MergePolicy: repo.MergePolicy, Roles: repo.Roles, Admission: repo.Admission,
 		FeedbackChannels: repo.FeedbackChannels, MaxConcurrencyPerRepo: repo.MaxConcurrencyPerRepo,
-		Enabled: repo.Enabled,
+		MaxWorkersPerTask:      repo.MaxWorkersPerTask,
+		MaxTaskDurationMinutes: repo.MaxTaskDurationMinutes,
+		MaxWorkerCallsPerTask:  repo.MaxWorkerCallsPerTask,
+		MaxLeadResumes:         repo.MaxLeadResumes,
+		Enabled:                repo.Enabled,
 	})
 }
 

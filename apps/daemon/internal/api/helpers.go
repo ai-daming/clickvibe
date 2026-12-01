@@ -36,6 +36,7 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 
 func sanitizeConfig(cfg config.Repo) config.Repo {
 	cfg.GHConfigDir = ""
+	cfg.WorktreeSetupCmd = ""
 	return cfg
 }
 

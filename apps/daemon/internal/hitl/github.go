@@ -165,7 +165,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindNeedsInput:
 		instructions = "Reply here with your answer."
 	case KindReadyToMerge:
-		instructions = "Reply with `/approve` or `/merge` to approve."
+		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
 		instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
 	}
@@ -219,6 +219,8 @@ func commandFor(kind, text string) string {
 		return "reply"
 	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):
 		return "approve_merge"
+	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
+		return "reply"
 	case kind == KindReconcileRequired && text == "/resume":
 		return "resume"
 	case kind == KindReconcileRequired && text == "/resolve-unmerged":

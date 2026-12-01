@@ -5,7 +5,9 @@ import (
 	"fmt"
 )
 
-const schema = `
+// baseSchema is the immutable version-1 schema. Fresh databases create it
+// verbatim and then run migrations; v1 databases run migrations directly.
+const baseSchema = `
 CREATE TABLE IF NOT EXISTS discovery_cursors (
 	repo TEXT PRIMARY KEY COLLATE NOCASE,
 	started_at INTEGER NOT NULL,
@@ -104,7 +106,45 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 	response_body BLOB NOT NULL,
 	created_at INTEGER NOT NULL
 );
-PRAGMA user_version = 1;
+`
+
+// migrationV2 is additive only: new columns, normalization updates, and the
+// version bump. Nothing is dropped, legacy data is preserved.
+const migrationV2 = `
+ALTER TABLE tasks ADD COLUMN lead_session_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN active_since INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN budget_started_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN budget_base_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN budget_exceeded TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN setup_complete INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN worktree_cleaned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_runs ADD COLUMN role TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN parent_run_id INTEGER;
+ALTER TABLE task_runs ADD COLUMN label TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN prompt_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN target_files_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE task_runs ADD COLUMN changed_files_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE task_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE task_runs ADD COLUMN log_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN resumed_from INTEGER;
+ALTER TABLE task_runs ADD COLUMN result_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN workspace_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN workspace_base_sha TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_runs ADD COLUMN last_action TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_events ADD COLUMN run_id INTEGER;
+UPDATE task_runs SET result_summary = summary WHERE summary <> '' AND result_summary = '';
+UPDATE tasks SET state = 'running' WHERE state IN ('evaluating', 'executing');
+UPDATE tasks SET resume_state = 'running' WHERE resume_state IN ('evaluating', 'executing');
+UPDATE task_runs SET role = CASE stage
+	WHEN 'evaluate' THEN 'lead'
+	WHEN 'lead' THEN 'lead'
+	WHEN 'wave' THEN 'worker'
+	WHEN 'review' THEN 'reviewer'
+	WHEN 'merge' THEN 'merge'
+	ELSE ''
+END;
+PRAGMA user_version = 2;
 `
 
 func (s *Store) migrate() error {
@@ -123,12 +163,24 @@ func (s *Store) migrate() error {
 			if existing {
 				return fmt.Errorf("database contains another application's schema; configure a separate Go daemon state file")
 			}
-			_, err := tx.Exec(schema)
-			return err
+			if _, err := tx.Exec(baseSchema); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
+				return err
+			}
+			return migrateV2(tx)
 		case 1:
+			return migrateV2(tx)
+		case 2:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
 		}
 	})
+}
+
+func migrateV2(tx *Tx) error {
+	_, err := tx.Exec(migrationV2)
+	return err
 }

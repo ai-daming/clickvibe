@@ -34,8 +34,8 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 		t.Fatalf("claim: %v, %t", err, ok)
 	}
 	const effect = "push:fixed-head"
-	task, err = db.UpdateTask(ctx, task.ID, store.Evaluating, func(task *store.Task) error {
-		task.State, task.PendingEffect = store.Executing, effect
+	task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.State, task.PendingEffect = store.Running, effect
 		return nil
 	})
 	if err != nil {
@@ -70,7 +70,7 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	}
 	task, err = db.Task(ctx, task.ID)
 	if err != nil || task.State != store.Reconcile || task.PendingEffect != effect ||
-		task.ResumeState != store.Executing || !strings.Contains(task.ReconcileReason, "still running") {
+		task.ResumeState != store.Running || !strings.Contains(task.ReconcileReason, "still running") {
 		t.Fatalf("recovery evidence: %+v err=%v", task, err)
 	}
 	check := func() error {

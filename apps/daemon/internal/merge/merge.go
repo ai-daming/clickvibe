@@ -60,6 +60,19 @@ type PullRequest struct {
 	Conflicting   bool
 	ChecksGreen   bool
 	ChecksPending bool
+	Mergeable     string
+	MergeStatus   string
+	IsDraft       bool
+	Checks        []CheckEvidence
+}
+
+// CheckEvidence is the GitHub snapshot supplied to the independent reviewer.
+type CheckEvidence struct {
+	Name       string `json:"name"`
+	Context    string `json:"context"`
+	Status     string `json:"status"`
+	State      string `json:"state"`
+	Conclusion string `json:"conclusion"`
 }
 
 // Remote abstracts the PR host (e.g. GitHub via gh). Implementations must

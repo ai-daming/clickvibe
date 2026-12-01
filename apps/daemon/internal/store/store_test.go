@@ -117,18 +117,18 @@ func TestClaimsRespectRepoFairnessAndWaitingTasks(t *testing.T) {
 	limits := []RepoLimit{{"test/large", 2}, {"test/small", 1}, {"test/dependent", 1}}
 	for _, expected := range []string{"test/large#1", "test/small#1", "test/dependent#2"} {
 		task, ok, err := db.Claim(ctx, 3, limits)
-		if err != nil || !ok || task.IssueKey != expected || task.State != Evaluating {
+		if err != nil || !ok || task.IssueKey != expected || task.State != Running {
 			t.Fatalf("claim %s: got %+v, claimed=%t, err=%v", expected, task, ok, err)
 		}
 	}
 	if _, ok, err := db.Claim(ctx, 3, limits); err != nil || ok {
 		t.Fatalf("saturated claim: claimed=%t err=%v", ok, err)
 	}
-	running, _, err := db.Tasks(ctx, Filter{Repo: "test/small", State: Evaluating})
+	running, _, err := db.Tasks(ctx, Filter{Repo: "test/small", State: Running})
 	if err != nil || len(running) != 1 {
 		t.Fatalf("find running task: %v, %v", running, err)
 	}
-	if err := db.SetAttention(ctx, running[0].ID, Evaluating, NeedsInput, NeedsInput, "Which option?"); err != nil {
+	if err := db.SetAttention(ctx, running[0].ID, Running, NeedsInput, NeedsInput, "Which option?"); err != nil {
 		t.Fatal(err)
 	}
 	task, ok, err := db.Claim(ctx, 3, limits)

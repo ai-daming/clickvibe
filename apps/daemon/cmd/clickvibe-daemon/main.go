@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -25,19 +26,29 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/worker"
 )
 
 var version = "dev"
 
 func main() {
 	log.SetPrefix("clickvibe-daemon: ")
-	if err := run(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	if filepath.Base(os.Args[0]) == "cv-worker" {
+		args = append([]string{"worker"}, args...)
+	}
+	if err := run(args); err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
+	if len(args) != 0 && args[0] == "worker" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return worker.CLI(ctx, args[1:], os.Stdout)
+	}
 	flags := flag.NewFlagSet("clickvibe-daemon", flag.ContinueOnError)
 	configPath := flags.String("config", "/etc/clickvibe/config.json", "daemon JSON configuration")
 	status := flags.Bool("status", false, "read a status snapshot and exit")
@@ -93,7 +104,7 @@ func printStatus(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	runs, err := db.Runs(ctx, "", true)
+	runs, err := db.Runs(ctx, "", false)
 	if err != nil {
 		return err
 	}
@@ -101,9 +112,17 @@ func printStatus(cfg config.Config) error {
 		store.Run
 		Alive bool `json:"alive"`
 	}
-	processes := make([]process, 0, len(runs))
+	processes := make([]process, 0)
+	runsByTask := make(map[string][]store.Run)
 	for _, run := range runs {
-		processes = append(processes, process{Run: run, Alive: recovery.IsLive(ctx, run)})
+		runsByTask[run.TaskID] = append(runsByTask[run.TaskID], run)
+		if run.Status == "starting" || run.Status == "running" {
+			processes = append(processes, process{Run: run, Alive: recovery.IsLive(ctx, run)})
+		}
+	}
+	runTrees := make(map[string][]store.RunNode, len(runsByTask))
+	for taskID, records := range runsByTask {
+		runTrees[taskID] = store.BuildRunTree(records)
 	}
 	reconcile := make([]store.Task, 0)
 	for _, task := range tasks {
@@ -112,7 +131,7 @@ func printStatus(cfg config.Config) error {
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"node_id": cfg.NodeID, "tasks": tasks, "processes": processes, "reconcile": reconcile,
+		"node_id": cfg.NodeID, "tasks": tasks, "processes": processes, "reconcile": reconcile, "run_trees": runTrees,
 	})
 }
 
@@ -145,10 +164,19 @@ func serve(cfg config.Config, db *store.Store) error {
 	repos := service.Repos{Config: cfg, Store: db}
 	client := github.New(repos.Resolve)
 	scanner := &discovery.Scanner{Source: client, Store: db}
+	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment}
+	agent := &runner.CLI{ControlTokenEnv: cfg.ControlAPI.TokenEnv}
+	manager, err := worker.Listen(ctx, worker.Options{
+		Store: db, LogRoot: cfg.LogRoot, Agent: agent, Worktrees: worktrees, ResolveRepo: repos.Resolve,
+	})
+	if err != nil {
+		return fmt.Errorf("worker control: %w", err)
+	}
+	defer manager.Close()
 	engine := &runner.Engine{
-		Store: db, GitHub: client, Worktrees: &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment},
-		Agent: &runner.CLI{ControlTokenEnv: cfg.ControlAPI.TokenEnv},
-		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, ResolveRepo: repos.Resolve,
+		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
+		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
+		LeadEnvironment: manager.LeadEnvironment,
 	}
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve, APIEnabled: cfg.ControlAPI.Enabled,
@@ -160,6 +188,7 @@ func serve(cfg config.Config, db *store.Store) error {
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
+	runtime.Maintain = (service.Maintenance{Repos: repos, Worktrees: worktrees}).Run
 
 	server, listening, err := controlServer(ctx, cfg, repos, runtime)
 	if err != nil {
@@ -180,6 +209,7 @@ func serve(cfg config.Config, db *store.Store) error {
 	}
 	select {
 	case <-done:
+		stopErr = errors.Join(stopErr, db.CheckpointActive(stopCtx, time.Now()))
 	case <-stopCtx.Done():
 		stopErr = errors.Join(stopErr, errors.New("daemon workers did not stop before the shutdown deadline"))
 	}
@@ -196,7 +226,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 		return nil, nil, fmt.Errorf("control API: %w", err)
 	}
 	handler := api.New(api.Options{
-		Store: repos.Store, Token: cfg.ControlAPI.Token, NodeID: cfg.NodeID, Version: version,
+		Store: repos.Store, Token: cfg.ControlAPI.Token, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		Workers: cfg.Workers, Backends: runner.Available,
 		Repos: repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {

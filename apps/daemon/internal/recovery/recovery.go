@@ -11,6 +11,9 @@ import (
 
 // Startup reconciles tasks whose executing process belonged to an earlier daemon instance.
 func Startup(ctx context.Context, db *store.Store) error {
+	if err := db.ClearActiveClock(ctx); err != nil {
+		return err
+	}
 	runs, err := db.Runs(ctx, "", true)
 	if err != nil {
 		return err
@@ -34,7 +37,7 @@ func Startup(ctx context.Context, db *store.Store) error {
 	}
 	for _, task := range tasks {
 		switch task.State {
-		case store.Evaluating, store.Executing, store.Reviewing, store.Merging:
+		case store.Running, store.Reviewing, store.Merging:
 			prompt := "The daemon stopped while this task was active. Check the worktree and GitHub before resuming."
 			if task.PendingEffect != "" {
 				prompt = fmt.Sprintf("The daemon stopped during %s. Check the remote result before resolving this task.", task.PendingEffect)

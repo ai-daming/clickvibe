@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -49,16 +50,30 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	var attentionKind string
 	switch action {
 	case "reply":
-		if task.State != store.NeedsInput {
-			return store.Task{}, store.ErrConflict
-		}
 		if text == "" {
 			return store.Task{}, fmt.Errorf("%w: reply text is required", ErrInvalid)
 		}
-		attentionKind = KindNeedsInput
-		task.State, task.ReplyText = store.Queued, text
+		switch task.State {
+		case store.NeedsInput:
+			attentionKind = KindNeedsInput
+			if task.ResumeState == "" {
+				task.ResumeState = store.Running
+			}
+			if task.BudgetExceeded != "" {
+				task.RenewBudget(time.Now())
+			}
+			task.ReplyText = text
+		case store.ReadyToMerge:
+			attentionKind = KindReadyToMerge
+			task.Steering = append(task.Steering, text)
+			task.ResumeState = store.Running
+			task.ReviewedSHA, task.ApprovedSHA = "", ""
+		default:
+			return store.Task{}, store.ErrConflict
+		}
+		task.State = store.Queued
 	case "steer":
-		if task.State != store.Executing && task.State != store.Reviewing {
+		if task.State != store.Running && task.State != store.Reviewing {
 			return store.Task{}, store.ErrConflict
 		}
 		if text == "" {
@@ -78,6 +93,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
+		if task.BudgetExceeded != "" {
+			task.RenewBudget(time.Now())
+		}
 	case "cancel":
 		switch task.State {
 		case store.NeedsInput:
@@ -127,14 +145,12 @@ func recoveryStage(task store.Task) string {
 	case strings.HasPrefix(task.PendingEffect, "merge:"):
 		return store.Merging
 	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"):
-		return store.Executing
+		return store.Running
 	case task.ResumeState != "":
 		return task.ResumeState
 	case task.PRNumber > 0:
 		return store.Reviewing
-	case task.PlanJSON != "":
-		return store.Executing
 	default:
-		return store.Evaluating
+		return store.Running
 	}
 }
