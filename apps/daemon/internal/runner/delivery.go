@@ -1,0 +1,234 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
+	if err != nil {
+		return err
+	}
+	if !exists || actual != head {
+		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
+	}
+	if task.PRNumber > 0 {
+		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return err
+		}
+		return e.confirmPR(ctx, task, repo, pr, head)
+	}
+	return e.createPR(ctx, task, repo, head)
+}
+
+func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	if err := e.update(ctx, task, func(t *store.Task) { t.PendingEffect = "create_pr:" + head }); err != nil {
+		return err
+	}
+	pr, err := e.GitHub.CreatePR(ctx, repo, task.Branch, task.Title, buildPRBody(task))
+	if err != nil {
+		return err
+	}
+	return e.confirmPR(ctx, task, repo, pr, head)
+}
+
+func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
+		return fmt.Errorf("PR identity does not match the pushed candidate")
+	}
+	return e.update(ctx, task, func(t *store.Task) {
+		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
+		t.ApprovedSHA, t.ReviewedSHA, t.ReconcileReason = "", "", ""
+		t.State = store.Reviewing
+	})
+}
+
+func matchesTaskPR(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) bool {
+	return pr.Number > 0 && (task.PRNumber == 0 || task.PRNumber == pr.Number) && pr.URL != "" &&
+		pr.HeadSHA == head && head != "" && pr.HeadBranch == task.Branch && pr.BaseBranch == repo.BaseBranch
+}
+
+func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo config.Repo) error {
+	if task.ReconcileAction != "resume" && task.ReconcileAction != "resolve_unmerged" {
+		return fmt.Errorf("interrupted external operation requires explicit reconciliation")
+	}
+	kind, head, found := strings.Cut(task.PendingEffect, ":")
+	if !found || head == "" {
+		return fmt.Errorf("invalid durable operation identity")
+	}
+	switch kind {
+	case "push":
+		if task.State != store.Running {
+			return store.ErrConflict
+		}
+		return e.recoverPush(ctx, task, repo, head)
+	case "create_pr":
+		if task.State != store.Running {
+			return store.ErrConflict
+		}
+		pr, exists, err := e.GitHub.FindPR(ctx, repo, task.Branch)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return e.confirmPR(ctx, task, repo, pr, head)
+		}
+		if task.ReconcileAction != "resolve_unmerged" {
+			return fmt.Errorf("GitHub has no PR for the recorded branch; resolve the unmerged task to create it")
+		}
+		return e.afterPush(ctx, task, repo, head)
+	case "merge":
+		if task.State != store.Merging || task.ReviewedSHA != head {
+			return store.ErrConflict
+		}
+		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return err
+		}
+		if !matchesTaskPR(task, repo, pr, head) {
+			return fmt.Errorf("PR moved after the recorded merge operation")
+		}
+		if pr.State == "merged" {
+			return e.confirmMerge(ctx, task, pr)
+		}
+		if pr.State != "open" || task.ReconcileAction != "resolve_unmerged" {
+			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
+		}
+		return e.merge(ctx, task, repo)
+	default:
+		return fmt.Errorf("unknown durable GitHub operation")
+	}
+}
+
+func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	got, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
+	if err != nil {
+		return err
+	}
+	if exists && got == head {
+		return e.afterPush(ctx, task, repo, head)
+	}
+	if task.ReconcileAction != "resolve_unmerged" {
+		return fmt.Errorf("GitHub did not confirm the recorded push completed")
+	}
+	if exists {
+		// After a rejected or manually reopened review ReviewedSHA is cleared.
+		// The report still identifies the previous reviewed branch head.
+		prior := task.ReviewedSHA
+		if prior == "" && task.ReviewReport != "" {
+			if verdict, err := review.Parse(task.ReviewReport); err == nil {
+				prior = verdict.Baseline
+			}
+		}
+		if got != prior || task.PRNumber == 0 {
+			return fmt.Errorf("a different commit now occupies the recorded branch")
+		}
+	}
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return err
+	}
+	if ws.Branch != task.Branch {
+		return fmt.Errorf("local branch differs from the recorded operation")
+	}
+	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
+		return err
+	}
+	return e.afterPush(ctx, task, repo, head)
+}
+
+func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) error {
+	if task.ReviewedSHA == "" {
+		return fmt.Errorf("merge requires a passed review at the exact HEAD")
+	}
+	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+		return e.readyForApproval(ctx, task, nil)
+	}
+	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
+		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
+	}
+	interval, limit := e.CIPollInterval, e.CIWaitLimit
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	if limit <= 0 {
+		limit = 15 * time.Minute
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	parent, err := e.latestRun(ctx, task.ID, roleLead)
+	if err != nil {
+		return err
+	}
+	for {
+		var writer *runlog.Writer
+		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, func() error {
+			record := store.Run{TaskID: task.ID, Role: roleMerge, Label: "guarded merge", Backend: "github"}
+			if parent != nil {
+				record.ParentRunID = &parent.ID
+			}
+			var err error
+			writer, err = runlog.Open(waitCtx, e.Store, e.LogRoot, *task, record, "")
+			if err != nil {
+				return err
+			}
+			return e.update(waitCtx, task, func(t *store.Task) { t.PendingEffect = "merge:" + t.ReviewedSHA })
+		})
+		if writer != nil {
+			record := writer.Run
+			record.Summary = fmt.Sprintf("Merged PR #%d at %s", pr.Number, task.ReviewedSHA)
+			if err := finishRun(waitCtx, writer, record, err); err != nil {
+				return err
+			}
+		}
+		if err == nil {
+			return e.confirmMerge(ctx, task, pr)
+		}
+		if !errors.Is(err, merge.ErrChecksPending) {
+			if errors.Is(err, merge.ErrStaleReview) && task.PendingEffect == "" {
+				if updateErr := e.update(ctx, task, func(t *store.Task) {
+					t.ApprovedSHA, t.ReviewedSHA = "", ""
+					t.State = store.Reviewing
+				}); updateErr != nil {
+					return errors.Join(err, updateErr)
+				}
+				return nil
+			}
+			return err
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+	if pr.State != "merged" || pr.Number != task.PRNumber || pr.HeadSHA != task.ReviewedSHA ||
+		pr.HeadBranch != task.Branch {
+		return fmt.Errorf("GitHub did not confirm the reviewed PR was merged")
+	}
+	return e.update(ctx, task, func(t *store.Task) {
+		t.State = store.Merged
+		t.PRURL, t.PendingEffect, t.ReconcileAction = pr.URL, "", ""
+	})
+}
+
+func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task)) error {
+	return e.setAttention(ctx, task, store.ReadyToMerge, "ready_to_merge",
+		"审查已通过，请确认是否合并 "+task.PRURL+"。", update)
+}

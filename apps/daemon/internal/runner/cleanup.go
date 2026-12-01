@@ -1,0 +1,67 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+)
+
+// Cleanup removes only registered worktrees for a terminal issue, retaining Git history.
+func (w *Worktrees) Cleanup(ctx context.Context, repo config.Repo, number int) error {
+	owner, err := sanitize(repoOwner(repo), "owner")
+	if err != nil {
+		return err
+	}
+	name, err := sanitize(repoName(repo), "repo")
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("invalid issue number for worktree cleanup")
+	}
+	root, err := w.root()
+	if err != nil {
+		return err
+	}
+	cache := w.cacheDir(root, owner, name)
+	if _, err := os.Lstat(cache); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	lock, err := lockRepo(ctx, filepath.Join(filepath.Dir(cache), "cache.lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	url, err := w.git(ctx, &repo, cache, "config", "--get", "remote.origin.url")
+	if err != nil || url != w.cloneURL(repo) {
+		return errors.New("cannot clean a worktree with a different Git origin")
+	}
+	registered, err := w.git(ctx, &repo, cache, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	dir := worktreesDir(cache)
+	issue := fmt.Sprintf("issue-%d", number)
+	subtaskPrefix := issueNumber("clickvibe/"+issue) + "-sub-"
+	for _, line := range strings.Split(registered, "\x00") {
+		path, ok := strings.CutPrefix(line, "worktree ")
+		if !ok || filepath.Dir(path) != dir {
+			continue
+		}
+		base := filepath.Base(path)
+		if base != issue && !strings.HasPrefix(base, subtaskPrefix) {
+			continue
+		}
+		if _, err := w.git(ctx, &repo, cache, "worktree", "remove", "--force", path); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll((Workspace{Dir: filepath.Join(dir, issue)}).WorkerRoot())
+}

@@ -1,0 +1,244 @@
+package hitl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+const (
+	commentRef   = "github_comment"
+	markerPrefix = "<!-- clickvibe:attention "
+)
+
+// GHClient is the GitHub issue comment surface used by the poller.
+type GHClient interface {
+	Comments(context.Context, config.Repo, int) ([]github.Comment, error)
+	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+	Actor(context.Context, config.Repo) (string, error)
+}
+
+// Poller drives the issue comment channel when selected or previously notified.
+type Poller struct {
+	Store         *store.Store
+	GitHub        GHClient
+	Resolve       func(context.Context, string) (config.Repo, error)
+	APIEnabled    bool
+	BeforeResolve func(context.Context, *store.Tx, string) error
+}
+
+func (p *Poller) Name() string { return ChannelGitHubComment }
+
+func (p *Poller) Tick(ctx context.Context) error {
+	return settleResponses(ctx, p.Store, p, p.BeforeResolve)
+}
+
+func (p *Poller) PollResponses(ctx context.Context) ([]HumanResponse, error) {
+	attentions, err := p.Store.OpenAttentions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var responses []HumanResponse
+	var errs []error
+	for _, attention := range attentions {
+		response, err := p.pollAttention(ctx, attention)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("attention %d: %w", attention.ID, err))
+		} else if response != nil {
+			responses = append(responses, *response)
+		}
+	}
+	return responses, errors.Join(errs...)
+}
+
+func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (*HumanResponse, error) {
+	task, err := p.Store.Task(ctx, attention.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := p.Resolve(ctx, task.Repo)
+	if err != nil {
+		return nil, err
+	}
+	existingRef := attention.ExternalRefs[commentRef]
+	shouldNotify := repo.Enabled && p.selected(repo.FeedbackChannels) == p.Name()
+	if p.GitHub == nil || (!shouldNotify && existingRef == "") {
+		return nil, nil
+	}
+	bot, err := p.GitHub.Actor(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	if bot == "" {
+		return nil, errors.New("GitHub comment actor is not known")
+	}
+	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return nil, err
+	}
+	marker := attentionMarker(attention)
+	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
+	for i, comment := range comments {
+		id := strconv.FormatInt(comment.ID, 10)
+		if !strings.EqualFold(comment.Author, bot) || !hasMarkerLine(comment.Body, marker) ||
+			(existingRef != "" && existingRef != "attempted" && existingRef != id) {
+			continue
+		}
+		if existingRef != id {
+			if err := p.Store.AttentionRef(ctx, attention.ID, commentRef, id); err != nil {
+				return nil, err
+			}
+		}
+		return firstResponse(attention, repo, bot, marker, comments[i+1:]), nil
+	}
+	if !shouldNotify || existingRef != "" {
+		return nil, nil
+	}
+	return nil, p.Notify(ctx, attention, task)
+}
+
+func attentionMarker(attention store.Attention) string {
+	return fmt.Sprintf("%sid=%d rev=%d kind=%s -->", markerPrefix, attention.ID, attention.Revision, attention.Kind)
+}
+
+func (p *Poller) Notify(ctx context.Context, attention store.Attention, task store.Task) error {
+	repo, err := p.Resolve(ctx, task.Repo)
+	if err != nil {
+		return err
+	}
+	if !repo.Enabled || p.selected(repo.FeedbackChannels) != p.Name() {
+		return nil
+	}
+	return p.ask(ctx, attention, repo, task, attentionMarker(attention))
+}
+
+func (p *Poller) selected(channels []string) string {
+	for _, channel := range channels {
+		switch {
+		case channel == ChannelControlAPI && p.APIEnabled:
+			return ChannelControlAPI
+		case channel == ChannelGitHubComment && p.GitHub != nil:
+			return ChannelGitHubComment
+		}
+	}
+	return ""
+}
+
+func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config.Repo, task store.Task, marker string) error {
+	var claimed bool
+	if err := p.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.OpenAttention(attention.TaskID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.ID != attention.ID || current.Revision != attention.Revision || current.ExternalRefs[commentRef] != "" {
+			return nil
+		}
+		if current.ExternalRefs == nil {
+			current.ExternalRefs = map[string]string{}
+		}
+		current.ExternalRefs[commentRef] = "attempted"
+		raw, err := json.Marshal(current.ExternalRefs)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE attentions SET external_refs_json=? WHERE id=? AND status='open'", string(raw), attention.ID)
+		claimed = err == nil
+		return err
+	}); err != nil || !claimed {
+		return err
+	}
+
+	var instructions string
+	switch attention.Kind {
+	case KindNeedsInput:
+		instructions = "Reply here with your answer."
+	case KindReadyToMerge:
+		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
+	case KindReconcileRequired:
+		instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+	}
+	body := attention.Prompt
+	if task.PRURL != "" {
+		body += "\n\n" + task.PRURL
+	}
+	body += "\n\n" + instructions + "\n\n" + marker
+	comment, err := p.GitHub.PostComment(ctx, repo, task.IssueNumber, body)
+	if err != nil {
+		// The persisted attempt prevents a duplicate write. A later poll can
+		// still find the marker if GitHub accepted the comment before timing out.
+		return err
+	}
+	return p.Store.AttentionRef(ctx, attention.ID, commentRef, strconv.FormatInt(comment.ID, 10))
+}
+
+func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
+	for _, comment := range comments {
+		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
+			continue
+		}
+		text := strings.TrimSpace(strings.ReplaceAll(comment.Body, marker, ""))
+		if text == "" || strings.Contains(text, markerPrefix) {
+			continue
+		}
+		action := commandFor(attention.Kind, text)
+		if action != "" {
+			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
+				Revision: attention.Revision, Action: action, Text: text}
+		}
+	}
+	return nil
+}
+
+func authorized(author, bot string, responders []string) bool {
+	if author == "" || strings.EqualFold(author, bot) {
+		return false
+	}
+	for _, responder := range responders {
+		if strings.EqualFold(author, responder) {
+			return true
+		}
+	}
+	return false
+}
+
+func commandFor(kind, text string) string {
+	switch {
+	case kind == KindNeedsInput:
+		return "reply"
+	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):
+		return "approve_merge"
+	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
+		return "reply"
+	case kind == KindReconcileRequired && text == "/resume":
+		return "resume"
+	case kind == KindReconcileRequired && text == "/resolve-unmerged":
+		return "resolve_unmerged"
+	default:
+		return ""
+	}
+}
+
+func earlierComment(a, b github.Comment) bool {
+	if a.CreatedAt.Equal(b.CreatedAt) {
+		return a.ID < b.ID
+	}
+	return a.CreatedAt.Before(b.CreatedAt)
+}
+
+func hasMarkerLine(body, marker string) bool {
+	body = strings.TrimSpace(body)
+	lastLine := body[strings.LastIndex(body, "\n")+1:]
+	return strings.TrimSpace(lastLine) == marker
+}

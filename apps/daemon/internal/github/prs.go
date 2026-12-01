@@ -1,0 +1,255 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+)
+
+type prIdentity struct {
+	Number            int    `json:"number"`
+	URL               string `json:"url"`
+	State             string `json:"state"`
+	HeadRefName       string `json:"headRefName"`
+	HeadRefOid        string `json:"headRefOid"`
+	BaseRefName       string `json:"baseRefName"`
+	BaseRefOid        string `json:"baseRefOid"`
+	Mergeable         string `json:"mergeable"`
+	MergeStateStatus  string `json:"mergeStateStatus"`
+	IsDraft           bool   `json:"isDraft"`
+	IsCrossRepository bool   `json:"isCrossRepository"`
+}
+
+type prPayload struct {
+	prIdentity
+	Checks []merge.CheckEvidence `json:"statusCheckRollup"`
+}
+
+const prFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
+
+func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPayload, error) {
+	out, err := c.run(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
+	if err != nil {
+		return prPayload{}, fmt.Errorf("read PR #%d: %w", number, err)
+	}
+	var result prPayload
+	if err := json.Unmarshal(out, &result); err != nil {
+		return prPayload{}, fmt.Errorf("invalid PR evidence: %w", err)
+	}
+	if number <= 0 || result.Number != number || result.URL == "" || result.HeadRefOid == "" ||
+		result.HeadRefName == "" || result.BaseRefOid == "" || result.BaseRefName == "" {
+		return prPayload{}, fmt.Errorf("incomplete evidence for PR #%d", number)
+	}
+	return result, nil
+}
+
+func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	p, err := c.viewPR(ctx, repo, number)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	pr := p.toPR()
+	if p.IsCrossRepository {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+	}
+	if pr.State != "open" {
+		return pr, nil
+	}
+	if p.Mergeable == "CONFLICTING" || p.MergeStateStatus == "DIRTY" || p.IsDraft {
+		pr.Conflicting = true
+		return pr, nil
+	}
+	if p.Mergeable != "MERGEABLE" || p.MergeStateStatus == "UNKNOWN" {
+		pr.ChecksPending = true
+		return pr, nil
+	}
+
+	out, err := c.run(ctx, repo, "pr", "checks", strconv.Itoa(number), "--repo", repoSlug(repo),
+		"--required", "--json", "bucket,state")
+	var exit *commandError
+	noChecks := errors.As(err, &exit) && exit.noChecks
+	if err != nil && !noChecks {
+		return merge.PullRequest{}, fmt.Errorf("read required checks of PR #%d: %w", number, err)
+	}
+	latest, err := c.viewPR(ctx, repo, number)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	if p.prIdentity != latest.prIdentity {
+		if latest.IsCrossRepository {
+			return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+		}
+		pr = latest.toPR()
+		pr.ChecksPending = pr.State == "open"
+		pr.Conflicting = latest.IsDraft || latest.Mergeable == "CONFLICTING" || latest.MergeStateStatus == "DIRTY"
+		return pr, nil
+	}
+	pr = latest.toPR()
+	pr.ChecksGreen, pr.ChecksPending, err = checkGate(p.MergeStateStatus, out, noChecks, latest.Checks)
+	return pr, err
+}
+
+func (p prPayload) toPR() merge.PullRequest {
+	return merge.PullRequest{
+		Number: p.Number, URL: p.URL, State: strings.ToLower(p.State),
+		HeadBranch: p.HeadRefName, HeadSHA: p.HeadRefOid, BaseBranch: p.BaseRefName, BaseSHA: p.BaseRefOid,
+		Mergeable: p.Mergeable, MergeStatus: p.MergeStateStatus, IsDraft: p.IsDraft, Checks: p.Checks,
+	}
+}
+
+type checkPayload struct {
+	Bucket string `json:"bucket"`
+	State  string `json:"state"`
+}
+
+// "No required checks reported" can also mean expected contexts have not
+// reported yet. Only a CLEAN GitHub merge state proves an empty gate.
+func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, err error) {
+	var checks []checkPayload
+	if !noChecks {
+		if err := json.Unmarshal(out, &checks); err != nil || checks == nil {
+			return false, false, fmt.Errorf("invalid required-check evidence")
+		}
+	}
+	for _, check := range checks {
+		switch check.Bucket {
+		case "pass", "skipping":
+		case "pending":
+			pending = true
+		case "fail", "cancel":
+			return false, false, nil
+		default:
+			return false, false, fmt.Errorf("unknown required-check state")
+		}
+	}
+	if pending {
+		return false, true, nil
+	}
+	if mergeStatus == "CLEAN" || (len(checks) > 0 && mergeStatus == "HAS_HOOKS") {
+		return true, false, nil
+	}
+	if mergeStatus == "BLOCKED" || mergeStatus == "UNKNOWN" || mergeStatus == "BEHIND" {
+		return false, true, nil
+	}
+	if mergeStatus == "UNSTABLE" {
+		for _, check := range rollup {
+			if check.State == "PENDING" || check.State == "EXPECTED" {
+				return false, true, nil
+			}
+			switch check.Status {
+			case "QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED":
+				return false, true, nil
+			}
+		}
+	}
+	return false, false, nil
+}
+
+func (c *Client) MergePR(ctx context.Context, repo config.Repo, number int, expectedHead string) error {
+	if number <= 0 || expectedHead == "" {
+		return fmt.Errorf("merge requires a PR number and the reviewed HEAD")
+	}
+	// The synchronous REST endpoint pins the HEAD and returns the observed merge
+	// result. The CLI merge command can succeed after only adding a queue entry.
+	path := "repos/" + repoSlug(repo) + "/pulls/" + strconv.Itoa(number) + "/merge"
+	out, err := c.api(ctx, repo, path, "--method", "PUT", "-f", "sha="+expectedHead, "-f", "merge_method=merge")
+	if err != nil {
+		return err
+	}
+	var result struct {
+		SHA    string `json:"sha"`
+		Merged bool   `json:"merged"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil || !result.Merged || result.SHA == "" {
+		return fmt.Errorf("GitHub did not confirm a completed merge")
+	}
+	return nil
+}
+
+type restRef struct {
+	Ref  string `json:"ref"`
+	SHA  string `json:"sha"`
+	Repo struct {
+		FullName string `json:"full_name"`
+	} `json:"repo"`
+}
+
+type restPR struct {
+	Number  int     `json:"number"`
+	HTMLURL string  `json:"html_url"`
+	State   string  `json:"state"`
+	Head    restRef `json:"head"`
+	Base    restRef `json:"base"`
+}
+
+func (c *Client) CreatePR(ctx context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
+	out, err := c.api(ctx, repo, "repos/"+repoSlug(repo)+"/pulls", "--method", "POST",
+		"-f", "head="+head, "-f", "base="+repo.BaseBranch, "-f", "title="+title, "-f", "body="+body)
+	if err != nil {
+		return merge.PullRequest{}, fmt.Errorf("create PR: %w", err)
+	}
+	var p restPR
+	if err := json.Unmarshal(out, &p); err != nil || !matchesPR(p, repo, head) || p.State != "open" {
+		return merge.PullRequest{}, fmt.Errorf("GitHub did not confirm the new PR identity")
+	}
+	return merge.PullRequest{
+		Number: p.Number, URL: p.HTMLURL, State: p.State, HeadSHA: p.Head.SHA,
+		HeadBranch: p.Head.Ref, BaseSHA: p.Base.SHA, BaseBranch: p.Base.Ref,
+	}, nil
+}
+
+func matchesPR(p restPR, repo config.Repo, head string) bool {
+	return p.Number > 0 && p.HTMLURL != "" && p.Head.Ref == head && p.Head.SHA != "" && p.Base.Ref == repo.BaseBranch &&
+		strings.EqualFold(p.Head.Repo.FullName, repo.Repo) && strings.EqualFold(p.Base.Repo.FullName, repo.Repo)
+}
+
+func (c *Client) FindPR(ctx context.Context, repo config.Repo, head string) (merge.PullRequest, bool, error) {
+	owner, _, _ := strings.Cut(repo.Repo, "/")
+	rows, err := fetchPages[restPR](ctx, c, repo, "repos/"+repoSlug(repo)+"/pulls",
+		"state=all", "head="+owner+":"+head)
+	if err != nil {
+		return merge.PullRequest{}, false, err
+	}
+	var candidate int
+	for _, p := range rows {
+		if !matchesPR(p, repo, head) || candidate != 0 {
+			return merge.PullRequest{}, false, fmt.Errorf("GitHub branch has an ambiguous PR identity")
+		}
+		candidate = p.Number
+	}
+	if candidate == 0 {
+		return merge.PullRequest{}, false, nil
+	}
+	pr, err := c.GetPR(ctx, repo, candidate)
+	return pr, err == nil, err
+}
+
+func (c *Client) GetBranchSHA(ctx context.Context, repo config.Repo, branch string) (string, bool, error) {
+	path := "repos/" + repoSlug(repo) + "/git/ref/heads/" + url.PathEscape(branch)
+	var result struct {
+		Ref    string `json:"ref"`
+		Object struct {
+			SHA  string `json:"sha"`
+			Type string `json:"type"`
+		} `json:"object"`
+	}
+	err := c.fetchAPI(ctx, repo, path, &result)
+	var exit *commandError
+	if errors.As(err, &exit) && exit.notFound {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if result.Ref != "refs/heads/"+branch || result.Object.Type != "commit" || result.Object.SHA == "" {
+		return "", false, fmt.Errorf("GitHub did not confirm exact branch identity")
+	}
+	return result.Object.SHA, true, nil
+}

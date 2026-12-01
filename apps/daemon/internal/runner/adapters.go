@@ -1,0 +1,397 @@
+package runner
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+)
+
+func executable(backend string) string {
+	if backend == "acp" {
+		if bridge := os.Getenv("CLICKVIBE_ACP_BRIDGE"); bridge != "" {
+			return bridge
+		}
+	}
+	return backend
+}
+
+func buildArgv(backend string, req AgentRequest) ([]string, error) {
+	var args []string
+	model := req.Role.Model
+	if model == "default" {
+		model = ""
+	}
+	switch backend {
+	case "pi":
+		args = []string{"-p", "--mode", "json", "--no-extensions", "--no-mcp", "--no-skills"}
+		if req.ReadOnly {
+			args = append(args, "--tools", "read,grep,find,ls")
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+	case "claude":
+		args = []string{"-p", "--output-format", "stream-json", "--verbose"}
+		if req.Resume {
+			args = append(args, "--resume", req.SessionID)
+		} else {
+			args = append(args, "--session-id", req.SessionID)
+		}
+		if req.ReadOnly {
+			args = append(args, "--permission-mode", "plan", "--tools", "Read,Grep,Glob")
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+	case "codex":
+		sandbox := "workspace-write"
+		if req.ReadOnly {
+			sandbox = "read-only"
+		}
+		args = []string{"-s", sandbox, "-a", "never"}
+		if endpoint := req.Env["CLICKVIBE_WORKER_ENDPOINT"]; endpoint != "" {
+			root := req.Env["CLICKVIBE_WORKER_ROOT"]
+			if !filepath.IsAbs(root) || filepath.Dir(endpoint) != root {
+				return nil, fmt.Errorf("cv-worker endpoint must be inside the task worker root")
+			}
+			args = append(args, "--add-dir", root)
+		}
+		args = append(args, "exec")
+		if req.Resume {
+			args = append(args, "resume")
+		}
+		args = append(args, "--json")
+		if model != "" {
+			args = append(args, "-m", model)
+		}
+		args = append(args, "--")
+		if req.Resume {
+			args = append(args, req.SessionID)
+		}
+		args = append(args, "-")
+	case "acp":
+		// The CLI bridge takes the prompt from stdin and returns Pi-compatible
+		// events or ACP session/update messages on stdout.
+		args = []string{"--session", req.SessionID}
+		if req.ReadOnly {
+			args = append(args, "--read-only")
+		}
+		if req.Resume {
+			args = append(args, "--resume")
+		}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported agent backend %q", backend)
+	}
+	return append([]string{executable(backend)}, args...), nil
+}
+
+type parseState struct {
+	backend           string
+	sessionID         string
+	reportedSessionID string
+	expectedSessionID string
+	text              string
+	acpText           strings.Builder
+	usage             Usage
+	plain             strings.Builder
+	jsonOutput        bool
+	lastUpdate        time.Time
+}
+
+type content struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+	Name string `json:"name"`
+}
+
+type eventUsage struct {
+	Input       int `json:"input"`
+	Output      int `json:"output"`
+	InputTokens int `json:"input_tokens"`
+	OutTokens   int `json:"output_tokens"`
+}
+
+type cliEvent struct {
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	Subtype   string `json:"subtype"`
+	ThreadID  string `json:"thread_id"`
+	SessionID string `json:"session_id"`
+	ToolName  string `json:"toolName"`
+	Args      struct {
+		Path    string `json:"path"`
+		Command string `json:"command"`
+	} `json:"args"`
+	Result  string `json:"result"`
+	IsError bool   `json:"is_error"`
+	Method  string `json:"method"`
+	Item    struct {
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Command string `json:"command"`
+	} `json:"item"`
+	ContentBlock struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	} `json:"content_block"`
+	Usage   eventUsage `json:"usage"`
+	Message struct {
+		Role       string     `json:"role"`
+		StopReason string     `json:"stopReason"`
+		Content    []content  `json:"content"`
+		Usage      eventUsage `json:"usage"`
+	} `json:"message"`
+	Params struct {
+		Update struct {
+			SessionUpdate string  `json:"sessionUpdate"`
+			Content       content `json:"content"`
+			ToolCall      struct {
+				Kind  string `json:"kind"`
+				Title string `json:"title"`
+			} `json:"toolCall"`
+		} `json:"update"`
+	} `json:"params"`
+}
+
+// classify maps a native event to the normalized NDJSON trace type.
+func classify(backend string, ev cliEvent) string {
+	switch backend {
+	case "pi":
+		if strings.HasPrefix(ev.Type, "tool_execution") {
+			return piToolClass(ev.ToolName)
+		}
+	case "codex":
+		if strings.HasPrefix(ev.Type, "item.") {
+			switch ev.Item.Type {
+			case "command_execution":
+				return "bash"
+			case "file_change":
+				return "file_edit"
+			case "agent_message":
+				return "message"
+			}
+			return "turn"
+		}
+		if ev.Type == "turn.completed" {
+			return "result"
+		}
+	case "claude":
+		if ev.Type == "content_block_start" && ev.ContentBlock.Type == "tool_use" {
+			return claudeToolClass(ev.ContentBlock.Name)
+		}
+		if ev.Type == "assistant" {
+			for _, part := range ev.Message.Content {
+				if part.Type == "tool_use" {
+					return claudeToolClass(part.Name)
+				}
+			}
+		}
+		if ev.Type == "result" {
+			return "result"
+		}
+	}
+	if ev.Method == "session/update" {
+		switch ev.Params.Update.ToolCall.Kind {
+		case "read":
+			return "file_read"
+		case "edit":
+			return "file_edit"
+		case "execute":
+			return "bash"
+		}
+		return "turn"
+	}
+	switch {
+	case ev.Type == "message_end" || ev.Type == "assistant" || ev.Type == "message_update":
+		return "message"
+	case ev.Type == "result":
+		return "result"
+	}
+	return "turn"
+}
+
+func piToolClass(name string) string {
+	switch strings.ToLower(name) {
+	case "read", "grep", "find", "ls":
+		return "file_read"
+	case "edit", "write":
+		return "file_edit"
+	case "bash":
+		return "bash"
+	}
+	return "turn"
+}
+
+func claudeToolClass(name string) string {
+	switch strings.ToLower(name) {
+	case "read", "grep", "glob":
+		return "file_read"
+	case "edit", "write", "notebookedit":
+		return "file_edit"
+	case "bash":
+		return "bash"
+	}
+	return "turn"
+}
+
+func (s *parseState) ingest(original []byte, hooks Hooks) error {
+	line := bytes.TrimSpace(original)
+	if len(line) == 0 {
+		return nil
+	}
+	var ev cliEvent
+	if err := json.Unmarshal(line, &ev); err != nil {
+		if hooks.Trace != nil {
+			if err := hooks.Trace(runlog.Entry{Type: "turn", Detail: string(original)}); err != nil {
+				return err
+			}
+		}
+		if s.plain.Len()+len(line) < 65536 {
+			s.plain.Write(line)
+			s.plain.WriteByte('\n')
+		}
+		return nil
+	}
+	s.jsonOutput = true
+	consumeErr := s.consume(ev, hooks)
+	if hooks.Trace != nil {
+		kind := classify(s.backend, ev)
+		action := ev.Type
+		switch kind {
+		case "file_read", "file_edit":
+			if ev.Args.Path != "" {
+				action = kind + " " + ev.Args.Path
+			}
+		case "bash":
+			command := ev.Args.Command
+			if command == "" {
+				command = ev.Item.Command
+			}
+			if command != "" {
+				action = "bash " + command
+			}
+		}
+		if err := hooks.Trace(runlog.Entry{
+			Type: kind, Action: action, Detail: json.RawMessage(bytes.Clone(original)),
+			TokensIn: s.usage.In, TokensOut: s.usage.Out,
+		}); err != nil {
+			return err
+		}
+	}
+	if consumeErr != nil {
+		return consumeErr
+	}
+	return s.progress(ev, hooks)
+}
+
+func (s *parseState) consume(ev cliEvent, hooks Hooks) error {
+	switch {
+	case ev.Type == "thread.started" && s.backend == "codex":
+		return s.acceptSession(ev.ThreadID, hooks)
+	case ev.Type == "session" && s.backend == "pi":
+		return s.acceptSession(ev.ID, hooks)
+	case ev.Type == "system" && ev.Subtype == "init" && s.backend == "claude":
+		return s.acceptSession(ev.SessionID, hooks)
+	case ev.Type == "message_end" && ev.Message.Role == "assistant":
+		s.usage.In += ev.Message.Usage.Input
+		s.usage.Out += ev.Message.Usage.Output
+		switch ev.Message.StopReason {
+		case "error", "aborted":
+			return fmt.Errorf("agent stopped with an unsuccessful message")
+		}
+		for _, part := range ev.Message.Content {
+			if part.Type == "text" && part.Text != "" {
+				s.text = part.Text
+			}
+		}
+	case ev.Type == "assistant":
+		for _, part := range ev.Message.Content {
+			if part.Type == "text" && part.Text != "" {
+				s.text = part.Text
+			}
+		}
+	case ev.Type == "result":
+		s.usage = Usage{ev.Usage.InputTokens, ev.Usage.OutTokens}
+		if ev.IsError {
+			return fmt.Errorf("agent reported an unsuccessful result")
+		}
+		if ev.Result != "" {
+			s.text = ev.Result
+		}
+	case ev.Type == "item.completed" && ev.Item.Type == "agent_message":
+		s.text = ev.Item.Text
+	case ev.Type == "turn.completed":
+		s.usage.In += ev.Usage.InputTokens
+		s.usage.Out += ev.Usage.OutTokens
+	case ev.Type == "turn.failed" || ev.Type == "error":
+		return fmt.Errorf("agent execution failed")
+	case ev.Method == "session/update" && ev.Params.Update.SessionUpdate == "agent_message_chunk":
+		if s.acpText.Len()+len(ev.Params.Update.Content.Text) > maxLineBytes {
+			return fmt.Errorf("agent result exceeds size limit")
+		}
+		s.acpText.WriteString(ev.Params.Update.Content.Text)
+	}
+	return nil
+}
+
+func (s *parseState) acceptSession(id string, hooks Hooks) error {
+	if id == "" || id == s.reportedSessionID {
+		return nil
+	}
+	if s.reportedSessionID != "" || s.expectedSessionID != "" && s.expectedSessionID != id {
+		return fmt.Errorf("agent switched its session identity")
+	}
+	s.sessionID, s.reportedSessionID = id, id
+	if hooks.Session != nil {
+		return hooks.Session(id)
+	}
+	return nil
+}
+
+func (s *parseState) progress(ev cliEvent, hooks Hooks) error {
+	if hooks.Progress == nil || ev.Type == "" {
+		return nil
+	}
+	switch ev.Type {
+	case "message_update", "tool_execution_update":
+		if time.Since(s.lastUpdate) < 200*time.Millisecond {
+			return nil
+		}
+	}
+	s.lastUpdate = time.Now()
+	// Preserve lifecycle evidence without sending raw prompt, reasoning, shell
+	// output, or tool inputs across the public control interface. Full native
+	// payloads go exclusively to Hooks.Trace.
+	progress, err := json.Marshal(struct {
+		Type     string `json:"type"`
+		Tool     string `json:"tool,omitempty"`
+		ItemType string `json:"item_type,omitempty"`
+	}{ev.Type, ev.ToolName, ev.Item.Type})
+	if err != nil {
+		return err
+	}
+	return hooks.Progress(progress)
+}
+
+func (s *parseState) result() (Result, error) {
+	text := s.text
+	if text == "" && s.acpText.Len() > 0 {
+		text = s.acpText.String()
+	}
+	if text == "" && !s.jsonOutput {
+		text = strings.TrimSpace(s.plain.String())
+	}
+	if text == "" {
+		return Result{}, fmt.Errorf("agent did not return a final result")
+	}
+	return Result{Text: text, Usage: s.usage, SessionID: s.sessionID}, nil
+}
