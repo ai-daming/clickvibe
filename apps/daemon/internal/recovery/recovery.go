@@ -24,9 +24,7 @@ func Startup(ctx context.Context, db *store.Store) error {
 			live[run.TaskID] = run
 			continue
 		}
-		run.Status = "interrupted"
-		run.Summary = "Previous execution process is no longer running"
-		if err := db.FinishRun(ctx, run); err != nil {
+		if err := db.FinishRun(ctx, interrupted(run)); err != nil {
 			return err
 		}
 	}
@@ -43,7 +41,11 @@ func Startup(ctx context.Context, db *store.Store) error {
 				prompt = fmt.Sprintf("The daemon stopped during %s. Check the remote result before resolving this task.", task.PendingEffect)
 			}
 			if run, ok := live[task.ID]; ok {
-				prompt = fmt.Sprintf("Process %d from %s is still running. Wait for it to exit before resolving this task.", run.PID, run.Stage)
+				role := run.Role
+				if role == "" {
+					role = run.Stage
+				}
+				prompt = fmt.Sprintf("Process %d from %s is still running. Wait for it to exit before resolving this task.", run.PID, role)
 				if task.PendingEffect != "" {
 					prompt += fmt.Sprintf(" Verify the result of %s on GitHub.", task.PendingEffect)
 				}
@@ -66,8 +68,17 @@ func CheckTask(ctx context.Context, tx *store.Tx, taskID string) error {
 		if IsLive(ctx, run) {
 			return fmt.Errorf("%w: prior process %d is still alive", store.ErrConflict, run.PID)
 		}
+		if err := tx.FinishRun(interrupted(run)); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func interrupted(run store.Run) store.Run {
+	run.Status = "interrupted"
+	run.Summary = "Previous execution process is no longer running"
+	return run
 }
 
 func IsLive(ctx context.Context, run store.Run) bool {

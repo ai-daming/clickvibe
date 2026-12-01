@@ -180,11 +180,7 @@ func serve(cfg config.Config, db *store.Store) error {
 	}
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve, APIEnabled: cfg.ControlAPI.Enabled,
-		BeforeResolve: func(ctx context.Context, id string) error {
-			return db.Change(ctx, func(tx *store.Tx) error {
-				return recovery.CheckTask(ctx, tx, id)
-			})
-		},
+		BeforeResolve: recovery.CheckTask,
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
@@ -237,7 +233,15 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 			return updated, next, err
 		},
 		ApplyAction: func(ctx context.Context, tx *store.Tx, id, action string, payload []byte) (store.Task, error) {
-			if action == "resume" || action == "resolve_unmerged" {
+			checkProcess := action == "resume" || action == "resolve_unmerged"
+			if action == "cancel" {
+				current, err := tx.Task(id)
+				if err != nil {
+					return store.Task{}, err
+				}
+				checkProcess = current.State == store.Reconcile
+			}
+			if checkProcess {
 				if err := recovery.CheckTask(ctx, tx, id); err != nil {
 					return store.Task{}, err
 				}

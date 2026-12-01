@@ -147,6 +147,10 @@ func (s *Store) RecordRunProgress(ctx context.Context, run Run, action string, i
 }
 
 func (s *Store) FinishRun(ctx context.Context, run Run) error {
+	return s.Change(ctx, func(tx *Tx) error { return tx.FinishRun(run) })
+}
+
+func (tx *Tx) FinishRun(run Run) error {
 	if run.Status == "" || run.Status == "starting" || run.Status == "running" {
 		return fmt.Errorf("cannot finish run in state %q", run.Status)
 	}
@@ -157,29 +161,27 @@ func (s *Store) FinishRun(ctx context.Context, run Run) error {
 	if err != nil {
 		return err
 	}
-	return s.Change(ctx, func(tx *Tx) error {
-		now := ns(time.Now().UTC())
-		result, err := tx.Exec(`UPDATE task_runs SET status=?,
+	now := ns(time.Now().UTC())
+	result, err := tx.Exec(`UPDATE task_runs SET status=?,
 			session_id=COALESCE(NULLIF(?,''),session_id),tokens_in=MAX(tokens_in,?),
 			tokens_out=MAX(tokens_out,?),duration_ms=MAX(0,(?-started_at)/1000000),
 			result_summary=?,finished_at=?,changed_files_json=?
 			WHERE id=? AND task_id=? AND status IN ('starting','running')`,
-			run.Status, run.SessionID, run.TokensIn, run.TokensOut, now, run.Summary, now, changed, run.ID, run.TaskID)
-		if err != nil {
-			return err
-		}
-		if err := requireOne(result); err != nil {
-			return err
-		}
-		completed, err := tx.run(run.TaskID, run.ID)
-		if err != nil {
-			return err
-		}
-		if completed.LogPath != "" {
-			return tx.emitRun("run.finished", completed)
-		}
-		return nil
-	})
+		run.Status, run.SessionID, run.TokensIn, run.TokensOut, now, run.Summary, now, changed, run.ID, run.TaskID)
+	if err != nil {
+		return err
+	}
+	if err := requireOne(result); err != nil {
+		return err
+	}
+	completed, err := tx.run(run.TaskID, run.ID)
+	if err != nil {
+		return err
+	}
+	if completed.LogPath != "" {
+		return tx.emitRun("run.finished", completed)
+	}
+	return nil
 }
 
 func (tx *Tx) emitRun(event string, run Run) error {

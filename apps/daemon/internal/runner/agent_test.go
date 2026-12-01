@@ -171,6 +171,12 @@ func TestUnknownBackend(t *testing.T) {
 }
 
 func TestAvailableAndMarker(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if Available()["pi"] {
+		t.Fatal("pi should be unavailable on an empty PATH")
+	}
+	writeScript(t, dir, "pi", "#!/bin/sh\nexit 0\n")
 	if !Available()["pi"] {
 		t.Fatal("pi should be available")
 	}

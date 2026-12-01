@@ -292,6 +292,7 @@ paths:
       summary: 任务动作
       description: |
         手动批准（approve_merge）将排队 Merging 工作以等待下一个可用槽位。
+        对账中的任务可以在旧进程全部退出后取消（cancel）。
         带键重放成功时返回存储响应并附 Idempotent-Replay:true 头。
       operationId: postTaskAction
       parameters:
@@ -572,7 +573,7 @@ components:
 
     Task:
       type: object
-      required: [id, issue_key, repo, title, issue_number, state, depends_on, steering, review_rounds, revision, created_at, updated_at]
+      required: [id, issue_key, repo, title, issue_number, state, depends_on, steering, review_rounds, active_ms, revision, created_at, updated_at]
       properties:
         id: { type: string }
         issue_key: { type: string }
@@ -589,6 +590,9 @@ components:
         branch: { type: string }
         pr_url: { type: string }
         pr_number: { type: integer }
+        lead_session_id: { type: string }
+        active_ms: { type: integer, format: int64 }
+        budget_exceeded: { type: string }
         reviewed_sha: { type: string }
         reviewed_base_sha: { type: string }
         reconcile_reason: { type: string }

@@ -73,3 +73,18 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python -m unittest discover -s skills/issue-pr-pipeline/tests
+
+  apps-daemon:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/daemon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/daemon/go.mod
+          cache-dependency-path: apps/daemon/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-daemon

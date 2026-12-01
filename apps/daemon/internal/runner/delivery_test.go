@@ -25,6 +25,7 @@ type fakePRHost struct {
 	published  int
 	merged     int
 	loseMerge  bool
+	failChecks bool
 }
 
 func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
@@ -48,7 +49,7 @@ func (h *fakePRHost) FindPR(ctx context.Context, repo config.Repo, _ string) (me
 func (h *fakePRHost) CreatePR(ctx context.Context, repo config.Repo, head, _, _ string) (merge.PullRequest, error) {
 	h.published++
 	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = 17, head, repo.BaseBranch
-	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", true
+	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", !h.failChecks
 	return h.GetPR(ctx, repo, h.pr.Number)
 }
 
@@ -88,6 +89,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		setupRetry    bool
 		resumeLimit   bool
 		durationLimit bool
+		ciAction      string
 	}{
 		{name: "manual", mode: "manual"},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
@@ -99,6 +101,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "lead-resume-budget", mode: "auto-if-green", resumeLimit: true},
 		{name: "elapsed-time-budget", mode: "auto-if-green", durationLimit: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
+		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
+		{name: "failed-ci-can-be-cancelled", mode: "manual", ciAction: "cancel"},
 		{name: "reconcile-lost-merge-response", mode: "auto-if-green", lostMerge: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -130,7 +134,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			remote := &fakePRHost{pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "refs/heads/main")},
 				branchHead: func(branch string) string { return git(origin, "rev-parse", "refs/heads/"+branch) },
-				loseMerge:  scenario.lostMerge}
+				loseMerge:  scenario.lostMerge, failChecks: scenario.ciAction != ""}
 			db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
 			if err != nil {
 				t.Fatal(err)
@@ -206,6 +210,13 @@ func TestDeliveryLocalGit(t *testing.T) {
 							return Result{}, errors.New("interrupted Lead")
 						}
 						patch := "draft\n"
+						if scenario.ciAction == "reply" && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, "Fix the failing check") {
+								t.Fatal("CI repair instructions did not reach the original Lead")
+							}
+							patch = "CI repaired\n"
+							remote.pr.ChecksGreen = true
+						}
 						if reviews > 0 {
 							patch = "fixed\n"
 							if !strings.Contains(req.Prompt, "review verdict") {
@@ -229,7 +240,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 							t.Fatal("review must be an independent read-only session")
 						}
 						head := git(req.WorkDir, "rev-parse", "HEAD")
-						data, err := json.Marshal(map[string]any{"passed": reviews > 1 && !scenario.reviewCap && !scenario.resumeLimit, "baseline": head,
+						passed := (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap && !scenario.resumeLimit
+						data, err := json.Marshal(map[string]any{"passed": passed, "baseline": head,
 							"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict"})
 						return Result{Text: string(data)}, err
 					}
@@ -265,6 +277,37 @@ func TestDeliveryLocalGit(t *testing.T) {
 				return final
 			}
 			final := dispatch()
+			if scenario.ciAction != "" {
+				attention, err := db.OpenAttention(ctx, final.ID)
+				slots, slotsErr := db.ActiveCount(ctx)
+				if final.State != store.NeedsInput || final.ResumeState != store.Running || final.PRNumber == 0 ||
+					err != nil || !strings.Contains(attention.Prompt, "GitHub CI") || slotsErr != nil || slots != 0 || reviews != 0 {
+					t.Fatalf("failed CI did not pause before review: task=%+v, attention=%+v, slots=%d", final, attention, slots)
+				}
+				var resolved store.Task
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					var err error
+					resolved, err = hitl.Apply(ctx, tx, final.ID, scenario.ciAction, "control_api", []byte(`{"text":"Fix the failing check"}`))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.OpenAttention(ctx, final.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("CI attention remained open: %v", err)
+				}
+				if scenario.ciAction == "cancel" {
+					if resolved.State != store.Cancelled || remote.merged != 0 {
+						t.Fatalf("failed CI was not safely cancelled: %+v", resolved)
+					}
+					return
+				}
+				repaired := dispatch()
+				if repaired.State != store.ReadyToMerge || repaired.PRNumber != final.PRNumber || remote.published != 1 ||
+					reviews != 1 || leadCalls != 2 || git(origin, "show", repaired.Branch+":readme.txt") != "CI repaired" {
+					t.Fatalf("CI repair did not review the original PR: %+v", repaired)
+				}
+				return
+			}
 			if scenario.resumeLimit || scenario.durationLimit {
 				slots, err := db.ActiveCount(ctx)
 				if err != nil || slots != 0 || final.State != store.NeedsInput || final.BudgetExceeded == "" || remote.merged != 0 {

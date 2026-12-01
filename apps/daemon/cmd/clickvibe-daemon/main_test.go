@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -350,5 +351,89 @@ func TestDaemonRestartReconcilesPendingEffectAfterSIGKILL(t *testing.T) {
 	daemon.wait(t)
 	if daemon.err != nil {
 		t.Fatalf("restarted daemon did not exit gracefully: %v", daemon.err)
+	}
+}
+
+func TestDaemonCancelReconcileWaitsForPreviousProcess(t *testing.T) {
+	fixture := newSmokeConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), smokeTimeout)
+	defer cancel()
+	old := exec.CommandContext(ctx, "sleep", "30")
+	if err := old.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Process.Kill(); _ = old.Wait() })
+	marker, err := runner.ProcessMarker(ctx, old.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(fixture.database, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, smokeRepo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, smokeRepo, now, []store.Task{{
+		IssueKey: smokeRepo + "#2", Repo: smokeRepo, IssueNumber: 2, State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	task, found, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: smokeRepo, Limit: 1}})
+	if err != nil || !found {
+		t.Fatalf("claim fixture task: found=%t, err=%v", found, err)
+	}
+	prior, err := db.StartRun(ctx, store.Run{TaskID: task.ID, Role: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetProcess(ctx, prior.ID, old.Process.Pid, marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = startSmokeDaemon(t, fixture)
+	path := fixture.baseURL + "/api/v1/tasks/" + task.ID
+	requestCancel := func(want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, path+"/actions/cancel", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+smokeToken)
+		response, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("cancel status = %d, want %d", response.StatusCode, want)
+		}
+	}
+	requestCancel(http.StatusConflict)
+	if err := old.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = old.Wait()
+	requestCancel(http.StatusOK)
+	response, err := smokeGET(ctx, path, smokeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var detail struct {
+		store.Task
+		Runs      []store.Run      `json:"runs"`
+		Attention *store.Attention `json:"attention"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.State != store.Cancelled || detail.Attention != nil || len(detail.Runs) != 1 ||
+		detail.Runs[0].ID != prior.ID || detail.Runs[0].Status != "interrupted" {
+		t.Fatalf("cancel did not close the attention and finish the old run: %+v", detail)
 	}
 }

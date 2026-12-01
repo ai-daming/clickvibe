@@ -102,6 +102,15 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			attentionKind = KindNeedsInput
 		case store.ReadyToMerge:
 			attentionKind = KindReadyToMerge
+		case store.Reconcile:
+			runs, err := tx.ActiveRuns(id)
+			if err != nil {
+				return store.Task{}, err
+			}
+			if len(runs) != 0 {
+				return store.Task{}, fmt.Errorf("%w: prior runs have not been reconciled", store.ErrConflict)
+			}
+			attentionKind = KindReconcileRequired
 		case store.Queued, store.WaitingDeps:
 			if input.AttentionID != nil || input.Revision != nil {
 				return store.Task{}, store.ErrConflict

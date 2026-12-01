@@ -32,7 +32,7 @@ type Poller struct {
 	GitHub        GHClient
 	Resolve       func(context.Context, string) (config.Repo, error)
 	APIEnabled    bool
-	BeforeResolve func(context.Context, string) error
+	BeforeResolve func(context.Context, *store.Tx, string) error
 }
 
 func (p *Poller) Name() string { return ChannelGitHubComment }
