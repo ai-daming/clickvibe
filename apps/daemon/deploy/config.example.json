@@ -1,0 +1,52 @@
+{
+  "node_id": "daming-ubuntu",
+  "database": "/var/lib/clickvibe/state.sqlite",
+  "work_root": "/var/lib/clickvibe/worktrees",
+  "skills_dir": "/opt/clickvibe/skills",
+  "workers": 3,
+  "poll_interval_seconds": 60,
+  "control_api": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 7857,
+    "token_env": "CLICKVIBE_DAEMON_TOKEN",
+    "event_retention": 10000
+  },
+  "defaults": {
+    "gh_config_dir": "/etc/clickvibe/gh-default",
+    "base_branch": "main",
+    "merge_policy": "manual",
+    "max_concurrency_per_repo": 2,
+    "max_review_rounds": 3,
+    "admission": {
+      "mode": "all_open",
+      "ignore_labels": ["clickvibe:ignore", "draft", "wontfix", "question"],
+      "ignore_title_prefixes": ["[WIP]", "[Draft]"],
+      "ignore_body_marker": "<!-- clickvibe:ignore -->"
+    },
+    "feedback_channels": ["control_api", "github_comment"],
+    "authorized_responders": ["ai-daming"],
+    "roles": {
+      "orchestrator": { "backend": "codex", "model": "default" },
+      "worker": { "backend": "pi", "model": "default" },
+      "reviewer": { "backend": "codex", "model": "default" }
+    }
+  },
+  "repos": [
+    {
+      "repo": "ai-daming/clickvibe",
+      "base_branch": "v2",
+      "merge_policy": "manual"
+    },
+    {
+      "repo": "ai-daming/side-project",
+      "merge_policy": "auto-if-green",
+      "max_concurrency_per_repo": 1
+    },
+    {
+      "repo": "company-org/private-app",
+      "gh_config_dir": "/etc/clickvibe/gh-company",
+      "enabled": true
+    }
+  ]
+}

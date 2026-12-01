@@ -1,0 +1,470 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+)
+
+// ErrNoChanges is returned by Commit when the workspace has no changes
+// relative to its original base.
+var ErrNoChanges = errors.New("runner: no changes relative to base")
+
+var (
+	safeNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	subtaskRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+// Worktrees manages per-repo bare caches and isolated task worktrees.
+type Worktrees struct {
+	// Root is the work root; caches live at <Root>/<owner>__<name>/repo.git.
+	Root string
+	// Env supplies per-repo environment (e.g. GH_CONFIG_DIR) for git/gh runs.
+	Env func(config.Repo) []string
+
+	// resolveURL is an unexported test hook overriding the clone URL.
+	resolveURL func(config.Repo) string
+}
+
+// Workspace identifies one task worktree.
+type Workspace struct {
+	Dir     string
+	Branch  string // empty for detached subtask worktrees
+	BaseSHA string // merge base against the repo default branch
+}
+
+func repoOwner(r config.Repo) string {
+	owner, _, _ := strings.Cut(r.Repo, "/")
+	return strings.ToLower(owner)
+}
+func repoName(r config.Repo) string {
+	_, name, _ := strings.Cut(r.Repo, "/")
+	return strings.ToLower(name)
+}
+
+func repoKey(owner, name string) string { return owner + "__" + name }
+
+func sanitize(s, what string) (string, error) {
+	if !safeNameRe.MatchString(s) || s == "." || s == ".." || strings.ContainsAny(s, "/\\") {
+		return "", fmt.Errorf("runner: invalid %s %q", what, s)
+	}
+	return s, nil
+}
+
+func (w *Worktrees) root() (string, error) {
+	if w.Root == "" {
+		return "", errors.New("runner: Worktrees.Root is empty")
+	}
+	root, err := filepath.Abs(w.Root)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("runner: create work root: %w", err)
+	}
+	return filepath.EvalSymlinks(root)
+}
+
+func (w *Worktrees) cloneURL(repo config.Repo) string {
+	if w.resolveURL != nil {
+		return w.resolveURL(repo)
+	}
+	return fmt.Sprintf("https://github.com/%s/%s.git", repoOwner(repo), repoName(repo))
+}
+
+func (w *Worktrees) cacheDir(root, owner, name string) string {
+	return filepath.Join(root, repoKey(owner, name), "repo.git")
+}
+
+func worktreesDir(cache string) string { return filepath.Join(filepath.Dir(cache), "worktrees") }
+
+// operationEnv strips ambient GH_*/GITHUB_* variables and appends the
+// per-repo supplied env, so only the configured GH_CONFIG_DIR is exposed.
+func (w *Worktrees) operationEnv(repo *config.Repo) []string {
+	base := os.Environ()
+	if w.Env != nil && repo != nil {
+		base = w.Env(*repo)
+	}
+	env := make([]string, 0, len(base)+3)
+	for _, kv := range base {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(key, "GIT_CONFIG_") || strings.HasPrefix(key, "GIT_TRACE") {
+			continue
+		}
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
+}
+
+type gitResult struct {
+	stdout string
+	stderr string
+	code   int
+}
+
+func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, args ...string) (gitResult, error) {
+	var buf stdBuf
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
+		"-c", "credential.https://github.com.helper=!gh auth git-credential"}
+	cmd := exec.CommandContext(ctx, "git", append(prefix, args...)...)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Dir = dir
+	cmd.Env = w.operationEnv(repo)
+	cmd.Stdout = &buf.out
+	cmd.Stderr = &buf.err
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return gitResult{}, ctx.Err()
+	}
+	res := gitResult{stdout: strings.TrimSpace(buf.out.String()), stderr: strings.TrimSpace(buf.err.String())}
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			res.code = ee.ExitCode()
+			return res, nil
+		}
+		return res, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return res, nil
+}
+
+func (w *Worktrees) git(ctx context.Context, repo *config.Repo, dir string, args ...string) (string, error) {
+	res, err := w.gitRun(ctx, repo, dir, args...)
+	if err != nil {
+		return "", err
+	}
+	if res.code != 0 {
+		return "", fmt.Errorf("git %s: exit %d", strings.Join(args, " "), res.code)
+	}
+	return res.stdout, nil
+}
+
+type stdBuf struct {
+	out, err bytes.Buffer
+}
+
+// lockRepo serializes cache init/fetch per repo across goroutines and processes.
+func lockRepo(ctx context.Context, lockPath string) (*os.File, error) {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("runner: open repo lock: %w", err)
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
+			_ = f.Close()
+			return nil, fmt.Errorf("runner: flock repo lock: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (w *Worktrees) ensureCache(ctx context.Context, repo *config.Repo, cache, url string) error {
+	if _, err := os.Stat(filepath.Join(cache, "HEAD")); err == nil {
+		got, err := w.git(ctx, repo, cache, "config", "--get", "remote.origin.url")
+		if err != nil {
+			return err
+		}
+		if got != url {
+			// Fail closed on owner__repo delimiter collisions.
+			return fmt.Errorf("runner: cache origin mismatch (%s)", filepath.Base(filepath.Dir(cache)))
+		}
+		return nil
+	}
+	if _, err := os.Lstat(cache); !os.IsNotExist(err) {
+		return fmt.Errorf("runner: existing cache is not a Git repository")
+	}
+	parent := filepath.Dir(cache)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return fmt.Errorf("runner: create cache parent: %w", err)
+	}
+	tmp, err := os.MkdirTemp(parent, "clone-")
+	if err != nil {
+		return fmt.Errorf("runner: mktemp clone dir: %w", err)
+	}
+	defer os.RemoveAll(tmp)
+
+	if _, err := w.git(ctx, repo, tmp, "init", "--bare"); err != nil {
+		return err
+	}
+	if _, err := w.git(ctx, repo, tmp, "remote", "add", "origin", url); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, cache); err != nil {
+		return fmt.Errorf("runner: finalize cache: %w", err)
+	}
+	return nil
+}
+
+func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref string) bool {
+	_, err := w.git(ctx, repo, dir, "rev-parse", "--verify", "--quiet", ref)
+	return err == nil
+}
+
+// Prepare ensures the bare cache, fetches, and materializes the isolated
+// worktree and task branch for the given issue.
+func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (Workspace, error) {
+	owner, err := sanitize(repoOwner(repo), "owner")
+	if err != nil {
+		return Workspace{}, err
+	}
+	name, err := sanitize(repoName(repo), "repo")
+	if err != nil {
+		return Workspace{}, err
+	}
+	if number <= 0 {
+		return Workspace{}, fmt.Errorf("runner: invalid issue number %d", number)
+	}
+	root, err := w.root()
+	if err != nil {
+		return Workspace{}, err
+	}
+	cache := w.cacheDir(root, owner, name)
+	lockPath := filepath.Join(root, repoKey(owner, name), "cache.lock")
+	rp := repo
+
+	if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
+		return Workspace{}, err
+	}
+	gate, err := lockRepo(ctx, lockPath)
+	if err != nil {
+		return Workspace{}, err
+	}
+	defer gate.Close()
+
+	url := w.cloneURL(repo)
+	if url == "" {
+		return Workspace{}, errors.New("runner: repo has no clone URL")
+	}
+	if err := w.ensureCache(ctx, &rp, cache, url); err != nil {
+		return Workspace{}, err
+	}
+	baseRef := "refs/heads/" + repo.BaseBranch
+	if _, err := w.git(ctx, &rp, cache, "check-ref-format", baseRef); err != nil {
+		return Workspace{}, fmt.Errorf("runner: invalid base branch")
+	}
+	tracking := "refs/remotes/origin/" + repo.BaseBranch
+	if _, err := w.git(ctx, &rp, cache, "fetch", "--no-tags", "origin", "+"+baseRef+":"+tracking); err != nil {
+		return Workspace{}, fmt.Errorf("runner: fetch base branch: %w", err)
+	}
+
+	branch := fmt.Sprintf("clickvibe/issue-%d", number)
+	wtDir := filepath.Join(worktreesDir(cache), fmt.Sprintf("issue-%d", number))
+
+	defaultSHA, err := w.git(ctx, &rp, cache, "rev-parse", "--verify", tracking+"^{commit}")
+	if err != nil {
+		return Workspace{}, fmt.Errorf("runner: resolve default branch: %w", err)
+	}
+
+	if _, err := os.Stat(wtDir); err == nil {
+		// Existing retained worktree: validate identity, never reset.
+		got, err := w.git(ctx, &rp, wtDir, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			return Workspace{}, fmt.Errorf("runner: inspect worktree: %w", err)
+		}
+		if got != branch {
+			return Workspace{}, fmt.Errorf("runner: worktree branch identity mismatch: %q != %q", got, branch)
+		}
+		common, err := w.git(ctx, &rp, wtDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil || filepath.Clean(common) != filepath.Clean(cache) {
+			return Workspace{}, fmt.Errorf("runner: worktree does not belong to cache %s", cache)
+		}
+	} else {
+		if err := os.MkdirAll(worktreesDir(cache), 0o755); err != nil {
+			return Workspace{}, err
+		}
+		if refExists(ctx, w, &rp, cache, "refs/heads/"+branch) {
+			// Retained branch: reuse, do not reset.
+			if _, err := w.git(ctx, &rp, cache, "worktree", "add", wtDir, branch); err != nil {
+				return Workspace{}, fmt.Errorf("runner: attach worktree to existing branch: %w", err)
+			}
+		} else {
+			if _, err := w.git(ctx, &rp, cache, "worktree", "add", "-b", branch, wtDir, defaultSHA); err != nil {
+				return Workspace{}, fmt.Errorf("runner: create worktree: %w", err)
+			}
+		}
+	}
+
+	base, err := w.git(ctx, &rp, wtDir, "merge-base", "HEAD", defaultSHA)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("runner: compute merge base: %w", err)
+	}
+	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
+}
+
+func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws Workspace) error {
+	if ws.Dir == "" {
+		return errors.New("runner: workspace dir is empty")
+	}
+	if repo != nil {
+		owner, err := sanitize(repoOwner(*repo), "owner")
+		if err != nil {
+			return err
+		}
+		name, err := sanitize(repoName(*repo), "repo")
+		if err != nil {
+			return err
+		}
+		root, err := w.root()
+		if err != nil {
+			return err
+		}
+		if !within(worktreesDir(w.cacheDir(root, owner, name)), ws.Dir) {
+			return fmt.Errorf("runner: workspace dir %s outside managed worktrees", ws.Dir)
+		}
+	}
+	if _, err := w.git(ctx, repo, ws.Dir, "rev-parse", "--git-dir"); err != nil {
+		return fmt.Errorf("runner: not a git worktree: %w", err)
+	}
+	{
+		expected := ws.Branch
+		if expected == "" {
+			expected = "HEAD"
+		}
+		got, err := w.git(ctx, repo, ws.Dir, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			return err
+		}
+		if got != expected {
+			return fmt.Errorf("runner: branch identity mismatch: %q != %q", got, expected)
+		}
+	}
+	if ws.BaseSHA != "" {
+		if !refExists(ctx, w, repo, ws.Dir, ws.BaseSHA+"^{commit}") {
+			return fmt.Errorf("runner: invalid base SHA %s", ws.BaseSHA)
+		}
+	}
+	return nil
+}
+
+func within(root, p string) bool {
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(p))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "."
+}
+
+// Head returns the current HEAD SHA of the workspace.
+func (w *Worktrees) Head(ctx context.Context, ws Workspace) (string, error) {
+	if ws.Dir == "" {
+		return "", errors.New("runner: workspace dir is empty")
+	}
+	out, err := w.git(ctx, nil, ws.Dir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+// Diff returns the full diff of the workspace against its merge base.
+func (w *Worktrees) Diff(ctx context.Context, ws Workspace) (string, error) {
+	if ws.BaseSHA == "" {
+		return "", errors.New("runner: workspace has no base SHA")
+	}
+	return w.git(ctx, nil, ws.Dir, "diff", "--no-ext-diff", "--full-index", ws.BaseSHA+"...HEAD", "--")
+}
+
+// Push performs a safe (never forced) push of the task branch and returns
+// the exact HEAD SHA after success.
+func (w *Worktrees) Push(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	if ws.Branch == "" {
+		return "", errors.New("runner: cannot push detached workspace")
+	}
+	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
+		return "", err
+	}
+	head, err := w.Head(ctx, ws)
+	if err != nil {
+		return "", err
+	}
+	if err := w.PushSHA(ctx, repo, ws, head); err != nil {
+		return "", err
+	}
+	return head, nil
+}
+
+// PushSHA uses the exact SHA journaled by the caller, even if the local HEAD
+// changes between recording the intention and starting git.
+func (w *Worktrees) PushSHA(ctx context.Context, repo config.Repo, ws Workspace, expected string) error {
+	if ws.Branch == "" || expected == "" {
+		return errors.New("runner: push requires a branch and bound HEAD")
+	}
+	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
+		return err
+	}
+	head, err := w.Head(ctx, ws)
+	if err != nil {
+		return err
+	}
+	if head != expected {
+		return errors.New("runner: local HEAD moved before push")
+	}
+	_, err = w.git(ctx, &repo, ws.Dir, "push", w.cloneURL(repo), expected+":refs/heads/"+ws.Branch)
+	return err
+}
+
+func issueNumber(branch string) string {
+	return strings.TrimPrefix(branch, "clickvibe/issue-")
+}
+
+// Commit stages all workspace changes on the dedicated branch and returns
+// the resulting HEAD SHA. A clean workspace whose HEAD already diverged from
+// base reuses the existing commit. ErrNoChanges is returned when the
+// original base is unchanged.
+func (w *Worktrees) Commit(ctx context.Context, ws Workspace) (string, error) {
+	if err := w.validateWorkspace(ctx, nil, ws); err != nil {
+		return "", err
+	}
+	if _, err := w.git(ctx, nil, ws.Dir, "add", "-A", "--", "."); err != nil {
+		return "", fmt.Errorf("runner: stage changes: %w", err)
+	}
+	staged, err := w.gitRun(ctx, nil, ws.Dir, "diff", "--cached", "--quiet", "--")
+	if err != nil {
+		return "", err
+	}
+	if staged.code > 1 {
+		return "", fmt.Errorf("runner: git diff --cached exited with status %d", staged.code)
+	}
+	if staged.code == 1 {
+		if _, err := w.git(ctx, nil, ws.Dir, identityArgs("commit", "--no-gpg-sign", "-m", "clickvibe: deliver issue")...); err != nil {
+			return "", fmt.Errorf("runner: commit: %w", err)
+		}
+	}
+	head, err := w.Head(ctx, ws)
+	if err != nil {
+		return "", err
+	}
+	if head == ws.BaseSHA {
+		return "", ErrNoChanges
+	}
+	return head, nil
+}
+
+func identityArgs(args ...string) []string {
+	return append([]string{"-c", "user.name=clickvibe", "-c", "user.email=clickvibe@localhost"}, args...)
+}

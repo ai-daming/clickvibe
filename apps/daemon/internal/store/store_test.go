@@ -1,0 +1,188 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func openTestStore(t *testing.T, retention int) *Store {
+	t.Helper()
+	db, err := Open(filepath.Join(t.TempDir(), "daemon.sqlite"), retention)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
+
+func seedTasks(t *testing.T, db *Store, repo, firstState string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	tasks := []Task{
+		{IssueKey: repo + "#2", Repo: repo, Title: "newer", IssueNumber: 2, State: Queued, CreatedAt: now.Add(time.Second)},
+		{IssueKey: repo + "#1", Repo: repo, Title: "older", IssueNumber: 1, State: firstState, CreatedAt: now},
+	}
+	if err := db.CommitDiscovery(ctx, repo, now.Add(time.Second), tasks, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstanceLockAcrossProcesses(t *testing.T) {
+	const pathEnv = "CLICKVIBE_TEST_LOCK_PATH"
+	if path := os.Getenv(pathEnv); path != "" {
+		db, err := Open(path, 10)
+		if db != nil {
+			_ = db.Close()
+		}
+		if !errors.Is(err, ErrLocked) {
+			t.Fatalf("second process: got %v, want exclusive-lock rejection", err)
+		}
+		return
+	}
+	path := filepath.Join(t.TempDir(), "daemon.sqlite")
+	db, err := Open(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInstanceLockAcrossProcesses$")
+	child.Env = append(os.Environ(), pathEnv+"="+path)
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("second instance did not reject the lock: %v\n%s", err, out)
+	}
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("open read-only diagnostics while writer holds the lock: %v", err)
+	}
+	defer reader.Close()
+	if _, _, err := reader.Tasks(ctx, Filter{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenRefusesExistingUnversionedDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing.sqlite")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.Exec("CREATE TABLE tasks(legacy_state TEXT); INSERT INTO tasks VALUES ('running')"); err != nil {
+		t.Fatal(err)
+	}
+	if db, err := Open(path, 10); err == nil {
+		_ = db.Close()
+		t.Fatal("Go Daemon accepted the previous application's SQLite schema")
+	}
+	var value, journal string
+	var version int
+	if err := legacy.QueryRow("SELECT legacy_state FROM tasks").Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if value != "running" || version != 0 || journal != "delete" {
+		t.Fatalf("legacy storage changed: row=%q version=%d journal=%q", value, version, journal)
+	}
+}
+
+func TestClaimsRespectRepoFairnessAndWaitingTasks(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := context.Background()
+	seedTasks(t, db, "test/large", Queued)
+	seedTasks(t, db, "test/small", Queued)
+	seedTasks(t, db, "test/dependent", WaitingDeps)
+	limits := []RepoLimit{{"test/large", 2}, {"test/small", 1}, {"test/dependent", 1}}
+	for _, expected := range []string{"test/large#1", "test/small#1", "test/dependent#2"} {
+		task, ok, err := db.Claim(ctx, 3, limits)
+		if err != nil || !ok || task.IssueKey != expected || task.State != Evaluating {
+			t.Fatalf("claim %s: got %+v, claimed=%t, err=%v", expected, task, ok, err)
+		}
+	}
+	if _, ok, err := db.Claim(ctx, 3, limits); err != nil || ok {
+		t.Fatalf("saturated claim: claimed=%t err=%v", ok, err)
+	}
+	running, _, err := db.Tasks(ctx, Filter{Repo: "test/small", State: Evaluating})
+	if err != nil || len(running) != 1 {
+		t.Fatalf("find running task: %v, %v", running, err)
+	}
+	if err := db.SetAttention(ctx, running[0].ID, Evaluating, NeedsInput, NeedsInput, "Which option?"); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := db.Claim(ctx, 3, limits)
+	if err != nil || !ok || task.IssueKey != "test/small#2" {
+		t.Fatalf("returned human wait slot was not reclaimed: %+v, %t, %v", task, ok, err)
+	}
+}
+
+func TestConcurrentClaimsAndDiscoveryDeduplicate(t *testing.T) {
+	db := openTestStore(t, 50)
+	seedTasks(t, db, "test/one", Queued)
+	seedTasks(t, db, "TEST/ONE", Queued)
+	var group sync.WaitGroup
+	ctx := context.Background()
+	claims := make(chan Task, 8)
+	for range 8 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			task, ok, err := db.Claim(ctx, 3, []RepoLimit{{"test/one", 1}})
+			if err != nil {
+				t.Errorf("claim: %v", err)
+			}
+			if ok {
+				claims <- task
+			}
+		}()
+	}
+	group.Wait()
+	if len(claims) != 1 {
+		t.Fatalf("number of concurrent claims = %d, want 1", len(claims))
+	}
+	if task := <-claims; task.IssueKey != "test/one#1" {
+		t.Fatalf("claimed %s before FIFO head", task.IssueKey)
+	}
+	tasks, _, err := db.Tasks(ctx, Filter{})
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("case-variant scan created duplicate tasks: count=%d err=%v", len(tasks), err)
+	}
+}
+
+func TestEventWindowResyncAndMonotonicity(t *testing.T) {
+	db := openTestStore(t, 2)
+	ctx := context.Background()
+	for i := range 3 {
+		if err := db.AppendEvent(ctx, "wave.progress", "", map[string]string{"step": fmt.Sprint(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, latest, resync, err := db.Events(ctx, 0); err != nil || !resync || latest != 3 {
+		t.Fatalf("expired cursor: latest=%d resync=%t err=%v", latest, resync, err)
+	}
+	events, latest, resync, err := db.Events(ctx, 1)
+	if err != nil || resync || latest != 3 || len(events) != 2 || events[0].ID != 2 || events[1].ID != 3 {
+		t.Fatalf("retained events: %+v latest=%d resync=%t err=%v", events, latest, resync, err)
+	}
+}

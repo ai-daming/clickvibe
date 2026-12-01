@@ -1,0 +1,394 @@
+package discovery
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// OverlapWindow is the clock-skew protection window applied to the discovery
+// cursor on every scan (spec §4.1).
+const OverlapWindow = 10 * time.Minute
+
+// Issue is a normalized issue (or PR marker) as returned by a Source.
+type Issue struct {
+	Repo          string
+	Number        int
+	Title         string
+	Body          string
+	State         string
+	Labels        []string
+	CreatedAt     time.Time
+	IsPullRequest bool
+	// Dependencies are GitHub-native (sub-issue / tracked) dependencies
+	// supplied by the Source in normalized "owner/repo#number" form.
+	Dependencies []string
+}
+
+// Source abstracts GitHub access so it can be mocked in tests.
+// The config.Repo value is the identity for all GitHub calls; the adapter
+// behind the interface routes credentials / policy by that identity.
+type Source interface {
+	ListIssues(ctx context.Context, repo config.Repo, createdSince time.Time) ([]Issue, error)
+	GetIssue(ctx context.Context, repo config.Repo, issueKey string) (Issue, error)
+}
+
+// Repository is the persistence side of discovery.
+type Repository interface {
+	// GetOrStartCursor returns the per-repo discovery cursor, initializing it
+	// (started_at = now, cursor = now) on first sight of the repo.
+	GetOrStartCursor(ctx context.Context, repo string, now time.Time) (store.Cursor, error)
+	// GetDeferred returns the currently persisted deferred (opted-out) issue
+	// keys for a repo.
+	GetDeferred(ctx context.Context, repo string) ([]string, error)
+	// CommitDiscovery transactionally upserts the admitted tasks
+	// idempotently (existing tasks keep their state), stores the complete
+	// current set of deferred issue keys and advances the cursor.
+	CommitDiscovery(ctx context.Context, repo string, cursor time.Time, tasks []store.Task, deferred []string) error
+	// WaitingTasks returns tasks currently in waiting_deps for a repo.
+	WaitingTasks(ctx context.Context, repo string) ([]store.Task, error)
+	// Unblock promotes a single waiting_deps task (by task ID) to queued. It
+	// reports whether the task was promoted.
+	Unblock(ctx context.Context, id string) (bool, error)
+}
+
+// Scanner performs one discovery pass for one repo.
+type Scanner struct {
+	Source Source
+	Store  Repository
+	Now    func() time.Time
+}
+
+// State literals used for tasks produced by discovery.
+const (
+	StateWaitingDeps = store.WaitingDeps
+	StateQueued      = store.Queued
+)
+
+var (
+	depLineRe = regexp.MustCompile(`(?im)^[ \t]*(?:[-*][ \t]+)?depends-on:[ \t]*([^\r\n]*)\r?$`)
+	// depRefRe matches "#N" (same repo) or "owner/repo#N" (cross repo). The
+	// number part is validated with strconv (positive) rather than arithmetic.
+	depRefRe     = regexp.MustCompile(`^(?:([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*))?#([0-9]+)$`)
+	depRefsSplit = regexp.MustCompile(`[,\s]+`)
+)
+
+// issueKey normalizes an issue identity to "owner/repo#number". The repo part
+// is lower-cased for case-insensitive dedup (spec §3.1 ①).
+func issueKey(repo string, number int) string {
+	return fmt.Sprintf("%s#%d", strings.ToLower(repo), number)
+}
+
+// splitKey decomposes a canonical issue key into its repo and number parts.
+func splitKey(key string) (string, int, bool) {
+	idx := strings.LastIndexByte(key, '#')
+	if idx < 0 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(key[idx+1:])
+	if err != nil || n <= 0 {
+		return "", 0, false
+	}
+	return key[:idx], n, true
+}
+
+// normalizeRef converts a raw Depends-on reference ("#12" or "owner/repo#12")
+// into a normalized issue key relative to the given repo.
+func normalizeRef(repo, ref string) (string, bool) {
+	ref = strings.TrimSpace(ref)
+	m := depRefRe.FindStringSubmatch(ref)
+	if m == nil {
+		return "", false
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	r := strings.ToLower(repo)
+	if m[1] != "" {
+		r = strings.ToLower(m[1])
+	}
+	return issueKey(r, n), true
+}
+
+// ParseDependencies extracts Depends-on references from an issue body,
+// merges the GitHub-native dependencies supplied by the Source, normalizes
+// same-repo ("#N") and cross-repo ("owner/repo#N") forms and dedups them.
+func ParseDependencies(repo string, body string, native []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(key string) {
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	for _, line := range depLineRe.FindAllStringSubmatch(body, -1) {
+		for _, raw := range depRefsSplit.Split(line[1], -1) {
+			if raw == "" {
+				continue
+			}
+			if key, ok := normalizeRef(repo, raw); ok {
+				add(key)
+			}
+		}
+	}
+	for _, raw := range native {
+		if key, ok := normalizeRef(repo, raw); ok {
+			add(key)
+		}
+	}
+	return out
+}
+
+// admits applies the opt-out / required-label admission rules (spec §4.2/§4.3).
+func admits(repo config.Repo, is Issue) bool {
+	adm := repo.Admission
+	if adm.Mode == "label" && !hasLabel(is.Labels, adm.RequiredLabel) {
+		return false
+	}
+	for _, want := range adm.IgnoreLabels {
+		if hasLabel(is.Labels, want) {
+			return false
+		}
+	}
+
+	title := strings.ToLower(is.Title)
+	for _, p := range adm.IgnoreTitlePrefixes {
+		if p != "" && strings.HasPrefix(title, strings.ToLower(p)) {
+			return false
+		}
+	}
+	if adm.IgnoreBodyMarker != "" && strings.Contains(is.Body, adm.IgnoreBodyMarker) {
+		return false
+	}
+	return true
+}
+
+func hasLabel(labels []string, want string) bool {
+	want = strings.ToLower(strings.TrimSpace(want))
+	if want == "" {
+		return false
+	}
+	for _, l := range labels {
+		if strings.ToLower(strings.TrimSpace(l)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scanner) now() time.Time {
+	if s.Now == nil {
+		return time.Now()
+	}
+	return s.Now()
+}
+
+// fetchIssue reads a single issue by canonical key and validates its identity:
+// the number must be positive and, when the Source echoes back non-empty
+// identity fields, they must match the requested key. Any mismatch or read
+// failure is returned as an error so callers can fail closed.
+func (s *Scanner) fetchIssue(ctx context.Context, repo config.Repo, key string) (Issue, error) {
+	is, err := s.Source.GetIssue(ctx, repo, key)
+	if err != nil {
+		return Issue{}, err
+	}
+	depRepo, depNum, ok := splitKey(key)
+	if !ok || is.Number <= 0 {
+		return Issue{}, fmt.Errorf("discovery: invalid identity for issue %s", key)
+	}
+	if is.Repo != "" && !strings.EqualFold(is.Repo, depRepo) {
+		return Issue{}, fmt.Errorf("discovery: repo mismatch for issue %s: got %q", key, is.Repo)
+	}
+	if is.Number != depNum {
+		return Issue{}, fmt.Errorf("discovery: number mismatch for issue %s: got #%d", key, is.Number)
+	}
+	return is, nil
+}
+
+// depsAllClosed fails closed when an upstream Issue is unknown or still open.
+func (s *Scanner) depsAllClosed(ctx context.Context, repo config.Repo, key string, deps []string, cache map[string]bool) (bool, error) {
+	for _, dep := range deps {
+		if dep == key {
+			return false, nil
+		}
+		closed, known := cache[dep]
+		if !known {
+			issue, err := s.fetchIssue(ctx, repo, dep)
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			closed = err == nil && !issue.IsPullRequest && strings.EqualFold(issue.State, "closed")
+			cache[dep] = closed
+		}
+		if !closed {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Scan discovers new issues, rechecks earlier opt-outs, and promotes waiting
+// tasks whose recorded dependencies are now closed.
+func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
+	now := s.now()
+
+	cursor, err := s.Store.GetOrStartCursor(ctx, repo.Repo, now)
+	if err != nil {
+		return fmt.Errorf("discovery: cursor for %s: %w", repo.Repo, err)
+	}
+
+	since := cursor.Cursor.Add(-OverlapWindow)
+	if cursor.StartedAt.After(since) {
+		since = cursor.StartedAt
+	}
+
+	listed, err := s.Source.ListIssues(ctx, repo, since)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("discovery: list issues for %s: %w", repo.Repo, err)
+	}
+
+	repoKey := strings.ToLower(repo.Repo)
+	admitted := map[string]Issue{}
+	deferred := map[string]struct{}{}
+
+	for _, is := range listed {
+		if is.IsPullRequest || !strings.EqualFold(is.State, "open") || is.Number <= 0 {
+			continue
+		}
+		// Identity: empty repo accepted for list results; a non-empty repo
+		// must match the configured repo. The key is always built from the
+		// configured repo.
+		if is.Repo != "" && !strings.EqualFold(is.Repo, repo.Repo) {
+			continue
+		}
+		// Created-at start floor: even if the Source ignored `since`, never
+		// admit issues created before the repo's started_at.
+		if is.CreatedAt.IsZero() || is.CreatedAt.Before(cursor.StartedAt) {
+			continue
+		}
+		key := issueKey(repoKey, is.Number)
+		if !admits(repo, is) {
+			deferred[key] = struct{}{}
+			continue
+		}
+		admitted[key] = is
+	}
+
+	// Re-check previously deferred issues by direct canonical-key refetch. A
+	// real read failure keeps the key deferred (fail closed, never lose
+	// admission); cancellation aborts the whole scan preserving state.
+	prevDeferred, err := s.Store.GetDeferred(ctx, repo.Repo)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("discovery: deferred for %s: %w", repo.Repo, err)
+	}
+	for _, key := range prevDeferred {
+		if _, ok := deferred[key]; ok {
+			continue // still opted out in this scan
+		}
+		if _, ok := admitted[key]; ok {
+			continue // re-admitted in this scan's list
+		}
+		is, err := s.fetchIssue(ctx, repo, key)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			deferred[key] = struct{}{}
+			continue
+		}
+		if is.IsPullRequest {
+			continue // no longer relevant as a deferrable issue
+		}
+		// Closed deferred decisions are retained: the issue stays in the
+		// deferred set so a later reopen is reconsidered, while the
+		// created-at floor prevents history resurfacing.
+		if admits(repo, is) && strings.EqualFold(is.State, "open") && !is.CreatedAt.IsZero() && !is.CreatedAt.Before(cursor.StartedAt) {
+			admitted[key] = is
+		} else {
+			deferred[key] = struct{}{}
+		}
+	}
+
+	waiting, err := s.Store.WaitingTasks(ctx, repo.Repo)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("discovery: waiting tasks for %s: %w", repo.Repo, err)
+	}
+	cache := make(map[string]bool)
+	tasks := make([]store.Task, 0, len(admitted))
+	for key, is := range admitted {
+		deps := ParseDependencies(repoKey, is.Body, is.Dependencies)
+		closed, err := s.depsAllClosed(ctx, repo, key, deps, cache)
+		if err != nil {
+			return err
+		}
+		state := StateWaitingDeps
+		if closed {
+			state = StateQueued
+		}
+		tasks = append(tasks, store.Task{
+			IssueKey:    key,
+			Repo:        repo.Repo,
+			IssueNumber: is.Number,
+			Title:       is.Title,
+			State:       state,
+			CreatedAt:   is.CreatedAt,
+			DependsOn:   deps,
+		})
+	}
+
+	var unblockIDs []string
+	for _, wt := range waiting {
+		closed, err := s.depsAllClosed(ctx, repo, wt.IssueKey, wt.DependsOn, cache)
+		if err != nil {
+			return err
+		}
+		if closed {
+			unblockIDs = append(unblockIDs, wt.ID)
+		}
+	}
+
+	deferredList := make([]string, 0, len(deferred))
+	for key := range deferred {
+		deferredList = append(deferredList, key)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.Store.CommitDiscovery(ctx, repo.Repo, now, tasks, deferredList); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("discovery: commit for %s: %w", repo.Repo, err)
+	}
+
+	// Unblock only after CommitDiscovery, once per individually verified
+	// waiting task ID.
+	for _, id := range unblockIDs {
+		if _, err := s.Store.Unblock(ctx, id); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return fmt.Errorf("discovery: unblock task %s for %s: %w", id, repo.Repo, err)
+		}
+	}
+	return nil
+}

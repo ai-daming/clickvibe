@@ -1,0 +1,195 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+type Attention struct {
+	ID                int64             `json:"id"`
+	TaskID            string            `json:"task_id"`
+	Kind              string            `json:"kind"`
+	Revision          int64             `json:"revision"`
+	Prompt            string            `json:"prompt_text"`
+	Status            string            `json:"status"`
+	ResolvedByChannel string            `json:"resolved_by_channel,omitempty"`
+	Response          string            `json:"response_text,omitempty"`
+	ExternalRefs      map[string]string `json:"external_refs"`
+	CreatedAt         time.Time         `json:"created_at"`
+	ResolvedAt        *time.Time        `json:"resolved_at,omitempty"`
+}
+
+const attentionFields = `id,task_id,kind,revision,prompt_text,status,resolved_by_channel,response_text,
+	external_refs_json,created_at,resolved_at`
+
+func readAttention(row rowScanner) (Attention, error) {
+	var attention Attention
+	var refs string
+	var created, resolved int64
+	err := row.Scan(&attention.ID, &attention.TaskID, &attention.Kind, &attention.Revision,
+		&attention.Prompt, &attention.Status, &attention.ResolvedByChannel, &attention.Response,
+		&refs, &created, &resolved)
+	if err != nil {
+		return attention, ifMissing(err)
+	}
+	attention.CreatedAt = fromNS(created)
+	if resolved != 0 {
+		instant := fromNS(resolved)
+		attention.ResolvedAt = &instant
+	}
+	err = decode("attention external refs", refs, &attention.ExternalRefs)
+	return attention, err
+}
+
+func (tx *Tx) OpenAttention(id string) (Attention, error) {
+	return readAttention(tx.QueryRow("SELECT "+attentionFields+
+		" FROM attentions WHERE task_id=? AND status='open'", id))
+}
+
+func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
+	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+
+		" FROM attentions WHERE task_id=? AND status='open'", id))
+}
+
+func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+attentionFields+" FROM attentions WHERE status='open' ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Attention
+	for rows.Next() {
+		attention, err := readAttention(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, attention)
+	}
+	return result, rows.Err()
+}
+
+func (tx *Tx) NewAttention(task Task, kind, prompt string) error {
+	attention := Attention{
+		TaskID: task.ID, Kind: kind, Prompt: prompt, Status: "open", Revision: task.Revision,
+		CreatedAt: time.Now().UTC(), ExternalRefs: map[string]string{},
+	}
+	result, err := tx.Exec(`INSERT INTO attentions(task_id,kind,revision,prompt_text,created_at)
+		VALUES (?,?,?,?,?)`, task.ID, kind, attention.Revision, prompt, ns(attention.CreatedAt))
+	if err != nil {
+		return err
+	}
+	attention.ID, err = result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	return tx.Event("attention.changed", task.ID, attention)
+}
+
+func (tx *Tx) ResolveAttention(attention Attention, channel, reply string) error {
+	now := time.Now().UTC()
+	result, err := tx.Exec(`UPDATE attentions SET status='resolved',resolved_by_channel=?,response_text=?,
+		resolved_at=? WHERE id=? AND status='open'`, channel, reply, ns(now), attention.ID)
+	if err != nil {
+		return err
+	}
+	if err := requireOne(result); err != nil {
+		return err
+	}
+	attention.Status, attention.ResolvedByChannel, attention.Response = "resolved", channel, reply
+	attention.ResolvedAt = &now
+	return tx.Event("attention.changed", attention.TaskID, attention)
+}
+
+func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		attention, err := readAttention(tx.QueryRow("SELECT "+attentionFields+
+			" FROM attentions WHERE id=?", id))
+		if err != nil {
+			return err
+		}
+		attention.ExternalRefs[key] = value
+		refs, err := encode(attention.ExternalRefs)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE attentions SET external_refs_json=? WHERE id=?", refs, id)
+		return err
+	})
+}
+
+// UpdateTask reloads the task in the transaction so a concurrent Steering request is preserved.
+func (s *Store) UpdateTask(ctx context.Context, id, expectedState string, update func(*Task) error) (Task, error) {
+	var task Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		task, err = tx.Task(id)
+		if err != nil {
+			return err
+		}
+		if task.State != expectedState {
+			return ErrConflict
+		}
+		if err := update(&task); err != nil {
+			return err
+		}
+		return tx.SaveTask(&task)
+	})
+	return task, err
+}
+
+func (s *Store) SetAttention(ctx context.Context, id, expectedState, newState, kind, prompt string) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		task, err := tx.Task(id)
+		if err != nil {
+			return err
+		}
+		if task.State != expectedState {
+			return ErrConflict
+		}
+		if newState == Reconcile {
+			task.ReconcileReason = prompt
+			task.ResumeState = task.State
+		}
+		task.State = newState
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		return tx.NewAttention(task, kind, prompt)
+	})
+}
+
+type Override struct {
+	Payload []byte
+	ETag    string
+}
+
+func (s *Store) Override(ctx context.Context, repo string) (Override, error) {
+	return readOverride(s.db.QueryRowContext(ctx, "SELECT config_json,etag FROM repo_overrides WHERE repo=?", repo))
+}
+
+func (tx *Tx) Override(repo string) (Override, error) {
+	return readOverride(tx.QueryRow("SELECT config_json,etag FROM repo_overrides WHERE repo=?", repo))
+}
+
+func readOverride(row rowScanner) (Override, error) {
+	var override Override
+	err := row.Scan(&override.Payload, &override.ETag)
+	return override, ifMissing(err)
+}
+
+func (tx *Tx) PutOverride(repo, expectedTag string, override Override) error {
+	var current string
+	err := tx.QueryRow("SELECT etag FROM repo_overrides WHERE repo=?", repo).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if expectedTag != current {
+		return ErrConflict
+	}
+	_, err = tx.Exec(`INSERT INTO repo_overrides(repo,config_json,etag,updated_at) VALUES (?,?,?,?)
+		ON CONFLICT(repo) DO UPDATE SET config_json=excluded.config_json,etag=excluded.etag,updated_at=excluded.updated_at`,
+		repo, override.Payload, override.ETag, ns(time.Now().UTC()))
+	return err
+}

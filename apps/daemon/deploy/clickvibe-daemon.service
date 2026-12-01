@@ -1,0 +1,22 @@
+[Unit]
+Description=ClickVibe Go Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=clickvibe
+Group=clickvibe
+WorkingDirectory=/var/lib/clickvibe
+EnvironmentFile=/etc/clickvibe/env
+ExecStart=/opt/clickvibe/bin/clickvibe-daemon --config /etc/clickvibe/config.json
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+StateDirectory=clickvibe
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

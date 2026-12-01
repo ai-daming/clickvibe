@@ -1,0 +1,419 @@
+package discovery
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// ---- fakes ----
+
+type fakeSource struct {
+	listed   []Issue
+	listErr  error
+	listFrom time.Time
+	issues   map[string]Issue // by issue key
+	getErrs  map[string]error
+}
+
+func (f *fakeSource) ListIssues(_ context.Context, _ config.Repo, since time.Time) ([]Issue, error) {
+	f.listFrom = since
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.listed, nil
+}
+
+func (f *fakeSource) GetIssue(_ context.Context, _ config.Repo, key string) (Issue, error) {
+	if err, ok := f.getErrs[key]; ok {
+		return Issue{}, err
+	}
+	is, ok := f.issues[key]
+	if !ok {
+		return Issue{}, errors.New("not found: " + key)
+	}
+	return is, nil
+}
+
+type fakeStore struct {
+	cursor     store.Cursor
+	deferred   []string
+	waiting    []store.Task
+	tasks      []store.Task
+	commitCall int
+	lastTasks  []store.Task
+	lastDefer  []string
+	lastCursor time.Time
+	unblocked  []string
+}
+
+func (f *fakeStore) GetOrStartCursor(_ context.Context, repo string, now time.Time) (store.Cursor, error) {
+	if f.cursor.Repo == "" {
+		return store.Cursor{Repo: repo, StartedAt: now, Cursor: now}, nil
+	}
+	return f.cursor, nil
+}
+
+func (f *fakeStore) GetDeferred(_ context.Context, _ string) ([]string, error) {
+	return f.deferred, nil
+}
+
+func (f *fakeStore) CommitDiscovery(_ context.Context, repo string, cursor time.Time, tasks []store.Task, deferred []string) error {
+	f.commitCall++
+	f.lastCursor = cursor
+	f.lastTasks = tasks
+	f.lastDefer = deferred
+	f.tasks = append(f.tasks, tasks...)
+	f.deferred = deferred
+	f.cursor = store.Cursor{Repo: repo, StartedAt: cursor, Cursor: cursor}
+	return nil
+}
+
+func (f *fakeStore) WaitingTasks(_ context.Context, _ string) ([]store.Task, error) {
+	return f.waiting, nil
+}
+
+func (f *fakeStore) Unblock(_ context.Context, id string) (bool, error) {
+	f.unblocked = append(f.unblocked, id)
+	return true, nil
+}
+
+func newScanner(src *fakeSource, st *fakeStore, now time.Time) *Scanner {
+	return &Scanner{Source: src, Store: st, Now: func() time.Time { return now }}
+}
+
+func testRepo() config.Repo {
+	return config.Repo{
+		Repo: "ai-daming/clickvibe",
+		Admission: config.Admission{
+			Mode:                "all_open",
+			IgnoreLabels:        []string{"clickvibe:ignore", "draft"},
+			IgnoreTitlePrefixes: []string{"[WIP]"},
+			IgnoreBodyMarker:    "<!-- clickvibe:ignore -->",
+		},
+	}
+}
+
+// ---- tests ----
+
+func TestScanFirstRunAdmissionAndPRFilter(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	src := &fakeSource{listed: []Issue{
+		{Repo: "ai-daming/clickvibe", Number: 1, Title: "feat: a", State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 2, Title: "[wip] thing", State: "open", CreatedAt: now.Add(time.Second)},                   // title prefix
+		{Repo: "ai-daming/clickvibe", Number: 3, Title: "ok", Labels: []string{"draft"}, State: "open", CreatedAt: now.Add(time.Second)}, // ignore label
+		{Repo: "ai-daming/clickvibe", Number: 4, Title: "PR", IsPullRequest: true, State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 5, Title: "opt", Body: "<!-- clickvibe:ignore -->", State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 6, Title: "old issue", State: "open", CreatedAt: now.Add(-time.Second)},
+		{Repo: "elsewhere/clickvibe", Number: 7, Title: "wrong repo", State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 8, Title: "closed", State: "closed", CreatedAt: now.Add(time.Second)},
+	}}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].IssueKey != "ai-daming/clickvibe#1" {
+		t.Fatalf("unexpected tasks: %+v", st.lastTasks)
+	}
+	if st.lastTasks[0].State != StateQueued {
+		t.Fatalf("state = %s", st.lastTasks[0].State)
+	}
+	wantDeferred := map[string]bool{"ai-daming/clickvibe#2": true, "ai-daming/clickvibe#3": true, "ai-daming/clickvibe#5": true}
+	if len(st.lastDefer) != len(wantDeferred) {
+		t.Fatalf("deferred = %v", st.lastDefer)
+	}
+	for _, k := range st.lastDefer {
+		if !wantDeferred[k] {
+			t.Fatalf("unexpected deferred %s", k)
+		}
+	}
+	if !st.lastCursor.Equal(now) {
+		t.Fatalf("cursor = %v", st.lastCursor)
+	}
+	if len(st.unblocked) != 0 {
+		t.Fatalf("unexpected unblocks: %v", st.unblocked)
+	}
+}
+
+func TestScanUsesOverlapWindowOnLaterRuns(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-2 * time.Hour)
+	st := &fakeStore{cursor: store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: started, Cursor: now.Add(-30 * time.Minute)}}
+	src := &fakeSource{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if !src.listFrom.Equal(now.Add(-30 * time.Minute).Add(-OverlapWindow)) {
+		t.Fatalf("since = %v", src.listFrom)
+	}
+}
+
+func TestScanRespectsStartedAtFloor(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	st := &fakeStore{cursor: store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-time.Minute), Cursor: now.Add(-time.Minute)}}
+	src := &fakeSource{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if !src.listFrom.Equal(now.Add(-time.Minute)) {
+		t.Fatalf("since = %v, want started_at floor", src.listFrom)
+	}
+}
+
+func TestDeferredReAdmittedAfterOptOutRemoved(t *testing.T) {
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	key := "ai-daming/clickvibe#7"
+	st := &fakeStore{
+		cursor:   store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-24 * time.Hour), Cursor: now.Add(-time.Hour)},
+		deferred: []string{key},
+	}
+	// Outside the created overlap window: the list returns nothing; the
+	// direct refetch must still re-admit the issue after label removal.
+	src := &fakeSource{
+		issues: map[string]Issue{
+			key: {Repo: "ai-daming/clickvibe", Number: 7, Title: "re-admit me", State: "open", CreatedAt: now.Add(-24 * time.Hour)},
+		},
+	}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].IssueKey != key || st.lastTasks[0].State != StateQueued {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+	if len(st.lastDefer) != 0 {
+		t.Fatalf("deferred = %v", st.lastDefer)
+	}
+}
+
+func TestDeferredKeptWhenRefetchFails(t *testing.T) {
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	key := "ai-daming/clickvibe#9"
+	st := &fakeStore{
+		cursor:   store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-time.Hour), Cursor: now.Add(-time.Hour)},
+		deferred: []string{key},
+	}
+	src := &fakeSource{getErrs: map[string]error{key: errors.New("boom")}}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastDefer) != 1 || st.lastDefer[0] != key {
+		t.Fatalf("deferred = %v", st.lastDefer)
+	}
+}
+
+func TestDependsOnParsingSameAndCrossRepo(t *testing.T) {
+	body := "Do it.\n\nDepends-on: #12\n- Depends-on: other/repo#34, #12\nDepends-on: bad-ref\n"
+	got := ParseDependencies("ai-daming/clickvibe", body, []string{"ai-daming/clickvibe#12", "native/repo#99"})
+	want := []string{"ai-daming/clickvibe#12", "other/repo#34", "native/repo#99"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("deps = %v want %v", got, want)
+	}
+}
+
+func TestOpenDependencyGatesToWaiting(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	src := &fakeSource{
+		listed: []Issue{
+			{Repo: "ai-daming/clickvibe", Number: 10, Title: "child", State: "open",
+				Body: "Depends-on: #11", CreatedAt: now.Add(time.Second)},
+		},
+		issues: map[string]Issue{
+			"ai-daming/clickvibe#11": {Repo: "ai-daming/clickvibe", Number: 11, State: "open"},
+		},
+	}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+	tk := st.lastTasks[0]
+	if tk.State != StateWaitingDeps {
+		t.Fatalf("state = %s", tk.State)
+	}
+	if len(tk.DependsOn) != 1 || tk.DependsOn[0] != "ai-daming/clickvibe#11" {
+		t.Fatalf("deps = %v", tk.DependsOn)
+	}
+}
+
+func TestUnknownDependencyFailsClosed(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	src := &fakeSource{
+		listed: []Issue{
+			{Repo: "ai-daming/clickvibe", Number: 10, Title: "child", State: "open",
+				Body: "Depends-on: #404", CreatedAt: now.Add(time.Second)},
+		},
+		getErrs: map[string]error{"ai-daming/clickvibe#404": errors.New("read failed")},
+	}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].State != StateWaitingDeps {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+}
+
+func TestClosedDependencyAdmitsQueued(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	src := &fakeSource{
+		listed: []Issue{
+			{Repo: "ai-daming/clickvibe", Number: 10, Title: "child", State: "open",
+				Body: "Depends-on: company/repo#3", CreatedAt: now.Add(time.Second)},
+		},
+		issues: map[string]Issue{
+			"company/repo#3": {Repo: "company/repo", Number: 3, State: "closed"},
+		},
+	}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].State != StateQueued {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+}
+
+func TestWaitingTaskPromotedWhenCrossRepoDependencyCloses(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	repo := testRepo()
+	// The list repeats the same Issue. An idempotent re-admission does not
+	// itself advance an existing task already persisted as waiting_deps.
+	src := &fakeSource{
+		listed: []Issue{{
+			Repo: repo.Repo, Number: 10, Title: "child", State: "open",
+			CreatedAt: now, Body: "Depends-on: other/repo#11",
+		}},
+		issues: map[string]Issue{
+			"other/repo#11": {Repo: "other/repo", Number: 11, State: "open"},
+		},
+	}
+	scanner := Scanner{Source: src, Store: db, Now: func() time.Time { return now }}
+	if err := scanner.Scan(ctx, repo); err != nil {
+		t.Fatalf("scan while blocked: %v", err)
+	}
+	limits := []store.RepoLimit{{Repo: repo.Repo, Limit: 1}}
+	if _, ok, err := db.Claim(ctx, 1, limits); ok || err != nil {
+		t.Fatalf("blocked task was claimable: ok=%v err=%v", ok, err)
+	}
+	waiting, err := db.WaitingTasks(ctx, repo.Repo)
+	if err != nil || len(waiting) != 1 {
+		t.Fatalf("unexpected dependency wait: %+v %v", waiting, err)
+	}
+
+	now = now.Add(time.Minute)
+	src.issues["other/repo#11"] = Issue{Repo: "other/repo", Number: 11, State: "closed"}
+	if err := scanner.Scan(ctx, repo); err != nil {
+		t.Fatalf("scan after dependency closure: %v", err)
+	}
+	task, ok, err := db.Claim(ctx, 1, limits)
+	if err != nil || !ok || task.ID != waiting[0].ID || task.State != store.Evaluating {
+		t.Fatalf("wanted the original task to become claimable: %+v ok=%v err=%v", task, ok, err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{Repo: repo.Repo})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("duplicate task admission: %+v %v", tasks, err)
+	}
+}
+
+func TestWaitingTaskStaysWhenDepUnknown(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	waiting := store.Task{
+		ID: "waiting-task", IssueKey: "ai-daming/clickvibe#10", Repo: "ai-daming/clickvibe",
+		IssueNumber: 10, Title: "child", State: StateWaitingDeps,
+		CreatedAt: now.Add(-time.Hour), DependsOn: []string{"ai-daming/clickvibe#11"},
+	}
+	st := &fakeStore{
+		cursor:  store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-2 * time.Hour), Cursor: now.Add(-time.Hour)},
+		waiting: []store.Task{waiting},
+	}
+	src := &fakeSource{getErrs: map[string]error{"ai-daming/clickvibe#11": errors.New("boom")}}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	for _, tk := range st.lastTasks {
+		if tk.IssueKey == waiting.IssueKey && tk.State != StateWaitingDeps {
+			t.Fatalf("unexpected promotion: %+v", tk)
+		}
+	}
+}
+
+func TestExplicitEmptyIgnoreBodyMarkerAllowsIssue(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	repo := testRepo()
+	repo.Admission.IgnoreBodyMarker = ""
+	src := &fakeSource{listed: []Issue{{
+		Repo: repo.Repo, Number: 1, State: "open", CreatedAt: now,
+		Body: "<!-- clickvibe:ignore -->",
+	}}}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), repo); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.lastTasks) != 1 || len(st.lastDefer) != 0 {
+		t.Fatalf("empty marker was not honored: tasks=%+v deferred=%v", st.lastTasks, st.lastDefer)
+	}
+}
+
+func TestLabelModeRequiresLabel(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	repo := testRepo()
+	repo.Admission = config.Admission{Mode: "label", RequiredLabel: "clickvibe:go"}
+	src := &fakeSource{listed: []Issue{
+		{Repo: "ai-daming/clickvibe", Number: 1, Title: "no label", State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 2, Title: "has label", Labels: []string{"ClickVibe:Go"}, State: "open", CreatedAt: now.Add(time.Second)},
+	}}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), repo); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].IssueKey != "ai-daming/clickvibe#2" {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+	if len(st.lastDefer) != 1 || st.lastDefer[0] != "ai-daming/clickvibe#1" {
+		t.Fatalf("deferred = %v", st.lastDefer)
+	}
+}
+
+func TestSourceListErrorFailsScanWithoutCommit(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	src := &fakeSource{listErr: errors.New("gh down")}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err == nil {
+		t.Fatal("expected error")
+	}
+	if st.commitCall != 0 {
+		t.Fatalf("commit calls = %d", st.commitCall)
+	}
+}
+
+func TestNormalizeRef(t *testing.T) {
+	cases := []struct {
+		repo, ref, want string
+		ok              bool
+	}{
+		{"ai-daming/clickvibe", "#12", "ai-daming/clickvibe#12", true},
+		{"ai-daming/clickvibe", "Other/Repo#3", "other/repo#3", true},
+		{"ai-daming/clickvibe", "12", "", false},
+		{"ai-daming/clickvibe", "repo#x", "", false},
+	}
+	for _, c := range cases {
+		got, ok := normalizeRef(c.repo, c.ref)
+		if ok != c.ok || got != c.want {
+			t.Fatalf("normalizeRef(%q,%q) = %q,%v want %q,%v", c.repo, c.ref, got, ok, c.want, c.ok)
+		}
+	}
+}
