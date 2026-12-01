@@ -1,0 +1,903 @@
+package daemonclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const testToken = "test-token-secret"
+
+// newNodeClient builds a Client pointed at srv with the standard test token,
+// injecting the server's own http client.
+func newNodeClient(t *testing.T, srv *httptest.Server) *Client {
+	t.Helper()
+	return New("node-a", srv.URL, testToken, srv.Client())
+}
+
+// requireBearer fails the test unless the request carries the test token.
+func requireBearer(t *testing.T, r *http.Request) {
+	t.Helper()
+	if got := r.Header.Get("Authorization"); got != "Bearer "+testToken {
+		t.Errorf("Authorization header = %q, want %q", got, "Bearer "+testToken)
+	}
+}
+
+// errMustNotLeakToken guards the no-token-logging invariant.
+func errMustNotLeakToken(t *testing.T, err error) {
+	t.Helper()
+	if err != nil && strings.Contains(err.Error(), testToken) {
+		t.Fatalf("error message leaks token: %v", err)
+	}
+}
+
+// --- node info / authentication -------------------------------------------
+
+func TestNodeInfoDecodesAndAuthenticates(t *testing.T) {
+	var gotPath, gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		requireBearer(t, r)
+		w.Header().Set("Content-Type", "application/json")
+		// Full contract payload: extra fields must be tolerated.
+		fmt.Fprint(w, `{
+			"node_id": "node-a",
+			"version": "1.1.0",
+			"healthy": true,
+			"slots": {"used": 2, "capacity": 8},
+			"repos": ["1b-Coach/MR-1b", "ai-daming/clickvibe"],
+			"backends": {"pi": true}
+		}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	info, err := c.NodeInfo(context.Background())
+	if err != nil {
+		t.Fatalf("NodeInfo: %v", err)
+	}
+	if gotPath != "/api/v1/node/info" || gotMethod != http.MethodGet {
+		t.Errorf("request = %s %s, want GET /api/v1/node/info", gotMethod, gotPath)
+	}
+	if info.NodeID != "node-a" || !info.Healthy {
+		t.Errorf("info = %+v, want node-a/healthy", info)
+	}
+	if len(info.Repos) != 2 || info.Repos[0] != "1b-Coach/MR-1b" {
+		t.Errorf("repos = %v", info.Repos)
+	}
+	if c.ID() != "node-a" {
+		t.Errorf("ID() = %q", c.ID())
+	}
+}
+
+func TestNodeInfoUnauthorizedIsTypedError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":{"code":"unauthorized","message":"missing or invalid bearer token"}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.NodeInfo(context.Background())
+	errMustNotLeakToken(t, err)
+
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("NodeInfo error type %T, want *Error: %v", err, err)
+	}
+	if apiErr.Status != http.StatusUnauthorized || apiErr.Code != "unauthorized" {
+		t.Errorf("apiErr = %+v", apiErr)
+	}
+}
+
+// --- snapshot / task detail -------------------------------------------------
+
+func TestSnapshotDecodesTasksAndStringCursor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireBearer(t, r)
+		if r.URL.Path != "/api/v1/tasks" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		// stream_cursor is a string per contract, tasks carry the wire names.
+		fmt.Fprint(w, `{"tasks":[{
+			"id": "t-1",
+			"issue_key": "ai-daming/clickvibe#12",
+			"repo": "ai-daming/clickvibe",
+			"title": "fix button",
+			"issue_number": 12,
+			"state": "ready_to_merge",
+			"depends_on": [],
+			"steering": ["make it blue"],
+			"review_rounds": 2,
+			"active_ms": 45000,
+			"revision": 7,
+			"created_at": "2025-01-02T03:04:05Z",
+			"updated_at": "2025-01-02T04:05:06Z",
+			"pr_url": "https://github.com/ai-daming/clickvibe/pull/3",
+			"review_report": "LGTM after round 2",
+			"reconcile_reason": ""
+		}],"stream_cursor":"42"}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	snap, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if snap.Cursor != "42" {
+		t.Errorf("Cursor = %q, want \"42\" (wire string)", snap.Cursor)
+	}
+	if len(snap.Tasks) != 1 {
+		t.Fatalf("tasks = %d", len(snap.Tasks))
+	}
+	task := snap.Tasks[0]
+	if task.ID != "t-1" || task.IssueKey != "ai-daming/clickvibe#12" || task.State != "ready_to_merge" {
+		t.Errorf("task identity = %+v", task)
+	}
+	if task.IssueNumber != 12 || task.ReviewRounds != 2 || task.Revision != 7 {
+		t.Errorf("task numbers = %+v", task)
+	}
+	if task.PRURL == "" || task.ReviewReport == "" || task.ReconcileReason != "" {
+		t.Errorf("task optional strings = %+v", task)
+	}
+	if !task.UpdatedAt.Equal(time.Date(2025, 1, 2, 4, 5, 6, 0, time.UTC)) {
+		t.Errorf("UpdatedAt = %v", task.UpdatedAt)
+	}
+	if len(task.Steering) != 1 || task.Steering[0] != "make it blue" {
+		t.Errorf("Steering = %v", task.Steering)
+	}
+}
+
+func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
+	responses := map[string]string{
+		"/api/v1/tasks/t-1": `{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+			"issue_number":1,"state":"needs_input","depends_on":[],"steering":[],
+			"review_rounds":0,"active_ms":10,"revision":3,
+			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z",
+			"runs": [], "run_tree": [],
+			"attention":{"id":9,"task_id":"t-1","kind":"needs_input","revision":2,
+			"prompt_text":"which branch?","status":"open","external_refs":{"feishu":"oc_x"},
+			"created_at":"2025-01-02T03:04:05Z"}}`,
+		"/api/v1/tasks/t-2": `{"id":"t-2","issue_key":"o/r#2","repo":"o/r","title":"y",
+			"issue_number":2,"state":"running","depends_on":[],"steering":[],
+			"review_rounds":0,"active_ms":20,"revision":4,
+			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z",
+			"runs": [], "run_tree": [], "attention": null}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireBearer(t, r)
+		body, ok := responses[r.URL.Path]
+		if !ok {
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+
+	detail, err := c.Task(context.Background(), "t-1")
+	if err != nil {
+		t.Fatalf("Task(t-1): %v", err)
+	}
+	if detail.ID != "t-1" || detail.State != "needs_input" {
+		t.Errorf("embedded task = %+v", detail.Task)
+	}
+	if detail.Attention == nil {
+		t.Fatal("attention = nil, want decoded")
+	}
+	a := detail.Attention
+	if a.ID != 9 || a.Revision != 2 || a.TaskID != "t-1" || a.Kind != "needs_input" ||
+		a.PromptText != "which branch?" || a.Status != "open" {
+		t.Errorf("attention = %+v", a)
+	}
+	if a.ExternalRefs["feishu"] != "oc_x" {
+		t.Errorf("external_refs = %v", a.ExternalRefs)
+	}
+
+	detail, err = c.Task(context.Background(), "t-2")
+	if err != nil {
+		t.Fatalf("Task(t-2): %v", err)
+	}
+	if detail.Attention != nil {
+		t.Errorf("attention = %+v, want nil", detail.Attention)
+	}
+}
+
+func TestTaskEmptyIDRejectedWithoutRequest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("no request should be made for an empty task id")
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.Task(context.Background(), "")
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("err = %v, want ErrInvalidArgument", err)
+	}
+}
+
+// --- custom base path --------------------------------------------------------
+
+func TestCustomBasePathRespected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireBearer(t, r)
+		if r.URL.Path != "/daemon/edge/api/v1/node/info" {
+			t.Errorf("path = %q, want custom base path preserved", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":[],"backends":{}}`)
+	}))
+	defer srv.Close()
+
+	c := New("node-a", srv.URL+"/daemon/edge/", testToken, srv.Client())
+	if _, err := c.NodeInfo(context.Background()); err != nil {
+		t.Fatalf("NodeInfo behind base path: %v", err)
+	}
+}
+
+func TestNewInvalidBaseURLFailsAllRequests(t *testing.T) {
+	c := New("node-a", "://bad url", testToken, nil)
+	if _, err := c.NodeInfo(context.Background()); err == nil {
+		t.Error("NodeInfo should fail with invalid base URL")
+	}
+	if err := c.Scan(context.Background(), "o/r", "k"); err == nil {
+		t.Error("Scan should fail with invalid base URL")
+	}
+	if err := c.Stream(context.Background(), "", func(Event) error { return nil }); err == nil {
+		t.Error("Stream should fail with invalid base URL")
+	}
+}
+
+// --- mutations: scan / reply / steer / action --------------------------------
+
+func TestScanSendsRepoAndIdempotencyKey(t *testing.T) {
+	var hits int
+	var gotKey, gotRepo string
+	var gotMethod, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		requireBearer(t, r)
+		gotMethod, gotPath = r.Method, r.URL.Path
+		gotKey = r.Header.Get("Idempotency-Key")
+		var body struct {
+			Repo string `json:"repo"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotRepo = body.Repo
+		w.Header().Set("Idempotent-Replay", "false")
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"status":"queued"}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	if err := c.Scan(context.Background(), "Owner/Repo", "scan-key-1"); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if hits != 1 || gotMethod != http.MethodPost || gotPath != "/api/v1/discovery/scan" {
+		t.Errorf("hits=%d request = %s %s", hits, gotMethod, gotPath)
+	}
+	if gotKey != "scan-key-1" {
+		t.Errorf("Idempotency-Key = %q", gotKey)
+	}
+	if gotRepo != "Owner/Repo" {
+		t.Errorf("body repo = %q", gotRepo)
+	}
+	// A second call with the same stable key must not be withheld client-side:
+	// the client never retries or dedupes; the daemon replays idempotently.
+	if err := c.Scan(context.Background(), "Owner/Repo", "scan-key-1"); err != nil {
+		t.Fatalf("Scan replay: %v", err)
+	}
+	if hits != 2 {
+		t.Errorf("hits = %d, want exactly one request per call", hits)
+	}
+}
+
+func TestScanValidation(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	if err := c.Scan(context.Background(), "o/r", ""); !errors.Is(err, ErrMissingKey) {
+		t.Errorf("empty key err = %v, want ErrMissingKey", err)
+	}
+	if err := c.Scan(context.Background(), "not-a-repo", "k"); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("bad repo err = %v, want ErrInvalidArgument", err)
+	}
+	if hits != 0 {
+		t.Errorf("hits = %d, want 0 (rejections are client-side)", hits)
+	}
+	// Contract: an empty repo scans all configured repos.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Repo string `json:"repo"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Repo != "" {
+			t.Errorf("body repo = %q, want empty", body.Repo)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"status":"queued"}`)
+	}))
+	defer srv2.Close()
+	if err := New("n", srv2.URL, testToken, srv2.Client()).Scan(context.Background(), "", "k"); err != nil {
+		t.Fatalf("Scan all: %v", err)
+	}
+}
+
+// captureMutation records the wire shape of one mutation request.
+type captureMutation struct {
+	mu      sync.Mutex
+	hits    int
+	method  string
+	path    string
+	key     string
+	body    string
+	respond func(w http.ResponseWriter, r *http.Request, body string)
+}
+
+func (cm *captureMutation) handler(w http.ResponseWriter, r *http.Request) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	cm.hits++
+	cm.method, cm.path = r.Method, r.URL.Path
+	cm.key = r.Header.Get("Idempotency-Key")
+	body, _ := io.ReadAll(r.Body)
+	cm.body = string(body)
+	if cm.respond != nil {
+		cm.respond(w, r, cm.body)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+		"issue_number":1,"state":"running","depends_on":[],"steering":[],
+		"review_rounds":0,"active_ms":1,"revision":8,
+		"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`)
+}
+
+func TestReplySteerActionWireFormat(t *testing.T) {
+	// JSON body fields each case must produce (omitempty honoured).
+	replyFields := map[string]bool{"text": true, "attention_id": true, "revision": true}
+	textOnly := map[string]bool{"text": true}
+	casOnly := map[string]bool{"attention_id": true, "revision": true}
+	empty := map[string]bool{}
+	cases := []struct {
+		name       string
+		call       func(c *Client) error
+		wantPath   string
+		wantFields map[string]bool
+	}{
+		{
+			name: "reply",
+			call: func(c *Client) error {
+				return c.Reply(context.Background(), "t-1", "k-reply", Command{Text: "please hurry", AttentionID: 9, Revision: 7})
+			},
+			wantPath:   "/api/v1/tasks/t-1/reply",
+			wantFields: replyFields,
+		},
+		{
+			name: "steer",
+			call: func(c *Client) error {
+				return c.Steer(context.Background(), "t-1", "k-steer", Command{Text: "make it blue"})
+			},
+			wantPath:   "/api/v1/tasks/t-1/steer",
+			wantFields: textOnly,
+		},
+		{
+			name: "action approve_merge",
+			call: func(c *Client) error {
+				return c.Action(context.Background(), "t-1", "approve_merge", "k-ap", Command{AttentionID: 9, Revision: 7})
+			},
+			wantPath:   "/api/v1/tasks/t-1/actions/approve_merge",
+			wantFields: casOnly,
+		},
+		{
+			name:       "action resume",
+			call:       func(c *Client) error { return c.Action(context.Background(), "t-1", "resume", "k-resume", Command{}) },
+			wantPath:   "/api/v1/tasks/t-1/actions/resume",
+			wantFields: empty,
+		},
+		{
+			name: "action resolve_unmerged",
+			call: func(c *Client) error {
+				return c.Action(context.Background(), "t-1", "resolve_unmerged", "k-ru", Command{})
+			},
+			wantPath:   "/api/v1/tasks/t-1/actions/resolve_unmerged",
+			wantFields: empty,
+		},
+		{
+			name:       "action cancel",
+			call:       func(c *Client) error { return c.Action(context.Background(), "t-1", "cancel", "k-cancel", Command{}) },
+			wantPath:   "/api/v1/tasks/t-1/actions/cancel",
+			wantFields: empty,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := &captureMutation{}
+			srv := httptest.NewServer(http.HandlerFunc(cm.handler))
+			defer srv.Close()
+
+			if err := tc.call(newNodeClient(t, srv)); err != nil {
+				t.Fatalf("mutation: %v", err)
+			}
+			if cm.method != http.MethodPost || cm.path != tc.wantPath {
+				t.Errorf("request = %s %s, want POST %s", cm.method, cm.path, tc.wantPath)
+			}
+			if !strings.HasPrefix(cm.key, "k-") {
+				t.Errorf("Idempotency-Key = %q", cm.key)
+			}
+			var body map[string]any
+			if err := json.Unmarshal([]byte(cm.body), &body); err != nil {
+				t.Fatalf("body %q not JSON: %v", cm.body, err)
+			}
+			for field := range body {
+				if !tc.wantFields[field] {
+					t.Errorf("unexpected field %q in %q (omitempty violated)", field, cm.body)
+				}
+			}
+			for field := range tc.wantFields {
+				if _, ok := body[field]; !ok {
+					t.Errorf("missing field %q in %q", field, cm.body)
+				}
+			}
+			if tc.name == "reply" {
+				if body["text"] != "please hurry" || body["attention_id"] != float64(9) || body["revision"] != float64(7) {
+					t.Errorf("reply body = %v", body)
+				}
+			}
+		})
+	}
+}
+
+func TestEmptyCommandSerialisesToEmptyObject(t *testing.T) {
+	cm := &captureMutation{}
+	srv := httptest.NewServer(http.HandlerFunc(cm.handler))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	if err := c.Steer(context.Background(), "t-1", "k", Command{}); err != nil {
+		t.Fatalf("Steer: %v", err)
+	}
+	if cm.body != "{}" {
+		t.Errorf("body = %q, want {}", cm.body)
+	}
+}
+
+func TestMutationValidatedClientSide(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	err := c.Action(context.Background(), "t-1", "restart", "k", Command{Text: "x"})
+	if !errors.Is(err, ErrUnsupportedAction) {
+		t.Errorf("err = %v, want ErrUnsupportedAction", err)
+	}
+	err = c.Reply(context.Background(), "t-1", "", Command{Text: "x"})
+	if !errors.Is(err, ErrMissingKey) {
+		t.Errorf("err = %v, want ErrMissingKey", err)
+	}
+	err = c.Steer(context.Background(), "", "k", Command{Text: "x"})
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("err = %v, want ErrInvalidArgument", err)
+	}
+	if hits != 0 {
+		t.Errorf("hits = %d, want 0", hits)
+	}
+}
+
+// CAS: the daemon 409s stale revisions; the client surfaces it as *Error so
+// callers can distinguish conflicts and never retry blindly.
+func TestMutationCASConflictIsTyped409(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		var cmd Command
+		_ = json.NewDecoder(r.Body).Decode(&cmd)
+		if cmd.Revision == 5 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":"conflict","message":"state or configuration changed"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+			"issue_number":1,"state":"running","depends_on":[],"steering":[],
+			"review_rounds":0,"active_ms":1,"revision":9,
+			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+
+	err := c.Steer(context.Background(), "t-1", "k-cas", Command{Text: "go", Revision: 6})
+	if err != nil {
+		t.Fatalf("Steer with fresh revision: %v", err)
+	}
+
+	err = c.Steer(context.Background(), "t-1", "k-cas-stale", Command{Text: "go", Revision: 5})
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %T (%v), want *Error", err, err)
+	}
+	if apiErr.Status != http.StatusConflict || apiErr.Code != "conflict" {
+		t.Errorf("apiErr = %+v, want 409/conflict", apiErr)
+	}
+	if hits != 2 {
+		t.Errorf("hits = %d, want 2 (no client-side retry)", hits)
+	}
+}
+
+// Idempotency: the daemon journals (key -> body); same key + same body replays
+// with Idempotent-Replay:true, same key + different body conflicts with 409.
+func TestMutationIdempotencyReplayAndConflict(t *testing.T) {
+	var mu sync.Mutex
+	journal := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("Idempotency-Key")
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		prev, seen := journal[key]
+		if !seen {
+			journal[key] = string(body)
+		}
+		mu.Unlock()
+		if seen && prev != string(body) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":"idempotency_key_conflict","message":"key was already used for a different request"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if seen {
+			w.Header().Set("Idempotent-Replay", "true")
+		}
+		fmt.Fprint(w, `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+			"issue_number":1,"state":"needs_input","depends_on":[],"steering":[],
+			"review_rounds":0,"active_ms":1,"revision":5,
+			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	ctx := context.Background()
+
+	// Stable key retried across a client restart replays cleanly.
+	if err := c.Reply(ctx, "t-1", "feishu-reply-1", Command{Text: "the answer is blue", AttentionID: 9, Revision: 5}); err != nil {
+		t.Fatalf("Reply 1: %v", err)
+	}
+	if err := c.Reply(ctx, "t-1", "feishu-reply-1", Command{Text: "the answer is blue", AttentionID: 9, Revision: 5}); err != nil {
+		t.Fatalf("Reply replay: %v", err)
+	}
+
+	// Same key with a different payload must surface as a typed 409.
+	err := c.Reply(ctx, "t-1", "feishu-reply-1", Command{Text: "actually make it red", AttentionID: 9, Revision: 5})
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict || apiErr.Code != "idempotency_key_conflict" {
+		t.Fatalf("err = %v (%T), want 409 idempotency_key_conflict", err, err)
+	}
+}
+
+// Failure propagation: 5xx responses are typed errors and the client never
+// retries a mutation on its own.
+func TestMutationNoRetryOnServerError(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"error":{"code":"internal_error","message":"internal error"}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	err := c.Reply(context.Background(), "t-1", "k", Command{Text: "x"})
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError || apiErr.Code != "internal_error" {
+		t.Fatalf("err = %v, want 500 internal_error", err)
+	}
+	if hits != 1 {
+		t.Errorf("hits = %d, want exactly 1 (mutations are never retried)", hits)
+	}
+}
+
+func TestNonJSONErrorBodyIsBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadGateway)
+		fmt.Fprintf(w, "<html>%s</html>", strings.Repeat("x", 4096))
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.Snapshot(context.Background())
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %T, want *Error", err)
+	}
+	if apiErr.Status != http.StatusBadGateway || apiErr.Code != "http_error" {
+		t.Errorf("apiErr = %+v", apiErr)
+	}
+	if len(apiErr.Message) > maxErrorSnippet {
+		t.Errorf("message length %d not bounded", len(apiErr.Message))
+	}
+}
+
+// --- deadlines ---------------------------------------------------------------
+
+func TestJSONRequestHasShortDeadlineByDefault(t *testing.T) {
+	orig := defaultJSONTimeout
+	defaultJSONTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { defaultJSONTimeout = orig })
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release // stall past the client deadline
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	c := newNodeClient(t, srv)
+	_, err := c.NodeInfo(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestJSONRequestKeepsCallerDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"node_id":"n","healthy":true,"repos":[],"slots":{"used":0,"capacity":0},"backends":{},"version":"1"}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// The caller's (generous) deadline must be kept, not replaced by the
+	// shorter default: even with a nanosecond default this succeeds.
+	orig := defaultJSONTimeout
+	defaultJSONTimeout = time.Nanosecond
+	t.Cleanup(func() { defaultJSONTimeout = orig })
+	if _, err := c.NodeInfo(ctx); err != nil {
+		t.Fatalf("NodeInfo with caller deadline: %v", err)
+	}
+}
+
+// --- redirects ----------------------------------------------------------------
+
+func TestCrossOriginRedirectRejected(t *testing.T) {
+	var evilHits int
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits++
+		if r.Header.Get("Authorization") != "" {
+			t.Error("Authorization must never reach another origin")
+		}
+	}))
+	defer evil.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireBearer(t, r)
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.NodeInfo(context.Background())
+	if err == nil {
+		t.Fatal("cross-origin redirect must be rejected")
+	}
+	if !strings.Contains(err.Error(), "cross-origin redirect") {
+		t.Errorf("err = %v, want refusal mentioning cross-origin redirect", err)
+	}
+	if evilHits != 0 {
+		t.Errorf("evil server saw %d requests, want 0", evilHits)
+	}
+}
+
+func TestSameOriginRedirectKeepsAuth(t *testing.T) {
+	var redirectedAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/node/info" {
+			requireBearer(t, r)
+			http.Redirect(w, r, "/api/v1/node/info2", http.StatusFound)
+			return
+		}
+		redirectedAuth = r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":[],"backends":{}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	if _, err := c.NodeInfo(context.Background()); err != nil {
+		t.Fatalf("NodeInfo with same-origin redirect: %v", err)
+	}
+	if redirectedAuth != "Bearer "+testToken {
+		t.Errorf("redirected Authorization = %q", redirectedAuth)
+	}
+}
+
+// --- Discover -----------------------------------------------------------------
+
+// stubNode serves /api/v1/node/info with a canned payload.
+func stubNode(t *testing.T, payload string) (*httptest.Server, func()) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/node/info" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		requireBearer(t, r)
+		fmt.Fprint(w, payload)
+	}))
+	return srv, srv.Close
+}
+
+func TestDiscoverBuildsLowercaseRoutingAcrossNodes(t *testing.T) {
+	srvA, closeA := stubNode(t, `{"node_id":"node-a","version":"1","healthy":true,
+		"slots":{"used":0,"capacity":4},"repos":["1b-Coach/MR-1b"],"backends":{}}`)
+	defer closeA()
+	srvB, closeB := stubNode(t, `{"node_id":"node-b","version":"1","healthy":true,
+		"slots":{"used":1,"capacity":4},"repos":["ai-daming/ClickVibe","ai-daming/other"],"backends":{}}`)
+	defer closeB()
+
+	cA := New("node-a", srvA.URL, testToken, srvA.Client())
+	cB := New("node-b", srvB.URL, testToken, srvB.Client())
+
+	routing, err := Discover(context.Background(), map[string]*Client{"b": cB, "a": cA})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	want := map[string]string{
+		"1b-coach/mr-1b":      "node-a",
+		"ai-daming/clickvibe": "node-b",
+		"ai-daming/other":     "node-b",
+	}
+	if len(routing) != len(want) {
+		t.Fatalf("routing = %v", routing)
+	}
+	for repo, node := range want {
+		c, ok := routing[repo]
+		if !ok {
+			t.Errorf("missing %q in routing", repo)
+			continue
+		}
+		if c.ID() != node {
+			t.Errorf("routing[%q] = node %q, want %q", repo, c.ID(), node)
+		}
+	}
+}
+
+func TestDiscoverRejectsConflictingOwnershipDeterministically(t *testing.T) {
+	srvA, closeA := stubNode(t, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":["o/dup","o/a"],"backends":{}}`)
+	defer closeA()
+	srvB, closeB := stubNode(t, `{"node_id":"node-b","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":["O/DUP","o/b"],"backends":{}}`)
+	defer closeB()
+
+	build := func() map[string]*Client {
+		return map[string]*Client{
+			"node-b": New("node-b", srvB.URL, testToken, srvB.Client()),
+			"node-a": New("node-a", srvA.URL, testToken, srvA.Client()),
+		}
+	}
+
+	var firstMsg string
+	for i := 0; i < 2; i++ {
+		routing, err := Discover(context.Background(), build())
+		if err == nil {
+			t.Fatalf("run %d: Discover succeeded with routing %v", i, routing)
+		}
+		if !errors.Is(err, ErrRepoOwnership) {
+			t.Fatalf("run %d: err = %v, want ErrRepoOwnership", i, err)
+		}
+		if !strings.Contains(err.Error(), `"o/dup"`) || !strings.Contains(err.Error(), `"node-a"`) || !strings.Contains(err.Error(), `"node-b"`) {
+			t.Fatalf("run %d: err = %v, want deterministic node/repo names", i, err)
+		}
+		if i == 0 {
+			firstMsg = err.Error()
+		} else if firstMsg != err.Error() {
+			t.Fatalf("nondeterministic error:\n %q\n %q", firstMsg, err.Error())
+		}
+	}
+}
+
+func TestDiscoverRejectsNodeIDMismatch(t *testing.T) {
+	srv, closeSrv := stubNode(t, `{"node_id":"someone-else","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":["o/r"],"backends":{}}`)
+	defer closeSrv()
+
+	c := New("node-a", srv.URL, testToken, srv.Client())
+	_, err := Discover(context.Background(), map[string]*Client{"node-a": c})
+	if !errors.Is(err, ErrNodeMismatch) {
+		t.Fatalf("err = %v, want ErrNodeMismatch", err)
+	}
+	if !strings.Contains(err.Error(), "someone-else") {
+		t.Errorf("err = %v, want reported node id in message", err)
+	}
+}
+
+func TestDiscoverRejectsMalformedRepo(t *testing.T) {
+	srv, closeSrv := stubNode(t, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":["justname"],"backends":{}}`)
+	defer closeSrv()
+
+	c := New("node-a", srv.URL, testToken, srv.Client())
+	_, err := Discover(context.Background(), map[string]*Client{"node-a": c})
+	if !errors.Is(err, ErrInvalidRepo) {
+		t.Fatalf("err = %v, want ErrInvalidRepo", err)
+	}
+}
+
+func TestDiscoverPropagatesNodeFailureDeterministically(t *testing.T) {
+	srvA, closeA := stubNode(t, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":["o/a"],"backends":{}}`)
+	defer closeA()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"error":{"code":"internal_error","message":"internal error"}}`)
+	}))
+	defer srvB.Close()
+
+	build := func() map[string]*Client {
+		return map[string]*Client{
+			"node-a": New("node-a", srvA.URL, testToken, srvA.Client()),
+			"node-b": New("node-b", srvB.URL, testToken, srvB.Client()),
+		}
+	}
+	var firstMsg string
+	for i := 0; i < 2; i++ {
+		_, err := Discover(context.Background(), build())
+		if err == nil {
+			t.Fatal("Discover must fail when a node fails")
+		}
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+			t.Fatalf("err = %v, want wrapped 500", err)
+		}
+		if !strings.Contains(err.Error(), `"node-b"`) {
+			t.Fatalf("err = %v, want failing node named", err)
+		}
+		if i == 0 {
+			firstMsg = err.Error()
+		} else if firstMsg != err.Error() {
+			t.Fatal("nondeterministic discovery failure")
+		}
+	}
+}
+
+func TestDiscoverNilClientAndEmptyMap(t *testing.T) {
+	if routing, err := Discover(context.Background(), nil); err != nil || len(routing) != 0 {
+		t.Fatalf("Discover(nil) = %v, %v", routing, err)
+	}
+	_, err := Discover(context.Background(), map[string]*Client{"x": nil})
+	if err == nil || !strings.Contains(err.Error(), "nil client") {
+		t.Fatalf("err = %v, want nil client rejection", err)
+	}
+}
+
+func TestValidCursorForms(t *testing.T) {
+	valid := []string{"0", "1", "42", "9223372036854775807"}
+	invalid := []string{"", "-1", "+5", "1.0", "12x", " 7", "99999999999999999999"}
+	for _, s := range valid {
+		if !validCursor(s) {
+			t.Errorf("validCursor(%q) = false, want true", s)
+		}
+	}
+	for _, s := range invalid {
+		if validCursor(s) {
+			t.Errorf("validCursor(%q) = true, want false", s)
+		}
+	}
+}

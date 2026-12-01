@@ -1,0 +1,50 @@
+{
+  "database": "/var/lib/clickvibe/feishu-bridge.sqlite",
+  "attachment_dir": "/var/lib/clickvibe/feishu-attachments",
+  "max_attachment_mb": 20,
+  "intake_debounce_ms": 2500,
+  "daemons": [
+    {
+      "node_id": "daming-ubuntu",
+      "base_url": "http://127.0.0.1:7857",
+      "token_env": "CLICKVIBE_DAEMON_TOKEN"
+    }
+  ],
+  "intake_agent": {
+    "backend": "pi",
+    "model": "zai-coding-cn/glm-5.3-flash",
+    "timeout_seconds": 120,
+    "work_cache_dir": "/var/lib/clickvibe/intake-repos",
+    "fetch_min_interval_seconds": 60
+  },
+  "bots": {
+    "main-bot": {
+      "app_id": "cli_xxxxxxxx",
+      "app_secret_env": "FEISHU_APP_SECRET",
+      "open_id": "ou_bot_open_id",
+      "domain": "https://open.feishu.cn"
+    }
+  },
+  "routes": [
+    {
+      "bot": "main-bot",
+      "chat_id": "oc_mr1b_group_id",
+      "repo": "1b-coach/mr-1b",
+      "base_branch": "main",
+      "gh_config_dir": "/etc/clickvibe/gh-1b",
+      "notify_mode": "compact",
+      "allow_intake": true,
+      "merge_approvers": ["ou_your_open_id"]
+    },
+    {
+      "bot": "main-bot",
+      "chat_id": "oc_clickvibe_group_id",
+      "repo": "ai-daming/clickvibe",
+      "base_branch": "v2",
+      "gh_config_dir": "/etc/clickvibe/gh-default",
+      "notify_mode": "compact",
+      "allow_intake": true,
+      "merge_approvers": ["ou_your_open_id"]
+    }
+  ]
+}

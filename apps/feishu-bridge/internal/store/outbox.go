@@ -1,0 +1,319 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Outbox is one idempotent Feishu send: replies, notifications, root topic
+// messages and CLI-encoded operations such as discovery scans.
+type Outbox struct {
+	Key            string    `json:"key"`
+	Bot            string    `json:"bot"`
+	ChatID         string    `json:"chat_id"`
+	ThreadID       string    `json:"thread_id"`
+	RootMessageID  string    `json:"root_message_id"`
+	IssueKey       string    `json:"issue_key"`
+	MessageID      string    `json:"message_id"`
+	Payload        []byte    `json:"payload"`
+	Root           bool      `json:"root"`
+	FirstAttemptAt time.Time `json:"first_attempt_at"`
+	Status         string    `json:"status"`
+}
+
+// OutboundPayload is the JSON body carried by an outbox row. The Feishu
+// sender layer interprets it to post a text reply with optional mentions,
+// an emoji reaction on ReplyTo, or both.
+type OutboundPayload struct {
+	Text           string   `json:"text,omitempty"`
+	MentionOpenIDs []string `json:"mention_open_ids,omitempty"`
+	Reaction       string   `json:"reaction,omitempty"`
+	ReplyTo        string   `json:"reply_to,omitempty"`
+	// ScanRepo marks a discovery-scan operation item for the named repo.
+	ScanRepo string `json:"scan_repo,omitempty"`
+}
+
+const outboxColumns = "id,key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root," +
+	"first_attempt_at,status,created_at"
+
+func scanOutbox(row rowScanner) (Outbox, error) {
+	return scanOutboxExtra(row)
+}
+
+func scanOutboxExtra(row rowScanner, extra ...any) (Outbox, error) {
+	var o Outbox
+	var id, root int
+	var firstAttempt, created int64
+	bindNulls := make([]any, len(extra))
+	for i := range bindNulls {
+		bindNulls[i] = new(sql.NullString)
+	}
+	dest := []any{&id, &o.Key, &o.Bot, &o.ChatID, &o.ThreadID, &o.RootMessageID, &o.IssueKey,
+		&o.MessageID, &o.Payload, &root, &firstAttempt, &o.Status, &created}
+	dest = append(dest, bindNulls...)
+	if err := row.Scan(dest...); err != nil {
+		return Outbox{}, ifMissing(err)
+	}
+	for i, ns := range bindNulls {
+		if ns.(*sql.NullString).Valid {
+			*(extra[i].(*string)) = ns.(*sql.NullString).String
+		}
+	}
+	o.Root = root != 0
+	o.FirstAttemptAt = fromMS(firstAttempt)
+	return o, nil
+}
+
+func readOutboxTx(tx *Tx, key string) (Outbox, error) {
+	return scanOutbox(tx.QueryRow("SELECT "+outboxColumns+" FROM outbox WHERE key=?", key))
+}
+
+// enqueueOutboxTx inserts an outbox item unless its stable semantic key
+// already exists; duplicates are silently ignored and reported as false.
+func enqueueOutboxTx(tx *Tx, item Outbox, now time.Time) (bool, error) {
+	if item.Key == "" {
+		return false, errors.New("outbox item requires a stable semantic key")
+	}
+	if item.IssueKey != "" {
+		canonical, err := canonicalIssueKey(item.IssueKey)
+		if err != nil {
+			return false, fmt.Errorf("enqueue outbox %s: %v", item.Key, err)
+		}
+		item.IssueKey = canonical
+	}
+	var seen int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM outbox WHERE key=?", item.Key).Scan(&seen); err != nil {
+		return false, err
+	}
+	if seen > 0 {
+		return false, nil
+	}
+	payload := item.Payload
+	if payload == nil {
+		payload = []byte{}
+	}
+	_, err := tx.Exec(
+		"INSERT INTO outbox (key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root,"+
+			"status,first_attempt_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+		item.Key, item.Bot, item.ChatID, item.ThreadID, item.RootMessageID, item.IssueKey,
+		item.MessageID, payload, boolInt(item.Root), OutboxPending, 0, ms(now))
+	return err == nil, err
+}
+
+// EnqueueOutbox durably queues a Feishu send. Items are deduplicated by
+// their stable semantic key; re-enqueueing the same key returns false.
+func (s *Store) EnqueueOutbox(ctx context.Context, item Outbox) (bool, error) {
+	if item.Key == "" {
+		return false, errors.New("outbox item requires a stable semantic key")
+	}
+	enqueued := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		inserted, err := enqueueOutboxTx(tx, item, s.now())
+		enqueued = inserted
+		return err
+	})
+	return enqueued, err
+}
+
+// PendingOutbox returns eligible pending outbox items in insertion order
+// with the thread/root locator auto-filled from the issue binding. The
+// eligibility filter is applied before LIMIT via a joined query so blocked
+// old rows cannot starve unrelated items. Root records and non-issue items
+// are always eligible; an issue-specific reply (regardless of whether an
+// explicit bot/chat is set) requires an effective reply root — the item's
+// own root message id or the binding's — and its recipient scope is
+// enforced from the established binding.
+func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) {
+	if limit <= 0 {
+		return nil, errors.New("limit must be positive")
+	}
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+outboxPrefix("o.", outboxColumns)+", b.bot, b.chat_id, b.root_message_id, b.thread_id"+
+			" FROM outbox o LEFT JOIN thread_bindings b ON b.issue_key = o.issue_key"+
+			" WHERE o.status = ?"+
+			" AND (o.root = 1"+
+			"      OR o.issue_key = ''"+
+			"      OR ((o.root_message_id != '' OR b.root_message_id != '')"+
+			"          AND ((o.bot = '' AND o.chat_id = '') OR (b.bot != '' AND b.chat_id != ''))))"+
+			" ORDER BY o.id LIMIT ?",
+		OutboxPending, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Outbox
+	for rows.Next() {
+		var bindBot, bindChat, bindRoot, bindThread string
+		item, err := scanOutboxExtra(rows, &bindBot, &bindChat, &bindRoot, &bindThread)
+		if err != nil {
+			return nil, err
+		}
+		if item.IssueKey != "" && bindBot != "" {
+			// Enforce the established recipient scope and fill missing
+			// locators from the binding.
+			item.Bot = bindBot
+			item.ChatID = bindChat
+			if item.RootMessageID == "" {
+				item.RootMessageID = bindRoot
+			}
+			if item.ThreadID == "" {
+				item.ThreadID = bindThread
+			}
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// BeginOutbox durably marks the start of a Feishu send attempt for the
+// item's first attempt and reports eligibility. It returns false when the
+// item is not pending or when its retry age reached the deadline, in which
+// case the item is parked instead of risking a duplicate send.
+func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
+	eligible := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return nil
+		}
+		now := s.now()
+		if item.FirstAttemptAt.IsZero() {
+			if _, err := tx.Exec(
+				"UPDATE outbox SET first_attempt_at=? WHERE key=? AND status=?",
+				ms(now), key, OutboxPending); err != nil {
+				return err
+			}
+			eligible = true
+			return nil
+		}
+		if now.Sub(item.FirstAttemptAt) >= outboxRetryDeadline {
+			if _, err := tx.Exec(
+				"UPDATE outbox SET status=? WHERE key=? AND status=?",
+				OutboxParked, key, OutboxPending); err != nil {
+				return err
+			}
+			return nil
+		}
+		eligible = true
+		return nil
+	})
+	return eligible, err
+}
+
+// ListParkedOutbox returns items parked past the retry deadline, for status
+// display and manual inspection.
+func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+outboxColumns+" FROM outbox WHERE status=? ORDER BY id", OutboxParked)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Outbox
+	for rows.Next() {
+		item, err := scanOutbox(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// CompleteOutbox marks an item sent. Root records require the Feishu
+// message id and atomically fill the binding's empty root_message_id and
+// thread_id (threadID when given, else messageID). Action or reaction
+// completions may omit the message id. Repeated completion with the same
+// message id is idempotent; a conflicting id is ErrConflict.
+func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
+	thread := ""
+	if len(threadID) > 0 {
+		thread = threadID[0]
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		switch item.Status {
+		case OutboxSent:
+			if messageID != "" && item.MessageID != "" && item.MessageID != messageID {
+				return fmt.Errorf("%w: outbox %s already sent as %s", ErrConflict, key, item.MessageID)
+			}
+			if messageID != "" && item.MessageID == "" {
+				if _, err := tx.Exec("UPDATE outbox SET message_id=? WHERE key=?", messageID, key); err != nil {
+					return err
+				}
+			}
+			return nil
+		case OutboxParked:
+			return fmt.Errorf("%w: outbox %s is parked past the retry deadline", ErrConflict, key)
+		}
+		if item.Root && strings.TrimSpace(messageID) == "" {
+			return fmt.Errorf("root outbox %s requires a feishu message id to complete", key)
+		}
+		result, err := tx.Exec(
+			"UPDATE outbox SET status=?,"+
+				" message_id=CASE WHEN ? != '' THEN ? ELSE message_id END"+
+				" WHERE key=? AND status=?",
+			OutboxSent, messageID, messageID, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return fmt.Errorf("%w: outbox %s changed concurrently", ErrConflict, key)
+		}
+		if item.Root && item.IssueKey != "" {
+			binding, err := readBindingTx(tx, item.IssueKey)
+			if err != nil {
+				return err
+			}
+			threadValue := thread
+			if threadValue == "" {
+				threadValue = messageID
+			}
+			// A root record reserves the binding locator only when the exact
+			// locators match or the stored ones were empty; an already
+			// confirmed different root is refused before marking "sent" so a
+			// replay can never flip the answer.
+			if binding.RootMessageID != "" && binding.RootMessageID != messageID {
+				return fmt.Errorf("%w: issue %s root already confirmed as %s", ErrConflict, item.IssueKey, binding.RootMessageID)
+			}
+			if binding.ThreadID != "" && threadValue != "" && binding.ThreadID != threadValue {
+				return fmt.Errorf("%w: issue %s thread already confirmed as %s", ErrConflict, item.IssueKey, binding.ThreadID)
+			}
+			// A root record completes a placeholder topic: fill the binding
+			// locator only while it is still empty and never overwrite a
+			// trusted locator or create a second root.
+			if _, err := tx.Exec(
+				"UPDATE thread_bindings SET"+
+					" root_message_id=CASE WHEN root_message_id='' THEN ? ELSE root_message_id END,"+
+					" thread_id=CASE WHEN thread_id='' THEN ? ELSE thread_id END,"+
+					" updated_at=?"+
+					" WHERE issue_key=? AND root_message_id=''",
+				messageID, threadValue, ms(s.now()), item.IssueKey); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// outboxPrefix prefixes each column of a comma-separated column list.
+func outboxPrefix(prefix, columns string) string {
+	return intakePrefix(prefix, columns)
+}

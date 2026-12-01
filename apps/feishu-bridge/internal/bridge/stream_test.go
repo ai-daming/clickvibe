@@ -1,0 +1,765 @@
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// startRunNode launches RunNode in the background and stops it on cleanup.
+// Owners are keyed lower-case repo -> client, so both test repositories are
+// mapped to the mock daemon's client.
+func startRunNode(t *testing.T, svc *Service, daemon *mockDaemon) context.CancelFunc {
+	t.Helper()
+	client := daemon.client()
+	svc.Owners[strings.ToLower(testRepo)] = client
+	svc.Owners[strings.ToLower("ai-daming/clickvibe")] = client
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- svc.RunNode(ctx, client) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Errorf("RunNode did not stop after cancel")
+		}
+		daemon.close()
+	})
+	return cancel
+}
+
+// notificationItem returns the pending outbox item with the given prefix.
+func notificationItem(t *testing.T, st *store.Store, prefix string) (store.Outbox, bool) {
+	t.Helper()
+	for _, key := range pendingKeys(t, st) {
+		if strings.HasPrefix(key, prefix) {
+			items, err := st.PendingOutbox(context.Background(), 200)
+			if err != nil {
+				t.Fatalf("pending outbox: %v", err)
+			}
+			for _, item := range items {
+				if item.Key == key {
+					return item, true
+				}
+			}
+		}
+	}
+	return store.Outbox{}, false
+}
+
+// TestNotificationMatrix runs one SSE event sequence against quiet, compact
+// and verbose routes and verifies the emitted messages against design §4.
+func TestNotificationMatrix(t *testing.T) {
+	cases := []struct {
+		mode        string
+		wantStart   bool
+		wantRework  bool
+		wantAsk     bool
+		wantApprove bool
+		wantMerged  bool
+	}{
+		{mode: "quiet", wantAsk: true, wantApprove: true, wantMerged: true},
+		{mode: "compact", wantStart: true, wantAsk: true, wantApprove: true, wantMerged: true},
+		{mode: "verbose", wantStart: true, wantRework: true, wantAsk: true, wantApprove: true, wantMerged: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			svc, st := newTestService(t, testRoute(tc.mode))
+			daemon := newMockDaemon()
+			seedBinding(t, st, testIssue, testRequester, "")
+			if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			// Snapshot: task still queued; nothing to notify yet.
+			queued := testTask("queued")
+			daemon.setTask(queued, nil)
+			daemon.setSnapshot([]daemonclient.Task{queued}, "100")
+
+			startRunNode(t, svc, daemon)
+			waitFor(t, st, func() bool { return countKeys(t, st, "notify:") == 0 }, "clean bootstrap")
+
+			// 1. running: start ping except quiet.
+			daemon.setTask(testTask("running"), nil)
+			if err := daemon.sendEvent("101", "task.updated", testTask("running")); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, st, func() bool {
+				_, ok := notificationItem(t, st, "notify:"+testIssue+":start")
+				return ok == tc.wantStart
+			}, "start notification")
+
+			// 2. needs_input: asked in every mode (the detail served for the
+			// attention read must match the event state).
+			daemon.setTask(testTask("needs_input"), testAttention("needs_input", 11, 2))
+			askTask := testTask("needs_input")
+			if err := daemon.sendEvent("102", "task.updated", askTask); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, st, func() bool {
+				_, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:11")
+				return ok
+			}, "needs_input notification")
+
+			// 3. duplicate attention.changed for the same attention: dedup.
+			if err := daemon.sendEvent("103", "attention.changed", testAttention("needs_input", 11, 2)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if _, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:11"); !ok {
+				t.Fatalf("needs_input notification vanished")
+			}
+			if n := countKeys(t, st, "notify:"+testIssue+":needs_input"); n != 1 {
+				t.Fatalf("needs_input notification duplicated: %d", n)
+			}
+
+			// 4. reviewing (baseline), then reviewing->running rework.
+			daemon.setTask(testTask("reviewing"), nil)
+			if err := daemon.sendEvent("104", "task.updated", testTask("reviewing")); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(30 * time.Millisecond)
+			rework := testTask("running")
+			rework.ReviewRounds = 2
+			daemon.setTask(rework, nil)
+			if err := daemon.sendEvent("105", "task.updated", rework); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, st, func() bool {
+				_, ok := notificationItem(t, st, "notify:"+testIssue+":rework:2")
+				return ok == tc.wantRework
+			}, "rework notification")
+
+			// 5. ready_to_merge with PR link.
+			ready := testTask("ready_to_merge")
+			daemon.setTask(ready, testAttention("ready_to_merge", 12, 6))
+			if err := daemon.sendEvent("106", "task.updated", ready); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, st, func() bool {
+				_, ok := notificationItem(t, st, "notify:"+testIssue+":ready_to_merge:12")
+				return ok
+			}, "ready_to_merge notification")
+
+			// 6. merged delivery confirmation.
+			daemon.setTask(testTask("merged"), nil)
+			if err := daemon.sendEvent("107", "task.updated", testTask("merged")); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, st, func() bool {
+				_, ok := notificationItem(t, st, "notify:"+testIssue+":merged")
+				return ok
+			}, "merged notification")
+
+			// Verify payload content requirements per design §4.
+			if tc.wantStart {
+				item, _ := notificationItem(t, st, "notify:"+testIssue+":start")
+				payload := decodePayload(t, item)
+				if !strings.Contains(payload.Text, "https://github.com/1b-coach/mr-1b/issues/7") {
+					t.Fatalf("start text must keep the issue link: %q", payload.Text)
+				}
+			}
+			if tc.wantAsk {
+				item, _ := notificationItem(t, st, "notify:"+testIssue+":needs_input:11")
+				payload := decodePayload(t, item)
+				if len(payload.MentionOpenIDs) != 1 || payload.MentionOpenIDs[0] != testRequester {
+					t.Fatalf("needs_input must mention the requester: %+v", payload.MentionOpenIDs)
+				}
+				if !strings.Contains(payload.Text, "蓝色还是绿色") {
+					t.Fatalf("needs_input must carry the daemon prompt: %q", payload.Text)
+				}
+			}
+			if tc.wantApprove {
+				item, _ := notificationItem(t, st, "notify:"+testIssue+":ready_to_merge:12")
+				payload := decodePayload(t, item)
+				if !strings.Contains(payload.Text, "https://github.com/1b-coach/mr-1b/pull/12") {
+					t.Fatalf("ready_to_merge must keep the PR link: %q", payload.Text)
+				}
+				if !strings.Contains(payload.Text, "批准") {
+					t.Fatalf("ready_to_merge must explain the approval flow: %q", payload.Text)
+				}
+			}
+			if tc.wantRework {
+				item, _ := notificationItem(t, st, "notify:"+testIssue+":rework:2")
+				payload := decodePayload(t, item)
+				if !strings.Contains(payload.Text, "第 2 轮") {
+					t.Fatalf("rework must name the review round: %q", payload.Text)
+				}
+			}
+
+			// Total counts per mode (1 root seeded + notifications).
+			want := 0
+			if tc.wantStart {
+				want++
+			}
+			if tc.wantAsk {
+				want++
+			}
+			if tc.wantApprove {
+				want++
+			}
+			if tc.wantMerged {
+				want++
+			}
+			if tc.wantRework {
+				want++
+			}
+			if got := countKeys(t, st, "notify:"); got != want {
+				t.Fatalf("notify items = %d, want %d (%v)", got, want, pendingKeys(t, st))
+			}
+		})
+	}
+}
+
+// TestVerboseProgressAggregation: verbose groups run.progress by task with a
+// ≥45s window using the injected clock; compact never reports progress.
+func TestVerboseProgressAggregation(t *testing.T) {
+	origAfter, origFlush := defaultProgressAfter, defaultProgressFlushEvery
+	defaultProgressAfter = 45 * time.Millisecond
+	defaultProgressFlushEvery = 5 * time.Millisecond
+	t.Cleanup(func() { defaultProgressAfter, defaultProgressFlushEvery = origAfter, origFlush })
+
+	clock := newFakeClock()
+	newSvc := func(t *testing.T) (*Service, *store.Store, *mockDaemon) {
+		svc, st := newTestService(t, testRoute("verbose"))
+		svc.Now = clock.Now
+		daemon := newMockDaemon()
+		seedBinding(t, st, testIssue, testRequester, "running")
+		if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+			t.Fatal(err)
+		}
+		daemon.setTask(testTask("running"), nil)
+		daemon.setSnapshot([]daemonclient.Task{testTask("running")}, "10")
+		startRunNode(t, svc, daemon)
+		waitFor(t, st, func() bool {
+			c, err := st.Cursor(context.Background(), testNode)
+			return err == nil && c == "10"
+		}, "snapshot cursor")
+		return svc, st, daemon
+	}
+
+	t.Run("aggregates unique runs and elapsed", func(t *testing.T) {
+		svc, st, daemon := newSvc(t)
+		must := func(err error) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(daemon.sendEvent("11", "run.progress", daemonclientProgress(1, 1000)))
+		must(daemon.sendEvent("12", "run.progress", daemonclientProgress(2, 51200)))
+		// Fold the frames before advancing the injected clock: the window's
+		// anchor timestamp comes from that clock.
+		waitFor(t, st, func() bool {
+			c, err := st.Cursor(context.Background(), testNode)
+			return err == nil && c == "12"
+		}, "progress frames folded")
+		clock.Advance(60 * time.Millisecond)
+		waitFor(t, st, func() bool { return countKeys(t, st, "progress:") == 1 }, "progress flush")
+		item, ok := notificationItem(t, st, "progress:"+testIssue+":11")
+		if !ok {
+			t.Fatalf("expected progress item keyed on first event: %v", pendingKeys(t, st))
+		}
+		payload := decodePayload(t, item)
+		if !strings.Contains(payload.Text, "2 个执行单元") || !strings.Contains(payload.Text, "51 秒") {
+			t.Fatalf("aggregated text wrong: %q", payload.Text)
+		}
+		if !strings.Contains(payload.Text, "https://github.com/1b-coach/mr-1b/issues/7") {
+			t.Fatalf("progress text must keep issue link: %q", payload.Text)
+		}
+		_ = svc
+	})
+
+	t.Run("second window keys on the next event", func(t *testing.T) {
+		_, st, daemon := newSvc(t)
+		must := func(err error) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(daemon.sendEvent("21", "run.progress", daemonclientProgress(5, 1000)))
+		waitFor(t, st, func() bool {
+			c, err := st.Cursor(context.Background(), testNode)
+			return err == nil && c == "21"
+		}, "first frame folded")
+		clock.Advance(60 * time.Millisecond)
+		waitFor(t, st, func() bool { return countKeys(t, st, "progress:") == 1 }, "first flush")
+		must(daemon.sendEvent("22", "run.progress", daemonclientProgress(6, 3000)))
+		waitFor(t, st, func() bool {
+			c, err := st.Cursor(context.Background(), testNode)
+			return err == nil && c == "22"
+		}, "second frame folded")
+		clock.Advance(60 * time.Millisecond)
+		waitFor(t, st, func() bool { return countKeys(t, st, "progress:") == 2 }, "second flush")
+		if _, ok := notificationItem(t, st, "progress:"+testIssue+":22"); !ok {
+			t.Fatalf("second window must key on its first event: %v", pendingKeys(t, st))
+		}
+	})
+}
+
+// TestCompactSuppressesProgress: compact and quiet routes never emit progress.
+func TestCompactSuppressesProgress(t *testing.T) {
+	for _, mode := range []string{"compact", "quiet"} {
+		t.Run(mode, func(t *testing.T) {
+			svc, st := newTestService(t, testRoute(mode))
+			daemon := newMockDaemon()
+			seedBinding(t, st, testIssue, testRequester, "running")
+			if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			daemon.setTask(testTask("running"), nil)
+			// The snapshot seeds the task index so the notify mode is the gate.
+			daemon.setSnapshot([]daemonclient.Task{testTask("running")}, "5")
+			startRunNode(t, svc, daemon)
+			for i := 0; i < 3; i++ {
+				if err := daemon.sendEvent(fmt.Sprintf("%d", 30+i), "run.progress", daemonclientProgress(int64(i+1), 60000)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(80 * time.Millisecond)
+			if got := countKeys(t, st, "progress:"); got != 0 {
+				t.Fatalf("%s must not report progress, got %d items", mode, got)
+			}
+		})
+	}
+}
+
+// TestDeferredExternalPromotionAndResync: ErrPromotionPending defers the
+// task without blocking the cursor; the periodic retry promotes it through
+// the atomic reservation (reusing an existing topic on race, never queuing
+// a second root); a resync snapshot does not replay notifications.
+func TestDeferredExternalPromotionAndResync(t *testing.T) {
+	origRetry := defaultDeferredRetryEvery
+	defaultDeferredRetryEvery = 10 * time.Millisecond
+	t.Cleanup(func() { defaultDeferredRetryEvery = origRetry })
+
+	svc, st := newTestService(t, testRoute("compact"), externalRoute())
+	daemon := newMockDaemon()
+
+	// A promoting intake blocks external reservation for this repo.
+	ctx := context.Background()
+	extRoute := externalRoute()
+	intake, err := st.CreateIntake(ctx, store.Intake{
+		ID: "intake-1", Bot: extRoute.Bot, ChatID: extRoute.ChatID, Repo: extRoute.Repo,
+		RootMessageID: "om_intake", ThreadID: "ot_intake",
+		RequesterOpenID: testRequester,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CreateIntake always inserts in collecting; move it to promoting so the
+	// external reservation is refused with ErrPromotionPending.
+	if err := st.TransitionIntake(ctx, intake.ID, store.IntakeCollecting, store.IntakePromoting); err != nil {
+		t.Fatal(err)
+	}
+
+	// The snapshot entry is urgent (needs_input with an actual open
+	// attention): reservation would notify immediately, so the pending
+	// intake promotion defers it instead of silently skipping.
+	ext := daemonclient.Task{
+		ID: "t_ext", IssueKey: "ai-daming/clickvibe#9", Repo: "ai-daming/clickvibe",
+		Title: "外部任务", State: "needs_input", IssueNumber: 9, Revision: 4,
+	}
+	extAttention := testAttention("needs_input", 21, 3)
+	extAttention.TaskID = "t_ext"
+	daemon.setTask(ext, extAttention)
+	daemon.setSnapshot([]daemonclient.Task{ext}, "200")
+	startRunNode(t, svc, daemon)
+
+	// Bootstrap deferred the task and still advanced the snapshot cursor.
+	waitFor(t, st, func() bool {
+		tasks, err := st.DeferredTasks(ctx, testNode)
+		return err == nil && len(tasks) == 1 && tasks[0] == "t_ext"
+	}, "deferred task")
+	if _, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9"); err == nil {
+		t.Fatalf("binding must not exist while promotion is pending")
+	}
+	cursor, err := st.Cursor(ctx, testNode)
+	if err != nil || cursor != "200" {
+		t.Fatalf("cursor = %q err=%v, want 200 (deferred must not block)", cursor, err)
+	}
+
+	// While promotion is still pending, extra retries keep the marker.
+	time.Sleep(30 * time.Millisecond)
+	tasks, err := st.DeferredTasks(ctx, testNode)
+	if err != nil || len(tasks) != 1 || tasks[0] != "t_ext" {
+		t.Fatalf("deferred marker must survive retries while pending: %v %v", tasks, err)
+	}
+
+	// The intake completes: binding appears (as the intake flow would write
+	// it) and the promotion state clears.
+	if err := st.CompletePromotion(ctx, intake.ID, store.Binding{
+		IssueKey: "ai-daming/clickvibe#9", Bot: extRoute.Bot, ChatID: extRoute.ChatID,
+		RootMessageID: "om_intake", ThreadID: "ot_intake", RequesterOpenID: testRequester,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The periodic retry promotes: links the task, notifies, clears.
+	waitFor(t, st, func() bool {
+		binding, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+		return err == nil && binding.TaskID == "t_ext"
+	}, "deferred promotion link")
+	waitFor(t, st, func() bool {
+		tasks, _ := st.DeferredTasks(ctx, testNode)
+		return len(tasks) == 0
+	}, "deferred cleared after real work")
+	// The retry delivers the urgent notice into the promoted intake topic
+	// (never a start ping), exactly once despite reservation + retry racing.
+	waitFor(t, st, func() bool {
+		return countKeys(t, st, "notify:ai-daming/clickvibe#9:needs_input:21") == 1
+	}, "external needs_input notice")
+	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9:start"); got != 0 {
+		t.Fatalf("deferred urgent topic must notify the notice, not a start ping")
+	}
+	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9"); got != 1 {
+		t.Fatalf("exactly one notice expected, got %d (%v)", got, pendingKeys(t, st))
+	}
+
+	// Resync: the daemon asks for a fresh snapshot; the same running state
+	// must not replay any notification.
+	daemon.setSnapshot([]daemonclient.Task{ext}, "500")
+	if err := daemon.sendFrame("event: resync\ndata: {\"reason\":\"cursor_outside_window\",\"stream_cursor\":\"500\"}\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(ctx, testNode)
+		return err == nil && c == "500"
+	}, "resync snapshot cursor")
+	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9"); got != 1 {
+		t.Fatalf("resync replayed notifications: %d notify items for external issue", got)
+	}
+}
+
+// TestUnboundExternalStartBootstrap: snapshot history of unbound tasks never
+// opens topics (no old unbound prior starts, even terminal ones); a live
+// task.updated event for a detached running task gets a topic whose root is
+// the short start ping, and the follow-up notification is deduped onto the
+// same semantic key (exactly one record). A repo this node does not own is
+// rejected outright.
+func TestUnboundExternalStartBootstrap(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"), externalRoute())
+	daemon := newMockDaemon()
+	ext := daemonclient.Task{
+		ID: "t_ext", IssueKey: "ai-daming/clickvibe#9", Repo: "ai-daming/clickvibe",
+		Title: "外部任务", State: "running", IssueNumber: 9,
+	}
+	oldMerged := daemonclient.Task{
+		ID: "t_old", IssueKey: "ai-daming/clickvibe#3", Repo: "ai-daming/clickvibe",
+		Title: "历史任务", State: "merged", IssueNumber: 3,
+	}
+	foreign := daemonclient.Task{
+		ID: "t_foreign", IssueKey: "other/repo#5", Repo: "other/repo",
+		Title: "无主任务", State: "running", IssueNumber: 5,
+	}
+	daemon.setTask(ext, nil)
+	// Snapshot carries old unbound running + merged history: all silent.
+	daemon.setSnapshot([]daemonclient.Task{ext, oldMerged, foreign}, "7")
+	startRunNode(t, svc, daemon)
+
+	ctx := context.Background()
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(ctx, testNode)
+		return err == nil && c == "7"
+	}, "snapshot cursor advanced without external side effects")
+	if _, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9"); !isNotFound(err) {
+		t.Fatalf("unbound snapshot history must not create a binding (err=%v)", err)
+	}
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("unbound snapshot history must not notify (%v)", pendingKeys(t, st))
+	}
+
+	// Live event: the detached task starts work on a routed repo -> topic.
+	if err := daemon.sendEvent("8", "task.updated", ext); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		binding, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+		return err == nil && binding.TaskID == "t_ext" && binding.DaemonNodeID == testNode
+	}, "external binding with task link")
+	item, ok := notificationItem(t, st, "notify:ai-daming/clickvibe#9:start")
+	if !ok {
+		t.Fatalf("external start notification missing: %v", pendingKeys(t, st))
+	}
+	if !strings.Contains(decodePayload(t, item).Text, "issues/9") {
+		t.Fatalf("external start must link the issue: %q", item.Payload)
+	}
+	if !item.Root || countKeys(t, st, "notify:ai-daming/clickvibe#9") != 1 {
+		t.Fatalf("root and reply must collapse onto one deduped record: %v", pendingKeys(t, st))
+	}
+}
+
+// TestUnboundUrgentAndMergedRootIsActualNotice: with no binding, an urgent
+// (needs_input) or merged task roots the topic on the corresponding actual
+// notice — never a start ping plus an extra reply (especially quiet).
+func TestUnboundUrgentAndMergedRootIsActualNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, state, key string
+		attention              *daemonclient.Attention
+	}{
+		{name: "quiet needs_input", mode: "quiet", state: "needs_input", key: ":needs_input:31", attention: extAttention("needs_input", 31, 3)},
+		{name: "compact needs_input", mode: "compact", state: "needs_input", key: ":needs_input:32", attention: extAttention("needs_input", 32, 3)},
+		{name: "quiet merged", mode: "quiet", state: "merged", key: ":merged"},
+		{name: "compact merged", mode: "compact", state: "merged", key: ":merged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extRoute := externalRoute()
+			extRoute.NotifyMode = tc.mode
+			svc, st := newTestService(t, extRoute)
+			daemon := newMockDaemon()
+			ext := daemonclient.Task{
+				ID: "t_ext", IssueKey: "ai-daming/clickvibe#9", Repo: "ai-daming/clickvibe",
+				Title: "外部任务", State: tc.state, IssueNumber: 9,
+				PRURL: "https://github.com/ai-daming/clickvibe/pull/4",
+			}
+			daemon.setTask(ext, tc.attention)
+			startRunNode(t, svc, daemon)
+			if err := daemon.sendEvent("9", "task.updated", ext); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			waitFor(t, st, func() bool {
+				_, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+				return err == nil
+			}, "external binding")
+			item, ok := notificationItem(t, st, "notify:ai-daming/clickvibe#9"+tc.key)
+			if !ok {
+				t.Fatalf("notice root missing: %v", pendingKeys(t, st))
+			}
+			if !item.Root {
+				t.Fatalf("the notice itself must be the root, not a follow-up reply")
+			}
+			if countKeys(t, st, "notify:ai-daming/clickvibe#9") != 1 {
+				t.Fatalf("no duplicate reply expected: %v", pendingKeys(t, st))
+			}
+			if countKeys(t, st, "notify:ai-daming/clickvibe#9:start") != 0 {
+				t.Fatalf("urgent/merged root must not be a start ping: %v", pendingKeys(t, st))
+			}
+			payload := decodePayload(t, item)
+			if tc.attention != nil {
+				if !strings.Contains(payload.Text, "蓝色还是绿色") {
+					t.Fatalf("needs_input root must carry the daemon prompt: %q", payload.Text)
+				}
+			} else if !strings.Contains(payload.Text, "已合并交付") {
+				t.Fatalf("merged root must be the delivery confirmation: %q", payload.Text)
+			}
+		})
+	}
+}
+
+// TestQuietUnboundRunningStaysSilent: a quiet route never opens a topic for
+// a detached running task.
+func TestQuietUnboundRunningStaysSilent(t *testing.T) {
+	extRoute := externalRoute()
+	extRoute.NotifyMode = "quiet"
+	svc, st := newTestService(t, extRoute)
+	daemon := newMockDaemon()
+	ext := daemonclient.Task{
+		ID: "t_ext", IssueKey: "ai-daming/clickvibe#9", Repo: "ai-daming/clickvibe",
+		Title: "外部任务", State: "running", IssueNumber: 9,
+	}
+	daemon.setTask(ext, nil)
+	startRunNode(t, svc, daemon)
+	if err := daemon.sendEvent("10", "task.updated", ext); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	ctx := context.Background()
+	if _, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9"); !isNotFound(err) {
+		t.Fatalf("quiet must not open a topic for a detached running task")
+	}
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("quiet running must stay silent (%v)", pendingKeys(t, st))
+	}
+}
+
+// TestStaleAttentionEventIgnored: an attention.changed frame whose attention
+// is no longer current must not attach a prompt to the task.
+func TestStaleAttentionEventIgnored(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	// Live attention is id 20; the event replays the stale id 9.
+	daemon.setTask(testTask("needs_input"), testAttention("needs_input", 20, 4))
+	daemon.setSnapshot(nil, "1")
+	startRunNode(t, svc, daemon)
+	if err := daemon.sendEvent("2", "attention.changed", testAttention("needs_input", 9, 2)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("stale attention must not notify (%v)", pendingKeys(t, st))
+	}
+	// The current attention still notifies.
+	if err := daemon.sendEvent("3", "attention.changed", testAttention("needs_input", 20, 4)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return countKeys(t, st, "notify:"+testIssue+":needs_input:20") == 1 },
+		"current attention notification")
+}
+
+// extAttention mirrors testAttention but bound to the detached external task.
+func extAttention(kind string, id, revision int64) *daemonclient.Attention {
+	a := testAttention(kind, id, revision)
+	a.TaskID = "t_ext"
+	return a
+}
+
+func daemonclientProgress(runID int64, elapsedMS int64) map[string]any {
+	return map[string]any{
+		"run_id": runID, "task_id": "t1", "role": "worker",
+		"type": "turn", "action": "edit", "elapsed_ms": elapsedMS,
+	}
+}
+
+// TestStaleStateEventSkipsInsteadOfBaselineMark: a stale task.updated frame
+// whose live detail already carries a different state must neither notify
+// nor record the fresh state as delivered — the fresh state is applied by
+// its own event afterwards.
+func TestStaleStateEventSkipsInsteadOfBaselineMark(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	// Live detail is already fresh: ready_to_merge with attention 12, while
+	// the event replays the older needs_input state.
+	fresh := testTask("ready_to_merge")
+	daemon.setTask(fresh, testAttention("ready_to_merge", 12, 6))
+	daemon.setSnapshot(nil, "1")
+	startRunNode(t, svc, daemon)
+
+	if err := daemon.sendEvent("2", "task.updated", testTask("needs_input")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(context.Background(), testNode)
+		return err == nil && c == "2"
+	}, "stale event consumed")
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("stale state must not notify (%v)", pendingKeys(t, st))
+	}
+	binding, err := st.BindingByIssue(context.Background(), testIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding.LastNotifiedState == "needs_input" {
+		t.Fatalf("stale event must not mark the fresh state as delivered without enqueueing")
+	}
+
+	// The fresh state arrives and notifies normally.
+	if err := daemon.sendEvent("3", "task.updated", fresh); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		return countKeys(t, st, "notify:"+testIssue+":ready_to_merge:12") == 1
+	}, "fresh ready_to_merge notification")
+}
+
+// TestReconnectAfterStreamError: a failing event stream backs off and
+// reconnects without losing notifications; the persisted cursor drives the
+// resume.
+func TestReconnectAfterStreamError(t *testing.T) {
+	origBackoff := defaultReconnectBackoff
+	defaultReconnectBackoff = 5 * time.Millisecond
+	t.Cleanup(func() { defaultReconnectBackoff = origBackoff })
+
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(testTask("running"), nil)
+	daemon.setSnapshot(nil, "1")
+	daemon.setFailure("/events/stream", http.StatusServiceUnavailable)
+	startRunNode(t, svc, daemon)
+	time.Sleep(40 * time.Millisecond) // let a few reconnect attempts fail
+	daemon.clearFailure("/events/stream")
+	if err := daemon.sendEvent("3", "task.updated", testTask("running")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		return countKeys(t, st, "notify:"+testIssue+":start") == 1
+	}, "start notification after reconnect")
+}
+
+// TestColdSnapshotClaimsPromotedPlaceholder: a cold/resync snapshot must
+// claim an existing promoted intake binding (empty node/task) via the shared
+// normal path, linking the task and reusing the intake topic's existing root
+// message instead of opening a fresh topic.
+func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"), externalRoute())
+	daemon := newMockDaemon()
+
+	ctx := context.Background()
+	extRoute := externalRoute()
+	intake, err := st.CreateIntake(ctx, store.Intake{
+		ID: "intake-1", Bot: extRoute.Bot, ChatID: extRoute.ChatID, Repo: extRoute.Repo,
+		RootMessageID: "om_intake", ThreadID: "ot_intake",
+		RequesterOpenID: testRequester,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The intake flow completes promotion before the daemon snapshot is
+	// ever seen: the binding exists but carries no node/task yet.
+	if err := st.TransitionIntake(ctx, intake.ID, store.IntakeCollecting, store.IntakePromoting); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompletePromotion(ctx, intake.ID, store.Binding{
+		IssueKey: "ai-daming/clickvibe#9", Bot: extRoute.Bot, ChatID: extRoute.ChatID,
+		RootMessageID: "om_intake", ThreadID: "ot_intake", RequesterOpenID: testRequester,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding.DaemonNodeID != "" || binding.TaskID != "" {
+		t.Fatalf("promoted placeholder must have empty node/task: %+v", binding)
+	}
+
+	// Cold bootstrap: the very first snapshot carries the running task.
+	ext := daemonclient.Task{
+		ID: "t_ext", IssueKey: "ai-daming/clickvibe#9", Repo: "ai-daming/clickvibe",
+		Title: "外部任务", State: "running", IssueNumber: 9,
+	}
+	daemon.setSnapshot([]daemonclient.Task{ext}, "7")
+	startRunNode(t, svc, daemon)
+
+	// The snapshot linked the task onto the promoted placeholder.
+	waitFor(t, st, func() bool {
+		b, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+		return err == nil && b.TaskID == "t_ext" && b.DaemonNodeID == testNode
+	}, "snapshot placeholder claim")
+	cursor, err := st.Cursor(ctx, testNode)
+	if err != nil || cursor != "7" {
+		t.Fatalf("cursor = %q err=%v, want 7", cursor, err)
+	}
+	// The start notification reuses the existing intake root: one deduped
+	// record replying in the promoted thread, never a fresh topic root.
+	item, ok := notificationItem(t, st, "notify:ai-daming/clickvibe#9:start")
+	if !ok {
+		t.Fatalf("cold snapshot start notification missing: %v", pendingKeys(t, st))
+	}
+	if item.RootMessageID != "om_intake" || item.ThreadID != "ot_intake" {
+		t.Fatalf("existing root must be reused: %+v", item)
+	}
+	if item.Root {
+		t.Fatalf("snapshot claim must not open a fresh root topic: %+v", item)
+	}
+	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9"); got != 1 {
+		t.Fatalf("exactly one notification expected, got %d (%v)", got, pendingKeys(t, st))
+	}
+}

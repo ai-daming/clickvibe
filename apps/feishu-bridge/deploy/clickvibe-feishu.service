@@ -1,0 +1,32 @@
+[Unit]
+Description=ClickVibe Feishu bridge (Feishu <-> GitHub <-> Daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The clickvibe service user must exist BEFORE first start and must own the
+# persistent state directory (systemd creates it via StateDirectory on
+# start; pre-create it manually when the unit runs with ProtectSystem).
+User=clickvibe
+Group=clickvibe
+UMask=077
+# Purpose-specific Pi agent auth/state dir; do NOT overwrite HOME for this.
+# The installed Pi package reads PI_CODING_AGENT_DIR instead of HOME, so
+# ProtectHome=true can stay enabled.
+Environment=PI_CODING_AGENT_DIR=/var/lib/clickvibe/pi
+WorkingDirectory=/var/lib/clickvibe
+StateDirectory=clickvibe
+ExecStart=/usr/local/bin/clickvibe-feishu --config /etc/clickvibe/feishu-bridge.json
+EnvironmentFile=-/etc/clickvibe/feishu-bridge.env
+Restart=on-failure
+RestartSec=5s
+# Hardened defaults; widen only as needed.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/clickvibe
+
+[Install]
+WantedBy=multi-user.target

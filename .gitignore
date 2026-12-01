@@ -6,6 +6,7 @@ node_modules/
 lib/
 /dist/
 /apps/daemon/dist/
+/apps/feishu-bridge/dist/
 
 # logs
 *.log

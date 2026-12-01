@@ -1,0 +1,374 @@
+package intake
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// IssueRef identifies one GitHub issue.
+type IssueRef struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	URL    string `json:"url"`
+	// State is "open" or "closed" when known; empty means unknown. It is
+	// optional so existing callers and stored JSON keep working.
+	State string `json:"state,omitempty"`
+	// Body is the raw multi-line issue text when known; empty means unknown.
+	// It is optional so existing callers and stored JSON keep working.
+	Body string `json:"body,omitempty"`
+}
+
+// CreateIssueRequest is the payload for a new issue.
+type CreateIssueRequest struct {
+	Title string
+	Body  string
+}
+
+// GitHub is the narrow GitHub access interface used by the service. All
+// implementations must be bounded, typed and offline-fakeable; no real
+// network calls happen in tests.
+type GitHub interface {
+	ListOpenIssues(ctx context.Context, ghConfigDir, repo string) ([]IssueRef, error)
+	GetIssue(ctx context.Context, ghConfigDir, repo string, number int) (IssueRef, error)
+	CreateIssue(ctx context.Context, ghConfigDir, repo string, in CreateIssueRequest) (IssueRef, error)
+}
+
+var repoRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// envPrefixes that would make gh fall back to generic user credentials or
+// ambient git/github behaviour; they are all replaced deterministically so
+// only explicitly configured values are visible to the child process.
+var ghAmbientEnvPrefixes = []string{"GH_", "GITHUB_", "GIT_"}
+
+// GH runs the GitHub CLI (`gh`) with per-route GH_CONFIG_DIR, bounded stdout
+// and typed JSON validation. It never shells out through a shell.
+type GH struct {
+	// Bin overrides the gh binary (tests inject a fake via PATH).
+	Bin string
+	// Timeout bounds every subprocess call (default 60s).
+	Timeout time.Duration
+	// MaxOutput bounds stdout/stderr captured per call (default 1MB).
+	MaxOutput int64
+}
+
+// NewGH returns a GitHub implementation backed by the gh CLI.
+func NewGH() *GH {
+	return &GH{Bin: "gh", Timeout: 60 * time.Second, MaxOutput: 1 << 20}
+}
+
+// env builds the child environment deterministically:
+//
+//   - every ambient GH_*/GITHUB_*/GIT_* variable is dropped (no fallback to
+//     ambient keys, hosts, repos, enterprise endpoints or git prompting);
+//   - for the default route (cfgDir == "") a token from the ambient
+//     environment is preserved so gh can still authenticate, matching the
+//     credential behaviour the original configuration allowed;
+//   - for a route-specific cfgDir no ambient credential fallback exists at
+//     all: only GH_CONFIG_DIR points at the route's keyring;
+//   - non-interactive gates are always set explicitly.
+func (g *GH) env(cfgDir string) []string {
+	out := make([]string, 0, 24)
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if isAmbientGHEnv(name) {
+			// Default route keeps a token only if ambient env provided one;
+			// routed configs must never inherit ambient credentials.
+			if cfgDir == "" && (name == "GH_TOKEN" || name == "GITHUB_TOKEN") {
+				// keep
+			} else {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	if cfgDir != "" {
+		out = append(out, "GH_CONFIG_DIR="+cfgDir)
+	}
+	out = append(out,
+		"GH_PROMPT_DISABLED=1",
+		"GH_NO_UPDATE_NOTIFIER=1",
+		"GH_SPINNER_DISABLED=1",
+		"GH_PAGER=cat",
+		"GH_FORCE_TTY=0",
+		"NO_COLOR=1",
+		"TERM=dumb",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=echo",
+		"GH_TOKEN_PLACEHOLDER_NEVER_SET=1",
+	)
+	return out
+}
+
+func isAmbientGHEnv(name string) bool {
+	for _, p := range ghAmbientEnvPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// runBin resolves the binary without mutating the receiver, so concurrent
+// calls never race on the Bin fallback.
+func (g *GH) runBin() string {
+	if g.Bin != "" {
+		return g.Bin
+	}
+	return "gh"
+}
+
+// safeDir returns a directory outside any user worktree for cmd.Dir so the
+// child process never picks up repo-local git config or hooks.
+func safeDir() string {
+	return os.TempDir()
+}
+
+func (g *GH) run(ctx context.Context, cfgDir string, args ...string) ([]byte, error) {
+	return g.runStdin(ctx, cfgDir, nil, args...)
+}
+
+// runStdin runs gh with bounded capture and optional stdin payload (used to
+// pass issue bodies without leaking them into the process argv).
+func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...string) ([]byte, error) {
+	bin := g.runBin()
+	timeout := g.Timeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	max := g.MaxOutput
+	if max <= 0 {
+		max = 1 << 20
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, args...)
+	cmd.Env = g.env(cfgDir)
+	cmd.Dir = safeDir()
+	var stdout, stderr limitedBuffer
+	stdout.limit = max
+	stderr.limit = max
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
+	} else {
+		cmd.Stdin = nil // never inherit an interactive tty
+	}
+	if err := cmd.Run(); err != nil {
+		if stdout.limitExceeded || stderr.limitExceeded {
+			return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
+		}
+		if cctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("gh %s: timeout after %s", args[0], timeout)
+		}
+		// Never surface raw stderr (credentials, remote descriptions, env or
+		// request content may appear there); report only a generic failure
+		// with the exit code.
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return nil, fmt.Errorf("gh %s: command failed (exit %d)", args[0], ee.ExitCode())
+		}
+		return nil, fmt.Errorf("gh %s: command failed to start", args[0])
+	}
+	if stdout.limitExceeded || stderr.limitExceeded {
+		return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
+	}
+	return stdout.b, nil
+}
+
+type limitedBuffer struct {
+	b             []byte
+	limit         int64
+	limitExceeded bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if int64(len(l.b))+int64(len(p)) > l.limit {
+		l.limitExceeded = true
+		return 0, io.ErrShortWrite
+	}
+	l.b = append(l.b, p...)
+	return len(p), nil
+}
+
+func (l *limitedBuffer) String() string { return string(l.b) }
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+func lastLine(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		s = s[i+1:]
+	}
+	if len(s) > 200 {
+		s = s[len(s)-200:]
+	}
+	return s
+}
+
+func validRepo(repo string) error {
+	if !repoRe.MatchString(repo) {
+		return fmt.Errorf("invalid repo id %q", repo)
+	}
+	return nil
+}
+
+func issueKey(repo string, number int) string {
+	return fmt.Sprintf("%s#%d", repo, number)
+}
+
+// validIssueURL checks that url is exactly an issue URL of the given repo.
+// The issue number is unconstrained (0).
+func validIssueURL(repo string, raw string) error {
+	_, err := validateIssueURL(repo, raw, 0)
+	return err
+}
+
+// validateIssueURL strictly validates that raw is
+// https://github.com/<owner>/<repo>/issues/<n> where owner/repo match repo
+// case-insensitively and n matches number (any positive number when number
+// is 0). Pull request URLs, encoded paths, credentials, query strings and
+// fragments are always rejected.
+func validateIssueURL(repo, raw string, number int) (int, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid issue url")
+	}
+	if u.Scheme != "https" {
+		return 0, fmt.Errorf("unexpected issue url scheme")
+	}
+	if !strings.EqualFold(u.Host, "github.com") || u.Host != "github.com" {
+		return 0, fmt.Errorf("unexpected issue url host")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return 0, fmt.Errorf("unexpected issue url components")
+	}
+	// Reject any percent-encoding in the path (encoded slashes, spaces,
+	// traversal tricks): real issue URLs never contain escapes.
+	if u.RawPath != "" {
+		return 0, fmt.Errorf("unexpected issue url encoding")
+	}
+	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(segs) != 4 || segs[2] != "issues" {
+		return 0, fmt.Errorf("not an issue url")
+	}
+	owner, _, _ := strings.Cut(repo, "/")
+	wantRepo := repo[len(owner)+1:]
+	if !strings.EqualFold(segs[0], owner) || !strings.EqualFold(segs[1], wantRepo) {
+		return 0, fmt.Errorf("issue url does not match repo")
+	}
+	n, err := strconv.Atoi(segs[3])
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid issue number in url")
+	}
+	if number != 0 && n != number {
+		return 0, fmt.Errorf("issue url number %d does not match %d", n, number)
+	}
+	return n, nil
+}
+
+// parseIssueList decodes and fully validates a bounded issue list for repo.
+func parseIssueList(repo string, data []byte) ([]IssueRef, error) {
+	var out []IssueRef
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&out); err != nil {
+		return nil, fmt.Errorf("gh issue list: invalid json")
+	}
+	for i := range out {
+		r := &out[i]
+		if r.Number <= 0 {
+			return nil, fmt.Errorf("gh issue list: invalid issue entry")
+		}
+		if _, err := validateIssueURL(repo, r.URL, r.Number); err != nil {
+			return nil, fmt.Errorf("gh issue list: invalid issue entry")
+		}
+		if r.State != "" && r.State != "open" {
+			return nil, fmt.Errorf("gh issue list: non-open issue entry")
+		}
+	}
+	return out, nil
+}
+
+// ListOpenIssues returns recent open issues for duplicate checking.
+func (g *GH) ListOpenIssues(ctx context.Context, cfgDir, repo string) ([]IssueRef, error) {
+	if err := validRepo(repo); err != nil {
+		return nil, err
+	}
+	data, err := g.run(ctx, cfgDir, "issue", "list", "-R", repo, "--state", "open", "--limit", "50",
+		"--json", "number,title,url,state,body",
+		// gh's native --jq caps each body before the JSON reaches stdout,
+		// keeping the captured output bounded; map(...) retains ARRAY shape.
+		"--jq", `map(.body = ((.body // "")[:600]))`)
+	if err != nil {
+		return nil, err
+	}
+	return parseIssueList(repo, data)
+}
+
+// GetIssue validates an existing issue before reuse. When gh reports a
+// state, the issue must still be open.
+func (g *GH) GetIssue(ctx context.Context, cfgDir, repo string, number int) (IssueRef, error) {
+	if err := validRepo(repo); err != nil {
+		return IssueRef{}, err
+	}
+	if number <= 0 {
+		return IssueRef{}, fmt.Errorf("invalid issue number %d", number)
+	}
+	data, err := g.run(ctx, cfgDir, "issue", "view", strconv.Itoa(number), "-R", repo, "--json", "number,title,url,state,body")
+	if err != nil {
+		return IssueRef{}, err
+	}
+	var ref IssueRef
+	if err := json.Unmarshal(data, &ref); err != nil || ref.Number != number {
+		return IssueRef{}, fmt.Errorf("gh issue view: invalid json for #%d", number)
+	}
+	if _, err := validateIssueURL(repo, ref.URL, number); err != nil {
+		return IssueRef{}, err
+	}
+	if ref.State != "" && ref.State != "open" {
+		return IssueRef{}, fmt.Errorf("issue #%d is not open", number)
+	}
+	return ref, nil
+}
+
+// CreateIssue creates exactly one issue and validates the returned URL.
+// The body is passed via --body-file - on stdin so raw multi-line text is
+// preserved and never leaks into the process argv. Callers must persist
+// state=promoting first and treat any error here as promotion_unknown (the
+// issue may or may not have been created).
+func (g *GH) CreateIssue(ctx context.Context, cfgDir, repo string, in CreateIssueRequest) (IssueRef, error) {
+	if err := validRepo(repo); err != nil {
+		return IssueRef{}, err
+	}
+	out, err := g.runStdin(ctx, cfgDir, []byte(in.Body),
+		"issue", "create", "-R", repo, "--title", in.Title, "--body-file", "-")
+	if err != nil {
+		return IssueRef{}, err
+	}
+	urlStr := lastLine(string(out))
+	num, err := validateIssueURL(repo, urlStr, 0)
+	if err != nil {
+		return IssueRef{}, fmt.Errorf("gh issue create: unparsable issue url")
+	}
+	return IssueRef{Number: num, URL: urlStr, State: "open", Body: in.Body}, nil
+}

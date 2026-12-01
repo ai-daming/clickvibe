@@ -56,3 +56,18 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-daemon
+
+  apps-feishu-bridge:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/feishu-bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/feishu-bridge/go.mod
+          cache-dependency-path: apps/feishu-bridge/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu

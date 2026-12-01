@@ -1,0 +1,461 @@
+// Package config loads, validates and resolves the feishu-bridge
+// configuration file. Secrets are never serialized and are only filled in
+// by ResolveSecrets from the environment named by the *_env fields.
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Notification modes supported by Route.NotifyMode.
+const (
+	NotifyQuiet   = "quiet"
+	NotifyCompact = "compact"
+	NotifyVerbose = "verbose"
+)
+
+// Defaults applied by Load when optional fields are omitted.
+const (
+	DefaultMaxAttachmentMB         = 20
+	DefaultIntakeDebounceMS        = 2500
+	DefaultIntakeTimeoutSeconds    = 120
+	DefaultFetchMinIntervalSeconds = 60
+	DefaultIntakeBackend           = "pi"
+	DefaultIntakeModel             = "zai-coding-cn/glm-5.3-flash"
+	DefaultFeishuDomain            = "https://open.feishu.cn"
+	DefaultBaseBranch              = "main"
+	DefaultNotifyMode              = NotifyCompact
+)
+
+// Daemon describes one apps/daemon node the bridge consumes events from.
+type Daemon struct {
+	NodeID   string `json:"node_id"`
+	BaseURL  string `json:"base_url"`
+	TokenEnv string `json:"token_env"`
+	// Token is resolved from TokenEnv by ResolveSecrets and is never serialized.
+	Token string `json:"-"`
+}
+
+// Bot describes one Feishu app identity.
+type Bot struct {
+	AppID        string `json:"app_id"`
+	AppSecretEnv string `json:"app_secret_env"`
+	// AppSecret is resolved from AppSecretEnv by ResolveSecrets and is never serialized.
+	AppSecret string `json:"-"`
+	OpenID    string `json:"open_id"`
+	Domain    string `json:"domain"`
+}
+
+// Route maps one Feishu chat to one GitHub repository.
+type Route struct {
+	Bot            string   `json:"bot"`
+	ChatID         string   `json:"chat_id"`
+	Repo           string   `json:"repo"`
+	BaseBranch     string   `json:"base_branch"`
+	GHConfigDir    string   `json:"gh_config_dir"`
+	NotifyMode     string   `json:"notify_mode"`
+	AllowIntake    bool     `json:"allow_intake"`
+	MergeApprovers []string `json:"merge_approvers"`
+}
+
+// IntakeAgent configures the read-only research agent used while collecting
+// a request before an issue is filed.
+type IntakeAgent struct {
+	Backend                 string `json:"backend"`
+	Model                   string `json:"model"`
+	WorkCacheDir            string `json:"work_cache_dir"`
+	TimeoutSeconds          int    `json:"timeout_seconds"`
+	FetchMinIntervalSeconds int    `json:"fetch_min_interval_seconds"`
+}
+
+// Config is the parsed feishu-bridge configuration.
+type Config struct {
+	Database         string         `json:"database"`
+	AttachmentDir    string         `json:"attachment_dir"`
+	MaxAttachmentMB  int            `json:"max_attachment_mb"`
+	IntakeDebounceMS int            `json:"intake_debounce_ms"`
+	Daemons          []Daemon       `json:"daemons"`
+	Bots             map[string]Bot `json:"bots"`
+	Routes           []Route        `json:"routes"`
+	IntakeAgent      IntakeAgent    `json:"intake_agent"`
+}
+
+// Reasonable upper bounds so downstream byte/time multiplications
+// (max_attachment_mb<<20, debounce/timeout durations) cannot overflow.
+const (
+	maxAttachmentMBLimit = 4096
+	durationMSLimit      = 24 * 60 * 60 * 1000
+	durationSecondsLimit = 24 * 60 * 60
+)
+
+var (
+	identifierRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	envNameRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	ownerRe      = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	// GitHub repository names may legitimately lead with punctuation, e.g.
+	// the .github meta repository.
+	repoNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	chatIDRe   = regexp.MustCompile(`^\S{1,128}$`)
+)
+
+// Load reads and parses the JSON configuration at path, applies defaults and
+// validates it. Parsing is strict: unknown fields and trailing values are
+// rejected. Secrets are not resolved by Load; call ResolveSecrets on the
+// returned value.
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse decodes strict JSON into a Config and applies defaults and validation.
+func Parse(data []byte) (Config, error) {
+	var cfg Config
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return Config{}, errors.New("empty configuration document")
+		}
+		return Config{}, err
+	}
+	// dec.More() accepts a raw trailing delimiter at the top level, so a
+	// second decode must observe exactly io.EOF.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return Config{}, errors.New("trailing values after the JSON document")
+	}
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// ResolveSecrets returns a deep copy of the configuration with daemon tokens
+// and bot app secrets read from the environment. The receiver is not
+// mutated, and error messages name the environment variable but never the
+// resolved secret value.
+func (c Config) ResolveSecrets() (Config, error) {
+	resolved := c.clone()
+	resolved.applyDefaults()
+	if err := resolved.Validate(); err != nil {
+		return Config{}, err
+	}
+	for i := range resolved.Daemons {
+		token, err := readSecret(fmt.Sprintf("daemons[%d].token_env", i), resolved.Daemons[i].TokenEnv)
+		if err != nil {
+			return Config{}, err
+		}
+		resolved.Daemons[i].Token = token
+	}
+	for _, name := range sortedBotNames(resolved.Bots) {
+		secret, err := readSecret("bots["+name+"].app_secret_env", resolved.Bots[name].AppSecretEnv)
+		if err != nil {
+			return Config{}, err
+		}
+		bot := resolved.Bots[name]
+		bot.AppSecret = secret
+		resolved.Bots[name] = bot
+	}
+	return resolved, nil
+}
+
+// Route returns the route configured for a bot and chat pair.
+func (c Config) Route(bot, chatID string) (Route, bool) {
+	for _, r := range c.Routes {
+		if r.Bot == bot && r.ChatID == chatID {
+			return r, true
+		}
+	}
+	return Route{}, false
+}
+
+// RepoRoute returns the route configured for a repository, comparing the
+// owner/name canonical lower-case form.
+func (c Config) RepoRoute(repo string) (Route, bool) {
+	repo = strings.ToLower(strings.TrimSpace(repo))
+	for _, r := range c.Routes {
+		if strings.ToLower(strings.TrimSpace(r.Repo)) == repo {
+			return r, true
+		}
+	}
+	return Route{}, false
+}
+
+func (c *Config) applyDefaults() {
+	dbDir := ""
+	if c.Database != "" {
+		dbDir = filepath.Dir(c.Database)
+	}
+	if c.AttachmentDir == "" && dbDir != "" {
+		c.AttachmentDir = filepath.Join(dbDir, "attachments")
+	}
+	if c.MaxAttachmentMB == 0 {
+		c.MaxAttachmentMB = DefaultMaxAttachmentMB
+	}
+	if c.IntakeDebounceMS == 0 {
+		c.IntakeDebounceMS = DefaultIntakeDebounceMS
+	}
+	agent := &c.IntakeAgent
+	if agent.Backend == "" {
+		agent.Backend = DefaultIntakeBackend
+	}
+	if agent.Model == "" {
+		agent.Model = DefaultIntakeModel
+	}
+	if agent.WorkCacheDir == "" && dbDir != "" {
+		agent.WorkCacheDir = filepath.Join(dbDir, "intake-repos")
+	}
+	if agent.TimeoutSeconds == 0 {
+		agent.TimeoutSeconds = DefaultIntakeTimeoutSeconds
+	}
+	if agent.FetchMinIntervalSeconds == 0 {
+		agent.FetchMinIntervalSeconds = DefaultFetchMinIntervalSeconds
+	}
+	for i := range c.Routes {
+		if c.Routes[i].BaseBranch == "" {
+			c.Routes[i].BaseBranch = DefaultBaseBranch
+		}
+		if c.Routes[i].NotifyMode == "" {
+			c.Routes[i].NotifyMode = DefaultNotifyMode
+		}
+	}
+	for name, bot := range c.Bots {
+		if bot.Domain == "" {
+			bot.Domain = DefaultFeishuDomain
+			c.Bots[name] = bot
+		}
+	}
+}
+
+// Validate checks identifiers, references, uniqueness and URL forms.
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.Database) == "" {
+		return errors.New("database path is required")
+	}
+	if strings.TrimSpace(c.AttachmentDir) == "" {
+		return errors.New("attachment_dir is required (set database so it can be derived)")
+	}
+	if c.MaxAttachmentMB < 0 {
+		return errors.New("max_attachment_mb must not be negative")
+	}
+	if c.MaxAttachmentMB > maxAttachmentMBLimit {
+		return fmt.Errorf("max_attachment_mb must not exceed %d", maxAttachmentMBLimit)
+	}
+	if c.IntakeDebounceMS < 0 {
+		return errors.New("intake_debounce_ms must not be negative")
+	}
+	if c.IntakeDebounceMS > durationMSLimit {
+		return fmt.Errorf("intake_debounce_ms must not exceed %d", durationMSLimit)
+	}
+	agent := c.IntakeAgent
+	if agent.Backend != DefaultIntakeBackend {
+		return fmt.Errorf("intake_agent.backend %q is not supported; only %q", agent.Backend, DefaultIntakeBackend)
+	}
+	if agent.Backend == "" {
+		return errors.New("intake_agent.backend is required")
+	}
+	if agent.Model == "" {
+		return errors.New("intake_agent.model is required")
+	}
+	if agent.WorkCacheDir == "" {
+		return errors.New("intake_agent.work_cache_dir is required (set database so it can be derived)")
+	}
+	if agent.TimeoutSeconds <= 0 {
+		return errors.New("intake_agent.timeout_seconds must be positive")
+	}
+	if agent.TimeoutSeconds > durationSecondsLimit {
+		return fmt.Errorf("intake_agent.timeout_seconds must not exceed %d", durationSecondsLimit)
+	}
+	if agent.FetchMinIntervalSeconds < 0 {
+		return errors.New("intake_agent.fetch_min_interval_seconds must not be negative")
+	}
+	if agent.FetchMinIntervalSeconds > durationSecondsLimit {
+		return fmt.Errorf("intake_agent.fetch_min_interval_seconds must not exceed %d", durationSecondsLimit)
+	}
+	if len(c.Bots) == 0 {
+		return errors.New("at least one bot must be configured")
+	}
+	seenAppID := make(map[string]string, len(c.Bots))
+	seenOpenID := make(map[string]string, len(c.Bots))
+	for _, name := range sortedBotNames(c.Bots) {
+		bot := c.Bots[name]
+		if !identifierRe.MatchString(name) {
+			return fmt.Errorf("bot name %q is not a valid identifier", name)
+		}
+		if bot.AppID == "" {
+			return fmt.Errorf("bots[%s].app_id is required", name)
+		}
+		if !envNameRe.MatchString(bot.AppSecretEnv) {
+			return fmt.Errorf("bots[%s].app_secret_env %q is not a valid environment variable name", name, bot.AppSecretEnv)
+		}
+		if bot.OpenID == "" {
+			return fmt.Errorf("bots[%s].open_id is required", name)
+		}
+		if err := validateBaseURL("bots["+name+"].domain", bot.Domain); err != nil {
+			return err
+		}
+		if prev, ok := seenAppID[bot.AppID]; ok {
+			return fmt.Errorf("bots[%s].app_id is already configured on bot %s", name, prev)
+		}
+		seenAppID[bot.AppID] = name
+		if prev, ok := seenOpenID[bot.OpenID]; ok {
+			return fmt.Errorf("bots[%s].open_id is already configured on bot %s", name, prev)
+		}
+		seenOpenID[bot.OpenID] = name
+	}
+	seenNode := make(map[string]string, len(c.Daemons))
+	seenBaseURL := make(map[string]string, len(c.Daemons))
+	for i, daemon := range c.Daemons {
+		if !identifierRe.MatchString(daemon.NodeID) {
+			return fmt.Errorf("daemons[%d].node_id %q is not a valid identifier", i, daemon.NodeID)
+		}
+		if err := validateBaseURL(fmt.Sprintf("daemons[%d].base_url", i), daemon.BaseURL); err != nil {
+			return err
+		}
+		if !envNameRe.MatchString(daemon.TokenEnv) {
+			return fmt.Errorf("daemons[%d].token_env %q is not a valid environment variable name", i, daemon.TokenEnv)
+		}
+		if prev, ok := seenNode[daemon.NodeID]; ok {
+			return fmt.Errorf("daemons[%d].node_id %q is already configured on daemon %s", i, daemon.NodeID, prev)
+		}
+		seenNode[daemon.NodeID] = daemon.NodeID
+		if prev, ok := seenBaseURL[daemon.BaseURL]; ok {
+			return fmt.Errorf("daemons[%d].base_url %q is already configured for node %s", i, daemon.BaseURL, prev)
+		}
+		seenBaseURL[daemon.BaseURL] = daemon.NodeID
+	}
+	seenBotChat := make(map[string]string, len(c.Routes))
+	seenRepo := make(map[string]string, len(c.Routes))
+	for i, route := range c.Routes {
+		if !identifierRe.MatchString(route.Bot) {
+			return fmt.Errorf("routes[%d].bot %q is not a valid identifier", i, route.Bot)
+		}
+		if _, ok := c.Bots[route.Bot]; !ok {
+			return fmt.Errorf("routes[%d] references unknown bot %q", i, route.Bot)
+		}
+		if !chatIDRe.MatchString(route.ChatID) {
+			return fmt.Errorf("routes[%d].chat_id %q is not a valid chat id", i, route.ChatID)
+		}
+		if err := validateRepo(route.Repo); err != nil {
+			return fmt.Errorf("routes[%d]: %v", i, err)
+		}
+		switch route.NotifyMode {
+		case NotifyQuiet, NotifyCompact, NotifyVerbose:
+		default:
+			return fmt.Errorf("routes[%d].notify_mode %q must be quiet, compact or verbose", i, route.NotifyMode)
+		}
+		if route.BaseBranch == "" {
+			return fmt.Errorf("routes[%d].base_branch is required", i)
+		}
+		for j, approver := range route.MergeApprovers {
+			if strings.TrimSpace(approver) == "" {
+				return fmt.Errorf("routes[%d].merge_approvers[%d] must not be empty", i, j)
+			}
+		}
+		chatKey := route.Bot + "\x00" + route.ChatID
+		if prev, ok := seenBotChat[chatKey]; ok {
+			return fmt.Errorf("routes[%d] duplicates bot/chat of route %s", i, prev)
+		}
+		seenBotChat[chatKey] = fmt.Sprintf("%d", i)
+		canonical := canonicalRepoName(route.Repo)
+		if prev, ok := seenRepo[canonical]; ok {
+			return fmt.Errorf("routes[%d] repo %q duplicates route %s", i, route.Repo, prev)
+		}
+		seenRepo[canonical] = fmt.Sprintf("%d", i)
+	}
+	return nil
+}
+
+// canonicalRepoName normalizes a repo to the lower-case owner/name form
+// used both for duplicate-route detection and lookup.
+func canonicalRepoName(repo string) string {
+	return strings.ToLower(strings.TrimSpace(repo))
+}
+
+func validateRepo(repo string) error {
+	owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return fmt.Errorf("repo %q must be owner/name", repo)
+	}
+	if !ownerRe.MatchString(owner) {
+		return fmt.Errorf("repo owner %q is not a valid GitHub owner", owner)
+	}
+	if !repoNameRe.MatchString(name) {
+		return fmt.Errorf("repo name %q is not a valid GitHub repository name", name)
+	}
+	return nil
+}
+
+func validateBaseURL(field, raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s %q is not a valid URL: %v", field, raw, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("%s %q must use http or https", field, raw)
+	}
+	if parsed.Host == "" {
+		return fmt.Errorf("%s %q must be an absolute URL", field, raw)
+	}
+	if parsed.User != nil {
+		// Never echo the raw URL: it may carry embedded credentials.
+		return fmt.Errorf("%s must not contain userinfo credentials", field)
+	}
+	if parsed.RawQuery != "" {
+		return fmt.Errorf("%s must not contain a query string", field)
+	}
+	if parsed.Fragment != "" {
+		return fmt.Errorf("%s must not contain a fragment", field)
+	}
+	return nil
+}
+
+func readSecret(field, env string) (string, error) {
+	value, ok := os.LookupEnv(env)
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", fmt.Errorf("environment variable %s (from %s) is not set", env, field)
+	}
+	return value, nil
+}
+
+func sortedBotNames(bots map[string]Bot) []string {
+	names := make([]string, 0, len(bots))
+	for name := range bots {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (c Config) clone() Config {
+	out := c
+	out.Daemons = append([]Daemon(nil), c.Daemons...)
+	out.Routes = make([]Route, len(c.Routes))
+	for i, route := range c.Routes {
+		route.MergeApprovers = append([]string(nil), route.MergeApprovers...)
+		out.Routes[i] = route
+	}
+	out.Bots = make(map[string]Bot, len(c.Bots))
+	for name, bot := range c.Bots {
+		out.Bots[name] = bot
+	}
+	return out
+}

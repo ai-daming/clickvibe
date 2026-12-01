@@ -1,0 +1,195 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// runOutbox delivers durable Feishu sends, one bounded batch per tick.
+func (a *App) runOutbox(ctx context.Context) error {
+	ticker := time.NewTicker(outboxPollEvery)
+	defer ticker.Stop()
+	for {
+		if err := a.pollOutbox(ctx); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *App) pollOutbox(ctx context.Context) error {
+	items, err := a.Store.PendingOutbox(ctx, outboxBatchLimit)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("pending outbox: %w", err)
+	}
+	for _, item := range items {
+		a.deliver(ctx, item)
+	}
+	return nil
+}
+
+// deliver performs one outbox item. Errors are logged and the item stays
+// pending; BeginOutbox parks it after the retry deadline so Feishu-side
+// client-UUID deduplication can never be exceeded. Items are delivered
+// sequentially in insertion order, so per-issue ordering of text sends is
+// preserved locally without holding unrelated topics back any further than
+// this single loop already does.
+func (a *App) deliver(ctx context.Context, item store.Outbox) {
+	var p store.OutboundPayload
+	if len(item.Payload) > 0 {
+		if err := json.Unmarshal(item.Payload, &p); err != nil {
+			a.logger().Error("outbox payload undecodable; parked item stays for inspection",
+				"key", item.Key)
+			return
+		}
+	}
+
+	// Discovery scan items are daemon mutations, not Feishu sends: they have
+	// no Feishu expiry and only complete after the daemon accepted them.
+	if p.ScanRepo != "" {
+		a.deliverScan(ctx, item, p)
+		return
+	}
+
+	client := a.Bots[item.Bot]
+	if client == nil {
+		a.logger().Error("outbox item references unknown bot", "key", item.Key, "bot", item.Bot)
+		return
+	}
+	// Route guard: rows left behind by an older bot/chat configuration must
+	// never be delivered into a group that is no longer routed.
+	if _, ok := a.Config.Route(item.Bot, item.ChatID); !ok {
+		a.logger().Error("outbox item has no matching configured route; left pending", "key", item.Key, "bot", item.Bot)
+		return
+	}
+
+	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
+	if err != nil {
+		a.logger().Error("begin outbox failed", "key", item.Key)
+		return
+	}
+	if !eligible {
+		// Parked past the retry deadline or not pending anymore.
+		return
+	}
+
+	// Reaction-only rows carry no text: they react on the exact target
+	// message and complete ONLY after Feishu accepted the reaction. Feishu
+	// treats the same reaction by the same bot on the same message as
+	// semantically idempotent, so a transport-level success is the commit.
+	if p.Text == "" && p.Reaction != "" {
+		a.deliverReaction(ctx, item, client, p)
+		return
+	}
+
+	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
+
+	var sent feishu.SentMessage
+	if item.Root {
+		// Root items create the topic; the root message id is only known
+		// after the send, so it must be empty here.
+		sent, err = client.SendTextWithMentions(sendCtx, item.ChatID, "", p.Text, item.Key, p.MentionOpenIDs)
+	} else {
+		root := p.ReplyTo
+		if root == "" {
+			root = item.RootMessageID
+		}
+		if root == "" {
+			// Never send a reply without an actual message id to thread on.
+			a.logger().Error("outbox reply has no root message id; left pending", "key", item.Key)
+			return
+		}
+		sent, err = client.SendTextWithMentions(sendCtx, item.ChatID, root, p.Text, item.Key, p.MentionOpenIDs)
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Error("feishu send failed; kept pending", "key", item.Key)
+		}
+		return
+	}
+
+	if err := a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID); err != nil {
+		a.logger().Error("complete outbox failed", "key", item.Key)
+		return
+	}
+
+	if p.Reaction != "" {
+		target := p.ReplyTo
+		if target == "" {
+			target = sent.MessageID
+		}
+		if target != "" {
+			reactCtx, reactCancel := context.WithTimeout(ctx, sendTimeout)
+			if err := client.React(reactCtx, target, p.Reaction); err != nil && ctx.Err() == nil {
+				a.logger().Error("feishu reaction failed", "key", item.Key)
+			}
+			reactCancel()
+		}
+	}
+}
+
+// deliverReaction performs one reaction-only outbox item against the exact
+// ReplyTo message id. Without a concrete target the item is rejected and
+// stays pending for inspection; the empty-text send API is never called.
+func (a *App) deliverReaction(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) {
+	target := p.ReplyTo
+	if target == "" {
+		// Prefer the durable root receipt when the payload omitted it.
+		target = item.RootMessageID
+	}
+	if target == "" {
+		a.logger().Error("reaction outbox item has no target message id; left pending", "key", item.Key)
+		return
+	}
+	reactCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	err := client.React(reactCtx, target, p.Reaction)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Error("feishu reaction failed; kept pending", "key", item.Key)
+		}
+		return
+	}
+	if err := a.Store.CompleteOutbox(ctx, item.Key, ""); err != nil {
+		a.logger().Error("complete reaction outbox failed", "key", item.Key)
+	}
+}
+
+// deliverScan calls the owning daemon node's discovery scan with the item
+// key as Idempotency-Key. Only an accepted scan completes the item.
+func (a *App) deliverScan(ctx context.Context, item store.Outbox, p store.OutboundPayload) {
+	client := a.Routing[lowerRepo(p.ScanRepo)]
+	if client == nil {
+		a.logger().Error("scan item has no owning daemon node; left pending", "key", item.Key, "repo", p.ScanRepo)
+		return
+	}
+	// Route guard: never wake a daemon for a repo that is no longer routed.
+	if _, ok := a.Config.RepoRoute(p.ScanRepo); !ok {
+		a.logger().Error("scan item repo has no configured route; left pending", "key", item.Key)
+		return
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
+	defer cancel()
+	if err := client.Scan(scanCtx, p.ScanRepo, item.Key); err != nil {
+		if ctx.Err() == nil {
+			a.logger().Error("daemon scan failed; kept pending", "key", item.Key)
+		}
+		return
+	}
+	if err := a.Store.CompleteOutbox(ctx, item.Key, ""); err != nil {
+		a.logger().Error("complete scan outbox failed", "key", item.Key)
+	}
+}

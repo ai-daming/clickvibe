@@ -1,0 +1,156 @@
+package store
+
+import (
+	"context"
+	"strings"
+)
+
+// baseSchema is created inside a single transaction. Every statement is
+// idempotent so reopening an existing database preserves all records.
+const baseSchema = `
+CREATE TABLE IF NOT EXISTS inbound_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	bot TEXT NOT NULL,
+	event_id TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	payload BLOB NOT NULL,
+	status TEXT NOT NULL DEFAULT 'pending',
+	created_at INTEGER NOT NULL,
+	UNIQUE (bot, event_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS inbound_message_dedup
+	ON inbound_events (bot, message_id);
+CREATE INDEX IF NOT EXISTS inbound_pending ON inbound_events (status, id);
+
+CREATE TABLE IF NOT EXISTS intakes (
+	id TEXT PRIMARY KEY,
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	root_message_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	requester_open_id TEXT NOT NULL,
+	state TEXT NOT NULL,
+	issue_key TEXT NOT NULL DEFAULT '',
+	duplicate_issue_key TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS intake_root
+	ON intakes (bot, chat_id, root_message_id) WHERE root_message_id != '';
+CREATE INDEX IF NOT EXISTS intake_thread_lookup
+	ON intakes (bot, chat_id, thread_id) WHERE thread_id != '';
+CREATE INDEX IF NOT EXISTS intake_state ON intakes (state, id);
+
+CREATE TABLE IF NOT EXISTS intake_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	intake_id TEXT NOT NULL REFERENCES intakes(id),
+	message_id TEXT NOT NULL DEFAULT '',
+	sender_open_id TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL,
+	text TEXT NOT NULL DEFAULT '',
+	intent TEXT NOT NULL DEFAULT '',
+	handled INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE (intake_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS intake_messages_pending
+	ON intake_messages (intake_id, handled, id);
+
+CREATE TABLE IF NOT EXISTS attachments (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	intake_id TEXT NOT NULL REFERENCES intakes(id),
+	message_id TEXT NOT NULL,
+	file_type TEXT NOT NULL,
+	file_name TEXT NOT NULL,
+	local_path TEXT NOT NULL,
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE (intake_id, message_id, local_path)
+);
+CREATE INDEX IF NOT EXISTS attachments_for_intake ON attachments (intake_id, id);
+
+CREATE TABLE IF NOT EXISTS thread_bindings (
+	issue_key TEXT PRIMARY KEY,
+	daemon_node_id TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL DEFAULT '',
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	root_message_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	requester_open_id TEXT NOT NULL DEFAULT '',
+	last_notified_state TEXT NOT NULL DEFAULT '',
+	last_attention_id INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS binding_root
+	ON thread_bindings (bot, chat_id, root_message_id) WHERE root_message_id != '';
+CREATE UNIQUE INDEX IF NOT EXISTS binding_thread
+	ON thread_bindings (bot, chat_id, thread_id) WHERE thread_id != '';
+CREATE INDEX IF NOT EXISTS binding_task ON thread_bindings (daemon_node_id, task_id);
+
+CREATE TABLE IF NOT EXISTS deferred_tasks (
+	node_id TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (node_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS outbox (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	key TEXT NOT NULL UNIQUE,
+	bot TEXT NOT NULL DEFAULT '',
+	chat_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	root_message_id TEXT NOT NULL DEFAULT '',
+	issue_key TEXT NOT NULL DEFAULT '',
+	message_id TEXT NOT NULL DEFAULT '',
+	payload BLOB NOT NULL,
+	root INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'pending',
+	first_attempt_at INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (status, id);
+
+CREATE TABLE IF NOT EXISTS actions (
+	key TEXT PRIMARY KEY,
+	payload BLOB NOT NULL,
+	created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sse_cursors (
+	node_id TEXT PRIMARY KEY,
+	last_event_id TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL
+);
+`
+
+// migrate applies the schema transactionally; existing data is untouched.
+// Post-create migrations must each be idempotent: ALTER TABLE ADD COLUMN is
+// retried until the duplicate-column error clears, and the duplicated
+// outbox (status,id) index is dropped in favor of outbox_pending.
+func (s *Store) migrate() error {
+	return s.Change(context.Background(), func(tx *Tx) error {
+		if _, err := tx.Exec(baseSchema); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE intakes ADD COLUMN duplicate_issue_key TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec("DROP INDEX IF EXISTS outbox_parked"); err != nil {
+			return err
+		}
+		// The duplicate-issue column is a candidate hint, not an identity:
+		// several intake topics in one chat may legitimately reference the
+		// same prior issue, so the historical unique partial index is dropped.
+		if _, err := tx.Exec("DROP INDEX IF EXISTS intake_dup_issue"); err != nil {
+			return err
+		}
+		return nil
+	})
+}
