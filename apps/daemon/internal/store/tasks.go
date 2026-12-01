@@ -29,20 +29,26 @@ type Task struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 	Revision        int64     `json:"revision"`
 	ResumeState     string    `json:"-"`
-	SessionID       string    `json:"-"`
+	LeadSessionID   string    `json:"lead_session_id,omitempty"`
 	PendingEffect   string    `json:"pending_effect,omitempty"`
 	ReviewedBaseSHA string    `json:"reviewed_base_sha,omitempty"`
-	PlanJSON        string    `json:"-"`
 	ReplyText       string    `json:"-"`
 	ReviewReport    string    `json:"review_report,omitempty"`
 	ApprovedSHA     string    `json:"-"`
 	ReconcileAction string    `json:"-"`
+	ActiveSince     time.Time `json:"-"`
+	ActiveMS        int64     `json:"active_ms"`
+	BudgetStartedAt time.Time `json:"-"`
+	BudgetBaseMS    int64     `json:"-"`
+	BudgetExceeded  string    `json:"budget_exceeded,omitempty"`
+	SetupComplete   bool      `json:"-"`
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
 	branch, pr_number, pr_url, reviewed_sha, review_rounds, steering_json, reconcile_reason,
-	created_at, updated_at, revision, resume_state, session_id, pending_effect,
-	reviewed_base_sha, plan_json, reply_text, review_report, approved_sha, reconcile_action`
+	created_at, updated_at, revision, resume_state, lead_session_id, pending_effect,
+	reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
+	active_since, active_ms, budget_started_at, budget_base_ms, budget_exceeded, setup_complete`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -50,18 +56,20 @@ type rowScanner interface {
 
 func readTask(row rowScanner) (Task, error) {
 	task := Task{}
-	var createdAt, updatedAt int64
+	var createdAt, updatedAt, activeSince, budgetStartedAt int64
 	var dependencies, steering string
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
 		&task.ReviewedSHA, &task.ReviewRounds, &steering, &task.ReconcileReason,
-		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.SessionID, &task.PendingEffect,
-		&task.ReviewedBaseSHA, &task.PlanJSON, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
-		&task.ReconcileAction)
+		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
+		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
+		&task.ReconcileAction, &activeSince, &task.ActiveMS, &budgetStartedAt, &task.BudgetBaseMS,
+		&task.BudgetExceeded, &task.SetupComplete)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
 	task.CreatedAt, task.UpdatedAt = fromNS(createdAt), fromNS(updatedAt)
+	task.ActiveSince, task.BudgetStartedAt = fromNS(activeSince), fromNS(budgetStartedAt)
 	if err := decode("task dependencies", dependencies, &task.DependsOn); err != nil {
 		return Task{}, err
 	}
@@ -193,14 +201,21 @@ func (tx *Tx) SaveTask(task *Task) error {
 		return err
 	}
 	now := time.Now().UTC()
+	task.ActiveMS = task.activeMilliseconds(now)
+	task.ActiveSince = time.Time{}
+	if IsActive(task.State) {
+		task.ActiveSince = now
+	}
 	result, err := tx.Exec(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
 		review_rounds=?,steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
-		resume_state=?,session_id=?,pending_effect=?,reviewed_base_sha=?,plan_json=?,reply_text=?,
-		review_report=?,approved_sha=?,reconcile_action=? WHERE id=? AND revision=?`,
+		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
+		review_report=?,approved_sha=?,reconcile_action=?,active_since=?,active_ms=?,budget_started_at=?,
+		budget_base_ms=?,budget_exceeded=?,setup_complete=? WHERE id=? AND revision=?`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
-		steering, task.ReconcileReason, ns(now), task.ResumeState, task.SessionID,
-		task.PendingEffect, task.ReviewedBaseSHA, task.PlanJSON, task.ReplyText, task.ReviewReport,
-		task.ApprovedSHA, task.ReconcileAction, task.ID, task.Revision)
+		steering, task.ReconcileReason, ns(now), task.ResumeState, task.LeadSessionID,
+		task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
+		task.ApprovedSHA, task.ReconcileAction, ns(task.ActiveSince), task.ActiveMS, ns(task.BudgetStartedAt),
+		task.BudgetBaseMS, task.BudgetExceeded, task.SetupComplete, task.ID, task.Revision)
 	if err != nil {
 		return err
 	}

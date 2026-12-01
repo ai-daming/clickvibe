@@ -18,9 +18,8 @@ import (
 const (
 	WaitingDeps  = "waiting_deps"
 	Queued       = "queued"
-	Evaluating   = "evaluating"
+	Running      = "running"
 	NeedsInput   = "needs_input"
-	Executing    = "executing"
 	Reviewing    = "reviewing"
 	ReadyToMerge = "ready_to_merge"
 	Merging      = "merging"

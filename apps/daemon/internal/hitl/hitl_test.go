@@ -79,7 +79,7 @@ func repoResolver(channels ...string) func(context.Context, string) (config.Repo
 }
 
 func TestGitHubFallbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *testing.T) {
-	ctx, db, task := fixture(t, store.Evaluating)
+	ctx, db, task := fixture(t, store.Running)
 	control := ControlAPI{Store: db}
 	if err := control.Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "What behavior is desired?"}, task); err != nil {
 		t.Fatal(err)
@@ -124,7 +124,7 @@ func TestGitHubFallbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *test
 }
 
 func TestFeedbackChannelsRaceThroughSingleAttention(t *testing.T) {
-	ctx, db, task := fixture(t, store.Evaluating)
+	ctx, db, task := fixture(t, store.Running)
 	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Which option?"}, task); err != nil {
 		t.Fatal(err)
 	}
@@ -174,8 +174,44 @@ func TestFeedbackChannelsRaceThroughSingleAttention(t *testing.T) {
 	}
 }
 
+func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
+	ctx, db, task := fixture(t, store.Reviewing)
+	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PRNumber, task.Branch = 17, "clickvibe/issue-6"
+		task.LeadSessionID, task.ReviewedSHA, task.ApprovedSHA = "lead-previous", "old-head", "old-head"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReadyToMerge, Prompt: "Approve?"}, task); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(ChannelGitHubComment)}
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("ask for approval: %v posts=%d", err, fake.posts)
+	}
+	fake.comments = append(fake.comments,
+		github.Comment{ID: 11, Author: "maintainer", Body: "Update the wording.", CreatedAt: fake.comments[0].CreatedAt},
+		github.Comment{ID: 12, Author: "maintainer", Body: "/approve", CreatedAt: fake.comments[0].CreatedAt})
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Queued || got.ResumeState != store.Running ||
+		got.LeadSessionID != task.LeadSessionID || got.PRNumber != task.PRNumber ||
+		got.Branch != task.Branch || got.ReviewedSHA != "" || got.ApprovedSHA != "" ||
+		len(got.Steering) != 1 || got.Steering[0] != "Update the wording." {
+		t.Fatalf("unexpected rework: %+v err=%v", got, err)
+	}
+	if _, err := db.OpenAttention(ctx, got.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old approval attention is still active: %v", err)
+	}
+}
+
 func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
-	ctx, db, task := fixture(t, store.Executing)
+	ctx, db, task := fixture(t, store.Running)
 	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
 		task.PendingEffect = "merge:expected-head"
 		task.ApprovedSHA = "expected-head"

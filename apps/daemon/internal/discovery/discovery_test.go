@@ -320,7 +320,7 @@ func TestWaitingTaskPromotedWhenCrossRepoDependencyCloses(t *testing.T) {
 		t.Fatalf("scan after dependency closure: %v", err)
 	}
 	task, ok, err := db.Claim(ctx, 1, limits)
-	if err != nil || !ok || task.ID != waiting[0].ID || task.State != store.Evaluating {
+	if err != nil || !ok || task.ID != waiting[0].ID || task.State != store.Running {
 		t.Fatalf("wanted the original task to become claimable: %+v ok=%v err=%v", task, ok, err)
 	}
 	tasks, _, err := db.Tasks(ctx, store.Filter{Repo: repo.Repo})

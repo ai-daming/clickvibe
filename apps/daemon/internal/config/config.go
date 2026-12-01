@@ -13,9 +13,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Backend names accepted for role configuration.
@@ -66,9 +68,15 @@ type Role struct {
 
 // Roles assigns backends to the three agent roles.
 type Roles struct {
+	Lead     Role `json:"lead"`
+	Worker   Role `json:"worker"`
+	Reviewer Role `json:"reviewer"`
+}
+
+// rolesDoc reads existing configuration and persisted overrides from v1.
+type rolesDoc struct {
+	Roles
 	Orchestrator Role `json:"orchestrator"`
-	Worker       Role `json:"worker"`
-	Reviewer     Role `json:"reviewer"`
 }
 
 // Admission controls which issues the daemon picks up.
@@ -84,17 +92,22 @@ type Admission struct {
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
 type Repo struct {
-	Repo                  string    `json:"repo"`
-	GHConfigDir           string    `json:"gh_config_dir,omitempty"`
-	BaseBranch            string    `json:"base_branch"`
-	MergePolicy           string    `json:"merge_policy"`
-	Enabled               bool      `json:"enabled"`
-	MaxConcurrencyPerRepo int       `json:"max_concurrency_per_repo"`
-	MaxReviewRounds       int       `json:"max_review_rounds"`
-	Admission             Admission `json:"admission"`
-	FeedbackChannels      []string  `json:"feedback_channels"`
-	AuthorizedResponders  []string  `json:"authorized_responders"`
-	Roles                 Roles     `json:"roles"`
+	Repo                   string    `json:"repo"`
+	GHConfigDir            string    `json:"gh_config_dir,omitempty"`
+	BaseBranch             string    `json:"base_branch"`
+	MergePolicy            string    `json:"merge_policy"`
+	Enabled                bool      `json:"enabled"`
+	MaxConcurrencyPerRepo  int       `json:"max_concurrency_per_repo"`
+	MaxWorkersPerTask      int       `json:"max_workers_per_task"`
+	MaxTaskDurationMinutes int       `json:"max_task_duration_minutes"`
+	MaxWorkerCallsPerTask  int       `json:"max_worker_calls_per_task"`
+	MaxLeadResumes         int       `json:"max_lead_resumes"`
+	WorktreeSetupCmd       string    `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds        int       `json:"max_review_rounds"`
+	Admission              Admission `json:"admission"`
+	FeedbackChannels       []string  `json:"feedback_channels"`
+	AuthorizedResponders   []string  `json:"authorized_responders"`
+	Roles                  Roles     `json:"roles"`
 }
 
 // ControlConfig configures the control HTTP API. Token is resolved from the
@@ -134,6 +147,8 @@ type Config struct {
 	NodeID              string        `json:"node_id"`
 	Database            string        `json:"database"`
 	WorkRoot            string        `json:"work_root"`
+	LogRoot             string        `json:"log_root"`
+	LogRetentionDays    int           `json:"log_retention_days"`
 	SkillsDir           string        `json:"skills_dir"`
 	Workers             int           `json:"workers"`
 	PollIntervalSeconds int           `json:"poll_interval_seconds"`
@@ -146,16 +161,21 @@ type Config struct {
 // empty array: a nil slice means "not set" (inherit), while a non-nil slice
 // (including empty) replaces the inherited value.
 type defaultsDoc struct {
-	GHConfigDir           string        `json:"gh_config_dir,omitempty"`
-	BaseBranch            string        `json:"base_branch,omitempty"`
-	MergePolicy           string        `json:"merge_policy,omitempty"`
-	Enabled               *bool         `json:"enabled,omitempty"`
-	MaxConcurrencyPerRepo *int          `json:"max_concurrency_per_repo,omitempty"`
-	MaxReviewRounds       *int          `json:"max_review_rounds,omitempty"`
-	Admission             *admissionDoc `json:"admission,omitempty"`
-	FeedbackChannels      []string      `json:"feedback_channels,omitempty"`
-	AuthorizedResponders  []string      `json:"authorized_responders,omitempty"`
-	Roles                 *Roles        `json:"roles,omitempty"`
+	GHConfigDir            string        `json:"gh_config_dir,omitempty"`
+	BaseBranch             string        `json:"base_branch,omitempty"`
+	MergePolicy            string        `json:"merge_policy,omitempty"`
+	Enabled                *bool         `json:"enabled,omitempty"`
+	MaxConcurrencyPerRepo  *int          `json:"max_concurrency_per_repo,omitempty"`
+	MaxWorkersPerTask      *int          `json:"max_workers_per_task,omitempty"`
+	MaxTaskDurationMinutes *int          `json:"max_task_duration_minutes,omitempty"`
+	MaxWorkerCallsPerTask  *int          `json:"max_worker_calls_per_task,omitempty"`
+	MaxLeadResumes         *int          `json:"max_lead_resumes,omitempty"`
+	WorktreeSetupCmd       *string       `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds        *int          `json:"max_review_rounds,omitempty"`
+	Admission              *admissionDoc `json:"admission,omitempty"`
+	FeedbackChannels       []string      `json:"feedback_channels,omitempty"`
+	AuthorizedResponders   []string      `json:"authorized_responders,omitempty"`
+	Roles                  *rolesDoc     `json:"roles,omitempty"`
 
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
@@ -164,16 +184,20 @@ type defaultsDoc struct {
 
 // hotOverrideDoc is the only set of members accepted in an HTTP override
 // payload (sections 3.2 and 8): merge_policy, roles, admission,
-// feedback_channels, max_concurrency_per_repo, enabled. All other members,
+// feedback_channels, max_concurrency_per_repo, max_workers_per_task, enabled. All other members,
 // including gh_config_dir, repo, base_branch, authorized_responders and
 // max_review_rounds, are rejected.
 type hotOverrideDoc struct {
-	Enabled               *bool         `json:"enabled,omitempty"`
-	MergePolicy           *string       `json:"merge_policy,omitempty"`
-	MaxConcurrencyPerRepo *int          `json:"max_concurrency_per_repo,omitempty"`
-	Admission             *admissionDoc `json:"admission,omitempty"`
-	FeedbackChannels      []string      `json:"feedback_channels,omitempty"`
-	Roles                 *Roles        `json:"roles,omitempty"`
+	Enabled                *bool         `json:"enabled,omitempty"`
+	MergePolicy            *string       `json:"merge_policy,omitempty"`
+	MaxConcurrencyPerRepo  *int          `json:"max_concurrency_per_repo,omitempty"`
+	MaxWorkersPerTask      *int          `json:"max_workers_per_task,omitempty"`
+	MaxTaskDurationMinutes *int          `json:"max_task_duration_minutes,omitempty"`
+	MaxWorkerCallsPerTask  *int          `json:"max_worker_calls_per_task,omitempty"`
+	MaxLeadResumes         *int          `json:"max_lead_resumes,omitempty"`
+	Admission              *admissionDoc `json:"admission,omitempty"`
+	FeedbackChannels       []string      `json:"feedback_channels,omitempty"`
+	Roles                  *rolesDoc     `json:"roles,omitempty"`
 }
 
 // admissionDoc distinguishes a missing field from an explicit empty override.
@@ -190,6 +214,8 @@ type rawDoc struct {
 	NodeID              string            `json:"node_id"`
 	Database            string            `json:"database"`
 	WorkRoot            string            `json:"work_root"`
+	LogRoot             string            `json:"log_root"`
+	LogRetentionDays    *int              `json:"log_retention_days"`
 	SkillsDir           string            `json:"skills_dir"`
 	Workers             *int              `json:"workers"`
 	PollIntervalSeconds *int              `json:"poll_interval_seconds"`
@@ -230,6 +256,7 @@ func Parse(data []byte) (Config, error) {
 		NodeID:    strings.TrimSpace(raw.NodeID),
 		Database:  strings.TrimSpace(raw.Database),
 		WorkRoot:  strings.TrimSpace(raw.WorkRoot),
+		LogRoot:   strings.TrimSpace(raw.LogRoot),
 		SkillsDir: strings.TrimSpace(raw.SkillsDir),
 	}
 	if cfg.NodeID == "" {
@@ -240,6 +267,16 @@ func Parse(data []byte) (Config, error) {
 	}
 	if cfg.WorkRoot == "" {
 		return Config{}, fmt.Errorf("config: work_root is required")
+	}
+	if cfg.LogRoot == "" {
+		cfg.LogRoot = filepath.Join(filepath.Dir(cfg.Database), "logs")
+	}
+	cfg.LogRetentionDays = 30
+	if raw.LogRetentionDays != nil {
+		if *raw.LogRetentionDays <= 0 || int64(*raw.LogRetentionDays) > math.MaxInt64/int64(24*time.Hour) {
+			return Config{}, fmt.Errorf("config: log_retention_days is outside the supported positive range")
+		}
+		cfg.LogRetentionDays = *raw.LogRetentionDays
 	}
 	if cfg.SkillsDir == "" {
 		return Config{}, fmt.Errorf("config: skills_dir is required")
@@ -342,11 +379,15 @@ func validateControl(c ControlConfig) (ControlConfig, error) {
 // populated Repo template.
 func resolveDefaults(raw *defaultsDoc) Repo {
 	def := Repo{
-		BaseBranch:            "main",
-		MergePolicy:           "manual",
-		Enabled:               true,
-		MaxConcurrencyPerRepo: 2,
-		MaxReviewRounds:       3,
+		BaseBranch:             "main",
+		MergePolicy:            "manual",
+		Enabled:                true,
+		MaxConcurrencyPerRepo:  2,
+		MaxWorkersPerTask:      3,
+		MaxTaskDurationMinutes: 45,
+		MaxWorkerCallsPerTask:  15,
+		MaxLeadResumes:         5,
+		MaxReviewRounds:        3,
 		Admission: Admission{
 			Mode:                "all_open",
 			IgnoreLabels:        []string{"clickvibe:ignore", "draft", "wontfix", "question"},
@@ -356,9 +397,9 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		FeedbackChannels:     []string{"control_api", "github_comment"},
 		AuthorizedResponders: []string{},
 		Roles: Roles{
-			Orchestrator: Role{Backend: BackendCodex, Model: "default"},
-			Worker:       Role{Backend: BackendPi, Model: "default"},
-			Reviewer:     Role{Backend: BackendCodex, Model: "default"},
+			Lead:     Role{Backend: BackendCodex, Model: "default"},
+			Worker:   Role{Backend: BackendPi, Model: "glm-5.3-flash"},
+			Reviewer: Role{Backend: BackendCodex, Model: "default"},
 		},
 	}
 	if raw == nil {
@@ -386,6 +427,21 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.MaxConcurrencyPerRepo != nil {
 		dst.MaxConcurrencyPerRepo = *ov.MaxConcurrencyPerRepo
+	}
+	if ov.MaxWorkersPerTask != nil {
+		dst.MaxWorkersPerTask = *ov.MaxWorkersPerTask
+	}
+	if ov.MaxTaskDurationMinutes != nil {
+		dst.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
+	}
+	if ov.MaxWorkerCallsPerTask != nil {
+		dst.MaxWorkerCallsPerTask = *ov.MaxWorkerCallsPerTask
+	}
+	if ov.MaxLeadResumes != nil {
+		dst.MaxLeadResumes = *ov.MaxLeadResumes
+	}
+	if ov.WorktreeSetupCmd != nil {
+		dst.WorktreeSetupCmd = strings.TrimSpace(*ov.WorktreeSetupCmd)
 	}
 	if ov.MaxReviewRounds != nil {
 		dst.MaxReviewRounds = *ov.MaxReviewRounds
@@ -424,8 +480,9 @@ func applyAdmissionOverlay(dst *Admission, ov *admissionDoc) {
 }
 
 // applyRolesOverlay sparsely merges role settings.
-func applyRolesOverlay(dst *Roles, ov *Roles) {
-	applyRoleOverlay(&dst.Orchestrator, ov.Orchestrator)
+func applyRolesOverlay(dst *Roles, ov *rolesDoc) {
+	applyRoleOverlay(&dst.Lead, ov.Orchestrator)
+	applyRoleOverlay(&dst.Lead, ov.Lead)
 	applyRoleOverlay(&dst.Worker, ov.Worker)
 	applyRoleOverlay(&dst.Reviewer, ov.Reviewer)
 }
@@ -516,6 +573,18 @@ func validateRepo(r Repo) error {
 	if r.MaxConcurrencyPerRepo <= 0 {
 		return fmt.Errorf("max_concurrency_per_repo must be > 0")
 	}
+	if r.MaxWorkersPerTask <= 0 {
+		return fmt.Errorf("max_workers_per_task must be > 0")
+	}
+	if r.MaxTaskDurationMinutes <= 0 || int64(r.MaxTaskDurationMinutes) > math.MaxInt64/int64(time.Minute) {
+		return fmt.Errorf("max_task_duration_minutes is outside the supported positive range")
+	}
+	if r.MaxWorkerCallsPerTask <= 0 {
+		return fmt.Errorf("max_worker_calls_per_task must be > 0")
+	}
+	if r.MaxLeadResumes <= 0 {
+		return fmt.Errorf("max_lead_resumes must be > 0")
+	}
 	if r.MaxReviewRounds <= 0 {
 		return fmt.Errorf("max_review_rounds must be > 0")
 	}
@@ -535,7 +604,7 @@ func validateRepo(r Repo) error {
 		name string
 		role Role
 	}{
-		{"orchestrator", r.Roles.Orchestrator},
+		{"lead", r.Roles.Lead},
 		{"worker", r.Roles.Worker},
 		{"reviewer", r.Roles.Reviewer},
 	} {
@@ -567,7 +636,7 @@ func buildRepo(def Repo, data []byte) (Repo, error) {
 // WithOverride returns a copy of the repo with a sparse JSON overlay applied
 // (persisted HTTP overrides, sections 3.2 and 8). Only hot settings are
 // accepted: merge_policy, roles, admission, feedback_channels,
-// max_concurrency_per_repo, enabled. Payloads containing gh_config_dir,
+// max_concurrency_per_repo, max_workers_per_task, enabled. Payloads containing gh_config_dir,
 // repo, base_branch, authorized_responders or max_review_rounds (or any
 // other unknown key), and non-object payloads, are rejected rather than
 // silently applied. Identity (repo key) and credential config cannot change.
@@ -594,6 +663,18 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	}
 	if ov.MaxConcurrencyPerRepo != nil {
 		out.MaxConcurrencyPerRepo = *ov.MaxConcurrencyPerRepo
+	}
+	if ov.MaxWorkersPerTask != nil {
+		out.MaxWorkersPerTask = *ov.MaxWorkersPerTask
+	}
+	if ov.MaxTaskDurationMinutes != nil {
+		out.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
+	}
+	if ov.MaxWorkerCallsPerTask != nil {
+		out.MaxWorkerCallsPerTask = *ov.MaxWorkerCallsPerTask
+	}
+	if ov.MaxLeadResumes != nil {
+		out.MaxLeadResumes = *ov.MaxLeadResumes
 	}
 	if ov.Admission != nil {
 		applyAdmissionOverlay(&out.Admission, ov.Admission)

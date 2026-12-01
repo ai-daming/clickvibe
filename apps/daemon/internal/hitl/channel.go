@@ -47,22 +47,21 @@ func (c ControlAPI) Notify(ctx context.Context, att store.Attention, task store.
 
 func (ControlAPI) PollResponses(context.Context) ([]HumanResponse, error) { return nil, nil }
 
-func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChannel, beforeResolve func(context.Context, string) error) error {
+func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChannel, beforeResolve func(context.Context, *store.Tx, string) error) error {
 	responses, pollErr := channel.PollResponses(ctx)
 	errs := []error{pollErr}
 	for _, response := range responses {
-		if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged") {
-			if err := beforeResolve(ctx, response.TaskID); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		}
 		raw, err := json.Marshal(payload{Text: response.Text, AttentionID: &response.AttentionID, Revision: &response.Revision})
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		err = db.Change(ctx, func(tx *store.Tx) error {
+			if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged") {
+				if err := beforeResolve(ctx, tx, response.TaskID); err != nil {
+					return err
+				}
+			}
 			_, err := Apply(ctx, tx, response.TaskID, response.Action, channel.Name(), raw)
 			return err
 		})

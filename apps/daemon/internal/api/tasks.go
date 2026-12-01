@@ -36,6 +36,7 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 type taskDetail struct {
 	store.Task
 	Runs      []store.Run      `json:"runs"`
+	RunTree   []store.RunNode  `json:"run_tree"`
 	Attention *store.Attention `json:"attention"`
 }
 
@@ -47,7 +48,9 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		s.mapError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, taskDetail{Task: task, Runs: runs, Attention: attention})
+	writeJSON(w, http.StatusOK, taskDetail{
+		Task: task, Runs: runs, RunTree: store.BuildRunTree(runs), Attention: attention,
+	})
 }
 
 // allowedActions are the explicit actions accepted on

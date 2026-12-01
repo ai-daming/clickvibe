@@ -20,7 +20,14 @@ func Dispatch(ctx context.Context, db *store.Store, workers int,
 	var running sync.WaitGroup
 	defer running.Wait()
 	finished := make(chan struct{}, 1)
+	lastCheckpoint := time.Now()
 	for ctx.Err() == nil {
+		if now := time.Now(); now.Sub(lastCheckpoint) >= 10*time.Second {
+			lastCheckpoint = now
+			if err := db.CheckpointActive(ctx, now); err != nil && ctx.Err() == nil {
+				log.Printf("checkpoint active tasks: %v", err)
+			}
+		}
 		limits, err := limitsFor(ctx)
 		if err == nil {
 			for ctx.Err() == nil {
@@ -64,7 +71,7 @@ func runTask(ctx context.Context, db *store.Store, task store.Task, execute func
 		return
 	}
 	switch current.State {
-	case store.Evaluating, store.Executing, store.Reviewing, store.Merging:
+	case store.Running, store.Reviewing, store.Merging:
 		if err == nil {
 			err = errors.New("execution returned before completing its active stage")
 		}

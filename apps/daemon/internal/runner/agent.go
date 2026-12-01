@@ -3,6 +3,7 @@ package runner
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,10 +11,22 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/google/uuid"
 )
+
+var workerContextEnv = map[string]bool{
+	"CLICKVIBE_TASK_ID":         true,
+	"CLICKVIBE_PARENT_RUN_ID":   true,
+	"CLICKVIBE_WORKTREE":        true,
+	"CLICKVIBE_REPO":            true,
+	"CLICKVIBE_WORKER_ROOT":     true,
+	"CLICKVIBE_WORKER_ENDPOINT": true,
+	"CLICKVIBE_WORKER_CONTEXT":  true,
+}
 
 type AgentRequest struct {
 	Role       config.Role
@@ -23,6 +36,9 @@ type AgentRequest struct {
 	SessionDir string
 	Resume     bool
 	ReadOnly   bool
+	// Env supplies daemon-owned overrides such as the active worker context.
+
+	Env map[string]string
 }
 
 type Usage struct{ In, Out int }
@@ -35,7 +51,13 @@ type Result struct {
 
 type Hooks struct {
 	Started  func(pid int, marker string) error
+	Session  func(string) error
 	Progress func(json.RawMessage) error
+	// Trace receives normalized run-log entries (NDJSON types: turn,
+	// file_read, file_edit, bash, message, result, stderr). Native events are
+	// preserved verbatim as Detail. Errors returned by Trace abort the run
+	// promptly. Trace is never funneled into the sanitized Progress path.
+	Trace func(runlog.Entry) error
 }
 
 type AgentRunner interface {
@@ -47,6 +69,17 @@ const (
 	maxLineBytes   = 1 << 20
 	killGrace      = 5 * time.Second
 )
+
+// blockedChildEnv lists credential-bearing variables that are never handed to
+// a child agent process, neither inherited nor set via AgentRequest.Env.
+var blockedChildEnv = map[string]bool{
+	"CLICKVIBE_DAEMON_TOKEN":  true,
+	"GH_TOKEN":                true,
+	"GITHUB_TOKEN":            true,
+	"GH_CONFIG_DIR":           true,
+	"GH_ENTERPRISE_TOKEN":     true,
+	"GITHUB_ENTERPRISE_TOKEN": true,
+}
 
 func Available() map[string]bool {
 	backends := map[string]bool{}
@@ -104,24 +137,65 @@ func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, 
 	} else {
 		stdin = req.Prompt
 	}
-	env := make([]string, 0, len(os.Environ()))
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if cli.ControlTokenEnv != "" && key == cli.ControlTokenEnv {
-			continue
-		}
-		switch key {
-		case "CLICKVIBE_DAEMON_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
-			continue
-		}
-		env = append(env, entry)
-	}
-	st := &parseState{backend: backend, sessionID: req.SessionID}
-	spec := execSpec{Path: argv[0], Args: argv[1:], Dir: req.WorkDir, Input: stdin, Env: env}
-	if err := runProcess(ctx, spec, hooks, func(line []byte) error {
-		return st.ingest(line, hooks)
-	}); err != nil {
+	env, err := cli.childEnv(req)
+	if err != nil {
 		return Result{}, err
 	}
-	return st.result()
+	st := &parseState{backend: backend, sessionID: req.SessionID}
+	if req.Resume {
+		st.expectedSessionID = req.SessionID
+	}
+	onLine := func(line []byte) error {
+		return st.ingest(line, hooks)
+	}
+	onStderr := func(line []byte) error {
+		if hooks.Trace == nil {
+			return nil
+		}
+		detail := any(string(line))
+		if !utf8.Valid(line) {
+			detail = map[string]string{"encoding": "base64", "data": base64.StdEncoding.EncodeToString(line)}
+		}
+		return hooks.Trace(runlog.Entry{TS: time.Now(), Type: "stderr", Detail: detail})
+	}
+	spec := execSpec{Path: argv[0], Args: argv[1:], Dir: req.WorkDir, Input: stdin, Env: env}
+	if err := runProcess(ctx, spec, hooks, onLine, onStderr); err != nil {
+		return Result{Usage: st.usage}, err
+	}
+	res, err := st.result()
+	if err != nil {
+		return Result{Usage: st.usage}, err
+	}
+	if hooks.Trace != nil {
+		if err := hooks.Trace(runlog.Entry{
+			TS:        time.Now(),
+			Type:      "result",
+			Detail:    map[string]any{"text": res.Text, "session_id": res.SessionID},
+			TokensIn:  res.Usage.In,
+			TokensOut: res.Usage.Out,
+		}); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// childEnv never inherits task-scoped state from another Lead.
+func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
+	parent := os.Environ()
+	env := make([]string, 0, len(parent)+len(req.Env))
+	for _, entry := range parent {
+		key, _, _ := strings.Cut(entry, "=")
+		_, overridden := req.Env[key]
+		if !overridden && !blockedChildEnv[key] && key != cli.ControlTokenEnv && !strings.HasPrefix(key, "CLICKVIBE_") {
+			env = append(env, entry)
+		}
+	}
+	for key, value := range req.Env {
+		if blockedChildEnv[key] || key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") && !workerContextEnv[key] {
+			return nil, fmt.Errorf("refusing protected child env override %q", key)
+		}
+		env = append(env, key+"="+value)
+	}
+	return env, nil
 }

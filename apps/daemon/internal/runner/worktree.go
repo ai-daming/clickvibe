@@ -43,6 +43,11 @@ type Workspace struct {
 	BaseSHA string // merge base against the repo default branch
 }
 
+// WorkerRoot is outside Git and stays at the same path across Lead resumes.
+func (ws Workspace) WorkerRoot() string {
+	return filepath.Join(filepath.Dir(ws.Dir), ".cv-worker", filepath.Base(ws.Dir))
+}
+
 func repoOwner(r config.Repo) string {
 	owner, _, _ := strings.Cut(r.Repo, "/")
 	return strings.ToLower(owner)

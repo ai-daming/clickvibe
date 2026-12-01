@@ -17,6 +17,7 @@ type Runtime struct {
 	Discover    func(context.Context, config.Repo) error
 	Feedback    func(context.Context) error
 	Execute     func(context.Context, store.Task) error
+	Maintain    func(context.Context)
 	Workers     int
 	Interval    time.Duration
 	scanSignals map[string]chan struct{}
@@ -64,6 +65,13 @@ func (rt *Runtime) Start(ctx context.Context) <-chan struct{} {
 		defer group.Done()
 		rt.observe(ctx)
 	}()
+	if rt.Maintain != nil {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			rt.Maintain(ctx)
+		}()
+	}
 	done := make(chan struct{})
 	go func() {
 		group.Wait()

@@ -9,22 +9,26 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
 
 func TestCheckGate(t *testing.T) {
 	for _, tc := range []struct {
-		name, status, raw        string
+		name, status, raw, job   string
 		empty, green, pending, e bool
 	}{
-		{"green result", "CLEAN", `[{"bucket":"pass"}]`, false, true, false, false},
-		{"reported failure", "CLEAN", `[{"bucket":"fail"}]`, false, false, false, false},
-		{"still running", "CLEAN", `[{"bucket":"pending"}]`, false, false, true, false},
-		{"required contexts missing", "BLOCKED", "", true, false, true, false},
-		{"no required contexts", "CLEAN", "", true, true, false, false},
-		{"malformed evidence", "CLEAN", "garbage", false, false, false, true},
+		{"green result", "CLEAN", `[{"bucket":"pass"}]`, "", false, true, false, false},
+		{"reported failure", "CLEAN", `[{"bucket":"fail"}]`, "", false, false, false, false},
+		{"still running", "CLEAN", `[{"bucket":"pending"}]`, "", false, false, true, false},
+		{"required contexts missing", "BLOCKED", "", "", true, false, true, false},
+		{"no required contexts", "CLEAN", "", "", true, true, false, false},
+		{"malformed evidence", "CLEAN", "garbage", "", false, false, false, true},
+		{"check in progress on unstable PR", "UNSTABLE", "", "IN_PROGRESS", true, false, true, false},
+		{"required failure while another check runs", "UNSTABLE", `[{"bucket":"fail"}]`, "IN_PROGRESS", false, false, false, false},
+		{"unstable after all checks complete", "UNSTABLE", "", "COMPLETED", true, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			green, pending, err := checkGate(tc.status, []byte(tc.raw), tc.empty)
+			green, pending, err := checkGate(tc.status, []byte(tc.raw), tc.empty, []merge.CheckEvidence{{Status: tc.job}})
 			if green != tc.green || pending != tc.pending || (err != nil) != tc.e {
 				t.Fatalf("got green=%v pending=%v error=%v", green, pending, err)
 			}

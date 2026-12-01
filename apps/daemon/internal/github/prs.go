@@ -13,7 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
 
-type prPayload struct {
+type prIdentity struct {
 	Number            int    `json:"number"`
 	URL               string `json:"url"`
 	State             string `json:"state"`
@@ -27,7 +27,12 @@ type prPayload struct {
 	IsCrossRepository bool   `json:"isCrossRepository"`
 }
 
-const prFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository"
+type prPayload struct {
+	prIdentity
+	Checks []merge.CheckEvidence `json:"statusCheckRollup"`
+}
+
+const prFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
 
 func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPayload, error) {
 	out, err := c.run(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
@@ -77,7 +82,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
-	if p != latest {
+	if p.prIdentity != latest.prIdentity {
 		if latest.IsCrossRepository {
 			return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
 		}
@@ -86,7 +91,8 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 		pr.Conflicting = latest.IsDraft || latest.Mergeable == "CONFLICTING" || latest.MergeStateStatus == "DIRTY"
 		return pr, nil
 	}
-	pr.ChecksGreen, pr.ChecksPending, err = checkGate(p.MergeStateStatus, out, noChecks)
+	pr = latest.toPR()
+	pr.ChecksGreen, pr.ChecksPending, err = checkGate(p.MergeStateStatus, out, noChecks, latest.Checks)
 	return pr, err
 }
 
@@ -94,6 +100,7 @@ func (p prPayload) toPR() merge.PullRequest {
 	return merge.PullRequest{
 		Number: p.Number, URL: p.URL, State: strings.ToLower(p.State),
 		HeadBranch: p.HeadRefName, HeadSHA: p.HeadRefOid, BaseBranch: p.BaseRefName, BaseSHA: p.BaseRefOid,
+		Mergeable: p.Mergeable, MergeStatus: p.MergeStateStatus, IsDraft: p.IsDraft, Checks: p.Checks,
 	}
 }
 
@@ -104,7 +111,7 @@ type checkPayload struct {
 
 // "No required checks reported" can also mean expected contexts have not
 // reported yet. Only a CLEAN GitHub merge state proves an empty gate.
-func checkGate(mergeStatus string, out []byte, noChecks bool) (green, pending bool, err error) {
+func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, err error) {
 	var checks []checkPayload
 	if !noChecks {
 		if err := json.Unmarshal(out, &checks); err != nil || checks == nil {
@@ -130,6 +137,17 @@ func checkGate(mergeStatus string, out []byte, noChecks bool) (green, pending bo
 	}
 	if mergeStatus == "BLOCKED" || mergeStatus == "UNKNOWN" || mergeStatus == "BEHIND" {
 		return false, true, nil
+	}
+	if mergeStatus == "UNSTABLE" {
+		for _, check := range rollup {
+			if check.State == "PENDING" || check.State == "EXPECTED" {
+				return false, true, nil
+			}
+			switch check.Status {
+			case "QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED":
+				return false, true, nil
+			}
+		}
 	}
 	return false, false, nil
 }

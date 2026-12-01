@@ -34,8 +34,8 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 		t.Fatalf("claim: %v, %t", err, ok)
 	}
 	const effect = "push:fixed-head"
-	task, err = db.UpdateTask(ctx, task.ID, store.Evaluating, func(task *store.Task) error {
-		task.State, task.PendingEffect = store.Executing, effect
+	task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.State, task.PendingEffect = store.Running, effect
 		return nil
 	})
 	if err != nil {
@@ -50,7 +50,10 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := db.StartRun(ctx, store.Run{TaskID: task.ID, Stage: "wave"})
+	run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "worker", Stage: "wave"}, func(run *store.Run) error {
+		run.LogPath = filepath.Join(filepath.Dir(database), "worker.ndjson")
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +73,7 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	}
 	task, err = db.Task(ctx, task.ID)
 	if err != nil || task.State != store.Reconcile || task.PendingEffect != effect ||
-		task.ResumeState != store.Executing || !strings.Contains(task.ReconcileReason, "still running") {
+		task.ResumeState != store.Running || !strings.Contains(task.ReconcileReason, "from worker is still running") {
 		t.Fatalf("recovery evidence: %+v err=%v", task, err)
 	}
 	check := func() error {
@@ -79,12 +82,34 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	if err := check(); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("live process should block resume: %v", err)
 	}
+	if current, err := db.Run(ctx, task.ID, run.ID); err != nil || current.Status != "running" {
+		t.Fatalf("live process was changed by the blocked check: %+v (%v)", current, err)
+	}
 	if err := child.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	_ = child.Wait()
 	if err := check(); err != nil {
 		t.Fatalf("dead process should allow explicit reconcile: %v", err)
+	}
+	if current, err := db.Run(ctx, task.ID, run.ID); err != nil || current.Status != "interrupted" || current.FinishedAt.IsZero() {
+		t.Fatalf("exited worker was not finalized: %+v (%v)", current, err)
+	}
+	if err := check(); err != nil {
+		t.Fatalf("repeated check after reconciliation: %v", err)
+	}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := 0
+	for _, event := range events {
+		if event.Type == "run.finished" && event.RunID != nil && *event.RunID == run.ID {
+			finished++
+		}
+	}
+	if finished != 1 {
+		t.Fatalf("published %d finish events for the interrupted run", finished)
 	}
 	if _, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: "acme/test", Limit: 1}}); err != nil || ok {
 		t.Fatalf("reconcile unexpectedly reran without explicit action: %t %v", ok, err)

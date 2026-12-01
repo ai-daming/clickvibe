@@ -7,6 +7,7 @@ import (
 
 type UsageStats struct {
 	Repo       string `json:"repo"`
+	Role       string `json:"role"`
 	Backend    string `json:"backend"`
 	Model      string `json:"model"`
 	TokensIn   int64  `json:"tokens_in"`
@@ -22,6 +23,7 @@ type Statistics struct {
 	HumanWaitMS           int64        `json:"human_wait_ms"`
 	AgentDurationMS       int64        `json:"agent_duration_ms"`
 	AverageReviewRounds   float64      `json:"average_review_rounds"`
+	WorkerTokenShare      *float64     `json:"worker_token_share"`
 	Usage                 []UsageStats `json:"usage"`
 }
 
@@ -45,27 +47,44 @@ func (s *Store) Statistics(ctx context.Context, since time.Time) (Statistics, er
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(`SELECT t.repo, r.backend, r.model, SUM(r.tokens_in),
-			SUM(r.tokens_out), SUM(r.duration_ms) FROM task_runs r JOIN tasks t ON t.id=r.task_id
-			WHERE r.finished_at>=? GROUP BY t.repo,r.backend,r.model ORDER BY t.repo,r.backend,r.model`, ns(since))
+		rows, err := tx.Query(`SELECT t.repo, r.role, r.backend, r.model,
+			SUM(r.tokens_in), SUM(r.tokens_out), SUM(r.duration_ms)
+			FROM task_runs r JOIN tasks t ON t.id=r.task_id
+			WHERE r.finished_at>=? AND r.role IN ('lead','worker','reviewer') GROUP BY t.repo,r.role,r.backend,r.model ORDER BY t.repo,r.role,r.backend,r.model`, ns(since))
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
+		var totalTokens int64
+		var workerTokens int64
 		for rows.Next() {
 			var usage UsageStats
-			if err := rows.Scan(&usage.Repo, &usage.Backend, &usage.Model, &usage.TokensIn,
+			if err := rows.Scan(&usage.Repo, &usage.Role, &usage.Backend, &usage.Model, &usage.TokensIn,
 				&usage.TokensOut, &usage.DurationMS); err != nil {
 				return err
 			}
+			tokens := usage.TokensIn + usage.TokensOut
+			totalTokens += tokens
+			if usage.Role == "worker" {
+				workerTokens += tokens
+			}
 			result.AgentDurationMS += usage.DurationMS
 			result.Usage = append(result.Usage, usage)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Measured worker token share reflects actual workload allocation only;
+		// no hypothetical cost calibration is applied.
+		if totalTokens > 0 {
+			ratio := float64(workerTokens) / float64(totalTokens)
+			result.WorkerTokenShare = &ratio
 		}
 		if result.AgentDurationMS > 0 {
 			ratio := float64(result.HumanWaitMS) / float64(result.AgentDurationMS)
 			result.HumanWaitToAgentRatio = &ratio
 		}
-		return rows.Err()
+		return nil
 	})
 	return result, err
 }

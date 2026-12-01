@@ -3,11 +3,11 @@ package runner
 import (
 	"context"
 	"fmt"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -30,6 +30,12 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
 		return e.afterReview(ctx, task, repo)
 	}
+	// The reviewer protocol requires live green gates at the frozen baseline.
+	// Wait for CI here so its pending status does not trigger Lead rework.
+	pr, err = e.waitForChecks(ctx, task, repo, pr, head, pr.BaseSHA)
+	if err != nil {
+		return err
+	}
 	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
 		return err
@@ -43,19 +49,41 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if err != nil {
 		return err
 	}
-	result, err := e.runAgent(ctx, task.ID, store.Run{Stage: "review"}, AgentRequest{
+	record := store.Run{Role: roleReview, Label: "independent review", Attempt: task.ReviewRounds + 1}
+	runs, err := e.Store.Runs(ctx, task.ID, false)
+	if err != nil {
+		return err
+	}
+	execution := make([]reviewRunEvidence, 0, len(runs))
+	for _, run := range runs {
+		if run.Role == roleLead && run.Label != "worktree setup" {
+			id := run.ID
+			record.ParentRunID = &id
+		}
+		execution = append(execution, reviewRunEvidence{
+			ID: run.ID, ParentRunID: run.ParentRunID, ResumedFrom: run.ResumedFrom,
+			Role: run.Role, Model: run.Model, Status: run.Status,
+		})
+	}
+	var verdict *review.Verdict
+	var reviewText string
+	err = e.runAgent(ctx, task, record, AgentRequest{
 		Role: repo.Roles.Reviewer, WorkDir: ws.Dir, ReadOnly: true,
-		Prompt: reviewerPrompt(skill, issue, pr.BaseSHA, head, diff, task.ReviewReport),
+		Prompt: reviewerPrompt(skill, issue, pr, execution, *task, diff),
+	}, nil, func(result Result, run *store.Run) error {
+		parsed, err := review.Parse(result.Text)
+		if err != nil {
+			return err
+		}
+		if parsed.Baseline != head {
+			return fmt.Errorf("review verdict does not match the frozen candidate HEAD")
+		}
+		verdict, reviewText = parsed, result.Text
+		run.Summary = safeAttentionReport(parsed.Summary)
+		return nil
 	})
 	if err != nil {
 		return err
-	}
-	verdict, err := review.Parse(result.Text)
-	if err != nil {
-		return err
-	}
-	if verdict.Baseline != head {
-		return fmt.Errorf("review verdict does not match the frozen candidate HEAD")
 	}
 	local, err := e.Worktrees.Head(ctx, ws)
 	if err != nil {
@@ -65,13 +93,18 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if err != nil {
 		return err
 	}
-	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" {
-		return fmt.Errorf("candidate HEAD changed while reviewing")
+	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" || latest.BaseSHA != pr.BaseSHA {
+		return fmt.Errorf("candidate baseline changed while reviewing")
+	}
+	if *verdict.Passed {
+		if _, err := e.waitForChecks(ctx, task, repo, latest, head, pr.BaseSHA); err != nil {
+			return err
+		}
 	}
 
-	record := func(t *store.Task) {
+	applyVerdict := func(t *store.Task) {
 		t.ReviewRounds++
-		t.ReviewReport = result.Text
+		t.ReviewReport = reviewText
 		t.ReviewedBaseSHA = pr.BaseSHA
 		t.ApprovedSHA = ""
 		if *verdict.Passed {
@@ -80,9 +113,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	if *verdict.Passed {
 		if repo.MergePolicy == "manual" {
-			return e.readyForApproval(ctx, task, record)
+			return e.readyForApproval(ctx, task, applyVerdict)
 		}
-		if err := e.update(ctx, task, record); err != nil {
+		if err := e.update(ctx, task, applyVerdict); err != nil {
 			return err
 		}
 		return e.afterReview(ctx, task, repo)
@@ -90,14 +123,14 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if task.ReviewRounds+1 >= repo.MaxReviewRounds {
 		prompt := "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n" + safeAttentionReport(verdict.Summary)
 		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			record(t)
-			t.ResumeState = store.Executing
+			applyVerdict(t)
+			t.ResumeState = store.Running
 		})
 	}
 	return e.update(ctx, task, func(t *store.Task) {
-		record(t)
+		applyVerdict(t)
 		t.ReviewedSHA = ""
-		t.State = store.Executing
+		t.State = store.Running
 	})
 }
 
@@ -105,6 +138,18 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if repo.MergePolicy == "manual" {
 		return e.readyForApproval(ctx, task, nil)
 	}
+	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+	if err != nil {
+		return err
+	}
+	if _, err := e.waitForChecks(ctx, task, repo, pr, task.ReviewedSHA, task.ReviewedBaseSHA); err != nil {
+		return err
+	}
+	return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
+}
+
+func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo,
+	pr merge.PullRequest, head, base string) (merge.PullRequest, error) {
 	interval, limit := e.CIPollInterval, e.CIWaitLimit
 	if interval <= 0 {
 		interval = 15 * time.Second
@@ -115,28 +160,29 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
-		pr, err := e.GitHub.GetPR(waitCtx, repo, task.PRNumber)
-		if err != nil {
-			return err
-		}
-		if !matchesTaskPR(task, repo, pr, task.ReviewedSHA) {
-			return merge.ErrStaleReview
+		if !matchesTaskPR(task, repo, pr, head) || base != "" && pr.BaseSHA != base {
+			return merge.PullRequest{}, merge.ErrStaleReview
 		}
 		if pr.State != "open" || pr.Conflicting {
-			return fmt.Errorf("the PR is no longer eligible for auto merge")
+			return merge.PullRequest{}, fmt.Errorf("the PR is no longer eligible for review or merge")
 		}
 		if pr.ChecksGreen {
-			return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
+			return pr, nil
 		}
 		if !pr.ChecksPending {
-			return merge.ErrChecksFailed
+			return merge.PullRequest{}, merge.ErrChecksFailed
 		}
 		timer := time.NewTimer(interval)
 		select {
 		case <-waitCtx.Done():
 			timer.Stop()
-			return fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
+			return merge.PullRequest{}, fmt.Errorf("required GitHub checks still pending: %w", waitCtx.Err())
 		case <-timer.C:
+		}
+		var err error
+		pr, err = e.GitHub.GetPR(waitCtx, repo, task.PRNumber)
+		if err != nil {
+			return merge.PullRequest{}, err
 		}
 	}
 }

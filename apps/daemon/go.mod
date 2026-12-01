@@ -1,6 +1,6 @@
 module github.com/ai-daming/clickvibe/apps/daemon
 
-go 1.23.0
+go 1.27.4
 
 require (
 	github.com/google/uuid v1.6.0

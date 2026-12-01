@@ -25,6 +25,7 @@ type fakePRHost struct {
 	published  int
 	merged     int
 	loseMerge  bool
+	failChecks bool
 }
 
 func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
@@ -48,7 +49,7 @@ func (h *fakePRHost) FindPR(ctx context.Context, repo config.Repo, _ string) (me
 func (h *fakePRHost) CreatePR(ctx context.Context, repo config.Repo, head, _, _ string) (merge.PullRequest, error) {
 	h.published++
 	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = 17, head, repo.BaseBranch
-	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", true
+	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", !h.failChecks
 	return h.GetPR(ctx, repo, h.pr.Number)
 }
 
@@ -83,12 +84,25 @@ func TestDeliveryLocalGit(t *testing.T) {
 		interruptCall int
 		reviewCap     bool
 		lostMerge     bool
+		asks          bool
+		manualRework  bool
+		setupRetry    bool
+		resumeLimit   bool
+		durationLimit bool
+		ciAction      string
 	}{
 		{name: "manual", mode: "manual"},
+		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
 		{name: "auto-if-green", mode: "auto-if-green"},
-		{name: "recover-interrupted-wave", mode: "auto-if-green", interruptCall: 1},
-		{name: "recover-interrupted-hot-fix", mode: "auto-if-green", interruptCall: 2},
+		{name: "recover-interrupted-lead", mode: "auto-if-green", interruptCall: 1},
+		{name: "recover-interrupted-review-rework", mode: "auto-if-green", interruptCall: 2},
+		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
+		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
+		{name: "lead-resume-budget", mode: "auto-if-green", resumeLimit: true},
+		{name: "elapsed-time-budget", mode: "auto-if-green", durationLimit: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
+		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
+		{name: "failed-ci-can-be-cancelled", mode: "manual", ciAction: "cancel"},
 		{name: "reconcile-lost-merge-response", mode: "auto-if-green", lostMerge: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -120,14 +134,24 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			remote := &fakePRHost{pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "refs/heads/main")},
 				branchHead: func(branch string) string { return git(origin, "rev-parse", "refs/heads/"+branch) },
-				loseMerge:  scenario.lostMerge}
+				loseMerge:  scenario.lostMerge, failChecks: scenario.ciAction != ""}
 			db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer db.Close()
 			repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: scenario.mode, MaxReviewRounds: 3,
-				Roles: config.Roles{Orchestrator: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
+				Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
+			if scenario.resumeLimit {
+				repo.MaxLeadResumes = 1
+			}
+			if scenario.durationLimit {
+				repo.MaxTaskDurationMinutes = 1
+			}
+			if scenario.setupRetry {
+				marker := filepath.Join(root, "setup-first-attempt")
+				repo.WorktreeSetupCmd = fmt.Sprintf("if [ ! -f %q ]; then touch %q; echo fixture-setup-failed >&2; exit 4; fi; echo fixture-setup-retried", marker, marker)
+			}
 			workspace := &Worktrees{Root: filepath.Join(root, "work"), Env: func(config.Repo) []string {
 				return append(os.Environ(), "HOME="+root)
 			}}
@@ -138,66 +162,86 @@ func TestDeliveryLocalGit(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(skills, "SKILL.md"), []byte("review fixture"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			var workerSession string
-			var workerCalls int
-			var reviews int
-			engine := Engine{Store: db, GitHub: remote, Worktrees: workspace, Guard: merge.New(remote), SkillsDir: filepath.Dir(skills),
+			const leadSession = "8fbce9cb-bff9-4c5e-8aa2-b08809daf18c"
+			var leadCalls, reviews int
+			var cleaned int
+			engine := Engine{Store: db, GitHub: remote, Worktrees: workspace, Guard: merge.New(remote),
+				SkillsDir: filepath.Dir(skills), LogRoot: filepath.Join(root, "logs"),
 				ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
-				Agent: fakeRole(func(_ context.Context, req AgentRequest, _ Hooks) (Result, error) {
+				LeadEnvironment: func(_ context.Context, _ store.Task, _ config.Repo, ws Workspace, run store.Run) (map[string]string, func() error, error) {
+					if run.ID <= 0 || ws.Dir == "" || run.Role != "lead" {
+						return nil, nil, fmt.Errorf("Lead environment received an invalid run")
+					}
+					return map[string]string{"FIXTURE_LEAD_RUN": fmt.Sprint(run.ID)}, func() error { cleaned++; return nil }, nil
+				},
+				Agent: fakeRole(func(_ context.Context, req AgentRequest, hooks Hooks) (Result, error) {
 					switch req.Role.Backend {
 					case "codex":
-						if !req.ReadOnly || req.WorkDir == "" {
-							t.Fatal("assessing did not have an isolated read-only checkout")
+						leadCalls++
+						if req.ReadOnly || req.WorkDir == "" || req.Env["FIXTURE_LEAD_RUN"] == "" {
+							t.Fatal("Lead does not have a writable checkout and worker environment")
 						}
-						return Result{Text: `{"waves":[{"id":"w1s1","summary":"change docs","files":["readme.txt"]}]}`}, nil
-					case "pi":
-						workerCalls++
-						patch := "draft\n"
-						if workerSession == "" {
-							workerSession = req.SessionID
-						} else {
-							if !req.Resume || workerSession != req.SessionID {
-								t.Fatal("hot fix did not resume the original worker session")
-							}
-							if scenario.interruptCall != 1 || workerCalls > 2 {
-								patch = "fixed\n"
-							}
+						if leadCalls == 1 && (req.Resume || req.SessionID != "") {
+							t.Fatal("a new Lead incorrectly inherited a session")
 						}
-						if scenario.interruptCall > 0 && workerCalls == scenario.interruptCall+1 {
-							data, err := os.ReadFile(filepath.Join(req.WorkDir, "readme.txt"))
+						if leadCalls > 1 && (!req.Resume || req.SessionID != leadSession) {
+							t.Fatalf("Lead did not resume its actual session: %+v", req)
+						}
+						if err := hooks.Session(leadSession); err != nil {
+							return Result{}, err
+						}
+						if scenario.asks && leadCalls == 1 {
+							return Result{Text: `{"status":"needs_input","question":"Which outcome is expected?"}`}, nil
+						}
+						if scenario.asks && !strings.Contains(req.Prompt, "Use the fixed outcome") {
+							t.Fatal("the human answer was not supplied to the resumed Lead")
+						}
+						path := filepath.Join(req.WorkDir, "readme.txt")
+						if scenario.interruptCall > 0 && leadCalls == scenario.interruptCall+1 {
+							data, err := os.ReadFile(path)
 							if err != nil || string(data) != "retained edit\n" {
-								t.Errorf("resume did not reopen retained edits: %q (%v)", data, err)
-								return Result{}, fmt.Errorf("missing interrupted edits")
+								return Result{}, fmt.Errorf("retained interrupted edits missing: %q (%v)", data, err)
 							}
 						}
-						if scenario.interruptCall == workerCalls {
-							if err := os.MkdirAll(req.SessionDir, 0700); err != nil {
+						if scenario.interruptCall == leadCalls {
+							if err := os.WriteFile(path, []byte("retained edit\n"), 0600); err != nil {
 								return Result{}, err
 							}
-							header, err := json.Marshal(map[string]string{"type": "session", "id": req.SessionID, "cwd": req.WorkDir})
-							if err != nil {
-								return Result{}, err
+							return Result{}, errors.New("interrupted Lead")
+						}
+						patch := "draft\n"
+						if scenario.ciAction == "reply" && leadCalls == 2 {
+							if !strings.Contains(req.Prompt, "Fix the failing check") {
+								t.Fatal("CI repair instructions did not reach the original Lead")
 							}
-							if err := os.WriteFile(filepath.Join(req.SessionDir, "fixture_"+req.SessionID+".jsonl"), header, 0600); err != nil {
-								return Result{}, err
+							patch = "CI repaired\n"
+							remote.pr.ChecksGreen = true
+						}
+						if reviews > 0 {
+							patch = "fixed\n"
+							if !strings.Contains(req.Prompt, "review verdict") {
+								t.Fatal("the review verdict was not supplied to the resumed Lead")
 							}
-							if err := os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte("retained edit\n"), 0600); err != nil {
-								return Result{}, err
-							}
-							return Result{}, errors.New("interrupted worker")
 						}
 						if scenario.reviewCap {
-							patch = fmt.Sprintf("review-attempt-%d\n", workerCalls)
+							patch = fmt.Sprintf("review-attempt-%d\n", leadCalls)
 						}
-						return Result{Text: "worker completed", SessionID: req.SessionID},
-							os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte(patch), 0600)
+						if scenario.manualRework && reviews == 2 {
+							if !strings.Contains(req.Prompt, "Use revised text") {
+								t.Fatal("manual feedback was not supplied as Steering to the resumed Lead")
+							}
+							patch = "human revised\n"
+						}
+						return Result{Text: `{"status":"ready","summary":"Lead completed and tested the change"}`},
+							os.WriteFile(path, []byte(patch), 0600)
 					case "claude":
 						reviews++
-						if !req.ReadOnly {
-							t.Fatal("review worktree was not read-only")
+						if !req.ReadOnly || req.Resume || len(req.Env) != 0 {
+							t.Fatal("review must be an independent read-only session")
 						}
 						head := git(req.WorkDir, "rev-parse", "HEAD")
-						data, err := json.Marshal(map[string]any{"passed": reviews > 1 && !scenario.reviewCap, "baseline": head,
+						passed := (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap && !scenario.resumeLimit
+						data, err := json.Marshal(map[string]any{"passed": passed, "baseline": head,
 							"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict"})
 						return Result{Text: string(data)}, err
 					}
@@ -217,6 +261,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 				if err != nil || !found {
 					t.Fatalf("claim: %v %v", found, err)
 				}
+				if scenario.durationLimit {
+					task, err = db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error { t.ActiveMS = 60_000; return nil })
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := engine.Run(ctx, task); err != nil {
 					t.Fatal(err)
 				}
@@ -227,6 +277,86 @@ func TestDeliveryLocalGit(t *testing.T) {
 				return final
 			}
 			final := dispatch()
+			if scenario.ciAction != "" {
+				attention, err := db.OpenAttention(ctx, final.ID)
+				slots, slotsErr := db.ActiveCount(ctx)
+				if final.State != store.NeedsInput || final.ResumeState != store.Running || final.PRNumber == 0 ||
+					err != nil || !strings.Contains(attention.Prompt, "GitHub CI") || slotsErr != nil || slots != 0 || reviews != 0 {
+					t.Fatalf("failed CI did not pause before review: task=%+v, attention=%+v, slots=%d", final, attention, slots)
+				}
+				var resolved store.Task
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					var err error
+					resolved, err = hitl.Apply(ctx, tx, final.ID, scenario.ciAction, "control_api", []byte(`{"text":"Fix the failing check"}`))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.OpenAttention(ctx, final.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("CI attention remained open: %v", err)
+				}
+				if scenario.ciAction == "cancel" {
+					if resolved.State != store.Cancelled || remote.merged != 0 {
+						t.Fatalf("failed CI was not safely cancelled: %+v", resolved)
+					}
+					return
+				}
+				repaired := dispatch()
+				if repaired.State != store.ReadyToMerge || repaired.PRNumber != final.PRNumber || remote.published != 1 ||
+					reviews != 1 || leadCalls != 2 || git(origin, "show", repaired.Branch+":readme.txt") != "CI repaired" {
+					t.Fatalf("CI repair did not review the original PR: %+v", repaired)
+				}
+				return
+			}
+			if scenario.resumeLimit || scenario.durationLimit {
+				slots, err := db.ActiveCount(ctx)
+				if err != nil || slots != 0 || final.State != store.NeedsInput || final.BudgetExceeded == "" || remote.merged != 0 {
+					t.Fatalf("budget did not pause and release the slot: state=%s slots=%d err=%v", final.State, slots, err)
+				}
+				wantCalls := 0
+				if scenario.resumeLimit {
+					wantCalls = 2 // Initial session plus one allowed resume.
+				}
+				if leadCalls != wantCalls {
+					t.Fatalf("started %d Lead runs, want %d", leadCalls, wantCalls)
+				}
+				return
+			}
+			if scenario.setupRetry {
+				if final.State != store.NeedsInput || final.SetupComplete || leadCalls != 0 {
+					t.Fatalf("setup failure did not hold the Lead: %+v, Lead calls=%d", final, leadCalls)
+				}
+				runs, err := db.Runs(ctx, final.ID, false)
+				if err != nil || len(runs) != 1 || runs[0].Label != "worktree setup" || runs[0].Status != "failed" {
+					t.Fatalf("setup failure was not recorded: %+v %v", runs, err)
+				}
+				log, err := os.ReadFile(runs[0].LogPath)
+				if err != nil || !strings.Contains(string(log), "fixture-setup-failed") {
+					t.Fatalf("setup stderr was not archived: %q (%v)", log, err)
+				}
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, final.ID, "reply", "control_api", []byte(`{"text":"retry setup"}`))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				final = dispatch()
+				if !final.SetupComplete {
+					t.Fatal("setup success was not persisted")
+				}
+			}
+			if scenario.asks {
+				if final.State != store.NeedsInput || remote.published != 0 || final.LeadSessionID != leadSession {
+					t.Fatalf("Lead did not wait for the human answer: %+v", final)
+				}
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, final.ID, "reply", "control_api", []byte(`{"text":"Use the fixed outcome"}`))
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				final = dispatch()
+			}
 			if scenario.reviewCap {
 				slots, err := db.ActiveCount(ctx)
 				attention, attentionErr := db.OpenAttention(ctx, final.ID)
@@ -260,6 +390,19 @@ func TestDeliveryLocalGit(t *testing.T) {
 				if err != nil || slots != 0 {
 					t.Fatalf("manual approval was holding a worker: %d %v", slots, err)
 				}
+				if scenario.manualRework {
+					oldPR, oldReview := final.PRNumber, final.ReviewedSHA
+					if err := db.Change(ctx, func(tx *store.Tx) error {
+						_, err := hitl.Apply(ctx, tx, final.ID, "reply", "control_api", []byte(`{"text":"Use revised text"}`))
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					final = dispatch()
+					if final.State != store.ReadyToMerge || final.PRNumber != oldPR || final.ReviewedSHA == oldReview || remote.merged != 0 {
+						t.Fatalf("manual rework did not re-review the original PR: %+v", final)
+					}
+				}
 				if err := db.Change(ctx, func(tx *store.Tx) error {
 					_, err := hitl.Apply(ctx, tx, final.ID, "approve_merge", "control_api", nil)
 					return err
@@ -268,11 +411,39 @@ func TestDeliveryLocalGit(t *testing.T) {
 				}
 				final = dispatch()
 			}
-			if final.State != store.Merged || final.PendingEffect != "" || remote.published != 1 || remote.merged != 1 || final.ReviewRounds != 2 {
+			wantRounds, wantText := 2, "fixed"
+			if scenario.manualRework {
+				wantRounds, wantText = 3, "human revised"
+			}
+			if final.State != store.Merged || final.PendingEffect != "" || remote.published != 1 || remote.merged != 1 || final.ReviewRounds != wantRounds {
 				t.Fatalf("final=%+v PRs=%d merges=%d", final, remote.published, remote.merged)
 			}
-			if contents := git(origin, "show", "refs/heads/"+final.Branch+":readme.txt"); contents != "fixed" {
-				t.Fatalf("reviewed branch does not contain the worker's integrated repair: %q", contents)
+			if cleaned != leadCalls {
+				t.Fatalf("worker environments cleaned %d times for %d Lead invocations", cleaned, leadCalls)
+			}
+			runs, err := db.Runs(ctx, final.ID, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var latestLead int64
+			for _, run := range runs {
+				switch run.Role {
+				case "lead":
+					if run.Label == "worktree setup" {
+						continue
+					}
+					latestLead = run.ID
+					if run.SessionID != leadSession {
+						t.Fatalf("Lead run did not record actual session: %+v", run)
+					}
+				case "reviewer", "merge":
+					if run.ParentRunID == nil || *run.ParentRunID != latestLead {
+						t.Fatalf("wrong run parent: %+v, Lead %d", run, latestLead)
+					}
+				}
+			}
+			if contents := git(origin, "show", "refs/heads/"+final.Branch+":readme.txt"); contents != wantText {
+				t.Fatalf("reviewed branch does not contain the Lead's integrated repair: %q", contents)
 			}
 		})
 	}

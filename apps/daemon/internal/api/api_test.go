@@ -54,7 +54,7 @@ func insertTask(t *testing.T, db *store.Store) store.Task {
 	}
 	if err := db.CommitDiscovery(ctx, "example/project", now, []store.Task{{
 		IssueKey: "example/project#1", Repo: "example/project", IssueNumber: 1,
-		Title: "test issue", State: store.Executing, CreatedAt: now,
+		Title: "test issue", State: store.Running, CreatedAt: now,
 	}}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestAuthActionReplayAndSnapshot(t *testing.T) {
 	if !strings.Contains(detail.Body.String(), `"attention":null`) || !strings.Contains(detail.Body.String(), `"runs":[]`) {
 		t.Fatalf("task detail omitted empty attention/runs distinction: %s", detail.Body)
 	}
-	list := request(h, "GET", "/api/v1/tasks?repo=example/project&state=executing&needs_attention=false", "", headers)
+	list := request(h, "GET", "/api/v1/tasks?repo=example/project&state=running&needs_attention=false", "", headers)
 	requireCode(t, list, 200)
 	if !strings.Contains(list.Body.String(), `"stream_cursor":"2"`) || !strings.Contains(list.Body.String(), task.ID) {
 		t.Fatalf("snapshot lacks expected task/event boundary: %s", list.Body)

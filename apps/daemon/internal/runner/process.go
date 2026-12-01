@@ -4,6 +4,7 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -23,7 +25,7 @@ type execSpec struct {
 	Env   []string
 }
 
-func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine func([]byte) error) error {
+func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStderr func([]byte) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -37,77 +39,113 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine func([]b
 		return err
 	}
 	defer stdout.Close()
-	// Consume the entire stream without retaining agent stderr contents.
-	cmd.Stderr = io.Discard
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	defer stderr.Close()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start agent: %w", err)
 	}
 	pid := cmd.Process.Pid
-	marker, markerErr := ProcessMarker(ctx, pid)
-	ended := make(chan struct{})
-	cancelled := make(chan struct{})
+	if hooks.Started != nil {
+		identity, err := processIdentity(ctx, pid)
+		if err == nil && !identity.zombie {
+			err = hooks.Started(pid, identity.marker)
+		}
+		if err != nil {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+			return fmt.Errorf("record agent launch: %w", err)
+		}
+		// A confirmed zombie has already completed. Its output and exit code
+		// still matter, but there is no running PID to register.
+	}
+
+	// Process groups are signaled before waiting reaps the child, so a child
+	// that forked tool processes can still have its entire group stopped.
+	stopWatching := make(chan struct{})
+	watcherDone := make(chan struct{})
 	go func() {
-		defer close(cancelled)
+		defer close(watcherDone)
 		select {
-		case <-ctx.Done():
-		case <-ended:
+		case <-stopWatching:
 			return
+		case <-ctx.Done():
 		}
-		identityCtx, cancelIdentity := context.WithTimeout(context.Background(), time.Second)
-		if marker == "" || ProcessAlive(identityCtx, pid, marker) {
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
-		}
-		cancelIdentity()
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		timer := time.NewTimer(killGrace)
 		defer timer.Stop()
 		select {
-		case <-ended:
-			return
+		case <-stopWatching:
 		case <-timer.C:
-			identityCtx, cancelIdentity := context.WithTimeout(context.Background(), time.Second)
-			if ProcessAlive(identityCtx, pid, marker) {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-			}
-			cancelIdentity()
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
 			_ = stdout.Close()
+			_ = stderr.Close()
 		}
 	}()
-	finish := func() error {
-		err := cmd.Wait()
-		close(ended)
-		<-cancelled
-		return err
+
+	var traceMu sync.Mutex
+	trace := func(callback func([]byte) error, line []byte) error {
+		traceMu.Lock()
+		defer traceMu.Unlock()
+		return callback(line)
 	}
-	abort := func(cause error) error {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		_ = stdout.Close()
-		_ = finish()
-		return cause
-	}
-	if hooks.Started != nil {
-		if markerErr != nil {
-			return abort(fmt.Errorf("record agent process identity: %w", markerErr))
+	drainStdout := func() error {
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 4096), maxLineBytes)
+		for lines := 0; sc.Scan(); lines++ {
+			if lines >= maxOutputLines {
+				return fmt.Errorf("agent stdout exceeded %d lines", maxOutputLines)
+			}
+			if err := trace(onLine, sc.Bytes()); err != nil {
+				return err
+			}
 		}
-		if err := hooks.Started(pid, marker); err != nil {
-			return abort(fmt.Errorf("record agent launch: %w", err))
+		if err := sc.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
+			return fmt.Errorf("read agent output: %w", err)
+		}
+		return nil
+	}
+	drainStderr := func() error {
+		// Tool stderr is not a JSON protocol and can contain very long lines.
+		reader := bufio.NewReaderSize(stderr, 64*1024)
+		for {
+			part, err := reader.ReadSlice('\n')
+			if len(part) != 0 {
+				if traceErr := trace(onStderr, bytes.TrimSuffix(part, []byte{'\n'})); traceErr != nil {
+					return traceErr
+				}
+			}
+			switch {
+			case errors.Is(err, io.EOF), errors.Is(err, os.ErrClosed):
+				return nil
+			case err == nil, errors.Is(err, bufio.ErrBufferFull):
+			default:
+				return fmt.Errorf("read agent stderr: %w", err)
+			}
 		}
 	}
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 4096), maxLineBytes)
-	for lines := 0; sc.Scan(); lines++ {
-		if lines >= maxOutputLines {
-			return abort(fmt.Errorf("agent stdout exceeded %d lines", maxOutputLines))
-		}
-		if err := onLine(sc.Bytes()); err != nil {
-			return abort(err)
+	readers := make(chan error, 2)
+	go func() { readers <- drainStdout() }()
+	go func() { readers <- drainStderr() }()
+	var readErr error
+	for range 2 {
+		if err := <-readers; err != nil && readErr == nil {
+			readErr = err
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = stdout.Close()
+			_ = stderr.Close()
 		}
 	}
-	if err := sc.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
-		return abort(fmt.Errorf("read agent stdout: %w", err))
-	}
-	err = finish()
+	err = cmd.Wait()
+	close(stopWatching)
+	<-watcherDone
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if readErr != nil {
+		return readErr
 	}
 	if err != nil {
 		return fmt.Errorf("agent process exited: %w", err)

@@ -42,18 +42,17 @@ jobs:
       - run: pnpm run check:size
       - run: pnpm run check:layers
 
-  daemon:
+  apps-daemon:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: apps/daemon
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@v6
         with:
           go-version-file: apps/daemon/go.mod
           cache-dependency-path: apps/daemon/go.sum
       - run: go vet ./...
-      - run: go test ./...
-      - name: Build Linux AMD64 daemon
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon
+      - run: go test -race -count=1 ./...
+      - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-daemon
