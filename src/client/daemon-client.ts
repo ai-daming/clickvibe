@@ -254,7 +254,7 @@ export function apiDaemonTaskReply(
   options?: { idempotencyKey?: string },
 ): Promise<DaemonActionResult> {
   // Optional CAS: refers to the raw contract SPEC revision (task.spec.revision),
-  // not the outer observation revision (see daemon/pipeline/api/actions.py).
+  // not the outer observation revision returned by the node.
   const payload: Record<string, unknown> = { question_id: reply.question_id, answer: reply.answer }
   if (reply.specRevision !== undefined) payload.revision = reply.specRevision
   return daemonRequestOp<DaemonActionResult>(

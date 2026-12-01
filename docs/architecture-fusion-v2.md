@@ -1,9 +1,12 @@
 # ClickVibe v2 × 小苹果（`issue-pipeline`）融合架构设计定稿与 Issues 拆解
 
-> **文档定位**：架构设计定稿 + 面向 AI 执行者（如 `pi agent`）的标准化 Issues 拆解与依赖路线图。  
+> **历史归档**：本文记录 #185–#199 的 Fusion v2 方案和交付范围，下面的 Python 路径、命令和部署说明均为当时的记录。现行架构和运维入口见 [ClickVibe 架构总纲](architecture-and-daemon-design.md) 和 [Go Daemon 详细设计](design/daemon.md)。
+>
+> **文档定位**：原架构定稿与标准化 Issues 拆解、依赖路线图。
+>
 > **核心理念**：把人 90% 的精力留给「无仪式感讨论需求、跨仓预研对齐、拍板关键取舍」；一旦人放行（`"全做"` / `"去干活吧"`），人彻底撒手，由常驻在 N 台服务器上的无人值守流水线完成 Wave 并发实施、强模型逐行 Review 门禁、秒级热修与交付。  
 > **GitHub Epic**：[#185](https://github.com/ai-daming/clickvibe/issues/185)（以下 14 个 Issue 已全部创建并挂载为 GitHub 原生 Sub-Issues：`#186`–`#199`）
-> **仓库定位**：**统一收口到单仓 `ai-daming/clickvibe`（`v2` 分支）**。原 `issue-pipeline`（`/Users/yinwm/work/issue-pipeline`）整体吸收进 `clickvibe` 仓库的 `daemon/` 目录，未来不再维护独立 `issue-pipeline` 仓库。
+> **当时的仓库定位**：把原 `issue-pipeline` 吸收到 `ai-daming/clickvibe` 的根目录 `daemon/` 中。
 
 ---
 

@@ -21,15 +21,14 @@
 
 预设配置模板见 [`presets/`](presets/)。
 
-## 常驻 Daemon（`daemon/`）
+## 常驻 Daemon（Go）
 
-`daemon/` 是从 `issue-pipeline` 整体吸收迁入的 Python 常驻自治引擎（GitHub Issues 自动抓单、SQLite WAL 持久化、进程恢复对账、多服务器独立部署），可独立于 DSH 和 Node.js 运行。入口与文档：
+常驻服务由 [`apps/daemon/`](apps/daemon/) 构建为 Go 单二进制。它负责发现 GitHub Issue、跨仓调度、PR 交付和崩溃恢复，可独立于 DSH 运行。
 
-- 本地搭建、配置解析、`--status` 核对入口：[`daemon/README.md`](daemon/README.md)；
-- 回归测试：`cd daemon && python3 -m unittest discover -s tests`（详见 daemon README）；
-- Linux 部署与 systemd：单元模板 [`daemon/deploy/clickvibe-daemon.service`](daemon/deploy/clickvibe-daemon.service)，含有界停机、reload/restart 与接管/回退语义；
-- 面向本仓库 `v2` 分支的执行器示例：[`daemon/docs/runner-example-clickvibe.json`](daemon/docs/runner-example-clickvibe.json)；
-- 迁移接管离线演练：`daemon/scripts/migration-smoke.py`。
+- 组件边界和交付路线见 [ClickVibe 架构总纲](docs/architecture-and-daemon-design.md)，执行、配置和运维见 [Daemon 详细设计](docs/design/daemon.md)。
+- 配置见 [配置样例](apps/daemon/deploy/config.example.json)。Linux 部署使用 [systemd 单元](apps/daemon/deploy/clickvibe-daemon.service)，构建可运行 `./apps/daemon/deploy/build-linux.sh`，产物写入 `apps/daemon/dist/`。
+- 在节点上用 `clickvibe-daemon --config /etc/clickvibe/config.json --status` 查看任务和待核对记录。
+- 客户端接口见 [Control API 和 SSE 契约](docs/contracts/daemon-api.openapi.yaml)。
 
 ## 开发与校验
 
@@ -39,4 +38,10 @@ pnpm run check
 pnpm test
 ```
 
-TypeScript 侧校验命令在 v2 分支以 `package.json` 现有脚本为准（`typecheck`、`build`、`test`、`lint`、`format:check`、`check:size`、`check:layers`）；迁入的 Python 检查见 daemon README，二者在 CI 中分开运行（`.github/workflows/ci.yml`）。
+Go Daemon 在独立的 CI job 中校验。本地可运行：
+
+```sh
+cd apps/daemon
+go vet ./...
+go test ./...
+```

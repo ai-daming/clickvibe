@@ -27,10 +27,10 @@ const ACTION_CONFIRM: Record<DaemonTaskAction, string> = {
   retry_discovery: '仅在确认远端没有发生发送后重新排队发现流程；远端结果未知将进入对账（reconcile），绝不重发',
 }
 
-/** Documented reconcile fallback (daemon README executable syntax). */
+/** Offline fallback for tasks that need their remote state reconciled. */
 function reconcileFallback(status: string): string | null {
   if (status !== 'reconcile' && status !== 'unknown') return null
-  return '在节点上运行 .venv/bin/python -m pipeline --config <配置> --status 定位记录；确认 GitHub 实际状态后再显式放行：--resume-spec TASK / --resume-job JOB（确认原进程已停止且工作区、GitHub 已核对）、--resolve-unmerged JOB（确认实际未合并）、--retry-discovery OWNER/REPO#ISSUE（确认远端无发送）'
+  return '在节点上用 clickvibe-daemon --config <配置> --status 查找任务 ID。停止 Daemon 服务并确认原进程已退出后，核对工作区和 GitHub 状态，再用 --resume <任务 ID> 恢复，或在确认 PR 未合并后用 --resolve-unmerged <任务 ID>。'
 }
 
 const OFFLINE_NOTICE = '节点离线：操作已停用；以下为最后在线快照（只读），节点恢复后自动刷新。'

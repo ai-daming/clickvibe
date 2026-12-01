@@ -10,9 +10,7 @@
 #   pnpm run check:local-git-writes
 #   pnpm run check:github-access
 #   pnpm run check:provider-neutral
-# The TypeScript job below uses only effective existing scripts covering
-# build/check/test; the daemon job runs the migrated Python regression suite
-# (daemon/) independently.
+# The TypeScript plugin and Go daemon are verified independently.
 
 name: CI
 
@@ -43,36 +41,6 @@ jobs:
       - run: pnpm run format:check
       - run: pnpm run check:size
       - run: pnpm run check:layers
-
-  daemon:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          # 3.12+: unchanged tests/test_dispatch.py uses PEP 701 same-quote
-          # f-string reuse and cannot be imported on 3.11.
-          python-version: '3.12'
-      - name: Configure git identity for shell integration tests
-        run: |
-          git config --global user.email "ci@clickvibe.local"
-          git config --global user.name "ClickVibe CI"
-      - name: Install daemon dependencies
-        working-directory: daemon
-        run: pip install -r requirements.txt
-      - name: Syntax-check daemon sources
-        working-directory: daemon
-        run: python -m compileall -q pipeline
-      - name: Run daemon regression tests
-        working-directory: daemon
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: python -m unittest discover -s tests
-      - name: Run executor skill tests
-        working-directory: daemon
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: python -m unittest discover -s skills/issue-pr-pipeline/tests
 
   apps-daemon:
     runs-on: ubuntu-latest
