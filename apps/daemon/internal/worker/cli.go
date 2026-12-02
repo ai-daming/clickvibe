@@ -29,7 +29,8 @@ const helpText = `Usage: cv-worker <command> [arguments]
   start --label LABEL --task-file PATH [--files a,b]
   wait RUN_ID [RUN_ID...]
   status RUN_ID
-  logs RUN_ID [--tail N]
+  logs RUN_ID [--tail N] [--type TYPE[,TYPE...]]
+  logs RUN_ID --raw [--offset BYTES]
   resume --session SESSION_ID --prompt TEXT
   stop RUN_ID
 `
@@ -58,10 +59,24 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		return fmt.Errorf("worker: %s", resp.Error)
 	}
 	if req.Op == "logs" {
+		if req.Raw {
+			if _, err := io.WriteString(stdout, resp.RawLog); err != nil {
+				return err
+			}
+			if resp.LogNotice != "" && !strings.HasSuffix(resp.RawLog, "\n") {
+				if _, err := io.WriteString(stdout, "\n"); err != nil {
+					return err
+				}
+			}
+		}
 		for _, line := range resp.Logs {
 			if _, err := fmt.Fprintln(stdout, line); err != nil {
 				return err
 			}
+		}
+		if resp.LogNotice != "" {
+			_, err := fmt.Fprintln(stdout, resp.LogNotice)
+			return err
 		}
 		return nil
 	}
@@ -107,6 +122,9 @@ func cliRequest(op string, args []string) (Request, error) {
 		}
 	case "logs":
 		flags.IntVar(&req.Tail, "tail", defaultTail, "recent log entries")
+		logTypes := flags.String("type", "", "comma-separated event types")
+		flags.BoolVar(&req.Raw, "raw", false, "read a bounded chunk of original NDJSON")
+		flags.Int64Var(&req.Offset, "offset", 0, "byte offset for raw log reads")
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			first := args[0]
 			args = append(append([]string{}, args[1:]...), first)
@@ -116,6 +134,14 @@ func cliRequest(op string, args []string) (Request, error) {
 		}
 		if req.Tail < 1 || req.Tail > maxTail {
 			return req, fmt.Errorf("worker: --tail must be between 1 and %d", maxTail)
+		}
+		if *logTypes != "" {
+			for _, kind := range strings.Split(*logTypes, ",") {
+				req.Types = append(req.Types, strings.TrimSpace(kind))
+			}
+		}
+		if req.Offset < 0 || (!req.Raw && req.Offset != 0) || (req.Raw && len(req.Types) != 0) {
+			return req, errors.New("worker: --offset requires --raw and --type selects summarized events")
 		}
 		ids, err := cliRunIDs(flags.Args(), false)
 		req.IDs = ids

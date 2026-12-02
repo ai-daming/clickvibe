@@ -165,7 +165,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	if item.Key == card.Anchor {
-		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, card.Timeline)
+		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, cardTimeline(card))
 		if err == nil {
 			complete(sent.MessageID)
 		} else if errors.Is(err, feishu.ErrIntakeCardRejected) {
@@ -213,7 +213,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
 		issueURL = "https://github.com/" + repo + "/issues/" + number
 	}
-	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, card.Timeline, p.Text, issueURL, card.Finished)
+	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, cardTimeline(card), p.Text, issueURL, card.Finished)
 	if err == nil {
 		complete(anchor.MessageID)
 		return true
@@ -229,6 +229,48 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		complete("")
 	}
 	return true
+}
+
+func cardTimeline(card *store.IntakeCard) []string {
+	if len(card.Workers) == 0 {
+		return card.Timeline
+	}
+	var running, finished, failed int
+	for _, worker := range card.Workers {
+		switch worker.Status {
+		case "running":
+			running++
+		case "done", "completed", "succeeded":
+			finished++
+		default:
+			failed++
+		}
+	}
+	lines := []string{fmt.Sprintf("本轮已派发 %d 个 Worker · 执行中 %d · 已完成 %d · 未完成 %d",
+		len(card.Workers), running, finished, failed)}
+	start := max(0, len(card.Workers)-12)
+	if start > 0 {
+		lines = append(lines, fmt.Sprintf("另外 %d 个 Worker 已在本轮派发", start))
+	}
+	for _, worker := range card.Workers[start:] {
+		status := worker.Activity
+		switch worker.Status {
+		case "running":
+			if status == "" {
+				status = "已派发"
+			}
+		case "done", "completed", "succeeded":
+			status = "已完成"
+		default:
+			status = "未完成"
+			if worker.Activity != "" {
+				status += " · " + worker.Activity
+			}
+		}
+		lines = append(lines, worker.Title+" · "+status)
+	}
+	lines = append(lines, "")
+	return append(lines, card.Timeline...)
 }
 
 // deliverReaction performs one reaction-only outbox item against the exact

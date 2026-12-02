@@ -2,13 +2,51 @@ package runlog
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+func TestWorkerEvidenceBudgetAndRawContinuation(t *testing.T) {
+	root := t.TempDir()
+	var records []string
+	for range 50 {
+		records = append(records, fmt.Sprintf("{\"type\":\"stderr\",\"detail\":%q}\n", strings.Repeat("长", 250)))
+	}
+	run := writeRun(t, root, records...)
+	page, err := WorkerEvidence(t.Context(), root, run, len(records), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Lines) == 0 || len(page.Lines) >= len(records) || page.Notice == "" ||
+		len(strings.Join(page.Lines, "\n"))+len(page.Notice)+2 > WorkerOutputBytes {
+		t.Fatalf("unexpected bounded evidence: %d entries, notice %q", len(page.Lines), page.Notice)
+	}
+
+	var reconstructed strings.Builder
+	for offset := int64(0); ; {
+		chunk, notice, err := WorkerRawChunk(root, run, offset)
+		if err != nil || len(chunk) == 0 || !utf8.ValidString(chunk) || len(chunk)+len(notice)+2 > WorkerOutputBytes {
+			t.Fatalf("raw chunk at %d: %d bytes, notice %q, error %v", offset, len(chunk), notice, err)
+		}
+		reconstructed.WriteString(chunk)
+		if notice == "" {
+			break
+		}
+		offset += int64(len(chunk))
+		if !strings.Contains(notice, fmt.Sprint(offset)) {
+			t.Fatalf("incorrect continuation: %q at %d", notice, offset)
+		}
+	}
+	if reconstructed.String() != strings.Join(records, "") {
+		t.Fatal("raw paging lost NDJSON bytes")
+	}
+}
 
 func writeRun(t *testing.T, root string, lines ...string) store.Run {
 	t.Helper()

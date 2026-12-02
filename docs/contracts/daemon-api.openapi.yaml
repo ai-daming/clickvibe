@@ -684,8 +684,9 @@ components:
         task_id: { type: string }
         parent_run_id: { type: [integer, 'null'], format: int64 }
         role: { type: string, enum: [lead, worker, reviewer, merge] }
+        label: { type: string, description: 执行单元名称，旧事件可省略 }
         ts: { type: string, format: date-time }
-        type: { type: string, enum: [turn, file_read, file_edit, bash, message, stderr, result] }
+        type: { type: string, enum: [turn, thinking, file_read, file_edit, bash, message, stderr, result] }
         action: { type: string }
         elapsed_ms: { type: integer, format: int64 }
         tokens_in: { type: integer }

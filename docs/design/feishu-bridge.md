@@ -137,7 +137,7 @@ apps/feishu-bridge/
 
 **防刷屏与消息限流硬规则**：
 - 单条飞书文本严格截断在 **≤ 3500 字符**（超长尾部附 GitHub Issue/PR 链接）；
-- 进度卡片呈现分析中、派发 Worker、文件操作、构建和失败等实际事件，保留最近 16 条。等待人工输入、验证结束、暂停或交付时自动收起处理过程，下轮开始时更新原卡片；
+- 进度卡片显示本轮 Worker 数量、编号、派工名称和各自状态，保留最近 16 条有明确对象或结果的动作。等待人工输入、验证结束、暂停或交付时自动收起处理过程，下轮开始时更新原卡片；
 - `verbose` 模式严禁逐条转发 `run.progress` SSE，必须按单任务 ≥ 45 秒聚合合并；
 - 所有发送走 `outbox` 表按语义幂等键（如 `notify:<issue_key>:<state>:<attention_id>`）去重；
 - 收到 Daemon SSE `resync` 时，拉取 `GET /api/v1/tasks` 快照并比对 `thread_bindings.last_notified_state`，**只对状态发生新跃迁的任务补发通知**，严禁重连时重刷历史旧任务。

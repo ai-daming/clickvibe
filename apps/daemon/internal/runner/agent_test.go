@@ -328,6 +328,57 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
 	}
 }
 
+func TestPiReadsFinalResultAfterMoreThanTwentyThousandEvents(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "pi", `#!/bin/sh
+i=0
+while [ "$i" -lt 20001 ]; do
+  printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"fragment"}}'
+  i=$((i + 1))
+done
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var events int
+	result, err := CLI{}.Run(ctx, AgentRequest{
+		Role: config.Role{Backend: "pi"}, WorkDir: dir, ReadOnly: true,
+	}, Hooks{Trace: func(runlog.Entry) error {
+		events++
+		return nil
+	}})
+	if err != nil || result.Text != "done" || events < 20002 {
+		t.Fatalf("Pi result=%+v, events=%d, error=%v", result, events, err)
+	}
+}
+
+func TestActivityUsesWorktreeRelativePaths(t *testing.T) {
+	state := parseState{backend: "pi", workDir: t.TempDir()}
+	path := filepath.Join(state.workDir, "web", "src", "routes.tsx")
+	var entry runlog.Entry
+	hooks := Hooks{Trace: func(value runlog.Entry) error {
+		entry = value
+		return nil
+	}}
+	if err := state.ingest(fmt.Appendf(nil, `{"type":"tool_execution_start","toolName":"read","args":{"path":%q}}`, path), hooks); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Action != "file_read web/src/routes.tsx" {
+		t.Fatalf("Pi activity = %q", entry.Action)
+	}
+	state.backend = "codex"
+	if err := state.ingest(fmt.Appendf(nil, `{"type":"item.completed","item":{"type":"file_change","changes":[{"path":%q}]}}`, path), hooks); err != nil {
+		t.Fatal(err)
+	}
+	if entry.Action != "file_edit web/src/routes.tsx" {
+		t.Fatalf("Codex activity = %q", entry.Action)
+	}
+	if state.activityPath(filepath.Join(state.workDir, "..", "outside")) != "" {
+		t.Fatal("external path was exposed")
+	}
+}
+
 // TestAgentRequestEnvNoTokenLeak verifies exact explicit overrides land in the
 // child, stale inherited CLICKVIBE_* worker context and bearer tokens are
 // stripped, only the daemon-private socket CLICKVIBE_* variable is allowed,

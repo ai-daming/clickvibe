@@ -166,9 +166,15 @@ func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
 	}
 	queue := func(key, result string, lines ...string) {
 		t.Helper()
+		card := store.IntakeCard{Anchor: anchor, Timeline: lines, Finished: result != "", CardOnly: true}
+		if result != "" {
+			card.Workers = []store.ExecutionWorker{
+				{RunID: 8, Title: "Worker #8（组件接入）", Status: "failed", Activity: "agent output error"},
+				{RunID: 9, Title: "Worker #9（Flow 迁移）", Status: "done"},
+			}
+		}
 		payload, err := json.Marshal(store.OutboundPayload{
-			Text:       result,
-			IntakeCard: &store.IntakeCard{Anchor: anchor, Timeline: lines, Finished: result != "", CardOnly: true},
+			Text: result, IntakeCard: &card,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -196,6 +202,7 @@ func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
 	if len(writes) != 3 || len(h.feishu.replies) != 1 || writes[1].target != "om_sent_reply" ||
 		writes[2].target != writes[1].target || !strings.Contains(writes[1].content, `"expanded":false`) ||
 		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
+		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "Worker #8（组件接入） · 未完成 · agent output error") ||
 		!strings.Contains(writes[2].content, `"expanded":true`) || strings.Contains(writes[2].content, "运行构建") {
 		t.Fatalf("unexpected execution card writes: %#v", writes)
 	}

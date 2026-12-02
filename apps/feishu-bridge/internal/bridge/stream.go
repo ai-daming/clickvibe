@@ -281,7 +281,13 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			}
 		}
 		s.recordProgress(st, ev.ID, &progress)
-		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, executionActivity(progress), "")
+		activity := executionActivity(progress)
+		if activity == "" {
+			return nil
+		}
+		actor := executionRole(progress.Role, progress.RunID, progress.Label)
+		worker := executionWorker(progress.Role, progress.RunID, progress.Label, "running", activity)
+		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, actor+" · "+activity, "", worker)
 	case "run.started", "run.finished":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
@@ -292,7 +298,12 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				return err
 			}
 		}
-		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, executionRunLine(ev.Type, run), "")
+		status := "running"
+		if ev.Type == "run.finished" {
+			status = run.Status
+		}
+		worker := executionWorker(run.Role, run.RunID, run.Label, status, executionWorkerResult(run))
+		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, executionRunLine(ev.Type, run), "", worker)
 	default:
 		return nil // heartbeat, wave and unknown frames carry no notification
 	}

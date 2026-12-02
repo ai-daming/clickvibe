@@ -66,9 +66,8 @@ type AgentRunner interface {
 }
 
 const (
-	maxOutputLines = 20000
-	maxLineBytes   = 1 << 20
-	killGrace      = 5 * time.Second
+	maxLineBytes = 1 << 20
+	killGrace    = 5 * time.Second
 )
 
 // blockedChildEnv lists credential-bearing variables that are never handed to
@@ -142,7 +141,7 @@ func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, 
 	if err != nil {
 		return Result{}, err
 	}
-	st := &parseState{backend: backend, sessionID: req.SessionID}
+	st := &parseState{backend: backend, sessionID: req.SessionID, workDir: req.WorkDir}
 	if req.Resume {
 		st.expectedSessionID = req.SessionID
 	}

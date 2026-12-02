@@ -3,17 +3,20 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func TestLogRetentionExpiresCompletedFilesAndKeepsActiveFiles(t *testing.T) {
+func TestLogRetentionKeepsRecoverableTasksAndExpiresCancelledLogs(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "daemon.sqlite"), 20)
@@ -49,23 +52,175 @@ func TestLogRetentionExpiresCompletedFilesAndKeepsActiveFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		run := active.Run
-		run.Status = "done"
-		_ = active.Finish(ctx, run)
-	}()
 	m := Maintenance{Repos: Repos{Config: config.Config{LogRoot: logRoot, LogRetentionDays: 30}, Store: db}}
-	if err := m.expireLogs(ctx, now.Add(31*24*time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{completed.Run.LogPath, completed.Run.PromptPath} {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expired file remains: %s (%v)", path, err)
+	expire := func() {
+		t.Helper()
+		if err := m.expireLogs(ctx, now.Add(31*24*time.Hour)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for _, path := range []string{active.Run.LogPath, active.Run.PromptPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("active file was removed: %s (%v)", path, err)
+	transition := func(from, to string) {
+		t.Helper()
+		if _, err := db.UpdateTask(ctx, task.ID, from, func(task *store.Task) error {
+			task.State = to
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire()
+	checkMaintenancePaths(t, true, completed.Run.LogPath, active.Run.LogPath)
+	activeDone := active.Run
+	activeDone.Status = "failed"
+	if err := active.Finish(ctx, activeDone); err != nil {
+		t.Fatal(err)
+	}
+	transition(store.Running, store.NeedsInput)
+	expire()
+	checkMaintenancePaths(t, true, completed.Run.LogPath, active.Run.LogPath, active.Run.PromptPath)
+	transition(store.NeedsInput, store.Cancelled)
+	expire()
+	checkMaintenancePaths(t, false, completed.Run.LogPath, completed.Run.PromptPath, active.Run.LogPath, active.Run.PromptPath)
+}
+
+func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "daemon.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	const repo = "fixture/delivery"
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	var pending []store.Task
+	for _, number := range []int{1, 2, 3} {
+		pending = append(pending, store.Task{IssueKey: fmt.Sprintf("%s#%d", repo, number), Repo: repo,
+			IssueNumber: number, State: store.Queued, CreatedAt: now})
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, pending, nil); err != nil {
+		t.Fatal(err)
+	}
+	claim := func() store.Task {
+		t.Helper()
+		task, ok, err := db.Claim(ctx, 3, []store.RepoLimit{{Repo: repo, Limit: 3}})
+		if err != nil || !ok {
+			t.Fatalf("claim: %t %v", ok, err)
+		}
+		return task
+	}
+	merged, paused, active := claim(), claim(), claim()
+	workRoot, logRoot := filepath.Join(root, "work"), filepath.Join(root, "logs")
+	cache := filepath.Join(workRoot, "fixture__delivery", "repo.git")
+	worktreeRoot := filepath.Join(filepath.Dir(cache), "worktrees")
+	git := func(args ...string) {
+		t.Helper()
+		if output, err := exec.CommandContext(ctx, "git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s %v", args, output, err)
+		}
+	}
+	git("init", "--bare", cache)
+	source := filepath.Join(root, "source")
+	git("init", source)
+	git("-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
+	git("-C", source, "push", cache, "HEAD:refs/heads/main")
+	git("--git-dir="+cache, "config", "remote.origin.url", "https://github.com/fixture/delivery.git")
+	worktree := func(task store.Task) string {
+		return filepath.Join(worktreeRoot, fmt.Sprintf("issue-%d", task.IssueNumber))
+	}
+	for _, task := range []store.Task{merged, paused, active} {
+		git("--git-dir="+cache, "worktree", "add", "--detach", worktree(task), "refs/heads/main")
+	}
+	subtree := filepath.Join(worktreeRoot, fmt.Sprintf("%d-sub-check", merged.IssueNumber))
+	git("--git-dir="+cache, "worktree", "add", "--detach", subtree, "refs/heads/main")
+	logged := func(task store.Task, role string) *runlog.Writer {
+		t.Helper()
+		w, err := runlog.Open(ctx, db, logRoot, task, store.Run{TaskID: task.ID, Role: role}, "saved prompt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	finish := func(w *runlog.Writer) {
+		t.Helper()
+		run := w.Run
+		run.Status, run.Summary = "done", "delivery summary"
+		if err := w.Finish(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lead, worker, pausedLog, activeLog := logged(merged, "lead"), logged(merged, "worker"), logged(paused, "lead"), logged(active, "worker")
+	finish(lead)
+	finish(worker)
+	finish(pausedLog)
+	moveTask := func(task store.Task, state string) {
+		t.Helper()
+		if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+			task.State = state
+			task.PRURL = "https://github.com/fixture/delivery/pull/7"
+			task.ReviewReport = "build and tests passed"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moveTask(merged, store.Merged)
+	moveTask(paused, store.Reconcile)
+	moveTask(active, store.Merged)
+	// A displaced file exercises a mid-cleanup error after the worktrees and
+	// the first run log have already been reclaimed.
+	displaced := worker.Run.LogPath + ".backup"
+	if err := os.Rename(worker.Run.LogPath, displaced); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(worker.Run.LogPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := Maintenance{
+		Repos:     Repos{Config: config.Config{LogRoot: logRoot, LogRetentionDays: 30}, Store: db},
+		Worktrees: &runner.Worktrees{Root: workRoot},
+	}
+	if err := m.cleanTerminalResources(ctx); err == nil {
+		t.Fatal("cleanup did not report the obstructed raw log")
+	}
+	checkMaintenancePaths(t, false, worktree(merged), subtree, lead.Run.LogPath)
+	checkMaintenancePaths(t, true, worktree(paused), pausedLog.Run.LogPath, worktree(active), activeLog.Run.LogPath)
+	if err := os.Remove(worker.Run.LogPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(displaced, worker.Run.LogPath); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.cleanTerminalResources(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkMaintenancePaths(t, false, worker.Run.LogPath)
+	checkMaintenancePaths(t, true, lead.Run.PromptPath, worker.Run.PromptPath, worktree(paused), pausedLog.Run.LogPath,
+		worktree(active), activeLog.Run.LogPath)
+	task, runs, _, err := db.TaskDetails(ctx, merged.ID)
+	if err != nil || task.PRURL == "" || task.ReviewReport != "build and tests passed" ||
+		len(runs) != 2 || runs[0].Summary != "delivery summary" || runs[0].LogPath != "" || runs[1].LogPath != "" {
+		t.Fatalf("delivery evidence after cleanup: task=%+v runs=%+v error=%v", task, runs, err)
+	}
+	finish(activeLog)
+	if err := m.cleanTerminalResources(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkMaintenancePaths(t, false, worktree(active), activeLog.Run.LogPath)
+	checkMaintenancePaths(t, true, worktree(paused), pausedLog.Run.LogPath)
+}
+
+func checkMaintenancePaths(t *testing.T, present bool, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		_, err := os.Stat(path)
+		if (present && err != nil) || (!present && !errors.Is(err, os.ErrNotExist)) {
+			t.Fatalf("path %s present=%t, stat=%v", path, present, err)
 		}
 	}
 }

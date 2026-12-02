@@ -94,10 +94,7 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 	drainStdout := func() error {
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 4096), maxLineBytes)
-		for lines := 0; sc.Scan(); lines++ {
-			if lines >= maxOutputLines {
-				return fmt.Errorf("agent stdout exceeded %d lines", maxOutputLines)
-			}
+		for sc.Scan() {
 			if err := trace(onLine, sc.Bytes()); err != nil {
 				return err
 			}

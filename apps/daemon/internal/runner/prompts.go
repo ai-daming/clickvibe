@@ -37,7 +37,8 @@ Your responsibilities, in order:
    Use cv-worker start --label <label> --task-file <brief> --files <comma-separated-paths>
    for disjoint parallel work and cv-worker wait <run_id...> for compact results.
    For synchronous work, use cv-worker run with the same flags. Use status to inspect
-   live work, logs <run_id> --tail <N> to investigate a failure, and resume --session <id>
+   live work, logs <run_id> for bounded failure evidence (optionally --type tool_error,result),
+   and resume --session <id>
    --prompt <fix> to repair in the existing Worker session. Use stop <run_id> to end
    work you no longer need. Only make truly trivial edits yourself.
 3. Review the full branch diff against base SHA %s. Worker changes can already be

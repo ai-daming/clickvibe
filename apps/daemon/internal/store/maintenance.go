@@ -5,25 +5,45 @@ import (
 	"time"
 )
 
-func (s *Store) TerminalWorktrees(ctx context.Context) ([]Task, error) {
+func (s *Store) TerminalResources(ctx context.Context) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskFields+
-		" FROM tasks WHERE state IN ('merged','cancelled') AND worktree_cleaned=0 ORDER BY updated_at")
+		` FROM tasks WHERE (state='cancelled' AND worktree_cleaned=0) OR
+		(state='merged' AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status IN ('starting','running'))
+		 AND (worktree_cleaned=0 OR EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND log_path<>'')))
+		ORDER BY updated_at`)
 	if err != nil {
 		return nil, err
 	}
 	return collectTasks(rows)
 }
 
-func (s *Store) MarkWorktreeCleaned(ctx context.Context, id string) error {
+func (s *Store) MarkTerminalResourcesCleaned(ctx context.Context, task Task) error {
 	return s.Change(ctx, func(tx *Tx) error {
-		_, err := tx.Exec("UPDATE tasks SET worktree_cleaned=1 WHERE id=? AND state IN ('merged','cancelled')", id)
+		if task.State != Merged && task.State != Cancelled {
+			return ErrConflict
+		}
+		updated, err := tx.Exec(`UPDATE tasks SET worktree_cleaned=1 WHERE id=? AND state=? AND revision=?
+			AND (state<>'merged' OR NOT EXISTS
+			 (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status IN ('starting','running')))`,
+			task.ID, task.State, task.Revision)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(updated); err != nil || task.State != Merged {
+			return err
+		}
+		_, err = tx.Exec("UPDATE task_runs SET log_path='' WHERE task_id=?", task.ID)
 		return err
 	})
 }
 
 func (s *Store) ExpiredLogFiles(ctx context.Context, before time.Time) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT log_path,prompt_path FROM task_runs
-		WHERE finished_at>0 AND finished_at<? AND (log_path<>'' OR prompt_path<>'')`, ns(before))
+	rows, err := s.db.QueryContext(ctx, `SELECT CASE WHEN tasks.state='cancelled' THEN runs.log_path ELSE '' END,
+		runs.prompt_path FROM task_runs runs
+		JOIN tasks ON tasks.id=runs.task_id
+		WHERE tasks.state IN ('merged','cancelled') AND runs.finished_at>0 AND runs.finished_at<?
+		AND ((tasks.state='cancelled' AND runs.log_path<>'') OR runs.prompt_path<>'') AND NOT EXISTS
+		(SELECT 1 FROM task_runs active WHERE active.task_id=tasks.id AND active.status IN ('starting','running'))`, ns(before))
 	if err != nil {
 		return nil, err
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -26,8 +27,8 @@ func (m Maintenance) Run(ctx context.Context) {
 	defer ticker.Stop()
 	var nextLogSweep time.Time
 	for ctx.Err() == nil {
-		if err := m.cleanWorktrees(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("clean terminal worktrees: %v", err)
+		if err := m.cleanTerminalResources(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("clean terminal worktrees and run logs: %v", err)
 		}
 		if now := time.Now(); now.After(nextLogSweep) {
 			nextLogSweep = now.Add(time.Hour)
@@ -43,8 +44,8 @@ func (m Maintenance) Run(ctx context.Context) {
 	}
 }
 
-func (m Maintenance) cleanWorktrees(ctx context.Context) error {
-	tasks, err := m.Repos.Store.TerminalWorktrees(ctx)
+func (m Maintenance) cleanTerminalResources(ctx context.Context) error {
+	tasks, err := m.Repos.Store.TerminalResources(ctx)
 	if err != nil {
 		return err
 	}
@@ -63,7 +64,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		return err
 	}
 	for _, run := range runs {
-		if recovery.IsLive(ctx, run) {
+		if task.State == store.Merged || recovery.IsLive(ctx, run) {
 			return nil
 		}
 	}
@@ -76,7 +77,16 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	if err := m.Worktrees.Cleanup(ctx, repo, task.IssueNumber); err != nil {
 		return err
 	}
-	return m.Repos.Store.MarkWorktreeCleaned(ctx, task.ID)
+	if task.State == store.Merged {
+		runs, err := m.Repos.Store.Runs(ctx, task.ID, false)
+		if err != nil {
+			return err
+		}
+		if err := runlog.RemoveTaskRunLogs(m.Repos.Config.LogRoot, task, runs); err != nil {
+			return err
+		}
+	}
+	return m.Repos.Store.MarkTerminalResourcesCleaned(ctx, task)
 }
 
 func (m Maintenance) expireLogs(ctx context.Context, now time.Time) error {

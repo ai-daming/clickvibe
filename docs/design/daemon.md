@@ -221,7 +221,8 @@ Daemon 拉起 Lead 时注入环境变量：`CLICKVIBE_TASK_ID`、`CLICKVIBE_PARE
 | `cv-worker start --label "..." --task-file <path> [--files "..."]` | **异步拉起**便宜 Worker，立即返回 `run_id`、`session_id`、`log_path`，支持 Lead 并行派发多个互不冲突文件的 Worker。 |
 | `cv-worker wait <run_id...>` | 阻塞等待指定的一个或多个异步 Worker 完成，并输出精简 JSON 结果汇总。 |
 | `cv-worker status <run_id>` | 非阻塞查询运行中 Worker 的当前状态、最近动作、已耗时与 Token 消耗。 |
-| `cv-worker logs <run_id> [--tail N]` | **按需钻取**某个 Worker 的过程日志（默认不自动灌给 Lead，用不用由 Lead 自行决定）。 |
+| `cv-worker logs <run_id> [--tail N] [--type tool_error,verification,result]` | 按执行编号查询，优先显示实际错误、工具失败、验证结论和结束摘要，默认跳过推理增量。命令输出最多 8 KiB，并提示省略。 |
+| `cv-worker logs <run_id> --raw [--offset BYTES]` | 按字节偏移读取一段原始 NDJSON。按输出提示里的下一个偏移继续读取。 |
 | `cv-worker resume --session <id> --prompt "..."` | 对原 Worker 会话定向打回返工，保留其上下文秒级修复。 |
 | `cv-worker stop <run_id>` | 发现 Worker 死循环或改偏时立即终止进程组止损。 |
 
@@ -244,7 +245,7 @@ Daemon 拉起 Lead 时注入环境变量：`CLICKVIBE_TASK_ID`、`CLICKVIBE_PARE
 ```
 
 - **顺风时**：Lead 只看精简 JSON + `git diff`，不消耗多余 Token；
-- **逆风时**：Lead 自主调用 `cv-worker logs <run_id>` 或直接读 `log_path` 定位根因，再决定 `resume` / `stop` / 重新拆活。
+- **逆风时**：Lead 先调用 `cv-worker logs <run_id>` 查询证据，再决定 `resume` / `stop` / 重新拆活。要看原始细节时使用 `--raw --offset` 分段读取。
 
 ### 6.4 Steering、返工闭环与合并守卫
 - **Steering**：`POST /api/v1/tasks/{id}/steer` 落库后，在下次 Lead 轮次 / Resume 或新派 `cv-worker` 时自动注入约束提示词，不暴力中断当前在途进程。
@@ -258,7 +259,7 @@ Daemon 拉起 Lead 时注入环境变量：`CLICKVIBE_TASK_ID`、`CLICKVIBE_PARE
   - `max_lead_resumes`（默认 `5` 次）：单任务 Lead 被 resume 总次数上限，防止单个异常 Issue 刷爆强模型额度。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在新建 worktree 后、交接 Lead 前自动执行，失败则记录日志并转 `needs_input`；
-  - 任务进入 `merged` 或 `cancelled` 后自动清理对应 `git worktree`；后台定时按 `log_retention_days`（默认 `30` 天）清理过期日志文件，防止宿主机磁盘写满。
+  - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词按 `log_retention_days`（默认 `30` 天）过期。
 
 ---
 

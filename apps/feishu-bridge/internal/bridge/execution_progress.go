@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
@@ -17,12 +19,19 @@ func executionCardKey(issue string) string {
 	return outboxKey("execution-card", strings.ToLower(issue))
 }
 
-func executionRole(role string) string {
+func executionRole(role string, id int64, label string) string {
 	switch role {
 	case "lead":
 		return "Lead"
 	case "worker":
-		return "Worker"
+		name := "Worker"
+		if id > 0 {
+			name = fmt.Sprintf("Worker #%d", id)
+		}
+		if label != "" {
+			name += "（" + oneLine(label, 60) + "）"
+		}
+		return name
 	case "reviewer", "review":
 		return "Review"
 	default:
@@ -31,11 +40,9 @@ func executionRole(role string) string {
 }
 
 func executionRunLine(event string, run daemonclient.RunLifecycle) string {
-	role := executionRole(run.Role)
+	role := executionRole(run.Role, run.RunID, run.Label)
 	if run.Label == "worktree setup" {
 		role = "工作目录初始化"
-	} else if run.Role == "worker" && run.Label != "" {
-		role += " · " + oneLine(run.Label, 60)
 	}
 	if event == "run.started" {
 		if run.Role == "worker" {
@@ -46,7 +53,7 @@ func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 	switch run.Status {
 	case "failed", "interrupted", "cancelled", "stopped", "unknown":
 		line := role + " 未完成"
-		if run.Summary != "" {
+		if run.Summary != "" && (run.Role != "worker" || run.RunID == 0) {
 			line += " · " + oneLine(run.Summary, 200)
 		}
 		return line
@@ -57,39 +64,105 @@ func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 	}
 }
 
+func executionWorkerResult(run daemonclient.RunLifecycle) string {
+	switch run.Status {
+	case "failed", "interrupted", "cancelled", "stopped", "unknown":
+		return oneLine(run.Summary, 200)
+	default:
+		return ""
+	}
+}
+
+var (
+	gitActivity    = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
+	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(wait|status|logs)(?:[\s;&|'"]|$)`)
+	fileSearch     = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
+	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint)(?:[\s:;&|'"]|$)`)
+)
+
 func executionActivity(progress daemonclient.Progress) string {
-	role := executionRole(progress.Role)
 	switch progress.Type {
 	case "thinking":
-		return role + " · 正在分析"
+		return "正在分析"
 	case "file_edit", "file_read":
 		verb := "读取文件"
 		if progress.Type == "file_edit" {
 			verb = "修改文件"
 		}
-		line := role + " · " + verb
 		path, ok := strings.CutPrefix(progress.Action, progress.Type+" ")
 		if ok && filepath.IsLocal(path) && !strings.ContainsAny(path, "\r\n\t") {
-			line += " " + oneLine(path, 100)
+			return verb + " " + oneLine(path, 100)
 		}
-		return line
 	case "bash":
 		// Summarize recognizable actions without sending raw shell arguments.
 		command := strings.ToLower(progress.Action)
+		if match := workerActivity.FindStringSubmatch(command); len(match) != 0 {
+			switch match[1] {
+			case "wait":
+				return "等待 Worker 汇报"
+			case "status":
+				return "查询 Worker 状态"
+			case "logs":
+				return "检查 Worker 日志"
+			}
+		}
+		if match := packageAction.FindStringSubmatch(command); len(match) != 0 {
+			switch match[1] {
+			case "ci", "install":
+				return "安装依赖"
+			case "build":
+				return "运行构建"
+			case "test":
+				return "运行测试"
+			case "typecheck":
+				return "运行类型检查"
+			case "lint":
+				return "运行 lint"
+			}
+		}
 		switch {
-		case strings.Contains(command, "typecheck"), strings.Contains(command, " tsc "):
-			return role + " · 类型检查"
-		case strings.Contains(command, "run build"), strings.Contains(command, "build --"), strings.Contains(command, "go build"):
-			return role + " · 运行构建"
-		case strings.Contains(command, "run test"), strings.Contains(command, "go test"), strings.Contains(command, "vitest"), strings.Contains(command, "pytest"):
-			return role + " · 运行测试"
-		case strings.Contains(command, " install"), strings.Contains(command, "npm ci"):
-			return role + " · 准备依赖"
-		default:
-			return role + " · 运行命令"
+		case strings.Contains(command, " tsc "):
+			return "运行类型检查"
+		case strings.Contains(command, "go build"):
+			return "运行构建"
+		case strings.Contains(command, "go test"), strings.Contains(command, "vitest"), strings.Contains(command, "pytest"):
+			return "运行测试"
+		case strings.Contains(command, "eslint"):
+			return "运行 lint"
+		}
+		if match := gitActivity.FindStringSubmatch(command); len(match) != 0 {
+			return "检查代码改动（git " + match[1] + "）"
+		}
+		if match := fileSearch.FindStringSubmatch(command); len(match) != 0 {
+			return "查找项目文件（" + match[1] + "）"
 		}
 	}
 	return ""
+}
+
+func executionWorker(role string, id int64, label, status, activity string) *store.ExecutionWorker {
+	if role != "worker" || id == 0 {
+		return nil
+	}
+	return &store.ExecutionWorker{RunID: id, Title: executionRole(role, id, label), Status: status, Activity: activity}
+}
+
+func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker) bool {
+	index := slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool { return worker.RunID == update.RunID })
+	if index == -1 {
+		card.Workers = append(card.Workers, update)
+		return true
+	}
+	previous := card.Workers[index]
+	if update.Title == executionRole("worker", update.RunID, "") {
+		update.Title = previous.Title
+	}
+	if update.Status == "running" && (previous.Status != "running" ||
+		(update.Activity == "正在分析" && previous.Activity != "")) {
+		return false
+	}
+	card.Workers[index] = update
+	return previous != update
 }
 
 func executionActive(state string) bool {
@@ -99,7 +172,7 @@ func executionActive(state string) bool {
 // The latest outbox snapshot is the card's durable timeline. Replayed
 // events reuse their keys, and a fresh run starts a new timeline in the
 // existing card message rather than reopening an old Feishu conversation.
-func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string) error {
+func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, worker *store.ExecutionWorker) error {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return nil
 	}
@@ -128,7 +201,11 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 		}
 		if previous.IntakeCard != nil && (final != "" || !previous.IntakeCard.Finished) {
 			card.Timeline = previous.IntakeCard.Timeline
+			card.Workers = previous.IntakeCard.Workers
 		}
+	}
+	if worker != nil && !updateExecutionWorker(&card, *worker) {
+		return nil
 	}
 	if line != "" {
 		if n := len(card.Timeline); n > 0 && card.Timeline[n-1] == line {
@@ -167,7 +244,7 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	if final != "" {
 		ref := taskRef{issueKey: task.IssueKey, state: task.State, mode: route.NotifyMode, bot: binding.Bot,
 			chatID: binding.ChatID, threadID: binding.ThreadID, rootMessage: binding.RootMessageID}
-		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final); err != nil {
+		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, nil); err != nil {
 			return err
 		}
 	}

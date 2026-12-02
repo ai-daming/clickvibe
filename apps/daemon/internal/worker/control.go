@@ -33,13 +33,18 @@ type Request struct {
 	IDs     []int64  `json:"ids,omitempty"`
 	Session string   `json:"session,omitempty"`
 	Tail    int      `json:"tail,omitempty"`
+	Types   []string `json:"types,omitempty"`
+	Raw     bool     `json:"raw,omitempty"`
+	Offset  int64    `json:"offset,omitempty"`
 }
 
 // Response is the single wire response published by the lease mailbox.
 type Response struct {
-	Error   string   `json:"error,omitempty"`
-	Results []Result `json:"results,omitempty"`
-	Logs    []string `json:"logs,omitempty"`
+	Error     string   `json:"error,omitempty"`
+	Results   []Result `json:"results,omitempty"`
+	Logs      []string `json:"logs,omitempty"`
+	RawLog    string   `json:"raw_log,omitempty"`
+	LogNotice string   `json:"log_notice,omitempty"`
 }
 
 var errUnauthorized = errors.New("unauthorized")

@@ -67,6 +67,7 @@ type Progress struct {
 	RunID       int64  `json:"run_id"`
 	TaskID      string `json:"task_id"`
 	Role        string `json:"role"`
+	Label       string `json:"label,omitempty"`
 	ElapsedMS   int64  `json:"elapsed_ms"`
 	ParentRunID int64  `json:"parent_run_id,omitempty"`
 	Type        string `json:"type,omitempty"`
@@ -77,6 +78,7 @@ type Progress struct {
 
 // RunLifecycle is the published subset used for the topic progress card.
 type RunLifecycle struct {
+	RunID   int64  `json:"run_id"`
 	TaskID  string `json:"task_id"`
 	Role    string `json:"role"`
 	Label   string `json:"label"`

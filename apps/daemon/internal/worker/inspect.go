@@ -38,16 +38,21 @@ func (m *Manager) inspect(ctx context.Context, taskID string, req Request) (Resp
 				}
 			}
 		case "logs":
+			if req.Offset < 0 || (!req.Raw && req.Offset != 0) || (req.Raw && len(req.Types) != 0) {
+				return Response{}, errors.New("offset requires raw mode and event types select summarized events")
+			}
+			if req.Raw {
+				resp.RawLog, resp.LogNotice, err = runlog.WorkerRawChunk(m.opts.LogRoot, run, req.Offset)
+				return resp, err
+			}
 			if req.Tail < 1 || req.Tail > maxTail {
 				return Response{}, fmt.Errorf("tail must be between 1 and %d", maxTail)
 			}
-			page, err := runlog.Tail(m.opts.LogRoot, run, req.Tail)
+			page, err := runlog.WorkerEvidence(ctx, m.opts.LogRoot, run, req.Tail, req.Types)
 			if err != nil {
 				return Response{}, err
 			}
-			for _, line := range page.Entries {
-				resp.Logs = append(resp.Logs, string(line))
-			}
+			resp.Logs, resp.LogNotice = page.Lines, page.Notice
 			return resp, nil
 		}
 		resp.Results = append(resp.Results, result(run))

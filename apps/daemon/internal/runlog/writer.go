@@ -43,11 +43,11 @@ func Open(ctx context.Context, db *store.Store, root string, task store.Task, ru
 	default:
 		return nil, fmt.Errorf("runlog: invalid role %q", run.Role)
 	}
-	owner, name, ok := strings.Cut(task.Repo, "/")
-	if !ok || !repoToken.MatchString(owner) || !repoToken.MatchString(name) {
-		return nil, errors.New("runlog: invalid repository name")
+	dir, err := issueLogDir(task)
+	if err != nil {
+		return nil, err
 	}
-	root, err := filepath.Abs(root)
+	root, err = filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
@@ -59,14 +59,13 @@ func Open(ctx context.Context, db *store.Store, root string, task store.Task, ru
 		return nil, err
 	}
 	defer scope.Close()
-	dir := filepath.Join(strings.ToLower(owner+"__"+name), fmt.Sprintf("issue-%d", task.IssueNumber))
 	if err := scope.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
 	var file *os.File
 	var logName, promptName string
 	created, err := db.StartLoggedRun(ctx, run, func(r *store.Run) error {
-		logName = filepath.Join(dir, fmt.Sprintf("run-%d-%s.ndjson", r.ID, r.Role))
+		logName = filepath.Join(dir, rawLogName(*r))
 		promptName = filepath.Join(dir, fmt.Sprintf("run-%d-prompt.md", r.ID))
 		// The ID was allocated in the current transaction. A matching file can
 		// remain only from a run that crashed before this transaction committed.
@@ -96,6 +95,18 @@ func Open(ctx context.Context, db *store.Store, root string, task store.Task, ru
 }
 
 var repoToken = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+
+func issueLogDir(task store.Task) (string, error) {
+	owner, name, ok := strings.Cut(task.Repo, "/")
+	if !ok || !repoToken.MatchString(owner) || !repoToken.MatchString(name) || task.IssueNumber <= 0 {
+		return "", errors.New("runlog: invalid repository or issue")
+	}
+	return filepath.Join(strings.ToLower(owner+"__"+name), fmt.Sprintf("issue-%d", task.IssueNumber)), nil
+}
+
+func rawLogName(run store.Run) string {
+	return fmt.Sprintf("run-%d-%s.ndjson", run.ID, run.Role)
+}
 
 func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 	entry = normalize(entry)
@@ -130,7 +141,7 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 	}
 	payload := map[string]any{
 		"run_id": w.Run.ID, "task_id": w.Run.TaskID, "parent_run_id": w.Run.ParentRunID,
-		"role": w.Run.Role, "type": entry.Type, "action": action,
+		"role": w.Run.Role, "label": w.Run.Label, "type": entry.Type, "action": action,
 		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
 	}

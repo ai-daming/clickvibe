@@ -44,10 +44,18 @@ type OutboundPayload struct {
 // Progress updates carry a small cumulative timeline. Final replies reuse
 // their existing outbox keys, and can still fall back to a text reply.
 type IntakeCard struct {
-	Anchor   string   `json:"anchor"`
-	Timeline []string `json:"timeline,omitempty"`
-	Finished bool     `json:"finished,omitempty"`
-	CardOnly bool     `json:"card_only,omitempty"`
+	Anchor   string            `json:"anchor"`
+	Timeline []string          `json:"timeline,omitempty"`
+	Workers  []ExecutionWorker `json:"workers,omitempty"`
+	Finished bool              `json:"finished,omitempty"`
+	CardOnly bool              `json:"card_only,omitempty"`
+}
+
+type ExecutionWorker struct {
+	RunID    int64  `json:"run_id"`
+	Title    string `json:"title"`
+	Status   string `json:"status"`
+	Activity string `json:"activity,omitempty"`
 }
 
 const outboxColumns = "id,key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root," +

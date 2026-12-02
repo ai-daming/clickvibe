@@ -137,6 +137,30 @@ func TestWorkerCLIParallelFailureLogsAndResume(t *testing.T) {
 			if err := hooks.Trace(runlog.Entry{Type: "message", Detail: "A retained failure evidence"}); err != nil {
 				return runner.Result{}, err
 			}
+			for range 2000 {
+				if err := hooks.Trace(runlog.Entry{Type: "message", Action: "message_update",
+					Detail: json.RawMessage(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"REASONING_NOISE"}}`)}); err != nil {
+					return runner.Result{}, err
+				}
+			}
+			if err := hooks.Trace(runlog.Entry{Type: "bash", Detail: json.RawMessage(
+				`{"type":"tool_execution_start","toolName":"bash","toolCallId":"test-a","args":{"command":"npm run build"}}`)}); err != nil {
+				return runner.Result{}, err
+			}
+			if err := hooks.Trace(runlog.Entry{Type: "bash", Detail: json.RawMessage(
+				`{"type":"tool_execution_end","toolName":"bash","toolCallId":"test-a","isError":false,"result":{"content":[{"text":"build passed"}]}}`)}); err != nil {
+				return runner.Result{}, err
+			}
+			if err := hooks.Trace(runlog.Entry{Type: "bash", Detail: json.RawMessage(
+				`{"type":"tool_execution_start","toolName":"bash","toolCallId":"failed-a","args":{"command":"npm test"}}`)}); err != nil {
+				return runner.Result{}, err
+			}
+			if err := hooks.Trace(runlog.Entry{Type: "bash", Detail: map[string]any{
+				"type": "tool_execution_end", "toolCallId": "failed-a", "toolName": "bash", "isError": true,
+				"result": map[string]any{"content": []map[string]string{{"text": "A compile error " + strings.Repeat("太长的输出", 60000)}}},
+			}}); err != nil {
+				return runner.Result{}, err
+			}
 			started <- struct{}{}
 			select {
 			case <-unblock:
@@ -145,6 +169,9 @@ func TestWorkerCLIParallelFailureLogsAndResume(t *testing.T) {
 				return runner.Result{}, ctx.Err()
 			}
 		case strings.HasPrefix(req.Prompt, "B independent attempt"):
+			if err := hooks.Trace(runlog.Entry{Type: "stderr", Detail: "other worker evidence"}); err != nil {
+				return runner.Result{}, err
+			}
 			started <- struct{}{}
 			select {
 			case <-unblock:
@@ -210,11 +237,32 @@ func TestWorkerCLIParallelFailureLogsAndResume(t *testing.T) {
 	if len(results) != 2 || results[0].Status != "failed" || results[1].Status != "done" {
 		t.Fatalf("unexpected initial work results: %+v", results)
 	}
+	if results[0].Summary != "fixture failed" || results[0].LogPath == "" || len(results[0].ChangedFiles) != 1 ||
+		len(runCLI("status", fmt.Sprint(a.RunID))) > 2048 {
+		t.Fatalf("wait/status lost the short receipt: %+v", results[0])
+	}
 	if _, err := os.Stat(filepath.Join(f.wt.Dir, "a.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed changes leaked into Lead worktree: %v", err)
 	}
-	if !strings.Contains(runCLI("logs", fmt.Sprint(a.RunID), "--tail", "2"), "A retained failure evidence") {
-		t.Fatal("failed worker's raw log is not available")
+	if got := runCLI("logs", fmt.Sprint(a.RunID), "--tail", "3"); !strings.Contains(got, "A compile error") ||
+		!strings.Contains(got, "build passed") || !strings.Contains(got, "fixture failed") ||
+		!strings.Contains(got, "omitted") || strings.Contains(got, "REASONING_NOISE") || len(got) > runlog.WorkerOutputBytes {
+		t.Fatalf("default logs lost bounded failure or verification evidence: %.200s", got)
+	}
+	if got := runCLI("logs", fmt.Sprint(a.RunID), "--type", "tool_error"); !strings.Contains(got, "A compile error") ||
+		strings.Contains(got, "build passed") || strings.Contains(got, "other worker evidence") || len(got) > runlog.WorkerOutputBytes {
+		t.Fatalf("filtered logs leaked other records: %.200s", got)
+	}
+	if got := runCLI("logs", fmt.Sprint(a.RunID), "--type", "verification"); !strings.Contains(got, "build passed") ||
+		!strings.Contains(got, "A compile error") || strings.Contains(got, "fixture failed") {
+		t.Fatalf("verification filter lost the failed check: %.200s", got)
+	}
+	if got := runCLI("logs", fmt.Sprint(a.RunID), "--type", "message"); !strings.Contains(got, "A retained failure evidence") {
+		t.Fatal("explicit message filter lost the selected record")
+	}
+	if got := runCLI("logs", fmt.Sprint(a.RunID), "--raw"); !strings.Contains(got, "REASONING_NOISE") ||
+		!strings.Contains(got, "--raw --offset") || len(got) > runlog.WorkerOutputBytes {
+		t.Fatalf("raw log paging failed: %.200s", got)
 	}
 	if _, err := f.db.UpdateTask(f.ctx, f.task.ID, store.Running, func(task *store.Task) error {
 		task.Steering = append(task.Steering, "preserve fixture data")

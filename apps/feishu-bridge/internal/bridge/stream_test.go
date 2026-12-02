@@ -383,45 +383,54 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 	waitForCursor("10")
 	send("11", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
-	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", Label: "组件接入"})
-	send("13", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", Type: "thinking", Action: "message_update"})
-	send("14", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", Type: "bash", Action: "bash npm run build -- secret-argument"})
-	send("15", "run.finished", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", Label: "组件接入",
+	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
+	send("13", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入", Type: "thinking"})
+	send("14", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入", Type: "bash", Action: "bash npm run build -- secret-argument"})
+	send("15", "run.finished", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入",
 		Status: "failed", Summary: "缺少模型凭据"})
-	waitForCursor("15")
+	send("16", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移"})
+	send("17", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移", Type: "file_read", Action: "file_read web/src/FlowBoardPage.tsx"})
+	send("18", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移", Type: "bash", Action: "bash cd web"})
+	waitForCursor("18")
 	open := latest()
 	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {
 		t.Fatalf("open card = %+v", open)
 	}
 	timeline := strings.Join(open.IntakeCard.Timeline, "\n")
-	for _, want := range []string{"Lead 已开始", "已派发 Worker · 组件接入", "Worker · 正在分析", "Worker · 运行构建", "缺少模型凭据"} {
+	for _, want := range []string{"Lead 已开始", "已派发 Worker #8（组件接入）", "Worker #8（组件接入） · 正在分析",
+		"Worker #8（组件接入） · 运行构建", "Worker #8（组件接入） 未完成", "Worker #9（Flow 迁移） · 读取文件 web/src/FlowBoardPage.tsx"} {
 		if !strings.Contains(timeline, want) {
 			t.Fatalf("timeline missing %q: %s", want, timeline)
 		}
 	}
-	if strings.Contains(timeline, "secret-argument") {
-		t.Fatal("raw command arguments reached the topic")
+	if strings.Contains(timeline, "secret-argument") || strings.Contains(timeline, "运行命令") {
+		t.Fatalf("unexpected generic or raw command in timeline: %s", timeline)
+	}
+	workers := open.IntakeCard.Workers
+	if len(workers) != 2 || workers[0].RunID != 8 || workers[0].Status != "failed" || workers[0].Activity != "缺少模型凭据" ||
+		workers[1].RunID != 9 || workers[1].Activity != "读取文件 web/src/FlowBoardPage.tsx" {
+		t.Fatalf("worker inventory = %+v", workers)
 	}
 
 	waiting := testTask("needs_input")
 	waiting.Revision++
 	daemon.setTask(waiting, testAttention(kindNeedsInput, 22, waiting.Revision))
-	send("16", "task.updated", waiting)
-	waitForCursor("16")
+	send("19", "task.updated", waiting)
+	waitForCursor("19")
 	closed := latest()
 	if closed.IntakeCard == nil || !closed.IntakeCard.Finished || closed.Text != "等待补充信息" ||
-		strings.Join(closed.IntakeCard.Timeline, "\n") != timeline {
+		len(closed.IntakeCard.Workers) != 2 || strings.Join(closed.IntakeCard.Timeline, "\n") != timeline {
 		t.Fatalf("folded card = %+v, progress=%+v", closed, closed.IntakeCard)
 	}
 
 	running.Revision = waiting.Revision + 1
 	daemon.setTask(running, nil)
-	send("17", "task.updated", running)
-	send("18", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
-	waitForCursor("18")
+	send("20", "task.updated", running)
+	send("21", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	waitForCursor("21")
 	resumed := latest()
 	if resumed.IntakeCard == nil || resumed.IntakeCard.Anchor != anchor ||
-		resumed.IntakeCard.Finished || strings.Join(resumed.IntakeCard.Timeline, "\n") != "Lead 已开始" {
+		resumed.IntakeCard.Finished || len(resumed.IntakeCard.Workers) != 0 || strings.Join(resumed.IntakeCard.Timeline, "\n") != "Lead 已开始" {
 		t.Fatalf("resumed card = %+v, progress=%+v", resumed, resumed.IntakeCard)
 	}
 }

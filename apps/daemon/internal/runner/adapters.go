@@ -99,6 +99,7 @@ func buildArgv(backend string, req AgentRequest) ([]string, error) {
 
 type parseState struct {
 	backend           string
+	workDir           string
 	sessionID         string
 	reportedSessionID string
 	expectedSessionID string
@@ -162,6 +163,9 @@ type cliEvent struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
 		Command string `json:"command"`
+		Changes []struct {
+			Path string `json:"path"`
+		} `json:"changes"`
 	} `json:"item"`
 	ContentBlock struct {
 		Type string `json:"type"`
@@ -349,8 +353,12 @@ func (s *parseState) ingest(original []byte, hooks Hooks) error {
 		action := ev.Type
 		switch kind {
 		case "file_read", "file_edit":
-			if ev.Args.Path != "" {
-				action = kind + " " + ev.Args.Path
+			file := ev.Args.Path
+			if file == "" && len(ev.Item.Changes) > 0 {
+				file = ev.Item.Changes[0].Path
+			}
+			if file = s.activityPath(file); file != "" {
+				action = kind + " " + file
 			}
 		case "bash":
 			command := ev.Args.Command
@@ -372,6 +380,23 @@ func (s *parseState) ingest(original []byte, hooks Hooks) error {
 		return consumeErr
 	}
 	return s.progress(ev, hooks)
+}
+
+func (s *parseState) activityPath(file string) string {
+	if file == "" {
+		return ""
+	}
+	if filepath.IsAbs(file) && s.workDir != "" {
+		relative, err := filepath.Rel(s.workDir, file)
+		if err != nil {
+			return ""
+		}
+		file = relative
+	}
+	if !filepath.IsLocal(file) {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(file))
 }
 
 func (s *parseState) consume(ev cliEvent, hooks Hooks) error {
