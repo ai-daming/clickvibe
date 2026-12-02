@@ -219,10 +219,11 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		Backend: role.Backend, Model: role.Model, SessionDir: c.workerSessionDir(id),
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
 	}}
-	prompt := spec.Prompt + "\n\nImplement only this assignment in the provided worktree. Run targeted checks and report the result. The daemon handles publication."
+	prompt := spec.Prompt
 	if len(spec.TargetFiles) > 0 {
-		prompt += "\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
+		prompt += "\n\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
 	}
+	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 	if err := c.beginTurn(rt, "initial", prompt, true); err != nil {
 		if c.config.RemoveWorker != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
@@ -383,26 +384,52 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 		DurationMS: time.Since(turn.StartedAt).Milliseconds(),
 	}
 	return c.finishTurn(ctx, rt, event, state, action, func(tx *store.Tx) error {
-		actors, err := tx.Actors(c.task.ID)
-		if err != nil {
+		return c.enqueueWorkerResult(tx, kind, payload)
+	})
+}
+
+func (c *TaskController) enqueueWorkerResult(tx *store.Tx, kind string, payload workerEventPayload) error {
+	actors, err := tx.Actors(c.task.ID)
+	if err != nil {
+		return err
+	}
+	payload.Workers = make([]workerSnapshot, 0)
+	for _, actor := range actors {
+		if actor.Role != "worker" || actor.State == store.ActorClosed {
+			continue
+		}
+		elapsed := int64(0)
+		if worker := c.actors[actor.ID]; worker != nil && actor.State == store.ActorRunning && worker.turn != nil {
+			elapsed = time.Since(worker.turn.StartedAt).Milliseconds()
+		}
+		payload.Workers = append(payload.Workers, workerSnapshot{
+			WorkerID: actor.ID, Label: actor.Label, State: actor.State, ElapsedMS: elapsed, LastAction: actor.LastAction,
+		})
+	}
+	c.noProgress = 0
+	return c.enqueueTx(tx, c.leadID, payload.WorkerID, kind, false, payload)
+}
+
+func (c *TaskController) replacementCouldNotStart(rt *controllerActor, cause error) error {
+	actor := rt.actor
+	actor.State, actor.LastAction = store.ActorFailed, "worker_failed"
+	actor.LastSummary = shortActorSummary("Replacement turn could not start: " + cause.Error())
+	rt.blocked = true
+	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		if err := tx.SaveActor(&actor); err != nil {
 			return err
 		}
-		payload.Workers = make([]workerSnapshot, 0)
-		for _, actor := range actors {
-			if actor.Role != "worker" || actor.State == store.ActorClosed {
-				continue
-			}
-			elapsed := int64(0)
-			if worker := c.actors[actor.ID]; worker != nil && actor.State == store.ActorRunning && worker.turn != nil {
-				elapsed = time.Since(worker.turn.StartedAt).Milliseconds()
-			}
-			payload.Workers = append(payload.Workers, workerSnapshot{
-				WorkerID: actor.ID, Label: actor.Label, State: actor.State, ElapsedMS: elapsed, LastAction: actor.LastAction,
-			})
-		}
-		c.noProgress = 0
-		return c.enqueueTx(tx, c.leadID, rt.actor.ID, kind, false, payload)
+		previous := rt.latest
+		return c.enqueueWorkerResult(tx, "worker_failed", workerEventPayload{
+			WorkerID: actor.ID, Label: actor.Label, State: actor.State, WorktreePath: actor.WorktreePath,
+			ChangedFiles: append([]string{}, actor.ChangedFiles...), Summary: actor.LastSummary, LogPath: previous.LogPath,
+			TokensIn: previous.TokensIn, TokensOut: previous.TokensOut, DurationMS: previous.DurationMS,
+		})
 	})
+	if err == nil {
+		rt.actor = actor
+	}
+	return err
 }
 
 func (c *TaskController) closeActor(ctx context.Context, rt *controllerActor) error {

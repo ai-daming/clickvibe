@@ -95,7 +95,7 @@ func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace,
 
 func (e *Engine) discardExpiredActorWorktrees(ctx context.Context, taskID string, repo config.Repo) error {
 	task, err := e.Store.Task(ctx, taskID)
-	if err != nil || task.State == store.Cancelled || task.PendingEffect != "" {
+	if err != nil || !store.IsActive(task.State) || task.PendingEffect != "" {
 		return err
 	}
 	actors, err := e.Store.Actors(ctx, task.ID)

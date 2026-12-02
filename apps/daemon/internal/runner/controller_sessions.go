@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -59,7 +60,7 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		return c.launchTurn(rt, prompt, ids)
 	}
 	if interrupt {
-		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", eventKind: "worker_failed", interrupted: true, reply: reply})
+		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
 		return nil
 	}
 	if rt.deferSteer {
@@ -402,19 +403,36 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 	switch {
 	case stop.closing:
 		err = c.closeActor(c.ctx, rt)
+	case stop.interrupted:
+		if rt.turn != nil && c.config.WorkerChanges != nil {
+			rt.actor.ChangedFiles, _ = c.config.WorkerChanges(c.ctx, rt.actor, false)
+		}
+		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, "worker_interrupted", nil)
 	case rt.turn != nil:
 		action := "worker_aborted"
 		if stop.eventKind == "worker_stalled" {
 			action = stop.eventKind
 		}
-		rt.blocked = !stop.interrupted
+		rt.blocked = true
 		err = c.workerFinished(c.ctx, rt, event, stop.eventKind, store.ActorFailed, action)
 	}
 	if err == nil && stop.interrupted {
 		messages, readErr := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, rt.actor.ID)
-		err = readErr
-		if err == nil && len(messages) > 0 {
+		switch {
+		case readErr != nil:
+			err = readErr
+		case len(messages) == 0:
+			err = errors.New("replacement steering is no longer pending")
+		default:
 			err = c.deliver(rt, messages, false, nil)
+		}
+		if err != nil && rt.turn == nil && c.task.State != store.Cancelled &&
+			c.ctx.Err() == nil && !errors.Is(err, budget.ErrTaskTurns) {
+			// A backend failure after a new turn is recorded is reported
+			// through that turn's normal terminal event instead.
+			noticeErr := c.replacementCouldNotStart(rt, err)
+			answerWorker(stop.reply, workerResponse{status: rt.status(""), err: errors.Join(err, noticeErr)})
+			return noticeErr
 		}
 		delivery = "interrupted"
 	}
@@ -455,15 +473,15 @@ func (c *TaskController) saveActor(ctx context.Context, rt *controllerActor) err
 	return c.config.Store.Change(ctx, func(tx *store.Tx) error { return tx.SaveActor(&rt.actor) })
 }
 
-func (c *TaskController) suspend(ctx context.Context, reconcile bool) error {
+func (c *TaskController) suspend(ctx context.Context, reason string) error {
 	var errs error
 	for _, rt := range c.actors {
 		errs = errors.Join(errs, c.releaseDriver(ctx, rt))
-		if reconcile && rt.turn != nil {
+		if reason != "" && rt.turn != nil {
 			if rt.actor.ID == c.leadID {
-				errs = errors.Join(errs, c.finishTurn(ctx, rt, SessionEvent{Aborted: true, Text: "Lead orchestration paused"}, store.ActorFailed, "lead_failed", nil))
+				errs = errors.Join(errs, c.finishTurn(ctx, rt, SessionEvent{Aborted: true, Text: reason}, store.ActorFailed, "lead_failed", nil))
 			} else {
-				errs = errors.Join(errs, c.workerFinished(ctx, rt, SessionEvent{Aborted: true, Text: "Worker paused for reconcile"}, "worker_failed", store.ActorFailed, "aborted"))
+				errs = errors.Join(errs, c.workerFinished(ctx, rt, SessionEvent{Aborted: true, Text: reason}, "worker_failed", store.ActorFailed, "aborted"))
 			}
 		}
 		errs = errors.Join(errs, rt.log.Close())
@@ -515,6 +533,10 @@ func (c *TaskController) nextDeadline() time.Time {
 			at = when
 		}
 	}
+	if !c.task.ActiveSince.IsZero() {
+		now := time.Now()
+		add(now.Add(taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationMinutes, now)))
+	}
 	for _, rt := range c.actors {
 		if rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil {
 			add(rt.turn.StartedAt.Add(c.workerTurnTimeout()))
@@ -528,6 +550,12 @@ func (c *TaskController) nextDeadline() time.Time {
 }
 
 func (c *TaskController) onDeadline(now time.Time) error {
+	if err := c.reloadTask(); err != nil {
+		return err
+	}
+	if !c.task.ActiveSince.IsZero() && taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationMinutes, now) <= 0 {
+		return budget.ErrTaskDuration
+	}
 	for _, rt := range c.actors {
 		switch {
 		case rt.turn == nil && rt.operation == nil && rt.canReclaim() && !now.Before(rt.idleSince.Add(c.reclaimAfter())):

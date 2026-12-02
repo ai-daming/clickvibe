@@ -121,9 +121,10 @@ func TestDeliveryLocalGit(t *testing.T) {
 		setupRetry    bool
 		turnLimit     bool
 		durationLimit bool
+		lateApproval  bool
 		ciAction      string
 	}{
-		{name: "manual", mode: "manual"},
+		{name: "manual-delayed-approval", mode: "manual", lateApproval: true},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
 		{name: "auto-if-green", mode: "auto-if-green"},
 		{name: "recover-interrupted-lead", mode: "auto-if-green", interruptCall: 1},
@@ -298,7 +299,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					t.Fatalf("claim: %v %v", found, err)
 				}
 				if scenario.durationLimit {
-					task, err = db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error { t.BudgetStartedAt = time.Now().Add(-time.Minute); return nil })
+					task, err = db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error { t.ActiveMS = time.Minute.Milliseconds(); return nil })
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -469,6 +470,14 @@ func TestDeliveryLocalGit(t *testing.T) {
 				slots, err := db.ActiveCount(ctx)
 				if err != nil || slots != 0 {
 					t.Fatalf("manual approval was holding a worker: %d %v", slots, err)
+				}
+				if scenario.lateApproval || scenario.manualRework {
+					if _, err := db.UpdateTask(ctx, final.ID, store.ReadyToMerge, func(task *store.Task) error {
+						task.BudgetStartedAt = time.Now().Add(-2 * time.Hour)
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if scenario.manualRework {
 					oldPR, oldReview := final.PRNumber, final.ReviewedSHA

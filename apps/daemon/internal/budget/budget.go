@@ -5,31 +5,79 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 var (
-	ErrTaskDuration = errors.New("已达到任务总时长上限")
+	ErrTaskDuration = errors.New("已达到任务活跃执行时长上限")
 	ErrTaskTurns    = errors.New("已达到任务总轮次上限")
 )
 
-type cancelKey struct{}
+type clockKey struct{}
+
+type taskClock struct {
+	mu     sync.Mutex
+	timer  *time.Timer
+	cancel context.CancelCauseFunc
+}
 
 func Start(ctx context.Context, remaining time.Duration) (context.Context, func()) {
 	ctx, trip := context.WithCancelCause(ctx)
-	ctx, closeTimer := context.WithTimeoutCause(ctx, remaining, ErrTaskDuration)
-	ctx = context.WithValue(ctx, cancelKey{}, trip)
+	clock := &taskClock{cancel: trip}
+	ctx = context.WithValue(ctx, clockKey{}, clock)
+	Arm(ctx, remaining)
 	return ctx, func() {
-		closeTimer()
+		Disarm(ctx)
 		trip(nil)
 	}
 }
 
+func Arm(ctx context.Context, remaining time.Duration) {
+	clock, ok := ctx.Value(clockKey{}).(*taskClock)
+	if !ok {
+		return
+	}
+	clock.mu.Lock()
+	defer clock.mu.Unlock()
+	clock.disarm()
+	if remaining <= 0 {
+		clock.cancel(ErrTaskDuration)
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(remaining, func() {
+		clock.mu.Lock()
+		defer clock.mu.Unlock()
+		if clock.timer == timer {
+			clock.cancel(ErrTaskDuration)
+		}
+	})
+	clock.timer = timer
+}
+
+// Disarm hands timing off to the task controller, which can park and wake
+// without cancelling its process lifetime context.
+func Disarm(ctx context.Context) {
+	if clock, ok := ctx.Value(clockKey{}).(*taskClock); ok {
+		clock.mu.Lock()
+		defer clock.mu.Unlock()
+		clock.disarm()
+	}
+}
+
+func (c *taskClock) disarm() {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+}
+
 func Trip(ctx context.Context, reason error) {
-	if trip, ok := ctx.Value(cancelKey{}).(context.CancelCauseFunc); ok {
-		trip(reason)
+	if clock, ok := ctx.Value(clockKey{}).(*taskClock); ok {
+		clock.cancel(reason)
 	}
 }
 
@@ -67,13 +115,10 @@ func Pause(ctx context.Context, db *store.Store, task store.Task, cause error) e
 		case store.IsActive(current.State):
 			current.ResumeState = current.State
 		case current.State == store.NeedsInput:
-			attention, err := tx.OpenAttention(current.ID)
-			if err != nil {
-				return err
-			}
-			if err := tx.ResolveAttention(attention, "daemon", cause.Error()); err != nil {
-				return err
-			}
+			// The active Worker may have used up the budget while a human
+			// question was pending. Its answer still owns the next step.
+			current.BudgetExceeded = cause.Error()
+			return tx.SaveTask(&current)
 		case current.State == store.Queued && current.ResumeState == store.Running:
 		default:
 			return nil

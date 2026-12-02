@@ -26,7 +26,7 @@
 3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
 4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
 5. **Lead `needs_input` 时后台 Worker 继续运行**：Lead 主动请求人工介入时，不中止正在 `running` 的 Worker；其完成事件按正常流程进入 Lead Mailbox 排队，待人工回复到达后一并交付给 Lead。
-6. **预算模型替换**：废除 `max_lead_resumes`（事件驱动下 Lead 正常就会被短唤醒十余次），改为 **`max_task_duration_minutes`（总墙钟时间） + `max_task_turns`（任务内 Lead + Worker 总 turn 数上限） + 单 Worker Watchdog 超时**。
+6. **预算模型替换**：废除 `max_lead_resumes`（事件驱动下 Lead 正常就会被短唤醒十余次），改为 **`max_task_duration_minutes`（累计活跃墙钟时长） + `max_task_turns`（任务内 Lead + Worker 总 turn 数上限） + 单 Worker Watchdog 超时**。
 
 ---
 
@@ -246,7 +246,7 @@ sequenceDiagram
 5. **并发槽位与 Task 级取消**：
    - 全局 `workers` 槽位：当 Task 处于 `needs_input` 且**已无活跃 Worker**时释放全局槽位；
    - `max_workers_per_task`：严格统计 `role='worker' AND state='running'` 的数量；超限时 `cv-worker spawn` 返回明确错误（提示先等某个 Worker 结束或 `close`/`abort`）；
-   - Task 被 `/cancel` 或触发 `max_task_duration_minutes` / `max_task_turns` 预算上限时：Daemon 按顺序 `Close` 所有活跃 Worker + Lead，清理临时 IPC endpoint，记录终态。
+   - Task 被 `/cancel` 或在执行阶段触发 `max_task_duration_minutes` / `max_task_turns` 上限时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。若 Lead 已提出问题且后台 Worker 耗尽预算，则停止执行，保留原 Attention 和 Worker 工作区。仍可使用原 Attention 回复并续期。
 
 ---
 
@@ -304,7 +304,7 @@ Usage: cv-worker <command> [arguments]
 - **移除**：`max_lead_resumes`、`max_worker_calls_per_task`（改为统一的 turn 预算）。
 - **新增 / 保留**：
   - `max_workers_per_task`（默认 `3`）：同时 `running` 的 Worker 上限；
-  - `max_task_duration_minutes`（默认 `45`）：Task 总墙钟时长上限；
+  - `max_task_duration_minutes`（默认 `45`）：累计活跃墙钟时长。计入 `running`、`reviewing`、`merging`，以及仍有运行中 Worker 的 `needs_input`。最后一个 Worker 结束时暂停计时，恢复执行时从剩余预算继续。`ready_to_merge`、`reconcile` 和排队期间暂停计时；
   - `max_task_turns`（默认 `60`）：Task 内 Lead + 所有 Worker 的总 turn 上限；
   - `worker_idle_timeout_minutes`（默认 `10`）：单 Worker 连续无事件输出 Watchdog 超时；
   - `worker_turn_timeout_minutes`（默认 `20`）：单 Worker 单次 turn 最长执行时间。

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -115,6 +116,10 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	}
 	if task.State != store.Running {
 		return nil
+	}
+	budget.Arm(ctx, taskBudgetRemaining(*task, repo.MaxTaskDurationMinutes, time.Now()))
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	head, err := e.Worktrees.Commit(ctx, ws)
 	if err != nil {

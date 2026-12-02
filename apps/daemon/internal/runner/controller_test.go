@@ -29,6 +29,7 @@ type mockSession struct {
 	exited     chan struct{}
 	rejected   chan struct{}
 	blockSteer bool
+	startErr   error
 }
 
 func newMockSession() *mockSession {
@@ -48,6 +49,9 @@ func (d *mockSession) Send(_ context.Context, prompt string, _ SendMode) error {
 	defer d.mu.Unlock()
 	if d.running || d.closed {
 		return errors.New("turn started over a running or closed session")
+	}
+	if d.startErr != nil {
+		return d.startErr
 	}
 	d.running = true
 	d.events <- SessionEvent{Kind: SessionTurnStarted}
@@ -275,6 +279,9 @@ func TestTaskControllerWakesOnAnyWorkerAndSteers(t *testing.T) {
 	if err != nil || status.Delivery != "steered" || nextValue(t, h.ctx, d2.steers) != "live correction" {
 		t.Fatalf("live steer: %+v %v", status, err)
 	}
+	lead.mu.Lock()
+	lead.blockSteer = true
+	lead.mu.Unlock()
 	status, err = h.c.Send(h.ctx, w2.WorkerID, "replace current turn", true)
 	if err != nil || status.Delivery != "interrupted" || status.State != store.ActorRunning {
 		t.Fatalf("interrupt: %+v %v", status, err)
@@ -283,6 +290,14 @@ func TestTaskControllerWakesOnAnyWorkerAndSteers(t *testing.T) {
 	if msg := nextValue(t, h.ctx, d2.initial); msg != "replace current turn" {
 		t.Fatalf("interrupt changed worker session or prompt: %s", msg)
 	}
+
+	pending, err := h.db.PendingActorMessages(h.ctx, h.task.ID, store.LeadActorID(h.task.ID))
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("successful interrupt sent a stale failure to the Lead: %+v (%v)", pending, err)
+	}
+	lead.mu.Lock()
+	lead.blockSteer = false
+	lead.mu.Unlock()
 
 	// The native turn is idle while the daemon is still waiting for its
 	// terminal event. The strict running steer must queue, not start an
@@ -466,5 +481,130 @@ func TestTaskControllerEscalatesAfterThreeTurnsWithoutProgress(t *testing.T) {
 	turns, err := h.db.ActorTurns(h.ctx, h.task.ID, store.LeadActorID(h.task.ID))
 	if err != nil || len(turns) != 3 || turns[2].TriggerKind != "system_nudge" {
 		t.Fatalf("unexpected retry history: %+v %v", turns, err)
+	}
+}
+
+func TestTaskControllerReportsFailedReplacementOnly(t *testing.T) {
+	h := newControllerHarness(t, 30, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	worker, driver := h.startWorker(t, "worker", "a")
+	driver.mu.Lock()
+	driver.startErr = errors.New("backend rejected replacement")
+	driver.mu.Unlock()
+	if _, err := h.c.Send(h.ctx, worker.WorkerID, "restart with changes", true); err != nil {
+		t.Fatal(err)
+	}
+	event := nextValue(t, h.ctx, lead.steers)
+	if !strings.Contains(event, "worker_failed") || !strings.Contains(event, "backend rejected replacement") ||
+		strings.Contains(event, "worker turn interrupted by steering") {
+		t.Fatalf("wrong replacement event: %s", event)
+	}
+	turns, err := h.db.ActorTurns(h.ctx, h.task.ID, worker.WorkerID)
+	if err != nil || len(turns) != 2 || turns[0].Status != store.TurnAborted || turns[1].Status != store.TurnFailed {
+		t.Fatalf("replacement turn history: %+v (%v)", turns, err)
+	}
+}
+
+func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testing.T) {
+	h := newControllerHarness(t, 30, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	worker, driver := h.startWorker(t, "worker", "a")
+	if _, err := h.db.UpdateTask(h.ctx, h.task.ID, store.Running, func(task *store.Task) error {
+		task.BudgetStartedAt = time.Now().Add(-2 * time.Hour)
+		task.ActiveMS = (45*time.Minute - 550*time.Millisecond).Milliseconds()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lead.finish(t, `{"status":"needs_input","question":"Which option?"}`)
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	attention, err := h.db.OpenAttention(h.ctx, h.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := h.db.Task(h.ctx, h.task.ID)
+	if err != nil || task.ActiveSince.IsZero() {
+		t.Fatalf("a live Worker must keep the clock running: %+v (%v)", task, err)
+	}
+	driver.finish(t, "completed while waiting")
+	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
+	task, err = h.db.Task(h.ctx, h.task.ID)
+	if err != nil || !task.ActiveSince.IsZero() {
+		t.Fatalf("the final Worker did not stop the waiting clock: %+v (%v)", task, err)
+	}
+	select {
+	case exit := <-h.exit:
+		t.Fatalf("quiet human waiting exhausted the execution budget: %+v", exit)
+	case <-time.After(650 * time.Millisecond):
+	}
+	got, err := h.db.OpenAttention(h.ctx, h.task.ID)
+	if err != nil || got.ID != attention.ID || got.Revision != attention.Revision || got.Prompt != attention.Prompt {
+		t.Fatalf("the original question changed while waiting: %+v (%v)", got, err)
+	}
+	if _, err := os.Stat(worker.WorktreePath); err != nil {
+		t.Fatalf("the idle Worker worktree was lost: %v", err)
+	}
+	reply, err := json.Marshal(map[string]any{"text": "Keep the current result", "attention_id": attention.ID, "revision": attention.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(h.ctx, tx, h.task.ID, "reply", "control_api", reply)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := h.db.Claim(h.ctx, 1, []store.RepoLimit{{Repo: task.Repo, Limit: 1}}); err != nil || !ok {
+		t.Fatalf("reply did not re-admit the parked task: %v, %v", ok, err)
+	}
+	prompt := nextValue(t, h.ctx, lead.initial)
+	if !strings.Contains(prompt, "Keep the current result") || !strings.Contains(prompt, "completed while waiting") {
+		t.Fatalf("the original reply and queued Worker result were not delivered: %s", prompt)
+	}
+	lead.finish(t, `{"status":"done","summary":"Handled the original question"}`)
+	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || exit.outcome.Verdict.Status != "done" {
+		t.Fatalf("completion: %+v", exit)
+	}
+}
+
+func TestTaskControllerPreservesQuestionWhenLiveWorkerExhaustsBudget(t *testing.T) {
+	h := newControllerHarness(t, 30, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	worker, driver := h.startWorker(t, "worker", "a")
+	lead.finish(t, `{"status":"needs_input","question":"Which option?"}`)
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
+	attention, err := h.db.OpenAttention(h.ctx, h.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := h.db.UpdateTask(h.ctx, h.task.ID, store.NeedsInput, func(task *store.Task) error {
+		task.ActiveMS = (45 * time.Minute).Milliseconds()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit := nextValue(t, h.ctx, h.exit); !errors.Is(exit.err, budget.ErrTaskDuration) {
+		t.Fatalf("running Worker did not exhaust the budget: %+v", exit)
+	}
+	nextValue(t, h.ctx, driver.exited)
+	h.awaitActor(t, worker.WorkerID, store.ActorFailed)
+	if _, err := os.Stat(worker.WorktreePath); err != nil {
+		t.Fatalf("paused Worker worktree was lost: %v", err)
+	}
+	if err := budget.Pause(h.ctx, h.db, task, budget.ErrTaskDuration); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.db.OpenAttention(h.ctx, h.task.ID)
+	if err != nil || got.ID != attention.ID || got.Revision != attention.Revision || got.Prompt != attention.Prompt {
+		t.Fatalf("exhausted budget replaced the pending question: %+v (%v)", got, err)
+	}
+	h.apply(t, "reply", "Keep current evidence")
+	task, err = h.db.Task(h.ctx, h.task.ID)
+	if err != nil || task.State != store.Queued || task.BudgetExceeded != "" || task.ActiveTime(time.Now()) != 0 {
+		t.Fatalf("answer did not renew the exhausted budget: %+v (%v)", task, err)
 	}
 }

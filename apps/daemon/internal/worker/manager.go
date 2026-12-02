@@ -191,7 +191,7 @@ func (m *Manager) dispatch(ctx context.Context, taskID string, controller worker
 			return Response{}, err
 		}
 		result, err = controller.Spawn(ctx, runner.WorkerSpec{
-			Label: strings.TrimSpace(req.Label), Prompt: workerPrompt(req.Prompt, files), TargetFiles: files,
+			Label: strings.TrimSpace(req.Label), Prompt: req.Prompt, TargetFiles: files,
 		})
 		if err != nil {
 			return Response{}, err
@@ -226,11 +226,4 @@ func validMessage(message string) error {
 		return errors.New("nonempty worker instructions up to 4 MiB are required")
 	}
 	return nil
-}
-
-func workerPrompt(raw string, files []string) string {
-	if len(files) > 0 {
-		raw += "\n\nAssigned file boundaries:\n- " + strings.Join(files, "\n- ")
-	}
-	return raw + "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication."
 }

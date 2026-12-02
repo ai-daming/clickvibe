@@ -54,17 +54,27 @@ func (p *claudeProtocol) prompt(ctx context.Context, d *stdioDriver, turn *drive
 }
 
 func (p *claudeProtocol) steer(ctx context.Context, d *stdioDriver, turn *driverTurn, text string, _ SendMode) error {
+	id := uuid.NewString()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.turn != turn {
+		d.mu.Unlock()
 		return ErrSessionIdle
 	}
-	id := uuid.NewString()
-	if err := p.writeUser(ctx, d, text, id); err != nil {
-		return err
-	}
+	// Reserve the input before writing so a concurrent result cannot finish
+	// the previous input's turn while this message is in flight.
 	p.pending = append(p.pending, id)
-	return nil
+	d.mu.Unlock()
+
+	err := p.writeUser(ctx, d, text, id)
+	if err != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.turn == turn {
+			p.pending = slices.DeleteFunc(p.pending, func(pending string) bool { return pending == id })
+			p.finishIfIdle(d, turn)
+		}
+	}
+	return err
 }
 
 func (p *claudeProtocol) writeUser(ctx context.Context, d *stdioDriver, text, id string) error {
@@ -156,6 +166,10 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 		p.state = status.State
 	}
 	d.activity(turn, traceType, action, raw)
+	p.finishIfIdle(d, turn)
+}
+
+func (p *claudeProtocol) finishIfIdle(d *stdioDriver, turn *driverTurn) {
 	if p.resultSeen && len(p.pending) == 0 && (p.state == "idle" || p.state == "") {
 		d.finish(turn, false, p.resultErr)
 	}

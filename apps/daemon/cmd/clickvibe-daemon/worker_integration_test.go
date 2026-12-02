@@ -207,6 +207,11 @@ func (a *deliveryAgent) runLead(ctx context.Context, req runner.SessionConfig) (
 }
 
 func deliverWorker(req runner.SessionConfig, trace func(runlog.Entry)) (string, error) {
+	if strings.Contains(req.Prompt, "fixture") &&
+		(strings.Count(req.Prompt, "Assigned file boundaries:") != 1 ||
+			strings.Count(req.Prompt, "Implement only this assignment") != 1) {
+		return "", errors.New("Worker assignment instructions were missing or repeated")
+	}
 	file, content := "a.txt", "new a\n"
 	switch {
 	case strings.Contains(req.Prompt, "refine fixture"):

@@ -203,7 +203,15 @@ func (tx *Tx) SaveTask(task *Task) error {
 	now := time.Now().UTC()
 	task.ActiveMS = task.activeMilliseconds(now)
 	task.ActiveSince = time.Time{}
-	if IsActive(task.State) {
+	active := IsActive(task.State)
+	if task.State == NeedsInput {
+		var err error
+		active, err = tx.HasRunningWorkers(task.ID)
+		if err != nil {
+			return err
+		}
+	}
+	if active {
 		task.ActiveSince = now
 	}
 	result, err := tx.Exec(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
