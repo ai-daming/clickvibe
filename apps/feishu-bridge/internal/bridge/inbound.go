@@ -417,7 +417,7 @@ func (s *Service) enqueueStaleAttentionHint(ctx context.Context, binding *store.
 
 // enqueueHint queues a plain thread reply in the outbox.
 func (s *Service) enqueueHint(ctx context.Context, binding *store.Binding, msg Message, text, tag string) error {
-	return s.enqueueOutbound(ctx, binding, store.OutboundPayload{Text: text},
+	return s.enqueueOutbound(ctx, binding, store.OutboundPayload{Text: text, MentionOpenIDs: mentionList(msg.SenderOpenID)},
 		outboxKey("hint", binding.IssueKey, tag, msg.MessageID), msg.MessageID, false)
 }
 

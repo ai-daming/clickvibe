@@ -261,6 +261,17 @@ func (f *fakeStore) EnqueueOutbox(ctx context.Context, item store.Outbox) (bool,
 	f.outbox = append(f.outbox, item)
 	return true, nil
 }
+
+func (f *fakeStore) OutboxItem(_ context.Context, key string) (store.Outbox, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, item := range f.outbox {
+		if item.Key == key {
+			return item, nil
+		}
+	}
+	return store.Outbox{}, errNotFound
+}
 func (f *fakeStore) notices() []store.Outbox {
 	f.mu.Lock()
 	defer f.mu.Unlock()

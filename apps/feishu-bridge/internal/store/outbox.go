@@ -12,6 +12,7 @@ import (
 // Outbox is one idempotent Feishu send: replies, notifications, root topic
 // messages and CLI-encoded operations such as discovery scans.
 type Outbox struct {
+	ID             int       `json:"-"`
 	Key            string    `json:"key"`
 	Bot            string    `json:"bot"`
 	ChatID         string    `json:"chat_id"`
@@ -29,12 +30,23 @@ type Outbox struct {
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
 type OutboundPayload struct {
-	Text           string   `json:"text,omitempty"`
-	MentionOpenIDs []string `json:"mention_open_ids,omitempty"`
-	Reaction       string   `json:"reaction,omitempty"`
-	ReplyTo        string   `json:"reply_to,omitempty"`
+	Text           string      `json:"text,omitempty"`
+	MentionOpenIDs []string    `json:"mention_open_ids,omitempty"`
+	Reaction       string      `json:"reaction,omitempty"`
+	ReplyTo        string      `json:"reply_to,omitempty"`
+	IntakeCard     *IntakeCard `json:"intake_card,omitempty"`
 	// ScanRepo marks a discovery-scan operation item for the named repo.
 	ScanRepo string `json:"scan_repo,omitempty"`
+}
+
+// IntakeCard references the first message for a single batch of chat turns.
+// Progress updates carry a small cumulative timeline. Final replies reuse
+// their existing outbox keys, and can still fall back to a text reply.
+type IntakeCard struct {
+	Anchor   string   `json:"anchor"`
+	Timeline []string `json:"timeline,omitempty"`
+	Finished bool     `json:"finished,omitempty"`
+	CardOnly bool     `json:"card_only,omitempty"`
 }
 
 const outboxColumns = "id,key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root," +
@@ -46,13 +58,13 @@ func scanOutbox(row rowScanner) (Outbox, error) {
 
 func scanOutboxExtra(row rowScanner, extra ...any) (Outbox, error) {
 	var o Outbox
-	var id, root int
+	var root int
 	var firstAttempt, created int64
 	bindNulls := make([]any, len(extra))
 	for i := range bindNulls {
 		bindNulls[i] = new(sql.NullString)
 	}
-	dest := []any{&id, &o.Key, &o.Bot, &o.ChatID, &o.ThreadID, &o.RootMessageID, &o.IssueKey,
+	dest := []any{&o.ID, &o.Key, &o.Bot, &o.ChatID, &o.ThreadID, &o.RootMessageID, &o.IssueKey,
 		&o.MessageID, &o.Payload, &root, &firstAttempt, &o.Status, &created}
 	dest = append(dest, bindNulls...)
 	if err := row.Scan(dest...); err != nil {
@@ -66,6 +78,20 @@ func scanOutboxExtra(row rowScanner, extra ...any) (Outbox, error) {
 	o.Root = root != 0
 	o.FirstAttemptAt = fromMS(firstAttempt)
 	return o, nil
+}
+
+// OutboxItem looks up a durable receipt by its semantic key.
+func (s *Store) OutboxItem(ctx context.Context, key string) (Outbox, error) {
+	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox WHERE key=?", key))
+}
+
+// LatestIntakeCardProgress includes unsent snapshots so a final card can
+// recover its timeline even when an intermediate update was unavailable.
+func (s *Store) LatestIntakeCardProgress(ctx context.Context, anchor string, before int) (Outbox, error) {
+	prefix := anchor + "/update/"
+	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
+		"WHERE id < ? AND (key=? OR (key >= ? AND key < ?)) ORDER BY id DESC LIMIT 1",
+		before, anchor, prefix, anchor+"/update0"))
 }
 
 func readOutboxTx(tx *Tx, key string) (Outbox, error) {

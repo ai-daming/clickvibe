@@ -606,13 +606,19 @@ func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProg
 			continue
 		}
 		var event struct {
-			Type   string `json:"type"`
+			Type     string `json:"type"`
+			ToolName string `json:"toolName"`
+			IsError  bool   `json:"isError"`
+			Args     struct {
+				Path string `json:"path"`
+			} `json:"args"`
 			Update struct {
 				Type string `json:"type"`
 			} `json:"assistantMessageEvent"`
 			Message struct {
-				Role    string `json:"role"`
-				Content []struct {
+				Role       string `json:"role"`
+				StopReason string `json:"stopReason"`
+				Content    []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
 				} `json:"content"`
@@ -622,12 +628,14 @@ func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProg
 			continue
 		}
 		switch event.Type {
-		case "agent_start", "tool_execution_end":
+		case "agent_start":
 			report(progressAnalyzing)
 		case "turn_start":
 			*output = limitedBuffer{limit: output.limit}
 		case "tool_execution_start":
-			report(progressReadingRepo)
+			report(toolProgress(event.ToolName, event.Args.Path, false, false))
+		case "tool_execution_end":
+			report(toolProgress(event.ToolName, "", true, event.IsError))
 		case "message_update":
 			switch event.Update.Type {
 			case "thinking_start":
@@ -645,8 +653,42 @@ func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProg
 					_, _ = output.Write([]byte(content.Text))
 				}
 			}
+			if event.Message.StopReason == "toolUse" {
+				summary := strings.Join(strings.Fields(string(output.b)), " ")
+				if summary != "" && !output.limitExceeded && utf8.RuneCountInString(summary) <= 160 {
+					report(agentProgress("分析摘要 · " + summary))
+				}
+				*output = limitedBuffer{limit: output.limit}
+			}
 		}
 	}
+}
+
+func toolProgress(name, path string, finished, failed bool) agentProgress {
+	var action string
+	switch name {
+	case "read":
+		action = "读取文件"
+	case "grep":
+		action = "检索代码"
+	case "find":
+		action = "查找文件"
+	case "ls":
+		action = "查看目录"
+	default:
+		return progressReadingRepo
+	}
+	if finished {
+		if failed {
+			return agentProgress(action + "遇到错误")
+		}
+		return agentProgress(action + "完成")
+	}
+	path = strings.TrimSpace(path)
+	if path != "" && filepath.IsLocal(path) && !strings.ContainsAny(path, "\r\n\t") && utf8.RuneCountInString(path) <= 120 {
+		action += " " + path
+	}
+	return agentProgress("正在" + action)
 }
 
 func errKind(err error) string {
@@ -956,7 +998,8 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef) string {
 		}
 	}
 	b.WriteString(`
-请输出且只输出一个 JSON 对象（不要多余文字、不要代码块标记）：
+调用工具前，可以用一句简短的话向群里说明你准备核对什么，或已经核对到什么。写可公开的摘要。
+最终一轮请只输出一个 JSON 对象（不要多余文字、不要代码块标记）：
 {"intent":"complete|cancel|hold|supplement|unclear","reply":"给群里的人话回复，一两句","decision_message_id":"作为 complete/cancel 依据的那条消息的 message_id","decision_sender_open_id":"那条消息发送人的 open_id","issue_draft":{"title":"<50字内标题>","goal":"目标","background":"背景（含截图细节转述）","acceptance_criteria":"验收标准"},"duplicate_choice":"reuse|new（仅在被问过沿用/新建时填）","duplicate_issue":0}
 
 补充/待确认场景 issue_draft 可为 null；complete 必须给出完整 issue_draft。`)

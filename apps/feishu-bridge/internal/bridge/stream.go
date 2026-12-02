@@ -563,7 +563,7 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 			!validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
 			return store.Outbox{}, false, nil // attention already resolved
 		}
-		return s.attentionOutbox(route, &placeholder, detail, *detail.Attention), true, nil
+		return s.attentionOutbox(&placeholder, detail, *detail.Attention), true, nil
 	default:
 		return s.startOutbox(&placeholder, *task), true, nil
 	}

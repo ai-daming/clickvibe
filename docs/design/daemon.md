@@ -316,7 +316,15 @@ Daemon 拉起 Lead 时注入环境变量：`CLICKVIBE_TASK_ID`、`CLICKVIBE_PARE
 
 - **交叉编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon`
 - **部署清单**：单二进制 `/opt/clickvibe/bin/clickvibe-daemon`（同时建软链 `/opt/clickvibe/bin/cv-worker`）、共享审查协议 `/opt/clickvibe/skills/clickvibe-pr-analyze/`、配置 `/etc/clickvibe/config.json`（`0600`）、密钥 `EnvironmentFile=/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。
+- **主机代理**：需要代理的节点在本机的 systemd `EnvironmentFile` 配置 `http_proxy`、`https_proxy` 和 `no_proxy`，大写变量可沿用同一组值。systemd 在启动 Daemon 前读取变量，Git、GitHub CLI 和子进程继承。交互式 `proxyon` 也可读取同一份本机配置。`no_proxy` 保留回环地址，运营者按节点填入代理地址，直连节点省略这些变量。
 - **离线运维**：`--status` 只读查看全局状态与 Run Tree 摘要；`--resume <task-id>`、`--resolve-unmerged <task-id>` 离线恢复；`SIGTERM` 优雅停机（停领新单、关 SSE、终止子进程组、`TimeoutStopSec=60`）。
+
+使用用户级 systemd 的节点可以把本机代理变量放在 `~/.config/clickvibe/proxy.env`，通过服务 drop-in 加载。文件中的变量用 `KEY=value` 格式。
+
+```ini
+[Service]
+EnvironmentFile=-%h/.config/clickvibe/proxy.env
+```
 
 ---
 

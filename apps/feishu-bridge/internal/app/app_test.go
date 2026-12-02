@@ -37,8 +37,13 @@ type feishuFake struct {
 	replies  []string // target message ids of /reply calls
 	reacts   [][2]string
 	creates  int
+	cards    []testCardWrite
 	srv      *httptest.Server
 	failNext string // when non-empty, next create/reply returns 500
+}
+
+type testCardWrite struct {
+	method, target, content string
 }
 
 func newFeishuFake(t *testing.T) *feishuFake {
@@ -73,8 +78,24 @@ func newFeishuFake(t *testing.T) *feishuFake {
 				return
 			}
 			f.replies = append(f.replies, strings.TrimSuffix(rest, "/reply"))
+			var body struct {
+				Type    string `json:"msg_type"`
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Type == "interactive" {
+				f.cards = append(f.cards, testCardWrite{r.Method, strings.TrimSuffix(rest, "/reply"), body.Content})
+			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_reply","root_id":"om_root","thread_id":"om_thread"}}`)
+		case r.Method == http.MethodPatch:
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.cards = append(f.cards, testCardWrite{r.Method, rest, body.Content})
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":0,"msg":"ok"}`)
 		case strings.HasSuffix(rest, "/reactions"):
 			id := strings.TrimSuffix(rest, "/reactions")
 			var body struct {
@@ -93,6 +114,43 @@ func newFeishuFake(t *testing.T) *feishuFake {
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	anchor := "notice:intake:in_1:card:om_user"
+	queue := func(key, text string, timeline []string, finished bool) {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{
+			Text: text, ReplyTo: "om_root1",
+			IntakeCard: &store.IntakeCard{Anchor: anchor, Timeline: timeline, Finished: finished},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue(anchor, "", []string{"正在分析"}, false)
+	queue(anchor+"/update/1", "", []string{"正在分析", "已读取 web/src/App.tsx"}, false)
+	queue("notice:intake:in_1:reply:om_user", "我建议保留现有对话组件。", nil, true)
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	writes := h.feishu.cards
+	if len(h.feishu.replies) != 1 || len(writes) != 3 || writes[0].method != http.MethodPost || writes[0].target != "om_root1" ||
+		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" || writes[2].target != "om_sent_reply" {
+		t.Fatalf("unexpected card delivery: %#v", writes)
+	}
+	if !strings.Contains(writes[0].content, `"expanded":true`) || !strings.Contains(writes[1].content, "web/src/App.tsx") ||
+		!strings.Contains(writes[2].content, `"expanded":false`) || !strings.Contains(writes[2].content, "web/src/App.tsx") ||
+		!strings.Contains(writes[2].content, "我建议保留现有对话组件。") {
+		t.Fatalf("unexpected card contents: %#v", writes)
+	}
 }
 
 func (f *feishuFake) replyTargets() []string {

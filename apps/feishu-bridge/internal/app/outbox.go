@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
@@ -84,6 +86,9 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		// Parked past the retry deadline or not pending anymore.
 		return
 	}
+	if p.IntakeCard != nil && a.deliverIntakeCard(ctx, item, client, p) {
+		return
+	}
 
 	// Reaction-only rows carry no text: they react on the exact target
 	// message and complete ONLY after Feishu accepted the reaction. Feishu
@@ -139,6 +144,73 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			reactCancel()
 		}
 	}
+}
+
+// deliverIntakeCard returns false when the ordinary final text should be
+// sent. A progress write is optional, while final responses stay durable.
+func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
+	card := p.IntakeCard
+	complete := func(messageID string) {
+		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
+			a.logger().Error("complete intake card outbox failed", "key", item.Key)
+		}
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
+	if item.Key == card.Anchor {
+		sent, err := client.ReplyIntakeCard(sendCtx, p.ReplyTo, item.Key, card.Timeline)
+		if err == nil {
+			complete(sent.MessageID)
+		} else if errors.Is(err, feishu.ErrIntakeCardRejected) {
+			a.logger().Warn("intake card unavailable", "error", err)
+			complete("")
+		}
+		return true
+	}
+	anchor, err := a.Store.OutboxItem(ctx, card.Anchor)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return true
+	}
+	if anchor.Status == store.OutboxPending {
+		return true
+	}
+	if anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID || anchor.RootMessageID != p.ReplyTo {
+		if card.Finished && !card.CardOnly && p.Text != "" {
+			return false
+		}
+		complete("")
+		return true
+	}
+	if card.Finished {
+		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
+		if err != nil {
+			return true
+		}
+		var progress store.OutboundPayload
+		if json.Unmarshal(latest.Payload, &progress) == nil && progress.IntakeCard != nil {
+			card.Timeline = progress.IntakeCard.Timeline
+		}
+	}
+	var issueURL string
+	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
+		issueURL = "https://github.com/" + repo + "/issues/" + number
+	}
+	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, card.Timeline, p.Text, issueURL, card.Finished)
+	if err == nil {
+		complete(anchor.MessageID)
+		return true
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	a.logger().Warn("update intake card failed", "key", item.Key, "error", err)
+	if !card.Finished || errors.Is(err, feishu.ErrIntakeCardRejected) {
+		if card.Finished && !card.CardOnly && p.Text != "" {
+			return false
+		}
+		complete("")
+	}
+	return true
 }
 
 // deliverReaction performs one reaction-only outbox item against the exact

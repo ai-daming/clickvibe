@@ -66,6 +66,7 @@ type Backend interface {
 	BindingByIssue(ctx context.Context, key string) (*store.Binding, error)
 	BindingByThread(ctx context.Context, bot, chat, root, thread string) (*store.Binding, error)
 	EnqueueOutbox(ctx context.Context, item store.Outbox) (bool, error)
+	OutboxItem(ctx context.Context, key string) (store.Outbox, error)
 }
 
 // storeAdapter is a zero-forwarding adapter: *store.Store already

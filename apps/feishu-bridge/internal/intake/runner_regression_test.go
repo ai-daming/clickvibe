@@ -47,18 +47,23 @@ func TestIntakeReportsSlowProgressInOriginalTopic(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if got := fs.noticeTexts(); len(got) != 1 || !strings.Contains(got[0], "正在分析这条需求") {
-			t.Fatalf("first progress = %v", got)
-		}
-		stages <- progressReadingRepo
-		time.Sleep(2 * time.Minute)
-		synctest.Wait()
 		notices := fs.notices()
-		if len(notices) != 2 || notices[1].Key != "notice:intake:slow:progress:om_latest:1" || notices[1].ChatID != in.ChatID || notices[1].ThreadID != in.ThreadID {
+		var first store.OutboundPayload
+		if len(notices) != 1 || unmarshalPayload(notices[0].Payload, &first) != nil || first.IntakeCard == nil ||
+			first.IntakeCard.Anchor != notices[0].Key || !strings.Contains(strings.Join(first.IntakeCard.Timeline, "\n"), "正在分析这条需求") {
+			t.Fatalf("first card = %+v", first)
+		}
+		stages <- toolProgress("read", "web/src/App.tsx", false, false)
+		stages <- toolProgress("read", "", true, false)
+		stages <- progressAnalyzing
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		notices = fs.notices()
+		if len(notices) != 2 || notices[1].Key != "notice:intake:slow:card:om_latest/update/1" || notices[1].ChatID != in.ChatID || notices[1].ThreadID != in.ThreadID {
 			t.Fatalf("second progress has wrong destination or key: %v", notices)
 		}
 		var payload store.OutboundPayload
-		if err := unmarshalPayload(notices[1].Payload, &payload); err != nil || payload.ReplyTo != in.RootMessageID || !strings.Contains(payload.Text, "正在只读查看仓库") {
+		if err := unmarshalPayload(notices[1].Payload, &payload); err != nil || payload.ReplyTo != in.RootMessageID || payload.IntakeCard == nil || payload.IntakeCard.Anchor != first.IntakeCard.Anchor || !strings.Contains(strings.Join(payload.IntakeCard.Timeline, "\n"), "正在读取文件 web/src/App.tsx\n读取文件完成") {
 			t.Fatalf("second progress payload = %+v, %v", payload, err)
 		}
 		close(stages)

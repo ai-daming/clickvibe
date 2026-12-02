@@ -284,8 +284,9 @@ func TestPiProgressStreamPreservesFinalReply(t *testing.T) {
 	dir := t.TempDir()
 	argsFile, _ := fakePi(t, dir, `{"type":"agent_start"}
 {"type":"turn_start"}
-{"type":"tool_execution_start","toolName":"grep","args":{"pattern":"private input"}}
-{"type":"tool_execution_end"}
+{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"text","text":"先核对现有页面的组件引用。"}]}}
+{"type":"tool_execution_start","toolName":"grep","args":{"path":"web/src","pattern":"private input"}}
+{"type":"tool_execution_end","toolName":"grep"}
 {"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"private output"}]}}
 {"type":"turn_start"}
 {"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"private reasoning"}}
@@ -304,7 +305,7 @@ func TestPiProgressStreamPreservesFinalReply(t *testing.T) {
 	if !containsPair(readArgv(t, argsFile), "--mode", "json") {
 		t.Fatal("Pi did not receive JSON event mode")
 	}
-	want := []agentProgress{progressAnalyzing, progressReadingRepo, progressAnalyzing, progressWritingReply}
+	want := []agentProgress{progressAnalyzing, "分析摘要 · 先核对现有页面的组件引用。", "正在检索代码 web/src", "检索代码完成", progressWritingReply}
 	if !slices.Equal(stages, want) {
 		t.Fatalf("progress = %v, want %v", stages, want)
 	}

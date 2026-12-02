@@ -12,6 +12,22 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
+func TestReconcileAlertMentionsOnlyTheRequester(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	task := daemonclient.TaskDetail{Task: testTask("reconcile")}
+	attention := daemonclient.Attention{ID: 10, Kind: kindReconcile}
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	item := svc.attentionOutbox(binding, task, attention)
+	payload := decodePayload(t, item)
+	if len(payload.MentionOpenIDs) != 1 || payload.MentionOpenIDs[0] != testRequester {
+		t.Fatalf("reconcile mentions = %v", payload.MentionOpenIDs)
+	}
+	binding.RequesterOpenID = ""
+	if got := decodePayload(t, svc.attentionOutbox(binding, task, attention)).MentionOpenIDs; len(got) != 0 {
+		t.Fatalf("reconcile without a Feishu requester mentioned %v", got)
+	}
+}
+
 // startRunNode launches RunNode in the background and stops it on cleanup.
 // Owners are keyed lower-case repo -> client, so both test repositories are
 // mapped to the mock daemon's client.

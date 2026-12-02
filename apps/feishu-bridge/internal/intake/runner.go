@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -192,7 +191,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		RequesterOpenID: in.RequesterOpenID,
 	})
 	if aerr != nil {
-		// Bounded backoff; never advance the handled watermark; no chatter.
+		// Keep the batch pending for retry and finish a card if one was shown.
+		s.finishIntakeCard(ctx, &in, last.MessageID, "retry", "本轮分析未完成，点点会重试。")
 		s.deferFailure(in.ID)
 		return
 	}
@@ -224,7 +224,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	through := last.MessageID
 	switch res.Intent {
 	case IntentHold:
-		// Respect the wait: consume the messages without sending or looping.
+		// Respect the wait and fold any progress already shown.
+		s.finishIntakeCard(ctx, &in, through, "hold", "已暂停这轮讨论。")
 		s.recordAssistantAndAdvance(ctx, &in, "", through)
 	case IntentCancel:
 		if err := s.be.TransitionIntake(ctx, in.ID, StateCollecting, StateCancelled); err != nil {
@@ -244,7 +245,8 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		s.handleComplete(ctx, &in, res, batch, through)
 	default: // supplement / unclear
 		if res.Reply == "" {
-			// No empty outbox rows for blank supplements.
+			// Fold any progress already shown for a silent result.
+			s.finishIntakeCard(ctx, &in, through, "silent", "")
 			s.recordAssistantAndAdvance(ctx, &in, "", through)
 			return
 		}
@@ -252,17 +254,36 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 }
 
-// Progress replies reuse the topic outbox. Keys are stable across retries of
-// the same batch, so a restarted run does not repost earlier updates.
+// Publish snapshots in one topic card, retaining short-lived tool events
+// between updates. The first tool activity can surface before the heartbeat.
 func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, through string, req Request) (Result, error) {
 	const firstUpdate = 20 * time.Second
-	const updateInterval = 2 * time.Minute
+	const heartbeat = 2 * time.Minute
+	const cadence = 2 * time.Second
 	type outcome struct {
 		result Result
 		err    error
 	}
-	var stage atomic.Uint32
-	req.reportProgress = func(progress agentProgress) { stage.Store(uint32(progress)) }
+	var mu sync.Mutex
+	timeline := []string{string(progressPreparing)}
+	version, lastVersion := 0, 0
+	var hasWork bool
+	req.reportProgress = func(progress agentProgress) {
+		mu.Lock()
+		defer mu.Unlock()
+		text := string(progress)
+		if timeline[len(timeline)-1] == text {
+			return
+		}
+		timeline = append(timeline, text)
+		if len(timeline) > 10 {
+			timeline = timeline[len(timeline)-10:]
+		}
+		version++
+		if progress != progressAnalyzing && progress != progressPreparing && progress != progressWritingReply {
+			hasWork = true
+		}
+	}
 	done := make(chan outcome, 1)
 	go func() {
 		result, err := s.opts.Agent.Intake(ctx, req)
@@ -270,33 +291,77 @@ func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, thro
 	}()
 
 	started := time.Now()
-	timer := time.NewTimer(firstUpdate)
-	defer timer.Stop()
-	for update := 0; ; {
+	ticker := time.NewTicker(cadence)
+	defer ticker.Stop()
+	anchor := intakeCardKey(in.ID, through)
+	var lastSent time.Time
+	update := 0
+	publish := func(finalSnapshot bool) {
+		now := time.Now()
+		mu.Lock()
+		latest := version
+		first := lastSent.IsZero()
+		skip := (first && (finalSnapshot || (!hasWork && now.Sub(started) < firstUpdate))) ||
+			(!first && latest == lastVersion && (finalSnapshot || now.Sub(lastSent) < heartbeat))
+		if skip {
+			mu.Unlock()
+			return
+		}
+		lines := append([]string(nil), timeline...)
+		mu.Unlock()
+		lines = append(lines, fmt.Sprintf("已用时 %d 秒", int(now.Sub(started).Seconds())))
+		key := anchor
+		if !first {
+			key = fmt.Sprintf("%s/update/%d", anchor, update)
+		}
+		if err := s.enqueueIntakeCard(ctx, in, key, "", store.IntakeCard{Anchor: anchor, Timeline: lines}); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("could not enqueue intake progress", "intake", in.ID, "error", err)
+			}
+			return
+		}
+		update++
+		lastSent, lastVersion = now, latest
+	}
+	for {
 		select {
 		case finished := <-done:
+			publish(true)
 			return finished.result, finished.err
 		case <-ctx.Done():
 			<-done
 			return Result{}, ctx.Err()
-		case <-timer.C:
-			status := "正在准备需求上下文"
-			switch agentProgress(stage.Load()) {
-			case progressAnalyzing:
-				status = "正在分析这条需求"
-			case progressReadingRepo:
-				status = "正在只读查看仓库"
-			case progressWritingReply:
-				status = "正在整理回复"
-			}
-			text := fmt.Sprintf("点点%s，已用时 %d 秒。", status, int(time.Since(started).Seconds()))
-			key := fmt.Sprintf("progress:%s:%d", through, update)
-			if err := s.enqueueNotice(ctx, in, key, text, in.RootMessageID); err != nil && ctx.Err() == nil {
-				slog.Warn("could not enqueue intake progress", "intake", in.ID, "error", err)
-			}
-			update++
-			timer.Reset(updateInterval)
+		case <-ticker.C:
+			publish(false)
 		}
+	}
+}
+
+func intakeCardKey(intakeID, through string) string {
+	return "notice:intake:" + intakeID + ":card:" + through
+}
+
+func (s *Service) enqueueIntakeCard(ctx context.Context, in *store.Intake, key, text string, card store.IntakeCard) error {
+	_, err := s.be.EnqueueOutbox(ctx, store.Outbox{
+		Key: key, Bot: in.Bot, ChatID: in.ChatID,
+		ThreadID: threadMeta(in), RootMessageID: in.RootMessageID,
+		Payload: mustMarshal(store.OutboundPayload{Text: text, ReplyTo: in.RootMessageID, IntakeCard: &card}),
+	})
+	return err
+}
+
+func (s *Service) finishIntakeCard(ctx context.Context, in *store.Intake, through, suffix, text string) {
+	anchor := intakeCardKey(in.ID, through)
+	if _, err := s.be.OutboxItem(ctx, anchor); err != nil {
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("could not look up intake progress card", "intake", in.ID, "error", err)
+		}
+		return
+	}
+	if err := s.enqueueIntakeCard(ctx, in, anchor+"/"+suffix, text, store.IntakeCard{
+		Anchor: anchor, Finished: true, CardOnly: true,
+	}); err != nil && ctx.Err() == nil {
+		slog.Warn("could not finalize intake card", "intake", in.ID, "error", err)
 	}
 }
 
@@ -329,6 +394,7 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				Candidates: issues,
 			})
 			if derr != nil {
+				s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成，点点会重试。")
 				s.deferFailure(in.ID)
 				return
 			}
@@ -342,6 +408,7 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 				}
 				if ref.Number == 0 {
 					// Invalid candidate (hallucinated number): no create.
+					s.finishIntakeCard(ctx, in, through, "dedupe-retry", "相似 Issue 核对未完成，点点会重试。")
 					s.deferFailure(in.ID)
 					return
 				}
@@ -407,6 +474,7 @@ func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through 
 // promoting records promotion_unknown ONCE and never retries automatically.
 func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
 	if !s.claimPromotion(ctx, in, through) {
+		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
 	ref, err := s.opts.GitHub.CreateIssue(ctx, s.ghConfigDirFor(*in), in.Repo, CreateIssueRequest{
@@ -416,9 +484,10 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 	if err != nil {
 		// The mutation may or may not have happened: unknown, never reopen.
 		s.markPromotionUnknown(ctx, *in)
+		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, fmt.Sprintf("需求已建 Issue：%s", ref.URL)) {
+	if !s.completePromotion(ctx, in, ref, through, fmt.Sprintf("需求已建 Issue：%s", ref.URL)) {
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.
@@ -437,9 +506,10 @@ func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, re
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
+		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)) {
+	if !s.completePromotion(ctx, in, ref, through, fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)) {
 		return
 	}
 	s.recordAssistantAndAdvance(ctx, in, "沿用已有 Issue：#"+fmt.Sprint(ref.Number), through)
@@ -450,7 +520,7 @@ func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, re
 // root as RootMessageID and the actual thread metadata; the scan payload
 // carries the canonical repo. On ambiguous completion it records
 // promotion_unknown once and never replays.
-func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, receiptText string) bool {
+func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, through, receiptText string) bool {
 	key := issueKey(in.Repo, ref.Number)
 	binding := store.Binding{
 		IssueKey:        key,
@@ -469,8 +539,8 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		ThreadID:      thread,
 		IssueKey:      key,
 		Payload: mustMarshal(store.OutboundPayload{
-			Text:    receiptText,
-			ReplyTo: in.RootMessageID,
+			Text: receiptText, ReplyTo: in.RootMessageID,
+			IntakeCard: &store.IntakeCard{Anchor: intakeCardKey(in.ID, through), Finished: true},
 		}),
 	}
 	scan := store.Outbox{
@@ -492,6 +562,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 			}
 		}
 		s.markPromotionUnknown(ctx, *in)
+		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return false
 	}
 	return true
@@ -516,7 +587,10 @@ func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake) {
 // row, and advances the handled watermark only when the notice is durably
 // enqueued.
 func (s *Service) noticeAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
-	if err := s.enqueueNotice(ctx, in, "reply:"+through, text, in.RootMessageID); err != nil {
+	key := "notice:intake:" + in.ID + ":reply:" + through
+	if err := s.enqueueIntakeCard(ctx, in, key, text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true,
+	}); err != nil {
 		s.deferFailure(in.ID)
 		return false
 	}

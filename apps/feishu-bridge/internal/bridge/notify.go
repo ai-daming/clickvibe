@@ -109,7 +109,7 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 			empty = true
 		}
 	case requiresAttention(task.State):
-		return s.notifyAttentionState(ctx, route, binding, task, client)
+		return s.notifyAttentionState(ctx, binding, task, client)
 	case task.State == stateMerged:
 		// Deliverable confirmation in every mode (design §4).
 		item = s.mergedOutbox(binding, task)
@@ -129,7 +129,7 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 // notifyAttentionState reads the task detail for the *current* open
 // attention and notifies per matrix. Stale attention payloads never attach
 // a wrong prompt: only a kind-matching open attention is used.
-func (s *Service) notifyAttentionState(ctx context.Context, route config.Route, binding *store.Binding,
+func (s *Service) notifyAttentionState(ctx context.Context, binding *store.Binding,
 	task daemonclient.Task, client *daemonclient.Client) error {
 	detail, err := client.Task(ctx, task.ID)
 	if err != nil {
@@ -150,7 +150,7 @@ func (s *Service) notifyAttentionState(ctx context.Context, route config.Route, 
 		// Attention already resolved (raced event): record baseline only.
 		return s.Store.RecordNotification(ctx, binding.IssueKey, detail.State, 0, store.Outbox{})
 	}
-	item := s.attentionOutbox(route, binding, detail, *detail.Attention)
+	item := s.attentionOutbox(binding, detail, *detail.Attention)
 	return s.Store.RecordNotification(ctx, binding.IssueKey, detail.State, detail.Attention.ID, item)
 }
 
@@ -179,7 +179,7 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 }
 
 // attentionOutbox renders needs_input / ready_to_merge / reconcile prompts.
-func (s *Service) attentionOutbox(route config.Route, binding *store.Binding,
+func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
 	var body, link string
 	var mentions []string
@@ -196,7 +196,7 @@ func (s *Service) attentionOutbox(route config.Route, binding *store.Binding,
 			link = issueURL(detail.Task)
 		}
 	case kindReconcile:
-		mentions = route.MergeApprovers
+		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对：" + truncateRunes(detail.ReconcileReason, promptMax) +
 			"\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
 		link = issueURL(detail.Task)

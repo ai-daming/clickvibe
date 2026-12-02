@@ -73,13 +73,13 @@ type Request struct {
 	reportProgress  func(agentProgress)
 }
 
-type agentProgress uint32
+type agentProgress string
 
 const (
-	progressPreparing agentProgress = iota
-	progressAnalyzing
-	progressReadingRepo
-	progressWritingReply
+	progressPreparing    agentProgress = "正在准备需求上下文"
+	progressAnalyzing    agentProgress = "正在分析这条需求"
+	progressReadingRepo  agentProgress = "正在只读查看仓库"
+	progressWritingReply agentProgress = "正在整理回复"
 )
 
 // Draft is the structured issue proposal.
