@@ -12,54 +12,40 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-// leadPrompt is the whole contract for the Lead phase: decide, delegate
-// substantive code to cv-worker workers, test, finalize, and return exactly
-// one unambiguous JSON verdict. The daemon owns all remote writes.
-func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string, resumed bool) string {
-	resume := ""
-	if resumed {
-		resume = `You are resuming your own earlier session on this issue. Your previous context,
-including any worker sessions you started, is still available; prefer "cv-worker resume"
-over restarting work from scratch.`
-	}
+// leadPrompt describes the Lead's responsibilities across event-driven turns.
+func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
 	if priorReview != "" {
-		review = "Prior review evidence: address actionable code findings. The daemon rechecks GitHub checks and mergeability.\n" + priorReview + "\n"
+		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
 	}
-	return fmt.Sprintf(`You are the Lead agent for GitHub issue #%d in %s (base branch %s).
-You are the single owner of this issue end to end.
+	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
+Read the repository and decide the plan. Delegate substantive edits and tests using
+cv-worker spawn --label LABEL --task-file PATH --files a,b. Put task briefs in
+$CLICKVIBE_WORKER_ROOT outside Git. Give parallel workers disjoint file scopes.
 
-Your responsibilities, in order:
-1. Read the repository and resolve the implementation plan yourself. Default to doing the
-   work; ask a question only for a material business decision that cannot be inferred.
-2. Delegate substantive coding — new features, multi-file changes, bug fixes, unit tests —
-   to the cheaper model through cv-worker. Write task briefs outside the Git worktree.
-   Use cv-worker start --label <label> --task-file <brief> --files <comma-separated-paths>
-   for disjoint parallel work and cv-worker wait <run_id...> for compact results.
-   For synchronous work, use cv-worker run with the same flags. Use status to inspect
-   live work, logs <run_id> for bounded failure evidence (optionally --type tool_error,result),
-   and resume --session <id>
-   --prompt <fix> to repair in the existing Worker session. Use stop <run_id> to end
-   work you no longer need. Only make truly trivial edits yourself.
-3. Review the full branch diff against base SHA %s. Worker changes can already be
-   committed on the branch. Run the relevant local checks and fix failures
-   (again via cv-worker when the fix is substantive).
-4. Leave the verified changes in the worktree. The daemon stages and commits any remaining
-   edits and owns all GitHub writes. There is no separate staging or commit assignment for a Worker.
+After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
+daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
+of the others. On a wake, use the event to review and integrate verified worker commits,
+spawn additional work, use cv-worker send WORKER_ID --message TEXT to steer or continue
+an existing worker, or use abort to stop a turn and close to discard its worktree.
+Use status, list and logs to inspect evidence as needed. If work remains active after
+your decisions, end the turn so the daemon can wake you on the next event.
+
+A worker's detached worktree starts at the Lead worktree HEAD at spawn and keeps that
+base. Review the worker changes and cherry-pick the appropriate commits into the Lead
+worktree before closing the worker. For dependent work, integrate the prerequisite,
+close its worker, and spawn a new worker from the resulting Lead HEAD.
+
+Review the complete candidate against base SHA %s and run the relevant local checks.
+The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
+End the task only after integrating the selected work, checking the candidate, and
+confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>"}.
+If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
+For either verdict, output a single JSON object. Workers keep running during human
+input; you will receive their queued events together with the reply.
 
 %s
-%s
-Before finishing, every worker you started must be finished or explicitly stopped via
-"cv-worker stop" or "cv-worker wait". You must not leave workers running.
-
-When done, output exactly one JSON object and nothing else:
-{"status":"ready","summary":"<concise summary of the change, tests run, and worker outcomes>"}
-If — and only if — a material decision must be made by a human, output instead:
-{"status":"needs_input","question":"<the specific question>","options":["<possible answer>"]}
-No Markdown fences, no extra prose, exactly one JSON object.
-
-%s`, issue.Number, repo.Repo, repo.BaseBranch, base, resume, review,
-		requirements(issue, steering, reply))
+%s`, issue.Number, repo.Repo, repo.BaseBranch, base, review, requirements(issue, steering, reply))
 }
 
 type reviewRunEvidence struct {

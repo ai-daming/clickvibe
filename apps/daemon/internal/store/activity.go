@@ -31,7 +31,7 @@ func (task *Task) RenewBudget(now time.Time) {
 func (s *Store) CheckpointActive(ctx context.Context, now time.Time) error {
 	return s.Change(ctx, func(tx *Tx) error {
 		_, err := tx.Exec(`UPDATE tasks SET active_ms=active_ms+(MAX(0, ?-active_since)/1000000), active_since=?
-			WHERE active_since>0 AND `+taskActive, ns(now), ns(now))
+			WHERE active_since>0 AND `+taskSlotHeld, ns(now), ns(now))
 		return err
 	})
 }
@@ -42,4 +42,23 @@ func (s *Store) ClearActiveClock(ctx context.Context) error {
 		_, err := tx.Exec("UPDATE tasks SET active_since=0 WHERE active_since>0")
 		return err
 	})
+}
+
+// Sync the budget clock when the first Worker starts or the last Worker stops
+// while the Lead is waiting for human input.
+func (tx *Tx) syncWaitingWorkerClock(taskID string, now time.Time) error {
+	ts := ns(now)
+	result, err := tx.Exec(`UPDATE tasks
+		SET active_ms=active_ms+CASE WHEN active_since>0 THEN MAX(0,?-active_since)/1000000 ELSE 0 END,
+			active_since=CASE WHEN `+taskRunningWorkers+` THEN ? ELSE 0 END
+		WHERE id=? AND state='needs_input'
+			AND ((active_since>0) <> `+taskRunningWorkers+`)`, ts, ts, taskID)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if changed != 0 {
+		tx.signalTask(taskID)
+	}
+	return err
 }

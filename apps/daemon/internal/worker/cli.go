@@ -8,31 +8,30 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 )
 
-// Each Lead receives its own private endpoint and request context.
+// Each task has a private endpoint for its Lead.
 const (
 	envEndpoint = "CLICKVIBE_WORKER_ENDPOINT"
 	envToken    = "CLICKVIBE_WORKER_CONTEXT"
 
 	defaultTail      = 100
 	maxTail          = 500
-	maxTaskFileBytes = 4 << 20 // 4 MiB local read bound; path validation is server-side
+	maxTaskFileBytes = 4 << 20 // 4 MiB maximum worker assignment or steering message
 	maxResponseBytes = 16 << 20
 )
 
 const helpText = `Usage: cv-worker <command> [arguments]
 
-  run --label LABEL --task-file PATH [--files a,b]
-  start --label LABEL --task-file PATH [--files a,b]
-  wait RUN_ID [RUN_ID...]
-  status RUN_ID
-  logs RUN_ID [--tail N] [--type TYPE[,TYPE...]]
-  logs RUN_ID --raw [--offset BYTES]
-  resume --session SESSION_ID --prompt TEXT
-  stop RUN_ID
+  spawn --label LABEL --task-file PATH [--files a,b]
+  send WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
+  abort WORKER_ID
+  close WORKER_ID
+  list
+  status WORKER_ID
+  logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
+  logs WORKER_ID --raw [--offset BYTES]
 `
 
 func CLI(ctx context.Context, args []string, stdout io.Writer) error {
@@ -80,7 +79,7 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		return nil
 	}
-	return emitResults(stdout, resp, req.Op == "wait" && len(req.IDs) > 1)
+	return emitResults(stdout, resp, req.Op == "list")
 }
 
 func cliRequest(op string, args []string) (Request, error) {
@@ -88,7 +87,7 @@ func cliRequest(op string, args []string) (Request, error) {
 	flags := flag.NewFlagSet(op, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	switch op {
-	case "run", "start":
+	case "spawn":
 		taskFile := flags.String("task-file", "", "worker instructions file")
 		files := flags.String("files", "", "comma-separated target files")
 		flags.StringVar(&req.Label, "label", "", "label")
@@ -110,26 +109,37 @@ func cliRequest(op string, args []string) (Request, error) {
 				req.Files[i] = strings.TrimSpace(name)
 			}
 		}
-	case "resume":
-		flags.StringVar(&req.Session, "session", "", "original worker session ID")
-		flags.StringVar(&req.Prompt, "prompt", "", "revision instructions")
-		if err := flags.Parse(args); err != nil {
+	case "send":
+		message := flags.String("message", "", "worker instructions")
+		messageFile := flags.String("message-file", "", "file containing worker instructions")
+		flags.BoolVar(&req.Interrupt, "interrupt", false, "replace the active turn")
+		if err := flags.Parse(flagsFirst(args)); err != nil {
 			return req, err
 		}
-		req.Session = strings.TrimSpace(req.Session)
-		if flags.NArg() != 0 || req.Session == "" || strings.TrimSpace(req.Prompt) == "" {
-			return req, errors.New("worker: --session and --prompt are required")
+		var messages int
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "message" || f.Name == "message-file" {
+				messages++
+			}
+		})
+		if messages != 1 || (strings.TrimSpace(*message) == "" && *messageFile == "") {
+			return req, errors.New("worker: supply exactly one of --message and --message-file")
+		}
+		id, err := cliWorkerID(flags.Args())
+		if err != nil {
+			return req, err
+		}
+		req.WorkerID, req.Prompt = id, *message
+		if *messageFile != "" {
+			req.Prompt, err = readTaskFile(*messageFile)
+			return req, err
 		}
 	case "logs":
 		flags.IntVar(&req.Tail, "tail", defaultTail, "recent log entries")
 		logTypes := flags.String("type", "", "comma-separated event types")
 		flags.BoolVar(&req.Raw, "raw", false, "read a bounded chunk of original NDJSON")
 		flags.Int64Var(&req.Offset, "offset", 0, "byte offset for raw log reads")
-		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-			first := args[0]
-			args = append(append([]string{}, args[1:]...), first)
-		}
-		if err := flags.Parse(args); err != nil {
+		if err := flags.Parse(flagsFirst(args)); err != nil {
 			return req, err
 		}
 		if req.Tail < 1 || req.Tail > maxTail {
@@ -143,16 +153,23 @@ func cliRequest(op string, args []string) (Request, error) {
 		if req.Offset < 0 || (!req.Raw && req.Offset != 0) || (req.Raw && len(req.Types) != 0) {
 			return req, errors.New("worker: --offset requires --raw and --type selects summarized events")
 		}
-		ids, err := cliRunIDs(flags.Args(), false)
-		req.IDs = ids
+		id, err := cliWorkerID(flags.Args())
+		req.WorkerID = id
 		return req, err
-	case "wait", "status", "stop":
-		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-			return req, flag.ErrHelp
+	case "status", "abort", "close":
+		if err := flags.Parse(args); err != nil {
+			return req, err
 		}
-		ids, err := cliRunIDs(args, op == "wait")
-		req.IDs = ids
+		id, err := cliWorkerID(flags.Args())
+		req.WorkerID = id
 		return req, err
+	case "list":
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 {
+			return req, errors.New("worker: list does not accept arguments")
+		}
 	default:
 		return req, fmt.Errorf("worker: unknown command %q", op)
 	}
@@ -178,30 +195,32 @@ func readTaskFile(name string) (string, error) {
 	return string(data), nil
 }
 
-func cliRunIDs(args []string, multiple bool) ([]int64, error) {
-	if len(args) == 0 || (!multiple && len(args) != 1) {
-		return nil, errors.New("worker: wrong number of run IDs")
+func flagsFirst(args []string) []string {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return append(append([]string{}, args[1:]...), args[0])
 	}
-	ids := make([]int64, 0, len(args))
-	for _, raw := range args {
-		id, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || id < 1 {
-			return nil, fmt.Errorf("worker: invalid run ID %q", raw)
-		}
-		ids = append(ids, id)
+	return args
+}
+
+func cliWorkerID(args []string) (string, error) {
+	if len(args) != 1 || !strings.HasPrefix(args[0], "w-") || len(args[0]) <= 2 {
+		return "", errors.New("worker: one worker ID is required")
 	}
-	return ids, nil
+	return args[0], nil
 }
 
 func emitResults(stdout io.Writer, resp Response, asArray bool) error {
 	if resp.Error != "" {
 		return fmt.Errorf("worker: %s", resp.Error)
 	}
-	if len(resp.Results) == 0 {
+	if len(resp.Results) == 0 && !asArray {
 		return errors.New("worker: daemon returned no result")
 	}
 	enc := json.NewEncoder(stdout)
 	if asArray {
+		if resp.Results == nil {
+			return enc.Encode([]any{})
+		}
 		return enc.Encode(resp.Results)
 	}
 	return enc.Encode(resp.Results[0])

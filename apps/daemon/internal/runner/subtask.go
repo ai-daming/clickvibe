@@ -60,32 +60,6 @@ func (w *Worktrees) ReopenSubtask(ctx context.Context, target Workspace, id, bas
 	return source, true, nil
 }
 
-// ResumeSubtask reuses the original detached working directory and agent
-// session. The clean prior patch has already been integrated into target.
-func (w *Worktrees) ResumeSubtask(ctx context.Context, target Workspace, id string) (Workspace, error) {
-	if !subtaskRe.MatchString(id) || target.Branch == "" {
-		return Workspace{}, fmt.Errorf("runner: invalid retained subtask identity")
-	}
-	dir := filepath.Join(filepath.Dir(target.Dir), issueNumber(target.Branch)+"-sub-"+id)
-	source := Workspace{Dir: dir}
-	if err := w.sameCache(ctx, target, source); err != nil {
-		return Workspace{}, err
-	}
-	status, err := w.git(ctx, nil, dir, "status", "--porcelain")
-	if err != nil || status != "" {
-		return Workspace{}, fmt.Errorf("runner: subtask worktree is not clean")
-	}
-	head, err := w.Head(ctx, target)
-	if err != nil {
-		return Workspace{}, err
-	}
-	if _, err := w.git(ctx, nil, dir, "checkout", "--detach", head); err != nil {
-		return Workspace{}, err
-	}
-	source.BaseSHA = head
-	return source, nil
-}
-
 // Integrate cherry-picks the legitimate (not already applied) commits from
 // the detached source subtask onto the target branch. It is a no-op when
 // nothing to integrate and aborts the cherry-pick on conflict.

@@ -17,7 +17,13 @@ type Event struct {
 }
 
 func (tx *Tx) Event(eventType, taskID string, payload any) error {
-	return tx.insertEvent(eventType, taskID, nil, payload)
+	if err := tx.insertEvent(eventType, taskID, nil, payload); err != nil {
+		return err
+	}
+	if eventType == "task.updated" {
+		tx.signalTask(taskID)
+	}
+	return nil
 }
 
 // RunEvent persists an event bound to a specific run within the current

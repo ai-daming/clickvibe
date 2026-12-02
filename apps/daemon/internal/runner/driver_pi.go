@@ -1,0 +1,178 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+type piProtocol struct{}
+
+func piArgs(cfg SessionConfig) ([]string, error) {
+	args := []string{"--mode", "rpc", "--no-extensions", "--no-mcp", "--no-skills"}
+	if cfg.ReadOnly {
+		args = append(args, "--tools", "read,grep,find,ls")
+	}
+	if model := sessionModel(cfg); model != "" {
+		args = append(args, "--model", model)
+	}
+	if cfg.SessionID != "" {
+		path, err := piSession(cfg.SessionDir, cfg.SessionID, cfg.WorkDir)
+		if err != nil {
+			return nil, err
+		}
+		return append(args, "--session", path), nil
+	}
+	if cfg.ReadOnly && cfg.SessionDir == "" {
+		return append(args, "--no-session"), nil
+	}
+	if cfg.SessionDir == "" {
+		return nil, errors.New("pi requires a session directory")
+	}
+	if err := os.MkdirAll(cfg.SessionDir, 0700); err != nil {
+		return nil, err
+	}
+	return append(args, "--session-id", uuid.NewString(), "--session-dir", cfg.SessionDir), nil
+}
+
+func (piProtocol) init(ctx context.Context, d *stdioDriver) error {
+	reply, err := piRequest(ctx, d, "get_state", "")
+	if err != nil {
+		return err
+	}
+	var state struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(reply.Data, &state); err != nil {
+		return err
+	}
+	return d.setSession(state.SessionID)
+}
+
+func (piProtocol) prompt(ctx context.Context, d *stdioDriver, turn *driverTurn, text string) error {
+	reply, err := piRequest(ctx, d, "prompt", text)
+	if err != nil {
+		return err
+	}
+	var data struct {
+		Disposition string `json:"disposition"`
+	}
+	if json.Unmarshal(reply.Data, &data) == nil && data.Disposition == "handled" {
+		d.mu.Lock()
+		d.finish(turn, false, nil)
+		d.mu.Unlock()
+	}
+	return nil
+}
+
+func (piProtocol) steer(ctx context.Context, d *stdioDriver, turn *driverTurn, text string, mode SendMode) error {
+	method := "steer"
+	if mode == SendQueue {
+		method = "follow_up"
+	}
+	reply, err := piRequest(ctx, d, method, text)
+	if err != nil {
+		return idleProtocolError(err)
+	}
+	// Pi accepts steer even while idle and leaves it in the session queue.
+	// Discard that copy so the controller can attach it to the next turn.
+	if reply.activeTurn != turn {
+		if _, err := piRequest(ctx, d, "clear_queue", ""); err != nil {
+			return err
+		}
+		return ErrSessionIdle
+	}
+	return nil
+}
+
+func (piProtocol) abort(ctx context.Context, d *stdioDriver, _ *driverTurn) error {
+	// Pi would otherwise continue already queued work after abort.
+	if _, err := piRequest(ctx, d, "clear_queue", ""); err != nil {
+		return err
+	}
+	_, err := piRequest(ctx, d, "abort", "")
+	return err
+}
+
+func (piProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, raw json.RawMessage) {
+	var ev cliEvent
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	if ev.Type == "message_end" && ev.Message.Role == "assistant" {
+		turn.parse.lastError = ""
+	}
+	if err := turn.parse.consume(ev, Hooks{}); err != nil {
+		turn.parse.lastError = err.Error()
+	}
+	kind, action := classify("pi", ev), ev.Type
+	if path := turn.parse.activityPath(ev.Args.Path); path != "" {
+		action = kind + " " + path
+	}
+	if kind == "bash" && ev.Args.Command != "" {
+		action = "bash " + ev.Args.Command
+	}
+	d.activity(turn, kind, action, raw)
+	// agent_end is only one underlying model execution. Automatic retry,
+	// compaction and queued inputs can continue until agent_settled.
+	if frame.Type == "agent_settled" {
+		var turnErr error
+		if turn.parse.lastError != "" && !turn.abortPending {
+			turnErr = errors.New(turn.parse.lastError)
+		}
+		d.finish(turn, turn.abortPending, turnErr)
+	}
+}
+
+func piRequest(ctx context.Context, d *stdioDriver, command, text string) (driverFrame, error) {
+	id := strconv.FormatUint(d.nextID.Add(1), 10)
+	frame := map[string]string{"id": id, "type": command}
+	if command == "prompt" || command == "steer" || command == "follow_up" {
+		frame["message"] = text
+	}
+	response, tidy, err := d.dispatch(ctx, id, frame)
+	defer tidy()
+	if err != nil {
+		return driverFrame{}, err
+	}
+	reply, err := d.await(ctx, response)
+	if err != nil {
+		return reply, err
+	}
+	if !reply.Success {
+		return reply, d.protocolError(command, terminalErrorMessage(reply.Error))
+	}
+	return reply, nil
+}
+
+func sessionProtocol(ctx context.Context, cfg SessionConfig) ([]string, driverProtocol, error) {
+	switch cfg.Role.Backend {
+	case "pi":
+		args, err := piArgs(cfg)
+		return args, piProtocol{}, err
+	case "codex":
+		args, err := codexArgs(ctx, cfg)
+		return args, &codexProtocol{}, err
+	case "claude":
+		args, protocol := claudeArgs(cfg)
+		return args, protocol, nil
+	case "acp":
+		return nil, &acpProtocol{}, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported agent backend %q", cfg.Role.Backend)
+	}
+}
+
+func sessionModel(cfg SessionConfig) string {
+	model := strings.TrimSpace(cfg.Role.Model)
+	if model == "default" {
+		return ""
+	}
+	return model
+}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 )
 
@@ -147,6 +148,88 @@ END;
 PRAGMA user_version = 2;
 `
 
+const migrationV3 = `
+CREATE TABLE task_actors (
+	id TEXT PRIMARY KEY NOT NULL,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	role TEXT NOT NULL CHECK(role IN ('lead','worker','reviewer')),
+	label TEXT NOT NULL DEFAULT '',
+	backend TEXT NOT NULL,
+	model TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	session_dir TEXT NOT NULL DEFAULT '',
+	worktree_path TEXT NOT NULL DEFAULT '',
+	base_sha TEXT NOT NULL DEFAULT '',
+	target_files_json TEXT NOT NULL DEFAULT '[]',
+	state TEXT NOT NULL CHECK(state IN ('running','idle','failed','closed')),
+	pid INTEGER NOT NULL DEFAULT 0,
+	process_start_time TEXT NOT NULL DEFAULT '',
+	last_action TEXT NOT NULL DEFAULT '',
+	last_summary TEXT NOT NULL DEFAULT '',
+	changed_files_json TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	closed_at INTEGER NOT NULL DEFAULT 0,
+	UNIQUE (task_id, id)
+);
+CREATE UNIQUE INDEX one_task_lead ON task_actors(task_id) WHERE role='lead';
+CREATE INDEX idx_task_actors_task_state ON task_actors(task_id,role,state);
+CREATE TABLE actor_turns (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	actor_id TEXT NOT NULL,
+	turn_index INTEGER NOT NULL,
+	trigger_kind TEXT NOT NULL,
+	status TEXT NOT NULL CHECK(status IN ('running','done','aborted','failed')),
+	tokens_in INTEGER NOT NULL DEFAULT 0,
+	tokens_out INTEGER NOT NULL DEFAULT 0,
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	summary TEXT NOT NULL DEFAULT '',
+	log_path TEXT NOT NULL DEFAULT '',
+	prompt_path TEXT NOT NULL DEFAULT '',
+	parent_run_id INTEGER,
+	resumed_from INTEGER,
+	session_id TEXT NOT NULL DEFAULT '',
+	pid INTEGER NOT NULL DEFAULT 0,
+	process_start_time TEXT NOT NULL DEFAULT '',
+	last_action TEXT NOT NULL DEFAULT '',
+	changed_files_json TEXT NOT NULL DEFAULT '[]',
+	started_at INTEGER NOT NULL,
+	finished_at INTEGER NOT NULL DEFAULT 0,
+	FOREIGN KEY(task_id,actor_id) REFERENCES task_actors(task_id,id),
+	UNIQUE(actor_id,turn_index)
+);
+CREATE INDEX idx_actor_turns_task ON actor_turns(task_id,id);
+CREATE UNIQUE INDEX one_running_actor_turn ON actor_turns(actor_id) WHERE status='running';
+CREATE TABLE actor_mailbox (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	to_actor_id TEXT NOT NULL,
+	from_actor_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	interrupt INTEGER NOT NULL DEFAULT 0,
+	payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+	status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','dropped')),
+	created_at INTEGER NOT NULL,
+	delivered_at INTEGER NOT NULL DEFAULT 0,
+	FOREIGN KEY(task_id,to_actor_id) REFERENCES task_actors(task_id,id)
+);
+CREATE INDEX idx_mailbox_pending ON actor_mailbox(to_actor_id,status,id);
+CREATE VIEW run_history AS
+SELECT id,task_id,stage,role,parent_run_id,label,prompt_path,target_files_json,
+	changed_files_json,attempt,log_path,resumed_from,wave_index,subtask_id,session_id,backend,model,pid,
+	process_start_time,status,tokens_in,tokens_out,duration_ms,result_summary,started_at,finished_at,
+	workspace_id,workspace_base_sha,last_action,'' AS actor_id,'' AS trigger_kind
+FROM task_runs
+UNION ALL
+SELECT r.id,r.task_id,CASE WHEN a.role='reviewer' THEN 'review' ELSE a.role END,a.role,r.parent_run_id,a.label,r.prompt_path,a.target_files_json,
+	r.changed_files_json,r.turn_index,r.log_path,r.resumed_from,0,'',r.session_id,a.backend,a.model,r.pid,
+	r.process_start_time,CASE WHEN r.status<>'aborted' THEN r.status WHEN a.role='worker' THEN 'stopped' ELSE 'interrupted' END,
+	r.tokens_in,r.tokens_out,r.duration_ms,r.summary,r.started_at,r.finished_at,a.id,a.base_sha,r.last_action,a.id,r.trigger_kind
+FROM actor_turns r JOIN task_actors a ON r.actor_id=a.id;
+PRAGMA user_version = 3;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -169,10 +252,15 @@ func (s *Store) migrate() error {
 			if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
 				return err
 			}
-			return migrateV2(tx)
+			fallthrough
 		case 1:
-			return migrateV2(tx)
+			if _, err := tx.Exec(migrationV2); err != nil {
+				return err
+			}
+			fallthrough
 		case 2:
+			return migrateV3(tx)
+		case 3:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
@@ -180,7 +268,38 @@ func (s *Store) migrate() error {
 	})
 }
 
-func migrateV2(tx *Tx) error {
-	_, err := tx.Exec(migrationV2)
-	return err
+func migrateV3(tx *Tx) error {
+	if _, err := tx.Exec(migrationV3); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT repo,json_remove(config_json,'$.max_worker_calls_per_task','$.max_lead_resumes'),etag
+		FROM repo_overrides WHERE CASE WHEN json_valid(config_json) THEN
+			json_type(config_json,'$.max_worker_calls_per_task') IS NOT NULL OR json_type(config_json,'$.max_lead_resumes') IS NOT NULL
+			ELSE 0 END`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type override struct{ repo, payload, etag string }
+	var updates []override
+	for rows.Next() {
+		var row override
+		if err := rows.Scan(&row.repo, &row.payload, &row.etag); err != nil {
+			return err
+		}
+		updates = append(updates, row)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, row := range updates {
+		etag := fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(row.payload)))
+		if err := tx.PutOverride(row.repo, row.etag, Override{Payload: []byte(row.payload), ETag: etag}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -68,6 +68,15 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 			return nil
 		}
 	}
+	actors, err := m.Repos.Store.Actors(ctx, task.ID)
+	if err != nil {
+		return err
+	}
+	for _, actor := range actors {
+		if actor.State == store.ActorRunning || runner.ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
+			return nil
+		}
+	}
 	repo, err := m.Repos.Resolve(ctx, task.Repo)
 	if errors.Is(err, store.ErrNotFound) {
 		repo = config.Repo{Repo: task.Repo}

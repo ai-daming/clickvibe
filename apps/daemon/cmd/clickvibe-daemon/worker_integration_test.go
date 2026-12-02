@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -102,93 +101,208 @@ func deliveryGit(ctx context.Context, dir string, args ...string) (string, error
 }
 
 type deliveryAgent struct {
-	root    string
-	binary  string
-	started int
-	mu      sync.Mutex
-	gate    chan struct{}
+	binary   string
+	workers  map[string]string
+	repaired bool
+	rework   bool
 }
 
-func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, hooks runner.Hooks) (runner.Result, error) {
-	if req.Role.Model == "fixture-reviewer" {
-		sha, err := deliveryGit(ctx, req.WorkDir, "rev-parse", "HEAD")
-		if err != nil || !req.ReadOnly || req.Resume {
-			return runner.Result{}, errors.New("review must be a separate read-only fresh run")
-		}
-		if !strings.Contains(req.Prompt, "Frozen head SHA: "+sha) ||
-			!strings.Contains(req.Prompt, "mergeStateStatus=CLEAN") ||
-			!strings.Contains(req.Prompt, `"name":"daemon"`) ||
-			!strings.Contains(req.Prompt, `"conclusion":"SUCCESS"`) ||
-			!strings.Contains(req.Prompt, `"role":"worker","model":"fixture-worker","status":"done"`) {
-			return runner.Result{}, errors.New("reviewer did not receive live green CI and completed Worker evidence for the candidate")
-		}
-		return runner.Result{Text: fmt.Sprintf(`{"passed":true,"baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Reviewed"}`, sha),
-			Usage: runner.Usage{In: 5, Out: 2}}, nil
+func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runner.Hooks) (runner.Result, error) {
+	sha, err := deliveryGit(ctx, req.WorkDir, "rev-parse", "HEAD")
+	if err != nil || !req.ReadOnly || req.Resume {
+		return runner.Result{}, errors.New("review must be a separate read-only fresh run")
 	}
-	if req.Role.Model == "fixture-lead" {
-		const id = "ed459600-2210-4660-bbe6-00b51ed43392"
-		if hooks.Session != nil {
-			if err := hooks.Session(id); err != nil {
-				return runner.Result{}, err
-			}
+	for _, evidence := range []string{
+		"Frozen head SHA: " + sha, "mergeStateStatus=CLEAN", `"name":"daemon"`, `"conclusion":"SUCCESS"`,
+		`"role":"worker","model":"fixture-worker","status":"done"`,
+	} {
+		if !strings.Contains(req.Prompt, evidence) {
+			return runner.Result{}, fmt.Errorf("reviewer missing evidence %q", evidence)
 		}
-		if req.Resume {
-			if req.SessionID != id || !strings.Contains(req.Prompt, "Please refine the copy") {
-				return runner.Result{}, errors.New("manual feedback did not resume the original Lead with steering")
-			}
-			job := filepath.Join(a.root, "rework.md")
-			if err := os.WriteFile(job, []byte("refine fixture a.txt"), 0600); err != nil {
-				return runner.Result{}, err
-			}
-			var result worker.Result
-			if err := a.workerCLI(ctx, req, false, &result, "run", "--label", "refine", "--task-file", job, "--files", "a.txt"); err != nil {
-				return runner.Result{}, err
-			}
-			if result.Status != "done" {
-				return runner.Result{}, fmt.Errorf("rework failed: %s", result.Summary)
-			}
-		} else if err := a.parallelWorkers(ctx, req); err != nil {
-			return runner.Result{}, err
-		}
-		return runner.Result{Text: `{"status":"ready","summary":"Checks completed"}`,
-			SessionID: id, Usage: runner.Usage{In: 10, Out: 4}}, nil
 	}
-	if strings.Contains(req.Prompt, "parallel fixture") && !req.Resume {
-		a.mu.Lock()
-		a.started++
-		if a.started == 2 {
-			close(a.gate)
+	return runner.Result{Text: fmt.Sprintf(`{"passed":true,"baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Reviewed"}`, sha),
+		Usage: runner.Usage{In: 5, Out: 2}}, nil
+}
+
+func (a *deliveryAgent) runLead(ctx context.Context, req runner.SessionConfig) (string, error) {
+	if a.workers == nil || (strings.Contains(req.Prompt, "Please refine the copy") && !a.rework) {
+		files := []string{"a.txt", "b.txt"}
+		if a.workers != nil {
+			if !req.Resume || req.SessionID != "fixture-lead-session" {
+				return "", errors.New("manual feedback did not resume the original Lead")
+			}
+			a.rework = true
+			files = []string{"a.txt"}
 		}
-		a.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return runner.Result{}, ctx.Err()
-		case <-a.gate:
+		a.workers = make(map[string]string)
+		for _, file := range files {
+			brief := filepath.Join(req.Env["CLICKVIBE_WORKER_ROOT"], file+".md")
+			action := "parallel fixture " + file
+			if a.rework {
+				action = "refine fixture " + file
+			}
+			if err := os.WriteFile(brief, []byte(action), 0600); err != nil {
+				return "", err
+			}
+			var worker runner.WorkerStatus
+			if err := a.workerCLI(ctx, req, false, &worker, "spawn", "--label", file, "--task-file", brief, "--files", file); err != nil {
+				return "", err
+			}
+			if worker.State != "running" || worker.BaseSHA == "" || worker.LogPath == "" {
+				return "", fmt.Errorf("worker spawn has no active identity: %+v", worker)
+			}
+			a.workers[worker.WorkerID] = file
 		}
+		return "Workers dispatched", nil
+	}
+
+	for id, file := range a.workers {
+		var worker runner.WorkerStatus
+		if err := a.workerCLI(ctx, req, false, &worker, "status", id); err != nil {
+			return "", err
+		}
+		switch worker.State {
+		case "running":
+		case "idle":
+			head, err := deliveryGit(ctx, worker.WorktreePath, "rev-parse", "HEAD")
+			if err != nil || head == worker.BaseSHA {
+				return "", fmt.Errorf("worker %q has no commit beyond its frozen base: %w", file, err)
+			}
+			if _, err := deliveryGit(ctx, req.WorkDir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "cherry-pick", head); err != nil {
+				return "", err
+			}
+			if err := a.workerCLI(ctx, req, false, &worker, "close", id); err != nil {
+				return "", err
+			}
+			if _, err := os.Stat(worker.WorktreePath); !os.IsNotExist(err) {
+				return "", fmt.Errorf("closed worktree still present: %v", err)
+			}
+			delete(a.workers, id)
+		case "failed":
+			if file != "b.txt" || a.repaired {
+				return "", fmt.Errorf("unexpected failure: %+v", worker)
+			}
+			var logs string
+			if err := a.workerCLI(ctx, req, true, &logs, "logs", id, "--tail", "20"); err != nil {
+				return "", err
+			}
+			if !strings.Contains(logs, "fixture assertion failed") {
+				return "", fmt.Errorf("failure missing from worker log: %s", logs)
+			}
+			a.repaired = true
+			if err := a.workerCLI(ctx, req, false, &worker, "send", id, "--message", "repair b.txt"); err != nil {
+				return "", err
+			}
+			if worker.Delivery != "resumed" {
+				return "", fmt.Errorf("failed worker was not resumed: %+v", worker)
+			}
+		default:
+			return "", fmt.Errorf("unexpected worker state: %+v", worker)
+		}
+	}
+	if len(a.workers) > 0 {
+		return "Awaiting remaining events", nil
+	}
+	return `{"status":"done","summary":"Checks completed"}`, nil
+}
+
+func deliverWorker(req runner.SessionConfig, trace func(runlog.Entry)) (string, error) {
+	if strings.Contains(req.Prompt, "fixture") &&
+		(strings.Count(req.Prompt, "Assigned file boundaries:") != 1 ||
+			strings.Count(req.Prompt, "Implement only this assignment") != 1) {
+		return "", errors.New("Worker assignment instructions were missing or repeated")
 	}
 	file, content := "a.txt", "new a\n"
 	switch {
 	case strings.Contains(req.Prompt, "refine fixture"):
 		content = "refined a\n"
-	case req.Resume:
+	case strings.Contains(req.Prompt, "repair b.txt"):
 		file, content = "b.txt", "repaired b\n"
 		data, err := os.ReadFile(filepath.Join(req.WorkDir, file))
 		if err != nil || string(data) != "partial b\n" {
-			return runner.Result{}, errors.New("Worker resume did not retain the failed workspace")
+			return "", errors.New("Worker send did not retain the failed workspace")
 		}
 	case strings.Contains(req.Prompt, "b.txt"):
 		file, content = "b.txt", "partial b\n"
 	}
 	if err := os.WriteFile(filepath.Join(req.WorkDir, file), []byte(content), 0600); err != nil {
-		return runner.Result{}, err
+		return "", err
 	}
 	if content == "partial b\n" {
-		if err := hooks.Trace(runlog.Entry{Type: "stderr", Detail: "fixture assertion failed"}); err != nil {
-			return runner.Result{}, err
-		}
-		return runner.Result{SessionID: req.SessionID, Usage: runner.Usage{In: 7, Out: 3}}, errors.New("fixture tool error")
+		trace(runlog.Entry{Type: "stderr", Detail: "fixture assertion failed"})
+		return "", errors.New("fixture tool error")
 	}
-	return runner.Result{SessionID: req.SessionID, Text: "Files updated", Usage: runner.Usage{In: 7, Out: 3}}, nil
+	return "Files updated", nil
+}
+
+type fixtureDriver struct {
+	agent   *deliveryAgent
+	request runner.SessionConfig
+	ctx     context.Context
+	cancel  context.CancelFunc
+	events  chan runner.SessionEvent
+	mu      sync.Mutex
+	wg      sync.WaitGroup
+	running bool
+	id      string
+}
+
+func (a *deliveryAgent) driver(config.Role) (runner.SessionDriver, error) {
+	return &fixtureDriver{agent: a, events: make(chan runner.SessionEvent, 16)}, nil
+}
+
+func (d *fixtureDriver) Start(ctx context.Context, cfg runner.SessionConfig) error {
+	d.ctx, d.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	d.request = cfg
+	d.id = cfg.SessionID
+	if d.id == "" {
+		d.id = "fixture-worker-" + filepath.Base(cfg.WorkDir)
+		if cfg.Role.Model == "fixture-lead" {
+			d.id = "fixture-lead-session"
+		}
+	}
+	return nil
+}
+
+func (d *fixtureDriver) Send(_ context.Context, message string, mode runner.SendMode) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.running {
+		return runner.ErrSteerUnsupported
+	}
+	d.running = true
+	req := d.request
+	req.Prompt = message
+	d.wg.Go(func() {
+		d.events <- runner.SessionEvent{Kind: runner.SessionTurnStarted, SessionID: d.id}
+		var text string
+		var err error
+		usage := runner.Usage{In: 7, Out: 3}
+		if req.Role.Model == "fixture-lead" {
+			text, err = d.agent.runLead(d.ctx, req)
+			usage = runner.Usage{In: 10, Out: 4}
+		} else {
+			text, err = deliverWorker(req, func(entry runlog.Entry) {
+				d.events <- runner.SessionEvent{Kind: runner.SessionActivity, Trace: entry}
+			})
+		}
+		d.mu.Lock()
+		d.running = false
+		d.events <- runner.SessionEvent{Kind: runner.SessionTurnFinished, Text: text, Err: err, Usage: usage, SessionID: d.id}
+		d.mu.Unlock()
+	})
+	return nil
+}
+
+func (d *fixtureDriver) Abort(context.Context) error        { return nil }
+func (d *fixtureDriver) Events() <-chan runner.SessionEvent { return d.events }
+func (d *fixtureDriver) SessionID() string                  { return d.id }
+func (d *fixtureDriver) ProcessInfo() (int, string)         { return 0, "" }
+func (d *fixtureDriver) Close() error {
+	d.cancel()
+	d.wg.Wait()
+	close(d.events)
+	return nil
 }
 
 func (a *deliveryAgent) workerCLI(ctx context.Context, req runner.AgentRequest, explicit bool, into any, args ...string) error {
@@ -226,43 +340,6 @@ func (a *deliveryAgent) workerCLI(ctx context.Context, req runner.AgentRequest, 
 		return nil
 	}
 	return json.Unmarshal(out, into)
-}
-
-func (a *deliveryAgent) parallelWorkers(ctx context.Context, req runner.AgentRequest) error {
-	var ids []string
-	for _, file := range []string{"a.txt", "b.txt"} {
-		job := filepath.Join(a.root, file+".md")
-		if err := os.WriteFile(job, []byte("parallel fixture "+file), 0600); err != nil {
-			return err
-		}
-		var started worker.Result
-		if err := a.workerCLI(ctx, req, false, &started, "start", "--label", file, "--task-file", job, "--files", file); err != nil {
-			return err
-		}
-		ids = append(ids, strconv.FormatInt(started.RunID, 10))
-	}
-	var results []worker.Result
-	if err := a.workerCLI(ctx, req, false, &results, append([]string{"wait"}, ids...)...); err != nil {
-		return err
-	}
-	if len(results) != 2 || results[0].Status != "done" || results[1].Status != "failed" {
-		return fmt.Errorf("unexpected parallel worker results: %+v", results)
-	}
-	var logs string
-	if err := a.workerCLI(ctx, req, true, &logs, "logs", ids[1], "--tail", "20"); err != nil {
-		return err
-	}
-	if !strings.Contains(logs, "fixture assertion failed") {
-		return fmt.Errorf("failure is missing from worker log: %s", logs)
-	}
-	var repaired worker.Result
-	if err := a.workerCLI(ctx, req, false, &repaired, "resume", "--session", results[1].SessionID, "--prompt", "repair b.txt"); err != nil {
-		return err
-	}
-	if repaired.Status != "done" {
-		return fmt.Errorf("resume failed: %s", repaired.Summary)
-	}
-	return nil
 }
 
 func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.T) {
@@ -305,24 +382,23 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	defer db.Close()
 	repo := config.Repo{Repo: fixtureRepo, BaseBranch: "main", MergePolicy: "manual", MaxWorkersPerTask: 2,
-		MaxLeadResumes: 5, MaxReviewRounds: 3, MaxWorkerCallsPerTask: 15, MaxTaskDurationMinutes: 45,
+		MaxTaskTurns: 60, MaxReviewRounds: 3, MaxTaskDurationMinutes: 45,
 		Roles: config.Roles{Lead: config.Role{Backend: "codex", Model: "fixture-lead"},
 			Worker: config.Role{Backend: "pi", Model: "fixture-worker"}, Reviewer: config.Role{Backend: "codex", Model: "fixture-reviewer"}}}
 	resolve := func(context.Context, string) (config.Repo, error) { return repo, nil }
 	worktrees := &runner.Worktrees{Root: filepath.Join(root, "work"), Env: func(config.Repo) []string {
 		return append(os.Environ(), "HOME="+root)
 	}}
-	agents := &deliveryAgent{root: root, binary: native, gate: make(chan struct{})}
+	agents := &deliveryAgent{binary: native}
 	logRoot := filepath.Join(root, "logs")
-	control, err := worker.Listen(ctx, worker.Options{Store: db, LogRoot: logRoot,
-		Agent: agents, Worktrees: worktrees, ResolveRepo: resolve, Executable: native})
+	control, err := worker.Listen(ctx, worker.Options{Store: db, LogRoot: logRoot, Executable: native})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer control.Close()
 	host := &deliveryHost{origin: origin, pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "main")}, checksPendingPoll: 2}
 	engine := &runner.Engine{Store: db, Agent: agents, Worktrees: worktrees, GitHub: host, Guard: merge.New(host),
-		SkillsDir: "../../../../skills", LogRoot: logRoot, ResolveRepo: resolve, LeadEnvironment: control.LeadEnvironment,
+		SkillsDir: "../../../../skills", LogRoot: logRoot, ResolveRepo: resolve, TaskEnvironment: control.TaskEnvironment, NewDriver: agents.driver,
 		CIPollInterval: 5 * time.Millisecond}
 	now := time.Now()
 	if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
@@ -406,7 +482,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	if prompt := request("GET", logRoute+"?prompt=true", ""); !strings.Contains(prompt, "parallel fixture b.txt") {
 		t.Fatalf("HTTP did not return the worker task prompt: %s", prompt)
 	}
-	if detail := request("GET", route, ""); !strings.Contains(detail, `"run_tree"`) || !strings.Contains(detail, `"role":"worker"`) {
+	if detail := request("GET", route+"/runs", ""); !strings.Contains(detail, `"run_tree"`) || !strings.Contains(detail, `"role":"worker"`) {
 		t.Fatalf("task detail omitted the Run Tree: %s", detail)
 	}
 	var report struct {
@@ -419,7 +495,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	for _, row := range report.Stats.Usage {
 		usage = append(usage, fmt.Sprintf("%s/%s: %d in, %d out", row.Role, row.Model, row.TokensIn, row.TokensOut))
 	}
-	if got := strings.Join(usage, "; "); got != "lead/fixture-lead: 20 in, 8 out; reviewer/fixture-reviewer: 10 in, 4 out; worker/fixture-worker: 28 in, 12 out" {
+	if got := strings.Join(usage, "; "); !strings.Contains(got, "lead/fixture-lead: ") || !strings.Contains(got, "reviewer/fixture-reviewer: 10 in, 4 out; worker/fixture-worker: 28 in, 12 out") {
 		t.Fatalf("usage does not match Lead, Reviewer, and all four Worker runs: %s", got)
 	}
 

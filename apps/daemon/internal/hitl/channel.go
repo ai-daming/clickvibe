@@ -57,7 +57,7 @@ func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChann
 			continue
 		}
 		err = db.Change(ctx, func(tx *store.Tx) error {
-			if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged") {
+			if beforeResolve != nil && (response.Action == "resume" || response.Action == "resolve_unmerged" || response.Action == "cancel" && attentionRequiresReconcile(tx, response.TaskID)) {
 				if err := beforeResolve(ctx, tx, response.TaskID); err != nil {
 					return err
 				}
@@ -73,3 +73,8 @@ func settleResponses(ctx context.Context, db *store.Store, channel FeedbackChann
 }
 
 var _ FeedbackChannel = ControlAPI{}
+
+func attentionRequiresReconcile(tx *store.Tx, id string) bool {
+	task, err := tx.Task(id)
+	return err == nil && task.State == store.Reconcile
+}

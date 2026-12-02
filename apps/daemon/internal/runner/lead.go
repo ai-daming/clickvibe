@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -28,10 +29,8 @@ type leadResult struct {
 	Options  []string `json:"options"`
 }
 
-// lead is the single execution phase for store.Running tasks. The Lead agent
-// receives the latest issue body, steering, human reply and (on rework) the
-// prior review report, delegates substantive code changes to cv-worker
-// processes, and must terminate with one unambiguous JSON verdict.
+// lead keeps the task controller alive across Lead and Worker turns, then
+// hands the verified Lead worktree to the existing delivery phase.
 func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) error {
 	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
@@ -54,69 +53,94 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	if err := e.setupWorktree(ctx, task, repo, ws); err != nil || task.State != store.Running {
 		return err
 	}
-	runs, err := e.Store.Runs(ctx, task.ID, false)
-	if err != nil {
-		return err
-	}
-	prior, resumes := leadHistory(runs, *task, repo.Roles.Lead.Backend)
-	record := store.Run{Role: roleLead, Label: "lead", Attempt: 1}
-	if prior != nil {
-		if repo.MaxLeadResumes > 0 && resumes >= repo.MaxLeadResumes {
-			budget.Trip(ctx, budget.ErrLeadResumes)
-			return budget.ErrLeadResumes
-		}
-		record.SessionID, record.ResumedFrom, record.Attempt = prior.SessionID, &prior.ID, prior.Attempt+1
-	} else if task.LeadSessionID != "" {
-		if err := e.update(ctx, task, func(t *store.Task) { t.LeadSessionID = "" }); err != nil {
-			return err
-		}
-	}
 	before, err := e.Worktrees.Head(ctx, ws)
 	if err != nil {
 		return err
 	}
-	var verdict leadResult
-	var head string
-	err = e.runAgent(ctx, task, record, AgentRequest{
-		Role: repo.Roles.Lead, WorkDir: ws.Dir,
-		SessionID: record.SessionID, Resume: prior != nil,
-		SessionDir: filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
-		Prompt:     leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport, prior != nil),
-	}, func(run store.Run) (map[string]string, func() error, error) {
-		if e.LeadEnvironment == nil {
-			return nil, nil, nil
-		}
-		return e.LeadEnvironment(ctx, *task, repo, ws, run)
-	}, func(result Result, run *store.Run) error {
-		var err error
-		verdict, err = parseLeadResult(result.Text)
-		if err != nil {
-			return err
-		}
-		if verdict.Status == "needs_input" {
-			run.Summary = safeAttentionReport(verdict.Question)
-			return nil
-		}
-		run.Summary = safeAttentionReport(verdict.Summary)
-		head, err = e.Worktrees.Commit(ctx, ws)
-		if err != nil {
-			return err
-		}
-		run.ChangedFiles, err = e.Worktrees.LeadChangedFiles(ctx, ws, before, head)
-		return err
+	ctrl := NewTaskController(ControllerConfig{
+		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
+		LogRoot:        e.LogRoot,
+		LeadSessionDir: filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
+		LeadPrompt:     leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport),
+		NeedsInput: func(tx *store.Tx, verdict leadResult) error {
+			return leadNeedsInput(tx, task.ID, verdict)
+		},
+		CreateWorker: func(ctx context.Context, id string) (Workspace, error) {
+			if w, ok := e.Worktrees.(*Worktrees); ok {
+				return w.CreateSubtask(ctx, ws, id)
+			}
+			return Workspace{}, errors.New("runner: worker worktree creation is unavailable")
+		},
+		RemoveWorker: func(ctx context.Context, actor store.Actor) error {
+			if w, ok := e.Worktrees.(*Worktrees); ok {
+				return w.RemoveActorWorktree(ctx, ws, actor)
+			}
+			return errors.New("runner: worker worktree removal is unavailable")
+		},
+		WorkerChanges: func(ctx context.Context, actor store.Actor, commit bool) ([]string, error) {
+			if w, ok := e.Worktrees.(*Worktrees); ok {
+				return w.FinalizeActorWorktree(ctx, ws, actor, commit)
+			}
+			return nil, errors.New("runner: worker worktree is unavailable")
+		},
 	})
+	var closeEndpoint func() error
+	if e.TaskEnvironment != nil {
+		env, cleanup, err := e.TaskEnvironment(ctx, *task, ws, ctrl)
+		if err != nil {
+			return err
+		}
+		ctrl.SetLeadEnv(env)
+		closeEndpoint = cleanup
+	}
+	outcome, err := ctrl.Run(ctx)
+	if closeEndpoint != nil {
+		err = errors.Join(err, closeEndpoint())
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	// NeedsInput and its reply are applied by the controller and HITL
+	// transaction respectively. Continue from the current durable revision.
+	current, readErr := e.Store.Task(cleanupCtx, task.ID)
+	if readErr == nil {
+		*task = current
+	}
+	if err != nil || readErr != nil {
+		return errors.Join(err, readErr)
+	}
+	if outcome.Cancelled {
+		if w, ok := e.Worktrees.(*Worktrees); ok {
+			return w.Cleanup(cleanupCtx, repo, task.IssueNumber)
+		}
+		return nil
+	}
+	if task.State != store.Running {
+		return nil
+	}
+	budget.Arm(ctx, taskBudgetRemaining(*task, repo.MaxTaskDurationMinutes, time.Now()))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	head, err := e.Worktrees.Commit(ctx, ws)
 	if err != nil {
 		return err
 	}
-	if verdict.Status == "needs_input" {
-		question := verdict.Question
-		for _, option := range verdict.Options {
-			question += "\n- " + option
+	changed, err := e.Worktrees.LeadChangedFiles(ctx, ws, before, head)
+	if err != nil {
+		return err
+	}
+	if err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		actor, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
+		if err != nil {
+			return err
 		}
-		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", safeAttentionReport(question), func(t *store.Task) {
-			t.ResumeState = store.Running
-			t.ReconcileAction = ""
-		})
+		actor.ChangedFiles = changed
+		if err := tx.SaveActor(&actor); err != nil {
+			return err
+		}
+		return tx.UpdateActorTurnFiles(task.ID, outcome.LeadTurnID, changed)
+	}); err != nil {
+		return err
 	}
 	if task.PRNumber > 0 && task.ReviewReport != "" {
 		if previous, err := review.Parse(task.ReviewReport); err == nil && previous.Baseline == head {
@@ -135,22 +159,23 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	return e.afterPush(ctx, task, repo, head)
 }
 
-func leadHistory(runs []store.Run, task store.Task, backend string) (prior *store.Run, resumes int) {
-	for i := range runs {
-		run := &runs[i]
-		if run.Role != roleLead || run.Label != "lead" || run.PromptPath == "" {
-			continue
-		}
-		if run.ResumedFrom != nil && !run.StartedAt.Before(task.BudgetStartedAt) {
-			resumes++
-		}
-		if run.Backend != backend {
-			prior = nil
-		} else if run.SessionID != "" {
-			prior = run
-		}
+func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
+	task, err := tx.Task(taskID)
+	if err != nil {
+		return err
 	}
-	return prior, resumes
+	if task.State != store.Running {
+		return store.ErrConflict
+	}
+	question := verdict.Question
+	for _, option := range verdict.Options {
+		question += "\n- " + option
+	}
+	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
+	if err := tx.SaveTask(&task); err != nil {
+		return err
+	}
+	return tx.NewAttention(task, "needs_input", safeAttentionReport(question))
 }
 
 func (w *Worktrees) LeadChangedFiles(ctx context.Context, ws Workspace, before, after string) ([]string, error) {
@@ -185,9 +210,9 @@ func parseLeadResult(text string) (leadResult, error) {
 		return leadResult{}, fmt.Errorf("lead result is not a single JSON object: %w", err)
 	}
 	switch res.Status {
-	case "ready":
+	case "done":
 		if strings.TrimSpace(res.Summary) == "" || strings.TrimSpace(res.Question) != "" {
-			return leadResult{}, errors.New("Lead status ready requires a summary and no open question")
+			return leadResult{}, errors.New("Lead status done requires a summary and no open question")
 		}
 	case "needs_input":
 		if strings.TrimSpace(res.Question) == "" {

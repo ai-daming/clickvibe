@@ -137,3 +137,60 @@ func TestTraceEventFailureKeepsFileOpen(t *testing.T) {
 		t.Fatalf("raw line should persist, got %d", len(page.Entries))
 	}
 }
+
+func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
+	ctx := t.Context()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+	actor := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "pi"}
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	var log *ActorLog
+	defer func() { _ = log.Close() }()
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(created *store.ActorTurn) error {
+			var err error
+			log, err = PrepareActorLog(root, task, actor, created, "fix the race")
+			return err
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Trace(ctx, db, Entry{Type: "tool", TokensIn: 10, Action: "check package"}); err != nil {
+		t.Fatal(err)
+	}
+	turn.Status, turn.Summary = store.TurnDone, "verified"
+	if err := log.Finish(turn, "session", nil); err != nil {
+		t.Fatal(err)
+	}
+	actor.SessionID = "session"
+	if err := db.Change(ctx, func(tx *store.Tx) error { return tx.FinishActorTurn(&turn, actor) }); err != nil {
+		t.Fatal(err)
+	}
+	run, err := db.Run(ctx, task.ID, turn.ID)
+	if err != nil || run.Status != "done" || run.TokensIn != 10 || run.ActorID != actor.ID {
+		t.Fatalf("projected run: %+v, %v", run, err)
+	}
+	page, err := Read(root, run, 0, 10)
+	if err != nil || len(page.Entries) != 2 {
+		t.Fatalf("raw log: %d entries, %v", len(page.Entries), err)
+	}
+	if prompt, err := Prompt(root, run); err != nil || string(prompt) != "fix the race" {
+		t.Fatalf("prompt log: %q, %v", prompt, err)
+	}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []string{}
+	for _, event := range events {
+		if event.RunID != nil && *event.RunID == turn.ID {
+			got = append(got, event.Type)
+		}
+	}
+	if len(got) != 3 || got[0] != "run.started" || got[1] != "run.progress" || got[2] != "run.finished" {
+		t.Fatalf("unexpected actor event order: %v", got)
+	}
+}

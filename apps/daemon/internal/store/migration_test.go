@@ -2,14 +2,50 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 )
 
+func TestActorMigrationRemovesRetiredRepoLimits(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	seedV1(t, path)
+	v2, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v2.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(migrationV2); err != nil {
+			return err
+		}
+		const previous = `{"max_worker_calls_per_task":15,"enabled":false,"max_lead_resumes":5,"max_workers_per_task":4}`
+		return tx.PutOverride("org/repo", "", Override{Payload: []byte(previous), ETag: `"previous"`})
+	}); err != nil {
+		_ = v2.Close()
+		t.Fatal(err)
+	}
+	if err := v2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	retained, err := db.Override(ctx, "org/repo")
+	const remaining = `{"enabled":false,"max_workers_per_task":4}`
+	etag := fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(remaining)))
+	if err != nil || string(retained.Payload) != remaining || retained.ETag != etag {
+		t.Fatalf("migrated override: %s (%s), %v", retained.Payload, retained.ETag, err)
+	}
+}
+
 // seedV1 creates a database file with the exact version-1 schema plus legacy
-// rows, bypassing migrate() via internal access, so Open has to migrate v1->v2.
+// rows, bypassing migrate() via internal access, so Open migrates the old database.
 func seedV1(t *testing.T, path string) {
 	t.Helper()
 	s, err := open(path, false)
@@ -56,8 +92,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
 	}
 
 	ctx := context.Background()
@@ -120,8 +156,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("fresh schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("fresh schema version = %d, want 3", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.

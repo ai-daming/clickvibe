@@ -75,7 +75,7 @@ func executionWorkerResult(run daemonclient.RunLifecycle) string {
 
 var (
 	gitActivity    = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
-	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(wait|status|logs)(?:[\s;&|'"]|$)`)
+	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
 	fileSearch     = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
 	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint)(?:[\s:;&|'"]|$)`)
 )
@@ -98,9 +98,15 @@ func executionActivity(progress daemonclient.Progress) string {
 		command := strings.ToLower(progress.Action)
 		if match := workerActivity.FindStringSubmatch(command); len(match) != 0 {
 			switch match[1] {
-			case "wait":
-				return "等待 Worker 汇报"
-			case "status":
+			case "spawn":
+				return "派发 Worker"
+			case "send":
+				return "向 Worker 发送指令"
+			case "abort":
+				return "中止 Worker 当前轮次"
+			case "close":
+				return "回收 Worker 工作区"
+			case "list", "status":
 				return "查询 Worker 状态"
 			case "logs":
 				return "检查 Worker 日志"

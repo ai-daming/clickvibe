@@ -1,0 +1,127 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+type ActorMessage struct {
+	ID          int64           `json:"id"`
+	TaskID      string          `json:"task_id"`
+	ToActorID   string          `json:"to_actor_id"`
+	FromActorID string          `json:"from_actor_id,omitempty"`
+	Kind        string          `json:"kind"`
+	Interrupt   bool            `json:"interrupt,omitempty"`
+	Payload     json.RawMessage `json:"payload"`
+	Status      string          `json:"status"`
+	CreatedAt   time.Time       `json:"created_at"`
+	DeliveredAt time.Time       `json:"delivered_at"`
+}
+
+const pendingActorMessages = `SELECT id,task_id,to_actor_id,from_actor_id,kind,interrupt,payload_json,status,
+	created_at,delivered_at FROM actor_mailbox
+	WHERE task_id=? AND to_actor_id=? AND status='pending' ORDER BY id`
+
+func (s *Store) PendingActorMessages(ctx context.Context, taskID, actorID string) ([]ActorMessage, error) {
+	var messages []ActorMessage
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		messages, err = tx.PendingActorMessages(taskID, actorID)
+		return err
+	})
+	return messages, err
+}
+
+func (tx *Tx) PendingActorMessages(taskID, actorID string) ([]ActorMessage, error) {
+	rows, err := tx.Query(pendingActorMessages, taskID, actorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	messages := make([]ActorMessage, 0)
+	for rows.Next() {
+		var message ActorMessage
+		var payload string
+		var createdAt, deliveredAt int64
+		if err := rows.Scan(&message.ID, &message.TaskID, &message.ToActorID, &message.FromActorID, &message.Kind,
+			&message.Interrupt, &payload, &message.Status, &createdAt, &deliveredAt); err != nil {
+			return nil, err
+		}
+		message.Payload = json.RawMessage(payload)
+		message.CreatedAt, message.DeliveredAt = fromNS(createdAt), fromNS(deliveredAt)
+		messages = append(messages, message)
+	}
+	return messages, rows.Err()
+}
+
+func (s *Store) EnqueueActorMessage(ctx context.Context, message ActorMessage) (ActorMessage, error) {
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		message, err = tx.EnqueueActorMessage(message)
+		return err
+	})
+	return message, err
+}
+
+func (tx *Tx) EnqueueActorMessage(message ActorMessage) (ActorMessage, error) {
+	if message.Kind == "" || !json.Valid(message.Payload) {
+		return ActorMessage{}, fmt.Errorf("actor message requires a kind and JSON payload")
+	}
+	to, err := tx.Actor(message.TaskID, message.ToActorID)
+	if err != nil {
+		return ActorMessage{}, err
+	}
+	if to.State == ActorClosed {
+		return ActorMessage{}, fmt.Errorf("%w: recipient is closed", ErrConflict)
+	}
+	if message.FromActorID != "" {
+		if _, err := tx.Actor(message.TaskID, message.FromActorID); err != nil {
+			return ActorMessage{}, err
+		}
+	}
+	message.CreatedAt = time.Now().UTC()
+	message.DeliveredAt = time.Time{}
+	message.Status = "pending"
+	result, err := tx.Exec(`INSERT INTO actor_mailbox(task_id,to_actor_id,from_actor_id,kind,interrupt,payload_json,created_at)
+		VALUES(?,?,?,?,?,?,?)`, message.TaskID, message.ToActorID, message.FromActorID,
+		message.Kind, message.Interrupt, string(message.Payload), ns(message.CreatedAt))
+	if err != nil {
+		return ActorMessage{}, err
+	}
+	message.ID, err = result.LastInsertId()
+	if err != nil {
+		return ActorMessage{}, err
+	}
+	tx.signalTask(message.TaskID)
+	return message, nil
+}
+
+func (s *Store) MarkActorMessagesDelivered(ctx context.Context, taskID, actorID string, ids []int64) error {
+	return s.Change(ctx, func(tx *Tx) error { return tx.MarkActorMessagesDelivered(taskID, actorID, ids) })
+}
+
+func (tx *Tx) MarkActorMessagesDelivered(taskID, actorID string, ids []int64) error {
+	now := ns(time.Now().UTC())
+	for _, id := range ids {
+		result, err := tx.Exec(`UPDATE actor_mailbox SET status='delivered',delivered_at=?
+			WHERE task_id=? AND to_actor_id=? AND id=? AND status='pending'`, now, taskID, actorID, id)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) DropActorMessages(ctx context.Context, taskID, actorID string) error {
+	return s.Change(ctx, func(tx *Tx) error { return tx.DropActorMessages(taskID, actorID) })
+}
+
+func (tx *Tx) DropActorMessages(taskID, actorID string) error {
+	_, err := tx.Exec("UPDATE actor_mailbox SET status='dropped' WHERE task_id=? AND to_actor_id=? AND status='pending'", taskID, actorID)
+	return err
+}

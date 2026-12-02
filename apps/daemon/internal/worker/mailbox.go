@@ -111,7 +111,7 @@ func postTo(ctx context.Context, dir, token string, req Request) (Response, erro
 		case <-ticker.C:
 		case <-health.C:
 			if _, err := os.Lstat(dir); err != nil {
-				return Response{}, errors.New("worker endpoint closed by Lead or daemon")
+				return Response{}, errors.New("worker task endpoint closed")
 			}
 			if info, err := root.Lstat(heartbeatName); err == nil && !info.ModTime().Equal(lastBeat) {
 				lastChange, lastBeat = time.Now(), info.ModTime()
@@ -140,8 +140,8 @@ func requestID(name string) (string, bool) {
 	return id, err == nil && parsed.String() == id
 }
 
-// A single lease scanner owns claims. Completed IDs stay seen until the Lead
-// exits, so recreating a request file cannot run that command a second time.
+// A single task scanner owns claims. Completed IDs stay seen until the task
+// endpoint closes, so a recreated request cannot run a command a second time.
 func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.Context, string, Request) (Response, error)) error {
 	root, err := openMailbox(dir)
 	if err != nil {
@@ -170,8 +170,7 @@ func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.
 			}
 		case <-ticker.C:
 			for claim, cancel := range active {
-				// Removing the claim cancels a wait without cancelling any
-				// worker that the Lead already dispatched.
+				// Removing the claim cancels the client request.
 				if _, err := root.Lstat(claim); errors.Is(err, os.ErrNotExist) {
 					cancel()
 					delete(active, claim)

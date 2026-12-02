@@ -1,0 +1,67 @@
+package runlog
+
+import (
+	"context"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+type ActorLog struct {
+	writer Writer
+	turn   store.ActorTurn
+}
+
+// PrepareActorLog is called once StartActorTurn assigns its public run ID.
+// The caller closes the returned log if the transaction rolls back.
+func PrepareActorLog(root string, task store.Task, actor store.Actor, turn *store.ActorTurn, prompt string) (*ActorLog, error) {
+	if root == "" {
+		return nil, nil
+	}
+	run := store.Run{
+		ID: turn.ID, TaskID: turn.TaskID, ActorID: actor.ID, Role: actor.Role, Label: actor.Label,
+		ParentRunID: turn.ParentRunID, StartedAt: turn.StartedAt,
+	}
+	scope, root, dir, err := openRunDir(root, task, run)
+	if err != nil {
+		return nil, err
+	}
+	defer scope.Close()
+	file, err := openRunFiles(scope, root, dir, &run, prompt)
+	if err != nil {
+		return nil, err
+	}
+	turn.LogPath, turn.PromptPath = run.LogPath, run.PromptPath
+	return &ActorLog{writer: Writer{Run: run, file: file}, turn: *turn}, nil
+}
+
+func (l *ActorLog) Trace(ctx context.Context, db *store.Store, entry Entry) error {
+	if l == nil {
+		return nil
+	}
+	return l.writer.trace(ctx, entry, func(action string, in, out int, payload any) error {
+		return db.RecordActorProgress(ctx, l.turn, action, in, out, payload)
+	})
+}
+
+func (l *ActorLog) Finish(turn store.ActorTurn, sessionID string, changedFiles []string) error {
+	if l == nil {
+		return nil
+	}
+	return l.writer.finishLog(store.Run{
+		Status: turn.Status, Summary: turn.Summary, SessionID: sessionID, ChangedFiles: changedFiles,
+		TokensIn: turn.TokensIn, TokensOut: turn.TokensOut,
+	})
+}
+
+func (l *ActorLog) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.writer.mu.Lock()
+	defer l.writer.mu.Unlock()
+	if l.writer.closed {
+		return nil
+	}
+	l.writer.closed = true
+	return l.writer.file.Close()
+}

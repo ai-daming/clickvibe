@@ -167,7 +167,7 @@ func serve(cfg config.Config, db *store.Store) error {
 	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment}
 	agent := &runner.CLI{ControlTokenEnv: cfg.ControlAPI.TokenEnv}
 	manager, err := worker.Listen(ctx, worker.Options{
-		Store: db, LogRoot: cfg.LogRoot, Agent: agent, Worktrees: worktrees, ResolveRepo: repos.Resolve,
+		Store: db, LogRoot: cfg.LogRoot,
 	})
 	if err != nil {
 		return fmt.Errorf("worker control: %w", err)
@@ -176,7 +176,10 @@ func serve(cfg config.Config, db *store.Store) error {
 	engine := &runner.Engine{
 		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
-		LeadEnvironment: manager.LeadEnvironment,
+		TaskEnvironment: manager.TaskEnvironment,
+		NewDriver: func(config.Role) (runner.SessionDriver, error) {
+			return runner.NewSessionDriver(cfg.ControlAPI.TokenEnv), nil
+		},
 	}
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve, APIEnabled: cfg.ControlAPI.Enabled,

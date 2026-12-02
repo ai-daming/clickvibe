@@ -8,8 +8,8 @@ import (
 func (s *Store) TerminalResources(ctx context.Context) ([]Task, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskFields+
 		` FROM tasks WHERE (state='cancelled' AND worktree_cleaned=0) OR
-		(state='merged' AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status IN ('starting','running'))
-		 AND (worktree_cleaned=0 OR EXISTS (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND log_path<>'')))
+		(state='merged' AND NOT EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND status IN ('starting','running'))
+		 AND (worktree_cleaned=0 OR EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND log_path<>'')))
 		ORDER BY updated_at`)
 	if err != nil {
 		return nil, err
@@ -24,26 +24,48 @@ func (s *Store) MarkTerminalResourcesCleaned(ctx context.Context, task Task) err
 		}
 		updated, err := tx.Exec(`UPDATE tasks SET worktree_cleaned=1 WHERE id=? AND state=? AND revision=?
 			AND (state<>'merged' OR NOT EXISTS
-			 (SELECT 1 FROM task_runs WHERE task_id=tasks.id AND status IN ('starting','running')))`,
+			 (SELECT 1 FROM run_history WHERE task_id=tasks.id AND status IN ('starting','running')))`,
 			task.ID, task.State, task.Revision)
 		if err != nil {
 			return err
 		}
-		if err := requireOne(updated); err != nil || task.State != Merged {
+		if err := requireOne(updated); err != nil {
 			return err
 		}
-		_, err = tx.Exec("UPDATE task_runs SET log_path='' WHERE task_id=?", task.ID)
+		actors, err := tx.Actors(task.ID)
+		if err != nil {
+			return err
+		}
+		for _, actor := range actors {
+			if actor.State == ActorClosed {
+				continue
+			}
+			actor.State = ActorClosed
+			if err := tx.SaveActor(&actor); err != nil {
+				return err
+			}
+			if err := tx.DropActorMessages(task.ID, actor.ID); err != nil {
+				return err
+			}
+		}
+		if task.State != Merged {
+			return nil
+		}
+		if _, err := tx.Exec("UPDATE task_runs SET log_path='' WHERE task_id=?", task.ID); err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE actor_turns SET log_path='' WHERE task_id=?", task.ID)
 		return err
 	})
 }
 
 func (s *Store) ExpiredLogFiles(ctx context.Context, before time.Time) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT CASE WHEN tasks.state='cancelled' THEN runs.log_path ELSE '' END,
-		runs.prompt_path FROM task_runs runs
+		runs.prompt_path FROM run_history runs
 		JOIN tasks ON tasks.id=runs.task_id
 		WHERE tasks.state IN ('merged','cancelled') AND runs.finished_at>0 AND runs.finished_at<?
 		AND ((tasks.state='cancelled' AND runs.log_path<>'') OR runs.prompt_path<>'') AND NOT EXISTS
-		(SELECT 1 FROM task_runs active WHERE active.task_id=tasks.id AND active.status IN ('starting','running'))`, ns(before))
+		(SELECT 1 FROM run_history active WHERE active.task_id=tasks.id AND active.status IN ('starting','running'))`, ns(before))
 	if err != nil {
 		return nil, err
 	}

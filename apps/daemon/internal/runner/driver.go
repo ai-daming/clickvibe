@@ -1,0 +1,660 @@
+package runner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+)
+
+type SendMode string
+
+const (
+	SendSteer     SendMode = "steer"
+	SendQueue     SendMode = "queue"
+	SendInterrupt SendMode = "interrupt"
+)
+
+const (
+	SessionProcessStarted = "process_started"
+	SessionTurnStarted    = "turn_started"
+	SessionActivity       = "activity"
+	SessionTurnFinished   = "turn_finished"
+	SessionExited         = "exited"
+
+	driverRequestTimeout = 15 * time.Second
+	driverCloseGrace     = time.Second
+)
+
+var (
+	ErrSteerUnsupported = errors.New("backend cannot steer an active turn")
+	ErrSessionIdle      = errors.New("session turn is no longer running")
+	errSessionClosed    = errors.New("agent session is closed")
+)
+
+type SessionConfig = AgentRequest
+
+type SessionEvent struct {
+	Kind      string
+	Text      string
+	SessionID string
+	Usage     Usage
+	Err       error
+	Aborted   bool
+	Trace     runlog.Entry
+}
+
+type SessionDriver interface {
+	Start(context.Context, SessionConfig) error
+	Send(context.Context, string, SendMode) error
+	Abort(context.Context) error
+	Close() error
+	Events() <-chan SessionEvent
+	SessionID() string
+	ProcessInfo() (int, string)
+}
+
+type driverTurn struct {
+	done         chan struct{}
+	started      bool
+	id           string
+	parse        parseState
+	chunks       strings.Builder
+	abortPending bool
+	followUp     []string
+}
+
+type driverProtocol interface {
+	init(context.Context, *stdioDriver) error
+	prompt(context.Context, *stdioDriver, *driverTurn, string) error
+	steer(context.Context, *stdioDriver, *driverTurn, string, SendMode) error
+	abort(context.Context, *stdioDriver, *driverTurn) error
+	// consume runs on the stdout reader while the current turn is locked.
+	consume(*stdioDriver, *driverTurn, driverFrame, json.RawMessage)
+}
+
+type stdioDriver struct {
+	cli          CLI
+	config       SessionConfig
+	proto        driverProtocol
+	cmd          *exec.Cmd
+	input        *os.File
+	output       *os.File
+	stderr       *os.File
+	pid          int
+	marker       string
+	opMu         sync.Mutex
+	lifecycleMu  sync.Mutex
+	writeMu      sync.Mutex
+	mu           sync.Mutex
+	turn         *driverTurn
+	session      string
+	waiting      map[string]chan driverFrame
+	startupError string
+	nextID       atomic.Uint64
+
+	done      chan struct{}
+	stop      chan struct{}
+	closeOnce sync.Once
+	events    chan SessionEvent
+	wake      chan struct{}
+	queueMu   sync.Mutex
+	queue     []SessionEvent
+	drained   bool
+}
+
+func NewSessionDriver(controlTokenEnv string) SessionDriver {
+	return &stdioDriver{
+		cli: CLI{ControlTokenEnv: controlTokenEnv}, waiting: make(map[string]chan driverFrame),
+		done: make(chan struct{}), stop: make(chan struct{}), events: make(chan SessionEvent),
+		wake: make(chan struct{}, 1),
+	}
+}
+
+func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	if d.cmd != nil {
+		return errors.New("agent session already started")
+	}
+	select {
+	case <-d.stop:
+		return errSessionClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	d.config = cfg
+	spec, protocol, err := sessionProtocol(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	d.proto = protocol
+	env, err := d.cli.childEnv(cfg)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(executable(cfg.Role.Backend), spec...)
+	cmd.Dir, cmd.Env = cfg.WorkDir, env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return d.launch(ctx, cmd)
+}
+
+func (d *stdioDriver) launch(ctx context.Context, cmd *exec.Cmd) error {
+	stdin, input, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	output, stdout, err := os.Pipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = input.Close()
+		return err
+	}
+	stderr, errorOutput, err := os.Pipe()
+	if err != nil {
+		for _, f := range []*os.File{stdin, input, output, stdout} {
+			_ = f.Close()
+		}
+		return err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, errorOutput
+	d.lifecycleMu.Lock()
+	select {
+	case <-d.stop:
+		for _, f := range []*os.File{stdin, stdout, errorOutput, input, output, stderr} {
+			_ = f.Close()
+		}
+		d.lifecycleMu.Unlock()
+		return errSessionClosed
+	default:
+	}
+	err = cmd.Start()
+	for _, f := range []*os.File{stdin, stdout, errorOutput} {
+		_ = f.Close()
+	}
+	if err != nil {
+		for _, f := range []*os.File{input, output, stderr} {
+			_ = f.Close()
+		}
+		d.lifecycleMu.Unlock()
+		return fmt.Errorf("start %s session: %w", d.config.Role.Backend, err)
+	}
+	d.cmd, d.input, d.output, d.stderr = cmd, input, output, stderr
+	d.pid = cmd.Process.Pid
+	identity, identityErr := processIdentity(ctx, d.pid)
+	if identityErr == nil && !identity.zombie {
+		d.marker = identity.marker
+	}
+	d.emit(SessionEvent{Kind: SessionProcessStarted})
+	go d.deliverEvents()
+	go d.readProcess()
+	d.lifecycleMu.Unlock()
+	if identityErr != nil {
+		_ = d.Close()
+		return fmt.Errorf("identify %s session: %w", d.config.Role.Backend, identityErr)
+	}
+	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
+	defer cancel()
+	if err := d.proto.init(ctx, d); err != nil {
+		_ = d.Close()
+		d.mu.Lock()
+		detail := d.startupError
+		d.mu.Unlock()
+		if detail != "" {
+			state := parseState{backend: d.config.Role.Backend}
+			return fmt.Errorf("initialize %s session: %w (%v)", d.config.Role.Backend, err, state.executionError(detail))
+		}
+		return fmt.Errorf("initialize %s session: %w", d.config.Role.Backend, err)
+	}
+	return nil
+}
+
+func (d *stdioDriver) ProcessInfo() (int, string) {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	return d.pid, d.marker
+}
+
+func (d *stdioDriver) SessionID() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.session
+}
+
+func (d *stdioDriver) setSession(id string) error {
+	if id == "" {
+		return errors.New("backend omitted the session identity")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.session != "" && d.session != id || d.config.SessionID != "" && d.config.SessionID != id {
+		return errors.New("backend switched the session identity")
+	}
+	d.session = id
+	return nil
+}
+
+func (d *stdioDriver) Events() <-chan SessionEvent { return d.events }
+
+func (d *stdioDriver) emit(ev SessionEvent) {
+	d.queueMu.Lock()
+	d.queue = append(d.queue, ev)
+	d.queueMu.Unlock()
+	d.notifyRelay()
+}
+
+func (d *stdioDriver) notifyRelay() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *stdioDriver) deliverEvents() {
+	defer close(d.events)
+	defer func() {
+		d.queueMu.Lock()
+		d.queue = nil
+		d.queueMu.Unlock()
+	}()
+	for {
+		d.queueMu.Lock()
+		if len(d.queue) == 0 {
+			drained := d.drained
+			d.queueMu.Unlock()
+			if drained {
+				return
+			}
+			select {
+			case <-d.wake:
+			case <-d.stop:
+				return
+			}
+			continue
+		}
+		ev := d.queue[0]
+		d.queue[0] = SessionEvent{}
+		d.queue = d.queue[1:]
+		d.queueMu.Unlock()
+		select {
+		case d.events <- ev:
+		case <-d.stop:
+			return
+		}
+	}
+}
+
+func (d *stdioDriver) Send(ctx context.Context, content string, mode SendMode) error {
+	return d.send(ctx, content, mode, false)
+}
+
+// SendRunning preserves the mailbox's ownership of a delivery if the turn
+// finishes while the controller is trying to steer it.
+func (d *stdioDriver) SendRunning(ctx context.Context, content string, mode SendMode) error {
+	return d.send(ctx, content, mode, true)
+}
+
+func (d *stdioDriver) send(ctx context.Context, content string, mode SendMode, runningOnly bool) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	if mode != SendSteer && mode != SendQueue && mode != SendInterrupt {
+		return fmt.Errorf("unsupported session send mode %q", mode)
+	}
+	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
+	defer cancel()
+	if err := d.ready(ctx); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	turn := d.turn
+	d.mu.Unlock()
+	if turn != nil {
+		if mode == SendInterrupt {
+			if err := d.abort(ctx, turn); err != nil {
+				return err
+			}
+		} else {
+			err := d.proto.steer(ctx, d, turn, content, mode)
+			if mode == SendQueue && errors.Is(err, ErrSteerUnsupported) {
+				if d.queueAfter(turn, content) {
+					return nil
+				}
+				err = ErrSessionIdle
+			}
+			if !errors.Is(err, ErrSessionIdle) || runningOnly {
+				return err
+			}
+			if err := d.waitTurn(ctx, turn); err != nil {
+				return err
+			}
+		}
+	} else if runningOnly {
+		return ErrSessionIdle
+	}
+	return d.prompt(ctx, content)
+}
+
+func (d *stdioDriver) queueAfter(turn *driverTurn, content string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.turn != turn {
+		return false
+	}
+	turn.followUp = append(turn.followUp, content)
+	return true
+}
+
+func (d *stdioDriver) sendFollowUp(content []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), driverRequestTimeout)
+	defer cancel()
+	for _, message := range content {
+		if err := d.Send(ctx, message, SendQueue); err != nil {
+			return
+		}
+	}
+}
+
+func (d *stdioDriver) ready(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-d.stop:
+		return errSessionClosed
+	case <-d.done:
+		return errSessionClosed
+	default:
+		if d.cmd == nil {
+			return errors.New("agent session has not started")
+		}
+		return nil
+	}
+}
+
+func (d *stdioDriver) prompt(ctx context.Context, content string) error {
+	turn := &driverTurn{done: make(chan struct{}), parse: parseState{
+		backend: d.config.Role.Backend, workDir: d.config.WorkDir,
+	}}
+	d.mu.Lock()
+	d.turn = turn
+	d.mu.Unlock()
+	if err := d.proto.prompt(ctx, d, turn, content); err != nil {
+		d.mu.Lock()
+		if d.turn == turn {
+			d.turn = nil
+			close(turn.done)
+		}
+		d.mu.Unlock()
+		return err
+	}
+	d.mu.Lock()
+	if d.turn == turn {
+		d.markStarted(turn)
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *stdioDriver) Abort(ctx context.Context) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
+	defer cancel()
+	if err := d.ready(ctx); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	turn := d.turn
+	d.mu.Unlock()
+	if turn == nil {
+		return nil
+	}
+	return d.abort(ctx, turn)
+}
+
+func (d *stdioDriver) abort(ctx context.Context, turn *driverTurn) error {
+	d.mu.Lock()
+	if d.turn != turn {
+		d.mu.Unlock()
+		return nil
+	}
+	turn.abortPending = true
+	turn.followUp = nil
+	d.mu.Unlock()
+	err := d.proto.abort(ctx, d, turn)
+	if err != nil && !errors.Is(err, ErrSessionIdle) {
+		d.mu.Lock()
+		turn.abortPending = false
+		d.mu.Unlock()
+		return err
+	}
+	return d.waitTurn(ctx, turn)
+}
+
+func (d *stdioDriver) waitTurn(ctx context.Context, turn *driverTurn) error {
+	select {
+	case <-turn.done:
+		return nil
+	case <-d.done:
+		return errSessionClosed
+	case <-d.stop:
+		return errSessionClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// markStarted and finish run while d.mu is held. The event is visible before
+// the operation waiting for completion is allowed to start another turn.
+func (d *stdioDriver) markStarted(turn *driverTurn) {
+	if !turn.started {
+		turn.started = true
+		d.emit(SessionEvent{Kind: SessionTurnStarted, SessionID: d.session})
+	}
+}
+
+func (d *stdioDriver) finish(turn *driverTurn, aborted bool, err error) {
+	if d.turn != turn {
+		return
+	}
+	d.markStarted(turn)
+	d.emit(SessionEvent{
+		Kind: SessionTurnFinished, Text: turn.parse.text, Usage: turn.parse.usage,
+		SessionID: d.session, Err: err, Aborted: aborted,
+	})
+	d.turn = nil
+	close(turn.done)
+	if len(turn.followUp) != 0 && !aborted && err == nil {
+		go d.sendFollowUp(turn.followUp)
+	}
+}
+
+func (d *stdioDriver) Close() error {
+	d.closeOnce.Do(func() {
+		d.lifecycleMu.Lock()
+		close(d.stop)
+		if d.cmd == nil {
+			close(d.events)
+			d.lifecycleMu.Unlock()
+			return
+		}
+		d.lifecycleMu.Unlock()
+		_ = d.input.Close()
+		select {
+		case <-d.done:
+			return
+		default:
+		}
+		_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+		timer := time.NewTimer(driverCloseGrace)
+		defer timer.Stop()
+		select {
+		case <-d.done:
+		case <-timer.C:
+			_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+			_ = d.output.Close()
+			_ = d.stderr.Close()
+			<-d.done
+		}
+	})
+	return nil
+}
+
+func (d *stdioDriver) readProcess() {
+	outputDone := make(chan error, 2)
+	go func() { outputDone <- d.scan(d.output, d.onLine) }()
+	go func() { outputDone <- d.scan(d.stderr, d.onStderr) }()
+	wait := make(chan error, 1)
+	go func() { wait <- d.cmd.Wait() }()
+	var readErr, exitErr error
+	for remaining := 2; remaining > 0; {
+		select {
+		case err := <-outputDone:
+			remaining--
+			if err != nil && readErr == nil {
+				readErr = err
+				_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+			}
+		case exitErr = <-wait:
+			wait = nil
+			// A tool that outlives the agent can still own an inherited pipe.
+			_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+			_ = d.output.SetReadDeadline(time.Now().Add(driverCloseGrace))
+			_ = d.stderr.SetReadDeadline(time.Now().Add(driverCloseGrace))
+		}
+	}
+	if wait != nil {
+		exitErr = <-wait
+	}
+	_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+	for _, file := range []*os.File{d.input, d.output, d.stderr} {
+		_ = file.Close()
+	}
+	reason := readErr
+	if reason == nil {
+		reason = exitErr
+	}
+	if reason == nil {
+		reason = errors.New("agent process exited")
+	}
+	d.mu.Lock()
+	if d.turn != nil {
+		d.finish(d.turn, false, fmt.Errorf("%s session: %w", d.config.Role.Backend, reason))
+	}
+	d.mu.Unlock()
+	d.emit(SessionEvent{Kind: SessionExited, SessionID: d.SessionID(), Err: reason})
+	d.queueMu.Lock()
+	d.drained = true
+	d.queueMu.Unlock()
+	d.notifyRelay()
+	close(d.done)
+}
+
+func (d *stdioDriver) scan(file *os.File, consume func([]byte)) error {
+	scan := bufio.NewScanner(file)
+	scan.Buffer(make([]byte, 4096), maxLineBytes)
+	for scan.Scan() {
+		consume(scan.Bytes())
+	}
+	if err := scan.Err(); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, os.ErrDeadlineExceeded) {
+		return fmt.Errorf("read agent stream: %w", err)
+	}
+	return nil
+}
+
+func (d *stdioDriver) onStderr(line []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.turn != nil {
+		d.emit(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
+			TS: time.Now(), Type: "stderr", Detail: string(line),
+		}})
+	} else if d.session == "" {
+		d.startupError = string(line)
+	}
+}
+
+func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
+	driver := NewSessionDriver(cli.ControlTokenEnv)
+	defer driver.Close()
+	if err := driver.Start(ctx, req); err != nil {
+		return Result{}, err
+	}
+	if hooks.Started != nil {
+		pid, marker := driver.ProcessInfo()
+		if err := hooks.Started(pid, marker); err != nil {
+			return Result{}, err
+		}
+	}
+	if hooks.Session != nil && driver.SessionID() != "" {
+		if err := hooks.Session(driver.SessionID()); err != nil {
+			return Result{}, err
+		}
+	}
+	if err := driver.Send(ctx, req.Prompt, SendSteer); err != nil {
+		return Result{}, err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		case event, ok := <-driver.Events():
+			if !ok {
+				return Result{}, io.ErrUnexpectedEOF
+			}
+			switch event.Kind {
+			case SessionActivity:
+				if hooks.Trace != nil {
+					if err := hooks.Trace(event.Trace); err != nil {
+						return Result{}, err
+					}
+				}
+				if hooks.Progress != nil {
+					p, err := json.Marshal(map[string]string{"type": event.Trace.Type})
+					if err != nil {
+						return Result{}, err
+					}
+					if err := hooks.Progress(p); err != nil {
+						return Result{}, err
+					}
+				}
+			case SessionTurnFinished:
+				res := Result{Text: event.Text, SessionID: event.SessionID, Usage: event.Usage}
+				if event.Err != nil {
+					return res, event.Err
+				}
+				if event.Aborted {
+					return res, errors.New("agent turn aborted")
+				}
+				if strings.TrimSpace(res.Text) == "" {
+					return res, errors.New("agent did not return a final result")
+				}
+				if hooks.Trace != nil {
+					if err := hooks.Trace(runlog.Entry{
+						TS: time.Now(), Type: "result",
+						Detail:   map[string]string{"text": res.Text, "session_id": res.SessionID},
+						TokensIn: res.Usage.In, TokensOut: res.Usage.Out,
+					}); err != nil {
+						return res, err
+					}
+				}
+				return res, nil
+			case SessionExited:
+				return Result{}, event.Err
+			}
+		}
+	}
+}

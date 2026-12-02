@@ -13,11 +13,14 @@ import (
 )
 
 func startTaskBudget(ctx context.Context, task store.Task, minutes int) (context.Context, func()) {
+	return budget.Start(ctx, taskBudgetRemaining(task, minutes, time.Now()))
+}
+
+func taskBudgetRemaining(task store.Task, minutes int, now time.Time) time.Duration {
 	if minutes <= 0 {
 		minutes = 45
 	}
-	remaining := time.Duration(minutes)*time.Minute - task.ActiveTime(time.Now())
-	return budget.Start(ctx, remaining)
+	return time.Duration(minutes)*time.Minute - task.ActiveTime(now)
 }
 
 func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {

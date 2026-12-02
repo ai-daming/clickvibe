@@ -35,53 +35,16 @@ type Writer struct {
 }
 
 func Open(ctx context.Context, db *store.Store, root string, task store.Task, run store.Run, prompt string) (*Writer, error) {
-	if root == "" || task.ID == "" || run.TaskID != task.ID || task.IssueNumber <= 0 {
-		return nil, errors.New("runlog: missing run, log directory, or task identity")
-	}
-	switch run.Role {
-	case "lead", "worker", "reviewer", "merge":
-	default:
-		return nil, fmt.Errorf("runlog: invalid role %q", run.Role)
-	}
-	dir, err := issueLogDir(task)
-	if err != nil {
-		return nil, err
-	}
-	root, err = filepath.Abs(root)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return nil, err
-	}
-	scope, err := os.OpenRoot(root)
+	scope, localRoot, dir, err := openRunDir(root, task, run)
 	if err != nil {
 		return nil, err
 	}
 	defer scope.Close()
-	if err := scope.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
 	var file *os.File
-	var logName, promptName string
 	created, err := db.StartLoggedRun(ctx, run, func(r *store.Run) error {
-		logName = filepath.Join(dir, rawLogName(*r))
-		promptName = filepath.Join(dir, fmt.Sprintf("run-%d-prompt.md", r.ID))
-		// The ID was allocated in the current transaction. A matching file can
-		// remain only from a run that crashed before this transaction committed.
 		var err error
-		file, err = scope.OpenFile(logName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-		if err != nil {
-			return err
-		}
-		r.LogPath = filepath.Join(root, logName)
-		if prompt != "" {
-			if err := scope.WriteFile(promptName, []byte(prompt), 0600); err != nil {
-				return err
-			}
-			r.PromptPath = filepath.Join(root, promptName)
-		}
-		return nil
+		file, err = openRunFiles(scope, localRoot, dir, r, prompt)
+		return err
 	})
 	if err != nil {
 		// Do not remove locators on transaction failure: a later rolled-back
@@ -92,6 +55,57 @@ func Open(ctx context.Context, db *store.Store, root string, task store.Task, ru
 		return nil, err
 	}
 	return &Writer{db: db, Run: created, file: file}, nil
+}
+
+func openRunDir(root string, task store.Task, run store.Run) (*os.Root, string, string, error) {
+	if root == "" || task.ID == "" || run.TaskID != task.ID || task.IssueNumber <= 0 {
+		return nil, "", "", errors.New("runlog: missing run, log directory, or task identity")
+	}
+	switch run.Role {
+	case "lead", "worker", "reviewer", "merge":
+	default:
+		return nil, "", "", fmt.Errorf("runlog: invalid role %q", run.Role)
+	}
+	dir, err := issueLogDir(task)
+	if err != nil {
+		return nil, "", "", err
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return nil, "", "", err
+	}
+	scope, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if err := scope.MkdirAll(dir, 0700); err != nil {
+		_ = scope.Close()
+		return nil, "", "", err
+	}
+	return scope, root, dir, nil
+}
+
+func openRunFiles(scope *os.Root, root, dir string, run *store.Run, prompt string) (*os.File, error) {
+	logName := filepath.Join(dir, rawLogName(*run))
+	// A matching file may remain from an earlier transaction that allocated
+	// this ID and rolled back before completing file preparation.
+	file, err := scope.OpenFile(logName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	run.LogPath = filepath.Join(root, logName)
+	if prompt != "" {
+		promptName := filepath.Join(dir, fmt.Sprintf("run-%d-prompt.md", run.ID))
+		if err := scope.WriteFile(promptName, []byte(prompt), 0600); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		run.PromptPath = filepath.Join(root, promptName)
+	}
+	return file, nil
 }
 
 var repoToken = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
@@ -109,6 +123,12 @@ func rawLogName(run store.Run) string {
 }
 
 func (w *Writer) Trace(ctx context.Context, entry Entry) error {
+	return w.trace(ctx, entry, func(action string, in, out int, payload any) error {
+		return w.db.RecordRunProgress(ctx, w.Run, action, in, out, payload)
+	})
+}
+
+func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, int, int, any) error) error {
 	entry = normalize(entry)
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -145,7 +165,7 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
 	}
-	if err := w.db.RecordRunProgress(ctx, w.Run, action, entry.TokensIn, entry.TokensOut, payload); err != nil {
+	if err := progress(action, entry.TokensIn, entry.TokensOut, payload); err != nil {
 		return err
 	}
 	w.lastProgress = entry.TS
@@ -153,21 +173,30 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 }
 
 func (w *Writer) Finish(ctx context.Context, updated store.Run) error {
+	updated.ID, updated.TaskID = w.Run.ID, w.Run.TaskID
+	logErr := w.finishLog(updated)
+	if errors.Is(logErr, errClosed) {
+		return logErr
+	}
+	return errors.Join(logErr, w.db.FinishRun(ctx, updated))
+}
+
+var errClosed = errors.New("runlog: writer closed")
+
+func (w *Writer) finishLog(updated store.Run) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
-		return errors.New("runlog: writer closed")
+		return errClosed
 	}
 	w.closed = true
-	updated.ID, updated.TaskID = w.Run.ID, w.Run.TaskID
 	detail := map[string]any{
 		"status": updated.Status, "summary": updated.Summary,
 		"changed_files": updated.ChangedFiles, "session_id": updated.SessionID,
 	}
 	resultErr := w.write(normalize(Entry{Type: "result", Detail: detail, TokensIn: updated.TokensIn, TokensOut: updated.TokensOut}))
 	fileErr := errors.Join(w.file.Sync(), w.file.Close())
-	runErr := w.db.FinishRun(ctx, updated)
-	return errors.Join(resultErr, fileErr, runErr)
+	return errors.Join(resultErr, fileErr)
 }
 
 func (w *Writer) write(entry Entry) error {

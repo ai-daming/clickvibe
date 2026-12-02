@@ -56,6 +56,7 @@ func New(opts Options) http.Handler {
 	mux.HandleFunc("POST /api/v1/discovery/scan", s.auth(s.handleDiscoveryScan))
 	mux.HandleFunc("GET /api/v1/tasks", s.auth(s.handleListTasks))
 	mux.HandleFunc("GET /api/v1/tasks/{id}", s.auth(s.handleGetTask))
+	mux.HandleFunc("GET /api/v1/tasks/{id}/runs", s.auth(s.handleGetTaskRuns))
 	mux.HandleFunc("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.auth(s.handleRunLogs))
 	mux.HandleFunc("POST /api/v1/tasks/{id}/reply", s.auth(s.taskAction("reply")))
 	mux.HandleFunc("POST /api/v1/tasks/{id}/steer", s.auth(s.taskAction("steer")))

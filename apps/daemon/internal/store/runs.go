@@ -11,6 +11,8 @@ import (
 type Run struct {
 	ID               int64      `json:"id"`
 	TaskID           string     `json:"task_id"`
+	ActorID          string     `json:"actor_id,omitempty"`
+	TriggerKind      string     `json:"trigger_kind,omitempty"`
 	Stage            string     `json:"stage,omitempty"`
 	Role             string     `json:"role,omitempty"`
 	ParentRunID      *int64     `json:"parent_run_id,omitempty"`
@@ -48,16 +50,8 @@ func (s *Store) StartRun(ctx context.Context, run Run) (Run, error) {
 // index and starting event together. prepare must not start a nested transaction.
 func (s *Store) StartLoggedRun(ctx context.Context, run Run, prepare func(*Run) error) (Run, error) {
 	err := s.Change(ctx, func(tx *Tx) error {
-		for _, relatedID := range []*int64{run.ParentRunID, run.ResumedFrom} {
-			if relatedID != nil {
-				var owner string
-				if err := tx.QueryRow("SELECT task_id FROM task_runs WHERE id=?", *relatedID).Scan(&owner); err != nil {
-					return ifMissing(err)
-				}
-				if owner != run.TaskID {
-					return ErrConflict
-				}
-			}
+		if err := tx.checkRunLinks(run.TaskID, run.ParentRunID, run.ResumedFrom); err != nil {
+			return err
 		}
 		run.Status, run.StartedAt = "starting", time.Now().UTC()
 		run.Attempt = max(run.Attempt, 1)
@@ -75,16 +69,16 @@ func (s *Store) StartLoggedRun(ctx context.Context, run Run, prepare func(*Run) 
 		if err != nil {
 			return err
 		}
-		result, err := tx.Exec(`INSERT INTO task_runs(task_id,stage,role,wave_index,subtask_id,session_id,
-			backend,model,status,started_at,parent_run_id,resumed_from,label,target_files_json,
-			changed_files_json,attempt,workspace_id,workspace_base_sha) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			run.TaskID, run.Stage, run.Role, run.WaveIndex, run.SubtaskID, run.SessionID, run.Backend,
-			run.Model, run.Status, ns(run.StartedAt), run.ParentRunID, run.ResumedFrom, run.Label,
-			targetFiles, changedFiles, run.Attempt, run.WorkspaceID, run.WorkspaceBaseSHA)
+		run.ID, err = tx.nextRunID()
 		if err != nil {
 			return err
 		}
-		run.ID, err = result.LastInsertId()
+		_, err = tx.Exec(`INSERT INTO task_runs(id,task_id,stage,role,wave_index,subtask_id,session_id,
+			backend,model,status,started_at,parent_run_id,resumed_from,label,target_files_json,
+			changed_files_json,attempt,workspace_id,workspace_base_sha) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			run.ID, run.TaskID, run.Stage, run.Role, run.WaveIndex, run.SubtaskID, run.SessionID, run.Backend,
+			run.Model, run.Status, ns(run.StartedAt), run.ParentRunID, run.ResumedFrom, run.Label,
+			targetFiles, changedFiles, run.Attempt, run.WorkspaceID, run.WorkspaceBaseSHA)
 		if err != nil || prepare == nil {
 			return err
 		}
@@ -104,6 +98,30 @@ func (s *Store) StartLoggedRun(ctx context.Context, run Run, prepare func(*Run) 
 		return nil
 	})
 	return run, err
+}
+
+// Actor turns and earlier runs share the public run ID namespace.
+func (tx *Tx) nextRunID() (int64, error) {
+	var id int64
+	err := tx.QueryRow(`SELECT 1+MAX(COALESCE((SELECT MAX(id) FROM task_runs),0),
+		COALESCE((SELECT seq FROM sqlite_sequence WHERE name='actor_turns'),0))`).Scan(&id)
+	return id, err
+}
+
+func (tx *Tx) checkRunLinks(taskID string, ids ...*int64) error {
+	for _, id := range ids {
+		if id == nil {
+			continue
+		}
+		var owner string
+		if err := tx.QueryRow("SELECT task_id FROM run_history WHERE id=?", *id).Scan(&owner); err != nil {
+			return ifMissing(err)
+		}
+		if owner != taskID {
+			return ErrConflict
+		}
+	}
+	return nil
 }
 
 func (s *Store) SetProcess(ctx context.Context, id int64, pid int, started string) error {
@@ -193,20 +211,31 @@ func (tx *Tx) emitRun(event string, run Run) error {
 }
 
 func (s *Store) Run(ctx context.Context, taskID string, runID int64) (Run, error) {
-	return readRun(s.db.QueryRowContext(ctx, "SELECT "+runFields+" FROM task_runs WHERE id=? AND task_id=?", runID, taskID))
+	return readRun(s.db.QueryRowContext(ctx, "SELECT "+runFields+" FROM run_history WHERE id=? AND task_id=?", runID, taskID))
 }
 
 func (tx *Tx) run(taskID string, runID int64) (Run, error) {
-	return readRun(tx.QueryRow("SELECT "+runFields+" FROM task_runs WHERE id=? AND task_id=?", runID, taskID))
+	return readRun(tx.QueryRow("SELECT "+runFields+" FROM run_history WHERE id=? AND task_id=?", runID, taskID))
 }
 
 const runFields = `id,task_id,stage,role,parent_run_id,label,prompt_path,target_files_json,
 	changed_files_json,attempt,log_path,resumed_from,wave_index,subtask_id,session_id,backend,model,pid,
 	process_start_time,status,tokens_in,tokens_out,duration_ms,result_summary,started_at,finished_at,
-	workspace_id,workspace_base_sha,last_action`
+	workspace_id,workspace_base_sha,last_action,actor_id,trigger_kind`
 
 func (s *Store) Runs(ctx context.Context, taskID string, activeOnly bool) ([]Run, error) {
-	query := "SELECT " + runFields + " FROM task_runs WHERE 1=1"
+	return s.runs(ctx, taskID, activeOnly, false)
+}
+
+func (s *Store) LegacyRuns(ctx context.Context, taskID string, activeOnly bool) ([]Run, error) {
+	return s.runs(ctx, taskID, activeOnly, true)
+}
+
+func (s *Store) runs(ctx context.Context, taskID string, activeOnly, legacyOnly bool) ([]Run, error) {
+	query := "SELECT " + runFields + " FROM run_history WHERE 1=1"
+	if legacyOnly {
+		query += " AND actor_id=''"
+	}
 	var args []any
 	if taskID != "" {
 		query += " AND task_id=?"
@@ -223,8 +252,19 @@ func (s *Store) Runs(ctx context.Context, taskID string, activeOnly bool) ([]Run
 }
 
 func (tx *Tx) ActiveRuns(taskID string) ([]Run, error) {
-	rows, err := tx.Query("SELECT "+runFields+
-		" FROM task_runs WHERE task_id=? AND status IN ('starting','running') ORDER BY id", taskID)
+	return tx.activeRuns(taskID, false)
+}
+
+func (tx *Tx) LegacyActiveRuns(taskID string) ([]Run, error) {
+	return tx.activeRuns(taskID, true)
+}
+
+func (tx *Tx) activeRuns(taskID string, legacyOnly bool) ([]Run, error) {
+	query := "SELECT " + runFields + " FROM run_history WHERE task_id=? AND status IN ('starting','running')"
+	if legacyOnly {
+		query += " AND actor_id=''"
+	}
+	rows, err := tx.Query(query+" ORDER BY id", taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +293,8 @@ func readRun(row rowScanner) (Run, error) {
 		&run.PromptPath, &targetFiles, &changedFiles, &run.Attempt, &run.LogPath, &resumed,
 		&run.WaveIndex, &run.SubtaskID, &run.SessionID, &run.Backend, &run.Model, &run.PID,
 		&run.ProcessStartTime, &run.Status, &run.TokensIn, &run.TokensOut, &run.DurationMS,
-		&run.Summary, &started, &finished, &run.WorkspaceID, &run.WorkspaceBaseSHA, &run.LastAction)
+		&run.Summary, &started, &finished, &run.WorkspaceID, &run.WorkspaceBaseSHA,
+		&run.LastAction, &run.ActorID, &run.TriggerKind)
 	if err != nil {
 		return Run{}, ifMissing(err)
 	}

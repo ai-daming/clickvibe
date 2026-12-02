@@ -92,8 +92,9 @@ apps/daemon/
     "max_workers_per_task": 3,
     "max_review_rounds": 3,
     "max_task_duration_minutes": 45,
-    "max_worker_calls_per_task": 15,
-    "max_lead_resumes": 5,
+    "max_task_turns": 60,
+    "worker_idle_timeout_minutes": 10,
+    "worker_turn_timeout_minutes": 20,
     "worktree_setup_cmd": "",
     "admission": {
       "mode": "all_open",
@@ -209,54 +210,23 @@ stateDiagram-v2
 |---|---|---|
 | **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后全权负责：① 判断是否有硬歧义（默认偏向直接做，仅真卡住时输出结构化提问）；② 读关键上下文、定接口方案；③ **大段编码、写单测、改错全部通过 `cv-worker` 派给便宜 Worker 并行干**（极小几行改动才亲自改）；④ 检查 `git diff`、跑通测试、提交推分支/提 PR 后退场。 |
 | **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
-| **`reviewer`**（独立门禁） | 强模型（全新上下文） | Lead 退场后由 Daemon 独立拉起，加载 `skills/clickvibe-pr-analyze/` 逐行审查最终 Diff；通过则锁定 `reviewed_sha`，打回则由 Daemon `resume` Lead（Lead 再调 `cv-worker resume` 让便宜 Worker 修复）。 |
+| **`reviewer`**（独立门禁） | 强模型（全新上下文） | Lead 退场后由 Daemon 独立拉起，加载 `skills/clickvibe-pr-analyze/` 逐行审查最终 Diff；通过则锁定 `reviewed_sha`，打回后由 Daemon 在原 Lead 会话中开启返工轮次。 |
 
-### 6.2 `cv-worker` 命令规范（Lead 的动态调度武器）
+### 6.2 Worker 调度与执行
 
-Daemon 拉起 Lead 时注入环境变量：`CLICKVIBE_TASK_ID`、`CLICKVIBE_PARENT_RUN_ID`、`CLICKVIBE_DB_PATH`（或本地控制端点）、`CLICKVIBE_WORKTREE`、`CLICKVIBE_REPO`。Lead 在终端内自由调用以下 6 个子命令：
-
-| 命令 | 行为 |
-|---|---|
-| `cv-worker run --label "..." --task-file <path> [--files "a.go,b.go"]` | 同步运行单个便宜 Worker，受单任务并发上限 `max_workers_per_task` 约束，结束向 stdout 返回精简 JSON 摘要。 |
-| `cv-worker start --label "..." --task-file <path> [--files "..."]` | **异步拉起**便宜 Worker，立即返回 `run_id`、`session_id`、`log_path`，支持 Lead 并行派发多个互不冲突文件的 Worker。 |
-| `cv-worker wait <run_id...>` | 阻塞等待指定的一个或多个异步 Worker 完成，并输出精简 JSON 结果汇总。 |
-| `cv-worker status <run_id>` | 非阻塞查询运行中 Worker 的当前状态、最近动作、已耗时与 Token 消耗。 |
-| `cv-worker logs <run_id> [--tail N] [--type tool_error,verification,result]` | 按执行编号查询，优先显示实际错误、工具失败、验证结论和结束摘要，默认跳过推理增量。命令输出最多 8 KiB，并提示省略。 |
-| `cv-worker logs <run_id> --raw [--offset BYTES]` | 按字节偏移读取一段原始 NDJSON。按输出提示里的下一个偏移继续读取。 |
-| `cv-worker resume --session <id> --prompt "..."` | 对原 Worker 会话定向打回返工，保留其上下文秒级修复。 |
-| `cv-worker stop <run_id>` | 发现 Worker 死循环或改偏时立即终止进程组止损。 |
-
-### 6.3 精简回报契约（保护强模型上下文窗口）
-
-`cv-worker run` / `wait` / `resume` 仅输出精简 JSON，避免把长日志灌进强模型浪费额度：
-
-```json
-{
-  "run_id": 108,
-  "session_id": "t42-w2",
-  "status": "failed",
-  "changed_files": ["internal/scheduler/dispatch.go"],
-  "summary": "go test ./internal/scheduler failed: TestRoundRobin race detected",
-  "tokens_in": 18200,
-  "tokens_out": 2400,
-  "duration_ms": 38400,
-  "log_path": "/var/lib/clickvibe/logs/ai-daming__clickvibe/issue-42/run-108-worker.ndjson"
-}
-```
-
-- **顺风时**：Lead 只看精简 JSON + `git diff`，不消耗多余 Token；
-- **逆风时**：Lead 先调用 `cv-worker logs <run_id>` 查询证据，再决定 `resume` / `stop` / 重新拆活。要看原始细节时使用 `--raw --offset` 分段读取。
+[Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
 
 ### 6.4 Steering、返工闭环与合并守卫
-- **Steering**：`POST /api/v1/tasks/{id}/steer` 落库后，在下次 Lead 轮次 / Resume 或新派 `cv-worker` 时自动注入约束提示词，不暴力中断当前在途进程。
+- **Steering**：`POST /api/v1/tasks/{id}/steer` 落入 Lead Mailbox。空闲时启动轮次，运行中尝试实时投递；后端无法实时接收时保留到下一轮。
 - **`ready_to_merge` 人工返工**：在 `manual` 模式下等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
 - **合并守卫**：获取 `(repo, base_branch)` 串行锁 → 核对 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；命令超时或中断进入 `reconcile`。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **死循环与强模型额度熔断**：单任务触及以下任一硬上限时，立即终止当前在途进程、释放槽位并转 `needs_input`（附当前进度与日志路径等待人工决定是否继续）：
-  - `max_task_duration_minutes`（默认 `45` 分钟）：单任务累计活跃执行耗时上限；
-  - `max_worker_calls_per_task`（默认 `15` 次）：单任务允许调用 `cv-worker`（含 `resume`）总次数上限；
-  - `max_lead_resumes`（默认 `5` 次）：单任务 Lead 被 resume 总次数上限，防止单个异常 Issue 刷爆强模型额度。
+  - `max_task_duration_minutes`（默认 `45` 分钟）约束累计活跃墙钟时长。执行、审查、合并和仍有运行中 Worker 的人工等待计时。无运行中 Worker 的人工等待、待审批、待核对及排队期间暂停计时。
+  - `max_task_turns`（默认 `60`）约束 Lead 和 Worker 的总轮次数。
+  - Watchdog 使用 `worker_idle_timeout_minutes`（默认 `10`）和 `worker_turn_timeout_minutes`（默认 `20`）约束 Worker 无事件时间及单轮时长。
+  - 在执行阶段触发预算时，Daemon 在本地任务分支保留 Lead 工作区的 Git 改动，回收进程和 checkout。人工回复续期后，从该分支重建 checkout。有待核实的远端操作时，先进入 `reconcile`。若后台 Worker 在 Lead 等待期间耗尽预算，Daemon 停止执行并保留原 Attention 和工作区，回复原问题即可续期。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在新建 worktree 后、交接 Lead 前自动执行，失败则记录日志并转 `needs_input`；
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词按 `log_retention_days`（默认 `30` 天）过期。
@@ -268,7 +238,7 @@ Daemon 拉起 Lead 时注入环境变量：`CLICKVIBE_TASK_ID`、`CLICKVIBE_PARE
 同一份可观测性数据，同时服务于 **未来可视化看板（组件 4）**、**SSH 离线排障** 与 **Lead Agent 动态纠偏**：
 
 ### 7.1 双层存储
-1. **SQLite `task_runs`（结构化树索引）**：通过 `parent_run_id` 形成完整协作树：`Lead Run → [Worker Run #1, Worker Run #2 → Resume #2, ...] → Reviewer Run`。
+1. **SQLite 结构化树索引**：`actor_turns` 投影到 Run Tree，与独立阶段的记录一起通过 `parent_run_id` 表示 Lead、Worker 与 Reviewer 的关系。
 2. **本地日志文件（完整过程归档）**：
    - 过程流：`<log_root>/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`，统一结构化事件格式：`{ "ts", "type": "turn|file_read|file_edit|bash|message|stderr|result", "detail", "tokens_in", "tokens_out" }`；
    - 任务书原文：`<log_root>/<owner>__<repo>/issue-<num>/run-<run_id>-prompt.md`（归档 Lead 给 Worker 布置的作业原文）。
@@ -335,14 +305,14 @@ EnvironmentFile=-%h/.config/clickvibe/proxy.env
 
 1. **执行内核切换（`Lead Agent + cv-worker`）**：
    - 将 `roles.orchestrator` 收敛为 `roles.lead`，移除/替换静态 Wave JSON 编排路径；
-   - 在 `cmd/clickvibe-daemon` 实现 `worker`（`cv-worker`）6 个子命令：`run`、`start`、`wait`、`status`、`logs`、`resume`、`stop`，支持单任务并发上限 `max_workers_per_task` 与环境变量上下文继承（`CLICKVIBE_TASK_ID` / `CLICKVIBE_PARENT_RUN_ID`）；
+   - 在 `cmd/clickvibe-daemon` 接通 `cv-worker` 的任务级端点。命令和运行中 Worker 的并发规则见 [Actor 编排规格](./actor-orchestration.md)；
    - Lead 提示词明确「省强模型原则」：除极小改动外优先用 `cv-worker` 派给便宜 Worker 并行干活，逆风时按需查 `cv-worker logs` 纠偏。
 2. **双层日志与 Run Tree 可观测性**：
    - `task_runs` 增加 `parent_run_id`、`label`、`prompt_path`、`target_files_json`、`changed_files_json`、`log_path`；
    - Lead / Worker / Reviewer 过程流落盘为规范 NDJSON 文件，并实时发布 `run.started` / `run.progress` / `run.finished` / `run.resumed` SSE 事件；
    - `GET /api/v1/tasks/{id}` 返回完整 Run Tree，新增 `GET /api/v1/tasks/{id}/runs/{run_id}/logs` 端点，同步更新 `docs/contracts/daemon-api.openapi.yaml`。
 3. **测试验证**：
-   - 离线 Mock Lead + Mock Worker 集成测试：验证 Lead 并行 `cv-worker start` 多个便宜 Worker、`wait` 汇总、某个 Worker 失败后 Lead 调 `cv-worker logs` 并 `resume` 修复、最终经独立 Reviewer 通过并合并的完整链路；
+   - 离线 Mock Lead + Mock Worker 集成测试：验证 Lead 并行 `cv-worker spawn` 多个 Worker、由任意完成事件唤醒、读取失败日志并用 `cv-worker send` 修复、最终经独立 Reviewer 通过并合并的完整链路；
    - 验证 `task_runs` 的 `parent_run_id` 树形结构、NDJSON 日志文件、`GET /runs/{run_id}/logs` 与 SSE 事件顺序完全一致；
    - 验证强模型与便宜模型 Token 统计按 `role` / `model` 准确拆分。
 4. **`daming-ubuntu` 实机验收**：
