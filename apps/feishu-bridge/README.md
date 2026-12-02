@@ -4,10 +4,7 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 
 ## 功能
 
-- **飞书 WebSocket 长连接接入**：使用飞书官方发布的能力，无需公网 IP/域名/Webhook。Bot 需要在飞书开放平台开启以下可用事件/权限范围：
-  - 事件订阅 **`im.message.receive_v1`**（WebSocket 长连接接收群消息）；
-  - 接收群内**非 @Bot 消息**需要权限 **`im:message.group_msg`**（用于话题内多轮跟进与防重复建话题判定）；
-  - 发消息 / 以 Bot 身份发消息、下载图片与文件等资源走 **`im:message:send_as_bot`** 与资源读取相关权限。
+- **飞书 WebSocket 长连接接入**：使用飞书官方发布的能力，无需公网 IP/域名/Webhook。完整的飞书开放平台权限清单与一键批量导入 JSON 见 [docs/design/feishu-bot-setup.md](../../docs/design/feishu-bot-setup.md)（核心需开 `im.message.receive_v1` 长连接事件及 `im:message`、`im:message:send_as_bot`、`im:message.group_msg`、`im:resource`、`im:message.reactions:write_only`、`im:chat:readonly`）。
 - **防自回环 / 防重放**：`sender_type == "app"` 与 Bot 自身 open_id 的消息直接丢弃；所有事件按 `event_id`/`message_id` 在底层 SQLite 表 **`inbound_events`** 中原子去重（状态查询/排障可直接查该表）。
 - **多轮需求收集（Intake）**：群内 @Bot 开话题，文字 / 图文混排 / 截图 / 文件附件均支持；按话题串行 + 防抖合并，只读代码预研 + 截图转述，查重后幂等建 GitHub Issue。运行时默认 Pi 模型为 **`zai-coding-cn/glm-5.3-flash`**（`intake_agent.model`）。
 - **绝不重复建单 / 绝不重复建话题**：建单前先落库 `promoting`；中断后转 `promotion_unknown` 等待人工核对；拿到 Issue 号后先写 `thread_bindings` 再唤醒 Daemon。
