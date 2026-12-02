@@ -2,6 +2,7 @@ package intake
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,7 @@ type PiOptions struct {
 	// WorkCacheDir hosts per-repo bare git caches
 	// (<work_cache_dir>/<owner>__<repo>/repo.git). Required.
 	WorkCacheDir string
-	// Timeout bounds one Pi invocation and each git step (default 120s).
+	// Timeout bounds one Pi invocation and each git step (default 20 minutes).
 	Timeout time.Duration
 	// FetchMinInterval throttles `git fetch` per repo (default 60s).
 	FetchMinInterval time.Duration
@@ -74,7 +75,7 @@ func NewPiAgent(opts PiOptions) *PiAgent {
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = time.Duration(config.DefaultIntakeTimeoutSeconds) * time.Second
 	}
 	fetchMin := opts.FetchMinInterval
 	if fetchMin <= 0 {
@@ -138,7 +139,7 @@ func (p *PiAgent) Intake(ctx context.Context, req Request) (Result, error) {
 	}
 	prompt := buildIntakePrompt(req, skipped)
 	args := piIntakeArgs(p.model, guardPath(snap))
-	out, err := p.runPi(ctx, snap, args, prompt, fileArgs, rootsEnv(roots))
+	out, err := p.runPi(ctx, snap, args, prompt, fileArgs, rootsEnv(roots), req.reportProgress)
 	if err != nil {
 		return Result{}, err
 	}
@@ -180,7 +181,7 @@ func (p *PiAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, 
 		}
 	}
 	b.WriteString(`只依据上面给出的候选判断。输出且只输出：{"duplicate_issue": <编号，无重复则为 0>}`)
-	out, err := p.runPi(ctx, tmp, piDedupeArgs(p.model), b.String(), nil, nil)
+	out, err := p.runPi(ctx, tmp, piDedupeArgs(p.model), b.String(), nil, nil, nil)
 	if err != nil {
 		return DedupeResult{}, err
 	}
@@ -520,7 +521,7 @@ func piDedupeArgs(model string) []string {
 // handling combines stdin with @file inputs), so arbitrarily long intake
 // history can never hit the per-argv size limit and chat content can never
 // parse as option flags. Stdout/stderr are bounded.
-func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prompt string, fileArgs []string, extraEnv [][2]string) ([]byte, error) {
+func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prompt string, fileArgs []string, extraEnv [][2]string, report func(agentProgress)) ([]byte, error) {
 	bin := p.bin
 	if bin == "" {
 		bin = "pi"
@@ -530,6 +531,9 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 	}
 	argv := make([]string, 0, len(base)+len(fileArgs)+1)
 	argv = append(argv, base...)
+	if report != nil {
+		argv = append(argv, "--mode", "json")
+	}
 	argv = append(argv, "--")
 	argv = append(argv, fileArgs...)
 	cctx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -541,21 +545,108 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 	var stdout, stderr limitedBuffer
 	stdout.limit = 256 << 10
 	stderr.limit = 16 << 10
-	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	var runErr error
+	var streamErr error
+	if report == nil {
+		cmd.Stdout = &stdout
+		runErr = cmd.Run()
+	} else {
+		stream, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, fmt.Errorf("pi: open event stream: %w", err)
+		}
+		defer stream.Close()
+		if runErr = cmd.Start(); runErr == nil {
+			streamErr = readPiEvents(stream, &stdout, report)
+			if streamErr != nil {
+				_ = stream.Close()
+			}
+			runErr = cmd.Wait()
+		}
+	}
+	if runErr != nil {
 		if cctx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("pi: timeout after %s", p.timeout)
 		}
 		// Never surface raw subprocess output (may contain model-echoed
 		// credentials or arbitrary data); report a bounded generic reason.
 		_ = stderr
-		return nil, fmt.Errorf("pi: invocation failed (%s)", errKind(err))
+		return nil, fmt.Errorf("pi: invocation failed (%s)", errKind(runErr))
+	}
+	if streamErr != nil {
+		return nil, fmt.Errorf("pi: read event stream: %w", streamErr)
 	}
 	if stdout.limitExceeded {
 		return nil, errors.New("pi: output exceeded bound")
 	}
 	return stdout.b, nil
+}
+
+// Pi emits newline-delimited events. Limit buffering even for a large tool
+// result or an end-of-run event containing all earlier turns. Only the last
+// assistant message supplies the text passed to the intake JSON validator.
+func readPiEvents(stream io.Reader, output *limitedBuffer, report func(agentProgress)) error {
+	reader := bufio.NewReaderSize(stream, 2<<20)
+	for {
+		line, partial, err := reader.ReadLine()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if partial {
+			for partial && err == nil {
+				_, partial, err = reader.ReadLine()
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			continue
+		}
+		var event struct {
+			Type   string `json:"type"`
+			Update struct {
+				Type string `json:"type"`
+			} `json:"assistantMessageEvent"`
+			Message struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &event) != nil {
+			continue
+		}
+		switch event.Type {
+		case "agent_start", "tool_execution_end":
+			report(progressAnalyzing)
+		case "turn_start":
+			*output = limitedBuffer{limit: output.limit}
+		case "tool_execution_start":
+			report(progressReadingRepo)
+		case "message_update":
+			switch event.Update.Type {
+			case "thinking_start":
+				report(progressAnalyzing)
+			case "text_start":
+				report(progressWritingReply)
+			}
+		case "message_end":
+			if event.Message.Role != "assistant" {
+				continue
+			}
+			*output = limitedBuffer{limit: output.limit}
+			for _, content := range event.Message.Content {
+				if content.Type == "text" {
+					_, _ = output.Write([]byte(content.Text))
+				}
+			}
+		}
+	}
 }
 
 func errKind(err error) string {

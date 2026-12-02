@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -253,12 +254,16 @@ func fakePi(t *testing.T, dir, output string) (argsFile, envFile string) {
 	argsFile = filepath.Join(dir, "args.bin")
 	envFile = filepath.Join(dir, "env.txt")
 	stdinFile := filepath.Join(dir, "stdin.bin")
+	stdoutFile := filepath.Join(dir, "stdout.bin")
+	if err := os.WriteFile(stdoutFile, []byte(output), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 { for a in "$@"; do printf '%%s\0' "$a"; done; } > %q
 env > %q
 cat > %q
-printf '%%s' %q
-`, argsFile, envFile, stdinFile, output)
+cat %q
+`, argsFile, envFile, stdinFile, stdoutFile)
 	bin := filepath.Join(dir, "fakepi")
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -273,6 +278,40 @@ func readArgv(t *testing.T, path string) []string {
 		t.Fatal(err)
 	}
 	return strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+}
+
+func TestPiProgressStreamPreservesFinalReply(t *testing.T) {
+	dir := t.TempDir()
+	argsFile, _ := fakePi(t, dir, `{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"tool_execution_start","toolName":"grep","args":{"pattern":"private input"}}
+{"type":"tool_execution_end"}
+{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"private output"}]}}
+{"type":"turn_start"}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"private reasoning"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_start"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private reasoning"},{"type":"text","text":"{\"intent\":\"supplement\",\"reply\":\"收到\"}"}]}}
+{"type":"agent_end"}`)
+	p := NewPiAgent(PiOptions{})
+	p.bin = filepath.Join(dir, "fakepi")
+	var stages []agentProgress
+	out, err := p.runPi(context.Background(), dir, piIntakeArgs(p.model, "/guard.mjs"), "prompt", nil, nil, func(stage agentProgress) {
+		stages = append(stages, stage)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsPair(readArgv(t, argsFile), "--mode", "json") {
+		t.Fatal("Pi did not receive JSON event mode")
+	}
+	want := []agentProgress{progressAnalyzing, progressReadingRepo, progressAnalyzing, progressWritingReply}
+	if !slices.Equal(stages, want) {
+		t.Fatalf("progress = %v, want %v", stages, want)
+	}
+	var reply Result
+	if err := parseBoundedJSON(out, &reply); err != nil || reply.Intent != IntentSupplement || reply.Reply != "收到" {
+		t.Fatalf("wrong final reply: %+v, %v", reply, err)
+	}
 }
 
 func TestRunPiArgvRouteAndEnv(t *testing.T) {
@@ -295,7 +334,7 @@ func TestRunPiArgvRouteAndEnv(t *testing.T) {
 	}
 	prompt := "这是提示词，不是选项 -p --model"
 	argvBase := piIntakeArgs(p.model, filepath.Join(dir, "scope-guard.mjs"))
-	got, err := p.runPi(context.Background(), snap, argvBase, prompt, []string{"@" + img}, rootsEnv([]string{snap}))
+	got, err := p.runPi(context.Background(), snap, argvBase, prompt, []string{"@" + img}, rootsEnv([]string{snap}), nil)
 	if err != nil {
 		t.Fatalf("runPi: %v", err)
 	}

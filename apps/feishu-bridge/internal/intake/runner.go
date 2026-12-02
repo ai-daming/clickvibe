@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -181,7 +183,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if in.DuplicateIssueKey != "" {
 		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
 	}
-	res, aerr := s.opts.Agent.Intake(ctx, Request{
+	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, Request{
 		Repo:            in.Repo,
 		BaseBranch:      s.baseBranchFor(in),
 		Turns:           turns,
@@ -247,6 +249,54 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			return
 		}
 		s.noticeAndAdvance(ctx, &in, res.Reply, through)
+	}
+}
+
+// Progress replies reuse the topic outbox. Keys are stable across retries of
+// the same batch, so a restarted run does not repost earlier updates.
+func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, through string, req Request) (Result, error) {
+	const firstUpdate = 20 * time.Second
+	const updateInterval = 2 * time.Minute
+	type outcome struct {
+		result Result
+		err    error
+	}
+	var stage atomic.Uint32
+	req.reportProgress = func(progress agentProgress) { stage.Store(uint32(progress)) }
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := s.opts.Agent.Intake(ctx, req)
+		done <- outcome{result, err}
+	}()
+
+	started := time.Now()
+	timer := time.NewTimer(firstUpdate)
+	defer timer.Stop()
+	for update := 0; ; {
+		select {
+		case finished := <-done:
+			return finished.result, finished.err
+		case <-ctx.Done():
+			<-done
+			return Result{}, ctx.Err()
+		case <-timer.C:
+			status := "正在准备需求上下文"
+			switch agentProgress(stage.Load()) {
+			case progressAnalyzing:
+				status = "正在分析这条需求"
+			case progressReadingRepo:
+				status = "正在只读查看仓库"
+			case progressWritingReply:
+				status = "正在整理回复"
+			}
+			text := fmt.Sprintf("点点%s，已用时 %d 秒。", status, int(time.Since(started).Seconds()))
+			key := fmt.Sprintf("progress:%s:%d", through, update)
+			if err := s.enqueueNotice(ctx, in, key, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+				slog.Warn("could not enqueue intake progress", "intake", in.ID, "error", err)
+			}
+			update++
+			timer.Reset(updateInterval)
+		}
 	}
 }
 

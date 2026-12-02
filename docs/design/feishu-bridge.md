@@ -82,7 +82,7 @@ apps/feishu-bridge/
   "intake_agent": {
     "backend": "pi",
     "model": "zai/glm-5.3-flash",
-    "timeout_seconds": 120,
+    "timeout_seconds": 1200,
     "work_cache_dir": "/var/lib/clickvibe/intake-repos",
     "fetch_min_interval_seconds": 60
   },
@@ -173,7 +173,7 @@ apps/feishu-bridge/
 ### 6.2 只读代码预研与附件理解（解决截图不能直接贴 GitHub 的问题）
 1. **只读代码缓存安全**：
    - 在 `<work_cache_dir>/<owner>__<repo>/repo.git` 维护裸仓缓存，按 `fetch_min_interval_seconds`（60s）节流更新；
-   - 每次调 `intake_agent` 前用 `git archive` 或临时只读目录检出最新 `base_branch`（调用结束即清理），**强制只读执行**（如 `pi --tools read,grep,find,ls --no-session` 或 `codex --sandbox read-only`），设超时 `timeout_seconds`（120s）。
+   - 每次调 `intake_agent` 前用 `git archive` 或临时只读目录检出最新 `base_branch`（调用结束即清理），**强制只读执行**（如 `pi --tools read,grep,find,ls --no-session` 或 `codex --sandbox read-only`），配置 `timeout_seconds`，默认 1200 秒（20 分钟）。
 2. **截图与附件转述（核心保底）**：
    - 飞书内网图片无法直接外链到 GitHub Issue；
    - `intake_agent` 必须读取本地落盘的截图/文本附件，并在最终生成的 Issue 正文中**详细、准确地转述截图里的界面元素、文案、报错信息与用户标注**，确保下游 `apps/daemon` 即使无图也能 100% 准确改代码；

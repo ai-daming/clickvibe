@@ -28,7 +28,7 @@ const (
 const (
 	DefaultMaxAttachmentMB         = 20
 	DefaultIntakeDebounceMS        = 2500
-	DefaultIntakeTimeoutSeconds    = 120
+	DefaultIntakeTimeoutSeconds    = 1200
 	DefaultFetchMinIntervalSeconds = 60
 	DefaultIntakeBackend           = "pi"
 	DefaultIntakeModel             = "zai/glm-5.3-flash"

@@ -3,11 +3,71 @@ package intake
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+type progressTestAgent struct {
+	fakeAgent
+	stages <-chan agentProgress
+}
+
+func (a *progressTestAgent) Intake(_ context.Context, req Request) (Result, error) {
+	for stage := range a.stages {
+		req.reportProgress(stage)
+	}
+	return Result{Intent: IntentSupplement, Reply: "最终回复"}, nil
+}
+
+func TestIntakeReportsSlowProgressInOriginalTopic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stages := make(chan agentProgress)
+		defer func() {
+			if stages != nil {
+				close(stages)
+			}
+		}()
+		fs := newFakeStore()
+		s := New(Options{backend: fs, Agent: &progressTestAgent{stages: stages}})
+		in := &store.Intake{ID: "slow", Bot: "bot", ChatID: "oc_chat", ThreadID: "thread", RootMessageID: "om_root"}
+		done := make(chan Result, 1)
+		go func() {
+			result, _ := s.intakeWithProgress(t.Context(), in, "om_latest", Request{})
+			done <- result
+		}()
+		stages <- progressAnalyzing
+		time.Sleep(19 * time.Second)
+		synctest.Wait()
+		if notices := fs.notices(); len(notices) != 0 {
+			t.Fatalf("progress sent before the delay: %v", notices)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := fs.noticeTexts(); len(got) != 1 || !strings.Contains(got[0], "正在分析这条需求") {
+			t.Fatalf("first progress = %v", got)
+		}
+		stages <- progressReadingRepo
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		notices := fs.notices()
+		if len(notices) != 2 || notices[1].Key != "notice:intake:slow:progress:om_latest:1" || notices[1].ChatID != in.ChatID || notices[1].ThreadID != in.ThreadID {
+			t.Fatalf("second progress has wrong destination or key: %v", notices)
+		}
+		var payload store.OutboundPayload
+		if err := unmarshalPayload(notices[1].Payload, &payload); err != nil || payload.ReplyTo != in.RootMessageID || !strings.Contains(payload.Text, "正在只读查看仓库") {
+			t.Fatalf("second progress payload = %+v, %v", payload, err)
+		}
+		close(stages)
+		stages = nil
+		if got := <-done; got.Reply != "最终回复" {
+			t.Fatalf("final reply = %+v", got)
+		}
+	})
+}
 
 // Regression: Store.Messages already returns rows in admission (ORDER BY id)
 // sequence. Runner must not re-sort by (CreatedAt, MessageID): two messages

@@ -62,7 +62,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	if agent.Backend != DefaultIntakeBackend || agent.Model != DefaultIntakeModel {
 		t.Errorf("agent defaults: got backend=%q model=%q", agent.Backend, agent.Model)
 	}
-	if agent.TimeoutSeconds != 120 || agent.FetchMinIntervalSeconds != 60 {
+	if agent.TimeoutSeconds != 1200 || agent.FetchMinIntervalSeconds != 60 {
 		t.Errorf("agent numbers: got timeout=%d fetch=%d", agent.TimeoutSeconds, agent.FetchMinIntervalSeconds)
 	}
 	if agent.WorkCacheDir != filepath.Join(dbDir, "intake-repos") {

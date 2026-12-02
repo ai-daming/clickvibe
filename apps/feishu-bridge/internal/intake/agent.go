@@ -70,7 +70,17 @@ type Request struct {
 	// PendingQuestion is the previously asked duplicate question text, if
 	// the last batch ended with a "reuse or create new?" prompt.
 	PendingQuestion string
+	reportProgress  func(agentProgress)
 }
+
+type agentProgress uint32
+
+const (
+	progressPreparing agentProgress = iota
+	progressAnalyzing
+	progressReadingRepo
+	progressWritingReply
+)
 
 // Draft is the structured issue proposal.
 type Draft struct {
