@@ -153,15 +153,15 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 // newIntake builds the intake pipeline from configuration.
 func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Client) *intake.Service {
-	// PassEnv whitelists exactly the runtime env keys the installed Pi
-	// package needs: the provider credential and the purpose-specific agent
+	// PassEnv whitelists the runtime env keys the installed Pi
+	// package needs: the provider credentials and the purpose-specific agent
 	// state dir (auth). App/daemon tokens are never forwarded.
 	agent := intake.NewPiAgent(intake.PiOptions{
 		Model:            cfg.IntakeAgent.Model,
 		WorkCacheDir:     cfg.IntakeAgent.WorkCacheDir,
 		Timeout:          time.Duration(cfg.IntakeAgent.TimeoutSeconds) * time.Second,
 		FetchMinInterval: time.Duration(cfg.IntakeAgent.FetchMinIntervalSeconds) * time.Second,
-		PassEnv:          []string{"ZAI_CODING_CN_API_KEY", "PI_CODING_AGENT_DIR"},
+		PassEnv:          []string{"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "PI_CODING_AGENT_DIR"},
 	})
 	return intake.New(intake.Options{
 		Store:              db,

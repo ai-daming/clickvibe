@@ -6,7 +6,7 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 
 - **飞书 WebSocket 长连接接入**：使用飞书官方发布的能力，无需公网 IP/域名/Webhook。完整的飞书开放平台权限清单与一键批量导入 JSON 见 [docs/design/feishu-bot-setup.md](../../docs/design/feishu-bot-setup.md)（核心需开 `im.message.receive_v1` 长连接事件及 `im:message`、`im:message:send_as_bot`、`im:message.group_msg`、`im:resource`、`im:message.reactions:write_only`、`im:chat:readonly`）。
 - **防自回环 / 防重放**：`sender_type == "app"` 与 Bot 自身 open_id 的消息直接丢弃；所有事件按 `event_id`/`message_id` 在底层 SQLite 表 **`inbound_events`** 中原子去重（状态查询/排障可直接查该表）。
-- **多轮需求收集（Intake）**：群内 @Bot 开话题，文字 / 图文混排 / 截图 / 文件附件均支持；按话题串行 + 防抖合并，只读代码预研 + 截图转述，查重后幂等建 GitHub Issue。运行时默认 Pi 模型为 **`zai-coding-cn/glm-5.3-flash`**（`intake_agent.model`）。
+- **多轮需求收集（Intake）**：群内 @Bot 开话题，文字 / 图文混排 / 截图 / 文件附件均支持；按话题串行 + 防抖合并，只读代码预研 + 截图转述，查重后幂等建 GitHub Issue。运行时默认 Pi 模型为 **`zai/glm-5.3-flash`**（`intake_agent.model`）。
 - **绝不重复建单 / 绝不重复建话题**：建单前先落库 `promoting`；中断后转 `promotion_unknown` 等待人工核对；拿到 Issue 号后先写 `thread_bindings` 再唤醒 Daemon。
 - **下游反馈通路**：订阅 Daemon SSE（`Last-Event-ID` 断点续传），按 quiet/compact/verbose 三档把进展推回话题，并把话题内回复翻译为 Daemon Control API（reply/steer/actions），短审批词精确匹配防误伤。
 - **发送幂等 outbox**：所有飞书发送走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
@@ -16,7 +16,7 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 - **Go 1.27.4**，`CGO_ENABLED=0` 交叉编译为静态单二进制（amd64/arm64）；
 - SQLite 为纯 Go 实现（`modernc.org/sqlite`，WAL 模式），数据库文件自动 `0600`，并以 flock 单实例互斥；
 - `gh`（GitHub CLI）与 `pi`（编码代理 CLI）需在 PATH 中；每个 route 使用**独立隔离的 GitHub 配置目录**（`gh_config_dir`），桥接进程会剥离 `GH_TOKEN`/`GITHUB_TOKEN` 等通用凭据环境变量，只使用 route 自己的账号；
-- Pi 进程环境为白名单制：仅透传核心变量加 **`ZAI_CODING_CN_API_KEY`**（模型提供方凭据，可选按需命名）与 **`PI_CODING_AGENT_DIR`**（Pi 的专用授权/状态目录）。应用与 Daemon 的 token 永不转发给子进程；
+- Pi 进程环境为白名单制，透传默认 `zai` 的 **`ZAI_API_KEY`**、显式选择 `zai-coding-cn` 时使用的 **`ZAI_CODING_CN_API_KEY`**，以及专用授权目录 **`PI_CODING_AGENT_DIR`**。应用与 Daemon 的 token 永不转发给子进程；
 - 密钥通过环境变量注入：配置中的 `*_env` 字段（如 `FEISHU_APP_SECRET`、`CLICKVIBE_DAEMON_TOKEN`）只在启动时读取，绝不写日志。
 
 ## 部署（systemd）
@@ -41,7 +41,7 @@ sudo -u clickvibe env GH_CONFIG_DIR=/etc/clickvibe/gh-1b gh auth login   # 按 r
 sudo install -d -o clickvibe -g clickvibe -m 0700 /var/lib/clickvibe/pi
 # 例如（已安装的 pi 自带鉴权命令；--api-key 不带值时 CLI 会交互式提示输入，
 # 不会出现在命令行或 shell 历史中，请勿在文档或脚本里携带真实密钥）：
-#   sudo -u clickvibe env PI_CODING_AGENT_DIR=/var/lib/clickvibe/pi pi auth login zai-coding-cn --api-key
+#   sudo -u clickvibe env PI_CODING_AGENT_DIR=/var/lib/clickvibe/pi pi auth login zai --api-key
 ```
 
 ### 3. 二进制、配置与启动
@@ -59,7 +59,7 @@ sudo install -o root -g clickvibe -m 640 deploy/config.example.json /etc/clickvi
 # 密钥放 /etc/clickvibe/feishu-bridge.env（EnvironmentFile），例如：
 #   FEISHU_APP_SECRET=...
 #   CLICKVIBE_DAEMON_TOKEN=...
-#   ZAI_CODING_CN_API_KEY=...   # 可选：运行时模型提供方凭据（键名按需）
+#   ZAI_API_KEY=...             # 可选：也可通过 Pi 专用授权目录提供凭据
 
 sudo install -m 644 deploy/clickvibe-feishu.service /etc/systemd/system/
 sudo systemctl daemon-reload

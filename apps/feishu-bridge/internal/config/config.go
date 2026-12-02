@@ -31,7 +31,7 @@ const (
 	DefaultIntakeTimeoutSeconds    = 120
 	DefaultFetchMinIntervalSeconds = 60
 	DefaultIntakeBackend           = "pi"
-	DefaultIntakeModel             = "zai-coding-cn/glm-5.3-flash"
+	DefaultIntakeModel             = "zai/glm-5.3-flash"
 	DefaultFeishuDomain            = "https://open.feishu.cn"
 	DefaultBaseBranch              = "main"
 	DefaultNotifyMode              = NotifyCompact

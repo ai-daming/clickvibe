@@ -81,7 +81,7 @@ apps/feishu-bridge/
   ],
   "intake_agent": {
     "backend": "pi",
-    "model": "glm-5.3-flash",
+    "model": "zai/glm-5.3-flash",
     "timeout_seconds": 120,
     "work_cache_dir": "/var/lib/clickvibe/intake-repos",
     "fetch_min_interval_seconds": 60
