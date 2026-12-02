@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 )
@@ -105,6 +108,7 @@ type parseState struct {
 	plain             strings.Builder
 	jsonOutput        bool
 	lastUpdate        time.Time
+	lastError         string
 }
 
 type content struct {
@@ -118,6 +122,23 @@ type eventUsage struct {
 	Output      int `json:"output"`
 	InputTokens int `json:"input_tokens"`
 	OutTokens   int `json:"output_tokens"`
+}
+
+type eventMessage struct {
+	Role         string     `json:"role"`
+	StopReason   string     `json:"stopReason"`
+	ErrorMessage string     `json:"errorMessage"`
+	Content      []content  `json:"content"`
+	Usage        eventUsage `json:"usage"`
+	Text         string     `json:"-"`
+}
+
+func (m *eventMessage) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		return json.Unmarshal(data, &m.Text)
+	}
+	type fields eventMessage
+	return json.Unmarshal(data, (*fields)(m))
 }
 
 type cliEvent struct {
@@ -143,14 +164,10 @@ type cliEvent struct {
 		Type string `json:"type"`
 		Name string `json:"name"`
 	} `json:"content_block"`
-	Usage   eventUsage `json:"usage"`
-	Message struct {
-		Role       string     `json:"role"`
-		StopReason string     `json:"stopReason"`
-		Content    []content  `json:"content"`
-		Usage      eventUsage `json:"usage"`
-	} `json:"message"`
-	Params struct {
+	Usage   eventUsage      `json:"usage"`
+	Message eventMessage    `json:"message"`
+	Error   json.RawMessage `json:"error"`
+	Params  struct {
 		Update struct {
 			SessionUpdate string  `json:"sessionUpdate"`
 			Content       content `json:"content"`
@@ -160,6 +177,60 @@ type cliEvent struct {
 			} `json:"toolCall"`
 		} `json:"update"`
 	} `json:"params"`
+}
+
+func terminalErrorMessage(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var errorObject struct {
+		Message string          `json:"message"`
+		Code    json.RawMessage `json:"code"`
+	}
+	if json.Unmarshal(raw, &errorObject) == nil {
+		if errorObject.Message != "" {
+			return errorObject.Message
+		}
+		if json.Unmarshal(errorObject.Code, &text) == nil {
+			return text
+		}
+		if len(errorObject.Code) > 0 && errorObject.Code[0] >= '0' && errorObject.Code[0] <= '9' {
+			return "error code " + string(errorObject.Code)
+		}
+	}
+	return ""
+}
+
+var (
+	agentErrorURL    = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	agentErrorSecret = regexp.MustCompile(`(?i)(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)["']?\s*[:=]\s*["']?)[^\s,"';]+|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{12,}\b`)
+)
+
+// Keep an actionable diagnostic in the group notice, with full event data
+// still available in the run log.
+func (s *parseState) executionError(detail string) error {
+	detail = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
+	detail = agentErrorURL.ReplaceAllStringFunc(detail, func(raw string) string {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			return u.Scheme + "://" + u.Hostname()
+		}
+		return "[URL]"
+	})
+	detail = agentErrorSecret.ReplaceAllString(detail, "[凭据已省略]")
+	detail = strings.Join(strings.Fields(detail), " ")
+	if runes := []rune(detail); len(runes) > 360 {
+		detail = string(runes[:360]) + "…"
+	}
+	if detail == "" {
+		return fmt.Errorf("%s agent execution failed", s.backend)
+	}
+	return fmt.Errorf("%s agent: %s", s.backend, detail)
 }
 
 // classify maps a native event to the normalized NDJSON trace type.
@@ -306,7 +377,11 @@ func (s *parseState) consume(ev cliEvent, hooks Hooks) error {
 		s.usage.Out += ev.Message.Usage.Output
 		switch ev.Message.StopReason {
 		case "error", "aborted":
-			return fmt.Errorf("agent stopped with an unsuccessful message")
+			detail := ev.Message.ErrorMessage
+			if detail == "" {
+				detail = ev.Message.StopReason
+			}
+			return s.executionError(detail)
 		}
 		for _, part := range ev.Message.Content {
 			if part.Type == "text" && part.Text != "" {
@@ -322,7 +397,7 @@ func (s *parseState) consume(ev cliEvent, hooks Hooks) error {
 	case ev.Type == "result":
 		s.usage = Usage{ev.Usage.InputTokens, ev.Usage.OutTokens}
 		if ev.IsError {
-			return fmt.Errorf("agent reported an unsuccessful result")
+			return s.executionError(ev.Result)
 		}
 		if ev.Result != "" {
 			s.text = ev.Result
@@ -330,10 +405,30 @@ func (s *parseState) consume(ev cliEvent, hooks Hooks) error {
 	case ev.Type == "item.completed" && ev.Item.Type == "agent_message":
 		s.text = ev.Item.Text
 	case ev.Type == "turn.completed":
+		s.lastError = ""
 		s.usage.In += ev.Usage.InputTokens
 		s.usage.Out += ev.Usage.OutTokens
-	case ev.Type == "turn.failed" || ev.Type == "error":
-		return fmt.Errorf("agent execution failed")
+	case ev.Type == "turn.failed":
+		detail := terminalErrorMessage(ev.Error)
+		if detail == "" {
+			detail = s.lastError
+		}
+		s.lastError = ""
+		return s.executionError(detail)
+	case ev.Type == "error":
+		detail := ev.Message.Text
+		if detail == "" {
+			detail = terminalErrorMessage(ev.Error)
+		}
+		if s.backend == "codex" {
+			// Codex also emits this event during reconnect. A completed
+			// turn clears it, and a failed turn supplies the final reason.
+			if detail != "" {
+				s.lastError = detail
+			}
+			return nil
+		}
+		return s.executionError(detail)
 	case ev.Method == "session/update" && ev.Params.Update.SessionUpdate == "agent_message_chunk":
 		if s.acpText.Len()+len(ev.Params.Update.Content.Text) > maxLineBytes {
 			return fmt.Errorf("agent result exceeds size limit")
@@ -383,6 +478,9 @@ func (s *parseState) progress(ev cliEvent, hooks Hooks) error {
 }
 
 func (s *parseState) result() (Result, error) {
+	if s.lastError != "" {
+		return Result{}, s.executionError(s.lastError)
+	}
 	text := s.text
 	if text == "" && s.acpText.Len() > 0 {
 		text = s.acpText.String()

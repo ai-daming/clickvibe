@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -148,7 +149,15 @@ func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, 
 	onLine := func(line []byte) error {
 		return st.ingest(line, hooks)
 	}
+	var stderrFailure string
 	onStderr := func(line []byte) error {
+		if utf8.Valid(line) {
+			text := strings.TrimSpace(string(line))
+			lower := strings.ToLower(text)
+			if strings.Contains(lower, "error") || strings.Contains(lower, "fatal") {
+				stderrFailure = text
+			}
+		}
 		if hooks.Trace == nil {
 			return nil
 		}
@@ -160,6 +169,16 @@ func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, 
 	}
 	spec := execSpec{Path: argv[0], Args: argv[1:], Dir: req.WorkDir, Input: stdin, Env: env}
 	if err := runProcess(ctx, spec, hooks, onLine, onStderr); err != nil {
+		if ctx.Err() == nil {
+			detail := st.lastError
+			var exitErr *exec.ExitError
+			if detail == "" && errors.As(err, &exitErr) {
+				detail = stderrFailure
+			}
+			if detail != "" {
+				return Result{Usage: st.usage}, fmt.Errorf("%w (%v)", st.executionError(detail), err)
+			}
+		}
 		return Result{Usage: st.usage}, err
 	}
 	res, err := st.result()

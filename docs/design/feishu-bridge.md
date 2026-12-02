@@ -200,12 +200,14 @@ apps/feishu-bridge/
 
 | 任务当前状态 | 用户在话题回复的内容 | Bridge 动作 |
 |---|---|---|
-| `running` / `reviewing` | 任意文字（非取消指令） | 调 `POST /api/v1/tasks/{id}/steer`，回复表情确认「已记下补充要求」 |
+| `running` / `reviewing` | 任意文字（非取消指令） | 调 `POST /api/v1/tasks/{id}/steer` |
 | `needs_input` | 任意文字（群内成员均可答复） | 调 `POST /api/v1/tasks/{id}/reply`（带 `Idempotency-Key`），推动任务继续 |
 | `ready_to_merge` | **精确匹配短审批词**且发信人 ∈ `merge_approvers` | 调 `POST /api/v1/tasks/{id}/actions/approve_merge` |
 | `ready_to_merge` | 精确匹配短审批词但发信人 ∉ `merge_approvers` | 温和提示「已收到，最终合并需由项目管理员确认」 |
 | `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 调 `POST /api/v1/tasks/{id}/reply`，打回 `running` 在原分支返工 |
 | `reconcile` | `/resume`、`/resolve-unmerged`、`/cancel`（仅 `merge_approvers`） | 调对应 `/actions/{action}` |
+
+消息确认路由后，桥接在原用户消息上加 `OK` 表情，表示已收到。进度、答复和操作结果仍按其正常消息通道发送。
 | `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
 
 > **短审批词精确匹配规则（防误伤）**：将消息去掉 `@Bot`、首尾空白与中英文标点并转小写后，**整句完全等于**以下集合之一才算批准合并：`{"/approve", "/merge", "approve", "merge", "lgtm", "ok", "批准", "合并", "同意合并", "可以合并", "通过"}`。凡带有额外描述或修改要求的句子，一律按修改意见走返工，绝不误合并。

@@ -527,6 +527,28 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timeout waiting for %s", what)
 }
 
+func TestIntakeReceiptReactsOnceToEachAddressedMessage(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	first := baseMessage("receipt1", "om_receipt1", testRequester, time.Now())
+	first.MentionedBot, first.Text = true, "请帮我看一下登录页"
+	follow := baseMessage("receipt2", "om_receipt2", testApprover, time.Now())
+	follow.RootID, follow.Text = first.MessageID, "另一个人的补充"
+	chatter := baseMessage("receipt3", "om_receipt3", testRequester, time.Now())
+	chatter.Text = "群里普通聊天"
+
+	for _, msg := range []feishu.Message{first, first, follow, chatter} {
+		h.admit(t, ctx, msg)
+	}
+	h.pollInbound(t, ctx)
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	got := h.feishu.reactions()
+	if len(got) != 2 || got[0] != [2]string{first.MessageID, "OK"} || got[1] != [2]string{follow.MessageID, "OK"} {
+		t.Fatalf("acknowledgements = %v", got)
+	}
+}
+
 func TestGoldenJourneyIntakeToApproval(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()

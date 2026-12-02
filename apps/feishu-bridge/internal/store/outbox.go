@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -143,6 +144,23 @@ func (s *Store) EnqueueOutbox(ctx context.Context, item Outbox) (bool, error) {
 		return err
 	})
 	return enqueued, err
+}
+
+// EnqueueMessageReceipt acknowledges an admitted human message. The key is
+// independent of intake or task state, so both routing paths deduplicate.
+func (s *Store) EnqueueMessageReceipt(ctx context.Context, bot, chatID, messageID string) error {
+	if messageID == "" {
+		return nil
+	}
+	payload, err := json.Marshal(OutboundPayload{Reaction: "OK", ReplyTo: messageID})
+	if err != nil {
+		return err
+	}
+	_, err = s.EnqueueOutbox(ctx, Outbox{
+		Key: "react:receipt:" + bot + ":" + messageID,
+		Bot: bot, ChatID: chatID, Payload: payload,
+	})
+	return err
 }
 
 // PendingOutbox returns eligible pending outbox items in insertion order

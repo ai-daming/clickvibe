@@ -219,6 +219,9 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 	if cleanup != nil {
 		runErr = errors.Join(runErr, cleanup())
 	}
+	if runErr != nil && ctx.Err() == nil {
+		runErr = fmt.Errorf("%s: %w", run.Role, runErr)
+	}
 	run.TokensIn, run.TokensOut = result.Usage.In, result.Usage.Out
 	if runErr == nil {
 		runErr = saveSession(result.SessionID)

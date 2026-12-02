@@ -47,6 +47,11 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 			"bot", binding.Bot, "chat_id", binding.ChatID, "issue_key", binding.IssueKey)
 		return nil
 	}
+	if msg.SenderOpenID != "" {
+		if err := s.Store.EnqueueMessageReceipt(ctx, binding.Bot, binding.ChatID, msg.MessageID); err != nil {
+			return fmt.Errorf("bound message receipt: %w", err)
+		}
+	}
 
 	if msg.Unsupported || strings.TrimSpace(msg.Text) == "" {
 		return s.enqueueHint(ctx, binding, msg, "暂不支持该消息格式，请用文字描述你的想法或问题。", "unsupported")
@@ -391,11 +396,6 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, client *d
 		err = client.Action(ctx, plan.TaskID, plan.Kind, plan.Key, plan.Command)
 	}
 	if err == nil {
-		if plan.Kind == actSteer {
-			// Design §7: confirm accepted steering with an emoji reaction,
-			// via the outbox only after the Daemon applied the write.
-			return true, s.enqueueReaction(ctx, binding, plan.SourceMessageID, "OK")
-		}
 		return true, nil
 	}
 	var apiErr *daemonclient.Error
@@ -418,36 +418,18 @@ func (s *Service) enqueueStaleAttentionHint(ctx context.Context, binding *store.
 // enqueueHint queues a plain thread reply in the outbox.
 func (s *Service) enqueueHint(ctx context.Context, binding *store.Binding, msg Message, text, tag string) error {
 	return s.enqueueOutbound(ctx, binding, store.OutboundPayload{Text: text, MentionOpenIDs: mentionList(msg.SenderOpenID)},
-		outboxKey("hint", binding.IssueKey, tag, msg.MessageID), msg.MessageID, false)
+		outboxKey("hint", binding.IssueKey, tag, msg.MessageID))
 }
 
 // enqueueStaleHint tells the group that their instruction lost a race.
 func (s *Service) enqueueStaleHint(ctx context.Context, binding *store.Binding, messageID string) error {
 	return s.enqueueOutbound(ctx, binding, store.OutboundPayload{Text: "这条指令没能生效：任务状态刚被其他人或系统更新，请查看最新进展后再试。"},
-		outboxKey("hint", binding.IssueKey, "stale", messageID), messageID, false)
+		outboxKey("hint", binding.IssueKey, "stale", messageID))
 }
 
-// enqueueReaction queues an emoji reaction on a specific user message.
-func (s *Service) enqueueReaction(ctx context.Context, binding *store.Binding, messageID, reaction string) error {
-	if messageID == "" {
-		return nil
-	}
-	payload := store.OutboundPayload{Reaction: reaction, ReplyTo: messageID}
-	return s.enqueueOutbound(ctx, binding, payload,
-		outboxKey("react", binding.IssueKey, reaction, messageID), messageID, true)
-}
-
-// enqueueOutbound wraps payload routing: replies target the thread by true
-// root id, and ReplyTo is only set when reacting to a concrete message.
-// Outbox.MessageID is an output receipt filled by the Feishu sender after a
-// successful send, so enqueue must never pre-fill it with the inbound id.
+// enqueueOutbound routes a hint to the bound topic's root message.
 func (s *Service) enqueueOutbound(ctx context.Context, binding *store.Binding,
-	payload store.OutboundPayload, key, replyTo string, isReaction bool) error {
-	if isReaction {
-		payload.ReplyTo = replyTo
-	} else {
-		payload.ReplyTo = ""
-	}
+	payload store.OutboundPayload, key string) error {
 	encoded, err := encodePayload(payload)
 	if err != nil {
 		return err

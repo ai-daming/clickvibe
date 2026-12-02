@@ -148,7 +148,7 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message)
 	}
 
 	// Active intake threads receive messages without @Bot.
-	_, err = a.Store.IntakeByThread(ctx, bot, msg.ChatID, root, thread)
+	intake, err := a.Store.IntakeByThread(ctx, bot, msg.ChatID, root, thread)
 	switch {
 	case err == nil:
 	case errors.Is(err, store.ErrNotFound):
@@ -158,6 +158,11 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message)
 		}
 	default:
 		return false, fmt.Errorf("intake lookup: %w", err)
+	}
+	if (intake == nil || intake.State == store.IntakeCollecting) && msg.SenderType != "app" && msg.SenderOpenID != "" {
+		if err := a.Store.EnqueueMessageReceipt(ctx, bot, msg.ChatID, msg.MessageID); err != nil {
+			return false, fmt.Errorf("intake receipt: %w", err)
+		}
 	}
 
 	if err := a.Intake.Submit(ctx, route, msg); err != nil {

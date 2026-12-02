@@ -143,6 +143,7 @@ func TestCLIRunCodex(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	writeScript(t, dir, "codex", `#!/bin/sh
+echo '{"type":"error","message":"Reconnecting... 2/5 (workspace routing discovery timed out)"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex says hi"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":3}}'
 `)
@@ -156,6 +157,35 @@ echo '{"type":"turn.completed","usage":{"input_tokens":7,"output_tokens":3}}'
 	}
 	if res.Text != "codex says hi" || res.Usage.In != 7 || res.Usage.Out != 3 {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+func TestCLIRunCodexSurfacesTerminalErrorAfterReconnect(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "codex", `#!/bin/sh
+echo '{"type":"error","message":"Reconnecting... 2/5 (workspace routing discovery timed out)"}'
+echo '{"type":"turn.failed","error":{"message":"workspace routing discovery timed out at https://chatgpt.com/backend-api/mcp?secret=sample-secret; token=sample-private-value"}}'
+exit 1
+`)
+	_, err := CLI{}.Run(t.Context(), AgentRequest{Role: config.Role{Backend: "codex"}, WorkDir: dir}, Hooks{})
+	if err == nil || !strings.Contains(err.Error(), "codex agent: workspace routing discovery timed out") {
+		t.Fatalf("terminal detail missing: %v", err)
+	}
+	for _, raw := range []string{"Reconnecting", "sample-secret", "sample-private-value"} {
+		if strings.Contains(err.Error(), raw) {
+			t.Fatalf("unexpected detail in group-facing error: %v", err)
+		}
+	}
+}
+
+func TestCLIRunCodexSurfacesStderrFailureWithoutJSON(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "codex", "#!/bin/sh\necho 'ERROR: no matching model configured' >&2\nexit 1\n")
+	_, err := CLI{}.Run(t.Context(), AgentRequest{Role: config.Role{Backend: "codex"}, WorkDir: dir}, Hooks{})
+	if err == nil || !strings.Contains(err.Error(), "no matching model configured") || !strings.Contains(err.Error(), "exit status 1") {
+		t.Fatalf("exit details missing: %v", err)
 	}
 }
 
