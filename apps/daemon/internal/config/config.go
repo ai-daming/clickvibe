@@ -398,7 +398,7 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		AuthorizedResponders: []string{},
 		Roles: Roles{
 			Lead:     Role{Backend: BackendCodex, Model: "default"},
-			Worker:   Role{Backend: BackendPi, Model: "glm-5.3-flash"},
+			Worker:   Role{Backend: BackendPi, Model: "zai/glm-5.3-flash"},
 			Reviewer: Role{Backend: BackendCodex, Model: "default"},
 		},
 	}

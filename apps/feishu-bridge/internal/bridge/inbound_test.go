@@ -253,12 +253,12 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 		{
 			name: "reconcile resume by approver", taskState: "reconcile",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
-			text: "/resume", wantMutations: 1, wantPath: "/actions/resume",
+			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
 		{
 			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
-			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged",
+			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
 		{
 			name: "reconcile cancel by approver", taskState: "reconcile",

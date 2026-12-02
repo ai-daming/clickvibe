@@ -338,7 +338,7 @@ func (s *Service) replaySavedPlan(ctx context.Context, binding *store.Binding, m
 			"key", key, "plan_task", plan.TaskID, "binding_task", binding.TaskID, "issue_key", binding.IssueKey)
 		return true, nil
 	}
-	_, err = s.runPlan(ctx, binding, client, &plan)
+	_, err = s.runPlan(ctx, binding, msg, client, &plan)
 	return true, err
 }
 
@@ -373,14 +373,14 @@ func (s *Service) dispatchAction(ctx context.Context, binding *store.Binding, ms
 	if err != nil {
 		return false, err
 	}
-	return s.runPlan(ctx, binding, client, plan)
+	return s.runPlan(ctx, binding, msg, client, plan)
 }
 
 // runPlan validates the plan against the current binding and performs one
 // mutation. 409 conflicts (concurrent CAS) are acknowledged with stale-state
 // guidance and never rebased; transient errors propagate for retry. Returns
 // whether the Daemon accepted the mutation.
-func (s *Service) runPlan(ctx context.Context, binding *store.Binding, client *daemonclient.Client, plan *actionPlan) (bool, error) {
+func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Message, client *daemonclient.Client, plan *actionPlan) (bool, error) {
 	if plan.NodeID != binding.DaemonNodeID || plan.TaskID != binding.TaskID || plan.NodeID != client.ID() {
 		s.logger().Warn("saved action plan does not match current binding; dropping",
 			"plan_task", plan.TaskID, "binding_task", binding.TaskID, "issue_key", binding.IssueKey)
@@ -396,6 +396,9 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, client *d
 		err = client.Action(ctx, plan.TaskID, plan.Kind, plan.Key, plan.Command)
 	}
 	if err == nil {
+		if plan.Kind == actResume || plan.Kind == actResolveUnmerged {
+			return true, s.enqueueHint(ctx, binding, msg, "已接受恢复指令，任务会继续执行。", "resume-accepted")
+		}
 		return true, nil
 	}
 	var apiErr *daemonclient.Error

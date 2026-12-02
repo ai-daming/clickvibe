@@ -142,13 +142,16 @@ func (m *eventMessage) UnmarshalJSON(data []byte) error {
 }
 
 type cliEvent struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	Subtype   string `json:"subtype"`
-	ThreadID  string `json:"thread_id"`
-	SessionID string `json:"session_id"`
-	ToolName  string `json:"toolName"`
-	Args      struct {
+	Type                  string `json:"type"`
+	ID                    string `json:"id"`
+	Subtype               string `json:"subtype"`
+	ThreadID              string `json:"thread_id"`
+	SessionID             string `json:"session_id"`
+	ToolName              string `json:"toolName"`
+	AssistantMessageEvent struct {
+		Type string `json:"type"`
+	} `json:"assistantMessageEvent"`
+	Args struct {
 		Path    string `json:"path"`
 		Command string `json:"command"`
 	} `json:"args"`
@@ -237,6 +240,9 @@ func (s *parseState) executionError(detail string) error {
 func classify(backend string, ev cliEvent) string {
 	switch backend {
 	case "pi":
+		if ev.Type == "message_update" && ev.AssistantMessageEvent.Type == "thinking_start" {
+			return "thinking"
+		}
 		if strings.HasPrefix(ev.Type, "tool_execution") {
 			return piToolClass(ev.ToolName)
 		}
@@ -249,6 +255,10 @@ func classify(backend string, ev cliEvent) string {
 				return "file_edit"
 			case "agent_message":
 				return "message"
+			case "reasoning":
+				if ev.Type == "item.started" {
+					return "thinking"
+				}
 			}
 			return "turn"
 		}

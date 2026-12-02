@@ -75,6 +75,15 @@ type Progress struct {
 	TokensOut   int64  `json:"tokens_out,omitempty"`
 }
 
+// RunLifecycle is the published subset used for the topic progress card.
+type RunLifecycle struct {
+	TaskID  string `json:"task_id"`
+	Role    string `json:"role"`
+	Label   string `json:"label"`
+	Status  string `json:"status"`
+	Summary string `json:"result_summary"`
+}
+
 // Command is the request body for reply / steer / action mutations, matching
 // the contract's ReplyInput and ActionInput schemas (text takes precedence;
 // attention_id selects the exact Attention; revision performs CAS).

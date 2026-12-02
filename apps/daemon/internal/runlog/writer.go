@@ -112,10 +112,12 @@ func (w *Writer) Trace(ctx context.Context, entry Entry) error {
 	}
 	// Preserve every native delta on disk without flooding the replay window
 	// with token and command output chunks from parallel agents.
-	switch entry.Action {
-	case "message_update", "content_block_delta", "tool_execution_update", "item.updated":
-		if entry.TS.Sub(w.lastProgress) < 250*time.Millisecond {
-			return nil
+	if entry.Type != "thinking" {
+		switch entry.Action {
+		case "message_update", "content_block_delta", "tool_execution_update", "item.updated":
+			if entry.TS.Sub(w.lastProgress) < 250*time.Millisecond {
+				return nil
+			}
 		}
 	}
 	action := entry.Action

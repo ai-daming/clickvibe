@@ -253,6 +253,7 @@ func TestTraceNormalization(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	writeScript(t, dir, "pi", `#!/bin/sh
+echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_start"}}'
 echo '{"type":"tool_execution_start","toolName":"read","args":{"path":"/tmp/a.go"}}'
 echo '{"type":"tool_execution_start","toolName":"bash","args":{"command":"ls"}}'
 echo '{"type":"tool_execution_start","toolName":"edit","args":{"path":"/tmp/a.go"}}'
@@ -277,7 +278,7 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
 	for _, e := range entries {
 		byType[e.Type] = append(byType[e.Type], e)
 	}
-	for _, typ := range []string{"file_read", "bash", "file_edit", "message", "stderr", "result"} {
+	for _, typ := range []string{"thinking", "file_read", "bash", "file_edit", "message", "stderr", "result"} {
 		if len(byType[typ]) == 0 {
 			t.Fatalf("missing trace type %q in %d entries", typ, len(entries))
 		}

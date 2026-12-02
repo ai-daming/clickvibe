@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -150,6 +151,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 // sent. A progress write is optional, while final responses stay durable.
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
 	card := p.IntakeCard
+	execution := strings.HasPrefix(card.Anchor, "execution-card:")
+	root := p.ReplyTo
+	if execution && root == "" {
+		// The external issue can begin before its topic root is sent.
+		root = item.RootMessageID
+	}
 	complete := func(messageID string) {
 		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
 			a.logger().Error("complete intake card outbox failed", "key", item.Key)
@@ -158,7 +165,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	if item.Key == card.Anchor {
-		sent, err := client.ReplyIntakeCard(sendCtx, p.ReplyTo, item.Key, card.Timeline)
+		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, card.Timeline)
 		if err == nil {
 			complete(sent.MessageID)
 		} else if errors.Is(err, feishu.ErrIntakeCardRejected) {
@@ -174,14 +181,25 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	if anchor.Status == store.OutboxPending {
 		return true
 	}
-	if anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID || anchor.RootMessageID != p.ReplyTo {
+	sameRoot := anchor.RootMessageID == root || (execution && anchor.RootMessageID == "" && anchor.IssueKey == item.IssueKey)
+	if anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID || !sameRoot {
 		if card.Finished && !card.CardOnly && p.Text != "" {
 			return false
 		}
 		complete("")
 		return true
 	}
-	if card.Finished {
+	if execution {
+		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, math.MaxInt)
+		if err != nil {
+			return true
+		}
+		if latest.ID > item.ID {
+			complete("")
+			return true
+		}
+	}
+	if card.Finished && len(card.Timeline) == 0 {
 		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
 		if err != nil {
 			return true
@@ -204,7 +222,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		return true
 	}
 	a.logger().Warn("update intake card failed", "key", item.Key, "error", err)
-	if !card.Finished || errors.Is(err, feishu.ErrIntakeCardRejected) {
+	if (!execution && !card.Finished) || errors.Is(err, feishu.ErrIntakeCardRejected) {
 		if card.Finished && !card.CardOnly && p.Text != "" {
 			return false
 		}

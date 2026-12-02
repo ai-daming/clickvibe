@@ -153,6 +153,54 @@ func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
 	}
 }
 
+func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	const issue = testRepo + "#7"
+	const anchor = "execution-card:" + issue
+	const rootKey = "test:execution:root"
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: issue, Bot: testBotName, ChatID: testChatID,
+	}, store.Outbox{Key: rootKey}); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(key, result string, lines ...string) {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{
+			Text:       result,
+			IntakeCard: &store.IntakeCard{Anchor: anchor, Timeline: lines, Finished: result != "", CardOnly: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.db.EnqueueOutbox(ctx, store.Outbox{
+			Key: key, Bot: testBotName, ChatID: testChatID, IssueKey: issue, Payload: payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue(anchor, "", "Lead 已开始")
+	queue(anchor+"/update/1", "", "Lead 已开始", "Worker · 运行构建")
+	queue(anchor+"/update/state/needs_input/5", "等待补充信息", "Lead 已开始", "Worker · 运行构建")
+	if err := h.db.CompleteOutbox(ctx, rootKey, "om_root1"); err != nil {
+		t.Fatal(err)
+	}
+	h.pollOutbox(t, ctx)
+	queue(anchor+"/update/9", "", "Lead 已开始")
+	h.pollOutbox(t, ctx)
+
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	writes := h.feishu.cards
+	if len(writes) != 3 || len(h.feishu.replies) != 1 || writes[1].target != "om_sent_reply" ||
+		writes[2].target != writes[1].target || !strings.Contains(writes[1].content, `"expanded":false`) ||
+		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
+		!strings.Contains(writes[2].content, `"expanded":true`) || strings.Contains(writes[2].content, "运行构建") {
+		t.Fatalf("unexpected execution card writes: %#v", writes)
+	}
+}
+
 func (f *feishuFake) replyTargets() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -234,7 +235,7 @@ func TestNotificationMatrix(t *testing.T) {
 }
 
 // TestVerboseProgressAggregation: verbose groups run.progress by task with a
-// ≥45s window using the injected clock; compact never reports progress.
+// ≥45s window using the injected clock.
 func TestVerboseProgressAggregation(t *testing.T) {
 	origAfter, origFlush := defaultProgressAfter, defaultProgressFlushEvery
 	defaultProgressAfter = 45 * time.Millisecond
@@ -318,7 +319,7 @@ func TestVerboseProgressAggregation(t *testing.T) {
 	})
 }
 
-// TestCompactSuppressesProgress: compact and quiet routes never emit progress.
+// TestCompactSuppressesProgress: compact and quiet skip the verbose counter.
 func TestCompactSuppressesProgress(t *testing.T) {
 	for _, mode := range []string{"compact", "quiet"} {
 		t.Run(mode, func(t *testing.T) {
@@ -342,6 +343,86 @@ func TestCompactSuppressesProgress(t *testing.T) {
 				t.Fatalf("%s must not report progress, got %d items", mode, got)
 			}
 		})
+	}
+}
+
+func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	ctx := context.Background()
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask("running")
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+
+	send := func(id, kind string, payload any) {
+		t.Helper()
+		if err := daemon.sendEvent(id, kind, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForCursor := func(want string) {
+		t.Helper()
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == want
+		}, "SSE cursor "+want)
+	}
+	anchor := executionCardKey(testIssue)
+	latest := func() store.OutboundPayload {
+		t.Helper()
+		item, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodePayload(t, item)
+	}
+	waitForCursor("10")
+	send("11", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", Label: "组件接入"})
+	send("13", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", Type: "thinking", Action: "message_update"})
+	send("14", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", Type: "bash", Action: "bash npm run build -- secret-argument"})
+	send("15", "run.finished", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", Label: "组件接入",
+		Status: "failed", Summary: "缺少模型凭据"})
+	waitForCursor("15")
+	open := latest()
+	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {
+		t.Fatalf("open card = %+v", open)
+	}
+	timeline := strings.Join(open.IntakeCard.Timeline, "\n")
+	for _, want := range []string{"Lead 已开始", "已派发 Worker · 组件接入", "Worker · 正在分析", "Worker · 运行构建", "缺少模型凭据"} {
+		if !strings.Contains(timeline, want) {
+			t.Fatalf("timeline missing %q: %s", want, timeline)
+		}
+	}
+	if strings.Contains(timeline, "secret-argument") {
+		t.Fatal("raw command arguments reached the topic")
+	}
+
+	waiting := testTask("needs_input")
+	waiting.Revision++
+	daemon.setTask(waiting, testAttention(kindNeedsInput, 22, waiting.Revision))
+	send("16", "task.updated", waiting)
+	waitForCursor("16")
+	closed := latest()
+	if closed.IntakeCard == nil || !closed.IntakeCard.Finished || closed.Text != "等待补充信息" ||
+		strings.Join(closed.IntakeCard.Timeline, "\n") != timeline {
+		t.Fatalf("folded card = %+v, progress=%+v", closed, closed.IntakeCard)
+	}
+
+	running.Revision = waiting.Revision + 1
+	daemon.setTask(running, nil)
+	send("17", "task.updated", running)
+	send("18", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	waitForCursor("18")
+	resumed := latest()
+	if resumed.IntakeCard == nil || resumed.IntakeCard.Anchor != anchor ||
+		resumed.IntakeCard.Finished || strings.Join(resumed.IntakeCard.Timeline, "\n") != "Lead 已开始" {
+		t.Fatalf("resumed card = %+v, progress=%+v", resumed, resumed.IntakeCard)
 	}
 }
 

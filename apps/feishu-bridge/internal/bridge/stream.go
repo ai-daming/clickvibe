@@ -281,9 +281,20 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			}
 		}
 		s.recordProgress(st, ev.ID, &progress)
-		return nil
+		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, executionActivity(progress), "")
+	case "run.started", "run.finished":
+		var run daemonclient.RunLifecycle
+		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
+			return nil
+		}
+		if _, ok := st.taskIndex[run.TaskID]; !ok {
+			if err := s.hydrateProgressTask(ctx, st, run.TaskID); err != nil {
+				return err
+			}
+		}
+		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, executionRunLine(ev.Type, run), "")
 	default:
-		return nil // run lifecycle, heartbeat, wave and unknown frames carry no notification
+		return nil // heartbeat, wave and unknown frames carry no notification
 	}
 }
 
@@ -369,8 +380,7 @@ func (s *Service) processTask(ctx context.Context, st *nodeState, task *daemoncl
 	} else if binding.TaskID != task.ID {
 		return nil // stale event for a superseded task
 	}
-	s.indexTask(st, *route, binding, task)
-	return s.notifyTaskEvent(ctx, *route, binding, *task, st.client)
+	return s.notifyIndexedTask(ctx, st, *route, binding, *task)
 }
 
 // boundRoute resolves the authoritative route for a bound thread: the
@@ -534,8 +544,7 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 	} else if binding.TaskID != task.ID {
 		return nil
 	}
-	s.indexTask(st, route, binding, task)
-	return s.notifyTaskEvent(ctx, route, binding, *task, st.client)
+	return s.notifyIndexedTask(ctx, st, route, binding, *task)
 }
 
 // externalRootOutbox selects the initial root message for a detached topic:
@@ -604,8 +613,7 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 	if !ok {
 		return nil
 	}
-	s.indexTask(st, route, binding, &detail.Task)
-	return s.notifyTaskEvent(ctx, route, binding, detail.Task, st.client)
+	return s.notifyIndexedTask(ctx, st, route, binding, detail.Task)
 }
 
 // indexTask records the bound task reference and prunes terminal state.

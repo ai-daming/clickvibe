@@ -35,7 +35,7 @@
     "authorized_responders": ["ai-daming"],
     "roles": {
       "lead": { "backend": "codex", "model": "default" },
-      "worker": { "backend": "pi", "model": "glm-5.3-flash" },
+      "worker": { "backend": "pi", "model": "zai/glm-5.3-flash" },
       "reviewer": { "backend": "codex", "model": "default" }
     }
   },

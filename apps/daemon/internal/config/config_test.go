@@ -236,6 +236,9 @@ func TestDefaultsCompletelyAbsent(t *testing.T) {
 	if r.Roles.Worker.Backend != BackendPi {
 		t.Errorf("built-in worker backend: %q", r.Roles.Worker.Backend)
 	}
+	if r.Roles.Worker.Model != "zai/glm-5.3-flash" {
+		t.Errorf("built-in worker model: %q", r.Roles.Worker.Model)
+	}
 }
 
 func TestInvalidBackendRejected(t *testing.T) {
