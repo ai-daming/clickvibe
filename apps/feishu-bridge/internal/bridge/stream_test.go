@@ -371,22 +371,23 @@ func TestDeferredExternalPromotionAndResync(t *testing.T) {
 	daemon.setSnapshot([]daemonclient.Task{ext}, "200")
 	startRunNode(t, svc, daemon)
 
-	// Bootstrap deferred the task and still advanced the snapshot cursor.
+	// Bootstrap writes the deferred marker and outbox before committing the
+	// cursor, so wait on the cursor first to close the race.
 	waitFor(t, st, func() bool {
-		tasks, err := st.DeferredTasks(ctx, testNode)
-		return err == nil && len(tasks) == 1 && tasks[0] == "t_ext"
-	}, "deferred task")
+		c, err := st.Cursor(ctx, testNode)
+		return err == nil && c == "200"
+	}, "bootstrap cursor advance to 200")
+	tasks, err := st.DeferredTasks(ctx, testNode)
+	if err != nil || len(tasks) != 1 || tasks[0] != "t_ext" {
+		t.Fatalf("deferred marker must exist exactly once for t_ext: %v %v", tasks, err)
+	}
 	if _, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9"); err == nil {
 		t.Fatalf("binding must not exist while promotion is pending")
-	}
-	cursor, err := st.Cursor(ctx, testNode)
-	if err != nil || cursor != "200" {
-		t.Fatalf("cursor = %q err=%v, want 200 (deferred must not block)", cursor, err)
 	}
 
 	// While promotion is still pending, extra retries keep the marker.
 	time.Sleep(30 * time.Millisecond)
-	tasks, err := st.DeferredTasks(ctx, testNode)
+	tasks, err = st.DeferredTasks(ctx, testNode)
 	if err != nil || len(tasks) != 1 || tasks[0] != "t_ext" {
 		t.Fatalf("deferred marker must survive retries while pending: %v %v", tasks, err)
 	}
@@ -738,14 +739,15 @@ func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
 	daemon.setSnapshot([]daemonclient.Task{ext}, "7")
 	startRunNode(t, svc, daemon)
 
-	// The snapshot linked the task onto the promoted placeholder.
+	// Bootstrap persists the binding and the outbox before the cursor, so
+	// wait on the cursor first to close the race, then check the binding.
 	waitFor(t, st, func() bool {
-		b, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
-		return err == nil && b.TaskID == "t_ext" && b.DaemonNodeID == testNode
-	}, "snapshot placeholder claim")
-	cursor, err := st.Cursor(ctx, testNode)
-	if err != nil || cursor != "7" {
-		t.Fatalf("cursor = %q err=%v, want 7", cursor, err)
+		c, err := st.Cursor(ctx, testNode)
+		return err == nil && c == "7"
+	}, "bootstrap cursor advance to 7")
+	b, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+	if err != nil || b.TaskID != "t_ext" || b.DaemonNodeID != testNode {
+		t.Fatalf("snapshot must claim placeholder: %+v err=%v", b, err)
 	}
 	// The start notification reuses the existing intake root: one deduped
 	// record replying in the promoted thread, never a fresh topic root.
