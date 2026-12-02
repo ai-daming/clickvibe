@@ -124,7 +124,7 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 				continue
 			}
 			st.resynced = false
-		} else if cursor, err := s.readCursor(ctx, work, st.client.ID()); err != nil {
+		} else if cursor, err := s.Store.Cursor(ctx, st.client.ID()); err != nil {
 			return err
 		} else if cursor == "" {
 			if err := s.bootstrap(ctx, st, work); err != nil {
@@ -136,7 +136,7 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 				continue
 			}
 		}
-		cursor, err := s.readCursor(ctx, work, st.client.ID())
+		cursor, err := s.Store.Cursor(ctx, st.client.ID())
 		if err != nil {
 			return err
 		}
@@ -212,16 +212,6 @@ func (s *Service) submit(ctx context.Context, work chan nodeWork, run func(ctx c
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func (s *Service) readCursor(ctx context.Context, work chan nodeWork, nodeID string) (string, error) {
-	var cursor string
-	err := s.submit(ctx, work, func(ctx context.Context) error {
-		var err error
-		cursor, err = s.Store.Cursor(ctx, nodeID)
-		return err
-	})
-	return cursor, err
 }
 
 // bootstrap pulls the task snapshot, processes genuine transitions for bound
