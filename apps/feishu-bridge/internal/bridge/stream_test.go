@@ -440,16 +440,38 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 
 	running.Revision = waiting.Revision + 1
+	queued := testTask("queued")
+	queued.Revision = running.Revision
+	running.Revision++
+	send("21", "task.updated", queued)
 	daemon.setTask(running, nil)
-	send("21", "task.updated", running)
-	send("22", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	send("22", "task.updated", running)
 	waitForCursor("22")
-	resumed := latest()
-	if resumed.IntakeCard == nil || resumed.IntakeCard.Anchor != anchor ||
-		resumed.IntakeCard.Finished || len(resumed.IntakeCard.Workers) != 2 ||
-		len(resumed.IntakeCard.ExecutionSteps) != len(background.IntakeCard.ExecutionSteps)+1 ||
-		resumed.IntakeCard.ExecutionSteps[len(resumed.IntakeCard.ExecutionSteps)-1].Text != "Lead 已开始" {
-		t.Fatalf("resumed card = %+v, progress=%+v", resumed, resumed.IntakeCard)
+	resumePrefix := anchor + "/resume/"
+	resumeItem, ok := notificationItem(t, st, resumePrefix)
+	if !ok {
+		t.Fatalf("resume must queue a new card before any run event: %v", pendingKeys(t, st))
+	}
+	resumed := decodePayload(t, resumeItem)
+	if resumed.ReplyTo != open.ReplyTo || resumed.IntakeCard.Anchor != resumeItem.Key || resumed.IntakeCard.Finished ||
+		!slices.Equal(resumed.IntakeCard.Workers, background.IntakeCard.Workers[1:]) ||
+		len(resumed.IntakeCard.ExecutionSteps) != 1 || resumed.IntakeCard.ExecutionSteps[0].Text != "已收到回复，继续执行" {
+		t.Fatalf("new card after reply = %+v", resumed.IntakeCard)
+	}
+	send("23", "task.updated", running) // replay before another run starts
+	send("24", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	waitForCursor("24")
+	update, err := st.LatestIntakeCardProgress(ctx, resumeItem.Key, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := decodePayload(t, update).IntakeCard.ExecutionSteps
+	if got := countKeys(t, st, resumePrefix); got != 2 || update.Key != resumeItem.Key+"/update/24" ||
+		len(steps) != 2 || steps[1].Text != "Lead 已开始" {
+		t.Fatalf("resumed progress = %+v, keys = %v", steps, pendingKeys(t, st))
+	}
+	if old := latest(); !old.IntakeCard.WaitingForInput || !slices.Equal(old.IntakeCard.ExecutionSteps, background.IntakeCard.ExecutionSteps) {
+		t.Fatalf("original card lost its history: %+v", old.IntakeCard)
 	}
 }
 

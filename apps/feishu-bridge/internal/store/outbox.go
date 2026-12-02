@@ -115,6 +115,14 @@ func (s *Store) LatestIntakeCardProgress(ctx context.Context, anchor string, bef
 		before, anchor, prefix, anchor+"/update0"))
 }
 
+// LatestExecutionCardProgress finds the current snapshot across the first
+// card and any cards opened when the task resumed.
+func (s *Store) LatestExecutionCardProgress(ctx context.Context, firstAnchor string) (Outbox, error) {
+	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
+		"WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1",
+		firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+}
+
 func readOutboxTx(tx *Tx, key string) (Outbox, error) {
 	return scanOutbox(tx.QueryRow("SELECT "+outboxColumns+" FROM outbox WHERE key=?", key))
 }

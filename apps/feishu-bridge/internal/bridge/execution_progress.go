@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -53,7 +52,7 @@ func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 		return role + " 已开始"
 	}
 	switch run.Status {
-	case "failed", "interrupted", "cancelled", "stopped", "unknown":
+	case "failed", "interrupted", "cancelled", "stopped", "aborted", "unknown":
 		line := role + " 未完成"
 		if summary := oneLine(run.Summary, 120); summary != "" {
 			line += " · " + summary
@@ -183,6 +182,7 @@ func executionActive(state string) bool {
 const (
 	executionHistoryLimit = 60
 	executionWaitingText  = "等待补充信息"
+	executionResumedText  = "已收到回复，继续执行"
 )
 
 func appendExecutionStep(card *store.IntakeCard, line string, at time.Time) {
@@ -211,33 +211,49 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 		return nil
 	}
 	waiting := ref.state == stateNeedsInput
-	if final == "" && (line == "" || (!executionActive(ref.state) && !(waiting && worker != nil))) {
+	active := executionActive(ref.state)
+	resumeCheck := active && line == "" && final == "" && worker == nil
+	if final == "" && !resumeCheck && (line == "" || (!active && !(waiting && worker != nil))) {
 		return nil
 	}
-	anchor := executionCardKey(ref.issueKey)
-	latest, err := s.Store.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+	firstAnchor := executionCardKey(ref.issueKey)
+	latest, err := s.Store.LatestExecutionCardProgress(ctx, firstAnchor)
 	first := isNotFound(err)
 	if err != nil && !first {
 		return err
 	}
-	if first && final != "" {
+	if first && (final != "" || resumeCheck) {
 		return nil
 	}
-	card := store.IntakeCard{Anchor: anchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true}
-	key := anchor
+	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true}
+	key := firstAnchor
 	if !first {
-		key = anchor + "/update/" + eventID
 		var previous store.OutboundPayload
 		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
 			return err
 		}
 		if old := previous.IntakeCard; old != nil {
+			card.Anchor = old.Anchor
+			key = card.Anchor + "/update/" + eventID
 			card.LastExecutionEvent = old.LastExecutionEvent
 			if final != "" && old.Finished && final == previous.Text {
 				return nil
 			}
+			// Older snapshots only marked the waiting state in the result text.
 			wasWaiting := old.WaitingForInput || (old.Finished && previous.Text == executionWaitingText)
-			if final != "" || waiting || !old.Finished || wasWaiting {
+			switch {
+			case active && wasWaiting:
+				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
+				key = card.Anchor
+				for _, previousWorker := range old.Workers {
+					if previousWorker.Status == "running" {
+						card.Workers = append(card.Workers, previousWorker)
+					}
+				}
+				appendExecutionStep(&card, executionResumedText, at)
+			case resumeCheck:
+				return nil
+			case final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
 				for _, oldLine := range old.Timeline {
 					appendExecutionStep(&card, oldLine, time.Time{})
@@ -286,10 +302,10 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	case stateCancelled:
 		final = "任务已取消"
 	}
-	if final != "" {
+	if final != "" || (executionActive(task.State) && !executionActive(binding.LastNotifiedState)) {
 		ref := taskRef{issueKey: task.IssueKey, state: task.State, mode: route.NotifyMode, bot: binding.Bot,
 			chatID: binding.ChatID, threadID: binding.ThreadID, rootMessage: binding.RootMessageID}
-		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, time.Time{}, nil); err != nil {
+		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil); err != nil {
 			return err
 		}
 	}

@@ -83,11 +83,15 @@ func newFeishuFake(t *testing.T) *feishuFake {
 				Content string `json:"content"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			messageID := "om_sent_reply"
 			if body.Type == "interactive" {
 				f.cards = append(f.cards, testCardWrite{r.Method, strings.TrimSuffix(rest, "/reply"), body.Content})
+				if len(f.replies) > 1 {
+					messageID = fmt.Sprintf("om_sent_reply_%d", len(f.replies))
+				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_reply","root_id":"om_root","thread_id":"om_thread"}}`)
+			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":{"message_id":%q,"root_id":"om_root","thread_id":"om_thread"}}`, messageID)
 		case r.Method == http.MethodPatch:
 			var body struct {
 				Content string `json:"content"`
@@ -153,7 +157,7 @@ func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
 	}
 }
 
-func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
+func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	h := newHarness(t)
 	ctx := t.Context()
 	const issue = testRepo + "#7"
@@ -164,9 +168,9 @@ func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
 	}, store.Outbox{Key: rootKey}); err != nil {
 		t.Fatal(err)
 	}
-	queue := func(key, result string, lines ...string) {
+	queue := func(cardAnchor, key, result string, lines ...string) {
 		t.Helper()
-		card := store.IntakeCard{Anchor: anchor, Timeline: lines, Finished: result != "",
+		card := store.IntakeCard{Anchor: cardAnchor, Timeline: lines, Finished: result != "",
 			WaitingForInput: result == "等待补充信息", CardOnly: true}
 		if result != "" {
 			at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
@@ -190,25 +194,28 @@ func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	queue(anchor, "", "Lead 已开始")
-	queue(anchor+"/update/1", "", "Lead 已开始", "Worker · 运行构建")
-	queue(anchor+"/update/state/needs_input/5", "等待补充信息", "Lead 已开始", "Worker · 运行构建")
+	queue(anchor, anchor, "", "Lead 已开始")
+	queue(anchor, anchor+"/update/1", "", "Lead 已开始", "Worker · 运行构建")
+	queue(anchor, anchor+"/update/state/needs_input/5", "等待补充信息", "Lead 已开始", "Worker · 运行构建")
 	if err := h.db.CompleteOutbox(ctx, rootKey, "om_root1"); err != nil {
 		t.Fatal(err)
 	}
-	h.pollOutbox(t, ctx)
-	queue(anchor+"/update/9", "", "Lead 已开始")
+	const resumed = anchor + "/resume/4"
+	queue(resumed, resumed, "", "已收到回复，继续执行")
+	queue(resumed, resumed+"/update/9", "", "已收到回复，继续执行", "Lead 已开始")
 	h.pollOutbox(t, ctx)
 
 	h.feishu.mu.Lock()
 	defer h.feishu.mu.Unlock()
 	writes := h.feishu.cards
-	if len(writes) != 3 || len(h.feishu.replies) != 1 || writes[1].target != "om_sent_reply" ||
-		writes[2].target != writes[1].target || !strings.Contains(writes[1].content, `"expanded":false`) ||
+	if len(writes) != 4 || len(h.feishu.replies) != 2 || writes[0].method != http.MethodPost || writes[0].target != "om_root1" ||
+		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" || !strings.Contains(writes[1].content, `"expanded":false`) ||
 		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
 		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · Worker #8 · 查询依赖信息 ×3") ||
 		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "Worker #8（组件接入） · 23:46:13 · 未完成 · agent output error") ||
-		!strings.Contains(writes[2].content, `"expanded":true`) || strings.Contains(writes[2].content, "运行构建") {
+		writes[2].method != http.MethodPost || writes[2].target != "om_root1" || !strings.Contains(writes[2].content, "已收到回复，继续执行") ||
+		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":true`) ||
+		!strings.Contains(writes[3].content, "Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {
 		t.Fatalf("unexpected execution card writes: %#v", writes)
 	}
 }
