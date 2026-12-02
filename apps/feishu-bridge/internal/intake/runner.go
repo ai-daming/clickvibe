@@ -1,0 +1,565 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// Run supervises durable pending intakes: it polls the store, applies the
+// debounce quiet period measured from the newest message per intake,
+// serializes processing per intake while allowing bounded parallelism
+// across intakes, and drives the promotion state machine. Startup recovery
+// of stuck promotions is performed by the app, not here. It returns when
+// ctx is cancelled.
+func (s *Service) Run(ctx context.Context) error {
+	if s.be == nil && s.opts.Store == nil {
+		return errors.New("intake: Store is required")
+	}
+	if s.be == nil {
+		s.be = storeAdapter{s.opts.Store}
+	}
+	if s.opts.Agent == nil {
+		return errors.New("intake: Agent is required")
+	}
+	if s.opts.GitHub == nil {
+		return errors.New("intake: GitHub is required")
+	}
+	if s.opts.Download == nil {
+		return errors.New("intake: Download is required")
+	}
+	if s.opts.AttachmentDir == "" {
+		return errors.New("intake: AttachmentDir is required")
+	}
+	poll := s.opts.pollInterval
+	if poll <= 0 {
+		poll = 250 * time.Millisecond
+	}
+	maxConc := s.opts.maxConcurrent
+	if maxConc <= 0 {
+		maxConc = 4
+	}
+
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+		pending, err := s.be.ListPendingIntakes(ctx)
+		if err != nil {
+			continue // transient store failure: quiet retry next tick
+		}
+		for i := range pending {
+			in := pending[i]
+			if in.State != StateCollecting {
+				// A live promoting row belongs to an in-flight attempt in
+				// this or another process; the app's startup recovery owns
+				// stale ones. Never auto-mark from the ticker.
+				continue
+			}
+			s.mu.Lock()
+			busy := s.inflight[in.ID]
+			blocked := false
+			if !busy {
+				if until, ok := s.failureBackoff[in.ID]; ok && time.Now().Before(until) {
+					blocked = true
+				} else {
+					s.inflight[in.ID] = true
+				}
+			}
+			s.mu.Unlock()
+			if busy || blocked {
+				continue
+			}
+			// Launch without blocking the ticker: the semaphore is acquired
+			// inside the goroutine, keeping bounded parallelism.
+			wg.Add(1)
+			go func(in store.Intake) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() {
+					<-sem
+					s.mu.Lock()
+					delete(s.inflight, in.ID)
+					s.mu.Unlock()
+				}()
+				s.processIntake(ctx, in)
+			}(in)
+		}
+	}
+}
+
+// deferFailure records a bounded backoff after an agent/store failure so
+// polling does not chatter. A failure that already backed off escalates to
+// the max window.
+func (s *Service) deferFailure(intakeID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.failureBackoff[intakeID]
+	next := backoffStep
+	if !cur.IsZero() && time.Now().Before(cur) {
+		next = backoffMax
+	}
+	s.failureBackoff[intakeID] = time.Now().Add(next)
+}
+
+func (s *Service) clearFailure(intakeID string) {
+	s.mu.Lock()
+	delete(s.failureBackoff, intakeID)
+	s.mu.Unlock()
+}
+
+const (
+	backoffStep = 5 * time.Second
+	backoffMax  = 60 * time.Second
+)
+
+// processIntake handles one debounced batch for a single intake. It is
+// never invoked concurrently for the same intake ID.
+func (s *Service) processIntake(ctx context.Context, in store.Intake) {
+	// Recheck batch state on fetch: the intake may have changed while queued.
+	fresh, err := s.be.IntakeByID(ctx, in.ID)
+	if err != nil || fresh == nil || fresh.State != StateCollecting {
+		return
+	}
+	in = *fresh
+
+	rows, err := s.be.Messages(ctx, in.ID)
+	if err != nil {
+		return
+	}
+	all := rows
+	batch := unhandledUserRows(all)
+	if len(batch) == 0 {
+		return
+	}
+	last := batch[len(batch)-1]
+	if time.Since(last.CreatedAt) < s.opts.Debounce {
+		return
+	}
+
+	atts, err := s.be.Attachments(ctx, in.ID)
+	if err != nil {
+		return
+	}
+	// Full ordered history including prior user turns and assistant replies
+	// so multi-turn pre-research sees the whole conversation; each turn
+	// carries its role and handled flag.
+	turns := make([]Turn, 0, len(all))
+	for _, r := range all {
+		turn := Turn{
+			MessageID:    r.MessageID,
+			SenderOpenID: r.SenderOpenID,
+			Text:         r.Text,
+			CreatedAt:    r.CreatedAt,
+			Role:         r.Role,
+			Handled:      r.Handled,
+		}
+		for _, a := range atts {
+			if a.MessageID == r.MessageID {
+				turn.Attachments = append(turn.Attachments, AttachmentRef{
+					Path: a.LocalPath, Name: a.FileName, Kind: a.FileType, Size: a.SizeBytes,
+				})
+			}
+		}
+		turns = append(turns, turn)
+	}
+
+	var pendingQ string
+	if in.DuplicateIssueKey != "" {
+		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
+	}
+	res, aerr := s.opts.Agent.Intake(ctx, Request{
+		Repo:            in.Repo,
+		BaseBranch:      s.baseBranchFor(in),
+		Turns:           turns,
+		PendingQuestion: pendingQ,
+		GHConfigDir:     s.ghConfigDirFor(in),
+		RequesterOpenID: in.RequesterOpenID,
+	})
+	if aerr != nil {
+		// Bounded backoff; never advance the handled watermark; no chatter.
+		s.deferFailure(in.ID)
+		return
+	}
+	if !validIntent(res.Intent) {
+		res.Intent = IntentUnclear
+	}
+
+	// Decision evidence: only the LATEST unhandled user turn authored by
+	// the stored requester (never the assistant prompt) may authorize
+	// complete/cancel, so a later owner hold/cancel in the same batch
+	// overrides an earlier complete, and an already-handled confirmation
+	// never counts.
+	var evidence *store.Message
+	if res.Intent == IntentComplete || res.Intent == IntentCancel {
+		evidence = lastUnhandledRequesterRow(batch, in.RequesterOpenID)
+		if evidence == nil ||
+			res.DecisionMessageID != evidence.MessageID ||
+			evidence.SenderOpenID != in.RequesterOpenID {
+			// Distinguish "someone else tried to complete" from a missing
+			// citation so other members get the clear message from the spec.
+			if last := batch[len(batch)-1]; last.SenderOpenID != in.RequesterOpenID {
+				s.noticeAndAdvance(ctx, &in, "这条需求请由需求提出人确认是否已经说完；大家的补充我都记下了～", last.MessageID)
+				return
+			}
+			res.Intent = IntentUnclear
+		}
+	}
+
+	through := last.MessageID
+	switch res.Intent {
+	case IntentHold:
+		// Respect the wait: consume the messages without sending or looping.
+		s.recordAssistantAndAdvance(ctx, &in, "", through)
+	case IntentCancel:
+		if err := s.be.TransitionIntake(ctx, in.ID, StateCollecting, StateCancelled); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return // already moved by another actor
+			}
+			s.deferFailure(in.ID)
+			return
+		}
+		s.noticeAndAdvance(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through)
+	case IntentComplete:
+		if !validDraft(res.Draft) {
+			// complete without a usable draft: ask for the missing bits.
+			s.noticeAndAdvance(ctx, &in, defaultAsk(res), through)
+			return
+		}
+		s.handleComplete(ctx, &in, res, batch, through)
+	default: // supplement / unclear
+		if res.Reply == "" {
+			// No empty outbox rows for blank supplements.
+			s.recordAssistantAndAdvance(ctx, &in, "", through)
+			return
+		}
+		s.noticeAndAdvance(ctx, &in, res.Reply, through)
+	}
+}
+
+func defaultAsk(res Result) string {
+	if res.Reply != "" {
+		return res.Reply
+	}
+	return "收到！能再补充一下希望达成的目标和验收标准吗？（例如：什么情况下算修好了）"
+}
+
+// handleComplete drives dedupe and the idempotent issue creation flow.
+func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, batch []store.Message, through string) {
+	issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
+	if err != nil {
+		// Duplicate candidate list unavailable: do not publish, keep state
+		// and batch unhandled so the requester can simply repeat.
+		s.noticeAndAdvance(ctx, in, "暂时核对不了仓库里已有的 Issue，请稍后再说一次「可以了」，我再帮你建单。", through)
+		return
+	}
+
+	if in.DuplicateIssueKey == "" {
+		// No pending duplicate question yet: check candidates via the
+		// narrow dedupe prompt; no guessed candidates. On analysis failure
+		// or an invalid candidate we NEVER create an issue; retry with
+		// backoff on the unchanged batch instead.
+		if len(issues) > 0 {
+			dup, derr := s.opts.Agent.Dedupe(ctx, DedupeRequest{
+				Repo:       in.Repo,
+				Draft:      *res.Draft,
+				Candidates: issues,
+			})
+			if derr != nil {
+				s.deferFailure(in.ID)
+				return
+			}
+			if dup.DuplicateIssue > 0 {
+				var ref IssueRef
+				for _, it := range issues {
+					if it.Number == dup.DuplicateIssue {
+						ref = it
+						break
+					}
+				}
+				if ref.Number == 0 {
+					// Invalid candidate (hallucinated number): no create.
+					s.deferFailure(in.ID)
+					return
+				}
+				key := issueKey(in.Repo, ref.Number)
+				if err := s.be.SetDuplicate(ctx, in.ID, key); err != nil {
+					// Persistence failure: NEVER fall through to createIssue —
+					// the proposer must still choose reuse/new. Keep the
+					// batch unhandled with bounded backoff and retry.
+					s.deferFailure(in.ID)
+					return
+				}
+				// Normal success: enqueue the duplicate question and stop;
+				// the batch is advanced by noticeAndAdvance.
+				s.noticeAndAdvance(ctx, in, fmt.Sprintf(
+					"发现一个很相似的已有 Issue #%d（%s），是要沿用这个 Issue，还是要新建一个？（请需求提出人回复「沿用」或「新建」）",
+					ref.Number, ref.Title), through)
+				return
+			}
+		}
+		s.createIssue(ctx, in, res, through)
+		return
+	}
+
+	// A duplicate question is pending: the ORIGINAL requester must choose.
+	switch strings.ToLower(strings.TrimSpace(res.DuplicateChoice)) {
+	case DupChoiceReuse:
+		num := issueNumberFromKey(in.DuplicateIssueKey)
+		if num <= 0 {
+			// Corrupt duplicate key: forget it and re-run dedupe next round.
+			_ = s.be.SetDuplicate(ctx, in.ID, "")
+			s.deferFailure(in.ID)
+			return
+		}
+		ref, gerr := s.opts.GitHub.GetIssue(ctx, s.ghConfigDirFor(*in), in.Repo, num)
+		if gerr != nil || ref.Number != num {
+			// Existing issue data unavailable: keep waiting, re-ask.
+			s.noticeAndAdvance(ctx, in, "暂时核对不了那个已有 Issue，稍后再告诉我「沿用」或「新建」。", through)
+			return
+		}
+		s.promoteExistingIssue(ctx, in, ref, through)
+	case DupChoiceNew:
+		s.createIssue(ctx, in, res, through)
+	default:
+		s.noticeAndAdvance(ctx, in, fmt.Sprintf("请明确：是沿用已有 Issue（%s），还是新建一个？", in.DuplicateIssueKey), through)
+	}
+}
+
+// claimPromotion performs the confirmed CAS collect→promoting; ErrConflict
+// means a newer unhandled user message superseded the batch or another
+// actor moved the intake — both are safe no-ops for this attempt.
+func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through string) bool {
+	if err := s.be.ClaimPromotion(ctx, in.ID, through); err != nil {
+		if !errors.Is(err, store.ErrConflict) {
+			s.deferFailure(in.ID)
+		}
+		return false
+	}
+	return true
+}
+
+// createIssue performs the atomic claim→gh-create→complete flow. It calls
+// gh exactly once per attempt; any failure or timeout after entering
+// promoting records promotion_unknown ONCE and never retries automatically.
+func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
+	if !s.claimPromotion(ctx, in, through) {
+		return
+	}
+	ref, err := s.opts.GitHub.CreateIssue(ctx, s.ghConfigDirFor(*in), in.Repo, CreateIssueRequest{
+		Title: res.Draft.Title,
+		Body:  buildIssueBody(in, res.Draft),
+	})
+	if err != nil {
+		// The mutation may or may not have happened: unknown, never reopen.
+		s.markPromotionUnknown(ctx, *in)
+		return
+	}
+	if !s.completePromotion(ctx, in, ref, fmt.Sprintf("需求已建 Issue：%s", ref.URL)) {
+		return
+	}
+	// Normal success: no duplicate notice; just record history and advance.
+	s.recordAssistantAndAdvance(ctx, in, "已建 Issue：#"+fmt.Sprint(ref.Number), through)
+}
+
+// promoteExistingIssue binds this thread to an existing issue without
+// mutating it (reuse path), after validating the issue is still live.
+func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, ref IssueRef, through string) {
+	key := issueKey(in.Repo, ref.Number)
+	// If the issue is bound to a DIFFERENT topic, remain collecting and
+	// explain that a new issue can be created explicitly.
+	if b, err := s.be.BindingByIssue(ctx, key); err == nil && b != nil &&
+		!(b.Bot == in.Bot && b.ChatID == in.ChatID && b.RootMessageID == in.RootMessageID) {
+		s.noticeAndAdvance(ctx, in, "这个 Issue 已关联到其他话题，不能重复沿用；如需为本次需求单独建一个新 Issue，请回复「新建」。", through)
+		return
+	}
+	if !s.claimPromotion(ctx, in, through) {
+		return
+	}
+	if !s.completePromotion(ctx, in, ref, fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)) {
+		return
+	}
+	s.recordAssistantAndAdvance(ctx, in, "沿用已有 Issue：#"+fmt.Sprint(ref.Number), through)
+}
+
+// completePromotion atomically commits the binding plus exactly ONE receipt
+// outbox row and ONE durable scan outbox row. Both items carry the intake
+// root as RootMessageID and the actual thread metadata; the scan payload
+// carries the canonical repo. On ambiguous completion it records
+// promotion_unknown once and never replays.
+func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, receiptText string) bool {
+	key := issueKey(in.Repo, ref.Number)
+	binding := store.Binding{
+		IssueKey:        key,
+		Bot:             in.Bot,
+		ChatID:          in.ChatID,
+		RootMessageID:   in.RootMessageID,
+		ThreadID:        in.ThreadID,
+		RequesterOpenID: in.RequesterOpenID,
+	}
+	thread := threadMeta(in)
+	receipt := store.Outbox{
+		Key:           "notify:" + key + ":promoted",
+		Bot:           in.Bot,
+		ChatID:        in.ChatID,
+		RootMessageID: in.RootMessageID,
+		ThreadID:      thread,
+		IssueKey:      key,
+		Payload: mustMarshal(store.OutboundPayload{
+			Text:    receiptText,
+			ReplyTo: in.RootMessageID,
+		}),
+	}
+	scan := store.Outbox{
+		Key:           "scan:" + key,
+		Bot:           in.Bot,
+		ChatID:        in.ChatID,
+		RootMessageID: in.RootMessageID,
+		ThreadID:      thread,
+		IssueKey:      key,
+		Payload:       mustMarshal(store.OutboundPayload{ScanRepo: strings.ToLower(in.Repo)}),
+	}
+	if err := s.be.CompletePromotion(ctx, in.ID, binding, receipt, scan); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			// Maybe the same binding was already committed for this thread
+			// by a replay; if so treat it as success, otherwise unknown.
+			if b, berr := s.be.BindingByIssue(ctx, key); berr == nil && b != nil &&
+				b.RootMessageID == in.RootMessageID && b.Bot == in.Bot && b.ChatID == in.ChatID {
+				return true
+			}
+		}
+		s.markPromotionUnknown(ctx, *in)
+		return false
+	}
+	return true
+}
+
+// markPromotionUnknown transitions promoting→promotion_unknown, refetches
+// the intake to get the exact UpdatedAt, and enqueues the shared,
+// once-per-transition admin notice.
+func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake) {
+	_ = s.be.TransitionIntake(ctx, in.ID, StatePromoting, StatePromotionUnknwn)
+	fresh, err := s.be.IntakeByID(ctx, in.ID)
+	if err != nil || fresh == nil {
+		fresh = &in
+	}
+	route, _ := s.routeFor(fresh.Bot, fresh.ChatID)
+	if err := EnqueuePromotionUnknown(ctx, s.be, route, *fresh); err != nil {
+		fmt.Printf("clickvibe-intake: %v\n", err)
+	}
+}
+
+// noticeAndAdvance enqueues a reply notice, records the assistant history
+// row, and advances the handled watermark only when the notice is durably
+// enqueued.
+func (s *Service) noticeAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
+	if err := s.enqueueNotice(ctx, in, "reply:"+through, text, in.RootMessageID); err != nil {
+		s.deferFailure(in.ID)
+		return false
+	}
+	return s.recordAssistantAndAdvance(ctx, in, text, through)
+}
+
+// recordAssistantAndAdvance appends the assistant history record under a
+// stable id and advances the handled watermark; text may be empty.
+func (s *Service) recordAssistantAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
+	if _, err := s.be.AddMessage(ctx, store.Message{
+		IntakeID:  in.ID,
+		MessageID: "assistant:" + through,
+		Role:      RoleAssistant,
+		Text:      text,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		s.deferFailure(in.ID)
+		return false
+	}
+	if err := s.be.MarkMessagesHandled(ctx, in.ID, through); err != nil {
+		s.deferFailure(in.ID)
+		return false
+	}
+	s.clearFailure(in.ID)
+	return true
+}
+
+func (s *Service) baseBranchFor(in store.Intake) string {
+	if r, ok := s.routeFor(in.Bot, in.ChatID); ok && r.BaseBranch != "" {
+		return r.BaseBranch
+	}
+	return "main"
+}
+
+func (s *Service) ghConfigDirFor(in store.Intake) string {
+	if r, ok := s.routeFor(in.Bot, in.ChatID); ok {
+		return r.GHConfigDir
+	}
+	return ""
+}
+
+// unhandledUserRows returns unhandled, user-authored rows in store
+// (admission) order.
+func unhandledUserRows(rows []store.Message) []store.Message {
+	var out []store.Message
+	for _, r := range rows {
+		if r.Handled || r.Role != RoleUser {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// lastUnhandledRequesterRow returns the newest unhandled user row authored
+// by the requester, or nil.
+func lastUnhandledRequesterRow(batch []store.Message, requester string) *store.Message {
+	for i := len(batch) - 1; i >= 0; i-- {
+		if batch[i].SenderOpenID == requester {
+			m := batch[i]
+			return &m
+		}
+	}
+	return nil
+}
+
+// buildIssueBody renders the draft into a structured issue body with
+// requester attribution, plain language and preserved screenshot details.
+func buildIssueBody(in *store.Intake, d *Draft) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## 目标\n\n%s\n\n## 背景\n\n%s\n\n## 验收标准\n\n%s\n", d.Goal, d.Background, d.AcceptanceCriteria)
+	fmt.Fprintf(&b, "\n> 本需求由飞书群提出人 `%s` 确认提交。\n", in.RequesterOpenID)
+	return truncate(b.String(), 30000)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func issueNumberFromKey(key string) int {
+	i := strings.LastIndexByte(key, '#')
+	if i < 0 {
+		return 0
+	}
+	n := 0
+	for _, c := range key[i+1:] {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}

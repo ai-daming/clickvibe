@@ -1,0 +1,262 @@
+// Package app assembles and supervises the clickvibe-feishu runtime:
+// Feishu WebSocket listeners (durable admission callback), the durable
+// inbound inbox loop, the outbox delivery loop, the intake pipeline and one
+// bridge consumer per daemon node. Everything shuts down gracefully on
+// context cancellation (SIGINT/SIGTERM).
+package app
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// Tunable loop parameters. Context-aware and bounded everywhere.
+const (
+	inboxPollInterval = 500 * time.Millisecond
+	inboxBatchLimit   = 64
+	outboxPollEvery   = 1 * time.Second
+	outboxBatchLimit  = 32
+	sendTimeout       = 30 * time.Second
+	scanTimeout       = 15 * time.Second
+	discoverTimeout   = 20 * time.Second
+	shutdownGrace     = 15 * time.Second
+)
+
+// App owns every runtime dependency of one bridge process.
+type App struct {
+	Config *config.Config
+	Store  *store.Store
+	Bridge *bridge.Service
+	Intake *intake.Service
+	// Bots maps configured bot name -> Feishu transport client.
+	Bots map[string]*feishu.Client
+	// Nodes maps daemon node id -> client, one per configured daemon node;
+	// these are the per-node stream consumers handed to bridge.RunNode.
+	Nodes map[string]*daemonclient.Client
+	// Routing maps canonical lower-case owner/repo -> owning daemon client
+	// (daemonclient.Discover output). It feeds both scan delivery and the
+	// repo-keyed bridge.Service.Owners routing table.
+	Routing map[string]*daemonclient.Client
+	Logger  *slog.Logger
+}
+
+func (a *App) logger() *slog.Logger {
+	if a.Logger != nil {
+		return a.Logger
+	}
+	return slog.Default()
+}
+
+// Run boots the whole service and blocks until ctx is cancelled or a worker
+// fails. All workers are cancelled and joined before Run returns.
+func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer db.Close()
+
+	// Restart safety: anything that was mid-promotion becomes unknown and
+	// gets a durable admin alert before any traffic is processed.
+	recovered, err := db.RecoverPromotions(ctx)
+	if err != nil {
+		return fmt.Errorf("recover promotions: %w", err)
+	}
+	if recovered > 0 {
+		logger.Info("recovered in-flight promotions as unknown", "count", recovered)
+	}
+
+	bots := make(map[string]*feishu.Client, len(cfg.Bots))
+	for name, bot := range cfg.Bots {
+		bots[name] = feishu.New(feishu.Options{
+			AppID:     bot.AppID,
+			AppSecret: bot.AppSecret,
+			Domain:    bot.Domain,
+			OpenID:    bot.OpenID,
+		})
+	}
+
+	unknown, err := db.ListIntakes(ctx, store.IntakePromotionUnknown)
+	if err != nil {
+		return fmt.Errorf("list unknown promotions: %w", err)
+	}
+	pipeline := newIntake(cfg, db, bots)
+	for _, in := range unknown {
+		// Route by the intake's ORIGINAL bot/chat pair, never by repo: the
+		// chat may have been re-routed to another repo since, and using that
+		// route would page the NEW chat's approvers for an old repo alert.
+		route, ok := cfg.Route(in.Bot, in.ChatID)
+		if !ok || !strings.EqualFold(strings.TrimSpace(route.Repo), strings.ToLower(strings.TrimSpace(in.Repo))) {
+			logger.Error("unknown promotion without a matching original route",
+				"intake", in.ID, "bot", in.Bot, "repo", in.Repo)
+			continue
+		}
+		if err := intake.EnqueuePromotionUnknown(ctx, db, route, in); err != nil {
+			return fmt.Errorf("enqueue promotion alert for %s: %w", in.ID, err)
+		}
+	}
+	if len(unknown) > 0 {
+		logger.Info("queued durable admin alerts for unknown promotions", "count", len(unknown))
+	}
+
+	// Daemon ownership: probe every node and build the repo routing map.
+	clients := make(map[string]*daemonclient.Client, len(cfg.Daemons))
+	for _, d := range cfg.Daemons {
+		clients[d.NodeID] = daemonclient.New(d.NodeID, d.BaseURL, d.Token, nil)
+	}
+	dctx, cancelDiscover := context.WithTimeout(ctx, discoverTimeout)
+	routing, err := daemonclient.Discover(dctx, clients)
+	cancelDiscover()
+	if err != nil {
+		return fmt.Errorf("discover daemon nodes: %w", err)
+	}
+	for _, route := range cfg.Routes {
+		if routing[lowerRepo(route.Repo)] == nil {
+			return fmt.Errorf("route %s/%s has no owning daemon node", route.Bot, route.ChatID)
+		}
+	}
+
+	// bridge.Service.Owners is repo-keyed routing (see daemonclient.Discover);
+	// the per-node stream consumers live in a.Nodes.
+	bridgeSvc := &bridge.Service{
+		Config: &cfg,
+		Store:  db,
+		Owners: routing,
+		Logger: logger,
+	}
+	a := &App{
+		Config:  &cfg,
+		Store:   db,
+		Bridge:  bridgeSvc,
+		Intake:  pipeline,
+		Bots:    bots,
+		Nodes:   clients,
+		Routing: routing,
+		Logger:  logger,
+	}
+	return a.run(ctx)
+}
+
+// newIntake builds the intake pipeline from configuration.
+func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Client) *intake.Service {
+	// PassEnv whitelists exactly the runtime env keys the installed Pi
+	// package needs: the provider credential and the purpose-specific agent
+	// state dir (auth). App/daemon tokens are never forwarded.
+	agent := intake.NewPiAgent(intake.PiOptions{
+		Model:            cfg.IntakeAgent.Model,
+		WorkCacheDir:     cfg.IntakeAgent.WorkCacheDir,
+		Timeout:          time.Duration(cfg.IntakeAgent.TimeoutSeconds) * time.Second,
+		FetchMinInterval: time.Duration(cfg.IntakeAgent.FetchMinIntervalSeconds) * time.Second,
+		PassEnv:          []string{"ZAI_CODING_CN_API_KEY", "PI_CODING_AGENT_DIR"},
+	})
+	return intake.New(intake.Options{
+		Store:              db,
+		Routes:             cfg.Routes,
+		AttachmentDir:      cfg.AttachmentDir,
+		MaxAttachmentBytes: int64(cfg.MaxAttachmentMB) << 20,
+		Debounce:           time.Duration(cfg.IntakeDebounceMS) * time.Millisecond,
+		Agent:              agent,
+		GitHub:             intake.NewGH(),
+		// Download fetches resources with the SELECTED bot's transport
+		// client; the map itself is never handed across the boundary.
+		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
+			client := bots[bot]
+			if client == nil {
+				return feishu.Attachment{}, fmt.Errorf("intake download: unknown bot %q", bot)
+			}
+			return client.Download(ctx, messageID, res, dest, maxBytes)
+		},
+	})
+}
+
+// run starts all workers and waits for shutdown. The first worker error is
+// returned after every worker has finished.
+func (a *App) run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		firstOp error
+	)
+	fail := func(what string, err error) {
+		if err == nil || runCtx.Err() != nil {
+			return
+		}
+		mu.Lock()
+		if firstOp == nil {
+			firstOp = fmt.Errorf("%s: %w", what, err)
+		}
+		mu.Unlock()
+		cancel()
+	}
+	spawn := func(what string, fn func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := fn(runCtx)
+			if err == nil && runCtx.Err() == nil {
+				// A worker exiting cleanly while the service is still running
+				// is unexpected; treat it as a failure so supervision restarts
+				// the process instead of silently losing a pipeline stage.
+				err = fmt.Errorf("worker exited unexpectedly while service is running")
+			}
+			if err != nil && runCtx.Err() == nil {
+				a.logger().Error("worker failed", "worker", what, "error", err)
+				fail(what, err)
+			}
+		}()
+	}
+
+	// Feishu listeners: durable admission only, no external calls.
+	for name := range a.Config.Bots {
+		botName := name
+		spawn("feishu-listener:"+botName, func(ctx context.Context) error {
+			return a.listenBot(ctx, botName)
+		})
+	}
+	spawn("inbox", a.runInbox)
+	spawn("outbox", a.runOutbox)
+	spawn("intake", a.Intake.Run)
+	for _, d := range a.Config.Daemons {
+		node := d
+		spawn("bridge-node:"+node.NodeID, func(ctx context.Context) error {
+			return a.Bridge.RunNode(ctx, a.Nodes[node.NodeID])
+		})
+	}
+
+	<-runCtx.Done()
+	a.logger().Info("shutting down")
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		a.logger().Warn("graceful shutdown timed out")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return firstOp
+}
+
+func lowerRepo(repo string) string {
+	return strings.ToLower(strings.TrimSpace(repo))
+}

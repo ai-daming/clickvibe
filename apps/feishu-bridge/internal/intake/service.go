@@ -1,0 +1,461 @@
+// Package intake implements the Feishu -> GitHub issue intake pipeline:
+// per-thread serial debounce, multi-turn collection with a read-only coding
+// agent, duplicate-issue detection and idempotent issue creation as
+// specified in docs/design/feishu-bridge.md sections 2.3, 3, 5.2, 6 and 9.
+package intake
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// Intake states mirror the store constants.
+const (
+	StateCollecting      = store.IntakeCollecting
+	StatePromoting       = store.IntakePromoting
+	StatePromoted        = store.IntakePromoted
+	StatePromotionUnknwn = store.IntakePromotionUnknown
+	StateCancelled       = store.IntakeCancelled
+)
+
+// Role values for intake_messages rows.
+const (
+	RoleUser      = store.RoleUser
+	RoleAssistant = store.RoleAssistant
+)
+
+// Download downloads one Feishu message resource. dest is a DIRECTORY (the
+// transport picks the final file name inside it and reports it back in the
+// returned feishu.Attachment.Path). It returns
+// feishu.ErrAttachmentTooLarge when the resource exceeds the configured
+// per-attachment limit.
+type Download func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error)
+
+// Backend is the narrow persistence surface the service needs. *store.Store
+// satisfies it directly via storeAdapter; tests inject fakes.
+type Backend interface {
+	CreateIntake(ctx context.Context, in store.Intake) (*store.Intake, error)
+	IntakeByID(ctx context.Context, id string) (*store.Intake, error)
+	IntakeByThread(ctx context.Context, bot, chat, root, thread string) (*store.Intake, error)
+	ListIntakes(ctx context.Context, state string) ([]store.Intake, error)
+	SetIntakeThread(ctx context.Context, id, root, thread string) error
+	SetDuplicate(ctx context.Context, id, key string) error
+	ClaimPromotion(ctx context.Context, id, throughMessageID string) error
+	TransitionIntake(ctx context.Context, id, from, to string) error
+	CompletePromotion(ctx context.Context, id string, b store.Binding, items ...store.Outbox) error
+	AddMessage(ctx context.Context, m store.Message) (bool, error)
+	Messages(ctx context.Context, intakeID string) ([]store.Message, error)
+	MarkMessagesHandled(ctx context.Context, intakeID, throughMessageID string) error
+	ListPendingIntakes(ctx context.Context) ([]store.Intake, error)
+	AddAttachment(ctx context.Context, a store.Attachment) error
+	Attachments(ctx context.Context, intakeID string) ([]store.Attachment, error)
+	BindingByIssue(ctx context.Context, key string) (*store.Binding, error)
+	BindingByThread(ctx context.Context, bot, chat, root, thread string) (*store.Binding, error)
+	EnqueueOutbox(ctx context.Context, item store.Outbox) (bool, error)
+}
+
+// storeAdapter is a zero-forwarding adapter: *store.Store already
+// implements the whole Backend surface.
+type storeAdapter struct{ *store.Store }
+
+// Options configures the intake service. New performs no validation and
+// starts no goroutines; Run validates and returns an error on bad options.
+type Options struct {
+	Store              *store.Store
+	Routes             []config.Route
+	AttachmentDir      string
+	MaxAttachmentBytes int64
+	Debounce           time.Duration
+	Agent              Agent
+	GitHub             GitHub
+
+	// Download is the Feishu resource downloader provided by the transport
+	// owner. Required.
+	Download Download
+
+	// backend overrides the store for offline tests (same package only).
+	backend Backend
+	// pollInterval / maxConcurrent are tunable for tests; zero uses defaults.
+	pollInterval  time.Duration
+	maxConcurrent int
+}
+
+// Service implements the Feishu intake pipeline. Submit is called by the
+// durable inbox worker for already-routed group messages; Run supervises
+// durable pending intakes, debounce and model invocation.
+type Service struct {
+	opts Options
+	be   Backend
+
+	// mu guards all per-service mutable state (in-flight intakes and the
+	// failure backoff) with ONE lock; there is no global lock anywhere.
+	mu             sync.Mutex
+	inflight       map[string]bool
+	failureBackoff map[string]time.Time
+}
+
+// New returns a Service without touching the network or spawning
+// goroutines. Option validation happens in Run.
+func New(opts Options) *Service {
+	if opts.backend == nil && opts.Store != nil {
+		opts.backend = storeAdapter{opts.Store}
+	}
+	if opts.MaxAttachmentBytes <= 0 {
+		opts.MaxAttachmentBytes = 20 << 20
+	}
+	if opts.Debounce <= 0 {
+		opts.Debounce = 2500 * time.Millisecond
+	}
+	return &Service{
+		opts:           opts,
+		be:             opts.backend,
+		inflight:       map[string]bool{},
+		failureBackoff: map[string]time.Time{},
+	}
+}
+
+// routeFor returns the route matching the message's exact bot/chat pair.
+func (s *Service) routeFor(bot, chatID string) (config.Route, bool) {
+	for _, r := range s.opts.Routes {
+		if r.Bot == bot && r.ChatID == chatID {
+			return r, true
+		}
+	}
+	return config.Route{}, false
+}
+
+// Submit records one already-routed group message into its intake session.
+// It returns nil for messages that must be ignored (non-mention chatter in
+// unbound threads, terminal threads, loopback senders) so the durable inbox
+// worker can ack them. While an intake is promoting or its promotion result
+// is unknown, store.ErrPromotionPending is returned so the durable inbox
+// retains the row and retries after the issue binding exists.
+func (s *Service) Submit(ctx context.Context, route config.Route, msg feishu.Message) error {
+	// Defensive checks: exact route identity and required IDs.
+	if msg.SenderType == "app" || msg.SenderOpenID == "" || msg.MessageID == "" {
+		return nil
+	}
+	if msg.ChatID != route.ChatID {
+		return nil
+	}
+
+	root := msg.RootID
+	if root == "" {
+		// The SDK often leaves thread fields empty on the initial group
+		// message; the message itself becomes the thread root.
+		root = msg.MessageID
+	}
+	thread := msg.ThreadID
+
+	in, err := s.be.IntakeByThread(ctx, route.Bot, route.ChatID, root, thread)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("intake: lookup by thread: %w", err)
+	}
+
+	if in == nil {
+		// No existing intake: only an explicit @bot mention in an
+		// allow_intake route may open a new session.
+		if !msg.MentionedBot || !route.AllowIntake {
+			return nil
+		}
+		created, cerr := s.be.CreateIntake(ctx, store.Intake{
+			ID:              newID("in"),
+			Bot:             route.Bot,
+			ChatID:          route.ChatID,
+			Repo:            route.Repo,
+			RootMessageID:   root,
+			ThreadID:        thread,
+			RequesterOpenID: msg.SenderOpenID,
+			State:           StateCollecting,
+		})
+		if cerr != nil {
+			return fmt.Errorf("intake: create: %w", cerr)
+		}
+		in = created
+		if msg.Unsupported {
+			// First message of a brand-new session that we cannot parse.
+			if err := s.enqueueNotice(ctx, in, "unsupported:"+msg.MessageID,
+				"暂时不支持这种消息格式，请用文字、截图或文件描述你的需求～", msg.MessageID); err != nil {
+				return err
+			}
+			return nil
+		}
+	} else {
+		// Existing session: persist the real thread id the first time we
+		// observe one (replies-in-thread carry it; the initial message did
+		// not).
+		if thread != "" && in.ThreadID == "" {
+			if err := s.be.SetIntakeThread(ctx, in.ID, in.RootMessageID, thread); err != nil {
+				return fmt.Errorf("intake: set thread: %w", err)
+			}
+			in.ThreadID = thread
+		}
+		switch in.State {
+		case StatePromoted:
+			// Lifecycle interactions are handled upstream via thread_bindings.
+			return nil
+		case StatePromoting, StatePromotionUnknwn:
+			// Mid-promotion: never feed the model, never open a second
+			// intake; make the durable inbox worker retry after binding.
+			return store.ErrPromotionPending
+		case StateCancelled:
+			// A terminal prior thread: do not open a second intake for it.
+			return nil
+		}
+		if msg.Unsupported {
+			if err := s.enqueueNotice(ctx, in, "unsupported:"+msg.MessageID,
+				"暂时不支持这种消息格式，请用文字、截图或文件描述～", in.RootMessageID); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+
+	// Register attachments BEFORE recording the message so a persisted
+	// pending batch never runs with missing attachments. Each resource is
+	// downloaded again on retry: the transport is stable-hash idempotent
+	// and AddAttachment dedupes, so a failure after an earlier resource of
+	// the same message was persisted preserves the later ones.
+	if err := s.downloadAndRegister(ctx, route.Bot, in, msg); err != nil {
+		return err
+	}
+
+	ok, err := s.be.AddMessage(ctx, store.Message{
+		IntakeID:     in.ID,
+		MessageID:    msg.MessageID,
+		SenderOpenID: msg.SenderOpenID,
+		Role:         RoleUser,
+		Text:         msg.Text,
+		CreatedAt:    time.Now(),
+	})
+	if err != nil {
+		return fmt.Errorf("intake: add message: %w", err)
+	}
+	_ = ok // duplicate replays are no-ops
+	return nil
+}
+
+// downloadAndRegister downloads all scoped (image/file) resources for msg
+// into AttachmentDir/<intakeID>/<messageID>/ (a directory handed to the
+// transport) and registers them. Oversize resources enqueue one
+// idempotency-keyed per-message/per-kind notice instead of failing.
+func (s *Service) downloadAndRegister(ctx context.Context, bot string, in *store.Intake, msg feishu.Message) error {
+	if len(msg.Resources) == 0 {
+		return nil
+	}
+	dir, err := attachmentMessageDir(s.opts.AttachmentDir, in.ID, msg.MessageID)
+	if err != nil {
+		return fmt.Errorf("intake: attachment dir: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("intake: attachment dir: %w", err)
+	}
+	oversize := map[string]bool{}
+	for _, res := range msg.Resources {
+		if res.Kind != AttachmentKindImage && res.Kind != AttachmentKindFile {
+			continue // unscoped kinds never reach here; Unsupported handles them
+		}
+		if res.Key == "" || !safeID(res.Key) || !safeID(msg.MessageID) || !safeID(in.ID) {
+			continue // never build arbitrary paths from untrusted IDs
+		}
+		at, derr := s.opts.Download(ctx, bot, msg.MessageID, res, dir, s.opts.MaxAttachmentBytes)
+		if errors.Is(derr, feishu.ErrAttachmentTooLarge) {
+			oversize[res.Kind] = true
+			continue
+		}
+		if derr != nil {
+			return fmt.Errorf("intake: download %s: %w", res.Kind, derr)
+		}
+		// The reported local path must stay inside the intended directory.
+		if !withinDir(dir, at.Path) {
+			return fmt.Errorf("intake: download path outside intake workspace")
+		}
+		if err := s.be.AddAttachment(ctx, store.Attachment{
+			IntakeID:  in.ID,
+			MessageID: msg.MessageID,
+			FileType:  res.Kind,
+			FileName:  at.Name,
+			LocalPath: at.Path,
+			SizeBytes: at.Size,
+		}); err != nil {
+			return fmt.Errorf("intake: add attachment: %w", err)
+		}
+	}
+	for kind := range oversize {
+		key := "oversize:" + kind + ":" + msg.MessageID
+		replyTo := msg.RootID
+		if replyTo == "" {
+			replyTo = msg.MessageID
+		}
+		if err := s.enqueueNotice(ctx, in, key,
+			"这个附件太大了，请压缩后或拆分多条消息再发一次～", replyTo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// enqueueNotice durably enqueues a Feishu reply inside the intake topic
+// under the stable per-topic key suffix.
+func (s *Service) enqueueNotice(ctx context.Context, in *store.Intake, keySuffix, text, replyTo string) error {
+	threadMeta := threadMeta(in)
+	_, err := s.be.EnqueueOutbox(ctx, store.Outbox{
+		Key:      "notice:intake:" + in.ID + ":" + keySuffix,
+		Bot:      in.Bot,
+		ChatID:   in.ChatID,
+		ThreadID: threadMeta,
+		IssueKey: in.IssueKey,
+		Payload:  mustMarshal(store.OutboundPayload{Text: text, ReplyTo: replyTo}),
+	})
+	if err != nil {
+		return fmt.Errorf("intake: enqueue notice: %w", err)
+	}
+	return nil
+}
+
+// attachmentMessageDir builds the per-message download directory, rejecting
+// untrusted id components.
+func attachmentMessageDir(base, intakeID, messageID string) (string, error) {
+	if !safeID(intakeID) || !safeID(messageID) {
+		return "", errors.New("intake/message id contains invalid characters")
+	}
+	return filepath.Join(base, intakeID, messageID), nil
+}
+
+// withinDir reports whether path is inside (or equal to) dir after cleaning.
+func withinDir(dir, path string) bool {
+	if path == "" {
+		return false
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absPath)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+}
+
+// safeID rejects path-traversal or separator characters in Feishu IDs used
+// to build local paths.
+var idRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+func safeID(id string) bool { return idRe.MatchString(id) }
+
+var imageExts = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true}
+
+// safeAttachmentName sanitizes a display name for local disk use; image
+// kinds always end with a correct image extension so the agent can pass
+// them as @ files.
+func safeAttachmentName(name, kind string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), ".")
+	if out == "" {
+		out = "attachment"
+	}
+	if kind == AttachmentKindImage {
+		ext := ""
+		if i := strings.LastIndexByte(out, '.'); i >= 0 {
+			ext = strings.ToLower(out[i:])
+		}
+		if !imageExts[ext] {
+			out += ".png"
+		}
+	}
+	return out
+}
+
+func newID(prefix string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// Fall back to time-based uniqueness; still unique enough per process.
+		return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + hex.EncodeToString(b[:])
+}
+
+func threadMeta(in *store.Intake) string {
+	if in.ThreadID != "" {
+		return in.ThreadID
+	}
+	return in.RootMessageID
+}
+
+func mustMarshal(v store.OutboundPayload) []byte {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return []byte("{}")
+	}
+	return data
+}
+
+// EnqueuePromotionUnknown records ONE durable admin notice for an intake
+// whose promotion outcome is unknown. The stable key anchors on the intake
+// id and its UpdatedAt so each distinct unknown transition notifies exactly
+// once and is never replayed after resolution. Safe to call from the app's
+// startup recovery too.
+func EnqueuePromotionUnknown(ctx context.Context, db interface {
+	EnqueueOutbox(context.Context, store.Outbox) (bool, error)
+}, route config.Route, in store.Intake) error {
+	threadMeta := in.ThreadID
+	if threadMeta == "" {
+		threadMeta = in.RootMessageID
+	}
+	var mentions []string
+	if route.Bot == in.Bot && route.ChatID == in.ChatID {
+		mentions = route.MergeApprovers
+	}
+	text := fmt.Sprintf("⚠️ 需求建单结果不明确（话题根消息 %s）：可能已创建也可能未创建 Issue。"+
+		"请管理员用 --resolve-promotion 核对处理，请勿人工重复建单。", in.RootMessageID)
+	_, err := db.EnqueueOutbox(ctx, store.Outbox{
+		Key:           fmt.Sprintf("intake:promotion-unknown:%s:%d", in.ID, in.UpdatedAt.UnixMilli()),
+		Bot:           in.Bot,
+		ChatID:        in.ChatID,
+		RootMessageID: in.RootMessageID,
+		ThreadID:      threadMeta,
+		IssueKey:      in.IssueKey,
+		Payload: mustMarshal(store.OutboundPayload{
+			Text:           text,
+			ReplyTo:        in.RootMessageID,
+			MentionOpenIDs: mentions,
+		}),
+	})
+	if err != nil {
+		return fmt.Errorf("intake: enqueue promotion-unknown: %w", err)
+	}
+	return nil
+}

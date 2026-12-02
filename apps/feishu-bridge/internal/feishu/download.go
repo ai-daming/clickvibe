@@ -1,0 +1,352 @@
+package feishu
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// ErrAttachmentTooLarge is returned when an attachment exceeds maxBytes.
+// Callers (intake) use it to send the human-friendly oversized-attachment
+// prompt instead of crashing.
+var ErrAttachmentTooLarge = errors.New("feishu attachment exceeds size limit")
+
+// ErrNotRealImage is returned when a resource downloaded as "image" is not
+// actually a recognizable PNG/JPEG/GIF/WebP image.
+var ErrNotRealImage = errors.New("feishu download: payload is not a real image")
+
+const (
+	tokenPath = "/open-apis/auth/v3/tenant_access_token/internal"
+	expiryGap = 60 * time.Second
+
+	downloadTimeout = 60 * time.Second
+	sniffLen        = 512
+)
+
+// resourceKeyRe restricts resource/message-id path segments to strictly safe
+// characters, so traversal or injection into the resource URL is impossible.
+var resourceKeyRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// validResourceSegment reports whether s is safe as a URL path segment.
+func validResourceSegment(s string) bool { return resourceKeyRe.MatchString(s) }
+
+// newDownloadHTTPClient builds a bounded download client: finite timeout,
+// and a redirect policy that refuses cross-domain or secret-bearing redirect
+// targets before any request (and therefore before auth headers are sent) to
+// the new location.
+func newDownloadHTTPClient(injected *http.Client, domain string) *http.Client {
+	host := ""
+	if u, err := url.Parse(domain); err == nil {
+		host = u.Host
+	}
+	tr := http.DefaultTransport
+	if injected != nil && injected.Transport != nil {
+		tr = injected.Transport
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   downloadTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) == 0 {
+				return nil
+			}
+			// Same-host only: never follow cross-domain redirects.
+			if host != "" && req.URL.Host != host {
+				return http.ErrUseLastResponse
+			}
+			if req.URL.User != nil {
+				return fmt.Errorf("feishu download: redirect carries credentials")
+			}
+			q := req.URL.RawQuery
+			if strings.Contains(strings.ToLower(q), "secret") || strings.Contains(strings.ToLower(q), "app_secret") {
+				return fmt.Errorf("feishu download: redirect carries secret")
+			}
+			return nil
+		},
+	}
+}
+
+// tokenCache is a small tenant_access_token cache for the raw HTTP download
+// path, mirroring the SDK's internal token endpoint contract. It reuses the
+// injected HTTPClient (with a finite timeout fallback) so tests can mock the
+// token endpoint.
+type tokenCache struct {
+	appID      string
+	appSecret  string
+	domain     string
+	httpClient *http.Client
+
+	mu       sync.Mutex
+	token    string
+	expireAt time.Time
+}
+
+func newTokenCache(appID, appSecret, domain string, hc *http.Client) *tokenCache {
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	return &tokenCache{appID: appID, appSecret: appSecret, domain: domain, httpClient: hc}
+}
+
+func (t *tokenCache) get(ctx context.Context) (string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.token != "" && time.Now().Before(t.expireAt) {
+		return t.token, nil
+	}
+	body, err := json.Marshal(map[string]string{"app_id": t.appID, "app_secret": t.appSecret})
+	if err != nil {
+		return "", fmt.Errorf("feishu token: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(t.domain, "/")+tokenPath, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("feishu token: bad request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("feishu token: transport error")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("feishu token: http status %d", resp.StatusCode)
+	}
+	var data struct {
+		Code              int    `json:"code"`
+		TenantAccessToken string `json:"tenant_access_token"`
+		Expire            int64  `json:"expire"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
+		return "", fmt.Errorf("feishu token: bad response")
+	}
+	if data.Code != 0 || data.TenantAccessToken == "" {
+		return "", fmt.Errorf("feishu token: code=%d", data.Code)
+	}
+	ttl := time.Duration(data.Expire) * time.Second
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	t.token = data.TenantAccessToken
+	t.expireAt = time.Now().Add(ttl - expiryGap)
+	return t.token, nil
+}
+
+// canonicalImageExt maps a sniffed MIME type to a canonical file extension.
+func canonicalImageExt(mime string) (string, bool) {
+	switch {
+	case strings.HasPrefix(mime, "image/png"):
+		return ".png", true
+	case strings.HasPrefix(mime, "image/jpeg"):
+		return ".jpeg", true
+	case strings.HasPrefix(mime, "image/gif"):
+		return ".gif", true
+	case strings.HasPrefix(mime, "image/webp"):
+		return ".webp", true
+	}
+	return "", false
+}
+
+// Download streams the message resource (image or file) to destDir with
+// bounded reads (never buffering the full body in memory), safe filenames and
+// path segments that cannot traverse, an atomic temp+rename write and cleanup
+// on failure. Image resources are content-sniffed and saved with a canonical
+// image extension; mislabeled non-image bytes are refused. The filename is
+// prefixed with a digest of the file key so repeated attachments with the
+// same display name never overwrite each other.
+func (c *Client) Download(ctx context.Context, messageID string, resource Resource, destDir string, maxBytes int64) (Attachment, error) {
+	const op = "feishu download"
+	if messageID == "" {
+		return Attachment{}, fmt.Errorf("%s: empty message id", op)
+	}
+	if !validResourceSegment(messageID) {
+		return Attachment{}, fmt.Errorf("%s: unsafe message id", op)
+	}
+	if resource.Key == "" {
+		return Attachment{}, fmt.Errorf("%s: empty resource key", op)
+	}
+	if !validResourceSegment(resource.Key) {
+		return Attachment{}, fmt.Errorf("%s: unsafe resource key", op)
+	}
+	if resource.Kind != "image" && resource.Kind != "file" {
+		return Attachment{}, fmt.Errorf("%s: unsupported resource kind", op)
+	}
+	if destDir == "" {
+		return Attachment{}, fmt.Errorf("%s: empty destination dir", op)
+	}
+	if maxBytes <= 0 {
+		return Attachment{}, fmt.Errorf("%s: invalid size limit", op)
+	}
+
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		return Attachment{}, err
+	}
+
+	// Segments are strictly validated above, so the URL cannot be diverted.
+	u := fmt.Sprintf("%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
+		strings.TrimRight(c.domain, "/"), messageID, resource.Key, url.QueryEscape(resource.Kind))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return Attachment{}, fmt.Errorf("%s: bad request", op)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.dlClient.Do(req)
+	if err != nil {
+		return Attachment{}, fmt.Errorf("%s: transport error", op) // no raw URL/remote error
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return Attachment{}, fmt.Errorf("%s: http status %d", op, resp.StatusCode)
+	}
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != req.URL.Host {
+		return Attachment{}, fmt.Errorf("%s: cross-domain redirect refused", op)
+	}
+
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return Attachment{}, fmt.Errorf("%s: %w", op, err)
+	}
+	// Ensure the destination is private even if it already existed.
+	if err := os.Chmod(destDir, 0o700); err != nil {
+		return Attachment{}, fmt.Errorf("%s: %w", op, err)
+	}
+	name := safeFilename(resource.Name, resource.Key)
+
+	tmp, err := os.CreateTemp(destDir, ".download-*")
+	if err != nil {
+		return Attachment{}, fmt.Errorf("%s: %w", op, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return Attachment{}, fmt.Errorf("%s: %w", op, err)
+	}
+
+	// Bounded copy: read at most maxBytes+1 bytes, then compare, so overflow
+	// is detected exactly without buffering the body in memory.
+	size, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		cleanup()
+		return Attachment{}, fmt.Errorf("%s: read", op)
+	}
+	if size > maxBytes {
+		cleanup()
+		return Attachment{}, ErrAttachmentTooLarge
+	}
+
+	if resource.Kind == "image" {
+		// Sniff the real content: peek the first sniffLen bytes and verify it
+		// is a genuine PNG/JPEG/GIF/WebP image; mislabeled arbitrary bytes are
+		// refused instead of being saved as an image.
+		f, err := os.Open(tmpName)
+		if err != nil {
+			cleanup()
+			return Attachment{}, fmt.Errorf("%s: %w", op, err)
+		}
+		br := bufio.NewReader(f)
+		head, err := br.Peek(sniffLen)
+		_ = f.Close()
+		if err != nil && err != io.EOF {
+			cleanup()
+			return Attachment{}, fmt.Errorf("%s: sniff", op)
+		}
+		ext, ok := canonicalImageExt(http.DetectContentType(head))
+		if !ok {
+			cleanup()
+			return Attachment{}, ErrNotRealImage
+		}
+		name = enforceExtension(name, ext)
+	}
+
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return Attachment{}, fmt.Errorf("%s: %w", op, err)
+	}
+	dest := filepath.Join(destDir, name)
+	if err := os.Rename(tmpName, dest); err != nil {
+		os.Remove(tmpName)
+		return Attachment{}, fmt.Errorf("%s: %w", op, err)
+	}
+	return Attachment{Path: dest, Name: name, Kind: resource.Kind, Size: size}, nil
+}
+
+// enforceExtension makes the stored filename end with the canonical sniffed
+// image extension, replacing a misleading display extension or appending one
+// when absent.
+func enforceExtension(name, ext string) string {
+	base := name
+	if e := filepath.Ext(name); e != "" {
+		base = strings.TrimSuffix(name, e)
+	}
+	if base == "" {
+		base = "image"
+	}
+	return base + ext
+}
+
+// safeFilename builds a traversal-proof filename: the display name is reduced
+// to its base, stripped of separators/control chars and length-capped (at
+// UTF-8 boundaries, with a sensible extension preserved), then prefixed with
+// a digest of the file key for uniqueness per resource.
+func safeFilename(name, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	prefix := hex.EncodeToString(sum[:])[:12]
+
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = path.Base(name)
+	if name == "." || name == ".." || name == "/" {
+		name = ""
+	}
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	name = strings.TrimSpace(b.String())
+
+	const maxName = 80
+	if len(name) > maxName {
+		ext := filepath.Ext(name)
+		if len(ext) > 20 || ext == name {
+			ext = "" // absurd or oversized extension: drop it entirely
+		}
+		budget := maxName - len(ext)
+		base := name[:len(name)-len(ext)]
+		// Truncate the base at a UTF-8 rune boundary.
+		for budget > 0 && !utf8.RuneStart(base[budget]) {
+			budget--
+		}
+		if budget < 0 {
+			budget = 0
+		}
+		name = base[:budget] + ext
+	}
+	if name == "" {
+		name = "attachment.bin"
+	}
+	return prefix + "-" + name
+}

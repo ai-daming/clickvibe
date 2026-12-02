@@ -1,0 +1,247 @@
+package feishu
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+// tinyPNG is a valid 1x1 PNG so image downloads exercise real content
+// sniffing instead of fake literal bytes.
+var tinyPNG = mustBase64PNG()
+
+func mustBase64PNG() []byte {
+	b, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func newDownloadMock(t *testing.T, body []byte, status int, kind string) (*mockFeishu, string) {
+	t.Helper()
+	m := newMockFeishu(t)
+	mux := m.srv.Config.Handler.(*http.ServeMux)
+	mux.HandleFunc("/open-apis/im/v1/messages/{id}/resources/{key}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") != "om_msg1" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("type") != kind {
+			t.Errorf("want type=%s, got %q", kind, r.URL.Query().Get("type"))
+		}
+		if r.Header.Get("Authorization") != "Bearer t-mock-token" {
+			t.Errorf("bad auth header")
+		}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(body)
+	})
+	return m, m.srv.URL
+}
+
+func TestDownloadSuccessAndNaming(t *testing.T) {
+	payload := tinyPNG
+	_, base := newDownloadMock(t, payload, http.StatusOK, "image")
+	c := newTestClient(base, nil)
+	dir := t.TempDir()
+
+	att, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image", Name: "截图 一.png"}, dir, 1<<20)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if att.Size != int64(len(payload)) || att.Kind != "image" {
+		t.Fatalf("attachment wrong: %+v", att)
+	}
+	got, err := os.ReadFile(att.Path)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("content mismatch: %v", err)
+	}
+	if !strings.HasSuffix(att.Name, ".png") {
+		t.Fatalf("sniffed PNG must end with .png, got %q", att.Name)
+	}
+	wantPrefix := idempotencyUUID("img_k1")[:12]
+	if !strings.HasPrefix(att.Name, wantPrefix+"-") {
+		t.Fatalf("name missing key digest prefix: %q", att.Name)
+	}
+	if !strings.HasSuffix(att.Name, "截图 一.png") || strings.ContainsAny(att.Name, "/") {
+		t.Fatalf("bad filename: %q", att.Name)
+	}
+	fi, err := os.Stat(att.Path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode want 0600, got %v", fi.Mode())
+	}
+	di, _ := os.Stat(dir)
+	if di.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode want 0700, got %v", di.Mode())
+	}
+}
+
+func TestDownloadFakeImageBytesRefused(t *testing.T) {
+	// Non-image bytes downloaded as an image must be refused, not saved.
+	_, base := newDownloadMock(t, []byte("PNGDATA-payload"), http.StatusOK, "image")
+	c := newTestClient(base, nil)
+	if _, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image", Name: "a.png"}, t.TempDir(), 1<<20); !errors.Is(err, ErrNotRealImage) {
+		t.Fatalf("want ErrNotRealImage, got %v", err)
+	}
+}
+
+func TestDownloadSameDisplayNameNoOverwrite(t *testing.T) {
+	_, base := newDownloadMock(t, tinyPNG, http.StatusOK, "image")
+	c := newTestClient(base, nil)
+	dir := t.TempDir()
+
+	_, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image", Name: "shot.png"}, dir, 1024)
+	if err != nil {
+		t.Fatalf("download1: %v", err)
+	}
+	// Different key, same display name: must not overwrite the first file.
+	att2, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k2", Kind: "image", Name: "shot.png"}, dir, 1024)
+	if err != nil {
+		t.Fatalf("download2: %v", err)
+	}
+	names := map[string]bool{}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		names[e.Name()] = true
+	}
+	if len(entries) != 2 {
+		t.Fatalf("want 2 distinct files, got %v", names)
+	}
+	want2 := idempotencyUUID("img_k2")[:12]
+	if !strings.HasPrefix(att2.Name, want2+"-") {
+		t.Fatalf("second name wrong: %q", att2.Name)
+	}
+}
+
+func TestDownloadTooLargeCleansUp(t *testing.T) {
+	payload := tinyPNG
+	_, base := newDownloadMock(t, payload, http.StatusOK, "image")
+	c := newTestClient(base, nil)
+	dir := t.TempDir()
+
+	_, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image"}, dir, 10)
+	if !errors.Is(err, ErrAttachmentTooLarge) {
+		t.Fatalf("want ErrAttachmentTooLarge, got %v", err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("temp files must be cleaned up, found %v", entries)
+	}
+}
+
+func TestDownloadServerErrorAndRateLimit(t *testing.T) {
+	_, base429 := newDownloadMock(t, nil, http.StatusTooManyRequests, "image")
+	c := newTestClient(base429, nil)
+	_, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image"}, t.TempDir(), 1024)
+	if err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("429 must error, got %v", err)
+	}
+
+	_, base500 := newDownloadMock(t, nil, http.StatusInternalServerError, "image")
+	c = newTestClient(base500, nil)
+	_, err = c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image"}, t.TempDir(), 1024)
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("500 must error, got %v", err)
+	}
+}
+
+func TestDownloadTraversalSafe(t *testing.T) {
+	// File scenario: traversal lives in the display name, not in image
+	// sniffing; the name must be sanitized into the dest dir.
+	_, base := newDownloadMock(t, []byte("plain file bytes"), http.StatusOK, "file")
+	c := newTestClient(base, nil)
+	dir := t.TempDir()
+
+	att, err := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "file", Name: "../../evil/secret.png"}, dir, 1024)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !strings.HasPrefix(filepath.Base(att.Path), idempotencyUUID("img_k1")[:12]+"-") {
+		t.Fatalf("traversal name not sanitized: %q", att.Name)
+	}
+	if strings.Contains(att.Path, "..") {
+		t.Fatalf("path escapes dest dir: %q", att.Path)
+	}
+	if _, err := os.Stat(att.Path); err != nil {
+		t.Fatalf("file not stored: %v", err)
+	}
+}
+
+func TestResourceSegmentRegexTraversal(t *testing.T) {
+	for _, bad := range []string{
+		"", "../x", "a/b", "a\\b", "..", "k with space", "k;rm", "key?key",
+		"key#frag", "k%2F", strings.Repeat("k", 129), "键",
+	} {
+		if validResourceSegment(bad) {
+			t.Errorf("resource segment %q must be rejected", bad)
+		}
+	}
+	for _, ok := range []string{"k", "img_k-9", "AbC_123-456", strings.Repeat("k", 128)} {
+		if !validResourceSegment(ok) {
+			t.Errorf("resource segment %q must be accepted", ok)
+		}
+	}
+	// Safe message ids and keys can never form traversal URL segments.
+	if _, err := cDownloadTraversalProbe(t, "../img"); err == nil {
+		t.Fatal("traversal resource key must error before any request")
+	}
+}
+
+func cDownloadTraversalProbe(t *testing.T, key string) (Attachment, error) {
+	t.Helper()
+	_, base := newDownloadMock(t, nil, http.StatusOK, "file")
+	c := newTestClient(base, nil)
+	return c.Download(context.Background(), "om_msg1", Resource{Key: key, Kind: "file"}, t.TempDir(), 1024)
+}
+
+func TestDownloadInvalidArgs(t *testing.T) {
+	_, base := newDownloadMock(t, tinyPNG, http.StatusOK, "image")
+	c := newTestClient(base, nil)
+	dir := t.TempDir()
+	if _, err := c.Download(context.Background(), "", Resource{Key: "k", Kind: "image"}, dir, 10); err == nil {
+		t.Fatal("empty message id must error")
+	}
+	if _, err := c.Download(context.Background(), "om", Resource{Key: "", Kind: "image"}, dir, 10); err == nil {
+		t.Fatal("empty key must error")
+	}
+	if _, err := c.Download(context.Background(), "om", Resource{Key: "k", Kind: "audio"}, dir, 10); err == nil {
+		t.Fatal("unsupported kind must error")
+	}
+	if _, err := c.Download(context.Background(), "om", Resource{Key: "k", Kind: "image"}, dir, 0); err == nil {
+		t.Fatal("non-positive maxBytes must error")
+	}
+}
+
+func TestTokenCacheReuse(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != tokenPath {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"tenant_access_token":"t-x","expire":7200}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(srv.URL, nil)
+	for i := 0; i < 3; i++ {
+		if _, err := c.tokens.get(context.Background()); err != nil {
+			t.Fatalf("token get: %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("token should be cached, endpoint hit %d times", calls.Load())
+	}
+}

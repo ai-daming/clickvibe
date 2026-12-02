@@ -1,0 +1,759 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// nodeState is the per-RunNode in-memory bookkeeping. Both maps are bounded:
+// taskIndex entries are pruned when tasks reach a terminal state, progress
+// windows are deleted on every flush tick.
+type nodeState struct {
+	client    *daemonclient.Client
+	resynced  bool
+	taskIndex map[string]taskRef         // daemon task id -> bound task reference
+	progress  map[string]*progressWindow // issue key -> aggregation window
+	// revs tracks the highest task revision observed per task id within the
+	// active run so stale frames can never regress a fresh state decision.
+	revs map[string]int64
+}
+
+type taskRef struct {
+	issueKey    string
+	repo        string
+	issueNumber int
+	title       string
+	state       string
+	mode        string // route notify mode snapshot for progress gating
+	bot         string
+	chatID      string
+	threadID    string
+	rootMessage string
+}
+
+// nodeWork is one unit of serialized work. All store mutations for a node —
+// events, snapshot processing, maintenance ticks — flow through a single
+// coordinator goroutine, so no locking is needed and cursors only advance
+// after their event was fully handled (ack).
+type nodeWork struct {
+	run  func(ctx context.Context) error
+	done chan error
+}
+
+// RunNode consumes one daemon node's event stream until ctx is cancelled.
+// Clean bootstraps and resyncs pull a snapshot first; persisted cursors
+// resume via Last-Event-ID.
+func (s *Service) RunNode(ctx context.Context, client *daemonclient.Client) error {
+	if client == nil {
+		return errors.New("bridge: nil daemon client")
+	}
+	st := &nodeState{
+		client:    client,
+		taskIndex: make(map[string]taskRef),
+		progress:  make(map[string]*progressWindow),
+		revs:      make(map[string]int64),
+	}
+
+	work := make(chan nodeWork)
+	// The coordinator never has work closed underneath producers: shutdown
+	// is signalled via stopCoord while ticking producers unblock through
+	// their own ctx.Done branch.
+	stopCoord := make(chan struct{})
+	coordDone := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case w := <-work:
+				w.done <- w.run(ctx)
+			case <-stopCoord:
+				coordDone <- nil
+				return
+			}
+		}
+	}()
+
+	tickCtx, stopTicks := context.WithCancel(ctx)
+	defer stopTicks()
+	go s.tickLoop(tickCtx, work, s.progressFlushEvery(), func(ctx context.Context) error {
+		return s.flushProgressWindows(ctx, st)
+	})
+	go s.tickLoop(tickCtx, work, s.deferredRetryEvery(), func(ctx context.Context) error {
+		return s.retryDeferredTasks(ctx, st)
+	})
+
+	err := s.streamLoop(ctx, st, work)
+	// Stop the ticking producers first, then signal the coordinator to
+	// drain whatever is queued and exit — the work channel is never closed
+	// while a producer may still be sending.
+	stopTicks()
+	close(stopCoord)
+	<-coordDone
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// streamLoop reconnects forever: clean bootstraps and resyncs snapshot
+// first, everything else resumes from the persisted cursor. Transient
+// stream/handler errors back off and reconnect; failed events are replayed
+// by the daemon because their cursor was never advanced.
+func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeWork) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Clean bootstraps and resyncs always snapshot first; persisted
+		// cursors resume via Last-Event-ID. A failed resync retains the flag
+		// so the retry keeps snapshotting instead of resuming a stale cursor.
+		if st.resynced {
+			if err := s.bootstrap(ctx, st, work); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				s.logger().Warn("snapshot resync failed; retrying", "node", st.client.ID(), "err", err)
+				s.sleep(ctx, defaultReconnectBackoff)
+				continue
+			}
+			st.resynced = false
+		} else if cursor, err := s.Store.Cursor(ctx, st.client.ID()); err != nil {
+			return err
+		} else if cursor == "" {
+			if err := s.bootstrap(ctx, st, work); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				s.logger().Warn("snapshot bootstrap failed; retrying", "node", st.client.ID(), "err", err)
+				s.sleep(ctx, defaultReconnectBackoff)
+				continue
+			}
+		}
+		cursor, err := s.Store.Cursor(ctx, st.client.ID())
+		if err != nil {
+			return err
+		}
+		streamErr := st.client.Stream(ctx, cursor, func(ev daemonclient.Event) error {
+			if ev.Type == "resync" {
+				st.resynced = true
+				s.logger().Info("daemon requested resync; pulling snapshot", "node", st.client.ID())
+				return nil
+			}
+			return s.submitEvent(ctx, st, work, ev)
+		})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if streamErr != nil {
+			s.logger().Warn("event stream interrupted; reconnecting", "node", st.client.ID(), "err", streamErr)
+			s.sleep(ctx, defaultReconnectBackoff)
+		}
+		// Clean EOF or handled resync: loop immediately (resync triggers a
+		// fresh snapshot at the top).
+	}
+}
+
+// submitEvent serializes one event through the coordinator: the handler runs
+// to completion (outbox + dedup writes included) and only then does the
+// cursor advance. Any error leaves the cursor untouched so the daemon
+// replays the event after reconnect.
+func (s *Service) submitEvent(ctx context.Context, st *nodeState, work chan nodeWork, ev daemonclient.Event) error {
+	w := nodeWork{done: make(chan error, 1), run: func(ctx context.Context) error {
+		err := s.handleEvent(ctx, st, ev)
+		if isPromotionPending(err) {
+			// Persist the deferred marker BEFORE advancing the SSE cursor; the
+			// periodic retry reconciles once the blocking intake resolves.
+			s.logger().Info("task deferred behind pending intake promotion",
+				"task_id", evTaskID(ev), "node", st.client.ID())
+			if markErr := s.Store.MarkDeferredTask(ctx, st.client.ID(), evTaskID(ev)); markErr != nil {
+				return markErr
+			}
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+		if !validEventID(ev.ID) {
+			return nil // frames without valid monotonic ids (never advance onto them)
+		}
+		return s.Store.SetCursor(ctx, st.client.ID(), ev.ID)
+	}}
+	select {
+	case work <- w:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-w.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// submit runs one closure on the coordinator and waits for it.
+func (s *Service) submit(ctx context.Context, work chan nodeWork, run func(ctx context.Context) error) error {
+	w := nodeWork{done: make(chan error, 1), run: run}
+	select {
+	case work <- w:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-w.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// bootstrap pulls the task snapshot, processes genuine transitions for bound
+// threads, and only then persists the snapshot cursor (crash-safe: replays
+// are idempotent; the snapshot cursor may rewind on resync by design). The
+// in-memory task index and progress windows are reset so stale entries from
+// the previous run cannot leak into the fresh snapshot.
+func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWork) error {
+	snap, err := st.client.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	return s.submit(ctx, work, func(ctx context.Context) error {
+		st.taskIndex = make(map[string]taskRef)
+		st.progress = make(map[string]*progressWindow)
+		st.revs = make(map[string]int64)
+		for i := range snap.Tasks {
+			if err := s.processSnapshotTask(ctx, st, &snap.Tasks[i]); err != nil {
+				if isPromotionPending(err) {
+					// Defer the task and keep the snapshot crash-safe: the
+					// periodic retry reconciles, the cursor still advances.
+					s.logger().Info("snapshot task deferred behind pending intake promotion",
+						"task_id", snap.Tasks[i].ID, "node", st.client.ID())
+					if markErr := s.Store.MarkDeferredTask(ctx, st.client.ID(), snap.Tasks[i].ID); markErr != nil {
+						return markErr
+					}
+					continue
+				}
+				return err
+			}
+		}
+		if !validEventID(snap.Cursor) {
+			return nil // daemon did not expose a valid snapshot cursor yet
+		}
+		return s.Store.SetCursor(ctx, st.client.ID(), snap.Cursor)
+	})
+}
+
+// handleEvent dispatches one decoded SSE frame.
+func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclient.Event) error {
+	switch ev.Type {
+	case "task.updated":
+		var task daemonclient.Task
+		if err := decodeEventPayload(ev.Data, &task); err != nil {
+			s.logger().Warn("malformed task.updated payload dropped", "err", err)
+			return nil
+		}
+		return s.processTask(ctx, st, &task)
+	case "attention.changed":
+		var attention daemonclient.Attention
+		if err := decodeEventPayload(ev.Data, &attention); err != nil {
+			s.logger().Warn("malformed attention.changed payload dropped", "err", err)
+			return nil
+		}
+		return s.handleAttentionEvent(ctx, st, &attention)
+	case "run.progress":
+		var progress daemonclient.Progress
+		if err := decodeEventPayload(ev.Data, &progress); err != nil {
+			s.logger().Warn("malformed run.progress payload dropped", "err", err)
+			return nil
+		}
+		if _, ok := st.taskIndex[progress.TaskID]; !ok {
+			// Lazy live hydration: resumed streams skip the snapshot, so the
+			// first progress frame for an unknown task hydrates the index.
+			if err := s.hydrateProgressTask(ctx, st, progress.TaskID); err != nil {
+				return err
+			}
+		}
+		s.recordProgress(st, ev.ID, &progress)
+		return nil
+	default:
+		return nil // run lifecycle, heartbeat, wave and unknown frames carry no notification
+	}
+}
+
+// validTask reports whether the task carries a coherent key/repo/id triple
+// (issue key "owner/repo#N" whose repo matches task.Repo case-insensitively).
+func validTask(task *daemonclient.Task) bool {
+	if task == nil || task.ID == "" || task.IssueKey == "" || task.Repo == "" || task.IssueNumber <= 0 {
+		return false
+	}
+	repo, num, ok := strings.Cut(strings.TrimSpace(task.IssueKey), "#")
+	return ok && strings.EqualFold(strings.TrimSpace(repo), task.Repo) && strings.TrimSpace(num) == strconv.Itoa(task.IssueNumber)
+}
+
+// ownedByThisNode reports whether this node's stream may act on the task:
+// the owners map (lower-case repo -> client) must map the task's repo to the
+// running client. Nodes without any mapped route are fine to run, they just
+// never own a task.
+func (s *Service) ownedByThisNode(st *nodeState, task *daemonclient.Task) bool {
+	client, ok := s.Owners[strings.ToLower(strings.TrimSpace(task.Repo))]
+	return ok && client != nil && client.ID() == st.client.ID()
+}
+
+// observeRevision records the highest revision seen for a task and reports
+// whether the given revision is stale (strictly older than what we already
+// acted on). Equal revisions are allowed: frames are idempotent via the
+// notification baseline and outbox keys.
+func observeRevision(st *nodeState, id string, revision int64) bool {
+	if revision <= 0 {
+		return false
+	}
+	if last, ok := st.revs[id]; ok && revision < last {
+		return true
+	}
+	if revision > st.revs[id] {
+		st.revs[id] = revision
+	}
+	return false
+}
+
+// processTask is the shared bound/external path for task.updated events and
+// deferred retries.
+func (s *Service) processTask(ctx context.Context, st *nodeState, task *daemonclient.Task) error {
+	if !validTask(task) {
+		s.logger().Warn("task with invalid key/repo/id dropped", "task_id", taskID(task))
+		return nil
+	}
+	if !s.ownedByThisNode(st, task) {
+		return nil // mismatched owner: another node owns this repo
+	}
+	if observeRevision(st, task.ID, task.Revision) {
+		return nil // stale event older than the fresh state already applied
+	}
+	binding, err := s.Store.BindingByIssue(ctx, task.IssueKey)
+	if isNotFound(err) {
+		return s.processExternalTask(ctx, st, task)
+	}
+	if err != nil {
+		return err
+	}
+	route, err := s.boundRoute(binding, task)
+	if err != nil {
+		return err
+	}
+	if route == nil {
+		return nil // logged inside boundRoute
+	}
+	if binding.DaemonNodeID != st.client.ID() && binding.DaemonNodeID != "" {
+		return nil // another node owns this thread
+	}
+	if binding.TaskID == "" || binding.DaemonNodeID == "" {
+		// Placeholder binding (intake promoted, task just discovered):
+		// claimable only after the ownership check above passed.
+		if err := s.Store.UpdateBindingTask(ctx, task.IssueKey, st.client.ID(), task.ID); err != nil {
+			if isConflict(err) {
+				s.logger().Warn("binding task link conflicted; skipping",
+					"issue_key", binding.IssueKey, "err", err)
+				return nil
+			}
+			return err // real DB errors propagate
+		}
+		binding.TaskID = task.ID
+		binding.DaemonNodeID = st.client.ID()
+	} else if binding.TaskID != task.ID {
+		return nil // stale event for a superseded task
+	}
+	s.indexTask(st, *route, binding, task)
+	return s.notifyTaskEvent(ctx, *route, binding, *task, st.client)
+}
+
+// boundRoute resolves the authoritative route for a bound thread: the
+// binding's own bot+chat route (mode, approvers, requester), never the
+// canonical repo route. It also rejects route/repo mismatches.
+func (s *Service) boundRoute(binding *store.Binding, task *daemonclient.Task) (*config.Route, error) {
+	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+	if !ok {
+		s.logger().Warn("bound task has no route; skipping notification", "issue_key", binding.IssueKey)
+		return nil, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(route.Repo), task.Repo) {
+		s.logger().Warn("bound route repo mismatch; skipping notification",
+			"issue_key", binding.IssueKey, "route_repo", route.Repo, "task_repo", task.Repo)
+		return nil, nil
+	}
+	return &route, nil
+}
+
+// processSnapshotTask applies one snapshot entry. Only genuine transitions
+// for existing bindings are processed; unbound snapshot entries never open
+// topics for old running/merged history — a detached task only gets a topic
+// during bootstrap when it currently carries an actual open attention whose
+// kind matches its state (the notice itself becomes the root message).
+func (s *Service) processSnapshotTask(ctx context.Context, st *nodeState, task *daemonclient.Task) error {
+	if !validTask(task) {
+		s.logger().Warn("snapshot task with invalid key/repo/id dropped", "task_id", taskID(task))
+		return nil
+	}
+	if !s.ownedByThisNode(st, task) {
+		return nil // mismatched owner: another node owns this repo
+	}
+	_, err := s.Store.BindingByIssue(ctx, task.IssueKey)
+	if isNotFound(err) {
+		if task.State == stateMerged || task.State == stateCancelled {
+			return nil // historical closed task: never create an unbound root
+		}
+		if !s.ownedByThisNode(st, task) || !requiresAttention(task.State) {
+			return nil // old unbound running/queued history stays silent
+		}
+		// Only an actual current open attention justifies a topic.
+		detail, err := st.client.Task(ctx, task.ID)
+		if err != nil {
+			if isMissingTask(err) {
+				return nil
+			}
+			return err
+		}
+		if !sameTask(&detail.Task, task) || !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
+			return nil // attention already resolved or superseded
+		}
+		return s.processExternalTask(ctx, st, task)
+	}
+	if err != nil {
+		return err
+	}
+	// An existing binding (including a promoted intake placeholder with an
+	// empty node/task) is handled by the shared normal path so placeholder
+	// claiming is consistent between cold snapshots and live events.
+	return s.processTask(ctx, st, task)
+}
+
+// sameTask reports whether a fetched detail still describes the same task
+// identity the event carried.
+func sameTask(a, b *daemonclient.Task) bool {
+	return a.ID == b.ID && strings.EqualFold(a.IssueKey, b.IssueKey)
+}
+
+func taskID(task *daemonclient.Task) string {
+	if task == nil {
+		return ""
+	}
+	return task.ID
+}
+
+// validEventID reports whether a SSE frame id is a non-empty decimal number
+// (the daemon's strictly monotonic cursor domain).
+func validEventID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// evTaskID extracts the affected task id of an event for deferred marking.
+func evTaskID(ev daemonclient.Event) string {
+	switch ev.Type {
+	case "task.updated":
+		var task daemonclient.Task
+		if err := decodeEventPayload(ev.Data, &task); err == nil {
+			return task.ID
+		}
+	case "attention.changed":
+		var attention daemonclient.Attention
+		if err := decodeEventPayload(ev.Data, &attention); err == nil {
+			return attention.TaskID
+		}
+	}
+	return ""
+}
+
+// isConflict reports store-level optimistic conflicts that may be skipped.
+func isConflict(err error) bool { return errors.Is(err, store.ErrConflict) }
+
+// processExternalTask reserves a topic for a detached external task when its
+// state requires a notification and this node owns the repo route. When the
+// reservation returns an existing binding (e.g. an intake-created topic) the
+// binding stays authoritative: its bot+chat route, approvers and notify mode
+// drive the notification, never the canonical repo route. The root message
+// and the follow-up notification share the same semantic outbox key, so the
+// outbox uniqueness guarantees a detached topic is never answered by a
+// duplicate reply. ErrPromotionPending propagates to the caller, which marks
+// the task deferred outside this function.
+func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *daemonclient.Task) error {
+	route, ok := s.Config.RepoRoute(task.Repo)
+	if !ok {
+		return nil
+	}
+	root, ok, err := s.externalRootOutbox(ctx, route, task, st.client)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil // state warrants no topic (quiet running, resolved attention)
+	}
+	binding, err := s.Store.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey:     task.IssueKey,
+		DaemonNodeID: st.client.ID(),
+		Bot:          route.Bot,
+		ChatID:       route.ChatID,
+	}, root)
+	if err != nil {
+		return err // including store.ErrPromotionPending
+	}
+	if binding.DaemonNodeID != "" && binding.DaemonNodeID != st.client.ID() {
+		return nil // another node owns this thread; reuse never applies
+	}
+	// The stored binding is authoritative: resolve the route from its own
+	// bot+chat (it may be an existing intake topic with a different route).
+	route, ok = s.Config.Route(binding.Bot, binding.ChatID)
+	if !ok {
+		s.logger().Warn("external binding has no route; skipping notification", "issue_key", binding.IssueKey)
+		return nil
+	}
+	if binding.TaskID == "" || binding.DaemonNodeID == "" {
+		if err := s.Store.UpdateBindingTask(ctx, task.IssueKey, st.client.ID(), task.ID); err != nil {
+			if isConflict(err) {
+				s.logger().Warn("external binding task link conflicted; skipping",
+					"issue_key", binding.IssueKey, "err", err)
+				return nil
+			}
+			return err
+		}
+		binding.TaskID = task.ID
+		binding.DaemonNodeID = st.client.ID()
+	} else if binding.TaskID != task.ID {
+		return nil
+	}
+	s.indexTask(st, route, binding, task)
+	return s.notifyTaskEvent(ctx, route, binding, *task, st.client)
+}
+
+// externalRootOutbox selects the initial root message for a detached topic:
+// urgent or merged states root on the corresponding actual notice, while a
+// compact/verbose running/reviewing task roots on the short start ping
+// (quiet stays silent until a real notification is due). ok=false reports
+// that no topic should be opened at all.
+func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
+	task *daemonclient.Task, client *daemonclient.Client) (store.Outbox, bool, error) {
+	if !startCandidatesFor(route.NotifyMode, task.State) {
+		return store.Outbox{}, false, nil
+	}
+	placeholder := store.Binding{IssueKey: task.IssueKey, Bot: route.Bot, ChatID: route.ChatID}
+	switch {
+	case task.State == stateMerged:
+		return s.mergedOutbox(&placeholder, *task), true, nil
+	case requiresAttention(task.State):
+		// The root must be the actual notice: verify the current open
+		// attention against live detail before opening anything.
+		detail, err := client.Task(ctx, task.ID)
+		if err != nil {
+			return store.Outbox{}, false, err
+		}
+		if !sameTask(&detail.Task, task) || detail.State != task.State ||
+			!validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
+			return store.Outbox{}, false, nil // attention already resolved
+		}
+		return s.attentionOutbox(route, &placeholder, detail, *detail.Attention), true, nil
+	default:
+		return s.startOutbox(&placeholder, *task), true, nil
+	}
+}
+
+// handleAttentionEvent verifies the event against the task's *current*
+// attention before notifying, so stale or resolved frames never attach a
+// wrong prompt to a task.
+func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, attention *daemonclient.Attention) error {
+	if attention.Status != "open" {
+		return nil // resolution frames carry no notification
+	}
+	detail, err := st.client.Task(ctx, attention.TaskID)
+	if err != nil {
+		if isMissingTask(err) {
+			s.logger().Warn("attention event for vanished task dropped", "task_id", attention.TaskID)
+			return nil
+		}
+		return err
+	}
+	if !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) || detail.Attention.ID != attention.ID {
+		return nil // stale event; the current attention (if any) will notify
+	}
+	if !s.ownedByThisNode(st, &detail.Task) {
+		return nil // mismatched owner
+	}
+	binding, err := s.Store.BindingByIssue(ctx, detail.IssueKey)
+	if isNotFound(err) {
+		return nil // unbound; the task.updated path owns external reservation
+	}
+	if err != nil {
+		return err
+	}
+	if binding.DaemonNodeID != st.client.ID() || (binding.TaskID != "" && binding.TaskID != detail.ID) {
+		return nil
+	}
+	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+	if !ok {
+		return nil
+	}
+	s.indexTask(st, route, binding, &detail.Task)
+	return s.notifyTaskEvent(ctx, route, binding, detail.Task, st.client)
+}
+
+// indexTask records the bound task reference and prunes terminal state.
+func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Binding, task *daemonclient.Task) {
+	if task.State == stateMerged || task.State == stateCancelled {
+		delete(st.taskIndex, task.ID)
+		delete(st.progress, task.IssueKey)
+		return
+	}
+	st.taskIndex[task.ID] = taskRef{
+		issueKey:    task.IssueKey,
+		repo:        task.Repo,
+		issueNumber: task.IssueNumber,
+		title:       task.Title,
+		state:       task.State,
+		mode:        route.NotifyMode,
+		bot:         binding.Bot,
+		chatID:      binding.ChatID,
+		threadID:    binding.ThreadID,
+		rootMessage: binding.RootMessageID,
+	}
+	if task.State != stateRunning && task.State != stateReviewing {
+		delete(st.progress, task.IssueKey)
+	}
+}
+
+// retryDeferredTasks reconciles deferred tasks: each retry queries the live
+// task and runs the same bound-aware processTask (the intake flow may have
+// bound the thread meanwhile), only clearing the marker after real work
+// succeeded. Promotion-pending keeps the marker; other failures are logged
+// and skipped so one bad task never starves unrelated retries. Failures
+// never block the event cursor.
+func (s *Service) retryDeferredTasks(ctx context.Context, st *nodeState) error {
+	nodeID := st.client.ID()
+	tasks, err := s.Store.DeferredTasks(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, deferredID := range tasks {
+		detail, err := st.client.Task(ctx, deferredID)
+		if err != nil {
+			if isMissingTask(err) {
+				// The task is gone; nothing left to reconcile.
+				if err := s.Store.ClearDeferredTask(ctx, nodeID, deferredID); err != nil {
+					return err
+				}
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		err = s.processTask(ctx, st, &detail.Task)
+		if isPromotionPending(err) {
+			continue // preserve the deferred marker while promotion is pending
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue // keep retrying unrelated deferred tasks
+		}
+		if err := s.Store.ClearDeferredTask(ctx, nodeID, deferredID); err != nil {
+			return err
+		}
+	}
+	return firstErr
+}
+
+// hydrateProgressTask lazily indexes a task that progress frames reference
+// before any task.updated event arrived (resumed stream without snapshot).
+func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id string) error {
+	detail, err := st.client.Task(ctx, id)
+	if err != nil {
+		if isMissingTask(err) {
+			return nil
+		}
+		return err
+	}
+	task := detail.Task
+	if !validTask(&task) || !s.ownedByThisNode(st, &task) {
+		return nil
+	}
+	binding, err := s.Store.BindingByIssue(ctx, task.IssueKey)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if binding.DaemonNodeID != st.client.ID() || (binding.TaskID != "" && binding.TaskID != task.ID) {
+		return nil
+	}
+	route, err := s.boundRoute(binding, &task)
+	if err != nil {
+		return err
+	}
+	if route == nil {
+		return nil
+	}
+	s.indexTask(st, *route, binding, &task)
+	return nil
+}
+
+// tickLoop periodically submits a maintenance closure to the coordinator.
+func (s *Service) tickLoop(ctx context.Context, work chan nodeWork, every time.Duration, run func(context.Context) error) {
+	if every <= 0 {
+		return
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := s.submit(ctx, work, run); err != nil && ctx.Err() == nil {
+			s.logger().Warn("maintenance tick failed", "err", err)
+		}
+	}
+}
+
+// sleep waits for d or ctx cancellation.
+func (s *Service) sleep(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func (s *Service) progressFlushEvery() time.Duration { return defaultProgressFlushEvery }
+func (s *Service) deferredRetryEvery() time.Duration { return defaultDeferredRetryEvery }
+
+func isPromotionPending(err error) bool { return errors.Is(err, store.ErrPromotionPending) }
+
+// isMissingTask reports terminal 404s so callers can drop instead of retry.
+func isMissingTask(err error) bool {
+	var apiErr *daemonclient.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone
+	}
+	return false
+}

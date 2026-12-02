@@ -1,0 +1,272 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func writeTempConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const baseConfigJSON = `{
+	"database": "` + "`DB`" + `",
+	"daemons": [
+		{"node_id": "daming-ubuntu", "base_url": "http://127.0.0.1:7857", "token_env": "TEST_DAEMON_TOKEN"}
+	],
+	"bots": {
+		"main-bot": {"app_id": "cli_a", "app_secret_env": "TEST_BOT_SECRET", "open_id": "ou_bot"}
+	},
+	"routes": [
+		{
+			"bot": "main-bot",
+			"chat_id": "oc_mr1b",
+			"repo": "1b-Coach/MR-1b",
+			"gh_config_dir": "/etc/clickvibe/gh-1b",
+			"allow_intake": true,
+			"merge_approvers": ["ou_admin"]
+		}
+	]
+}`
+
+func loadBase(t *testing.T) Config {
+	t.Helper()
+	cfg, err := Load(writeTempConfig(t, strings.ReplaceAll(baseConfigJSON, "`DB`", filepath.ToSlash(filepath.Join(t.TempDir(), "bridge.sqlite")))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestLoadAppliesDefaults(t *testing.T) {
+	cfg := loadBase(t)
+	dbDir := filepath.Dir(cfg.Database)
+	if cfg.AttachmentDir != filepath.Join(dbDir, "attachments") {
+		t.Errorf("attachment dir default: got %q", cfg.AttachmentDir)
+	}
+	if cfg.MaxAttachmentMB != 20 {
+		t.Errorf("max attachment MB: got %d", cfg.MaxAttachmentMB)
+	}
+	if cfg.IntakeDebounceMS != 2500 {
+		t.Errorf("debounce ms: got %d", cfg.IntakeDebounceMS)
+	}
+	agent := cfg.IntakeAgent
+	if agent.Backend != DefaultIntakeBackend || agent.Model != DefaultIntakeModel {
+		t.Errorf("agent defaults: got backend=%q model=%q", agent.Backend, agent.Model)
+	}
+	if agent.TimeoutSeconds != 120 || agent.FetchMinIntervalSeconds != 60 {
+		t.Errorf("agent numbers: got timeout=%d fetch=%d", agent.TimeoutSeconds, agent.FetchMinIntervalSeconds)
+	}
+	if agent.WorkCacheDir != filepath.Join(dbDir, "intake-repos") {
+		t.Errorf("work cache dir: got %q", agent.WorkCacheDir)
+	}
+	bot := cfg.Bots["main-bot"]
+	if bot.Domain != DefaultFeishuDomain {
+		t.Errorf("domain default: got %q", bot.Domain)
+	}
+	route := cfg.Routes[0]
+	if route.BaseBranch != "main" {
+		t.Errorf("base branch default: got %q", route.BaseBranch)
+	}
+	if route.NotifyMode != NotifyCompact {
+		t.Errorf("notify mode default: got %q", route.NotifyMode)
+	}
+}
+
+func TestLoadRejectsUnknownFieldAndTrailingValues(t *testing.T) {
+	withUnknown := strings.Replace(baseConfigJSON, "`DB`", "/tmp/x.sqlite", 1)
+	withUnknown = strings.Replace(withUnknown, "\"daemons\"", "\"wat\": 1,\n\t\"daemons\"", 1)
+	if _, err := Load(writeTempConfig(t, withUnknown)); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("unknown field: got %v", err)
+	}
+	withTrailing := strings.Replace(baseConfigJSON, "`DB`", "/tmp/x.sqlite", 1) + "\n{}"
+	if _, err := Load(writeTempConfig(t, withTrailing)); err == nil || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("trailing values: got %v", err)
+	}
+	if _, err := Load(writeTempConfig(t, "")); err == nil {
+		t.Fatal("empty document must fail")
+	}
+}
+
+func TestLoadValidationErrors(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	cases := map[string]string{
+		"bad repo":        strings.Replace(fill, `"repo": "1b-Coach/MR-1b"`, `"repo": "just-a-name"`, 1),
+		"unknown bot":     strings.Replace(fill, `"bot": "main-bot"`, `"bot": "ghost"`, 1),
+		"bad notify mode": strings.Replace(fill, `"allow_intake": true`, `"allow_intake": true, "notify_mode": "loud"`, 1),
+		"bad daemon url":  strings.Replace(fill, `"base_url": "http://127.0.0.1:7857"`, `"base_url": "127.0.0.1:7857"`, 1),
+		"bad env name":    strings.Replace(fill, `"token_env": "TEST_DAEMON_TOKEN"`, `"token_env": "9BAD ENV"`, 1),
+		"empty approver":  strings.Replace(fill, `"merge_approvers": ["ou_admin"]`, `"merge_approvers": ["ou_admin", ""]`, 1),
+		"negative number": strings.Replace(fill, `"gh_config_dir": "/etc/clickvibe/gh-1b"`, `"gh_config_dir": "/etc/clickvibe/gh-1b", "max_attachment_mb": -1`, 1),
+		"duplicate bot/chat": strings.Replace(fill,
+			`"merge_approvers": ["ou_admin"]`,
+			`"merge_approvers": ["ou_admin"]}, {"bot": "main-bot", "chat_id": "oc_mr1b", "repo": "ai-daming/other"`, 1),
+		"duplicate repo": strings.Replace(fill,
+			`"merge_approvers": ["ou_admin"]`,
+			`"merge_approvers": ["ou_admin"]}, {"bot": "main-bot", "chat_id": "oc_other", "repo": "1b-coach/mr-1b"`, 1),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeTempConfig(t, body)); err == nil {
+				t.Fatalf("%s: expected validation error", name)
+			}
+		})
+	}
+}
+
+func TestDaemonAndBotIdentityUniqueness(t *testing.T) {
+	cfg := loadBase(t)
+	cfg.Daemons = append(cfg.Daemons, Daemon{NodeID: "daming-ubuntu", BaseURL: "http://127.0.0.1:9999", TokenEnv: "TEST_DAEMON_TOKEN"})
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("duplicate node id must fail")
+	}
+	cfg2 := loadBase(t)
+	cfg2.Daemons = append(cfg2.Daemons, Daemon{NodeID: "second-node", BaseURL: "http://127.0.0.1:7857", TokenEnv: "TEST_DAEMON_TOKEN"})
+	if err := cfg2.Validate(); err == nil {
+		t.Fatal("duplicate base url must fail")
+	}
+	cfg3 := loadBase(t)
+	bot := cfg3.Bots["main-bot"]
+	bot.OpenID = "ou_dup"
+	cfg3.Bots["second"] = Bot{AppID: "cli_a", AppSecretEnv: "TEST_BOT_SECRET", OpenID: "ou_bot"}
+	if err := cfg3.Validate(); err == nil {
+		t.Fatal("duplicate bot identities must fail")
+	}
+	_ = bot
+}
+
+func TestRouteLookup(t *testing.T) {
+	cfg := loadBase(t)
+	if _, ok := cfg.Route("main-bot", "oc_mr1b"); !ok {
+		t.Fatal("route lookup by bot+chat failed")
+	}
+	if _, ok := cfg.Route("main-bot", "oc_missing"); ok {
+		t.Fatal("route lookup must miss unknown chat")
+	}
+	route, ok := cfg.RepoRoute("1B-COACH/mr-1b")
+	if !ok {
+		t.Fatal("repo route lookup must be case-insensitive")
+	}
+	if route.ChatID != "oc_mr1b" {
+		t.Fatalf("repo route: got %+v", route)
+	}
+	if _, ok := cfg.RepoRoute("ai-daming/clickvibe"); ok {
+		t.Fatal("repo route must miss unknown repo")
+	}
+}
+
+func TestResolveSecrets(t *testing.T) {
+	t.Setenv("TEST_DAEMON_TOKEN", "daemon-token-value")
+	t.Setenv("TEST_BOT_SECRET", "bot-secret-value")
+	cfg := loadBase(t)
+	resolved, err := cfg.ResolveSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Daemons[0].Token != "daemon-token-value" {
+		t.Fatalf("daemon token not resolved: %q", resolved.Daemons[0].Token)
+	}
+	if resolved.Bots["main-bot"].AppSecret != "bot-secret-value" {
+		t.Fatalf("bot secret not resolved: %q", resolved.Bots["main-bot"].AppSecret)
+	}
+	// The original must not be mutated.
+	if cfg.Daemons[0].Token != "" || cfg.Bots["main-bot"].AppSecret != "" {
+		t.Fatal("ResolveSecrets mutated the original config")
+	}
+	bot := cfg.Bots["main-bot"]
+	bot.AppSecret = "tampered"
+	cfg.Bots["main-bot"] = bot
+	if resolved.Bots["main-bot"].AppSecret == "tampered" {
+		t.Fatal("ResolveSecrets returned a shallow copy of the bots map")
+	}
+	data, err := json.Marshal(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "bot-secret-value") || strings.Contains(string(data), "daemon-token-value") {
+		t.Fatalf("secrets must never serialize: %s", data)
+	}
+}
+
+func TestResolveSecretsMissingEnv(t *testing.T) {
+	t.Setenv("TEST_DAEMON_TOKEN", "present")
+	cfg := loadBase(t)
+	os.Unsetenv("TEST_BOT_SECRET")
+	if _, err := cfg.ResolveSecrets(); err == nil || !strings.Contains(err.Error(), "TEST_BOT_SECRET") {
+		t.Fatalf("missing bot secret env: got %v", err)
+	}
+	os.Unsetenv("TEST_DAEMON_TOKEN")
+	if _, err := cfg.ResolveSecrets(); err == nil || !strings.Contains(err.Error(), "TEST_DAEMON_TOKEN") {
+		t.Fatalf("missing daemon token env: got %v", err)
+	}
+}
+
+func TestConfigHardeningRegressions(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+
+	// Punctuation-leading GitHub repository such as .github is legitimate.
+	withGithub := strings.Replace(fill, `"repo": "1b-Coach/MR-1b"`, `"repo": "1b-Coach/.github"`, 1)
+	cfg, err := Parse([]byte(withGithub))
+	if err != nil {
+		t.Fatalf(".github repo must parse: %v", err)
+	}
+	if cfg.Routes[0].Repo != "1b-Coach/.github" {
+		t.Fatalf("repo preserved: %s", cfg.Routes[0].Repo)
+	}
+
+	// dec.More() alone accepts a raw trailing delimiter; Parse must reject.
+	withComma := fill + ","
+	if _, err := Parse([]byte(withComma)); err == nil || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("raw trailing delimiter: %v", err)
+	}
+
+	// Unsupported intake backend.
+	withBackend := strings.Replace(fill, `"daemons"`, `"intake_agent": {"backend": "claude"}, "daemons"`, 1)
+	if _, err := Parse([]byte(withBackend)); err == nil || !strings.Contains(err.Error(), "backend") {
+		t.Fatalf("unsupported backend must fail: %v", err)
+	}
+
+	// Overflow guards.
+	withBigMB := strings.Replace(fill, `"daemons"`, `"max_attachment_mb": 100000, "daemons"`, 1)
+	if _, err := Parse([]byte(withBigMB)); err == nil {
+		t.Fatal("unreasonable max_attachment_mb must fail")
+	}
+	withBigMS := strings.Replace(fill, `"daemons"`, `"intake_debounce_ms": 990000000, "daemons"`, 1)
+	if _, err := Parse([]byte(withBigMS)); err == nil {
+		t.Fatal("unreasonable intake_debounce_ms must fail")
+	}
+	withBigTimeout := strings.Replace(fill, `"daemons"`, `"intake_agent": {"timeout_seconds": 990000000}, "daemons"`, 1)
+	if _, err := Parse([]byte(withBigTimeout)); err == nil {
+		t.Fatal("unreasonable timeout_seconds must fail")
+	}
+}
+
+func TestValidateBaseURLRejectsCredentialsQueryFragment(t *testing.T) {
+	cases := map[string]string{
+		"userinfo":   "https://user:secret@example.com",
+		"query":      "https://example.com/?token=secret",
+		"fragment":   "https://example.com/#secret",
+		"bare":       "example.com",
+		"bad scheme": "ftp://example.com",
+	}
+	for name, raw := range cases {
+		err := validateBaseURL("base_url", raw)
+		if err == nil {
+			t.Fatalf("%s URL must fail", name)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Fatalf("%s error must not leak credentials: %v", name, err)
+		}
+	}
+	if err := validateBaseURL("base_url", "https://example.com"); err != nil {
+		t.Fatalf("clean URL must pass: %v", err)
+	}
+}

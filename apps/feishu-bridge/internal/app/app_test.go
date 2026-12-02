@@ -1,0 +1,895 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+// ---------------------------------------------------------------------------
+// Offline fakes: local httptest servers stand in for Feishu and the Daemon;
+// the Agent and GitHub interfaces are faked in-process. No external writes.
+// ---------------------------------------------------------------------------
+
+// feishuFake records transport calls without retaining payload text in
+// failures; tests assert on endpoints and target ids only.
+type feishuFake struct {
+	mu       sync.Mutex
+	replies  []string // target message ids of /reply calls
+	reacts   [][2]string
+	creates  int
+	srv      *httptest.Server
+	failNext string // when non-empty, next create/reply returns 500
+}
+
+func newFeishuFake(t *testing.T) *feishuFake {
+	t.Helper()
+	f := &feishuFake{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"msg":"ok","tenant_access_token":"test-token","expire":7200}`)
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.failNext != "" {
+			f.failNext = ""
+			http.Error(w, "nope", http.StatusInternalServerError)
+			return
+		}
+		f.creates++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"","thread_id":""}}`)
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case strings.HasSuffix(rest, "/reply"):
+			if f.failNext != "" {
+				f.failNext = ""
+				http.Error(w, "nope", http.StatusInternalServerError)
+				return
+			}
+			f.replies = append(f.replies, strings.TrimSuffix(rest, "/reply"))
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_reply","root_id":"om_root","thread_id":"om_thread"}}`)
+		case strings.HasSuffix(rest, "/reactions"):
+			id := strings.TrimSuffix(rest, "/reactions")
+			var body struct {
+				ReactionType struct {
+					EmojiType string `json:"emoji_type"`
+				} `json:"reaction_type"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.reacts = append(f.reacts, [2]string{id, body.ReactionType.EmojiType})
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"reaction_id":"re_1"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *feishuFake) replyTargets() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.replies...)
+}
+
+func (f *feishuFake) createsCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.creates
+}
+
+func (f *feishuFake) reactions() [][2]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][2]string(nil), f.reacts...)
+}
+
+// daemonFake serves the minimum Daemon contract surface: discovery, task
+// detail, scan, task actions and an SSE event stream fed by the test,
+// recording mutations. detail access is mutex-synchronized with test writes.
+type daemonFake struct {
+	mu        sync.Mutex
+	scans     []string
+	actions   []string // "taskID/action"
+	approvals int
+	detail    func(w http.ResponseWriter, r *http.Request)
+	sse       chan string
+	srv       *httptest.Server
+}
+
+func newDaemonFake(t *testing.T) *daemonFake {
+	t.Helper()
+	d := &daemonFake{sse: make(chan string, 16)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/node/info", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"node_id":"node1","healthy":true,"repos":["octo/demo"]}`)
+	})
+	mux.HandleFunc("/api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"tasks":[],"stream_cursor":"0"}`)
+	})
+	mux.HandleFunc("/api/v1/tasks/t1/", func(w http.ResponseWriter, r *http.Request) {
+		// Mutations: /reply, /steer, /actions/{action} — recorded, accepted.
+		d.mu.Lock()
+		d.actions = append(d.actions, strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/t1/"))
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "{}")
+	})
+	mux.HandleFunc("/api/v1/tasks/t1", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		detail := d.detail
+		d.mu.Unlock()
+		if detail != nil {
+			detail(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/api/v1/events/stream", d.handleStream)
+	mux.HandleFunc("/api/v1/discovery/scan", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		d.scans = append(d.scans, r.Header.Get("Idempotency-Key"))
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "{}")
+	})
+	mux.HandleFunc("/api/v1/tasks/t1/actions/", func(w http.ResponseWriter, r *http.Request) {
+		action := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/t1/actions/")
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.actions = append(d.actions, action)
+		if action == "approve_merge" {
+			d.approvals++
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "{}")
+	})
+	d.srv = httptest.NewServer(mux)
+	t.Cleanup(d.srv.Close)
+	return d
+}
+
+func (d *daemonFake) scanKeys() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.scans...)
+}
+
+func (d *daemonFake) approvalCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.approvals
+}
+
+// setDetail installs (or clears, with nil) the task detail handler under the
+// fake's mutex so concurrent stream-driven reads see a consistent value.
+func (d *daemonFake) setDetail(fn func(w http.ResponseWriter, r *http.Request)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.detail = fn
+}
+
+// handleStream serves the SSE subscription: the test pushes frames into the
+// channel; the handler forwards them until the request context ends.
+func (d *daemonFake) handleStream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	flusher := w.(http.Flusher)
+	fmt.Fprint(w, "retry: 50\n\n")
+	flusher.Flush()
+	for {
+		select {
+		case frame := <-d.sse:
+			if _, err := fmt.Fprint(w, frame); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// sendEvent queues one task.updated SSE frame; it fails the test when the
+// running node does not consume it in time.
+func (d *daemonFake) sendTaskUpdated(t *testing.T, id string, task daemonclient.Task) {
+	t.Helper()
+	data, err := json.Marshal(task)
+	if err != nil {
+		t.Fatalf("marshal task: %v", err)
+	}
+	frame := fmt.Sprintf("id: %s\nevent: task.updated\ndata: %s\n\n", id, data)
+	select {
+	case d.sse <- frame:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("sse frame not consumed: %s", id)
+	}
+}
+
+// scriptAgent is the fake intake.Agent. It decides supplement ONLY before
+// an explicit requester confirmation ("可以了") appears in the turns; the
+// confirmation turn then anchors the complete decision.
+type scriptAgent struct {
+	mu          sync.Mutex
+	supplements int
+	completes   int
+}
+
+func (s *scriptAgent) supplementCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.supplements
+}
+
+func (s *scriptAgent) Intake(ctx context.Context, req intake.Request) (intake.Result, error) {
+	decision := ""
+	for _, turn := range req.Turns {
+		if turn.SenderOpenID == testRequester && strings.TrimSpace(turn.Text) == "可以了" {
+			decision = turn.MessageID
+		}
+	}
+	if decision == "" {
+		s.mu.Lock()
+		s.supplements++
+		s.mu.Unlock()
+		return intake.Result{
+			Intent: intake.IntentSupplement,
+			Reply:  "已记录，正在做只读代码预研；需求说完请回复“可以了”。",
+		}, nil
+	}
+	s.mu.Lock()
+	s.completes++
+	s.mu.Unlock()
+	return intake.Result{
+		Intent:               intake.IntentComplete,
+		Reply:                "已整理为 Issue 草稿。",
+		DecisionMessageID:    decision,
+		DecisionSenderOpenID: testRequester,
+		Draft:                &intake.Draft{Title: "测试需求", Goal: "目标"},
+	}, nil
+}
+
+func (s *scriptAgent) Dedupe(ctx context.Context, req intake.DedupeRequest) (intake.DedupeResult, error) {
+	return intake.DedupeResult{DuplicateIssue: 0}, nil
+}
+
+// fakeGH is the fake intake.GitHub: no duplicates, deterministic new issue.
+type fakeGH struct{}
+
+func (fakeGH) ListOpenIssues(ctx context.Context, ghConfigDir, repo string) ([]intake.IssueRef, error) {
+	return nil, nil
+}
+
+func (fakeGH) GetIssue(ctx context.Context, ghConfigDir, repo string, number int) (intake.IssueRef, error) {
+	return intake.IssueRef{Number: number, Title: "x", URL: fmt.Sprintf("https://github.com/%s/issues/%d", repo, number)}, nil
+}
+
+func (fakeGH) CreateIssue(ctx context.Context, ghConfigDir, repo string, in intake.CreateIssueRequest) (intake.IssueRef, error) {
+	return intake.IssueRef{Number: 7, Title: in.Title, URL: "https://github.com/" + repo + "/issues/7"}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+const (
+	testBotName    = "main-bot"
+	testChatID     = "oc_chat"
+	testRepo       = "octo/demo"
+	testRequester  = "ou_requester"
+	testApprover   = "ou_approver"
+	testNodeID     = "node1"
+	testTaskID     = "t1"
+	feishuTokenURL = "/open-apis/auth/v3/tenant_access_token/internal"
+)
+
+func testConfig(t *testing.T, feishuURL, daemonURL string) config.Config {
+	t.Helper()
+	t.Setenv("TEST_FEISHU_SECRET", "s")
+	t.Setenv("TEST_DAEMON_TOKEN", "t")
+	raw := `{
+      "database": "` + t.TempDir() + `/bridge.sqlite",
+      "bots": {"` + testBotName + `": {"app_id": "cli_test", "app_secret_env": "TEST_FEISHU_SECRET",
+               "open_id": "ou_bot", "domain": "` + feishuURL + `"}},
+      "daemons": [{"node_id": "` + testNodeID + `", "base_url": "` + daemonURL + `", "token_env": "TEST_DAEMON_TOKEN"}],
+      "routes": [{"bot": "` + testBotName + `", "chat_id": "` + testChatID + `", "repo": "` + testRepo + `",
+                  "allow_intake": true, "merge_approvers": ["` + testApprover + `"]}]
+    }`
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	cfg, err = cfg.ResolveSecrets()
+	if err != nil {
+		t.Fatalf("resolve secrets: %v", err)
+	}
+	return cfg
+}
+
+type harness struct {
+	app    *App
+	db     *store.Store
+	feishu *feishuFake
+	daemon *daemonFake
+	intake *intake.Service
+	agent  *scriptAgent
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	fe := newFeishuFake(t)
+	da := newDaemonFake(t)
+	cfg := testConfig(t, fe.srv.URL, da.srv.URL)
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	bots := map[string]*feishu.Client{
+		testBotName: feishu.New(feishu.Options{
+			AppID: "cli_test", AppSecret: "s", Domain: fe.srv.URL, OpenID: "ou_bot",
+		}),
+	}
+	daemonClient := daemonclient.New(testNodeID, da.srv.URL, "t", nil)
+	routing := map[string]*daemonclient.Client{testRepo: daemonClient}
+
+	agent := &scriptAgent{}
+	svc := intake.New(intake.Options{
+		Store:         db,
+		Routes:        cfg.Routes,
+		AttachmentDir: t.TempDir(),
+		Debounce:      20 * time.Millisecond,
+		Agent:         agent,
+		GitHub:        fakeGH{},
+		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
+			return feishu.Attachment{}, fmt.Errorf("no downloads expected in offline test")
+		},
+	})
+	bridgeSvc := &bridge.Service{Config: &cfg, Store: db, Owners: routing, Logger: testLogger()}
+	a := &App{
+		Config:  &cfg,
+		Store:   db,
+		Bridge:  bridgeSvc,
+		Intake:  svc,
+		Bots:    bots,
+		Nodes:   map[string]*daemonclient.Client{testNodeID: daemonClient},
+		Routing: routing,
+		Logger:  testLogger(),
+	}
+	return &harness{app: a, db: db, feishu: fe, daemon: da, intake: svc, agent: agent}
+}
+
+func (h *harness) admit(t *testing.T, ctx context.Context, msg feishu.Message) {
+	t.Helper()
+	bot := h.app.Config.Bots[testBotName]
+	if err := h.app.onMessage(testBotName, bot)(ctx, msg); err != nil {
+		t.Fatalf("admit %s: %v", msg.MessageID, err)
+	}
+}
+
+func (h *harness) pollInbound(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if err := h.app.pollInbound(ctx); err != nil {
+		t.Fatalf("pollInbound: %v", err)
+	}
+}
+
+func (h *harness) pollOutbox(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if err := h.app.pollOutbox(ctx); err != nil {
+		t.Fatalf("pollOutbox: %v", err)
+	}
+}
+
+func (h *harness) pendingInbound(t *testing.T, ctx context.Context) map[string]bool {
+	t.Helper()
+	items, err := h.db.PendingInbound(ctx, 100)
+	if err != nil {
+		t.Fatalf("pending inbound: %v", err)
+	}
+	out := map[string]bool{}
+	for _, it := range items {
+		var msg feishu.Message
+		_ = json.Unmarshal(it.Payload, &msg)
+		out[msg.MessageID] = true
+	}
+	return out
+}
+
+func (h *harness) pendingOutboxKeys(t *testing.T, ctx context.Context) map[string]bool {
+	t.Helper()
+	items, err := h.db.PendingOutbox(ctx, 100)
+	if err != nil {
+		t.Fatalf("pending outbox: %v", err)
+	}
+	out := map[string]bool{}
+	for _, it := range items {
+		out[it.Key] = true
+	}
+	return out
+}
+
+func baseMessage(eventID, messageID, sender string, at time.Time) feishu.Message {
+	return feishu.Message{
+		EventID:      eventID,
+		MessageID:    messageID,
+		SenderOpenID: sender,
+		SenderType:   "user",
+		ChatID:       testChatID,
+		CreatedAt:    at,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Golden path: admission -> intake -> promotion -> receipt/scan -> approval.
+// ---------------------------------------------------------------------------
+
+// waitFor polls cond until it holds or the bounded deadline passes.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", what)
+}
+
+func TestGoldenJourneyIntakeToApproval(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	// The real intake pipeline runs for the whole journey (fake agent +
+	// fake GitHub); every wait below is bounded.
+	runCtx, cancelIntake := context.WithCancel(ctx)
+	defer cancelIntake()
+	intakeDone := make(chan struct{})
+	go func() {
+		defer close(intakeDone)
+		_ = h.intake.Run(runCtx)
+	}()
+
+	// 1. Requester opens a topic with an explicit @Bot message. A duplicate
+	// admission of the same event collapses.
+	msg1 := baseMessage("ev1", "om_msg1", testRequester, now)
+	msg1.MentionedBot = true
+	msg1.Text = "帮我提个需求：加一个导出按钮"
+	h.admit(t, ctx, msg1)
+	h.admit(t, ctx, msg1)
+	if left := h.pendingInbound(t, ctx); len(left) != 1 || !left["om_msg1"] {
+		t.Fatalf("duplicate admission produced pending rows %v", left)
+	}
+	h.pollInbound(t, ctx)
+
+	// 2. Before explicit confirmation the fake agent may only decide
+	// supplement: one pre-confirmation bot reply is allowed, but no Issue
+	// binding may exist yet.
+	waitFor(t, "pre-confirmation supplement decision", func() bool {
+		return h.agent.supplementCount() >= 1
+	})
+	if _, err := h.db.BindingByIssue(ctx, testRepo+"#7"); err == nil {
+		t.Fatal("issue binding committed before explicit requester confirmation")
+	}
+	// Deliver the pre-confirmation bot reply (notice) now; step 5 still
+	// asserts every reply stays on the original message.
+	waitFor(t, "pre-confirmation notice outbox row", func() bool {
+		return len(h.pendingOutboxKeys(t, ctx)) >= 1
+	})
+	h.pollOutbox(t, ctx)
+
+	// 3. Separate explicit requester confirmation in the SAME thread.
+	confirm := baseMessage("ev2", "om_msg2", testRequester, now)
+	confirm.RootID = "om_msg1"
+	confirm.Text = "可以了"
+	h.admit(t, ctx, confirm)
+	h.pollInbound(t, ctx)
+
+	// 4. The pipeline promotes: issue #7 created, binding committed on the
+	// ORIGINAL root message.
+	var binding *store.Binding
+	waitFor(t, "promotion binding", func() bool {
+		b, err := h.db.BindingByIssue(ctx, testRepo+"#7")
+		if err == nil && b != nil && b.RootMessageID == "om_msg1" {
+			binding = b
+			return true
+		}
+		return false
+	})
+	if binding.RequesterOpenID != testRequester || binding.Bot != testBotName || binding.ChatID != testChatID {
+		t.Fatalf("binding scope mismatch: %+v", binding)
+	}
+
+	// 5. Delivering the outbox sends the receipt as an in-thread reply on
+	// the ORIGINAL message (the extra pre-confirmation bot reply is
+	// allowed) and hands the durable scan to the daemon.
+	h.pollOutbox(t, ctx)
+	for i, target := range h.feishu.replyTargets() {
+		if target != "om_msg1" {
+			t.Fatalf("reply %d targeted %s, want the original om_msg1", i, target)
+		}
+	}
+	scans := h.daemon.scanKeys()
+	if len(scans) != 1 || scans[0] != "scan:"+testRepo+"#7" {
+		t.Fatalf("daemon scans = %v, want [scan:octo/demo#7]", scans)
+	}
+	if left := h.pendingOutboxKeys(t, ctx); len(left) != 0 {
+		t.Fatalf("outbox not drained: %v", left)
+	}
+
+	// 6. Start the actual bridge node consumer against the fake daemon's
+	// SSE stream (controllable event channel). The task detail carries an
+	// open ready_to_merge attention OLDER than the approver's messages.
+	attentionAt := now.Add(-1 * time.Hour)
+	readyTask := daemonclient.Task{
+		ID: testTaskID, IssueKey: testRepo + "#7", Repo: testRepo,
+		Title: "测试需求", State: "ready_to_merge",
+		IssueNumber: 7, Revision: 1,
+		CreatedAt: attentionAt, UpdatedAt: attentionAt,
+	}
+	h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":%q,"issue_key":%q,"repo":%q,"state":"ready_to_merge",`+
+			`"issue_number":7,"revision":1,`+
+			`"attention":{"id":5,"task_id":%q,"kind":"ready_to_merge","revision":1,"status":"open",`+
+			`"created_at":%q}}`,
+			testTaskID, testRepo+"#7", testRepo, testTaskID, attentionAt.Format(time.RFC3339))
+	})
+	nodeCtx, cancelNode := context.WithCancel(ctx)
+	defer cancelNode()
+	nodeDone := make(chan error, 1)
+	go func() { nodeDone <- h.app.Bridge.RunNode(nodeCtx, h.app.Nodes[testNodeID]) }()
+
+	// A valid task.updated ready event: the event path itself links the
+	// task to the binding (no manual UpdateBindingTask shortcut).
+	h.daemon.sendTaskUpdated(t, "1", readyTask)
+	waitFor(t, "binding task link via SSE event", func() bool {
+		b, err := h.db.BindingByIssue(ctx, testRepo+"#7")
+		return err == nil && b != nil && b.TaskID == testTaskID && b.DaemonNodeID == testNodeID
+	})
+	waitFor(t, "ready_to_merge prompt outbox row", func() bool {
+		for key := range h.pendingOutboxKeys(t, ctx) {
+			if strings.Contains(key, "ready_to_merge") {
+				return true
+			}
+		}
+		return false
+	})
+	h.pollOutbox(t, ctx)
+
+	// 7. An authorized exact approval word from the approver, carrying a
+	// fresh CreatedAt, reaches the daemon as approve_merge with the open
+	// attention id/revision.
+	approve := baseMessage("ev3", "om_appr", testApprover, now)
+	approve.RootID = "om_msg1"
+	approve.Text = "approve"
+	h.admit(t, ctx, approve)
+	h.pollInbound(t, ctx)
+	waitFor(t, "approve_merge daemon action", func() bool {
+		return h.daemon.approvalCount() == 1
+	})
+
+	// 8. A stale copy of an approval (CreatedAt OLDER than the attention)
+	// never approves. Neither does a rich message carrying caption "批准"
+	// plus a file attachment.
+	stale := baseMessage("ev4", "om_stale", testApprover, now.Add(-2*time.Hour))
+	stale.RootID = "om_msg1"
+	stale.Text = "批准"
+	h.admit(t, ctx, stale)
+	rich := baseMessage("ev5", "om_rich", testApprover, now)
+	rich.RootID = "om_msg1"
+	rich.Text = "批准"
+	rich.Resources = []feishu.Resource{{Key: "f1", Kind: "file", Name: "报告.pdf"}}
+	h.admit(t, ctx, rich)
+	h.pollInbound(t, ctx)
+	waitFor(t, "stale/rich messages consumed", func() bool {
+		left := h.pendingInbound(t, ctx)
+		return !left["om_stale"] && !left["om_rich"]
+	})
+	if n := h.daemon.approvalCount(); n != 1 {
+		t.Fatalf("stale or rich approval mutated the daemon (%d calls)", n)
+	}
+
+	// 9. The merged task.updated delivers the merged confirmation as an
+	// in-thread reply on the ORIGINAL om_msg1 and never opens a new group
+	// root. Any stale or rich reply hints left over from step 8 are drained
+	// BEFORE the merged event so the merged evidence is unambiguous.
+	for {
+		left := h.pendingOutboxKeys(t, ctx)
+		if len(left) == 0 {
+			break
+		}
+		h.pollOutbox(t, ctx)
+	}
+	repliesBeforeMerged := len(h.feishu.replyTargets())
+
+	merged := readyTask
+	merged.State = "merged"
+	merged.Revision = 2
+	merged.PRURL = "https://github.com/octo/demo/pull/42"
+	h.daemon.sendTaskUpdated(t, "2", merged)
+
+	// The binding's notified state and the exact pending outbox key are the
+	// merged evidence; a generic phrase or pending hint is never enough.
+	waitFor(t, "binding LastNotifiedState=merged", func() bool {
+		b, err := h.db.BindingByIssue(ctx, testRepo+"#7")
+		return err == nil && b != nil && b.LastNotifiedState == "merged"
+	})
+	var mergedItem store.Outbox
+	waitFor(t, "exact merged outbox key", func() bool {
+		items, err := h.db.PendingOutbox(ctx, 100)
+		if err != nil {
+			return false
+		}
+		for _, it := range items {
+			if it.Key == "notify:"+testRepo+"#7:merged" && it.RootMessageID == "om_msg1" {
+				mergedItem = it
+				return true
+			}
+		}
+		return false
+	})
+	var mergedPayload store.OutboundPayload
+	if err := json.Unmarshal(mergedItem.Payload, &mergedPayload); err != nil {
+		t.Fatalf("decode merged payload: %v", err)
+	}
+	if !strings.Contains(mergedPayload.Text, "已合并交付") {
+		t.Fatalf("merged text %q lacks 已合并交付", mergedPayload.Text)
+	}
+	if mergedPayload.ReplyTo != "" {
+		t.Fatalf("merged payload ReplyTo = %q, want empty (route uses RootMessageID)", mergedPayload.ReplyTo)
+	}
+	if !strings.Contains(mergedPayload.Text, merged.PRURL) {
+		t.Fatalf("merged text %q lacks PR link %s", mergedPayload.Text, merged.PRURL)
+	}
+
+	// Drain exactly once; exactly one new reply lands on the original root.
+	h.pollOutbox(t, ctx)
+	targets := h.feishu.replyTargets()
+	if len(targets) != repliesBeforeMerged+1 {
+		t.Fatalf("replies after merged = %d, want %d", len(targets), repliesBeforeMerged+1)
+	}
+	if last := targets[len(targets)-1]; last != "om_msg1" {
+		t.Fatalf("merged reply targeted %s, want om_msg1", last)
+	}
+	if n := h.feishu.createsCount(); n != 0 {
+		t.Fatalf("new group-root sends happened (%d)", n)
+	}
+
+	// 10. Shutdown: workers stop on context cancellation.
+	cancelNode()
+	select {
+	case <-nodeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunNode did not stop after cancel")
+	}
+	cancelIntake()
+	select {
+	case <-intakeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("intake Run did not stop after cancel")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Per-topic ordering under the root/thread alias race.
+// ---------------------------------------------------------------------------
+
+func TestInboundAliasRaceBlocksBothKeys(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	// A promoting intake: every Submit returns ErrPromotionPending, i.e. a
+	// deterministic handling failure for topic messages.
+	if _, err := h.db.CreateIntake(ctx, store.Intake{
+		ID: "in_promoting", Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+		RootMessageID: "om_root1", ThreadID: "", RequesterOpenID: testRequester,
+	}); err != nil {
+		t.Fatalf("seed intake: %v", err)
+	}
+	// Move the seeded intake into promoting: Submit answers
+	// ErrPromotionPending, a deterministic handling failure for this topic.
+	if err := h.db.TransitionIntake(ctx, "in_promoting", store.IntakeCollecting, store.IntakePromoting); err != nil {
+		t.Fatalf("promote seed: %v", err)
+	}
+
+	now := time.Now()
+	a := baseMessage("ea", "om_a", testRequester, now)
+	a.RootID = "om_root1"
+	a.ThreadID = "om_thread1"
+	a.MentionedBot = true
+	b := baseMessage("eb", "om_b", testRequester, now)
+	b.ThreadID = "om_thread1" // thread alias only
+	b.MentionedBot = true
+	c := baseMessage("ec", "om_c", testRequester, now) // unrelated topic
+	c.RootID = "om_other"
+	c.MentionedBot = true
+
+	for _, m := range []feishu.Message{a, b, c} {
+		h.admit(t, ctx, m)
+	}
+	h.pollInbound(t, ctx)
+
+	pending := h.pendingInbound(t, ctx)
+	if !pending["om_a"] || !pending["om_b"] {
+		t.Fatalf("topic messages must stay pending (a=%v b=%v)", pending["om_a"], pending["om_b"])
+	}
+	if pending["om_c"] {
+		t.Fatal("unrelated topic message must have progressed")
+	}
+
+	// The thread-only alias of the SAME topic stays blocked even though its
+	// own root key was never seen: both scoped aliases are blocked together.
+	if _, err := h.db.AdmitInbound(ctx, store.Inbound{
+		Bot: testBotName, EventID: "eb2", MessageID: "om_b", Payload: mustJSONMsg(t, b),
+	}); err != nil {
+		t.Fatalf("readmit: %v", err)
+	}
+	h.pollInbound(t, ctx)
+	if !h.pendingInbound(t, ctx)["om_b"] {
+		t.Fatal("thread alias of blocked topic must keep waiting")
+	}
+}
+
+func mustJSONMsg(t *testing.T, msg feishu.Message) []byte {
+	t.Helper()
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	return raw
+}
+
+// ---------------------------------------------------------------------------
+// Outbox: reaction-only rows, route guard, missing-root rejection.
+// ---------------------------------------------------------------------------
+
+func TestOutboxReactionScanAndGuards(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	// Reaction-only row: React on the exact reply target, never the
+	// empty-text send API; completion only after transport success.
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: "react:test", Bot: testBotName, ChatID: testChatID,
+		Payload: []byte(`{"reaction":"OK","reply_to":"om_msg1"}`),
+	}); err != nil {
+		t.Fatalf("enqueue reaction: %v", err)
+	}
+	// Normal text reply.
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: "text:test", Bot: testBotName, ChatID: testChatID,
+		Payload: []byte(`{"text":"hello","reply_to":"om_msg1"}`),
+	}); err != nil {
+		t.Fatalf("enqueue text: %v", err)
+	}
+	// Reply without any known root stays pending forever (never sent).
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: "rootless:test", Bot: testBotName, ChatID: testChatID,
+		Payload: []byte(`{"text":"no root"}`),
+	}); err != nil {
+		t.Fatalf("enqueue rootless: %v", err)
+	}
+	// Row from an old bot/chat configuration must not be delivered.
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: "ghost:test", Bot: "ghost-bot", ChatID: "oc_gone",
+		Payload: []byte(`{"text":"stale route"}`),
+	}); err != nil {
+		t.Fatalf("enqueue ghost: %v", err)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	reacts := h.feishu.reactions()
+	if len(reacts) != 1 || reacts[0][0] != "om_msg1" || reacts[0][1] != "OK" {
+		t.Fatalf("reactions = %v, want [om_msg1 OK]", reacts)
+	}
+	replies := h.feishu.replyTargets()
+	if len(replies) != 1 || replies[0] != "om_msg1" {
+		t.Fatalf("text replies = %v, want [om_msg1]", replies)
+	}
+	if h.feishu.creates != 0 {
+		t.Fatalf("empty-text group sends happened (%d)", h.feishu.creates)
+	}
+	left := h.pendingOutboxKeys(t, ctx)
+	if len(left) != 2 || !left["rootless:test"] || !left["ghost:test"] {
+		t.Fatalf("guarded rows must stay pending, got %v", left)
+	}
+
+	// Scan delivery targets the owning daemon node by repo routing.
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: "scan:test", Bot: testBotName, ChatID: testChatID,
+		Payload: []byte(`{"scan_repo":"octo/demo"}`),
+	}); err != nil {
+		t.Fatalf("enqueue scan: %v", err)
+	}
+	h.pollOutbox(t, ctx)
+	if scans := h.daemon.scanKeys(); len(scans) != 1 || scans[0] != "scan:test" {
+		t.Fatalf("daemon scans = %v, want [scan:test]", scans)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Repair CLI helpers.
+// ---------------------------------------------------------------------------
+
+func TestResolvePromotionFlagValidation(t *testing.T) {
+	// Flag mistakes must fail BEFORE the store is opened; the database path
+	// is deliberately unusable to prove no store access happens.
+	cfg := config.Config{Database: "definitely/not/opened.sqlite"}
+	if err := ResolvePromotion(cfg, "", "o/r#1", false); err == nil {
+		t.Fatal("missing id must error")
+	}
+	if err := ResolvePromotion(cfg, "id", "", false); err == nil {
+		t.Fatal("neither issue nor reopen must error")
+	}
+	if err := ResolvePromotion(cfg, "id", "o/r#1", true); err == nil {
+		t.Fatal("both issue and reopen must error")
+	}
+}
+
+func TestIssueRepoOfCanonicalRules(t *testing.T) {
+	if repo, err := issueRepoOf("Octo/.github#5"); err != nil || repo != "Octo/.github" {
+		t.Fatalf("meta repo = %q, %v; want Octo/.github", repo, err)
+	}
+	if repo, err := issueRepoOf(" o/r #12 "); err != nil || repo != "o/r" {
+		t.Fatalf("trimmed = %q, %v", repo, err)
+	}
+	for _, bad := range []string{"o/r#0", "o/r#", "o/r#x", "o#1", "/r#1", "o/r/x#1"} {
+		if _, err := issueRepoOf(bad); err == nil {
+			t.Fatalf("issueRepoOf(%q) accepted", bad)
+		}
+	}
+}
+
+func TestRouteExactCasing(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	// Feishu Bot/Chat IDs are opaque: casing must distinguish. Only the
+	// exact configured pair matches; any casing drift is a different id.
+	if _, ok := cfg.Route(testBotName, testChatID); !ok {
+		t.Fatal("exact bot+chat route lookup failed")
+	}
+	if _, ok := cfg.Route(strings.ToUpper(testBotName), testChatID); ok {
+		t.Fatal("mismatched bot casing must not match")
+	}
+	if _, ok := cfg.Route(testBotName, strings.ToUpper(testChatID)); ok {
+		t.Fatal("mismatched chat casing must not match")
+	}
+	if _, ok := cfg.Route("other-bot", testChatID); ok {
+		t.Fatal("unknown bot must not match")
+	}
+}

@@ -69,7 +69,7 @@ flowchart LR
 |---|---|---|---|---|
 | **组件 1：需求澄清与建单** | `skills/` | 跨仓预研、澄清需求、拆分 Sub-Issues 与 `Depends-on` 依赖 | **标准化的 GitHub Issue**（工具无关，DSH / Codex / Claude 通用） | `docs/design/skills.md`（待编写） |
 | **组件 2：自治调度与执行引擎** | `apps/daemon/` | Go 单二进制常驻引擎：多 Repo 发现与公平调度、Lead + `cv-worker` 异构动态调度、独立 Review 门禁、双层日志/Run Tree、崩溃恢复、Control API + SSE | ① **GitHub PR / 合并代码**<br>② **Control HTTP API + SSE**<br>③ **单静态二进制 + systemd 服务** | **[docs/design/daemon.md](design/daemon.md)**（已定稿） |
-| **组件 3：外部人机反馈桥接** | `apps/feishu-bridge/`（可选） | 薄适配层：订阅 Daemon SSE，仅在需要人介入时发飞书消息并回传回复（`github_comment` 兜底内置在组件 2） | **人类回复 / 审批指令** → 驱动 Daemon 继续 | `docs/design/feishu-bridge.md`（待编写） |
+| **组件 3：外部人机反馈桥接** | `apps/feishu-bridge/`（可选） | Go 单二进制独立薄服务：支持非技术人员在飞书群多轮聊天/发截图建 Issue（继承小苹果体验），并订阅 Daemon SSE 按 `quiet / compact(默认) / verbose` 三档推送进展、收回复/插话/审批合并 | ① **飞书多轮建单 → GitHub Issue**<br>② **人类回复 / 审批 / Steering 指令** | **[docs/design/feishu-bridge.md](design/feishu-bridge.md)**（已定稿） |
 | **组件 4：可视化控制台** | `apps/dsh-plugin/` | DSH 插件前端：多节点全局看板、Lead/Worker Run Tree 实时过程流、Steering 插话、Repo 级模型与策略热配置、统计 | **多节点观测与控制 UI**（纯无状态消费者，关闭不影响后台） | `docs/design/dsh-plugin.md`（待编写） |
 
 ---
@@ -86,7 +86,8 @@ clickvibe/
 └── docs/
     ├── architecture-and-daemon-design.md  # 本文档：整体架构总纲与模块索引
     ├── design/
-    │   └── daemon.md                      # 组件 2 详细设计（后续各模块按此目录递增）
+    │   ├── daemon.md                      # 组件 2 详细设计
+    │   └── feishu-bridge.md               # 组件 3 详细设计（后续各模块按此目录递增）
     └── contracts/
         └── daemon-api.openapi.yaml        # 组件 2 与组件 3/4 之间的唯一 HTTP + SSE 契约
 ```

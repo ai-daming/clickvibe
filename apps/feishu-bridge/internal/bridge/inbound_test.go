@@ -1,0 +1,604 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+)
+
+func testTask(state string) daemonclient.Task {
+	return daemonclient.Task{
+		ID: "t1", IssueKey: testIssue, Repo: testRepo, Title: "优化首页加载",
+		State: state, IssueNumber: 7, Revision: 2, ReviewRounds: 1,
+		PRURL: "https://github.com/1b-coach/mr-1b/pull/12",
+	}
+}
+
+// testAttention mirrors a daemon open attention with a nonzero CreatedAt:
+// standalone approvals must not be older than this timestamp.
+func testAttention(kind string, id, revision int64) *daemonclient.Attention {
+	return &daemonclient.Attention{
+		ID: id, TaskID: "t1", Kind: kind, Revision: revision,
+		PromptText: "想要蓝色还是绿色的按钮？", Status: "open",
+		CreatedAt: time.Date(2025, 6, 1, 11, 0, 0, 0, time.UTC),
+	}
+}
+
+// closedAttention mirrors testAttention but resolved: validAttention must
+// reject it so a stale prompt is consumed instead of an approval executed.
+func closedAttention(kind string, id, revision int64) *daemonclient.Attention {
+	a := testAttention(kind, id, revision)
+	a.Status = "resolved"
+	return a
+}
+
+// testMsgAt is the default inbound message creation time: after the test
+// attention's CreatedAt, so fresh approvals pass the trusted-source check.
+var testMsgAt = time.Date(2025, 6, 1, 12, 30, 0, 0, time.UTC)
+
+// staleMsgAt predates the attention's CreatedAt: consumed with a prompt,
+// never approved.
+var staleMsgAt = time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
+
+// inboundCase describes one message routed inside a bound thread.
+type inboundCase struct {
+	name           string
+	taskState      string
+	attention      *daemonclient.Attention
+	sender         string
+	text           string
+	unsupported    bool
+	emptyTaskID    bool
+	failStatus     int       // injected mutation failure
+	mentionsOthers bool      // @bot plus other people
+	hasAttachments bool      // file/image resources
+	dropTimestamp  bool      // leave CreatedAt zero on the message
+	msgAt          time.Time // overridden message creation time
+
+	wantMutations int      // daemon writes expected afterwards
+	wantPath      string   // mutation path substring
+	wantBodySub   []string // substrings expected in the JSON body
+	wantHintKey   string   // outbox hint/react/notify key prefix
+	wantErr       bool     // transient error must propagate
+}
+
+func runInboundCase(t *testing.T, tc inboundCase) {
+	t.Helper()
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	// Owners contract: lower-case repo -> client (not node id).
+	svc.Owners[testRepo] = daemon.client()
+
+	binding := seedBinding(t, st, testIssue, testRequester, "running")
+	if !tc.emptyTaskID {
+		if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+			t.Fatalf("link task: %v", err)
+		}
+	}
+	daemon.setTask(testTask(tc.taskState), tc.attention)
+	if tc.failStatus != 0 {
+		daemon.setFailure("/t1/", tc.failStatus)
+	}
+	_ = binding
+
+	msgAt := tc.msgAt
+	if msgAt.IsZero() && !tc.dropTimestamp {
+		msgAt = testMsgAt
+	}
+	msg := Message{
+		Bot: testBot, ChatID: testChat,
+		RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: tc.sender, Text: tc.text,
+		Unsupported: tc.unsupported,
+		// Root-integration exact DTO fields.
+		MentionsOthers: tc.mentionsOthers,
+		HasAttachments: tc.hasAttachments,
+		CreatedAt:      msgAt,
+	}
+	handled, err := svc.HandleMessage(context.Background(), msg)
+	if tc.wantErr {
+		if err == nil {
+			t.Fatalf("expected transient error to propagate")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("HandleMessage: %v", err)
+	}
+	if !handled {
+		t.Fatalf("bound message reported unhandled")
+	}
+	if got := daemon.countMutations("/t1/"); got != tc.wantMutations {
+		t.Fatalf("mutations = %d, want %d (recorded: %+v)", got, tc.wantMutations, daemon.recorded())
+	}
+	if tc.wantPath != "" {
+		calls := daemon.recorded()
+		if len(calls) == 0 || !strings.Contains(calls[0].Path, tc.wantPath) {
+			t.Fatalf("mutation path %q not found in %+v", tc.wantPath, calls)
+		}
+		if len(calls) > 0 && calls[0].Key == "" {
+			t.Fatalf("mutation missing idempotency key: %+v", calls[0])
+		}
+		for _, sub := range tc.wantBodySub {
+			if !strings.Contains(calls[0].Body, sub) {
+				t.Fatalf("mutation body %q missing %q", calls[0].Body, sub)
+			}
+		}
+	}
+	if tc.wantHintKey != "" {
+		if countKeys(t, st, tc.wantHintKey) == 0 {
+			t.Fatalf("expected outbox key prefix %q, got %v", tc.wantHintKey, pendingKeys(t, st))
+		}
+	}
+}
+
+func TestHandleMessageUnbound(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	handled, err := svc.HandleMessage(context.Background(), Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_x", MessageID: "m",
+		SenderOpenID: testOther, Text: "你好",
+	})
+	if handled || err != nil {
+		t.Fatalf("unbound message: handled=%v err=%v, want false,nil", handled, err)
+	}
+}
+
+func TestHandleMessageScopedReplyRouting(t *testing.T) {
+	cases := []inboundCase{
+		{
+			name: "running text steers", taskState: "running", sender: testOther,
+			text: "把按钮改成蓝色", wantMutations: 1, wantPath: "/steer",
+			wantBodySub: []string{`"text":"把按钮改成蓝色"`},
+			wantHintKey: "react:", // design §7: emoji confirmation
+		},
+		{
+			name: "steering still steers when mentioning others", taskState: "running",
+			sender: testOther, mentionsOthers: true, text: "@张三 把按钮改成蓝色",
+			wantMutations: 1, wantPath: "/steer",
+		},
+		{
+			name: "running cancel is not steering", taskState: "running", sender: testApprover,
+			text: "/cancel", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "needs_input answer replies with attention CAS", taskState: "needs_input",
+			attention: testAttention("needs_input", 7, 3), sender: testOther,
+			text: "蓝色", wantMutations: 1, wantPath: "/reply",
+			wantBodySub: []string{`"text":"蓝色"`, `"attention_id":7`, `"revision":3`},
+		},
+		{
+			name: "needs_input answer with stale attention timestamp still replies", taskState: "needs_input",
+			attention: testAttention("needs_input", 7, 3), sender: testOther,
+			msgAt: staleMsgAt, text: "蓝色", wantMutations: 1, wantPath: "/reply",
+		},
+		{
+			name: "needs_input cancel is not honored", taskState: "needs_input",
+			attention: testAttention("needs_input", 7, 3), sender: testRequester,
+			text: "/cancel", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name:      "needs_input without attention gives stale prompt, no fallback steer",
+			taskState: "needs_input", attention: nil, sender: testOther,
+			text: "蓝色", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "ready_to_merge approval by approver", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "批准", wantMutations: 1, wantPath: "/actions/approve_merge",
+			wantBodySub: []string{`"attention_id":9`, `"revision":5`},
+		},
+		{
+			name: "ready_to_merge approval normalization", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "  合并！ ", wantMutations: 1, wantPath: "/actions/approve_merge",
+		},
+		{
+			name: "approval with older timestamp prompts, never approves", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			msgAt: staleMsgAt, text: "批准", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "approval with missing timestamp prompts, never approves", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "批准", wantMutations: 0, wantHintKey: "hint:", dropTimestamp: true,
+		},
+		{
+			name: "approval mentioning others is rework", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			mentionsOthers: true, text: "批准", wantMutations: 1, wantPath: "/reply",
+			wantHintKey: "hint:", // 已安排返工 acknowledgment
+		},
+		{
+			name: "approval with attachments is rework", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			hasAttachments: true, text: "批准", wantMutations: 1, wantPath: "/reply",
+			wantHintKey: "hint:",
+		},
+		{
+			name: "ready_to_merge approval denied for non-approver", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testOther,
+			text: "lgtm", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "ready_to_merge mixed request is rework feedback", taskState: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "合并之前把按钮改蓝", wantMutations: 1, wantPath: "/reply",
+			wantBodySub: []string{`"text":"合并之前把按钮改蓝"`},
+			wantHintKey: "hint:", // 已安排返工 acknowledgment
+		},
+		{
+			name:      "ready_to_merge without attention gives stale prompt, no fallback steer",
+			taskState: "ready_to_merge", attention: nil, sender: testApprover,
+			text: "把按钮改蓝", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			// Entry point must never dereference a nil Attention for a valid
+			// short approver message: consume with a stale prompt instead.
+			name:      "approval word without attention prompts, never approves",
+			taskState: "ready_to_merge", attention: nil, sender: testApprover,
+			text: "批准", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			// A resolved (closed) attention is not approvable either.
+			name: "approval word with closed attention prompts, never approves", taskState: "ready_to_merge",
+			attention: closedAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "批准", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile resume by approver", taskState: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume", wantMutations: 1, wantPath: "/actions/resume",
+		},
+		{
+			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged",
+		},
+		{
+			name: "reconcile cancel by approver", taskState: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/cancel", wantMutations: 1, wantPath: "/actions/cancel",
+		},
+		{
+			name:      "reconcile slash command mentioning others is not authoritative",
+			taskState: "reconcile", attention: testAttention("reconcile_required", 11, 8),
+			sender: testApprover, mentionsOthers: true, text: "/resume",
+			wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile commands denied for non-approver", taskState: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testOther,
+			text: "/resume", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile free text gets guidance", taskState: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "现在怎么样了", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "queued cancel by requester sends bare command", taskState: "queued",
+			sender: testRequester, text: "/cancel",
+			wantMutations: 1, wantPath: "/actions/cancel",
+			wantBodySub: []string{"{}"}, // no attention id / revision for queued
+		},
+		{
+			name: "queued cancel mentioning others is not authoritative", taskState: "queued",
+			sender: testRequester, mentionsOthers: true, text: "/cancel",
+			wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "queued cancel denied for others", taskState: "queued",
+			sender: testOther, text: "/cancel", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "queued plain text gets guidance", taskState: "waiting_deps",
+			sender: testOther, text: "什么时候开始", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "terminal state never mutates", taskState: "merged",
+			sender: testApprover, text: "批准", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "unsupported message gets prompt only", taskState: "running",
+			sender: testOther, unsupported: true, wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "promoted binding without task acknowledges", taskState: "running",
+			sender: testOther, emptyTaskID: true, text: "进展如何",
+			wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "conflict acknowledges without rebase", taskState: "running",
+			sender: testOther, text: "改一下文案", failStatus: 409,
+			wantMutations: 1, wantHintKey: "hint:",
+		},
+		{
+			name: "transient mutation failure propagates", taskState: "running",
+			sender: testOther, text: "改一下文案", failStatus: 503, wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { runInboundCase(t, tc) })
+	}
+}
+
+// TestHandleMessageMissingTaskConsumedWithHint: a permanently missing task
+// (404 on the detail read) is consumed with a clear hint, never retried.
+func TestHandleMessageMissingTaskConsumedWithHint(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately do NOT register the task: GET /tasks/t1 returns 404.
+
+	handled, err := svc.HandleMessage(context.Background(), Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "改一下",
+		CreatedAt: testMsgAt,
+	})
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	if daemon.countMutations("/t1/") != 0 {
+		t.Fatalf("missing task must not be mutated: %+v", daemon.recorded())
+	}
+	if countKeys(t, st, "hint:") == 0 {
+		t.Fatalf("expected a missing-task hint")
+	}
+}
+
+// TestHandleMessageCrashReplayPreservesPlan is the critical safety property:
+// after a crash between SaveAction and the Daemon call, a redelivered
+// message must resend the EXACT saved endpoint and body with the same key —
+// even though the task has since moved to a different state (a needs_input
+// answer must not turn into a steer or an approval).
+func TestHandleMessageCrashReplayPreservesPlan(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(testTask("needs_input"), testAttention("needs_input", 7, 3))
+	daemon.setFailure("/t1/", http.StatusServiceUnavailable)
+
+	msg := Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "蓝色", CreatedAt: testMsgAt,
+	}
+	if _, err := svc.HandleMessage(context.Background(), msg); err == nil {
+		t.Fatalf("first delivery should fail with injected 503")
+	}
+	calls := daemon.recorded()
+	if len(calls) != 1 || !strings.Contains(calls[0].Path, "/reply") {
+		t.Fatalf("first delivery: %+v", calls)
+	}
+	first := calls[0]
+
+	// The daemon moved on to ready_to_merge while the bridge was "down": the
+	// replay must still hit /reply, never derive an approval from the new
+	// state.
+	daemon.setTask(testTask("ready_to_merge"), testAttention("ready_to_merge", 9, 5))
+	daemon.setFailure("/t1/", 0)
+
+	handled, err := svc.HandleMessage(context.Background(), msg)
+	if err != nil || !handled {
+		t.Fatalf("retry: handled=%v err=%v", handled, err)
+	}
+	calls = daemon.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("retry should resend exactly once: %+v", calls)
+	}
+	replay := calls[1]
+	if !strings.Contains(replay.Path, "/reply") {
+		t.Fatalf("replay must reuse the saved endpoint, got %s", replay.Path)
+	}
+	if replay.Key != first.Key || replay.Body != first.Body {
+		t.Fatalf("replay diverged: first=%+v replay=%+v", first, replay)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(replay.Body), &body); err != nil {
+		t.Fatalf("replay body: %v", err)
+	}
+	if body["text"] != "蓝色" || body["attention_id"] != float64(7) {
+		t.Fatalf("replay body must keep the original command: %v", body)
+	}
+}
+
+// TestHandleMessageReplayAfterStatusMovesToRunning: a saved steer plan is
+// replayed with the same key even though the task meanwhile moved from
+// queued to running (the replay happens before the current Task read).
+func TestHandleMessageReplayAfterStatusMovesToRunning(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	// First delivery: task still queued, steer is accepted but the response
+	// is a transient failure... use a state change instead: deliver once in
+	// running, then re-deliver after moving to a terminal state.
+	daemon.setTask(testTask("running"), nil)
+
+	msg := Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "把标题改短", CreatedAt: testMsgAt,
+	}
+	if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+	first := daemon.recorded()[0]
+
+	// Status moved to terminal between deliveries: the saved plan is still
+	// replayed verbatim (the Daemon owns accept/reject).
+	daemon.setTask(testTask("merged"), nil)
+	if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
+		t.Fatalf("re-delivery: %v", err)
+	}
+	calls := daemon.recorded()
+	if len(calls) != 2 || calls[1].Key != first.Key || calls[1].Body != first.Body {
+		t.Fatalf("re-delivery must replay the saved steer plan verbatim: %+v vs %+v", first, calls)
+	}
+	if !strings.Contains(calls[1].Path, "/steer") {
+		t.Fatalf("re-delivery must stay on the saved endpoint: %s", calls[1].Path)
+	}
+}
+
+// TestHandleMessageDuplicateDelivery: after success a redelivered message
+// replays the same idempotency key (Daemon answers Idempotent-Replay) and
+// queues nothing new.
+func TestHandleMessageDuplicateDelivery(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(testTask("running"), nil)
+
+	msg := Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "把标题改短", CreatedAt: testMsgAt,
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
+			t.Fatalf("delivery %d: %v", i, err)
+		}
+	}
+	calls := daemon.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("duplicate delivery should resend with same key: %+v", calls)
+	}
+	if calls[0].Key != calls[1].Key || calls[0].Body != calls[1].Body {
+		t.Fatalf("duplicate delivery diverged: %+v vs %+v", calls[0], calls[1])
+	}
+	// Exactly one reaction confirmation despite the duplicate.
+	if got := countKeys(t, st, "react:"); got != 1 {
+		t.Fatalf("reaction keys = %d, want 1 (%v)", got, pendingKeys(t, st))
+	}
+}
+
+// TestHandleMessageValidatesTaskAgainstBinding ensures a detail response that
+// does not match the binding/route never receives mutations. Repo and issue
+// key comparisons are case-insensitive, so a same-key different-case task
+// still matches.
+func TestHandleMessageValidatesTaskAgainstBinding(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	wrong := testTask("running")
+	wrong.IssueKey = "1b-coach/mr-1b#8" // daemon says another issue
+	daemon.setTask(wrong, nil)
+
+	handled, err := svc.HandleMessage(context.Background(), Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "改一下", CreatedAt: testMsgAt,
+	})
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	if daemon.countMutations("/t1/") != 0 {
+		t.Fatalf("mismatched task must not be mutated: %+v", daemon.recorded())
+	}
+	if countKeys(t, st, "hint:") == 0 {
+		t.Fatalf("expected a mismatch hint")
+	}
+}
+
+// TestHandleMessageRepoCaseInsensitive: the daemon reporting the repo in a
+// different case still matches the route, and Owners is keyed by the
+// lower-case repo.
+func TestHandleMessageRepoCaseInsensitive(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners["1B-COACH/MR-1B"] = daemon.client() // wrong-case key must fail...
+	// ...and the canonical lower-case key must route.
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	differentCase := testTask("running")
+	differentCase.Repo = "1B-Coach/MR-1B"
+	daemon.setTask(differentCase, nil)
+
+	handled, err := svc.HandleMessage(context.Background(), Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "改一下", CreatedAt: testMsgAt,
+	})
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	if daemon.countMutations("/t1/") != 1 {
+		t.Fatalf("case-insensitive repo match must allow steering: %+v", daemon.recorded())
+	}
+}
+
+// TestHandleMessageMissingOwner covers a binding pointing at an unconfigured
+// repo: consume silently, never mutate.
+func TestHandleMessageMissingOwner(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	// Deliberately do NOT register the owner client.
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(testTask("running"), nil)
+	_ = daemon
+
+	handled, err := svc.HandleMessage(context.Background(), Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testOther, Text: "改一下", CreatedAt: testMsgAt,
+	})
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+}
+
+// TestApprovalWordMatching pins the anti-false-approval rules.
+func TestApprovalWordMatching(t *testing.T) {
+	approved := []string{"批准", "合并", "通过", "同意合并", "可以合并", "OK", "ok", "lgtm",
+		"LGTM", "approve", "/approve", "/merge", "merge", "  合并！ ", "ok。", "！merge", "approve?"}
+	rejected := []string{"", "合并之前把按钮改蓝", "好的 合并", "ok 马上", "先别合并", "merge it",
+		"批准了吗", "/cancel", " LGTM 吧"}
+	for _, s := range approved {
+		if !isApprovalWord(s) {
+			t.Errorf("isApprovalWord(%q) = false, want true", s)
+		}
+	}
+	for _, s := range rejected {
+		if isApprovalWord(s) {
+			t.Errorf("isApprovalWord(%q) = true, want false", s)
+		}
+	}
+}
