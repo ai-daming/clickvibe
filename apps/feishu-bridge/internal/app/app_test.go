@@ -157,6 +157,17 @@ func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
 	}
 }
 
+func TestExecutionCardTimelineTrimsExistingSnapshots(t *testing.T) {
+	card := store.IntakeCard{OmittedSteps: 4}
+	for i := range 31 {
+		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: fmt.Sprintf("动作 %d", i+1)})
+	}
+	lines := cardTimeline(&card)
+	if len(lines) != 25 || lines[0] != "另有 11 条较早记录" || lines[1] != "动作 8" || lines[24] != "动作 31" {
+		t.Fatalf("unexpected timeline: %v", lines)
+	}
+}
+
 func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	h := newHarness(t)
 	ctx := t.Context()

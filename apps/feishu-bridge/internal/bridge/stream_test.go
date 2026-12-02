@@ -392,7 +392,9 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 		Status: "failed", Summary: "缺少模型凭据", FinishedAt: at.Add(time.Second)})
 	send("16", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移"})
 	send("17", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移", Type: "file_read", Action: "file_read web/src/FlowBoardPage.tsx"})
-	send("18", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移", Type: "bash", Action: "bash cd web"})
+	const search = `查找项目文件 · rg -l 'Dialog|Drawer' src/`
+	send("18", "run.progress", daemonclient.Progress{TaskID: "t1", Role: "worker", RunID: 9, Label: "Flow 迁移",
+		Type: "bash", Action: `bash cd web && rg -l 'Dialog|Drawer' src/ | head -30`})
 	waitForCursor("18")
 	open := latest()
 	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {
@@ -404,7 +406,8 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 	timeline := strings.Join(texts, "\n")
 	for _, want := range []string{"Lead 已开始", "已派发 Worker #8（组件接入）", "Worker #8（组件接入） · 正在分析",
-		"Worker #8（组件接入） · 运行构建", "Worker #8（组件接入） 未完成", "Worker #9（Flow 迁移） · 读取文件 web/src/FlowBoardPage.tsx"} {
+		"Worker #8（组件接入） · 运行构建", "Worker #8（组件接入） 未完成", "Worker #9（Flow 迁移） · 读取文件 web/src/FlowBoardPage.tsx",
+		"Worker #9（Flow 迁移） · " + search} {
 		if !strings.Contains(timeline, want) {
 			t.Fatalf("timeline missing %q: %s", want, timeline)
 		}
@@ -415,7 +418,7 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	workers := open.IntakeCard.Workers
 	if len(workers) != 2 || workers[0].RunID != 8 || workers[0].Status != "failed" || workers[0].Activity != "缺少模型凭据" ||
 		!workers[0].UpdatedAt.Equal(at.Add(time.Second)) ||
-		workers[1].RunID != 9 || workers[1].Activity != "读取文件 web/src/FlowBoardPage.tsx" {
+		workers[1].RunID != 9 || workers[1].Activity != search {
 		t.Fatalf("worker inventory = %+v", workers)
 	}
 

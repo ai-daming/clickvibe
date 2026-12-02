@@ -157,9 +157,12 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 	if action == "" {
 		action = entry.Type
 	}
-	runes := []rune(action)
-	if len(runes) > 256 {
-		action = string(runes[:256])
+	actionLimit := 256
+	if entry.Type == "bash" {
+		actionLimit = 1024
+	}
+	if runes := []rune(action); len(runes) > actionLimit {
+		action = string(runes[:actionLimit])
 	}
 	payload := map[string]any{
 		"run_id": w.Run.ID, "task_id": w.Run.TaskID, "parent_run_id": w.Run.ParentRunID,

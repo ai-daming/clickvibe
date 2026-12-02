@@ -273,6 +273,9 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		if worker.Status != "running" && worker.Activity != "" {
 			status += " · " + worker.Activity
 		}
+		if runes := []rune(status); len(runes) > 180 {
+			status = string(runes[:179]) + "…"
+		}
 		prefix := worker.Title + " · "
 		if !worker.UpdatedAt.IsZero() {
 			prefix += executionTime(worker.UpdatedAt) + " · "
@@ -316,7 +319,7 @@ func cardTimeline(card *store.IntakeCard) []string {
 	const historyBytes = 12 * 1024
 	var used int
 	first := len(lines)
-	for first > 0 {
+	for oldest := max(0, len(lines)-store.ExecutionHistoryLimit); first > oldest; {
 		encoded, _ := json.Marshal(lines[first-1])
 		if used+len(encoded)+1 > historyBytes {
 			break

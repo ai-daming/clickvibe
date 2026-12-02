@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	modernc.org/sqlite v1.37.1
+	mvdan.cc/sh/v3 v3.12.0
 )
 
 require (

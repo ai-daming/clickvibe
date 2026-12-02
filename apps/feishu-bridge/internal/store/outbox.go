@@ -62,6 +62,8 @@ type ExecutionStep struct {
 	Count int       `json:"count,omitempty"`
 }
 
+const ExecutionHistoryLimit = 24
+
 type ExecutionWorker struct {
 	RunID     int64     `json:"run_id"`
 	Title     string    `json:"title"`

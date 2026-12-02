@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"mvdan.cc/sh/v3/syntax"
+
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -74,7 +76,71 @@ var (
 	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
 	fileSearch     = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
 	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint|view|info)(?:[\s:;&|'"]|$)`)
+	searchLine     = strings.NewReplacer("\n", `\n`, "\r", `\r`, "\t", `\t`)
 )
+
+func executionSearchCommands(action string) (string, bool) {
+	source := strings.TrimPrefix(action, "bash ")
+	commands, err := searchCommands(source, true)
+	return truncateRunes(searchLine.Replace(strings.Join(commands, "；")), 512), err == nil
+}
+
+func searchCommands(source string, unwrapShell bool) ([]string, error) {
+	var commands []string
+	err := syntax.NewParser().Stmts(strings.NewReader(source), func(stmt *syntax.Stmt) bool {
+		syntax.Walk(stmt, func(node syntax.Node) bool {
+			switch node.(type) {
+			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.Redirect:
+				return false
+			}
+			call, ok := node.(*syntax.CallExpr)
+			if !ok {
+				return true
+			}
+			if len(call.Args) == 0 {
+				return false
+			}
+			switch filepath.Base(call.Args[0].Lit()) {
+			case "rg", "grep", "find", "ls":
+				commands = append(commands, searchCommandText(source, call.Args))
+			case "bash", "sh", "zsh":
+				if unwrapShell && len(call.Args) == 3 && slices.Contains([]string{"-c", "-lc", "-cl"}, call.Args[1].Lit()) {
+					if parts := call.Args[2].Parts; len(parts) == 1 {
+						if script, ok := parts[0].(*syntax.SglQuoted); ok && !script.Dollar {
+							nested, _ := searchCommands(script.Value, false)
+							commands = append(commands, nested...)
+						}
+					}
+				}
+			}
+			return false
+		})
+		return true
+	})
+	return commands, err
+}
+
+func searchCommandText(source string, words []*syntax.Word) string {
+	args := make([]string, 0, len(words))
+	find := filepath.Base(words[0].Lit()) == "find"
+	for _, word := range words {
+		if find && slices.Contains([]string{"-exec", "-execdir", "-ok", "-okdir"}, word.Lit()) {
+			args = append(args, "…")
+			break
+		}
+		arg := source[word.Pos().Offset():word.End().Offset()]
+		syntax.Walk(word, func(node syntax.Node) bool {
+			switch node.(type) {
+			case *syntax.CmdSubst, *syntax.ProcSubst:
+				arg = "…"
+				return false
+			}
+			return true
+		})
+		args = append(args, arg)
+	}
+	return strings.Join(args, " ")
+}
 
 func executionActivity(progress daemonclient.Progress) string {
 	switch progress.Type {
@@ -93,7 +159,7 @@ func executionActivity(progress daemonclient.Progress) string {
 			return verb + " " + oneLine(path, 100)
 		}
 	case "bash":
-		// Summarize recognizable actions without sending raw shell arguments.
+		// Keep general shell actions summarized and expose only file-search arguments.
 		command := strings.ToLower(progress.Action)
 		if match := workerActivity.FindStringSubmatch(command); len(match) != 0 {
 			switch match[1] {
@@ -141,7 +207,11 @@ func executionActivity(progress daemonclient.Progress) string {
 			return "检查代码改动（git " + match[1] + "）"
 		}
 		if match := fileSearch.FindStringSubmatch(command); len(match) != 0 {
-			return "查找项目文件（" + match[1] + "）"
+			if search, complete := executionSearchCommands(progress.Action); search != "" {
+				return "查找项目文件 · " + search
+			} else if !complete {
+				return "查找项目文件（" + match[1] + "）"
+			}
 		}
 	}
 	return ""
@@ -180,9 +250,8 @@ func executionActive(state string) bool {
 }
 
 const (
-	executionHistoryLimit = 60
-	executionWaitingText  = "等待补充信息"
-	executionResumedText  = "已收到回复，继续执行"
+	executionWaitingText = "等待补充信息"
+	executionResumedText = "已收到回复，继续执行"
 )
 
 func appendExecutionStep(card *store.IntakeCard, line string, at time.Time) {
@@ -198,7 +267,11 @@ func appendExecutionStep(card *store.IntakeCard, line string, at time.Time) {
 		}
 	}
 	card.ExecutionSteps = append(steps, store.ExecutionStep{Text: line, At: at})
-	if omitted := len(card.ExecutionSteps) - executionHistoryLimit; omitted > 0 {
+	trimExecutionHistory(card)
+}
+
+func trimExecutionHistory(card *store.IntakeCard) {
+	if omitted := len(card.ExecutionSteps) - store.ExecutionHistoryLimit; omitted > 0 {
 		card.OmittedSteps += omitted
 		card.ExecutionSteps = card.ExecutionSteps[omitted:]
 	}
@@ -259,6 +332,7 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 					appendExecutionStep(&card, oldLine, time.Time{})
 				}
 				card.ExecutionSteps = append(card.ExecutionSteps, old.ExecutionSteps...)
+				trimExecutionHistory(&card)
 			}
 		}
 	}

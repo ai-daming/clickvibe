@@ -6,8 +6,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+func TestExecutionSearchShowsTheCommandArguments(t *testing.T) {
+	for _, tc := range []struct{ action, want string }{
+		{`bash cd web && rg -n 'onOpenAutoFocus|Drawer' src/ -A 3 | head -30`, `查找项目文件 · rg -n 'onOpenAutoFocus|Drawer' src/ -A 3`},
+		{`bash ls -la "src/components/ui" 2>/dev/null; echo private; grep -in "A  B" src/theme.ts`, `查找项目文件 · ls -la "src/components/ui"；grep -in "A  B" src/theme.ts`},
+		{`bash find src -name '*.tsx' -exec echo private '{}' \;`, `查找项目文件 · find src -name '*.tsx' …`},
+		{`bash rg "$(echo private)" src`, `查找项目文件 · rg … src`},
+		{`bash /bin/bash -lc 'rg -n "AppShell" src'`, `查找项目文件 · rg -n "AppShell" src`},
+		{`bash echo 'rg -n fake src'`, ""},
+	} {
+		if got := executionActivity(daemonclient.Progress{Type: "bash", Action: tc.action}); got != tc.want {
+			t.Errorf("activity for %q = %q, want %q", tc.action, got, tc.want)
+		}
+	}
+}
 
 func TestExecutionCardResumesFromLegacyWaitingSnapshot(t *testing.T) {
 	svc, st := newTestService(t)
@@ -48,7 +64,7 @@ func TestExecutionTimelineRetainsMoreStepsAndGroupsRepeats(t *testing.T) {
 	lastAt := at.Add(64 * time.Second)
 	appendExecutionStep(&card, "step 64", lastAt.Add(time.Second))
 	appendExecutionStep(&card, "step 64", lastAt.Add(2*time.Second))
-	if card.OmittedSteps != 5 || len(card.ExecutionSteps) != 60 || card.ExecutionSteps[0].Text != "step 05" {
+	if card.OmittedSteps != 41 || len(card.ExecutionSteps) != 24 || card.ExecutionSteps[0].Text != "step 41" {
 		t.Fatalf("unexpected retained window: %d, %d, %+v", card.OmittedSteps, len(card.ExecutionSteps), card.ExecutionSteps[0])
 	}
 	last := card.ExecutionSteps[len(card.ExecutionSteps)-1]

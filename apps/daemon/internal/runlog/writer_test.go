@@ -164,6 +164,10 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 		AnalysisSummary: "Compare   installed versions", Detail: map[string]string{"private": "native reasoning"}}); err != nil {
 		t.Fatal(err)
 	}
+	command := "bash rg -n '" + strings.Repeat("component|", 30) + "AppShell' src/"
+	if err := log.Trace(ctx, db, Entry{Type: "bash", Action: command}); err != nil {
+		t.Fatal(err)
+	}
 	turn.Status, turn.Summary = store.TurnDone, "verified"
 	if err := log.Finish(turn, "session", nil); err != nil {
 		t.Fatal(err)
@@ -177,7 +181,7 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 		t.Fatalf("projected run: %+v, %v", run, err)
 	}
 	page, err := Read(root, run, 0, 10)
-	if err != nil || len(page.Entries) != 2 || !strings.Contains(string(page.Entries[0]), "native reasoning") {
+	if err != nil || len(page.Entries) != 3 || !strings.Contains(string(page.Entries[0]), "native reasoning") {
 		t.Fatalf("raw log: %d entries, %v", len(page.Entries), err)
 	}
 	if prompt, err := Prompt(root, run); err != nil || string(prompt) != "fix the race" {
@@ -193,17 +197,30 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 			got = append(got, event.Type)
 			if event.Type == "run.progress" {
 				var progress struct {
+					Type            string    `json:"type"`
+					Action          string    `json:"action"`
 					AnalysisSummary string    `json:"analysis_summary"`
 					TS              time.Time `json:"ts"`
 				}
-				if err := json.Unmarshal(event.Payload, &progress); err != nil || progress.TS.IsZero() ||
-					progress.AnalysisSummary != "Compare installed versions" || strings.Contains(string(event.Payload), "native reasoning") {
-					t.Fatalf("unexpected SSE analysis payload: %s (%v)", event.Payload, err)
+				if err := json.Unmarshal(event.Payload, &progress); err != nil || progress.TS.IsZero() {
+					t.Fatalf("unexpected SSE payload: %s (%v)", event.Payload, err)
+				}
+				switch progress.Type {
+				case "thinking":
+					if progress.AnalysisSummary != "Compare installed versions" || strings.Contains(string(event.Payload), "native reasoning") {
+						t.Fatalf("unexpected SSE analysis payload: %s", event.Payload)
+					}
+				case "bash":
+					if progress.Action != command {
+						t.Fatalf("SSE lost command arguments: %q", progress.Action)
+					}
+				default:
+					t.Fatalf("unexpected progress type: %q", progress.Type)
 				}
 			}
 		}
 	}
-	if len(got) != 3 || got[0] != "run.started" || got[1] != "run.progress" || got[2] != "run.finished" {
+	if len(got) != 4 || got[0] != "run.started" || got[1] != "run.progress" || got[2] != "run.progress" || got[3] != "run.finished" {
 		t.Fatalf("unexpected actor event order: %v", got)
 	}
 }
