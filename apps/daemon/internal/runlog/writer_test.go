@@ -2,8 +2,10 @@ package runlog
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,7 +160,8 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := log.Trace(ctx, db, Entry{Type: "tool", TokensIn: 10, Action: "check package"}); err != nil {
+	if err := log.Trace(ctx, db, Entry{Type: "thinking", TokensIn: 10, Action: "check package",
+		AnalysisSummary: "Compare   installed versions", Detail: map[string]string{"private": "native reasoning"}}); err != nil {
 		t.Fatal(err)
 	}
 	turn.Status, turn.Summary = store.TurnDone, "verified"
@@ -174,7 +177,7 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 		t.Fatalf("projected run: %+v, %v", run, err)
 	}
 	page, err := Read(root, run, 0, 10)
-	if err != nil || len(page.Entries) != 2 {
+	if err != nil || len(page.Entries) != 2 || !strings.Contains(string(page.Entries[0]), "native reasoning") {
 		t.Fatalf("raw log: %d entries, %v", len(page.Entries), err)
 	}
 	if prompt, err := Prompt(root, run); err != nil || string(prompt) != "fix the race" {
@@ -188,6 +191,16 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 	for _, event := range events {
 		if event.RunID != nil && *event.RunID == turn.ID {
 			got = append(got, event.Type)
+			if event.Type == "run.progress" {
+				var progress struct {
+					AnalysisSummary string    `json:"analysis_summary"`
+					TS              time.Time `json:"ts"`
+				}
+				if err := json.Unmarshal(event.Payload, &progress); err != nil || progress.TS.IsZero() ||
+					progress.AnalysisSummary != "Compare installed versions" || strings.Contains(string(event.Payload), "native reasoning") {
+					t.Fatalf("unexpected SSE analysis payload: %s (%v)", event.Payload, err)
+				}
+			}
 		}
 	}
 	if len(got) != 3 || got[0] != "run.started" || got[1] != "run.progress" || got[2] != "run.finished" {

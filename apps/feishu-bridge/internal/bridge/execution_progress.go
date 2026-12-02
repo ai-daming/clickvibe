@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -53,21 +55,16 @@ func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 	switch run.Status {
 	case "failed", "interrupted", "cancelled", "stopped", "unknown":
 		line := role + " 未完成"
-		if run.Summary != "" && (run.Role != "worker" || run.RunID == 0) {
-			line += " · " + oneLine(run.Summary, 200)
+		if summary := oneLine(run.Summary, 120); summary != "" {
+			line += " · " + summary
 		}
 		return line
 	case "done", "completed", "succeeded":
-		return role + " 已完成"
-	default:
-		return ""
-	}
-}
-
-func executionWorkerResult(run daemonclient.RunLifecycle) string {
-	switch run.Status {
-	case "failed", "interrupted", "cancelled", "stopped", "unknown":
-		return oneLine(run.Summary, 200)
+		line := role + " 已完成"
+		if summary := oneLine(run.Summary, 120); run.Role == "worker" && summary != "" {
+			line += " · " + summary
+		}
+		return line
 	default:
 		return ""
 	}
@@ -77,12 +74,15 @@ var (
 	gitActivity    = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
 	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
 	fileSearch     = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
-	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint)(?:[\s:;&|'"]|$)`)
+	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint|view|info)(?:[\s:;&|'"]|$)`)
 )
 
 func executionActivity(progress daemonclient.Progress) string {
 	switch progress.Type {
 	case "thinking":
+		if summary := oneLine(progress.AnalysisSummary, 160); summary != "" {
+			return "分析摘要 · " + summary
+		}
 		return "正在分析"
 	case "file_edit", "file_read":
 		verb := "读取文件"
@@ -116,6 +116,8 @@ func executionActivity(progress daemonclient.Progress) string {
 			switch match[1] {
 			case "ci", "install":
 				return "安装依赖"
+			case "view", "info":
+				return "查询依赖信息"
 			case "build":
 				return "运行构建"
 			case "test":
@@ -146,11 +148,11 @@ func executionActivity(progress daemonclient.Progress) string {
 	return ""
 }
 
-func executionWorker(role string, id int64, label, status, activity string) *store.ExecutionWorker {
+func executionWorker(role string, id int64, label, status, activity string, at time.Time) *store.ExecutionWorker {
 	if role != "worker" || id == 0 {
 		return nil
 	}
-	return &store.ExecutionWorker{RunID: id, Title: executionRole(role, id, label), Status: status, Activity: activity}
+	return &store.ExecutionWorker{RunID: id, Title: executionRole(role, id, label), Status: status, Activity: activity, UpdatedAt: at}
 }
 
 func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker) bool {
@@ -164,25 +166,52 @@ func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker)
 		update.Title = previous.Title
 	}
 	if update.Status == "running" && (previous.Status != "running" ||
-		(update.Activity == "正在分析" && previous.Activity != "")) {
+		(update.Activity == "正在分析" && previous.Activity == update.Activity)) {
 		return false
 	}
+	if update.UpdatedAt.IsZero() {
+		update.UpdatedAt = previous.UpdatedAt
+	}
 	card.Workers[index] = update
-	return previous != update
+	return true
 }
 
 func executionActive(state string) bool {
 	return state == stateRunning || state == stateReviewing || state == stateMerging
 }
 
-// The latest outbox snapshot is the card's durable timeline. Replayed
-// events reuse their keys, and a fresh run starts a new timeline in the
-// existing card message rather than reopening an old Feishu conversation.
-func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, worker *store.ExecutionWorker) error {
+const (
+	executionHistoryLimit = 60
+	executionWaitingText  = "等待补充信息"
+)
+
+func appendExecutionStep(card *store.IntakeCard, line string, at time.Time) {
+	steps := card.ExecutionSteps
+	if n := len(steps); n > 0 && steps[n-1].Text == line && !at.IsZero() {
+		last := &steps[n-1]
+		if !last.At.IsZero() && !at.Before(last.At) {
+			if last.Since.IsZero() {
+				last.Since = last.At
+			}
+			last.At, last.Count = at, max(last.Count, 1)+1
+			return
+		}
+	}
+	card.ExecutionSteps = append(steps, store.ExecutionStep{Text: line, At: at})
+	if omitted := len(card.ExecutionSteps) - executionHistoryLimit; omitted > 0 {
+		card.OmittedSteps += omitted
+		card.ExecutionSteps = card.ExecutionSteps[omitted:]
+	}
+}
+
+// The latest outbox snapshot is the card's durable timeline. Worker
+// activities continue filling it while the Lead awaits an answer.
+func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return nil
 	}
-	if final == "" && (line == "" || !executionActive(ref.state)) {
+	waiting := ref.state == stateNeedsInput
+	if final == "" && (line == "" || (!executionActive(ref.state) && !(waiting && worker != nil))) {
 		return nil
 	}
 	anchor := executionCardKey(ref.issueKey)
@@ -194,7 +223,7 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	if first && final != "" {
 		return nil
 	}
-	card := store.IntakeCard{Anchor: anchor, Finished: final != "", CardOnly: true}
+	card := store.IntakeCard{Anchor: anchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true}
 	key := anchor
 	if !first {
 		key = anchor + "/update/" + eventID
@@ -202,25 +231,35 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
 			return err
 		}
-		if final != "" && previous.IntakeCard != nil && previous.IntakeCard.Finished && final == previous.Text {
+		if old := previous.IntakeCard; old != nil {
+			card.LastExecutionEvent = old.LastExecutionEvent
+			if final != "" && old.Finished && final == previous.Text {
+				return nil
+			}
+			wasWaiting := old.WaitingForInput || (old.Finished && previous.Text == executionWaitingText)
+			if final != "" || waiting || !old.Finished || wasWaiting {
+				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
+				for _, oldLine := range old.Timeline {
+					appendExecutionStep(&card, oldLine, time.Time{})
+				}
+				card.ExecutionSteps = append(card.ExecutionSteps, old.ExecutionSteps...)
+			}
+		}
+	}
+	if id, err := strconv.ParseInt(eventID, 10, 64); err == nil {
+		if id <= card.LastExecutionEvent {
 			return nil
 		}
-		if previous.IntakeCard != nil && (final != "" || !previous.IntakeCard.Finished) {
-			card.Timeline = previous.IntakeCard.Timeline
-			card.Workers = previous.IntakeCard.Workers
-		}
+		card.LastExecutionEvent = id
 	}
 	if worker != nil && !updateExecutionWorker(&card, *worker) {
 		return nil
 	}
 	if line != "" {
-		if n := len(card.Timeline); n > 0 && card.Timeline[n-1] == line {
-			return nil
-		}
-		card.Timeline = append(card.Timeline, line)
-		if len(card.Timeline) > 16 {
-			card.Timeline = card.Timeline[len(card.Timeline)-16:]
-		}
+		appendExecutionStep(&card, line, at)
+	}
+	if waiting && final == "" {
+		final = executionWaitingText
 	}
 	encoded, err := encodePayload(store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card})
 	if err != nil {
@@ -237,7 +276,7 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	var final string
 	switch task.State {
 	case stateNeedsInput:
-		final = "等待补充信息"
+		final = executionWaitingText
 	case stateReadyMerge:
 		final = "验证结束 · 等待合并审批"
 	case stateReconcile:
@@ -250,7 +289,7 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	if final != "" {
 		ref := taskRef{issueKey: task.IssueKey, state: task.State, mode: route.NotifyMode, bot: binding.Bot,
 			chatID: binding.ChatID, threadID: binding.ThreadID, rootMessage: binding.RootMessageID}
-		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, nil); err != nil {
+		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, time.Time{}, nil); err != nil {
 			return err
 		}
 	}

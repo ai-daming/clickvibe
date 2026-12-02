@@ -64,26 +64,30 @@ type TaskDetail struct {
 
 // Progress is the typed payload of run.progress events.
 type Progress struct {
-	RunID       int64  `json:"run_id"`
-	TaskID      string `json:"task_id"`
-	Role        string `json:"role"`
-	Label       string `json:"label,omitempty"`
-	ElapsedMS   int64  `json:"elapsed_ms"`
-	ParentRunID int64  `json:"parent_run_id,omitempty"`
-	Type        string `json:"type,omitempty"`
-	Action      string `json:"action,omitempty"`
-	TokensIn    int64  `json:"tokens_in,omitempty"`
-	TokensOut   int64  `json:"tokens_out,omitempty"`
+	RunID           int64     `json:"run_id"`
+	TaskID          string    `json:"task_id"`
+	Role            string    `json:"role"`
+	Label           string    `json:"label,omitempty"`
+	ElapsedMS       int64     `json:"elapsed_ms"`
+	ParentRunID     int64     `json:"parent_run_id,omitempty"`
+	Type            string    `json:"type,omitempty"`
+	Action          string    `json:"action,omitempty"`
+	TokensIn        int64     `json:"tokens_in,omitempty"`
+	TokensOut       int64     `json:"tokens_out,omitempty"`
+	TS              time.Time `json:"ts,omitempty"`
+	AnalysisSummary string    `json:"analysis_summary,omitempty"`
 }
 
 // RunLifecycle is the published subset used for the topic progress card.
 type RunLifecycle struct {
-	RunID   int64  `json:"run_id"`
-	TaskID  string `json:"task_id"`
-	Role    string `json:"role"`
-	Label   string `json:"label"`
-	Status  string `json:"status"`
-	Summary string `json:"result_summary"`
+	RunID      int64     `json:"run_id"`
+	TaskID     string    `json:"task_id"`
+	Role       string    `json:"role"`
+	Label      string    `json:"label"`
+	Status     string    `json:"status"`
+	Summary    string    `json:"result_summary"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
 }
 
 // Command is the request body for reply / steer / action mutations, matching

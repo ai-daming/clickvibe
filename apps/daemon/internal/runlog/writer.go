@@ -23,6 +23,8 @@ type Entry struct {
 	TokensIn  int       `json:"tokens_in,omitempty"`
 	TokensOut int       `json:"tokens_out,omitempty"`
 	Action    string    `json:"-"`
+	// AnalysisSummary is explicitly public model commentary or a provider summary.
+	AnalysisSummary string `json:"-"`
 }
 
 type Writer struct {
@@ -164,6 +166,15 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 		"role": w.Run.Role, "label": w.Run.Label, "type": entry.Type, "action": action,
 		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
+	}
+	if entry.Type == "thinking" {
+		summary := []rune(strings.Join(strings.Fields(entry.AnalysisSummary), " "))
+		if len(summary) > 160 {
+			summary = append(summary[:159], '…')
+		}
+		if len(summary) != 0 {
+			payload["analysis_summary"] = string(summary)
+		}
 	}
 	if err := progress(action, entry.TokensIn, entry.TokensOut, payload); err != nil {
 		return err

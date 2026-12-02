@@ -166,10 +166,14 @@ func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
 	}
 	queue := func(key, result string, lines ...string) {
 		t.Helper()
-		card := store.IntakeCard{Anchor: anchor, Timeline: lines, Finished: result != "", CardOnly: true}
+		card := store.IntakeCard{Anchor: anchor, Timeline: lines, Finished: result != "",
+			WaitingForInput: result == "等待补充信息", CardOnly: true}
 		if result != "" {
+			at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+			card.ExecutionSteps = []store.ExecutionStep{{Text: "Worker #8 · 查询依赖信息", At: at.Add(time.Second), Since: at, Count: 3}}
 			card.Workers = []store.ExecutionWorker{
-				{RunID: 8, Title: "Worker #8（组件接入）", Status: "failed", Activity: "agent output error"},
+				{RunID: 8, Title: "Worker #8（组件接入）", Status: "failed", Activity: "agent output error",
+					UpdatedAt: at},
 				{RunID: 9, Title: "Worker #9（Flow 迁移）", Status: "done"},
 			}
 		}
@@ -202,7 +206,8 @@ func TestExecutionCardPatchesLatestSnapshotOnTheSameMessage(t *testing.T) {
 	if len(writes) != 3 || len(h.feishu.replies) != 1 || writes[1].target != "om_sent_reply" ||
 		writes[2].target != writes[1].target || !strings.Contains(writes[1].content, `"expanded":false`) ||
 		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
-		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "Worker #8（组件接入） · 未完成 · agent output error") ||
+		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · Worker #8 · 查询依赖信息 ×3") ||
+		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "Worker #8（组件接入） · 23:46:13 · 未完成 · agent output error") ||
 		!strings.Contains(writes[2].content, `"expanded":true`) || strings.Contains(writes[2].content, "运行构建") {
 		t.Fatalf("unexpected execution card writes: %#v", writes)
 	}

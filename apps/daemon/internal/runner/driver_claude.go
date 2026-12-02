@@ -153,7 +153,7 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 			p.resultErr = turn.parse.executionError(detail)
 		}
 		if turn.abortPending && (result.QueuedTurnCount == nil || *result.QueuedTurnCount == 0) {
-			d.activity(turn, traceType, action, raw)
+			d.activity(turn, traceType, action, raw, "")
 			d.finish(turn, true, nil)
 			return
 		}
@@ -165,7 +165,7 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 		_ = json.Unmarshal(raw, &status)
 		p.state = status.State
 	}
-	d.activity(turn, traceType, action, raw)
+	d.activity(turn, traceType, action, raw, "")
 	p.finishIfIdle(d, turn)
 }
 

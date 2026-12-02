@@ -197,6 +197,9 @@ func classify(backend string, ev cliEvent) string {
 			return "result"
 		}
 	case "claude":
+		if ev.Type == "content_block_start" && (ev.ContentBlock.Type == "thinking" || ev.ContentBlock.Type == "redacted_thinking") {
+			return "thinking"
+		}
 		if ev.Type == "content_block_start" && ev.ContentBlock.Type == "tool_use" {
 			return claudeToolClass(ev.ContentBlock.Name)
 		}

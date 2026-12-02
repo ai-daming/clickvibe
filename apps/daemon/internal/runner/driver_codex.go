@@ -247,8 +247,9 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 			Error      json.RawMessage
 		}
 		Item struct {
-			Type, Text, Command string
-			Changes             []struct{ Path string }
+			Type, Text, Command, Phase string
+			Summary                    []string
+			Changes                    []struct{ Path string }
 		}
 		TokenUsage struct {
 			Total struct {
@@ -273,6 +274,7 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		turn.id = turnID
 	}
 	traceType, action := "turn", frame.Method
+	var summary string
 	switch frame.Method {
 	case "item/started", "item/completed":
 		switch ev.Item.Type {
@@ -280,6 +282,9 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 			traceType = "message"
 			if frame.Method == "item/completed" {
 				turn.parse.text = ev.Item.Text
+				if ev.Item.Phase == "commentary" && strings.TrimSpace(ev.Item.Text) != "" {
+					traceType, summary = "thinking", ev.Item.Text
+				}
 			}
 		case "commandExecution":
 			traceType, action = "bash", strings.TrimSpace("bash "+ev.Item.Command)
@@ -289,7 +294,11 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 				action = strings.TrimSpace("file_edit " + turn.parse.activityPath(ev.Item.Changes[0].Path))
 			}
 		case "reasoning":
-			traceType = "thinking"
+			if frame.Method == "item/started" {
+				traceType = "thinking"
+			} else if summary = strings.TrimSpace(strings.Join(ev.Item.Summary, " ")); summary != "" {
+				traceType = "thinking"
+			}
 		}
 	case "item/agentMessage/delta":
 		traceType = "message"
@@ -309,7 +318,7 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 	case "turn/completed":
 		traceType = "result"
 	}
-	d.activity(turn, traceType, action, raw)
+	d.activity(turn, traceType, action, raw, summary)
 	if frame.Method == "turn/completed" {
 		p.lastTotal.In += turn.parse.usage.In
 		p.lastTotal.Out += turn.parse.usage.Out

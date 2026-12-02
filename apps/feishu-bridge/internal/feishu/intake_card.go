@@ -14,31 +14,45 @@ import (
 // when Feishu definitively rejects a card write.
 var ErrIntakeCardRejected = errors.New("Feishu rejected the intake card")
 
-func intakeCardJSON(timeline []string, result, issueURL string, finished bool) string {
+type IntakeCardContent struct {
+	Summary, Timeline         []string
+	Result, IssueURL          string
+	Finished, WaitingForInput bool
+}
+
+func intakeCardJSON(card IntakeCardContent) string {
 	plain := func(text string) map[string]string {
 		return map[string]string{"tag": "plain_text", "content": text}
 	}
 	progress := map[string]any{
-		"tag": "collapsible_panel", "expanded": !finished,
+		"tag": "collapsible_panel", "expanded": !card.Finished,
 		"background_color": "grey", "padding": "8px",
 		"header": map[string]any{"title": plain("处理过程")},
 		"elements": []any{map[string]any{
-			"tag": "div", "text": plain(strings.Join(timeline, "\n")),
+			"tag": "div", "text": plain(strings.Join(card.Timeline, "\n")),
 		}},
 	}
 	title, color := "点点正在处理", "blue"
-	elements := []any{progress}
-	if finished {
+	elements := make([]any, 0, 4)
+	if len(card.Summary) > 0 {
+		elements = append(elements, map[string]any{"tag": "div", "text": plain(strings.Join(card.Summary, "\n"))})
+	}
+	elements = append(elements, progress)
+	if card.Finished {
 		title, color = "本轮处理结束", "grey"
-		if result != "" {
-			if issueURL != "" {
-				result = strings.Trim(strings.ReplaceAll(result, issueURL, ""), " ：:\n")
-			}
+		if card.WaitingForInput {
+			title = "等待补充信息"
+		}
+		result := card.Result
+		if card.IssueURL != "" {
+			result = strings.Trim(strings.ReplaceAll(result, card.IssueURL, ""), " ：:\n")
+		}
+		if result != "" && result != title {
 			resultBlock := map[string]any{"tag": "div", "text": plain(clipOutgoing(result, 0))}
 			elements = append([]any{resultBlock}, elements...)
 		}
-		if issueURL != "" {
-			elements = append([]any{map[string]any{"tag": "markdown", "content": "[查看 Issue](" + issueURL + ")"}}, elements...)
+		if card.IssueURL != "" {
+			elements = append([]any{map[string]any{"tag": "markdown", "content": "[查看 Issue](" + card.IssueURL + ")"}}, elements...)
 		}
 	}
 	data, _ := json.Marshal(map[string]any{
@@ -57,14 +71,14 @@ func intakeCardAPIError(op string, status, code int) error {
 }
 
 // ReplyIntakeCard creates one shared card inside the original topic.
-func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, timeline []string) (SentMessage, error) {
+func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card IntakeCardContent) (SentMessage, error) {
 	const op = "feishu reply intake card"
 	if !validMessageID(root) || key == "" {
 		return SentMessage{}, fmt.Errorf("%s: invalid topic or idempotency key", op)
 	}
 	req := larkim.NewReplyMessageReqBuilder().MessageId(root).
 		Body(larkim.NewReplyMessageReqBodyBuilder().MsgType("interactive").
-			Content(intakeCardJSON(timeline, "", "", false)).ReplyInThread(true).
+			Content(intakeCardJSON(card)).ReplyInThread(true).
 			Uuid(idempotencyUUID(key)).Build()).Build()
 	resp, err := c.api.Message.Reply(ctx, req)
 	if err != nil || resp == nil || resp.ApiResp == nil {
@@ -81,13 +95,13 @@ func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, timeline
 
 // UpdateIntakeCard replaces the content of that same message. A finished
 // state folds the timeline and puts the answer or Issue link outside it.
-func (c *Client) UpdateIntakeCard(ctx context.Context, messageID string, timeline []string, result, issueURL string, finished bool) error {
+func (c *Client) UpdateIntakeCard(ctx context.Context, messageID string, card IntakeCardContent) error {
 	const op = "feishu update intake card"
 	if !validMessageID(messageID) {
 		return fmt.Errorf("%s: invalid card message id", op)
 	}
 	req := larkim.NewPatchMessageReqBuilder().MessageId(messageID).
-		Body(larkim.NewPatchMessageReqBodyBuilder().Content(intakeCardJSON(timeline, result, issueURL, finished)).Build()).Build()
+		Body(larkim.NewPatchMessageReqBodyBuilder().Content(intakeCardJSON(card)).Build()).Build()
 	resp, err := c.api.Message.Patch(ctx, req)
 	if err != nil || resp == nil || resp.ApiResp == nil {
 		return fmt.Errorf("%s: transport error", op)

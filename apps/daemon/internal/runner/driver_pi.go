@@ -118,7 +118,19 @@ func (piProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, r
 	if kind == "bash" && ev.Args.Command != "" {
 		action = "bash " + ev.Args.Command
 	}
-	d.activity(turn, kind, action, raw)
+	summary := ""
+	if ev.Type == "message_end" && ev.Message.Role == "assistant" && ev.Message.StopReason == "toolUse" {
+		var parts []string
+		for _, part := range ev.Message.Content {
+			if part.Type == "text" {
+				parts = append(parts, part.Text)
+			}
+		}
+		if summary = strings.TrimSpace(strings.Join(parts, " ")); summary != "" {
+			kind = "thinking"
+		}
+	}
+	d.activity(turn, kind, action, raw, summary)
 	// agent_end is only one underlying model execution. Automatic retry,
 	// compaction and queued inputs can continue until agent_settled.
 	if frame.Type == "agent_settled" {

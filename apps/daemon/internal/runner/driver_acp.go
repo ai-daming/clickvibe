@@ -208,7 +208,7 @@ func (*acpProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame,
 		}
 		action = strings.TrimSpace(typ + " " + ev.Update.Title)
 	}
-	d.activity(turn, typ, action, raw)
+	d.activity(turn, typ, action, raw, "")
 }
 
 // CanReclaim reports whether the selected backend can reopen a parked session.

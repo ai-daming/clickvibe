@@ -44,18 +44,30 @@ type OutboundPayload struct {
 // Progress updates carry a small cumulative timeline. Final replies reuse
 // their existing outbox keys, and can still fall back to a text reply.
 type IntakeCard struct {
-	Anchor   string            `json:"anchor"`
-	Timeline []string          `json:"timeline,omitempty"`
-	Workers  []ExecutionWorker `json:"workers,omitempty"`
-	Finished bool              `json:"finished,omitempty"`
-	CardOnly bool              `json:"card_only,omitempty"`
+	Anchor             string            `json:"anchor"`
+	Timeline           []string          `json:"timeline,omitempty"`
+	Workers            []ExecutionWorker `json:"workers,omitempty"`
+	ExecutionSteps     []ExecutionStep   `json:"execution_steps,omitempty"`
+	OmittedSteps       int               `json:"omitted_steps,omitempty"`
+	LastExecutionEvent int64             `json:"last_execution_event,omitempty"`
+	WaitingForInput    bool              `json:"waiting_for_input,omitempty"`
+	Finished           bool              `json:"finished,omitempty"`
+	CardOnly           bool              `json:"card_only,omitempty"`
+}
+
+type ExecutionStep struct {
+	Text  string    `json:"text"`
+	At    time.Time `json:"at,omitzero"`
+	Since time.Time `json:"since,omitzero"`
+	Count int       `json:"count,omitempty"`
 }
 
 type ExecutionWorker struct {
-	RunID    int64  `json:"run_id"`
-	Title    string `json:"title"`
-	Status   string `json:"status"`
-	Activity string `json:"activity,omitempty"`
+	RunID     int64     `json:"run_id"`
+	Title     string    `json:"title"`
+	Status    string    `json:"status"`
+	Activity  string    `json:"activity,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
 const outboxColumns = "id,key,bot,chat_id,thread_id,root_message_id,issue_key,message_id,payload,root," +

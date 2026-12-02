@@ -164,8 +164,15 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
+	content := feishu.IntakeCardContent{
+		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
+		Finished: card.Finished, WaitingForInput: card.WaitingForInput,
+	}
+	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
+		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
+	}
 	if item.Key == card.Anchor {
-		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, cardTimeline(card))
+		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
 		if err == nil {
 			complete(sent.MessageID)
 		} else if errors.Is(err, feishu.ErrIntakeCardRejected) {
@@ -199,7 +206,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			return true
 		}
 	}
-	if card.Finished && len(card.Timeline) == 0 {
+	if card.Finished && len(card.Timeline) == 0 && len(card.ExecutionSteps) == 0 {
 		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
 		if err != nil {
 			return true
@@ -207,13 +214,12 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		var progress store.OutboundPayload
 		if json.Unmarshal(latest.Payload, &progress) == nil && progress.IntakeCard != nil {
 			card.Timeline = progress.IntakeCard.Timeline
+			card.ExecutionSteps = progress.IntakeCard.ExecutionSteps
+			card.OmittedSteps = progress.IntakeCard.OmittedSteps
+			content.Timeline = cardTimeline(card)
 		}
 	}
-	var issueURL string
-	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
-		issueURL = "https://github.com/" + repo + "/issues/" + number
-	}
-	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, cardTimeline(card), p.Text, issueURL, card.Finished)
+	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, content)
 	if err == nil {
 		complete(anchor.MessageID)
 		return true
@@ -231,9 +237,9 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	return true
 }
 
-func cardTimeline(card *store.IntakeCard) []string {
+func cardWorkerSummary(card *store.IntakeCard) []string {
 	if len(card.Workers) == 0 {
-		return card.Timeline
+		return nil
 	}
 	var running, finished, failed int
 	for _, worker := range card.Workers {
@@ -263,14 +269,65 @@ func cardTimeline(card *store.IntakeCard) []string {
 			status = "已完成"
 		default:
 			status = "未完成"
-			if worker.Activity != "" {
-				status += " · " + worker.Activity
-			}
 		}
-		lines = append(lines, worker.Title+" · "+status)
+		if worker.Status != "running" && worker.Activity != "" {
+			status += " · " + worker.Activity
+		}
+		prefix := worker.Title + " · "
+		if !worker.UpdatedAt.IsZero() {
+			prefix += executionTime(worker.UpdatedAt) + " · "
+		}
+		lines = append(lines, prefix+status)
 	}
-	lines = append(lines, "")
-	return append(lines, card.Timeline...)
+	return lines
+}
+
+var executionCardZone = time.FixedZone("Asia/Shanghai", 8*60*60)
+
+func executionTime(at time.Time) string {
+	return at.In(executionCardZone).Format("15:04:05")
+}
+
+func cardTimeline(card *store.IntakeCard) []string {
+	if len(card.ExecutionSteps) == 0 {
+		return card.Timeline
+	}
+	lines := append([]string{}, card.Timeline...)
+	for _, step := range card.ExecutionSteps {
+		prefix := ""
+		if !step.At.IsZero() {
+			prefix = executionTime(step.At)
+			if step.Count > 1 && !step.Since.IsZero() {
+				first := executionTime(step.Since)
+				if first != prefix {
+					prefix = first + "–" + prefix
+				}
+			}
+			prefix += " · "
+		}
+		line := prefix + step.Text
+		if step.Count > 1 {
+			line += fmt.Sprintf(" ×%d", step.Count)
+		}
+		lines = append(lines, line)
+	}
+	// Keep the full card comfortably within Feishu's JSON size guidance,
+	// including the Worker summary and JSON escaping.
+	const historyBytes = 12 * 1024
+	var used int
+	first := len(lines)
+	for first > 0 {
+		encoded, _ := json.Marshal(lines[first-1])
+		if used+len(encoded)+1 > historyBytes {
+			break
+		}
+		first--
+		used += len(encoded) + 1
+	}
+	if omitted := card.OmittedSteps + first; omitted > 0 {
+		return append([]string{fmt.Sprintf("另有 %d 条较早记录", omitted)}, lines[first:]...)
+	}
+	return lines
 }
 
 // deliverReaction performs one reaction-only outbox item against the exact

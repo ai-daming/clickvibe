@@ -717,6 +717,7 @@ components:
         ts: { type: string, format: date-time }
         type: { type: string, enum: [turn, thinking, file_read, file_edit, bash, message, stderr, result] }
         action: { type: string }
+        analysis_summary: { type: string, maxLength: 160, description: 模型公开的分析摘要或工作说明，可省略。 }
         elapsed_ms: { type: integer, format: int64 }
         tokens_in: { type: integer }
         tokens_out: { type: integer }
