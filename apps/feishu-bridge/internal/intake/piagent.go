@@ -227,7 +227,7 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 	lock.Lock()
 	defer lock.Unlock()
 
-	parts := strings.SplitN(repo, "/", 2)
+	parts := strings.SplitN(canonical, "/", 2)
 	bare := filepath.Join(p.cacheDir, parts[0]+"__"+parts[1], "repo.git")
 	if err := os.MkdirAll(bare, 0o700); err != nil {
 		return "", nil, err

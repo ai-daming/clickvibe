@@ -493,7 +493,10 @@ func TestPrepareLocalRouteAndSnapshot(t *testing.T) {
 		t.Fatalf("guard file wrong: %v", err)
 	}
 	// Cache dir perms 0700.
-	cacheFi, _ := os.Stat(filepath.Join(cache, "acme__app"))
+	cacheFi, err := os.Stat(filepath.Join(cache, "acme__app"))
+	if err != nil {
+		t.Fatalf("stat cache dir: %v", err)
+	}
 	if cacheFi.Mode().Perm() != 0o700 {
 		t.Errorf("cache dir perms %v, want 0700", cacheFi.Mode().Perm())
 	}
@@ -505,6 +508,18 @@ func TestPrepareLocalRouteAndSnapshot(t *testing.T) {
 	cleanup2()
 	if snap2 == "" {
 		t.Fatal("empty snapshot")
+	}
+	// Exactly one canonical cache directory must exist, named acme__app.
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		t.Fatalf("read cache dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "acme__app" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("cache entries = %v, want exactly [acme__app]", names)
 	}
 }
 
