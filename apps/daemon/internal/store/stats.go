@@ -49,7 +49,7 @@ func (s *Store) Statistics(ctx context.Context, since time.Time) (Statistics, er
 		}
 		rows, err := tx.Query(`SELECT t.repo, r.role, r.backend, r.model,
 			SUM(r.tokens_in), SUM(r.tokens_out), SUM(r.duration_ms)
-			FROM task_runs r JOIN tasks t ON t.id=r.task_id
+			FROM run_history r JOIN tasks t ON t.id=r.task_id
 			WHERE r.finished_at>=? AND r.role IN ('lead','worker','reviewer') GROUP BY t.repo,r.role,r.backend,r.model ORDER BY t.repo,r.role,r.backend,r.model`, ns(since))
 		if err != nil {
 			return err

@@ -16,7 +16,10 @@ func startTaskBudget(ctx context.Context, task store.Task, minutes int) (context
 	if minutes <= 0 {
 		minutes = 45
 	}
-	remaining := time.Duration(minutes)*time.Minute - task.ActiveTime(time.Now())
+	remaining := time.Duration(minutes) * time.Minute
+	if !task.BudgetStartedAt.IsZero() {
+		remaining -= max(0, time.Since(task.BudgetStartedAt))
+	}
 	return budget.Start(ctx, remaining)
 }
 

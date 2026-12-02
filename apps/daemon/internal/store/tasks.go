@@ -97,7 +97,7 @@ func (s *Store) TaskDetails(ctx context.Context, id string) (Task, []Run, *Atten
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query("SELECT "+runFields+" FROM task_runs WHERE task_id=? ORDER BY id", id)
+		rows, err := tx.Query("SELECT "+runFields+" FROM run_history WHERE task_id=? ORDER BY id", id)
 		if err != nil {
 			return err
 		}

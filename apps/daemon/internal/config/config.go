@@ -92,22 +92,23 @@ type Admission struct {
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
 type Repo struct {
-	Repo                   string    `json:"repo"`
-	GHConfigDir            string    `json:"gh_config_dir,omitempty"`
-	BaseBranch             string    `json:"base_branch"`
-	MergePolicy            string    `json:"merge_policy"`
-	Enabled                bool      `json:"enabled"`
-	MaxConcurrencyPerRepo  int       `json:"max_concurrency_per_repo"`
-	MaxWorkersPerTask      int       `json:"max_workers_per_task"`
-	MaxTaskDurationMinutes int       `json:"max_task_duration_minutes"`
-	MaxWorkerCallsPerTask  int       `json:"max_worker_calls_per_task"`
-	MaxLeadResumes         int       `json:"max_lead_resumes"`
-	WorktreeSetupCmd       string    `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds        int       `json:"max_review_rounds"`
-	Admission              Admission `json:"admission"`
-	FeedbackChannels       []string  `json:"feedback_channels"`
-	AuthorizedResponders   []string  `json:"authorized_responders"`
-	Roles                  Roles     `json:"roles"`
+	Repo                     string    `json:"repo"`
+	GHConfigDir              string    `json:"gh_config_dir,omitempty"`
+	BaseBranch               string    `json:"base_branch"`
+	MergePolicy              string    `json:"merge_policy"`
+	Enabled                  bool      `json:"enabled"`
+	MaxConcurrencyPerRepo    int       `json:"max_concurrency_per_repo"`
+	MaxWorkersPerTask        int       `json:"max_workers_per_task"`
+	MaxTaskDurationMinutes   int       `json:"max_task_duration_minutes"`
+	MaxTaskTurns             int       `json:"max_task_turns"`
+	WorkerIdleTimeoutMinutes int       `json:"worker_idle_timeout_minutes"`
+	WorkerTurnTimeoutMinutes int       `json:"worker_turn_timeout_minutes"`
+	WorktreeSetupCmd         string    `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds          int       `json:"max_review_rounds"`
+	Admission                Admission `json:"admission"`
+	FeedbackChannels         []string  `json:"feedback_channels"`
+	AuthorizedResponders     []string  `json:"authorized_responders"`
+	Roles                    Roles     `json:"roles"`
 }
 
 // ControlConfig configures the control HTTP API. Token is resolved from the
@@ -161,21 +162,22 @@ type Config struct {
 // empty array: a nil slice means "not set" (inherit), while a non-nil slice
 // (including empty) replaces the inherited value.
 type defaultsDoc struct {
-	GHConfigDir            string        `json:"gh_config_dir,omitempty"`
-	BaseBranch             string        `json:"base_branch,omitempty"`
-	MergePolicy            string        `json:"merge_policy,omitempty"`
-	Enabled                *bool         `json:"enabled,omitempty"`
-	MaxConcurrencyPerRepo  *int          `json:"max_concurrency_per_repo,omitempty"`
-	MaxWorkersPerTask      *int          `json:"max_workers_per_task,omitempty"`
-	MaxTaskDurationMinutes *int          `json:"max_task_duration_minutes,omitempty"`
-	MaxWorkerCallsPerTask  *int          `json:"max_worker_calls_per_task,omitempty"`
-	MaxLeadResumes         *int          `json:"max_lead_resumes,omitempty"`
-	WorktreeSetupCmd       *string       `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds        *int          `json:"max_review_rounds,omitempty"`
-	Admission              *admissionDoc `json:"admission,omitempty"`
-	FeedbackChannels       []string      `json:"feedback_channels,omitempty"`
-	AuthorizedResponders   []string      `json:"authorized_responders,omitempty"`
-	Roles                  *rolesDoc     `json:"roles,omitempty"`
+	GHConfigDir              string        `json:"gh_config_dir,omitempty"`
+	BaseBranch               string        `json:"base_branch,omitempty"`
+	MergePolicy              string        `json:"merge_policy,omitempty"`
+	Enabled                  *bool         `json:"enabled,omitempty"`
+	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
+	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
+	MaxTaskDurationMinutes   *int          `json:"max_task_duration_minutes,omitempty"`
+	MaxTaskTurns             *int          `json:"max_task_turns,omitempty"`
+	WorkerIdleTimeoutMinutes *int          `json:"worker_idle_timeout_minutes,omitempty"`
+	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
+	WorktreeSetupCmd         *string       `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds          *int          `json:"max_review_rounds,omitempty"`
+	Admission                *admissionDoc `json:"admission,omitempty"`
+	FeedbackChannels         []string      `json:"feedback_channels,omitempty"`
+	AuthorizedResponders     []string      `json:"authorized_responders,omitempty"`
+	Roles                    *rolesDoc     `json:"roles,omitempty"`
 
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
@@ -188,16 +190,17 @@ type defaultsDoc struct {
 // including gh_config_dir, repo, base_branch, authorized_responders and
 // max_review_rounds, are rejected.
 type hotOverrideDoc struct {
-	Enabled                *bool         `json:"enabled,omitempty"`
-	MergePolicy            *string       `json:"merge_policy,omitempty"`
-	MaxConcurrencyPerRepo  *int          `json:"max_concurrency_per_repo,omitempty"`
-	MaxWorkersPerTask      *int          `json:"max_workers_per_task,omitempty"`
-	MaxTaskDurationMinutes *int          `json:"max_task_duration_minutes,omitempty"`
-	MaxWorkerCallsPerTask  *int          `json:"max_worker_calls_per_task,omitempty"`
-	MaxLeadResumes         *int          `json:"max_lead_resumes,omitempty"`
-	Admission              *admissionDoc `json:"admission,omitempty"`
-	FeedbackChannels       []string      `json:"feedback_channels,omitempty"`
-	Roles                  *rolesDoc     `json:"roles,omitempty"`
+	Enabled                  *bool         `json:"enabled,omitempty"`
+	MergePolicy              *string       `json:"merge_policy,omitempty"`
+	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
+	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
+	MaxTaskDurationMinutes   *int          `json:"max_task_duration_minutes,omitempty"`
+	MaxTaskTurns             *int          `json:"max_task_turns,omitempty"`
+	WorkerIdleTimeoutMinutes *int          `json:"worker_idle_timeout_minutes,omitempty"`
+	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
+	Admission                *admissionDoc `json:"admission,omitempty"`
+	FeedbackChannels         []string      `json:"feedback_channels,omitempty"`
+	Roles                    *rolesDoc     `json:"roles,omitempty"`
 }
 
 // admissionDoc distinguishes a missing field from an explicit empty override.
@@ -379,15 +382,16 @@ func validateControl(c ControlConfig) (ControlConfig, error) {
 // populated Repo template.
 func resolveDefaults(raw *defaultsDoc) Repo {
 	def := Repo{
-		BaseBranch:             "main",
-		MergePolicy:            "manual",
-		Enabled:                true,
-		MaxConcurrencyPerRepo:  2,
-		MaxWorkersPerTask:      3,
-		MaxTaskDurationMinutes: 45,
-		MaxWorkerCallsPerTask:  15,
-		MaxLeadResumes:         5,
-		MaxReviewRounds:        3,
+		BaseBranch:               "main",
+		MergePolicy:              "manual",
+		Enabled:                  true,
+		MaxConcurrencyPerRepo:    2,
+		MaxWorkersPerTask:        3,
+		MaxTaskDurationMinutes:   45,
+		MaxTaskTurns:             60,
+		WorkerIdleTimeoutMinutes: 10,
+		WorkerTurnTimeoutMinutes: 20,
+		MaxReviewRounds:          3,
 		Admission: Admission{
 			Mode:                "all_open",
 			IgnoreLabels:        []string{"clickvibe:ignore", "draft", "wontfix", "question"},
@@ -434,11 +438,14 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.MaxTaskDurationMinutes != nil {
 		dst.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
 	}
-	if ov.MaxWorkerCallsPerTask != nil {
-		dst.MaxWorkerCallsPerTask = *ov.MaxWorkerCallsPerTask
+	if ov.MaxTaskTurns != nil {
+		dst.MaxTaskTurns = *ov.MaxTaskTurns
 	}
-	if ov.MaxLeadResumes != nil {
-		dst.MaxLeadResumes = *ov.MaxLeadResumes
+	if ov.WorkerIdleTimeoutMinutes != nil {
+		dst.WorkerIdleTimeoutMinutes = *ov.WorkerIdleTimeoutMinutes
+	}
+	if ov.WorkerTurnTimeoutMinutes != nil {
+		dst.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
 	}
 	if ov.WorktreeSetupCmd != nil {
 		dst.WorktreeSetupCmd = strings.TrimSpace(*ov.WorktreeSetupCmd)
@@ -579,11 +586,14 @@ func validateRepo(r Repo) error {
 	if r.MaxTaskDurationMinutes <= 0 || int64(r.MaxTaskDurationMinutes) > math.MaxInt64/int64(time.Minute) {
 		return fmt.Errorf("max_task_duration_minutes is outside the supported positive range")
 	}
-	if r.MaxWorkerCallsPerTask <= 0 {
-		return fmt.Errorf("max_worker_calls_per_task must be > 0")
+	if r.MaxTaskTurns <= 0 {
+		return fmt.Errorf("max_task_turns must be > 0")
 	}
-	if r.MaxLeadResumes <= 0 {
-		return fmt.Errorf("max_lead_resumes must be > 0")
+	if r.WorkerIdleTimeoutMinutes <= 0 || int64(r.WorkerIdleTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
+		return fmt.Errorf("worker_idle_timeout_minutes is outside the supported positive range")
+	}
+	if r.WorkerTurnTimeoutMinutes <= 0 || int64(r.WorkerTurnTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
+		return fmt.Errorf("worker_turn_timeout_minutes is outside the supported positive range")
 	}
 	if r.MaxReviewRounds <= 0 {
 		return fmt.Errorf("max_review_rounds must be > 0")
@@ -670,11 +680,14 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	if ov.MaxTaskDurationMinutes != nil {
 		out.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
 	}
-	if ov.MaxWorkerCallsPerTask != nil {
-		out.MaxWorkerCallsPerTask = *ov.MaxWorkerCallsPerTask
+	if ov.MaxTaskTurns != nil {
+		out.MaxTaskTurns = *ov.MaxTaskTurns
 	}
-	if ov.MaxLeadResumes != nil {
-		out.MaxLeadResumes = *ov.MaxLeadResumes
+	if ov.WorkerIdleTimeoutMinutes != nil {
+		out.WorkerIdleTimeoutMinutes = *ov.WorkerIdleTimeoutMinutes
+	}
+	if ov.WorkerTurnTimeoutMinutes != nil {
+		out.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
 	}
 	if ov.Admission != nil {
 		applyAdmissionOverlay(&out.Admission, ov.Admission)

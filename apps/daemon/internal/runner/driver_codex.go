@@ -1,0 +1,329 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type codexProtocol struct {
+	lastTotal Usage
+}
+
+func codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
+	args := []string{"app-server", "--listen", "stdio://"}
+	if cfg.ReadOnly {
+		return args, nil
+	}
+	roots, err := codexWorktreeWritableRoots(ctx, cfg.WorkDir)
+	if err != nil {
+		return nil, err
+	}
+	if endpoint := cfg.Env["CLICKVIBE_WORKER_ENDPOINT"]; endpoint != "" {
+		root := cfg.Env["CLICKVIBE_WORKER_ROOT"]
+		if !filepath.IsAbs(root) || filepath.Dir(endpoint) != root {
+			return nil, fmt.Errorf("cv-worker endpoint must be inside the task worker root")
+		}
+		roots = append(roots, root)
+	}
+	if len(roots) != 0 {
+		// JSON's string-array syntax is directly accepted as a TOML value.
+		paths, err := json.Marshal(roots)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-c", "sandbox_workspace_write.writable_roots="+string(paths))
+	}
+	return args, nil
+}
+
+func codexWorktreeWritableRoots(ctx context.Context, workDir string) ([]string, error) {
+	marker, err := os.Lstat(filepath.Join(workDir, ".git"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !marker.Mode().IsRegular() {
+		return nil, nil
+	}
+	ws, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return nil, err
+	}
+	w := Worktrees{}
+	out, err := w.git(ctx, nil, ws, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir")
+	if err != nil {
+		return nil, fmt.Errorf("resolve linked worktree paths: %w", err)
+	}
+	gitDir, common, ok := strings.Cut(out, "\n")
+	if !ok {
+		return nil, errors.New("Git did not resolve the linked worktree and common directories")
+	}
+	gitDir, err = filepath.EvalSymlinks(gitDir)
+	if err != nil {
+		return nil, err
+	}
+	common, err = filepath.EvalSymlinks(common)
+	if err != nil {
+		return nil, err
+	}
+	// Only extend workspace-write for the daemon's sibling worktree/cache
+	// layout. A checkout's .git file cannot grant access to an arbitrary path.
+	if filepath.Base(common) != "repo.git" || filepath.Dir(ws) != worktreesDir(common) ||
+		filepath.Dir(gitDir) != filepath.Join(common, "worktrees") {
+		return nil, nil
+	}
+	objects := filepath.Join(common, "objects")
+	if err := checkCodexGitDirectory(objects); err != nil {
+		return nil, err
+	}
+	roots := []string{gitDir, objects}
+	ref, err := w.git(ctx, nil, ws, "rev-parse", "--symbolic-full-name", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if ref == "HEAD" {
+		return roots, nil // detached worker
+	}
+	const issueRefs = "refs/heads/clickvibe"
+	if ref != issueRefs+"/"+filepath.Base(ws) {
+		return nil, errors.New("linked worktree branch does not match its ClickVibe task")
+	}
+	issueDir := filepath.Join(common, issueRefs)
+	if _, err := os.Lstat(issueDir); errors.Is(err, os.ErrNotExist) {
+		// Git prunes the loose namespace when the task branch is packed.
+		if err := checkCodexGitDirectory(filepath.Dir(issueDir)); err != nil {
+			return nil, err
+		}
+		if err := os.Mkdir(issueDir, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	if err := checkCodexGitDirectory(issueDir); err != nil {
+		return nil, err
+	}
+	roots = append(roots, issueDir)
+	reflogs := filepath.Join(common, "logs", issueRefs)
+	if err := checkCodexGitDirectory(reflogs); err == nil {
+		roots = append(roots, reflogs)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return roots, nil
+}
+
+func checkCodexGitDirectory(path string) error {
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if canonical != path {
+		return fmt.Errorf("managed Git path points outside its expected location: %s", path)
+	}
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("managed Git path is not a directory: %s", path)
+	}
+	return nil
+}
+
+func (*codexProtocol) init(ctx context.Context, d *stdioDriver) error {
+	if _, err := d.rpc(ctx, "initialize", map[string]any{"clientInfo": map[string]string{
+		"name": "clickvibe-daemon", "title": "ClickVibe Daemon", "version": "1",
+	}}); err != nil {
+		return err
+	}
+	if err := d.write(ctx, rpcRequest("codex", 0, "initialized", nil)); err != nil {
+		return err
+	}
+	params := map[string]any{"cwd": d.config.WorkDir, "approvalPolicy": "never", "sandbox": "workspace-write"}
+	method := "thread/start"
+	if d.config.ReadOnly {
+		params["sandbox"] = "read-only"
+	}
+	if model := sessionModel(d.config); model != "" {
+		params["model"] = model
+	}
+	if d.config.SessionID != "" {
+		method = "thread/resume"
+		params["threadId"] = d.config.SessionID
+		params["excludeTurns"] = true
+	}
+	raw, err := d.rpc(ctx, method, params)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	return d.setSession(result.Thread.ID)
+}
+
+func (*codexProtocol) prompt(ctx context.Context, d *stdioDriver, turn *driverTurn, text string) error {
+	raw, err := d.rpc(ctx, "turn/start", map[string]any{
+		"threadId": d.SessionID(), "input": codexInput(text),
+	})
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	if result.Turn.ID == "" {
+		return fmt.Errorf("Codex omitted the active turn identity")
+	}
+	d.mu.Lock()
+	turn.id = result.Turn.ID
+	d.mu.Unlock()
+	return nil
+}
+
+func (*codexProtocol) steer(ctx context.Context, d *stdioDriver, turn *driverTurn, text string, mode SendMode) error {
+	if mode == SendQueue {
+		return ErrSteerUnsupported
+	}
+	threadID, turnID, err := codexActiveTurn(d, turn)
+	if err != nil {
+		return err
+	}
+	_, err = d.rpc(ctx, "turn/steer", map[string]any{
+		"threadId": threadID, "expectedTurnId": turnID, "input": codexInput(text),
+	})
+	return idleProtocolError(err)
+}
+
+func (*codexProtocol) abort(ctx context.Context, d *stdioDriver, turn *driverTurn) error {
+	threadID, turnID, err := codexActiveTurn(d, turn)
+	if err != nil {
+		return err
+	}
+	_, err = d.rpc(ctx, "turn/interrupt", map[string]string{"threadId": threadID, "turnId": turnID})
+	return idleProtocolError(err)
+}
+
+func codexActiveTurn(d *stdioDriver, turn *driverTurn) (string, string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.turn != turn || turn.id == "" {
+		return "", "", ErrSessionIdle
+	}
+	return d.session, turn.id, nil
+}
+
+func codexInput(text string) []map[string]any {
+	return []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
+}
+
+func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, raw json.RawMessage) {
+	if frame.Method == "" {
+		return
+	}
+	var ev struct {
+		ThreadID  string `json:"threadId"`
+		TurnID    string `json:"turnId"`
+		WillRetry bool   `json:"willRetry"`
+		Error     json.RawMessage
+		Turn      struct {
+			ID, Status string
+			Error      json.RawMessage
+		}
+		Item struct {
+			Type, Text, Command string
+			Changes             []struct{ Path string }
+		}
+		TokenUsage struct {
+			Total struct {
+				InputTokens, OutputTokens int
+			}
+			Last struct {
+				InputTokens, OutputTokens int
+			}
+		}
+	}
+	if json.Unmarshal(frame.Params, &ev) != nil || ev.ThreadID != "" && ev.ThreadID != d.session {
+		return
+	}
+	turnID := ev.TurnID
+	if turnID == "" {
+		turnID = ev.Turn.ID
+	}
+	if turn.id != "" && turnID != "" && turn.id != turnID {
+		return
+	}
+	if turnID != "" {
+		turn.id = turnID
+	}
+	traceType, action := "turn", frame.Method
+	switch frame.Method {
+	case "item/started", "item/completed":
+		switch ev.Item.Type {
+		case "agentMessage":
+			traceType = "message"
+			if frame.Method == "item/completed" {
+				turn.parse.text = ev.Item.Text
+			}
+		case "commandExecution":
+			traceType, action = "bash", strings.TrimSpace("bash "+ev.Item.Command)
+		case "fileChange":
+			traceType = "file_edit"
+			if len(ev.Item.Changes) > 0 {
+				action = strings.TrimSpace("file_edit " + turn.parse.activityPath(ev.Item.Changes[0].Path))
+			}
+		case "reasoning":
+			traceType = "thinking"
+		}
+	case "item/agentMessage/delta":
+		traceType = "message"
+	case "thread/tokenUsage/updated":
+		total := Usage{In: ev.TokenUsage.Total.InputTokens, Out: ev.TokenUsage.Total.OutputTokens}
+		if d.config.SessionID != "" && p.lastTotal == (Usage{}) && turn.parse.usage == (Usage{}) {
+			// A fresh process resuming a thread can report historical totals.
+			// Its first delta is available separately as the last model call.
+			last := Usage{In: ev.TokenUsage.Last.InputTokens, Out: ev.TokenUsage.Last.OutputTokens}
+			p.lastTotal = Usage{In: max(0, total.In-last.In), Out: max(0, total.Out-last.Out)}
+		}
+		turn.parse.usage = Usage{In: max(0, total.In-p.lastTotal.In), Out: max(0, total.Out-p.lastTotal.Out)}
+	case "error":
+		if !ev.WillRetry {
+			turn.parse.lastError = terminalErrorMessage(ev.Error)
+		}
+	case "turn/completed":
+		traceType = "result"
+	}
+	d.activity(turn, traceType, action, raw)
+	if frame.Method == "turn/completed" {
+		p.lastTotal.In += turn.parse.usage.In
+		p.lastTotal.Out += turn.parse.usage.Out
+		switch ev.Turn.Status {
+		case "completed":
+			d.finish(turn, false, nil)
+		case "interrupted":
+			d.finish(turn, true, nil)
+		default:
+			detail := terminalErrorMessage(ev.Turn.Error)
+			if detail == "" {
+				detail = turn.parse.lastError
+			}
+			d.finish(turn, false, turn.parse.executionError(detail))
+		}
+	}
+}

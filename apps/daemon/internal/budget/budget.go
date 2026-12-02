@@ -11,9 +11,8 @@ import (
 )
 
 var (
-	ErrTaskDuration = errors.New("已达到任务累计执行时长上限")
-	ErrWorkerCalls  = errors.New("已达到 Worker 执行次数上限")
-	ErrLeadResumes  = errors.New("已达到 Lead 恢复次数上限")
+	ErrTaskDuration = errors.New("已达到任务总时长上限")
+	ErrTaskTurns    = errors.New("已达到任务总轮次上限")
 )
 
 type cancelKey struct{}
@@ -36,7 +35,7 @@ func Trip(ctx context.Context, reason error) {
 
 func Exceeded(ctx context.Context) error {
 	cause := context.Cause(ctx)
-	for _, limit := range []error{ErrTaskDuration, ErrWorkerCalls, ErrLeadResumes} {
+	for _, limit := range []error{ErrTaskDuration, ErrTaskTurns} {
 		if errors.Is(cause, limit) {
 			return limit
 		}
@@ -64,10 +63,21 @@ func Pause(ctx context.Context, db *store.Store, task store.Task, cause error) e
 		if err != nil {
 			return err
 		}
-		if !store.IsActive(current.State) {
+		switch {
+		case store.IsActive(current.State):
+			current.ResumeState = current.State
+		case current.State == store.NeedsInput:
+			attention, err := tx.OpenAttention(current.ID)
+			if err != nil {
+				return err
+			}
+			if err := tx.ResolveAttention(attention, "daemon", cause.Error()); err != nil {
+				return err
+			}
+		case current.State == store.Queued && current.ResumeState == store.Running:
+		default:
 			return nil
 		}
-		current.ResumeState = current.State
 		current.BudgetExceeded = cause.Error()
 		kind := store.NeedsInput
 		current.State = store.NeedsInput

@@ -215,6 +215,8 @@ func authorized(author, bot string, responders []string) bool {
 
 func commandFor(kind, text string) string {
 	switch {
+	case text == "/cancel":
+		return "cancel"
 	case kind == KindNeedsInput:
 		return "reply"
 	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):

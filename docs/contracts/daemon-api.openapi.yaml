@@ -182,6 +182,32 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/tasks/{id}/runs:
+    get:
+      tags: [tasks]
+      summary: 获取任务轮次与 Run Tree
+      operationId: getTaskRuns
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 任务轮次和 Run Tree
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runs, run_tree]
+                properties:
+                  runs:
+                    type: array
+                    items: { $ref: '#/components/schemas/Run' }
+                  run_tree:
+                    type: array
+                    items: { $ref: '#/components/schemas/RunNode' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/Internal' }
+
   /api/v1/tasks/{id}/runs/{run_id}/logs:
     get:
       tags: [tasks]
@@ -513,8 +539,9 @@ components:
         max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
         max_task_duration_minutes: { type: integer, minimum: 1 }
-        max_worker_calls_per_task: { type: integer, minimum: 1 }
-        max_lead_resumes: { type: integer, minimum: 1 }
+        max_task_turns: { type: integer, minimum: 1 }
+        worker_idle_timeout_minutes: { type: integer, minimum: 1 }
+        worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
 
     RoleBinding:
@@ -534,7 +561,7 @@ components:
     RepoConfig:
       type: object
       description: 生效配置（含覆盖与基础字段），仅列出可见配置。
-      required: [repo, base_branch, merge_policy, roles, admission, feedback_channels, max_concurrency_per_repo, max_workers_per_task, max_task_duration_minutes, max_worker_calls_per_task, max_lead_resumes, enabled, max_review_rounds, authorized_responders]
+      required: [repo, base_branch, merge_policy, roles, admission, feedback_channels, max_concurrency_per_repo, max_workers_per_task, max_task_duration_minutes, max_task_turns, worker_idle_timeout_minutes, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
       properties:
         repo: { type: string }
         base_branch: { type: string }
@@ -559,8 +586,9 @@ components:
         max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
         max_task_duration_minutes: { type: integer, minimum: 1 }
-        max_worker_calls_per_task: { type: integer, minimum: 1 }
-        max_lead_resumes: { type: integer, minimum: 1 }
+        max_task_turns: { type: integer, minimum: 1 }
+        worker_idle_timeout_minutes: { type: integer, minimum: 1 }
+        worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }
         authorized_responders:
@@ -624,6 +652,7 @@ components:
         id: { type: integer, format: int64 }
         task_id: { type: string }
         role: { type: string, enum: [lead, worker, reviewer, merge] }
+        actor_id: { type: string, description: 拥有该轮次的持久 Actor 标识。 }
         parent_run_id: { type: integer, format: int64 }
         resumed_from: { type: integer, format: int64 }
         label: { type: string }

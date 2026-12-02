@@ -222,10 +222,40 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 		pr.HeadBranch != task.Branch {
 		return fmt.Errorf("GitHub did not confirm the reviewed PR was merged")
 	}
-	return e.update(ctx, task, func(t *store.Task) {
-		t.State = store.Merged
-		t.PRURL, t.PendingEffect, t.ReconcileAction = pr.URL, "", ""
+	var merged store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != task.State {
+			return store.ErrConflict
+		}
+		lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
+		switch {
+		case err == nil && lead.State != store.ActorClosed:
+			lead.State = store.ActorClosed
+			if err := tx.SaveActor(&lead); err != nil {
+				return err
+			}
+			if err := tx.DropActorMessages(task.ID, lead.ID); err != nil {
+				return err
+			}
+		case err != nil && !errors.Is(err, store.ErrNotFound):
+			return err
+		}
+		current.State = store.Merged
+		current.PRURL, current.PendingEffect, current.ReconcileAction = pr.URL, "", ""
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		merged = current
+		return nil
 	})
+	if err == nil {
+		*task = merged
+	}
+	return err
 }
 
 func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task)) error {

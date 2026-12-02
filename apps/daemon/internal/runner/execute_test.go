@@ -8,21 +8,21 @@ import (
 
 func TestParseLeadResult(t *testing.T) {
 	for _, raw := range []string{
-		`{"status":"ready","summary":"done"}`,
+		`{"status":"done","summary":"done"}`,
 		`{"status":"needs_input","question":"Which plan?","options":["a","b"]}`,
-		"```json\n" + `{"status":"ready","summary":"verified"}` + "\n```",
+		"```json\n" + `{"status":"done","summary":"verified"}` + "\n```",
 	} {
 		if _, err := parseLeadResult(raw); err != nil {
 			t.Errorf("valid result rejected: %q: %v", raw, err)
 		}
 	}
 	for _, raw := range []string{
-		`{"status":"ready","summary":"done"} {}`,
-		`{"status":"ready","summary":"done","question":"still open"}`,
+		`{"status":"done","summary":"done"} {}`,
+		`{"status":"done","summary":"done","question":"still open"}`,
 		`{"status":"needs_input"}`,
-		`{"status":"ready"}`,
+		`{"status":"done"}`,
 		`{"status":"unknown","summary":"done"}`,
-		"```json\n" + `{"status":"ready","summary":"verified"}`,
+		"```json\n" + `{"status":"done","summary":"verified"}`,
 	} {
 		if _, err := parseLeadResult(raw); err == nil {
 			t.Errorf("invalid result accepted: %q", raw)

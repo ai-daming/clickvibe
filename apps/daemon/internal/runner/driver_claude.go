@@ -1,0 +1,188 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+type claudeProtocol struct {
+	sessionID  string
+	state      string
+	pending    []string
+	resultSeen bool
+	resultErr  error
+}
+
+func claudeArgs(cfg SessionConfig) ([]string, *claudeProtocol) {
+	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json",
+		"--verbose", "--include-partial-messages", "--replay-user-messages"}
+	session := cfg.SessionID
+	if session == "" {
+		session = uuid.NewString()
+		args = append(args, "--session-id", session)
+	} else {
+		args = append(args, "--resume", session)
+	}
+	if cfg.ReadOnly {
+		args = append(args, "--permission-mode", "plan", "--tools", "Read,Grep,Glob")
+	}
+	if model := sessionModel(cfg); model != "" {
+		args = append(args, "--model", model)
+	}
+	return args, &claudeProtocol{sessionID: session}
+}
+
+func (p *claudeProtocol) init(ctx context.Context, d *stdioDriver) error {
+	if _, err := claudeRequest(ctx, d, "initialize"); err != nil {
+		return err
+	}
+	return d.setSession(p.sessionID)
+}
+
+func (p *claudeProtocol) prompt(ctx context.Context, d *stdioDriver, turn *driverTurn, text string) error {
+	id := uuid.NewString()
+	d.mu.Lock()
+	p.state, p.pending, p.resultSeen, p.resultErr = "", []string{id}, false, nil
+	d.mu.Unlock()
+	return p.writeUser(ctx, d, text, id)
+}
+
+func (p *claudeProtocol) steer(ctx context.Context, d *stdioDriver, turn *driverTurn, text string, _ SendMode) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.turn != turn {
+		return ErrSessionIdle
+	}
+	id := uuid.NewString()
+	if err := p.writeUser(ctx, d, text, id); err != nil {
+		return err
+	}
+	p.pending = append(p.pending, id)
+	return nil
+}
+
+func (p *claudeProtocol) writeUser(ctx context.Context, d *stdioDriver, text, id string) error {
+	return d.write(ctx, map[string]any{
+		"type": "user", "session_id": p.sessionID, "uuid": id, "parent_tool_use_id": nil,
+		"message": map[string]string{"role": "user", "content": text},
+	})
+}
+
+func (*claudeProtocol) abort(ctx context.Context, d *stdioDriver, _ *driverTurn) error {
+	reply, err := claudeRequest(ctx, d, "interrupt")
+	if err != nil {
+		return err
+	}
+	var receipt struct {
+		StillQueued []string `json:"still_queued"`
+	}
+	_ = json.Unmarshal(reply, &receipt)
+	if len(receipt.StillQueued) != 0 {
+		return errors.New("Claude retained queued inputs after interrupt")
+	}
+	return nil
+}
+
+func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, raw json.RawMessage) {
+	var ev cliEvent
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	if ev.SessionID != "" && ev.SessionID != p.sessionID {
+		d.finish(turn, false, errors.New("Claude switched the session identity"))
+		return
+	}
+	traceType, action := classify("claude", ev), ev.Type
+	if frame.Type == "stream_event" {
+		var stream struct {
+			Event json.RawMessage
+		}
+		if json.Unmarshal(raw, &stream) == nil {
+			var inner cliEvent
+			if json.Unmarshal(stream.Event, &inner) == nil {
+				traceType, action = classify("claude", inner), inner.Type
+			}
+		}
+	}
+	if frame.Type == "result" {
+		var result struct {
+			Errors          []string
+			QueuedTurnCount *int     `json:"queued_turn_count"`
+			UserMessageID   string   `json:"user_message_uuid"`
+			UserMessageIDs  []string `json:"user_message_uuids"`
+		}
+		_ = json.Unmarshal(raw, &result)
+		p.resultSeen = true
+		switch {
+		case len(result.UserMessageIDs) != 0:
+			p.pending = slices.DeleteFunc(p.pending, func(id string) bool {
+				return slices.Contains(result.UserMessageIDs, id)
+			})
+		case result.UserMessageID != "":
+			p.pending = slices.DeleteFunc(p.pending, func(id string) bool { return id == result.UserMessageID })
+		case len(p.pending) != 0:
+			p.pending = p.pending[1:]
+		}
+		turn.parse.usage.In += ev.Usage.InputTokens
+		turn.parse.usage.Out += ev.Usage.OutTokens
+		if ev.Result != "" {
+			turn.parse.text = ev.Result
+		}
+		p.resultErr = nil
+		if ev.IsError {
+			detail := ev.Result
+			if detail == "" {
+				detail = strings.Join(result.Errors, " ")
+			}
+			p.resultErr = turn.parse.executionError(detail)
+		}
+		if turn.abortPending && (result.QueuedTurnCount == nil || *result.QueuedTurnCount == 0) {
+			d.activity(turn, traceType, action, raw)
+			d.finish(turn, true, nil)
+			return
+		}
+	} else if ev.Type == "assistant" {
+		_ = turn.parse.consume(ev, Hooks{})
+	}
+	if ev.Type == "system" && ev.Subtype == "session_state_changed" {
+		var status struct{ State string }
+		_ = json.Unmarshal(raw, &status)
+		p.state = status.State
+	}
+	d.activity(turn, traceType, action, raw)
+	if p.resultSeen && len(p.pending) == 0 && (p.state == "idle" || p.state == "") {
+		d.finish(turn, false, p.resultErr)
+	}
+}
+
+func claudeRequest(ctx context.Context, d *stdioDriver, method string) (json.RawMessage, error) {
+	id := strconv.FormatUint(d.nextID.Add(1), 10)
+	request := map[string]any{"subtype": method}
+	switch method {
+	case "initialize":
+		request["hooks"] = nil
+	case "interrupt":
+		request["cancel_queued"] = true
+	}
+	response, tidy, err := d.dispatch(ctx, id, map[string]any{
+		"type": "control_request", "request_id": id, "request": request,
+	})
+	defer tidy()
+	if err != nil {
+		return nil, err
+	}
+	reply, err := d.await(ctx, response)
+	if err != nil {
+		return nil, err
+	}
+	if reply.Response.Subtype != "success" {
+		return nil, d.protocolError(method, reply.Response.Error)
+	}
+	return reply.Response.Result, nil
+}

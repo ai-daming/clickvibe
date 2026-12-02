@@ -33,7 +33,7 @@ type WorktreeManager interface {
 
 // Engine drives the Lead-based execution kernel. The Lead agent owns dynamic
 // decomposition and delegation (via the cv-worker toolchain injected through
-// LeadEnvironment); the daemon owns every remote write (branch push, PR,
+// TaskEnvironment); the daemon owns every remote write (branch push, PR,
 // merge) and gates them behind durable pending-effect records.
 type Engine struct {
 	Store          *store.Store
@@ -47,12 +47,9 @@ type Engine struct {
 	CIWaitLimit    time.Duration
 
 	// LogRoot is the base directory for run telemetry (runlog) and sessions.
-	LogRoot string
-	// LeadEnvironment is registered by the daemon's worker manager. It receives
-	// the final Lead run record (with its durable ID) and returns the
-	// CLICKVIBE_* environment for the Lead plus a cleanup function that must
-	// join every spawned worker before the Lead's result may be published.
-	LeadEnvironment func(context.Context, store.Task, config.Repo, Workspace, store.Run) (map[string]string, func() error, error)
+	LogRoot         string
+	NewDriver       func(config.Role) (SessionDriver, error)
+	TaskEnvironment func(context.Context, store.Task, Workspace, *TaskController) (map[string]string, func() error, error)
 }
 
 func (e *Engine) Run(ctx context.Context, task store.Task) error {
@@ -64,8 +61,20 @@ func (e *Engine) Run(ctx context.Context, task store.Task) error {
 		activeCtx, stop := startTaskBudget(ctx, task, repo.MaxTaskDurationMinutes)
 		err = e.runPhase(activeCtx, &task, repo)
 		limit := budget.Exceeded(activeCtx)
+		if errors.Is(err, budget.ErrTaskTurns) {
+			limit = budget.ErrTaskTurns
+		}
 		stop()
 		if limit != nil && ctx.Err() == nil {
+			cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			cleanupErr := e.discardExpiredActorWorktrees(cleanupCtx, task.ID, repo)
+			cancel()
+			if err != nil && err != context.Canceled && err != context.DeadlineExceeded && err != limit {
+				limit = errors.Join(limit, err)
+			}
+			if cleanupErr != nil {
+				limit = errors.Join(limit, cleanupErr)
+			}
 			return budget.Pause(ctx, e.Store, task, limit)
 		}
 		if err != nil {
@@ -158,17 +167,9 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 	return err
 }
 
-// runAgent executes one agent run with durable runlog telemetry. The run
-// record (and its ID) is created by runlog.Open before the agent starts so
-// that spawned workers can reference it as their parent. Telemetry is always
-// finished — including on cancellation — and the LeadEnvironment cleanup
-// (worker join/stop) always runs before the result is returned, so a Lead
-// result is never observed while workers are still live.
-//
-// env, when non-nil, receives the final run record and returns the worker
-// environment plus a cleanup function that is invoked after the agent exits.
+// runAgent executes the independent review with durable runlog telemetry.
 func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Run, req AgentRequest,
-	env func(store.Run) (map[string]string, func() error, error), complete func(Result, *store.Run) error) error {
+	complete func(Result, *store.Run) error) error {
 	record.TaskID, record.Backend, record.Model = task.ID, req.Role.Backend, req.Role.Model
 	writer, err := runlog.Open(ctx, e.Store, e.LogRoot, *task, record, req.Prompt)
 	if err != nil {
@@ -189,9 +190,6 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 			}
 			run.SessionID = id
 		}
-		if run.Role == roleLead && task.LeadSessionID != id {
-			return e.update(ctx, task, func(t *store.Task) { t.LeadSessionID = id })
-		}
 		return nil
 	}
 	hooks := Hooks{
@@ -204,21 +202,7 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 		Session: saveSession,
 	}
 
-	var cleanup func() error
-	if env != nil {
-		req.Env, cleanup, err = env(run)
-		if err != nil {
-			return finishRun(ctx, writer, run, err)
-		}
-	}
-
 	result, runErr := e.Agent.Run(ctx, req, hooks)
-	// The worker manager's cleanup joins every spawned cv-worker. A failure
-	// here means unfinished workers exist; the joined error prevents the
-	// caller from publishing anything.
-	if cleanup != nil {
-		runErr = errors.Join(runErr, cleanup())
-	}
 	if runErr != nil && ctx.Err() == nil {
 		runErr = fmt.Errorf("%s: %w", run.Role, runErr)
 	}

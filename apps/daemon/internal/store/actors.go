@@ -1,0 +1,191 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+const (
+	ActorIdle    = "idle"
+	ActorRunning = "running"
+	ActorFailed  = "failed"
+	ActorClosed  = "closed"
+
+	TurnRunning = "running"
+	TurnDone    = "done"
+	TurnAborted = "aborted"
+	TurnFailed  = "failed"
+)
+
+type Actor struct {
+	ID               string
+	TaskID           string
+	Role             string
+	Label            string
+	Backend          string
+	Model            string
+	SessionID        string
+	SessionDir       string
+	WorktreePath     string
+	BaseSHA          string
+	TargetFiles      []string
+	State            string
+	PID              int
+	ProcessStartTime string
+	LastAction       string
+	LastSummary      string
+	ChangedFiles     []string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	ClosedAt         time.Time
+}
+
+// LeadActorID distinguishes the stable Lead actor across task mailboxes.
+func LeadActorID(taskID string) string { return taskID + ":lead" }
+
+const actorFields = `id,task_id,role,label,backend,model,session_id,session_dir,worktree_path,base_sha,target_files_json,
+	state,pid,process_start_time,last_action,last_summary,changed_files_json,created_at,updated_at,closed_at`
+
+func (s *Store) Actor(ctx context.Context, taskID, id string) (Actor, error) {
+	return readActor(s.db.QueryRowContext(ctx, "SELECT "+actorFields+" FROM task_actors WHERE task_id=? AND id=?", taskID, id))
+}
+
+func (tx *Tx) Actor(taskID, id string) (Actor, error) {
+	return readActor(tx.QueryRow("SELECT "+actorFields+" FROM task_actors WHERE task_id=? AND id=?", taskID, id))
+}
+
+func (s *Store) Actors(ctx context.Context, taskID string) ([]Actor, error) {
+	query, args := actorListQuery(taskID)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return collectActors(rows)
+}
+
+func (tx *Tx) Actors(taskID string) ([]Actor, error) {
+	query, args := actorListQuery(taskID)
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return collectActors(rows)
+}
+
+func actorListQuery(taskID string) (string, []any) {
+	query := "SELECT " + actorFields + " FROM task_actors"
+	var args []any
+	if taskID != "" {
+		query += " WHERE task_id=?"
+		args = append(args, taskID)
+	}
+	return query + " ORDER BY created_at,id", args
+}
+
+func collectActors(rows *sql.Rows) ([]Actor, error) {
+	defer rows.Close()
+	out := make([]Actor, 0)
+	for rows.Next() {
+		actor, err := readActor(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, actor)
+	}
+	return out, rows.Err()
+}
+
+func readActor(row rowScanner) (Actor, error) {
+	var a Actor
+	var targets, changed string
+	var createdAt, updatedAt, closedAt int64
+	err := row.Scan(&a.ID, &a.TaskID, &a.Role, &a.Label, &a.Backend, &a.Model, &a.SessionID, &a.SessionDir,
+		&a.WorktreePath, &a.BaseSHA, &targets, &a.State, &a.PID, &a.ProcessStartTime, &a.LastAction,
+		&a.LastSummary, &changed, &createdAt, &updatedAt, &closedAt)
+	if err != nil {
+		return Actor{}, ifMissing(err)
+	}
+	a.CreatedAt, a.UpdatedAt, a.ClosedAt = fromNS(createdAt), fromNS(updatedAt), fromNS(closedAt)
+	if err := decode("actor target files", targets, &a.TargetFiles); err != nil {
+		return Actor{}, err
+	}
+	if err := decode("actor changed files", changed, &a.ChangedFiles); err != nil {
+		return Actor{}, err
+	}
+	return a, nil
+}
+
+func (tx *Tx) CreateActor(a *Actor) error {
+	if a.State == "" {
+		a.State = ActorIdle
+	}
+	if a.State != ActorIdle || a.ID == "" || a.TaskID == "" {
+		return fmt.Errorf("%w: a new actor requires an identity and idle state", ErrConflict)
+	}
+	if a.Role == "lead" && a.ID != LeadActorID(a.TaskID) {
+		return fmt.Errorf("%w: lead actor must use its task lead ID", ErrConflict)
+	}
+	a.CreatedAt = time.Now().UTC()
+	a.UpdatedAt = a.CreatedAt
+	targets, err := encode(fileList(a.TargetFiles))
+	if err != nil {
+		return err
+	}
+	changed, err := encode(fileList(a.ChangedFiles))
+	if err != nil {
+		return err
+	}
+	res, err := tx.Exec(`INSERT INTO task_actors (`+actorFields+`)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+		a.ID, a.TaskID, a.Role, a.Label, a.Backend, a.Model, a.SessionID,
+		a.SessionDir, a.WorktreePath, a.BaseSHA, targets, a.State, 0, "",
+		a.LastAction, a.LastSummary, changed, ns(a.CreatedAt), ns(a.UpdatedAt), 0)
+	if err != nil {
+		return err
+	}
+	return requireOne(res)
+}
+
+// SaveActor updates mutable session and activity state. Worktree identity and
+// base SHA are tied to actor creation. Running state must match an open turn.
+func (tx *Tx) SaveActor(a *Actor) error {
+	a.UpdatedAt = time.Now().UTC()
+	if a.State == ActorClosed {
+		a.PID, a.ProcessStartTime = 0, ""
+		if a.ClosedAt.IsZero() {
+			a.ClosedAt = a.UpdatedAt
+		}
+	}
+	changed, err := encode(fileList(a.ChangedFiles))
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec(`UPDATE task_actors SET session_id=COALESCE(NULLIF(?,''),session_id),
+		session_dir=?,state=?,pid=?,process_start_time=?,last_action=?,last_summary=?,changed_files_json=?,updated_at=?,
+		closed_at=CASE WHEN closed_at=0 THEN ? ELSE closed_at END
+		WHERE task_id=? AND id=? AND (state<>'closed' OR ?='closed')
+		AND EXISTS(SELECT 1 FROM actor_turns WHERE actor_id=? AND status='running') = ?`,
+		a.SessionID, a.SessionDir, a.State, a.PID, a.ProcessStartTime, a.LastAction, a.LastSummary,
+		changed, ns(a.UpdatedAt), ns(a.ClosedAt), a.TaskID, a.ID, a.State, a.ID, a.State == ActorRunning)
+	if err != nil {
+		return err
+	}
+	if err := requireOne(result); err != nil {
+		return err
+	}
+	if a.State == ActorRunning {
+		_, err = tx.Exec(`UPDATE actor_turns SET pid=?,process_start_time=?,
+			session_id=COALESCE(NULLIF(?,''),session_id) WHERE task_id=? AND actor_id=? AND status='running'`,
+			a.PID, a.ProcessStartTime, a.SessionID, a.TaskID, a.ID)
+	}
+	return err
+}
+
+func fileList(paths []string) []string {
+	if paths == nil {
+		return []string{}
+	}
+	return paths
+}

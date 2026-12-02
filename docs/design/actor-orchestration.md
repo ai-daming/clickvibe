@@ -1,0 +1,351 @@
+# `apps/daemon` 架构重构设计：Actor + Mailbox + 全双工调度（废除 `cv-worker wait`）
+
+> **文档定位**：`apps/daemon` 调度与执行层的“一步到位”重构规格书，替代 [daemon.md](./daemon.md) 中原有的“一次性进程 + `cv-worker wait` 同步阻塞 + `leadLease` 强杀”设计。\
+> **实施定位**：当前处于开发阶段、无历史包袱，不保留过渡态兼容层，直接按本规格一次性落地。
+
+---
+
+## 1. 背景与根因定性
+
+在 `1b-coach/mr-1b#34` 的真实运行中，旧调度模型暴露出根本性架构缺陷：
+
+1. **同步阻塞与工具超时冲突**：`cv-worker wait` 按顺序死等所有 Worker 进程退出，而 Codex 的单次 bash 工具调用在 ~34s 即被打断。Lead 连续重试 18 次 `cv-worker wait`，13 分钟空转消耗 ~580 万 input tokens。
+2. **进程生命周期错绑**：`Manager.LeadEnvironment` 将 Worker 生命周期绑定在单次 Lead OS 进程（`leadLease`）上。Lead 等不住主动输出 `needs_input` 退出本轮时，daemon 直接触发 `Lead exited while workers were still active; outstanding workers stopped`，强杀了 3 个正在正常推进的 Worker。
+3. **假设了僵化的调度模式**：`wait 18 19 20` 隐式假设 Lead 必须“全等完（barrier）再处理”，剥夺了 Lead 在**任意一个** Worker 提前完成或失败时立即介入、纠偏其他 Worker 或补派新 Worker 的能力。
+
+**结论**：等待是零智力的 I/O 阻塞，必须由 **Daemon（控制面）** 承担；**Lead（智能面）** 平时 0 成本休眠，由事件驱动按需唤醒，并通过一等公民 **`send`（实时 steering）** 对运行中或空闲中的 Worker 进行动态调控。
+
+---
+
+## 2. 已拍板的 6 条架构硬约束
+
+实施时以下 6 条为不可违背的既定决策：
+
+1. **废除同步等待原语**：彻底删除 `cv-worker wait`、`cv-worker resume`、`cv-worker run`，只保留 5 个正交原语：`spawn`、`send`、`abort`、`close`、`list/status/logs`。
+2. **`send` 为一等公民**：统一覆盖“对 `running` Worker 的实时 steering”与“对 `idle` Worker 的唤醒续跑”，消除 `send` 与 `resume` 的割裂及竞态窗口。
+3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
+4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
+5. **Lead `needs_input` 时后台 Worker 继续运行**：Lead 主动请求人工介入时，不中止正在 `running` 的 Worker；其完成事件按正常流程进入 Lead Mailbox 排队，待人工回复到达后一并交付给 Lead。
+6. **预算模型替换**：废除 `max_lead_resumes`（事件驱动下 Lead 正常就会被短唤醒十余次），改为 **`max_task_duration_minutes`（总墙钟时间） + `max_task_turns`（任务内 Lead + Worker 总 turn 数上限） + 单 Worker Watchdog 超时**。
+
+---
+
+## 3. 核心领域模型：统一 `Actor + Mailbox`
+
+废除“一次 `run` = 一个一次性子进程”的抽象。一个 `Task` 拥有 **1 个 Lead Actor + N 个 Worker Actor**，两者在执行和通信层面**完全同构**。
+
+### 3.1 Actor 状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> running : spawn / 首个 turn 启动
+    running --> idle : turn 正常结束
+    running --> failed : turn 异常退出 / Watchdog Abort
+    running --> running : 收到 send (live steering)
+    idle --> running : 收到 send (唤醒新 turn)
+    failed --> running : 收到 send (带纠偏指令挽救)
+    running --> closed : close / Task 终结
+    idle --> closed : close / Task 终结
+    failed --> closed : close / Task 终结
+    closed --> [*]
+```
+
+**关键语义**：
+- **`idle`**：当前 turn 已结束，会话（`session_id`）和独立 worktree 保留，随时可接收 `send` 继续干活。**`idle` Worker 不占用 `max_workers_per_task` 并发槽位**（并发上限仅约束同时 `running` 的 Worker 数量）。
+- **`failed`**：当前 turn 异常失败或被 Watchdog `abort`，现场和 worktree 仍保留，由 Lead 决定是 `send` 纠偏挽救还是 `close` 清理。
+- **`closed`**：终态，底层进程销毁、worktree 回收（由 Lead 显式 `close`，或在 Task 终结/取消时由 Daemon 统一回收）。
+
+### 3.2 核心实体与 SQLite Schema
+
+在 `apps/daemon/internal/store/` 中引入持久化三层结构（保留现有 `tasks`、`attentions`、`api_events`；若 `control_api` / 看板依赖 Run Tree，由 `task_actors` + `actor_turns` 视图/查询承接）：
+
+```sql
+-- 1. 长会话 Actor（归属 Task，替代原 leadLease 内存态）
+CREATE TABLE task_actors (
+    id              TEXT PRIMARY KEY,              -- e.g. "lead" 或 "w-<short-uuid>"
+    task_id         TEXT NOT NULL REFERENCES tasks(id),
+    role            TEXT NOT NULL,                 -- "lead" | "worker" | "reviewer"
+    label           TEXT NOT NULL DEFAULT '',
+    backend         TEXT NOT NULL,                 -- "codex" | "pi" | "claude" | "acp"
+    model           TEXT NOT NULL DEFAULT '',
+    session_id      TEXT NOT NULL DEFAULT '',      -- 底层 CLI 会话 ID（供透明休眠与重启恢复）
+    session_dir     TEXT NOT NULL DEFAULT '',
+    worktree_path   TEXT NOT NULL DEFAULT '',
+    base_sha        TEXT NOT NULL DEFAULT '',      -- 不可变基线 SHA（方案 1）
+    target_files_json TEXT NOT NULL DEFAULT '[]',
+    state           TEXT NOT NULL,                 -- "running" | "idle" | "failed" | "closed"
+    pid             INTEGER NOT NULL DEFAULT 0,
+    process_start_time TEXT NOT NULL DEFAULT '',
+    last_action     TEXT NOT NULL DEFAULT '',
+    last_summary    TEXT NOT NULL DEFAULT '',
+    changed_files_json TEXT NOT NULL DEFAULT '[]',
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    closed_at       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_task_actors_task_state ON task_actors (task_id, role, state);
+
+-- 2. 单次 Turn 审计记录（计费、耗时、日志路径、Run Tree 展示）
+CREATE TABLE actor_turns (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT NOT NULL REFERENCES tasks(id),
+    actor_id        TEXT NOT NULL REFERENCES task_actors(id),
+    turn_index      INTEGER NOT NULL,              -- 该 Actor 的第 N 轮
+    trigger_kind    TEXT NOT NULL,                 -- "initial" | "worker_event" | "human_input" | "steer" | "watchdog"
+    status          TEXT NOT NULL,                 -- "running" | "done" | "aborted" | "failed"
+    tokens_in       INTEGER NOT NULL DEFAULT 0,
+    tokens_out      INTEGER NOT NULL DEFAULT 0,
+    duration_ms     INTEGER NOT NULL DEFAULT 0,
+    summary         TEXT NOT NULL DEFAULT '',
+    log_path        TEXT NOT NULL DEFAULT '',
+    started_at      INTEGER NOT NULL,
+    finished_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_actor_turns_task ON actor_turns (task_id, id);
+CREATE INDEX idx_actor_turns_actor ON actor_turns (actor_id, turn_index);
+
+-- 3. 持久化 Mailbox（保证事件不丢、支持 needs_input 期间排队、支持进程重启恢复）
+CREATE TABLE actor_mailbox (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT NOT NULL REFERENCES tasks(id),
+    to_actor_id     TEXT NOT NULL REFERENCES task_actors(id),
+    from_actor_id   TEXT NOT NULL DEFAULT '',      -- "" 表示 system / human
+    kind            TEXT NOT NULL,                 -- "worker_finished" | "worker_failed" | "worker_stalled" | "steer" | "human_reply" | "system_nudge"
+    interrupt       INTEGER NOT NULL DEFAULT 0,    -- 1 表示 --interrupt 硬打断
+    payload_json    TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending', -- "pending" | "delivered" | "dropped"
+    created_at      INTEGER NOT NULL,
+    delivered_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_mailbox_pending ON actor_mailbox (to_actor_id, status, id);
+```
+
+---
+
+## 4. Runner 层：全双工 `SessionDriver` 协议
+
+彻底替换 `apps/daemon/internal/runner/agent.go` 中“一次性写入 stdin + EOF”的进程模型，统一抽象为全双工 `SessionDriver`。
+
+### 4.1 统一 Go 接口
+
+```go
+type SendMode string
+
+const (
+    SendSteer  SendMode = "steer"  // 运行中实时注入（若 idle 则直接启动新 turn）
+    SendQueue  SendMode = "queue"  // 当前 turn 完成后紧接着执行（follow-up）
+    SendInterrupt SendMode = "interrupt" // 先中止当前工具/推理，再立即执行新指令
+)
+
+type SessionDriver interface {
+    // Start 启动底层长连接进程（若已有 session_id 则恢复会话）
+    Start(ctx context.Context, cfg SessionConfig) error
+    // Send 向活跃会话发送输入；调用方无需区分当前是 running 还是 idle
+    Send(ctx context.Context, content string, mode SendMode) error
+    // Abort 仅中止当前正在执行的 turn，保留会话与进程（回到 idle/aborted）
+    Abort(ctx context.Context) error
+    // Close 关闭底层进程与 I/O 管道
+    Close() error
+    // Events 持续输出归一化事件流：turn_started / tool / message / turn_finished / error / exited
+    Events() <-chan SessionEvent
+    // SessionID 返回后端分配/确认的会话 ID
+    SessionID() string
+    // ProcessInfo 返回用于进程身份核对的 pid 与 start_time
+    ProcessInfo() (pid int, startTime string)
+}
+```
+
+### 4.2 四大后端双工协议对接规范
+
+| 后端 | 启动命令与双工协议 | `Send(steer)` | `Send(interrupt)` | `Abort()` |
+| :--- | :--- | :--- | :--- | :--- |
+| **`pi`** | `pi --mode rpc --no-extensions --no-mcp --no-skills [--model ...] [--session ...]` | `idle` 发 `{"type":"prompt"}`；`running` 发 `{"type":"steer"}`（`queue` 发 `{"type":"follow_up"}`） | 先发 `{"type":"abort"}` 等 `agent_end`，再发 `{"type":"prompt"}` | `{"type":"abort"}` |
+| **`codex`** | `codex app-server`（stdio JSON-RPC）；初始化调用 `thread/start` 或 `thread/resume` | `idle` 发 `turn/start`；`running` 发 `turn/steer` | 先发 `turn/interrupt` 等 `turn/completed`，再发 `turn/start` | `turn/interrupt` |
+| **`claude`** | `claude -p --input-format stream-json --output-format stream-json --verbose [--session-id / --resume ...]` | 向持续打开的 stdin 写入 `{"type":"user","message":{"role":"user","content":...}}` | 发送 control interrupt（或 SIGINT 中断当前 turn）后写入新 user 消息 | 中断当前 turn |
+| **`acp`** | 原生 ACP JSON-RPC over stdio（`session/new` 或 `session/load`） | `idle` 发 `session/prompt`；`running` 若后端支持则发 steer，否则先 `session/cancel` 再发合并 prompt | `session/cancel` 后发 `session/prompt` | `session/cancel` |
+
+### 4.3 透明休眠（Idle Process Reclaim）
+
+为避免长时间休眠的 Lead 或大量 `idle` Worker 占用宿主机内存：
+- Actor 进入 `idle` 超过一定时间（如 60s，或 Lead 明确进入等待态）后，Daemon **允许调用 `driver.Close()` 释放 OS 进程**，仅在 `task_actors` 中保留 `session_id`、`session_dir` 和 `worktree_path`。
+- 当该 Actor 的 Mailbox 再次收到待投递消息时，Runtime 自动 `Start` 新 Driver 并带上 `session_id` 透明恢复会话，再执行 `Send`。
+- 对调度循环与上层语义完全透明。
+
+---
+
+## 5. Task Orchestrator：纯事件驱动调度循环
+
+每个处于 `running`（或 `needs_input` 但有活跃 Worker）的 Task 在内存中由一个 **`TaskController`** 驱动。
+
+### 5.1 完整事件流
+
+```mermaid
+sequenceDiagram
+    participant H as Human (Feishu/GitHub)
+    participant D as Daemon (TaskController)
+    participant L as Lead Actor
+    participant W1 as Worker 1
+    participant W2 as Worker 2
+
+    D->>L: Start + Initial Issue Prompt
+    L->>D: cv-worker spawn (W1)
+    D->>W1: Start(W1) [running]
+    L->>D: cv-worker spawn (W2)
+    D->>W2: Start(W2) [running]
+    L-->>D: turn_finished (无 done 声明)
+    Note over L: 有 running Worker → Lead 进入 idle 休眠 (0 token)
+
+    W1-->>D: turn_finished [W1 -> idle]
+    D->>D: 写入 Lead Mailbox (worker_finished: W1 + 快照: W2 running)
+    D->>L: Wake Lead (Send 事件消息)
+    L->>D: cv-worker send W2 "W1 改了接口签名，请按新签名适配"
+    D->>W2: driver.Send(steer) [W2 实时纠偏，不杀进程]
+    L->>D: cv-worker close W1 (合并完 W1 后回收)
+    L-->>D: turn_finished (无 done 声明)
+    Note over L: W2 仍在 running → Lead 再次休眠
+
+    H->>D: 人工补充需求 / 回复
+    D->>D: 写入 Lead Mailbox (human_reply)
+    D->>L: Wake Lead (或正在 running 时直接 steer)
+
+    W2-->>D: turn_finished [W2 -> idle]
+    D->>L: Wake Lead (worker_finished: W2 + 无其他 running Worker)
+    L->>D: 合并 W2 + 全量测试 + cv-worker close W2
+    L-->>D: turn_finished (status: "done")
+    D->>D: 校验无 running Worker → close 残余 idle Worker → 进入 Review
+```
+
+### 5.2 核心调度规则（无歧义契约）
+
+1. **单 Actor 防重入与事件合并（Coalescing）**：
+   - 任何 Actor 在任意时刻最多只有 **1 个 `running` turn**。
+   - 当 Actor 处于 `idle` 且 Mailbox 有 `pending` 消息时：一次性取出当前所有 `pending` 消息（按 `id` 升序打包成一条结构化输入），标记为 `delivered`，启动下一轮 turn。
+   - 当 Actor 处于 `running` 且 Mailbox 收到新消息时：
+     - 若消息标记 `interrupt=1` → 调用 `driver.Send(msg, SendInterrupt)`；
+     - 否则 → 调用 `driver.Send(msg, SendSteer)`（若底层驱动不支持运行中实时 steer，则保持 `pending`，等当前 turn 结束瞬间立刻触发下一轮并合并投递）。
+2. **Wake-on-Any 事件载荷（投递给 Lead 的标准格式）**：
+   每次 Worker 结束 turn（`idle` / `failed` / `stalled`），Daemon 投递给 Lead 的事件必须同时包含：
+   - 触发事件的 Worker 详情：`worker_id`, `label`, `state`, `worktree_path`, `changed_files`, `summary`, `log_path`, `tokens_in/out`, `duration_ms`；
+   - **全局 Worker 快照**：当前 Task 下所有未关闭 Worker 的 `(worker_id, label, state, elapsed_ms, last_action)` 列表，让 Lead 一醒来就掌握全局态势，无需再盲目调 `status`。
+3. **Lead `turn_finished` 的 4 种分支判定**：
+   - **分支 A：Lead 输出结构化终态 `{"status":"done", ...}`**
+     - 若仍有 `running` Worker → **拒绝结束**，Daemon 向 Lead Mailbox 投递 `system_nudge`（列出仍在运行的 `worker_id`），要求 Lead 等待事件或显式 `close`/`abort` 后再宣告完成；
+     - 若无 `running` Worker → Daemon 统一 `close` 所有剩余 `idle`/`failed` Worker 并清理其 worktree，Task 流转到后续 delivery / review 阶段。
+   - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
+     - Task 进入 `needs_input` 并创建 `attention` 通知管理员；
+     - **不中止**后台正在 `running` 的 Worker；
+     - 在 `needs_input` 期间，后台 Worker 陆续完成产生的 `worker_finished`/`worker_failed` 事件正常写入 Lead Mailbox（`status='pending'`），但**暂不唤醒 Lead**；
+     - 待人工回复到达，Daemon 将 `human_reply` 也写入 Lead Mailbox，Task 切回 `running`，一次性唤醒 Lead 并把“人工回复 + 期间排队的 Worker 事件”一起交付。
+   - **分支 C：Lead 未输出终态 JSON，且存在 `running` Worker**
+     - **这是正常且推荐的“派完活去休眠”路径**：Lead 进入 `idle`（0 token 消耗），等待下一个任意 Worker 事件或人工输入唤醒。
+   - **分支 D：Lead 未输出终态 JSON，且已无任何 `running` Worker**
+     - 防止任务永久死挂：Daemon 向 Lead Mailbox 投递一条 `system_nudge`（告知当前已无活跃 Worker，请继续 `spawn`/`send`、或合并验证后输出 `done`/`needs_input`）。若连续 N 次（如 3 次）无实质进展则转入 `reconcile`。
+4. **Watchdog（替代人工轮询）**：
+   - 配置新增 `worker_idle_timeout_minutes`（单 Worker 连续无任何事件输出超时，默认如 10 分钟）与 `worker_turn_timeout_minutes`（单次 turn 最大时长，默认如 20 分钟）。
+   - 触发后 Daemon 主动调用该 Worker 的 `driver.Abort()`，将其置为 `failed`，向 Lead Mailbox 投递 `worker_stalled` 事件唤醒 Lead 决策。
+5. **并发槽位与 Task 级取消**：
+   - 全局 `workers` 槽位：当 Task 处于 `needs_input` 且**已无活跃 Worker**时释放全局槽位；
+   - `max_workers_per_task`：严格统计 `role='worker' AND state='running'` 的数量；超限时 `cv-worker spawn` 返回明确错误（提示先等某个 Worker 结束或 `close`/`abort`）；
+   - Task 被 `/cancel` 或触发 `max_task_duration_minutes` / `max_task_turns` 预算上限时：Daemon 按顺序 `Close` 所有活跃 Worker + Lead，清理临时 IPC endpoint，记录终态。
+
+---
+
+## 6. `cv-worker` CLI 契约（5 个正交原语）
+
+通过私有目录 IPC（沿用并升级 `apps/daemon/internal/worker/mailbox.go` 的 Task 级 endpoint，不再随单次 Lead 退出销毁）与 Daemon 通信。
+
+### 6.1 命令全集
+
+```text
+Usage: cv-worker <command> [arguments]
+
+  spawn  --label LABEL --task-file PATH [--files a,b]
+  send   WORKER_ID (--message TEXT | --message-file PATH) [--interrupt]
+  abort  WORKER_ID
+  close  WORKER_ID
+  list
+  status WORKER_ID
+  logs   WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
+  logs   WORKER_ID --raw [--offset BYTES]
+```
+
+> **明确删除**：`wait`、`resume`、`run` 全部移除，不再出现在帮助文档和 CLI 解析中。
+
+### 6.2 关键原语边界契约
+
+- **`spawn`**：
+  - 基于当前主 worktree 的 `HEAD` 创建隔离 worktree（记录不可变 `base_sha`）；
+  - 仍保留 `--files` 与其他 `running` Worker 的重叠校验（防止并行写冲突）；
+  - 校验 `running` Worker 数 `< max_workers_per_task`；
+  - 异步启动首轮 turn，**立即返回** `{worker_id, label, state: "running", worktree_path, base_sha, log_path}`。
+- **`send`**：
+  - 目标为 `running` → 投递 steering 消息（带 `--interrupt` 则先打断当前工具/推理），返回 `{worker_id, state: "running", delivery: "steered" | "interrupted" | "queued"}`；
+  - 目标为 `idle` 或 `failed` → 校验并发槽位后立刻唤醒开启新 turn，返回 `{worker_id, state: "running", delivery: "resumed"}`；
+  - 目标为 `closed` → 返回明确错误 `worker is closed; use spawn to start a new worker`。
+- **`abort`**：
+  - 仅中止当前 `running` turn，保留会话与 worktree（进入 `failed`/`idle`），方便 Lead 决定后续 `send` 或 `close`。
+- **`close`**：
+  - 若正在 `running` 先中止进程，再销毁 worktree、将 Actor 置为 `closed`。幂等（对已 `closed` 的 Worker 调 `close` 返回成功）。
+
+### 6.3 Lead System Prompt 必改约束
+
+更新 `apps/daemon/internal/runner/prompts.go`，明确灌输新范式：
+1. **无 `wait` 声明**：明确告知 Lead 调度是事件驱动的；用 `cv-worker spawn` 派完活后，**不要轮询、不要 sleep、不要尝试等待，直接简短说明当前安排并结束本轮输出**，系统会在**任意一个** Worker 结束时自动唤醒你。
+2. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对其他运行中 Worker 实时纠偏、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
+3. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
+4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。
+
+---
+
+## 7. 配置变更与预算模型
+
+在 `apps/daemon/internal/config/config.go` 和 `apps/daemon/internal/budget/budget.go` 中：
+
+- **移除**：`max_lead_resumes`、`max_worker_calls_per_task`（改为统一的 turn 预算）。
+- **新增 / 保留**：
+  - `max_workers_per_task`（默认 `3`）：同时 `running` 的 Worker 上限；
+  - `max_task_duration_minutes`（默认 `45`）：Task 总墙钟时长上限；
+  - `max_task_turns`（默认 `60`）：Task 内 Lead + 所有 Worker 的总 turn 上限；
+  - `worker_idle_timeout_minutes`（默认 `10`）：单 Worker 连续无事件输出 Watchdog 超时；
+  - `worker_turn_timeout_minutes`（默认 `20`）：单 Worker 单次 turn 最长执行时间。
+
+---
+
+## 8. 启动恢复（Crash Recovery）
+
+在 `apps/daemon/internal/recovery/recovery.go` 中：
+1. Daemon 重启时扫描所有非终态 Task 下 `state='running'` 的 `task_actors`：
+   - 用 `pid + process_start_time` 核对真实进程存活（因双工 stdio 管道已随旧 daemon 断开，存活的孤儿进程统一清理终止）。
+   - 将中断的 `running` Worker 标为 `failed`（保留 worktree 和 `session_id`），并向 Lead Mailbox 投递 `worker_failed`（reason: daemon restarted）事件。
+   - 将中断的 `running` Lead 标为 `idle`（或按外部副作用边界进 `reconcile`：若 `pending_effect != ""` 仍严格遵守原不变量进 `reconcile`）。
+2. Task 恢复调度后，若 Lead Mailbox 有未投递事件，自动唤醒 Lead 盘点各 Worker 现场决定 `send` 续跑还是 `close` 重派。
+
+---
+
+## 9. 代码改造清单（供实施直接拆单）
+
+| 模块路径 | 改动类型 | 核心职责 |
+| :--- | :--- | :--- |
+| `apps/daemon/internal/store/` | 新增/重构 | 新增 `task_actors`、`actor_turns`、`actor_mailbox` 表及事务读写方法；提供 Run Tree 兼容查询供 API 使用 |
+| `apps/daemon/internal/runner/driver_*.go` | 新增 | 实现 `SessionDriver` 接口及 4 个双工驱动：`driver_pi.go`（`--mode rpc`）、`driver_codex.go`（`app-server`）、`driver_claude.go`（`stream-json`）、`driver_acp.go` |
+| `apps/daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
+| `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`abort`/`close`/`list`/`status`/`logs` |
+| `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、4 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
+| `apps/daemon/internal/config/`, `budget/` | 更新 | 废弃 `max_lead_resumes` / `max_worker_calls_per_task`，切换为 `max_task_turns` + Watchdog 超时配置 |
+| `apps/daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
+| `apps/daemon/internal/api/` | 适配 | 将 `/tasks/{id}/runs`、SSE 事件流、人类回复/steering 端点对接到 `task_actors` / `actor_turns` / `actor_mailbox` |
+
+---
+
+## 10. 验收测试矩阵（Definition of Done）
+
+实施完成后，必须通过以下端到端与单元测试（可用 mock `SessionDriver` 覆盖核心编排，再对真实 `pi` / `codex` 做冒烟验证）：
+
+1. **零轮询休眠与 Wake-on-Any**：Lead `spawn` 3 个 Worker 后结束本轮进入 `idle`（0 新 token）；Worker 1 率先结束时，Lead 在 Worker 2/3 仍 `running` 的情况下被立刻唤醒，收到 Worker 1 结果 + Worker 2/3 运行快照。
+2. **实时 Steering（`send`）**：Lead 唤醒后对正在 `running` 的 Worker 2 执行 `cv-worker send`（普通 steer 与 `--interrupt` 两种模式），Worker 2 收到新指令且未被强杀、不丢会话上下文。
+3. **`send` 与 `idle` 竞态安全**：Worker 2 在 `send` 发出瞬间恰好进入 `idle`，`send` 自动无缝唤醒 Worker 2 开启下一 turn，不报错不丢消息。
+4. **`needs_input` 期间不杀 Worker（方案 A）**：Lead 输出 `needs_input` 时，后台 Worker 仍在运行；Worker 完成后事件写入 Mailbox 排队但不提前唤醒 Lead；人工回复到达后，Lead 一次性收到人工回复与排队的 Worker 完成事件。
+5. **未收口拦截**：Lead 在仍有 `running` Worker 时输出 `done`，Daemon 拦截并向 Lead Mailbox 发送提醒，禁止提前进入 Review。
+6. **Watchdog 止损**：模拟 Worker 卡死无输出，超时后 Daemon 自动 `Abort` 并向 Lead 投递 `worker_stalled` 事件唤醒 Lead。
+7. **Task 取消与资源回收**：`/cancel` 或 `max_task_turns` 耗尽时，所有 `running` / `idle` Worker 与 Lead 进程及 worktree 全部干净回收，无孤儿进程残留。
+8. **真实驱动冒烟**：分别在 `pi --mode rpc` 与 `codex app-server` 上验证 `Start → Send(prompt) → Send(steer) → Abort → idle → Close → Resume` 全链路。

@@ -53,6 +53,15 @@ func (s *server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *server) handleGetTaskRuns(w http.ResponseWriter, r *http.Request) {
+	_, runs, _, err := s.store.TaskDetails(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs, "run_tree": store.BuildRunTree(runs)})
+}
+
 // allowedActions are the explicit actions accepted on
 // POST /api/v1/tasks/{id}/actions/{action}.
 var allowedActions = map[string]bool{

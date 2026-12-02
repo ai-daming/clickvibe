@@ -20,6 +20,8 @@ func Dispatch(ctx context.Context, db *store.Store, workers int,
 	var running sync.WaitGroup
 	defer running.Wait()
 	finished := make(chan struct{}, 1)
+	var sessionsMu sync.Mutex
+	sessions := make(map[string]bool)
 	lastCheckpoint := time.Now()
 	for ctx.Err() == nil {
 		if now := time.Now(); now.Sub(lastCheckpoint) >= 10*time.Second {
@@ -33,14 +35,30 @@ func Dispatch(ctx context.Context, db *store.Store, workers int,
 			for ctx.Err() == nil {
 				var task store.Task
 				var claimed bool
+				sessionsMu.Lock()
 				task, claimed, err = db.Claim(ctx, workers, limits)
 				if err != nil || !claimed {
+					sessionsMu.Unlock()
 					break
 				}
+				if _, live := sessions[task.ID]; live {
+					sessions[task.ID] = true
+					sessionsMu.Unlock()
+					continue
+				}
+				sessions[task.ID] = false
+				sessionsMu.Unlock()
 				running.Add(1)
 				go func() {
 					defer running.Done()
-					runTask(ctx, db, task, execute)
+					err := execute(ctx, task)
+					sessionsMu.Lock()
+					// A parked controller normally consumes the re-claim itself.
+					// Finalize under the same lock as Claim so a finishing
+					// execution cannot reconcile a newly admitted execution.
+					finishTask(ctx, db, task, err, sessions[task.ID])
+					delete(sessions, task.ID)
+					sessionsMu.Unlock()
 					select {
 					case finished <- struct{}{}:
 					default:
@@ -60,8 +78,7 @@ func Dispatch(ctx context.Context, db *store.Store, workers int,
 	}
 }
 
-func runTask(ctx context.Context, db *store.Store, task store.Task, execute func(context.Context, store.Task) error) {
-	err := execute(ctx, task)
+func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -72,6 +89,16 @@ func runTask(ctx context.Context, db *store.Store, task store.Task, execute func
 	}
 	switch current.State {
 	case store.Running, store.Reviewing, store.Merging:
+		if reclaimed && err == nil {
+			_, queueErr := db.UpdateTask(ctx, task.ID, current.State, func(t *store.Task) error {
+				t.State, t.ResumeState = store.Queued, current.State
+				return nil
+			})
+			if queueErr != nil && !errors.Is(queueErr, store.ErrConflict) {
+				log.Printf("task %s re-queue after claim: %v", task.ID, queueErr)
+			}
+			return
+		}
 		if err == nil {
 			err = errors.New("execution returned before completing its active stage")
 		}

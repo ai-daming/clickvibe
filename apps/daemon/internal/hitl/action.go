@@ -47,7 +47,8 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	if err != nil {
 		return store.Task{}, err
 	}
-	var attentionKind string
+	var attentionKind, actorKind string
+	var retainSlot bool
 	switch action {
 	case "reply":
 		if text == "" {
@@ -63,6 +64,13 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 				task.RenewBudget(time.Now())
 			}
 			task.ReplyText = text
+			if task.ResumeState == store.Running {
+				actorKind = "human_reply"
+				retainSlot, err = tx.HasRunningWorkers(id)
+				if err != nil {
+					return store.Task{}, err
+				}
+			}
 		case store.ReadyToMerge:
 			attentionKind = KindReadyToMerge
 			task.Steering = append(task.Steering, text)
@@ -72,6 +80,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, store.ErrConflict
 		}
 		task.State = store.Queued
+		if retainSlot {
+			task.State, task.ResumeState = store.Running, ""
+		}
 	case "steer":
 		if task.State != store.Running && task.State != store.Reviewing {
 			return store.Task{}, store.ErrConflict
@@ -80,6 +91,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, fmt.Errorf("%w: steering text is required", ErrInvalid)
 		}
 		task.Steering = append(task.Steering, text)
+		if task.State == store.Running {
+			actorKind = "steer"
+		}
 	case "approve_merge":
 		if task.State != store.ReadyToMerge || task.ReviewedSHA == "" {
 			return store.Task{}, store.ErrConflict
@@ -111,8 +125,8 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 				return store.Task{}, fmt.Errorf("%w: prior runs have not been reconciled", store.ErrConflict)
 			}
 			attentionKind = KindReconcileRequired
-		case store.Queued, store.WaitingDeps:
-			if input.AttentionID != nil || input.Revision != nil {
+		case store.Running, store.Queued, store.WaitingDeps:
+			if task.PendingEffect != "" || input.AttentionID != nil || input.Revision != nil {
 				return store.Task{}, store.ErrConflict
 			}
 		default:
@@ -140,6 +154,20 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			text = action
 		}
 		if err := tx.ResolveAttention(attention, channel, text); err != nil {
+			return store.Task{}, err
+		}
+	}
+	if actorKind != "" {
+		lead, err := tx.Actor(id, store.LeadActorID(id))
+		if err == nil && lead.State != "closed" {
+			body, err := json.Marshal(map[string]string{"message": text})
+			if err != nil {
+				return store.Task{}, err
+			}
+			if _, err := tx.EnqueueActorMessage(store.ActorMessage{TaskID: id, ToActorID: lead.ID, Kind: actorKind, Payload: body}); err != nil {
+				return store.Task{}, err
+			}
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return store.Task{}, err
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,6 +39,8 @@ type Store struct {
 	db        *sql.DB
 	lock      *os.File
 	retention int
+	watchMu   sync.Mutex
+	watches   map[string]map[chan struct{}]struct{}
 }
 
 func Open(path string, retention int) (*Store, error) {
@@ -126,16 +129,67 @@ func (s *Store) Change(ctx context.Context, fn func(*Tx) error) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := fn(&Tx{Tx: tx, context: ctx, retention: s.retention}); err != nil {
+	change := &Tx{Tx: tx, context: ctx, retention: s.retention}
+	if err := fn(change); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if len(change.changedTasks) > 0 {
+		s.signalTasks(change.changedTasks)
+	}
+	return nil
 }
 
 type Tx struct {
 	*sql.Tx
-	context   context.Context
-	retention int
+	context      context.Context
+	retention    int
+	changedTasks map[string]struct{}
+}
+
+func (t *Tx) signalTask(id string) {
+	if t.changedTasks == nil {
+		t.changedTasks = make(map[string]struct{})
+	}
+	t.changedTasks[id] = struct{}{}
+}
+
+// WatchTask returns coalesced hints to reread committed task state and mailbox
+// entries. Register before the initial read and unsubscribe when done.
+func (s *Store) WatchTask(taskID string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.watchMu.Lock()
+	if s.watches == nil {
+		s.watches = make(map[string]map[chan struct{}]struct{})
+	}
+	if s.watches[taskID] == nil {
+		s.watches[taskID] = make(map[chan struct{}]struct{})
+	}
+	s.watches[taskID][ch] = struct{}{}
+	s.watchMu.Unlock()
+	return ch, func() {
+		s.watchMu.Lock()
+		defer s.watchMu.Unlock()
+		delete(s.watches[taskID], ch)
+		if len(s.watches[taskID]) == 0 {
+			delete(s.watches, taskID)
+		}
+	}
+}
+
+func (s *Store) signalTasks(tasks map[string]struct{}) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	for taskID := range tasks {
+		for watcher := range s.watches[taskID] {
+			select {
+			case watcher <- struct{}{}:
+			default:
+			}
+		}
+	}
 }
 
 func (t *Tx) Exec(query string, args ...any) (sql.Result, error) {

@@ -14,7 +14,7 @@ func Startup(ctx context.Context, db *store.Store) error {
 	if err := db.ClearActiveClock(ctx); err != nil {
 		return err
 	}
-	runs, err := db.Runs(ctx, "", true)
+	runs, err := db.LegacyRuns(ctx, "", true)
 	if err != nil {
 		return err
 	}
@@ -29,6 +29,9 @@ func Startup(ctx context.Context, db *store.Store) error {
 		}
 	}
 
+	if err := restoreActors(ctx, db); err != nil {
+		return err
+	}
 	tasks, _, err := db.Tasks(ctx, store.Filter{})
 	if err != nil {
 		return err
@@ -60,7 +63,7 @@ func Startup(ctx context.Context, db *store.Store) error {
 }
 
 func CheckTask(ctx context.Context, tx *store.Tx, taskID string) error {
-	runs, err := tx.ActiveRuns(taskID)
+	runs, err := tx.LegacyActiveRuns(taskID)
 	if err != nil {
 		return err
 	}
@@ -72,7 +75,25 @@ func CheckTask(ctx context.Context, tx *store.Tx, taskID string) error {
 			return err
 		}
 	}
-	return nil
+	actors, err := tx.Actors(taskID)
+	if err != nil {
+		return err
+	}
+	var stale bool
+	for _, actor := range actors {
+		if runner.ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
+			return fmt.Errorf("%w: prior actor process %d is still alive", store.ErrConflict, actor.PID)
+		}
+		stale = stale || actor.State == store.ActorRunning || actor.PID != 0
+	}
+	if !stale {
+		return nil
+	}
+	task, err := tx.Task(taskID)
+	if err != nil {
+		return err
+	}
+	return restoreTaskActors(tx, task)
 }
 
 func interrupted(run store.Run) store.Run {

@@ -1,0 +1,436 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/google/uuid"
+)
+
+type WorkerSpec struct {
+	Label       string
+	Prompt      string
+	TargetFiles []string
+}
+
+type WorkerStatus struct {
+	WorkerID     string   `json:"worker_id"`
+	Label        string   `json:"label"`
+	State        string   `json:"state"`
+	WorktreePath string   `json:"worktree_path"`
+	BaseSHA      string   `json:"base_sha"`
+	LogPath      string   `json:"log_path,omitempty"`
+	Delivery     string   `json:"delivery,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+	LastAction   string   `json:"last_action,omitempty"`
+	ChangedFiles []string `json:"changed_files,omitempty"`
+	TurnID       int64    `json:"turn_id,omitempty"`
+}
+
+type workerCall struct {
+	action    string
+	id        string
+	spec      WorkerSpec
+	message   string
+	interrupt bool
+	reply     chan workerResponse
+}
+
+type workerResponse struct {
+	status WorkerStatus
+	list   []WorkerStatus
+	err    error
+}
+
+func (c *TaskController) Spawn(ctx context.Context, spec WorkerSpec) (WorkerStatus, error) {
+	result := c.callWorker(ctx, workerCall{action: "spawn", spec: spec})
+	return result.status, result.err
+}
+
+func (c *TaskController) Send(ctx context.Context, id, message string, interrupt bool) (WorkerStatus, error) {
+	result := c.callWorker(ctx, workerCall{action: "send", id: id, message: message, interrupt: interrupt})
+	return result.status, result.err
+}
+
+func (c *TaskController) Abort(ctx context.Context, id string) (WorkerStatus, error) {
+	result := c.callWorker(ctx, workerCall{action: "abort", id: id})
+	return result.status, result.err
+}
+
+func (c *TaskController) Close(ctx context.Context, id string) (WorkerStatus, error) {
+	result := c.callWorker(ctx, workerCall{action: "close", id: id})
+	return result.status, result.err
+}
+
+func (c *TaskController) List(ctx context.Context) ([]WorkerStatus, error) {
+	result := c.callWorker(ctx, workerCall{action: "list"})
+	return result.list, result.err
+}
+
+func (c *TaskController) Status(ctx context.Context, id string) (WorkerStatus, error) {
+	result := c.callWorker(ctx, workerCall{action: "status", id: id})
+	return result.status, result.err
+}
+
+func (c *TaskController) callWorker(ctx context.Context, call workerCall) workerResponse {
+	call.reply = make(chan workerResponse, 1)
+	select {
+	case c.requests <- call:
+	case <-c.done:
+		return workerResponse{err: errors.New("task controller is closed")}
+	case <-ctx.Done():
+		return workerResponse{err: ctx.Err()}
+	}
+	select {
+	case result := <-call.reply:
+		return result
+	case <-c.done:
+		select {
+		case result := <-call.reply:
+			return result
+		default:
+			return workerResponse{err: errors.New("task controller is closed")}
+		}
+	case <-ctx.Done():
+		return workerResponse{err: ctx.Err()}
+	}
+}
+
+func answerWorker(reply chan workerResponse, result workerResponse) {
+	if reply != nil {
+		reply <- result
+	}
+}
+
+func (c *TaskController) handleWorkerCall(call workerCall) error {
+	if err := c.reloadTask(); err != nil {
+		answerWorker(call.reply, workerResponse{err: err})
+		return err
+	}
+	if c.task.State != store.Running && c.task.State != store.NeedsInput {
+		answerWorker(call.reply, workerResponse{err: errors.New("task is not accepting Worker requests")})
+		return nil
+	}
+	switch call.action {
+	case "list":
+		actors, err := c.config.Store.Actors(c.ctx, c.task.ID)
+		if err != nil {
+			answerWorker(call.reply, workerResponse{err: err})
+			return err
+		}
+		list := make([]WorkerStatus, 0)
+		for _, actor := range actors {
+			if rt := c.actors[actor.ID]; actor.Role == "worker" && rt != nil {
+				rt.actor.LastAction = actor.LastAction
+				list = append(list, rt.status(""))
+			}
+		}
+		slices.SortFunc(list, func(a, b WorkerStatus) int { return strings.Compare(a.WorkerID, b.WorkerID) })
+		answerWorker(call.reply, workerResponse{list: list})
+		return nil
+	case "spawn":
+		rt, err := c.spawnWorker(call.spec)
+		if err != nil {
+			answerWorker(call.reply, workerResponse{err: err})
+		} else {
+			answerWorker(call.reply, workerResponse{status: rt.status("")})
+		}
+		return err
+	}
+	rt := c.actors[call.id]
+	if rt == nil || rt.actor.Role != "worker" {
+		answerWorker(call.reply, workerResponse{err: fmt.Errorf("worker %q was not found in this task", call.id)})
+		return nil
+	}
+	switch call.action {
+	case "status":
+		actor, err := c.config.Store.Actor(c.ctx, c.task.ID, rt.actor.ID)
+		if err == nil {
+			rt.actor.LastAction = actor.LastAction
+		}
+		answerWorker(call.reply, workerResponse{status: rt.status(""), err: err})
+	case "send":
+		err := c.sendWorker(rt, call)
+		if err != nil {
+			answerWorker(call.reply, workerResponse{err: err})
+		}
+		return err
+	case "abort":
+		if rt.turn == nil {
+			answerWorker(call.reply, workerResponse{status: rt.status("")})
+		} else if rt.stop != nil {
+			answerWorker(call.reply, workerResponse{err: errors.New("worker turn is already stopping")})
+		} else {
+			c.stopActor(rt, actorStop{reason: "worker turn aborted", eventKind: "worker_failed", reply: call.reply})
+		}
+	case "close":
+		switch {
+		case rt.stop != nil:
+			answerWorker(call.reply, workerResponse{err: errors.New("worker turn is already stopping")})
+		case rt.turn != nil:
+			c.stopActor(rt, actorStop{reason: "worker closed", closing: true, reply: call.reply})
+		default:
+			err := c.closeActor(c.ctx, rt)
+			answerWorker(call.reply, workerResponse{status: rt.status(""), err: err})
+		}
+	default:
+		answerWorker(call.reply, workerResponse{err: errors.New("unknown worker operation")})
+	}
+	return nil
+}
+
+func (rt *controllerActor) status(delivery string) WorkerStatus {
+	a := rt.actor
+	status := WorkerStatus{
+		WorkerID: a.ID, Label: a.Label, State: a.State, WorktreePath: a.WorktreePath,
+		BaseSHA: a.BaseSHA, Delivery: delivery, Summary: a.LastSummary, LastAction: a.LastAction,
+		ChangedFiles: a.ChangedFiles,
+	}
+	if rt.latest != nil {
+		status.TurnID, status.LogPath = rt.latest.ID, rt.latest.LogPath
+	}
+	return status
+}
+
+func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) {
+	if strings.TrimSpace(spec.Prompt) == "" || strings.TrimSpace(spec.Label) == "" {
+		return nil, errors.New("worker label and assignment are required")
+	}
+	if c.config.CreateWorker == nil {
+		return nil, errors.New("worker worktree factory is unavailable")
+	}
+	if err := c.canRunWorker("", spec.TargetFiles); err != nil {
+		return nil, err
+	}
+	id := "w-" + uuid.NewString()
+	ws, err := c.config.CreateWorker(c.ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	role := c.config.Repo.Roles.Worker
+	rt := &controllerActor{actor: store.Actor{
+		ID: id, TaskID: c.task.ID, Role: "worker", Label: strings.TrimSpace(spec.Label),
+		Backend: role.Backend, Model: role.Model, SessionDir: c.workerSessionDir(id),
+		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
+	}}
+	prompt := spec.Prompt + "\n\nImplement only this assignment in the provided worktree. Run targeted checks and report the result. The daemon handles publication."
+	if len(spec.TargetFiles) > 0 {
+		prompt += "\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
+	}
+	if err := c.beginTurn(rt, "initial", prompt, true); err != nil {
+		if c.config.RemoveWorker != nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
+			defer cancel()
+			err = errors.Join(err, c.config.RemoveWorker(cleanup, rt.actor))
+		}
+		return nil, err
+	}
+	c.actors[id] = rt
+	if err := c.launchTurn(rt, prompt, nil); err != nil {
+		return nil, err
+	}
+	c.noProgress = 0
+	return rt, nil
+}
+
+func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error {
+	if rt.actor.State == store.ActorClosed || (rt.stop != nil && rt.stop.closing) {
+		return errors.New("worker is closed; use spawn to start a new worker")
+	}
+	if strings.TrimSpace(call.message) == "" {
+		return errors.New("worker message is required")
+	}
+	if rt.turn == nil {
+		if err := c.canRunWorker(rt.actor.ID, rt.actor.TargetFiles); err != nil {
+			return err
+		}
+	}
+	if err := c.enqueue(c.ctx, rt.actor.ID, c.leadID, "steer", call.interrupt, map[string]string{"message": call.message}); err != nil {
+		return err
+	}
+	rt.blocked = false
+	if rt.operation != nil || rt.stop != nil {
+		answerWorker(call.reply, workerResponse{status: rt.status("queued")})
+		return nil
+	}
+	pending, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, rt.actor.ID)
+	if err != nil {
+		return err
+	}
+	wasIdle := rt.turn == nil
+	if err := c.deliver(rt, pending, false, call.reply); err != nil {
+		return err
+	}
+	if wasIdle {
+		answerWorker(call.reply, workerResponse{status: rt.status("resumed")})
+	}
+	c.noProgress = 0
+	return nil
+}
+
+func (c *TaskController) canRunWorker(candidate string, files []string) error {
+	running := 0
+	for id, rt := range c.actors {
+		if id == candidate || rt.actor.Role != "worker" || rt.turn == nil {
+			continue
+		}
+		running++
+		if targetsOverlap(files, rt.actor.TargetFiles) {
+			return errors.New("target files overlap a running worker; choose disjoint files or handle that worker first")
+		}
+	}
+	limit := c.config.Repo.MaxWorkersPerTask
+	if limit <= 0 {
+		limit = 3
+	}
+	if running >= limit {
+		return fmt.Errorf("worker concurrency limit reached (%d/%d); let a turn finish or close or abort a worker", running, limit)
+	}
+	return nil
+}
+
+func targetsOverlap(left, right []string) bool {
+	if len(left) == 0 || len(right) == 0 {
+		return true
+	}
+	for _, a := range left {
+		for _, b := range right {
+			if runtime.GOOS == "darwin" {
+				// The same checkout may reside on a case-insensitive volume.
+				a, b = strings.ToLower(a), strings.ToLower(b)
+			}
+			if a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *TaskController) runningWorkerIDs() []string {
+	var ids []string
+	for id, rt := range c.actors {
+		if rt.actor.Role == "worker" && rt.turn != nil {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+type workerSnapshot struct {
+	WorkerID   string `json:"worker_id"`
+	Label      string `json:"label"`
+	State      string `json:"state"`
+	ElapsedMS  int64  `json:"elapsed_ms"`
+	LastAction string `json:"last_action"`
+}
+
+type workerEventPayload struct {
+	WorkerID     string           `json:"worker_id"`
+	Label        string           `json:"label"`
+	State        string           `json:"state"`
+	WorktreePath string           `json:"worktree_path"`
+	ChangedFiles []string         `json:"changed_files"`
+	Summary      string           `json:"summary"`
+	LogPath      string           `json:"log_path"`
+	TokensIn     int              `json:"tokens_in"`
+	TokensOut    int              `json:"tokens_out"`
+	DurationMS   int64            `json:"duration_ms"`
+	Workers      []workerSnapshot `json:"workers"`
+}
+
+func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor, event SessionEvent, kind, state, action string) error {
+	if rt.turn == nil {
+		return nil
+	}
+	ok := event.Err == nil && !event.Aborted
+	if c.config.WorkerChanges != nil {
+		changed, err := c.config.WorkerChanges(ctx, rt.actor, ok)
+		rt.actor.ChangedFiles = changed
+		if ok && err != nil {
+			event.Err = err
+			event.Text = err.Error()
+			ok = false
+		}
+	}
+	if !ok {
+		state = store.ActorFailed
+	}
+	if kind == "" {
+		kind = "worker_finished"
+		if !ok {
+			kind = "worker_failed"
+		}
+	}
+	if action == "" {
+		action = kind
+	}
+	if event.Text == "" && event.Err != nil {
+		event.Text = event.Err.Error()
+	}
+	turn := *rt.turn
+	payload := workerEventPayload{
+		WorkerID: rt.actor.ID, Label: rt.actor.Label, State: state, WorktreePath: rt.actor.WorktreePath,
+		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), Summary: shortActorSummary(event.Text),
+		LogPath: turn.LogPath, TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
+		DurationMS: time.Since(turn.StartedAt).Milliseconds(),
+	}
+	return c.finishTurn(ctx, rt, event, state, action, func(tx *store.Tx) error {
+		actors, err := tx.Actors(c.task.ID)
+		if err != nil {
+			return err
+		}
+		payload.Workers = make([]workerSnapshot, 0)
+		for _, actor := range actors {
+			if actor.Role != "worker" || actor.State == store.ActorClosed {
+				continue
+			}
+			elapsed := int64(0)
+			if worker := c.actors[actor.ID]; worker != nil && actor.State == store.ActorRunning && worker.turn != nil {
+				elapsed = time.Since(worker.turn.StartedAt).Milliseconds()
+			}
+			payload.Workers = append(payload.Workers, workerSnapshot{
+				WorkerID: actor.ID, Label: actor.Label, State: actor.State, ElapsedMS: elapsed, LastAction: actor.LastAction,
+			})
+		}
+		c.noProgress = 0
+		return c.enqueueTx(tx, c.leadID, rt.actor.ID, kind, false, payload)
+	})
+}
+
+func (c *TaskController) closeActor(ctx context.Context, rt *controllerActor) error {
+	if rt.actor.State == store.ActorClosed {
+		return nil
+	}
+	if err := c.releaseDriver(ctx, rt); err != nil {
+		return err
+	}
+	if c.config.RemoveWorker != nil {
+		if err := c.config.RemoveWorker(ctx, rt.actor); err != nil {
+			return errors.Join(err, c.workerFinished(ctx, rt, SessionEvent{Err: err, Aborted: true}, "worker_failed", store.ActorFailed, "cleanup_failed"))
+		}
+	}
+	drop := func(tx *store.Tx) error { return tx.DropActorMessages(c.task.ID, rt.actor.ID) }
+	if rt.turn != nil {
+		return c.finishTurn(ctx, rt, SessionEvent{Aborted: true, Text: "worker closed"}, store.ActorClosed, "closed", drop)
+	}
+	actor := rt.actor
+	actor.State, actor.ClosedAt, actor.LastAction = store.ActorClosed, time.Now(), "closed"
+	if err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.SaveActor(&actor); err != nil {
+			return err
+		}
+		return drop(tx)
+	}); err != nil {
+		return err
+	}
+	rt.actor = actor
+	return nil
+}

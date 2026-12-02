@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,5 +114,110 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	}
 	if _, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: "acme/test", Limit: 1}}); err != nil || ok {
 		t.Fatalf("reconcile unexpectedly reran without explicit action: %t %v", ok, err)
+	}
+}
+
+func TestActorStartupRestoresWorkerEvidenceAndRespectsHumanPause(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		name := "running"
+		if paused {
+			name = "needs_input"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			now := time.Now().UTC()
+			const repo = "fixture/restart"
+			if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CommitDiscovery(ctx, repo, now, []store.Task{{
+				Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, CreatedAt: now, State: store.Queued,
+			}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			limits := []store.RepoLimit{{Repo: repo, Limit: 1}}
+			task, ok, err := db.Claim(ctx, 1, limits)
+			if err != nil || !ok {
+				t.Fatalf("claim: %v, %t", err, ok)
+			}
+			child := exec.Command("sleep", "30")
+			child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := child.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+			marker, err := runner.ProcessMarker(ctx, child.Process.Pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lead := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "codex", SessionID: "lead-saved"}
+			worker := store.Actor{ID: "w-fixture", TaskID: task.ID, Role: "worker", Backend: "pi", Label: "worker",
+				SessionID: "saved-session", WorktreePath: "/fixture/work", BaseSHA: "unchanged-base",
+				PID: child.Process.Pid, ProcessStartTime: marker}
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				if err := tx.CreateActor(&lead); err != nil {
+					return err
+				}
+				if err := tx.CreateActor(&worker); err != nil {
+					return err
+				}
+				turn := store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}
+				if err := tx.StartActorTurn(&turn, nil); err != nil {
+					return err
+				}
+				worker.State = store.ActorRunning
+				if err := tx.SaveActor(&worker); err != nil {
+					return err
+				}
+				if !paused {
+					leadTurn := store.ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "initial"}
+					return tx.StartActorTurn(&leadTurn, nil)
+				}
+				task.State, task.ResumeState = store.NeedsInput, store.Running
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				return tx.NewAttention(task, "needs_input", "Which requirement?")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := Startup(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			if runner.ProcessAlive(ctx, worker.PID, marker) {
+				t.Fatal("identified orphan survived recovery")
+			}
+			got, err := db.Actor(ctx, task.ID, worker.ID)
+			if err != nil || got.State != store.ActorFailed || got.PID != 0 || got.SessionID != worker.SessionID ||
+				got.WorktreePath != worker.WorktreePath || got.BaseSHA != worker.BaseSHA {
+				t.Fatalf("worker recovery: %+v (%v)", got, err)
+			}
+			got, err = db.Actor(ctx, task.ID, lead.ID)
+			if err != nil || got.State != store.ActorIdle || got.SessionID != lead.SessionID {
+				t.Fatalf("lead recovery: %+v (%v)", got, err)
+			}
+			messages, err := db.PendingActorMessages(ctx, task.ID, lead.ID)
+			if err != nil || len(messages) != 1 || messages[0].Kind != "worker_failed" ||
+				!strings.Contains(string(messages[0].Payload), `"worker_id":"w-fixture"`) ||
+				!strings.Contains(string(messages[0].Payload), restartReason) {
+				t.Fatalf("recovery mailbox: %+v (%v)", messages, err)
+			}
+			current, err := db.Task(ctx, task.ID)
+			want := store.Queued
+			if paused {
+				want = store.NeedsInput
+			}
+			if err != nil || current.State != want {
+				t.Fatalf("task after restart: %+v (%v)", current, err)
+			}
+			if _, claimed, err := db.Claim(ctx, 1, limits); err != nil || claimed == paused {
+				t.Fatalf("claim after restart: %t (%v)", claimed, err)
+			}
+		})
 	}
 }

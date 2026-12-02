@@ -1,0 +1,576 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+const (
+	actorLaunch = "launch"
+	actorSteer  = "steer"
+	actorAbort  = "abort"
+)
+
+type actorOperation struct {
+	kind   string
+	ids    []int64
+	reply  chan workerResponse
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type actorStop struct {
+	reason      string
+	eventKind   string
+	reply       chan workerResponse
+	interrupted bool
+	closing     bool
+}
+
+type actorUpdate struct {
+	id        string
+	driver    SessionDriver
+	operation *actorOperation
+	event     *SessionEvent
+	err       error
+}
+
+func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMessage, initial bool, reply chan workerResponse) error {
+	var initialPrompt string
+	if initial {
+		initialPrompt = c.config.LeadPrompt
+	}
+	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
+	if rt.turn == nil {
+		if err := c.beginTurn(rt, trigger, prompt, false); err != nil {
+			return err
+		}
+		if initial {
+			c.seedLead = false
+		}
+		if rt.actor.ID == c.leadID && trigger != "system_nudge" {
+			c.noProgress = 0
+		}
+		return c.launchTurn(rt, prompt, ids)
+	}
+	if interrupt {
+		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", eventKind: "worker_failed", interrupted: true, reply: reply})
+		return nil
+	}
+	if rt.deferSteer {
+		answerWorker(reply, workerResponse{status: rt.status("queued")})
+		return nil
+	}
+	c.startOperation(rt, actorSteer, ids, reply, func(ctx context.Context, driver SessionDriver) error {
+		if steer, ok := driver.(interface {
+			SendRunning(context.Context, string, SendMode) error
+		}); ok {
+			return steer.SendRunning(ctx, prompt, SendSteer)
+		}
+		// A driver without a strict running-turn operation must defer the
+		// message to avoid accidentally opening a second, unrecorded turn.
+		return ErrSteerUnsupported
+	})
+	return nil
+}
+
+func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64) error {
+	var initialize bool
+	cfg := SessionConfig{
+		Role:    config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model},
+		WorkDir: rt.actor.WorktreePath, SessionID: rt.actor.SessionID, SessionDir: rt.actor.SessionDir,
+		Resume: rt.actor.SessionID != "",
+	}
+	if rt.actor.ID == c.leadID {
+		cfg.Env = c.config.LeadEnv
+	}
+	if rt.driver == nil {
+		constructor := c.config.NewDriver
+		if constructor == nil {
+			constructor = func(config.Role) (SessionDriver, error) { return NewSessionDriver(""), nil }
+		}
+		driver, err := constructor(cfg.Role)
+		if err != nil {
+			rt.blocked = true
+			return c.finishFromEvent(rt, SessionEvent{Err: err})
+		}
+		rt.driver = driver
+		eventsCtx, stop := context.WithCancel(c.ctx)
+		rt.stopEvents = stop
+		go c.readSessionEvents(eventsCtx, rt.actor.ID, driver)
+		initialize = true
+	}
+	c.startOperation(rt, actorLaunch, ids, nil, func(ctx context.Context, driver SessionDriver) error {
+		if initialize {
+			if err := driver.Start(ctx, cfg); err != nil {
+				return err
+			}
+		}
+		return driver.Send(ctx, prompt, SendSteer)
+	})
+	return nil
+}
+
+func (c *TaskController) readSessionEvents(ctx context.Context, id string, driver SessionDriver) {
+	hadExit := false
+	events := driver.Events()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-events:
+			if !ok {
+				if !hadExit {
+					c.deliverUpdate(ctx, actorUpdate{id: id, driver: driver, event: &SessionEvent{Kind: SessionExited}})
+				}
+				return
+			}
+			hadExit = hadExit || event.Kind == SessionExited
+			if !c.deliverUpdate(ctx, actorUpdate{id: id, driver: driver, event: &event}) {
+				return
+			}
+		}
+	}
+}
+
+func (c *TaskController) startOperation(rt *controllerActor, kind string, ids []int64, reply chan workerResponse, work func(context.Context, SessionDriver) error) {
+	ctx, cancel := context.WithTimeout(c.ctx, actorCommandTimeout)
+	op := &actorOperation{kind: kind, ids: ids, reply: reply, cancel: cancel, done: make(chan struct{})}
+	rt.operation = op
+	id, driver := rt.actor.ID, rt.driver
+	go func() {
+		err := work(ctx, driver)
+		cancel()
+		close(op.done)
+		c.deliverUpdate(c.ctx, actorUpdate{id: id, driver: driver, operation: op, err: err})
+	}()
+}
+
+func (c *TaskController) deliverUpdate(ctx context.Context, update actorUpdate) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.done:
+		return false
+	case c.updates <- update:
+		return true
+	}
+}
+
+func (c *TaskController) receive(update actorUpdate) error {
+	rt := c.actors[update.id]
+	if rt == nil || rt.driver != update.driver {
+		return nil
+	}
+	if update.event != nil {
+		event := *update.event
+		if event.Kind != SessionExited {
+			rt.lastActivity = time.Now()
+		}
+		if rt.operation != nil && (event.Kind == SessionTurnFinished || event.Kind == SessionExited || len(rt.events) > 0) {
+			rt.events = append(rt.events, event)
+			return nil
+		}
+		return c.sessionEvent(rt, event)
+	}
+	if rt.operation != update.operation {
+		return nil
+	}
+	return c.finishOperation(rt, update.err)
+}
+
+func (c *TaskController) finishOperation(rt *controllerActor, operationErr error) error {
+	op := rt.operation
+	rt.operation = nil
+	eventErr := c.saveDriverIdentity(c.ctx, rt)
+	switch op.kind {
+	case actorLaunch:
+		if operationErr != nil {
+			rt.blocked = true
+			// Ignore exit/terminal reports from an indeterminate launch.
+			rt.events = nil
+			eventErr = errors.Join(eventErr, c.releaseDriver(c.ctx, rt), c.finishFromEvent(rt, SessionEvent{Err: operationErr}))
+		} else {
+			eventErr = errors.Join(eventErr, c.markDelivered(rt, op.ids))
+		}
+	case actorSteer:
+		switch {
+		case operationErr == nil:
+			eventErr = errors.Join(eventErr, c.markDelivered(rt, op.ids))
+			answerWorker(op.reply, workerResponse{status: rt.status("steered"), err: eventErr})
+		case errors.Is(operationErr, ErrSteerUnsupported), errors.Is(operationErr, ErrSessionIdle):
+			rt.deferSteer = true
+			answerWorker(op.reply, workerResponse{status: rt.status("queued")})
+		default:
+			rt.deferSteer = true
+			answerWorker(op.reply, workerResponse{status: rt.status("queued"), err: operationErr})
+		}
+	case actorAbort:
+		if operationErr != nil && !errors.Is(operationErr, ErrSessionIdle) {
+			// If the control channel failed, stop the process before completing the turn.
+			eventErr = errors.Join(eventErr, c.releaseDriver(c.ctx, rt))
+			rt.events = nil
+			return errors.Join(eventErr, c.applyStop(rt, SessionEvent{Aborted: true, Err: operationErr}))
+		}
+		// The native terminal result precedes Abort's acknowledgement, but the
+		// event forwarding goroutine can still deliver them in either order.
+	}
+	queued := rt.events
+	rt.events = nil
+	for _, event := range queued {
+		eventErr = errors.Join(eventErr, c.sessionEvent(rt, event))
+	}
+	if rt.stop != nil && rt.operation == nil && op.kind != actorAbort {
+		if rt.turn == nil {
+			eventErr = errors.Join(eventErr, c.applyStop(rt, SessionEvent{}))
+		} else {
+			c.startAbort(rt)
+		}
+	}
+	return eventErr
+}
+
+func (c *TaskController) markDelivered(rt *controllerActor, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		return tx.MarkActorMessagesDelivered(c.task.ID, rt.actor.ID, ids)
+	})
+}
+
+func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) error {
+	switch event.Kind {
+	case SessionExited:
+		return errors.Join(c.releaseDriver(c.ctx, rt), c.finishExited(rt, event))
+	case SessionTurnFinished:
+		if rt.turn == nil {
+			return nil
+		}
+		if rt.stop != nil {
+			return c.applyStop(rt, event)
+		}
+		return c.finishFromEvent(rt, event)
+	}
+	if rt.turn == nil {
+		return nil
+	}
+	if event.Usage.In > rt.turn.TokensIn || event.Usage.Out > rt.turn.TokensOut {
+		rt.turn.TokensIn = max(rt.turn.TokensIn, event.Usage.In)
+		rt.turn.TokensOut = max(rt.turn.TokensOut, event.Usage.Out)
+	}
+	if event.Trace.Type != "" {
+		if err := rt.log.Trace(c.ctx, c.config.Store, event.Trace); err != nil {
+			return err
+		}
+	}
+	if event.Kind == SessionTurnStarted || event.Kind == SessionProcessStarted || event.SessionID != "" {
+		return c.saveDriverIdentity(c.ctx, rt)
+	}
+	return nil
+}
+
+func (c *TaskController) finishExited(rt *controllerActor, event SessionEvent) error {
+	if rt.turn == nil {
+		return nil
+	}
+	if event.Err == nil {
+		event.Err = errors.New("session process exited before completing its turn")
+	}
+	if rt.stop != nil {
+		return c.applyStop(rt, event)
+	}
+	return c.finishFromEvent(rt, event)
+}
+
+func (c *TaskController) saveDriverIdentity(ctx context.Context, rt *controllerActor) error {
+	if rt.driver == nil {
+		return nil
+	}
+	id := rt.driver.SessionID()
+	pid, marker := rt.driver.ProcessInfo()
+	if (id == "" || rt.actor.SessionID == id) && rt.actor.PID == pid && rt.actor.ProcessStartTime == marker {
+		return nil
+	}
+	return c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		fresh, err := tx.Actor(c.task.ID, rt.actor.ID)
+		if err != nil {
+			return err
+		}
+		if id != "" {
+			fresh.SessionID = id
+		}
+		fresh.PID, fresh.ProcessStartTime = pid, marker
+		if err := tx.SaveActor(&fresh); err != nil {
+			return err
+		}
+		if fresh.ID == c.leadID && id != "" {
+			task, err := tx.Task(c.task.ID)
+			if err != nil {
+				return err
+			}
+			if task.LeadSessionID != id {
+				task.LeadSessionID = id
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				c.task = task
+			}
+		}
+		rt.actor = fresh
+		return nil
+	})
+}
+
+func (c *TaskController) finishFromEvent(rt *controllerActor, event SessionEvent) error {
+	if rt.actor.ID == c.leadID {
+		return c.leadFinished(rt, event)
+	}
+	return c.workerFinished(c.ctx, rt, event, "", store.ActorIdle, "")
+}
+
+func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, event SessionEvent, state, action string, extra func(*store.Tx) error) error {
+	if rt.turn == nil {
+		return nil
+	}
+	started := rt.turn.StartedAt
+	turn := *rt.turn
+	turn.DurationMS = time.Since(started).Milliseconds()
+	turn.TokensIn, turn.TokensOut = max(turn.TokensIn, event.Usage.In), max(turn.TokensOut, event.Usage.Out)
+	turn.Summary, turn.Status = shortActorSummary(event.Text), store.TurnDone
+	switch {
+	case event.Aborted:
+		turn.Status = store.TurnAborted
+	case event.Err != nil:
+		turn.Status = store.TurnFailed
+	}
+	if event.Err != nil && turn.Summary == "" {
+		turn.Summary = shortActorSummary(event.Err.Error())
+	}
+	actor := rt.actor
+	actor.State, actor.LastAction, actor.LastSummary = state, action, turn.Summary
+	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.FinishActorTurn(&turn, actor); err != nil {
+			return err
+		}
+		if extra != nil {
+			return extra(tx)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	logErr := rt.log.Finish(turn, actor.SessionID, actor.ChangedFiles)
+	rt.turn, rt.latest, rt.log = nil, &turn, nil
+	rt.actor, rt.deferSteer, rt.idleSince = actor, false, time.Now()
+	c.markMailDirty()
+	return logErr
+}
+
+func (c *TaskController) stopActor(rt *controllerActor, stop actorStop) {
+	rt.stop = &stop
+	if rt.operation == nil {
+		c.startAbort(rt)
+	}
+}
+
+func (c *TaskController) startAbort(rt *controllerActor) {
+	if rt.driver == nil {
+		return
+	}
+	c.startOperation(rt, actorAbort, nil, nil, func(ctx context.Context, driver SessionDriver) error {
+		return driver.Abort(ctx)
+	})
+}
+
+func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) error {
+	stop := rt.stop
+	rt.stop = nil
+	if stop == nil {
+		return nil
+	}
+	event.Aborted = true
+	event.Text = stop.reason
+	var err error
+	var delivery string
+	switch {
+	case stop.closing:
+		err = c.closeActor(c.ctx, rt)
+	case rt.turn != nil:
+		action := "worker_aborted"
+		if stop.eventKind == "worker_stalled" {
+			action = stop.eventKind
+		}
+		rt.blocked = !stop.interrupted
+		err = c.workerFinished(c.ctx, rt, event, stop.eventKind, store.ActorFailed, action)
+	}
+	if err == nil && stop.interrupted {
+		messages, readErr := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, rt.actor.ID)
+		err = readErr
+		if err == nil && len(messages) > 0 {
+			err = c.deliver(rt, messages, false, nil)
+		}
+		delivery = "interrupted"
+	}
+	answerWorker(stop.reply, workerResponse{status: rt.status(delivery), err: err})
+	if errors.Is(err, store.ErrConflict) && c.task.State == store.Cancelled {
+		return nil
+	}
+	return err
+}
+
+func (c *TaskController) releaseDriver(ctx context.Context, rt *controllerActor) error {
+	if rt.driver == nil {
+		return nil
+	}
+	if rt.operation != nil {
+		rt.operation.cancel()
+		select {
+		case <-rt.operation.done:
+		case <-ctx.Done():
+		}
+		rt.operation = nil
+	}
+	rt.stopEvents()
+	driver := rt.driver
+	rt.driver, rt.stopEvents = nil, nil
+	closeErr := driver.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	if rt.actor.PID == 0 && rt.actor.ProcessStartTime == "" {
+		return nil
+	}
+	rt.actor.PID, rt.actor.ProcessStartTime = 0, ""
+	return c.saveActor(ctx, rt)
+}
+
+func (c *TaskController) saveActor(ctx context.Context, rt *controllerActor) error {
+	return c.config.Store.Change(ctx, func(tx *store.Tx) error { return tx.SaveActor(&rt.actor) })
+}
+
+func (c *TaskController) suspend(ctx context.Context, reconcile bool) error {
+	var errs error
+	for _, rt := range c.actors {
+		errs = errors.Join(errs, c.releaseDriver(ctx, rt))
+		if reconcile && rt.turn != nil {
+			if rt.actor.ID == c.leadID {
+				errs = errors.Join(errs, c.finishTurn(ctx, rt, SessionEvent{Aborted: true, Text: "Lead orchestration paused"}, store.ActorFailed, "lead_failed", nil))
+			} else {
+				errs = errors.Join(errs, c.workerFinished(ctx, rt, SessionEvent{Aborted: true, Text: "Worker paused for reconcile"}, "worker_failed", store.ActorFailed, "aborted"))
+			}
+		}
+		errs = errors.Join(errs, rt.log.Close())
+	}
+	return errs
+}
+
+func (c *TaskController) finishResources(ctx context.Context, closeLead bool) error {
+	var errs error
+	for _, rt := range c.actors {
+		if rt.actor.ID != c.leadID {
+			errs = errors.Join(errs, c.closeActor(ctx, rt))
+		}
+	}
+	if rt := c.actors[c.leadID]; rt != nil {
+		errs = errors.Join(errs, c.releaseDriver(ctx, rt))
+		state := store.ActorIdle
+		if closeLead {
+			state = store.ActorClosed
+		}
+		var drop func(*store.Tx) error
+		if closeLead {
+			drop = func(tx *store.Tx) error { return tx.DropActorMessages(c.task.ID, rt.actor.ID) }
+		}
+		if rt.turn != nil {
+			errs = errors.Join(errs, c.finishTurn(ctx, rt, SessionEvent{Aborted: true, Text: "Task run ended"}, state, leadWaiting, drop))
+		} else if closeLead {
+			errs = errors.Join(errs, c.config.Store.Change(ctx, func(tx *store.Tx) error {
+				rt.actor.State, rt.actor.ClosedAt = state, time.Now()
+				if err := tx.SaveActor(&rt.actor); err != nil {
+					return err
+				}
+				return drop(tx)
+			}))
+		}
+	}
+	return errs
+}
+
+func (rt *controllerActor) canReclaim() bool {
+	capability, ok := rt.driver.(interface{ CanReclaim() bool })
+	return rt.driver != nil && rt.actor.SessionID != "" && (!ok || capability.CanReclaim())
+}
+
+func (c *TaskController) nextDeadline() time.Time {
+	var at time.Time
+	add := func(when time.Time) {
+		if at.IsZero() || when.Before(at) {
+			at = when
+		}
+	}
+	for _, rt := range c.actors {
+		if rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil {
+			add(rt.turn.StartedAt.Add(c.workerTurnTimeout()))
+			add(rt.lastActivity.Add(c.workerIdleTimeout()))
+		}
+		if rt.turn == nil && rt.operation == nil && rt.canReclaim() {
+			add(rt.idleSince.Add(c.reclaimAfter()))
+		}
+	}
+	return at
+}
+
+func (c *TaskController) onDeadline(now time.Time) error {
+	for _, rt := range c.actors {
+		switch {
+		case rt.turn == nil && rt.operation == nil && rt.canReclaim() && !now.Before(rt.idleSince.Add(c.reclaimAfter())):
+			if err := c.releaseDriver(c.ctx, rt); err != nil {
+				return err
+			}
+		case rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil:
+			var reason string
+			if !now.Before(rt.turn.StartedAt.Add(c.workerTurnTimeout())) {
+				reason = fmt.Sprintf("worker turn exceeded %s", c.workerTurnTimeout())
+			} else if !now.Before(rt.lastActivity.Add(c.workerIdleTimeout())) {
+				reason = fmt.Sprintf("worker emitted no activity for %s", c.workerIdleTimeout())
+			}
+			if reason != "" {
+				c.stopActor(rt, actorStop{reason: reason, eventKind: "worker_stalled"})
+			}
+		}
+	}
+	return nil
+}
+
+func (c *TaskController) reclaimAfter() time.Duration {
+	if c.idleReclaimLimit > 0 {
+		return c.idleReclaimLimit
+	}
+	return actorIdleReclaim
+}
+
+func (c *TaskController) workerTurnTimeout() time.Duration {
+	minutes := c.config.Repo.WorkerTurnTimeoutMinutes
+	if minutes <= 0 {
+		minutes = 20
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+func (c *TaskController) workerIdleTimeout() time.Duration {
+	if c.workerIdleLimit > 0 {
+		return c.workerIdleLimit
+	}
+	minutes := c.config.Repo.WorkerIdleTimeoutMinutes
+	if minutes <= 0 {
+		minutes = 10
+	}
+	return time.Duration(minutes) * time.Minute
+}

@@ -30,6 +30,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
 		return e.afterReview(ctx, task, repo)
 	}
+	if err := e.setupWorktree(ctx, task, repo, ws); err != nil || task.State != store.Reviewing {
+		return err
+	}
 	// The reviewer protocol requires live green gates at the frozen baseline.
 	// Wait for CI here so its pending status does not trigger Lead rework.
 	pr, err = e.waitForChecks(ctx, task, repo, pr, head, pr.BaseSHA)
@@ -70,7 +73,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	err = e.runAgent(ctx, task, record, AgentRequest{
 		Role: repo.Roles.Reviewer, WorkDir: ws.Dir, ReadOnly: true,
 		Prompt: reviewerPrompt(skill, issue, pr, execution, *task, diff),
-	}, nil, func(result Result, run *store.Run) error {
+	}, func(result Result, run *store.Run) error {
 		parsed, err := review.Parse(result.Text)
 		if err != nil {
 			return err
