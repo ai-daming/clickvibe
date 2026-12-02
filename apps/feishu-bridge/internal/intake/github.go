@@ -21,8 +21,9 @@ type IssueRef struct {
 	Number int    `json:"number"`
 	Title  string `json:"title"`
 	URL    string `json:"url"`
-	// State is "open" or "closed" when known; empty means unknown. It is
-	// optional so existing callers and stored JSON keep working.
+	// State reflects gh's raw wire casing ("OPEN"/"CLOSED", compared
+	// case-insensitively); empty means unknown. It is optional so existing
+	// callers and stored JSON keep working.
 	State string `json:"state,omitempty"`
 	// Body is the raw multi-line issue text when known; empty means unknown.
 	// It is optional so existing callers and stored JSON keep working.
@@ -302,7 +303,7 @@ func parseIssueList(repo string, data []byte) ([]IssueRef, error) {
 		if _, err := validateIssueURL(repo, r.URL, r.Number); err != nil {
 			return nil, fmt.Errorf("gh issue list: invalid issue entry")
 		}
-		if r.State != "" && r.State != "open" {
+		if r.State != "" && !strings.EqualFold(r.State, "open") {
 			return nil, fmt.Errorf("gh issue list: non-open issue entry")
 		}
 	}
@@ -345,7 +346,7 @@ func (g *GH) GetIssue(ctx context.Context, cfgDir, repo string, number int) (Iss
 	if _, err := validateIssueURL(repo, ref.URL, number); err != nil {
 		return IssueRef{}, err
 	}
-	if ref.State != "" && ref.State != "open" {
+	if ref.State != "" && !strings.EqualFold(ref.State, "open") {
 		return IssueRef{}, fmt.Errorf("issue #%d is not open", number)
 	}
 	return ref, nil

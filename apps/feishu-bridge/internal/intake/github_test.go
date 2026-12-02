@@ -107,11 +107,17 @@ func TestParseIssueList(t *testing.T) {
 		`[{"number":2,"title":"t","url":"https://github.com/o/r/pull/2"}]`,
 		`[{"number":2,"title":"t","url":"https://github.com/o/r/issues/3"}]`,
 		`[{"number":2,"title":"t","url":"https://github.com/o/r/issues/2","state":"closed"}]`,
+		`[{"number":4,"title":"t","url":"https://github.com/o/r/issues/4","state":"CLOSED"}]`,
 	}
 	for _, s := range bad {
 		if _, err := parseIssueList("o/r", []byte(s)); err == nil {
 			t.Errorf("parseIssueList(%q) = nil error, want error", s)
 		}
+	}
+	// Real gh emits uppercase "OPEN"; it must be accepted.
+	openUpper := `[ {"number":3,"title":"t","url":"https://github.com/o/r/issues/3","state":"OPEN"} ]`
+	if _, err := parseIssueList("o/r", []byte(openUpper)); err != nil {
+		t.Errorf("parseIssueList OPEN case: %v", err)
 	}
 }
 
@@ -150,7 +156,8 @@ func TestGHListOpenIssuesFake(t *testing.T) {
 `+fakeCommon+`
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   # Real "gh issue list --json" prints one JSON ARRAY, not standalone objects.
-  printf '%s\n' '[{"number":1,"title":"a","url":"https://github.com/o/r/issues/1","state":"open","body":"first issue body"},{"number":2,"title":"b","url":"https://github.com/o/r/issues/2","state":"open","body":""}]'
+  # Real gh emits state in uppercase ("OPEN"), which must be accepted.
+  printf '%s\n' '[{"number":1,"title":"a","url":"https://github.com/o/r/issues/1","state":"OPEN","body":"first issue body"},{"number":2,"title":"b","url":"https://github.com/o/r/issues/2","state":"OPEN","body":""}]'
   exit 0
 fi
 echo "unexpected args secret=TOPSECRET" >&2
@@ -193,7 +200,9 @@ exit 1
 	}
 	cases := []struct{ state, wantErr string }{
 		{"open", ""},
+		{"OPEN", ""}, // real gh wire format
 		{"closed", "not open"},
+		{"CLOSED", "not open"},
 		{"", ""},
 	}
 	for _, c := range cases {
