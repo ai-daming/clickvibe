@@ -139,16 +139,10 @@ func buildPRBody(task *store.Task) string {
 }
 
 func safeAttentionReport(report string) string {
-	report = strings.Map(func(r rune) rune {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, strings.TrimSpace(report))
-	const limit = 2000
-	runes := []rune(report)
-	if len(runes) > limit {
-		return string(runes[:limit])
-	}
-	return report
 }

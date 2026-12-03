@@ -364,6 +364,36 @@ func TestInvalidBackendRejected(t *testing.T) {
 	}
 }
 
+func TestRoleSandboxInheritOverrideAndRejectInvalid(t *testing.T) {
+	doc := `{
+      "node_id":"n","state_dir":"/state","skills_dir":"/s",
+      "defaults":{"roles":{"lead":{"sandbox":"danger-full-access"},"reviewer":{"sandbox":"danger-full-access"}}},
+      "repos":[{"repo":"a/b","roles":{"reviewer":{"sandbox":"read-only"}}}]
+    }`
+	cfg, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	r, _ := cfg.FindRepo("a/b")
+	if r.Roles.Lead.Sandbox != SandboxDangerFullAccess {
+		t.Fatalf("lead sandbox = %q, want %q", r.Roles.Lead.Sandbox, SandboxDangerFullAccess)
+	}
+	if r.Roles.Reviewer.Sandbox != SandboxReadOnly {
+		t.Fatalf("reviewer sandbox = %q, want %q", r.Roles.Reviewer.Sandbox, SandboxReadOnly)
+	}
+	if r.Roles.Worker.Sandbox != "" {
+		t.Fatalf("worker sandbox = %q, want empty", r.Roles.Worker.Sandbox)
+	}
+
+	invalid := `{
+      "node_id":"n","state_dir":"/state","skills_dir":"/s",
+      "repos":[{"repo":"a/b","roles":{"lead":{"sandbox":"unrestricted"}}}]
+    }`
+	if _, err := Parse([]byte(invalid)); err == nil {
+		t.Fatal("invalid sandbox accepted")
+	}
+}
+
 func TestWithOverrideSparseOverlay(t *testing.T) {
 	doc := `{
       "node_id":"n","state_dir":"/state","skills_dir":"/s",

@@ -187,10 +187,10 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	switch attention.Kind {
 	case kindNeedsInput:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "任务想跟你确认几个问题：\n" + truncateRunes(attention.PromptText, promptMax)
+		body = "任务想跟你确认几个问题：\n" + strings.TrimSpace(attention.PromptText)
 		link = issueURL(detail.Task)
 	case kindReadyToMerge:
-		body = "✅ 任务已完成，等待合并审批。\n改动摘要：" + oneLine(detail.ReviewReport, reportMax) +
+		body = "✅ 任务已完成，等待合并审批。\n改动摘要：\n" + strings.TrimSpace(detail.ReviewReport) +
 			"\n回复「批准」即可合并；直接回复修改意见会打回返工。"
 		link = detail.PRURL
 		if link == "" {
@@ -198,7 +198,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对：" + truncateRunes(detail.ReconcileReason, promptMax)
+		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
 		if strings.HasPrefix(detail.PendingEffect, "merge:") {
 			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
 		} else {

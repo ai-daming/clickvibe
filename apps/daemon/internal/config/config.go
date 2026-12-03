@@ -45,12 +45,23 @@ var validMergePolicies = map[string]bool{
 const (
 	DefaultListen   = "127.0.0.1:7857"
 	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
+
+	SandboxWorkspaceWrite   = "workspace-write"
+	SandboxDangerFullAccess = "danger-full-access"
+	SandboxReadOnly         = "read-only"
 )
+
+var validSandboxes = map[string]bool{
+	SandboxWorkspaceWrite:   true,
+	SandboxDangerFullAccess: true,
+	SandboxReadOnly:         true,
+}
 
 // Role selects a backend/model pair for one agent role.
 type Role struct {
 	Backend string `json:"backend"`
 	Model   string `json:"model"`
+	Sandbox string `json:"sandbox,omitempty"`
 }
 
 // Roles assigns backends to the three agent roles.
@@ -327,6 +338,9 @@ func applyRoleOverlay(dst *Role, ov Role) {
 	if strings.TrimSpace(ov.Model) != "" {
 		dst.Model = strings.TrimSpace(ov.Model)
 	}
+	if strings.TrimSpace(ov.Sandbox) != "" {
+		dst.Sandbox = strings.TrimSpace(ov.Sandbox)
+	}
 }
 
 // validRepoComponent checks the GitHub "owner" component: alphanumeric with
@@ -421,6 +435,9 @@ func validateRepo(r Repo) error {
 	} {
 		if !validBackends[entry.role.Backend] {
 			return fmt.Errorf("roles.%s.backend %q must be one of pi/codex/claude/acp", entry.name, entry.role.Backend)
+		}
+		if entry.role.Sandbox != "" && !validSandboxes[entry.role.Sandbox] {
+			return fmt.Errorf("roles.%s.sandbox %q must be one of workspace-write/danger-full-access/read-only", entry.name, entry.role.Sandbox)
 		}
 	}
 	return nil

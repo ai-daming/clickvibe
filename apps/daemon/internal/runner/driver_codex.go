@@ -8,15 +8,27 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
 type codexProtocol struct {
 	lastTotal Usage
 }
 
+func codexSandbox(cfg SessionConfig) string {
+	if cfg.ReadOnly {
+		return config.SandboxReadOnly
+	}
+	if s := strings.TrimSpace(cfg.Role.Sandbox); s != "" {
+		return s
+	}
+	return config.SandboxWorkspaceWrite
+}
+
 func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
 	args := []string{"app-server", "--listen", "stdio://"}
-	if cfg.ReadOnly {
+	if codexSandbox(cfg) != config.SandboxWorkspaceWrite {
 		return args, nil
 	}
 	roots, err := (Worktrees{Proxy: cli.Proxy}).codexWorktreeWritableRoots(ctx, cfg.WorkDir)
@@ -144,11 +156,12 @@ func (*codexProtocol) init(ctx context.Context, d *stdioDriver) error {
 	if err := d.write(ctx, rpcRequest("codex", 0, "initialized", nil)); err != nil {
 		return err
 	}
-	params := map[string]any{"cwd": d.config.WorkDir, "approvalPolicy": "never", "sandbox": "workspace-write"}
-	method := "thread/start"
-	if d.config.ReadOnly {
-		params["sandbox"] = "read-only"
+	params := map[string]any{
+		"cwd":            d.config.WorkDir,
+		"approvalPolicy": "never",
+		"sandbox":        codexSandbox(d.config),
 	}
+	method := "thread/start"
 	if model := sessionModel(d.config); model != "" {
 		params["model"] = model
 	}

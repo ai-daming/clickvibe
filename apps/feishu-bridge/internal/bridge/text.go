@@ -83,10 +83,6 @@ const (
 	// mentionReserve is the rune budget kept free per mention so the sender
 	// loop can insert <at> tags without overflowing the limit.
 	mentionReserve = 32
-	// promptMax keeps daemon prompt text bounded inside notifications.
-	promptMax = 800
-	// reportMax bounds ready_to_merge change summaries.
-	reportMax = 500
 )
 
 // composeOutbound builds an outbox payload: it appends the GitHub link as a

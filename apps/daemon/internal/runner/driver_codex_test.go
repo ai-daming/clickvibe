@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
 func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
@@ -69,6 +71,57 @@ func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, test.writable) {
 				t.Fatalf("writable roots %v, want %v", got, test.writable)
+			}
+		})
+	}
+}
+
+func TestCodexSandboxConfig(t *testing.T) {
+	ctx := context.Background()
+	w := newWorktrees(t, newOriginRepo(t))
+	lead := mustPrepare(t, w, 128)
+
+	for _, tc := range []struct {
+		name              string
+		cfg               SessionConfig
+		wantSandbox       string
+		wantWritableRoots bool
+	}{
+		{
+			name:              "default workspace-write",
+			cfg:               SessionConfig{WorkDir: lead.Dir},
+			wantSandbox:       config.SandboxWorkspaceWrite,
+			wantWritableRoots: true,
+		},
+		{
+			name:              "danger-full-access skips writable roots",
+			cfg:               SessionConfig{WorkDir: lead.Dir, Role: config.Role{Sandbox: config.SandboxDangerFullAccess}},
+			wantSandbox:       config.SandboxDangerFullAccess,
+			wantWritableRoots: false,
+		},
+		{
+			name:              "read-only request overrides role sandbox",
+			cfg:               SessionConfig{WorkDir: lead.Dir, ReadOnly: true, Role: config.Role{Sandbox: config.SandboxDangerFullAccess}},
+			wantSandbox:       config.SandboxReadOnly,
+			wantWritableRoots: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := codexSandbox(tc.cfg); got != tc.wantSandbox {
+				t.Fatalf("codexSandbox = %q, want %q", got, tc.wantSandbox)
+			}
+			args, err := (CLI{}).codexArgs(ctx, tc.cfg)
+			if err != nil {
+				t.Fatalf("codexArgs: %v", err)
+			}
+			hasRoots := false
+			for _, arg := range args {
+				if strings.HasPrefix(arg, "sandbox_workspace_write.writable_roots=") {
+					hasRoots = true
+				}
+			}
+			if hasRoots != tc.wantWritableRoots {
+				t.Fatalf("has writable_roots = %v, want %v (args=%v)", hasRoots, tc.wantWritableRoots, args)
 			}
 		})
 	}

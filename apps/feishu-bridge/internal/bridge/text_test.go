@@ -1,10 +1,12 @@
 package bridge
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -71,5 +73,42 @@ func TestActionKeyStability(t *testing.T) {
 	}
 	if strings.TrimSpace(a) == "" {
 		t.Fatalf("key empty")
+	}
+}
+
+func TestAttentionOutboxDoesNotClipAtOldPromptMax(t *testing.T) {
+	svc := &Service{}
+	binding := &store.Binding{
+		Bot:             testBot,
+		ChatID:          "oc_chat",
+		ThreadID:        "omt_thread",
+		RootMessageID:   "om_root",
+		RequesterOpenID: testRequester,
+	}
+	tail := "TAIL_MARKER_NEED_HUMAN_ACTION"
+	longPrompt := strings.Repeat("详细审查证据说明。", 120) + "\n" + tail // > 1000 runes, previously clipped at 800
+
+	detail := daemonclient.TaskDetail{
+		Task: daemonclient.Task{
+			IssueKey:        "1b-coach/mr-1b#39",
+			Repo:            "1b-coach/mr-1b",
+			IssueNumber:     39,
+			ReconcileReason: longPrompt,
+			ReviewReport:    longPrompt,
+		},
+	}
+	for _, kind := range []string{kindNeedsInput, kindReadyToMerge, kindReconcile} {
+		outbox := svc.attentionOutbox(binding, detail, daemonclient.Attention{
+			ID:         1,
+			Kind:       kind,
+			PromptText: longPrompt,
+		})
+		var payload store.OutboundPayload
+		if err := json.Unmarshal(outbox.Payload, &payload); err != nil {
+			t.Fatalf("%s: unmarshal payload: %v", kind, err)
+		}
+		if !strings.Contains(payload.Text, tail) {
+			t.Fatalf("%s: prompt tail was truncated: %q", kind, payload.Text)
+		}
 	}
 }
