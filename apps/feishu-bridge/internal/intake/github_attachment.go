@@ -205,31 +205,58 @@ func (g *GH) apiFailure(ctx context.Context, op string, upload bool, stdout, std
 	return ghProcessError(op, stderr, runErr)
 }
 
+// attachmentOK is the small result of a clean 2xx attachment API call. It
+// carries the typed response body together with the captured stderr, so the
+// stderr stays available until the caller's JSON decode and field/URL
+// validation are complete: validation errors can then cite the retained gh
+// evidence even though the process itself exited successfully. stderr is
+// only ever rendered through validationErr (redacted, single-line, bounded)
+// and only on failure; a successful validation never surfaces it, and the
+// raw success body is never inlined into any error.
+type attachmentOK struct {
+	body   string
+	stderr string
+}
+
+// validationErr renders the failure of a 2xx attachment response whose body
+// failed JSON decoding or field/URL validation. The specific local
+// validator reason is always preserved verbatim — even when gh captured no
+// stderr — and when gh did capture stderr its redacted, single-line,
+// bounded diagnostic is appended as evidence. The raw success body and any
+// invalid returned URL are never exposed.
+func validationErr(op, reason, stderr string) error {
+	if detail := ghDiagnostic(stderr); detail != "" {
+		return fmt.Errorf("gh %s: %s: %s", op, reason, detail)
+	}
+	return fmt.Errorf("gh %s: %s", op, reason)
+}
+
 // attachmentAPI runs exactly one `gh api --include` call for the attachment
 // flow under the strict attachment environment, and returns the response
-// body of a clean, complete, typed 2xx response. upload scopes refusal
+// body of a clean, complete, typed 2xx response (with the captured stderr
+// kept available for validation evidence). upload scopes refusal
 // classification: only the POST maps definitive HTTP refusals to
 // ErrAttachmentRejected; repository lookups are plain read failures.
-func (g *GH) attachmentAPI(ctx context.Context, cfgDir, op string, upload bool, args ...string) (string, error) {
+func (g *GH) attachmentAPI(ctx context.Context, cfgDir, op string, upload bool, args ...string) (attachmentOK, error) {
 	if err := validRouteConfigDir(cfgDir); err != nil {
-		return "", err
+		return attachmentOK{}, err
 	}
 	stdout, stderr, runErr := g.runCapture(ctx, g.attachmentEnv(cfgDir), nil, args...)
 	if runErr != nil {
-		return "", g.apiFailure(ctx, op, upload, stdout, stderr, runErr)
+		return attachmentOK{}, g.apiFailure(ctx, op, upload, stdout, stderr, runErr)
 	}
 	status, body, ok := attachmentResponse(stdout)
 	if ok && status >= 200 && status <= 299 {
-		return body, nil
+		return attachmentOK{body: body, stderr: stderr}, nil
 	}
 	if !ok {
 		detail := ghBodyDiagnostic(stderr, body)
 		if detail == "" {
 			detail = "no diagnostic on stderr and no typed status line"
 		}
-		return "", fmt.Errorf("gh %s failed without a typed HTTP status: %s", op, detail)
+		return attachmentOK{}, fmt.Errorf("gh %s failed without a typed HTTP status: %s", op, detail)
 	}
-	return "", typedStatusErr(op, status, upload, ghBodyDiagnostic(stderr, body))
+	return attachmentOK{}, typedStatusErr(op, status, upload, ghBodyDiagnostic(stderr, body))
 }
 
 // RepositoryID resolves the numeric database id for owner/name with a
@@ -242,7 +269,7 @@ func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, erro
 	if err := validRepo(repo); err != nil {
 		return 0, err
 	}
-	body, err := g.attachmentAPI(ctx, cfgDir, "repository id lookup", false,
+	res, err := g.attachmentAPI(ctx, cfgDir, "repository id lookup", false,
 		"api", "--hostname", apiHostname, "--include", "--method", "GET", "repos/"+repo)
 	if err != nil {
 		return 0, err
@@ -250,8 +277,8 @@ func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, erro
 	var payload struct {
 		ID int64 `json:"id"`
 	}
-	if jsonErr := json.Unmarshal([]byte(body), &payload); jsonErr != nil || payload.ID <= 0 {
-		return 0, errors.New("gh repository id lookup: invalid response (missing positive numeric id)")
+	if jsonErr := json.Unmarshal([]byte(res.body), &payload); jsonErr != nil || payload.ID <= 0 {
+		return 0, validationErr("repository id lookup", "invalid response (missing positive numeric id)", res.stderr)
 	}
 	return payload.ID, nil
 }
@@ -266,7 +293,10 @@ func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, erro
 // the query string; gh passes the named file as the request body with its
 // exact Content-Length (native binary bytes, never JSON). The response
 // {"url":"https://github.com/user-attachments/assets/<uuid>"} is accepted
-// only after validateAttachmentURL. The write is never retried.
+// only after validateAttachmentURL; a decode or trust-boundary failure
+// keeps the specific local reason and cites the retained redacted gh
+// stderr (see validationErr) without exposing the raw body or the invalid
+// URL. The write is never retried.
 func (g *GH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID int64, name, contentType, localPath string) (string, error) {
 	if err := validRouteConfigDir(cfgDir); err != nil {
 		return "", err
@@ -288,7 +318,7 @@ func (g *GH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID i
 	q.Set("content_type", contentType)
 	q.Set("repository_id", strconv.FormatInt(repositoryID, 10))
 	endpoint := uploadsEndpoint + "?" + q.Encode()
-	body, err := g.attachmentAPI(ctx, cfgDir, "attachment upload", true,
+	res, err := g.attachmentAPI(ctx, cfgDir, "attachment upload", true,
 		"api", "--hostname", apiHostname, "--include", "--method", "POST",
 		"--input", localPath,
 		"--header", "Content-Type: "+uploadsContentType,
@@ -299,11 +329,11 @@ func (g *GH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID i
 	var payload struct {
 		URL string `json:"url"`
 	}
-	if jsonErr := json.Unmarshal([]byte(body), &payload); jsonErr != nil {
-		return "", errors.New("gh attachment upload: invalid response (missing url)")
+	if jsonErr := json.Unmarshal([]byte(res.body), &payload); jsonErr != nil {
+		return "", validationErr("attachment upload", "invalid response (missing url)", res.stderr)
 	}
 	if err := validateAttachmentURL(payload.URL); err != nil {
-		return "", fmt.Errorf("gh attachment upload: refusing untrusted returned url: %w", err)
+		return "", validationErr("attachment upload", "refusing untrusted returned url: "+err.Error(), res.stderr)
 	}
 	return payload.URL, nil
 }

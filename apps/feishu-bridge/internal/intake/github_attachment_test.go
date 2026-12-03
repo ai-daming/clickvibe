@@ -909,3 +909,293 @@ exit 1
 		t.Fatalf("failed upload must not be retried:\n%s", logged)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// F6: 2xx validation evidence. A successful process with a typed 2xx reply
+// whose body fails JSON decoding or field/URL validation keeps the captured
+// stderr available until validation completes and cites its redacted,
+// single-line, bounded diagnostic; the specific local validator reason is
+// preserved even when stderr is empty. Validation failures are never
+// reclassified as definitive HTTP refusals, never retried, and never expose
+// the raw success body or the invalid returned URL.
+// ---------------------------------------------------------------------------
+
+// attStderrEvidence is stderr attached to an otherwise-successful process;
+// its token and url must be redacted, its prose must survive.
+const attStderrEvidence = "echo 'gh: retained cause url=https://uploads.evil.test/x token=ghp_synthetic_secret_value' >&2"
+
+// attGetValidationScript answers a typed 2xx GET with the given body and
+// optional extra stderr line, exiting successfully.
+func attGetValidationScript(body, stderr string) string {
+	return `#!/bin/sh
+` + attachmentFakeProbe + attResp + `
+req_repo_get
+resp "HTTP/2.0 200 OK" '` + body + `'
+` + stderr + `
+exit 0
+`
+}
+
+// attPostValidationScript answers a typed 2xx POST with the given body and
+// optional extra stderr line, exiting successfully.
+func attPostValidationScript(body, stderr string) string {
+	return `#!/bin/sh
+` + attachmentFakeProbe + attResp + `
+req_upload
+resp "HTTP/2.0 201 Created" '` + body + `'
+` + stderr + `
+exit 0
+`
+}
+
+// POST 2xx replies with an invalid payload keep the local validator reason
+// and cite the retained redacted stderr, without reclassification, retry,
+// raw-body or invalid-URL exposure.
+func TestGHUploadValidationRetainsRedactedEvidence(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		body       string
+		wantReason string
+	}{
+		{name: "truncated json", body: `{"url":`, wantReason: "invalid response (missing url)"},
+		{name: "empty body", body: ``, wantReason: "invalid response (missing url)"},
+		{name: "json without url", body: `{"id":7}`, wantReason: "refusing untrusted returned url"},
+		{name: "invalid url", body: `{"url":"https://evil.example/att"}`, wantReason: "refusing untrusted returned url"},
+		{name: "empty url", body: `{"url":""}`, wantReason: "refusing untrusted returned url"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := writeFakeGH(t, attPostValidationScript(c.body, attStderrEvidence))
+			log := filepath.Join(dir, "args.log")
+			t.Setenv("GHIT_LOG", log)
+			src := filepath.Join(dir, "a.bin")
+			if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			g := &GH{Bin: filepath.Join(dir, "gh")}
+			_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+			if err == nil || errors.Is(err, ErrAttachmentRejected) {
+				t.Fatalf("2xx validation failure err=%v, want non-refusal error", err)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, c.wantReason) || !strings.Contains(msg, "retained cause") {
+				t.Fatalf("missing local reason %q or retained stderr evidence: %s", c.wantReason, msg)
+			}
+			for _, leak := range []string{"ghp_synthetic_secret_value", "evil.test", "https://", "\n"} {
+				if strings.Contains(msg, leak) {
+					t.Fatalf("leaked or multi-line %q: %s", leak, msg)
+				}
+			}
+			if c.name == "invalid url" && strings.Contains(msg, "/att") {
+				t.Fatalf("invalid returned url exposed: %s", msg)
+			}
+			logged, _ := os.ReadFile(log)
+			if strings.Count(string(logged), "CALL ") != 1 {
+				t.Fatalf("validation failure must not retry the write:\n%s", logged)
+			}
+		})
+	}
+}
+
+// GET 2xx replies with an invalid repository-id payload keep the local
+// validator reason and cite the retained redacted stderr; a read failure is
+// never a refusal and never retried.
+func TestGHRepositoryIDValidationRetainsRedactedEvidence(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+	}{
+		{name: "truncated json", body: `{"id":`},
+		{name: "empty body", body: ``},
+		{name: "zero id", body: `{"id":0}`},
+		{name: "negative id", body: `{"id":-3}`},
+		{name: "string id", body: `{"id":"12"}`},
+		{name: "missing id", body: `{"full_name":"o/r"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := writeFakeGH(t, attGetValidationScript(c.body, attStderrEvidence))
+			log := filepath.Join(dir, "args.log")
+			t.Setenv("GHIT_LOG", log)
+			g := &GH{Bin: filepath.Join(dir, "gh")}
+			_, err := g.RepositoryID(context.Background(), dir, "o/r")
+			if err == nil || errors.Is(err, ErrAttachmentRejected) {
+				t.Fatalf("2xx validation failure err=%v, want non-refusal read error", err)
+			}
+			msg := err.Error()
+			const wantReason = "invalid response (missing positive numeric id)"
+			if !strings.Contains(msg, wantReason) || !strings.Contains(msg, "retained cause") {
+				t.Fatalf("missing local reason %q or retained stderr evidence: %s", wantReason, msg)
+			}
+			for _, leak := range []string{"ghp_synthetic_secret_value", "evil.test", "https://", "\n"} {
+				if strings.Contains(msg, leak) {
+					t.Fatalf("leaked or multi-line %q: %s", leak, msg)
+				}
+			}
+			logged, _ := os.ReadFile(log)
+			if strings.Count(string(logged), "CALL ") != 1 {
+				t.Fatalf("read failure must not be retried:\n%s", logged)
+			}
+		})
+	}
+}
+
+// With EMPTY stderr the specific local validator reason still stands alone:
+// the whole error is exactly the local reason (no evidence suffix, no raw
+// body) for both the repository-id GET and the upload POST.
+func TestGHValidationKeepsLocalReasonWithoutStderr(t *testing.T) {
+	for _, c := range []struct {
+		name, script, want string
+	}{
+		{
+			name: "get malformed json",
+			want: "gh repository id lookup: invalid response (missing positive numeric id)",
+		},
+		{
+			name: "get nonpositive id",
+			script: attGetValidationScript(`{"id":0}`, ""),
+			want:   "gh repository id lookup: invalid response (missing positive numeric id)",
+		},
+		{
+			name: "post truncated json",
+			script: attPostValidationScript(`{"url":`, ""),
+			want:   "gh attachment upload: invalid response (missing url)",
+		},
+		{
+			name: "post invalid url",
+			script: attPostValidationScript(`{"url":"https://evil.example/att"}`, ""),
+			want:   "gh attachment upload: refusing untrusted returned url: not a canonical user-attachments asset url",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.script == "" { // get malformed json
+				c.script = attGetValidationScript(`{"id":`, "")
+			}
+			dir := writeFakeGH(t, c.script)
+			// The fake probe writes its invocation log to $GHIT_LOG; set it so
+			// the subprocess stays genuinely silent on stderr in this test.
+			t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
+			if strings.HasPrefix(c.name, "post ") {
+				if err := os.WriteFile(filepath.Join(dir, "a.bin"), []byte("b"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g := &GH{Bin: filepath.Join(dir, "gh")}
+			var err error
+			if strings.HasPrefix(c.name, "get ") {
+				_, err = g.RepositoryID(context.Background(), dir, "o/r")
+			} else {
+				_, err = g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", filepath.Join(dir, "a.bin"))
+			}
+			if err == nil || errors.Is(err, ErrAttachmentRejected) {
+				t.Fatalf("err=%v, want the exact local reason %q", err, c.want)
+			}
+			if got := err.Error(); got != c.want {
+				t.Fatalf("err = %q, want exactly %q (empty stderr must keep the bare local reason)", got, c.want)
+			}
+		})
+	}
+}
+
+// A successful process whose typed status is absent or malformed keeps its
+// own "no typed status" cause plus the retained redacted stderr; the POST
+// is never reclassified as a refusal and never retried.
+func TestGHAttachmentExitZeroWithoutTypedStatus(t *testing.T) {
+	shapes := []struct {
+		name         string
+		stdoutLine   string
+		stderrLine   string
+		wantEvidence string
+	}{
+		{name: "no status, stderr only", stdoutLine: `printf ''`, stderrLine: `echo 'gh: dispatch interrupted token=ghp_synthetic_secret_value' >&2`, wantEvidence: "dispatch interrupted"},
+		{name: "partial status code", stdoutLine: `printf 'HTTP/2.0 20'`, stderrLine: `echo 'gh: cut mid-response token=ghp_synthetic_secret_value' >&2`, wantEvidence: "cut mid-response"},
+	}
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			for _, op := range []string{"get", "post"} {
+				var script string
+				if op == "get" {
+					script = `#!/bin/sh
+` + attachmentFakeProbe + `
+req_repo_get
+` + sh.stdoutLine + `
+` + sh.stderrLine + `
+exit 0
+`
+				} else {
+					script = `#!/bin/sh
+` + attachmentFakeProbe + `
+req_upload
+` + sh.stdoutLine + `
+` + sh.stderrLine + `
+exit 0
+`
+				}
+				dir := writeFakeGH(t, script)
+				log := filepath.Join(dir, "args.log")
+				t.Setenv("GHIT_LOG", log)
+				src := filepath.Join(dir, "a.bin")
+				if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				g := &GH{Bin: filepath.Join(dir, "gh")}
+				var err error
+				if op == "get" {
+					_, err = g.RepositoryID(context.Background(), dir, "o/r")
+				} else {
+					_, err = g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+				}
+				if err == nil || errors.Is(err, ErrAttachmentRejected) {
+					t.Fatalf("%s: err=%v, want typed-status failure without refusal", op, err)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "failed without a typed HTTP status") {
+					t.Fatalf("%s: missing no-typed-status cause: %s", op, msg)
+				}
+				if !strings.Contains(msg, sh.wantEvidence) {
+					t.Fatalf("%s: retained stderr evidence lost: %s", op, msg)
+				}
+				for _, leak := range []string{"ghp_synthetic_secret_value", "\n"} {
+					if strings.Contains(msg, leak) {
+						t.Fatalf("%s: leaked or multi-line %q: %s", op, leak, msg)
+					}
+				}
+				logged, _ := os.ReadFile(log)
+				if strings.Count(string(logged), "CALL ") != 1 {
+					t.Fatalf("%s: failure must not retry:\n%s", op, logged)
+				}
+			}
+		})
+	}
+}
+
+// stderr captured on a clean 2xx reply never surfaces when validation
+// succeeds: the stderr is inlined only on failures.
+func TestGHAttachmentStderrNeverSurfacesOnSuccess(t *testing.T) {
+	dir := writeFakeGH(t, `#!/bin/sh
+`+attachmentFakeProbe+attResp+`
+case "$*" in
+  *"--method GET"*) req_repo_get ;;
+  *"--method POST"*) req_upload ;;
+esac
+echo 'gh: chatty warning token=ghp_synthetic_secret_value url=https://uploads.evil.test/x' >&2
+if printf '%s' "$*" | grep -q -- '--method POST'; then
+  resp "HTTP/2.0 201 Created" '{"url":"`+attURL+`"}'
+else
+  resp "HTTP/2.0 200 OK" '{"id":4242}'
+fi
+exit 0
+`)
+	t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
+	src := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &GH{Bin: filepath.Join(dir, "gh")}
+	id, err := g.RepositoryID(context.Background(), dir, "o/r")
+	if err != nil || id != 4242 {
+		t.Fatalf("RepositoryID = %d, %v; want 4242, nil", id, err)
+	}
+	url, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+	if err != nil || url != attURL {
+		t.Fatalf("UploadAttachment = %q, %v; want %q, nil", url, err, attURL)
+	}
+}
