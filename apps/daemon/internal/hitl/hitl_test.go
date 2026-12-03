@@ -211,30 +211,152 @@ func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
 }
 
 func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
-	ctx, db, task := fixture(t, store.Running)
-	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
-		task.PendingEffect = "merge:expected-head"
-		task.ApprovedSHA = "expected-head"
-		return nil
-	})
+	const prompt = "合并阶段暂停，需要核对：GitHub merge failed: connection reset"
+	for _, action := range []string{"resume", "resolve_unmerged"} {
+		ctx, db, task := fixture(t, store.Merging)
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "merge:expected-head"
+			task.ReviewedSHA, task.ApprovedSHA = "expected-head", "expected-head"
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
+			t.Fatal(err)
+		}
+		// The production entry path seeds the paused reason on the task row.
+		if seeded, err := db.Task(ctx, task.ID); err != nil || seeded.ReconcileReason != prompt {
+			t.Fatalf("reconcile reason was not seeded: %+v err=%v", seeded, err)
+		}
+		attention, err := db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var updated store.Task
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			updated, err = Apply(ctx, tx, task.ID, action, ChannelControlAPI, nil)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if updated.State != store.Queued || updated.ResumeState != store.Merging ||
+			updated.PendingEffect != "merge:expected-head" || updated.ReconcileAction != action ||
+			updated.ApprovedSHA != "expected-head" {
+			t.Fatalf("lost recovery evidence: %+v", updated)
+		}
+		if updated.ReconcileReason != "" {
+			t.Fatalf("%s left a stale reconcile reason: %q", action, updated.ReconcileReason)
+		}
+		// SQLite read-back: the tasks row must not surface the stale reason
+		// while the pending merge and the chosen reconcile action survive.
+		got, err := db.Task(ctx, task.ID)
+		if err != nil || got.State != store.Queued || got.ReconcileReason != "" ||
+			got.ReconcileAction != action || got.ResumeState != store.Merging ||
+			got.PendingEffect != "merge:expected-head" {
+			t.Fatalf("unexpected read-back after %s: %+v err=%v", action, got, err)
+		}
+		// The historical attention keeps the original prompt for audit.
+		if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("reconcile attention is still open: %v", err)
+		}
+		var status, attentionPrompt, response, channel string
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			return tx.QueryRow(`SELECT status,prompt_text,response_text,resolved_by_channel
+				FROM attentions WHERE id=?`, attention.ID).Scan(&status, &attentionPrompt, &response, &channel)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if status != "resolved" || attentionPrompt != prompt || response != action || channel != ChannelControlAPI {
+			t.Fatalf("attention audit trail after %s: status=%q prompt=%q response=%q channel=%q",
+				action, status, attentionPrompt, response, channel)
+		}
+	}
+}
+
+func TestManualCancelClearsReconcileBookkeepingAndKeepsGuards(t *testing.T) {
+	const prompt = "The daemon stopped during push:abc123. Check the remote result before resolving this task."
+	seed := func(t *testing.T) (context.Context, *store.Store, store.Task, store.Attention) {
+		t.Helper()
+		ctx, db, task := fixture(t, store.Running)
+		// Residue from an interrupted recovery: a prior resolve_unmerged left
+		// the durable push effect and its selected action on the task.
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "push:abc123"
+			task.ReconcileAction = "resolve_unmerged"
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
+			t.Fatal(err)
+		}
+		if seeded, err := db.Task(ctx, task.ID); err != nil || seeded.State != store.Reconcile ||
+			seeded.ReconcileReason != prompt || seeded.ReconcileAction != "resolve_unmerged" ||
+			seeded.PendingEffect != "push:abc123" {
+			t.Fatalf("reconcile evidence was not seeded: %+v err=%v", seeded, err)
+		}
+		attention, err := db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ctx, db, task, attention
+	}
+	applyCancel := func(ctx context.Context, db *store.Store, id string) error {
+		return db.Change(ctx, func(tx *store.Tx) error {
+			_, err := Apply(ctx, tx, id, "cancel", ChannelControlAPI, nil)
+			return err
+		})
+	}
+
+	ctx, db, task, attention := seed(t)
+	// A rejected transition (unreconciled prior run) must leave the task row
+	// and the open attention untouched, keeping the current pause reason.
+	run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Stage: "running", Role: "worker"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Check the remote result."}, task); err != nil {
+	if err := applyCancel(ctx, db, task.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cancel with an unreconciled run should conflict: %v", err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Reconcile || got.ReconcileReason != prompt ||
+		got.ReconcileAction != "resolve_unmerged" || got.PendingEffect != "push:abc123" {
+		t.Fatalf("rejected cancel must preserve the reason: %+v err=%v", got, err)
+	}
+	if open, err := db.OpenAttention(ctx, task.ID); err != nil || open.ID != attention.ID || open.Prompt != prompt {
+		t.Fatalf("rejected cancel must keep the attention open: %+v err=%v", open, err)
+	}
+
+	// Once the run is reconciled, cancellation clears both fields in the same
+	// transaction while the durable effect evidence stays untouched.
+	run.Status = "interrupted"
+	run.Summary = "Previous execution process is no longer running"
+	if err := db.FinishRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
-	var updated store.Task
+	if err := applyCancel(ctx, db, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Cancelled || got.ReconcileReason != "" ||
+		got.ReconcileAction != "" || got.PendingEffect != "push:abc123" {
+		t.Fatalf("cancel did not clear reconciliation bookkeeping: %+v err=%v", got, err)
+	}
+	if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("reconcile attention is still open: %v", err)
+	}
+	var status, attentionPrompt string
 	if err := db.Change(ctx, func(tx *store.Tx) error {
-		var err error
-		updated, err = Apply(ctx, tx, task.ID, "resolve_unmerged", ChannelControlAPI, nil)
-		return err
+		return tx.QueryRow(`SELECT status,prompt_text FROM attentions WHERE id=?`, attention.ID).
+			Scan(&status, &attentionPrompt)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if updated.State != store.Queued || updated.ResumeState != store.Merging ||
-		updated.PendingEffect != "merge:expected-head" || updated.ReconcileAction != "resolve_unmerged" ||
-		updated.ApprovedSHA != "expected-head" {
-		t.Fatalf("lost recovery evidence: %+v", updated)
+	if status != "resolved" || attentionPrompt != prompt {
+		t.Fatalf("attention audit trail after cancel: status=%q prompt=%q", status, attentionPrompt)
 	}
 }
 

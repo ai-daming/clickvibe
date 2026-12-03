@@ -110,6 +110,8 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
+		// Delivery still needs ReconcileAction to resolve any pending effect.
+		task.ReconcileReason = ""
 		// Human reconciliation of an indeterminate result is human intervention
 		// (§6.3); the task replays its stage with the drift streak cleared.
 		task.BaseDriftRounds = 0
@@ -136,6 +138,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, store.ErrConflict
 		}
 		task.State = store.Cancelled
+		task.ReconcileReason, task.ReconcileAction = "", ""
 	default:
 		return store.Task{}, fmt.Errorf("%w: unsupported action", ErrInvalid)
 	}
