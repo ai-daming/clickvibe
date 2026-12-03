@@ -126,6 +126,26 @@ func (f *fakeStore) ClaimPromotion(ctx context.Context, id, through string) erro
 		}
 	}
 	in.State = StatePromoting
+	// Mirror the real journal-aware claim: every attempt starts from a
+	// clean pre-create marker with no manual snapshot.
+	in.PromotionPhase = store.PromotionPreCreate
+	in.ManualAttachmentNames = nil
+	return nil
+}
+func (f *fakeStore) MarkIssueCreateStarted(ctx context.Context, id string, manual []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in, ok := f.intakes[id]
+	if !ok {
+		return errNotFound
+	}
+	// Mirror the real CAS: only a promoting intake carrying the pre-create
+	// marker qualifies; the snapshot is committed together with the marker.
+	if in.State != StatePromoting || in.PromotionPhase != store.PromotionPreCreate {
+		return store.ErrConflict
+	}
+	in.PromotionPhase = store.PromotionIssueCreate
+	in.ManualAttachmentNames = append([]string(nil), manual...)
 	return nil
 }
 func (f *fakeStore) TransitionIntake(ctx context.Context, id, from, to string) error {
@@ -381,10 +401,11 @@ type fakeGH struct {
 	uploadErr   error
 	// uploadURL overrides the returned asset URL (empty = canonical).
 	uploadURL string
-	// onRepositoryID / onUpload run inside the respective calls so tests
-	// can observe store state at the exact call moments.
+	// onRepositoryID / onUpload / onCreate run inside the respective calls
+	// so tests can observe store state at the exact call moments.
 	onRepositoryID func()
 	onUpload       func(uploadCall)
+	onCreate       func()
 }
 
 // uploadCall records one UploadAttachment invocation.
@@ -464,6 +485,9 @@ func (g *fakeGH) CreateIssue(ctx context.Context, cfgDir, repo string, in Create
 	defer g.mu.Unlock()
 	g.cfgDirs = append(g.cfgDirs, cfgDir)
 	g.attempts++
+	if g.onCreate != nil {
+		g.onCreate()
+	}
 	if g.createErr != nil {
 		return IssueRef{}, g.createErr
 	}

@@ -255,14 +255,15 @@ func sanitizeReceiptName(name string) string {
 // of dropping file names.
 const receiptChunkRunes = 2500
 
-// promotionReceipts renders the persisted creation receipt as one or more
-// bounded Feishu messages. Every chunk repeats the actual Issue URL, and
-// the manual listing names every downloaded file in full (only control
+// PromotionReceipts renders one persisted creation receipt as one or more
+// bounded Feishu messages. head is the full first line of every chunk — the
+// creation confirmation including the actual Issue URL (the runner passes
+// "需求已建 Issue：<url>", the manual repair its operator-confirmed wording).
+// The manual listing names every downloaded file in full (only control
 // characters are sanitized): a list that fits one message renders exactly
 // the original single success reply, while a longer list continues in
 // additional receipt messages.
-func promotionReceipts(issueURL string, manual []string) []string {
-	head := "需求已建 Issue：" + issueURL
+func PromotionReceipts(head string, manual []string) []string {
 	if len(manual) == 0 {
 		return []string{head}
 	}

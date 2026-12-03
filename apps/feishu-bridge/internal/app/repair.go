@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -100,13 +101,42 @@ func ResolvePromotion(cfg config.Config, id, issue string, reopen bool) error {
 		return fmt.Errorf("intake %s is %s; only promotion_unknown can be resolved", id, in.State)
 	}
 
-	// Scoped attachment states are read from SQLite only (never remote) and
-	// gate which repair is valid.
-	attachments, err := db.Attachments(ctx, id)
-	if err != nil {
-		return fmt.Errorf("load attachments for %s: %w", id, err)
+	// Durable promotion-journal classification — the same source the
+	// startup EnqueuePromotionUnknown notice consults. The journal decides
+	// which repairs are valid; attachment rows are only read where they are
+	// actually the authority (legacy empty phase, or detailing the reopen
+	// guidance for a pre-create interruption).
+	var uncertain int
+	var legacyManual []string
+	var preCreateReadErr error
+	switch {
+	case in.PromotionPhase == store.PromotionPreCreate:
+		// The pre-create marker proves gh issue create was never dispatched
+		// for this attempt: no issue can exist, so only --reopen is valid.
+		// Rows are read best-effort to detail the reopen guidance; a read
+		// failure never invalidates the repair itself.
+		rows, rerr := db.Attachments(ctx, id)
+		if rerr != nil {
+			preCreateReadErr = rerr
+		} else {
+			uncertain = uncertainUploadCount(rows)
+		}
+	case in.PromotionPhase == store.PromotionIssueCreate:
+		// Known dispatched path: the marker's CAS guarantees every upload
+		// settled before dispatch, so attachment rows are never queried and
+		// explicit issue reconciliation stays valid.
+	default:
+		// Legacy empty phase: attachment-state inference only. A durable
+		// uncertain upload proves gh issue create was never dispatched.
+		rows, rerr := db.Attachments(ctx, id)
+		if rerr != nil {
+			// The diagnostic is preserved and no repair is performed rather
+			// than risking an invalid prompt.
+			return fmt.Errorf("load attachments for %s: %w", id, rerr)
+		}
+		uncertain = uncertainUploadCount(rows)
+		legacyManual = manualRequiredNames(rows)
 	}
-	uncertain := uncertainUploadCount(attachments)
 
 	if reopen {
 		// Explicit operator resolution through the existing store
@@ -116,12 +146,24 @@ func ResolvePromotion(cfg config.Config, id, issue string, reopen bool) error {
 		if err := db.TransitionIntake(ctx, id, store.IntakePromotionUnknown, store.IntakeCollecting); err != nil {
 			return fmt.Errorf("reopen intake %s: %w", id, err)
 		}
-		if uncertain > 0 {
+		if preCreateReadErr != nil {
+			fmt.Printf("intake %s reopened for collection (attachment states unreadable: %v — verify them manually after the requester re-confirms)\n", id, preCreateReadErr)
+		} else if uncertain > 0 {
 			fmt.Printf("intake %s reopened for collection; %d attachment upload(s) marked manual_required — re-attach them manually after the requester re-confirms\n", id, uncertain)
 		} else {
 			fmt.Printf("intake %s reopened for collection\n", id)
 		}
 		return nil
+	}
+
+	// A durable pre-create marker proves no issue write can have happened:
+	// --issue would bind a wrong one. The rejected action leaves the state
+	// unchanged; --reopen is the only valid repair here.
+	if in.PromotionPhase == store.PromotionPreCreate {
+		if uncertain > 0 {
+			return fmt.Errorf("intake %s carries the pre-create journal marker with %d attachment upload(s) of unknown outcome: the issue was never dispatched, so --issue would bind a wrong issue — use --resolve-promotion %s --reopen instead (uncertain files will need manual re-attachment)", id, uncertain, id)
+		}
+		return fmt.Errorf("intake %s carries the pre-create journal marker: the issue create was never dispatched for this attempt, so --issue would bind a wrong issue — use --resolve-promotion %s --reopen instead", id, id)
 	}
 
 	// A durable uncertain upload proves gh issue create was never
@@ -158,7 +200,26 @@ func ResolvePromotion(cfg config.Config, id, issue string, reopen bool) error {
 		RequesterOpenID: in.RequesterOpenID,
 	}
 	// Receipt goes back to the intake topic as a reply on the root message,
-	// with the canonical clickable GitHub issue URL.
+	// with the canonical clickable GitHub issue URL. The operator-confirmed
+	// wording and the main receipt key are preserved; when this attempt's
+	// manual attachments are provable, the receipt lists them in order and
+	// a long listing continues in additional bounded receipt replies under
+	// stable keys — all committed in this one CompletePromotion
+	// transaction. Names come from local rows only: no external upload,
+	// issue mutation, readback, or retry happens in a repair.
+	//
+	// A journal-aware attempt lists its exact ordered manual snapshot
+	// committed together with the issue-create marker (empty snapshot stays
+	// empty even when other attachments exist, e.g. images that rendered in
+	// the body); a legacy empty phase falls back to the intake's provable
+	// manual_required rows (the promotion code only flags admitted files).
+	manual := in.ManualAttachmentNames
+	if in.PromotionPhase == "" {
+		manual = legacyManual
+	}
+	receiptHead := fmt.Sprintf("已人工核对：需求已创建为 Issue %s（此前发送结果不明，未重复建单）。%s",
+		issue, issueURL(repo, issue))
+	receiptTexts := intake.PromotionReceipts(receiptHead, manual)
 	receipt := store.Outbox{
 		Key:           "receipt:" + id,
 		Bot:           in.Bot,
@@ -167,8 +228,7 @@ func ResolvePromotion(cfg config.Config, id, issue string, reopen bool) error {
 		ThreadID:      in.ThreadID,
 		IssueKey:      issue,
 		Payload: mustJSON(store.OutboundPayload{
-			Text: fmt.Sprintf("已人工核对：需求已创建为 Issue %s（此前发送结果不明，未重复建单）。%s",
-				issue, issueURL(repo, issue)),
+			Text: receiptTexts[0],
 		}),
 	}
 	// Discovery scan is durable and idempotent; the daemon owns the wake-up.
@@ -185,7 +245,23 @@ func ResolvePromotion(cfg config.Config, id, issue string, reopen bool) error {
 			ScanRepo: repo,
 		}),
 	}
-	if err := db.CompletePromotion(ctx, id, binding, receipt, scan); err != nil {
+	// The manual listing continues in additional bounded receipt replies,
+	// each with its own stable key, committed in the same transaction.
+	items := []store.Outbox{receipt, scan}
+	for i, text := range receiptTexts[1:] {
+		items = append(items, store.Outbox{
+			Key:           fmt.Sprintf("receipt:%s:%d", id, i+2),
+			Bot:           in.Bot,
+			ChatID:        in.ChatID,
+			RootMessageID: in.RootMessageID,
+			ThreadID:      in.ThreadID,
+			IssueKey:      issue,
+			Payload: mustJSON(store.OutboundPayload{
+				Text: text,
+			}),
+		})
+	}
+	if err := db.CompletePromotion(ctx, id, binding, items...); err != nil {
 		return fmt.Errorf("complete promotion %s: %w", id, err)
 	}
 	fmt.Printf("intake %s committed to %s; receipt and scan queued\n", id, issue)
@@ -224,6 +300,21 @@ func uncertainUploadCount(rows []store.Attachment) int {
 		}
 	}
 	return n
+}
+
+// manualRequiredNames returns the ordered file names of the intake's
+// provably manual_required attachment rows: manual_required is only ever
+// set for durably admitted files by the promotion settle code, so the names
+// are safe to surface in a repair receipt. Used only for legacy attempts
+// whose journal phase is empty.
+func manualRequiredNames(rows []store.Attachment) []string {
+	var names []string
+	for _, a := range rows {
+		if a.UploadState == store.AttachmentManualRequired {
+			names = append(names, a.FileName)
+		}
+	}
+	return names
 }
 
 func mustJSON(v store.OutboundPayload) []byte {

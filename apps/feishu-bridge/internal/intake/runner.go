@@ -469,11 +469,48 @@ func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through 
 	return true
 }
 
-// createIssue performs the atomic claim→settle-attachments→gh-create→complete
-// flow for a confirmed NEW issue. Attachment uploads settle before the
-// create is dispatched (see attachment_promotion.go); gh issue create is
-// called exactly once per attempt; any failure or timeout after entering
-// promoting records promotion_unknown ONCE and never retries automatically.
+// markIssueCreateStarted writes the durable issue-create journal marker
+// together with this attempt's exact ordered manual attachment list,
+// directly before the gh issue create dispatch. It returns true only when
+// the marker is verified as written; the create is never dispatched
+// otherwise. On a marker failure the phase is classified from the durable
+// journal first: still promoting with the pre-create marker proves nothing
+// was dispatched (attachment-phase abort, reopen-only repair), while any
+// other durable state — including an unreadable row — is treated
+// conservatively as a possible create, because the exact external dispatch
+// cannot be made atomic with the local journal and a marker that may have
+// committed must not be replayed.
+func (s *Service) markIssueCreateStarted(ctx context.Context, in *store.Intake, manual []string, through string) bool {
+	err := s.be.MarkIssueCreateStarted(ctx, in.ID, manual)
+	if err == nil {
+		return true
+	}
+	slog.Warn("issue-create marker write did not verify; consulting durable journal",
+		"intake", in.ID, "error", ghDiagnostic(err.Error()))
+	readCtx, cancel := settleContext(ctx)
+	defer cancel()
+	if fresh, ferr := s.be.IntakeByID(readCtx, in.ID); ferr == nil && fresh != nil &&
+		fresh.State == StatePromoting && fresh.PromotionPhase == store.PromotionPreCreate {
+		// Provably still pre-create: no create was dispatched.
+		s.abortPromotionPreCreate(ctx, *fresh, through, fmt.Errorf("record issue-create marker: %w", err))
+		return false
+	}
+	// Conservative possible create: the marker may have committed or the
+	// row moved; never dispatch, and never offer --reopen.
+	s.markPromotionUnknown(ctx, *in, fmt.Errorf("issue-create marker write uncertain: %w", err))
+	s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
+	return false
+}
+
+// createIssue performs the atomic claim→settle-attachments→mark→gh-create→
+// complete flow for a confirmed NEW issue. Attachment uploads settle before
+// the create is dispatched (see attachment_promotion.go); the durable
+// issue-create marker is written with this attempt's manual snapshot
+// directly before gh issue create, which is called exactly once per
+// attempt; any failure or timeout after entering promoting records
+// promotion_unknown ONCE and never retries automatically. A process death
+// in the marker→dispatch gap is conservatively treated as a possible
+// create: the create is never replayed.
 func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
 	base := buildIssueBody(in, res.Draft)
 	if len(base) > maxIssueBodyBytes {
@@ -512,6 +549,13 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		s.abortPromotionPreCreate(ctx, *in, through, err)
 		return
 	}
+	// Durable issue-create journal marker, stamped with this attempt's exact
+	// ordered manual list (possibly empty) directly before the dispatch —
+	// for every newly created issue, with or without files. If the marker
+	// cannot be verified as written, the create is never dispatched.
+	if !s.markIssueCreateStarted(ctx, in, manual, through) {
+		return
+	}
 	ref, err := s.opts.GitHub.CreateIssue(ctx, s.ghConfigDirFor(*in), in.Repo, CreateIssueRequest{
 		Title: res.Draft.Title,
 		Body:  body,
@@ -522,7 +566,7 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, promotionReceipts(ref.URL, manual)) {
+	if !s.completePromotion(ctx, in, ref, through, PromotionReceipts("需求已建 Issue："+ref.URL, manual)) {
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.

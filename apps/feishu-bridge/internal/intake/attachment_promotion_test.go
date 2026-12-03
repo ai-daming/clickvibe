@@ -1276,3 +1276,208 @@ func TestNothingFitsSkipsRepositoryIDPreflight(t *testing.T) {
 		t.Errorf("receipt must list the overflow files: %s", receipt)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Durable issue-create journal wiring: the runner must stamp the marker
+// (with the exact manual snapshot) directly before the dispatch, never
+// dispatch on a marker failure, and classify the failure phase from the
+// durable journal first. The existing-Issue reuse path must never write the
+// marker. All offline.
+// ---------------------------------------------------------------------------
+
+// markerInterceptingStore intercepts MarkIssueCreateStarted to simulate the
+// two failure shapes while delegating everything else to the wrapped
+// backend.
+type markerInterceptingStore struct {
+	Backend
+	// commitThenFail simulates an uncertain marker outcome: the write
+	// commits durably, then the client observes an error.
+	commitThenFail bool
+	// calls counts every interception.
+	calls int
+}
+
+func (f *markerInterceptingStore) MarkIssueCreateStarted(ctx context.Context, id string, manual []string) error {
+	f.calls++
+	if f.commitThenFail {
+		if err := f.Backend.MarkIssueCreateStarted(ctx, id, manual); err != nil {
+			return err
+		}
+		return errors.New("sqlite busy: journal write outcome uncertain")
+	}
+	return errors.New("sqlite busy: marker write refused")
+}
+
+// 18. The marker is stamped with this attempt's exact ordered manual
+// snapshot directly before the dispatch — observable at CreateIssue time —
+// for issues with manual files AND for issues without any files.
+func TestIssueCreateMarkerStampedDirectlyBeforeDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withFiles  bool
+		wantAtMark []string
+	}{
+		{name: "with manual files", withFiles: true, wantAtMark: []string{"notes.txt"}},
+		{name: "no files at all", withFiles: false, wantAtMark: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			if tc.withFiles {
+				e.addAttachment("om_p1", AttachmentKindImage, "shot-a.png", []byte("png"))
+				e.addAttachment("om_p1", AttachmentKindFile, "notes.txt", []byte("text"))
+			}
+			e.addUserMessage("om_p1", "可以了")
+			e.ag.results = []Result{completeResult("om_p1")}
+
+			observed := false
+			e.gh.onCreate = func() {
+				in, err := e.db.IntakeByID(context.Background(), e.intake.ID)
+				if err != nil {
+					t.Errorf("marker hook: %v", err)
+					return
+				}
+				if in.State != StatePromoting || in.PromotionPhase != store.PromotionIssueCreate {
+					t.Errorf("durable journal at dispatch = %s/%q, want promoting/issue_create",
+						in.State, in.PromotionPhase)
+				}
+				if len(in.ManualAttachmentNames) != len(tc.wantAtMark) {
+					t.Errorf("manual snapshot at dispatch = %v, want %v", in.ManualAttachmentNames, tc.wantAtMark)
+				} else {
+					for i, want := range tc.wantAtMark {
+						if in.ManualAttachmentNames[i] != want {
+							t.Errorf("manual snapshot at dispatch = %v, want %v", in.ManualAttachmentNames, tc.wantAtMark)
+							break
+						}
+					}
+				}
+				observed = true
+			}
+			e.process()
+
+			if !observed {
+				t.Fatal("the create dispatch never ran; marker hook not observed")
+			}
+			if got := e.gh.createCount(); got != 1 {
+				t.Fatalf("creates = %d, want 1", got)
+			}
+			if e.intake.State != StatePromoted {
+				t.Fatalf("intake state = %s, want promoted", e.intake.State)
+			}
+		})
+	}
+}
+
+// 19. A marker write failure never dispatches the create, and the phase is
+// classified from the DURABLE JOURNAL first:
+//   - still promoting with the pre-create marker ⇒ provably no dispatch:
+//     attachment-phase abort with the reopen-only notice;
+//   - marker committed but the outcome was observed as an error (or the row
+//     is otherwise not provably pre-create) ⇒ conservatively a possible
+//     create: the ambiguous notice without --reopen, and never a replay.
+func TestMarkerFailureNeverDispatchesAndClassifiesFromDurableJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		commitThenFail bool
+		wantNotice     []string
+		banned         []string
+	}{
+		{
+			name:           "durable journal still pre-create",
+			commitThenFail: false,
+			wantNotice:     []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_promo --reopen"},
+			banned:         []string{"可能已创建"},
+		},
+		{
+			name:           "marker committed but outcome uncertain",
+			commitThenFail: true,
+			wantNotice:     []string{"可能已创建 Issue", "--resolve-promotion"},
+			banned:         []string{"附件上传阶段", "--reopen"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			e.addAttachment("om_p1", AttachmentKindImage, "shot-a.png", []byte("png"))
+			e.addUserMessage("om_p1", "可以了")
+			e.ag.results = []Result{completeResult("om_p1")}
+			intercept := &markerInterceptingStore{Backend: e.svc.be, commitThenFail: tc.commitThenFail}
+			e.svc.be = intercept
+			e.process()
+
+			if got := e.gh.createCount(); got != 0 {
+				t.Fatalf("creates = %d, want 0 (a failed marker write must never dispatch)", got)
+			}
+			if e.intake.State != StatePromotionUnknwn {
+				t.Fatalf("intake state = %s, want promotion_unknown", e.intake.State)
+			}
+			notice := e.adminNotice()
+			for _, want := range tc.wantNotice {
+				if !strings.Contains(notice, want) {
+					t.Errorf("notice lacks %q: %s", want, notice)
+				}
+			}
+			for _, banned := range tc.banned {
+				if strings.Contains(notice, banned) {
+					t.Errorf("notice must not carry %q: %s", banned, notice)
+				}
+			}
+		})
+	}
+}
+
+// 20. The existing-Issue reuse path never writes an issue-create marker and
+// never changes the journal phase on the way to a completed promotion.
+func TestReusePathWritesNoIssueCreateMarker(t *testing.T) {
+	be := newFakeStore()
+	existing := IssueRef{Number: 7, Title: "登录按钮无反应", URL: "https://github.com/1b-coach/mr-1b/issues/7"}
+	ag := &fakeAgent{
+		results: []Result{
+			{Intent: IntentComplete, Reply: "ok", DecisionMessageID: "om_r1", DecisionSenderOpenID: attRequester,
+				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", AcceptanceCriteria: "登录按钮可点击"}},
+			{Intent: IntentComplete, Reply: "沿用", DecisionMessageID: "om_r2", DecisionSenderOpenID: attRequester,
+				Draft: &Draft{Title: "x", Goal: "y", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse},
+		},
+		dedupeFn: func(r DedupeRequest) (DedupeResult, error) { return DedupeResult{DuplicateIssue: 7}, nil },
+	}
+	gh := &fakeGH{issues: []IssueRef{existing}}
+	svc, fs, _ := newTestService(t, be, ag, gh)
+	counter := &markerInterceptingStore{Backend: fs}
+	svc.be = counter
+	cancel := startRun(svc)
+	defer cancel()
+
+	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_r1",
+		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "登录按钮坏了", MentionedBot: true}); err != nil {
+		t.Fatal(err)
+	}
+	runUntil2(func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		for _, in := range be.intakes {
+			return in.DuplicateIssueKey == "1b-coach/mr-1b#7"
+		}
+		return false
+	})
+	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_r2", RootID: "om_r1",
+		SenderOpenID: attRequester, ChatID: testRoute.ChatID, Text: "沿用已有的那个"}); err != nil {
+		t.Fatal(err)
+	}
+	runUntil2(func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		_, ok := be.bindings["1b-coach/mr-1b#7"]
+		return ok
+	})
+	if got := counter.calls; got != 0 {
+		t.Fatalf("issue-create marker writes on the reuse path = %d, want 0", got)
+	}
+	if got := gh.createCount(); got != 0 {
+		t.Fatalf("reuse must not create an issue, got %d", got)
+	}
+	be.mu.Lock()
+	defer be.mu.Unlock()
+	for _, in := range be.intakes {
+		if in.PromotionPhase == store.PromotionIssueCreate {
+			t.Errorf("reuse stamped the issue-create journal: %+v", in)
+		}
+	}
+}

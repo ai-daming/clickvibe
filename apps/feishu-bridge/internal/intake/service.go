@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -55,6 +56,13 @@ type Backend interface {
 	SetIntakeThread(ctx context.Context, id, root, thread string) error
 	SetDuplicate(ctx context.Context, id, key string) error
 	ClaimPromotion(ctx context.Context, id, throughMessageID string) error
+	// MarkIssueCreateStarted stamps the durable issue-create journal marker
+	// together with this attempt's exact ordered manual attachment list,
+	// immediately before the issue create dispatch. It is the conservative
+	// permission to dispatch: only a promoting intake carrying the pre-create
+	// marker qualifies; any other state or phase is ErrConflict and the
+	// caller must never dispatch the create.
+	MarkIssueCreateStarted(ctx context.Context, id string, manualAttachmentNames []string) error
 	TransitionIntake(ctx context.Context, id, from, to string) error
 	// TransitionAttachmentUpload performs the scoped compare-and-set on one
 	// attachment's upload lifecycle; the owning intake must be promoting.
@@ -433,19 +441,23 @@ func mustMarshal(v store.OutboundPayload) []byte {
 // once and is never replayed after resolution. Safe to call from the app's
 // startup recovery too.
 //
-// The notice names the pipeline phase the failure is provably in. A durable
-// attachment upload_unknown (or an uploading row still in flight after a
-// local store error) proves gh issue create was never dispatched — the
-// runner settles every upload before create — so the notice reports the
+// The notice names the pipeline phase the failure is provably in, using
+// the same durable classification as the app's ResolvePromotion repair:
+// a live cause tagged with its pipeline phase wins; otherwise the intake's
+// durable promotion journal decides. A pre-create journal marker proves gh
+// issue create was never dispatched — the runner writes the issue-create
+// marker only after every upload settled — so the notice reports the
 // attachment upload phase and offers only the --resolve-promotion <id>
-// --reopen repair, explaining that uncertain files need manual re-attach
-// after a fresh requester confirmation. Causes tagged with
-// issueCreatePhaseCause report the genuinely ambiguous issue-creation
-// notice without reading attachment rows. Any other cause (including the
-// nil cause of a startup crash recovery, whose durably reclassified rows
-// are authoritative) is classified from the scoped attachment rows — a
-// SQLite read only, never remote state; when the rows cannot be read the
-// ambiguous notice is the safe fallback.
+// --reopen repair, distinguishing a generic pre-create interruption (no
+// uncertain upload) from upload_unknown rows (existing file guidance). An
+// issue-create marker means a write may have occurred: the genuinely
+// ambiguous issue-creation notice is kept and attachment rows are never
+// fetched. A legacy attempt with an empty phase is classified from the
+// scoped attachment rows — a SQLite read only, never remote state; an
+// uncertain row proves pre-create, otherwise the conservative
+// possible-Issue prompt is kept, and when the rows cannot be read the
+// diagnostic is logged and the ambiguous notice is the safe fallback that
+// prescribes no specific repair.
 func EnqueuePromotionUnknown(ctx context.Context, db interface {
 	EnqueueOutbox(context.Context, store.Outbox) (bool, error)
 	Attachments(context.Context, string) ([]store.Attachment, error)
@@ -461,10 +473,30 @@ func EnqueuePromotionUnknown(ctx context.Context, db interface {
 	text := ambiguousCreateNoticeText(in, cause)
 	if phase, tagged := markedPromotionPhase(cause); tagged {
 		if phase == phaseAttachmentUpload {
-			text = attachmentPhaseNoticeText(in, cause)
+			text = attachmentPhaseNoticeText(in, cause, true)
 		}
-	} else if rows, err := db.Attachments(ctx, in.ID); err == nil && hasUncertainUpload(rows) {
-		text = attachmentPhaseNoticeText(in, cause)
+	} else if in.PromotionPhase == store.PromotionPreCreate {
+		// Durable pre-create journal: no issue could have been dispatched.
+		uncertain := false
+		rows, err := db.Attachments(ctx, in.ID)
+		if err != nil {
+			slog.Warn("could not read attachment rows to detail a pre-create interruption",
+				"intake", in.ID, "error", ghDiagnostic(err.Error()))
+		} else {
+			uncertain = hasUncertainUpload(rows)
+		}
+		text = attachmentPhaseNoticeText(in, cause, uncertain)
+	} else if in.PromotionPhase == store.PromotionIssueCreate {
+		// Durable issue-create marker: the create may have happened.
+		// Attachment rows are contractually settled by the marker's CAS and
+		// are never fetched for this known dispatched path.
+	} else if rows, err := db.Attachments(ctx, in.ID); err != nil {
+		// Legacy empty phase: the diagnostic is preserved in the log and the
+		// ambiguous fallback prescribes no invalid repair.
+		slog.Warn("could not read attachment rows to classify an unknown promotion",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
+	} else if hasUncertainUpload(rows) {
+		text = attachmentPhaseNoticeText(in, cause, true)
 	}
 	_, err := db.EnqueueOutbox(ctx, store.Outbox{
 		Key:           fmt.Sprintf("intake:promotion-unknown:%s:%d", in.ID, in.UpdatedAt.UnixMilli()),
@@ -560,18 +592,25 @@ func hasUncertainUpload(rows []store.Attachment) bool {
 // attachmentPhaseNoticeText renders the pre-create admin notice: the
 // attachment upload phase did not finish, so no issue was dispatched and
 // binding one would be wrong. The only valid repair is reopening the
-// intake; uncertain files must be re-attached manually once the requester
-// re-confirms. The cause is redacted and bounded; a nil cause (startup
-// crash recovery) falls back to an explanatory line.
-func attachmentPhaseNoticeText(in store.Intake, cause error) string {
+// intake. With uncertain uploads the notice keeps the existing file
+// guidance (uncertain files must be re-attached manually once the requester
+// re-confirms); without them it is the generic pre-create interruption
+// notice. The cause is redacted and bounded; a nil cause (startup crash
+// recovery) falls back to an explanatory line.
+func attachmentPhaseNoticeText(in store.Intake, cause error, filesUncertain bool) string {
 	text := fmt.Sprintf("⚠️ 需求建单在附件上传阶段中断（话题根消息 %s），Issue 尚未创建。", in.RootMessageID)
 	if cause != nil {
 		text += "\n原因：" + ghDiagnostic(cause.Error())
 	} else {
 		text += "\n原因：服务在附件上传完成前重启，上传结果未知。"
 	}
-	text += "\n请管理员先核对附件上传情况，确认后执行：--resolve-promotion " + in.ID + " --reopen"
-	text += "\n重开收集后，上传结果不明的附件需要人工补传；需求提出人重新明确确认后才会继续建单，请勿人工重复建单。"
+	if filesUncertain {
+		text += "\n请管理员先核对附件上传情况，确认后执行：--resolve-promotion " + in.ID + " --reopen"
+		text += "\n重开收集后，上传结果不明的附件需要人工补传；需求提出人重新明确确认后才会继续建单，请勿人工重复建单。"
+	} else {
+		text += "\n请管理员执行：--resolve-promotion " + in.ID + " --reopen"
+		text += "\n重开收集后需求提出人重新明确确认后才会继续建单，请勿人工重复建单。"
+	}
 	return text
 }
 

@@ -1,9 +1,11 @@
 package intake
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -311,4 +313,137 @@ func TestPromotionPhaseCauseWrapsUnderlyingCause(t *testing.T) {
 	if attachmentPhaseCause(nil) != nil || issueCreatePhaseCause(nil) != nil {
 		t.Error("nil causes must stay unmarked")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Durable promotion-journal classification: the startup notice consults the
+// same journal the app's ResolvePromotion repair does. A pre-create marker
+// proves no issue could exist (reopen-only repair, with the file guidance
+// only when uncertain uploads remain); an issue-create marker keeps the
+// conservative possible-create prompt without ever reading attachment rows;
+// a legacy empty phase keeps the attachment-state inference.
+// ---------------------------------------------------------------------------
+
+func journalNoticeIntake(phase string) store.Intake {
+	in := unknownNoticeIntake()
+	in.PromotionPhase = phase
+	return in
+}
+
+// A durable pre-create marker with every upload settled: generic
+// pre-create interruption — the reopen-only notice without the file
+// guidance and without any issue implication.
+func TestEnqueuePromotionUnknownPreCreateJournalGenericInterrupt(t *testing.T) {
+	db := &noticeDB{atts: []store.Attachment{
+		attRow("in_att1", store.AttachmentUploaded),
+		attRow("in_att1", store.AttachmentManualRequired),
+	}}
+	in := journalNoticeIntake(store.PromotionPreCreate)
+	if err := EnqueuePromotionUnknown(context.Background(), db, testRoute, in, nil); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	text := db.text()
+	for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_att1 --reopen", "服务在附件上传完成前重启"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("generic pre-create notice lacks %q: %s", want, text)
+		}
+	}
+	for _, banned := range []string{"可能已创建", "--issue", "人工补传"} {
+		if strings.Contains(text, banned) {
+			t.Errorf("generic pre-create notice must not carry %q: %s", banned, text)
+		}
+	}
+	if got := db.reads(); got != 1 {
+		t.Errorf("attachment reads = %d, want the one scoped read for the guidance distinction", got)
+	}
+}
+
+// A durable pre-create marker WITH an uncertain upload row (a crash mid
+// upload reclassified by recovery): the existing file guidance applies.
+func TestEnqueuePromotionUnknownPreCreateJournalWithUncertainUploads(t *testing.T) {
+	db := &noticeDB{atts: []store.Attachment{
+		attRow("in_att1", store.AttachmentUploadUnknown),
+		attRow("in_att1", store.AttachmentUploaded),
+	}}
+	in := journalNoticeIntake(store.PromotionPreCreate)
+	if err := EnqueuePromotionUnknown(context.Background(), db, testRoute, in, nil); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	text := db.text()
+	for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_att1 --reopen", "人工补传", "重新明确确认"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("pre-create notice with uncertain uploads lacks %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "可能已创建") {
+		t.Errorf("pre-create notice must not claim the issue may exist: %s", text)
+	}
+}
+
+// A durable issue-create marker means a write may have occurred: the
+// ambiguous prompt is kept and attachment rows are never fetched, even
+// when uncertain-looking rows exist.
+func TestEnqueuePromotionUnknownIssueCreateJournalSkipsAttachmentRead(t *testing.T) {
+	db := &noticeDB{atts: []store.Attachment{attRow("in_att1", store.AttachmentUploadUnknown)}}
+	in := journalNoticeIntake(store.PromotionIssueCreate)
+	if err := EnqueuePromotionUnknown(context.Background(), db, testRoute, in, nil); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if got := db.reads(); got != 0 {
+		t.Errorf("attachment reads = %d, want 0 for the durable issue-create phase", got)
+	}
+	text := db.text()
+	if !strings.Contains(text, "可能已创建 Issue") || !strings.Contains(text, "--resolve-promotion") {
+		t.Errorf("issue-create journal lost the ambiguous prompt: %s", text)
+	}
+	if strings.Contains(text, "附件上传阶段") || strings.Contains(text, "--reopen") {
+		t.Errorf("issue-create journal must not claim pre-create: %s", text)
+	}
+}
+
+// A legacy empty phase with a FAILED attachment read: the diagnostic is
+// preserved (logged) and the fallback prompt prescribes no specific repair.
+func TestEnqueuePromotionUnknownLegacyReadFailureLogsDiagnostic(t *testing.T) {
+	var buf safeLogBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	db := &noticeDB{attachErr: errors.New("sqlite busy: locked")}
+	in := unknownNoticeIntake() // no phase: legacy
+	if err := EnqueuePromotionUnknown(context.Background(), db, testRoute, in, nil); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if got := db.reads(); got != 1 {
+		t.Errorf("attachment reads = %d, want the legacy inference attempt", got)
+	}
+	text := db.text()
+	if !strings.Contains(text, "可能已创建 Issue") || strings.Contains(text, "附件上传阶段") {
+		t.Errorf("legacy read failure must fall back to the ambiguous prompt: %s", text)
+	}
+	if !strings.Contains(text, "--resolve-promotion") {
+		t.Errorf("legacy read failure must keep the verify-and-handle prompt: %s", text)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "could not read attachment rows") || !strings.Contains(logged, "sqlite busy: locked") {
+		t.Errorf("read-failure diagnostic not preserved in the log: %s", logged)
+	}
+}
+
+// safeLogBuffer is a concurrency-safe bytes.Buffer for log capture.
+type safeLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

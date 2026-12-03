@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -20,8 +22,10 @@ import (
 
 const unknownUploadIntakeID = "in_unknown_att"
 
-// seedPromotingWithUploads seeds a collecting intake in the promoting state
-// with two attachments registered.
+// seedPromotingWithUploads seeds a promoting intake through the production
+// claim path (ClaimPromotion → pre_create journal marker) with two
+// attachments registered. The confirmation message row is inserted first so
+// the claim's newer-message check passes. Returns the two attachment ids.
 func seedPromotingWithUploads(t *testing.T, db *store.Store, id, root string) (unknownID, uploadedID int64) {
 	t.Helper()
 	ctx := context.Background()
@@ -31,7 +35,14 @@ func seedPromotingWithUploads(t *testing.T, db *store.Store, id, root string) (u
 	}); err != nil {
 		t.Fatalf("seed intake: %v", err)
 	}
-	if err := db.TransitionIntake(ctx, id, store.IntakeCollecting, store.IntakePromoting); err != nil {
+	if _, err := db.AddMessage(ctx, store.Message{
+		IntakeID: id, MessageID: root, SenderOpenID: testRequester,
+		Role: store.RoleUser, Text: "可以了，开始吧",
+	}); err != nil {
+		t.Fatalf("seed confirmation message: %v", err)
+	}
+	// Production claim: stamps the durable pre_create journal marker.
+	if err := db.ClaimPromotion(ctx, id, root); err != nil {
 		t.Fatalf("claim promotion: %v", err)
 	}
 	for _, att := range []store.Attachment{
@@ -46,12 +57,106 @@ func seedPromotingWithUploads(t *testing.T, db *store.Store, id, root string) (u
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("attachments after seed: %v (%d rows)", err, len(rows))
 	}
+	in, err := db.IntakeByID(ctx, id)
+	if err != nil || in.PromotionPhase != store.PromotionPreCreate || in.State != store.IntakePromoting {
+		t.Fatalf("seeded intake = %+v, %v; want promoting with the pre_create marker", in, err)
+	}
 	return rows[0].ID, rows[1].ID
+}
+
+// settleAttachments moves the seeded uploads to their final states exactly
+// like the runner's settle phase does, selected by file name: a.png uploads
+// (committed URL), b.pdf flags manual_required. All attachments are settled
+// afterwards.
+func settleAttachments(t *testing.T, db *store.Store, id string) {
+	t.Helper()
+	ctx := context.Background()
+	rows, err := db.Attachments(ctx, id)
+	if err != nil {
+		t.Fatalf("attachments: %v", err)
+	}
+	for _, row := range rows {
+		switch row.FileName {
+		case "a.png":
+			if err := db.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentPending, store.AttachmentUploading, ""); err != nil {
+				t.Fatalf("start settled upload: %v", err)
+			}
+			if err := db.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentUploading, store.AttachmentUploaded, "https://example.feishu.cn/a.png"); err != nil {
+				t.Fatalf("complete settled upload: %v", err)
+			}
+		case "b.pdf":
+			if err := db.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
+				t.Fatalf("settle upload as manual: %v", err)
+			}
+		}
+	}
+}
+
+// markIssueCreate stamps the durable issue-create journal marker with the
+// given manual snapshot, mirroring the runner's pre-dispatch write.
+func markIssueCreate(t *testing.T, db *store.Store, id string, manual []string) {
+	t.Helper()
+	if err := db.MarkIssueCreateStarted(context.Background(), id, manual); err != nil {
+		t.Fatalf("mark issue create started: %v", err)
+	}
+	in, err := db.IntakeByID(context.Background(), id)
+	if err != nil || in.PromotionPhase != store.PromotionIssueCreate {
+		t.Fatalf("marked intake = %+v, %v; want the issue_create marker", in, err)
+	}
+}
+
+// seedLegacyUnknownIntake seeds a promotion_unknown intake whose journal
+// phase is empty (a pre-journal attempt), with one uploaded and one
+// manual_required attachment. Uses the low-level legacy transition on
+// purpose: legacy behavior must not be changed to guess a phase.
+func seedLegacyUnknownIntake(t *testing.T, db *store.Store, id, root string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := db.CreateIntake(ctx, store.Intake{
+		ID: id, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+		RootMessageID: root, RequesterOpenID: testRequester,
+	}); err != nil {
+		t.Fatalf("seed intake: %v", err)
+	}
+	if err := db.TransitionIntake(ctx, id, store.IntakeCollecting, store.IntakePromoting); err != nil {
+		t.Fatalf("legacy claim promotion: %v", err)
+	}
+	for _, att := range []store.Attachment{
+		{IntakeID: id, MessageID: "om_att1", FileType: "image", FileName: "a.png", LocalPath: "/att/a.png", SizeBytes: 10},
+		{IntakeID: id, MessageID: "om_att2", FileType: "file", FileName: "b.pdf", LocalPath: "/att/b.pdf", SizeBytes: 20},
+	} {
+		if err := db.AddAttachment(ctx, att); err != nil {
+			t.Fatalf("add attachment: %v", err)
+		}
+	}
+	rows, err := db.Attachments(ctx, id)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("attachments after seed: %v (%d rows)", err, len(rows))
+	}
+	for _, row := range rows {
+		switch row.FileName {
+		case "a.png":
+			if err := db.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentPending, store.AttachmentUploading, ""); err != nil {
+				t.Fatalf("start upload: %v", err)
+			}
+			if err := db.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentUploading, store.AttachmentUploaded, "https://example.feishu.cn/legacy.png"); err != nil {
+				t.Fatalf("complete upload: %v", err)
+			}
+		case "b.pdf":
+			if err := db.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
+				t.Fatalf("settle upload as manual: %v", err)
+			}
+		}
+	}
+	if err := db.TransitionIntake(ctx, id, store.IntakePromoting, store.IntakePromotionUnknown); err != nil {
+		t.Fatalf("mark unknown: %v", err)
+	}
 }
 
 // seedUnknownIntakeWithUploads drives the real store transitions until the
 // intake is promotion_unknown with one durably upload_unknown attachment
-// and one already uploaded (committed URL kept).
+// and one already uploaded (committed URL kept). Production claim path:
+// the journal still carries the pre_create marker.
 func seedUnknownIntakeWithUploads(t *testing.T, db *store.Store) (id string, unknownID, uploadedID int64) {
 	t.Helper()
 	unknownID, uploadedID = seedPromotingWithUploads(t, db, unknownUploadIntakeID, "om_root_unknown")
@@ -144,7 +249,7 @@ func TestResolvePromotionRejectsIssueWhenUploadUnknown(t *testing.T) {
 
 // The verified --reopen repair goes through the existing store transition,
 // which durably marks uncertain files manual_required while already
-// uploaded rows keep their committed URLs.
+// uploaded rows keep their committed URLs, and clears the journal.
 func TestResolvePromotionReopenMarksUnknownUploadsManualRequired(t *testing.T) {
 	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
 	seedDB, err := store.Open(cfg.Database)
@@ -169,6 +274,9 @@ func TestResolvePromotionReopenMarksUnknownUploadsManualRequired(t *testing.T) {
 	if err != nil || in.State != store.IntakeCollecting {
 		t.Fatalf("intake state = %s, %v; want collecting", in.State, err)
 	}
+	if in.PromotionPhase != "" || in.ManualAttachmentNames != nil {
+		t.Fatalf("journal = %q/%v, want cleared after reopen", in.PromotionPhase, in.ManualAttachmentNames)
+	}
 	rows, err := db.Attachments(ctx, id)
 	if err != nil {
 		t.Fatalf("attachments: %v", err)
@@ -188,8 +296,10 @@ func TestResolvePromotionReopenMarksUnknownUploadsManualRequired(t *testing.T) {
 	}
 }
 
-// Without uncertain uploads the legacy --issue repair is preserved
-// exactly: binding committed, receipt and scan queued.
+// Without uncertain uploads and WITH the durable issue-create marker (the
+// known dispatched path), the legacy --issue repair is preserved: binding
+// committed, and the receipt lists this attempt's ordered manual snapshot
+// with the canonical issue link in the same CompletePromotion transaction.
 func TestResolvePromotionIssueBindingPreservedWithoutUncertainUploads(t *testing.T) {
 	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
 	seedDB, err := store.Open(cfg.Database)
@@ -199,18 +309,12 @@ func TestResolvePromotionIssueBindingPreservedWithoutUncertainUploads(t *testing
 	ctx := context.Background()
 	const id = "in_legacy_att"
 
-	// An intake whose uploads all settled (one uploaded, one manual_required)
-	// and whose create outcome is unknown: legacy repair still applies.
-	settledID, manualID := seedPromotingWithUploads(t, seedDB, id, "om_root_legacy")
-	if err := seedDB.TransitionAttachmentUpload(ctx, id, settledID, store.AttachmentPending, store.AttachmentUploading, ""); err != nil {
-		t.Fatalf("start upload: %v", err)
-	}
-	if err := seedDB.TransitionAttachmentUpload(ctx, id, settledID, store.AttachmentUploading, store.AttachmentUploaded, "https://example.feishu.cn/legacy.png"); err != nil {
-		t.Fatalf("complete upload: %v", err)
-	}
-	if err := seedDB.TransitionAttachmentUpload(ctx, id, manualID, store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
-		t.Fatalf("settle upload as manual: %v", err)
-	}
+	// A dispatch-journal attempt whose uploads all settled (one uploaded,
+	// one manual_required) and whose issue-create marker is persisted:
+	// manual reconciliation still applies, with the snapshot receipt.
+	seedPromotingWithUploads(t, seedDB, id, "om_root_legacy")
+	settleAttachments(t, seedDB, id)
+	markIssueCreate(t, seedDB, id, []string{"b.pdf"})
 	if err := seedDB.TransitionIntake(ctx, id, store.IntakePromoting, store.IntakePromotionUnknown); err != nil {
 		t.Fatalf("mark unknown: %v", err)
 	}
@@ -219,7 +323,7 @@ func TestResolvePromotionIssueBindingPreservedWithoutUncertainUploads(t *testing
 	}
 
 	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
-		t.Fatalf("legacy issue binding rejected: %v", err)
+		t.Fatalf("marked issue binding rejected: %v", err)
 	}
 	db, err := store.Open(cfg.Database)
 	if err != nil {
@@ -233,16 +337,149 @@ func TestResolvePromotionIssueBindingPreservedWithoutUncertainUploads(t *testing
 	if b, err := db.BindingByIssue(ctx, testRepo+"#9"); err != nil || b == nil || b.RootMessageID != "om_root_legacy" {
 		t.Fatalf("binding = %+v, %v; want root om_root_legacy", b, err)
 	}
-	keys := map[string]bool{}
 	items, err := db.PendingOutbox(ctx, 100)
 	if err != nil {
 		t.Fatalf("pending outbox: %v", err)
 	}
+	keys := map[string]bool{}
 	for _, it := range items {
 		keys[it.Key] = true
 	}
 	if !keys["receipt:"+id] || !keys["scan:"+id] {
 		t.Fatalf("repair outbox keys = %v, want receipt and scan", keys)
+	}
+	row, err := db.OutboxItem(ctx, "receipt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	// The manual snapshot name and the canonical issue link are rendered.
+	if !strings.Contains(payload.Text, "b.pdf") {
+		t.Errorf("receipt omitted the snapshot manual name: %s", payload.Text)
+	}
+	if !strings.Contains(payload.Text, "https://github.com/"+testRepo+"/issues/9") {
+		t.Errorf("receipt lacks the canonical issue link: %s", payload.Text)
+	}
+	if strings.Contains(payload.Text, "a.png") {
+		t.Errorf("receipt must not list uploaded attachments: %s", payload.Text)
+	}
+	// Operator-confirmed wording preserved verbatim at the head.
+	if !strings.HasPrefix(payload.Text, "已人工核对：需求已创建为 Issue "+testRepo+"#9（此前发送结果不明，未重复建单）。") {
+		t.Errorf("receipt lost the operator-confirmed wording: %s", payload.Text)
+	}
+}
+
+// A legacy attempt with an empty journal phase keeps the conservative
+// --issue repair and lists only the provable manual_required rows of the
+// same intake in the receipt: uploaded attachments stay out, and nothing
+// remote is read, mutated, or retried.
+func TestResolvePromotionLegacyEmptyPhaseReceiptListsProvableManualRows(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	seedDB, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	const id = "in_legacy_phase"
+	// Low-level legacy seeding on purpose: an empty phase must stay legacy.
+	seedLegacyUnknownIntake(t, seedDB, id, "om_root_legacy2")
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seeding store: %v", err)
+	}
+
+	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
+		t.Fatalf("legacy issue binding rejected: %v", err)
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	row, err := db.OutboxItem(ctx, "receipt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Text, "b.pdf") || !strings.Contains(payload.Text, "https://github.com/"+testRepo+"/issues/9") {
+		t.Errorf("legacy receipt must list the provable manual row with the issue link: %s", payload.Text)
+	}
+	if strings.Contains(payload.Text, "a.png") {
+		t.Errorf("legacy receipt must not list uploaded attachments: %s", payload.Text)
+	}
+	if !strings.Contains(payload.Text, "已人工核对：需求已创建为 Issue "+testRepo+"#9（此前发送结果不明，未重复建单）。") {
+		t.Errorf("legacy receipt lost the operator-confirmed wording: %s", payload.Text)
+	}
+}
+
+// An empty manual snapshot in a journal-aware attempt must keep the main
+// receipt empty even when another attachment row exists: an uploaded image
+// that rendered in the issue body is not a manual listing item.
+func TestResolvePromotionEmptySnapshotKeepsReceiptEmpty(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	seedDB, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	const id = "in_empty_snapshot"
+	seedPromotingWithUploads(t, seedDB, id, "om_root_empty")
+	// Both attachments settle as uploaded (they rendered in the issue body);
+	// the snapshot recorded at dispatch is genuinely empty.
+	rows, err := seedDB.Attachments(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if err := seedDB.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentPending, store.AttachmentUploading, ""); err != nil {
+			t.Fatalf("start upload %d: %v", row.ID, err)
+		}
+		if err := seedDB.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentUploading, store.AttachmentUploaded, "https://example.feishu.cn/"+row.FileName); err != nil {
+			t.Fatalf("complete upload %d: %v", row.ID, err)
+		}
+	}
+	// Empty snapshot: both attachments settled, none manual at dispatch.
+	markIssueCreate(t, seedDB, id, nil)
+	if err := seedDB.TransitionIntake(ctx, id, store.IntakePromoting, store.IntakePromotionUnknown); err != nil {
+		t.Fatalf("mark unknown: %v", err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seeding store: %v", err)
+	}
+
+	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
+		t.Fatalf("empty-snapshot issue binding rejected: %v", err)
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	row, err := db.OutboxItem(ctx, "receipt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(payload.Text, "b.pdf") || strings.Contains(payload.Text, "a.png") || strings.Contains(payload.Text, "未能自动附到") {
+		t.Errorf("empty snapshot must keep the receipt free of any attachment list: %s", payload.Text)
+	}
+	if !strings.Contains(payload.Text, "https://github.com/"+testRepo+"/issues/9") {
+		t.Errorf("receipt lacks the canonical issue link: %s", payload.Text)
+	}
+	items, err := db.PendingOutbox(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("outbox rows = %d, want exactly receipt and scan", len(items))
 	}
 }
 
@@ -334,5 +571,319 @@ func TestStartupRecoveryNoticeReportsAttachmentPhase(t *testing.T) {
 	items, err = db.PendingOutbox(ctx, 100)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("pending outbox after replay = %d, %v; want 1", len(items), err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Crash-window regression tests driven through the PRODUCTION claim and
+// dispatch journal (ClaimPromotion / MarkIssueCreateStarted), in both
+// windows: after the last upload settled but before the issue-create
+// marker, and after the marker. The journal decides the restart notice and
+// the --issue allow/deny; everything is offline SQLite.
+// ---------------------------------------------------------------------------
+
+// seedCrashWindow drives a real store through the production promotion
+// attempt up to the requested crash boundary and runs startup recovery,
+// leaving the intake promotion_unknown:
+//   - marked=false: crash right after the last upload settled, before the
+//     issue-create marker (the journal proves pre-create);
+//   - marked=true: crash after the marker with a persisted manual snapshot
+//     (the journal proves the create may have been dispatched).
+func seedCrashWindow(t *testing.T, cfg config.Config, marked bool) string {
+	t.Helper()
+	seedDB, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	const id = "in_window"
+	seedPromotingWithUploads(t, seedDB, id, "om_root_window")
+	settleAttachments(t, seedDB, id)
+	if marked {
+		markIssueCreate(t, seedDB, id, []string{"b.pdf"})
+	}
+	if _, err := seedDB.RecoverPromotions(ctx); err != nil {
+		t.Fatalf("startup recovery: %v", err)
+	}
+	in, err := seedDB.IntakeByID(ctx, id)
+	if err != nil || in.State != store.IntakePromotionUnknown {
+		t.Fatalf("recovered intake = %+v, %v; want promotion_unknown", in, err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seeding store: %v", err)
+	}
+	return id
+}
+
+func TestResolvePromotionRestartWindowBeforeMarkerIsPreCreate(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	id := seedCrashWindow(t, cfg, false)
+	ctx := context.Background()
+
+	// The restart notice reports the pre-create phase from the durable
+	// journal (no uncertain upload left: generic interruption variant).
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	in, err := db.IntakeByID(ctx, id)
+	if err != nil || in.PromotionPhase != store.PromotionPreCreate {
+		t.Fatalf("phase = %q, %v; want the surviving pre_create marker", in.PromotionPhase, err)
+	}
+	route, ok := cfg.Route(testBotName, testChatID)
+	if !ok {
+		t.Fatal("route must resolve")
+	}
+	if err := intake.EnqueuePromotionUnknown(ctx, db, route, *in, nil); err != nil {
+		t.Fatalf("enqueue restart notice: %v", err)
+	}
+	items, err := db.PendingOutbox(ctx, 100)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("pending outbox = %d, %v; want the admin notice", len(items), err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(items[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion " + id + " --reopen"} {
+		if !strings.Contains(payload.Text, want) {
+			t.Errorf("pre-create restart notice lacks %q: %s", want, payload.Text)
+		}
+	}
+	for _, banned := range []string{"可能已创建", "--issue", "人工补传"} {
+		if strings.Contains(payload.Text, banned) {
+			t.Errorf("generic pre-create interruption notice must not carry %q: %s", banned, payload.Text)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// --issue is rejected: no issue could exist for a provable pre-create.
+	err = ResolvePromotion(cfg, id, testRepo+"#9", false)
+	if err == nil {
+		t.Fatal("--issue must be rejected for a pre_create-marked restart")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "--reopen") || strings.Contains(msg, testRepo+"#9") {
+		t.Errorf("rejection must point at --reopen only without echoing the issue: %s", msg)
+	}
+
+	// The rejection left every durable row unchanged.
+	db, err = store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	if in, err := db.IntakeByID(ctx, id); err != nil || in.State != store.IntakePromotionUnknown {
+		t.Fatalf("intake = %+v, %v; want unchanged promotion_unknown", in, err)
+	}
+	if _, err := db.BindingByIssue(ctx, testRepo+"#9"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("binding must not exist after rejection: %v", err)
+	}
+	if items, err := db.PendingOutbox(ctx, 100); err != nil || len(items) != 1 {
+		t.Fatalf("pending outbox = %d, %v; want only the earlier notice", len(items), err)
+	}
+	// Release the flock before the next repair command runs.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// --reopen is the only valid repair and works, clearing the journal.
+	if err := ResolvePromotion(cfg, id, "", true); err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	db, err = store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	in, err = db.IntakeByID(ctx, id)
+	if err != nil || in.State != store.IntakeCollecting || in.PromotionPhase != "" {
+		t.Fatalf("intake = %+v, %v; want collecting with a cleared journal", in, err)
+	}
+}
+
+func TestResolvePromotionRestartWindowAfterMarkerAllowsIssue(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	id := seedCrashWindow(t, cfg, true)
+	ctx := context.Background()
+
+	// The restart notice is the conservative possible-create prompt: the
+	// marker proves dispatch may have happened; attachment rows are never
+	// consulted for this known dispatched path.
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	in, err := db.IntakeByID(ctx, id)
+	if err != nil || in.PromotionPhase != store.PromotionIssueCreate {
+		t.Fatalf("phase = %q, %v; want the issue_create marker", in.PromotionPhase, err)
+	}
+	route, ok := cfg.Route(testBotName, testChatID)
+	if !ok {
+		t.Fatal("route must resolve")
+	}
+	if err := intake.EnqueuePromotionUnknown(ctx, db, route, *in, nil); err != nil {
+		t.Fatalf("enqueue restart notice: %v", err)
+	}
+	items, err := db.PendingOutbox(ctx, 100)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("pending outbox = %d, %v; want the admin notice", len(items), err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(items[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Text, "可能已创建 Issue") || !strings.Contains(payload.Text, "--resolve-promotion") {
+		t.Errorf("marked restart notice must stay conservatively ambiguous: %s", payload.Text)
+	}
+	if strings.Contains(payload.Text, "附件上传阶段") || strings.Contains(payload.Text, "--reopen") {
+		t.Errorf("marked restart notice must not claim pre-create: %s", payload.Text)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// --issue is allowed: explicit reconciliation for a possible create,
+	// with the snapshot receipt listing the manual name and issue link.
+	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
+		t.Fatalf("--issue must be allowed for an issue_create-marked restart: %v", err)
+	}
+	db, err = store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	if in, err := db.IntakeByID(ctx, id); err != nil || in.State != store.IntakePromoted || in.IssueKey != testRepo+"#9" {
+		t.Fatalf("intake = %+v, %v; want promoted on %s", in, err, testRepo+"#9")
+	}
+	row, err := db.OutboxItem(ctx, "receipt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt store.OutboundPayload
+	if err := json.Unmarshal(row.Payload, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(receipt.Text, "b.pdf") || !strings.Contains(receipt.Text, "https://github.com/"+testRepo+"/issues/9") {
+		t.Errorf("reconciliation receipt must list the snapshot name and canonical link: %s", receipt.Text)
+	}
+}
+
+func TestResolvePromotionRestartWindowAfterMarkerReopenAllowed(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	id := seedCrashWindow(t, cfg, true)
+	ctx := context.Background()
+
+	// After the operator verified on GitHub that no issue exists, --reopen
+	// remains a valid explicit resolution for a possible create too.
+	if err := ResolvePromotion(cfg, id, "", true); err != nil {
+		t.Fatalf("reopen after mark: %v", err)
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	in, err := db.IntakeByID(ctx, id)
+	if err != nil || in.State != store.IntakeCollecting || in.PromotionPhase != "" {
+		t.Fatalf("intake = %+v, %v; want collecting with a cleared journal", in, err)
+	}
+}
+
+// A long manual snapshot is rendered in full through ordered, bounded
+// continuation replies under stable keys, every chunk repeating the
+// canonical issue link, all committed in the ONE CompletePromotion
+// transaction together with the binding and the scan row.
+func TestResolvePromotionReceiptContinuationChunksAreBoundedAndAtomic(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	seedDB, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	const id = "in_continuation"
+	seedPromotingWithUploads(t, seedDB, id, "om_root_cont")
+	settleAttachments(t, seedDB, id)
+	names := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		names = append(names, fmt.Sprintf("续传清单文件%02d-%s.txt", i, strings.Repeat("长", 120)))
+	}
+	markIssueCreate(t, seedDB, id, names)
+	if err := seedDB.TransitionIntake(ctx, id, store.IntakePromoting, store.IntakePromotionUnknown); err != nil {
+		t.Fatalf("mark unknown: %v", err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seeding store: %v", err)
+	}
+
+	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	items, err := db.PendingOutbox(ctx, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipts []store.Outbox
+	for _, it := range items {
+		if strings.HasPrefix(it.Key, "receipt:") {
+			receipts = append(receipts, it)
+		}
+	}
+	if len(receipts) < 2 {
+		t.Fatalf("receipt rows = %d, want the listing split into bounded continuation replies", len(receipts))
+	}
+	joined := ""
+	for i, r := range receipts {
+		var p store.OutboundPayload
+		if err := json.Unmarshal(r.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if runes := len([]rune(p.Text)); runes > 2500 {
+			t.Errorf("receipt %d = %d runes, exceeds the per-message bound", i, runes)
+		}
+		if !strings.Contains(p.Text, "https://github.com/"+testRepo+"/issues/9") {
+			t.Errorf("receipt %d lacks the canonical issue link: %s", i, p.Text)
+		}
+		if !strings.Contains(p.Text, "已人工核对：需求已创建为 Issue "+testRepo+"#9") {
+			t.Errorf("receipt %d lost the operator-confirmed head: %s", i, p.Text)
+		}
+		joined += p.Text
+	}
+	for i, name := range names {
+		if !strings.Contains(joined, name) {
+			t.Errorf("receipt dropped snapshot name %d (%q)", i, name)
+		}
+	}
+	if strings.Contains(joined, "a.png") {
+		t.Errorf("receipt must not list uploaded attachments: %s", joined)
+	}
+	// Stable continuation keys, all part of the one committed transaction
+	// (the intake is already promoted here, so these rows ARE the atomic
+	// CompletePromotion outcome).
+	for _, key := range []string{"receipt:" + id, "receipt:" + id + ":2", "receipt:" + id + ":3", "scan:" + id} {
+		found := false
+		for _, it := range items {
+			if it.Key == key {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("stable outbox key %q missing from %v", key, func() []string {
+				var ks []string
+				for _, it := range items {
+					ks = append(ks, it.Key)
+				}
+				return ks
+			}())
+		}
+	}
+	if b, err := db.BindingByIssue(ctx, testRepo+"#9"); err != nil || b == nil {
+		t.Fatalf("binding must be committed in the same transaction: %v", err)
 	}
 }
