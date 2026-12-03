@@ -115,8 +115,12 @@ type stdioDriver struct {
 }
 
 func NewSessionDriver(controlTokenEnv string) SessionDriver {
+	return NewSessionDriverWithCLI(CLI{ControlTokenEnv: controlTokenEnv})
+}
+
+func NewSessionDriverWithCLI(cli CLI) SessionDriver {
 	return &stdioDriver{
-		cli: CLI{ControlTokenEnv: controlTokenEnv}, waiting: make(map[string]chan driverFrame),
+		cli: cli, waiting: make(map[string]chan driverFrame),
 		done: make(chan struct{}), stop: make(chan struct{}), events: make(chan SessionEvent),
 		wake: make(chan struct{}, 1),
 	}
@@ -137,7 +141,7 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		return err
 	}
 	d.config = cfg
-	spec, protocol, err := sessionProtocol(ctx, cfg)
+	spec, protocol, err := d.cli.sessionProtocol(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -576,19 +580,20 @@ func (d *stdioDriver) scan(file *os.File, consume func([]byte)) error {
 }
 
 func (d *stdioDriver) onStderr(line []byte) {
+	detail := d.cli.Proxy.RedactURLCredentials(string(line))
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.turn != nil {
 		d.emit(SessionEvent{Kind: SessionActivity, Trace: runlog.Entry{
-			TS: time.Now(), Type: "stderr", Detail: string(line),
+			TS: time.Now(), Type: "stderr", Detail: detail,
 		}})
 	} else if d.session == "" {
-		d.startupError = string(line)
+		d.startupError = detail
 	}
 }
 
 func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
-	driver := NewSessionDriver(cli.ControlTokenEnv)
+	driver := NewSessionDriverWithCLI(cli)
 	defer driver.Close()
 	if err := driver.Start(ctx, req); err != nil {
 		return Result{}, err

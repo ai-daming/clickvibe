@@ -16,6 +16,7 @@ import (
 )
 
 type Client struct {
+	Proxy   config.Proxy
 	resolve func(context.Context, string) (config.Repo, error)
 	// retryDelays overrides the read-only backoffs; tests point it at fast
 	// delays so the retry path is exercised without slowing the suite.
@@ -107,7 +108,7 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
 				notFound:  strings.Contains(message, "(HTTP 404)"),
-				detail:    sanitizeCLIError(message),
+				detail:    sanitizeCLIError(c.Proxy.RedactURLCredentials(message)),
 				transient: isTransientCLIError(message),
 			}
 		}
@@ -134,7 +135,7 @@ func (c *Client) Environment(repo config.Repo) []string {
 	if repo.GHConfigDir != "" {
 		out = append(out, "GH_CONFIG_DIR="+repo.GHConfigDir)
 	}
-	return out
+	return c.Proxy.ApplyEnv(out)
 }
 
 func (c *Client) run(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {

@@ -150,6 +150,9 @@ func (d *stdioDriver) onLine(line []byte) {
 	if len(line) == 0 {
 		return
 	}
+	if d.cli.Proxy.Enabled() {
+		line = []byte(d.cli.Proxy.RedactURLCredentials(string(line)))
+	}
 	var frame driverFrame
 	if err := json.Unmarshal(line, &frame); err != nil {
 		d.onStderr(line)

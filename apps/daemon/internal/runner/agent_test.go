@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -80,21 +81,31 @@ func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 	t.Setenv("GH_TOKEN", "gh-secret")
 	t.Setenv("CUSTOM_TOKEN", "custom-secret")
 	t.Setenv("MY_OVERRIDE", "parent-value")
-	cli := CLI{ControlTokenEnv: "CUSTOM_TOKEN"}
+	t.Setenv("HTTPS_PROXY", "http://ambient.example")
+	t.Setenv("NO_PROXY", ".ambient.example")
+	t.Setenv("no_proxy", ".ambient.example")
+	const proxyURL = "socks5h://proxy.example:1080"
+	cli := CLI{ControlTokenEnv: "CUSTOM_TOKEN", Proxy: config.Proxy{URL: proxyURL, NoProxy: []string{".corp.example"}}}
 	env, err := cli.childEnv(AgentRequest{Env: map[string]string{
 		"CLICKVIBE_WORKER_ENDPOINT": "/tmp/clickvibe-testing",
 		"MY_OVERRIDE":               "child-value",
+		"http_proxy":                "http://request.example",
+		"no_proxy":                  ".request.example",
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(env, "\n")
-	for _, want := range []string{"CLICKVIBE_WORKER_ENDPOINT=/tmp/clickvibe-testing", "MY_OVERRIDE=child-value"} {
-		if !strings.Contains(joined, want) {
+	const bypass = "127.0.0.1,localhost,::1,.ambient.example,.request.example,.corp.example"
+	for _, want := range []string{
+		"CLICKVIBE_WORKER_ENDPOINT=/tmp/clickvibe-testing", "MY_OVERRIDE=child-value",
+		"http_proxy=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "NO_PROXY=" + bypass, "no_proxy=" + bypass,
+	} {
+		if !slices.Contains(env, want) {
 			t.Errorf("child environment missing %s", want)
 		}
 	}
-	for _, unwanted := range []string{"parent-value", "stale-task", "stale-run", "secret-token", "gh-secret", "custom-secret"} {
+	for _, unwanted := range []string{"parent-value", "stale-task", "stale-run", "secret-token", "gh-secret", "custom-secret", "http://ambient.example", "http://request.example"} {
 		if strings.Contains(joined, unwanted) {
 			t.Error("child environment leaked a protected value")
 		}

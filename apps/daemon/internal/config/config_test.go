@@ -5,9 +5,107 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func configJSONWithProxy(proxy string) []byte {
+	return []byte(strings.Replace(baseConfigJSON(), `"node_id":`, `"proxy":`+proxy+`,"node_id":`, 1))
+}
+
+func TestParseProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, wantURL string
+		wantNoProxy        []string
+	}{
+		{name: "shorthand", raw: `"http://127.0.0.1:7890"`, wantURL: "http://127.0.0.1:7890"},
+		{name: "object", raw: `{"url":"socks5h://127.0.0.1:1080","no_proxy":[".corp.local"]}`,
+			wantURL: "socks5h://127.0.0.1:1080", wantNoProxy: []string{".corp.local"}},
+		{name: "scheme case", raw: `"HtTpS://user:secret@proxy.example:8443"`, wantURL: "https://user:secret@proxy.example:8443"},
+		{name: "socks5", raw: `"socks5://[::1]:1080"`, wantURL: "socks5://[::1]:1080"},
+		{name: "omitted"},
+		{name: "null", raw: "null"},
+		{name: "empty string", raw: `""`},
+		{name: "empty object", raw: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(baseConfigJSON())
+			if tc.raw != "" {
+				data = configJSONWithProxy(tc.raw)
+			}
+			cfg, err := Parse(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enabled := tc.wantURL != ""
+			if cfg.Proxy.Enabled() != enabled || cfg.Proxy.URL != tc.wantURL || !slices.Equal(cfg.Proxy.NoProxy, tc.wantNoProxy) {
+				t.Fatal("parsed proxy did not match the configuration")
+			}
+			if !enabled {
+				base := []string{"HTTP_PROXY=http://ambient.example", "no_proxy=.ambient.example"}
+				got := cfg.Proxy.ApplyEnv(base)
+				if !slices.Equal(got, base) || &got[0] != &base[0] {
+					t.Fatalf("disabled proxy changed the environment: %v", got)
+				}
+			}
+			out, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(out), `"proxy"`) || strings.Contains(string(out), "user:secret") {
+				t.Fatal("proxy configuration was serialized")
+			}
+		})
+	}
+}
+
+func TestParseProxyRejectsInvalidValuesWithoutCredentials(t *testing.T) {
+	for _, tc := range []struct{ name, raw, reason string }{
+		{"scheme", `"ftp://user:secret@host:21"`, "scheme"},
+		{"missing host", `"http://"`, "host"},
+		{"empty hostname", `"http://user:secret@:80"`, "host"},
+		{"unknown field", `{"url":"http://user:secret@host","http://user:secret@host":true}`, "unknown field"},
+		{"missing url", `{"no_proxy":[".corp.local"]}`, "requires a url"},
+		{"newline", `"http://user:secret@host\n"`, "control characters"},
+		{"invalid url", `"http://user:secret@host:bad-port"`, "invalid"},
+		{"wrong field type", `{"url":["http://user:secret@host"]}`, "string url"},
+		{"wrong proxy type", `["http://user:secret@host"]`, "string or object"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(configJSONWithProxy(tc.raw))
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("expected proxy error containing %q, got %v", tc.reason, err)
+			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatal("proxy credentials appeared in the validation error")
+			}
+		})
+	}
+}
+
+func TestProxyApplyEnv(t *testing.T) {
+	proxy := Proxy{URL: "https://proxy.example", NoProxy: []string{".corp.local", " localhost ", "", ".host.local", ".new.local, .other.local"}}
+	base := []string{
+		"PATH=/bin", "HTTP_PROXY=old", "http_proxy=old", "HTTPS_PROXY=old", "https_proxy=old",
+		"ALL_PROXY=old", "all_proxy=old", "NO_PROXY=.host.local, localhost, , .corp.local",
+		"no_proxy=::1, .lower.local,.host.local", "CUSTOM_PROXY=keep",
+	}
+	original := slices.Clone(base)
+	const bypass = "127.0.0.1,localhost,::1,.host.local,.corp.local,.lower.local,.new.local,.other.local"
+	want := []string{
+		"PATH=/bin", "CUSTOM_PROXY=keep", "HTTP_PROXY=https://proxy.example", "http_proxy=https://proxy.example",
+		"HTTPS_PROXY=https://proxy.example", "https_proxy=https://proxy.example",
+		"ALL_PROXY=https://proxy.example", "all_proxy=https://proxy.example", "NO_PROXY=" + bypass, "no_proxy=" + bypass,
+	}
+	got := proxy.ApplyEnv(base)
+	if !slices.Equal(got, want) || !slices.Equal(proxy.ApplyEnv(got), want) {
+		t.Fatalf("proxy environment = %v, want %v after one or two applications", got, want)
+	}
+	if !slices.Equal(base, original) {
+		t.Fatal("ApplyEnv mutated the base environment")
+	}
+}
 
 func baseConfigJSON() string {
 	return `{

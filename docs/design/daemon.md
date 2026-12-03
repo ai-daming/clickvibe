@@ -112,6 +112,10 @@ apps/daemon/
 
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
+顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。
+
+配置后，Daemon 为 Lead、Worker、Reviewer 的 Agent CLI、`gh`、Git 和 `worktree_setup_cmd` 子进程设置大小写代理环境变量。`NO_PROXY` 和 `no_proxy` 自动保留 `127.0.0.1,localhost,::1` 直连，并合并宿主机与配置中的绕过条目。省略 `proxy`、设为 `null` 或空字符串时，子进程沿用原有的环境继承行为。
+
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
 升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
@@ -290,7 +294,7 @@ stateDiagram-v2
 
 - **交叉编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon`
 - **部署清单**：单二进制 `/opt/clickvibe/bin/clickvibe-daemon`（同时建软链 `/opt/clickvibe/bin/cv-worker`）、共享审查协议 `/opt/clickvibe/skills/clickvibe-pr-analyze/`、配置 `/etc/clickvibe/config.json`（`0600`）、密钥 `EnvironmentFile=/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。
-- **主机代理**：需要代理的节点在本机的 systemd `EnvironmentFile` 配置 `http_proxy`、`https_proxy` 和 `no_proxy`，大写变量可沿用同一组值。systemd 在启动 Daemon 前读取变量，Git、GitHub CLI 和子进程继承。交互式 `proxyon` 也可读取同一份本机配置。`no_proxy` 保留回环地址，运营者按节点填入代理地址，直连节点省略这些变量。
+- **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
 - **离线运维**：`--status` 只读查看全局状态与 Run Tree 摘要；`--resume <task-id>`、`--resolve-unmerged <task-id>` 离线恢复；`SIGTERM` 优雅停机（停领新单、关 SSE、终止子进程组、`TimeoutStopSec=60`）。
 
 使用用户级 systemd 的节点可以把本机代理变量放在 `~/.config/clickvibe/proxy.env`，通过服务 drop-in 加载。文件中的变量用 `KEY=value` 格式。

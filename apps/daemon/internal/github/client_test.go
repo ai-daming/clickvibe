@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,48 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
+
+func TestClientEnvironmentWithProxy(t *testing.T) {
+	t.Setenv("GH_CONFIG_DIR", "/ambient/gh")
+	t.Setenv("GH_TOKEN", "ambient-token")
+	t.Setenv("HTTP_PROXY", "http://ambient.example")
+	t.Setenv("NO_PROXY", ".ambient.example")
+	t.Setenv("no_proxy", ".ambient.example")
+	const proxyURL = "http://proxy.example:7890"
+	client := New(nil)
+	client.Proxy = config.Proxy{URL: proxyURL, NoProxy: []string{".corp.example"}}
+	env := client.Environment(config.Repo{GHConfigDir: "/isolated/gh"})
+	const bypass = "127.0.0.1,localhost,::1,.ambient.example,.corp.example"
+	for _, entry := range []string{
+		"HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL,
+		"ALL_PROXY=" + proxyURL, "all_proxy=" + proxyURL, "NO_PROXY=" + bypass, "no_proxy=" + bypass,
+		"GH_CONFIG_DIR=/isolated/gh", "GH_PROMPT_DISABLED=1",
+	} {
+		if !slices.Contains(env, entry) {
+			t.Errorf("gh environment missing %s", entry)
+		}
+	}
+	for _, entry := range []string{"GH_CONFIG_DIR=/ambient/gh", "GH_TOKEN=ambient-token", "HTTP_PROXY=http://ambient.example"} {
+		if slices.Contains(env, entry) {
+			t.Error("gh environment retained an overridden entry")
+		}
+	}
+}
+
+func TestClientProxyFailureRedactsCredentials(t *testing.T) {
+	fakeGH(t, `printf 'proxy %s\nconnection refused\n' "$HTTPS_PROXY" >&2
+exit 1
+`)
+	client := New(nil)
+	client.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret'fixture@proxy.example:7890"}
+	_, err := client.Actor(context.Background(), config.Repo{Repo: "testorg/project"})
+	if err == nil || !strings.Contains(err.Error(), "proxy.example:7890 connection refused") {
+		t.Fatalf("missing proxy failure detail: %v", err)
+	}
+	if strings.Contains(err.Error(), "proxy-secret") || strings.Contains(err.Error(), "proxy-user") {
+		t.Fatal("GitHub CLI error exposed proxy credentials")
+	}
+}
 
 func TestCheckGate(t *testing.T) {
 	for _, tc := range []struct {

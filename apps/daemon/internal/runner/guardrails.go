@@ -52,14 +52,24 @@ func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo confi
 	hooks := Hooks{Started: func(pid int, marker string) error {
 		return e.Store.SetProcess(ctx, run.ID, pid, marker)
 	}}
+	var stderrDetail string
 	trace := func(kind string) func([]byte) error {
 		return func(line []byte) error {
-			return writer.Trace(ctx, runlog.Entry{Type: kind, Detail: string(line)})
+			detail := cli.Proxy.RedactURLCredentials(string(line))
+			if kind == "stderr" {
+				if summary := summarizeExecutionError(detail); summary != "" {
+					stderrDetail = summary
+				}
+			}
+			return writer.Trace(ctx, runlog.Entry{Type: kind, Detail: detail})
 		}
 	}
 	runErr := runProcess(ctx, execSpec{
 		Path: "/bin/sh", Args: []string{"-c", repo.WorktreeSetupCmd}, Dir: ws.Dir, Env: env,
 	}, hooks, trace("message"), trace("stderr"))
+	if runErr != nil && ctx.Err() == nil && stderrDetail != "" {
+		runErr = fmt.Errorf("%w: %s", runErr, stderrDetail)
+	}
 	run.Summary = "Worktree setup completed"
 	finishErr := finishRun(ctx, writer, run, runErr)
 	if ctx.Err() != nil || runErr == nil && finishErr != nil {

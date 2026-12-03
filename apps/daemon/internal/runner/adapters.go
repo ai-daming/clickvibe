@@ -144,6 +144,14 @@ var (
 // Keep an actionable diagnostic in the group notice, with full event data
 // still available in the run log.
 func (s *parseState) executionError(detail string) error {
+	detail = summarizeExecutionError(detail)
+	if detail == "" {
+		return fmt.Errorf("%s agent execution failed", s.backend)
+	}
+	return fmt.Errorf("%s agent: %s", s.backend, detail)
+}
+
+func summarizeExecutionError(detail string) string {
 	detail = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -161,10 +169,7 @@ func (s *parseState) executionError(detail string) error {
 	if runes := []rune(detail); len(runes) > 360 {
 		detail = string(runes[:360]) + "…"
 	}
-	if detail == "" {
-		return fmt.Errorf("%s agent execution failed", s.backend)
-	}
-	return fmt.Errorf("%s agent: %s", s.backend, detail)
+	return detail
 }
 
 // classify maps a native event to the normalized NDJSON trace type.

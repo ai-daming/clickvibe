@@ -54,7 +54,7 @@ func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
 		{name: "reviewer", config: SessionConfig{WorkDir: review.Dir}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			args, err := codexArgs(ctx, test.config)
+			args, err := (CLI{}).codexArgs(ctx, test.config)
 			if err != nil {
 				t.Fatal(err)
 			}

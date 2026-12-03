@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,9 +20,16 @@ func TestSessionDriverProtocol(t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			root := t.TempDir()
 			bin := filepath.Join(root, backend)
-			if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec \"$CV_DRIVER_FIXTURE\" -test.run '^TestSessionDriverHelper$'\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
+			const proxyURL = "http://proxy.example:7890"
+			writeScript(t, root, backend, `#!/bin/sh
+if [ "$HTTPS_PROXY" != "http://proxy.example:7890" ] || [ "$https_proxy" != "$HTTPS_PROXY" ] ||
+   [ "$NO_PROXY" != "127.0.0.1,localhost,::1,.corp.example" ] || [ "$no_proxy" != "$NO_PROXY" ] ||
+   [ -n "${CLICKVIBE_DAEMON_TOKEN+x}" ]; then
+  echo 'agent proxy environment did not match' >&2
+  exit 1
+fi
+exec "$CV_DRIVER_FIXTURE" -test.run '^TestSessionDriverHelper$'
+`)
 			exe, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)
@@ -29,12 +37,16 @@ func TestSessionDriverProtocol(t *testing.T) {
 			t.Setenv("CV_DRIVER_FIXTURE", exe)
 			t.Setenv("CV_DRIVER_BACKEND", backend)
 			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv(config.ControlTokenEnv, "fixture-secret")
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
 			if backend == "acp" {
 				t.Setenv("CLICKVIBE_ACP_BRIDGE", bin)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			d := NewSessionDriver("")
+			cli := CLI{Proxy: config.Proxy{URL: proxyURL, NoProxy: []string{".corp.example"}}}
+			d := NewSessionDriverWithCLI(cli)
 			defer d.Close()
 			if err := d.Start(ctx, SessionConfig{Role: config.Role{Backend: backend}, WorkDir: root, SessionDir: root}); err != nil {
 				t.Fatal(err)
@@ -94,7 +106,37 @@ func TestSessionDriverProtocol(t *testing.T) {
 			if err := d.Close(); err != nil || ProcessAlive(ctx, pid, marker) {
 				t.Fatalf("agent process remains after close: %v", err)
 			}
+			if backend == config.BackendPi {
+				result, err := cli.RunSession(ctx, AgentRequest{
+					Role: config.Role{Backend: backend}, WorkDir: root, SessionDir: root, Prompt: "replacement",
+				}, Hooks{})
+				if err != nil || result.Text != "replacement accepted" {
+					t.Fatalf("one-shot session did not use proxy environment: %v", err)
+				}
+			}
 		})
+	}
+}
+
+func TestSessionDriverProxyFailureRedactsCredentials(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "pi", `#!/bin/sh
+read -r request
+printf 'proxy %s connection refused\n' "$HTTPS_PROXY" >&2
+exit 1
+`)
+	cli := CLI{Proxy: config.Proxy{URL: "socks5h://proxy-user:proxy-secret@proxy.example:1080"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	driver := NewSessionDriverWithCLI(cli)
+	defer driver.Close()
+	err := driver.Start(ctx, SessionConfig{Role: config.Role{Backend: config.BackendPi}, WorkDir: dir, SessionDir: dir})
+	if err == nil || !strings.Contains(err.Error(), "proxy.example:1080 connection refused") {
+		t.Fatalf("missing agent proxy failure detail: %v", err)
+	}
+	if strings.Contains(err.Error(), "proxy-secret") || strings.Contains(err.Error(), "proxy-user") {
+		t.Fatal("agent startup failure exposed proxy credentials")
 	}
 }
 

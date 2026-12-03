@@ -14,12 +14,12 @@ type codexProtocol struct {
 	lastTotal Usage
 }
 
-func codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
+func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
 	args := []string{"app-server", "--listen", "stdio://"}
 	if cfg.ReadOnly {
 		return args, nil
 	}
-	roots, err := codexWorktreeWritableRoots(ctx, cfg.WorkDir)
+	roots, err := (Worktrees{Proxy: cli.Proxy}).codexWorktreeWritableRoots(ctx, cfg.WorkDir)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +41,7 @@ func codexArgs(ctx context.Context, cfg SessionConfig) ([]string, error) {
 	return args, nil
 }
 
-func codexWorktreeWritableRoots(ctx context.Context, workDir string) ([]string, error) {
+func (w Worktrees) codexWorktreeWritableRoots(ctx context.Context, workDir string) ([]string, error) {
 	marker, err := os.Lstat(filepath.Join(workDir, ".git"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -56,7 +56,6 @@ func codexWorktreeWritableRoots(ctx context.Context, workDir string) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	w := Worktrees{}
 	out, err := w.git(ctx, nil, ws, "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir")
 	if err != nil {
 		return nil, fmt.Errorf("resolve linked worktree paths: %w", err)

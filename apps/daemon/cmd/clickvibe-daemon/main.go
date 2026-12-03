@@ -164,9 +164,10 @@ func serve(cfg config.Config, db *store.Store) error {
 	}
 	repos := service.Repos{Config: cfg, Store: db}
 	client := github.New(repos.Resolve)
+	client.Proxy = cfg.Proxy
 	scanner := &discovery.Scanner{Source: client, Store: db}
-	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment}
-	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv}
+	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment, Proxy: cfg.Proxy}
+	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy}
 	manager, err := worker.Listen(ctx, worker.Options{
 		Store: db, LogRoot: cfg.LogRoot,
 	})
@@ -179,7 +180,7 @@ func serve(cfg config.Config, db *store.Store) error {
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
 		TaskEnvironment: manager.TaskEnvironment,
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
-			return runner.NewSessionDriver(config.ControlTokenEnv), nil
+			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
 	}
 	poller := &hitl.Poller{

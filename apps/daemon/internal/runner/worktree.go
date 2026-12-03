@@ -30,7 +30,8 @@ type Worktrees struct {
 	// Root is the work root; caches live at <Root>/<owner>__<name>/repo.git.
 	Root string
 	// Env supplies per-repo environment (e.g. GH_CONFIG_DIR) for git/gh runs.
-	Env func(config.Repo) []string
+	Env   func(config.Repo) []string
+	Proxy config.Proxy
 
 	// resolveURL is an unexported test hook overriding the clone URL.
 	resolveURL func(config.Repo) string
@@ -93,8 +94,8 @@ func (w *Worktrees) cacheDir(root, owner, name string) string {
 
 func worktreesDir(cache string) string { return filepath.Join(filepath.Dir(cache), "worktrees") }
 
-// operationEnv strips ambient GH_*/GITHUB_* variables and appends the
-// per-repo supplied env, so only the configured GH_CONFIG_DIR is exposed.
+// operationEnv uses per-repo credentials when available and clears Git
+// overrides before setting the environment shared by Git invocations.
 func (w *Worktrees) operationEnv(repo *config.Repo) []string {
 	base := os.Environ()
 	if w.Env != nil && repo != nil {
@@ -113,13 +114,22 @@ func (w *Worktrees) operationEnv(repo *config.Repo) []string {
 		}
 		env = append(env, kv)
 	}
-	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
+	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
+	return w.Proxy.ApplyEnv(env)
 }
 
 type gitResult struct {
 	stdout string
 	stderr string
 	code   int
+}
+
+func (res gitResult) exitError(command string) error {
+	detail := summarizeExecutionError(res.stderr)
+	if detail == "" {
+		detail = "no diagnostic on stderr"
+	}
+	return fmt.Errorf("git %s: exit %d: %s", command, res.code, detail)
 }
 
 func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, args ...string) (gitResult, error) {
@@ -138,7 +148,7 @@ func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, a
 	if ctx.Err() != nil {
 		return gitResult{}, ctx.Err()
 	}
-	res := gitResult{stdout: strings.TrimSpace(buf.out.String()), stderr: strings.TrimSpace(buf.err.String())}
+	res := gitResult{stdout: strings.TrimSpace(buf.out.String()), stderr: w.Proxy.RedactURLCredentials(buf.err.String())}
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			res.code = ee.ExitCode()
@@ -155,7 +165,7 @@ func (w *Worktrees) git(ctx context.Context, repo *config.Repo, dir string, args
 		return "", err
 	}
 	if res.code != 0 {
-		return "", fmt.Errorf("git %s: exit %d", strings.Join(args, " "), res.code)
+		return "", res.exitError(strings.Join(args, " "))
 	}
 	return res.stdout, nil
 }
@@ -424,7 +434,7 @@ func (w *Worktrees) ContainsBase(ctx context.Context, ws Workspace, baseSHA stri
 	case 1:
 		return false, nil
 	default:
-		return false, fmt.Errorf("runner: git merge-base --is-ancestor exited with status %d", res.code)
+		return false, res.exitError("merge-base --is-ancestor")
 	}
 }
 
@@ -628,7 +638,7 @@ func (w *Worktrees) Commit(ctx context.Context, ws Workspace) (string, error) {
 		return "", err
 	}
 	if staged.code > 1 {
-		return "", fmt.Errorf("runner: git diff --cached exited with status %d", staged.code)
+		return "", staged.exitError("diff --cached")
 	}
 	if staged.code == 1 {
 		if _, err := w.git(ctx, nil, ws.Dir, identityArgs("commit", "--no-gpg-sign", "-m", "clickvibe: deliver issue")...); err != nil {

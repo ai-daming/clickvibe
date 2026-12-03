@@ -98,6 +98,7 @@ type Config struct {
 	SkillsDir          string `json:"skills_dir"`
 	Listen             string `json:"listen"`
 	ControlToken       string `json:"-"`
+	Proxy              Proxy  `json:"-"`
 	MaxConcurrentTasks int    `json:"max_concurrent_tasks"`
 	Repos              []Repo `json:"repos"`
 }
@@ -143,6 +144,7 @@ type rawDoc struct {
 	StateDir           string            `json:"state_dir"`
 	SkillsDir          string            `json:"skills_dir"`
 	Listen             string            `json:"listen"`
+	Proxy              json.RawMessage   `json:"proxy,omitempty"`
 	MaxConcurrentTasks *int              `json:"max_concurrent_tasks"`
 	Defaults           *defaultsDoc      `json:"defaults"`
 	Repos              []json.RawMessage `json:"repos"`
@@ -201,6 +203,10 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("config: listen must be a host:port address with a port in [1, 65535]")
 	}
 	cfg.ControlToken = strings.TrimSpace(os.Getenv(ControlTokenEnv))
+	cfg.Proxy, err = parseProxy(raw.Proxy)
+	if err != nil {
+		return Config{}, err
+	}
 
 	if raw.Defaults != nil && strings.TrimSpace(raw.Defaults.Repo) != "" {
 		return Config{}, fmt.Errorf("config: defaults must not set repo; declare each repo in repos[]")

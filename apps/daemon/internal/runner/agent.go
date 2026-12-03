@@ -86,6 +86,7 @@ func Available() map[string]bool {
 
 type CLI struct {
 	ControlTokenEnv string
+	Proxy           config.Proxy
 }
 
 func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
@@ -109,5 +110,5 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 		}
 		env = append(env, key+"="+value)
 	}
-	return env, nil
+	return cli.Proxy.ApplyEnv(env), nil
 }

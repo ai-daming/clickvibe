@@ -163,13 +163,13 @@ func piRequest(ctx context.Context, d *stdioDriver, command, text string) (drive
 	return reply, nil
 }
 
-func sessionProtocol(ctx context.Context, cfg SessionConfig) ([]string, driverProtocol, error) {
+func (cli CLI) sessionProtocol(ctx context.Context, cfg SessionConfig) ([]string, driverProtocol, error) {
 	switch cfg.Role.Backend {
 	case "pi":
 		args, err := piArgs(cfg)
 		return args, piProtocol{}, err
 	case "codex":
-		args, err := codexArgs(ctx, cfg)
+		args, err := cli.codexArgs(ctx, cfg)
 		return args, &codexProtocol{}, err
 	case "claude":
 		args, protocol := claudeArgs(cfg)

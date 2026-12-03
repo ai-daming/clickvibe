@@ -7,12 +7,128 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+func TestWorktreeOperationEnvWithProxy(t *testing.T) {
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	t.Setenv("http_proxy", "http://ambient.example")
+	t.Setenv("NO_PROXY", ".ambient.example")
+	t.Setenv("no_proxy", ".ambient.example")
+	const proxyURL = "http://proxy.example:7890"
+	proxy := config.Proxy{URL: proxyURL, NoProxy: []string{".corp.example"}}
+	client := github.New(nil)
+	client.Proxy = proxy
+	w := Worktrees{Env: client.Environment, Proxy: proxy}
+	repo := config.Repo{GHConfigDir: "/isolated/gh"}
+	for _, tc := range []struct {
+		name string
+		repo *config.Repo
+	}{{"repo", &repo}, {"no repo", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := w.operationEnv(tc.repo)
+			const bypass = "127.0.0.1,localhost,::1,.ambient.example,.corp.example"
+			for _, entry := range []string{
+				"HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL, "NO_PROXY=" + bypass, "no_proxy=" + bypass,
+				"GIT_TERMINAL_PROMPT=0",
+			} {
+				if !slices.Contains(env, entry) {
+					t.Errorf("git environment missing %s", entry)
+				}
+			}
+			if slices.Contains(env, "GH_CONFIG_DIR=/isolated/gh") != (tc.repo != nil) {
+				t.Error("per-repo environment applied to the wrong Git invocation")
+			}
+			if slices.Contains(env, "GIT_TERMINAL_PROMPT=1") || slices.Contains(env, "http_proxy=http://ambient.example") {
+				t.Error("git environment retained an overridden entry")
+			}
+		})
+	}
+}
+
+func TestGitProxyFailureRedactsCredentials(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "git", `#!/bin/sh
+printf 'proxy %s\nconnection refused\n' "$HTTPS_PROXY" >&2
+exit 1
+`)
+	w := Worktrees{Proxy: config.Proxy{URL: "socks5h://proxy-user:proxy-secret@proxy.example:1080"}}
+	_, err := w.git(context.Background(), nil, dir, "fetch")
+	if err == nil || !strings.Contains(err.Error(), "proxy.example:1080 connection refused") {
+		t.Fatalf("missing Git proxy failure detail: %v", err)
+	}
+	if strings.Contains(err.Error(), "proxy-secret") || strings.Contains(err.Error(), "proxy-user") {
+		t.Fatal("Git error exposed proxy credentials")
+	}
+}
+
+func TestWorktreeSetupUsesProxyAndRedactsFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "daemon.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	t.Setenv("NO_PROXY", ".ambient.example")
+	t.Setenv("no_proxy", "")
+	t.Setenv(config.ControlTokenEnv, "daemon-secret")
+	const repoName = "testorg/project"
+	now := time.Now()
+	if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{
+		IssueKey: repoName + "#1", Repo: repoName, IssueNumber: 1, Title: "Setup fixture", State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	task, claimed, err := db.Claim(ctx, 1, []string{repoName})
+	if err != nil || !claimed {
+		t.Fatalf("claim setup task: claimed=%v, err=%v", claimed, err)
+	}
+	proxy := config.Proxy{URL: "socks5h://proxy-user:proxy-secret@proxy.example:1080", NoProxy: []string{".corp.example"}}
+	engine := Engine{Store: db, LogRoot: filepath.Join(dir, "logs"), Agent: &CLI{Proxy: proxy}}
+	repo := config.Repo{Repo: repoName, WorktreeSetupCmd: `
+if [ "${https_proxy##*@}" != "proxy.example:1080" ] || [ "$HTTPS_PROXY" != "$https_proxy" ] ||
+   [ "$NO_PROXY" != "127.0.0.1,localhost,::1,.ambient.example,.corp.example" ] ||
+   [ "${CLICKVIBE_DAEMON_TOKEN+x}" ]; then
+  echo 'setup proxy environment did not match' >&2
+  exit 2
+fi
+printf 'proxy %s connection refused\n' "$https_proxy" >&2
+exit 1
+`}
+	if err := engine.setupWorktree(ctx, &task, repo, Workspace{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := db.Runs(ctx, task.ID, false)
+	if err != nil || len(runs) != 1 || runs[0].Status != "failed" || task.State != store.NeedsInput {
+		t.Fatalf("setup failure did not wait for input: runs=%d, state=%s, err=%v", len(runs), task.State, err)
+	}
+	log, err := os.ReadFile(runs[0].LogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, detail := range []string{string(log), runs[0].Summary} {
+		if strings.Contains(detail, "proxy-secret") || strings.Contains(detail, "proxy-user") {
+			t.Fatal("setup failure exposed proxy credentials")
+		}
+		if !strings.Contains(detail, "proxy.example:1080 connection refused") {
+			t.Fatalf("missing setup proxy failure detail from %q", detail)
+		}
+	}
+}
 
 // gitT runs a git command in dir for test setup; fails the test on error.
 func gitT(t *testing.T, dir string, args ...string) string {
