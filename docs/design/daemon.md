@@ -166,7 +166,7 @@ stateDiagram-v2
   needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
   running --> reviewing: Done Gate 严格基线核对通过且确认 PR 分支和正文
-  queued --> reviewing: 领单后恢复 WAIT 暂停的审查
+  queued --> reviewing: 领单恢复审查 (占 1 槽位)
   reviewing --> running: CHANGES_REQUIRED (有返工轮次) 或严格基线校验发现 base_branch 推进
   reviewing --> needs_input: WAIT、CHANGES_REQUIRED 达轮次上限或连续基线漂移达上限
   reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
@@ -174,8 +174,7 @@ stateDiagram-v2
 
   ready_to_merge --> queued: 收到 approve_merge (排队恢复合并 · 不占槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
-  merging --> running: 合并锁内发现 base_branch 推进 (打回 Lead 同步并重审)
-  merging --> reviewing: 合并守卫发现 PR HEAD 变动 (清除审批 · 重走独立 Review)
+  merging --> queued: 基线推进时排队恢复 Lead 同步，审查失效时排队恢复 Review
   merging --> merged: 合并守卫通过并合并成功
   merged --> [*]
 

@@ -715,8 +715,7 @@ func (f *strictFixture) seedMergingAdmission(apply func(*store.Task)) {
 	f.taskID = queued[0].ID
 }
 
-// claimMerging admits the queued+resume_state=merging row through the real
-// Claim path while the coding slot is still free.
+// claimMerging admits the queued merge even when the coding slot is held.
 func (f *strictFixture) claimMerging() store.Task {
 	f.t.Helper()
 	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
@@ -769,9 +768,8 @@ func (f *strictFixture) releaseSlot() {
 }
 
 // TestStrictMergingDriftWaitsForSlot covers the slot-free merging drift
-// failure path end to end: the queued+resume_state=merging row is admitted
-// through the real Claim path while the slot is free, the only slot is then
-// occupied by a heavy task, and the guarded merge's BaseBranchStaleError must
+// failure path end to end: the merge is admitted with the coding slot held,
+// and the guarded merge's BaseBranchStaleError must
 // park the task as queued/running with zero agent runs and one pending
 // base_branch_stale mailbox event, stay unclaimable while the slot is full,
 // and merge at the new baseline only after the slot is released.
@@ -786,8 +784,8 @@ func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
 		t.ReviewedBaseSHA = f.originBase()
 		t.ResumeState = store.Merging
 	})
-	task := f.claimMerging()
 	f.occupySlot()
+	task := f.claimMerging()
 	f.advanceOrigin("merge-drift")
 	newBase := f.originBase()
 

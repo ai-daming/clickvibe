@@ -744,8 +744,8 @@ func TestLeadCancelClearsSeededReconcileBookkeeping(t *testing.T) {
 // direct re-review after the slot is released. Returns the parked row.
 func runMergingReviewFailure(t *testing.T, f *strictFixture) store.Task {
 	t.Helper()
-	task := f.claimMerging()
 	f.occupySlot()
+	task := f.claimMerging()
 	if err := f.engine.Run(f.ctx, task); err != nil {
 		t.Fatalf("engine run: %v", err)
 	}

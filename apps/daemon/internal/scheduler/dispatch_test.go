@@ -241,14 +241,17 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var third store.Task
+	var firstID, thirdID string
 	for _, task := range tasks {
+		if task.IssueNumber == 1 {
+			firstID = task.ID
+		}
 		if task.IssueNumber == 3 {
-			third = task
+			thirdID = task.ID
 		}
 	}
-	if third.ID == "" {
-		t.Fatal("task #3 not seeded")
+	if firstID == "" || thirdID == "" {
+		t.Fatal("tasks #1 and #3 must be seeded")
 	}
 
 	codingStarted := make(chan store.Task, 2)
@@ -256,7 +259,6 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 	mergeDone := make(chan struct{})
 	releaseCoding := make(chan struct{})
 	releaseMerge := make(chan struct{})
-	taskIDs := map[int]string{3: third.ID}
 	var codingExecutions atomic.Int32
 	execute := func(ctx context.Context, task store.Task) error {
 		switch task.IssueNumber {
@@ -284,15 +286,11 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 			// Admission is only legitimate after the merge fully completed and
 			// the coding session released the sole slot; reading both states
 			// serializes this check against the claimed admissions above.
-			firstID := taskIDs[1]
-			if firstID == "" {
-				return fmt.Errorf("coding task #2 admitted before the coding session")
-			}
 			first, err := db.Task(ctx, firstID)
 			if err != nil {
 				return err
 			}
-			merged, err := db.Task(ctx, third.ID)
+			merged, err := db.Task(ctx, thirdID)
 			if err != nil {
 				return err
 			}
@@ -354,27 +352,26 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 	}
 
 	// The dispatch session claims the oldest coding task and holds the sole slot.
-	first := awaitStart(codingStarted, 1)
-	taskIDs[1] = first.ID
+	awaitStart(codingStarted, 1)
 
 	// The review passed: freeze the reviewed HEAD, open the merge approval and
 	// run the real approve_merge action, which parks #3 in the merge queue.
 	const reviewedSHA = "reviewed-head-sha"
-	if _, err := db.UpdateTask(ctx, third.ID, store.Queued, func(t *store.Task) error {
+	if _, err := db.UpdateTask(ctx, thirdID, store.Queued, func(t *store.Task) error {
 		t.State = store.ReadyToMerge
 		t.ReviewedSHA = reviewedSHA
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetAttention(ctx, third.ID, store.ReadyToMerge, store.ReadyToMerge,
+	if err := db.SetAttention(ctx, thirdID, store.ReadyToMerge, store.ReadyToMerge,
 		hitl.KindReadyToMerge, "审查已通过，请确认是否合并。"); err != nil {
 		t.Fatal(err)
 	}
 	var approved store.Task
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		var err error
-		approved, err = hitl.Apply(ctx, tx, third.ID, "approve_merge", hitl.ChannelControlAPI, nil)
+		approved, err = hitl.Apply(ctx, tx, thirdID, "approve_merge", hitl.ChannelControlAPI, nil)
 		return err
 	}); err != nil || approved.State != store.Queued || approved.ResumeState != store.Merging ||
 		approved.ApprovedSHA != reviewedSHA {

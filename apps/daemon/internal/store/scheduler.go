@@ -83,7 +83,8 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 
 func (tx *Tx) hasQueuedMergeHandoff() (bool, error) {
 	var pending bool
-	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tasks WHERE " + queuedMergeHandoff + ")").Scan(&pending)
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM discovery_cursors c
+		WHERE EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND ` + queuedMergeHandoff + `))`).Scan(&pending)
 	return pending, err
 }
 
