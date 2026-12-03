@@ -735,143 +735,130 @@ func TestLeadCancelClearsSeededReconcileBookkeeping(t *testing.T) {
 	}
 }
 
-// TestSeededMergingStaleReviewRequeuesForReview covers the delivery failure
-// path for a slot-free merging task whose PR head no longer matches the
-// reviewed SHA (ErrStaleReview, only honored while no merge effect is
-// journaled): the approval must be cleared, the task parked as queued with
-// resume_state=reviewing, Engine.Run must exit without any agent run, the
-// parked task must wait while the only coding slot is occupied, and the
-// re-admitted heavy re-review must complete the delivery.
-func TestSeededMergingStaleReviewRequeuesForReview(t *testing.T) {
-	f := newSeededMergeFixture(t)
-	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	reviewed := f.commitAndPush(ws.Dir, "candidate")
-	moved := f.commitAndPush(ws.Dir, "repaired")
-	frozenBase := f.baseHead()
-	f.seedPR()
-	task := f.seedTask(store.Merging, func(t *store.Task) {
-		t.Branch = seededBranch
-		t.PRNumber = 17
-		t.ReviewedSHA = reviewed
-		t.ReviewedBaseSHA = frozenBase
-	})
+// runMergingReviewFailure drives a seeded merging row through a merge-phase
+// review fallback under a full coding slot, asserting the shared contract:
+// the approval is cleared, the task parks as queued with
+// resume_state=reviewing, no agent or remote merge runs before capacity
+// readmission, no drift mailbox event is enqueued, the queued return cannot
+// be claimed while the slot is occupied, and the delivery completes through a
+// direct re-review after the slot is released. Returns the parked row.
+func runMergingReviewFailure(t *testing.T, f *strictFixture) store.Task {
+	t.Helper()
+	task := f.claimMerging()
 	f.occupySlot()
-
 	if err := f.engine.Run(f.ctx, task); err != nil {
-		f.t.Fatalf("engine run: %v", err)
+		t.Fatalf("engine run: %v", err)
 	}
-	parked := f.storedTask()
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if parked.State != store.Queued || parked.ResumeState != store.Reviewing {
-		f.t.Fatalf("stale review did not requeue for slot admission: state=%s resume=%s",
+		t.Fatalf("merge review fallback did not requeue for slot admission: state=%s resume=%s",
 			parked.State, parked.ResumeState)
 	}
-	if parked.ApprovedSHA != "" || parked.ReviewedSHA != "" || parked.PendingEffect != "" {
-		f.t.Fatalf("stale review did not clear the stale approval atomically: %+v", parked)
+	if parked.ApprovedSHA != "" || parked.ReviewedSHA != "" {
+		t.Fatalf("the stale approval was not cleared: %+v", parked)
 	}
-	if parked.ReviewedBaseSHA != frozenBase {
-		f.t.Fatalf("stale review disturbed the frozen baseline: %q want %q", parked.ReviewedBaseSHA, frozenBase)
+	if f.agentRuns != 0 || f.reviews != 0 || f.leadCalls != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
+		t.Fatalf("heavy work ran before re-admission: agent=%d reviews=%d lead=%d merge calls=%d merged=%d",
+			f.agentRuns, f.reviews, f.leadCalls, f.host.mergeCalls, f.host.merged)
 	}
-	if f.agentRuns != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
-		f.t.Fatalf("heavy work ran before re-admission: agent runs=%d merge calls=%d merged=%d",
-			f.agentRuns, f.host.mergeCalls, f.host.merged)
+	messages, err := f.db.PendingActorMessages(f.ctx, f.taskID, store.LeadActorID(f.taskID))
+	if err != nil || len(messages) != 0 {
+		t.Fatalf("a review fallback must not enqueue drift mailbox events: %v %+v", err, messages)
 	}
 
-	// The only slot is occupied: the queued re-review must strictly wait.
-	f.claim(1, false)
+	// The only slot is occupied: the queued return must wait unclaimable.
+	if _, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo}); err != nil || found {
+		t.Fatalf("queued review return was claimed while the slot was full: found=%v err=%v", found, err)
+	}
 	if f.agentRuns != 0 {
-		f.t.Fatalf("an agent ran while the task was queued behind a full slot: %d", f.agentRuns)
-	}
-	if still := f.storedTask(); still.State != store.Queued || still.ResumeState != store.Reviewing {
-		f.t.Fatalf("queued task was disturbed while capacity was full: %+v", still)
+		t.Fatalf("an agent ran while queued behind a full slot: %d", f.agentRuns)
 	}
 
-	// After release the heavy re-review reviews the moved candidate and the
-	// delivery completes without any Lead turn.
+	// Release admits the heavy re-review; the delivery completes without a
+	// Lead turn.
 	f.releaseSlot()
-	admitted := f.claim(1, true)
-	if admitted.State != store.Reviewing || admitted.ReviewedSHA != "" {
-		f.t.Fatalf("re-admission lost the fresh-review state: %+v", admitted)
+	admitted := f.claimQueued()
+	if admitted.State != store.Reviewing {
+		t.Fatalf("re-admission did not restore reviewing: %+v", admitted)
 	}
 	if err := f.engine.Run(f.ctx, admitted); err != nil {
-		f.t.Fatalf("recovery run: %v", err)
+		t.Fatalf("recovery run: %v", err)
 	}
-	final := f.storedTask()
-	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedSHA != moved ||
-		final.ReviewedBaseSHA != frozenBase {
-		f.t.Fatalf("recovered delivery did not merge the moved candidate: state=%s merged=%d reviewed=%s want=%s",
-			final.State, f.host.merged, final.ReviewedSHA, moved)
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if f.leadCalls != 0 || f.reviews != 1 || f.agentRuns != 1 {
-		f.t.Fatalf("recovery must be a direct re-review: agent runs=%d lead=%d reviews=%d",
-			f.agentRuns, f.leadCalls, f.reviews)
+	if final.State != store.Merged || f.host.merged != 1 || f.host.mergeCalls != 1 ||
+		f.leadCalls != 0 || f.reviews != 1 || f.agentRuns != 1 {
+		t.Fatalf("recovered delivery mismatch: state=%s merged=%d calls=%d lead=%d reviews=%d agent=%d",
+			final.State, f.host.merged, f.host.mergeCalls, f.leadCalls, f.reviews, f.agentRuns)
 	}
+	return parked
 }
 
-// TestSeededMergingLegacyBaselineRequeuesForReview covers the legacy fallback
-// for a persisted merging approval without a frozen baseline (a v3-era row):
-// the live approval must never be authorized, its approval/reviewed HEAD must
-// be cleared, the slot-free merging row must park as queued with
-// resume_state=reviewing without any agent run, and only the re-admitted
-// heavy review may backfill the baseline and complete the delivery.
-func TestSeededMergingLegacyBaselineRequeuesForReview(t *testing.T) {
-	f := newSeededMergeFixture(t)
-	head := f.seedCandidate()
-	f.seedPR()
-	task := f.seedTask(store.Merging, func(t *store.Task) {
-		t.Branch = seededBranch
-		t.PRNumber = 17
-		t.ReviewedSHA, t.ApprovedSHA = head, head
-		// ReviewedBaseSHA deliberately empty: the legacy live-approval case.
+// TestStrictMergingDeliveryFailuresRequeueForReview covers both merge-phase
+// review fallbacks for a slot-free merging row: a PR head that moved past the
+// reviewed SHA (ErrStaleReview, only honored with no journaled effect), and a
+// legacy live approval without a frozen baseline reached through its journaled
+// resolve_unmerged recovery.
+func TestStrictMergingDeliveryFailuresRequeueForReview(t *testing.T) {
+	t.Run("stale-head", func(t *testing.T) {
+		f := newStrictFixture(t, "auto-if-green")
+		reviewed := f.commitCandidate("candidate")
+		moved := f.commitCandidate("repaired")
+		frozen := f.originBase()
+		f.seedPR17()
+		f.seedMergingAdmission(func(t *store.Task) {
+			t.Branch = strictIssueBranch
+			t.PRNumber = 17
+			t.ReviewedSHA, t.ReviewedBaseSHA = reviewed, frozen
+			t.ResumeState = store.Merging
+		})
+		parked := runMergingReviewFailure(t, f)
+		if parked.ReviewedBaseSHA != frozen {
+			t.Fatalf("stale review disturbed the frozen baseline: %q want %q", parked.ReviewedBaseSHA, frozen)
+		}
+		final, err := f.db.Task(f.ctx, f.taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.ReviewedSHA != moved || final.ReviewedBaseSHA != frozen {
+			t.Fatalf("recovery did not merge the moved candidate at the frozen baseline: reviewed=%s want=%s base=%s",
+				final.ReviewedSHA, moved, final.ReviewedBaseSHA)
+		}
 	})
-	f.occupySlot()
-
-	if err := f.engine.Run(f.ctx, task); err != nil {
-		f.t.Fatalf("engine run: %v", err)
-	}
-	parked := f.storedTask()
-	if parked.State != store.Queued || parked.ResumeState != store.Reviewing {
-		f.t.Fatalf("legacy baseline fallback did not requeue for slot admission: state=%s resume=%s",
-			parked.State, parked.ResumeState)
-	}
-	if parked.ApprovedSHA != "" || parked.ReviewedSHA != "" || parked.PendingEffect != "" ||
-		parked.ReconcileReason != "" || parked.ReconcileAction != "" || parked.ResumeState == "" {
-		f.t.Fatalf("legacy fallback did not clear the live approval and stale intent atomically: %+v", parked)
-	}
-	if f.agentRuns != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
-		f.t.Fatalf("heavy work ran before re-admission: agent runs=%d merge calls=%d merged=%d",
-			f.agentRuns, f.host.mergeCalls, f.host.merged)
-	}
-
-	// The only slot is occupied: the queued re-review must strictly wait.
-	f.claim(1, false)
-	if f.agentRuns != 0 {
-		f.t.Fatalf("an agent ran while the task was queued behind a full slot: %d", f.agentRuns)
-	}
-	if still := f.storedTask(); still.State != store.Queued || still.ResumeState != store.Reviewing {
-		f.t.Fatalf("queued task was disturbed while capacity was full: %+v", still)
-	}
-
-	// After release the re-admitted review backfills the frozen baseline from
-	// the verified candidate and completes the delivery.
-	f.releaseSlot()
-	admitted := f.claim(1, true)
-	if admitted.State != store.Reviewing {
-		f.t.Fatalf("re-admission did not restore reviewing: %+v", admitted)
-	}
-	if err := f.engine.Run(f.ctx, admitted); err != nil {
-		f.t.Fatalf("recovery run: %v", err)
-	}
-	final := f.storedTask()
-	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedSHA != head ||
-		final.ReviewedBaseSHA != f.baseHead() {
-		f.t.Fatalf("recovered delivery did not merge with a backfilled baseline: state=%s merged=%d reviewed=%s frozen=%q",
-			final.State, f.host.merged, final.ReviewedSHA, final.ReviewedBaseSHA)
-	}
-	if f.leadCalls != 0 || f.reviews != 1 || f.agentRuns != 1 {
-		f.t.Fatalf("recovery must be a direct re-review: agent runs=%d lead=%d reviews=%d",
-			f.agentRuns, f.leadCalls, f.reviews)
-	}
+	t.Run("missing-baseline-journaled", func(t *testing.T) {
+		f := newStrictFixture(t, "auto-if-green")
+		head := f.commitCandidate("candidate")
+		f.seedPR17()
+		f.seedMergingAdmission(func(t *store.Task) {
+			t.Branch = strictIssueBranch
+			t.PRNumber = 17
+			t.ReviewedSHA, t.ApprovedSHA = head, head
+			t.ResumeState = store.Merging
+			// Legacy v3-era live approval: no frozen baseline, and the merge
+			// intent is already journaled for explicit reconciliation.
+			t.PendingEffect = "merge:" + head
+			t.ReconcileAction = "resolve_unmerged"
+			t.ReconcileReason = "legacy merge pause"
+		})
+		parked := runMergingReviewFailure(t, f)
+		if parked.ReviewedBaseSHA != "" {
+			t.Fatalf("the legacy fallback must leave baseline backfill to the re-review: %q", parked.ReviewedBaseSHA)
+		}
+		if parked.PendingEffect != "" || parked.ReconcileAction != "" || parked.ReconcileReason != "" {
+			t.Fatalf("the journaled merge intent was not cleared: %+v", parked)
+		}
+		final, err := f.db.Task(f.ctx, f.taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if final.ReviewedSHA != head || final.ReviewedBaseSHA != f.originBase() {
+			t.Fatalf("recovery did not merge with a backfilled baseline: reviewed=%s want=%s base=%q",
+				final.ReviewedSHA, head, final.ReviewedBaseSHA)
+		}
+	})
 }

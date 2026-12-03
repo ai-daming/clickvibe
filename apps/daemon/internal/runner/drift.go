@@ -52,20 +52,16 @@ func shortSHA(sha string) string {
 // can no longer be used — and routes the task:
 //
 //   - below the cap: back to the Lead with a durable base_branch_stale
-//     mailbox event queued for the existing Lead actor. A transition
-//     originating in Running or Reviewing still holds a coding slot and
-//     parks directly as running, so the existing Engine.Run loop re-enters
-//     the Lead and delivers the event. A transition originating in Merging
-//     holds no coding slot under the scheduler: parking directly as running
-//     would re-enter the heavy Lead without any capacity check, so it parks
-//     as queued with resume_state=running instead. Engine.Run then exits on
-//     the non-active queued state and the scheduler re-admits the sync turn
-//     under max_concurrent_tasks like any coding task.
+//     mailbox event queued for the existing Lead actor. Running/Reviewing
+//     origins keep their coding slot and park directly as running, so the
+//     existing Engine.Run loop re-enters the Lead. A Merging origin holds no
+//     slot under the scheduler, so it parks as queued with
+//     resume_state=running and is re-admitted under max_concurrent_tasks
+//     like any coding task.
 //   - at the cap: to needs_input with an Attention for human coordination.
 //     The stale event also stays queued in the Lead mailbox so it coalesces
-//     with the eventual human reply; needs_input blocks Lead delivery, so
-//     nothing wakes the Lead until a human answers, and the human reply
-//     re-queues the task for slot admission.
+//     with the eventual human reply; needs_input blocks Lead delivery, and
+//     the human reply re-queues the task for slot admission.
 //
 // The counter is only reset by a confirmed merge (confirmMerge) or by human
 // recovery (HITL), never by a successful sync alone, so repeated base
@@ -105,11 +101,8 @@ func (e *Engine) handleBaseDrift(ctx context.Context, task *store.Task, repo con
 			attention = fmt.Sprintf("基线分支 %s 已连续 %d 轮在同步后仍继续推进，为避免无限重审已暂停任务。当前远端基线 %s，此前冻结基线 %s。请人工协调基线推进策略；回复后 Lead 会结合答复将任务分支同步到最新基线并重走独立审查。",
 				repo.BaseBranch, current.BaseDriftRounds, shortSHA(latest), shortSHA(frozen))
 		} else if current.State == store.Merging {
-			// A Merging row holds no coding slot under the scheduler: parking
-			// directly as running would bypass max_concurrent_tasks for the
-			// heavy Lead sync turn. Queue for capacity-gated re-admission
-			// instead; the queued base_branch_stale mailbox event is delivered
-			// when the scheduler lets the Lead back in.
+			// Merging holds no coding slot: queue the heavy Lead sync turn for
+			// capacity-gated re-admission instead of bypassing the limit.
 			current.State, current.ResumeState = store.Queued, store.Running
 		} else {
 			current.State, current.ResumeState = store.Running, ""

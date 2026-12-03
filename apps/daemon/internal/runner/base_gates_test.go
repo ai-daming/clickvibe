@@ -141,6 +141,15 @@ type strictFixture struct {
 	prompts   []string
 	leadDir   string
 	taskID    string
+	// agentRuns counts every Agent.Run invocation; heavy work must only
+	// happen after capacity readmission.
+	agentRuns int
+	// syncOnLead makes the fake Lead also merge origin/<base> into its
+	// branch on its first call (a re-admitted base_branch_stale recovery).
+	syncOnLead bool
+	// queuedParks counts dispatch() iterations parked back to queued, so
+	// tests can pin whether a gate transition re-queued the task.
+	queuedParks int
 
 	// driftOnLead returns true when the Lead's nth call should advance
 	// origin/<base> before reporting done.
@@ -253,6 +262,7 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 			return map[string]string{"FIXTURE_LEAD_RUN": "registered", "FIXTURE_TASK_ID": task.ID}, func() error { return nil }, nil
 		},
 		Agent: fakeRole(func(_ context.Context, req AgentRequest, hooks Hooks) (Result, error) {
+			f.agentRuns++
 			switch req.Role.Backend {
 			case "codex":
 				f.leadCalls++
@@ -283,7 +293,7 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 				}
 				// The fixture Lead obeys a base_branch_stale instruction before
 				// reporting done again (the daemon cannot do the merge for it).
-				if f.leadCalls > 1 {
+				if f.leadCalls > 1 || f.syncOnLead {
 					f.host.frozenBase = "" // fake override clears on Lead resync
 					f.syncBase()
 				}
@@ -365,6 +375,7 @@ func (f *strictFixture) dispatch() store.Task {
 		if final.State != store.Queued {
 			return final
 		}
+		f.queuedParks++
 	}
 	f.t.Fatal("task kept returning to queued without progressing")
 	return store.Task{}
@@ -432,6 +443,9 @@ func TestStrictBaseGateDoneGate(t *testing.T) {
 		if len(f.obs) == 0 {
 			t.Fatal("review never ran")
 		}
+		if f.queuedParks != 0 {
+			t.Fatalf("a Running-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+		}
 		first := f.obs[0]
 		if first.baseDriftRounds != 1 || first.reviewRounds != 0 {
 			t.Fatalf("first review ran with wrong gate counters: drift=%d rounds=%d", first.baseDriftRounds, first.reviewRounds)
@@ -479,6 +493,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		if final.ReviewRounds != 1 {
 			t.Fatalf("the rejected stale verdict consumed a review round: rounds=%d", final.ReviewRounds)
 		}
+		if f.queuedParks != 0 {
+			t.Fatalf("a Reviewing-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+		}
 		if final.ReviewedBaseSHA != staleBase {
 			t.Fatalf("frozen base %q is not the real current origin base %q", final.ReviewedBaseSHA, staleBase)
 		}
@@ -517,6 +534,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		if final.ReviewRounds != 1 {
 			t.Fatalf("the rejected stale verdict consumed a review round: rounds=%d", final.ReviewRounds)
 		}
+		if f.queuedParks != 0 {
+			t.Fatalf("a Reviewing-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+		}
 		if final.ReviewedBaseSHA != staleBase {
 			t.Fatalf("final merge was not guarded at the real current origin base: %q want %q", final.ReviewedBaseSHA, staleBase)
 		}
@@ -547,6 +567,12 @@ func TestStrictBaseGateMergeGateManual(t *testing.T) {
 	if f.host.mergeCalls != 0 || f.host.merged != 0 {
 		t.Fatalf("merge endpoint was invoked for the stale candidate: calls=%d merged=%d", f.host.mergeCalls, f.host.merged)
 	}
+	if f.queuedParks != 1 {
+		t.Fatalf("the merging-origin drift must park exactly once for slot re-admission: parks=%d", f.queuedParks)
+	}
+	if final.ReviewRounds != 2 {
+		t.Fatalf("merge-gate drift rework must not consume review rounds: rounds=%d", final.ReviewRounds)
+	}
 	if final.State == store.Merged {
 		t.Fatalf("stale candidate was merged: %+v", final)
 	}
@@ -571,6 +597,9 @@ func TestStrictBaseGateMergeGateManual(t *testing.T) {
 	}
 	if final.State != store.Merged || f.host.merged != 1 || f.host.mergeCalls != 1 {
 		t.Fatalf("task did not complete after re-sync: state=%s merged=%d calls=%d", final.State, f.host.merged, f.host.mergeCalls)
+	}
+	if final.BaseDriftRounds != 0 {
+		t.Fatalf("the confirmed merge did not reset the drift counter: %d", final.BaseDriftRounds)
 	}
 	if final.ReviewedBaseSHA != drifted {
 		t.Fatalf("final merge was not guarded at the new origin base: %q want %q", final.ReviewedBaseSHA, drifted)
@@ -605,6 +634,9 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	if len(f.obs) != 0 {
 		t.Fatalf("a review ran although every done drifted: %+v", f.obs)
 	}
+	if f.queuedParks != 0 {
+		t.Fatalf("a Running-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+	}
 	if f.leadCalls != 3 {
 		t.Fatalf("Lead was not given a sync chance per drift: lead calls=%d", f.leadCalls)
 	}
@@ -629,247 +661,86 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Seeded persisted-merging fixture: models a daemon restart that resumes a
-// persisted active task row directly through Engine.Run, so the scheduler is
-// not involved until the task itself parks. It shares the strict fixture's
-// real local origin, live PR host and real guarded merge path.
+// Slot-free merging failure path: strictFixture helpers that seed the durable
+// approve_merge result (queued + resume_state=merging) over a real candidate,
+// so the guarded-merge failure routing can be observed against real Claim
+// admission and a full coding slot.
 // ---------------------------------------------------------------------------
 
-const seededLeadSession = "8fbce9cb-bff9-4c5e-8aa2-b08809daf18c"
+const strictIssueBranch = "clickvibe/issue-1"
 
-const seededBranch = "clickvibe/issue-1"
-
-type seededMergeFixture struct {
-	t      *testing.T
-	ctx    context.Context
-	root   string
-	origin string
-	editor string
-	git    func(dir string, args ...string) string
-
-	host   *strictPRHost
-	db     *store.Store
-	engine *Engine
-	repo   config.Repo
-
-	leadCalls, reviews, agentRuns int
-	leadDir                       string
-	prompts                       []string
-	taskID                        string
-	// syncOnLead makes the fake Lead merge origin/<base> into its branch
-	// before reporting done, mirroring a real base_branch_stale recovery.
-	syncOnLead bool
-}
-
-func newSeededMergeFixture(t *testing.T) *seededMergeFixture {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	t.Cleanup(cancel)
-	f := &seededMergeFixture{t: t, ctx: ctx}
-	root := t.TempDir()
-	f.root = root
-	seed := filepath.Join(root, "seed")
-	origin := filepath.Join(root, "origin.git")
-	f.origin = origin
-	git := func(where string, args ...string) string {
-		t.Helper()
-		cmd := exec.CommandContext(ctx, "git", args...)
-		cmd.Dir = where
-		cmd.Env = append(os.Environ(), "HOME="+root,
-			"GIT_AUTHOR_NAME=Fixture", "GIT_AUTHOR_EMAIL=fixture@example.test",
-			"GIT_COMMITTER_NAME=Fixture", "GIT_COMMITTER_EMAIL=fixture@example.test")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v %s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-	f.git = git
-	git(root, "init", "-b", "main", seed)
-	if err := os.WriteFile(filepath.Join(seed, "readme.txt"), []byte("seed\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	git(seed, "add", ".")
-	git(seed, "commit", "-m", "seed")
-	git(root, "clone", "--bare", seed, origin)
-	editor := filepath.Join(root, "editor")
-	git(root, "clone", origin, editor)
-	f.editor = editor
-	configText := fmt.Sprintf("[url %q]\n\tinsteadOf = https://github.com/testorg/project.git\n", origin)
-	if err := os.WriteFile(filepath.Join(root, ".gitconfig"), []byte(configText), 0600); err != nil {
-		t.Fatal(err)
-	}
-	f.host = &strictPRHost{t: t, origin: origin, git: git,
-		pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "refs/heads/main")}}
-	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	f.db = db
-	f.repo = config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: "auto-if-green", MaxReviewRounds: 3,
-		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
-	workspace := &Worktrees{Root: filepath.Join(root, "work"), Env: func(config.Repo) []string {
-		return append(os.Environ(), "HOME="+root)
-	}}
-	skills := filepath.Join(root, "skills", "clickvibe-pr-analyze")
-	if err := os.MkdirAll(skills, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skills, "SKILL.md"), []byte("review fixture"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	f.engine = &Engine{Store: db, GitHub: f.host, Worktrees: workspace, Guard: merge.New(f.host),
-		SkillsDir: filepath.Dir(skills), LogRoot: filepath.Join(root, "logs"),
-		CIPollInterval: time.Millisecond, CIWaitLimit: 5 * time.Second,
-		ResolveRepo: func(context.Context, string) (config.Repo, error) { return f.repo, nil },
-		TaskEnvironment: func(_ context.Context, task store.Task, ws Workspace, ctl *TaskController) (map[string]string, func() error, error) {
-			if ws.Dir == "" || ctl == nil {
-				return nil, nil, fmt.Errorf("Lead environment received an invalid run")
-			}
-			return map[string]string{"FIXTURE_LEAD_RUN": "registered", "FIXTURE_TASK_ID": task.ID}, func() error { return nil }, nil
-		},
-		Agent: fakeRole(func(_ context.Context, req AgentRequest, hooks Hooks) (Result, error) {
-			f.agentRuns++
-			switch req.Role.Backend {
-			case "codex":
-				f.leadCalls++
-				f.leadDir = req.WorkDir
-				f.prompts = append(f.prompts, req.Prompt)
-				if req.ReadOnly || req.WorkDir == "" || req.Env["FIXTURE_LEAD_RUN"] == "" {
-					return Result{}, errors.New("Lead does not have a writable checkout and worker environment")
-				}
-				if f.leadCalls == 1 && (req.Resume || req.SessionID != "") {
-					return Result{}, errors.New("a recovered Lead incorrectly inherited a session")
-				}
-				if f.leadCalls > 1 && (!req.Resume || req.SessionID != seededLeadSession) {
-					return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)
-				}
-				if err := hooks.Session(seededLeadSession); err != nil {
-					return Result{}, err
-				}
-				if f.syncOnLead {
-					f.syncBase()
-				}
-				verdict, err := json.Marshal(leadResult{Status: "done", Summary: "Lead completed and tested the change",
-					PRBody: "## 修改说明\n\nFixture body"})
-				if err != nil {
-					return Result{}, err
-				}
-				return Result{Text: string(verdict)}, os.WriteFile(filepath.Join(req.WorkDir, "readme.txt"), []byte("synced\n"), 0600)
-			case "claude":
-				f.reviews++
-				if req.ReadOnly || req.Resume || req.WorkDir == f.leadDir {
-					return Result{}, errors.New("review must be an independent writable session")
-				}
-				head := git(req.WorkDir, "rev-parse", "HEAD")
-				if head != f.host.branchHead(f.host.pr.HeadBranch) ||
-					git(req.WorkDir, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD" {
-					return Result{}, errors.New("review worktree does not have the exact detached candidate")
-				}
-				data, err := json.Marshal(map[string]any{"decision": review.Approve, "baseline": head,
-					"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict",
-					"decisionBrief": "Fixture approval"})
-				return Result{Text: string(data)}, err
-			}
-			return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
-		})}
-	f.engine.NewDriver = func(config.Role) (SessionDriver, error) {
-		return &fixtureLeadDriver{fake: f.engine.Agent.(fakeRole), sessionID: seededLeadSession, events: make(chan SessionEvent, 4)}, nil
-	}
-	now := time.Now().UTC()
-	if _, err := db.GetOrStartCursor(ctx, f.repo.Repo, now); err != nil {
-		t.Fatal(err)
-	}
-	return f
-}
-
-func (f *seededMergeFixture) advanceOrigin(label string) {
-	f.t.Helper()
-	file := filepath.Join(f.editor, fmt.Sprintf("base-%s.txt", label))
-	if err := os.WriteFile(file, []byte(label+"\n"), 0600); err != nil {
-		f.t.Fatal(err)
-	}
-	f.git(f.editor, "add", ".")
-	f.git(f.editor, "commit", "-m", "base advance "+label)
-	f.git(f.editor, "push", "origin", "main")
-}
-
-func (f *seededMergeFixture) baseHead() string { return f.host.branchHead("main") }
-
-// syncBase mirrors the real Lead reaction to a base_branch_stale event.
-func (f *seededMergeFixture) syncBase() {
-	f.t.Helper()
-	f.git(f.leadDir, "fetch", "origin", "main")
-	f.git(f.leadDir, "merge", "--no-edit", "FETCH_HEAD")
-}
-
-// seedCandidate prepares the retained Lead worktree for issue 1 exactly like
-// a live run would, commits a candidate on its branch and pushes it, so the
-// persisted row can resume from real state. Returns the candidate head.
-func (f *seededMergeFixture) seedCandidate() string {
+// commitCandidate commits and pushes the given content on the retained issue
+// 1 branch and returns the new head.
+func (f *strictFixture) commitCandidate(label string) string {
 	f.t.Helper()
 	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if ws.Branch != seededBranch {
-		f.t.Fatalf("prepared branch %q, want %q", ws.Branch, seededBranch)
+	if ws.Branch != strictIssueBranch {
+		f.t.Fatalf("prepared branch %q, want %q", ws.Branch, strictIssueBranch)
 	}
-	return f.commitAndPush(ws.Dir, "candidate")
-}
-
-func (f *seededMergeFixture) commitAndPush(dir, message string) string {
-	f.t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, "readme.txt"), []byte(message+"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(ws.Dir, "readme.txt"), []byte(label+"\n"), 0600); err != nil {
 		f.t.Fatal(err)
 	}
-	f.git(dir, "add", ".")
-	f.git(dir, "commit", "-m", message)
-	head := f.git(dir, "rev-parse", "HEAD")
-	f.git(dir, "push", "origin", "refs/heads/"+seededBranch+":refs/heads/"+seededBranch)
+	f.git(ws.Dir, "add", ".")
+	f.git(ws.Dir, "commit", "-m", label)
+	head := f.git(ws.Dir, "rev-parse", "HEAD")
+	f.git(ws.Dir, "push", "origin", "refs/heads/"+strictIssueBranch+":refs/heads/"+strictIssueBranch)
 	return head
 }
 
-func (f *seededMergeFixture) seedPR() {
+// seedPR17 freezes the pushed candidate into open PR 17 on the live host.
+func (f *strictFixture) seedPR17() {
 	f.t.Helper()
-	f.host.pr.Number, f.host.pr.HeadBranch, f.host.pr.BaseBranch = 17, seededBranch, f.repo.BaseBranch
+	f.host.pr.Number, f.host.pr.HeadBranch, f.host.pr.BaseBranch = 17, strictIssueBranch, f.repo.BaseBranch
 	f.host.pr.URL, f.host.pr.State, f.host.pr.ChecksGreen, f.host.pr.Title =
 		"https://example.test/pull/17", "open", true, "Update docs"
 }
 
-// seedTask persists a task row in the given state and applies extra
-// bookkeeping fields, modeling the durable state a daemon restart resumes.
-func (f *seededMergeFixture) seedTask(state string, apply func(*store.Task)) store.Task {
+// seedMergingAdmission turns the fixture's queued discovery row into the
+// durable state an approve_merge reply leaves behind.
+func (f *strictFixture) seedMergingAdmission(apply func(*store.Task)) {
 	f.t.Helper()
-	now := time.Now().UTC()
-	if err := f.db.CommitDiscovery(f.ctx, f.repo.Repo, now, []store.Task{{IssueKey: f.repo.Repo + "#1",
-		Repo: f.repo.Repo, IssueNumber: 1, Title: "Update docs", State: state, CreatedAt: now}}, nil); err != nil {
+	queued, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: store.Queued})
+	if err != nil || len(queued) != 1 {
+		f.t.Fatalf("queued discovery row: %v (%d)", err, len(queued))
+	}
+	if _, err := f.db.UpdateTask(f.ctx, queued[0].ID, store.Queued, func(t *store.Task) error {
+		apply(t)
+		return nil
+	}); err != nil {
 		f.t.Fatal(err)
 	}
-	seeded, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: state})
-	if err != nil || len(seeded) != 1 {
-		f.t.Fatalf("seeded %s task: %v (%d)", state, err, len(seeded))
+	f.taskID = queued[0].ID
+}
+
+// claimMerging admits the queued+resume_state=merging row through the real
+// Claim path while the coding slot is still free.
+func (f *strictFixture) claimMerging() store.Task {
+	f.t.Helper()
+	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
+	if err != nil || !found {
+		f.t.Fatalf("claim merging: found=%v err=%v", found, err)
 	}
-	if apply != nil {
-		if _, err := f.db.UpdateTask(f.ctx, seeded[0].ID, state, func(t *store.Task) error {
-			apply(t)
-			return nil
-		}); err != nil {
-			f.t.Fatal(err)
-		}
+	if task.State != store.Merging {
+		f.t.Fatalf("claim produced state %s, want merging", task.State)
 	}
-	task, err := f.db.Task(f.ctx, seeded[0].ID)
-	if err != nil {
-		f.t.Fatal(err)
+	return task
+}
+
+func (f *strictFixture) claimQueued() store.Task {
+	f.t.Helper()
+	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
+	if err != nil || !found {
+		f.t.Fatalf("claim queued: found=%v err=%v", found, err)
 	}
-	f.taskID = task.ID
 	return task
 }
 
 // occupySlot persists a second running task so the single coding slot is
 // already taken by a heavy task when the parked task wants back in.
-func (f *seededMergeFixture) occupySlot() {
+func (f *strictFixture) occupySlot() {
 	f.t.Helper()
 	now := time.Now().UTC()
 	if err := f.db.CommitDiscovery(f.ctx, f.repo.Repo, now.Add(time.Second), []store.Task{{IssueKey: f.repo.Repo + "#2",
@@ -878,7 +749,7 @@ func (f *seededMergeFixture) occupySlot() {
 	}
 }
 
-func (f *seededMergeFixture) releaseSlot() {
+func (f *strictFixture) releaseSlot() {
 	f.t.Helper()
 	holders, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: store.Running})
 	if err != nil {
@@ -897,143 +768,88 @@ func (f *seededMergeFixture) releaseSlot() {
 	}
 }
 
-func (f *seededMergeFixture) claim(capacity int, want bool) store.Task {
-	f.t.Helper()
-	task, found, err := f.db.Claim(f.ctx, capacity, []string{f.repo.Repo})
-	if err != nil {
-		f.t.Fatalf("claim: %v", err)
-	}
-	if found != want {
-		f.t.Fatalf("claim found=%v, want %v", found, want)
-	}
-	return task
-}
-
-func (f *seededMergeFixture) storedTask() store.Task {
-	f.t.Helper()
-	task, err := f.db.Task(f.ctx, f.taskID)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	return task
-}
-
-// TestSeededMergingDriftRequeuesUnderCapacity covers the failure path of the
-// slot-free merging claim: a persisted merging task whose guarded merge hits
-// BaseBranchStaleError must park as queued with resume_state=running and exit
-// Engine.Run without any agent run, wait while the only coding slot is held
-// by another task, and only re-enter the heavy Lead after the slot is
-// released — completing the merge at the new baseline.
-func TestSeededMergingDriftRequeuesUnderCapacity(t *testing.T) {
-	f := newSeededMergeFixture(t)
-	head := f.seedCandidate()
-	frozenBase := f.baseHead()
-	f.seedPR()
-	f.syncOnLead = true
-	task := f.seedTask(store.Merging, func(t *store.Task) {
-		t.Branch = seededBranch
+// TestStrictMergingDriftWaitsForSlot covers the slot-free merging drift
+// failure path end to end: the queued+resume_state=merging row is admitted
+// through the real Claim path while the slot is free, the only slot is then
+// occupied by a heavy task, and the guarded merge's BaseBranchStaleError must
+// park the task as queued/running with zero agent runs and one pending
+// base_branch_stale mailbox event, stay unclaimable while the slot is full,
+// and merge at the new baseline only after the slot is released.
+func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	f.seedMergingAdmission(func(t *store.Task) {
+		t.Branch = strictIssueBranch
 		t.PRNumber = 17
 		t.ReviewedSHA = head
-		t.ReviewedBaseSHA = frozenBase
+		t.ReviewedBaseSHA = f.originBase()
+		t.ResumeState = store.Merging
 	})
+	task := f.claimMerging()
 	f.occupySlot()
 	f.advanceOrigin("merge-drift")
-	newBase := f.baseHead()
+	newBase := f.originBase()
 
-	// A daemon restart re-runs the persisted active merging task directly.
-	// The merge guard must detect the drift, route the transition through
-	// handleBaseDrift, and park the slot-free merging row for re-admission.
 	if err := f.engine.Run(f.ctx, task); err != nil {
-		f.t.Fatalf("engine run: %v", err)
+		t.Fatalf("engine run: %v", err)
 	}
-	parked := f.storedTask()
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if parked.State != store.Queued || parked.ResumeState != store.Running {
-		f.t.Fatalf("merging drift did not requeue for slot admission: state=%s resume=%s",
+		t.Fatalf("merging drift did not requeue for slot admission: state=%s resume=%s",
 			parked.State, parked.ResumeState)
 	}
 	if parked.ReviewedSHA != "" || parked.ApprovedSHA != "" || parked.ReviewedBaseSHA != "" ||
-		parked.PendingEffect != "" || parked.ReconcileReason != "" || parked.ReconcileAction != "" {
-		f.t.Fatalf("drift transition did not clear the frozen candidate and bookkeeping atomically: %+v", parked)
+		parked.PendingEffect != "" {
+		t.Fatalf("drift transition did not clear the frozen candidate atomically: %+v", parked)
 	}
 	if parked.BaseDriftRounds != 1 || parked.ReviewRounds != 0 {
-		f.t.Fatalf("drift counters wrong: drift=%d rounds=%d", parked.BaseDriftRounds, parked.ReviewRounds)
+		t.Fatalf("drift counters wrong: drift=%d rounds=%d", parked.BaseDriftRounds, parked.ReviewRounds)
 	}
 	if f.agentRuns != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
-		f.t.Fatalf("heavy work ran before re-admission: agent runs=%d merge calls=%d merged=%d",
+		t.Fatalf("heavy work ran before re-admission: agent=%d merge calls=%d merged=%d",
 			f.agentRuns, f.host.mergeCalls, f.host.merged)
 	}
 	messages, err := f.db.PendingActorMessages(f.ctx, f.taskID, store.LeadActorID(f.taskID))
 	if err != nil || len(messages) != 1 || messages[0].Kind != store.MailboxBaseBranchStale ||
 		!strings.Contains(string(messages[0].Payload), newBase) {
-		f.t.Fatalf("atomic stale mailbox event missing: %v %+v", err, messages)
+		t.Fatalf("atomic stale mailbox event missing: %v %+v", err, messages)
 	}
 
-	// With the only slot occupied by a heavy task, the queued sync turn must
-	// strictly wait: no claim, no agent.
-	f.claim(1, false)
+	// The only slot is occupied: the queued return must wait unclaimable.
+	if _, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo}); err != nil || found {
+		t.Fatalf("queued drift return was claimed while the slot was full: found=%v err=%v", found, err)
+	}
 	if f.agentRuns != 0 {
-		f.t.Fatalf("an agent ran while the task was queued behind a full slot: %d", f.agentRuns)
-	}
-	if still := f.storedTask(); still.State != store.Queued || still.ResumeState != store.Running {
-		f.t.Fatalf("queued task was disturbed while capacity was full: %+v", still)
+		t.Fatalf("an agent ran while queued behind a full slot: %d", f.agentRuns)
 	}
 
-	// Releasing the slot admits the parked task; the Lead receives the stale
-	// event, syncs the new base, and the task merges at the new baseline.
+	// Release admits the parked sync turn; the Lead merges at the new base.
 	f.releaseSlot()
-	admitted := f.claim(1, true)
+	admitted := f.claimQueued()
 	if admitted.State != store.Running || admitted.ResumeState != "" {
-		f.t.Fatalf("re-admission did not consume resume_state: %+v", admitted)
+		t.Fatalf("re-admission did not consume resume_state: %+v", admitted)
 	}
+	f.syncOnLead = true
 	if err := f.engine.Run(f.ctx, admitted); err != nil {
-		f.t.Fatalf("recovery run: %v", err)
+		t.Fatalf("recovery run: %v", err)
 	}
-	final := f.storedTask()
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedBaseSHA != newBase ||
 		final.BaseDriftRounds != 0 {
-		f.t.Fatalf("recovery did not merge at the new baseline: state=%s merged=%d frozen=%s want=%s drift=%d",
+		t.Fatalf("recovery did not merge at the new baseline: state=%s merged=%d frozen=%s want=%s drift=%d",
 			final.State, f.host.merged, final.ReviewedBaseSHA, newBase, final.BaseDriftRounds)
 	}
 	if f.leadCalls != 1 || f.reviews != 1 || f.agentRuns != 2 {
-		f.t.Fatalf("unexpected recovery work: agent runs=%d lead=%d reviews=%d", f.agentRuns, f.leadCalls, f.reviews)
+		t.Fatalf("unexpected recovery work: agent=%d lead=%d reviews=%d", f.agentRuns, f.leadCalls, f.reviews)
 	}
 	if !strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], newBase) {
-		f.t.Fatalf("re-admitted Lead did not receive the stale base event with head %s: %.400q", newBase, f.prompts[0])
-	}
-}
-
-// TestSeededReviewingDriftKeepsHeldSlotRecovery pins the contrast to the
-// merging case: a drift detected while the task is in Reviewing still holds
-// its coding slot, so the below-cap transition must park directly as running
-// and the very same Engine.Run continues into the Lead and through merge —
-// no queued parking, no claim, no Engine.Run exit.
-func TestSeededReviewingDriftKeepsHeldSlotRecovery(t *testing.T) {
-	f := newSeededMergeFixture(t)
-	f.seedCandidate()
-	frozenBase := f.baseHead()
-	f.seedPR()
-	f.syncOnLead = true
-	task := f.seedTask(store.Reviewing, func(t *store.Task) {
-		t.Branch = seededBranch
-		t.PRNumber = 17
-		t.ReviewedBaseSHA = frozenBase
-	})
-	f.advanceOrigin("review-drift")
-	newBase := f.baseHead()
-
-	if err := f.engine.Run(f.ctx, task); err != nil {
-		f.t.Fatalf("engine run: %v", err)
-	}
-	final := f.storedTask()
-	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedBaseSHA != newBase {
-		f.t.Fatalf("held-slot drift recovery did not complete in one run: state=%s merged=%d frozen=%s want=%s",
-			final.State, f.host.merged, final.ReviewedBaseSHA, newBase)
-	}
-	if f.leadCalls != 1 || f.reviews != 1 || f.host.mergeCalls != 1 {
-		f.t.Fatalf("unexpected held-slot recovery work: lead=%d reviews=%d merge calls=%d",
-			f.leadCalls, f.reviews, f.host.mergeCalls)
-	}
-	if !strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], newBase) {
-		f.t.Fatalf("Lead prompt lacks the base_branch_stale event with head %s: %.400q", newBase, f.prompts[0])
+		t.Fatalf("re-admitted Lead missed the stale event with head %s: %.400q", newBase, f.prompts[0])
 	}
 }

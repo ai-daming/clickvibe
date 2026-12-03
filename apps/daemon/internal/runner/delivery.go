@@ -240,15 +240,10 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			// the next phase cannot replay a journaled merge:<sha> from the
 			// wrong (fresh-review) state.
 			t.PendingEffect, t.ReconcileAction, t.ReconcileReason = "", "", ""
-			if task.State == store.Merging {
-				// A Merging row holds no coding slot under the scheduler; the
-				// heavy re-review must be re-admitted under the capacity limit
-				// instead of bypassing max_concurrent_tasks. Engine.Run exits
-				// on queued and the scheduler hands the task back as reviewing.
-				t.State, t.ResumeState = store.Queued, store.Reviewing
-				return
-			}
-			t.State, t.ResumeState = store.Reviewing, ""
+			// Both merge callers run with state=merging, which holds no coding
+			// slot: requeue the heavy re-review for capacity-gated admission
+			// instead of parking directly as reviewing.
+			t.State, t.ResumeState = store.Queued, store.Reviewing
 		}); err != nil {
 			return err
 		}
@@ -299,16 +294,10 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if errors.Is(err, merge.ErrStaleReview) && task.PendingEffect == "" {
 				if updateErr := e.update(ctx, task, func(t *store.Task) {
 					t.ApprovedSHA, t.ReviewedSHA = "", ""
-					if task.State == store.Merging {
-						// A Merging row holds no coding slot under the scheduler;
-						// the heavy re-review must be re-admitted under the
-						// capacity limit instead of bypassing max_concurrent_tasks.
-						// Engine.Run exits on queued and the scheduler hands the
-						// task back as reviewing.
-						t.State, t.ResumeState = store.Queued, store.Reviewing
-						return
-					}
-					t.State = store.Reviewing
+					// Merge callers guarantee state=merging (no coding slot):
+					// requeue the heavy re-review for capacity-gated admission
+					// instead of parking directly as reviewing.
+					t.State, t.ResumeState = store.Queued, store.Reviewing
 				}); updateErr != nil {
 					return errors.Join(err, updateErr)
 				}
