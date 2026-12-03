@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	commentRef   = "github_comment"
-	markerPrefix = "<!-- clickvibe:attention "
+	commentRef        = "github_comment"
+	markerPrefix      = "<!-- clickvibe:attention "
+	auditMarkerPrefix = "<!-- clickvibe:audit "
+	markerSuffix      = "-->"
 )
 
 // GHClient is the GitHub issue comment surface used by the poller.
@@ -154,7 +156,16 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
-		instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		// resolve_unmerged only re-attempts the recorded merge (runner
+		// recovery for a merge: effect), so it may be offered solely while
+		// such an effect is pending. Every other reconciliation offers only
+		// the universally valid /resume (AGENTS.md: phase-appropriate
+		// recovery actions).
+		if strings.HasPrefix(task.PendingEffect, "merge:") {
+			instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		} else {
+			instructions = "After checking the result, reply with `/resume`."
+		}
 	}
 	body := attention.Prompt
 	if task.PRURL != "" {
@@ -173,6 +184,9 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
+			continue
+		}
+		if generatedAuditComment(comment.Body) {
 			continue
 		}
 		text := strings.TrimSpace(strings.ReplaceAll(comment.Body, marker, ""))
@@ -230,4 +244,17 @@ func hasMarkerLine(body, marker string) bool {
 	body = strings.TrimSpace(body)
 	lastLine := body[strings.LastIndex(body, "\n")+1:]
 	return strings.TrimSpace(lastLine) == marker
+}
+
+// generatedAuditComment reports whether a comment body ends with a standalone
+// audit marker line (<!-- clickvibe:audit ... -->). Generated comments carry
+// that trailing line as part of the wire format, so such a comment is machine
+// output rather than a human response — even when its author is an authorized
+// responder other than the current bot. A marker mentioned anywhere other than
+// the trailing standalone line (for example, quoted inline while discussing
+// the marker syntax) keeps the comment eligible as a human response.
+func generatedAuditComment(body string) bool {
+	body = strings.TrimSpace(body)
+	line := strings.TrimSpace(body[strings.LastIndex(body, "\n")+1:])
+	return strings.HasPrefix(line, auditMarkerPrefix) && strings.HasSuffix(line, markerSuffix)
 }

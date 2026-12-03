@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,6 +76,190 @@ func repoResolver(commentFeedback bool) func(context.Context, string) (config.Re
 			Repo: ref, Enabled: true, GitHubCommentFeedback: commentFeedback,
 			AuthorizedResponders: []string{"maintainer", "daemon-bot"},
 		}, nil
+	}
+}
+
+func openReconcileAttention(t *testing.T, pendingEffect string) (context.Context, *store.Store, store.Task, *fakeGitHub, *Poller) {
+	t.Helper()
+	ctx, db, task := fixture(t, store.Merging)
+	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PendingEffect = pendingEffect
+		task.ReviewedSHA = "abc123"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Check the remote result before resuming."}, task); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	return ctx, db, task, fake, poller
+}
+
+func TestGitHubReconcilePromptOffersResolveUnmergedOnlyForPendingMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pendingEffect string
+		wantUnmerged  bool
+	}{
+		{name: "pending merge effect offers both commands", pendingEffect: "merge:abc123", wantUnmerged: true},
+		{name: "pending push effect offers resume only", pendingEffect: "push:abc123"},
+		{name: "no pending effect offers resume only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, task, fake, poller := openReconcileAttention(t, tc.pendingEffect)
+			if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+				t.Fatalf("reconcile prompt not posted: err=%v posts=%d", err, fake.posts)
+			}
+			body := fake.comments[0].Body
+			if !strings.Contains(body, "`/resume`") {
+				t.Fatalf("reconcile prompt must always offer /resume: %q", body)
+			}
+			if got := strings.Contains(body, "`/resolve-unmerged`"); got != tc.wantUnmerged {
+				t.Fatalf("prompt offers /resolve-unmerged = %v, want %v: %q", got, tc.wantUnmerged, body)
+			}
+			if got, err := db.Task(ctx, task.ID); err != nil || got.State != store.Reconcile {
+				t.Fatalf("prompting must not advance a reconciling task: %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestGitHubReconcileCommandsStillParse(t *testing.T) {
+	t.Run("resolve-unmerged with pending merge effect", func(t *testing.T) {
+		ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("reconcile prompt not posted: err=%v posts=%d", err, fake.posts)
+		}
+		fake.comments = append(fake.comments, github.Comment{
+			ID: 11, Author: "maintainer", Body: "/resolve-unmerged", CreatedAt: fake.comments[0].CreatedAt,
+		})
+		if err := poller.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.Task(ctx, task.ID)
+		if err != nil || got.State != store.Queued || got.ResumeState != store.Merging ||
+			got.ReconcileAction != "resolve_unmerged" || got.PendingEffect != "merge:abc123" ||
+			got.ReconcileReason != "" {
+			t.Fatalf("/resolve-unmerged did not parse: %+v err=%v", got, err)
+		}
+		if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("reconcile attention is still open: %v", err)
+		}
+	})
+	t.Run("resume with pending push effect", func(t *testing.T) {
+		ctx, db, task, fake, poller := openReconcileAttention(t, "push:abc123")
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("reconcile prompt not posted: err=%v posts=%d", err, fake.posts)
+		}
+		fake.comments = append(fake.comments, github.Comment{
+			ID: 11, Author: "maintainer", Body: "/resume", CreatedAt: fake.comments[0].CreatedAt,
+		})
+		if err := poller.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.Task(ctx, task.ID)
+		if err != nil || got.State != store.Queued || got.ResumeState != store.Running ||
+			got.ReconcileAction != "resume" || got.PendingEffect != "push:abc123" {
+			t.Fatalf("/resume did not parse: %+v err=%v", got, err)
+		}
+	})
+}
+
+func TestGitHubFirstResponseIgnoresGeneratedAuditComments(t *testing.T) {
+	ctx, db, task := fixture(t, store.NeedsInput)
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "What behavior is desired?"}, task); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("ask for input: err=%v posts=%d", err, fake.posts)
+	}
+	at := fake.comments[0].CreatedAt
+	// A generated comment carries the audit marker as its standalone trailing
+	// line. Its author is an authorized responder other than the bot, yet it
+	// must never be mistaken for a human answer.
+	fake.comments = append(fake.comments, github.Comment{
+		ID: 11, Author: "Maintainer",
+		Body:      "Progress update: build is green, waiting for a human answer.\n<!-- clickvibe:audit task=example/project#6 run=abc123 -->",
+		CreatedAt: at,
+	})
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.NeedsInput || got.ReplyText != "" {
+		t.Fatalf("generated comment was consumed as a reply: %+v err=%v", got, err)
+	}
+	if _, err := db.OpenAttention(ctx, task.ID); err != nil {
+		t.Fatalf("attention must stay open behind a generated comment: %v", err)
+	}
+	if fake.posts != 1 {
+		t.Fatalf("skipped generated comment must not repost the prompt: posts=%d", fake.posts)
+	}
+
+	// The next genuine comment from the same responder is still consumed.
+	fake.comments = append(fake.comments, github.Comment{
+		ID: 12, Author: "maintainer", Body: "accepted answer", CreatedAt: at,
+	})
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Queued || got.ReplyText != "accepted answer" {
+		t.Fatalf("real reply after a generated comment was lost: %+v err=%v", got, err)
+	}
+}
+
+func TestGitHubFirstResponseKeepsInlineAuditMarkerDiscussion(t *testing.T) {
+	ctx, db, task := fixture(t, store.NeedsInput)
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "What behavior is desired?"}, task); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("ask for input: err=%v posts=%d", err, fake.posts)
+	}
+	// Discussing the marker syntax inline does not disqualify a human reply:
+	// only a standalone trailing audit marker line marks a generated comment.
+	fake.comments = append(fake.comments, github.Comment{
+		ID: 11, Author: "maintainer",
+		Body:      "What does <!-- clickvibe:audit id=9 --> mean? Meanwhile: use retries",
+		CreatedAt: fake.comments[0].CreatedAt,
+	})
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Queued || got.ReplyText != "What does <!-- clickvibe:audit id=9 --> mean? Meanwhile: use retries" {
+		t.Fatalf("inline marker discussion was dropped: %+v err=%v", got, err)
+	}
+}
+
+func TestGeneratedAuditCommentDetection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "trailing marker line", body: "Progress update.\n<!-- clickvibe:audit id=7 run=abc -->", want: true},
+		{name: "marker is the whole body", body: "<!-- clickvibe:audit id=7 -->", want: true},
+		{name: "trailing marker with surrounding spaces", body: "Progress.\n   <!-- clickvibe:audit id=7 -->  ", want: true},
+		{name: "inline marker keeps the comment human", body: "What does <!-- clickvibe:audit id=7 --> mean?", want: false},
+		{name: "marker before later human text", body: "<!-- clickvibe:audit id=7 -->\nWhat does this marker do?", want: false},
+		{name: "unclosed marker line stays human", body: "Is the syntax <!-- clickvibe:audit id=7 valid?", want: false},
+		{name: "attention marker is not an audit marker", body: "Stale reply\n<!-- clickvibe:attention id=1 rev=1 kind=needs_input -->", want: false},
+		{name: "empty body", body: "   ", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := generatedAuditComment(tc.body); got != tc.want {
+				t.Fatalf("generatedAuditComment(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
 	}
 }
 
