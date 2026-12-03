@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // IssueRef identifies one GitHub issue.
@@ -46,6 +47,12 @@ type GitHub interface {
 }
 
 var repoRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+var (
+	diagnosticURL        = regexp.MustCompile(`(?i)(?:https?|socks5h?)://[^\s"'<>]+`)
+	diagnosticToken      = regexp.MustCompile(`(?i)\b(?:(?:gh[pousr]|github_pat)_[a-z0-9_]+|(?:bearer|basic)\s+[a-z0-9._~+/=-]+)`)
+	diagnosticAssignment = regexp.MustCompile(`(?i)\b(?:authorization|cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key))\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+)
 
 // envPrefixes that would make gh fall back to generic user credentials or
 // ambient git/github behaviour; they are all replaced deterministically so
@@ -156,6 +163,7 @@ func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...
 	cmd := exec.CommandContext(cctx, bin, args...)
 	cmd.Env = g.env(cfgDir)
 	cmd.Dir = safeDir()
+	cmd.WaitDelay = 2 * time.Second
 	var stdout, stderr limitedBuffer
 	stdout.limit = max
 	stderr.limit = max
@@ -170,17 +178,24 @@ func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...
 		if stdout.limitExceeded || stderr.limitExceeded {
 			return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
 		}
-		if cctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("gh %s: timeout after %s", args[0], timeout)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		// Never surface raw stderr (credentials, remote descriptions, env or
-		// request content may appear there); report only a generic failure
-		// with the exit code.
+		detail := ghDiagnostic(stderr.String())
+		if cctx.Err() == context.DeadlineExceeded {
+			if detail == "" {
+				detail = "no diagnostic on stderr"
+			}
+			return nil, fmt.Errorf("gh %s: timeout after %s: %s", args[0], timeout, detail)
+		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return nil, fmt.Errorf("gh %s: command failed (exit %d)", args[0], ee.ExitCode())
+			if detail == "" {
+				detail = "no diagnostic on stderr"
+			}
+			return nil, fmt.Errorf("gh %s: command failed (exit %d): %s", args[0], ee.ExitCode(), detail)
 		}
-		return nil, fmt.Errorf("gh %s: command failed to start", args[0])
+		return nil, fmt.Errorf("gh %s: command failed: %s", args[0], ghDiagnostic(err.Error()))
 	}
 	if stdout.limitExceeded || stderr.limitExceeded {
 		return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
@@ -205,15 +220,27 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 func (l *limitedBuffer) String() string { return string(l.b) }
 
-func firstLine(s string) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\x00", ""))
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
+func ghDiagnostic(detail string) string {
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		if secret := os.Getenv(key); secret != "" {
+			detail = strings.ReplaceAll(detail, secret, "[REDACTED]")
+		}
 	}
-	if len(s) > 200 {
-		s = s[:200]
+	detail = diagnosticURL.ReplaceAllString(detail, "[URL]")
+	detail = diagnosticToken.ReplaceAllString(detail, "[REDACTED]")
+	detail = diagnosticAssignment.ReplaceAllString(detail, "[REDACTED]")
+	detail = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
+	detail = strings.Join(strings.Fields(detail), " ")
+	const maxRunes = 240
+	if runes := []rune(detail); len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
 	}
-	return s
+	return detail
 }
 
 func lastLine(s string) string {
@@ -352,7 +379,7 @@ func (g *GH) GetIssue(ctx context.Context, cfgDir, repo string, number int) (Iss
 	return ref, nil
 }
 
-// CreateIssue creates exactly one issue and validates the returned URL.
+// CreateIssue creates exactly one issue and reads it back by the returned ID.
 // The body is passed via --body-file - on stdin so raw multi-line text is
 // preserved and never leaks into the process argv. Callers must persist
 // state=promoting first and treat any error here as promotion_unknown (the
@@ -369,7 +396,11 @@ func (g *GH) CreateIssue(ctx context.Context, cfgDir, repo string, in CreateIssu
 	urlStr := lastLine(string(out))
 	num, err := validateIssueURL(repo, urlStr, 0)
 	if err != nil {
-		return IssueRef{}, fmt.Errorf("gh issue create: unparsable issue url")
+		return IssueRef{}, fmt.Errorf("gh issue create: cannot verify returned issue URL: %w", err)
 	}
-	return IssueRef{Number: num, URL: urlStr, State: "open", Body: in.Body}, nil
+	ref, err := g.GetIssue(ctx, cfgDir, repo, num)
+	if err != nil {
+		return IssueRef{}, fmt.Errorf("verify created issue #%d: %w", num, err)
+	}
+	return ref, nil
 }

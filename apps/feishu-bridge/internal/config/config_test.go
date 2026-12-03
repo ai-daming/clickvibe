@@ -2,8 +2,10 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -78,6 +80,15 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	if route.NotifyMode != NotifyCompact {
 		t.Errorf("notify mode default: got %q", route.NotifyMode)
+	}
+}
+
+func TestLoadReportsInvalidSkillsOverride(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	source := strings.Replace(baseConfigJSON, "{", "{\n  \"skills_dir\": "+strconv.Quote(missing)+",", 1)
+	path := writeTempConfig(t, strings.ReplaceAll(source, "`DB`", "bridge.sqlite"))
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), missing) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid skills_dir did not report its cause: %v", err)
 	}
 }
 

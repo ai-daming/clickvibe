@@ -473,17 +473,22 @@ func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through 
 // gh exactly once per attempt; any failure or timeout after entering
 // promoting records promotion_unknown ONCE and never retries automatically.
 func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
+	body := buildIssueBody(in, res.Draft)
+	if len(body) > maxIssueBodyBytes {
+		s.noticeAndAdvance(ctx, in, "Issue 草稿超过正文长度上限。请精简背景或附件转述后，再确认建单。", through)
+		return
+	}
 	if !s.claimPromotion(ctx, in, through) {
 		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
 	ref, err := s.opts.GitHub.CreateIssue(ctx, s.ghConfigDirFor(*in), in.Repo, CreateIssueRequest{
 		Title: res.Draft.Title,
-		Body:  buildIssueBody(in, res.Draft),
+		Body:  body,
 	})
 	if err != nil {
 		// The mutation may or may not have happened: unknown, never reopen.
-		s.markPromotionUnknown(ctx, *in)
+		s.markPromotionUnknown(ctx, *in, err)
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
@@ -561,7 +566,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 				return true
 			}
 		}
-		s.markPromotionUnknown(ctx, *in)
+		s.markPromotionUnknown(ctx, *in, err)
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return false
 	}
@@ -571,14 +576,14 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 // markPromotionUnknown transitions promoting→promotion_unknown, refetches
 // the intake to get the exact UpdatedAt, and enqueues the shared,
 // once-per-transition admin notice.
-func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake) {
+func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake, cause error) {
 	_ = s.be.TransitionIntake(ctx, in.ID, StatePromoting, StatePromotionUnknwn)
 	fresh, err := s.be.IntakeByID(ctx, in.ID)
 	if err != nil || fresh == nil {
 		fresh = &in
 	}
 	route, _ := s.routeFor(fresh.Bot, fresh.ChatID)
-	if err := EnqueuePromotionUnknown(ctx, s.be, route, *fresh); err != nil {
+	if err := EnqueuePromotionUnknown(ctx, s.be, route, *fresh, cause); err != nil {
 		fmt.Printf("clickvibe-intake: %v\n", err)
 	}
 }
@@ -655,22 +660,6 @@ func lastUnhandledRequesterRow(batch []store.Message, requester string) *store.M
 		}
 	}
 	return nil
-}
-
-// buildIssueBody renders the draft into a structured issue body with
-// requester attribution, plain language and preserved screenshot details.
-func buildIssueBody(in *store.Intake, d *Draft) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "## 目标\n\n%s\n\n## 背景\n\n%s\n\n## 验收标准\n\n%s\n", d.Goal, d.Background, d.AcceptanceCriteria)
-	fmt.Fprintf(&b, "\n> 本需求由飞书群提出人 `%s` 确认提交。\n", in.RequesterOpenID)
-	return truncate(b.String(), 30000)
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
 }
 
 func issueNumberFromKey(key string) int {

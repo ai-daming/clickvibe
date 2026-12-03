@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/protocol"
 )
 
 // Notification modes supported by Route.NotifyMode.
@@ -82,6 +84,7 @@ type IntakeAgent struct {
 type Config struct {
 	Database         string         `json:"database"`
 	AttachmentDir    string         `json:"attachment_dir"`
+	SkillsDir        string         `json:"skills_dir,omitempty"`
 	MaxAttachmentMB  int            `json:"max_attachment_mb"`
 	IntakeDebounceMS int            `json:"intake_debounce_ms"`
 	Daemons          []Daemon       `json:"daemons"`
@@ -119,6 +122,9 @@ func Load(path string) (Config, error) {
 	}
 	cfg, err := Parse(data)
 	if err != nil {
+		return Config{}, fmt.Errorf("config %s: %w", path, err)
+	}
+	if _, err := protocol.LoadIntake(cfg.SkillsDir); err != nil {
 		return Config{}, fmt.Errorf("config %s: %w", path, err)
 	}
 	return cfg, nil
@@ -200,6 +206,7 @@ func (c Config) RepoRoute(repo string) (Route, bool) {
 }
 
 func (c *Config) applyDefaults() {
+	c.SkillsDir = strings.TrimSpace(c.SkillsDir)
 	dbDir := ""
 	if c.Database != "" {
 		dbDir = filepath.Dir(c.Database)

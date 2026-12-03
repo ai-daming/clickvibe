@@ -477,6 +477,9 @@ func TestLoadAndValidateSkills(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(skills, ReviewerSkillDir), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(skills, ReviewerSkillDir, "SKILL.md"), []byte("# Reviewer override\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "config.json")
 	doc := strings.Replace(baseConfigJSON(), `"/opt/clickvibe/skills"`, fmt.Sprintf("%q", skills), 1)
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
@@ -498,7 +501,7 @@ func TestLoadAndValidateSkills(t *testing.T) {
 }
 
 func TestRequiredTopLevelFields(t *testing.T) {
-	for _, key := range []string{"node_id", "state_dir", "skills_dir"} {
+	for _, key := range []string{"node_id", "state_dir"} {
 		doc := `{"node_id":"n","state_dir":"/state","skills_dir":"/s"}`
 		var m map[string]any
 		if err := json.Unmarshal([]byte(doc), &m); err != nil {
@@ -509,5 +512,15 @@ func TestRequiredTopLevelFields(t *testing.T) {
 		if _, err := Parse(b); err == nil {
 			t.Errorf("missing %s should be rejected", key)
 		}
+	}
+}
+
+func TestValidateSkillsWithNoExternalDirectory(t *testing.T) {
+	cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"/state"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidateSkills(); err != nil {
+		t.Fatal(err)
 	}
 }

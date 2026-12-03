@@ -87,7 +87,7 @@ func baseRequest() Request {
 
 func TestValidateIntakeResultEvidence(t *testing.T) {
 	req := baseRequest()
-	draft := &Draft{Title: "t", Goal: "g"}
+	draft := &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify the result"}
 
 	valid := Result{Intent: IntentComplete, Reply: "r", DecisionMessageID: "om_3", DecisionSenderOpenID: "ou_req", Draft: draft}
 	if err := validateIntakeResult(&valid, req); err != nil {
@@ -560,6 +560,48 @@ func TestPrepareLocalRouteAndSnapshot(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("cache entries = %v, want exactly [acme__app]", names)
+	}
+}
+
+func TestIntakeLoadsProductProtocols(t *testing.T) {
+	bare := initOrigin(t)
+	for _, name := range []string{"embedded", "override"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			argsFile, _ := fakePi(t, dir, `{"intent":"supplement","reply":"ok"}`)
+			opts := PiOptions{WorkCacheDir: filepath.Join(dir, "cache")}
+			wantGrill := "ClickVibe Grill (Wish Clarification"
+			if name == "override" {
+				opts.SkillsDir = filepath.Join(dir, "skills")
+				grill := filepath.Join(opts.SkillsDir, "clickvibe-grill", "SKILL.md")
+				if err := os.MkdirAll(filepath.Dir(grill), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				wantGrill = "# Custom intake clarification protocol"
+				if err := os.WriteFile(grill, []byte(wantGrill), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := NewPiAgent(opts)
+			p.bin = filepath.Join(dir, "fakepi")
+			p.githubRepo = func(string) string { return bare }
+			if _, err := p.Intake(context.Background(), Request{Repo: "Acme/App", BaseBranch: "v2"}); err != nil {
+				t.Fatal(err)
+			}
+			argv := readArgv(t, argsFile)
+			if !contains(argv, "--no-skills") || !containsPair(argv, "--tools", "read,grep,find,ls") {
+				t.Fatalf("Pi lost its read-only intake scope: %v", argv)
+			}
+			prompt, err := os.ReadFile(filepath.Join(dir, "stdin.bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{wantGrill, "# ClickVibe Issue Contract", "problem_evidence", "architecture_impact", "失败路径"} {
+				if !strings.Contains(string(prompt), want) {
+					t.Errorf("Pi prompt missing %q", want)
+				}
+			}
+		})
 	}
 }
 

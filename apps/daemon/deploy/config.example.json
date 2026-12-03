@@ -1,7 +1,7 @@
 {
   "node_id": "daming-ubuntu",
   "state_dir": "/var/lib/clickvibe",
-  "skills_dir": "/opt/clickvibe/skills",
+  "skills_dir": "",
   "listen": "127.0.0.1:7857",
   "max_concurrent_tasks": 3,
   "defaults": {

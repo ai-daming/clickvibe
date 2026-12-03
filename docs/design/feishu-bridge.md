@@ -72,6 +72,7 @@ apps/feishu-bridge/
   "attachment_dir": "/var/lib/clickvibe/feishu-attachments",
   "max_attachment_mb": 20,
   "intake_debounce_ms": 2500,
+  "skills_dir": "",
   "daemons": [
     {
       "node_id": "daming-ubuntu",
@@ -120,6 +121,8 @@ apps/feishu-bridge/
 ```
 
 > **节点自动路由**：启动时向 `daemons` 中每个节点拉取 `GET /api/v1/node/info`，建立 `repo → daemon_node` 映射（大小写不敏感），支持跨多台服务器统一接入同一个飞书 Bot。
+
+飞书需求澄清使用二进制内置的 `clickvibe-grill` 和 [产品 Issue 契约](../issue-contract.md)。可选的 `skills_dir` 支持分别覆盖 `clickvibe-grill/SKILL.md` 和 `issue-contract.md`，缺省资产使用内置版本。无效目录或不可读的覆盖文件会使启动报错。Pi 使用 `--no-skills`，只做只读预研和草稿生成。需求提出人确认后，Bridge 校验并渲染草稿，由 Go 执行 GitHub 建单和回读。
 
 ---
 

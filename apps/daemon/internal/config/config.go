@@ -4,7 +4,7 @@
 //
 // Configuration parsing is deliberately separated from filesystem startup
 // validation: Parse/Load only interpret JSON; ValidateSkills checks that the
-// canonical reviewer skill directory exists when the service starts, and
+// reviewer protocol is readable when the service starts, and
 // Config.ValidateStartup enforces that the control API token is present.
 package config
 
@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 )
 
 // Backend names accepted for role configuration.
@@ -34,8 +36,7 @@ var validBackends = map[string]bool{
 	BackendPi: true, BackendCodex: true, BackendClaude: true, BackendACP: true,
 }
 
-// Canonical reviewer skill directory name required at startup.
-const ReviewerSkillDir = "clickvibe-pr-analyze"
+const ReviewerSkillDir = review.SkillDir
 
 var validMergePolicies = map[string]bool{
 	"manual":        true,
@@ -106,7 +107,7 @@ type Config struct {
 	Database           string `json:"-"`
 	WorkRoot           string `json:"-"`
 	LogRoot            string `json:"-"`
-	SkillsDir          string `json:"skills_dir"`
+	SkillsDir          string `json:"skills_dir,omitempty"`
 	Listen             string `json:"listen"`
 	ControlToken       string `json:"-"`
 	Proxy              Proxy  `json:"-"`
@@ -194,9 +195,6 @@ func Parse(data []byte) (Config, error) {
 	cfg.Database = filepath.Join(cfg.StateDir, "daemon.sqlite")
 	cfg.WorkRoot = filepath.Join(cfg.StateDir, "worktrees")
 	cfg.LogRoot = filepath.Join(cfg.StateDir, "logs")
-	if cfg.SkillsDir == "" {
-		return Config{}, fmt.Errorf("config: skills_dir is required")
-	}
 	cfg.MaxConcurrentTasks = 3
 	if raw.MaxConcurrentTasks != nil {
 		if *raw.MaxConcurrentTasks <= 0 {
@@ -521,16 +519,10 @@ func canonicalRepoKey(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
 
-// ValidateSkills checks that the canonical reviewer skill directory exists
-// under SkillsDir. Called at service startup, not during config parsing.
+// ValidateSkills checks the selected reviewer protocol at service startup.
 func (c Config) ValidateSkills() error {
-	dir := filepath.Join(c.SkillsDir, ReviewerSkillDir)
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return fmt.Errorf("config: reviewer skill %s not found under skills_dir: %w", ReviewerSkillDir, err)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("config: reviewer skill path %s is not a directory", dir)
+	if _, err := review.LoadSkill(c.SkillsDir); err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
 	return nil
 }

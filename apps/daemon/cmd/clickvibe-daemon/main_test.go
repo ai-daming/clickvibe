@@ -109,21 +109,13 @@ func newSmokeConfig(t *testing.T) smokeConfig {
 	if err := probe.Close(); err != nil {
 		t.Fatal(err)
 	}
-	skills := filepath.Join(dir, "skills")
-	reviewer := filepath.Join(skills, "clickvibe-pr-analyze")
-	if err := os.MkdirAll(reviewer, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(reviewer, "SKILL.md"), []byte("# Test reviewer\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	fixture := smokeConfig{
 		path: filepath.Join(dir, "config.json"), database: filepath.Join(dir, "daemon.sqlite"),
 		baseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
 	}
 	data, err := json.Marshal(map[string]any{
 		"node_id": smokeNode, "state_dir": dir,
-		"skills_dir": skills, "max_concurrent_tasks": 1, "listen": net.JoinHostPort("127.0.0.1", fmt.Sprint(port)),
+		"max_concurrent_tasks": 1, "listen": net.JoinHostPort("127.0.0.1", fmt.Sprint(port)),
 		"repos": []map[string]any{{"repo": smokeRepo, "enabled": false}},
 	})
 	if err != nil {

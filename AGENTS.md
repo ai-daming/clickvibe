@@ -3,7 +3,7 @@
 Repository-level guardrails for all coding and review agents working in `ai-daming/clickvibe`.
 
 ## Authoritative Docs
-- Issue contract (used by `$gh-issue`, Lead, and Reviewer): `docs/issue-contract.md`
+- Product Issue contract (used by Feishu Intake, Lead, and Reviewer): `docs/issue-contract.md`. Developers can optionally use a local `$gh-issue` skill.
 - Architecture & component designs: `docs/design/daemon.md`, `docs/design/feishu-bridge.md`, `docs/design/actor-orchestration.md`
 
 ## Engineering Invariants (Do Not Violate)

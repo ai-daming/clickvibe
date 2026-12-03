@@ -1,6 +1,8 @@
 package review
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -98,13 +100,51 @@ func TestParseWaitDecision(t *testing.T) {
 }
 
 func TestLoadCompletePackagedSkill(t *testing.T) {
-	protocol, err := LoadSkill("../../../../skills")
+	protocol, err := LoadSkill("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, reference := range []string{"checklist.md", "invariant-audit.md", "report-template.md", "circuit-breaker.md"} {
 		if !strings.Contains(protocol, "--- references/"+reference+" ---") {
 			t.Errorf("protocol omitted %s", reference)
+		}
+	}
+}
+
+func TestLoadSkillOverride(t *testing.T) {
+	defaultSkill, err := LoadSkill("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if got, err := LoadSkill(root); err != nil || got != defaultSkill {
+		t.Fatalf("empty override root did not fall back to the embedded protocol: %v", err)
+	}
+	dir := filepath.Join(root, "clickvibe-pr-analyze")
+	if err := os.MkdirAll(filepath.Join(dir, "references"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "SKILL.md")
+	if err := os.WriteFile(path, []byte("# Site reviewer\nRead references/local.md twice: references/local.md.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reference := filepath.Join(dir, "references", "local.md")
+	if _, err := LoadSkill(root); err == nil || !strings.Contains(err.Error(), reference) {
+		t.Fatalf("missing override reference lost its path: %v", err)
+	}
+	if err := os.WriteFile(reference, []byte("# Site rule\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadSkill(root)
+	if err != nil || !strings.Contains(got, "# Site reviewer") || strings.Count(got, "# Site rule") != 1 {
+		t.Fatalf("override not loaded as a complete protocol: %v", err)
+	}
+	if err := os.WriteFile(path, []byte{0xff}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{root, path, filepath.Join(root, "missing")} {
+		if _, err := LoadSkill(invalid); err == nil || !strings.Contains(err.Error(), invalid) {
+			t.Errorf("invalid override %s did not report its cause: %v", invalid, err)
 		}
 	}
 }

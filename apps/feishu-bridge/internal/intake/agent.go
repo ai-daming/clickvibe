@@ -84,10 +84,14 @@ const (
 
 // Draft is the structured issue proposal.
 type Draft struct {
-	Title              string `json:"title"`
-	Goal               string `json:"goal"`
-	Background         string `json:"background"`
-	AcceptanceCriteria string `json:"acceptance_criteria"`
+	Title              string   `json:"title"`
+	Goal               string   `json:"goal"`
+	Background         string   `json:"background,omitempty"` // Older drafts stored their evidence here.
+	ProblemEvidence    string   `json:"problem_evidence,omitempty"`
+	NonGoals           string   `json:"non_goals,omitempty"`
+	AcceptanceCriteria string   `json:"acceptance_criteria"`
+	Dependencies       []string `json:"dependencies,omitempty"`
+	ArchitectureImpact string   `json:"architecture_impact,omitempty"`
 }
 
 // Result is the strictly typed JSON the agent must emit on stdout.
@@ -131,10 +135,6 @@ func validIntent(s string) bool {
 		return true
 	}
 	return false
-}
-
-func validDraft(d *Draft) bool {
-	return d != nil && d.Title != "" && d.Goal != ""
 }
 
 // isRequesterTurn reports whether turn t was sent by the requester.

@@ -431,7 +431,7 @@ func mustMarshal(v store.OutboundPayload) []byte {
 // startup recovery too.
 func EnqueuePromotionUnknown(ctx context.Context, db interface {
 	EnqueueOutbox(context.Context, store.Outbox) (bool, error)
-}, route config.Route, in store.Intake) error {
+}, route config.Route, in store.Intake, cause error) error {
 	threadMeta := in.ThreadID
 	if threadMeta == "" {
 		threadMeta = in.RootMessageID
@@ -440,8 +440,11 @@ func EnqueuePromotionUnknown(ctx context.Context, db interface {
 	if route.Bot == in.Bot && route.ChatID == in.ChatID {
 		mentions = route.MergeApprovers
 	}
-	text := fmt.Sprintf("⚠️ 需求建单结果不明确（话题根消息 %s）：可能已创建也可能未创建 Issue。"+
-		"请管理员用 --resolve-promotion 核对处理，请勿人工重复建单。", in.RootMessageID)
+	text := fmt.Sprintf("⚠️ 需求建单结果不明确（话题根消息 %s），可能已创建 Issue。", in.RootMessageID)
+	if cause != nil {
+		text += "\n原因：" + ghDiagnostic(cause.Error())
+	}
+	text += "\n请管理员用 --resolve-promotion 核对处理，请勿人工重复建单。"
 	_, err := db.EnqueueOutbox(ctx, store.Outbox{
 		Key:           fmt.Sprintf("intake:promotion-unknown:%s:%d", in.ID, in.UpdatedAt.UnixMilli()),
 		Bot:           in.Bot,

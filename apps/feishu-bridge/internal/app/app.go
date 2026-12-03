@@ -105,7 +105,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 				"intake", in.ID, "bot", in.Bot, "repo", in.Repo)
 			continue
 		}
-		if err := intake.EnqueuePromotionUnknown(ctx, db, route, in); err != nil {
+		if err := intake.EnqueuePromotionUnknown(ctx, db, route, in, nil); err != nil {
 			return fmt.Errorf("enqueue promotion alert for %s: %w", in.ID, err)
 		}
 	}
@@ -159,6 +159,7 @@ func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Clien
 	agent := intake.NewPiAgent(intake.PiOptions{
 		Model:            cfg.IntakeAgent.Model,
 		WorkCacheDir:     cfg.IntakeAgent.WorkCacheDir,
+		SkillsDir:        cfg.SkillsDir,
 		Timeout:          time.Duration(cfg.IntakeAgent.TimeoutSeconds) * time.Second,
 		FetchMinInterval: time.Duration(cfg.IntakeAgent.FetchMinIntervalSeconds) * time.Second,
 		PassEnv:          []string{"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "PI_CODING_AGENT_DIR"},

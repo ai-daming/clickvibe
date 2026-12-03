@@ -71,7 +71,7 @@ apps/daemon/
 {
   "node_id": "daming-ubuntu",
   "state_dir": "/var/lib/clickvibe",
-  "skills_dir": "/opt/clickvibe/skills",
+  "skills_dir": "",
   "listen": "127.0.0.1:7857",
   "max_concurrent_tasks": 3,
   "defaults": {
@@ -111,6 +111,8 @@ apps/daemon/
 ```
 
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
+
+二进制内置完整的 `clickvibe-pr-analyze` 审查协议和引用文档。可选的 `skills_dir` 指向覆盖目录。字段省略、为空或有效目录中没有 `clickvibe-pr-analyze` 时使用内置版本。有覆盖时从该目录读取 `SKILL.md` 和全部引用文件。目录无效、文件缺失或不可读会在启动时报告路径和原因。
 
 顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。
 
@@ -293,7 +295,8 @@ stateDiagram-v2
 ## 9. 构建、部署与运维（`daming-ubuntu`）
 
 - **交叉编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon`
-- **部署清单**：单二进制 `/opt/clickvibe/bin/clickvibe-daemon`（同时建软链 `/opt/clickvibe/bin/cv-worker`）、共享审查协议 `/opt/clickvibe/skills/clickvibe-pr-analyze/`、配置 `/etc/clickvibe/config.json`（`0600`）、密钥 `EnvironmentFile=/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。
+- **部署清单**：含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`（同时建软链 `/opt/clickvibe/bin/cv-worker`）、配置 `/etc/clickvibe/config.json`（`0600`）、密钥 `EnvironmentFile=/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。
+- **维护协议**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
 - **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
 - **离线运维**：`--status` 只读查看全局状态与 Run Tree 摘要；`--resume <task-id>`、`--resolve-unmerged <task-id>` 离线恢复；`SIGTERM` 优雅停机（停领新单、关 SSE、终止子进程组、`TimeoutStopSec=60`）。
 

@@ -1,13 +1,14 @@
 # ClickVibe Issue Contract
 
-> **文档定位**：`ai-daming/clickvibe` 仓库的权威 GitHub Issue 契约，供 `$gh-issue`、上游需求澄清（`clickvibe-grill`）、自治执行引擎（`apps/daemon` Lead Agent）与独立 Reviewer 共同遵循。  
-> **与 Daemon 的关系**：`clickvibe-daemon` 仍遵循 Opt-out 原则（人工手写的普通 Issue 照常可入队），但通过 `$gh-issue` 创建或执行 `contractAffecting` 更新的 Issue 必须满足本契约。
+本文是 ClickVibe 产品级 GitHub Issue 数据契约，供飞书需求澄清与建单、Daemon Lead 和独立 Reviewer 共同使用。Feishu Bridge 内置此契约和 `clickvibe-grill`，由 Go 程序根据已确认的结构化草稿写入 GitHub。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
+
+Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产品入口创建 Issue 或执行 `contractAffecting` 更新时适用本契约。
 
 ---
 
 ## 1. 最小必填契约（所有 Issue）
 
-通过 `$gh-issue` 执行 `CREATE` 或首次 `contractAffecting` 升级时，Issue 正文必须包含以下 4 项最小语义：
+创建 Issue 或首次 `contractAffecting` 升级时，正文必须包含以下四项最小语义：
 
 1. **背景与问题证据（Problem & Evidence）**
    - 说明为什么要做这件事，并给出可核对的事实锚点（相关代码/文档路径、报错日志、已有 PR/Issue 编号或实测现象）。
@@ -52,7 +53,7 @@
 
 ## 3. Daemon 调度与准入约定
 
-以下元数据直接影响 `clickvibe-daemon` 的领单与执行行为（详见 [docs/design/daemon.md](./design/daemon.md) §4），在 `$gh-issue` 中属于**带契约影响的元数据**，不可按纯 `metadataOnly` 随意变更：
+以下是直接影响 `clickvibe-daemon` 领单与执行的契约元数据。修改它们属于 `contractAffecting`。详见 [Daemon 准入规则](./design/daemon.md#4-issue-发现与-opt-out-准入规则)。
 
 - **默认入队（Opt-out）**：新创建的 Open Issue 默认进入托管仓库队列，按多 Repo 公平轮询 + FIFO + 依赖顺序消化。
 - **排除标记**（满足任一即跳过自动领单）：
@@ -64,7 +65,7 @@
 
 ---
 
-## 4. 变更影响分类与兼容规则（供 `$gh-issue` 使用）
+## 4. 变更影响分类与兼容规则
 
 | 影响分类 | ClickVibe 中的典型触发项 | 下游影响 |
 | :--- | :--- | :--- |
@@ -86,7 +87,7 @@
 ## 5. 关闭（CLOSE）前置门禁
 
 执行 `CLOSE` 前必须核对：
-1. **交付完成关闭（completed）**：对应 PR 已合入目标 `base_branch`（且通过严格基线核对 `reviewed_sha` + `reviewed_base_sha` 与独立 Review），所有当前 AC 均有客观证据支持，且通过 `$gh-issue` 的 Handover 检查（无未交接的遗留义务）。
+1. **交付完成关闭（completed）**：对应 PR 已合入目标 `base_branch`，且通过严格基线核对 `reviewed_sha` + `reviewed_base_sha` 与独立 Review。所有当前 AC 均有客观证据，遗留义务已完成交接。
 2. **取消/不计划关闭（not planned）**：须明确记录取消原因，不可伪报为已完成交付。
 
 ---
@@ -105,7 +106,7 @@
 
 ## Architecture & Technical Constraints
 <!-- 若不涉及跨模块/Schema/协议/状态机/外部调用/核心不变量，直接写：Architecture impact: none -->
-- **Architecture impact**: <yes | none>
+- **Architecture impact**: <影响及其约束锚点 | none | unknown>
 - **Design / Module Anchors**: <关联设计文档章节、涉及包路径、必须复用的既有字段/组件>
 - **Invariants**: <不可违背的工程红线与状态机不变量>
 - **External I/O & Failure Contract**: <外部调用所属阶段边界、读写重试红线、失败时脱敏根因与合法恢复指令；不涉及外部调用则写 None>

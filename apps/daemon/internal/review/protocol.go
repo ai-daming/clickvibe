@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -156,29 +153,4 @@ func Parse(raw string) (*Verdict, error) {
 		}
 	}
 	return verdict, nil
-}
-
-var skillReference = regexp.MustCompile(`references/[a-zA-Z0-9_-]+\.md`)
-
-func LoadSkill(skillsDir string) (string, error) {
-	dir := filepath.Join(skillsDir, "clickvibe-pr-analyze")
-	protocol, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
-	if err != nil {
-		return "", fmt.Errorf("load reviewer skill: %w", err)
-	}
-	var output strings.Builder
-	output.Write(protocol)
-	loaded := make(map[string]bool)
-	for _, name := range skillReference.FindAllString(string(protocol), -1) {
-		if loaded[name] {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
-		if err != nil {
-			return "", fmt.Errorf("load reviewer skill reference %s: %w", name, err)
-		}
-		fmt.Fprintf(&output, "\n\n--- %s ---\n%s", name, data)
-		loaded[name] = true
-	}
-	return output.String(), nil
 }

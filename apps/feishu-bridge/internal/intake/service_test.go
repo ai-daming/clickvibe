@@ -333,6 +333,7 @@ type fakeGH struct {
 	listErr   error
 	createErr error
 	created   []CreateIssueRequest
+	attempts  int
 	getCalled int
 	cfgDirs   []string
 }
@@ -361,6 +362,7 @@ func (g *fakeGH) CreateIssue(ctx context.Context, cfgDir, repo string, in Create
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.cfgDirs = append(g.cfgDirs, cfgDir)
+	g.attempts++
 	if g.createErr != nil {
 		return IssueRef{}, g.createErr
 	}
@@ -479,7 +481,7 @@ func TestOnlyRequesterCanComplete(t *testing.T) {
 	ag := &fakeAgent{results: []Result{{
 		Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_other",
-		Draft: &Draft{Title: "t", Goal: "g"},
+		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"},
 	}}}
 	gh := &fakeGH{}
 	svc, _, _ := newTestService(t, be, ag, gh)
@@ -549,7 +551,8 @@ func TestBindingReceiptAndScanAtomically(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "om_root1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g", Background: "b", AcceptanceCriteria: "a"}}}}
+		Draft: &Draft{Title: "t", Goal: "g", Background: "b", AcceptanceCriteria: "a",
+			NonGoals: "Keep the release process", Dependencies: []string{"#17"}, ArchitectureImpact: "none"}}}}
 	gh := &fakeGH{}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)
@@ -558,6 +561,14 @@ func TestBindingReceiptAndScanAtomically(t *testing.T) {
 	_ = svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "om_root1",
 		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "需求", MentionedBot: true})
 	runUntil2(func() bool { return gh.createCount() >= 1 })
+	gh.mu.Lock()
+	body := gh.created[0].Body
+	gh.mu.Unlock()
+	for _, want := range []string{"## Problem & Evidence", "## Non-goals", "- [ ] a", "- Depends-on: #17", "**Architecture impact**: none"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GitHub write body missing %q", want)
+		}
+	}
 	runUntil2(func() bool {
 		be.mu.Lock()
 		defer be.mu.Unlock()
@@ -622,8 +633,8 @@ func TestPromotionUnknownNoReplay(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g"}}}}
-	gh := &fakeGH{createErr: context.DeadlineExceeded}
+		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"}}}}
+	gh := &fakeGH{createErr: errors.New("verify created issue #42: HTTP 503, token=secret-fixture")}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)
 	defer cancel()
@@ -637,13 +648,11 @@ func TestPromotionUnknownNoReplay(t *testing.T) {
 	})
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		be.mu.Lock()
-		in := be.intakes["in-not-there"]
-		_ = in
-		n := len(gh.created)
-		be.mu.Unlock()
-		if n > 0 {
-			t.Fatal("gh.create must not be called on failure")
+		gh.mu.Lock()
+		attempts := gh.attempts
+		gh.mu.Unlock()
+		if attempts != 1 {
+			t.Fatalf("uncertain write was attempted %d times, want 1", attempts)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -653,11 +662,53 @@ func TestPromotionUnknownNoReplay(t *testing.T) {
 	for _, o := range be.outbox {
 		if strings.HasPrefix(o.Key, "intake:promotion-unknown:") {
 			admin++
+			var payload store.OutboundPayload
+			if err := json.Unmarshal(o.Payload, &payload); err != nil {
+				t.Error(err)
+			}
+			if !strings.Contains(payload.Text, "HTTP 503") || !strings.Contains(payload.Text, "--resolve-promotion") ||
+				strings.Contains(payload.Text, "secret-fixture") || strings.Contains(payload.Text, "/resume") {
+				t.Errorf("unexpected promotion failure notice: %s", payload.Text)
+			}
 		}
 	}
 	be.mu.Unlock()
 	if admin != 1 {
 		t.Fatalf("admin notices = %d, want 1", admin)
+	}
+}
+
+func TestOverlongDraftKeepsIntakeCollecting(t *testing.T) {
+	be := newFakeStore()
+	ag := &fakeAgent{results: []Result{{
+		Intent: IntentComplete, Reply: "ok", DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
+		Draft: &Draft{Title: "t", Goal: "g", ProblemEvidence: strings.Repeat("证据", maxIssueBodyBytes),
+			AcceptanceCriteria: "Verify the result", Dependencies: []string{"#17"}},
+	}}}
+	gh := &fakeGH{}
+	svc, _, _ := newTestService(t, be, ag, gh)
+	if err := svc.Submit(context.Background(), testRoute, feishu.Message{MessageID: "m1",
+		SenderOpenID: "ou_requester", ChatID: testRoute.ChatID, Text: "需求", MentionedBot: true}); err != nil {
+		t.Fatal(err)
+	}
+	cancel := startRun(svc)
+	defer cancel()
+	runUntil2(func() bool {
+		for _, notice := range be.noticeTexts() {
+			if strings.Contains(notice, "草稿超过正文长度上限") {
+				return true
+			}
+		}
+		return false
+	})
+	be.mu.Lock()
+	state := firstState(be)
+	be.mu.Unlock()
+	gh.mu.Lock()
+	attempts := gh.attempts
+	gh.mu.Unlock()
+	if state != StateCollecting || attempts != 0 {
+		t.Fatalf("overlong draft transitioned to %s with %d GitHub writes", state, attempts)
 	}
 }
 
@@ -676,9 +727,9 @@ func TestOwnerChoosesExistingDuplicate(t *testing.T) {
 	ag := &fakeAgent{
 		results: []Result{
 			{Intent: IntentComplete, Reply: "ok", DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-				Draft: &Draft{Title: "登录按钮无反应", Goal: "g"}},
+				Draft: &Draft{Title: "登录按钮无反应", Goal: "g", AcceptanceCriteria: "登录按钮可点击"}},
 			{Intent: IntentComplete, Reply: "沿用", DecisionMessageID: "m2", DecisionSenderOpenID: "ou_requester",
-				Draft: &Draft{Title: "x", Goal: "y"}, DuplicateChoice: DupChoiceReuse},
+				Draft: &Draft{Title: "x", Goal: "y", AcceptanceCriteria: "验证登录"}, DuplicateChoice: DupChoiceReuse},
 		},
 		dedupeFn: func(r DedupeRequest) (DedupeResult, error) { return DedupeResult{DuplicateIssue: 7}, nil },
 	}
@@ -791,7 +842,7 @@ func TestListUnavailableNoPublish(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "ok",
 		DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g"}}}}
+		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"}}}}
 	gh := &fakeGH{listErr: errors.New("gh down")}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)
@@ -962,7 +1013,7 @@ func TestSupersedingUserMessageDelaysPromotion(t *testing.T) {
 	be := newFakeStore()
 	ag := &fakeAgent{results: []Result{{Intent: IntentComplete, Reply: "好的",
 		DecisionMessageID: "m1", DecisionSenderOpenID: "ou_requester",
-		Draft: &Draft{Title: "t", Goal: "g"}}}}
+		Draft: &Draft{Title: "t", Goal: "g", AcceptanceCriteria: "Verify delivery"}}}}
 	gh := &fakeGH{}
 	svc, _, _ := newTestService(t, be, ag, gh)
 	cancel := startRun(svc)

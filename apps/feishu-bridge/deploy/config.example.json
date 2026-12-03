@@ -3,6 +3,7 @@
   "attachment_dir": "/var/lib/clickvibe/feishu-attachments",
   "max_attachment_mb": 20,
   "intake_debounce_ms": 2500,
+  "skills_dir": "",
   "daemons": [
     {
       "node_id": "daming-ubuntu",

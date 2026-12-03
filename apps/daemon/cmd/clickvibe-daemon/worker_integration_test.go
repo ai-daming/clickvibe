@@ -410,7 +410,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	defer control.Close()
 	host := &deliveryHost{origin: origin, pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "main")}, checksPendingPoll: 2}
 	engine := &runner.Engine{Store: db, Agent: agents, Worktrees: worktrees, GitHub: host, Guard: merge.New(host),
-		SkillsDir: "../../../../skills", LogRoot: logRoot, ResolveRepo: resolve, TaskEnvironment: control.TaskEnvironment, NewDriver: agents.driver,
+		LogRoot: logRoot, ResolveRepo: resolve, TaskEnvironment: control.TaskEnvironment, NewDriver: agents.driver,
 		CIPollInterval: 5 * time.Millisecond}
 	now := time.Now()
 	if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {

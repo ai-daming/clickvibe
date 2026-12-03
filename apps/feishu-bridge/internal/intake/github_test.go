@@ -237,6 +237,10 @@ if [ "$1" = "issue" ] && [ "$2" = "create" ]; then
   printf 'Preparing...\n\nhttps://github.com/o/r/issues/42\n'
   exit 0
 fi
+if [ "$1 $2 $3" = "issue view 42" ]; then
+  printf '{"number":42,"title":"Title from read-back","url":"https://github.com/o/r/issues/42","state":"OPEN"}\n'
+  exit 0
+fi
 exit 1
 `
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
@@ -251,7 +255,7 @@ exit 1
 	if err != nil {
 		t.Fatalf("CreateIssue: %v", err)
 	}
-	if ref.Number != 42 || ref.URL != "https://github.com/o/r/issues/42" || ref.State != "open" {
+	if ref.Number != 42 || ref.URL != "https://github.com/o/r/issues/42" || ref.State != "OPEN" || ref.Title != "Title from read-back" {
 		t.Fatalf("unexpected ref: %+v", ref)
 	}
 	got, err := os.ReadFile(bodyFile)
@@ -265,11 +269,14 @@ exit 1
 	if strings.Contains(string(argv), "line one") || strings.Contains(string(argv), "item") {
 		t.Fatalf("body leaked into argv: %s", argv)
 	}
+	if strings.Count(string(argv), "issue create") != 1 || strings.Count(string(argv), "issue view 42") != 1 {
+		t.Fatalf("expected one write and one read-back: %s", argv)
+	}
 }
 
 func TestGHErrorSanitized(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
-echo "remote: https://token-host/... secret=TOPSECRET env=$GH_TOKEN" >&2
+printf 'HTTP 403: access denied\n%s\n' "remote: https://token-host/... secret=TOPSECRET env=$GH_TOKEN" >&2
 exit 3
 `)
 	t.Setenv("GH_TOKEN", "dummy-credential-value")
@@ -279,13 +286,36 @@ exit 3
 		t.Fatal("want error")
 	}
 	msg := err.Error()
-	for _, leak := range []string{"TOPSECRET", "dummy-credential-value", "token-host", "remote:"} {
+	for _, leak := range []string{"TOPSECRET", "dummy-credential-value", "token-host", "\n"} {
 		if strings.Contains(msg, leak) {
 			t.Fatalf("error leaked %q: %s", leak, msg)
 		}
 	}
-	if !strings.Contains(msg, "exit 3") {
-		t.Fatalf("error lacks exit code: %s", msg)
+	if !strings.Contains(msg, "exit 3") || !strings.Contains(msg, "HTTP 403: access denied") {
+		t.Fatalf("error lacks diagnostic cause: %s", msg)
+	}
+}
+
+func TestGHCreateIssueReadBackFailureDoesNotReplayWrite(t *testing.T) {
+	dir := writeFakeGH(t, `#!/bin/sh
+echo "$2" >> "$GHIT_LOG"
+if [ "$2" = create ]; then
+  printf 'https://github.com/o/r/issues/42\n'
+  exit 0
+fi
+echo 'HTTP 503: service unavailable' >&2
+exit 1
+`)
+	log := filepath.Join(dir, "calls")
+	t.Setenv("GHIT_LOG", log)
+	g := &GH{Bin: filepath.Join(dir, "gh")}
+	_, err := g.CreateIssue(context.Background(), dir, "o/r", CreateIssueRequest{Title: "T", Body: "b"})
+	if err == nil || !strings.Contains(err.Error(), "verify created issue #42") || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("missing read-back failure context: %v", err)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil || string(calls) != "create\nview\n" {
+		t.Fatalf("wrong operations after uncertain write: %q (%v)", calls, err)
 	}
 }
 

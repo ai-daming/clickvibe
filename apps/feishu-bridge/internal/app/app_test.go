@@ -422,7 +422,11 @@ func (s *scriptAgent) Intake(ctx context.Context, req intake.Request) (intake.Re
 		Reply:                "已整理为 Issue 草稿。",
 		DecisionMessageID:    decision,
 		DecisionSenderOpenID: testRequester,
-		Draft:                &intake.Draft{Title: "测试需求", Goal: "目标"},
+		Draft: &intake.Draft{
+			Title: "测试需求", Goal: "提供导出入口", ProblemEvidence: "现有页面没有导出入口",
+			NonGoals: "不改导出文件格式", AcceptanceCriteria: "点击导出按钮可以下载文件",
+			ArchitectureImpact: "沿用已有导出服务",
+		},
 	}, nil
 }
 
@@ -442,6 +446,12 @@ func (fakeGH) GetIssue(ctx context.Context, ghConfigDir, repo string, number int
 }
 
 func (fakeGH) CreateIssue(ctx context.Context, ghConfigDir, repo string, in intake.CreateIssueRequest) (intake.IssueRef, error) {
+	for _, section := range []string{"## Problem & Evidence", "## Goal", "## Non-goals", "## Architecture & Technical Constraints",
+		"## Acceptance Criteria\n\n- [ ] 点击导出按钮可以下载文件", "## Dependencies\n\n- None"} {
+		if !strings.Contains(in.Body, section) {
+			return intake.IssueRef{}, fmt.Errorf("product contract is missing %q", section)
+		}
+	}
 	return intake.IssueRef{Number: 7, Title: in.Title, URL: "https://github.com/" + repo + "/issues/7"}, nil
 }
 
