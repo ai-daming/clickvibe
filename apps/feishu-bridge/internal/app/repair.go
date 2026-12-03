@@ -100,12 +100,36 @@ func ResolvePromotion(cfg config.Config, id, issue string, reopen bool) error {
 		return fmt.Errorf("intake %s is %s; only promotion_unknown can be resolved", id, in.State)
 	}
 
+	// Scoped attachment states are read from SQLite only (never remote) and
+	// gate which repair is valid.
+	attachments, err := db.Attachments(ctx, id)
+	if err != nil {
+		return fmt.Errorf("load attachments for %s: %w", id, err)
+	}
+	uncertain := uncertainUploadCount(attachments)
+
 	if reopen {
+		// Explicit operator resolution through the existing store
+		// transition, which durably downgrades upload_unknown rows to
+		// manual_required; uploaded rows keep their committed URLs and
+		// uncertain uploads are never rearmed.
 		if err := db.TransitionIntake(ctx, id, store.IntakePromotionUnknown, store.IntakeCollecting); err != nil {
 			return fmt.Errorf("reopen intake %s: %w", id, err)
 		}
-		fmt.Printf("intake %s reopened for collection\n", id)
+		if uncertain > 0 {
+			fmt.Printf("intake %s reopened for collection; %d attachment upload(s) marked manual_required — re-attach them manually after the requester re-confirms\n", id, uncertain)
+		} else {
+			fmt.Printf("intake %s reopened for collection\n", id)
+		}
 		return nil
+	}
+
+	// A durable uncertain upload proves gh issue create was never
+	// dispatched, so the intake cannot have created any issue: --issue
+	// would bind a wrong one. The rejected action leaves the state
+	// unchanged; --reopen is the only valid repair here.
+	if uncertain > 0 {
+		return fmt.Errorf("intake %s has %d attachment upload(s) with unknown outcome; the issue was never dispatched, so --issue would bind a wrong issue — use --resolve-promotion %s --reopen instead (uncertain files will need manual re-attachment)", id, uncertain, id)
 	}
 
 	if issue == "" {
@@ -184,6 +208,22 @@ func issueRepoOf(issue string) (string, error) {
 		return "", fmt.Errorf("issue %q must be owner/repo#number", issue)
 	}
 	return m[1] + "/" + m[2], nil
+}
+
+// uncertainUploadCount counts attachment rows whose upload outcome is
+// durably unknown (upload_unknown, reclassified by crash recovery) or still
+// in flight (uploading, left behind by a local store error). Either state
+// proves the gh issue create call was never dispatched: the runner settles
+// every upload before create. Settled rows (uploaded, manual_required) and
+// untouched pending rows never prove it.
+func uncertainUploadCount(rows []store.Attachment) int {
+	n := 0
+	for _, a := range rows {
+		if a.UploadState == store.AttachmentUploadUnknown || a.UploadState == store.AttachmentUploading {
+			n++
+		}
+	}
+	return n
 }
 
 func mustJSON(v store.OutboundPayload) []byte {

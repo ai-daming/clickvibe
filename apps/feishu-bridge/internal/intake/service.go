@@ -429,8 +429,23 @@ func mustMarshal(v store.OutboundPayload) []byte {
 // id and its UpdatedAt so each distinct unknown transition notifies exactly
 // once and is never replayed after resolution. Safe to call from the app's
 // startup recovery too.
+//
+// The notice names the pipeline phase the failure is provably in. A durable
+// attachment upload_unknown (or an uploading row still in flight after a
+// local store error) proves gh issue create was never dispatched — the
+// runner settles every upload before create — so the notice reports the
+// attachment upload phase and offers only the --resolve-promotion <id>
+// --reopen repair, explaining that uncertain files need manual re-attach
+// after a fresh requester confirmation. Causes tagged with
+// issueCreatePhaseCause report the genuinely ambiguous issue-creation
+// notice without reading attachment rows. Any other cause (including the
+// nil cause of a startup crash recovery, whose durably reclassified rows
+// are authoritative) is classified from the scoped attachment rows — a
+// SQLite read only, never remote state; when the rows cannot be read the
+// ambiguous notice is the safe fallback.
 func EnqueuePromotionUnknown(ctx context.Context, db interface {
 	EnqueueOutbox(context.Context, store.Outbox) (bool, error)
+	Attachments(context.Context, string) ([]store.Attachment, error)
 }, route config.Route, in store.Intake, cause error) error {
 	threadMeta := in.ThreadID
 	if threadMeta == "" {
@@ -440,11 +455,14 @@ func EnqueuePromotionUnknown(ctx context.Context, db interface {
 	if route.Bot == in.Bot && route.ChatID == in.ChatID {
 		mentions = route.MergeApprovers
 	}
-	text := fmt.Sprintf("⚠️ 需求建单结果不明确（话题根消息 %s），可能已创建 Issue。", in.RootMessageID)
-	if cause != nil {
-		text += "\n原因：" + ghDiagnostic(cause.Error())
+	text := ambiguousCreateNoticeText(in, cause)
+	if phase, tagged := markedPromotionPhase(cause); tagged {
+		if phase == phaseAttachmentUpload {
+			text = attachmentPhaseNoticeText(in, cause)
+		}
+	} else if rows, err := db.Attachments(ctx, in.ID); err == nil && hasUncertainUpload(rows) {
+		text = attachmentPhaseNoticeText(in, cause)
 	}
-	text += "\n请管理员用 --resolve-promotion 核对处理，请勿人工重复建单。"
 	_, err := db.EnqueueOutbox(ctx, store.Outbox{
 		Key:           fmt.Sprintf("intake:promotion-unknown:%s:%d", in.ID, in.UpdatedAt.UnixMilli()),
 		Bot:           in.Bot,
@@ -462,4 +480,106 @@ func EnqueuePromotionUnknown(ctx context.Context, db interface {
 		return fmt.Errorf("intake: enqueue promotion-unknown: %w", err)
 	}
 	return nil
+}
+
+// promotionPhase identifies the promotion pipeline stage a recorded
+// unknown outcome is provably in, so EnqueuePromotionUnknown can skip the
+// attachment-state read when the caller already knows the stage.
+type promotionPhase int
+
+const (
+	// phaseAttachmentUpload: the failure happened before the gh issue
+	// create mutation was dispatched — an attachment upload was still in
+	// flight or ended uncertain. The issue provably does not exist.
+	phaseAttachmentUpload promotionPhase = iota + 1
+	// phaseIssueCreate: the gh issue create call was dispatched; the
+	// outcome is genuinely ambiguous. Uploads are contractually settled
+	// before create, so attachment rows are never fetched for this phase.
+	phaseIssueCreate
+)
+
+// phaseCause tags an unknown-promotion cause with its pipeline phase. It
+// forwards Error and Unwrap so wrapped diagnostics keep the underlying
+// detail.
+type phaseCause struct {
+	phase promotionPhase
+	cause error
+}
+
+func (e phaseCause) Error() string { return e.cause.Error() }
+func (e phaseCause) Unwrap() error { return e.cause }
+
+// attachmentPhaseCause marks a promotion failure recorded before the gh
+// issue create call was dispatched: an attachment upload was still in
+// flight or ended uncertain, so the issue provably does not exist. The
+// runner wraps pre-create causes with it; the admin notice then reports the
+// attachment upload phase without re-reading attachment rows.
+func attachmentPhaseCause(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return phaseCause{phase: phaseAttachmentUpload, cause: cause}
+}
+
+// issueCreatePhaseCause marks a cause recorded after the gh issue create
+// call was dispatched: the outcome is genuinely ambiguous and attachment
+// rows are contractually settled by then, so they are never fetched and can
+// never reclassify the failure into the attachment phase.
+func issueCreatePhaseCause(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return phaseCause{phase: phaseIssueCreate, cause: cause}
+}
+
+// markedPromotionPhase reports the phase a cause was tagged with, if any.
+func markedPromotionPhase(cause error) (promotionPhase, bool) {
+	var tagged phaseCause
+	if errors.As(cause, &tagged) {
+		return tagged.phase, true
+	}
+	return 0, false
+}
+
+// hasUncertainUpload reports whether any attachment row proves the
+// pre-create phase: durably upload_unknown (crash recovery), or still
+// uploading after a local store error. Settled rows (uploaded,
+// manual_required) and untouched pending rows never prove it.
+func hasUncertainUpload(rows []store.Attachment) bool {
+	for _, a := range rows {
+		if a.UploadState == store.AttachmentUploadUnknown || a.UploadState == store.AttachmentUploading {
+			return true
+		}
+	}
+	return false
+}
+
+// attachmentPhaseNoticeText renders the pre-create admin notice: the
+// attachment upload phase did not finish, so no issue was dispatched and
+// binding one would be wrong. The only valid repair is reopening the
+// intake; uncertain files must be re-attached manually once the requester
+// re-confirms. The cause is redacted and bounded; a nil cause (startup
+// crash recovery) falls back to an explanatory line.
+func attachmentPhaseNoticeText(in store.Intake, cause error) string {
+	text := fmt.Sprintf("⚠️ 需求建单在附件上传阶段中断（话题根消息 %s），Issue 尚未创建。", in.RootMessageID)
+	if cause != nil {
+		text += "\n原因：" + ghDiagnostic(cause.Error())
+	} else {
+		text += "\n原因：服务在附件上传完成前重启，上传结果未知。"
+	}
+	text += "\n请管理员先核对附件上传情况，确认后执行：--resolve-promotion " + in.ID + " --reopen"
+	text += "\n重开收集后，上传结果不明的附件需要人工补传；需求提出人重新明确确认后才会继续建单，请勿人工重复建单。"
+	return text
+}
+
+// ambiguousCreateNoticeText renders the issue-phase admin notice: the gh
+// create outcome is genuinely ambiguous, so the issue may exist. This is
+// the unchanged prompt behavior for issue-only scenarios.
+func ambiguousCreateNoticeText(in store.Intake, cause error) string {
+	text := fmt.Sprintf("⚠️ 需求建单结果不明确（话题根消息 %s），可能已创建 Issue。", in.RootMessageID)
+	if cause != nil {
+		text += "\n原因：" + ghDiagnostic(cause.Error())
+	}
+	text += "\n请管理员用 --resolve-promotion 核对处理，请勿人工重复建单。"
+	return text
 }
