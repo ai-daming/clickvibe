@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -30,6 +29,8 @@ import (
 )
 
 var version = "dev"
+
+const eventRetention = 10000
 
 func main() {
 	log.SetPrefix("clickvibe-daemon: ")
@@ -71,14 +72,14 @@ func run(args []string) error {
 		return printStatus(cfg)
 	}
 	if *resume == "" && *resolve == "" {
-		if err := cfg.ControlAPI.ValidateStartup(); err != nil {
+		if err := cfg.ValidateStartup(); err != nil {
 			return err
 		}
 		if err := cfg.ValidateSkills(); err != nil {
 			return err
 		}
 	}
-	db, err := store.Open(cfg.Database, cfg.ControlAPI.EventRetention)
+	db, err := store.Open(cfg.Database, eventRetention)
 	if err != nil {
 		return err
 	}
@@ -165,7 +166,7 @@ func serve(cfg config.Config, db *store.Store) error {
 	client := github.New(repos.Resolve)
 	scanner := &discovery.Scanner{Source: client, Store: db}
 	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment}
-	agent := &runner.CLI{ControlTokenEnv: cfg.ControlAPI.TokenEnv}
+	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv}
 	manager, err := worker.Listen(ctx, worker.Options{
 		Store: db, LogRoot: cfg.LogRoot,
 	})
@@ -178,7 +179,7 @@ func serve(cfg config.Config, db *store.Store) error {
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
 		TaskEnvironment: manager.TaskEnvironment,
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
-			return runner.NewSessionDriver(cfg.ControlAPI.TokenEnv), nil
+			return runner.NewSessionDriver(config.ControlTokenEnv), nil
 		},
 	}
 	poller := &hitl.Poller{
@@ -202,13 +203,9 @@ func serve(cfg config.Config, db *store.Store) error {
 	cancel()
 	stopCtx, stopTimeout := context.WithTimeout(context.Background(), 55*time.Second)
 	defer stopTimeout()
-	var stopErr error
-	if server != nil {
-		stopErr = server.Shutdown(stopCtx)
-	}
+	stopErr := server.Shutdown(stopCtx)
 	select {
 	case <-done:
-		stopErr = errors.Join(stopErr, db.CheckpointActive(stopCtx, time.Now()))
 	case <-stopCtx.Done():
 		stopErr = errors.Join(stopErr, errors.New("daemon workers did not stop before the shutdown deadline"))
 	}
@@ -216,16 +213,12 @@ func serve(cfg config.Config, db *store.Store) error {
 }
 
 func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime) (*http.Server, <-chan error, error) {
-	if !cfg.ControlAPI.Enabled {
-		return nil, nil, nil
-	}
-	addr := net.JoinHostPort(cfg.ControlAPI.Host, strconv.Itoa(cfg.ControlAPI.Port))
-	listener, err := net.Listen("tcp", addr)
+	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API: %w", err)
 	}
 	handler := api.New(api.Options{
-		Store: repos.Store, Token: cfg.ControlAPI.Token, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
+		Store: repos.Store, Token: cfg.ControlToken, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
 		Repos: repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {

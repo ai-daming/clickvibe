@@ -114,7 +114,7 @@ func TestClaimsRespectRepoFairnessAndWaitingTasks(t *testing.T) {
 	seedTasks(t, db, "test/large", Queued)
 	seedTasks(t, db, "test/small", Queued)
 	seedTasks(t, db, "test/dependent", WaitingDeps)
-	limits := []RepoLimit{{"test/large", 2}, {"test/small", 1}, {"test/dependent", 1}}
+	limits := []string{"test/large", "test/small", "test/dependent"}
 	for _, expected := range []string{"test/large#1", "test/small#1", "test/dependent#2"} {
 		task, ok, err := db.Claim(ctx, 3, limits)
 		if err != nil || !ok || task.IssueKey != expected || task.State != Running {
@@ -148,7 +148,7 @@ func TestConcurrentClaimsAndDiscoveryDeduplicate(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			task, ok, err := db.Claim(ctx, 3, []RepoLimit{{"test/one", 1}})
+			task, ok, err := db.Claim(ctx, 2, []string{"test/one"})
 			if err != nil {
 				t.Errorf("claim: %v", err)
 			}
@@ -158,11 +158,11 @@ func TestConcurrentClaimsAndDiscoveryDeduplicate(t *testing.T) {
 		}()
 	}
 	group.Wait()
-	if len(claims) != 1 {
-		t.Fatalf("number of concurrent claims = %d, want 1", len(claims))
+	if len(claims) != 2 {
+		t.Fatalf("number of concurrent claims = %d, want 2", len(claims))
 	}
-	if task := <-claims; task.IssueKey != "test/one#1" {
-		t.Fatalf("claimed %s before FIFO head", task.IssueKey)
+	if first, second := <-claims, <-claims; first.ID == second.ID || first.Repo != "test/one" || second.Repo != "test/one" {
+		t.Fatalf("one repo did not use both global slots: %+v, %+v", first, second)
 	}
 	tasks, _, err := db.Tasks(ctx, Filter{})
 	if err != nil || len(tasks) != 2 {

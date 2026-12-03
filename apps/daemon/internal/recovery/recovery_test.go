@@ -30,7 +30,7 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	task, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: "acme/test", Limit: 1}})
+	task, ok, err := db.Claim(ctx, 1, []string{"acme/test"})
 	if err != nil || !ok {
 		t.Fatalf("claim: %v, %t", err, ok)
 	}
@@ -112,7 +112,7 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	if finished != 1 {
 		t.Fatalf("published %d finish events for the interrupted run", finished)
 	}
-	if _, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: "acme/test", Limit: 1}}); err != nil || ok {
+	if _, ok, err := db.Claim(ctx, 1, []string{"acme/test"}); err != nil || ok {
 		t.Fatalf("reconcile unexpectedly reran without explicit action: %t %v", ok, err)
 	}
 }
@@ -140,7 +140,7 @@ func TestActorStartupRestoresWorkerEvidenceAndRespectsHumanPause(t *testing.T) {
 			}}, nil); err != nil {
 				t.Fatal(err)
 			}
-			limits := []store.RepoLimit{{Repo: repo, Limit: 1}}
+			limits := []string{repo}
 			task, ok, err := db.Claim(ctx, 1, limits)
 			if err != nil || !ok {
 				t.Fatalf("claim: %v, %t", err, ok)

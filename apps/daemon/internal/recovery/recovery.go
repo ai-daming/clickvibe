@@ -11,9 +11,6 @@ import (
 
 // Startup reconciles tasks whose executing process belonged to an earlier daemon instance.
 func Startup(ctx context.Context, db *store.Store) error {
-	if err := db.ClearActiveClock(ctx); err != nil {
-		return err
-	}
 	runs, err := db.LegacyRuns(ctx, "", true)
 	if err != nil {
 		return err

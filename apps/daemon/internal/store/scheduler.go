@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-type RepoLimit struct {
-	Repo  string
-	Limit int
+func IsActive(state string) bool {
+	return state == Running || state == Reviewing || state == Merging
 }
 
 const taskActive = "state IN ('running','reviewing','merging')"
@@ -28,8 +27,8 @@ func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 	return count, err
 }
 
-// Claim moves one task into an active state and charges both limits in the same transaction.
-func (s *Store) Claim(ctx context.Context, capacity int, limits []RepoLimit) (Task, bool, error) {
+// Claim admits one queued task from the enabled repos under the global capacity.
+func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) (Task, bool, error) {
 	var selected Task
 	err := s.Change(ctx, func(tx *Tx) error {
 		var total int
@@ -42,12 +41,12 @@ func (s *Store) Claim(ctx context.Context, capacity int, limits []RepoLimit) (Ta
 		var chosenRepo string
 		var chosenActive int
 		var chosenDispatched int64
-		for _, limit := range limits {
+		for _, repo := range enabledRepos {
 			var active int
 			var dispatched int64
 			err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM tasks WHERE repo=c.repo AND `+taskSlotHeld+`),
 				last_dispatched_at FROM discovery_cursors c WHERE c.repo=?
-				AND EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND state='queued')`, limit.Repo).
+				AND EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND state='queued')`, repo).
 				Scan(&active, &dispatched)
 			if errors.Is(ifMissing(err), ErrNotFound) {
 				continue
@@ -55,11 +54,8 @@ func (s *Store) Claim(ctx context.Context, capacity int, limits []RepoLimit) (Ta
 			if err != nil {
 				return err
 			}
-			if active >= limit.Limit {
-				continue
-			}
 			if chosenRepo == "" || active < chosenActive || (active == chosenActive && dispatched < chosenDispatched) {
-				chosenRepo, chosenActive, chosenDispatched = limit.Repo, active, dispatched
+				chosenRepo, chosenActive, chosenDispatched = repo, active, dispatched
 			}
 		}
 		if chosenRepo == "" {
@@ -74,9 +70,6 @@ func (s *Store) Claim(ctx context.Context, capacity int, limits []RepoLimit) (Ta
 		selected.State = Running
 		if selected.ResumeState != "" {
 			selected.State, selected.ResumeState = selected.ResumeState, ""
-		}
-		if selected.BudgetStartedAt.IsZero() {
-			selected.RenewBudget(time.Now().UTC())
 		}
 		if err := tx.SaveTask(&selected); err != nil {
 			return err

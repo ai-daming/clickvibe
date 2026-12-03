@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -60,9 +59,6 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			if task.ResumeState == "" {
 				task.ResumeState = store.Running
 			}
-			if task.BudgetExceeded != "" {
-				task.RenewBudget(time.Now())
-			}
 			task.ReplyText = text
 			if task.ResumeState == store.Running {
 				actorKind = "human_reply"
@@ -107,9 +103,6 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
-		if task.BudgetExceeded != "" {
-			task.RenewBudget(time.Now())
-		}
 	case "cancel":
 		switch task.State {
 		case store.NeedsInput:

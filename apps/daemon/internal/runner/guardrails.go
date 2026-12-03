@@ -4,27 +4,11 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
-
-func startTaskBudget(ctx context.Context, task store.Task, hours int) (context.Context, func()) {
-	if remaining, limited := taskBudgetRemaining(task, hours, time.Now()); limited {
-		return budget.Start(ctx, remaining)
-	}
-	return context.WithCancel(ctx)
-}
-
-func taskBudgetRemaining(task store.Task, hours int, now time.Time) (time.Duration, bool) {
-	if hours == 0 {
-		return 0, false
-	}
-	return time.Duration(hours)*time.Hour - task.ActiveTime(now), true
-}
 
 func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {
 	stage := task.State

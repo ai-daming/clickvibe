@@ -118,7 +118,7 @@ func TestSnapshotDecodesTasksAndStringCursor(t *testing.T) {
 			"depends_on": [],
 			"steering": ["make it blue"],
 			"review_rounds": 2,
-			"active_ms": 45000,
+
 			"revision": 7,
 			"created_at": "2025-01-02T03:04:05Z",
 			"updated_at": "2025-01-02T04:05:06Z",
@@ -162,7 +162,7 @@ func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
 	responses := map[string]string{
 		"/api/v1/tasks/t-1": `{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
 			"issue_number":1,"state":"needs_input","depends_on":[],"steering":[],
-			"review_rounds":0,"active_ms":10,"revision":3,
+			"review_rounds":0,"revision":3,
 			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z",
 			"runs": [], "run_tree": [],
 			"attention":{"id":9,"task_id":"t-1","kind":"needs_input","revision":2,
@@ -170,7 +170,7 @@ func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
 			"created_at":"2025-01-02T03:04:05Z"}}`,
 		"/api/v1/tasks/t-2": `{"id":"t-2","issue_key":"o/r#2","repo":"o/r","title":"y",
 			"issue_number":2,"state":"running","depends_on":[],"steering":[],
-			"review_rounds":0,"active_ms":20,"revision":4,
+			"review_rounds":0,"revision":4,
 			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z",
 			"runs": [], "run_tree": [], "attention": null}`,
 	}
@@ -366,7 +366,7 @@ func (cm *captureMutation) handler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprint(w, `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
 		"issue_number":1,"state":"running","depends_on":[],"steering":[],
-		"review_rounds":0,"active_ms":1,"revision":8,
+		"review_rounds":0,"revision":8,
 		"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`)
 }
 
@@ -518,7 +518,7 @@ func TestMutationCASConflictIsTyped409(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
 			"issue_number":1,"state":"running","depends_on":[],"steering":[],
-			"review_rounds":0,"active_ms":1,"revision":9,
+			"review_rounds":0,"revision":9,
 			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`)
 	}))
 	defer srv.Close()
@@ -569,7 +569,7 @@ func TestMutationIdempotencyReplayAndConflict(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
 			"issue_number":1,"state":"needs_input","depends_on":[],"steering":[],
-			"review_rounds":0,"active_ms":1,"revision":5,
+			"review_rounds":0,"revision":5,
 			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`)
 	}))
 	defer srv.Close()

@@ -113,11 +113,6 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 // version bump. Nothing is dropped, legacy data is preserved.
 const migrationV2 = `
 ALTER TABLE tasks ADD COLUMN lead_session_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE tasks ADD COLUMN active_since INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE tasks ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE tasks ADD COLUMN budget_started_at INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE tasks ADD COLUMN budget_base_ms INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE tasks ADD COLUMN budget_exceeded TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN setup_complete INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN worktree_cleaned INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE task_runs ADD COLUMN role TEXT NOT NULL DEFAULT '';

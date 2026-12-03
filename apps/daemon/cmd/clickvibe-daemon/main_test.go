@@ -22,7 +22,7 @@ import (
 
 const (
 	smokeProcessEnv = "CLICKVIBE_TEST_DAEMON_PROCESS"
-	smokeTokenEnv   = "CLICKVIBE_TEST_DAEMON_TOKEN"
+	smokeTokenEnv   = "CLICKVIBE_DAEMON_TOKEN"
 	smokeToken      = "clickvibe-fixture-token"
 	smokeRepo       = "fixture/daemon"
 	smokeEffect     = "push:0123456789012345678901234567890123456789"
@@ -75,7 +75,7 @@ func seedAndHold(t *testing.T, database, marker string) {
 	}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	task, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: smokeRepo, Limit: 1}})
+	task, ok, err := db.Claim(ctx, 1, []string{smokeRepo})
 	if err != nil || !ok {
 		t.Fatalf("seed claim: claimed=%t, err=%v", ok, err)
 	}
@@ -123,10 +123,7 @@ func newSmokeConfig(t *testing.T) smokeConfig {
 	}
 	data, err := json.Marshal(map[string]any{
 		"node_id": smokeNode, "state_dir": dir,
-		"skills_dir": skills, "max_concurrent_tasks": 1, "poll_interval_seconds": 1,
-		"control_api": map[string]any{
-			"enabled": true, "host": "127.0.0.1", "port": port, "token_env": smokeTokenEnv, "event_retention": 100,
-		},
+		"skills_dir": skills, "max_concurrent_tasks": 1, "listen": net.JoinHostPort("127.0.0.1", fmt.Sprint(port)),
 		"repos": []map[string]any{{"repo": smokeRepo, "enabled": false}},
 	})
 	if err != nil {
@@ -381,7 +378,7 @@ func TestDaemonCancelReconcileWaitsForPreviousProcess(t *testing.T) {
 	}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	task, found, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: smokeRepo, Limit: 1}})
+	task, found, err := db.Claim(ctx, 1, []string{smokeRepo})
 	if err != nil || !found {
 		t.Fatalf("claim fixture task: found=%t, err=%v", found, err)
 	}

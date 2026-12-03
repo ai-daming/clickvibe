@@ -29,7 +29,7 @@
   3. **进程身份核对**：记录子进程 `pid + start_time`（进程 marker），启动恢复时先校验真实存活。
   4. **外部副作用不明即进 `reconcile`**：推分支、提 PR、合并期间崩溃导致远端结果不明时，必须进 `reconcile` 等人工核对放行，绝不盲目重放。
   5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile` 和无运行中 Worker 的 `needs_input` 不占全局 `max_concurrent_tasks` 槽位。
-  6. **按 Repo 串行合并守卫**：合并前核对 PR HEAD SHA == `reviewed_sha` + 所需 CI 全绿 + 持有 `(repo, base_branch)` 合并锁。
+  6. **按 Repo 串行合并守卫与严格基线一致**：合并前核对 PR HEAD SHA == `reviewed_sha`、远端 `origin/<base_branch>` HEAD == `reviewed_base_sha`、所需 CI 全绿且无冲突，并持有 `(repo, base_branch)` 合并锁。
 
 ---
 
@@ -71,33 +71,17 @@ apps/daemon/
 {
   "node_id": "daming-ubuntu",
   "state_dir": "/var/lib/clickvibe",
-  "log_retention_days": 30,
   "skills_dir": "/opt/clickvibe/skills",
+  "listen": "127.0.0.1:7857",
   "max_concurrent_tasks": 3,
-  "poll_interval_seconds": 60,
-  "control_api": {
-    "enabled": true,
-    "host": "127.0.0.1",
-    "port": 7857,
-    "token_env": "CLICKVIBE_DAEMON_TOKEN",
-    "event_retention": 10000
-  },
   "defaults": {
     "gh_config_dir": "/etc/clickvibe/gh-default",
     "base_branch": "main",
     "merge_policy": "manual",
-    "max_concurrency_per_repo": 2,
     "max_workers_per_task": 3,
-    "max_review_rounds": 3,
-    "max_task_duration_hours": 24,
-    "worker_turn_timeout_minutes": 20,
     "worktree_setup_cmd": "",
-    "admission": {
-      "mode": "all_open",
-      "ignore_labels": ["clickvibe:ignore", "draft", "wontfix", "question"],
-      "ignore_title_prefixes": ["[WIP]", "[Draft]"],
-      "ignore_body_marker": "<!-- clickvibe:ignore -->"
-    },
+    "max_review_rounds": 3,
+    "required_label": "",
     "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
     "roles": {
@@ -114,13 +98,13 @@ apps/daemon/
     },
     {
       "repo": "ai-daming/side-project",
+      "base_branch": "dev",
       "merge_policy": "auto-if-green",
-      "max_concurrency_per_repo": 1
+      "required_label": "clickvibe:ready"
     },
     {
       "repo": "company-org/private-app",
-      "gh_config_dir": "/etc/clickvibe/gh-company",
-      "enabled": true
+      "gh_config_dir": "/etc/clickvibe/gh-company"
     }
   ]
 }
@@ -128,7 +112,9 @@ apps/daemon/
 
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
-升级已有节点时，重启前确认 `<state_dir>/daemon.sqlite` 指向现有任务数据库，并按新字段集更新 `daemon.json` 和 `repo_overrides` 中的配置。热覆写校验会拒绝已删除的字段。
+Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
+
+升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
 
 ### 3.2 五层硬隔离与公平调度
 
@@ -136,16 +122,24 @@ apps/daemon/
 - **② Git 工作区隔离**。本地缓存为 `<state_dir>/worktrees/<owner>__<repo>/repo.git`，每个任务使用独立 worktree `<state_dir>/worktrees/<owner>__<repo>/worktrees/issue-<num>` 和分支 `clickvibe/issue-<num>`。
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
-- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`admission`、`github_comment_feedback`、并发配额、时长预算、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。全局并发受 `max_concurrent_tasks` 限制，单 Repo 并发受 `max_concurrency_per_repo` 限制。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。
+- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
+- **公平调度**。`max_concurrent_tasks` 统一限制全局任务并发。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。
+
+### 3.3 分支策略与 `main / dev` 最佳实践
+
+- **引擎默认配置**：Daemon 的 `defaults.base_branch` 保持通用兜底值 `"main"`，**不硬编码双分支概念**，避免接入默认仅有 `main` 的仓库时开箱即报错；具体基线分支按 Repo 覆写（如 `dev`、`v2`、`main`）。
+- **推荐实践（`dev` 集成 + `main` 发布）**：在多任务并行开发且启用严格基线核对（见 §6.3–§6.4）的场景下，推荐将仓库的 **`dev` 设为 `base_branch` 并配合 `merge_policy: "auto-if-green"`**，而将 **`main` 保留为人工发布分支**：
+  - **缓解严格模式下的“审批雪崩”**：若直接以 `main` 为 `base_branch` 并使用 `manual` 审批，多个已审完的 PR 停在 `ready_to_merge` 等待人工确认期间，只要合入其中一个，其余 PR 就会因 `main` 推进而全部触发严格基线失效并返工。使用 `dev` + `auto-if-green` 时，PR 审完即刻拿锁合入 `dev`，将 Review 到 Merge 的窗口压缩到秒级。
+  - **保护 `main` 始终可发布**：AI 并行产出的多个 PR 先在 `dev` 完成持续集成与联调验证，人类不再逐个审批每个小 Issue，而是按阶段/里程碑将 `dev` 整体验收后合并到 `main`。
+- **何时无需额外拆 `dev`**：若仓库本身已有长期开发集成线（如 `v2`），或完全通过 Git Tag / Release 做发布隔离且允许 `main` 作为集成分支，则直接将 `base_branch` 指向该集成线即可，避免多维护一条长期分支与 hotfix 回流成本。
 
 ---
 
 ## 4. Issue 发现与 Opt-out 准入规则
 
 1. **游标扫描**：新接入 repo 初始化 `started_at = now, cursor = now`，仅扫描 `created_at >= started_at` 的新 Open Issue（不翻历史旧 Issue）；每次扫描回溯 10 分钟重叠窗口防漏，`INSERT OR IGNORE` 去重，自动过滤 PR。
-2. **默认 `all_open`（Opt-out）**：命中 `ignore_labels`、`ignore_title_prefixes` 或正文 `ignore_body_marker` 则跳过；否则自动入队。
-3. **特例 `label` 模式**：仅当某 repo 显式覆盖 `"mode": "label"` 与 `"required_label"` 时启用。
+2. **内置排除规则**。跳过带 `clickvibe:ignore`、`draft`、`wontfix` 或 `question` 标签的 Issue，标题以 `[WIP]` 或 `[Draft]` 开头的 Issue，以及正文含 `<!-- clickvibe:ignore -->` 的 Issue。
+3. **仓库准入标签**。`required_label` 为空时接管其余所有 Open Issue，填入标签后只接管带该标签的 Issue。
 4. **依赖门控**：解析正文 `Depends-on: #N`（及跨仓 `owner/repo#N`）与原生 Sub-Issues 依赖；上游未关闭时停在 `waiting_deps`（不占槽位），上游全部关闭后自动转为 `queued`。
 
 ---
@@ -164,15 +158,16 @@ stateDiagram-v2
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
   needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
-  running --> reviewing: Daemon 确认 PR 分支和正文
+  running --> reviewing: Done Gate 严格基线核对通过且确认 PR 分支和正文
   queued --> reviewing: 领单后恢复 WAIT 暂停的审查
-  reviewing --> running: CHANGES_REQUIRED 且还有返工轮次
-  reviewing --> needs_input: WAIT 或 CHANGES_REQUIRED 达到轮次上限
-  reviewing --> merging: APPROVE + CI 绿 + auto-if-green
-  reviewing --> ready_to_merge: APPROVE + manual (发 HITL / 释放槽位)
+  reviewing --> running: CHANGES_REQUIRED (有返工轮次) 或严格基线校验发现 base_branch 推进
+  reviewing --> needs_input: WAIT、CHANGES_REQUIRED 达轮次上限或连续基线漂移达上限
+  reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
+  reviewing --> ready_to_merge: APPROVE + 基线一致 + manual (发 HITL / 释放槽位)
 
   ready_to_merge --> merging: 收到 approve_merge (占 1 槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
+  merging --> running: 合并锁内发现 base_branch 推进 (打回 Lead 同步并重审)
   merging --> merged: 合并守卫通过并合并成功
   merged --> [*]
 
@@ -192,11 +187,11 @@ stateDiagram-v2
 | 表名 | 核心字段 | 用途 |
 |---|---|---|
 | `discovery_cursors` | `repo (PK)`, `started_at`, `cursor`, `enabled`, `last_dispatched_at` | 各 Repo 发现游标与 Round-Robin 时间戳 |
-| `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `pr_body`, `lead_session_id`, `reviewed_sha`, `review_rounds`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态及待同步的交付描述 |
+| `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `pr_body`, `lead_session_id`, `reviewed_sha`, `reviewed_base_sha`, `review_rounds`, `base_drift_rounds`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态、待同步的交付描述及严格基线校验快照 |
 | `task_runs` | `id (PK)`, `task_id`, `parent_run_id (NULLABLE)`, `role (lead/worker/reviewer/merge)`, `label`, `prompt_path`, `target_files_json`, `backend`, `model`, `session_id`, `attempt`, `pid`, `process_start_time`, `status`, `changed_files_json`, `tokens_in`, `tokens_out`, `duration_ms`, `result_summary`, `log_path`, `started_at`, `finished_at` | **Run Tree 主表**：记录所有 Lead / Worker / Reviewer 的父子分工、进程 marker、日志路径与用量 |
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |
 | `repo_overrides` | `repo (PK)`, `config_json`, `etag`, `updated_at` | API 热更新的 Repo 级配置覆写 |
-| `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流（按 `event_retention` 裁剪） |
+| `api_events` | `id (AUTOINCREMENT PK)`, `type`, `task_id`, `run_id`, `payload_json`, `created_at` | 持久化 SSE 事件流，保留最近 10,000 条 |
 | `idempotency_keys` | `key (PK)`, `method`, `route`, `payload_hash`, `status`, `response_code`, `response_body`, `created_at` | 写操作幂等与防崩溃盲重放 |
 
 ---
@@ -217,25 +212,27 @@ stateDiagram-v2
 
 [Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
 
-### 6.3 PR 交付与独立 Review
+### 6.3 PR 交付、严格基线核对与独立 Review
 
-- Lead 在 `done` 结论中提供 `pr_body` Markdown，省略时使用 `summary`。Daemon 持久化内容，拼接 `Closes #<issue>` 创建 PR，返工时同步到原 PR 并回读确认。远端更新结果不明时进入 `reconcile`，恢复时先核对远端正文。
-- Reviewer 收到冻结的 PR 标题、正文、基线和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
-- `APPROVE` 锁定审查通过的提交并进入审批或合并。`CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
+- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
+- Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
+- **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
+  - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
+  - 若已推进（严格模式）：不进入审批或合并，直接打回 `running` 并向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 同步最新基线后重走独立 Review。
+- `CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
+- **基线返工独立计数与防活锁**：因外部 `base_branch` 推进触发的基线同步返工**不消耗 `max_review_rounds`**，改由 `base_drift_rounds` 单独记录连续漂移次数（每次成功进入最新基线合并或人工介入后清零）；达到连续上限（默认 `3` 次）仍持续漂移时转入 `needs_input` 等待人工协调，防止高并发下无限重审活锁。
 
 ### 6.4 Steering、返工闭环与合并守卫
 - **Steering**：`POST /api/v1/tasks/{id}/steer` 落入 Lead Mailbox。空闲时启动轮次，运行中尝试实时投递；后端无法实时接收时保留到下一轮。
 - **`ready_to_merge` 人工返工**：在 `manual` 模式下等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
-- **合并守卫**：获取 `(repo, base_branch)` 串行锁 → 核对 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；命令超时或中断进入 `reconcile`。
+- **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断进入 `reconcile`。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
-- **任务活跃时长**由 `max_task_duration_hours` 限制，默认 `24` 小时，设为 `0` 时不限。执行、审查、合并和仍有运行中 Worker 的人工等待计时。无运行中 Worker 的人工等待、待审批、待核对及排队期间暂停计时。
-  - 达到上限时，Daemon 停止在途执行、释放槽位并转 `needs_input`，附上进度和日志路径。执行阶段的 Lead 改动保存在本地任务分支，进程和 checkout 回收。人工回复续期后，从该分支重建 checkout。有待核实的远端操作时，先进入 `reconcile`。若后台 Worker 在 Lead 等待期间耗尽预算，Daemon 停止执行并保留原 Attention 和工作区，回复原问题即可续期。
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
-  - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词按 `log_retention_days`（默认 `30` 天）过期。
+  - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。
 
 ---
 
@@ -263,7 +260,7 @@ stateDiagram-v2
 
 ### 8.1 统一 HITL 接口与内置双通路
 - **4 类触发事件**：`needs_input`、`ready_to_merge`、`reconcile_required`、`completed`（可选静默）。
-- **内置通路 ① `control_api`（默认常开）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
+- **内置通路 ① `control_api`（始终启用）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `needs_input` 态：任意非空回复作为答复并继续；
   - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；

@@ -11,8 +11,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func Dispatch(ctx context.Context, db *store.Store, workers int,
-	limitsFor func(context.Context) ([]store.RepoLimit, error),
+func Dispatch(ctx context.Context, db *store.Store, capacity int,
+	enabledRepos func(context.Context) ([]string, error),
 	execute func(context.Context, store.Task) error,
 ) {
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -22,21 +22,14 @@ func Dispatch(ctx context.Context, db *store.Store, workers int,
 	finished := make(chan struct{}, 1)
 	var sessionsMu sync.Mutex
 	sessions := make(map[string]bool)
-	lastCheckpoint := time.Now()
 	for ctx.Err() == nil {
-		if now := time.Now(); now.Sub(lastCheckpoint) >= 10*time.Second {
-			lastCheckpoint = now
-			if err := db.CheckpointActive(ctx, now); err != nil && ctx.Err() == nil {
-				log.Printf("checkpoint active tasks: %v", err)
-			}
-		}
-		limits, err := limitsFor(ctx)
+		repos, err := enabledRepos(ctx)
 		if err == nil {
 			for ctx.Err() == nil {
 				var task store.Task
 				var claimed bool
 				sessionsMu.Lock()
-				task, claimed, err = db.Claim(ctx, workers, limits)
+				task, claimed, err = db.Claim(ctx, capacity, repos)
 				if err != nil || !claimed {
 					sessionsMu.Unlock()
 					break

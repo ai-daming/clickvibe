@@ -89,15 +89,7 @@ func newScanner(src *fakeSource, st *fakeStore, now time.Time) *Scanner {
 }
 
 func testRepo() config.Repo {
-	return config.Repo{
-		Repo: "ai-daming/clickvibe",
-		Admission: config.Admission{
-			Mode:                "all_open",
-			IgnoreLabels:        []string{"clickvibe:ignore", "draft"},
-			IgnoreTitlePrefixes: []string{"[WIP]"},
-			IgnoreBodyMarker:    "<!-- clickvibe:ignore -->",
-		},
-	}
+	return config.Repo{Repo: "ai-daming/clickvibe"}
 }
 
 // ---- tests ----
@@ -305,7 +297,7 @@ func TestWaitingTaskPromotedWhenCrossRepoDependencyCloses(t *testing.T) {
 	if err := scanner.Scan(ctx, repo); err != nil {
 		t.Fatalf("scan while blocked: %v", err)
 	}
-	limits := []store.RepoLimit{{Repo: repo.Repo, Limit: 1}}
+	limits := []string{repo.Repo}
 	if _, ok, err := db.Claim(ctx, 1, limits); ok || err != nil {
 		t.Fatalf("blocked task was claimable: ok=%v err=%v", ok, err)
 	}
@@ -351,27 +343,28 @@ func TestWaitingTaskStaysWhenDepUnknown(t *testing.T) {
 	}
 }
 
-func TestExplicitEmptyIgnoreBodyMarkerAllowsIssue(t *testing.T) {
-	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+func TestRequiredLabelStillHonorsBuiltInOptOut(t *testing.T) {
 	repo := testRepo()
-	repo.Admission.IgnoreBodyMarker = ""
-	src := &fakeSource{listed: []Issue{{
-		Repo: repo.Repo, Number: 1, State: "open", CreatedAt: now,
-		Body: "<!-- clickvibe:ignore -->",
-	}}}
-	st := &fakeStore{}
-	if err := newScanner(src, st, now).Scan(context.Background(), repo); err != nil {
-		t.Fatal(err)
-	}
-	if len(st.lastTasks) != 1 || len(st.lastDefer) != 0 {
-		t.Fatalf("empty marker was not honored: tasks=%+v deferred=%v", st.lastTasks, st.lastDefer)
+	repo.RequiredLabel = "ready"
+	for _, issue := range []Issue{
+		{Labels: []string{"ready", "ClickVibe:Ignore"}},
+		{Labels: []string{"ready", "Draft"}},
+		{Labels: []string{"ready", "wontfix"}},
+		{Labels: []string{"ready", "question"}},
+		{Labels: []string{"ready"}, Title: "[WIP] working"},
+		{Labels: []string{"ready"}, Title: "[Draft] first pass"},
+		{Labels: []string{"ready"}, Body: "Notes\n\n<!-- clickvibe:ignore -->"},
+	} {
+		if admits(repo, issue) {
+			t.Errorf("built-in opt-out was ignored: %+v", issue)
+		}
 	}
 }
 
-func TestLabelModeRequiresLabel(t *testing.T) {
+func TestRequiredLabelFiltersOpenIssues(t *testing.T) {
 	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
 	repo := testRepo()
-	repo.Admission = config.Admission{Mode: "label", RequiredLabel: "clickvibe:go"}
+	repo.RequiredLabel = "clickvibe:go"
 	src := &fakeSource{listed: []Issue{
 		{Repo: "ai-daming/clickvibe", Number: 1, Title: "no label", State: "open", CreatedAt: now.Add(time.Second)},
 		{Repo: "ai-daming/clickvibe", Number: 2, Title: "has label", Labels: []string{"ClickVibe:Go"}, State: "open", CreatedAt: now.Add(time.Second)},

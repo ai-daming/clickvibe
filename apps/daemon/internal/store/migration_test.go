@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -164,6 +166,50 @@ func TestMigrateFreshV0(t *testing.T) {
 	ctx := context.Background()
 	if _, err := s.Runs(ctx, "none", false); err != nil {
 		t.Fatalf("runs query: %v", err)
+	}
+	for _, column := range []string{"active_since", "active_ms", "budget_started_at", "budget_base_ms", "budget_exceeded"} {
+		var count int
+		err := s.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?", column).Scan(&count)
+		if err != nil || count != 0 {
+			t.Errorf("fresh schema column %s: count=%d (%v)", column, count, err)
+		}
+	}
+}
+
+func TestOpenV4WithRetiredTaskClockColumns(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v4.sqlite")
+	old, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTasks(t, old, "example/repo", Queued)
+	if _, err := old.db.Exec(`
+		ALTER TABLE tasks ADD COLUMN active_since INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE tasks ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE tasks ADD COLUMN budget_started_at INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE tasks ADD COLUMN budget_base_ms INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE tasks ADD COLUMN budget_exceeded TEXT NOT NULL DEFAULT '';
+		UPDATE tasks SET active_since=1, active_ms=86400000, budget_started_at=1,
+			budget_base_ms=42, budget_exceeded='previous budget exhausted';
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, ok, err := db.Claim(ctx, 1, []string{"example/repo"})
+	if err != nil || !ok || task.State != Running {
+		t.Fatalf("legacy clock prevented normal claim: %+v (%v)", task, err)
+	}
+	wire, err := json.Marshal(task)
+	if err != nil || strings.Contains(string(wire), "active_ms") || strings.Contains(string(wire), "budget_exceeded") {
+		t.Fatalf("legacy clock leaked into API task: %s (%v)", wire, err)
 	}
 }
 

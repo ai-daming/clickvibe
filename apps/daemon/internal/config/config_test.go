@@ -3,12 +3,10 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func baseConfigJSON() string {
@@ -17,20 +15,12 @@ func baseConfigJSON() string {
   "state_dir": "/tmp/clickvibe-state",
   "skills_dir": "/opt/clickvibe/skills",
   "max_concurrent_tasks": 4,
-  "poll_interval_seconds": 30,
-  "control_api": {
-    "enabled": true,
-    "host": "127.0.0.1",
-    "port": 7857,
-    "token_env": "CLICKVIBE_TEST_TOKEN",
-    "event_retention": 500
-  },
+  "listen": "127.0.0.1:17857",
   "defaults": {
     "gh_config_dir": "/etc/clickvibe/gh-default",
     "base_branch": "main",
     "merge_policy": "manual",
-    "max_concurrency_per_repo": 2,
-    "max_task_duration_hours": 18,
+    "required_label": "ready",
     "github_comment_feedback": true,
     "max_review_rounds": 3,
     "roles": {
@@ -41,7 +31,7 @@ func baseConfigJSON() string {
   },
   "repos": [
     { "repo": "ai-daming/clickvibe", "base_branch": "v2" },
-	  { "repo": "ai-daming/side-project", "merge_policy": "auto-if-green", "max_concurrency_per_repo": 1, "max_task_duration_hours": 0, "github_comment_feedback": false },
+	  { "repo": "ai-daming/side-project", "merge_policy": "auto-if-green", "max_workers_per_task": 1, "required_label": "", "github_comment_feedback": false },
     { "repo": "company-org/private-app", "gh_config_dir": "/etc/clickvibe/gh-company", "enabled": true }
   ]
 }`
@@ -52,17 +42,13 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.NodeID != "test-node" || cfg.MaxConcurrentTasks != 4 || cfg.PollIntervalSeconds != 30 {
+	if cfg.NodeID != "test-node" || cfg.MaxConcurrentTasks != 4 || cfg.Listen != "127.0.0.1:17857" {
 		t.Fatalf("top-level fields wrong: %+v", cfg)
 	}
 	if cfg.StateDir != "/tmp/clickvibe-state" || cfg.Database != filepath.Join(cfg.StateDir, "daemon.sqlite") ||
 		cfg.WorkRoot != filepath.Join(cfg.StateDir, "worktrees") || cfg.LogRoot != filepath.Join(cfg.StateDir, "logs") {
 		t.Fatalf("state paths were not derived from state_dir: %+v", cfg)
 	}
-	if !cfg.ControlAPI.Enabled || cfg.ControlAPI.Port != 7857 || cfg.ControlAPI.EventRetention != 500 {
-		t.Fatalf("control api wrong: %+v", cfg.ControlAPI)
-	}
-
 	r, ok := cfg.FindRepo("ai-daming/clickvibe")
 	if !ok {
 		t.Fatal("expected to find clickvibe repo")
@@ -74,14 +60,14 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 	if r.GHConfigDir != "/etc/clickvibe/gh-default" {
 		t.Errorf("gh_config_dir default not inherited: %q", r.GHConfigDir)
 	}
-	if r.MergePolicy != "manual" || r.MaxConcurrencyPerRepo != 2 || r.MaxReviewRounds != 3 {
+	if r.MergePolicy != "manual" || r.RequiredLabel != "ready" || r.MaxReviewRounds != 3 {
 		t.Errorf("defaults not inherited: %+v", r)
 	}
 	if !r.Enabled {
 		t.Error("default enabled should be true")
 	}
-	if !r.GitHubCommentFeedback || r.MaxTaskDurationHours != 18 {
-		t.Errorf("feedback and time overrides not inherited: %+v", r)
+	if !r.GitHubCommentFeedback {
+		t.Errorf("feedback override not inherited: %+v", r)
 	}
 	if len(r.AuthorizedResponders) != 0 {
 		t.Errorf("authorized_responders should default to empty: %v", r.AuthorizedResponders)
@@ -89,20 +75,13 @@ func TestParseDefaultsAndOverrides(t *testing.T) {
 	if r.Roles.Worker.Backend != "pi" || r.Roles.Lead.Model != "lead-fixture" {
 		t.Errorf("role defaults not inherited: %+v", r.Roles)
 	}
-	if r.Admission.Mode != "all_open" {
-		t.Errorf("admission mode default: %q", r.Admission.Mode)
-	}
-	if len(r.Admission.IgnoreLabels) == 0 {
-		t.Error("admission ignore_labels default not applied")
-	}
-
 	// per-repo override of ints and policy
 	r2, _ := cfg.FindRepo("ai-daming/side-project")
-	if r2.MergePolicy != "auto-if-green" || r2.MaxConcurrencyPerRepo != 1 {
+	if r2.MergePolicy != "auto-if-green" || r2.MaxWorkersPerTask != 1 {
 		t.Errorf("side-project overrides not applied: %+v", r2)
 	}
-	if r2.MaxTaskDurationHours != 0 || r2.GitHubCommentFeedback {
-		t.Errorf("explicit zero and false overrides lost: %+v", r2)
+	if r2.RequiredLabel != "" || r2.GitHubCommentFeedback {
+		t.Errorf("explicit empty and false overrides lost: %+v", r2)
 	}
 	if r2.MaxReviewRounds != 3 {
 		t.Errorf("max_review_rounds should inherit default: %d", r2.MaxReviewRounds)
@@ -142,13 +121,13 @@ func TestDuplicateRepoCaseInsensitiveRejected(t *testing.T) {
 }
 
 func TestTokenFromEnvNeverSerialized(t *testing.T) {
-	t.Setenv("CLICKVIBE_TEST_TOKEN", "super-secret-value")
+	t.Setenv(ControlTokenEnv, "super-secret-value")
 	cfg, err := Parse([]byte(baseConfigJSON()))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.ControlAPI.Token != "super-secret-value" {
-		t.Fatalf("token not resolved from env: %q", cfg.ControlAPI.Token)
+	if cfg.ControlToken != "super-secret-value" {
+		t.Fatalf("token not resolved from env: %q", cfg.ControlToken)
 	}
 	out, err := json.Marshal(cfg)
 	if err != nil {
@@ -174,24 +153,32 @@ func TestControlDefaultsAndStartupToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("offline config load: %v", err)
 	}
-	api := cfg.ControlAPI
-	if !api.Enabled || api.Host != "127.0.0.1" || api.Port != 7857 || api.TokenEnv != "CLICKVIBE_DAEMON_TOKEN" {
-		t.Fatalf("unexpected control defaults: %+v", api)
+	if cfg.Listen != DefaultListen {
+		t.Fatalf("unexpected listen address: %q", cfg.Listen)
 	}
-	if err := api.ValidateStartup(); err == nil || !strings.Contains(err.Error(), api.TokenEnv) {
+	if err := cfg.ValidateStartup(); err == nil || !strings.Contains(err.Error(), ControlTokenEnv) {
 		t.Fatalf("expected an actionable missing-token error, got %v", err)
 	}
-	t.Setenv(api.TokenEnv, "temporary-token")
+	t.Setenv(ControlTokenEnv, "temporary-token")
 	cfg, err = Parse([]byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.ControlAPI.ValidateStartup(); err != nil {
+	if err := cfg.ValidateStartup(); err != nil {
 		t.Fatalf("startup validation: %v", err)
 	}
-	api.Enabled = false
-	if err := api.ValidateStartup(); err != nil {
-		t.Fatalf("disabled controller should not need credentials: %v", err)
+}
+
+func TestListenAddress(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:0", "127.0.0.1:65536", "localhost", "localhost:api", "::1:7857"} {
+		doc := fmt.Sprintf(`{"node_id":"n","state_dir":"/state","skills_dir":"/s","listen":%q}`, address)
+		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "listen") {
+			t.Errorf("invalid listen address %q: %v", address, err)
+		}
+	}
+	const ipv6 = `{"node_id":"n","state_dir":"/state","skills_dir":"/s","listen":"[::1]:7857"}`
+	if cfg, err := Parse([]byte(ipv6)); err != nil || cfg.Listen != "[::1]:7857" {
+		t.Fatalf("IPv6 listen: %q, %v", cfg.Listen, err)
 	}
 }
 
@@ -207,16 +194,6 @@ func TestMalformedRepositoryRejected(t *testing.T) {
 }
 
 func TestZeroVsUnsetInts(t *testing.T) {
-	// Explicit 0 in defaults (invalid for max_concurrency) must surface as an
-	// error rather than silently falling back, distinguishing zero from unset.
-	doc := `{
-      "node_id":"n","state_dir":"/state","skills_dir":"/s",
-      "defaults":{"max_concurrency_per_repo":0},
-      "repos":[{"repo":"a/b"}]
-    }`
-	if _, err := Parse([]byte(doc)); err == nil {
-		t.Fatal("explicit zero max_concurrency_per_repo must be rejected")
-	}
 	for _, capacity := range []int{0, -1} {
 		doc := fmt.Sprintf(`{"node_id":"n","state_dir":"/state","skills_dir":"/s","max_concurrent_tasks":%d}`, capacity)
 		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "max_concurrent_tasks") {
@@ -254,8 +231,8 @@ func TestDefaultsCompletelyAbsent(t *testing.T) {
 	if r.BaseBranch != "main" || r.MergePolicy != "manual" || !r.Enabled {
 		t.Errorf("built-in defaults missing: %+v", r)
 	}
-	if cfg.MaxConcurrentTasks != 3 || r.MaxTaskDurationHours != 24 || r.GitHubCommentFeedback {
-		t.Errorf("unexpected concurrency, time or feedback defaults: %+v %+v", cfg, r)
+	if cfg.MaxConcurrentTasks != 3 || r.GitHubCommentFeedback {
+		t.Errorf("unexpected concurrency or feedback defaults: %+v %+v", cfg, r)
 	}
 	if r.Roles.Worker.Backend != BackendPi {
 		t.Errorf("built-in worker backend: %q", r.Roles.Worker.Backend)
@@ -265,27 +242,16 @@ func TestDefaultsCompletelyAbsent(t *testing.T) {
 	}
 }
 
-func TestTaskDurationHoursBounds(t *testing.T) {
-	const maxHours = int(math.MaxInt64 / int64(time.Hour))
-	base := resolveDefaults(nil)
-	base.Repo = "a/b"
-	for _, tc := range []struct {
-		hours int
-		valid bool
-	}{{0, true}, {maxHours, true}, {-1, false}, {maxHours + 1, false}} {
-		overlay := fmt.Sprintf(`{"max_task_duration_hours":%d}`, tc.hours)
-		doc := fmt.Sprintf(`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":%s,"repos":[{"repo":"a/b"}]}`, overlay)
-		cfg, parseErr := Parse([]byte(doc))
-		repo, overrideErr := base.WithOverride([]byte(overlay))
-		if tc.valid {
-			got, ok := cfg.FindRepo("a/b")
-			if parseErr != nil || overrideErr != nil || !ok || got.MaxTaskDurationHours != tc.hours || repo.MaxTaskDurationHours != tc.hours {
-				t.Errorf("did not retain %d hours: config error %v, override error %v", tc.hours, parseErr, overrideErr)
-			}
-		} else if parseErr == nil || overrideErr == nil ||
-			!strings.Contains(parseErr.Error(), "max_task_duration_hours") ||
-			!strings.Contains(overrideErr.Error(), "max_task_duration_hours") {
-			t.Errorf("invalid duration %d hours: config error %v, override error %v", tc.hours, parseErr, overrideErr)
+func TestRetiredConfigFieldsAreRejected(t *testing.T) {
+	const root = `{"node_id":"n","state_dir":"/state","skills_dir":"/s",`
+	for _, field := range []string{
+		`"control_api":{"enabled":false}`, `"log_retention_days":30`, `"poll_interval_seconds":60`,
+		`"event_retention":10000`, `"defaults":{"admission":{"mode":"label","required_label":"ready"}}`,
+		`"repos":[{"repo":"a/b","max_concurrency_per_repo":1}]`,
+		`"repos":[{"repo":"a/b","max_task_duration_hours":8}]`,
+	} {
+		if _, err := Parse([]byte(root + field + "}")); err == nil {
+			t.Errorf("accepted retired config field %s", field)
 		}
 	}
 }
@@ -303,7 +269,7 @@ func TestInvalidBackendRejected(t *testing.T) {
 func TestWithOverrideSparseOverlay(t *testing.T) {
 	doc := `{
       "node_id":"n","state_dir":"/state","skills_dir":"/s",
-      "defaults":{"gh_config_dir":"/etc/clickvibe/gh-default","merge_policy":"manual","max_concurrency_per_repo":2,"max_review_rounds":3,"github_comment_feedback":true},
+      "defaults":{"gh_config_dir":"/etc/clickvibe/gh-default","merge_policy":"manual","required_label":"ready","max_review_rounds":3,"github_comment_feedback":true},
       "repos":[{"repo":"a/b","gh_config_dir":"/etc/clickvibe/gh-company","base_branch":"main"}]
     }`
 	cfg, err := Parse([]byte(doc))
@@ -312,12 +278,12 @@ func TestWithOverrideSparseOverlay(t *testing.T) {
 	}
 	r, _ := cfg.FindRepo("a/b")
 
-	overlay := []byte(`{"merge_policy":"auto-if-green","max_concurrency_per_repo":1}`)
+	overlay := []byte(`{"merge_policy":"auto-if-green","max_workers_per_task":1}`)
 	updated, err := r.WithOverride(overlay)
 	if err != nil {
 		t.Fatalf("WithOverride: %v", err)
 	}
-	if updated.MergePolicy != "auto-if-green" || updated.MaxConcurrencyPerRepo != 1 {
+	if updated.MergePolicy != "auto-if-green" || updated.MaxWorkersPerTask != 1 {
 		t.Errorf("overlay not applied: %+v", updated)
 	}
 	// credential preserved
@@ -333,7 +299,7 @@ func TestWithOverrideSparseOverlay(t *testing.T) {
 		t.Errorf("repo identity changed: %q", updated.Repo)
 	}
 	// original untouched
-	if r.MergePolicy != "manual" || r.MaxConcurrencyPerRepo != 2 {
+	if r.MergePolicy != "manual" || r.RequiredLabel != "ready" {
 		t.Error("WithOverride mutated receiver")
 	}
 
@@ -352,35 +318,19 @@ func TestWithOverrideSparseOverlay(t *testing.T) {
 	for _, payload := range []string{
 		`{"repo":"other/repo"}`, `{"gh_config_dir":"/other"}`, `{"base_branch":"elsewhere"}`,
 		`{"authorized_responders":["nobody"]}`, `{"max_review_rounds":6}`, `null`, `[]`,
-		`{"roles":{"worker":{"backend":"unknown"}}}`, `{"admission":{"mode":"label"}}`, `{"merge_policy":"unknown"}`,
+		`{"roles":{"worker":{"backend":"unknown"}}}`, `{"admission":{"mode":"label"}}`, `{"max_task_duration_hours":1}`, `{"max_concurrency_per_repo":1}`, `{"merge_policy":"unknown"}`,
 	} {
 		if _, err := r.WithOverride([]byte(payload)); err == nil {
 			t.Errorf("unexpectedly accepted %s", payload)
 		}
 	}
 
-	disabled, err := r.WithOverride([]byte(`{"enabled":false,"github_comment_feedback":false,"max_task_duration_hours":0,"admission":{"mode":"label","required_label":"ready","ignore_labels":[],"ignore_title_prefixes":[],"ignore_body_marker":""}}`))
+	disabled, err := r.WithOverride([]byte(`{"enabled":false,"github_comment_feedback":false,"required_label":""}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if disabled.Enabled || disabled.GitHubCommentFeedback || disabled.MaxTaskDurationHours != 0 ||
-		len(disabled.Admission.IgnoreLabels) != 0 || len(disabled.Admission.IgnoreTitlePrefixes) != 0 ||
-		disabled.Admission.IgnoreBodyMarker != "" || disabled.Admission.Mode != "label" {
-		t.Fatalf("lost explicit false or admission settings: %+v", disabled)
-	}
-	payload, err := json.Marshal(struct {
-		Admission Admission `json:"admission"`
-	}{disabled.Admission})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloaded, err := r.WithOverride(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reloaded.Admission.IgnoreLabels) != 0 || len(reloaded.Admission.IgnoreTitlePrefixes) != 0 ||
-		reloaded.Admission.IgnoreBodyMarker != "" {
-		t.Fatalf("explicit opt-outs were restored on reload: %+v", reloaded.Admission)
+	if disabled.Enabled || disabled.GitHubCommentFeedback || disabled.RequiredLabel != "" {
+		t.Fatalf("lost explicit false or empty label: %+v", disabled)
 	}
 }
 

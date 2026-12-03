@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -61,25 +60,7 @@ func (e *Engine) Run(ctx context.Context, task store.Task) error {
 		if err != nil {
 			return e.fail(ctx, task, err)
 		}
-		activeCtx, stop := startTaskBudget(ctx, task, repo.MaxTaskDurationHours)
-		err = e.runPhase(activeCtx, &task, repo)
-		limit := budget.Exceeded(activeCtx)
-		if errors.Is(err, budget.ErrTaskDuration) {
-			limit = budget.ErrTaskDuration
-		}
-		stop()
-		if limit != nil && ctx.Err() == nil {
-			cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			cleanupErr := e.discardExpiredActorWorktrees(cleanupCtx, task.ID, repo)
-			cancel()
-			if err != nil && err != context.Canceled && err != context.DeadlineExceeded && err != limit {
-				limit = errors.Join(limit, err)
-			}
-			if cleanupErr != nil {
-				limit = errors.Join(limit, cleanupErr)
-			}
-			return budget.Pause(ctx, e.Store, task, limit)
-		}
+		err = e.runPhase(ctx, &task, repo)
 		if err != nil {
 			return e.fail(ctx, task, err)
 		}

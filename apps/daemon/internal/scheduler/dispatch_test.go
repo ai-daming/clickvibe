@@ -94,11 +94,11 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 			}
 		}
 	}
-	limits := []store.RepoLimit{{Repo: repo, Limit: 1}}
+	limits := []string{repo}
 	dispatched := make(chan struct{})
 	go func() {
 		defer close(dispatched)
-		Dispatch(ctx, db, 1, func(context.Context) ([]store.RepoLimit, error) { return limits, nil }, execute)
+		Dispatch(ctx, db, 1, func(context.Context) ([]string, error) { return limits, nil }, execute)
 	}()
 	defer func() {
 		cancel()

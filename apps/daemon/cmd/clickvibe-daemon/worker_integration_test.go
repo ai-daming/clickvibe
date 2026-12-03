@@ -395,8 +395,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	defer db.Close()
 	repo := config.Repo{Repo: fixtureRepo, BaseBranch: "main", MergePolicy: "manual", MaxWorkersPerTask: 2,
-		MaxReviewRounds: 3, MaxTaskDurationHours: 24,
-		Roles: config.Roles{Lead: config.Role{Backend: "codex", Model: "fixture-lead"},
+		MaxReviewRounds: 3, Roles: config.Roles{Lead: config.Role{Backend: "codex", Model: "fixture-lead"},
 			Worker: config.Role{Backend: "pi", Model: "fixture-worker"}, Reviewer: config.Role{Backend: "codex", Model: "fixture-reviewer"}}}
 	resolve := func(context.Context, string) (config.Repo, error) { return repo, nil }
 	worktrees := &runner.Worktrees{Root: filepath.Join(root, "work"), Env: func(config.Repo) []string {
@@ -423,7 +422,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	dispatch := func() store.Task {
 		t.Helper()
-		task, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: fixtureRepo, Limit: 1}})
+		task, ok, err := db.Claim(ctx, 1, []string{fixtureRepo})
 		if err != nil || !ok {
 			t.Fatalf("claim: %v %t", err, ok)
 		}

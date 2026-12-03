@@ -17,6 +17,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+const logRetention = 30 * 24 * time.Hour
+
 type Maintenance struct {
 	Repos     Repos
 	Worktrees *runner.Worktrees
@@ -100,7 +102,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 
 func (m Maintenance) expireLogs(ctx context.Context, now time.Time) error {
 	cfg := m.Repos.Config
-	expired := now.Add(-time.Duration(cfg.LogRetentionDays) * 24 * time.Hour)
+	expired := now.Add(-logRetention)
 	paths, err := m.Repos.Store.ExpiredLogFiles(ctx, expired)
 	if err != nil || len(paths) == 0 {
 		return err

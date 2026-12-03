@@ -150,26 +150,18 @@ func ParseDependencies(repo string, body string, native []string) []string {
 
 // admits applies the opt-out / required-label admission rules (spec §4.2/§4.3).
 func admits(repo config.Repo, is Issue) bool {
-	adm := repo.Admission
-	if adm.Mode == "label" && !hasLabel(is.Labels, adm.RequiredLabel) {
+	if repo.RequiredLabel != "" && !hasLabel(is.Labels, repo.RequiredLabel) {
 		return false
 	}
-	for _, want := range adm.IgnoreLabels {
+	for _, want := range [...]string{"clickvibe:ignore", "draft", "wontfix", "question"} {
 		if hasLabel(is.Labels, want) {
 			return false
 		}
 	}
 
 	title := strings.ToLower(is.Title)
-	for _, p := range adm.IgnoreTitlePrefixes {
-		if p != "" && strings.HasPrefix(title, strings.ToLower(p)) {
-			return false
-		}
-	}
-	if adm.IgnoreBodyMarker != "" && strings.Contains(is.Body, adm.IgnoreBodyMarker) {
-		return false
-	}
-	return true
+	return !strings.HasPrefix(title, "[wip]") && !strings.HasPrefix(title, "[draft]") &&
+		!strings.Contains(is.Body, "<!-- clickvibe:ignore -->")
 }
 
 func hasLabel(labels []string, want string) bool {

@@ -85,6 +85,7 @@ clickvibe/
 ├── skills/                          # [组件 1 + 审查协议] 跨工具共享（grill / gh-issue / clickvibe-pr-analyze）
 └── docs/
     ├── architecture-and-daemon-design.md  # 本文档：整体架构总纲与模块索引
+    ├── issue-contract.md                  # GitHub Issue 契约（供 $gh-issue、Lead 与 Reviewer 共用）
     ├── design/
     │   ├── daemon.md                      # 组件 2 详细设计
     │   └── feishu-bridge.md               # 组件 3 详细设计（后续各模块按此目录递增）

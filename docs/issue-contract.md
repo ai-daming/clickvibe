@@ -1,0 +1,120 @@
+# ClickVibe Issue Contract
+
+> **文档定位**：`ai-daming/clickvibe` 仓库的权威 GitHub Issue 契约，供 `$gh-issue`、上游需求澄清（`clickvibe-grill`）、自治执行引擎（`apps/daemon` Lead Agent）与独立 Reviewer 共同遵循。  
+> **与 Daemon 的关系**：`clickvibe-daemon` 仍遵循 Opt-out 原则（人工手写的普通 Issue 照常可入队），但通过 `$gh-issue` 创建或执行 `contractAffecting` 更新的 Issue 必须满足本契约。
+
+---
+
+## 1. 最小必填契约（所有 Issue）
+
+通过 `$gh-issue` 执行 `CREATE` 或首次 `contractAffecting` 升级时，Issue 正文必须包含以下 4 项最小语义：
+
+1. **背景与问题证据（Problem & Evidence）**
+   - 说明为什么要做这件事，并给出可核对的事实锚点（相关代码/文档路径、报错日志、已有 PR/Issue 编号或实测现象）。
+   - 严格区分**已确认事实**与**待验证推测**；缺失的事实标记为 `unknown`，不要编造。
+2. **目标与非目标（Goal & Non-goals）**
+   - 用清晰、可落地的句子说明本次要交付的结果。
+   - 显式列出 **Non-goals**（明确本次不做什么），防止 Lead Agent 擅自扩scope。
+3. **可验证验收标准（Acceptance Criteria）**
+   - 使用 GitHub Markdown Checkbox（`- [ ]`）。
+   - 每条 AC 必须**客观可验证**（可通过测试、命令输出、状态机行为或明确产物核对），避免“代码更优雅”“性能更好”等不可检验描述。
+4. **直接依赖（Dependencies）**
+   - 无前置阻塞依赖时显式写 `None`。
+   - 有前置依赖时使用 Daemon 可解析的 `Depends-on: #N`（跨仓写 `Depends-on: owner/repo#N`）和/或 GitHub 原生 Sub-Issues 关系，直接对接 `clickvibe-daemon` 的 `waiting_deps` 依赖门控。
+
+---
+
+## 2. 技术与架构约束（分级必填）
+
+为避免 Lead Agent 与 Worker 在自治执行时破坏系统不变量、重复造轮子或改坏对外契约，同时避免给小改动增加无谓负担，技术与架构部分采用**分级必填**：
+
+- **何时可免填**：纯文案/文档修正、单一文件局部小 Bug 修复，且不涉及跨模块、Schema、协议或状态机变更时，显式声明 `Architecture impact: none` 即可。
+  - **注意**：省略该声明表示 `unknown`，**不等价于 `none`**。
+- **何时必填**：凡涉及以下任一项，必须在正文中填写**技术与架构约束**区块：
+  - 跨模块/跨包改动（如同时触及 `store`、`runner`、`merge`、`api`）；
+  - SQLite Schema / 迁移逻辑变更；
+  - HTTP Control API / SSE / `cv-worker` CLI / 配置文件契约变更；
+  - 任务或 Actor 状态机流转、并发锁、崩溃恢复（`reconcile`）或执行护栏变更。
+
+### 区块内容要求（只写约束与锚点，不写死微观实现）
+
+| 应包含（高杠杆约束） | 不应包含（留给 Lead 读最新代码决定） |
+| :--- | :--- |
+| **Design / Module Anchors**：关联的已拍板设计文档与章节（如 `docs/design/daemon.md` §6.3），以及必须复用的已有模块、表或字段 | 具体局部变量名、函数内部怎么拆、逐行代码修改步骤 |
+| **Architecture Invariants**：绝不能破坏的工程红线（如“Worker 保持不可变 `base_sha`，不提供 `cv-worker sync`”“外部基线漂移不消耗 `max_review_rounds`”“外部副作用不明必须进 `reconcile`”） | 可通过 `rg` / 读代码直接查到的冗长现状复述 |
+| **Contract & Compatibility Impact**：Schema 迁移兼容策略、API/CLI/配置字段增删及向后兼容要求 | 内部辅助结构体的字段排布 |
+| **Verification**：必跑验证命令（如 `go test ./...`）及必须覆盖的关键边界测试场景 | 冗长的手工操作流水账 |
+
+---
+
+## 3. Daemon 调度与准入约定
+
+以下元数据直接影响 `clickvibe-daemon` 的领单与执行行为（详见 [docs/design/daemon.md](./design/daemon.md) §4），在 `$gh-issue` 中属于**带契约影响的元数据**，不可按纯 `metadataOnly` 随意变更：
+
+- **默认入队（Opt-out）**：新创建的 Open Issue 默认进入托管仓库队列，按多 Repo 公平轮询 + FIFO + 依赖顺序消化。
+- **排除标记**（满足任一即跳过自动领单）：
+  - 标签包含 `clickvibe:ignore`、`draft`、`wontfix` 或 `question`；
+  - 标题以 `[WIP]` 或 `[Draft]` 开头；
+  - 正文包含 `<!-- clickvibe:ignore -->`。
+- **准入标签**：若目标仓库配置了 `required_label`，则仅在打上该标签后进入队列。
+- **依赖门控**：正文中的 `Depends-on: #N`（或跨仓 `owner/repo#N`）与原生 Sub-Issues 未关闭前，任务停留在 `waiting_deps`（不占并发槽位）。
+
+---
+
+## 4. 变更影响分类与兼容规则（供 `$gh-issue` 使用）
+
+| 影响分类 | ClickVibe 中的典型触发项 | 下游影响 |
+| :--- | :--- | :--- |
+| `framingAffecting` | 改变问题动机、推翻原问题证据或业务目标 | 需重新确认需求合理性；已有设计/实现/Review 均失效 |
+| `contractAffecting` | 修改 Goal、Non-goals、AC 语义、直接依赖（`Depends-on`/Sub-Issues）、排除/准入标签 | 已有未合并实现与独立 Review 均需重新校验或返工 |
+| `designAffecting` | 修改架构影响级别、Design Doc 锚点、工程不变量、Schema/API/CLI 契约 | 已有架构确认与未合并实现/Review 需重新对齐 |
+| `acceptanceEvidence` | 勾选 AC Checkbox 并补充对应 PR/测试/日志证据（不改 AC 语义） | 不使既有 Review 失效 |
+| `historyOnly` | 仅追加调查记录、进展、风险或决策背景评论 | 不改正文契约，不强制升级旧 Issue 格式 |
+| `metadataOnly` | 修改不影响准入/依赖/契约的普通标签或 Assignee | 无下游失效 |
+
+### 历史 Issue 兼容（`legacy-compatible`）
+- 仅包含旧版最小语义（Goal、可验证 AC、直接依赖）的既有 Issue 视为 `legacy-compatible`：
+  - `COMMENT`、勾选验收项、`metadataOnly` 操作不强制迁移格式；
+  - 缺失的 `Non-goals` 或 `Architecture impact` 保持 `unknown`（不默认当成 `none`）；
+  - 首次对该 Issue 执行 `contractAffecting` 变更时，在同一预览中升级至本契约结构。
+
+---
+
+## 5. 关闭（CLOSE）前置门禁
+
+执行 `CLOSE` 前必须核对：
+1. **交付完成关闭（completed）**：对应 PR 已合入目标 `base_branch`（且通过严格基线核对 `reviewed_sha` + `reviewed_base_sha` 与独立 Review），所有当前 AC 均有客观证据支持，且通过 `$gh-issue` 的 Handover 检查（无未交接的遗留义务）。
+2. **取消/不计划关闭（not planned）**：须明确记录取消原因，不可伪报为已完成交付。
+
+---
+
+## 6. 标准 Issue 模板
+
+```markdown
+## Problem & Evidence
+- <背景与需要解决的问题；附上可核对的事实锚点（代码路径、日志、设计文档或关联 Issue）>
+
+## Goal
+- <本次要达成的清晰交付目标>
+
+## Non-goals
+- <明确不在本次范围内的事项>
+
+## Architecture & Technical Constraints
+<!-- 若不涉及跨模块/Schema/协议/状态机/核心不变量，直接写：Architecture impact: none -->
+- **Architecture impact**: <yes | none>
+- **Design / Module Anchors**: <关联设计文档章节、涉及包路径、必须复用的既有字段/组件>
+- **Invariants**: <不可违背的工程红线与状态机不变量>
+- **Contract & Compatibility**: <Schema / API / CLI / 配置变更及迁移兼容要求；无则写 None>
+
+## Acceptance Criteria
+- [ ] <客观可验证的验收条件 1>
+- [ ] <客观可验证的验收条件 2>
+
+## Verification
+- <必跑验证命令，例如 `cd apps/daemon && go test ./...`，以及需覆盖的关键边界场景>
+
+## Dependencies
+- None
+<!-- 或使用：Depends-on: #123 -->
+```

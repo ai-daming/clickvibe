@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -532,12 +531,6 @@ func (c *TaskController) nextDeadline() time.Time {
 			at = when
 		}
 	}
-	if !c.task.ActiveSince.IsZero() {
-		now := time.Now()
-		if remaining, limited := taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationHours, now); limited {
-			add(now.Add(remaining))
-		}
-	}
 	for _, rt := range c.actors {
 		if rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil {
 			add(rt.turn.StartedAt.Add(c.workerTurnTimeout()))
@@ -553,9 +546,6 @@ func (c *TaskController) nextDeadline() time.Time {
 func (c *TaskController) onDeadline(now time.Time) error {
 	if err := c.reloadTask(); err != nil {
 		return err
-	}
-	if remaining, limited := taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationHours, now); limited && !c.task.ActiveSince.IsZero() && remaining <= 0 {
-		return budget.ErrTaskDuration
 	}
 	for _, rt := range c.actors {
 		switch {

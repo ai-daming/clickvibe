@@ -34,7 +34,7 @@ func TestLogRetentionKeepsRecoverableTasksAndExpiresCancelledLogs(t *testing.T) 
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	task, claimed, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: repo, Limit: 1}})
+	task, claimed, err := db.Claim(ctx, 1, []string{repo})
 	if err != nil || !claimed {
 		t.Fatalf("claim: %v %t", err, claimed)
 	}
@@ -52,7 +52,7 @@ func TestLogRetentionKeepsRecoverableTasksAndExpiresCancelledLogs(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := Maintenance{Repos: Repos{Config: config.Config{LogRoot: logRoot, LogRetentionDays: 30}, Store: db}}
+	m := Maintenance{Repos: Repos{Config: config.Config{LogRoot: logRoot}, Store: db}}
 	expire := func() {
 		t.Helper()
 		if err := m.expireLogs(ctx, now.Add(31*24*time.Hour)); err != nil {
@@ -106,7 +106,7 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 	}
 	claim := func() store.Task {
 		t.Helper()
-		task, ok, err := db.Claim(ctx, 3, []store.RepoLimit{{Repo: repo, Limit: 3}})
+		task, ok, err := db.Claim(ctx, 3, []string{repo})
 		if err != nil || !ok {
 			t.Fatalf("claim: %t %v", ok, err)
 		}
@@ -180,7 +180,7 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := Maintenance{
-		Repos:     Repos{Config: config.Config{LogRoot: logRoot, LogRetentionDays: 30}, Store: db},
+		Repos:     Repos{Config: config.Config{LogRoot: logRoot}, Store: db},
 		Worktrees: &runner.Worktrees{Root: workRoot},
 	}
 	if err := m.cleanTerminalResources(ctx); err == nil {

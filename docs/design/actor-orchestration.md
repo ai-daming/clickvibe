@@ -26,7 +26,7 @@
 3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
 4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
 5. **Lead `needs_input` 时后台 Worker 继续运行**：Lead 主动请求人工介入时，不中止正在 `running` 的 Worker；其完成事件按正常流程进入 Lead Mailbox 排队，待人工回复到达后一并交付给 Lead。
-6. **执行护栏**由 `max_task_duration_hours` 限制累计活跃墙钟时长，`max_review_rounds` 限制独立审查轮次，Worker Watchdog 限制单个 Worker 的连续无输出时间和单轮时长。
+6. **执行护栏**由 `max_review_rounds` 限制独立审查轮次，Worker Watchdog 限制单个 Worker 的连续无输出时间和单轮时长。
 
 ---
 
@@ -110,7 +110,7 @@ CREATE TABLE actor_mailbox (
     task_id         TEXT NOT NULL REFERENCES tasks(id),
     to_actor_id     TEXT NOT NULL REFERENCES task_actors(id),
     from_actor_id   TEXT NOT NULL DEFAULT '',      -- "" 表示 system / human
-    kind            TEXT NOT NULL,                 -- "worker_finished" | "worker_failed" | "worker_stalled" | "steer" | "human_reply" | "system_nudge"
+    kind            TEXT NOT NULL,                 -- "worker_finished" | "worker_failed" | "worker_stalled" | "steer" | "human_reply" | "system_nudge" | "base_branch_stale"
     interrupt       INTEGER NOT NULL DEFAULT 0,    -- 1 表示 --interrupt 硬打断
     payload_json    TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending', -- "pending" | "delivered" | "dropped"
@@ -230,7 +230,9 @@ sequenceDiagram
 3. **Lead `turn_finished` 的 4 种分支判定**：
    - **分支 A：Lead 输出结构化终态 `{"status":"done", ...}`**
      - 若仍有 `running` Worker → **拒绝结束**，Daemon 向 Lead Mailbox 投递 `system_nudge`（列出仍在运行的 `worker_id`），要求 Lead 等待事件或显式 `close`/`abort` 后再宣告完成；
-     - 若无 `running` Worker → Daemon 保存 Lead 提供的 `pr_body`，省略时使用 `summary`，统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，Task 流转到 PR 交付和独立审查阶段。
+     - 若无 `running` Worker → 先统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，再执行 **Done Gate 严格基线核对**（`git fetch origin <base_branch>`，校验主 worktree 分支已包含最新 `origin/<base_branch>`）：
+       - 若主 worktree 落后于 `origin/<base_branch>` → **拦截不进入 Review**，向 Lead Mailbox 投递 `base_branch_stale` 事件（含最新 `origin/<base_branch>` SHA 与变更摘要），要求 Lead 在主 worktree 同步最新基线并复测后再输出 `done`（不消耗 `max_review_rounds`，由 `base_drift_rounds` 单独防活锁计数）；
+       - 若基线一致 → Daemon 冻结候选 `reviewed_base_sha`，保存 Lead 提供的 `pr_body`（省略时使用 `summary`），Task 流转到 PR 交付和独立审查阶段。后续在 Review 结束或合并锁内若再次检测到 `origin/<base_branch>` 推进，Daemon 同样以 `base_branch_stale` 唤醒 Lead 同步并重审（详见 [daemon.md](./daemon.md) §6.3–§6.4）。
    - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
      - Task 进入 `needs_input` 并创建 `attention` 通知管理员；
      - **不中止**后台正在 `running` 的 Worker；
@@ -246,7 +248,7 @@ sequenceDiagram
 5. **并发槽位与 Task 级取消**：
    - `max_concurrent_tasks` 设置全局任务槽位数，默认 3。当 Task 处于 `needs_input` 且**已无活跃 Worker**时释放槽位；
    - `max_workers_per_task`：严格统计 `role='worker' AND state='running'` 的数量；超限时 `cv-worker spawn` 返回明确错误（提示先等某个 Worker 结束或 `close`/`abort`）；
-   - Task 被 `/cancel` 或在执行阶段达到 `max_task_duration_hours` 时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。若 Lead 已提出问题且后台 Worker 耗尽活跃时长预算，则停止执行，保留原 Attention 和 Worker 工作区。仍可使用原 Attention 回复并续期。
+   - Task 被 `/cancel` 时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。
 
 ---
 
@@ -294,15 +296,13 @@ Usage: cv-worker <command> [arguments]
 2. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对其他运行中 Worker 实时纠偏、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
 3. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
 4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。
+5. **严格基线同步响应**：当收到 Daemon 投递的 `base_branch_stale` 事件时，确认当前无 `running` Worker 后，在主 worktree 拉取并同步最新 `origin/<base_branch>`（rebase 或 merge）、解决冲突并重新运行验证；若改动量较大需再次派发 Worker，同步完成后再 `spawn` 基于最新 `HEAD` 的新 Worker，全部验证通过后重新输出 `done`。
 
 ---
 
-## 7. 配置变更与预算模型
-
-在 `apps/daemon/internal/config/config.go` 和 `apps/daemon/internal/budget/budget.go` 中：
+## 7. 配置与执行护栏
 
 - `max_workers_per_task`（默认 `3`）限制同时 `running` 的 Worker 数量。
-- `max_task_duration_hours` 限制累计活跃墙钟时长，默认 24 小时，`0` 表示不限时。计入 `running`、`reviewing`、`merging`，以及仍有运行中 Worker 的 `needs_input`。人工等待期间最后一个 Worker 结束时暂停计时，恢复执行时从剩余预算继续。`ready_to_merge`、`reconcile` 和排队期间暂停计时。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
 - Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
 
@@ -328,7 +328,7 @@ Usage: cv-worker <command> [arguments]
 | `apps/daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
 | `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`abort`/`close`/`list`/`status`/`logs` |
 | `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、4 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
-| `apps/daemon/internal/config/`, `budget/` | 更新 | 配置累计活跃时长、独立审查轮次和 Worker Watchdog |
+| `apps/daemon/internal/config/` | 更新 | 配置全局任务并发、Worker 并发及独立审查轮次 |
 | `apps/daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
 | `apps/daemon/internal/api/` | 适配 | 将 `/tasks/{id}/runs`、SSE 事件流、人类回复/steering 端点对接到 `task_actors` / `actor_turns` / `actor_mailbox` |
 
@@ -344,5 +344,6 @@ Usage: cv-worker <command> [arguments]
 4. **`needs_input` 期间不杀 Worker（方案 A）**：Lead 输出 `needs_input` 时，后台 Worker 仍在运行；Worker 完成后事件写入 Mailbox 排队但不提前唤醒 Lead；人工回复到达后，Lead 一次性收到人工回复与排队的 Worker 完成事件。
 5. **未收口拦截**：Lead 在仍有 `running` Worker 时输出 `done`，Daemon 拦截并向 Lead Mailbox 发送提醒，禁止提前进入 Review。
 6. **Watchdog 止损**：模拟 Worker 卡死无输出，超时后 Daemon 自动 `Abort` 并向 Lead 投递 `worker_stalled` 事件唤醒 Lead。
-7. **Task 取消与资源回收**。执行阶段收到 `/cancel` 或达到 `max_task_duration_hours` 时，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。后台 Worker 在人工等待期间耗尽活跃时长时，保留原 Attention 和工作区以供恢复。
+7. **Task 取消与资源回收**。任务取消后，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。
 8. **真实驱动冒烟**：分别在 `pi --mode rpc` 与 `codex app-server` 上验证 `Start → Send(prompt) → Send(steer) → Abort → idle → Close → Resume` 全链路。
+9. **严格基线门禁（`base_branch_stale`）**：分别在 Lead 宣告 `done` 前、Review 输出 `APPROVE` 后、以及合并锁内模拟 `origin/<base_branch>` 推进，验证均被拦截并向 Lead 投递 `base_branch_stale` 触发同步重审，且不消耗 `max_review_rounds`（连续漂移超限时转 `needs_input`）。

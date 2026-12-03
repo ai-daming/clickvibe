@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -142,7 +141,7 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Dura
 		}
 	})
 	repo := config.Repo{
-		Repo: "test/actors", MaxTaskDurationHours: 1,
+		Repo:  "test/actors",
 		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}},
 	}
 	now := time.Now().UTC()
@@ -154,7 +153,7 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Dura
 	}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	task, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: repo.Repo, Limit: 1}})
+	task, ok, err := db.Claim(ctx, 1, []string{repo.Repo})
 	if err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
@@ -395,27 +394,6 @@ func TestTaskControllerWatchdogAndCancellation(t *testing.T) {
 	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorClosed)
 }
 
-func TestTaskControllerDurationBudgetCleansWorkers(t *testing.T) {
-	h := newControllerHarness(t, 0)
-	lead := nextValue(t, h.ctx, h.lead)
-	nextValue(t, h.ctx, lead.initial)
-	w1, _ := h.startWorker(t, "running", "a")
-	if _, err := h.db.UpdateTask(h.ctx, h.task.ID, store.Running, func(task *store.Task) error {
-		task.ActiveMS = time.Hour.Milliseconds()
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	exit := nextValue(t, h.ctx, h.exit)
-	if !errors.Is(exit.err, budget.ErrTaskDuration) {
-		t.Fatalf("simulated task exceeded the active duration without pausing: %+v", exit)
-	}
-	h.awaitActor(t, w1.WorkerID, store.ActorClosed)
-	if _, err := os.Stat(w1.WorktreePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("worker worktree retained at budget: %v", err)
-	}
-}
-
 func TestTaskControllerHandlesManyWorkerTurns(t *testing.T) {
 	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
@@ -537,38 +515,24 @@ func TestTaskControllerReportsFailedReplacementOnly(t *testing.T) {
 	}
 }
 
-func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testing.T) {
+func TestTaskControllerReleasesSlotAfterLastWorkerWhileWaitingForHuman(t *testing.T) {
 	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "worker", "a")
-	if _, err := h.db.UpdateTask(h.ctx, h.task.ID, store.Running, func(task *store.Task) error {
-		task.BudgetStartedAt = time.Now().Add(-2 * time.Hour)
-		task.ActiveMS = (time.Hour - 550*time.Millisecond).Milliseconds()
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	lead.finish(t, `{"status":"needs_input","question":"Which option?"}`)
 	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
 	attention, err := h.db.OpenAttention(h.ctx, h.task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err := h.db.Task(h.ctx, h.task.ID)
-	if err != nil || task.ActiveSince.IsZero() {
-		t.Fatalf("a live Worker must keep the clock running: %+v (%v)", task, err)
+	if slots, err := h.db.ActiveCount(h.ctx); err != nil || slots != 1 {
+		t.Fatalf("live Worker must hold the slot while Lead waits: %d (%v)", slots, err)
 	}
 	driver.finish(t, "completed while waiting")
 	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
-	task, err = h.db.Task(h.ctx, h.task.ID)
-	if err != nil || !task.ActiveSince.IsZero() {
-		t.Fatalf("the final Worker did not stop the waiting clock: %+v (%v)", task, err)
-	}
-	select {
-	case exit := <-h.exit:
-		t.Fatalf("quiet human waiting exhausted the execution budget: %+v", exit)
-	case <-time.After(650 * time.Millisecond):
+	if slots, err := h.db.ActiveCount(h.ctx); err != nil || slots != 0 {
+		t.Fatalf("last Worker did not release the slot: %d (%v)", slots, err)
 	}
 	got, err := h.db.OpenAttention(h.ctx, h.task.ID)
 	if err != nil || got.ID != attention.ID || got.Revision != attention.Revision || got.Prompt != attention.Prompt {
@@ -587,7 +551,7 @@ func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := h.db.Claim(h.ctx, 1, []store.RepoLimit{{Repo: task.Repo, Limit: 1}}); err != nil || !ok {
+	if _, ok, err := h.db.Claim(h.ctx, 1, []string{h.task.Repo}); err != nil || !ok {
 		t.Fatalf("reply did not re-admit the parked task: %v, %v", ok, err)
 	}
 	prompt := nextValue(t, h.ctx, lead.initial)
@@ -597,45 +561,5 @@ func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testin
 	lead.finish(t, `{"status":"done","summary":"Handled the original question"}`)
 	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || exit.outcome.Verdict.Status != "done" {
 		t.Fatalf("completion: %+v", exit)
-	}
-}
-
-func TestTaskControllerPreservesQuestionWhenLiveWorkerExhaustsBudget(t *testing.T) {
-	h := newControllerHarness(t, 0)
-	lead := nextValue(t, h.ctx, h.lead)
-	nextValue(t, h.ctx, lead.initial)
-	worker, driver := h.startWorker(t, "worker", "a")
-	lead.finish(t, `{"status":"needs_input","question":"Which option?"}`)
-	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorIdle)
-	attention, err := h.db.OpenAttention(h.ctx, h.task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	task, err := h.db.UpdateTask(h.ctx, h.task.ID, store.NeedsInput, func(task *store.Task) error {
-		task.ActiveMS = time.Hour.Milliseconds()
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if exit := nextValue(t, h.ctx, h.exit); !errors.Is(exit.err, budget.ErrTaskDuration) {
-		t.Fatalf("running Worker did not exhaust the budget: %+v", exit)
-	}
-	nextValue(t, h.ctx, driver.exited)
-	h.awaitActor(t, worker.WorkerID, store.ActorFailed)
-	if _, err := os.Stat(worker.WorktreePath); err != nil {
-		t.Fatalf("paused Worker worktree was lost: %v", err)
-	}
-	if err := budget.Pause(h.ctx, h.db, task, budget.ErrTaskDuration); err != nil {
-		t.Fatal(err)
-	}
-	got, err := h.db.OpenAttention(h.ctx, h.task.ID)
-	if err != nil || got.ID != attention.ID || got.Revision != attention.Revision || got.Prompt != attention.Prompt {
-		t.Fatalf("exhausted budget replaced the pending question: %+v (%v)", got, err)
-	}
-	h.apply(t, "reply", "Keep current evidence")
-	task, err = h.db.Task(h.ctx, h.task.ID)
-	if err != nil || task.State != store.Queued || task.BudgetExceeded != "" || task.ActiveTime(time.Now()) != 0 {
-		t.Fatalf("answer did not renew the exhausted budget: %+v (%v)", task, err)
 	}
 }

@@ -39,7 +39,6 @@ type Task struct {
 	// Required-by-contract fields the bridge needs for routing/summaries.
 	DependsOn []string `json:"depends_on"`
 	Steering  []string `json:"steering"`
-	ActiveMS  int64    `json:"active_ms"`
 }
 
 // Attention is the minimum typed view of the contract Attention schema

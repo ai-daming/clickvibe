@@ -12,6 +12,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+const pollInterval = 60 * time.Second
+
 type Runtime struct {
 	Repos              Repos
 	Discover           func(context.Context, config.Repo) error
@@ -26,7 +28,7 @@ type Runtime struct {
 func NewRuntime(repos Repos) *Runtime {
 	rt := &Runtime{
 		Repos: repos, MaxConcurrentTasks: repos.Config.MaxConcurrentTasks,
-		Interval:    time.Duration(repos.Config.PollIntervalSeconds) * time.Second,
+		Interval:    pollInterval,
 		scanSignals: make(map[string]chan struct{}, len(repos.Config.Repos)),
 	}
 	for _, repo := range repos.Config.Repos {
@@ -59,7 +61,7 @@ func (rt *Runtime) Start(ctx context.Context) <-chan struct{} {
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.Dispatch(ctx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.repoLimits, rt.Execute)
+		scheduler.Dispatch(ctx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.enabledRepos, rt.Execute)
 	}()
 	go func() {
 		defer group.Done()
@@ -100,18 +102,18 @@ func (rt *Runtime) scanRepo(ctx context.Context, name string, signal <-chan stru
 	}
 }
 
-func (rt *Runtime) repoLimits(ctx context.Context) ([]store.RepoLimit, error) {
+func (rt *Runtime) enabledRepos(ctx context.Context) ([]string, error) {
 	repos, err := rt.Repos.All(ctx)
 	if err != nil {
 		return nil, err
 	}
-	limits := make([]store.RepoLimit, 0, len(repos))
+	enabled := make([]string, 0, len(repos))
 	for _, repo := range repos {
 		if repo.Enabled {
-			limits = append(limits, store.RepoLimit{Repo: repo.Repo, Limit: repo.MaxConcurrencyPerRepo})
+			enabled = append(enabled, repo.Repo)
 		}
 	}
-	return limits, nil
+	return enabled, nil
 }
 
 func (rt *Runtime) observe(ctx context.Context) {
@@ -123,11 +125,8 @@ func (rt *Runtime) observe(ctx context.Context) {
 				log.Printf("human feedback: %v", err)
 			}
 		}
-		if rt.Repos.Config.ControlAPI.Enabled {
-			err := rt.heartbeat(ctx)
-			if err != nil && ctx.Err() == nil {
-				log.Printf("heartbeat: %v", err)
-			}
+		if err := rt.heartbeat(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("heartbeat: %v", err)
 		}
 		select {
 		case <-ticker.C:

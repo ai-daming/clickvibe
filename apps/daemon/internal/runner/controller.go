@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -96,19 +95,11 @@ func (c *TaskController) SetLeadEnv(env map[string]string) {
 
 func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr error) {
 	c.ctx = ctx
-	budget.Disarm(ctx)
 	defer close(c.done)
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), actorCommandTimeout)
 		defer cancel()
-		cause := context.Cause(ctx)
 		switch {
-		case errors.Is(cause, budget.ErrTaskDuration) || errors.Is(runErr, budget.ErrTaskDuration):
-			if c.task.State == store.NeedsInput {
-				runErr = errors.Join(runErr, c.suspend(cleanupCtx, "Task execution budget exhausted while waiting for human input"))
-			} else {
-				runErr = errors.Join(runErr, c.finishResources(cleanupCtx, false))
-			}
 		case ctx.Err() != nil:
 			runErr = errors.Join(runErr, c.suspend(cleanupCtx, ""))
 		case c.result != nil:

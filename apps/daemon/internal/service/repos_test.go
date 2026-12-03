@@ -10,12 +10,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func TestRepoHotOverridesPreserveEmptyRulesAndCredentialIdentity(t *testing.T) {
+func TestRepoHotOverridesPreserveEmptyLabelAndCredentialIdentity(t *testing.T) {
 	ctx := context.Background()
 	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
 		"node_id":"test","state_dir":%q,"skills_dir":"skills",
-		"control_api":{"enabled":false},
-		"defaults":{"gh_config_dir":"/test/company","github_comment_feedback":true},
+		"defaults":{"gh_config_dir":"/test/company","github_comment_feedback":true,"required_label":"ready"},
 		"repos":[{"repo":"acme/example"}]
 	}`, t.TempDir())))
 	if err != nil {
@@ -37,7 +36,7 @@ func TestRepoHotOverridesPreserveEmptyRulesAndCredentialIdentity(t *testing.T) {
 			return err
 		})
 	}
-	if err := update(initialTag, `{"admission":{"ignore_labels":[],"ignore_title_prefixes":[],"ignore_body_marker":""},"enabled":false,"max_task_duration_hours":0,"github_comment_feedback":false}`); err != nil {
+	if err := update(initialTag, `{"required_label":"","enabled":false,"github_comment_feedback":false}`); err != nil {
 		t.Fatal(err)
 	}
 	if err := update(initialTag, `{"merge_policy":"auto-if-green"}`); !errors.Is(err, store.ErrConflict) {
@@ -53,9 +52,8 @@ func TestRepoHotOverridesPreserveEmptyRulesAndCredentialIdentity(t *testing.T) {
 	defer db.Close()
 	repos.Store = db
 	got, newTag, err := repos.Get(ctx, "acme/example")
-	if err != nil || got.Enabled || got.GHConfigDir != "/test/company" || got.MaxTaskDurationHours != 0 || got.GitHubCommentFeedback ||
-		len(got.Admission.IgnoreLabels) != 0 || len(got.Admission.IgnoreTitlePrefixes) != 0 ||
-		got.Admission.IgnoreBodyMarker != "" || newTag == initialTag {
+	if err != nil || got.Enabled || got.GHConfigDir != "/test/company" || got.GitHubCommentFeedback ||
+		got.RequiredLabel != "" || newTag == initialTag {
 		t.Fatalf("unexpected effective config after reopening: %+v tag=%v err=%v", got, newTag, err)
 	}
 }

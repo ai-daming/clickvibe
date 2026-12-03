@@ -526,18 +526,9 @@ components:
             lead: { $ref: '#/components/schemas/RoleBinding' }
             worker: { $ref: '#/components/schemas/RoleBinding' }
             reviewer: { $ref: '#/components/schemas/RoleBinding' }
-        admission:
-          type: object
-          properties:
-            mode: { type: string, enum: [all_open, label] }
-            required_label: { type: string }
-            ignore_labels: { type: array, items: { type: string } }
-            ignore_title_prefixes: { type: array, items: { type: string } }
-            ignore_body_marker: { type: string }
+        required_label: { type: string, description: 留空时接管未被内置规则排除的全部 Open Issue }
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
-        max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
-        max_task_duration_hours: { type: integer, minimum: 0, maximum: 2562047, description: 累计活跃时长上限，单位为小时，0 表示不限 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
 
@@ -558,7 +549,7 @@ components:
     RepoConfig:
       type: object
       description: 生效配置（含覆盖与基础字段），仅列出可见配置。
-      required: [repo, base_branch, merge_policy, roles, admission, github_comment_feedback, max_concurrency_per_repo, max_workers_per_task, max_task_duration_hours, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
+      required: [repo, base_branch, merge_policy, roles, github_comment_feedback, max_workers_per_task, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
       properties:
         repo: { type: string }
         base_branch: { type: string }
@@ -570,18 +561,9 @@ components:
             lead: { $ref: '#/components/schemas/RoleBinding' }
             worker: { $ref: '#/components/schemas/RoleBinding' }
             reviewer: { $ref: '#/components/schemas/RoleBinding' }
-        admission:
-          type: object
-          properties:
-            mode: { type: string, enum: [all_open, label] }
-            required_label: { type: string }
-            ignore_labels: { type: array, items: { type: string } }
-            ignore_title_prefixes: { type: array, items: { type: string } }
-            ignore_body_marker: { type: string }
+        required_label: { type: string, description: 留空时接管未被内置规则排除的全部 Open Issue }
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
-        max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
-        max_task_duration_hours: { type: integer, minimum: 0, maximum: 2562047, description: 累计活跃时长上限，单位为小时，0 表示不限 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }
@@ -595,7 +577,7 @@ components:
 
     Task:
       type: object
-      required: [id, issue_key, repo, title, issue_number, state, depends_on, steering, review_rounds, active_ms, revision, created_at, updated_at]
+      required: [id, issue_key, repo, title, issue_number, state, depends_on, steering, review_rounds, revision, created_at, updated_at]
       properties:
         id: { type: string }
         issue_key: { type: string }
@@ -613,8 +595,6 @@ components:
         pr_url: { type: string }
         pr_number: { type: integer }
         lead_session_id: { type: string }
-        active_ms: { type: integer, format: int64 }
-        budget_exceeded: { type: string }
         reviewed_sha: { type: string }
         reviewed_base_sha: { type: string }
         reconcile_reason: { type: string }

@@ -96,12 +96,11 @@ func (f fakeRole) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Resul
 }
 
 type fixtureLeadDriver struct {
-	fake       fakeRole
-	sessionID  string
-	cfg        SessionConfig
-	events     chan SessionEvent
-	turns      int
-	holdResult bool
+	fake      fakeRole
+	sessionID string
+	cfg       SessionConfig
+	events    chan SessionEvent
+	turns     int
 }
 
 func (d *fixtureLeadDriver) Start(_ context.Context, cfg SessionConfig) error {
@@ -118,9 +117,7 @@ func (d *fixtureLeadDriver) Send(ctx context.Context, prompt string, _ SendMode)
 	d.turns++
 	d.events <- SessionEvent{Kind: SessionTurnStarted, SessionID: d.sessionID}
 	result, err := d.fake.Run(ctx, cfg, Hooks{Session: func(string) error { return nil }})
-	if !d.holdResult || err != nil {
-		d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
-	}
+	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
 	return nil
 }
 
@@ -132,32 +129,25 @@ func (d *fixtureLeadDriver) Close() error                { close(d.events); retu
 
 func TestDeliveryLocalGit(t *testing.T) {
 	for _, scenario := range []struct {
-		name, mode        string
-		interruptCall     int
-		reviewCap         bool
-		lostMerge         bool
-		asks              bool
-		manualRework      bool
-		setupRetry        bool
-		durationLimit     bool
-		expireAfterEdit   bool
-		unlimitedDuration bool
-		lateApproval      bool
-		ciAction          string
-		reviewWait        bool
-		bodyOnly          bool
-		lostBodyEdit      bool
+		name, mode    string
+		interruptCall int
+		reviewCap     bool
+		lostMerge     bool
+		asks          bool
+		manualRework  bool
+		setupRetry    bool
+		ciAction      string
+		reviewWait    bool
+		bodyOnly      bool
+		lostBodyEdit  bool
 	}{
-		{name: "manual-delayed-approval", mode: "manual", lateApproval: true},
+		{name: "manual-approval", mode: "manual"},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
 		{name: "auto-if-green", mode: "auto-if-green"},
 		{name: "recover-interrupted-lead", mode: "auto-if-green", interruptCall: 1},
 		{name: "recover-interrupted-review-rework", mode: "auto-if-green", interruptCall: 2},
 		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
-		{name: "elapsed-time-budget", mode: "auto-if-green", durationLimit: true},
-		{name: "elapsed-time-budget-after-edit", mode: "auto-if-green", expireAfterEdit: true},
-		{name: "unlimited-duration-after-24-hours", mode: "auto-if-green", unlimitedDuration: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
 		{name: "review-wait-resumes-review-without-lead", mode: "auto-if-green", reviewWait: true},
 		{name: "pr-description-only-rework", mode: "auto-if-green", bodyOnly: true},
@@ -203,9 +193,6 @@ func TestDeliveryLocalGit(t *testing.T) {
 			defer db.Close()
 			repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: scenario.mode, MaxReviewRounds: 3,
 				Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
-			if scenario.durationLimit || scenario.expireAfterEdit {
-				repo.MaxTaskDurationHours = 1
-			}
 			if scenario.setupRetry {
 				marker := filepath.Join(root, "setup-first-attempt")
 				repo.WorktreeSetupCmd = fmt.Sprintf("if [ ! -f %q ]; then touch %q; echo fixture-setup-failed >&2; exit 4; fi; echo fixture-setup-retried", marker, marker)
@@ -268,16 +255,6 @@ func TestDeliveryLocalGit(t *testing.T) {
 							return Result{}, errors.New("the human answer was not supplied to the resumed Lead")
 						}
 						path := filepath.Join(req.WorkDir, "readme.txt")
-						if scenario.expireAfterEdit {
-							if err := os.WriteFile(path, []byte("draft\n"), 0600); err != nil {
-								return Result{}, err
-							}
-							_, err := db.UpdateTask(agentCtx, req.Env["FIXTURE_TASK_ID"], store.Running, func(task *store.Task) error {
-								task.ActiveMS = time.Hour.Milliseconds()
-								return nil
-							})
-							return Result{Text: "Saved the draft"}, err
-						}
 						if scenario.interruptCall > 0 && leadCalls == scenario.interruptCall+1 {
 							data, err := os.ReadFile(path)
 							if err != nil || string(data) != "retained edit\n" {
@@ -359,7 +336,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
 				})}
 			engine.NewDriver = func(config.Role) (SessionDriver, error) {
-				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4), holdResult: scenario.expireAfterEdit}, nil
+				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)}, nil
 			}
 			now := time.Now().UTC()
 			if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
@@ -369,25 +346,12 @@ func TestDeliveryLocalGit(t *testing.T) {
 				IssueNumber: 1, Title: "Update docs", State: store.Queued, CreatedAt: now}}, nil); err != nil {
 				t.Fatal(err)
 			}
-			limits := []store.RepoLimit{{Repo: repo.Repo, Limit: 1}}
+			limits := []string{repo.Repo}
 			dispatch := func() store.Task {
 				t.Helper()
 				task, found, err := db.Claim(ctx, 1, limits)
 				if err != nil || !found {
 					t.Fatalf("claim: %v %v", found, err)
-				}
-				if scenario.durationLimit || scenario.unlimitedDuration {
-					elapsed := time.Hour
-					if scenario.unlimitedDuration {
-						elapsed = 25 * time.Hour
-					}
-					task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
-						task.ActiveMS = elapsed.Milliseconds()
-						return nil
-					})
-					if err != nil {
-						t.Fatal(err)
-					}
 				}
 				var replyDone chan error
 				if scenario.asks && leadCalls == 0 {
@@ -493,35 +457,6 @@ func TestDeliveryLocalGit(t *testing.T) {
 				}
 				return
 			}
-			if scenario.durationLimit || scenario.expireAfterEdit {
-				slots, err := db.ActiveCount(ctx)
-				if err != nil || slots != 0 || final.State != store.NeedsInput || final.BudgetExceeded == "" || remote.merged != 0 {
-					t.Fatalf("budget did not pause and release the slot: state=%s slots=%d err=%v", final.State, slots, err)
-				}
-				wantCalls := 0
-				if scenario.expireAfterEdit {
-					wantCalls = 1
-					lead, err := db.Actor(ctx, final.ID, store.LeadActorID(final.ID))
-					if err != nil || final.SetupComplete {
-						t.Fatalf("budget did not checkpoint and release the Lead workspace: %+v (%v)", lead, err)
-					}
-					if _, err := os.Stat(lead.WorktreePath); !os.IsNotExist(err) {
-						t.Fatalf("budget left the Lead worktree present: %v", err)
-					}
-					reopened, err := workspace.Prepare(ctx, repo, final.IssueNumber)
-					if err != nil {
-						t.Fatal(err)
-					}
-					text, err := os.ReadFile(filepath.Join(reopened.Dir, "readme.txt"))
-					if err != nil || string(text) != "draft\n" {
-						t.Fatalf("reopened workspace lost the Lead changes: %q (%v)", text, err)
-					}
-				}
-				if leadCalls != wantCalls {
-					t.Fatalf("started %d Lead runs, want %d", leadCalls, wantCalls)
-				}
-				return
-			}
 			if scenario.setupRetry {
 				if final.State != store.NeedsInput || final.SetupComplete || leadCalls != 0 {
 					t.Fatalf("setup failure did not hold the Lead: %+v, Lead calls=%d", final, leadCalls)
@@ -577,14 +512,6 @@ func TestDeliveryLocalGit(t *testing.T) {
 				slots, err := db.ActiveCount(ctx)
 				if err != nil || slots != 0 {
 					t.Fatalf("manual approval was holding a worker: %d %v", slots, err)
-				}
-				if scenario.lateApproval || scenario.manualRework {
-					if _, err := db.UpdateTask(ctx, final.ID, store.ReadyToMerge, func(task *store.Task) error {
-						task.BudgetStartedAt = time.Now().Add(-2 * time.Hour)
-						return nil
-					}); err != nil {
-						t.Fatal(err)
-					}
 				}
 				if scenario.manualRework {
 					oldPR, oldReview := final.PRNumber, final.ReviewedSHA

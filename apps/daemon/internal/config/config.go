@@ -1,12 +1,11 @@
 // Package config implements JSON configuration loading for the ClickVibe
 // daemon: top-level defaults, per-repo member-level overrides, named
-// environment-variable secret resolution, and startup skill validation.
+// environment secret resolution, and startup skill validation.
 //
 // Configuration parsing is deliberately separated from filesystem startup
 // validation: Parse/Load only interpret JSON; ValidateSkills checks that the
 // canonical reviewer skill directory exists when the service starts, and
-// ControlConfig.ValidateStartup enforces that the control API token is
-// present when the control API is enabled.
+// Config.ValidateStartup enforces that the control API token is present.
 package config
 
 import (
@@ -14,8 +13,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,24 +37,14 @@ var validBackends = map[string]bool{
 // Canonical reviewer skill directory name required at startup.
 const ReviewerSkillDir = "clickvibe-pr-analyze"
 
-// Valid enumerated values.
-var (
-	validMergePolicies = map[string]bool{
-		"manual":        true,
-		"auto-if-green": true,
-	}
-	validAdmissionModes = map[string]bool{
-		"all_open": true,
-		"label":    true,
-	}
-)
+var validMergePolicies = map[string]bool{
+	"manual":        true,
+	"auto-if-green": true,
+}
 
-// Default control API settings used when the control_api section is omitted.
 const (
-	DefaultControlHost    = "127.0.0.1"
-	DefaultControlPort    = 7857
-	DefaultTokenEnv       = "CLICKVIBE_DAEMON_TOKEN"
-	DefaultEventRetention = 10000
+	DefaultListen   = "127.0.0.1:7857"
+	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
 )
 
 // Role selects a backend/model pair for one agent role.
@@ -69,81 +60,46 @@ type Roles struct {
 	Reviewer Role `json:"reviewer"`
 }
 
-// Admission controls which issues the daemon picks up.
-type Admission struct {
-	Mode                string   `json:"mode"`
-	RequiredLabel       string   `json:"required_label,omitempty"`
-	IgnoreLabels        []string `json:"ignore_labels"`
-	IgnoreTitlePrefixes []string `json:"ignore_title_prefixes"`
-	IgnoreBodyMarker    string   `json:"ignore_body_marker"`
-}
-
 // Repo is the fully-resolved per-repository configuration. Defaults are
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
 type Repo struct {
-	Repo                     string    `json:"repo"`
-	GHConfigDir              string    `json:"gh_config_dir,omitempty"`
-	BaseBranch               string    `json:"base_branch"`
-	MergePolicy              string    `json:"merge_policy"`
-	Enabled                  bool      `json:"enabled"`
-	MaxConcurrencyPerRepo    int       `json:"max_concurrency_per_repo"`
-	MaxWorkersPerTask        int       `json:"max_workers_per_task"`
-	MaxTaskDurationHours     int       `json:"max_task_duration_hours"`
-	WorkerTurnTimeoutMinutes int       `json:"worker_turn_timeout_minutes"`
-	WorktreeSetupCmd         string    `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds          int       `json:"max_review_rounds"`
-	Admission                Admission `json:"admission"`
-	GitHubCommentFeedback    bool      `json:"github_comment_feedback"`
-	AuthorizedResponders     []string  `json:"authorized_responders"`
-	Roles                    Roles     `json:"roles"`
+	Repo                     string   `json:"repo"`
+	GHConfigDir              string   `json:"gh_config_dir,omitempty"`
+	BaseBranch               string   `json:"base_branch"`
+	MergePolicy              string   `json:"merge_policy"`
+	Enabled                  bool     `json:"enabled"`
+	MaxWorkersPerTask        int      `json:"max_workers_per_task"`
+	WorkerTurnTimeoutMinutes int      `json:"worker_turn_timeout_minutes"`
+	WorktreeSetupCmd         string   `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds          int      `json:"max_review_rounds"`
+	RequiredLabel            string   `json:"required_label,omitempty"`
+	GitHubCommentFeedback    bool     `json:"github_comment_feedback"`
+	AuthorizedResponders     []string `json:"authorized_responders"`
+	Roles                    Roles    `json:"roles"`
 }
 
-// ControlConfig configures the control HTTP API. Token is resolved from the
-// named environment variable and is never serialized back to JSON.
-type ControlConfig struct {
-	Enabled        bool   `json:"enabled"`
-	Host           string `json:"host"`
-	Port           int    `json:"port"`
-	TokenEnv       string `json:"token_env"`
-	EventRetention int    `json:"event_retention"`
-
-	// Token is resolved from the environment variable named by TokenEnv.
-	// It is excluded from JSON responses and persisted settings.
-	Token string `json:"-"`
-}
-
-// ValidateStartup enforces runtime requirements for the control API entry
-// point. It is called explicitly by the daemon startup path; Parse/Load do
-// not require the token so that --status and offline CLI tooling can decode
-// configuration without the secret. The error reports the environment
-// variable name only, never any secret value.
-func (c ControlConfig) ValidateStartup() error {
-	if !c.Enabled {
-		return nil
-	}
-	if c.TokenEnv == "" {
-		return fmt.Errorf("config: control_api.token_env is required when enabled")
-	}
-	if c.Token == "" {
-		return fmt.Errorf("config: control_api enabled but environment variable %s is not set or empty", c.TokenEnv)
+// ValidateStartup requires the API token for serving. Offline commands can
+// still load the configuration without a token.
+func (c Config) ValidateStartup() error {
+	if c.ControlToken == "" {
+		return fmt.Errorf("config: environment variable %s is not set or empty", ControlTokenEnv)
 	}
 	return nil
 }
 
 // Config is the top-level daemon configuration.
 type Config struct {
-	NodeID              string        `json:"node_id"`
-	StateDir            string        `json:"state_dir"`
-	Database            string        `json:"-"`
-	WorkRoot            string        `json:"-"`
-	LogRoot             string        `json:"-"`
-	LogRetentionDays    int           `json:"log_retention_days"`
-	SkillsDir           string        `json:"skills_dir"`
-	MaxConcurrentTasks  int           `json:"max_concurrent_tasks"`
-	PollIntervalSeconds int           `json:"poll_interval_seconds"`
-	ControlAPI          ControlConfig `json:"control_api"`
-	Repos               []Repo        `json:"repos"`
+	NodeID             string `json:"node_id"`
+	StateDir           string `json:"state_dir"`
+	Database           string `json:"-"`
+	WorkRoot           string `json:"-"`
+	LogRoot            string `json:"-"`
+	SkillsDir          string `json:"skills_dir"`
+	Listen             string `json:"listen"`
+	ControlToken       string `json:"-"`
+	MaxConcurrentTasks int    `json:"max_concurrent_tasks"`
+	Repos              []Repo `json:"repos"`
 }
 
 // defaultsDoc mirrors the top-level "defaults" block in JSON. Pointer and
@@ -151,20 +107,18 @@ type Config struct {
 // empty array: a nil slice means "not set" (inherit), while a non-nil slice
 // (including empty) replaces the inherited value.
 type defaultsDoc struct {
-	GHConfigDir              string        `json:"gh_config_dir,omitempty"`
-	BaseBranch               string        `json:"base_branch,omitempty"`
-	MergePolicy              string        `json:"merge_policy,omitempty"`
-	Enabled                  *bool         `json:"enabled,omitempty"`
-	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
-	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
-	MaxTaskDurationHours     *int          `json:"max_task_duration_hours,omitempty"`
-	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
-	WorktreeSetupCmd         *string       `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds          *int          `json:"max_review_rounds,omitempty"`
-	Admission                *admissionDoc `json:"admission,omitempty"`
-	GitHubCommentFeedback    *bool         `json:"github_comment_feedback,omitempty"`
-	AuthorizedResponders     []string      `json:"authorized_responders,omitempty"`
-	Roles                    *Roles        `json:"roles,omitempty"`
+	GHConfigDir              string   `json:"gh_config_dir,omitempty"`
+	BaseBranch               string   `json:"base_branch,omitempty"`
+	MergePolicy              string   `json:"merge_policy,omitempty"`
+	Enabled                  *bool    `json:"enabled,omitempty"`
+	MaxWorkersPerTask        *int     `json:"max_workers_per_task,omitempty"`
+	WorkerTurnTimeoutMinutes *int     `json:"worker_turn_timeout_minutes,omitempty"`
+	WorktreeSetupCmd         *string  `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds          *int     `json:"max_review_rounds,omitempty"`
+	RequiredLabel            *string  `json:"required_label,omitempty"`
+	GitHubCommentFeedback    *bool    `json:"github_comment_feedback,omitempty"`
+	AuthorizedResponders     []string `json:"authorized_responders,omitempty"`
+	Roles                    *Roles   `json:"roles,omitempty"`
 
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
@@ -174,46 +128,24 @@ type defaultsDoc struct {
 // hotOverrideDoc is the only set of members accepted in an HTTP override
 // payload. Identity, credentials, and other startup-only settings are excluded.
 type hotOverrideDoc struct {
-	Enabled                  *bool         `json:"enabled,omitempty"`
-	MergePolicy              *string       `json:"merge_policy,omitempty"`
-	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
-	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
-	MaxTaskDurationHours     *int          `json:"max_task_duration_hours,omitempty"`
-	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
-	Admission                *admissionDoc `json:"admission,omitempty"`
-	GitHubCommentFeedback    *bool         `json:"github_comment_feedback,omitempty"`
-	Roles                    *Roles        `json:"roles,omitempty"`
-}
-
-// admissionDoc distinguishes a missing field from an explicit empty override.
-type admissionDoc struct {
-	Mode                *string  `json:"mode"`
-	RequiredLabel       *string  `json:"required_label"`
-	IgnoreLabels        []string `json:"ignore_labels"`
-	IgnoreTitlePrefixes []string `json:"ignore_title_prefixes"`
-	IgnoreBodyMarker    *string  `json:"ignore_body_marker"`
+	Enabled                  *bool   `json:"enabled,omitempty"`
+	MergePolicy              *string `json:"merge_policy,omitempty"`
+	MaxWorkersPerTask        *int    `json:"max_workers_per_task,omitempty"`
+	WorkerTurnTimeoutMinutes *int    `json:"worker_turn_timeout_minutes,omitempty"`
+	RequiredLabel            *string `json:"required_label,omitempty"`
+	GitHubCommentFeedback    *bool   `json:"github_comment_feedback,omitempty"`
+	Roles                    *Roles  `json:"roles,omitempty"`
 }
 
 // rawDoc is the raw JSON document shape used during parsing.
 type rawDoc struct {
-	NodeID              string            `json:"node_id"`
-	StateDir            string            `json:"state_dir"`
-	LogRetentionDays    *int              `json:"log_retention_days"`
-	SkillsDir           string            `json:"skills_dir"`
-	MaxConcurrentTasks  *int              `json:"max_concurrent_tasks"`
-	PollIntervalSeconds *int              `json:"poll_interval_seconds"`
-	ControlAPI          *controlDoc       `json:"control_api"`
-	Defaults            *defaultsDoc      `json:"defaults"`
-	Repos               []json.RawMessage `json:"repos"`
-}
-
-// controlDoc mirrors ControlConfig for parsing (Token resolved separately).
-type controlDoc struct {
-	Enabled        *bool  `json:"enabled,omitempty"`
-	Host           string `json:"host,omitempty"`
-	Port           *int   `json:"port,omitempty"`
-	TokenEnv       string `json:"token_env,omitempty"`
-	EventRetention *int   `json:"event_retention,omitempty"`
+	NodeID             string            `json:"node_id"`
+	StateDir           string            `json:"state_dir"`
+	SkillsDir          string            `json:"skills_dir"`
+	Listen             string            `json:"listen"`
+	MaxConcurrentTasks *int              `json:"max_concurrent_tasks"`
+	Defaults           *defaultsDoc      `json:"defaults"`
+	Repos              []json.RawMessage `json:"repos"`
 }
 
 // Load reads the config file at path and parses it.
@@ -226,12 +158,12 @@ func Load(path string) (Config, error) {
 }
 
 // Parse parses JSON configuration, applies defaults, resolves repo overrides
-// and the control token from its named environment variable. The token may
-// legitimately be absent here; ControlConfig.ValidateStartup enforces its
+// and resolves the control token from the fixed environment variable. The token
+// may be absent here; ValidateStartup enforces its
 // presence for the daemon entry point.
 func Parse(data []byte) (Config, error) {
 	var raw rawDoc
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := decodeConfig(data, &raw); err != nil {
 		return Config{}, fmt.Errorf("config: parse json: %w", err)
 	}
 
@@ -249,13 +181,6 @@ func Parse(data []byte) (Config, error) {
 	cfg.Database = filepath.Join(cfg.StateDir, "daemon.sqlite")
 	cfg.WorkRoot = filepath.Join(cfg.StateDir, "worktrees")
 	cfg.LogRoot = filepath.Join(cfg.StateDir, "logs")
-	cfg.LogRetentionDays = 30
-	if raw.LogRetentionDays != nil {
-		if *raw.LogRetentionDays <= 0 || int64(*raw.LogRetentionDays) > math.MaxInt64/int64(24*time.Hour) {
-			return Config{}, fmt.Errorf("config: log_retention_days is outside the supported positive range")
-		}
-		cfg.LogRetentionDays = *raw.LogRetentionDays
-	}
 	if cfg.SkillsDir == "" {
 		return Config{}, fmt.Errorf("config: skills_dir is required")
 	}
@@ -266,31 +191,22 @@ func Parse(data []byte) (Config, error) {
 		}
 		cfg.MaxConcurrentTasks = *raw.MaxConcurrentTasks
 	}
-	cfg.PollIntervalSeconds = 60
-	if raw.PollIntervalSeconds != nil {
-		if *raw.PollIntervalSeconds <= 0 {
-			return Config{}, fmt.Errorf("config: poll_interval_seconds must be > 0")
-		}
-		cfg.PollIntervalSeconds = *raw.PollIntervalSeconds
+	cfg.Listen = strings.TrimSpace(raw.Listen)
+	if cfg.Listen == "" {
+		cfg.Listen = DefaultListen
 	}
-
-	var err error
-	cfg.ControlAPI, err = parseControl(raw.ControlAPI)
-	if err != nil {
-		return Config{}, err
+	_, port, err := net.SplitHostPort(cfg.Listen)
+	number, portErr := strconv.Atoi(port)
+	if err != nil || portErr != nil || number < 1 || number > 65535 {
+		return Config{}, fmt.Errorf("config: listen must be a host:port address with a port in [1, 65535]")
 	}
-	if cfg.ControlAPI.TokenEnv != "" {
-		cfg.ControlAPI.Token = strings.TrimSpace(os.Getenv(cfg.ControlAPI.TokenEnv))
-	}
+	cfg.ControlToken = strings.TrimSpace(os.Getenv(ControlTokenEnv))
 
 	if raw.Defaults != nil && strings.TrimSpace(raw.Defaults.Repo) != "" {
 		return Config{}, fmt.Errorf("config: defaults must not set repo; declare each repo in repos[]")
 	}
 
 	def := resolveDefaults(raw.Defaults)
-	if err := validateTaskDurationHours(def.MaxTaskDurationHours); err != nil {
-		return Config{}, fmt.Errorf("config: defaults: %w", err)
-	}
 
 	for i, r := range raw.Repos {
 		repo, err := buildRepo(def, r)
@@ -313,47 +229,15 @@ func Parse(data []byte) (Config, error) {
 	return cfg, nil
 }
 
-// parseControl applies control_api defaults for unset fields. When the whole
-// section is omitted the control API defaults to enabled on localhost with
-// the documented token environment name and event retention.
-func parseControl(raw *controlDoc) (ControlConfig, error) {
-	c := ControlConfig{
-		Enabled:        true,
-		Host:           DefaultControlHost,
-		Port:           DefaultControlPort,
-		TokenEnv:       DefaultTokenEnv,
-		EventRetention: DefaultEventRetention,
+// Reject unknown settings so a retired admission policy cannot silently
+// turn into the default policy of accepting every open issue.
+func decodeConfig(data []byte, dst any) error {
+	if !json.Valid(data) {
+		return fmt.Errorf("invalid JSON")
 	}
-	if raw == nil {
-		return validateControl(c)
-	}
-	if raw.Enabled != nil {
-		c.Enabled = *raw.Enabled
-	}
-	if strings.TrimSpace(raw.Host) != "" {
-		c.Host = strings.TrimSpace(raw.Host)
-	}
-	if raw.Port != nil {
-		c.Port = *raw.Port
-	}
-	if strings.TrimSpace(raw.TokenEnv) != "" {
-		c.TokenEnv = strings.TrimSpace(raw.TokenEnv)
-	}
-	if raw.EventRetention != nil {
-		c.EventRetention = *raw.EventRetention
-	}
-	return validateControl(c)
-}
-
-// validateControl checks port and retention bounds.
-func validateControl(c ControlConfig) (ControlConfig, error) {
-	if c.Port < 1 || c.Port > 65535 {
-		return ControlConfig{}, fmt.Errorf("config: control_api.port must be in [1, 65535], got %d", c.Port)
-	}
-	if c.EventRetention <= 0 {
-		return ControlConfig{}, fmt.Errorf("config: control_api.event_retention must be > 0")
-	}
-	return c, nil
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst)
 }
 
 // resolveDefaults turns the optional top-level defaults block into a fully
@@ -363,18 +247,10 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		BaseBranch:               "main",
 		MergePolicy:              "manual",
 		Enabled:                  true,
-		MaxConcurrencyPerRepo:    2,
 		MaxWorkersPerTask:        3,
-		MaxTaskDurationHours:     24,
 		WorkerTurnTimeoutMinutes: 20,
 		MaxReviewRounds:          3,
-		Admission: Admission{
-			Mode:                "all_open",
-			IgnoreLabels:        []string{"clickvibe:ignore", "draft", "wontfix", "question"},
-			IgnoreTitlePrefixes: []string{"[WIP]", "[Draft]"},
-			IgnoreBodyMarker:    "<!-- clickvibe:ignore -->",
-		},
-		AuthorizedResponders: []string{},
+		AuthorizedResponders:     []string{},
 		Roles: Roles{
 			Lead:     Role{Backend: BackendCodex, Model: "default"},
 			Worker:   Role{Backend: BackendPi, Model: "zai/glm-5.3-flash"},
@@ -404,14 +280,8 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.Enabled != nil {
 		dst.Enabled = *ov.Enabled
 	}
-	if ov.MaxConcurrencyPerRepo != nil {
-		dst.MaxConcurrencyPerRepo = *ov.MaxConcurrencyPerRepo
-	}
 	if ov.MaxWorkersPerTask != nil {
 		dst.MaxWorkersPerTask = *ov.MaxWorkersPerTask
-	}
-	if ov.MaxTaskDurationHours != nil {
-		dst.MaxTaskDurationHours = *ov.MaxTaskDurationHours
 	}
 	if ov.WorkerTurnTimeoutMinutes != nil {
 		dst.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
@@ -422,8 +292,8 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.MaxReviewRounds != nil {
 		dst.MaxReviewRounds = *ov.MaxReviewRounds
 	}
-	if ov.Admission != nil {
-		applyAdmissionOverlay(&dst.Admission, ov.Admission)
+	if ov.RequiredLabel != nil {
+		dst.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
 	}
 	if ov.GitHubCommentFeedback != nil {
 		dst.GitHubCommentFeedback = *ov.GitHubCommentFeedback
@@ -433,25 +303,6 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.Roles != nil {
 		applyRolesOverlay(&dst.Roles, ov.Roles)
-	}
-}
-
-// applyAdmissionOverlay sparsely merges admission settings.
-func applyAdmissionOverlay(dst *Admission, ov *admissionDoc) {
-	if ov.Mode != nil {
-		dst.Mode = strings.TrimSpace(*ov.Mode)
-	}
-	if ov.RequiredLabel != nil {
-		dst.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
-	}
-	if ov.IgnoreLabels != nil {
-		dst.IgnoreLabels = ov.IgnoreLabels
-	}
-	if ov.IgnoreTitlePrefixes != nil {
-		dst.IgnoreTitlePrefixes = ov.IgnoreTitlePrefixes
-	}
-	if ov.IgnoreBodyMarker != nil {
-		dst.IgnoreBodyMarker = *ov.IgnoreBodyMarker
 	}
 }
 
@@ -545,27 +396,14 @@ func validateRepo(r Repo) error {
 	if !validMergePolicies[strings.TrimSpace(r.MergePolicy)] {
 		return fmt.Errorf("merge_policy %q must be one of manual, auto-if-green", r.MergePolicy)
 	}
-	if r.MaxConcurrencyPerRepo <= 0 {
-		return fmt.Errorf("max_concurrency_per_repo must be > 0")
-	}
 	if r.MaxWorkersPerTask <= 0 {
 		return fmt.Errorf("max_workers_per_task must be > 0")
-	}
-	if err := validateTaskDurationHours(r.MaxTaskDurationHours); err != nil {
-		return err
 	}
 	if r.WorkerTurnTimeoutMinutes <= 0 || int64(r.WorkerTurnTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
 		return fmt.Errorf("worker_turn_timeout_minutes is outside the supported positive range")
 	}
 	if r.MaxReviewRounds <= 0 {
 		return fmt.Errorf("max_review_rounds must be > 0")
-	}
-	mode := strings.TrimSpace(r.Admission.Mode)
-	if !validAdmissionModes[mode] {
-		return fmt.Errorf("admission.mode %q must be one of all_open, label", r.Admission.Mode)
-	}
-	if mode == "label" && strings.TrimSpace(r.Admission.RequiredLabel) == "" {
-		return fmt.Errorf("admission.required_label is required when mode is label")
 	}
 	for _, entry := range []struct {
 		name string
@@ -582,20 +420,13 @@ func validateRepo(r Repo) error {
 	return nil
 }
 
-func validateTaskDurationHours(hours int) error {
-	if hours < 0 || int64(hours) > math.MaxInt64/int64(time.Hour) {
-		return fmt.Errorf("max_task_duration_hours is outside the supported range")
-	}
-	return nil
-}
-
 // buildRepo produces a fully-resolved Repo from the defaults template plus a
 // sparse per-repo JSON override.
 func buildRepo(def Repo, data []byte) (Repo, error) {
 	repo := def
 	if len(data) > 0 {
 		var ov defaultsDoc
-		if err := json.Unmarshal(data, &ov); err != nil {
+		if err := decodeConfig(data, &ov); err != nil {
 			return Repo{}, fmt.Errorf("parse override: %w", err)
 		}
 		applyDefaultsOverlay(&repo, &ov)
@@ -615,13 +446,11 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 		return r, nil
 	}
 	data = bytes.TrimSpace(data)
-	if len(data) == 0 || data[0] != '{' || !json.Valid(data) {
+	if len(data) == 0 || data[0] != '{' {
 		return r, fmt.Errorf("config: repo override must be a JSON object")
 	}
 	var ov hotOverrideDoc
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&ov); err != nil {
+	if err := decodeConfig(data, &ov); err != nil {
 		return r, fmt.Errorf("config: parse repo override: %w", err)
 	}
 	out := r
@@ -631,20 +460,14 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	if ov.MergePolicy != nil {
 		out.MergePolicy = strings.TrimSpace(*ov.MergePolicy)
 	}
-	if ov.MaxConcurrencyPerRepo != nil {
-		out.MaxConcurrencyPerRepo = *ov.MaxConcurrencyPerRepo
-	}
 	if ov.MaxWorkersPerTask != nil {
 		out.MaxWorkersPerTask = *ov.MaxWorkersPerTask
-	}
-	if ov.MaxTaskDurationHours != nil {
-		out.MaxTaskDurationHours = *ov.MaxTaskDurationHours
 	}
 	if ov.WorkerTurnTimeoutMinutes != nil {
 		out.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
 	}
-	if ov.Admission != nil {
-		applyAdmissionOverlay(&out.Admission, ov.Admission)
+	if ov.RequiredLabel != nil {
+		out.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
 	}
 	if ov.GitHubCommentFeedback != nil {
 		out.GitHubCommentFeedback = *ov.GitHubCommentFeedback

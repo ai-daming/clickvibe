@@ -151,11 +151,6 @@ func (tx *Tx) StartActorTurn(turn *ActorTurn, prepare func(*ActorTurn) error) er
 	if err := tx.SaveActor(&actor); err != nil {
 		return err
 	}
-	if actor.Role == "worker" {
-		if err := tx.syncWaitingWorkerClock(turn.TaskID, turn.StartedAt); err != nil {
-			return err
-		}
-	}
 	run, err := tx.run(turn.TaskID, turn.ID)
 	if err != nil {
 		return err
@@ -210,11 +205,6 @@ func (tx *Tx) FinishActorTurn(turn *ActorTurn, actor Actor) error {
 	actor.LastSummary = turn.Summary
 	if err := tx.SaveActor(&actor); err != nil {
 		return err
-	}
-	if actor.Role == "worker" {
-		if err := tx.syncWaitingWorkerClock(turn.TaskID, turn.FinishedAt); err != nil {
-			return err
-		}
 	}
 	run, err := tx.run(turn.TaskID, turn.ID)
 	if err != nil {

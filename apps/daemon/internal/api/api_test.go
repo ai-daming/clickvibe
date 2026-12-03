@@ -131,7 +131,7 @@ func headersWithoutKey(headers map[string]string) map[string]string {
 
 func TestRepoConfigAndScan(t *testing.T) {
 	db := openStore(t, 20)
-	repo := config.Repo{Repo: "example/project", GHConfigDir: "/private/credentials"}
+	repo := config.Repo{Repo: "example/project", GHConfigDir: "/private/credentials", RequiredLabel: "ready"}
 	var scans []string
 	ctx := context.Background()
 
@@ -165,9 +165,9 @@ func TestRepoConfigAndScan(t *testing.T) {
 	if get.Header().Get("ETag") != `"base"` || strings.Contains(get.Body.String(), "credentials") {
 		t.Fatalf("GET ETag or projection invalid: %v %s", get.Header(), get.Body)
 	}
-	if !strings.Contains(get.Body.String(), `"max_task_duration_hours":0`) ||
+	if !strings.Contains(get.Body.String(), `"required_label":"ready"`) ||
 		!strings.Contains(get.Body.String(), `"github_comment_feedback":false`) {
-		t.Fatalf("GET omitted explicit unlimited duration or disabled feedback: %s", get.Body)
+		t.Fatalf("GET omitted required label or disabled feedback: %s", get.Body)
 	}
 	headers["Idempotency-Key"] = "config-1"
 	headers["If-Match"] = `"base"`
@@ -290,7 +290,7 @@ func TestManualApprovalReplaysWithoutAnotherTransition(t *testing.T) {
 	if slots, err := db.ActiveCount(ctx); err != nil || slots != 0 {
 		t.Fatalf("approval must wait for scheduler slot: slots=%d error=%v", slots, err)
 	}
-	claimed, ok, err := db.Claim(ctx, 1, []store.RepoLimit{{Repo: task.Repo, Limit: 1}})
+	claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
 	if err != nil || !ok || claimed.ID != task.ID || claimed.State != store.Merging {
 		t.Fatalf("approved task was not claimed for merging: %+v ok=%v error=%v", claimed, ok, err)
 	}

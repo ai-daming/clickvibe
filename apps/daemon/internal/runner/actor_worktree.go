@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -91,76 +90,4 @@ func (w *Worktrees) FinalizeActorWorktree(ctx context.Context, target Workspace,
 		return names, err
 	}
 	return names, nil
-}
-
-func (e *Engine) discardExpiredActorWorktrees(ctx context.Context, taskID string, repo config.Repo) error {
-	task, err := e.Store.Task(ctx, taskID)
-	if err != nil || !store.IsActive(task.State) || task.PendingEffect != "" {
-		return err
-	}
-	actors, err := e.Store.Actors(ctx, task.ID)
-	if err != nil {
-		return err
-	}
-	var lead store.Actor
-	for _, actor := range actors {
-		if actor.State == store.ActorRunning || ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
-			return fmt.Errorf("actor %s still has active resources after its budget ended", actor.ID)
-		}
-		if actor.Role == roleLead {
-			lead = actor
-		}
-	}
-	for _, actor := range actors {
-		if actor.Role != "worker" || actor.State == store.ActorClosed {
-			continue
-		}
-		w, ok := e.Worktrees.(*Worktrees)
-		if !ok || lead.ID == "" {
-			return errors.New("runner: previous worker worktree cannot be located")
-		}
-		target := Workspace{Dir: lead.WorktreePath, Branch: task.Branch, BaseSHA: lead.BaseSHA}
-		if err := w.RemoveActorWorktree(ctx, target, actor); err != nil {
-			return err
-		}
-		if err := e.Store.Change(ctx, func(tx *store.Tx) error {
-			actor.State = store.ActorClosed
-			if err := tx.SaveActor(&actor); err != nil {
-				return err
-			}
-			return tx.DropActorMessages(task.ID, actor.ID)
-		}); err != nil {
-			return err
-		}
-	}
-	if lead.ID != "" {
-		return e.reclaimBudgetWorkspace(ctx, task, repo, Workspace{
-			Dir: lead.WorktreePath, Branch: task.Branch, BaseSHA: lead.BaseSHA,
-		})
-	}
-	return nil
-}
-
-// Reclaim the checkout at a budget boundary while preserving local edits on
-// the issue branch. An authorized new budget recreates the checkout there.
-func (e *Engine) reclaimBudgetWorkspace(ctx context.Context, task store.Task, repo config.Repo, ws Workspace) error {
-	w, ok := e.Worktrees.(*Worktrees)
-	if !ok || ws.Dir == "" {
-		return nil
-	}
-	if _, err := os.Lstat(ws.Dir); err == nil {
-		if _, err := w.Commit(ctx, ws); err != nil && !errors.Is(err, ErrNoChanges) {
-			return fmt.Errorf("checkpoint Lead workspace before removing it: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := w.Cleanup(ctx, repo, task.IssueNumber); err != nil {
-		return err
-	}
-	_, err := e.Store.UpdateTask(ctx, task.ID, task.State, func(t *store.Task) error {
-		t.SetupComplete = false
-		return nil
-	})
-	return err
 }
