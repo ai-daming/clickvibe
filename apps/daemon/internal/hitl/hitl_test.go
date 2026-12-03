@@ -237,3 +237,102 @@ func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
 		t.Fatalf("lost recovery evidence: %+v", updated)
 	}
 }
+
+func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
+	var got store.Task
+	apply := func(t *testing.T, db *store.Store, ctx context.Context, id, action, raw string) store.Task {
+		t.Helper()
+		var got store.Task
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			got, err = Apply(ctx, tx, id, action, ChannelControlAPI, []byte(raw))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	bumpDrift := func(t *testing.T, db *store.Store, ctx context.Context, task store.Task, rounds int) store.Task {
+		t.Helper()
+		updated, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.BaseDriftRounds = rounds
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return updated
+	}
+
+	// reply on needs_input (drift-limit pause, WAIT, review limits) is human
+	// recovery: the consecutive-drift streak starts over (daemon.md §6.3).
+	ctx, db, task := fixture(t, store.NeedsInput)
+	task = bumpDrift(t, db, ctx, task, 3)
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Drift limit reached."}, task); err != nil {
+		t.Fatal(err)
+	}
+	got = apply(t, db, ctx, task.ID, "reply", `{"text":"resync on dev and continue"}`)
+	if got.BaseDriftRounds != 0 || got.State != store.Queued || got.ResumeState != store.Running ||
+		got.ReplyText != "resync on dev and continue" {
+		t.Fatalf("needs_input reply did not clear the drift streak: %+v", got)
+	}
+
+	// approve_merge keeps the counter: it is not recovery from drift, clearing
+	// happens only on the actual merge.
+	ctx, db, task = fixture(t, store.ReadyToMerge)
+	task = bumpDrift(t, db, ctx, task, 2)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PRNumber, task.ReviewedSHA = 6, "approved-head"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReadyToMerge, Prompt: "Approve merge?"}, task); err != nil {
+		t.Fatal(err)
+	}
+	got = apply(t, db, ctx, task.ID, "approve_merge", "")
+	if got.BaseDriftRounds != 2 || got.State != store.Queued || got.ResumeState != store.Merging ||
+		got.ApprovedSHA != "approved-head" {
+		t.Fatalf("approve_merge must not reset the drift streak: %+v", got)
+	}
+
+	// A human rework reply from the merge queue restarts the delivery loop:
+	// that is human intervention, so the streak clears.
+	ctx, db, task = fixture(t, store.ReadyToMerge)
+	task = bumpDrift(t, db, ctx, task, 2)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PRNumber, task.ReviewedSHA = 6, "approved-head"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReadyToMerge, Prompt: "Approve merge?"}, task); err != nil {
+		t.Fatal(err)
+	}
+	got = apply(t, db, ctx, task.ID, "reply", `{"text":"split the change in two"}`)
+	if got.BaseDriftRounds != 0 || got.State != store.Queued || got.ResumeState != store.Running ||
+		len(got.Steering) != 1 || got.ReviewedSHA != "" {
+		t.Fatalf("ready_to_merge rework did not clear the drift streak: %+v", got)
+	}
+
+	// Reconcile resume/resolve_unmerged is human recovery as well: the task
+	// replays its stage with the drift streak cleared.
+	for _, action := range []string{"resume", "resolve_unmerged"} {
+		ctx, db, task = fixture(t, store.Reconcile)
+		task = bumpDrift(t, db, ctx, task, 4)
+		if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "merge:abc123"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Check the remote result."}, task); err != nil {
+			t.Fatal(err)
+		}
+		got = apply(t, db, ctx, task.ID, action, "")
+		if got.BaseDriftRounds != 0 || got.State != store.Queued ||
+			got.ReconcileAction != action || got.ResumeState != store.Merging {
+			t.Fatalf("%s did not clear the drift streak: %+v", action, got)
+		}
+	}
+}

@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("schema version = %d, want 5", version)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("fresh schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("fresh schema version = %d, want 5", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -210,6 +210,136 @@ func TestOpenV4WithRetiredTaskClockColumns(t *testing.T) {
 	wire, err := json.Marshal(task)
 	if err != nil || strings.Contains(string(wire), "active_ms") || strings.Contains(string(wire), "budget_exceeded") {
 		t.Fatalf("legacy clock leaked into API task: %s (%v)", wire, err)
+	}
+}
+
+func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v4.db")
+	seedV4(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate v4: %v", err)
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if version != 5 {
+		t.Fatalf("schema version = %d, want 5", version)
+	}
+	legacy, err := db.Task(ctx, "t-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.ReviewRounds != 1 || legacy.ReviewedBaseSHA != "frozen-base" || legacy.PRBody != "old body" {
+		t.Fatalf("legacy review columns lost: %+v", legacy)
+	}
+	// The drift counter defaults to a zero streak for pre-migration tasks.
+	if legacy.BaseDriftRounds != 0 {
+		t.Fatalf("legacy base_drift_rounds = %d, want 0", legacy.BaseDriftRounds)
+	}
+	lead := LeadActorID("t-old")
+	pending, err := db.PendingActorMessages(ctx, "t-old", lead)
+	if err != nil || len(pending) != 2 || pending[0].Kind != "worker_finished" || pending[1].Kind != "system_nudge" {
+		t.Fatalf("legacy pending mailbox: %+v, %v", pending, err)
+	}
+
+	// The strict-baseline contract kind rides the existing pending mailbox:
+	// repeated drift events coalesce in id order ahead of the Lead's next turn.
+	for _, kind := range []string{MailboxBaseBranchStale, "human_reply", MailboxBaseBranchStale} {
+		if _, err := db.EnqueueActorMessage(ctx, ActorMessage{TaskID: "t-old", ToActorID: lead,
+			Kind: kind, Payload: json.RawMessage(`{"base":"origin/dev"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if MailboxBaseBranchStale != "base_branch_stale" {
+		t.Fatalf("contract kind drifted: %q", MailboxBaseBranchStale)
+	}
+	pending, err = reopened.PendingActorMessages(ctx, "t-old", lead)
+	if err != nil || len(pending) != 5 || pending[0].Kind != "worker_finished" ||
+		pending[1].Kind != "system_nudge" || pending[2].Kind != MailboxBaseBranchStale ||
+		pending[3].Kind != "human_reply" || pending[4].Kind != MailboxBaseBranchStale {
+		t.Fatalf("coalesced pending order across reopen: %+v, %v", pending, err)
+	}
+	ids := make([]int64, 0, len(pending))
+	for _, message := range pending {
+		ids = append(ids, message.ID)
+	}
+	if err := reopened.MarkActorMessagesDelivered(ctx, "t-old", lead, ids); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	final, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer final.Close()
+	if pending, err = final.PendingActorMessages(ctx, "t-old", lead); err != nil || len(pending) != 0 {
+		t.Fatalf("delivery did not persist across reopen: %+v, %v", pending, err)
+	}
+	// The migrated counter round-trips through SaveTask.
+	if _, err := final.UpdateTask(ctx, "t-old", legacy.State, func(task *Task) error {
+		task.BaseDriftRounds = 2
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := final.Task(ctx, "t-old")
+	if err != nil || got.BaseDriftRounds != 2 || got.Revision != legacy.Revision+1 {
+		t.Fatalf("base_drift_rounds update: %+v, %v", got, err)
+	}
+}
+
+// seedV4 replays the v1..v4 migrations on a raw database and inserts legacy
+// rows, bypassing migrate() so Open performs the v5 migration on real data.
+func seedV4(t *testing.T, path string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(baseSchema); err != nil {
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	for _, schema := range []string{migrationV2, migrationV3, migrationV4} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply migration: %v", err)
+		}
+	}
+	now := ns(time.Now().UTC())
+	seed := []string{
+		`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at,
+			review_rounds,reviewed_base_sha,pr_body) VALUES
+			('t-old','legacy/repo#7','legacy/repo',7,'drift survivor','reviewing',` +
+			strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body')`,
+		`INSERT INTO task_actors(id,task_id,role,backend,state,created_at,updated_at)
+			VALUES ('t-old:lead','t-old','lead','pi','idle',` +
+			strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `)`,
+		`INSERT INTO actor_mailbox(task_id,to_actor_id,kind,payload_json,status,created_at,delivered_at)
+			VALUES ('t-old','t-old:lead','worker_finished','{}','delivered',` +
+			strconv.FormatInt(now-1, 10) + `,` + strconv.FormatInt(now, 10) + `)`,
+		`INSERT INTO actor_mailbox(task_id,to_actor_id,kind,payload_json,created_at)
+			VALUES ('t-old','t-old:lead','worker_finished','{"summary":"done"}',` + strconv.FormatInt(now+1, 10) + `)`,
+		`INSERT INTO actor_mailbox(task_id,to_actor_id,kind,payload_json,created_at)
+			VALUES ('t-old','t-old:lead','system_nudge','{"text":"wake"}',` + strconv.FormatInt(now+2, 10) + `)`,
+	}
+	for _, stmt := range seed {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("seed: %v\n%s", err, stmt)
+		}
 	}
 }
 

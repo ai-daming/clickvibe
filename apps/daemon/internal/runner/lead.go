@@ -140,12 +140,42 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	}); err != nil {
 		return err
 	}
+	// Done Gate (strict baseline, daemon.md §6.3): the candidate must
+	// contain the latest origin/<base> before any push, PR write or review
+	// hand-off. The check runs after the controller released its workers and
+	// before the same-HEAD bypass below, so a stale candidate can never be
+	// pushed or frozen into a PR.
+	latest, err := e.Worktrees.FetchBase(ctx, repo, ws)
+	if err != nil {
+		return err
+	}
+	contains, err := e.Worktrees.ContainsBase(ctx, ws, latest)
+	if err != nil {
+		return err
+	}
+	if !contains {
+		// Use the previously frozen baseline as stale evidence when present;
+		// on a first Done it is empty, so fall back to the prepared base.
+		stale := task.ReviewedBaseSHA
+		if stale == "" {
+			stale = ws.BaseSHA
+		}
+		return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
+	}
 	if task.PRNumber > 0 && storedReviewBaseline(task.ReviewReport) == head {
+		// Same-HEAD bypass: no normal push follows, so persist the latest
+		// base separately before handing off.
+		if task.ReviewedBaseSHA != latest {
+			if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
+				return err
+			}
+		}
 		return e.afterPush(ctx, task, repo, head)
 	}
 	if err := e.update(ctx, task, func(t *store.Task) {
 		t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""
 		t.PendingEffect = "push:" + head
+		t.ReviewedBaseSHA = latest
 	}); err != nil {
 		return err
 	}

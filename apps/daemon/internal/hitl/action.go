@@ -60,6 +60,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 				task.ResumeState = store.Running
 			}
 			task.ReplyText = text
+			// Leaving needs_input is human recovery (daemon.md §6.3): a drift
+			// pause cleared here starts a fresh consecutive-drift count.
+			task.BaseDriftRounds = 0
 			if task.ResumeState == store.Running {
 				actorKind = "human_reply"
 				retainSlot, err = tx.HasRunningWorkers(id)
@@ -72,6 +75,10 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			task.Steering = append(task.Steering, text)
 			task.ResumeState = store.Running
 			task.ReviewedSHA, task.ApprovedSHA = "", ""
+			// Human rework from the merge queue is human intervention (§6.3);
+			// unlike approve_merge it restarts the delivery loop, so the
+			// consecutive-drift streak no longer applies.
+			task.BaseDriftRounds = 0
 		default:
 			return store.Task{}, store.ErrConflict
 		}
@@ -103,6 +110,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
+		// Human reconciliation of an indeterminate result is human intervention
+		// (§6.3); the task replays its stage with the drift streak cleared.
+		task.BaseDriftRounds = 0
 	case "cancel":
 		switch task.State {
 		case store.NeedsInput:

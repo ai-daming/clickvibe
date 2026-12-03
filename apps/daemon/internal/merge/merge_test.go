@@ -49,13 +49,19 @@ func (f *fakeRemote) MergePR(ctx context.Context, repo config.Repo, number int, 
 	return nil
 }
 
+func (f *fakeRemote) getCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getCall
+}
+
 func openPR() PullRequest {
 	return PullRequest{
 		Number:      7,
 		URL:         "https://github.com/acme/widgets/pull/7",
 		State:       "open",
 		HeadSHA:     "abc123",
-		BaseSHA:     "def456",
+		BaseSHA:     baseSHA,
 		BaseBranch:  "main",
 		HeadBranch:  "clickvibe/issue-42",
 		ChecksGreen: true,
@@ -64,6 +70,14 @@ func openPR() PullRequest {
 
 var testRepo = config.Repo{Repo: "acme/widgets", BaseBranch: "main"}
 
+const (
+	reviewedHead = "abc123"
+	baseSHA      = "def456"
+)
+
+// noopFetch reports the frozen base as still current: no drift.
+func noopFetch(_ context.Context) (string, error) { return baseSHA, nil }
+
 func noopBegin() error { return nil }
 
 func TestMergeSuccess(t *testing.T) {
@@ -71,7 +85,7 @@ func TestMergeSuccess(t *testing.T) {
 	g := New(fr)
 
 	beginCalled := false
-	pr, err := g.Merge(context.Background(), testRepo, 7, "abc123", func() error {
+	pr, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, func() error {
 		beginCalled = true
 		return nil
 	})
@@ -95,11 +109,11 @@ func TestMergePassesExpectedHead(t *testing.T) {
 	fr.onMerge = func(n int, head string) { gotHead = head }
 	g := New(fr)
 
-	if _, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin); err != nil {
+	if _, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin); err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
-	if gotHead != "abc123" {
-		t.Fatalf("expectedHead = %q, want abc123", gotHead)
+	if gotHead != reviewedHead {
+		t.Fatalf("expectedHead = %q, want %q", gotHead, reviewedHead)
 	}
 }
 
@@ -107,7 +121,7 @@ func TestMergeStaleReview(t *testing.T) {
 	fr := &fakeRemote{pr: openPR()}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "old-sha", noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, "old-sha", baseSHA, noopFetch, noopBegin)
 	if !errors.Is(err, ErrStaleReview) {
 		t.Fatalf("err = %v, want ErrStaleReview", err)
 	}
@@ -122,7 +136,7 @@ func TestMergeConflict(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("err = %v, want ErrConflict", err)
 	}
@@ -137,7 +151,7 @@ func TestMergeChecksPending(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 	if !errors.Is(err, ErrChecksPending) {
 		t.Fatalf("err = %v, want ErrChecksPending", err)
 	}
@@ -149,22 +163,153 @@ func TestMergeChecksFailed(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 	if !errors.Is(err, ErrChecksFailed) {
 		t.Fatalf("err = %v, want ErrChecksFailed", err)
 	}
 }
 
+func TestMergeBaseBranchStale(t *testing.T) {
+	fr := &fakeRemote{pr: openPR()}
+	g := New(fr)
+
+	beginCalled := false
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) { return "moved-on", nil },
+		func() error { beginCalled = true; return nil })
+	var stale *BaseBranchStaleError
+	if !errors.As(err, &stale) {
+		t.Fatalf("err = %v, want *BaseBranchStaleError", err)
+	}
+	if stale.CurrentSHA != "moved-on" || stale.ReviewedSHA != baseSHA {
+		t.Fatalf("stale = %+v, want current moved-on reviewed %s", stale, baseSHA)
+	}
+	if beginCalled || fr.merged {
+		t.Fatal("no intent or merge may happen while the base is stale")
+	}
+}
+
+// Drift must outrank the other open-PR gates so a simultaneously drifted
+// merge is routed to the Lead's baseline sync (base_branch_stale) instead of
+// a plain re-review.
+func TestDriftWinsOverOtherOpenPRGates(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		update func(*PullRequest)
+	}{
+		{"stale head", func(pr *PullRequest) { pr.HeadSHA = "other-head" }},
+		{"conflict", func(pr *PullRequest) { pr.Conflicting = true }},
+		{"checks pending", func(pr *PullRequest) { pr.ChecksPending = true }},
+		{"checks failed", func(pr *PullRequest) { pr.ChecksGreen = false }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pr := openPR()
+			test.update(&pr)
+			fr := &fakeRemote{pr: pr}
+			g := New(fr)
+
+			_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+				func(_ context.Context) (string, error) { return "moved-on", nil }, noopBegin)
+			var stale *BaseBranchStaleError
+			if !errors.As(err, &stale) {
+				t.Fatalf("err = %v, want drift to take priority", err)
+			}
+			if fr.merged {
+				t.Fatal("merged despite drift")
+			}
+		})
+	}
+}
+
+// Drift is reported even when the PR snapshot's own base SHA would also
+// disagree with the fetched head: the authoritative fetch decides first.
+func TestDriftWinsOverBaseSHAEvidence(t *testing.T) {
+	pr := openPR()
+	pr.BaseSHA = "stale-evidence"
+	fr := &fakeRemote{pr: pr}
+	g := New(fr)
+
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) { return "moved-on", nil }, noopBegin)
+	var stale *BaseBranchStaleError
+	if !errors.As(err, &stale) {
+		t.Fatalf("err = %v, want drift before evidence mismatch", err)
+	}
+}
+
+func TestMergeFetchBaseErrorIsNotDrift(t *testing.T) {
+	fr := &fakeRemote{pr: openPR()}
+	g := New(fr)
+
+	beginCalled := false
+	fetchErr := errors.New("network unreachable")
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) { return "", fetchErr },
+		func() error { beginCalled = true; return nil })
+	if !errors.Is(err, ErrFetchBase) {
+		t.Fatalf("err = %v, want ErrFetchBase", err)
+	}
+	if !errors.Is(err, fetchErr) {
+		t.Fatalf("err = %v, want it to wrap the fetch cause", err)
+	}
+	var stale *BaseBranchStaleError
+	if errors.As(err, &stale) {
+		t.Fatal("a failed fetch must never surface as drift")
+	}
+	if beginCalled || fr.merged {
+		t.Fatal("no intent or merge may happen when the base cannot be fetched")
+	}
+}
+
+// The PR's BaseSHA is corroborating evidence: with the authoritative fetch
+// confirming the reviewed base, a disagreeing snapshot must fail closed.
+func TestMergeBaseSHAEvidenceMismatchFailsClosed(t *testing.T) {
+	pr := openPR()
+	pr.BaseSHA = "stale-evidence"
+	fr := &fakeRemote{pr: pr}
+	g := New(fr)
+
+	beginCalled := false
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch,
+		func() error { beginCalled = true; return nil })
+	if !errors.Is(err, ErrUnknownOutcome) {
+		t.Fatalf("err = %v, want ErrUnknownOutcome on evidence mismatch", err)
+	}
+	var stale *BaseBranchStaleError
+	if errors.As(err, &stale) {
+		t.Fatal("a matching fetched base must not be reported as drift")
+	}
+	if beginCalled || fr.merged {
+		t.Fatal("no intent or merge may happen on inconsistent evidence")
+	}
+}
+
+// An empty PR BaseSHA carries no evidence either way and must not fail.
+func TestMergeEmptyBaseSHASkipsEvidenceCheck(t *testing.T) {
+	pr := openPR()
+	pr.BaseSHA = ""
+	fr := &fakeRemote{pr: pr}
+	if _, err := New(fr).Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+}
+
+// A merge advances the base by definition, so an already-merged PR with the
+// exact reviewed head is a definitive success without re-verifying the base.
 func TestMergeAlreadyMergedMatchingIdentity(t *testing.T) {
 	pr := openPR()
 	pr.State = "merged"
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	got, err := g.Merge(context.Background(), testRepo, 7, "abc123", func() error {
-		t.Error("begin should not be called for an already merged PR")
-		return nil
-	})
+	got, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) {
+			t.Error("fetchBase should not run for an already merged PR")
+			return "moved-on", nil
+		}, func() error {
+			t.Error("begin should not be called for an already merged PR")
+			return nil
+		})
 	if err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
@@ -183,7 +328,7 @@ func TestMergeAlreadyMergedMismatchedIdentity(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 	if !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
 	}
@@ -195,9 +340,24 @@ func TestMergeClosedPRIsUnknownOutcome(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 	if !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
+	}
+}
+
+// Only open PRs get the drift route: a closed PR is reconcile territory even
+// if the base advanced meanwhile.
+func TestClosedPRStateGateBeforeDrift(t *testing.T) {
+	pr := openPR()
+	pr.State = "closed"
+	fr := &fakeRemote{pr: pr}
+	g := New(fr)
+
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) { return "moved-on", nil }, noopBegin)
+	if !errors.Is(err, ErrUnknownOutcome) {
+		t.Fatalf("err = %v, want ErrUnknownOutcome for a closed PR", err)
 	}
 }
 
@@ -206,12 +366,14 @@ func TestMergeErrorIsUnknownOutcomeAndNoRetry(t *testing.T) {
 	fr.mergeErr = errors.New("gh: connection reset")
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+	fetches := 0
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) { fetches++; return baseSHA, nil }, noopBegin)
 	if !errors.Is(err, ErrUnknownOutcome) {
 		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
 	}
-	if fr.getCall != 1 || fr.merges.Load() != 1 {
-		t.Fatalf("calls: get=%d merge=%d, want one of each", fr.getCall, fr.merges.Load())
+	if fr.getCalls() != 1 || fetches != 1 || fr.merges.Load() != 1 {
+		t.Fatalf("calls: get=%d fetch=%d merge=%d, want one of each", fr.getCalls(), fetches, fr.merges.Load())
 	}
 }
 
@@ -220,7 +382,7 @@ func TestMergeBeginErrorAborts(t *testing.T) {
 	g := New(fr)
 
 	beginErr := errors.New("db locked")
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", func() error { return beginErr })
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, func() error { return beginErr })
 	if !errors.Is(err, beginErr) {
 		t.Fatalf("err = %v, want beginErr", err)
 	}
@@ -235,7 +397,7 @@ func TestGuardPersistsIntentBeforeMerge(t *testing.T) {
 	fr.onMerge = func(n int, head string) { order = append(order, "merge") }
 	g := New(fr)
 
-	_, err := g.Merge(context.Background(), testRepo, 7, "abc123", func() error {
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, func() error {
 		order = append(order, "begin")
 		return nil
 	})
@@ -244,6 +406,64 @@ func TestGuardPersistsIntentBeforeMerge(t *testing.T) {
 	}
 	if len(order) != 2 || order[0] != "begin" || order[1] != "merge" {
 		t.Fatalf("order = %v, want [begin merge]", order)
+	}
+}
+
+// The base verification must happen after begin is deferred but before any
+// write: with drift, begin must never run.
+func TestFetchBaseRunsBeforeBegin(t *testing.T) {
+	fr := &fakeRemote{pr: openPR()}
+	var order []string
+	fr.onMerge = func(n int, head string) { order = append(order, "merge") }
+	g := New(fr)
+
+	fetchErr := errors.New("fetch failed")
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+		func(_ context.Context) (string, error) {
+			order = append(order, "fetch")
+			return "", fetchErr
+		}, func() error {
+			order = append(order, "begin")
+			return nil
+		})
+	if !errors.Is(err, ErrFetchBase) {
+		t.Fatalf("err = %v, want ErrFetchBase", err)
+	}
+	if len(order) != 1 || order[0] != "fetch" {
+		t.Fatalf("order = %v, want fetch only (before begin and merge)", order)
+	}
+}
+
+func TestMergeRequiresReviewedBaseAndFetch(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		reviewedSHA      string
+		reviewedBaseSHA  string
+		fetchBase        func(context.Context) (string, error)
+		begin            func() error
+		wantValidInputOK bool
+	}{
+		{"empty reviewed sha", "", baseSHA, noopFetch, noopBegin, false},
+		{"empty reviewed base sha", reviewedHead, "", noopFetch, noopBegin, false},
+		{"nil fetch callback", reviewedHead, baseSHA, nil, noopBegin, false},
+		{"valid inputs", reviewedHead, baseSHA, noopFetch, noopBegin, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fr := &fakeRemote{pr: openPR()}
+			_, err := New(fr).Merge(context.Background(), testRepo, 7, test.reviewedSHA, test.reviewedBaseSHA, test.fetchBase, test.begin)
+			if test.wantValidInputOK {
+				if err != nil {
+					t.Fatalf("Merge: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected rejection of invalid inputs")
+			}
+			if fr.getCalls() != 0 {
+				t.Fatalf("GetPR called %d times, want 0 before input validation", fr.getCalls())
+			}
+		})
 	}
 }
 
@@ -270,7 +490,7 @@ func TestSameRepoBaseSerializes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin); err != nil {
+			if _, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin); err != nil {
 				t.Errorf("Merge: %v", err)
 			}
 		}()
@@ -332,7 +552,7 @@ func TestDifferentReposAndBasesProceedConcurrently(t *testing.T) {
 	results := make(chan error, len(repos))
 	for _, repo := range repos {
 		go func() {
-			_, err := g.Merge(ctx, repo, 7, "abc123", noopBegin)
+			_, err := g.Merge(ctx, repo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 			results <- err
 		}()
 	}
@@ -370,7 +590,7 @@ func TestWrongBaseAndNumberNeverWrite(t *testing.T) {
 			pr := openPR()
 			test.update(&pr)
 			fr := &fakeRemote{pr: pr}
-			_, err := New(fr).Merge(context.Background(), testRepo, 7, "abc123", func() error {
+			_, err := New(fr).Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, func() error {
 				t.Error("begin called for a different target")
 				return nil
 			})
@@ -405,7 +625,7 @@ func TestWaitingCancelledByContext(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin)
+		_, _ = g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
 	}()
 	defer func() {
 		close(release)
@@ -419,7 +639,7 @@ func TestWaitingCancelledByContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := g.Merge(ctx, testRepo, 7, "abc123", noopBegin); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := g.Merge(ctx, testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want context.DeadlineExceeded while waiting", err)
 	}
 }
@@ -430,13 +650,60 @@ func TestLockReleasedAfterError(t *testing.T) {
 	fr := &fakeRemote{pr: pr}
 	g := New(fr)
 
-	if _, err := g.Merge(context.Background(), testRepo, 7, "abc123", noopBegin); !errors.Is(err, ErrConflict) {
+	if _, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin); !errors.Is(err, ErrConflict) {
 		t.Fatalf("first merge err = %v", err)
 	}
 	// The lock must have been released; a subsequent attempt must not hang.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if _, err := g.Merge(ctx, testRepo, 7, "abc123", noopBegin); !errors.Is(err, ErrConflict) {
+	if _, err := g.Merge(ctx, testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second merge err = %v, want ErrConflict (lock was released)", err)
+	}
+}
+
+// The strict base check must run inside the (repo, base) lock: while one
+// Merge is inside fetchBase, a second Merge on the same repo and base may not
+// even observe the remote — it has to wait for the lock first.
+func TestBaseVerificationRunsUnderLock(t *testing.T) {
+	fr := &fakeRemote{pr: openPR()}
+	g := New(fr)
+
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA,
+			func(_ context.Context) (string, error) {
+				close(inFetch)
+				<-releaseFetch
+				return baseSHA, nil
+			}, noopBegin)
+		firstDone <- err
+	}()
+	<-inFetch
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
+		secondDone <- err
+	}()
+
+	// The second merge must stay parked on the lock: no GetPR, no fetch, no
+	// completion while the first one is verifying the base.
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second merge finished while the first held the lock inside fetchBase: %v", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+	if got := fr.getCalls(); got != 1 {
+		t.Fatalf("GetPR calls while first merge verifies base = %d, want 1 (second must wait for the lock)", got)
+	}
+
+	close(releaseFetch)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first merge: %v", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second merge: %v", err)
 	}
 }

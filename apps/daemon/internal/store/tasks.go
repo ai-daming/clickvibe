@@ -24,6 +24,7 @@ type Task struct {
 	PRBody          string    `json:"-"`
 	ReviewedSHA     string    `json:"reviewed_sha,omitempty"`
 	ReviewRounds    int       `json:"review_rounds"`
+	BaseDriftRounds int       `json:"base_drift_rounds"`
 	Steering        []string  `json:"steering"`
 	ReconcileReason string    `json:"reconcile_reason,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -41,9 +42,9 @@ type Task struct {
 }
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
-	branch, pr_number, pr_url, reviewed_sha, review_rounds, steering_json, reconcile_reason,
-	created_at, updated_at, revision, resume_state, lead_session_id, pending_effect,
-	reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
+	branch, pr_number, pr_url, reviewed_sha, review_rounds, base_drift_rounds, steering_json,
+	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
+	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body`
 
 type rowScanner interface {
@@ -56,7 +57,7 @@ func readTask(row rowScanner) (Task, error) {
 	var dependencies, steering string
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
-		&task.ReviewedSHA, &task.ReviewRounds, &steering, &task.ReconcileReason,
+		&task.ReviewedSHA, &task.ReviewRounds, &task.BaseDriftRounds, &steering, &task.ReconcileReason,
 		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody)
@@ -196,11 +197,11 @@ func (tx *Tx) SaveTask(task *Task) error {
 	}
 	now := time.Now().UTC()
 	result, err := tx.Exec(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
-		review_rounds=?,steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
+		review_rounds=?,base_drift_rounds=?,steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
-		steering, task.ReconcileReason, ns(now), task.ResumeState, task.LeadSessionID,
+		task.BaseDriftRounds, steering, task.ReconcileReason, ns(now), task.ResumeState, task.LeadSessionID,
 		task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody, task.ID, task.Revision)
 	if err != nil {

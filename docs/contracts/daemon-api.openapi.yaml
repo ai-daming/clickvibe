@@ -588,6 +588,7 @@ components:
         depends_on: { type: array, items: { type: string } }
         steering: { type: array, items: { type: string } }
         review_rounds: { type: integer }
+        base_drift_rounds: { type: integer, minimum: 0 }
         revision: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }

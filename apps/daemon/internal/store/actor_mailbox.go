@@ -7,6 +7,16 @@ import (
 	"time"
 )
 
+// Durable mailbox message kinds delivered to task actors. Kinds are part of
+// the store integration contract: the runner consumes them verbatim.
+const (
+	// MailboxBaseBranchStale tells the Lead that origin/<base_branch> advanced
+	// past the frozen baseline (Done Gate, APPROVE Gate, or merge lock). It
+	// reuses the plain pending-mailbox semantics: pending messages coalesce in
+	// id order into the Lead's next turn (actor-orchestration.md §5.2).
+	MailboxBaseBranchStale = "base_branch_stale"
+)
+
 type ActorMessage struct {
 	ID          int64           `json:"id"`
 	TaskID      string          `json:"task_id"`

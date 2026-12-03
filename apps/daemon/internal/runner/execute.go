@@ -31,6 +31,13 @@ type WorktreeManager interface {
 	Commit(context.Context, Workspace) (string, error)
 	LeadChangedFiles(context.Context, Workspace, string, string) ([]string, error)
 	PushSHA(context.Context, config.Repo, Workspace, string) error
+	// FetchBase refreshes origin/<repo.BaseBranch> and returns its current
+	// tip SHA. Strict baseline gates use it as the authoritative Git read;
+	// a failed fetch must surface as an error, never as inferred drift.
+	FetchBase(context.Context, config.Repo, Workspace) (string, error)
+	// ContainsBase reports whether the workspace HEAD already contains the
+	// given base SHA as an ancestor (git merge-base --is-ancestor).
+	ContainsBase(context.Context, Workspace, string) (bool, error)
 }
 
 // Engine drives the Lead-based execution kernel. The Lead agent owns dynamic

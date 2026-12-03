@@ -230,6 +230,13 @@ ALTER TABLE tasks ADD COLUMN pr_body TEXT NOT NULL DEFAULT '';
 PRAGMA user_version = 4;
 `
 
+// migrationV5 adds the strict baseline-drift anti-livelock counter
+// (daemon.md §6.3). It is additive: legacy tasks start with a zero streak.
+const migrationV5 = `
+ALTER TABLE tasks ADD COLUMN base_drift_rounds INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 5;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -264,9 +271,14 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 3:
-			_, err := tx.Exec(migrationV4)
-			return err
+			if _, err := tx.Exec(migrationV4); err != nil {
+				return err
+			}
+			fallthrough
 		case 4:
+			_, err := tx.Exec(migrationV5)
+			return err
+		case 5:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)

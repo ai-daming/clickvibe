@@ -268,22 +268,13 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	if err := w.ensureCache(ctx, &rp, cache, url); err != nil {
 		return Workspace{}, err
 	}
-	baseRef := "refs/heads/" + repo.BaseBranch
-	if _, err := w.git(ctx, &rp, cache, "check-ref-format", baseRef); err != nil {
-		return Workspace{}, fmt.Errorf("runner: invalid base branch")
-	}
-	tracking := "refs/remotes/origin/" + repo.BaseBranch
-	if _, err := w.git(ctx, &rp, cache, "fetch", "--no-tags", "origin", "+"+baseRef+":"+tracking); err != nil {
-		return Workspace{}, fmt.Errorf("runner: fetch base branch: %w", err)
+	defaultSHA, err := w.fetchBaseRef(ctx, &rp, cache)
+	if err != nil {
+		return Workspace{}, err
 	}
 
 	branch := fmt.Sprintf("clickvibe/issue-%d", number)
 	wtDir := filepath.Join(worktreesDir(cache), fmt.Sprintf("issue-%d", number))
-
-	defaultSHA, err := w.git(ctx, &rp, cache, "rev-parse", "--verify", tracking+"^{commit}")
-	if err != nil {
-		return Workspace{}, fmt.Errorf("runner: resolve default branch: %w", err)
-	}
 
 	if _, err := os.Stat(wtDir); err == nil {
 		// Existing retained worktree: validate identity, never reset.
@@ -295,6 +286,9 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 			return Workspace{}, fmt.Errorf("runner: worktree branch identity mismatch: %q != %q", got, branch)
 		}
 		common, err := w.git(ctx, &rp, wtDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Workspace{}, err
+		}
 		if err != nil || filepath.Clean(common) != filepath.Clean(cache) {
 			return Workspace{}, fmt.Errorf("runner: worktree does not belong to cache %s", cache)
 		}
@@ -321,6 +315,119 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
 }
 
+// fetchBaseRef force-updates the remote-tracking ref of the configured base
+// branch and returns the exact fetched commit SHA. The leading + in the
+// refspec keeps the fetch working after an upstream force push. The caller
+// must hold the per-repo cache lock so no concurrent FetchBase/Prepare can
+// interleave. The returned SHA is resolved from this fetch's own FETCH_HEAD
+// snapshot, not from the shared refs/remotes/origin/<base> tracking ref:
+// FETCH_HEAD lives in the bare cache's own GIT_DIR, while the tracking ref
+// lives in the shared common dir and can be rewritten by a plain `git fetch`
+// from a linked Lead/Worker worktree that holds no cache.lock.
+func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache string) (string, error) {
+	baseRef := "refs/heads/" + repo.BaseBranch
+	if _, err := w.git(ctx, repo, cache, "check-ref-format", baseRef); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+		return "", fmt.Errorf("runner: invalid base branch")
+	}
+	tracking := "refs/remotes/origin/" + repo.BaseBranch
+	if _, err := w.git(ctx, repo, cache, "fetch", "--no-tags", "origin", "+"+baseRef+":"+tracking); err != nil {
+		return "", fmt.Errorf("runner: fetch base branch: %w", err)
+	}
+	return w.resolveFetchSnapshot(ctx, repo, cache)
+}
+
+// resolveFetchSnapshot returns the commit captured by the most recent fetch
+// in the bare cache. The refspec only ever requests the configured base, so
+// FETCH_HEAD's first (and only) entry is exactly that base's fetched tip;
+// rev-parse resolves the first entry. It deliberately ignores the shared
+// tracking ref, which a foreign fetch may have moved meanwhile.
+func (w *Worktrees) resolveFetchSnapshot(ctx context.Context, repo *config.Repo, cache string) (string, error) {
+	sha, err := w.git(ctx, repo, cache, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "", err
+	}
+	if err != nil {
+		return "", fmt.Errorf("runner: resolve base branch: %w", err)
+	}
+	return sha, nil
+}
+
+// FetchBase fetches only the configured base branch into the repo cache and
+// returns the exact fetched commit SHA. The workspace must belong to this
+// repo's managed worktrees. The per-repo cache lock serializes with Prepare
+// and other FetchBase calls sharing the bare cache, and the returned SHA is
+// exactly the tip this call fetched. Credential handling, ambient Git env
+// stripping, timeouts and cancellation follow the existing operation rules.
+func (w *Worktrees) FetchBase(ctx context.Context, repo config.Repo, ws Workspace) (string, error) {
+	owner, err := sanitize(repoOwner(repo), "owner")
+	if err != nil {
+		return "", err
+	}
+	name, err := sanitize(repoName(repo), "repo")
+	if err != nil {
+		return "", err
+	}
+	if err := w.validateWorkspace(ctx, &repo, ws); err != nil {
+		return "", err
+	}
+	root, err := w.root()
+	if err != nil {
+		return "", err
+	}
+	cache := w.cacheDir(root, owner, name)
+	gate, err := lockRepo(ctx, filepath.Join(root, repoKey(owner, name), "cache.lock"))
+	if err != nil {
+		return "", err
+	}
+	defer gate.Close()
+
+	rp := repo
+	url := w.cloneURL(repo)
+	if url == "" {
+		return "", errors.New("runner: repo has no clone URL")
+	}
+	if err := w.ensureCache(ctx, &rp, cache, url); err != nil {
+		return "", err
+	}
+	return w.fetchBaseRef(ctx, &rp, cache)
+}
+
+// ContainsBase reports whether the workspace HEAD already contains the given
+// frozen base SHA. A merge-base exit status of 1 means "not an ancestor" and
+// is reported as (false, nil); any other failure is an error. The base must
+// be an exact commit SHA, never a mutable ref name, so the check can never
+// silently follow a ref that moved after the SHA was frozen.
+func (w *Worktrees) ContainsBase(ctx context.Context, ws Workspace, baseSHA string) (bool, error) {
+	if err := w.validateWorkspace(ctx, nil, ws); err != nil {
+		return false, err
+	}
+	if baseSHA == "" {
+		return false, errors.New("runner: base must be an exact frozen commit SHA")
+	}
+	resolved, err := w.git(ctx, nil, ws.Dir, "rev-parse", "--verify", "--end-of-options", baseSHA+"^{commit}")
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false, err
+	}
+	if err != nil || resolved != baseSHA {
+		return false, errors.New("runner: base must be an exact frozen commit SHA")
+	}
+	res, err := w.gitRun(ctx, nil, ws.Dir, "merge-base", "--is-ancestor", baseSHA, "HEAD")
+	if err != nil {
+		return false, err
+	}
+	switch res.code {
+	case 0:
+		return true, nil
+	case 1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("runner: git merge-base --is-ancestor exited with status %d", res.code)
+	}
+}
+
 // PrepareReview checks out the exact candidate in a temporary detached worktree.
 func (w *Worktrees) PrepareReview(ctx context.Context, task Workspace, head string) (Workspace, error) {
 	if task.Branch == "" {
@@ -330,6 +437,9 @@ func (w *Worktrees) PrepareReview(ctx context.Context, task Workspace, head stri
 		return Workspace{}, err
 	}
 	resolved, err := w.git(ctx, nil, task.Dir, "rev-parse", "--verify", "--end-of-options", head+"^{commit}")
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return Workspace{}, err
+	}
 	if err != nil || resolved != head {
 		return Workspace{}, errors.New("runner: review requires an exact candidate SHA")
 	}
@@ -386,8 +496,19 @@ func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws
 		if err != nil {
 			return err
 		}
-		if !within(worktreesDir(w.cacheDir(root, owner, name)), ws.Dir) {
+		cache := w.cacheDir(root, owner, name)
+		if !within(worktreesDir(cache), ws.Dir) {
 			return fmt.Errorf("runner: workspace dir %s outside managed worktrees", ws.Dir)
+		}
+		// The workspace's Git common dir must be this repo's managed cache, so
+		// a worktree linked to a foreign repository cannot pass the pathname
+		// check by being moved or symlinked into a managed pathname.
+		common, err := w.git(ctx, repo, ws.Dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if err != nil || filepath.Clean(common) != filepath.Clean(cache) {
+			return fmt.Errorf("runner: worktree does not belong to cache %s", cache)
 		}
 	}
 	if _, err := w.git(ctx, repo, ws.Dir, "rev-parse", "--git-dir"); err != nil {
@@ -400,6 +521,9 @@ func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws
 		}
 		got, err := w.git(ctx, repo, ws.Dir, "rev-parse", "--abbrev-ref", "HEAD")
 		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			return err
 		}
 		if got != expected {
@@ -407,7 +531,10 @@ func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws
 		}
 	}
 	if ws.BaseSHA != "" {
-		if !refExists(ctx, w, repo, ws.Dir, ws.BaseSHA+"^{commit}") {
+		if _, err := w.git(ctx, repo, ws.Dir, "rev-parse", "--verify", "--quiet", ws.BaseSHA+"^{commit}"); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return fmt.Errorf("runner: invalid base SHA %s", ws.BaseSHA)
 		}
 	}

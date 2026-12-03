@@ -1,8 +1,11 @@
 // Package merge implements the per-(repo, base) serialized merge guard.
 //
-// Invariants enforced here (see architecture spec §6.5):
+// Invariants enforced here (see architecture spec §6.4):
 //   - All guards are evaluated while holding the (repo, base_branch) lock;
 //     repos and different base branches never block each other.
+//   - The authoritative origin/<base_branch> head, fetched under the lock,
+//     must equal the frozen reviewed base SHA; otherwise the caller receives
+//     a *BaseBranchStaleError so the Lead can sync the baseline and re-review.
 //   - The PR's current HEAD SHA must match the reviewed SHA.
 //   - CI checks must be verified green and no conflicts may exist.
 //   - The begin() hook persists intent *before* the mutating remote call.
@@ -44,7 +47,27 @@ var (
 	// ErrWrongBase is returned when the PR does not target the expected base
 	// branch.
 	ErrWrongBase = errors.New("merge: pr targets unexpected base branch")
+
+	// ErrFetchBase is returned when the authoritative fetch of
+	// origin/<base_branch> fails. It always wraps the underlying cause and is
+	// deliberately distinct from *BaseBranchStaleError: an unavailable fetch
+	// must never be mistaken for proven drift.
+	ErrFetchBase = errors.New("merge: fetch origin base branch failed")
 )
+
+// BaseBranchStaleError reports that origin/<base_branch> no longer points at
+// the frozen reviewed base SHA. Callers detect it with errors.As and route the
+// task back to the Lead for baseline sync and re-review (base_branch_stale).
+type BaseBranchStaleError struct {
+	// CurrentSHA is the authoritative origin base branch head at check time.
+	CurrentSHA string
+	// ReviewedSHA is the frozen base SHA the review approved against.
+	ReviewedSHA string
+}
+
+func (e *BaseBranchStaleError) Error() string {
+	return fmt.Sprintf("merge: base branch stale: reviewed base %s, current origin head %s", e.ReviewedSHA, e.CurrentSHA)
+}
 
 // PullRequest is the projection of a remote PR the guard operates on.
 type PullRequest struct {
@@ -151,19 +174,32 @@ func (g *Guard) acquire(ctx context.Context, key lockKey) (func(), error) {
 // number in repo.
 //
 // repo.BaseBranch is the configured required base branch; the PR must target
-// it. reviewedSHA is the SHA that was approved by review; it must be
-// non-empty and the PR's current HEAD must still equal it. begin is invoked
-// after all guards pass and before the mutating remote call, so the caller
-// can persist intent (e.g. mark the task as merging); if begin fails,
-// nothing is merged. An already-merged PR with the exact reviewed SHA and
-// expected base is a definitive success: begin is not invoked and no remote
+// it. reviewedSHA is the HEAD SHA approved by review and reviewedBaseSHA the
+// frozen origin/<base_branch> SHA the review was based on; both must be
+// non-empty. fetchBase must return the authoritative origin base head; it is
+// invoked under the (repo, base) lock, after the PR is observed open and
+// before begin or any mutating call. If the fetched head differs from
+// reviewedBaseSHA, a *BaseBranchStaleError is returned. Proven drift takes
+// precedence over stale heads, conflicts and CI for an otherwise open valid
+// PR, so a simultaneously drifted merge is routed to the Lead's baseline sync
+// rather than a plain re-review. A fetch failure surfaces as ErrFetchBase
+// wrapping its cause and is never reported as drift. The PR snapshot's own
+// BaseSHA is corroborating evidence only; if it disagrees with the
+// authoritative fetched head, Merge fails closed rather than guessing which
+// observation is right.
+//
+// begin is invoked after all guards pass and before the mutating remote call,
+// so the caller can persist intent (e.g. mark the task as merging); if begin
+// fails, nothing is merged. An already-merged PR with the exact reviewed SHA
+// and expected base is a definitive success: begin is not invoked, the base
+// is not re-verified (the merge itself is what advanced it) and no remote
 // merge is issued.
 //
 // On success the returned PullRequest is reported as merged. If the merge
 // command's outcome cannot be determined, ErrUnknownOutcome is returned and
 // the caller must reconcile — Merge never retries and never reports success
 // on failure.
-func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewedSHA string, begin func() error) (PullRequest, error) {
+func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewedSHA, reviewedBaseSHA string, fetchBase func(context.Context) (string, error), begin func() error) (PullRequest, error) {
 	// Validate configuration and intent before any remote interaction.
 	base := strings.TrimSpace(repo.BaseBranch)
 	if repoKey(repo) == "" || number <= 0 {
@@ -174,6 +210,12 @@ func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewe
 	}
 	if strings.TrimSpace(reviewedSHA) == "" {
 		return PullRequest{}, fmt.Errorf("merge: empty reviewed sha for pr #%d", number)
+	}
+	if strings.TrimSpace(reviewedBaseSHA) == "" {
+		return PullRequest{}, fmt.Errorf("merge: empty reviewed base sha for pr #%d", number)
+	}
+	if fetchBase == nil {
+		return PullRequest{}, fmt.Errorf("merge: fetching the origin base head is required")
 	}
 
 	// Lock is taken at (normalized repo, configured base) granularity. The
@@ -200,14 +242,45 @@ func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewe
 		return pr, fmt.Errorf("%w: pr #%d targets %q, want %q", ErrWrongBase, number, pr.BaseBranch, base)
 	}
 
-	if err := g.check(pr, reviewedSHA); err != nil {
-		return pr, err
+	// Definitive state gates, evaluated before base verification. A merge
+	// itself advances origin/<base>, so an already-merged PR with the exact
+	// reviewed SHA is a success without re-verifying the base; anything else
+	// non-open is surfaced for reconcile rather than guessed.
+	if pr.State == "merged" {
+		if pr.HeadSHA == reviewedSHA {
+			return pr, nil
+		}
+		return pr, fmt.Errorf("%w: pr already merged with head %s, reviewed %s", ErrUnknownOutcome, pr.HeadSHA, reviewedSHA)
+	}
+	if pr.State != "open" {
+		return pr, fmt.Errorf("%w: pr state %q", ErrUnknownOutcome, pr.State)
 	}
 
-	// Already merged with the exact reviewed SHA and expected base: nothing
-	// left to do — no begin hook, no mutating remote call.
-	if pr.State == "merged" {
-		return pr, nil
+	// Strict baseline verification (§6.4): the authoritative origin/<base>
+	// head is fetched while holding the (repo, base) lock, before intent is
+	// persisted or any write happens. Drift outranks stale heads, conflicts
+	// and CI so a simultaneously drifted merge takes the Lead sync route.
+	currentBase, err := fetchBase(ctx)
+	if err != nil {
+		// Unavailable evidence is not drift: report the fetch failure with its
+		// own cause and let the caller decide (never *BaseBranchStaleError).
+		return pr, fmt.Errorf("%w: pr #%d: %w", ErrFetchBase, number, err)
+	}
+	if strings.TrimSpace(currentBase) == "" {
+		return pr, fmt.Errorf("%w: pr #%d: missing fetched SHA", ErrFetchBase, number)
+	}
+	if currentBase != reviewedBaseSHA {
+		return pr, &BaseBranchStaleError{CurrentSHA: currentBase, ReviewedSHA: reviewedBaseSHA}
+	}
+	// The PR snapshot's base SHA is consistency evidence only (GitHub caches
+	// it); the fetched head above is authoritative. When drift is confirmed it
+	// is reported first; failing that, any disagreement still fails closed.
+	if pr.BaseSHA != "" && pr.BaseSHA != currentBase {
+		return pr, fmt.Errorf("%w: pr #%d base sha %s disagrees with fetched origin %s", ErrUnknownOutcome, number, pr.BaseSHA, currentBase)
+	}
+
+	if err := g.check(pr, reviewedSHA); err != nil {
+		return pr, err
 	}
 
 	// Persist intention before invoking the merge — invariant ④: after this
@@ -232,25 +305,11 @@ func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewe
 	return pr, nil
 }
 
-// check validates a PR under lock. It must only be reached for a PR on the
-// expected base branch with a non-empty reviewedSHA. An already-merged PR is
-// definitive success only with the exact reviewed SHA; anything else with a
-// non-open state is surfaced for reconcile rather than guessed.
+// check validates an open PR under lock: head identity, conflicts and CI.
+// It must only be reached for a PR on the expected base branch with a
+// non-empty reviewed SHA whose state gates and strict base verification have
+// already passed in Merge.
 func (g *Guard) check(pr PullRequest, reviewedSHA string) error {
-	if pr.State == "merged" {
-		if pr.HeadSHA == reviewedSHA {
-			return nil
-		}
-		// It was merged, but not with the SHA we reviewed: the identity does
-		// not match, so the outcome for our intent is indeterminate.
-		return fmt.Errorf("%w: pr already merged with head %s, reviewed %s", ErrUnknownOutcome, pr.HeadSHA, reviewedSHA)
-	}
-	if pr.State != "open" {
-		// closed (or unknown state) without merge: not mergeable, surface for
-		// reconcile rather than guessing.
-		return fmt.Errorf("%w: pr state %q", ErrUnknownOutcome, pr.State)
-	}
-
 	if pr.HeadSHA != reviewedSHA {
 		return ErrStaleReview
 	}

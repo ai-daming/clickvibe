@@ -225,13 +225,41 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return err
+	}
+	if task.ReviewedBaseSHA == "" {
+		// A live pre-existing merge approval without a frozen baseline came
+		// from an old candidate. Do not authorize it by checking the latest
+		// local HEAD: send it to a fresh review instead, clearing the
+		// approved/reviewed HEAD while leaving the drift counter unchanged.
+		if err := e.update(ctx, task, func(t *store.Task) {
+			t.ApprovedSHA, t.ReviewedSHA = "", ""
+			t.State = store.Reviewing
+			// Clear any stale merge intent and reconciliation bookkeeping so
+			// the next phase cannot replay a journaled merge:<sha> from the
+			// wrong (fresh-review) state.
+			t.PendingEffect, t.ReconcileAction, t.ReconcileReason = "", "", ""
+			t.ResumeState = ""
+		}); err != nil {
+			return err
+		}
+		return nil
+	}
 	parent, err := e.latestRun(ctx, task.ID, roleLead)
 	if err != nil {
 		return err
 	}
+	fetchBase := func(ctx context.Context) (string, error) {
+		// Fresh Git read through the shared worktree; the guard runs this
+		// under the (repo, base_branch) merge lock so a concurrent merge can
+		// never advance the base between the check and the merge.
+		return e.Worktrees.FetchBase(ctx, repo, ws)
+	}
 	for {
 		var writer *runlog.Writer
-		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, func() error {
+		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
 			record := store.Run{TaskID: task.ID, Role: roleMerge, Label: "guarded merge", Backend: "github"}
 			if parent != nil {
 				record.ParentRunID = &parent.ID
@@ -252,6 +280,13 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		}
 		if err == nil {
 			return e.confirmMerge(ctx, task, pr)
+		}
+		var staleBase *merge.BaseBranchStaleError
+		if errors.As(err, &staleBase) {
+			// Typed drift was confirmed under the merge lock; route it back
+			// to the Lead strictly outside the lock. An already-completed
+			// merge returns success above and is never undone here.
+			return e.classifyStaleBase(ctx, task, repo, ws, staleBase, task.ReviewedBaseSHA)
 		}
 		if !errors.Is(err, merge.ErrChecksPending) {
 			if errors.Is(err, merge.ErrStaleReview) && task.PendingEffect == "" {
@@ -304,6 +339,9 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 		}
 		current.State = store.Merged
 		current.PRURL, current.PendingEffect, current.ReconcileAction = pr.URL, "", ""
+		// A confirmed merge is the definitive end of consecutive drift; later
+		// branch advances never resurrect a merged task.
+		current.BaseDriftRounds = 0
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}

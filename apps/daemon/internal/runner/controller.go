@@ -179,6 +179,19 @@ func (c *TaskController) reloadTask() error {
 	return err
 }
 
+// newLeadActor builds the canonical idle Lead actor row for a task at the
+// given workspace. Controller recovery and the strict-baseline drift path
+// share it so a legacy task without a Lead always gets the same identity and
+// session layout, whichever route creates it first.
+func newLeadActor(taskID string, repo config.Repo, sessionDir string, ws Workspace) store.Actor {
+	role := repo.Roles.Lead
+	return store.Actor{
+		ID: store.LeadActorID(taskID), TaskID: taskID, Role: roleLead, Label: "lead",
+		Backend: role.Backend, Model: role.Model, SessionDir: sessionDir,
+		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, State: store.ActorIdle,
+	}
+}
+
 func (c *TaskController) initialize() error {
 	actors, err := c.config.Store.Actors(c.ctx, c.task.ID)
 	if err != nil {
@@ -207,12 +220,7 @@ func (c *TaskController) initialize() error {
 	}
 	lead := c.actors[c.leadID]
 	if lead == nil {
-		role := c.config.Repo.Roles.Lead
-		actor := store.Actor{
-			ID: c.leadID, TaskID: c.task.ID, Role: roleLead, Label: "lead",
-			Backend: role.Backend, Model: role.Model, SessionDir: c.config.LeadSessionDir,
-			WorktreePath: c.config.Workspace.Dir, BaseSHA: c.config.Workspace.BaseSHA, State: store.ActorIdle,
-		}
+		actor := newLeadActor(c.task.ID, c.config.Repo, c.config.LeadSessionDir, c.config.Workspace)
 		if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
 			return tx.CreateActor(&actor)
 		}); err != nil {
@@ -333,12 +341,22 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 		switch msg.Kind {
 		case "human_reply":
 			trigger = "human_input"
-		case "worker_stalled":
+		case store.MailboxBaseBranchStale:
 			if trigger != "human_input" {
+				// Human replies outrank baseline sync, and sync outranks
+				// worker wake-ups: a stale candidate cannot enter review.
+				trigger = "base_drift"
+			}
+		case "worker_stalled":
+			switch trigger {
+			case "human_input", "base_drift":
+			default:
 				trigger = "watchdog"
 			}
 		case "worker_finished", "worker_failed":
-			if trigger != "human_input" && trigger != "watchdog" {
+			switch trigger {
+			case "human_input", "base_drift", "watchdog":
+			default:
 				trigger = "worker_event"
 			}
 		case "system_nudge":
@@ -363,7 +381,9 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 		}
 		prompt += "Daemon mailbox events in delivery order:\n" + string(data)
 	}
-	if initial != "" {
+	if initial != "" && trigger != "human_input" && trigger != "base_drift" {
+		// A seeded Lead whose mailbox carries a human reply or a baseline
+		// stale event records that specific trigger; other seeds stay initial.
 		trigger = "initial"
 	}
 	return prompt, trigger, ids, interrupt

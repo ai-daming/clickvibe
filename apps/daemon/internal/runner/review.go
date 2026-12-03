@@ -29,13 +29,30 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" || pr.BaseSHA == "" {
 		return fmt.Errorf("candidate PR changed since the last confirmed push")
 	}
+	// Review entry baseline gate: compare the fresh Git base with the frozen
+	// Done Gate baseline before any reviewer work, so a base that advanced
+	// past the candidate is authoritative drift rather than a generic
+	// reviewer failure.
+	frozen, drifted, err := e.reviewBaseline(ctx, task, repo, ws)
+	if err != nil {
+		return err
+	}
+	if drifted {
+		return e.handleBaseDrift(ctx, task, repo, ws, task.ReviewedBaseSHA, frozen)
+	}
+	if pr.BaseSHA != frozen {
+		return fmt.Errorf("PR base %s does not match the frozen review baseline %s", pr.BaseSHA, frozen)
+	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
-		return e.afterReview(ctx, task, repo)
+		return e.afterReview(ctx, task, repo, ws)
 	}
 	// The reviewer protocol requires live green gates at the frozen baseline.
 	// Wait for CI here so its pending status does not trigger Lead rework.
-	pr, err = e.waitForChecks(ctx, task, repo, pr, head, pr.BaseSHA)
+	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen)
 	if err != nil {
+		if errors.Is(err, baseDriftHandled) {
+			return nil
+		}
 		return err
 	}
 	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
@@ -81,12 +98,31 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return err
 	}
 	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" ||
-		latest.BaseSHA != pr.BaseSHA || latest.Title != pr.Title || latest.Body != pr.Body {
+		latest.Title != pr.Title || latest.Body != pr.Body {
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
-	if verdict.Decision == review.Approve {
-		checked, err := e.waitForChecks(ctx, task, repo, latest, head, pr.BaseSHA)
+	if verdict.Decision == review.Approve || latest.BaseSHA != frozen {
+		// GitHub's PR snapshot can lag origin. Every approval needs a fresh
+		// Git check even when the PR still reports the frozen base SHA.
+		latestBase, drifted, err := e.confirmBaseDrift(ctx, repo, ws, frozen)
 		if err != nil {
+			return err
+		}
+		if drifted {
+			return e.handleBaseDrift(ctx, task, repo, ws, frozen, latestBase)
+		}
+		if latest.BaseSHA != frozen {
+			return fmt.Errorf("PR base %s does not match the frozen review baseline %s", latest.BaseSHA, frozen)
+		}
+	}
+	if verdict.Decision == review.Approve {
+		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
+		// so CI pending/failure observed after the reviewer turn is honored.
+		checked, err := e.waitForChecks(ctx, task, repo, ws, latest, head, frozen)
+		if err != nil {
+			if errors.Is(err, baseDriftHandled) {
+				return nil
+			}
 			return err
 		}
 		if checked.Title != pr.Title || checked.Body != pr.Body {
@@ -96,7 +132,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 
 	applyVerdict := func(t *store.Task) {
 		t.ReviewReport = reviewText
-		t.ReviewedBaseSHA = pr.BaseSHA
+		t.ReviewedBaseSHA = frozen
 		t.ReviewedSHA, t.ApprovedSHA = "", ""
 		if verdict.Decision != review.Wait {
 			t.ReviewRounds++
@@ -123,7 +159,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		if err := e.update(ctx, task, applyVerdict); err != nil {
 			return err
 		}
-		return e.afterReview(ctx, task, repo)
+		return e.afterReview(ctx, task, repo, ws)
 	}
 	if task.ReviewRounds+1 >= repo.MaxReviewRounds {
 		prompt := "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n" + safeAttentionReport(verdict.Summary)
@@ -173,7 +209,7 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 	return verdict, raw, err
 }
 
-func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.Repo) error {
+func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {
 	if repo.MergePolicy == "manual" {
 		return e.readyForApproval(ctx, task, nil)
 	}
@@ -181,13 +217,16 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return err
 	}
-	if _, err := e.waitForChecks(ctx, task, repo, pr, task.ReviewedSHA, task.ReviewedBaseSHA); err != nil {
+	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA); err != nil {
+		if errors.Is(err, baseDriftHandled) {
+			return nil
+		}
 		return err
 	}
 	return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
 }
 
-func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo,
+func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
 	pr merge.PullRequest, head, base string) (merge.PullRequest, error) {
 	interval, limit := e.CIPollInterval, e.CIWaitLimit
 	if interval <= 0 {
@@ -199,10 +238,30 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 	waitCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for {
-		if !matchesTaskPR(task, repo, pr, head) || base != "" && pr.BaseSHA != base {
+		if !matchesTaskPR(task, repo, pr, head) {
 			return merge.PullRequest{}, merge.ErrStaleReview
 		}
-		if pr.State != "open" || pr.Conflicting {
+		if pr.State != "open" {
+			return merge.PullRequest{}, fmt.Errorf("the PR is no longer open")
+		}
+		if base != "" && pr.BaseSHA != base {
+			// The PR snapshot's base tip moved off the frozen baseline, e.g.
+			// while polling CI. Classify authoritatively with Git before
+			// rejecting an otherwise eligible PR: a confirmed advance is
+			// drift; an ambiguous fetch stays a generic failure.
+			latest, drifted, err := e.confirmBaseDrift(ctx, repo, ws, base)
+			if err != nil {
+				return merge.PullRequest{}, err
+			}
+			if drifted {
+				if err := e.handleBaseDrift(ctx, task, repo, ws, base, latest); err != nil {
+					return merge.PullRequest{}, err
+				}
+				return merge.PullRequest{}, baseDriftHandled
+			}
+			return merge.PullRequest{}, merge.ErrStaleReview
+		}
+		if pr.Conflicting {
 			return merge.PullRequest{}, fmt.Errorf("the PR is no longer eligible for review or merge")
 		}
 		if pr.ChecksGreen {

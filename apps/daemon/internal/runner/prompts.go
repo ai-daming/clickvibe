@@ -47,8 +47,18 @@ If a material decision needs a human, return {"status":"needs_input","question":
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
+Strict baseline: before a candidate can enter review the daemon verifies that the task
+branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
+event, confirm no worker is running, then fetch origin/%s and merge it into the task
+branch in the Lead worktree, resolve any conflicts, rerun the relevant checks, and report
+done again on top of the merged result. Never rewrite published history: once the branch
+has a PR the daemon pushes without force, so sync by merging the base branch instead of
+rebasing. Sync rounds do not consume review rounds; after %d consecutive drifts the task
+pauses for a human decision.
+
 %s
-%s`, issue.Number, repo.Repo, repo.BaseBranch, base, review, requirements(issue, steering, reply))
+%s`, issue.Number, repo.Repo, repo.BaseBranch, base, repo.BaseBranch, repo.BaseBranch,
+		maxBaseDriftRounds, review, requirements(issue, steering, reply))
 }
 
 type reviewRunEvidence struct {
