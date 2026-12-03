@@ -141,6 +141,15 @@ type strictFixture struct {
 	prompts   []string
 	leadDir   string
 	taskID    string
+	// agentRuns counts every Agent.Run invocation; heavy work must only
+	// happen after capacity readmission.
+	agentRuns int
+	// syncOnLead makes the fake Lead also merge origin/<base> into its
+	// branch on its first call (a re-admitted base_branch_stale recovery).
+	syncOnLead bool
+	// queuedParks counts dispatch() iterations parked back to queued, so
+	// tests can pin whether a gate transition re-queued the task.
+	queuedParks int
 
 	// driftOnLead returns true when the Lead's nth call should advance
 	// origin/<base> before reporting done.
@@ -253,6 +262,7 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 			return map[string]string{"FIXTURE_LEAD_RUN": "registered", "FIXTURE_TASK_ID": task.ID}, func() error { return nil }, nil
 		},
 		Agent: fakeRole(func(_ context.Context, req AgentRequest, hooks Hooks) (Result, error) {
+			f.agentRuns++
 			switch req.Role.Backend {
 			case "codex":
 				f.leadCalls++
@@ -283,7 +293,7 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 				}
 				// The fixture Lead obeys a base_branch_stale instruction before
 				// reporting done again (the daemon cannot do the merge for it).
-				if f.leadCalls > 1 {
+				if f.leadCalls > 1 || f.syncOnLead {
 					f.host.frozenBase = "" // fake override clears on Lead resync
 					f.syncBase()
 				}
@@ -365,6 +375,7 @@ func (f *strictFixture) dispatch() store.Task {
 		if final.State != store.Queued {
 			return final
 		}
+		f.queuedParks++
 	}
 	f.t.Fatal("task kept returning to queued without progressing")
 	return store.Task{}
@@ -432,6 +443,9 @@ func TestStrictBaseGateDoneGate(t *testing.T) {
 		if len(f.obs) == 0 {
 			t.Fatal("review never ran")
 		}
+		if f.queuedParks != 0 {
+			t.Fatalf("a Running-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+		}
 		first := f.obs[0]
 		if first.baseDriftRounds != 1 || first.reviewRounds != 0 {
 			t.Fatalf("first review ran with wrong gate counters: drift=%d rounds=%d", first.baseDriftRounds, first.reviewRounds)
@@ -479,6 +493,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		if final.ReviewRounds != 1 {
 			t.Fatalf("the rejected stale verdict consumed a review round: rounds=%d", final.ReviewRounds)
 		}
+		if f.queuedParks != 0 {
+			t.Fatalf("a Reviewing-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+		}
 		if final.ReviewedBaseSHA != staleBase {
 			t.Fatalf("frozen base %q is not the real current origin base %q", final.ReviewedBaseSHA, staleBase)
 		}
@@ -517,6 +534,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		if final.ReviewRounds != 1 {
 			t.Fatalf("the rejected stale verdict consumed a review round: rounds=%d", final.ReviewRounds)
 		}
+		if f.queuedParks != 0 {
+			t.Fatalf("a Reviewing-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+		}
 		if final.ReviewedBaseSHA != staleBase {
 			t.Fatalf("final merge was not guarded at the real current origin base: %q want %q", final.ReviewedBaseSHA, staleBase)
 		}
@@ -547,6 +567,12 @@ func TestStrictBaseGateMergeGateManual(t *testing.T) {
 	if f.host.mergeCalls != 0 || f.host.merged != 0 {
 		t.Fatalf("merge endpoint was invoked for the stale candidate: calls=%d merged=%d", f.host.mergeCalls, f.host.merged)
 	}
+	if f.queuedParks != 1 {
+		t.Fatalf("the merging-origin drift must park exactly once for slot re-admission: parks=%d", f.queuedParks)
+	}
+	if final.ReviewRounds != 2 {
+		t.Fatalf("merge-gate drift rework must not consume review rounds: rounds=%d", final.ReviewRounds)
+	}
 	if final.State == store.Merged {
 		t.Fatalf("stale candidate was merged: %+v", final)
 	}
@@ -571,6 +597,9 @@ func TestStrictBaseGateMergeGateManual(t *testing.T) {
 	}
 	if final.State != store.Merged || f.host.merged != 1 || f.host.mergeCalls != 1 {
 		t.Fatalf("task did not complete after re-sync: state=%s merged=%d calls=%d", final.State, f.host.merged, f.host.mergeCalls)
+	}
+	if final.BaseDriftRounds != 0 {
+		t.Fatalf("the confirmed merge did not reset the drift counter: %d", final.BaseDriftRounds)
 	}
 	if final.ReviewedBaseSHA != drifted {
 		t.Fatalf("final merge was not guarded at the new origin base: %q want %q", final.ReviewedBaseSHA, drifted)
@@ -605,6 +634,9 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	if len(f.obs) != 0 {
 		t.Fatalf("a review ran although every done drifted: %+v", f.obs)
 	}
+	if f.queuedParks != 0 {
+		t.Fatalf("a Running-origin drift keeps its held slot and must never park queued: parks=%d", f.queuedParks)
+	}
 	if f.leadCalls != 3 {
 		t.Fatalf("Lead was not given a sync chance per drift: lead calls=%d", f.leadCalls)
 	}
@@ -625,5 +657,197 @@ func TestStrictBaseGateDoneDriftRounds(t *testing.T) {
 	}
 	if len(f.obs) != 1 || !f.obs[0].candidateContainsBase {
 		t.Fatalf("post-reply delivery must run exactly one synced review: obs=%+v", f.obs)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Slot-free merging failure path: strictFixture helpers that seed the durable
+// approve_merge result (queued + resume_state=merging) over a real candidate,
+// so the guarded-merge failure routing can be observed against real Claim
+// admission and a full coding slot.
+// ---------------------------------------------------------------------------
+
+const strictIssueBranch = "clickvibe/issue-1"
+
+// commitCandidate commits and pushes the given content on the retained issue
+// 1 branch and returns the new head.
+func (f *strictFixture) commitCandidate(label string) string {
+	f.t.Helper()
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if ws.Branch != strictIssueBranch {
+		f.t.Fatalf("prepared branch %q, want %q", ws.Branch, strictIssueBranch)
+	}
+	if err := os.WriteFile(filepath.Join(ws.Dir, "readme.txt"), []byte(label+"\n"), 0600); err != nil {
+		f.t.Fatal(err)
+	}
+	f.git(ws.Dir, "add", ".")
+	f.git(ws.Dir, "commit", "-m", label)
+	head := f.git(ws.Dir, "rev-parse", "HEAD")
+	f.git(ws.Dir, "push", "origin", "refs/heads/"+strictIssueBranch+":refs/heads/"+strictIssueBranch)
+	return head
+}
+
+// seedPR17 freezes the pushed candidate into open PR 17 on the live host.
+func (f *strictFixture) seedPR17() {
+	f.t.Helper()
+	f.host.pr.Number, f.host.pr.HeadBranch, f.host.pr.BaseBranch = 17, strictIssueBranch, f.repo.BaseBranch
+	f.host.pr.URL, f.host.pr.State, f.host.pr.ChecksGreen, f.host.pr.Title =
+		"https://example.test/pull/17", "open", true, "Update docs"
+}
+
+// seedMergingAdmission turns the fixture's queued discovery row into the
+// durable state an approve_merge reply leaves behind.
+func (f *strictFixture) seedMergingAdmission(apply func(*store.Task)) {
+	f.t.Helper()
+	queued, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: store.Queued})
+	if err != nil || len(queued) != 1 {
+		f.t.Fatalf("queued discovery row: %v (%d)", err, len(queued))
+	}
+	if _, err := f.db.UpdateTask(f.ctx, queued[0].ID, store.Queued, func(t *store.Task) error {
+		apply(t)
+		return nil
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.taskID = queued[0].ID
+}
+
+// claimMerging admits the queued merge even when the coding slot is held.
+func (f *strictFixture) claimMerging() store.Task {
+	f.t.Helper()
+	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
+	if err != nil || !found {
+		f.t.Fatalf("claim merging: found=%v err=%v", found, err)
+	}
+	if task.State != store.Merging {
+		f.t.Fatalf("claim produced state %s, want merging", task.State)
+	}
+	return task
+}
+
+func (f *strictFixture) claimQueued() store.Task {
+	f.t.Helper()
+	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
+	if err != nil || !found {
+		f.t.Fatalf("claim queued: found=%v err=%v", found, err)
+	}
+	return task
+}
+
+// occupySlot persists a second running task so the single coding slot is
+// already taken by a heavy task when the parked task wants back in.
+func (f *strictFixture) occupySlot() {
+	f.t.Helper()
+	now := time.Now().UTC()
+	if err := f.db.CommitDiscovery(f.ctx, f.repo.Repo, now.Add(time.Second), []store.Task{{IssueKey: f.repo.Repo + "#2",
+		Repo: f.repo.Repo, IssueNumber: 2, Title: "Slot holder", State: store.Running, CreatedAt: now}}, nil); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *strictFixture) releaseSlot() {
+	f.t.Helper()
+	holders, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: store.Running})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, holder := range holders {
+		if holder.ID == f.taskID {
+			continue
+		}
+		if _, err := f.db.UpdateTask(f.ctx, holder.ID, store.Running, func(t *store.Task) error {
+			t.State = store.Cancelled
+			return nil
+		}); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// TestStrictMergingDriftWaitsForSlot covers the slot-free merging drift
+// failure path end to end: the merge is admitted with the coding slot held,
+// and the guarded merge's BaseBranchStaleError must
+// park the task as queued/running with zero agent runs and one pending
+// base_branch_stale mailbox event, stay unclaimable while the slot is full,
+// and merge at the new baseline only after the slot is released.
+func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	f.seedMergingAdmission(func(t *store.Task) {
+		t.Branch = strictIssueBranch
+		t.PRNumber = 17
+		t.ReviewedSHA = head
+		t.ReviewedBaseSHA = f.originBase()
+		t.ResumeState = store.Merging
+	})
+	f.occupySlot()
+	task := f.claimMerging()
+	f.advanceOrigin("merge-drift")
+	newBase := f.originBase()
+
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("engine run: %v", err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parked.State != store.Queued || parked.ResumeState != store.Running {
+		t.Fatalf("merging drift did not requeue for slot admission: state=%s resume=%s",
+			parked.State, parked.ResumeState)
+	}
+	if parked.ReviewedSHA != "" || parked.ApprovedSHA != "" || parked.ReviewedBaseSHA != "" ||
+		parked.PendingEffect != "" {
+		t.Fatalf("drift transition did not clear the frozen candidate atomically: %+v", parked)
+	}
+	if parked.BaseDriftRounds != 1 || parked.ReviewRounds != 0 {
+		t.Fatalf("drift counters wrong: drift=%d rounds=%d", parked.BaseDriftRounds, parked.ReviewRounds)
+	}
+	if f.agentRuns != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
+		t.Fatalf("heavy work ran before re-admission: agent=%d merge calls=%d merged=%d",
+			f.agentRuns, f.host.mergeCalls, f.host.merged)
+	}
+	messages, err := f.db.PendingActorMessages(f.ctx, f.taskID, store.LeadActorID(f.taskID))
+	if err != nil || len(messages) != 1 || messages[0].Kind != store.MailboxBaseBranchStale ||
+		!strings.Contains(string(messages[0].Payload), newBase) {
+		t.Fatalf("atomic stale mailbox event missing: %v %+v", err, messages)
+	}
+
+	// The only slot is occupied: the queued return must wait unclaimable.
+	if _, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo}); err != nil || found {
+		t.Fatalf("queued drift return was claimed while the slot was full: found=%v err=%v", found, err)
+	}
+	if f.agentRuns != 0 {
+		t.Fatalf("an agent ran while queued behind a full slot: %d", f.agentRuns)
+	}
+
+	// Release admits the parked sync turn; the Lead merges at the new base.
+	f.releaseSlot()
+	admitted := f.claimQueued()
+	if admitted.State != store.Running || admitted.ResumeState != "" {
+		t.Fatalf("re-admission did not consume resume_state: %+v", admitted)
+	}
+	f.syncOnLead = true
+	if err := f.engine.Run(f.ctx, admitted); err != nil {
+		t.Fatalf("recovery run: %v", err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedBaseSHA != newBase ||
+		final.BaseDriftRounds != 0 {
+		t.Fatalf("recovery did not merge at the new baseline: state=%s merged=%d frozen=%s want=%s drift=%d",
+			final.State, f.host.merged, final.ReviewedBaseSHA, newBase, final.BaseDriftRounds)
+	}
+	if f.leadCalls != 1 || f.reviews != 1 || f.agentRuns != 2 {
+		t.Fatalf("unexpected recovery work: agent=%d lead=%d reviews=%d", f.agentRuns, f.leadCalls, f.reviews)
+	}
+	if !strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], newBase) {
+		t.Fatalf("re-admitted Lead missed the stale event with head %s: %.400q", newBase, f.prompts[0])
 	}
 }

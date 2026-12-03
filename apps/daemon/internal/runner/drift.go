@@ -51,13 +51,17 @@ func shortSHA(sha string) string {
 // the baseline, so approvals and journaled intents for the frozen candidate
 // can no longer be used — and routes the task:
 //
-//   - below the cap: back to running, with a durable base_branch_stale
-//     mailbox event queued for the existing Lead actor. The existing
-//     Engine.Run loop re-enters the Lead and delivers the event.
+//   - below the cap: back to the Lead with a durable base_branch_stale
+//     mailbox event queued for the existing Lead actor. Running/Reviewing
+//     origins keep their coding slot and park directly as running, so the
+//     existing Engine.Run loop re-enters the Lead. A Merging origin holds no
+//     slot under the scheduler, so it parks as queued with
+//     resume_state=running and is re-admitted under max_concurrent_tasks
+//     like any coding task.
 //   - at the cap: to needs_input with an Attention for human coordination.
 //     The stale event also stays queued in the Lead mailbox so it coalesces
-//     with the eventual human reply; needs_input blocks Lead delivery, so
-//     nothing wakes the Lead until a human answers.
+//     with the eventual human reply; needs_input blocks Lead delivery, and
+//     the human reply re-queues the task for slot admission.
 //
 // The counter is only reset by a confirmed merge (confirmMerge) or by human
 // recovery (HITL), never by a successful sync alone, so repeated base
@@ -96,6 +100,10 @@ func (e *Engine) handleBaseDrift(ctx context.Context, task *store.Task, repo con
 			current.State, current.ResumeState = store.NeedsInput, store.Running
 			attention = fmt.Sprintf("基线分支 %s 已连续 %d 轮在同步后仍继续推进，为避免无限重审已暂停任务。当前远端基线 %s，此前冻结基线 %s。请人工协调基线推进策略；回复后 Lead 会结合答复将任务分支同步到最新基线并重走独立审查。",
 				repo.BaseBranch, current.BaseDriftRounds, shortSHA(latest), shortSHA(frozen))
+		} else if current.State == store.Merging {
+			// Merging holds no coding slot: queue the heavy Lead sync turn for
+			// capacity-gated re-admission instead of bypassing the limit.
+			current.State, current.ResumeState = store.Queued, store.Running
 		} else {
 			current.State, current.ResumeState = store.Running, ""
 		}

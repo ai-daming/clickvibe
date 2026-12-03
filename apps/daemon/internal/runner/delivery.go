@@ -236,12 +236,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		// approved/reviewed HEAD while leaving the drift counter unchanged.
 		if err := e.update(ctx, task, func(t *store.Task) {
 			t.ApprovedSHA, t.ReviewedSHA = "", ""
-			t.State = store.Reviewing
 			// Clear any stale merge intent and reconciliation bookkeeping so
 			// the next phase cannot replay a journaled merge:<sha> from the
 			// wrong (fresh-review) state.
 			t.PendingEffect, t.ReconcileAction, t.ReconcileReason = "", "", ""
-			t.ResumeState = ""
+			// Both merge callers run with state=merging, which holds no coding
+			// slot: requeue the heavy re-review for capacity-gated admission
+			// instead of parking directly as reviewing.
+			t.State, t.ResumeState = store.Queued, store.Reviewing
 		}); err != nil {
 			return err
 		}
@@ -292,7 +294,10 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if errors.Is(err, merge.ErrStaleReview) && task.PendingEffect == "" {
 				if updateErr := e.update(ctx, task, func(t *store.Task) {
 					t.ApprovedSHA, t.ReviewedSHA = "", ""
-					t.State = store.Reviewing
+					// Merge callers guarantee state=merging (no coding slot):
+					// requeue the heavy re-review for capacity-gated admission
+					// instead of parking directly as reviewing.
+					t.State, t.ResumeState = store.Queued, store.Reviewing
 				}); updateErr != nil {
 					return errors.Join(err, updateErr)
 				}
