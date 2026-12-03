@@ -137,6 +137,148 @@ func TestClaimsRespectRepoFairnessAndWaitingTasks(t *testing.T) {
 	}
 }
 
+func parkResume(t *testing.T, db *Store, issueKey, resume string) {
+	t.Helper()
+	ctx := context.Background()
+	tasks, _, err := db.Tasks(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.IssueKey != issueKey {
+			continue
+		}
+		if _, err := db.UpdateTask(ctx, task.ID, Queued, func(parked *Task) error {
+			parked.ResumeState = resume
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Fatalf("task %s not found", issueKey)
+}
+
+func TestClaimMergeHandoffBypassesFullSlots(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const repo = "test/merge"
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	tasks := []Task{
+		{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: Queued, CreatedAt: now},
+		{IssueKey: repo + "#2", Repo: repo, IssueNumber: 2, State: Queued, CreatedAt: now.Add(time.Second)},
+		{IssueKey: repo + "#3", Repo: repo, IssueNumber: 3, State: Queued, CreatedAt: now.Add(2 * time.Second)},
+	}
+	if err := db.CommitDiscovery(ctx, repo, now.Add(2*time.Second), tasks, nil); err != nil {
+		t.Fatal(err)
+	}
+	limits := []string{repo}
+
+	// The coding session fills the only slot.
+	task, ok, err := db.Claim(ctx, 1, limits)
+	if err != nil || !ok || task.IssueKey != repo+"#1" || task.State != Running {
+		t.Fatalf("coding claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+	// approve_merge parks the second task while the slot stays held.
+	parkResume(t, db, repo+"#2", Merging)
+	task, ok, err = db.Claim(ctx, 1, limits)
+	if err != nil || !ok || task.IssueKey != repo+"#2" || task.State != Merging || task.ResumeState != "" {
+		t.Fatalf("merge hand-off did not bypass the full slot: %+v claimed=%t err=%v", task, ok, err)
+	}
+	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
+		t.Fatalf("executing merge must hold no slot: count=%d err=%v", active, err)
+	}
+	if _, ok, err := db.Claim(ctx, 1, limits); err != nil || ok {
+		t.Fatalf("ordinary queued work must obey capacity: claimed=%t err=%v", ok, err)
+	}
+}
+
+func TestClaimMergeHandoffPriorityAcrossRepos(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := context.Background()
+	seedTasks(t, db, "test/busy", Queued)
+	seedTasks(t, db, "test/idle", Queued)
+	limits := []string{"test/busy", "test/idle"}
+
+	if task, ok, err := db.Claim(ctx, 5, limits); err != nil || !ok || task.IssueKey != "test/busy#1" {
+		t.Fatalf("first claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+	// approve_merge parks test/busy#2 while test/busy holds one slot and
+	// test/idle has none (the fairness-preferred coding candidate).
+	parkResume(t, db, "test/busy#2", Merging)
+	task, ok, err := db.Claim(ctx, 5, limits)
+	if err != nil || !ok || task.IssueKey != "test/busy#2" || task.State != Merging {
+		t.Fatalf("merge hand-off lost the priority race: %+v claimed=%t err=%v", task, ok, err)
+	}
+	// Coding fairness is untouched: the idle repo still wins the next slot.
+	task, ok, err = db.Claim(ctx, 5, limits)
+	if err != nil || !ok || task.IssueKey != "test/idle#1" || task.State != Running {
+		t.Fatalf("coding fairness disturbed: %+v claimed=%t err=%v", task, ok, err)
+	}
+}
+
+func TestClaimCodingCapacityStaysFreeWhileMerging(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := context.Background()
+	seedTasks(t, db, "test/merge", Queued)
+	parkResume(t, db, "test/merge#1", Merging)
+	limits := []string{"test/merge"}
+
+	task, ok, err := db.Claim(ctx, 1, limits)
+	if err != nil || !ok || task.IssueKey != "test/merge#1" || task.State != Merging {
+		t.Fatalf("merge hand-off claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+	if active, err := db.ActiveCount(ctx); err != nil || active != 0 {
+		t.Fatalf("merging task must release the coding slot: count=%d err=%v", active, err)
+	}
+	task, ok, err = db.Claim(ctx, 1, limits)
+	if err != nil || !ok || task.IssueKey != "test/merge#2" || task.State != Running {
+		t.Fatalf("coding task could not use the slot freed by merging: %+v claimed=%t err=%v", task, ok, err)
+	}
+	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
+		t.Fatalf("running task must hold exactly one slot: count=%d err=%v", active, err)
+	}
+}
+
+func TestClaimParkedCodingResumeStillObeyCapacity(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	const repo = "test/parked"
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	tasks := []Task{
+		{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: Queued, CreatedAt: now},
+		{IssueKey: repo + "#2", Repo: repo, IssueNumber: 2, State: Queued, CreatedAt: now.Add(time.Second)},
+		{IssueKey: repo + "#3", Repo: repo, IssueNumber: 3, State: Queued, CreatedAt: now.Add(2 * time.Second)},
+	}
+	if err := db.CommitDiscovery(ctx, repo, now.Add(2*time.Second), tasks, nil); err != nil {
+		t.Fatal(err)
+	}
+	parkResume(t, db, repo+"#2", Running)
+	parkResume(t, db, repo+"#3", Reviewing)
+	limits := []string{repo}
+
+	if task, ok, err := db.Claim(ctx, 1, limits); err != nil || !ok || task.IssueKey != repo+"#1" {
+		t.Fatalf("coding claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+	if _, ok, err := db.Claim(ctx, 1, limits); err != nil || ok {
+		t.Fatalf("parked coding resume bypassed capacity: claimed=%t err=%v", ok, err)
+	}
+	task, ok, err := db.Claim(ctx, 2, limits)
+	if err != nil || !ok || task.IssueKey != repo+"#2" || task.State != Running || task.ResumeState != "" {
+		t.Fatalf("resume running: %+v claimed=%t err=%v", task, ok, err)
+	}
+	task, ok, err = db.Claim(ctx, 3, limits)
+	if err != nil || !ok || task.IssueKey != repo+"#3" || task.State != Reviewing || task.ResumeState != "" {
+		t.Fatalf("resume reviewing: %+v claimed=%t err=%v", task, ok, err)
+	}
+}
+
 func TestConcurrentClaimsAndDiscoveryDeduplicate(t *testing.T) {
 	db := openTestStore(t, 50)
 	seedTasks(t, db, "test/one", Queued)

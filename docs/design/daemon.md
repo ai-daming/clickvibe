@@ -28,7 +28,7 @@
   2. **去重幂等**：同一 `owner/repo#number` 在重启、重扫、并发下绝不重复建单或重复领单。
   3. **进程身份核对**：记录子进程 `pid + start_time`（进程 marker），启动恢复时先校验真实存活。
   4. **外部副作用不明即进 `reconcile`**：推分支、提 PR、合并期间崩溃导致远端结果不明时，必须进 `reconcile` 等人工核对放行，绝不盲目重放。
-  5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile` 和无运行中 Worker 的 `needs_input` 不占全局 `max_concurrent_tasks` 槽位。
+  5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile`、`merging` 和无运行中 Worker 的 `needs_input` 不占全局 `max_concurrent_tasks` 槽位；排队中的合并交割单（`resume_state='merging'`）在领单时优先于容量检查被直接恢复执行。
   6. **按 Repo 串行合并守卫与严格基线一致**：合并前核对 PR HEAD SHA == `reviewed_sha`、远端 `origin/<base_branch>` HEAD == `reviewed_base_sha`、所需 CI 全绿且无冲突，并持有 `(repo, base_branch)` 合并锁。
 
 ---
@@ -129,7 +129,7 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
 - **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。`max_concurrent_tasks` 统一限制全局任务并发。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。
+- **公平调度**。`max_concurrent_tasks` 统一限制全局任务并发，仅 `running`、`reviewing` 和带运行中 Worker 的 `needs_input` 占槽位（`merging` 不占）。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。排队中的合并交割单（`resume_state='merging'`）不受容量限制，在普通领单前按相同的 Repo 公平规则和 FIFO 顺序被恢复为 `merging`。
 
 ### 3.3 分支策略与 `main / dev` 最佳实践
 
@@ -171,7 +171,7 @@ stateDiagram-v2
   reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
   reviewing --> ready_to_merge: APPROVE + 基线一致 + manual (发 HITL / 释放槽位)
 
-  ready_to_merge --> merging: 收到 approve_merge (占 1 槽位)
+  ready_to_merge --> merging: 收到 approve_merge (排队恢复 · 不占槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
   merging --> running: 合并锁内发现 base_branch 推进 (打回 Lead 同步并重审)
   merging --> merged: 合并守卫通过并合并成功

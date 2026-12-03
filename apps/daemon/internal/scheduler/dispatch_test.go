@@ -211,3 +211,161 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 		t.Fatalf("parked task entered execute %d times", n)
 	}
 }
+
+// Regression: a queued merge hand-off must be executed by the dispatch loop
+// even when an actual dispatch session already holds the sole coding slot,
+// while other coding tasks stay parked. Dispatch production code is unchanged:
+// it always calls Claim, and Claim now re-admits queued merge hand-offs ahead
+// of the capacity check.
+func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "org/repo"
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{
+		{Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.Queued, CreatedAt: now},
+		{Repo: repo, IssueKey: repo + "#2", IssueNumber: 2, State: store.Queued, CreatedAt: now.Add(time.Second)},
+		{Repo: repo, IssueKey: repo + "#3", IssueNumber: 3, State: store.Queued, CreatedAt: now.Add(2 * time.Second)},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var third store.Task
+	for _, task := range tasks {
+		if task.IssueNumber == 3 {
+			third = task
+		}
+	}
+	if third.ID == "" {
+		t.Fatal("task #3 not seeded")
+	}
+
+	codingStarted := make(chan store.Task, 2)
+	mergeStarted := make(chan store.Task, 1)
+	releaseCoding := make(chan struct{})
+	releaseMerge := make(chan struct{})
+	var codingExecutions atomic.Int32
+	execute := func(ctx context.Context, task store.Task) error {
+		switch task.IssueNumber {
+		case 1:
+			if task.State != store.Running {
+				return fmt.Errorf("coding session expected running, got %s", task.State)
+			}
+			codingExecutions.Add(1)
+			codingStarted <- task
+			select {
+			case <-releaseCoding:
+				_, err := db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error {
+					t.State = store.Merged
+					return nil
+				})
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case 2:
+			if n := codingExecutions.Add(1); n != 2 {
+				return fmt.Errorf("coding task #2 started as execution %d, slot was not held", n)
+			}
+			codingStarted <- task
+			<-ctx.Done()
+			return ctx.Err()
+		case 3:
+			if task.State != store.Merging || task.ResumeState != "" {
+				return fmt.Errorf("merge hand-off expected merging, got %s resume=%q", task.State, task.ResumeState)
+			}
+			mergeStarted <- task
+			select {
+			case <-releaseMerge:
+				_, err := db.UpdateTask(ctx, task.ID, store.Merging, func(t *store.Task) error {
+					t.State = store.Merged
+					return nil
+				})
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		default:
+			return fmt.Errorf("unexpected execution of task #%d in state %s", task.IssueNumber, task.State)
+		}
+	}
+	limits := []string{repo}
+	dispatched := make(chan struct{})
+	go func() {
+		defer close(dispatched)
+		Dispatch(ctx, db, 1, func(context.Context) ([]string, error) { return limits, nil }, execute)
+	}()
+	defer func() {
+		cancel()
+		<-dispatched
+	}()
+
+	awaitStart := func(started chan store.Task, issue int) store.Task {
+		t.Helper()
+		select {
+		case task := <-started:
+			if task.IssueNumber != issue {
+				t.Fatalf("started #%d, expected #%d", task.IssueNumber, issue)
+			}
+			return task
+		case <-ctx.Done():
+			t.Fatalf("issue #%d did not start: %v", issue, ctx.Err())
+			return store.Task{}
+		}
+	}
+	secondQueued := func() {
+		t.Helper()
+		queued, _, err := db.Tasks(ctx, store.Filter{State: store.Queued})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(queued) != 1 || queued[0].IssueNumber != 2 {
+			t.Fatalf("coding task #2 must stay queued while the slot is held: %+v", queued)
+		}
+	}
+
+	// The dispatch session claims the oldest coding task and holds the sole slot.
+	awaitStart(codingStarted, 1)
+
+	// approve_merge parks #3 while the coding session keeps the slot occupied.
+	if _, err := db.UpdateTask(ctx, third.ID, store.Queued, func(t *store.Task) error {
+		t.ResumeState = store.Merging
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The dispatch loop re-admits the parked merge although the capacity is
+	// fully consumed by the running coding session.
+	awaitStart(mergeStarted, 3)
+	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
+		t.Fatalf("executing merge must not consume a slot: count=%d err=%v", active, err)
+	}
+
+	// Give the dispatch loop several ticks: the other coding task cannot start
+	// while the sole slot is held.
+	time.Sleep(700 * time.Millisecond)
+	secondQueued()
+
+	// Completing the merge also frees nothing; #2 stays parked.
+	close(releaseMerge)
+	time.Sleep(600 * time.Millisecond)
+	secondQueued()
+
+	// Releasing the coding session frees the slot and #2 is finally admitted.
+	close(releaseCoding)
+	awaitStart(codingStarted, 2)
+	cancel()
+	<-dispatched
+}
