@@ -279,6 +279,49 @@ func TestClaimParkedCodingResumeStillObeyCapacity(t *testing.T) {
 	}
 }
 
+func TestMergeClaimLeavesCodingCursorUntouched(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, repo := range []string{"test/left", "test/right"} {
+		if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+			t.Fatal(err)
+		}
+		tasks := []Task{
+			{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: Queued, CreatedAt: now},
+			{IssueKey: repo + "#2", Repo: repo, IssueNumber: 2, State: Queued, CreatedAt: now.Add(time.Second)},
+			{IssueKey: repo + "#3", Repo: repo, IssueNumber: 3, State: Queued, CreatedAt: now.Add(2 * time.Second)},
+		}
+		if err := db.CommitDiscovery(ctx, repo, now.Add(2*time.Second), tasks, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limits := []string{"test/left", "test/right"}
+
+	// Both repos reach one active slot each; test/left is dispatched first, so
+	// test/right keeps the more recent coding cursor.
+	if task, ok, err := db.Claim(ctx, 10, limits); err != nil || !ok || task.IssueKey != "test/left#1" {
+		t.Fatalf("first coding claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+	if task, ok, err := db.Claim(ctx, 10, limits); err != nil || !ok || task.IssueKey != "test/right#1" {
+		t.Fatalf("second coding claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+
+	// approve_merge parks test/left#2 while the repos stay equally loaded.
+	parkResume(t, db, "test/left#2", Merging)
+	task, ok, err := db.Claim(ctx, 10, limits)
+	if err != nil || !ok || task.IssueKey != "test/left#2" || task.State != Merging {
+		t.Fatalf("merge claim: %+v claimed=%t err=%v", task, ok, err)
+	}
+
+	// Equal slots: the coding tie-break must still see test/left as the least
+	// recently dispatched repo, so a merge claim may not bump its cursor.
+	task, ok, err = db.Claim(ctx, 10, limits)
+	if err != nil || !ok || task.IssueKey != "test/left#3" || task.State != Running {
+		t.Fatalf("merge claim disturbed the coding cursor: %+v claimed=%t err=%v", task, ok, err)
+	}
+}
+
 func TestConcurrentClaimsAndDiscoveryDeduplicate(t *testing.T) {
 	db := openTestStore(t, 50)
 	seedTasks(t, db, "test/one", Queued)

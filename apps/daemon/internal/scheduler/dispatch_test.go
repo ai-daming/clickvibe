@@ -253,8 +253,10 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 
 	codingStarted := make(chan store.Task, 2)
 	mergeStarted := make(chan store.Task, 1)
+	mergeDone := make(chan struct{})
 	releaseCoding := make(chan struct{})
 	releaseMerge := make(chan struct{})
+	taskIDs := map[int]string{3: third.ID}
 	var codingExecutions atomic.Int32
 	execute := func(ctx context.Context, task store.Task) error {
 		switch task.IssueNumber {
@@ -262,19 +264,42 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 			if task.State != store.Running {
 				return fmt.Errorf("coding session expected running, got %s", task.State)
 			}
-			codingExecutions.Add(1)
+			if n := codingExecutions.Add(1); n != 1 {
+				return fmt.Errorf("coding session entered execute %d times", n)
+			}
 			codingStarted <- task
 			select {
 			case <-releaseCoding:
-				_, err := db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error {
+				if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error {
 					t.State = store.Merged
 					return nil
-				})
-				return err
+				}); err != nil {
+					return err
+				}
+				return nil
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		case 2:
+			// Admission is only legitimate after the merge fully completed and
+			// the coding session released the sole slot; reading both states
+			// serializes this check against the claimed admissions above.
+			firstID := taskIDs[1]
+			if firstID == "" {
+				return fmt.Errorf("coding task #2 admitted before the coding session")
+			}
+			first, err := db.Task(ctx, firstID)
+			if err != nil {
+				return err
+			}
+			merged, err := db.Task(ctx, third.ID)
+			if err != nil {
+				return err
+			}
+			if first.State != store.Merged || merged.State != store.Merged {
+				return fmt.Errorf("coding task #2 admitted while slot work is incomplete: #1=%s #3=%s",
+					first.State, merged.State)
+			}
 			if n := codingExecutions.Add(1); n != 2 {
 				return fmt.Errorf("coding task #2 started as execution %d, slot was not held", n)
 			}
@@ -288,11 +313,14 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 			mergeStarted <- task
 			select {
 			case <-releaseMerge:
-				_, err := db.UpdateTask(ctx, task.ID, store.Merging, func(t *store.Task) error {
+				if _, err := db.UpdateTask(ctx, task.ID, store.Merging, func(t *store.Task) error {
 					t.State = store.Merged
 					return nil
-				})
-				return err
+				}); err != nil {
+					return err
+				}
+				close(mergeDone)
+				return nil
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -324,26 +352,33 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 			return store.Task{}
 		}
 	}
-	secondQueued := func() {
-		t.Helper()
-		queued, _, err := db.Tasks(ctx, store.Filter{State: store.Queued})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(queued) != 1 || queued[0].IssueNumber != 2 {
-			t.Fatalf("coding task #2 must stay queued while the slot is held: %+v", queued)
-		}
-	}
 
 	// The dispatch session claims the oldest coding task and holds the sole slot.
-	awaitStart(codingStarted, 1)
+	first := awaitStart(codingStarted, 1)
+	taskIDs[1] = first.ID
 
-	// approve_merge parks #3 while the coding session keeps the slot occupied.
+	// The review passed: freeze the reviewed HEAD, open the merge approval and
+	// run the real approve_merge action, which parks #3 in the merge queue.
+	const reviewedSHA = "reviewed-head-sha"
 	if _, err := db.UpdateTask(ctx, third.ID, store.Queued, func(t *store.Task) error {
-		t.ResumeState = store.Merging
+		t.State = store.ReadyToMerge
+		t.ReviewedSHA = reviewedSHA
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if err := db.SetAttention(ctx, third.ID, store.ReadyToMerge, store.ReadyToMerge,
+		hitl.KindReadyToMerge, "审查已通过，请确认是否合并。"); err != nil {
+		t.Fatal(err)
+	}
+	var approved store.Task
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		approved, err = hitl.Apply(ctx, tx, third.ID, "approve_merge", hitl.ChannelControlAPI, nil)
+		return err
+	}); err != nil || approved.State != store.Queued || approved.ResumeState != store.Merging ||
+		approved.ApprovedSHA != reviewedSHA {
+		t.Fatalf("approve_merge did not queue the merge hand-off: %+v err=%v", approved, err)
 	}
 
 	// The dispatch loop re-admits the parked merge although the capacity is
@@ -353,15 +388,15 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 		t.Fatalf("executing merge must not consume a slot: count=%d err=%v", active, err)
 	}
 
-	// Give the dispatch loop several ticks: the other coding task cannot start
-	// while the sole slot is held.
-	time.Sleep(700 * time.Millisecond)
-	secondQueued()
-
-	// Completing the merge also frees nothing; #2 stays parked.
+	// Completing the merge frees nothing; the sole slot stays held by #1, so
+	// no dispatch pass can admit #2 while it runs (enforced by the execute #2
+	// guard, which fails the session if admission happens any earlier).
 	close(releaseMerge)
-	time.Sleep(600 * time.Millisecond)
-	secondQueued()
+	select {
+	case <-mergeDone:
+	case <-ctx.Done():
+		t.Fatalf("merge execution did not complete: %v", ctx.Err())
+	}
 
 	// Releasing the coding session frees the slot and #2 is finally admitted.
 	close(releaseCoding)

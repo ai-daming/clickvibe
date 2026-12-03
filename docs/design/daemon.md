@@ -129,7 +129,7 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
 - **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。`max_concurrent_tasks` 统一限制全局任务并发，仅 `running`、`reviewing` 和带运行中 Worker 的 `needs_input` 占槽位（`merging` 不占）。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。排队中的合并交割单（`resume_state='merging'`）不受容量限制，在普通领单前按相同的 Repo 公平规则和 FIFO 顺序被恢复为 `merging`。
+- **公平调度**。`max_concurrent_tasks` 统一限制全局任务并发，仅 `running`、`reviewing` 和带运行中 Worker 的 `needs_input` 占槽位（`merging` 不占）。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。排队中的合并交割单（`resume_state='merging'`）不受容量限制，在普通领单前按相同的 Repo 公平规则和 FIFO 顺序被恢复为 `merging`，且不推进 `last_dispatched_at`——该游标仅跟踪编码派单，等载 Repo 间的编码公平不受合并恢复影响。
 
 ### 3.3 分支策略与 `main / dev` 最佳实践
 
@@ -161,6 +161,7 @@ stateDiagram-v2
   waiting_deps --> queued: 前置依赖全部关闭
 
   queued --> running: 领单 (占 1 槽位 · Lead Agent 接管)
+  queued --> merging: 领单恢复合并交割 (优先于容量 · 不占槽位)
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
   needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
@@ -171,9 +172,10 @@ stateDiagram-v2
   reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
   reviewing --> ready_to_merge: APPROVE + 基线一致 + manual (发 HITL / 释放槽位)
 
-  ready_to_merge --> merging: 收到 approve_merge (排队恢复 · 不占槽位)
+  ready_to_merge --> queued: 收到 approve_merge (排队恢复合并 · 不占槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
   merging --> running: 合并锁内发现 base_branch 推进 (打回 Lead 同步并重审)
+  merging --> reviewing: 合并守卫发现 PR HEAD 变动 (清除审批 · 重走独立 Review)
   merging --> merged: 合并守卫通过并合并成功
   merged --> [*]
 
@@ -192,7 +194,7 @@ stateDiagram-v2
 
 | 表名 | 核心字段 | 用途 |
 |---|---|---|
-| `discovery_cursors` | `repo (PK)`, `started_at`, `cursor`, `enabled`, `last_dispatched_at` | 各 Repo 发现游标与 Round-Robin 时间戳 |
+| `discovery_cursors` | `repo (PK)`, `started_at`, `cursor`, `enabled`, `last_dispatched_at` | 各 Repo 发现游标与编码派单 Round-Robin 时间戳（`last_dispatched_at` 仅编码领单推进） |
 | `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `pr_body`, `lead_session_id`, `reviewed_sha`, `reviewed_base_sha`, `review_rounds`, `base_drift_rounds`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态、待同步的交付描述及严格基线校验快照 |
 | `task_runs` | `id (PK)`, `task_id`, `parent_run_id (NULLABLE)`, `role (lead/worker/reviewer/merge)`, `label`, `prompt_path`, `target_files_json`, `backend`, `model`, `session_id`, `attempt`, `pid`, `process_start_time`, `status`, `changed_files_json`, `tokens_in`, `tokens_out`, `duration_ms`, `result_summary`, `log_path`, `started_at`, `finished_at` | **Run Tree 主表**：记录所有 Lead / Worker / Reviewer 的父子分工、进程 marker、日志路径与用量 |
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |

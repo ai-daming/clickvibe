@@ -17,10 +17,14 @@ func IsActive(state string) bool {
 // (running, reviewing) and needs_input tasks with a running Worker hold a
 // global max_concurrent_tasks slot. An executing merge and a queued merge
 // hand-off (resume_state='merging') hold none.
-const taskActive = "state IN ('running','reviewing')"
+const taskCodingActive = "state IN ('running','reviewing')"
 const taskRunningWorkers = `EXISTS (SELECT 1 FROM task_actors
 	WHERE task_id=tasks.id AND role='worker' AND state='running')`
-const taskSlotHeld = "(" + taskActive + " OR (state='needs_input' AND " + taskRunningWorkers + "))"
+const taskSlotHeld = "(" + taskCodingActive + " OR (state='needs_input' AND " + taskRunningWorkers + "))"
+
+// queuedMergeHandoff matches a queued task parked for the daemon-owned merge
+// phase by approve_merge.
+const queuedMergeHandoff = "state='queued' AND resume_state='" + Merging + "'"
 
 func (tx *Tx) HasRunningWorkers(id string) (bool, error) {
 	var active bool
@@ -43,13 +47,22 @@ func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) (Task, bool, error) {
 	var selected Task
 	err := s.Change(ctx, func(tx *Tx) error {
-		task, err := admitQueued(tx, enabledRepos, true)
+		// The merge pass scans every enabled repo, so gate it on one global
+		// existence probe: ordinary claims with no parked hand-off anywhere
+		// skip the scan entirely.
+		pending, err := tx.hasQueuedMergeHandoff()
 		if err != nil {
 			return err
 		}
-		if task.ID != "" {
-			selected = task
-			return nil
+		if pending {
+			task, err := admitQueued(tx, enabledRepos, true)
+			if err != nil {
+				return err
+			}
+			if task.ID != "" {
+				selected = task
+				return nil
+			}
 		}
 		var total int
 		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE " + taskSlotHeld).Scan(&total); err != nil {
@@ -58,10 +71,20 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 		if total >= capacity {
 			return nil
 		}
-		selected, err = admitQueued(tx, enabledRepos, false)
-		return err
+		task, err := admitQueued(tx, enabledRepos, false)
+		if err != nil {
+			return err
+		}
+		selected = task
+		return nil
 	})
 	return selected, err == nil && selected.ID != "", err
+}
+
+func (tx *Tx) hasQueuedMergeHandoff() (bool, error) {
+	var pending bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tasks WHERE " + queuedMergeHandoff + ")").Scan(&pending)
+	return pending, err
 }
 
 // admitQueued selects one queued candidate across the enabled repos and
@@ -70,11 +93,12 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 // otherwise every queued task is a candidate. Repo choice reuses the
 // slot-fairness and dispatch-cursor ordering so merge claims stay deterministic
 // and coding-claim fairness is untouched; tasks within a repo are taken FIFO
-// by (created_at, issue_number).
+// by (created_at, issue_number). Only coding claims advance the repo's
+// last_dispatched_at cursor, which therefore tracks coding dispatches.
 func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool) (Task, error) {
 	candidates := "state='queued'"
 	if mergeOnly {
-		candidates += " AND resume_state='" + Merging + "'"
+		candidates = queuedMergeHandoff
 	}
 	var chosenRepo string
 	var chosenActive int
@@ -111,7 +135,14 @@ func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool) (Task, error) {
 	if err := tx.SaveTask(&selected); err != nil {
 		return Task{}, err
 	}
-	_, err = tx.Exec("UPDATE discovery_cursors SET last_dispatched_at=? WHERE repo=?",
-		ns(time.Now().UTC()), chosenRepo)
-	return selected, err
+	if !mergeOnly {
+		// last_dispatched_at tracks coding dispatches only: a merge hand-off is
+		// slot-free priority work and must not reorder coding fairness between
+		// equally loaded repos.
+		if _, err := tx.Exec("UPDATE discovery_cursors SET last_dispatched_at=? WHERE repo=?",
+			ns(time.Now().UTC()), chosenRepo); err != nil {
+			return Task{}, err
+		}
+	}
+	return selected, nil
 }
