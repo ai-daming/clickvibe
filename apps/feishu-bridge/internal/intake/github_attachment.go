@@ -180,11 +180,11 @@ func attachmentDeclaredLength(stdout string) (length int64, present, valid bool)
 		if !cut || !strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
 			continue
 		}
-		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil || parsed < 0 || found {
+		parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 63)
+		if err != nil || found {
 			return 0, true, false
 		}
-		n, found = parsed, true
+		n, found = int64(parsed), true
 	}
 	if !found {
 		return 0, false, true
@@ -285,10 +285,11 @@ func ghResponseDiagnostics(status int, stdout, body string) []string {
 }
 
 // ghHintLine matches the documented hint lines processResponse may print
-// after the completion diagnostic: the scopes suggestion ("gh: …") and the
+// after the completion diagnostic: the OAuth scopes suggestion and the
 // SSO device-flow pointer ("Authorize in your web browser: …").
 func ghHintLine(line string) bool {
-	return strings.HasPrefix(line, "gh: ") || strings.HasPrefix(line, "Authorize in your web browser: ")
+	return strings.HasPrefix(line, "gh: This API operation needs the ") ||
+		strings.HasPrefix(line, "Authorize in your web browser: ")
 }
 
 // ghPostBodyCompletion reports whether the captured gh stderr positively

@@ -437,7 +437,7 @@ func TestGHUploadAttachmentRefusalStatuses(t *testing.T) {
 req_upload
 resp "HTTP/2.0 GHIT_CODE Refused" '{"message":"payload refused"}'
 echo 'gh: payload refused (HTTP GHIT_CODE)' >&2
-echo 'gh: this API operation is not covered by your current token scopes token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
+echo 'gh: This API operation needs the "repo" scope. To request it, run:  gh auth refresh -h github.com -s repo token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
 exit 1
 `))
 		t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
@@ -1228,6 +1228,7 @@ func TestAttachmentDeclaredLength(t *testing.T) {
 		{"absent chunked", "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n", 0, false, true},
 		{"non-decimal value", "HTTP/1.1 200 OK\nContent-Length: abc\n\n", 0, true, false},
 		{"negative value", "HTTP/1.1 200 OK\nContent-Length: -3\n\n", 0, true, false},
+		{"signed value", "HTTP/1.1 200 OK\nContent-Length: +3\n\n", 0, true, false},
 		{"comma-joined duplicate", "HTTP/1.1 200 OK\nContent-Length: 5, 5\n\n", 0, true, false},
 		{"separate duplicate headers", "HTTP/1.1 200 OK\nContent-Length: 5\nContent-Length: 5\n\n", 0, true, false},
 		{"case-insensitive name", "HTTP/1.1 200 OK\ncontent-length: 7\n\n", 7, true, true},
@@ -1343,11 +1344,12 @@ func TestGHPostBodyCompletion(t *testing.T) {
 		want   bool
 	}{
 		{"generic exact line", plainCT, "payload refused", "gh: HTTP 413\n", true},
-		{"generic with scope hint", plainCT, "payload refused", "gh: HTTP 413\ngh: this API operation is not covered by your current token scopes\n", true},
+		{"generic with scope hint", plainCT, "payload refused", "gh: HTTP 413\ngh: This API operation needs the \"repo\" scope. To request it, run:  gh auth refresh -h github.com -s repo\n", true},
+		{"generic with trailing transport failure", plainCT, "payload refused", "gh: HTTP 413\ngh: unexpected EOF\n", false},
 		{"generic with sso hint", plainCT, "payload refused", "gh: HTTP 413\nAuthorize in your web browser: https://github.com/login/device\n", true},
 		{"structured exact", jsonCT, `{"message":"payload refused"}`, "gh: payload refused (HTTP 413)\n", true},
 		{"structured with hints", jsonCT, `{"message":"payload refused"}`,
-			"gh: payload refused (HTTP 413)\ngh: scopes suggestion\nAuthorize in your web browser: https://github.com/login/device\n", true},
+			"gh: payload refused (HTTP 413)\ngh: This API operation needs the \"repo\" scope. To request it, run:  gh auth refresh -h github.com -s repo\nAuthorize in your web browser: https://github.com/login/device\n", true},
 		{"quoted error only", jsonCT, `{"errors":"quota exceeded"}`, "gh: quota exceeded\n", true},
 		{"error objects multiline", jsonCT, `{"errors":[{"message":"field a"},{"message":"field b"}]}`, "gh: field a\nfield b\n", true},
 		{"trailing newline only tolerated", plainCT, "payload refused", "gh: HTTP 413\n\n", true},
