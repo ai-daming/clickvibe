@@ -734,3 +734,144 @@ func TestLeadCancelClearsSeededReconcileBookkeeping(t *testing.T) {
 		})
 	}
 }
+
+// TestSeededMergingStaleReviewRequeuesForReview covers the delivery failure
+// path for a slot-free merging task whose PR head no longer matches the
+// reviewed SHA (ErrStaleReview, only honored while no merge effect is
+// journaled): the approval must be cleared, the task parked as queued with
+// resume_state=reviewing, Engine.Run must exit without any agent run, the
+// parked task must wait while the only coding slot is occupied, and the
+// re-admitted heavy re-review must complete the delivery.
+func TestSeededMergingStaleReviewRequeuesForReview(t *testing.T) {
+	f := newSeededMergeFixture(t)
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	reviewed := f.commitAndPush(ws.Dir, "candidate")
+	moved := f.commitAndPush(ws.Dir, "repaired")
+	frozenBase := f.baseHead()
+	f.seedPR()
+	task := f.seedTask(store.Merging, func(t *store.Task) {
+		t.Branch = seededBranch
+		t.PRNumber = 17
+		t.ReviewedSHA = reviewed
+		t.ReviewedBaseSHA = frozenBase
+	})
+	f.occupySlot()
+
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		f.t.Fatalf("engine run: %v", err)
+	}
+	parked := f.storedTask()
+	if parked.State != store.Queued || parked.ResumeState != store.Reviewing {
+		f.t.Fatalf("stale review did not requeue for slot admission: state=%s resume=%s",
+			parked.State, parked.ResumeState)
+	}
+	if parked.ApprovedSHA != "" || parked.ReviewedSHA != "" || parked.PendingEffect != "" {
+		f.t.Fatalf("stale review did not clear the stale approval atomically: %+v", parked)
+	}
+	if parked.ReviewedBaseSHA != frozenBase {
+		f.t.Fatalf("stale review disturbed the frozen baseline: %q want %q", parked.ReviewedBaseSHA, frozenBase)
+	}
+	if f.agentRuns != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
+		f.t.Fatalf("heavy work ran before re-admission: agent runs=%d merge calls=%d merged=%d",
+			f.agentRuns, f.host.mergeCalls, f.host.merged)
+	}
+
+	// The only slot is occupied: the queued re-review must strictly wait.
+	f.claim(1, false)
+	if f.agentRuns != 0 {
+		f.t.Fatalf("an agent ran while the task was queued behind a full slot: %d", f.agentRuns)
+	}
+	if still := f.storedTask(); still.State != store.Queued || still.ResumeState != store.Reviewing {
+		f.t.Fatalf("queued task was disturbed while capacity was full: %+v", still)
+	}
+
+	// After release the heavy re-review reviews the moved candidate and the
+	// delivery completes without any Lead turn.
+	f.releaseSlot()
+	admitted := f.claim(1, true)
+	if admitted.State != store.Reviewing || admitted.ReviewedSHA != "" {
+		f.t.Fatalf("re-admission lost the fresh-review state: %+v", admitted)
+	}
+	if err := f.engine.Run(f.ctx, admitted); err != nil {
+		f.t.Fatalf("recovery run: %v", err)
+	}
+	final := f.storedTask()
+	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedSHA != moved ||
+		final.ReviewedBaseSHA != frozenBase {
+		f.t.Fatalf("recovered delivery did not merge the moved candidate: state=%s merged=%d reviewed=%s want=%s",
+			final.State, f.host.merged, final.ReviewedSHA, moved)
+	}
+	if f.leadCalls != 0 || f.reviews != 1 || f.agentRuns != 1 {
+		f.t.Fatalf("recovery must be a direct re-review: agent runs=%d lead=%d reviews=%d",
+			f.agentRuns, f.leadCalls, f.reviews)
+	}
+}
+
+// TestSeededMergingLegacyBaselineRequeuesForReview covers the legacy fallback
+// for a persisted merging approval without a frozen baseline (a v3-era row):
+// the live approval must never be authorized, its approval/reviewed HEAD must
+// be cleared, the slot-free merging row must park as queued with
+// resume_state=reviewing without any agent run, and only the re-admitted
+// heavy review may backfill the baseline and complete the delivery.
+func TestSeededMergingLegacyBaselineRequeuesForReview(t *testing.T) {
+	f := newSeededMergeFixture(t)
+	head := f.seedCandidate()
+	f.seedPR()
+	task := f.seedTask(store.Merging, func(t *store.Task) {
+		t.Branch = seededBranch
+		t.PRNumber = 17
+		t.ReviewedSHA, t.ApprovedSHA = head, head
+		// ReviewedBaseSHA deliberately empty: the legacy live-approval case.
+	})
+	f.occupySlot()
+
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		f.t.Fatalf("engine run: %v", err)
+	}
+	parked := f.storedTask()
+	if parked.State != store.Queued || parked.ResumeState != store.Reviewing {
+		f.t.Fatalf("legacy baseline fallback did not requeue for slot admission: state=%s resume=%s",
+			parked.State, parked.ResumeState)
+	}
+	if parked.ApprovedSHA != "" || parked.ReviewedSHA != "" || parked.PendingEffect != "" ||
+		parked.ReconcileReason != "" || parked.ReconcileAction != "" || parked.ResumeState == "" {
+		f.t.Fatalf("legacy fallback did not clear the live approval and stale intent atomically: %+v", parked)
+	}
+	if f.agentRuns != 0 || f.host.mergeCalls != 0 || f.host.merged != 0 {
+		f.t.Fatalf("heavy work ran before re-admission: agent runs=%d merge calls=%d merged=%d",
+			f.agentRuns, f.host.mergeCalls, f.host.merged)
+	}
+
+	// The only slot is occupied: the queued re-review must strictly wait.
+	f.claim(1, false)
+	if f.agentRuns != 0 {
+		f.t.Fatalf("an agent ran while the task was queued behind a full slot: %d", f.agentRuns)
+	}
+	if still := f.storedTask(); still.State != store.Queued || still.ResumeState != store.Reviewing {
+		f.t.Fatalf("queued task was disturbed while capacity was full: %+v", still)
+	}
+
+	// After release the re-admitted review backfills the frozen baseline from
+	// the verified candidate and completes the delivery.
+	f.releaseSlot()
+	admitted := f.claim(1, true)
+	if admitted.State != store.Reviewing {
+		f.t.Fatalf("re-admission did not restore reviewing: %+v", admitted)
+	}
+	if err := f.engine.Run(f.ctx, admitted); err != nil {
+		f.t.Fatalf("recovery run: %v", err)
+	}
+	final := f.storedTask()
+	if final.State != store.Merged || f.host.merged != 1 || final.ReviewedSHA != head ||
+		final.ReviewedBaseSHA != f.baseHead() {
+		f.t.Fatalf("recovered delivery did not merge with a backfilled baseline: state=%s merged=%d reviewed=%s frozen=%q",
+			final.State, f.host.merged, final.ReviewedSHA, final.ReviewedBaseSHA)
+	}
+	if f.leadCalls != 0 || f.reviews != 1 || f.agentRuns != 1 {
+		f.t.Fatalf("recovery must be a direct re-review: agent runs=%d lead=%d reviews=%d",
+			f.agentRuns, f.leadCalls, f.reviews)
+	}
+}
