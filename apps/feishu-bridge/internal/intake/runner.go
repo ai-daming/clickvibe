@@ -498,7 +498,7 @@ func (s *Service) markIssueCreateStarted(ctx context.Context, in *store.Intake, 
 	// Conservative possible create: the marker may have committed or the
 	// row moved; never dispatch, and never offer --reopen.
 	s.markPromotionUnknown(ctx, *in, fmt.Errorf("issue-create marker write uncertain: %w", err))
-	s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
+	s.finishIntakeCard(ctx, in, through, "issue-unknown", "本轮建单已暂停，管理员会跟进处理。")
 	return false
 }
 

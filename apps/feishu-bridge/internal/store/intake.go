@@ -24,16 +24,16 @@ const (
 
 // Intake is one Feishu request-collection session bound to a repo route.
 type Intake struct {
-	ID                string    `json:"id"`
-	Bot               string    `json:"bot"`
-	ChatID            string    `json:"chat_id"`
-	Repo              string    `json:"repo"`
-	RootMessageID     string    `json:"root_message_id"`
-	ThreadID          string    `json:"thread_id"`
-	RequesterOpenID   string    `json:"requester_open_id"`
-	State             string    `json:"state"`
-	IssueKey          string    `json:"issue_key"`
-	DuplicateIssueKey string    `json:"duplicate_issue_key"`
+	ID                string `json:"id"`
+	Bot               string `json:"bot"`
+	ChatID            string `json:"chat_id"`
+	Repo              string `json:"repo"`
+	RootMessageID     string `json:"root_message_id"`
+	ThreadID          string `json:"thread_id"`
+	RequesterOpenID   string `json:"requester_open_id"`
+	State             string `json:"state"`
+	IssueKey          string `json:"issue_key"`
+	DuplicateIssueKey string `json:"duplicate_issue_key"`
 	// PromotionPhase is the dispatch journal marker: empty (unavailable,
 	// migrated older attempts), PromotionPreCreate or PromotionIssueCreate.
 	PromotionPhase string `json:"promotion_phase"`
@@ -55,7 +55,7 @@ func decodeManualNames(raw string) ([]string, error) {
 	}
 	var names []string
 	if err := json.Unmarshal([]byte(raw), &names); err != nil {
-		return nil, fmt.Errorf("decode manual attachment names %q: %v", raw, err)
+		return nil, fmt.Errorf("decode manual attachment names: %w", err)
 	}
 	return names, nil
 }

@@ -726,7 +726,7 @@ func TestCanceledContextBeforeCreateAbortsPreCreate(t *testing.T) {
 		}
 	}
 	fs.mu.Unlock()
-	if !strings.Contains(notice, "附件上传阶段") || !strings.Contains(notice, "context canceled") ||
+	if !strings.Contains(notice, "提交 Issue 前") || !strings.Contains(notice, "context canceled") ||
 		!strings.Contains(notice, "--resolve-promotion in_cancel --reopen") {
 		t.Fatalf("attachment-phase notice lost the canceled cause: %s", notice)
 	}
@@ -1126,7 +1126,7 @@ func TestCanceledUploadSettlesKnownOutcome(t *testing.T) {
 				t.Fatalf("intake state = %v (err %v), want promotion_unknown", fresh, err)
 			}
 			notice := e.adminNotice()
-			for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_promo --reopen"} {
+			for _, want := range []string{"提交 Issue 前", "Issue 尚未创建", "--resolve-promotion in_promo --reopen"} {
 				if !strings.Contains(notice, want) {
 					t.Errorf("admin notice lacks %q: %s", want, notice)
 				}
@@ -1384,7 +1384,7 @@ func TestMarkerFailureNeverDispatchesAndClassifiesFromDurableJournal(t *testing.
 		{
 			name:           "durable journal still pre-create",
 			commitThenFail: false,
-			wantNotice:     []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_promo --reopen"},
+			wantNotice:     []string{"提交 Issue 前", "Issue 尚未创建", "--resolve-promotion in_promo --reopen"},
 			banned:         []string{"可能已创建"},
 		},
 		{

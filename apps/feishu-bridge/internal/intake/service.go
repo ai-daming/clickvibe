@@ -443,8 +443,8 @@ func mustMarshal(v store.OutboundPayload) []byte {
 //
 // The notice names the pipeline phase the failure is provably in, using
 // the same durable classification as the app's ResolvePromotion repair:
-// a live cause tagged with its pipeline phase wins; otherwise the intake's
-// durable promotion journal decides. A pre-create journal marker proves gh
+// the intake's durable promotion journal takes precedence over legacy
+// phase hints. A pre-create journal marker proves gh
 // issue create was never dispatched — the runner writes the issue-create
 // marker only after every upload settled — so the notice reports the
 // attachment upload phase and offers only the --resolve-promotion <id>
@@ -471,11 +471,8 @@ func EnqueuePromotionUnknown(ctx context.Context, db interface {
 		mentions = route.MergeApprovers
 	}
 	text := ambiguousCreateNoticeText(in, cause)
-	if phase, tagged := markedPromotionPhase(cause); tagged {
-		if phase == phaseAttachmentUpload {
-			text = attachmentPhaseNoticeText(in, cause, true)
-		}
-	} else if in.PromotionPhase == store.PromotionPreCreate {
+	switch in.PromotionPhase {
+	case store.PromotionPreCreate:
 		// Durable pre-create journal: no issue could have been dispatched.
 		uncertain := false
 		rows, err := db.Attachments(ctx, in.ID)
@@ -486,17 +483,21 @@ func EnqueuePromotionUnknown(ctx context.Context, db interface {
 			uncertain = hasUncertainUpload(rows)
 		}
 		text = attachmentPhaseNoticeText(in, cause, uncertain)
-	} else if in.PromotionPhase == store.PromotionIssueCreate {
+	case store.PromotionIssueCreate:
 		// Durable issue-create marker: the create may have happened.
 		// Attachment rows are contractually settled by the marker's CAS and
 		// are never fetched for this known dispatched path.
-	} else if rows, err := db.Attachments(ctx, in.ID); err != nil {
-		// Legacy empty phase: the diagnostic is preserved in the log and the
-		// ambiguous fallback prescribes no invalid repair.
-		slog.Warn("could not read attachment rows to classify an unknown promotion",
-			"intake", in.ID, "error", ghDiagnostic(err.Error()))
-	} else if hasUncertainUpload(rows) {
-		text = attachmentPhaseNoticeText(in, cause, true)
+	default:
+		if phase, tagged := markedPromotionPhase(cause); tagged {
+			if phase == phaseAttachmentUpload {
+				text = attachmentPhaseNoticeText(in, cause, true)
+			}
+		} else if rows, err := db.Attachments(ctx, in.ID); err != nil {
+			slog.Warn("could not read attachment rows to classify an unknown promotion",
+				"intake", in.ID, "error", ghDiagnostic(err.Error()))
+		} else if hasUncertainUpload(rows) {
+			text = attachmentPhaseNoticeText(in, cause, true)
+		}
 	}
 	_, err := db.EnqueueOutbox(ctx, store.Outbox{
 		Key:           fmt.Sprintf("intake:promotion-unknown:%s:%d", in.ID, in.UpdatedAt.UnixMilli()),
@@ -598,10 +599,14 @@ func hasUncertainUpload(rows []store.Attachment) bool {
 // notice. The cause is redacted and bounded; a nil cause (startup crash
 // recovery) falls back to an explanatory line.
 func attachmentPhaseNoticeText(in store.Intake, cause error, filesUncertain bool) string {
-	text := fmt.Sprintf("⚠️ 需求建单在附件上传阶段中断（话题根消息 %s），Issue 尚未创建。", in.RootMessageID)
+	phase := "提交 Issue 前"
+	if filesUncertain {
+		phase = "附件上传阶段"
+	}
+	text := fmt.Sprintf("⚠️ 需求建单在%s中断（话题根消息 %s），Issue 尚未创建。", phase, in.RootMessageID)
 	if cause != nil {
 		text += "\n原因：" + ghDiagnostic(cause.Error())
-	} else {
+	} else if filesUncertain {
 		text += "\n原因：服务在附件上传完成前重启，上传结果未知。"
 	}
 	if filesUncertain {
@@ -609,7 +614,7 @@ func attachmentPhaseNoticeText(in store.Intake, cause error, filesUncertain bool
 		text += "\n重开收集后，上传结果不明的附件需要人工补传；需求提出人重新明确确认后才会继续建单，请勿人工重复建单。"
 	} else {
 		text += "\n请管理员执行：--resolve-promotion " + in.ID + " --reopen"
-		text += "\n重开收集后需求提出人重新明确确认后才会继续建单，请勿人工重复建单。"
+		text += "\n重开收集后，请需求提出人重新确认建单。"
 	}
 	return text
 }

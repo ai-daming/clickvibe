@@ -645,12 +645,12 @@ func TestResolvePromotionRestartWindowBeforeMarkerIsPreCreate(t *testing.T) {
 	if err := json.Unmarshal(items[0].Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion " + id + " --reopen"} {
+	for _, want := range []string{"提交 Issue 前", "Issue 尚未创建", "--resolve-promotion " + id + " --reopen"} {
 		if !strings.Contains(payload.Text, want) {
 			t.Errorf("pre-create restart notice lacks %q: %s", want, payload.Text)
 		}
 	}
-	for _, banned := range []string{"可能已创建", "--issue", "人工补传"} {
+	for _, banned := range []string{"可能已创建", "--issue", "人工补传", "上传结果未知"} {
 		if strings.Contains(payload.Text, banned) {
 			t.Errorf("generic pre-create interruption notice must not carry %q: %s", banned, payload.Text)
 		}

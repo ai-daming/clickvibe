@@ -339,16 +339,16 @@ func TestEnqueuePromotionUnknownPreCreateJournalGenericInterrupt(t *testing.T) {
 		attRow("in_att1", store.AttachmentManualRequired),
 	}}
 	in := journalNoticeIntake(store.PromotionPreCreate)
-	if err := EnqueuePromotionUnknown(context.Background(), db, testRoute, in, nil); err != nil {
+	if err := EnqueuePromotionUnknown(context.Background(), db, testRoute, in, issueCreatePhaseCause(errors.New("local completion failed"))); err != nil {
 		t.Fatalf("enqueue: %v", err)
 	}
 	text := db.text()
-	for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_att1 --reopen", "服务在附件上传完成前重启"} {
+	for _, want := range []string{"提交 Issue 前", "Issue 尚未创建", "--resolve-promotion in_att1 --reopen", "local completion failed"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("generic pre-create notice lacks %q: %s", want, text)
 		}
 	}
-	for _, banned := range []string{"可能已创建", "--issue", "人工补传"} {
+	for _, banned := range []string{"可能已创建", "--issue", "人工补传", "上传结果未知"} {
 		if strings.Contains(text, banned) {
 			t.Errorf("generic pre-create notice must not carry %q: %s", banned, text)
 		}
