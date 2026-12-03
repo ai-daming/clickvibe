@@ -604,7 +604,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 			ThreadID:      thread,
 			IssueKey:      key,
 			Payload: mustMarshal(store.OutboundPayload{
-				Text: text, ReplyTo: in.RootMessageID, IntakeCard: card,
+				Text: text, ReplyTo: in.RootMessageID,
 			}),
 		})
 	}

@@ -273,7 +273,7 @@ func promotionReceipts(issueURL string, manual []string) []string {
 	// Per-message budget for the joined file names: the chunk prefix (issue
 	// URL plus intro) is reserved on top of it. A single name longer than
 	// the budget still gets its own chunk — no file is ever dropped.
-	budget := receiptChunkRunes - len([]rune(head)) - len([]rune(firstIntro))
+	budget := receiptChunkRunes - len([]rune(head)) - len([]rune(contIntro))
 	var chunks []string
 	var b strings.Builder
 	used := 0
@@ -331,8 +331,6 @@ func promotionReceipts(issueURL string, manual []string) []string {
 // reopens it.
 func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake, plan *uploadPlan, through string, baseLen int) (rendered []issueAttachment, manual []string, ok bool) {
 	cfgDir := s.ghConfigDirFor(*in)
-	settleCtx, cancelSettle := settleContext(ctx)
-	defer cancelSettle()
 	abort := func(cause error) bool {
 		s.abortPromotionPreCreate(ctx, *in, through, cause)
 		return false
@@ -383,9 +381,8 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 				// Definitive refusal only: settle manual on the detached
 				// local context and continue — cancellation must not turn a
 				// definitive refusal into upload_unknown.
-				if terr := s.be.TransitionAttachmentUpload(settleCtx, in.ID, e.att.ID,
-					store.AttachmentUploading, store.AttachmentManualRequired, ""); terr != nil {
-					return nil, nil, abort(fmt.Errorf("record upload refusal for attachment %d: %w", e.att.ID, terr))
+				if terr := s.settleUploadOutcome(ctx, e.att, store.AttachmentManualRequired, ""); terr != nil {
+					return nil, nil, abort(fmt.Errorf("record upload refusal for attachment %d: %w", e.att.ID, errors.Join(uerr, terr)))
 				}
 				manual = append(manual, e.att.FileName)
 				continue
@@ -401,14 +398,19 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 			}
 			// Known success: persist the trusted asset URL on the detached
 			// local context so cancellation cannot discard it.
-			if serr := s.be.TransitionAttachmentUpload(settleCtx, in.ID, e.att.ID,
-				store.AttachmentUploading, store.AttachmentUploaded, url); serr != nil {
+			if serr := s.settleUploadOutcome(ctx, e.att, store.AttachmentUploaded, url); serr != nil {
 				return nil, nil, abort(fmt.Errorf("persist uploaded attachment %d: %w", e.att.ID, serr))
 			}
 			rendered = append(rendered, issueAttachment{Name: e.att.FileName, URL: url})
 		}
 	}
 	return rendered, manual, true
+}
+
+func (s *Service) settleUploadOutcome(ctx context.Context, attachment store.Attachment, state, assetURL string) error {
+	ctx, cancel := settleContext(ctx)
+	defer cancel()
+	return s.be.TransitionAttachmentUpload(ctx, attachment.IntakeID, attachment.ID, store.AttachmentUploading, state, assetURL)
 }
 
 // recordPromotionUnknown transitions promoting→promotion_unknown and

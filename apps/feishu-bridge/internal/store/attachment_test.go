@@ -117,13 +117,13 @@ CREATE TABLE IF NOT EXISTS attachments (
 		t.Fatal(err)
 	}
 	if _, err := legacy.Exec(
-		"INSERT INTO intakes (id,bot,chat_id,repo,root_message_id,thread_id,requester_open_id,state,created_at,updated_at)"+
+		"INSERT INTO intakes (id,bot,chat_id,repo,root_message_id,thread_id,requester_open_id,state,created_at,updated_at)" +
 			" VALUES ('intake-old','main-bot','oc_group','1B-Coach/MR-1b','om_root','t1','ou_r','collecting',1,1)",
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := legacy.Exec(
-		"INSERT INTO attachments (intake_id,message_id,file_type,file_name,local_path,size_bytes,created_at)"+
+		"INSERT INTO attachments (intake_id,message_id,file_type,file_name,local_path,size_bytes,created_at)" +
 			" VALUES ('intake-old','om_1','image','legacy.png','/tmp/legacy.png',42,1234)",
 	); err != nil {
 		t.Fatal(err)

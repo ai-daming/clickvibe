@@ -1034,9 +1034,21 @@ func TestPromotionReceiptListsAllManualNamesInBoundedChunks(t *testing.T) {
 	for _, k := range e.outboxKeys() {
 		keys[k] = true
 	}
-	for _, want := range wantKeys {
+	for i, want := range wantKeys {
 		if !keys[want] {
 			t.Errorf("stable receipt key %q missing from outbox keys %v", want, e.outboxKeys())
+			continue
+		}
+		row, err := e.db.OutboxItem(context.Background(), want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload store.OutboundPayload
+		if err := json.Unmarshal(row.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if (payload.IntakeCard != nil) != (i == 0) {
+			t.Errorf("receipt %s must only update the progress card for the first chunk", want)
 		}
 	}
 	if !keys["scan:1b-coach/mr-1b#101"] {
@@ -1049,6 +1061,18 @@ func TestPromotionReceiptListsAllManualNamesInBoundedChunks(t *testing.T) {
 // refusal is settled manual_required (never upload_unknown), while the
 // create itself still aborts pre-create because cancellation is checked
 // before the issue mutation.
+type observeUploadSettlement struct {
+	Backend
+	onSettle func(context.Context)
+}
+
+func (s observeUploadSettlement) TransitionAttachmentUpload(ctx context.Context, intakeID string, id int64, from, to, url string) error {
+	if from == store.AttachmentUploading {
+		s.onSettle(ctx)
+	}
+	return s.Backend.TransitionAttachmentUpload(ctx, intakeID, id, from, to, url)
+}
+
 func TestCanceledUploadSettlesKnownOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1064,7 +1088,16 @@ func TestCanceledUploadSettlesKnownOutcome(t *testing.T) {
 			e.reloadIntake()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			e.gh.onUpload = func(uploadCall) { cancel() }
+			var uploadReturned time.Time
+			e.gh.onUpload = func(uploadCall) {
+				cancel()
+				uploadReturned = time.Now()
+			}
+			e.svc.be = observeUploadSettlement{Backend: e.svc.be, onSettle: func(ctx context.Context) {
+				if deadline, ok := ctx.Deadline(); !ok || deadline.Before(uploadReturned.Add(settleTimeout)) {
+					t.Errorf("settlement deadline %v must give a fresh timeout after the upload", deadline)
+				}
+			}}
 			if tc.refusal {
 				e.gh.uploadErr = fmt.Errorf("gh attachment upload failed (HTTP 413): too large: %w", ErrAttachmentRejected)
 			}
