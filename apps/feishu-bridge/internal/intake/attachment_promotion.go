@@ -179,12 +179,21 @@ func (s *Service) classifyAttachmentForUpload(a store.Attachment) uploadEntry {
 // confirmed NEW-issue promotion BEFORE the promotion claim: only rows
 // belonging to durably admitted messages through the confirmation are
 // selected (files downloaded ahead of admission or from later messages are
-// excluded), a supported pending image that definitively cannot fit even on
-// an otherwise empty Attachments section (same body accounting as the
-// settle phase) is reclassified as manual overflow before any lookup, and
-// the lazy repository-id GET runs exactly once per attempt and only when a
-// potentially uploadable pending image remains, so a lookup failure keeps
-// the intake collecting with a bounded redacted notice.
+// excluded). In chronological plan traversal, trusted recovered rows that
+// really fit are accounted ahead of the first pending upload that could
+// fit (a recovered row itself above the limit consumes no room), and a
+// pending image that definitively cannot fit that exact remaining space
+// (same body accounting as the settle phase, heading and canonical URL
+// length included) is reclassified as manual overflow before any lookup —
+// so when every pending image is deterministically manual overflow the
+// repository-id call is skipped altogether. Once a potentially uploadable
+// entry exists the GET is already necessary, and no later preclassification
+// may assume it succeeds or fails: earlier upload outcomes change which
+// later recovered and pending images fit, so their fit decisions stay with
+// the settle phase. The lazy repository-id GET still runs exactly once per
+// attempt and only when a potentially uploadable pending image remains, so
+// a lookup failure keeps the intake collecting with a bounded redacted
+// notice.
 func (s *Service) planAttachmentUploads(ctx context.Context, in *store.Intake, through string, baseLen int) (*uploadPlan, error) {
 	msgs, err := s.be.Messages(ctx, in.ID)
 	if err != nil {
@@ -200,20 +209,37 @@ func (s *Service) planAttachmentUploads(ctx context.Context, in *store.Intake, t
 	}
 	plan := &uploadPlan{}
 	pending := 0
+	// fit tracks the trusted recovered rows that really render, in
+	// chronological order, ahead of the first pending upload that could
+	// fit; a recovered row above the limit consumes no room.
+	var fit []issueAttachment
 	for _, a := range atts {
 		if !admitted[a.MessageID] {
 			continue
 		}
 		e := s.classifyAttachmentForUpload(a)
-		if e.role == roleUpload &&
-			!attachmentLineFits(baseLen, nil, issueAttachment{Name: e.att.FileName, URL: canonicalAssetURLPlaceholder()}) {
-			// Overflow by construction: the image cannot fit even on an
-			// otherwise empty Attachments section, so no POST — and no
-			// repository-id lookup — can ever be needed for it. The settle
-			// phase flags it manual exactly like a mid-list overflow.
-			e.role = roleFlagManual
+		if pending == 0 {
+			// Deterministic prefix: no upload outcome is involved yet, so
+			// exactly which recovered rows render is known here.
+			if e.role == roleRender {
+				if img := (issueAttachment{Name: e.att.FileName, URL: e.url}); attachmentLineFits(baseLen, fit, img) {
+					fit = append(fit, img)
+				}
+			} else if e.role == roleUpload &&
+				!attachmentLineFits(baseLen, fit, issueAttachment{Name: e.att.FileName, URL: canonicalAssetURLPlaceholder()}) {
+				// Overflow by construction: the image cannot fit the exact
+				// space left by the recovered rows that really render before
+				// it, so no POST — and no repository-id lookup — can ever be
+				// needed for it. The settle phase flags it manual exactly
+				// like a mid-list overflow.
+				e.role = roleFlagManual
+			}
 		}
 		if e.role == roleUpload {
+			// The first potentially uploadable entry makes the GET
+			// necessary; from here on no entry is preclassified — earlier
+			// upload outcomes change which later images fit, and the settle
+			// phase decides those with the actual rendered set.
 			pending++
 		}
 		plan.entries = append(plan.entries, e)

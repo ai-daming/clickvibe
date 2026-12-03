@@ -1426,6 +1426,215 @@ func TestMarkerFailureNeverDispatchesAndClassifiesFromDurableJournal(t *testing.
 
 // 20. The existing-Issue reuse path never writes an issue-create marker and
 // never changes the journal phase on the way to a completed promotion.
+// 21. Regression for the chronological room accounting in the promotion
+// preflight (equivalent to TestAuditRecoveredImageConsumesRemainingSpace in
+// the intake overlay): the trusted recovered row that really fit is
+// accounted before the first pending upload, so a fresh image that cannot
+// fit the exact remaining space is deterministically manual overflow — the
+// repository-id GET never runs (repoIDErr is a tripwire), nothing POSTs,
+// and the create happens exactly once. The manual state is persisted, the
+// reused URL renders at exactly the full limit, and the receipt lists the
+// overflow file by its actual name.
+func TestOverflowPreflightAccountsFittingRecoveredRows(t *testing.T) {
+	e := newPromotionEnv(t)
+	recovered := e.addAttachment("om_p1", AttachmentKindImage, "old.png", []byte("img"))
+	e.addUserMessage("om_p1", "看截图")
+	e.seedSettled(recovered, []string{store.AttachmentUploading, store.AttachmentUploaded}, attSeedURL)
+	fresh := e.addAttachment("om_p2", AttachmentKindImage, "new.png", []byte("img"))
+	e.addUserMessage("om_p2", "可以了")
+	res := completeResult("om_p2")
+	// Pad the base body so the fitting recovered row consumes the exact
+	// remaining space: base + section header + old.png line = limit.
+	target := maxIssueBodyBytes - attachmentsSectionLen([]issueAttachment{{Name: recovered.FileName, URL: attSeedURL}})
+	// Length-neutral probe: an empty evidence renders as "unknown".
+	probe := len("unknown")
+	res.Draft.ProblemEvidence = strings.Repeat("x", target-len(buildIssueBody(&e.intake, res.Draft))+probe)
+	if got := len(buildIssueBody(&e.intake, res.Draft)); got != target {
+		t.Fatalf("setup: padded base = %d, want %d", got, target)
+	}
+	e.gh.repoIDErr = errors.New("fixture repository lookup unavailable")
+	e.ag.results = []Result{res}
+	e.process()
+
+	if got := e.gh.repoIDCalls; got != 0 {
+		t.Errorf("repository id lookups = %d, want 0 (deterministic overflow needs no GET)", got)
+	}
+	if got := e.gh.uploadCount(); got != 0 {
+		t.Errorf("uploads = %d, want 0", got)
+	}
+	if got := e.gh.createCount(); got != 1 {
+		t.Fatalf("creates = %d, want 1 (create proceeds normally)", got)
+	}
+	if e.intake.State != StatePromoted {
+		t.Fatalf("intake state = %s, want promoted", e.intake.State)
+	}
+	if row := e.attachmentByID(recovered.ID); row.UploadState != store.AttachmentUploaded || row.AssetURL != attSeedURL {
+		t.Errorf("recovered row = %s/%s, want still uploaded with the reused url", row.UploadState, row.AssetURL)
+	}
+	if row := e.attachmentByID(fresh.ID); row.UploadState != store.AttachmentManualRequired || row.AssetURL != "" {
+		t.Errorf("overflow row = %s/%s, want persisted manual_required without a url", row.UploadState, row.AssetURL)
+	}
+	body := e.createdBody()
+	if !strings.Contains(body, "![old.png]("+attSeedURL+")") {
+		t.Errorf("body must reuse the recovered uploaded url:\n%s", body)
+	}
+	if strings.Contains(body, "new.png") {
+		t.Errorf("the overflow image must not render:\n%s", body)
+	}
+	if len(body) != maxIssueBodyBytes {
+		t.Errorf("created body length = %d, want exactly the limit %d", len(body), maxIssueBodyBytes)
+	}
+	receipt := e.receiptText()
+	if !strings.Contains(receipt, "new.png") || strings.Contains(receipt, "old.png") {
+		t.Errorf("receipt must list the overflow image by its actual name only: %s", receipt)
+	}
+}
+
+// refuseOnceGH lets exactly one upload POST fail definitively (matching the
+// real refusal shape) and every later one succeed, while both calls stay
+// recorded in the wrapped fake.
+type refuseOnceGH struct {
+	*fakeGH
+	used bool
+}
+
+func (g *refuseOnceGH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID int64, name, contentType, localPath string) (string, error) {
+	if g.used {
+		return g.fakeGH.UploadAttachment(ctx, cfgDir, repositoryID, name, contentType, localPath)
+	}
+	g.used = true
+	g.fakeGH.uploadErr = fmt.Errorf("gh attachment upload failed (HTTP 413): too large: %w", ErrAttachmentRejected)
+	defer func() { g.fakeGH.uploadErr = nil }()
+	return g.fakeGH.UploadAttachment(ctx, cfgDir, repositoryID, name, contentType, localPath)
+}
+
+// 22. Order/unknown-outcome nuance: once a potentially uploadable entry
+// exists the repository-id GET is already necessary and later fit decisions
+// stay with settlement — a definitive refusal of the first upload frees the
+// exact room a later pending image needs, so that image must still be
+// POSTed rather than pre-rejected, and the final body stays within the
+// limit.
+func TestLaterFitDecisionsStayWithSettlement(t *testing.T) {
+	e := newPromotionEnv(t)
+	recovered := e.addAttachment("om_p1", AttachmentKindImage, "old.png", []byte("img"))
+	first := e.addAttachment("om_p1", AttachmentKindImage, "first.png", []byte("img"))
+	second := e.addAttachment("om_p2", AttachmentKindImage, "two.png", []byte("img"))
+	e.addUserMessage("om_p1", "看截图")
+	e.seedSettled(recovered, []string{store.AttachmentUploading, store.AttachmentUploaded}, attSeedURL)
+	e.addUserMessage("om_p2", "可以了")
+	res := completeResult("om_p2")
+	// Pad so that with the recovered row rendered, first.png exactly fills
+	// the limit; two.png cannot fit while first.png renders, but fits
+	// exactly once first.png's refusal frees its reserved room.
+	target := maxIssueBodyBytes - attachmentsSectionLen([]issueAttachment{
+		{Name: recovered.FileName, URL: attSeedURL}, {Name: first.FileName, URL: canonicalAssetURLPlaceholder()},
+	})
+	probe := len("unknown")
+	res.Draft.ProblemEvidence = strings.Repeat("x", target-len(buildIssueBody(&e.intake, res.Draft))+probe)
+	if got := len(buildIssueBody(&e.intake, res.Draft)); got != target {
+		t.Fatalf("setup: padded base = %d, want %d", got, target)
+	}
+	e.svc.opts.GitHub = &refuseOnceGH{fakeGH: e.gh}
+	e.ag.results = []Result{res}
+	e.process()
+
+	if got := e.gh.repoIDCalls; got != 1 {
+		t.Fatalf("repository id lookups = %d, want 1 (the first uploadable image needs the GET)", got)
+	}
+	if got := e.gh.uploadCount(); got != 2 {
+		t.Fatalf("uploads = %d, want 2 (the later image must not be pre-rejected before the refusal is known)", got)
+	}
+	if got := e.gh.createCount(); got != 1 {
+		t.Fatalf("creates = %d, want 1", got)
+	}
+	if row := e.attachmentByID(first.ID); row.UploadState != store.AttachmentManualRequired || row.AssetURL != "" {
+		t.Errorf("refused row = %s/%s, want manual_required without a url", row.UploadState, row.AssetURL)
+	}
+	if row := e.attachmentByID(second.ID); row.UploadState != store.AttachmentUploaded || row.AssetURL != canonicalUploadURL(2) {
+		t.Errorf("later row = %s/%s, want uploaded after the refusal freed its room", row.UploadState, row.AssetURL)
+	}
+	body := e.createdBody()
+	if !strings.Contains(body, "![old.png]("+attSeedURL+")") || !strings.Contains(body, "![two.png]("+canonicalUploadURL(2)+")") {
+		t.Errorf("body must render the recovered row and the image that fit after the refusal:\n%s", body)
+	}
+	if strings.Contains(body, "first.png") {
+		t.Errorf("the refused image must not render:\n%s", body)
+	}
+	if len(body) > maxIssueBodyBytes {
+		t.Errorf("created body length = %d exceeds the limit", len(body))
+	}
+	receipt := e.receiptText()
+	if !strings.Contains(receipt, "first.png") || strings.Contains(receipt, "two.png") || strings.Contains(receipt, "old.png") {
+		t.Errorf("receipt must list only the refused image: %s", receipt)
+	}
+}
+
+// 23. A recovered row itself above the limit consumes no room: the pending
+// image after it is classified against the space the FITTING recovered
+// rows left, so it still uploads (and the repository-id GET still runs —
+// skipping it would mean the oversized row was wrongly charged to the
+// pending image's room).
+func TestRecoveredRowAboveLimitConsumesNoRoom(t *testing.T) {
+	e := newPromotionEnv(t)
+	recovered := e.addAttachment("om_p1", AttachmentKindImage, "old.png", []byte("img"))
+	// At 184 alt bytes the line cannot fit even on an otherwise empty
+	// Attachments section.
+	oversized := e.addAttachment("om_p1", AttachmentKindImage, strings.Repeat("很", 60)+".png", []byte("img"))
+	e.addUserMessage("om_p1", "看截图")
+	e.seedSettled(recovered, []string{store.AttachmentUploading, store.AttachmentUploaded}, attSeedURL)
+	e.seedSettled(oversized, []string{store.AttachmentUploading, store.AttachmentUploaded}, attSeedURL)
+	fresh := e.addAttachment("om_p2", AttachmentKindImage, "new.png", []byte("img"))
+	e.addUserMessage("om_p2", "可以了")
+	res := completeResult("om_p2")
+	// Pad so the fitting recovered row plus the fresh image exactly fill
+	// the limit; the oversized row must contribute nothing.
+	target := maxIssueBodyBytes - attachmentsSectionLen([]issueAttachment{
+		{Name: recovered.FileName, URL: attSeedURL}, {Name: fresh.FileName, URL: canonicalAssetURLPlaceholder()},
+	})
+	probe := len("unknown")
+	res.Draft.ProblemEvidence = strings.Repeat("x", target-len(buildIssueBody(&e.intake, res.Draft))+probe)
+	if got := len(buildIssueBody(&e.intake, res.Draft)); got != target {
+		t.Fatalf("setup: padded base = %d, want %d", got, target)
+	}
+	e.ag.results = []Result{res}
+	e.process()
+
+	if got := e.gh.repoIDCalls; got != 1 {
+		t.Errorf("repository id lookups = %d, want 1 (the fresh image is uploadable)", got)
+	}
+	if got := e.gh.uploadCount(); got != 1 {
+		t.Errorf("uploads = %d, want 1", got)
+	}
+	if got := e.gh.createCount(); got != 1 {
+		t.Fatalf("creates = %d, want 1", got)
+	}
+	if e.intake.State != StatePromoted {
+		t.Fatalf("intake state = %s, want promoted", e.intake.State)
+	}
+	for _, a := range []store.Attachment{recovered, oversized} {
+		if row := e.attachmentByID(a.ID); row.UploadState != store.AttachmentUploaded || row.AssetURL != attSeedURL {
+			t.Errorf("recovered row %s = %s/%s, want still uploaded with its committed url", a.FileName, row.UploadState, row.AssetURL)
+		}
+	}
+	if row := e.attachmentByID(fresh.ID); row.UploadState != store.AttachmentUploaded || row.AssetURL != canonicalUploadURL(1) {
+		t.Errorf("fresh row = %s/%s, want uploaded after the oversized row consumed no room", row.UploadState, row.AssetURL)
+	}
+	body := e.createdBody()
+	if !strings.Contains(body, "![old.png]("+attSeedURL+")") || !strings.Contains(body, "![new.png]("+canonicalUploadURL(1)+")") {
+		t.Errorf("body must render the fitting recovered row and the fresh image:\n%s", body)
+	}
+	if strings.Contains(body, strings.Repeat("很", 60)) {
+		t.Errorf("the oversized recovered row must not render:\n%s", body)
+	}
+	if len(body) > maxIssueBodyBytes {
+		t.Errorf("created body length = %d exceeds the limit", len(body))
+	}
+	receipt := e.receiptText()
+	if !strings.Contains(receipt, strings.Repeat("很", 60)+".png") || strings.Contains(receipt, "new.png") || strings.Contains(receipt, "old.png") {
+		t.Errorf("receipt must list only the oversized recovered row: %s", receipt)
+	}
+}
+
 func TestReusePathWritesNoIssueCreateMarker(t *testing.T) {
 	be := newFakeStore()
 	existing := IssueRef{Number: 7, Title: "登录按钮无反应", URL: "https://github.com/1b-coach/mr-1b/issues/7"}
