@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // GitHubAttachments is the attachment-upload capability of the GitHub
@@ -19,10 +18,11 @@ import (
 // GitHub yet, so existing GitHub fakes keep compiling): orchestration code
 // must depend on GitHubAttachments, never on the concrete *GH.
 //
-// Both methods run exactly one gh subprocess per call. Writes (upload) are
-// never retried; an upload that times out or fails after the request left
-// the process must be treated by callers as reconciliation material, not
-// replayed.
+// Each method runs exactly one gh subprocess per call; the upload write is
+// never retried — uncertain outcomes are reconciliation material for
+// callers, not something to replay. RepositoryID failures are plain read
+// failures; ErrAttachmentRejected is produced only by definitive upload
+// refusals.
 type GitHubAttachments interface {
 	// RepositoryID resolves the numeric GitHub database id for owner/name
 	// via GET repos/{owner}/{repo}; the id must be positive.
@@ -34,12 +34,13 @@ type GitHubAttachments interface {
 }
 
 // ErrAttachmentRejected is returned (wrapped, match with errors.Is) when
-// GitHub definitively refuses an attachment operation with exactly one of
-// the known refusal statuses: 400, 403, 404, 413, 415, 422. The status is
-// taken only from a typed `gh api --include` stdout status line; it is
-// never inferred from transport errors, stderr text, timeouts, cancellation
-// or partial output.
-var ErrAttachmentRejected = errors.New("github attachment rejected")
+// GitHub definitively refuses an attachment upload with exactly one of the
+// known refusal statuses: 400, 403, 404, 413, 415, 422. The status is taken
+// only from a typed `gh api --include` stdout status line of a normally
+// exited process with a complete response; it is never inferred from
+// transport errors, stderr text, signals, timeouts, cancellation or partial
+// output.
+var ErrAttachmentRejected = errors.New("github attachment upload rejected")
 
 const (
 	// apiHostname pins the authenticated host for attachment calls so no
@@ -57,44 +58,29 @@ const (
 	uploadsContentType = "application/octet-stream"
 )
 
-// assetIDRe matches exactly one canonical lowercase UUID asset id, the only
-// shape GitHub returns for user-attachments/assets URLs.
-var assetIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+// attachmentURLRe is the exact canonical shape of a trusted user-attachment
+// URL. Matching the raw string (instead of parsing it) makes every
+// deviation fail closed: wrong scheme or host, credentials, ports, query or
+// fragment delimiters (including empty "?" and "#"), percent-encoding and
+// traversal all cannot match.
+var attachmentURLRe = regexp.MustCompile(`^https://github\.com/user-attachments/assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// statusLineRe matches a complete `gh api --include` status line as printed
+// by cli/cli pkg/cmd/api/api.go processResponse (resp.Proto + resp.Status):
+// "HTTP/2.0 413 Request Entity Too Large" / "HTTP/1.1 200 OK". The protocol
+// part must be a valid HTTP version and the code exactly three digits.
+var statusLineRe = regexp.MustCompile(`^HTTP/[0-9]+(?:\.[0-9]+)? ([0-9]{3})(?:[ \t]+.*)?$`)
 
 // Compile-time proof that *GH implements the attachment capability.
 var _ GitHubAttachments = (*GH)(nil)
 
-// validateAttachmentURL is the trust boundary for attachment URLs that come
+// validateAttachmentURL is the trust boundary for attachment URLs coming
 // back from GitHub (or anywhere else) before they are embedded into issue
-// Markdown. Only https, only the github.com host, exactly
-// /user-attachments/assets/<lowercase-uuid>; credentials, ports, query
-// strings, fragments, opaque parts, percent-encoding and path traversal are
-// all rejected.
+// Markdown: only the exact canonical https://github.com/
+// user-attachments/assets/<lowercase-uuid> shape is trusted.
 func validateAttachmentURL(raw string) error {
-	if raw == "" {
-		return errors.New("empty attachment url")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return errors.New("invalid attachment url")
-	}
-	if u.Scheme != "https" {
-		return errors.New("unexpected attachment url scheme")
-	}
-	if u.Host != apiHostname {
-		return errors.New("unexpected attachment url host")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return errors.New("unexpected attachment url components")
-	}
-	// Reject any percent-encoding in the path (encoded slashes, spaces,
-	// traversal tricks, encoded nul): real asset URLs never contain escapes.
-	if u.RawPath != "" {
-		return errors.New("unexpected attachment url encoding")
-	}
-	segs := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if len(segs) != 3 || segs[0] != "user-attachments" || segs[1] != "assets" || !assetIDRe.MatchString(segs[2]) {
-		return errors.New("not a user-attachments asset url")
+	if !attachmentURLRe.MatchString(raw) {
+		return errors.New("not a canonical user-attachments asset url")
 	}
 	return nil
 }
@@ -116,108 +102,35 @@ func (g *GH) attachmentEnv(cfgDir string) []string {
 	if cfgDir != "" {
 		out = append(out, "GH_CONFIG_DIR="+cfgDir)
 	}
-	out = append(out,
-		"GH_PROMPT_DISABLED=1",
-		"GH_NO_UPDATE_NOTIFIER=1",
-		"GH_SPINNER_DISABLED=1",
-		"GH_PAGER=cat",
-		"GH_FORCE_TTY=0",
-		"NO_COLOR=1",
-		"TERM=dumb",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=echo",
-		"GH_TOKEN_PLACEHOLDER_NEVER_SET=1",
-	)
-	return out
+	return append(out, ghNonInteractiveEnv()...)
 }
 
-// runAPI runs exactly one `gh api ...` invocation with the strict attachment
-// environment and bounded capture, and returns raw stdout, stderr and the
-// process error (nil on success). Unlike runStdin it keeps stdout even when
-// the command fails, because `gh api --include` prints the typed HTTP
-// status line to stdout before the body regardless of the exit code
-// (cli/cli pkg/cmd/api/api.go processResponse); classification is the
-// caller's job.
-func (g *GH) runAPI(ctx context.Context, cfgDir string, args ...string) (string, string, error) {
-	bin := g.runBin()
-	timeout := g.Timeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	max := g.MaxOutput
-	if max <= 0 {
-		max = 1 << 20
-	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, bin, args...)
-	cmd.Env = g.attachmentEnv(cfgDir)
-	cmd.Dir = safeDir()
-	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr limitedBuffer
-	stdout.limit = max
-	stderr.limit = max
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	cmd.Stdin = nil // bodies are passed via --input files, never stdin
-	err := cmd.Run()
-	if stdout.limitExceeded || stderr.limitExceeded {
-		return "", "", fmt.Errorf("gh api: output exceeded %d bytes", max)
-	}
-	if ctx.Err() != nil {
-		return "", "", ctx.Err()
-	}
-	if cctx.Err() == context.DeadlineExceeded {
-		detail := ghDiagnostic(stderr.String())
-		if detail == "" {
-			detail = "no diagnostic on stderr"
+// attachmentResponse strictly parses `gh api --include` stdout: a valid
+// status line, at least one header line and the blank header/body separator
+// must all be present before a status or body is trusted, so partial
+// output can never ground an HTTP classification.
+func attachmentResponse(stdout string) (status int, body string, ok bool) {
+	sep, sepLen := strings.Index(stdout, "\r\n\r\n"), 4
+	if sep < 0 {
+		if sep = strings.Index(stdout, "\n\n"); sep < 0 {
+			return 0, "", false
 		}
-		return "", "", fmt.Errorf("gh api: timeout after %s: %s", timeout, detail)
+		sepLen = 2
 	}
-	return stdout.String(), stderr.String(), err
-}
-
-// httpStatusLine extracts the typed HTTP status from the first stdout line
-// of `gh api --include` (wire format "HTTP/2.0 413 Request Entity Too
-// Large" / "HTTP/1.1 200 OK"). ok is false unless stdout genuinely starts
-// with a well-formed status line, so transport errors, cancellation, stderr
-// noise and partial output can never be misread as an HTTP status.
-func httpStatusLine(stdout string) (status int, ok bool) {
-	line := stdout
-	if i := strings.IndexByte(line, '\n'); i >= 0 {
-		line = line[:i]
+	head := strings.Split(strings.TrimSuffix(stdout[:sep], "\r"), "\n")
+	m := statusLineRe.FindStringSubmatch(head[0])
+	if m == nil || len(head) < 2 {
+		return 0, "", false
 	}
-	line = strings.TrimRight(line, "\r")
-	if !strings.HasPrefix(line, "HTTP/") {
-		return 0, false
-	}
-	fields := strings.Fields(line)
-	if len(fields) < 2 {
-		return 0, false
-	}
-	code, err := strconv.Atoi(fields[1])
+	code, err := strconv.Atoi(m[1])
 	if err != nil || code < 100 || code > 599 {
-		return 0, false
+		return 0, "", false
 	}
-	return code, true
-}
-
-// apiBodyAfterHeaders strips the `--include` header block from gh api
-// stdout. gh prints the status line, header lines each terminated by CRLF
-// and a bare CRLF before the body (cli/cli pkg/cmd/api/api.go
-// processResponse + printHeaders).
-func apiBodyAfterHeaders(stdout string) []byte {
-	if i := strings.Index(stdout, "\r\n\r\n"); i >= 0 {
-		return []byte(stdout[i+4:])
-	}
-	if i := strings.Index(stdout, "\n\n"); i >= 0 {
-		return []byte(stdout[i+2:])
-	}
-	return nil
+	return code, stdout[sep+sepLen:], true
 }
 
 // isAttachmentRefusal reports whether the status is one of the exact
-// statuses GitHub uses for definitive attachment refusals.
+// statuses GitHub uses for definitive upload refusals.
 func isAttachmentRefusal(status int) bool {
 	switch status {
 	case 400, 403, 404, 413, 415, 422:
@@ -226,56 +139,71 @@ func isAttachmentRefusal(status int) bool {
 	return false
 }
 
-// attachmentStatusErr converts a typed HTTP status into a failure error.
-// Exactly 400/403/404/413/415/422 map to ErrAttachmentRejected; any other
-// typed status (401, 409, 429, 5xx, ...) is a generic failure. When no
-// status line was observed (ok is false) the failure is reported without
-// inventing one. detail must already be redacted and bounded via
-// ghDiagnostic.
-func attachmentStatusErr(op string, status int, ok bool, detail string) error {
-	if ok && isAttachmentRefusal(status) {
+// typedStatusErr maps a typed HTTP status to the caller-facing failure.
+// ErrAttachmentRejected is upload-only scope: repository lookups report the
+// same statuses as plain read failures. detail must already be redacted and
+// bounded via ghDiagnostic.
+func typedStatusErr(op string, status int, upload bool, detail string) error {
+	if upload && isAttachmentRefusal(status) {
 		return fmt.Errorf("%w: gh %s failed (HTTP %d): %s", ErrAttachmentRejected, op, status, detail)
 	}
-	if ok {
-		return fmt.Errorf("gh %s failed (HTTP %d): %s", op, status, detail)
-	}
-	if detail == "" {
-		detail = "no diagnostic on stderr and no typed status line"
-	}
-	return fmt.Errorf("gh %s failed without a typed HTTP status: %s", op, detail)
+	return fmt.Errorf("gh %s failed (HTTP %d): %s", op, status, detail)
 }
 
-// apiFailure classifies a failed gh api invocation. The parent context is
-// checked first so cancellation and deadlines are never reinterpreted. A
-// refusal is only recognized from a typed HTTP status line that --include
-// genuinely printed to stdout; an exit code alone, text in stderr, or
-// partial stdout never map to ErrAttachmentRejected.
-func (g *GH) apiFailure(ctx context.Context, op, stdout, stderr string, runErr error) error {
+// ghBodyDiagnostic is the single-line redacted bounded diagnostic for a gh
+// api failure: stderr first, then the response body gh copied to stdout.
+func ghBodyDiagnostic(stderr, body string) string {
+	if s := ghDiagnostic(stderr); s != "" {
+		return s
+	}
+	return ghDiagnostic(body)
+}
+
+// apiFailure classifies a failed gh api invocation. Cancellation and other
+// terminal subprocess failures are returned as-is. A definitive refusal
+// requires a typed HTTP status from a normally exited process whose full
+// response was captured; signal-terminated processes, exec failures and
+// partial output keep their own causes via ghProcessError.
+func (g *GH) apiFailure(ctx context.Context, op string, upload bool, stdout, stderr string, runErr error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	var ee *exec.ExitError
-	if errors.As(runErr, &ee) {
-		detail := ghDiagnostic(stderr)
-		if status, ok := httpStatusLine(stdout); ok {
-			return attachmentStatusErr(op, status, true, detail)
-		}
-		if detail == "" {
-			detail = "no diagnostic on stderr"
-		}
-		return fmt.Errorf("gh %s: command failed (exit %d): %s", op, ee.ExitCode(), detail)
+	if ghTerminal(runErr) {
+		return runErr
 	}
-	return fmt.Errorf("gh %s: %s", op, ghDiagnostic(runErr.Error()))
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) && ee.ExitCode() < 0 {
+		// Signal-terminated: even complete-looking stdout is partial output.
+		return ghProcessError(op, stderr, runErr)
+	}
+	if status, body, ok := attachmentResponse(stdout); ok {
+		return typedStatusErr(op, status, upload, ghBodyDiagnostic(stderr, body))
+	}
+	return ghProcessError(op, stderr, runErr)
 }
 
-// ghBodyDiagnostic returns the preferred single-line redacted diagnostic for
-// a failed gh api call: stderr first, then the response body gh copied to
-// stdout (both pass through ghDiagnostic for redaction and bounding).
-func ghBodyDiagnostic(stderr, body []byte) string {
-	if s := ghDiagnostic(string(stderr)); s != "" {
-		return s
+// attachmentAPI runs exactly one `gh api --include` call for the attachment
+// flow under the strict attachment environment, and returns the response
+// body of a clean, complete, typed 2xx response. upload scopes refusal
+// classification: only the POST maps definitive HTTP refusals to
+// ErrAttachmentRejected; repository lookups are plain read failures.
+func (g *GH) attachmentAPI(ctx context.Context, cfgDir, op string, upload bool, args ...string) (string, error) {
+	stdout, stderr, runErr := g.runCapture(ctx, g.attachmentEnv(cfgDir), nil, args...)
+	if runErr != nil {
+		return "", g.apiFailure(ctx, op, upload, stdout, stderr, runErr)
 	}
-	return ghDiagnostic(string(body))
+	status, body, ok := attachmentResponse(stdout)
+	if ok && status >= 200 && status <= 299 {
+		return body, nil
+	}
+	if !ok {
+		detail := ghBodyDiagnostic(stderr, body)
+		if detail == "" {
+			detail = "no diagnostic on stderr and no typed status line"
+		}
+		return "", fmt.Errorf("gh %s failed without a typed HTTP status: %s", op, detail)
+	}
+	return "", typedStatusErr(op, status, upload, ghBodyDiagnostic(stderr, body))
 }
 
 // RepositoryID resolves the numeric database id for owner/name with a
@@ -285,20 +213,15 @@ func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, erro
 	if err := validRepo(repo); err != nil {
 		return 0, err
 	}
-	stdout, stderr, runErr := g.runAPI(ctx, cfgDir,
+	body, err := g.attachmentAPI(ctx, cfgDir, "repository id lookup", false,
 		"api", "--hostname", apiHostname, "--include", "--method", "GET", "repos/"+repo)
-	if runErr != nil {
-		return 0, g.apiFailure(ctx, "repository id lookup", stdout, stderr, runErr)
-	}
-	status, ok := httpStatusLine(stdout)
-	if !ok || status < 200 || status > 299 {
-		detail := ghBodyDiagnostic([]byte(stderr), apiBodyAfterHeaders(stdout))
-		return 0, attachmentStatusErr("repository id lookup", status, ok, detail)
+	if err != nil {
+		return 0, err
 	}
 	var payload struct {
 		ID int64 `json:"id"`
 	}
-	if err := json.Unmarshal(apiBodyAfterHeaders(stdout), &payload); err != nil || payload.ID <= 0 {
+	if jsonErr := json.Unmarshal([]byte(body), &payload); jsonErr != nil || payload.ID <= 0 {
 		return 0, errors.New("gh repository id lookup: invalid response (missing positive numeric id)")
 	}
 	return payload.ID, nil
@@ -306,7 +229,7 @@ func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, erro
 
 // UploadAttachment performs exactly one POST of the local file's raw bytes:
 //
-//	gh api --hostname github.com --method POST --input <localPath>
+//	gh api --hostname github.com --include --method POST --input <localPath>
 //	  --header "Content-Type: application/octet-stream"
 //	  "https://uploads.github.com/user-attachments/assets?name=…&content_type=…&repository_id=…"
 //
@@ -333,23 +256,18 @@ func (g *GH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID i
 	q.Set("content_type", contentType)
 	q.Set("repository_id", strconv.FormatInt(repositoryID, 10))
 	endpoint := uploadsEndpoint + "?" + q.Encode()
-	stdout, stderr, runErr := g.runAPI(ctx, cfgDir,
-		"api", "--hostname", apiHostname, "--method", "POST",
+	body, err := g.attachmentAPI(ctx, cfgDir, "attachment upload", true,
+		"api", "--hostname", apiHostname, "--include", "--method", "POST",
 		"--input", localPath,
 		"--header", "Content-Type: "+uploadsContentType,
 		endpoint)
-	if runErr != nil {
-		return "", g.apiFailure(ctx, "attachment upload", stdout, stderr, runErr)
-	}
-	status, ok := httpStatusLine(stdout)
-	if !ok || status < 200 || status > 299 {
-		detail := ghBodyDiagnostic([]byte(stderr), apiBodyAfterHeaders(stdout))
-		return "", attachmentStatusErr("attachment upload", status, ok, detail)
+	if err != nil {
+		return "", err
 	}
 	var payload struct {
 		URL string `json:"url"`
 	}
-	if err := json.Unmarshal(apiBodyAfterHeaders(stdout), &payload); err != nil {
+	if jsonErr := json.Unmarshal([]byte(body), &payload); jsonErr != nil {
 		return "", errors.New("gh attachment upload: invalid response (missing url)")
 	}
 	if err := validateAttachmentURL(payload.URL); err != nil {

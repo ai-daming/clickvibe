@@ -103,19 +103,7 @@ func (g *GH) env(cfgDir string) []string {
 	if cfgDir != "" {
 		out = append(out, "GH_CONFIG_DIR="+cfgDir)
 	}
-	out = append(out,
-		"GH_PROMPT_DISABLED=1",
-		"GH_NO_UPDATE_NOTIFIER=1",
-		"GH_SPINNER_DISABLED=1",
-		"GH_PAGER=cat",
-		"GH_FORCE_TTY=0",
-		"NO_COLOR=1",
-		"TERM=dumb",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=echo",
-		"GH_TOKEN_PLACEHOLDER_NEVER_SET=1",
-	)
-	return out
+	return append(out, ghNonInteractiveEnv()...)
 }
 
 func isAmbientGHEnv(name string) bool {
@@ -146,9 +134,57 @@ func (g *GH) run(ctx context.Context, cfgDir string, args ...string) ([]byte, er
 	return g.runStdin(ctx, cfgDir, nil, args...)
 }
 
+// ghNonInteractiveEnv is the deterministic non-interactive gate set shared
+// by every gh child process.
+func ghNonInteractiveEnv() []string {
+	return []string{
+		"GH_PROMPT_DISABLED=1",
+		"GH_NO_UPDATE_NOTIFIER=1",
+		"GH_SPINNER_DISABLED=1",
+		"GH_PAGER=cat",
+		"GH_FORCE_TTY=0",
+		"NO_COLOR=1",
+		"TERM=dumb",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=echo",
+		"GH_TOKEN_PLACEHOLDER_NEVER_SET=1",
+	}
+}
+
 // runStdin runs gh with bounded capture and optional stdin payload (used to
 // pass issue bodies without leaking them into the process argv).
 func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...string) ([]byte, error) {
+	stdout, stderr, runErr := g.runCapture(ctx, g.env(cfgDir), stdin, args...)
+	if runErr == nil {
+		return []byte(stdout), nil
+	}
+	if ghTerminal(runErr) {
+		return nil, runErr
+	}
+	return nil, ghProcessError(args[0], stderr, runErr)
+}
+
+// ghTerminalError marks subprocess failures runCapture has already rendered
+// final (output limit, cancellation, timeout); failure classifiers must not
+// reinterpret them.
+type ghTerminalError struct{ err error }
+
+func (e *ghTerminalError) Error() string { return e.err.Error() }
+func (e *ghTerminalError) Unwrap() error { return e.err }
+
+func ghTerminal(err error) bool {
+	var t *ghTerminalError
+	return errors.As(err, &t)
+}
+
+// runCapture is the single subprocess engine for every gh child: the given
+// environment, bounded stdout/stderr capture via limitedBuffer, a temp dir
+// outside any worktree, no inherited tty, and per-call deadline handling.
+// It returns the captured streams and err: nil on clean exit; a terminal
+// *ghTerminalError (output limit, ctx cancellation, per-call timeout); or
+// the raw process error (*exec.ExitError, exec.Error, …) for callers that
+// classify failures with stream context.
+func (g *GH) runCapture(ctx context.Context, env []string, stdin []byte, args ...string) (stdout, stderr string, err error) {
 	bin := g.runBin()
 	timeout := g.Timeout
 	if timeout <= 0 {
@@ -161,46 +197,53 @@ func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, args...)
-	cmd.Env = g.env(cfgDir)
+	cmd.Env = env
 	cmd.Dir = safeDir()
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr limitedBuffer
-	stdout.limit = max
-	stderr.limit = max
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var stdoutBuf, stderrBuf limitedBuffer
+	stdoutBuf.limit = max
+	stderrBuf.limit = max
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	} else {
 		cmd.Stdin = nil // never inherit an interactive tty
 	}
-	if err := cmd.Run(); err != nil {
-		if stdout.limitExceeded || stderr.limitExceeded {
-			return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		detail := ghDiagnostic(stderr.String())
-		if cctx.Err() == context.DeadlineExceeded {
-			if detail == "" {
-				detail = "no diagnostic on stderr"
-			}
-			return nil, fmt.Errorf("gh %s: timeout after %s: %s", args[0], timeout, detail)
-		}
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			if detail == "" {
-				detail = "no diagnostic on stderr"
-			}
-			return nil, fmt.Errorf("gh %s: command failed (exit %d): %s", args[0], ee.ExitCode(), detail)
-		}
-		return nil, fmt.Errorf("gh %s: command failed: %s", args[0], ghDiagnostic(err.Error()))
+	runErr := cmd.Run()
+	stdout, stderr = stdoutBuf.String(), stderrBuf.String()
+	if stdoutBuf.limitExceeded || stderrBuf.limitExceeded {
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)}
 	}
-	if stdout.limitExceeded || stderr.limitExceeded {
-		return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
+	if ctx.Err() != nil {
+		return stdout, stderr, &ghTerminalError{ctx.Err()}
 	}
-	return stdout.b, nil
+	if cctx.Err() == context.DeadlineExceeded {
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: timeout after %s: %s", args[0], timeout, detail)}
+	}
+	return stdout, stderr, runErr
+}
+
+// ghProcessError turns a raw process error into a single redacted bounded
+// failure preserving the cause: the stderr diagnostic for normal non-zero
+// exits, the signal for signal termination, the exec failure otherwise.
+func ghProcessError(op, stderr string, runErr error) error {
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) {
+		if ee.ExitCode() < 0 {
+			return fmt.Errorf("gh %s: command killed: %s", op, ghDiagnostic(runErr.Error()))
+		}
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return fmt.Errorf("gh %s: command failed (exit %d): %s", op, ee.ExitCode(), detail)
+	}
+	return fmt.Errorf("gh %s: command failed: %s", op, ghDiagnostic(runErr.Error()))
 }
 
 type limitedBuffer struct {

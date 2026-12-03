@@ -12,11 +12,17 @@ import (
 	"time"
 )
 
-// attachmentFakeProbe is the strict-environment probe used by every
-// attachment fake: ambient GitHub credentials/host overrides must never
-// reach attachment operations (even with an empty cfgDir), non-interactive
-// gates must be set, and every invocation is logged plus the GH_CONFIG_DIR
-// in effect. It also extracts the --input file path into ATT_INPUT.
+// attachmentFakeProbe is the strict probe shared by every attachment fake:
+//
+//   - ambient GitHub credentials/host overrides must never reach attachment
+//     operations (even with an empty cfgDir) and non-interactive gates must
+//     be set;
+//   - every invocation is logged plus the GH_CONFIG_DIR in effect;
+//   - req()/req_repo_get()/req_upload() enforce the required invocation
+//     fragments BEFORE any response is emitted, so a status-emitting fake
+//     refuses to fake a response for a malformed gh call (e.g. missing
+//     --include);
+//   - the --input file path is extracted into ATT_INPUT.
 const attachmentFakeProbe = `
 if [ -n "$GH_TOKEN" ] || [ -n "$GITHUB_TOKEN" ] || [ -n "$GH_HOST" ] || [ -n "$GH_REPO" ]; then
   echo "ambient github env leaked into attachment op secret=TOPSECRET" >&2
@@ -28,6 +34,26 @@ if [ "$GIT_TERMINAL_PROMPT" != "0" ] || [ "$GH_PROMPT_DISABLED" != "1" ]; then
 fi
 printf 'CALL %s\n' "$*" >> "$GHIT_LOG"
 printf 'CONFIG=%s\n' "$GH_CONFIG_DIR" >> "$GHIT_LOG"
+CALLARGS="$*"
+req() {
+  case "$CALLARGS" in
+    *"$1"*) ;;
+    *) echo "missing required invocation fragment: $1 secret=TOPSECRET" >&2
+       exit 22 ;;
+  esac
+}
+req "--hostname github.com"
+req "--include"
+req_repo_get() {
+  req "--method GET"
+  req "repos/"
+}
+req_upload() {
+  req "--method POST"
+  req "--input"
+  req "--header Content-Type: application/octet-stream"
+  req "https://uploads.github.com/user-attachments/assets?"
+}
 prev=""
 ATT_INPUT=""
 for a in "$@"; do
@@ -55,32 +81,35 @@ const (
 )
 
 func TestValidateAttachmentURL(t *testing.T) {
-	ok := "https://github.com/user-attachments/assets/" + attUUID
+	ok := attURL
 	if err := validateAttachmentURL(ok); err != nil {
 		t.Fatalf("validateAttachmentURL(%q) = %v, want nil", ok, err)
 	}
 	for _, bad := range []string{
 		"",
-		"http://github.com/user-attachments/assets/" + attUUID,                             // not https
-		"ftp://github.com/user-attachments/assets/" + attUUID,                              // wrong scheme
-		"https://github.com.evil/user-attachments/assets/" + attUUID,                       // host suffix
-		"https://evil.github.com/user-attachments/assets/" + attUUID,                       // host prefix
-		"https://user@github.com/user-attachments/assets/" + attUUID,                       // credentials
-		"https://github.com:443/user-attachments/assets/" + attUUID,                        // port
-		"https://github.com/user-attachments/assets/" + attUUID + "?x=1",                   // query
-		"https://github.com/user-attachments/assets/" + attUUID + "#frag",                  // fragment
-		"https://github.com/user-attachments/files/" + attUUID,                             // wrong collection
-		"https://github.com/attachments/assets/" + attUUID,                                 // wrong first segment
-		"https://github.com/user-attachments/assets/",                                      // empty id
-		"https://github.com/user-attachments/assets/0123ABCD-1234-5678-9ABC-DEF012345678",  // uppercase id
-		"https://github.com/user-attachments/assets/12345",                                 // not a uuid
-		"https://github.com/user-attachments/assets/" + attUUID + "/extra",                 // extra segment
-		"https://github.com//user-attachments/assets/" + attUUID,                           // double slash
-		"https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678/", // trailing slash
-		"https://github.com/user-attachments/assets/xx/../" + attUUID,                      // traversal
-		"https://github.com/user-attachments/assets/%31%32",                                // percent-encoding
-		"https://github.com/user-attachments/assets/" + attUUID + "%00",                    // encoded nul
-		"https://github.com/user-attachments/assets/%zz",                                   // unparseable escape
+		attURL + "?",           // empty query delimiter
+		attURL + "#",           // empty fragment delimiter
+		attURL + " ",           // trailing space
+		attURL + "?x=1",        // query
+		attURL + "#frag",       // fragment
+		"http://" + attURL[8:], // not https
+		"ftp://github.com/user-attachments/assets/" + attUUID,                             // wrong scheme
+		"https://github.com.evil/user-attachments/assets/" + attUUID,                      // host suffix
+		"https://evil.github.com/user-attachments/assets/" + attUUID,                      // host prefix
+		"https://user@github.com/user-attachments/assets/" + attUUID,                      // credentials
+		"https://github.com:443/user-attachments/assets/" + attUUID,                       // port
+		"https://github.com/user-attachments/files/" + attUUID,                            // wrong collection
+		"https://github.com/attachments/assets/" + attUUID,                                // wrong first segment
+		"https://github.com/user-attachments/assets/",                                     // empty id
+		"https://github.com/user-attachments/assets/0123ABCD-1234-5678-9ABC-DEF012345678", // uppercase id
+		"https://github.com/user-attachments/assets/12345",                                // not a uuid
+		attURL + "/extra", // extra segment
+		"https://github.com//user-attachments/assets/" + attUUID, // double slash
+		attURL + "/", // trailing slash
+		"https://github.com/user-attachments/assets/xx/../" + attUUID, // traversal
+		"https://github.com/user-attachments/assets/%31%32",           // percent-encoding
+		attURL + "%00", // encoded nul
+		"https://github.com/user-attachments/assets/%zz", // unparseable escape
 	} {
 		if err := validateAttachmentURL(bad); err == nil {
 			t.Errorf("validateAttachmentURL(%q) = nil, want error", bad)
@@ -130,56 +159,62 @@ func TestGHAttachmentEnvStrict(t *testing.T) {
 	}
 }
 
-func TestHTTPStatusLine(t *testing.T) {
+func TestAttachmentResponse(t *testing.T) {
 	cases := []struct {
-		stdout string
-		want   int
-		wantOK bool
+		name     string
+		stdout   string
+		want     int
+		wantBody string
+		wantOK   bool
 	}{
-		{"HTTP/2.0 413 Request Entity Too Large\n", 413, true},
-		{"HTTP/1.1 200 OK\n", 200, true},
-		{"HTTP/2 201\r\n", 201, true},
-		{"HTTP/2.0 40\n", 0, false},              // partial status
-		{"HTTP/2.0 41", 0, false},                // partial status
-		{"", 0, false},                           // empty stdout
-		{"gh: 403 upstream said so\n", 0, false}, // text only, no status line
-		{"HTTP/2.0 OK\n", 0, false},              // no code
-		{"status HTTP/2.0 403\n", 0, false},      // not at line start
-		{"HTTP/2.0 9999\n", 0, false},            // out of range
-		{"  HTTP/2.0 403\n", 0, false},           // leading junk
+		{
+			name:     "crlf headers",
+			stdout:   "HTTP/2.0 201 Created\nContent-Type: application/json\r\n\r\n{\"id\":7}",
+			want:     201,
+			wantBody: `{"id":7}`,
+			wantOK:   true,
+		},
+		{
+			name:     "lf headers",
+			stdout:   "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"id\":8}",
+			want:     200,
+			wantBody: `{"id":8}`,
+			wantOK:   true,
+		},
+		{
+			name:     "no reason phrase",
+			stdout:   "HTTP/2 204\nX-Trace: t\r\n\r\n",
+			want:     204,
+			wantBody: "",
+			wantOK:   true,
+		},
+		{name: "status line only, no header block", stdout: "HTTP/2.0 413 Request Entity Too Large\n", wantOK: false},
+		{name: "empty stdout", stdout: "", wantOK: false},
+		{name: "partial status code", stdout: "HTTP/2.0 41\nContent-Type: x\r\n\r\n{}", wantOK: false},
+		{name: "glued reason phrase", stdout: "HTTP/2.0 200OK\nX: y\r\n\r\n", wantOK: false},
+		{name: "lowercase protocol", stdout: "http/2.0 200\nX: y\r\n\r\n", wantOK: false},
+		{name: "status not at line start", stdout: "  HTTP/2.0 403\nX: y\r\n\r\n", wantOK: false},
+		{name: "no header lines", stdout: "HTTP/2.0 200 OK\n\n{}", wantOK: false},
+		{name: "out of range code", stdout: "HTTP/2.0 999\nX: y\r\n\r\n", wantOK: false},
+		{name: "junk text", stdout: "gh: 403 upstream said so\nmore\n", wantOK: false},
+		{name: "status line only on second line", stdout: "warning\nHTTP/2.0 403\nX: y\r\n\r\n", wantOK: false},
 	}
 	for _, c := range cases {
-		got, ok := httpStatusLine(c.stdout)
-		if got != c.want || ok != c.wantOK {
-			t.Errorf("httpStatusLine(%q) = (%d,%v), want (%d,%v)", c.stdout, got, ok, c.want, c.wantOK)
+		got, body, ok := attachmentResponse(c.stdout)
+		if ok != c.wantOK || (ok && (got != c.want || body != c.wantBody)) {
+			t.Errorf("%s: attachmentResponse = (%d,%q,%v), want (%d,%q,%v)",
+				c.name, got, body, ok, c.want, c.wantBody, c.wantOK)
 		}
-	}
-}
-
-func TestAPIBodyAfterHeaders(t *testing.T) {
-	withCRLF := "HTTP/2.0 201 Created\nContent-Type: application/json\r\n\r\n{\"id\":7}"
-	if got := string(apiBodyAfterHeaders(withCRLF)); got != `{"id":7}` {
-		t.Fatalf("CRLF body split wrong: %q", got)
-	}
-	withLF := "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"id\":8}"
-	if got := string(apiBodyAfterHeaders(withLF)); got != `{"id":8}` {
-		t.Fatalf("LF body split wrong: %q", got)
-	}
-	if apiBodyAfterHeaders("HTTP/2.0 200 OK\n") != nil {
-		t.Fatal("missing separator must yield nil body")
 	}
 }
 
 func TestGHRepositoryIDFake(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
-if [ "$1" = "api" ] && [ "$2 $3" = "--hostname github.com" ] && [ "$4" = "--include" ] \
-   && [ "$5 $6" = "--method GET" ] && [ "$7" = "repos/o/r" ]; then
-  resp "HTTP/2.0 200 OK" '{"id":987654,"name":"r"}'
-  exit 0
-fi
-echo "unexpected args secret=TOPSECRET" >&2
-exit 1
+req_repo_get
+req "repos/o/r"
+resp "HTTP/2.0 200 OK" '{"id":987654,"name":"r"}'
+exit 0
 `)
 	log := filepath.Join(dir, "args.log")
 	t.Setenv("GHIT_LOG", log)
@@ -217,6 +252,7 @@ func TestGHRepositoryIDValidatesPositiveID(t *testing.T) {
 	for _, body := range cases {
 		dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_repo_get
 resp "HTTP/2.0 200 OK" '`+body+`'
 exit 0
 `)
@@ -228,31 +264,25 @@ exit 0
 	}
 }
 
-func TestGHRepositoryIDRefusalsAndRejects(t *testing.T) {
-	mk := func(code int, stderrLine string) (*GH, string) {
-		dir := writeFakeGH(t, strings.NewReplacer("GHIT_CODE", strconv.Itoa(code), "GHIT_STDERR", stderrLine).Replace(`#!/bin/sh
+// Repository lookups are reads: no HTTP status — not even the refusal set —
+// maps to ErrAttachmentRejected for them.
+func TestGHRepositoryIDReadFailuresAreNotRefusals(t *testing.T) {
+	for _, code := range []int{400, 403, 404, 401, 413, 422, 429, 500, 503} {
+		dir := writeFakeGH(t, strings.NewReplacer("GHIT_CODE", strconv.Itoa(code)).Replace(`#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_repo_get
 resp "HTTP/2.0 GHIT_CODE Code" '{"message":"nope"}'
-GHIT_STDERR
+echo 'gh: nope (HTTP GHIT_CODE)' >&2
 exit 1
 `))
 		t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
-		return &GH{Bin: filepath.Join(dir, "gh")}, dir
-	}
-	// 404 and 403 are definitive refusals for the repository lookup.
-	for _, code := range []int{400, 403, 404} {
-		g, dir := mk(code, fmt.Sprintf("echo 'gh: nope (HTTP %d)' >&2", code))
+		g := &GH{Bin: filepath.Join(dir, "gh")}
 		_, err := g.RepositoryID(context.Background(), dir, "o/r")
-		if !errors.Is(err, ErrAttachmentRejected) {
-			t.Fatalf("RepositoryID HTTP %d: err=%v, want ErrAttachmentRejected", code, err)
+		if err == nil {
+			t.Fatalf("RepositoryID HTTP %d: want error", code)
 		}
-	}
-	// Other typed statuses must NOT be refusals.
-	for _, code := range []int{401, 429, 500, 503} {
-		g, dir := mk(code, fmt.Sprintf("echo 'gh: transient (HTTP %d)' >&2", code))
-		_, err := g.RepositoryID(context.Background(), dir, "o/r")
-		if err == nil || errors.Is(err, ErrAttachmentRejected) {
-			t.Fatalf("RepositoryID HTTP %d: err=%v, want non-refusal error", code, err)
+		if errors.Is(err, ErrAttachmentRejected) {
+			t.Fatalf("RepositoryID HTTP %d: read failure must not be ErrAttachmentRejected: %v", code, err)
 		}
 		if !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", code)) {
 			t.Fatalf("RepositoryID HTTP %d: missing typed status in %v", code, err)
@@ -281,6 +311,7 @@ exit 1
 func TestGHRepositoryIDCanceledContextNotClassified(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_repo_get
 resp "HTTP/2.0 403 Forbidden" '{"message":"forbidden"}'
 exit 1
 `)
@@ -297,23 +328,12 @@ exit 1
 func TestGHUploadAttachmentFake(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
-header=""
-prev=""
-for a in "$@"; do
-  [ "$prev" = "--header" ] && header="$a"
-  prev="$a"
-done
-endpoint="$prev"
-if [ "$1" = "api" ] && [ "$2 $3" = "--hostname github.com" ] && [ "$4 $5" = "--method POST" ] \
-   && [ "$6" = "--input" ] && [ -n "$ATT_INPUT" ] \
-   && [ "$header" = "Content-Type: application/octet-stream" ] \
-   && [ "$endpoint" = "https://uploads.github.com/user-attachments/assets?content_type=image%2Fpng&name=shot+1.png&repository_id=42" ]; then
-  cat "$ATT_INPUT" > "$GHIT_BIN_OUT"
-  resp "HTTP/2.0 201 Created" '{"url":"https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678"}'
-  exit 0
-fi
-echo "unexpected upload args secret=TOPSECRET" >&2
-exit 1
+req_upload
+req "https://uploads.github.com/user-attachments/assets?content_type=image%2Fpng&name=shot+1.png&repository_id=42"
+[ -n "$ATT_INPUT" ] && [ -f "$ATT_INPUT" ] || { echo "no readable --input file secret=TOPSECRET" >&2; exit 8; }
+cat "$ATT_INPUT" > "$GHIT_BIN_OUT"
+resp "HTTP/2.0 201 Created" '{"url":"https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678"}'
+exit 0
 `)
 	log := filepath.Join(dir, "args.log")
 	binOut := filepath.Join(dir, "body.bin")
@@ -345,6 +365,7 @@ exit 1
 	logged, _ := os.ReadFile(log)
 	for _, want := range []string{
 		"--hostname github.com",
+		"--include",
 		"--method POST",
 		"--input",
 		src,
@@ -369,6 +390,7 @@ exit 1
 func TestGHUploadAttachmentEmptyCfgDirStrictEnv(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_upload
 resp "HTTP/2.0 201 Created" '{"url":"https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678"}'
 exit 0
 `)
@@ -394,6 +416,7 @@ func TestGHUploadAttachmentRefusalStatuses(t *testing.T) {
 	for _, code := range []int{400, 403, 404, 413, 415, 422} {
 		dir := writeFakeGH(t, strings.NewReplacer("GHIT_CODE", strconv.Itoa(code)).Replace(`#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_upload
 resp "HTTP/2.0 GHIT_CODE Refused" '{"message":"payload refused"}'
 echo 'gh: upload denied by policy token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
 exit 1
@@ -432,6 +455,7 @@ func TestGHUploadAttachmentNonRefusalStatuses(t *testing.T) {
 	for _, code := range []int{401, 409, 429, 500, 502, 503} {
 		dir := writeFakeGH(t, strings.NewReplacer("GHIT_CODE", strconv.Itoa(code)).Replace(`#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_upload
 resp "HTTP/2.0 GHIT_CODE Status" '{"message":"server issue"}'
 echo 'gh: server issue (HTTP GHIT_CODE)' >&2
 exit 1
@@ -487,10 +511,21 @@ exit 1
 `,
 		},
 		{
-			// Canceled process: killed before printing anything.
+			// Killed before printing anything.
 			name: "killed process",
 			script: `#!/bin/sh
 ` + attachmentFakeProbe + `
+kill -TERM $$
+`,
+		},
+		{
+			// A signal-terminated process can never classify as definitive,
+			// even when a complete refusal response already reached stdout.
+			name: "complete refusal output then signal kill",
+			script: `#!/bin/sh
+` + attachmentFakeProbe + attResp + `
+req_upload
+resp "HTTP/2.0 413 Refused" '{"message":"payload refused"}'
 kill -TERM $$
 `,
 		},
@@ -517,15 +552,17 @@ kill -TERM $$
 
 func TestGHUploadAttachmentInvalidReturnedURL(t *testing.T) {
 	for _, bad := range []string{
+		"",
 		"http://github.com/user-attachments/assets/" + attUUID,
 		"https://evil.com/user-attachments/assets/" + attUUID,
 		"https://github.com/user-attachments/files/" + attUUID,
 		"https://github.com/user-attachments/assets/0123ABCD-1234-5678-9ABC-DEF012345678",
 		attURL + "?x=1",
-		"",
+		attURL + "#",
 	} {
 		dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_upload
 resp "HTTP/2.0 201 Created" '{"url":"`+bad+`"}'
 exit 0
 `)
@@ -549,20 +586,23 @@ exit 0
 }
 
 func TestGHUploadAttachmentInvalidResponseBody(t *testing.T) {
-	dir := writeFakeGH(t, `#!/bin/sh
+	for _, body := range []string{"not json", ""} {
+		dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
-resp "HTTP/2.0 201 Created" 'not json'
+req_upload
+resp "HTTP/2.0 201 Created" '`+body+`'
 exit 0
 `)
-	t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
-	src := filepath.Join(dir, "a.bin")
-	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	g := &GH{Bin: filepath.Join(dir, "gh")}
-	_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
-	if err == nil || errors.Is(err, ErrAttachmentRejected) || !strings.Contains(err.Error(), "invalid response") {
-		t.Fatalf("invalid response body err=%v", err)
+		t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
+		src := filepath.Join(dir, "a.bin")
+		if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g := &GH{Bin: filepath.Join(dir, "gh")}
+		_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+		if err == nil || errors.Is(err, ErrAttachmentRejected) || !strings.Contains(err.Error(), "invalid response") {
+			t.Fatalf("invalid response body %q err=%v", body, err)
+		}
 	}
 }
 
@@ -589,6 +629,31 @@ exit 0
 	logged, _ := os.ReadFile(log)
 	if strings.Count(string(logged), "CALL ") != 1 {
 		t.Fatalf("timeout must not retry the write:\n%s", logged)
+	}
+}
+
+func TestGHUploadAttachmentDiagnosticFallsBackToResponseBody(t *testing.T) {
+	// Typed failure with empty stderr: the response body gh copied to stdout
+	// must surface as the redacted diagnostic instead of vanishing.
+	dir := writeFakeGH(t, `#!/bin/sh
+`+attachmentFakeProbe+attResp+`
+req_upload
+resp "HTTP/2.0 502 Bad Gateway" '{"message":"upstream blip secret=TOPSECRET"}'
+exit 1
+`)
+	t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
+	src := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &GH{Bin: filepath.Join(dir, "gh")}
+	_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+	if err == nil || errors.Is(err, ErrAttachmentRejected) {
+		t.Fatalf("upload HTTP 502 empty stderr: err=%v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "upstream blip") || strings.Contains(msg, "TOPSECRET") || strings.Contains(msg, "\n") {
+		t.Fatalf("body fallback diagnostic wrong: %q", msg)
 	}
 }
 
@@ -637,6 +702,7 @@ exit 1
 func TestGHUploadAttachmentOneAttemptOnFailure(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_upload
 resp "HTTP/2.0 503 Unavailable" '{"message":"unavailable"}'
 echo 'gh: unavailable (HTTP 503)' >&2
 exit 1
