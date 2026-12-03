@@ -296,13 +296,19 @@ func (s *Service) downloadAndRegister(ctx context.Context, bot string, in *store
 		if !withinDir(dir, at.Path) {
 			return fmt.Errorf("intake: download path outside intake workspace")
 		}
+		// at.Name is the transport's hash-prefixed, bounded local file name —
+		// the only name used for paths and upload parameters. The sender-visible
+		// Feishu resource name is preserved separately for user-facing listings;
+		// a blank (empty or whitespace-only) resource name stores as empty so
+		// listings fall back to the local file name.
 		if err := s.be.AddAttachment(ctx, store.Attachment{
-			IntakeID:  in.ID,
-			MessageID: msg.MessageID,
-			FileType:  res.Kind,
-			FileName:  at.Name,
-			LocalPath: at.Path,
-			SizeBytes: at.Size,
+			IntakeID:    in.ID,
+			MessageID:   msg.MessageID,
+			FileType:    res.Kind,
+			FileName:    at.Name,
+			DisplayName: strings.TrimSpace(res.Name),
+			LocalPath:   at.Path,
+			SizeBytes:   at.Size,
 		}); err != nil {
 			return fmt.Errorf("intake: add attachment: %w", err)
 		}

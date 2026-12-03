@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 	message_id TEXT NOT NULL,
 	file_type TEXT NOT NULL,
 	file_name TEXT NOT NULL,
+	display_name TEXT NOT NULL DEFAULT '',
 	local_path TEXT NOT NULL,
 	size_bytes INTEGER NOT NULL DEFAULT 0,
 	upload_state TEXT NOT NULL DEFAULT 'pending',
@@ -139,6 +140,8 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // The attachment upload columns back the explicit upload state model: every
 // pre-existing attachment row was recorded before any upload attempt, so it
 // deterministically lands in upload_state='pending' with an empty asset_url.
+// display_name backfills empty: pre-existing rows keep working on their
+// stored local file_name alone.
 //
 // The promotion journal columns (promotion_phase, manual_attachment_names)
 // back the pre-create / issue-create dispatch markers. Existing rows migrate
@@ -163,6 +166,12 @@ func (s *Store) migrate() error {
 		}
 		if _, err := tx.Exec(
 			"ALTER TABLE attachments ADD COLUMN asset_url TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE attachments ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"); err != nil {
 			if !strings.Contains(err.Error(), "duplicate column name") {
 				return err
 			}

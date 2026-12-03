@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -149,6 +150,11 @@ CREATE TABLE IF NOT EXISTS attachments (
 		if a.UploadState != AttachmentPending || a.AssetURL != "" {
 			t.Fatalf("round %d: migrated defaults wrong: state=%s url=%s", round, a.UploadState, a.AssetURL)
 		}
+		// The backfilled display name is empty and the manual-list accessor
+		// falls back to the stored local file name.
+		if a.DisplayName != "" || a.ManualListName() != "legacy.png" {
+			t.Fatalf("round %d: display name migration wrong: %q %q", round, a.DisplayName, a.ManualListName())
+		}
 		intake, err := db.IntakeByID(ctx, "intake-old")
 		if err != nil {
 			t.Fatalf("round %d: %v", round, err)
@@ -182,6 +188,53 @@ CREATE TABLE IF NOT EXISTS attachments (
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestAttachmentDisplayNameRoundTripAndFallback(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, "intake-1", "om_root")
+
+	display := strings.Repeat("需求", 20) + "-最终签字版.pdf"
+	if err := db.AddAttachment(ctx, Attachment{
+		IntakeID: "intake-1", MessageID: "om_1", FileType: "file",
+		FileName: "cafe1234-需求-最终签字版.pdf", DisplayName: display,
+		LocalPath: "/tmp/named.pdf", SizeBytes: 5,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A blank resource name stores as empty: listings fall back.
+	if err := db.AddAttachment(ctx, Attachment{
+		IntakeID: "intake-1", MessageID: "om_1", FileType: "file",
+		FileName: "beef5678-unnamed.bin", LocalPath: "/tmp/unnamed.bin", SizeBytes: 6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := db.Attachments(ctx, "intake-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("attachment count: %d", len(list))
+	}
+	byPath := map[string]Attachment{}
+	for _, a := range list {
+		byPath[a.LocalPath] = a
+	}
+	named := byPath["/tmp/named.pdf"]
+	if named.DisplayName != display || named.FileName != "cafe1234-需求-最终签字版.pdf" {
+		t.Fatalf("display name not preserved separately: %+v", named)
+	}
+	if named.ManualListName() != display {
+		t.Fatalf("manual listing must prefer the display name: %q", named.ManualListName())
+	}
+	unnamed := byPath["/tmp/unnamed.bin"]
+	if unnamed.DisplayName != "" {
+		t.Fatalf("unnamed row must default to an empty display name: %+v", unnamed)
+	}
+	if unnamed.ManualListName() != unnamed.FileName {
+		t.Fatalf("unnamed row must fall back to the stored file name: %q", unnamed.ManualListName())
 	}
 }
 

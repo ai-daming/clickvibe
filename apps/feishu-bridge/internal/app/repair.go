@@ -302,16 +302,18 @@ func uncertainUploadCount(rows []store.Attachment) int {
 	return n
 }
 
-// manualRequiredNames returns the ordered file names of the intake's
-// provably manual_required attachment rows: manual_required is only ever
-// set for durably admitted files by the promotion settle code, so the names
-// are safe to surface in a repair receipt. Used only for legacy attempts
-// whose journal phase is empty.
+// manualRequiredNames returns the ordered sender-visible names of the
+// intake's provably manual_required attachment rows: manual_required is
+// only ever set for durably admitted files by the promotion settle code,
+// so the names are safe to surface in a repair receipt. Each name is the
+// preserved Feishu display name, falling back to the stored local file
+// name for legacy rows and unnamed resources. Used only for legacy
+// attempts whose journal phase is empty.
 func manualRequiredNames(rows []store.Attachment) []string {
 	var names []string
 	for _, a := range rows {
 		if a.UploadState == store.AttachmentManualRequired {
-			names = append(names, a.FileName)
+			names = append(names, a.ManualListName())
 		}
 	}
 	return names

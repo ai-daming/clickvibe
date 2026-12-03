@@ -615,6 +615,157 @@ func seedCrashWindow(t *testing.T, cfg config.Config, marked bool) string {
 	return id
 }
 
+// A crash after the issue-create marker with a display-name manual
+// snapshot reconciles through --issue with the same sender-visible names:
+// the reconciled receipt lists the preserved Feishu display name in full
+// and never leaks the hash-prefixed local FileName.
+func TestResolvePromotionReconciledReceiptUsesDisplayName(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	seedDB, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	const id = "in_display_reconcile"
+	displayName := strings.Repeat("需求", 20) + "-最终签字版.pdf"
+	const localName = "cafe1234feed-be demand.pdf"
+
+	// Production journal path: claim (pre_create marker), settle the file
+	// manual_required, mark the issue create with the display-name snapshot
+	// exactly like the runner's settle phase now produces it.
+	seedPromotingWithUploads(t, seedDB, id, "om_root_display")
+	if err := seedDB.AddAttachment(ctx, store.Attachment{
+		IntakeID: id, MessageID: "om_att3", FileType: "file",
+		FileName: localName, DisplayName: displayName,
+		LocalPath: "/att/" + localName, SizeBytes: 30,
+	}); err != nil {
+		t.Fatalf("add display-name attachment: %v", err)
+	}
+	rows, err := seedDB.Attachments(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var displayID int64
+	for _, row := range rows {
+		if row.DisplayName == displayName {
+			displayID = row.ID
+		}
+	}
+	if displayID == 0 {
+		t.Fatalf("display-name row not stored: %+v", rows)
+	}
+	if err := seedDB.TransitionAttachmentUpload(ctx, id, displayID, store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
+		t.Fatalf("flag display-name attachment manual: %v", err)
+	}
+	markIssueCreate(t, seedDB, id, []string{displayName})
+	if err := seedDB.TransitionIntake(ctx, id, store.IntakePromoting, store.IntakePromotionUnknown); err != nil {
+		t.Fatalf("mark unknown: %v", err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seeding store: %v", err)
+	}
+
+	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
+		t.Fatalf("reconciliation rejected: %v", err)
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	row, err := db.OutboxItem(ctx, "receipt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Text, displayName) || !strings.Contains(payload.Text, "https://github.com/"+testRepo+"/issues/9") {
+		t.Errorf("reconciled receipt lost the sender-visible display name or issue link: %s", payload.Text)
+	}
+	if strings.Contains(payload.Text, localName) {
+		t.Errorf("reconciled receipt must not leak the hash-prefixed local name: %s", payload.Text)
+	}
+}
+
+// A legacy attempt (empty journal phase) keeps the FileName fallback for
+// rows without a display name while preferring the preserved Feishu display
+// name for rows that carry one: both sender-visible names are listed in
+// order and the local names never surface.
+func TestResolvePromotionLegacyReceiptPrefersDisplayNameAndFallsBack(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	seedDB, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	const id = "in_legacy_display"
+	displayName := strings.Repeat("需求", 20) + "-最终签字版.pdf"
+	const displayLocal = "cafe1234feed-be demand.pdf"
+	const fallbackLocal = "beef567890ab-unnamed.bin"
+
+	// Low-level legacy seeding on purpose: an empty phase must stay legacy.
+	if _, err := seedDB.CreateIntake(ctx, store.Intake{
+		ID: id, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+		RootMessageID: "om_root_legacy_display", RequesterOpenID: testRequester,
+	}); err != nil {
+		t.Fatalf("seed intake: %v", err)
+	}
+	if err := seedDB.TransitionIntake(ctx, id, store.IntakeCollecting, store.IntakePromoting); err != nil {
+		t.Fatalf("legacy claim promotion: %v", err)
+	}
+	for _, att := range []store.Attachment{
+		{IntakeID: id, MessageID: "om_att1", FileType: "file", FileName: displayLocal, DisplayName: displayName, LocalPath: "/att/" + displayLocal, SizeBytes: 10},
+		{IntakeID: id, MessageID: "om_att2", FileType: "file", FileName: fallbackLocal, LocalPath: "/att/" + fallbackLocal, SizeBytes: 20},
+	} {
+		if err := seedDB.AddAttachment(ctx, att); err != nil {
+			t.Fatalf("add attachment: %v", err)
+		}
+	}
+	rows, err := seedDB.Attachments(ctx, id)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("attachments after seed: %v (%d rows)", err, len(rows))
+	}
+	for _, row := range rows {
+		if err := seedDB.TransitionAttachmentUpload(ctx, id, row.ID, store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
+			t.Fatalf("settle upload as manual: %v", err)
+		}
+	}
+	if err := seedDB.TransitionIntake(ctx, id, store.IntakePromoting, store.IntakePromotionUnknown); err != nil {
+		t.Fatalf("mark unknown: %v", err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("close seeding store: %v", err)
+	}
+
+	if err := ResolvePromotion(cfg, id, testRepo+"#9", false); err != nil {
+		t.Fatalf("legacy issue binding rejected: %v", err)
+	}
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer db.Close()
+	row, err := db.OutboxItem(ctx, "receipt:"+id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload.Text, displayName) {
+		t.Errorf("legacy receipt must list the preserved display name: %s", payload.Text)
+	}
+	if !strings.Contains(payload.Text, fallbackLocal) {
+		t.Errorf("legacy receipt must fall back to the stored file name for unnamed rows: %s", payload.Text)
+	}
+	if strings.Contains(payload.Text, displayLocal) {
+		t.Errorf("legacy receipt must not leak the local name of a display-named row: %s", payload.Text)
+	}
+}
+
 func TestResolvePromotionRestartWindowBeforeMarkerIsPreCreate(t *testing.T) {
 	cfg := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
 	id := seedCrashWindow(t, cfg, false)

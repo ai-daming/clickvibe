@@ -24,11 +24,19 @@ const (
 // start pending with an empty URL and evolve only through the explicit
 // transition API.
 type Attachment struct {
-	ID          int64     `json:"id"`
-	IntakeID    string    `json:"intake_id"`
-	MessageID   string    `json:"message_id"`
-	FileType    string    `json:"file_type"`
-	FileName    string    `json:"file_name"`
+	ID        int64  `json:"id"`
+	IntakeID  string `json:"intake_id"`
+	MessageID string `json:"message_id"`
+	FileType  string `json:"file_type"`
+	// FileName is the local disk name: hash-prefixed, sanitized and
+	// length-bounded by the transport. It is the only name ever used for
+	// paths, process arguments or upload API parameters.
+	FileName string `json:"file_name"`
+	// DisplayName is the sender-visible Feishu resource name, preserved
+	// separately from FileName purely for user-facing listings. It is
+	// display-only (render-time sanitization applies) and defaults to empty
+	// for legacy rows and unnamed resources.
+	DisplayName string    `json:"display_name"`
 	LocalPath   string    `json:"local_path"`
 	SizeBytes   int64     `json:"size_bytes"`
 	UploadState string    `json:"upload_state"`
@@ -36,19 +44,31 @@ type Attachment struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-const attachmentColumns = "id,intake_id,message_id,file_type,file_name,local_path,size_bytes,upload_state,asset_url,created_at"
+const attachmentColumns = "id,intake_id,message_id,file_type,file_name,display_name,local_path,size_bytes,upload_state,asset_url,created_at"
 
 func scanAttachment(row rowScanner) (Attachment, error) {
 	var a Attachment
 	var id int64
 	var created int64
 	if err := row.Scan(&id, &a.IntakeID, &a.MessageID, &a.FileType, &a.FileName,
-		&a.LocalPath, &a.SizeBytes, &a.UploadState, &a.AssetURL, &created); err != nil {
+		&a.DisplayName, &a.LocalPath, &a.SizeBytes, &a.UploadState, &a.AssetURL, &created); err != nil {
 		return Attachment{}, ifMissing(err)
 	}
 	a.ID = id
 	a.CreatedAt = fromMS(created)
 	return a, nil
+}
+
+// ManualListName returns the sender-visible name for user-facing manual
+// listings (receipts and repair reconciliation): the preserved Feishu
+// display name when one was captured, falling back to the stored local
+// FileName for legacy rows and unnamed resources. Display-only: the value
+// is never used as a path, process argument or upload parameter.
+func (a Attachment) ManualListName() string {
+	if a.DisplayName != "" {
+		return a.DisplayName
+	}
+	return a.FileName
 }
 
 // attachmentUploadTransitions is the explicit upload state model. Only a
@@ -89,9 +109,9 @@ func (s *Store) AddAttachment(ctx context.Context, a Attachment) error {
 			return nil
 		}
 		_, err := tx.Exec(
-			"INSERT INTO attachments (intake_id,message_id,file_type,file_name,local_path,size_bytes,upload_state,asset_url,created_at)"+
-				" VALUES (?,?,?,?,?,?,?,?,?)",
-			a.IntakeID, a.MessageID, a.FileType, a.FileName, a.LocalPath, a.SizeBytes,
+			"INSERT INTO attachments (intake_id,message_id,file_type,file_name,display_name,local_path,size_bytes,upload_state,asset_url,created_at)"+
+				" VALUES (?,?,?,?,?,?,?,?,?,?)",
+			a.IntakeID, a.MessageID, a.FileType, a.FileName, a.DisplayName, a.LocalPath, a.SizeBytes,
 			AttachmentPending, "", ms(s.now()))
 		return err
 	})

@@ -337,6 +337,10 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 		return false
 	}
 	for _, e := range plan.entries {
+		// Receipt/journal listings carry the sender-visible display name with
+		// the legacy/unnamed fallback to the stored local file name; upload
+		// filenames and issue-body rendering keep the stored local name.
+		listName := e.att.ManualListName()
 		switch e.role {
 		case roleRender:
 			img := issueAttachment{Name: e.att.FileName, URL: e.url}
@@ -344,16 +348,16 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 				rendered = append(rendered, img)
 			} else {
 				// Uploaded stays uploaded; only the receipt lists it.
-				manual = append(manual, e.att.FileName)
+				manual = append(manual, listName)
 			}
 		case roleListManual:
-			manual = append(manual, e.att.FileName)
+			manual = append(manual, listName)
 		case roleFlagManual:
 			if err := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
 				store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
 				return nil, nil, abort(fmt.Errorf("flag attachment %d manual_required: %w", e.att.ID, err))
 			}
-			manual = append(manual, e.att.FileName)
+			manual = append(manual, listName)
 		case roleUpload:
 			candidate := issueAttachment{Name: e.att.FileName, URL: canonicalAssetURLPlaceholder()}
 			if !attachmentLineFits(baseLen, rendered, candidate) {
@@ -363,7 +367,7 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 					store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
 					return nil, nil, abort(fmt.Errorf("flag overflow attachment %d manual_required: %w", e.att.ID, err))
 				}
-				manual = append(manual, e.att.FileName)
+				manual = append(manual, listName)
 				continue
 			}
 			// Never dispatch the write on a canceled context: nothing has
@@ -385,7 +389,7 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 				if terr := s.settleUploadOutcome(ctx, e.att, store.AttachmentManualRequired, ""); terr != nil {
 					return nil, nil, abort(fmt.Errorf("record upload refusal for attachment %d: %w", e.att.ID, errors.Join(uerr, terr)))
 				}
-				manual = append(manual, e.att.FileName)
+				manual = append(manual, listName)
 				continue
 			}
 			if uerr != nil {
