@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -344,6 +345,38 @@ exit 0
 	_, err := g.GetIssue(context.Background(), dir, "o/r", 1)
 	if err == nil || !strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("want timeout error, got %v", err)
+	}
+}
+
+// F4: non-attachment (issue/read) callers keep errors.Is(context.Canceled)
+// on parent cancellation, and the terminal error carries the retained
+// redacted single-line stderr diagnostic instead of a bare ctx.Err().
+func TestGHIssueOpCanceledContextKeepsDiagnostic(t *testing.T) {
+	dir := writeFakeGH(t, `#!/bin/sh
+echo 'gh: interrupted while listing secret=TOPSECRET' >&2
+sleep 5
+exit 0
+`)
+	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 2 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	_, err := g.GetIssue(ctx, dir, "o/r", 7)
+	cancel()
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation not retained: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "context canceled") || !strings.Contains(msg, "interrupted while listing") {
+		t.Fatalf("terminal reason and retained stderr missing: %s", msg)
+	}
+	if strings.Contains(msg, "TOPSECRET") || strings.Contains(msg, "\n") {
+		t.Fatalf("diagnostic leaked or multi-line: %s", msg)
 	}
 }
 

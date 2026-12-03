@@ -216,10 +216,21 @@ func (g *GH) runCapture(ctx context.Context, env []string, stdin []byte, args ..
 	runErr := cmd.Run()
 	stdout, stderr = stdoutBuf.String(), stderrBuf.String()
 	if stdoutBuf.limitExceeded || stderrBuf.limitExceeded {
-		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)}
+		detail := ghTruncatedDiagnostic(stderr)
+		if detail == "" {
+			detail = "no complete diagnostic on stderr"
+		}
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: output exceeded %d bytes: %s", args[0], max, detail)}
 	}
 	if ctx.Err() != nil {
-		return stdout, stderr, &ghTerminalError{ctx.Err()}
+		// Parent cancellation keeps the retained (redacted, single-line)
+		// stderr diagnostic and wraps ctx.Err() so errors.Is still matches
+		// for callers; a bare context error must not erase the evidence.
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: %w: %s", args[0], ctx.Err(), detail)}
 	}
 	if cctx.Err() == context.DeadlineExceeded {
 		detail := ghDiagnostic(stderr)
@@ -238,7 +249,14 @@ func ghProcessError(op, stderr string, runErr error) error {
 	var ee *exec.ExitError
 	if errors.As(runErr, &ee) {
 		if ee.ExitCode() < 0 {
-			return fmt.Errorf("gh %s: command killed: %s", op, ghDiagnostic(runErr.Error()))
+			// Signal-terminated: keep both the terminal reason and the
+			// retained stderr diagnostic, redacted and single-line.
+			sig := ghDiagnostic(ee.String())
+			detail := ghDiagnostic(stderr)
+			if detail == "" {
+				return fmt.Errorf("gh %s: command killed (%s): no diagnostic on stderr", op, sig)
+			}
+			return fmt.Errorf("gh %s: command killed (%s): %s", op, sig, detail)
 		}
 		detail := ghDiagnostic(stderr)
 		if detail == "" {
@@ -258,13 +276,35 @@ type limitedBuffer struct {
 func (l *limitedBuffer) Write(p []byte) (int, error) {
 	if int64(len(l.b))+int64(len(p)) > l.limit {
 		l.limitExceeded = true
-		return 0, io.ErrShortWrite
+		// Retain the leading bytes even when a single write blows past the
+		// limit, so a safe stderr prefix survives for diagnostics; the
+		// truncated tail is sanitized (incomplete trailing line dropped via
+		// ghTruncatedDiagnostic) before it can reach any rendered error.
+		if room := l.limit - int64(len(l.b)); room > 0 {
+			l.b = append(l.b, p[:room]...)
+		}
+		return len(p), io.ErrShortWrite
 	}
 	l.b = append(l.b, p...)
 	return len(p), nil
 }
 
 func (l *limitedBuffer) String() string { return string(l.b) }
+
+// ghTruncatedDiagnostic renders a single-line redacted diagnostic from
+// output that was captured only up to a hard byte limit. Everything after
+// the last newline (the incomplete trailing line, cut mid-stream by the
+// limit) is dropped before redaction so a secret split at the truncation
+// boundary can never be partially rendered; when no complete line was
+// captured, nothing is rendered at all.
+func ghTruncatedDiagnostic(detail string) string {
+	if i := strings.LastIndexByte(detail, '\n'); i >= 0 {
+		detail = detail[:i+1]
+	} else {
+		detail = ""
+	}
+	return ghDiagnostic(detail)
+}
 
 func ghDiagnostic(detail string) string {
 	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {

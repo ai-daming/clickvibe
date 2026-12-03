@@ -387,28 +387,46 @@ exit 0
 	}
 }
 
-func TestGHUploadAttachmentEmptyCfgDirStrictEnv(t *testing.T) {
+// F3: blank, missing or whitespace-only route configs are rejected before
+// any gh subprocess launches for attachment operations — no default XDG
+// keyring, no simulated host defaults, no ambient token fallback. Only an
+// explicit route gh_config_dir may run these calls.
+func TestGHAttachmentBlankRouteRejectedBeforeSubprocess(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
+req_repo_get
 req_upload
-resp "HTTP/2.0 201 Created" '{"url":"https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678"}'
+resp "HTTP/2.0 200 OK" '{"id":1,"url":"`+attURL+`"}'
 exit 0
 `)
 	log := filepath.Join(dir, "args.log")
 	t.Setenv("GHIT_LOG", log)
+	// Simulated host defaults: ambient credentials and host overrides are
+	// present, and the ambient GH_CONFIG_DIR is blank (unset-like) so the
+	// only escape hatch would be an implicit default keyring — which must
+	// not exist for attachment calls.
 	t.Setenv("GH_TOKEN", "ambient-secret-xyz")
-	t.Setenv("GH_CONFIG_DIR", "/ambient/config")
+	t.Setenv("GH_HOST", "evil.example.com")
+	t.Setenv("GH_CONFIG_DIR", "")
 	src := filepath.Join(dir, "a.bin")
 	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	g := &GH{Bin: filepath.Join(dir, "gh")}
-	if _, err := g.UploadAttachment(context.Background(), "", 1, "a.bin", "application/octet-stream", src); err != nil {
-		t.Fatalf("UploadAttachment(empty cfgDir): %v", err)
+	for _, blank := range []string{"", " ", "\t\n  "} {
+		_, err := g.RepositoryID(context.Background(), blank, "o/r")
+		if err == nil || !strings.Contains(err.Error(), "gh_config_dir") {
+			t.Errorf("RepositoryID(blank %q) err=%v, want explicit gh_config_dir route error", blank, err)
+		}
+		_, err = g.UploadAttachment(context.Background(), blank, 42, "a.bin", "image/png", src)
+		if err == nil || !strings.Contains(err.Error(), "gh_config_dir") {
+			t.Errorf("UploadAttachment(blank %q) err=%v, want explicit gh_config_dir route error", blank, err)
+		} else if errors.Is(err, ErrAttachmentRejected) {
+			t.Errorf("blank route config misreported as upload refusal: %v", err)
+		}
 	}
-	logged, _ := os.ReadFile(log)
-	if !strings.Contains(string(logged), "CONFIG=") || strings.Contains(string(logged), "CONFIG=/ambient/config") {
-		t.Fatalf("empty cfgDir env routing wrong:\n%s", logged)
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatalf("gh subprocess launched despite blank route config: %v", err)
 	}
 }
 
@@ -696,6 +714,149 @@ exit 1
 	}
 	if _, err := os.Stat(log); !os.IsNotExist(err) {
 		t.Fatalf("gh invoked despite invalid inputs: %v", err)
+	}
+}
+
+// F4: a gh process killed by a signal after writing a secret-bearing
+// stderr keeps both the terminal reason and the retained redacted stderr
+// diagnostic (single-line, bounded); the failure is never classified as a
+// definitive HTTP refusal and the POST is never retried.
+func TestGHUploadAttachmentSignalKillKeepsRedactedStderr(t *testing.T) {
+	dir := writeFakeGH(t, `#!/bin/sh
+`+attachmentFakeProbe+`
+req_upload
+echo 'gh: transport died mid-post token=ambient-secret-xyz url=https://uploads.evil.test/x?secret=TOPSECRET' >&2
+kill -TERM $$
+`)
+	log := filepath.Join(dir, "args.log")
+	t.Setenv("GHIT_LOG", log)
+	t.Setenv("GH_TOKEN", "ambient-secret-xyz")
+	src := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &GH{Bin: filepath.Join(dir, "gh")}
+	_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if errors.Is(err, ErrAttachmentRejected) {
+		t.Fatalf("signal kill classified as refusal: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "killed") {
+		t.Fatalf("missing terminal signal reason: %s", msg)
+	}
+	if !strings.Contains(msg, "transport died mid-post") {
+		t.Fatalf("retained stderr diagnostic lost: %s", msg)
+	}
+	for _, leak := range []string{"ambient-secret-xyz", "TOPSECRET", "uploads.evil.test", "https://", "\n"} {
+		if strings.Contains(msg, leak) {
+			t.Fatalf("leaked %q: %s", leak, msg)
+		}
+	}
+	logged, _ := os.ReadFile(log)
+	if strings.Count(string(logged), "CALL ") != 1 {
+		t.Fatalf("signal failure must not retry the write:\n%s", logged)
+	}
+}
+
+// F4: parent-context cancellation during the upload keeps errors.Is
+// (context.Canceled), surfaces the retained redacted stderr, is never
+// classified as a refusal, and never retries the POST.
+func TestGHUploadAttachmentParentCancelKeepsReasonAndStderr(t *testing.T) {
+	dir := writeFakeGH(t, `#!/bin/sh
+`+attachmentFakeProbe+`
+req_upload
+echo 'gh: parent went away while streaming secret=TOPSECRET' >&2
+sleep 5
+exit 0
+`)
+	log := filepath.Join(dir, "args.log")
+	t.Setenv("GHIT_LOG", log)
+	src := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 2 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	_, err := g.UploadAttachment(ctx, dir, 42, "a.bin", "image/png", src)
+	cancel()
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation not retained: %v", err)
+	}
+	if errors.Is(err, ErrAttachmentRejected) {
+		t.Fatalf("cancellation classified as refusal: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "context canceled") || !strings.Contains(msg, "parent went away while streaming") {
+		t.Fatalf("terminal reason and retained stderr missing: %s", msg)
+	}
+	if strings.Contains(msg, "TOPSECRET") || strings.Contains(msg, "\n") {
+		t.Fatalf("diagnostic leaked or multi-line: %s", msg)
+	}
+	logged, _ := os.ReadFile(log)
+	if strings.Count(string(logged), "CALL ") != 1 {
+		t.Fatalf("cancellation must not retry the write:\n%s", logged)
+	}
+}
+
+// F4: exceeding the bounded capture limit keeps the output-limit terminal
+// reason plus a SAFE stderr prefix: the complete first line (redacted)
+// survives, while the incomplete trailing line — whose secret is cut
+// exactly at the limit boundary — is omitted entirely so no partial
+// unredacted secret can be rendered. The failure is never a refusal and
+// the POST is never retried.
+func TestGHUploadAttachmentOutputLimitKeepsSafePrefixOnly(t *testing.T) {
+	// Stream layout with MaxOutput=512: the first diagnostic line is 44
+	// bytes (complete, ends in '\n'), then 460 filler bytes, then a secret
+	// starting at byte 504 — so the limit cut lands mid-secret ("SECRETPA…")
+	// inside the final unterminated line.
+	dir := writeFakeGH(t, `#!/bin/sh
+`+attachmentFakeProbe+`
+req_upload
+printf 'gh: flood-then-cut token=ambient-secret-xyz\n' >&2
+printf '%0460d' 0 | tr '0' 'x' >&2
+printf 'SECRETPARTIAL-tail-abcdef' >&2
+exit 1
+`)
+	log := filepath.Join(dir, "args.log")
+	t.Setenv("GHIT_LOG", log)
+	t.Setenv("GH_TOKEN", "ambient-secret-xyz")
+	src := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &GH{Bin: filepath.Join(dir, "gh"), MaxOutput: 512}
+	_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if errors.Is(err, ErrAttachmentRejected) {
+		t.Fatalf("output limit classified as refusal: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "output exceeded") {
+		t.Fatalf("missing output-limit terminal reason: %s", msg)
+	}
+	if !strings.Contains(msg, "flood-then-cut") {
+		t.Fatalf("safe complete-line stderr prefix lost: %s", msg)
+	}
+	for _, leak := range []string{"ambient-secret-xyz", "SECRETPA", "xxxxx", "\n"} {
+		if strings.Contains(msg, leak) {
+			t.Fatalf("truncated diagnostic leaked %q: %s", leak, msg)
+		}
+	}
+	logged, _ := os.ReadFile(log)
+	if strings.Count(string(logged), "CALL ") != 1 {
+		t.Fatalf("output-limit failure must not retry the write:\n%s", logged)
 	}
 }
 

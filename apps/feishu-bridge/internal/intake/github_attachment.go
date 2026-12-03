@@ -87,9 +87,10 @@ func validateAttachmentURL(raw string) error {
 // attachmentEnv builds the child environment for attachment operations. It
 // is stricter than env(): even for the default route (cfgDir == "") no
 // ambient GH_TOKEN/GITHUB_TOKEN is ever preserved, so an upload can never
-// silently fall back to ambient credentials. Attachments always run with an
-// explicit route GH_CONFIG_DIR; the empty-cfgDir case exists only for
-// isolated test semantics.
+// silently fall back to ambient credentials. Attachment operations always
+// run with an explicit route GH_CONFIG_DIR: the public entry points reject
+// blank routes before any subprocess (validRouteConfigDir), so the
+// empty-cfgDir branch here is purely defensive.
 func (g *GH) attachmentEnv(cfgDir string) []string {
 	out := make([]string, 0, 24)
 	for _, kv := range os.Environ() {
@@ -102,6 +103,18 @@ func (g *GH) attachmentEnv(cfgDir string) []string {
 		out = append(out, "GH_CONFIG_DIR="+cfgDir)
 	}
 	return append(out, ghNonInteractiveEnv()...)
+}
+
+// validRouteConfigDir enforces the attachment route contract: attachment
+// operations always run with an explicit non-blank per-route gh_config_dir.
+// Blank, missing or whitespace-only config dirs are rejected before any
+// subprocess launches so gh can never silently fall back to a default XDG
+// keyring, a default host, or ambient credentials for these calls.
+func validRouteConfigDir(cfgDir string) error {
+	if strings.TrimSpace(cfgDir) == "" {
+		return errors.New("attachment operation requires an explicit non-blank gh_config_dir route (no default keyring or ambient token fallback)")
+	}
+	return nil
 }
 
 // attachmentResponse strictly parses `gh api --include` stdout: a valid
@@ -165,7 +178,18 @@ func ghBodyDiagnostic(stderr, body string) string {
 // partial output keep their own causes via ghProcessError.
 func (g *GH) apiFailure(ctx context.Context, op string, upload bool, stdout, stderr string, runErr error) error {
 	if ctx.Err() != nil {
-		return ctx.Err()
+		// Cancellation must never replace the captured error with a bare
+		// ctx.Err(): the terminal subprocess error already embeds the
+		// retained, redacted, single-line stderr diagnostic and still
+		// satisfies errors.Is for the underlying context error.
+		if runErr != nil && (ghTerminal(runErr) || errors.Is(runErr, ctx.Err())) {
+			return runErr
+		}
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return fmt.Errorf("gh %s: %w: %s", op, ctx.Err(), detail)
 	}
 	if ghTerminal(runErr) {
 		return runErr
@@ -187,6 +211,9 @@ func (g *GH) apiFailure(ctx context.Context, op string, upload bool, stdout, std
 // classification: only the POST maps definitive HTTP refusals to
 // ErrAttachmentRejected; repository lookups are plain read failures.
 func (g *GH) attachmentAPI(ctx context.Context, cfgDir, op string, upload bool, args ...string) (string, error) {
+	if err := validRouteConfigDir(cfgDir); err != nil {
+		return "", err
+	}
 	stdout, stderr, runErr := g.runCapture(ctx, g.attachmentEnv(cfgDir), nil, args...)
 	if runErr != nil {
 		return "", g.apiFailure(ctx, op, upload, stdout, stderr, runErr)
@@ -209,6 +236,9 @@ func (g *GH) attachmentAPI(ctx context.Context, cfgDir, op string, upload bool, 
 // single GET repos/{owner}/{repo} call. The id must be a positive integer;
 // anything else is rejected before callers can use it for an upload.
 func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, error) {
+	if err := validRouteConfigDir(cfgDir); err != nil {
+		return 0, err
+	}
 	if err := validRepo(repo); err != nil {
 		return 0, err
 	}
@@ -238,6 +268,9 @@ func (g *GH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, erro
 // {"url":"https://github.com/user-attachments/assets/<uuid>"} is accepted
 // only after validateAttachmentURL. The write is never retried.
 func (g *GH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID int64, name, contentType, localPath string) (string, error) {
+	if err := validRouteConfigDir(cfgDir); err != nil {
+		return "", err
+	}
 	if repositoryID <= 0 {
 		return "", fmt.Errorf("invalid repository id %d", repositoryID)
 	}
