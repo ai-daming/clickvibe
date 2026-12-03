@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
@@ -60,6 +63,16 @@ var openIDRe = regexp.MustCompile(`^ou_[0-9a-zA-Z]{32}$`)
 // Obviously invalid message ids never reach the reply/reaction API.
 var messageIDRe = regexp.MustCompile(`^om_[0-9a-zA-Z_-]{1,64}$`)
 
+// reactionIDRe matches Feishu reaction ids as documented by the im/v1 SDK:
+// base64url-style strings of alphanumerics, '-' and '_' (example shape
+// "ZCaCIjUBVVWSrm5L-3ZTw...sNa8dHVplEzzSfJVUVLMLcS_"). The id is
+// interpolated into the DELETE path by the SDK, so path-hostile values
+// (slashes, dots/dot-dot traversal, percent encodings, whitespace, control
+// bytes, oversized lengths) are refused before any request is issued. The
+// 128-char bound is generous versus documented examples, so legitimate
+// SDK id formats are never excluded.
+var reactionIDRe = regexp.MustCompile(`^[0-9A-Za-z_-]{1,128}$`)
+
 // idempotencyUUID derives a stable, non-revealable request dedup UUID from the
 // caller-supplied idempotency key: SHA-256 hex, truncated to 50 characters.
 func idempotencyUUID(key string) string {
@@ -85,6 +98,57 @@ func validOpenID(s string) bool { return openIDRe.MatchString(s) }
 
 // validMessageID reports whether s is a plausible Feishu im message id.
 func validMessageID(s string) bool { return messageIDRe.MatchString(s) }
+
+// validReactionID reports whether s is a plausible Feishu reaction id that
+// is safe to interpolate into the delete-reaction URL path.
+func validReactionID(s string) bool { return reactionIDRe.MatchString(s) }
+
+// transportError wraps an SDK request failure so callers can still inspect
+// the underlying cause via errors.Is/errors.As (context cancellation, SDK
+// typed timeout errors), while the rendered message stays bounded,
+// single-line and secret-redacted: SDK and net/http error text embeds full
+// request URLs (query included), dial details and sometimes raw response
+// bodies, so it is never echoed into our error strings.
+type transportError struct {
+	op     string
+	reason string
+	err    error
+}
+
+func (e *transportError) Error() string { return e.op + ": " + e.reason }
+func (e *transportError) Unwrap() error { return e.err }
+
+// transportCause classifies an SDK request failure into a fixed, bounded,
+// single-line reason. Only trustworthy typed details (context errors, SDK
+// timeout/dial error types, net.Error timeouts) map to a cause; anything
+// else stays a bare "transport failure".
+func transportCause(err error) string {
+	switch {
+	case err == nil:
+		return "unknown transport failure"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline exceeded"
+	}
+	var ce *larkcore.ClientTimeoutError
+	if errors.As(err, &ce) {
+		return "client timeout"
+	}
+	var se *larkcore.ServerTimeoutError
+	if errors.As(err, &se) {
+		return "server timeout"
+	}
+	var de *larkcore.DialFailedError
+	if errors.As(err, &de) {
+		return "connection failed"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "network timeout"
+	}
+	return "transport failure"
+}
 
 // dedupeMentions keeps only well-formed, order-preserved unique open_ids.
 func dedupeMentions(ids []string) []string {
@@ -195,9 +259,26 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 	}, nil
 }
 
+// createReactionDo issues the im/v1 create-reaction POST request
+// ("/open-apis/im/v1/messages/:message_id/reactions" with body
+// {"reaction_type":{"emoji_type":...}}). Shared by the legacy static-OK
+// React wrapper and the dynamic CreateReaction API so both stay on the
+// confirmed endpoint/request shape.
+func (c *Client) createReactionDo(ctx context.Context, messageID, emoji string) (*larkim.CreateMessageReactionResp, error) {
+	req := larkim.NewCreateMessageReactionReqBuilder().
+		MessageId(messageID).
+		Body(larkim.NewCreateMessageReactionReqBodyBuilder().
+			ReactionType(larkim.NewEmojiBuilder().EmojiType(emoji).Build()).
+			Build()).
+		Build()
+	return c.api.MessageReaction.Create(ctx, req)
+}
+
 // React adds an emoji reaction to a message. The same bot adding the same
 // emoji to the same message is already idempotent on the Feishu side; no
-// non-documented "already applied" code is special-cased here.
+// non-documented "already applied" code is special-cased here. Kept
+// compatible with callers/test fakes whose successful response carries no
+// reaction_id: only code==0 plus HTTP 200 are required (static OK).
 func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 	const op = "feishu react"
 	if messageID == "" {
@@ -209,18 +290,85 @@ func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 	if emoji == "" {
 		return fmt.Errorf("%s: empty emoji", op)
 	}
-	req := larkim.NewCreateMessageReactionReqBuilder().
-		MessageId(messageID).
-		Body(larkim.NewCreateMessageReactionReqBodyBuilder().
-			ReactionType(larkim.NewEmojiBuilder().EmojiType(emoji).Build()).
-			Build()).
-		Build()
-	resp, err := c.api.MessageReaction.Create(ctx, req)
+	resp, err := c.createReactionDo(ctx, messageID, emoji)
 	if err != nil {
 		return fmt.Errorf("%s: transport error", op)
 	}
 	if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
 		return fmt.Errorf("%s: semantic code=%d", op, resp.Code)
+	}
+	return nil
+}
+
+// CreateReaction adds an emoji reaction to a message and returns the
+// server-assigned reaction_id needed for later targeted deletion. Unlike
+// React it enforces the dynamic contract: a code==0/HTTP 200 envelope
+// without a non-empty reaction_id acknowledgement is a failure. Errors are
+// bounded single-line secret-redacted strings carrying the HTTP status and
+// numeric Feishu code for semantic rejections, and a typed transport cause
+// (still errors.Is-inspectable for cancellation/timeouts) otherwise. The
+// request is issued at most once; no write is ever retried here.
+func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (string, error) {
+	const op = "feishu create reaction"
+	if messageID == "" {
+		return "", fmt.Errorf("%s: empty message id", op)
+	}
+	if !validMessageID(messageID) {
+		return "", fmt.Errorf("%s: invalid message id", op)
+	}
+	if emoji == "" {
+		return "", fmt.Errorf("%s: empty emoji", op)
+	}
+	resp, err := c.createReactionDo(ctx, messageID, emoji)
+	if err != nil {
+		return "", &transportError{op: op, reason: transportCause(err), err: err}
+	}
+	status := 0
+	if resp.ApiResp != nil {
+		status = resp.ApiResp.StatusCode
+	}
+	if !resp.Success() || status != 200 {
+		return "", fmt.Errorf("%s: rejected status=%d code=%d", op, status, resp.Code)
+	}
+	if resp.Data == nil || ptrStr(resp.Data.ReactionId) == "" {
+		return "", fmt.Errorf("%s: missing reaction id in reply", op)
+	}
+	return ptrStr(resp.Data.ReactionId), nil
+}
+
+// DeleteReaction removes one reaction by its bot-owned reaction_id (as
+// returned by CreateReaction or listed for this bot); Feishu only permits a
+// bot to delete reactions it added itself. Unsafe path ids are refused
+// before any request. No delete write is ever retried here, and error
+// redaction/boundedness follow CreateReaction.
+func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID string) error {
+	const op = "feishu delete reaction"
+	if messageID == "" {
+		return fmt.Errorf("%s: empty message id", op)
+	}
+	if !validMessageID(messageID) {
+		return fmt.Errorf("%s: invalid message id", op)
+	}
+	if reactionID == "" {
+		return fmt.Errorf("%s: empty reaction id", op)
+	}
+	if !validReactionID(reactionID) {
+		return fmt.Errorf("%s: invalid reaction id", op)
+	}
+	req := larkim.NewDeleteMessageReactionReqBuilder().
+		MessageId(messageID).
+		ReactionId(reactionID).
+		Build()
+	resp, err := c.api.MessageReaction.Delete(ctx, req)
+	if err != nil {
+		return &transportError{op: op, reason: transportCause(err), err: err}
+	}
+	status := 0
+	if resp.ApiResp != nil {
+		status = resp.ApiResp.StatusCode
+	}
+	if !resp.Success() || status != 200 {
+		return fmt.Errorf("%s: rejected status=%d code=%d", op, status, resp.Code)
 	}
 	return nil
 }
