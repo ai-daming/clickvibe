@@ -962,3 +962,284 @@ func TestImageUploadClassification(t *testing.T) {
 		}
 	}
 }
+
+// 14. A large manual list is never truncated or dropped: every downloaded
+// file name (including one longer than 64 runes) appears in full, the
+// listing splits into bounded Feishu receipt messages that all carry the
+// actual Issue URL, every chunk lands in the CompletePromotion transaction
+// under a stable outbox key, and a small list stays the single success
+// reply (covered by the other receipt tests).
+func TestPromotionReceiptListsAllManualNamesInBoundedChunks(t *testing.T) {
+	e := newPromotionEnv(t)
+	longName := "超长文件名-" + strings.Repeat("很", 60) + "-report.txt" // 77 runes > 64
+	names := []string{longName}
+	for i := 1; i <= 39; i++ {
+		names = append(names, fmt.Sprintf("附件清单编号%02d-%s.txt", i, strings.Repeat("数", 120)))
+	}
+	var rows []store.Attachment
+	for i, name := range names {
+		msgID := fmt.Sprintf("om_f%02d", i)
+		rows = append(rows, e.addAttachment(msgID, AttachmentKindFile, name, []byte("text")))
+		e.addUserMessage(msgID, "附件来了")
+	}
+	e.addUserMessage("om_f39", "可以了")
+	e.ag.results = []Result{completeResult("om_f39")}
+	e.process()
+
+	if e.intake.State != StatePromoted {
+		t.Fatalf("intake state = %s, want promoted", e.intake.State)
+	}
+	if got := e.gh.uploadCount(); got != 0 {
+		t.Fatalf("uploads = %d, want 0 (all files are unsupported)", got)
+	}
+	if got := e.gh.createCount(); got != 1 {
+		t.Fatalf("creates = %d, want 1", got)
+	}
+	for i, row := range rows {
+		if row := e.attachmentByID(row.ID); row.UploadState != store.AttachmentManualRequired {
+			t.Errorf("row %d = %s, want manual_required", i, row.UploadState)
+		}
+	}
+	chunks := e.outboxTexts("notify:")
+	if len(chunks) < 2 {
+		t.Fatalf("receipt chunks = %d, want the listing split into multiple bounded messages", len(chunks))
+	}
+	issueURL := "https://github.com/1b-coach/mr-1b/issues/101"
+	joined := ""
+	for i, chunk := range chunks {
+		if n := len([]rune(chunk)); n > receiptChunkRunes {
+			t.Errorf("receipt chunk %d = %d runes, exceeds the per-message bound", i, n)
+		}
+		if !strings.Contains(chunk, "需求已建 Issue："+issueURL) {
+			t.Errorf("receipt chunk %d lacks the issue url: %s", i, chunk)
+		}
+		joined += chunk
+	}
+	for _, name := range names {
+		if !strings.Contains(joined, name) {
+			t.Errorf("receipt dropped or truncated the file name %q", name)
+		}
+	}
+	if strings.Contains(joined, "…") {
+		t.Errorf("receipt still truncates or elides names: %s", joined)
+	}
+	if !strings.Contains(chunks[0], longName) {
+		t.Errorf("the first receipt chunk must open the listing with the first file: %s", chunks[0])
+	}
+	wantKeys := []string{"notify:1b-coach/mr-1b#101:promoted"}
+	for i := 2; i <= len(chunks); i++ {
+		wantKeys = append(wantKeys, fmt.Sprintf("notify:1b-coach/mr-1b#101:promoted:%d", i))
+	}
+	keys := map[string]bool{}
+	for _, k := range e.outboxKeys() {
+		keys[k] = true
+	}
+	for _, want := range wantKeys {
+		if !keys[want] {
+			t.Errorf("stable receipt key %q missing from outbox keys %v", want, e.outboxKeys())
+		}
+	}
+	if !keys["scan:1b-coach/mr-1b#101"] {
+		t.Errorf("scan row missing from outbox keys %v", e.outboxKeys())
+	}
+}
+
+// 15. A canceled request context during an upload must not discard a known
+// outcome: a returned asset URL is settled uploaded and a definitive
+// refusal is settled manual_required (never upload_unknown), while the
+// create itself still aborts pre-create because cancellation is checked
+// before the issue mutation.
+func TestCanceledUploadSettlesKnownOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal bool
+	}{
+		{name: "known url", refusal: false},
+		{name: "definitive refusal", refusal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPromotionEnv(t)
+			a := e.addAttachment("om_p1", AttachmentKindImage, "shot-a.png", []byte("png"))
+			e.addUserMessage("om_p1", "可以了")
+			e.reloadIntake()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			e.gh.onUpload = func(uploadCall) { cancel() }
+			if tc.refusal {
+				e.gh.uploadErr = fmt.Errorf("gh attachment upload failed (HTTP 413): too large: %w", ErrAttachmentRejected)
+			}
+			e.svc.createIssue(ctx, &e.intake, completeResult("om_p1"), "om_p1")
+
+			if got := e.gh.uploadCount(); got != 1 {
+				t.Fatalf("uploads = %d, want exactly one POST", got)
+			}
+			if got := e.gh.createCount(); got != 0 {
+				t.Fatalf("creates = %d, want 0 (canceled before the create mutation)", got)
+			}
+			row := e.attachmentByID(a.ID)
+			if tc.refusal {
+				if row.UploadState != store.AttachmentManualRequired || row.AssetURL != "" {
+					t.Errorf("refused row = %s/%s, want manual_required (cancellation must not turn a definitive refusal into upload_unknown)",
+						row.UploadState, row.AssetURL)
+				}
+			} else {
+				if row.UploadState != store.AttachmentUploaded || row.AssetURL != canonicalUploadURL(1) {
+					t.Errorf("uploaded row = %s/%s, want uploaded with the known asset url (cancellation must not discard it)",
+						row.UploadState, row.AssetURL)
+				}
+			}
+			fresh, err := e.db.IntakeByID(context.Background(), e.intake.ID)
+			if err != nil || fresh.State != StatePromotionUnknwn {
+				t.Fatalf("intake state = %v (err %v), want promotion_unknown", fresh, err)
+			}
+			notice := e.adminNotice()
+			for _, want := range []string{"附件上传阶段", "Issue 尚未创建", "--resolve-promotion in_promo --reopen"} {
+				if !strings.Contains(notice, want) {
+					t.Errorf("admin notice lacks %q: %s", want, notice)
+				}
+			}
+			for _, key := range e.outboxKeys() {
+				if strings.HasSuffix(key, "issue-unknown") {
+					t.Errorf("generic create-unknown card present although create never ran: %s", key)
+				}
+			}
+		})
+	}
+}
+
+// failingTransitionStore injects a non-conflict failure into the local
+// intake transition a bounded number of times while delegating everything
+// else to the wrapped backend.
+type failingTransitionStore struct {
+	Backend
+	err  error
+	fail int
+}
+
+func (f *failingTransitionStore) TransitionIntake(ctx context.Context, id, from, to string) error {
+	if f.fail > 0 {
+		f.fail--
+		return f.err
+	}
+	return f.Backend.TransitionIntake(ctx, id, from, to)
+}
+
+// 16. A failed local promoting→promotion_unknown transition never emits
+// repair instructions: a row that is still promoting must not be offered
+// --reopen (no fallback to the pre-transition snapshot), while a row that
+// verifiably IS promotion_unknown after the failed transition still gets
+// its once-per-transition notice.
+func TestFailedPromotionTransitionEmitsNoRepairNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     string
+		wantRows  int
+		wantClaim string
+	}{
+		{name: "still promoting: no repair actions", state: StatePromoting, wantRows: 0},
+		{name: "verified promotion_unknown: notice enqueued", state: StatePromotionUnknwn, wantRows: 1,
+			wantClaim: "--resolve-promotion in_stuck --reopen"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newFakeStore()
+			ag := &fakeAgent{}
+			gh := &fakeGH{}
+			svc, fs, _ := newTestService(t, be, ag, gh)
+			ctx := context.Background()
+			if _, err := fs.CreateIntake(ctx, store.Intake{
+				ID: "in_stuck", Bot: testRoute.Bot, ChatID: testRoute.ChatID,
+				Repo: testRoute.Repo, RootMessageID: "om_root_stuck",
+				RequesterOpenID: attRequester, State: tc.state,
+				UpdatedAt: time.Now(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			svc.be = &failingTransitionStore{Backend: fs, fail: 1,
+				err: errors.New("sqlite busy: database is locked")}
+			svc.recordPromotionUnknown(ctx, store.Intake{
+				ID: "in_stuck", Bot: testRoute.Bot, ChatID: testRoute.ChatID,
+				State: StatePromoting,
+			}, attachmentPhaseCause(errors.New("attachment upload boom")))
+
+			fs.mu.Lock()
+			rows := append([]store.Outbox(nil), fs.outbox...)
+			state := fs.intakes["in_stuck"].State
+			fs.mu.Unlock()
+			if len(rows) != tc.wantRows {
+				t.Fatalf("outbox rows = %d, want %d (a failed local transition must not emit misleading repair actions)",
+					len(rows), tc.wantRows)
+			}
+			if tc.state == StatePromoting && state != StatePromoting {
+				t.Errorf("intake state = %s, want still promoting (the failed transition must not be treated as a state change)", state)
+			}
+			for _, row := range rows {
+				var p store.OutboundPayload
+				if err := json.Unmarshal(row.Payload, &p); err != nil {
+					t.Fatalf("outbox payload %s: %v", row.Key, err)
+				}
+				if !strings.HasPrefix(row.Key, "intake:promotion-unknown:in_stuck:") {
+					t.Errorf("notice key = %q, want the stable once-per-transition prefix", row.Key)
+				}
+				if !strings.Contains(p.Text, tc.wantClaim) {
+					t.Errorf("notice lacks %q: %s", tc.wantClaim, p.Text)
+				}
+			}
+		})
+	}
+}
+
+// 17. When every supported pending image definitively cannot fit even on
+// an otherwise empty Attachments section, no repository-id preflight GET
+// runs and nothing uploads: the overflow images are flagged manual_required
+// and the issue is created normally from the full-length base body.
+func TestNothingFitsSkipsRepositoryIDPreflight(t *testing.T) {
+	e := newPromotionEnv(t)
+	padDraft := func(pad int) *Draft {
+		return &Draft{Title: "t", Goal: "g", ProblemEvidence: strings.Repeat("x", pad),
+			AcceptanceCriteria: "Verify the result"}
+	}
+	// Length-neutral probe: an empty evidence renders as "unknown".
+	probe := len("unknown")
+	base0 := buildIssueBody(&e.intake, padDraft(probe))
+	draft := padDraft(maxIssueBodyBytes - len(base0) + probe)
+	if base := buildIssueBody(&e.intake, draft); len(base) != maxIssueBodyBytes {
+		t.Fatalf("test setup: padded base = %d, want exactly the limit", len(base))
+	}
+	a := e.addAttachment("om_p1", AttachmentKindImage, "big-a.png", []byte("png"))
+	b := e.addAttachment("om_p1", AttachmentKindImage, "big-b.png", []byte("png"))
+	e.addUserMessage("om_p1", "可以了")
+	e.ag.results = []Result{Result{
+		Intent: IntentComplete, Reply: "ok",
+		DecisionMessageID: "om_p1", DecisionSenderOpenID: attRequester, Draft: draft,
+	}}
+	e.process()
+
+	if got := e.gh.repoIDCalls; got != 0 {
+		t.Errorf("repository id lookups = %d, want 0 when no image can fit", got)
+	}
+	if got := e.gh.uploadCount(); got != 0 {
+		t.Errorf("uploads = %d, want 0", got)
+	}
+	if got := e.gh.createCount(); got != 1 {
+		t.Fatalf("creates = %d, want 1 (create proceeds normally)", got)
+	}
+	if e.intake.State != StatePromoted {
+		t.Fatalf("intake state = %s, want promoted", e.intake.State)
+	}
+	body := e.createdBody()
+	if strings.Contains(body, "## Attachments") {
+		t.Errorf("no image fits; body must not have an Attachments section:\n%s", body)
+	}
+	if len(body) > maxIssueBodyBytes {
+		t.Errorf("created body length = %d exceeds the limit", len(body))
+	}
+	for _, id := range []int64{a.ID, b.ID} {
+		if row := e.attachmentByID(id); row.UploadState != store.AttachmentManualRequired {
+			t.Errorf("overflow row = %s, want manual_required", row.UploadState)
+		}
+	}
+	receipt := e.receiptText()
+	if !strings.Contains(receipt, "big-a.png") || !strings.Contains(receipt, "big-b.png") {
+		t.Errorf("receipt must list the overflow files: %s", receipt)
+	}
+}

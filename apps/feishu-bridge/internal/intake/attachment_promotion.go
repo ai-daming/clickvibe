@@ -179,10 +179,13 @@ func (s *Service) classifyAttachmentForUpload(a store.Attachment) uploadEntry {
 // confirmed NEW-issue promotion BEFORE the promotion claim: only rows
 // belonging to durably admitted messages through the confirmation are
 // selected (files downloaded ahead of admission or from later messages are
-// excluded), and the lazy repository-id GET runs exactly once per attempt
-// and only when a supported pending upload is planned, so a lookup failure
-// keeps the intake collecting with a bounded redacted notice.
-func (s *Service) planAttachmentUploads(ctx context.Context, in *store.Intake, through string) (*uploadPlan, error) {
+// excluded), a supported pending image that definitively cannot fit even on
+// an otherwise empty Attachments section (same body accounting as the
+// settle phase) is reclassified as manual overflow before any lookup, and
+// the lazy repository-id GET runs exactly once per attempt and only when a
+// potentially uploadable pending image remains, so a lookup failure keeps
+// the intake collecting with a bounded redacted notice.
+func (s *Service) planAttachmentUploads(ctx context.Context, in *store.Intake, through string, baseLen int) (*uploadPlan, error) {
 	msgs, err := s.be.Messages(ctx, in.ID)
 	if err != nil {
 		return nil, fmt.Errorf("read intake messages: %w", err)
@@ -202,6 +205,14 @@ func (s *Service) planAttachmentUploads(ctx context.Context, in *store.Intake, t
 			continue
 		}
 		e := s.classifyAttachmentForUpload(a)
+		if e.role == roleUpload &&
+			!attachmentLineFits(baseLen, nil, issueAttachment{Name: e.att.FileName, URL: canonicalAssetURLPlaceholder()}) {
+			// Overflow by construction: the image cannot fit even on an
+			// otherwise empty Attachments section, so no POST — and no
+			// repository-id lookup — can ever be needed for it. The settle
+			// phase flags it manual exactly like a mid-list overflow.
+			e.role = roleFlagManual
+		}
 		if e.role == roleUpload {
 			pending++
 		}
@@ -227,42 +238,70 @@ func attachmentPreflightNotice(err error) string {
 	return "附件上传准备暂时失败：" + ghDiagnostic(err.Error()) + "。请稍后再说一次「可以了」，我再帮你建单。"
 }
 
-// sanitizeReceiptName bounds and strips control characters from a file name
-// quoted in a Feishu receipt.
+// sanitizeReceiptName strips control characters from a file name quoted in
+// a Feishu receipt. The full downloaded name is preserved; overall message
+// bounding is owned by the receipt chunking and notice rendering.
 func sanitizeReceiptName(name string) string {
-	name = strings.Map(func(r rune) rune {
+	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
 		return r
 	}, name)
-	runes := []rune(name)
-	if len(runes) > 64 {
-		return string(runes[:64]) + "…"
-	}
-	return name
 }
 
-// promotionReceipt renders the persisted creation receipt: the actual Issue
-// URL plus, when attachments could not be included, their bounded manual
-// listing.
-func promotionReceipt(issueURL string, manual []string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "需求已建 Issue：%s", issueURL)
-	if len(manual) > 0 {
-		b.WriteString("\n以下附件未能自动附到 Issue，请手动添加：")
-		for i, name := range manual {
-			if i == 20 {
-				fmt.Fprintf(&b, "\n…等共 %d 个附件", len(manual))
-				break
-			}
-			if i > 0 {
-				b.WriteString("、")
-			}
-			b.WriteString(sanitizeReceiptName(name))
-		}
+// receiptChunkRunes bounds one Feishu receipt message in runes; a manual
+// listing longer than this splits into additional receipt messages instead
+// of dropping file names.
+const receiptChunkRunes = 2500
+
+// promotionReceipts renders the persisted creation receipt as one or more
+// bounded Feishu messages. Every chunk repeats the actual Issue URL, and
+// the manual listing names every downloaded file in full (only control
+// characters are sanitized): a list that fits one message renders exactly
+// the original single success reply, while a longer list continues in
+// additional receipt messages.
+func promotionReceipts(issueURL string, manual []string) []string {
+	head := "需求已建 Issue：" + issueURL
+	if len(manual) == 0 {
+		return []string{head}
 	}
-	return b.String()
+	const (
+		firstIntro = "\n以下附件未能自动附到 Issue，请手动添加："
+		contIntro  = "\n以下附件未能自动附到 Issue，请手动添加（续）："
+	)
+	// Per-message budget for the joined file names: the chunk prefix (issue
+	// URL plus intro) is reserved on top of it. A single name longer than
+	// the budget still gets its own chunk — no file is ever dropped.
+	budget := receiptChunkRunes - len([]rune(head)) - len([]rune(firstIntro))
+	var chunks []string
+	var b strings.Builder
+	used := 0
+	for i, name := range manual {
+		n := sanitizeReceiptName(name)
+		w := len([]rune(n))
+		if b.Len() == 0 {
+			intro := contIntro
+			if i == 0 {
+				intro = firstIntro
+			}
+			b.WriteString(head)
+			b.WriteString(intro)
+			used = 0
+		} else if used+1+w > budget { // +1: the 、 separator
+			chunks = append(chunks, b.String())
+			b.Reset()
+			b.WriteString(head)
+			b.WriteString(contIntro)
+			used = 0
+		} else {
+			b.WriteString("、")
+			used++
+		}
+		b.WriteString(n)
+		used += w
+	}
+	return append(chunks, b.String())
 }
 
 // settleAttachmentUploads performs every planned upload for one confirmed
@@ -283,11 +322,17 @@ func promotionReceipt(issueURL string, manual []string) string {
 //     or listed for manual inclusion (already uploaded) without changing
 //     their upload state beyond that.
 //
-// manual lists the file names to surface in the success receipt. No upload
-// is ever replayed: an aborted settle leaves the intake in
-// promotion_unknown until an operator reopens it.
+// Cancellation is re-checked before dispatching each POST; a known outcome
+// (validated asset URL or definitive refusal) is settled on a short
+// detached local context so a canceled request can neither discard a valid
+// asset URL nor turn the refusal into upload_unknown. manual lists the file
+// names to surface in the success receipt. No upload is ever replayed: an
+// aborted settle leaves the intake in promotion_unknown until an operator
+// reopens it.
 func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake, plan *uploadPlan, through string, baseLen int) (rendered []issueAttachment, manual []string, ok bool) {
 	cfgDir := s.ghConfigDirFor(*in)
+	settleCtx, cancelSettle := settleContext(ctx)
+	defer cancelSettle()
 	abort := func(cause error) bool {
 		s.abortPromotionPreCreate(ctx, *in, through, cause)
 		return false
@@ -322,6 +367,12 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 				manual = append(manual, e.att.FileName)
 				continue
 			}
+			// Never dispatch the write on a canceled context: nothing has
+			// run for this entry, so this aborts pre-create instead of
+			// guessing unknown.
+			if err := ctx.Err(); err != nil {
+				return nil, nil, abort(err)
+			}
 			if err := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
 				store.AttachmentPending, store.AttachmentUploading, ""); err != nil {
 				return nil, nil, abort(fmt.Errorf("mark attachment %d uploading: %w", e.att.ID, err))
@@ -329,8 +380,10 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 			url, uerr := s.opts.GitHub.UploadAttachment(ctx, cfgDir, plan.repoID,
 				e.att.FileName, e.contentType, e.localPath)
 			if uerr != nil && errors.Is(uerr, ErrAttachmentRejected) {
-				// Definitive refusal only: settle manual and continue.
-				if terr := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+				// Definitive refusal only: settle manual on the detached
+				// local context and continue — cancellation must not turn a
+				// definitive refusal into upload_unknown.
+				if terr := s.be.TransitionAttachmentUpload(settleCtx, in.ID, e.att.ID,
 					store.AttachmentUploading, store.AttachmentManualRequired, ""); terr != nil {
 					return nil, nil, abort(fmt.Errorf("record upload refusal for attachment %d: %w", e.att.ID, terr))
 				}
@@ -338,15 +391,17 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 				continue
 			}
 			if uerr != nil {
-				// Ambiguous outcome (timeout, 5xx, cancellation, transport):
-				// the POST may have happened. Never replay; stop create.
+				// Ambiguous outcome (timeout, 5xx, transport): the POST may
+				// have happened. Never replay; stop create.
 				return nil, nil, abort(fmt.Errorf("attachment upload for %s: %w", sanitizeReceiptName(e.att.FileName), uerr))
 			}
 			if verr := validateAttachmentURL(url); verr != nil {
 				return nil, nil, abort(fmt.Errorf("attachment upload for %s returned an untrusted url: %w",
 					sanitizeReceiptName(e.att.FileName), verr))
 			}
-			if serr := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+			// Known success: persist the trusted asset URL on the detached
+			// local context so cancellation cannot discard it.
+			if serr := s.be.TransitionAttachmentUpload(settleCtx, in.ID, e.att.ID,
 				store.AttachmentUploading, store.AttachmentUploaded, url); serr != nil {
 				return nil, nil, abort(fmt.Errorf("persist uploaded attachment %d: %w", e.att.ID, serr))
 			}
@@ -356,12 +411,15 @@ func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake,
 	return rendered, manual, true
 }
 
-// recordPromotionUnknown transitions promoting→promotion_unknown, refetches
-// the intake for the exact UpdatedAt, and enqueues the once-per-transition
-// admin notice for the given (already phase-tagged) cause. All bookkeeping
-// runs on a short detached settle context so a canceled request never loses
-// it; there is no remote I/O here. A failed transition is logged and never
-// treated as a successful state change.
+// recordPromotionUnknown transitions promoting→promotion_unknown and
+// enqueues the once-per-transition admin notice for the given (already
+// phase-tagged) cause ONLY when the resulting state is verifiably
+// promotion_unknown: a failed local transition (or a row a live attempt
+// still owns) never emits repair instructions, and there is no fallback to
+// the pre-transition snapshot. All bookkeeping runs on a short detached
+// settle context so a canceled request never loses it; there is no remote
+// I/O here. A failed transition is logged and never treated as a successful
+// state change.
 func (s *Service) recordPromotionUnknown(ctx context.Context, in store.Intake, cause error) {
 	settleCtx, cancel := settleContext(ctx)
 	defer cancel()
@@ -371,8 +429,15 @@ func (s *Service) recordPromotionUnknown(ctx context.Context, in store.Intake, c
 			"intake", in.ID, "error", err)
 	}
 	fresh, err := s.be.IntakeByID(settleCtx, in.ID)
-	if err != nil || fresh == nil {
-		fresh = &in
+	if err != nil {
+		slog.Warn("could not refetch intake after the promotion unknown transition",
+			"intake", in.ID, "error", err)
+		return
+	}
+	if fresh == nil || fresh.State != StatePromotionUnknwn {
+		// Still promoting (or moved by another actor): a live attempt or
+		// operator action owns the row; never offer --reopen for it.
+		return
 	}
 	route, _ := s.routeFor(fresh.Bot, fresh.ChatID)
 	if err := EnqueuePromotionUnknown(settleCtx, s.be, route, *fresh, cause); err != nil {

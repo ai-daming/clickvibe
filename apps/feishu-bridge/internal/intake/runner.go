@@ -481,9 +481,10 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		return
 	}
 	// Preflight BEFORE the claim: the only GitHub call here is the lazy
-	// repository-id GET, and its failure keeps the intake collecting with a
+	// repository-id GET, run only when a potentially uploadable pending
+	// image remains, and its failure keeps the intake collecting with a
 	// bounded redacted notice inviting a fresh confirmation.
-	plan, err := s.planAttachmentUploads(ctx, in, through)
+	plan, err := s.planAttachmentUploads(ctx, in, through, len(base))
 	if err != nil {
 		s.noticeAndAdvance(ctx, in, attachmentPreflightNotice(err), through)
 		return
@@ -521,7 +522,7 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, promotionReceipt(ref.URL, manual)) {
+	if !s.completePromotion(ctx, in, ref, through, promotionReceipts(ref.URL, manual)) {
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.
@@ -543,18 +544,23 @@ func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, re
 		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)) {
+	if !s.completePromotion(ctx, in, ref, through, []string{fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)}) {
 		return
 	}
 	s.recordAssistantAndAdvance(ctx, in, "沿用已有 Issue：#"+fmt.Sprint(ref.Number), through)
 }
 
-// completePromotion atomically commits the binding plus exactly ONE receipt
-// outbox row and ONE durable scan outbox row. Both items carry the intake
-// root as RootMessageID and the actual thread metadata; the scan payload
-// carries the canonical repo. On ambiguous completion it records
-// promotion_unknown once and never replays.
-func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, through, receiptText string) bool {
+// completePromotion atomically commits the binding plus the durable outbox
+// rows: exactly ONE primary receipt reply, any additional bounded receipt
+// replies for a long manual-attachment list (each with a stable key), and
+// ONE durable scan row. Every receipt row carries the intake root as
+// RootMessageID and the actual thread metadata; the scan payload carries
+// the canonical repo. On ambiguous completion it records promotion_unknown
+// once and never replays.
+func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, through string, receiptTexts []string) bool {
+	if len(receiptTexts) == 0 {
+		receiptTexts = []string{""}
+	}
 	key := issueKey(in.Repo, ref.Number)
 	binding := store.Binding{
 		IssueKey:        key,
@@ -565,6 +571,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		RequesterOpenID: in.RequesterOpenID,
 	}
 	thread := threadMeta(in)
+	card := &store.IntakeCard{Anchor: intakeCardKey(in.ID, through), Finished: true}
 	receipt := store.Outbox{
 		Key:           "notify:" + key + ":promoted",
 		Bot:           in.Bot,
@@ -573,8 +580,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		ThreadID:      thread,
 		IssueKey:      key,
 		Payload: mustMarshal(store.OutboundPayload{
-			Text: receiptText, ReplyTo: in.RootMessageID,
-			IntakeCard: &store.IntakeCard{Anchor: intakeCardKey(in.ID, through), Finished: true},
+			Text: receiptTexts[0], ReplyTo: in.RootMessageID, IntakeCard: card,
 		}),
 	}
 	scan := store.Outbox{
@@ -586,7 +592,23 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		IssueKey:      key,
 		Payload:       mustMarshal(store.OutboundPayload{ScanRepo: strings.ToLower(in.Repo)}),
 	}
-	if err := s.be.CompletePromotion(ctx, in.ID, binding, receipt, scan); err != nil {
+	// A long manual list continues in additional bounded receipt replies,
+	// each with its own stable key, all committed in this one transaction.
+	items := []store.Outbox{receipt, scan}
+	for i, text := range receiptTexts[1:] {
+		items = append(items, store.Outbox{
+			Key:           fmt.Sprintf("notify:%s:promoted:%d", key, i+2),
+			Bot:           in.Bot,
+			ChatID:        in.ChatID,
+			RootMessageID: in.RootMessageID,
+			ThreadID:      thread,
+			IssueKey:      key,
+			Payload: mustMarshal(store.OutboundPayload{
+				Text: text, ReplyTo: in.RootMessageID, IntakeCard: card,
+			}),
+		})
+	}
+	if err := s.be.CompletePromotion(ctx, in.ID, binding, items...); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			// Maybe the same binding was already committed for this thread
 			// by a replay; if so treat it as success, otherwise unknown.
