@@ -216,7 +216,12 @@ func (g *GH) runCapture(ctx context.Context, env []string, stdin []byte, args ..
 	runErr := cmd.Run()
 	stdout, stderr = stdoutBuf.String(), stderrBuf.String()
 	if stdoutBuf.limitExceeded || stderrBuf.limitExceeded {
-		detail := ghTruncatedDiagnostic(stderr)
+		detail := ""
+		if stderrBuf.limitExceeded {
+			detail = ghTruncatedDiagnostic(stderr)
+		} else {
+			detail = ghDiagnostic(stderr)
+		}
 		if detail == "" {
 			detail = "no complete diagnostic on stderr"
 		}
@@ -282,8 +287,9 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 		// ghTruncatedDiagnostic) before it can reach any rendered error.
 		if room := l.limit - int64(len(l.b)); room > 0 {
 			l.b = append(l.b, p[:room]...)
+			return int(room), io.ErrShortWrite
 		}
-		return len(p), io.ErrShortWrite
+		return 0, io.ErrShortWrite
 	}
 	l.b = append(l.b, p...)
 	return len(p), nil

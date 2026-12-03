@@ -860,6 +860,32 @@ exit 1
 	}
 }
 
+func TestGHUploadAttachmentStdoutLimitKeepsStderr(t *testing.T) {
+	dir := writeFakeGH(t, `#!/bin/sh
+`+attachmentFakeProbe+`
+req_upload
+printf 'upstream disconnected token=ghp_synthetic_secret_value' >&2
+printf '%0513d' 0
+`)
+	log := filepath.Join(dir, "args.log")
+	t.Setenv("GHIT_LOG", log)
+	src := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &GH{Bin: filepath.Join(dir, "gh"), MaxOutput: 512}
+	_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+	if err == nil || errors.Is(err, ErrAttachmentRejected) ||
+		!strings.Contains(err.Error(), "output exceeded") ||
+		!strings.Contains(err.Error(), "upstream disconnected") ||
+		strings.Contains(err.Error(), "ghp_synthetic_secret_value") {
+		t.Fatalf("want output limit and redacted stderr: %v", err)
+	}
+	if logged, err := os.ReadFile(log); err != nil || strings.Count(string(logged), "CALL ") != 1 {
+		t.Fatalf("want one upload invocation: %s (%v)", logged, err)
+	}
+}
+
 func TestGHUploadAttachmentOneAttemptOnFailure(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+attResp+`
