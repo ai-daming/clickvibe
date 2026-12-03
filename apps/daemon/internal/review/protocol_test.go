@@ -1,15 +1,77 @@
 package review
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestParseFindingFormats(t *testing.T) {
+	const rejected = `{"passed":false,"baseline":"84ea5e1ea03b39b29ae0deb362149a92799ef5b1","summary":"REQUEST CHANGES","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED",`
+	// The Review Agent reported this blocking warning under both findings fields.
+	const productionFindings = `"findings":[{
+		"id":"F1","severity":"WARNING","blocking":true,"confidence":10,
+		"location":"web/src/components/ui/badge.tsx:1",
+		"contractAnchor":"Issue #34 验收标准 1：web/src/components/ui 下 shadcn 组件下线。",
+		"fact":"仍保留 8 个未使用的兼容组件","inference":"遗留组件没有下线",
+		"impact":"阻塞本 PR 的验收","minimalClosure":"删除遗留组件并验证",
+		"nonGoal":"无需重写 antd 页面","classification":"new-diff；first-review"
+	}],"structuredFindings":[{"severity":"WARNING","summary":"F1：旧组件尚未下线"}]`
+	for _, tc := range []struct {
+		name   string
+		fields string
+		want   []string
+	}{
+		{"strings", `"findings":["  原样保留  ","F2"]`, []string{"  原样保留  ", "F2"}},
+		{"structured production verdict", productionFindings,
+			[]string{"F1 · WARNING · web/src/components/ui/badge.tsx:1 · 阻塞本 PR 的验收 · 仍保留 8 个未使用的兼容组件"}},
+		{"mixed", `"findings":["F1",{"id":"F2","summary":"优先使用摘要","impact":"补充影响"},{ "confidence": 10 }]`,
+			[]string{"F1", "优先使用摘要", `{"confidence":10}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Parse(rejected + tc.fields + "}")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *got.Passed || !slices.Equal(got.Findings, tc.want) {
+				t.Fatalf("unexpected verdict: %+v, want findings %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStructuredFindingsRetainApprovalGate(t *testing.T) {
+	const approval = `{"passed":true,"baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"COMPLETE","findings":`
+	for _, tc := range []struct{ finding, message string }{
+		{`{"severity":"cRiTiCaL","summary":"Cannot proceed"}`, "critical finding"},
+		{`{"severity":"WARNING","blocking":true,"summary":"Unmet acceptance criterion"}`, "blocking finding"},
+	} {
+		if _, err := Parse(approval + "[" + tc.finding + "]}"); err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("expected gate to reject %s: %v", tc.finding, err)
+		}
+	}
+	if got, err := Parse(approval + `[{"severity":"WARNING","blocking":false,"summary":"Follow-up"}]}`); err != nil || !*got.Passed {
+		t.Fatalf("non-blocking finding prevented approval: %+v, %v", got, err)
+	}
+}
+
+func TestParseRejectsInvalidFindingTypes(t *testing.T) {
+	const rejected = `{"passed":false,"baseline":"head","summary":"Changes required","findings":`
+	for _, findings := range []string{`{"summary":"no array"}`, `"no array"`, `null`, `[10]`, `[true]`, `[null]`, `[[]]`,
+		`[{"blocking":"true"}]`, `[{"summary":}]`} {
+		if _, err := Parse(rejected + findings + "}"); err == nil || !strings.Contains(err.Error(), "invalid review verdict") {
+			t.Errorf("expected invalid review verdict for findings %s: %v", findings, err)
+		}
+	}
+}
 
 func TestDoesNotAcceptContradictoryOrMultipleVerdicts(t *testing.T) {
 	const pass = `{"passed":true,"baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}`
 	for _, raw := range []string{
 		`{"passed":true,"baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"CRITICAL","summary":"Test failed"}]}`,
 		pass + " " + pass,
+		"```json\n" + pass,
+		`{"passed":false,"summary":`,
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("accepted invalid review verdict %s", raw)

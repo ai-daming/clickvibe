@@ -1,6 +1,7 @@
 package review
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,68 @@ type Verdict struct {
 	} `json:"structuredFindings"`
 }
 
+type reviewFinding struct {
+	Summary  string `json:"summary"`
+	ID       string `json:"id"`
+	Severity string `json:"severity"`
+	Blocking bool   `json:"blocking"`
+	Location string `json:"location"`
+	Impact   string `json:"impact"`
+	Fact     string `json:"fact"`
+}
+
+type findingList []reviewFinding
+
+func (findings *findingList) UnmarshalJSON(raw []byte) error {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+		return errors.New("findings must be an array")
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return err
+	}
+	decoded := make(findingList, len(entries))
+	for i, entry := range entries {
+		if err := decoded[i].unmarshalEntry(entry); err != nil {
+			return fmt.Errorf("findings[%d]: %w", i, err)
+		}
+	}
+	*findings = decoded
+	return nil
+}
+
+func (f *reviewFinding) unmarshalEntry(raw json.RawMessage) error {
+	switch raw[0] {
+	case '"':
+		return json.Unmarshal(raw, &f.Summary)
+	case '{':
+		if err := json.Unmarshal(raw, f); err != nil {
+			return err
+		}
+	default:
+		return errors.New("expected a string or an object")
+	}
+	if strings.TrimSpace(f.Summary) != "" {
+		return nil
+	}
+	var parts []string
+	for _, value := range []string{f.ID, f.Severity, f.Location, f.Impact, f.Fact} {
+		if text := strings.TrimSpace(value); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	if len(parts) != 0 {
+		f.Summary = strings.Join(parts, " · ")
+		return nil
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return err
+	}
+	f.Summary = compact.String()
+	return nil
+}
+
 func Parse(raw string) (*Verdict, error) {
 	raw = strings.TrimSpace(raw)
 	if body, ok := strings.CutPrefix(raw, "```json\n"); ok {
@@ -33,10 +96,16 @@ func Parse(raw string) (*Verdict, error) {
 			return nil, errors.New("review verdict has an unclosed code block")
 		}
 	}
-	var verdict Verdict
-	if err := json.Unmarshal([]byte(raw), &verdict); err != nil {
+	// Keep the caller-facing Findings as text while checking the structured
+	// metadata from reviewers that put objects directly in that field.
+	var reply struct {
+		Verdict
+		Findings findingList `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(raw), &reply); err != nil {
 		return nil, fmt.Errorf("invalid review verdict: %w", err)
 	}
+	verdict := &reply.Verdict
 	if verdict.Passed == nil || strings.TrimSpace(verdict.Summary) == "" || verdict.Baseline == "" {
 		return nil, errors.New("review verdict requires a decision, summary, and reviewed HEAD")
 	}
@@ -52,8 +121,22 @@ func Parse(raw string) (*Verdict, error) {
 				return nil, errors.New("reviewer approved despite a critical finding")
 			}
 		}
+		for _, finding := range reply.Findings {
+			if strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL") {
+				return nil, errors.New("reviewer approved despite a critical finding")
+			}
+			if finding.Blocking {
+				return nil, errors.New("reviewer approved despite a blocking finding")
+			}
+		}
 	}
-	return &verdict, nil
+	if reply.Findings != nil {
+		verdict.Findings = make([]string, len(reply.Findings))
+		for i, finding := range reply.Findings {
+			verdict.Findings[i] = finding.Summary
+		}
+	}
+	return verdict, nil
 }
 
 var skillReference = regexp.MustCompile(`references/[a-zA-Z0-9_-]+\.md`)

@@ -70,7 +70,8 @@ Use the daemon run records for execution evidence. When a criterion describes a 
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
 Return one JSON object, with no Markdown fences:
-{"passed":false,"baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":[],"structuredFindings":[{"severity":"CRITICAL","summary":"..."}]}
+{"passed":false,"baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":["Brief description of the issue"],"structuredFindings":[{"severity":"CRITICAL","summary":"..."}]}
+Use findings for brief string summaries and structuredFindings for objects with severity and summary.
 A passing verdict cannot contain blocking findings, an incomplete scope audit, or a tripped breaker.
 
 %s
