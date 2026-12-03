@@ -238,18 +238,32 @@ func mergeSummaryBudget(link string) int {
 }
 
 // mergeReviewSummary renders detail.ReviewReport as a human-readable merge
-// summary bounded to budget runes. Structured Review JSON shows decisionBrief
-// (then summary) with real newlines; historical plain text, malformed JSON,
-// unexpected JSON (including null), and valid objects without a recognized
-// review shape render the trimmed original; review-shaped reports with empty
-// content render a readable placeholder.
+// summary bounded to budget runes. A complete Markdown JSON envelope (the
+// ```json code block form accepted by the daemon review protocol) is
+// unwrapped before parsing. Structured Review JSON shows decisionBrief (then
+// summary) with real newlines; historical plain text, malformed JSON,
+// partial or unexpected JSON (including null), and valid objects without a
+// recognized review shape render the trimmed original; review-shaped reports
+// with empty content render a readable placeholder.
 func mergeReviewSummary(report string, budget int) string {
 	trimmed := strings.TrimSpace(report)
 	if trimmed == "" {
 		return truncateRunes(emptyReviewSummary, budget)
 	}
+	// Recognize the complete Markdown JSON envelope accepted by the daemon
+	// review protocol (apps/daemon/internal/review/protocol.go Parse): an
+	// exact ```json\n opener plus \n``` closer after trimming. An opener
+	// without the closer is a partial envelope: keep the original text.
+	candidate := trimmed
+	if body, opened := strings.CutPrefix(trimmed, "```json\n"); opened {
+		inner, closed := strings.CutSuffix(body, "\n```")
+		if !closed {
+			return truncateRunes(trimmed, budget)
+		}
+		candidate = inner
+	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil || fields == nil {
+	if err := json.Unmarshal([]byte(candidate), &fields); err != nil || fields == nil {
 		// Historical plain text, malformed/truncated JSON, or unexpected JSON
 		// such as null: keep the original text, bounded.
 		return truncateRunes(trimmed, budget)
