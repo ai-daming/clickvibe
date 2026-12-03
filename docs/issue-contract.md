@@ -18,6 +18,7 @@
 3. **可验证验收标准（Acceptance Criteria）**
    - 使用 GitHub Markdown Checkbox（`- [ ]`）。
    - 每条 AC 必须**客观可验证**（可通过测试、命令输出、状态机行为或明确产物核对），避免“代码更优雅”“性能更好”等不可检验描述。
+   - **失败路径必填**：凡涉及外部调用（GitHub/CLI/HTTP/通知渠道）或状态暂停/人工介入流程，必须至少包含 1 条 **Failure Path** AC，明确失败时的错误可诊断性与用户可见提示。
 4. **直接依赖（Dependencies）**
    - 无前置阻塞依赖时显式写 `None`。
    - 有前置依赖时使用 Daemon 可解析的 `Depends-on: #N`（跨仓写 `Depends-on: owner/repo#N`）和/或 GitHub 原生 Sub-Issues 关系，直接对接 `clickvibe-daemon` 的 `waiting_deps` 依赖门控。
@@ -34,7 +35,8 @@
   - 跨模块/跨包改动（如同时触及 `store`、`runner`、`merge`、`api`）；
   - SQLite Schema / 迁移逻辑变更；
   - HTTP Control API / SSE / `cv-worker` CLI / 配置文件契约变更；
-  - 任务或 Actor 状态机流转、并发锁、崩溃恢复（`reconcile`）或执行护栏变更。
+  - 任务或 Actor 状态机流转、并发锁、崩溃恢复（`reconcile`）或执行护栏变更；
+  - 外部调用（GitHub/CLI/HTTP/通知渠道）、重试/超时策略、错误包装或人工介入通知文案变更。
 
 ### 区块内容要求（只写约束与锚点，不写死微观实现）
 
@@ -42,8 +44,9 @@
 | :--- | :--- |
 | **Design / Module Anchors**：关联的已拍板设计文档与章节（如 `docs/design/daemon.md` §6.3），以及必须复用的已有模块、表或字段 | 具体局部变量名、函数内部怎么拆、逐行代码修改步骤 |
 | **Architecture Invariants**：绝不能破坏的工程红线（如“Worker 保持不可变 `base_sha`，不提供 `cv-worker sync`”“外部基线漂移不消耗 `max_review_rounds`”“外部副作用不明必须进 `reconcile`”） | 可通过 `rg` / 读代码直接查到的冗长现状复述 |
+| **External I/O & Failure Contract**：外部调用所属生命周期阶段（调度准入 vs 执行热路径，禁止跨阶段耦合）、只读可短退避重试 / 写副作用严禁自动重试红线、以及失败时的可观测性与 Failure UX（保留脱敏截断后的根因，仅展示当前阶段合法操作指令） | 具体重试循环写法或逐字日志模板 |
 | **Contract & Compatibility Impact**：Schema 迁移兼容策略、API/CLI/配置字段增删及向后兼容要求 | 内部辅助结构体的字段排布 |
-| **Verification**：必跑验证命令（如 `go test ./...`）及必须覆盖的关键边界测试场景 | 冗长的手工操作流水账 |
+| **Verification**：必跑验证命令（如 `go test ./...`）及必须覆盖的关键边界测试场景（含失败路径断言） | 冗长的手工操作流水账 |
 
 ---
 
@@ -101,10 +104,11 @@
 - <明确不在本次范围内的事项>
 
 ## Architecture & Technical Constraints
-<!-- 若不涉及跨模块/Schema/协议/状态机/核心不变量，直接写：Architecture impact: none -->
+<!-- 若不涉及跨模块/Schema/协议/状态机/外部调用/核心不变量，直接写：Architecture impact: none -->
 - **Architecture impact**: <yes | none>
 - **Design / Module Anchors**: <关联设计文档章节、涉及包路径、必须复用的既有字段/组件>
 - **Invariants**: <不可违背的工程红线与状态机不变量>
+- **External I/O & Failure Contract**: <外部调用所属阶段边界、读写重试红线、失败时脱敏根因与合法恢复指令；不涉及外部调用则写 None>
 - **Contract & Compatibility**: <Schema / API / CLI / 配置变更及迁移兼容要求；无则写 None>
 
 ## Acceptance Criteria

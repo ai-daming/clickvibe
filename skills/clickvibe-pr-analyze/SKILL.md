@@ -57,7 +57,7 @@ Perform all 5 passes:
 2. Correctness, safety, state, and concurrency invariants
 3. Implementation completeness, Contract alignment, and architecture fit
 4. Compatibility, migration, tests, operations, and scope drift
-5. Adversarial second pass for boundary conditions and failure paths
+5. Adversarial second pass for boundary conditions and failure paths (when external CLI/API calls, error wrapping, retries, or user notifications change, explicitly verify: no swallowed `stderr`/root cause, no scheduling-only lookups coupled into execution hot paths, no unsafe retries on remote writes, phase-appropriate recovery instructions, and failure-path test coverage)
 
 Apply the **Occam gate** to any proposed new abstraction/layer: name the acceptance criterion it closes, its real consumer, and why existing mechanisms cannot express it.
 

@@ -37,6 +37,11 @@ worktree before closing the worker. For dependent work, integrate the prerequisi
 close its worker, and spawn a new worker from the resulting Lead HEAD.
 
 Review the complete candidate against base SHA %s and run the relevant local checks.
+For any change touching external I/O, CLI/API error handling, retries, or user-facing
+notifications: keep scheduling-only remote lookups out of execution hot paths, preserve
+redacted/truncated error details instead of bare exit codes, retry only idempotent reads
+(never remote writes), ensure failure prompts show only valid actions for the current
+phase, and cover at least one failure path in tests.
 The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
 End the task only after integrating the selected work, checking the candidate, and
 confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
@@ -81,6 +86,9 @@ You are in an independent writable temporary worktree at the exact HEAD. Run the
 repository's build, typecheck, and tests directly. Temporary outputs are allowed.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
+When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
+explicitly check for swallowed error details, unnecessary cross-phase remote reads, unsafe
+retries on write operations, misleading recovery instructions, and missing failure-path tests.
 Use the daemon run records for execution evidence. When a criterion describes a result of
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
