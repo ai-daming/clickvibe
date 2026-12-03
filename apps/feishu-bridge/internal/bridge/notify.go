@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -190,12 +191,11 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = "任务想跟你确认几个问题：\n" + strings.TrimSpace(attention.PromptText)
 		link = issueURL(detail.Task)
 	case kindReadyToMerge:
-		body = "✅ 任务已完成，等待合并审批。\n改动摘要：\n" + strings.TrimSpace(detail.ReviewReport) +
-			"\n回复「批准」即可合并；直接回复修改意见会打回返工。"
 		link = detail.PRURL
 		if link == "" {
 			link = issueURL(detail.Task)
 		}
+		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
@@ -208,6 +208,79 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+// Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered
+// summary so the complete approval/rework prompt, its explicit /approve
+// alternative and the chosen link always fit inside one Feishu message
+// (maxFeishuText, see composeOutbound).
+const (
+	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要：\n"
+	mergeReadyPrompt = "\n回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
+	// emptyReviewSummary replaces blank or content-less review reports so an
+	// approval message never ships an empty summary section.
+	emptyReviewSummary = "（审查报告为空）"
+)
+
+// mergeSummaryBudget sizes the summary between the fixed header and prompt so
+// the complete approval/rework prompt, its explicit /approve alternative and
+// the actually chosen link (composeOutbound appends it as "\n"+link, with room
+// for truncateRunes' ellipsis) always fit inside one Feishu message.
+func mergeSummaryBudget(link string) int {
+	used := utf8.RuneCountInString(mergeReadyHeader) + utf8.RuneCountInString(mergeReadyPrompt) + 1 // ellipsis
+	if link != "" {
+		used += utf8.RuneCountInString("\n" + link)
+	}
+	if budget := maxFeishuText - used; budget > 0 {
+		return budget
+	}
+	return 0
+}
+
+// mergeReviewSummary renders detail.ReviewReport as a human-readable merge
+// summary bounded to budget runes. Structured Review JSON shows decisionBrief
+// (then summary) with real newlines; historical plain text, malformed JSON,
+// unexpected JSON (including null), and valid objects without a recognized
+// review shape render the trimmed original; review-shaped reports with empty
+// content render a readable placeholder.
+func mergeReviewSummary(report string, budget int) string {
+	trimmed := strings.TrimSpace(report)
+	if trimmed == "" {
+		return truncateRunes(emptyReviewSummary, budget)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil || fields == nil {
+		// Historical plain text, malformed/truncated JSON, or unexpected JSON
+		// such as null: keep the original text, bounded.
+		return truncateRunes(trimmed, budget)
+	}
+	// Decode each content field independently so a malformed field cannot
+	// hide a valid sibling. Literal escaped newlines (double-escaped JSON
+	// from model output) become real newlines, and trimming happens after
+	// normalization so whitespace-only text still falls through.
+	contentDecoded := false // a content field decoded as a string, even blank
+	for _, key := range []string{"decisionBrief", "summary"} {
+		field, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(field, &text); err != nil {
+			continue // unexpected field type: unusable without a valid sibling
+		}
+		contentDecoded = true
+		if text = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n")); text != "" {
+			return truncateRunes(text, budget)
+		}
+	}
+	if contentDecoded || len(fields) == 0 {
+		// Recognized review shape with empty content (e.g. blank
+		// decisionBrief/summary) or an empty object: placeholder rather than
+		// exposing the raw metadata/evidence envelope.
+		return truncateRunes(emptyReviewSummary, budget)
+	}
+	// Valid JSON object without readable fields or review shape: original text.
+	return truncateRunes(trimmed, budget)
 }
 
 // notification wraps an outbound payload into the routing outbox item for a
