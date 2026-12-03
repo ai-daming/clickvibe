@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS intakes (
 	state TEXT NOT NULL,
 	issue_key TEXT NOT NULL DEFAULT '',
 	duplicate_issue_key TEXT NOT NULL DEFAULT '',
+	promotion_phase TEXT NOT NULL DEFAULT '',
+	manual_attachment_names TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -137,6 +139,11 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // The attachment upload columns back the explicit upload state model: every
 // pre-existing attachment row was recorded before any upload attempt, so it
 // deterministically lands in upload_state='pending' with an empty asset_url.
+//
+// The promotion journal columns (promotion_phase, manual_attachment_names)
+// back the pre-create / issue-create dispatch markers. Existing rows migrate
+// with an empty phase and empty snapshot: an empty phase means the promotion
+// journal is unavailable for that (older) attempt and is never invented.
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		if _, err := tx.Exec(baseSchema); err != nil {
@@ -156,6 +163,18 @@ func (s *Store) migrate() error {
 		}
 		if _, err := tx.Exec(
 			"ALTER TABLE attachments ADD COLUMN asset_url TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE intakes ADD COLUMN promotion_phase TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE intakes ADD COLUMN manual_attachment_names TEXT NOT NULL DEFAULT ''"); err != nil {
 			if !strings.Contains(err.Error(), "duplicate column name") {
 				return err
 			}
