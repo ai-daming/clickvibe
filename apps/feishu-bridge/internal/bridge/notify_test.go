@@ -23,6 +23,12 @@ import (
 const (
 	prLink    = "https://github.com/1b-coach/mr-1b/pull/12"
 	issueLink = "https://github.com/1b-coach/mr-1b/issues/7"
+
+	// approveVerdictPrefix and approveVerdictSuffix frame each key-semantics
+	// case with the Reviewer repro's acceptance-valid APPROVE metadata; only
+	// the brief/summary middle varies.
+	approveVerdictPrefix = `{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",`
+	approveVerdictSuffix = `,"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`
 )
 
 // renderReadyToMerge renders one ready_to_merge payload for a review report.
@@ -52,6 +58,9 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 	if !ok || strings.TrimSpace(header) == "" {
 		t.Fatalf("control must be header + summary + prompt + link suffix: %q", control.Text)
 	}
+
+	bareVerdict := func(middle string) string { return approveVerdictPrefix + middle + approveVerdictSuffix }
+	fencedVerdict := func(middle string) string { return "```json\n" + bareVerdict(middle) + "\n```" }
 
 	for _, tc := range []struct {
 		name        string
@@ -122,6 +131,110 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 			name:     "malformed fenced verdict keeps original text",
 			report:   " \n```json\n" + `{"decision" "APPROVE", summary 修复说明}` + "\n```\n\t",
 			original: true,
+		},
+		{
+			name: "bare brief after summary keeps brief priority",
+			report: bareVerdict(`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。"`),
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", `\n`, "decisionBrief", `"summary"`, "breakerState", "完整技术证据附录"},
+		},
+		{
+			name: "fenced brief after summary keeps brief priority",
+			report: fencedVerdict(`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。"`),
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", "```", "json", `\n`, "decisionBrief", `"summary"`, "breakerState", "完整技术证据附录"},
+		},
+		{
+			name: "bare folded brief alias after exact key wins",
+			report: bareVerdict(`"decisionBrief":"首个简报。","DecisionBrief":"末次简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次简报胜出。",
+			hidden:   []string{"{", "}", "首个简报", "DecisionBrief", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced folded brief alias after exact key wins",
+			report: fencedVerdict(`"decisionBrief":"首个简报。","DecisionBrief":"末次简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次简报胜出。",
+			hidden:   []string{"{", "}", "```", "json", "首个简报", "DecisionBrief", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "bare exact brief after folded alias wins",
+			report: bareVerdict(`"DecisionBrief":"别名简报。","decisionBrief":"末次精确简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次精确简报胜出。",
+			hidden:   []string{"{", "}", "别名简报", "DecisionBrief", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name:     "bare folded summary key backs blank brief",
+			report:   bareVerdict(`"decisionBrief":"   ","Summary":"折叠摘要键兜底成功。"`),
+			wantText: "折叠摘要键兜底成功。",
+			hidden:   []string{"{", "}", "decisionBrief", `"Summary"`, "breakerState"},
+		},
+		{
+			name:     "fenced folded summary key backs blank brief",
+			report:   fencedVerdict(`"decisionBrief":"   ","Summary":"折叠摘要键兜底成功。"`),
+			wantText: "折叠摘要键兜底成功。",
+			hidden:   []string{"{", "}", "```", "json", "decisionBrief", `"Summary"`, "breakerState"},
+		},
+		{
+			name:     "bare unicode folded summary key backs blank brief",
+			report:   bareVerdict(`"decisionBrief":" ","ſummary":"长s折叠摘要兜底成功。"`),
+			wantText: "长s折叠摘要兜底成功。",
+			hidden:   []string{"{", "}", "ſummary", "decisionBrief", "breakerState"},
+		},
+		{
+			name:     "bare folded summary alias after exact key wins",
+			report:   bareVerdict(`"decisionBrief":" ","summary":"首次摘要。","Summary":"末次折叠摘要胜出。"`),
+			wantText: "末次折叠摘要胜出。",
+			hidden:   []string{"{", "}", "首次摘要", "Summary", "decisionBrief"},
+		},
+		{
+			name:     "bare exact summary after folded alias wins",
+			report:   bareVerdict(`"decisionBrief":" ","Summary":"折叠摘要在前。","summary":"末次精确摘要胜出。"`),
+			wantText: "末次精确摘要胜出。",
+			hidden:   []string{"{", "}", "折叠摘要在前", "Summary", "decisionBrief"},
+		},
+		{
+			name: "bare duplicate brief keys keep last value",
+			report: bareVerdict(`"decisionBrief":"首个简报。","decisionBrief":"末次简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次简报胜出。",
+			hidden:   []string{"{", "}", "首个简报", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name:     "bare duplicate summary keys keep last value",
+			report:   bareVerdict(`"decisionBrief":" ","summary":"首次摘要。","summary":"末次摘要胜出。"`),
+			wantText: "末次摘要胜出。",
+			hidden:   []string{"{", "}", "decisionBrief", "首次摘要"},
+		},
+		{
+			name:     "bare blank duplicate brief falls back to summary",
+			report:   bareVerdict(`"decisionBrief":"首个简报。","decisionBrief":" ","summary":"发布包体积缩小近半：移除了冗余资源并合并重复请求。"`),
+			wantText: "发布包体积缩小近半：移除了冗余资源并合并重复请求。",
+			hidden:   []string{"{", "}", "首个简报", "decisionBrief"},
+		},
+		{
+			name: "bare null duplicate keeps prior brief",
+			report: bareVerdict(`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"空值前的简报保留。","decisionBrief":null`),
+			wantText: "空值前的简报保留。",
+			hidden:   []string{"{", "}", "null", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced null duplicate keeps prior brief",
+			report: fencedVerdict(`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"空值前的简报保留。","decisionBrief":null`),
+			wantText: "空值前的简报保留。",
+			hidden:   []string{"{", "}", "```", "json", "null", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name:     "bare null duplicate keeps prior summary",
+			report:   bareVerdict(`"decisionBrief":" ","summary":"空值前的摘要保留。","summary":null`),
+			wantText: "空值前的摘要保留。",
+			hidden:   []string{"{", "}", "null", "decisionBrief"},
 		},
 		{
 			name:     "blank brief falls back to summary",
@@ -197,6 +310,12 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 			name:        "empty object renders placeholder",
 			report:      `{}`,
 			placeholder: true,
+		},
+		{
+			name:        "fenced padded empty object renders placeholder",
+			report:      "```json\n  {}  \n```",
+			placeholder: true,
+			hidden:      []string{"{", "}", "```", "json"},
 		},
 		{
 			name:        "metadata-bearing object with blank fields renders placeholder",
