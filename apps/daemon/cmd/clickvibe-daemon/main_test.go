@@ -122,8 +122,8 @@ func newSmokeConfig(t *testing.T) smokeConfig {
 		baseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
 	}
 	data, err := json.Marshal(map[string]any{
-		"node_id": smokeNode, "database": fixture.database, "work_root": filepath.Join(dir, "work"),
-		"skills_dir": skills, "workers": 1, "poll_interval_seconds": 1,
+		"node_id": smokeNode, "state_dir": dir,
+		"skills_dir": skills, "max_concurrent_tasks": 1, "poll_interval_seconds": 1,
 		"control_api": map[string]any{
 			"enabled": true, "host": "127.0.0.1", "port": port, "token_env": smokeTokenEnv, "event_retention": 100,
 		},

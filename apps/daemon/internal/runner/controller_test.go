@@ -142,7 +142,7 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Dura
 		}
 	})
 	repo := config.Repo{
-		Repo:  "test/actors",
+		Repo: "test/actors", MaxTaskDurationHours: 1,
 		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}},
 	}
 	now := time.Now().UTC()
@@ -401,7 +401,7 @@ func TestTaskControllerDurationBudgetCleansWorkers(t *testing.T) {
 	nextValue(t, h.ctx, lead.initial)
 	w1, _ := h.startWorker(t, "running", "a")
 	if _, err := h.db.UpdateTask(h.ctx, h.task.ID, store.Running, func(task *store.Task) error {
-		task.ActiveMS = (45 * time.Minute).Milliseconds()
+		task.ActiveMS = time.Hour.Milliseconds()
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -544,7 +544,7 @@ func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testin
 	worker, driver := h.startWorker(t, "worker", "a")
 	if _, err := h.db.UpdateTask(h.ctx, h.task.ID, store.Running, func(task *store.Task) error {
 		task.BudgetStartedAt = time.Now().Add(-2 * time.Hour)
-		task.ActiveMS = (45*time.Minute - 550*time.Millisecond).Milliseconds()
+		task.ActiveMS = (time.Hour - 550*time.Millisecond).Milliseconds()
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -612,7 +612,7 @@ func TestTaskControllerPreservesQuestionWhenLiveWorkerExhaustsBudget(t *testing.
 		t.Fatal(err)
 	}
 	task, err := h.db.UpdateTask(h.ctx, h.task.ID, store.NeedsInput, func(task *store.Task) error {
-		task.ActiveMS = (45 * time.Minute).Milliseconds()
+		task.ActiveMS = time.Hour.Milliseconds()
 		return nil
 	})
 	if err != nil {

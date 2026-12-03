@@ -521,6 +521,7 @@ components:
         roles:
           type: object
           description: 按 lead/worker/reviewer 指定后端与模型
+          additionalProperties: false
           properties:
             lead: { $ref: '#/components/schemas/RoleBinding' }
             worker: { $ref: '#/components/schemas/RoleBinding' }
@@ -533,13 +534,10 @@ components:
             ignore_labels: { type: array, items: { type: string } }
             ignore_title_prefixes: { type: array, items: { type: string } }
             ignore_body_marker: { type: string }
-        feedback_channels:
-          type: array
-          items: { type: string, enum: [control_api, github_comment] }
+        github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
-        max_task_duration_minutes: { type: integer, minimum: 1 }
-        worker_idle_timeout_minutes: { type: integer, minimum: 1 }
+        max_task_duration_hours: { type: integer, minimum: 0, maximum: 2562047, description: 累计活跃时长上限，单位为小时，0 表示不限 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
 
@@ -560,13 +558,14 @@ components:
     RepoConfig:
       type: object
       description: 生效配置（含覆盖与基础字段），仅列出可见配置。
-      required: [repo, base_branch, merge_policy, roles, admission, feedback_channels, max_concurrency_per_repo, max_workers_per_task, max_task_duration_minutes, worker_idle_timeout_minutes, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
+      required: [repo, base_branch, merge_policy, roles, admission, github_comment_feedback, max_concurrency_per_repo, max_workers_per_task, max_task_duration_hours, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
       properties:
         repo: { type: string }
         base_branch: { type: string }
         merge_policy: { type: string, enum: [manual, auto-if-green] }
         roles:
           type: object
+          additionalProperties: false
           properties:
             lead: { $ref: '#/components/schemas/RoleBinding' }
             worker: { $ref: '#/components/schemas/RoleBinding' }
@@ -579,13 +578,10 @@ components:
             ignore_labels: { type: array, items: { type: string } }
             ignore_title_prefixes: { type: array, items: { type: string } }
             ignore_body_marker: { type: string }
-        feedback_channels:
-          type: array
-          items: { type: string, enum: [control_api, github_comment] }
+        github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
-        max_task_duration_minutes: { type: integer, minimum: 1 }
-        worker_idle_timeout_minutes: { type: integer, minimum: 1 }
+        max_task_duration_hours: { type: integer, minimum: 0, maximum: 2562047, description: 累计活跃时长上限，单位为小时，0 表示不限 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }

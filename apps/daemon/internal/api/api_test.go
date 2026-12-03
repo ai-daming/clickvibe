@@ -69,7 +69,7 @@ func TestAuthActionReplayAndSnapshot(t *testing.T) {
 	db := openStore(t, 100)
 	task := insertTask(t, db)
 	applies := 0
-	h := New(Options{Store: db, Token: "test-token", NodeID: "node-1", Workers: 2,
+	h := New(Options{Store: db, Token: "test-token", NodeID: "node-1", MaxConcurrentTasks: 2,
 		ApplyAction: func(_ context.Context, tx *store.Tx, id, action string, raw []byte) (store.Task, error) {
 			task, err := tx.Task(id)
 			if err != nil {
@@ -96,6 +96,11 @@ func TestAuthActionReplayAndSnapshot(t *testing.T) {
 		requireCode(t, resp, 401)
 	}
 	headers := map[string]string{"Authorization": "Bearer test-token", "Idempotency-Key": "steer-1"}
+	node := request(h, "GET", "/api/v1/node/info", "", headers)
+	requireCode(t, node, 200)
+	if !strings.Contains(node.Body.String(), `"capacity":2`) {
+		t.Fatalf("node slot capacity missing: %s", node.Body)
+	}
 	path := "/api/v1/tasks/" + task.ID + "/steer"
 	for range 2 {
 		resp := request(h, "POST", path, `{"text":"use the existing implementation"}`, headers)
@@ -159,6 +164,10 @@ func TestRepoConfigAndScan(t *testing.T) {
 	requireCode(t, get, 200)
 	if get.Header().Get("ETag") != `"base"` || strings.Contains(get.Body.String(), "credentials") {
 		t.Fatalf("GET ETag or projection invalid: %v %s", get.Header(), get.Body)
+	}
+	if !strings.Contains(get.Body.String(), `"max_task_duration_hours":0`) ||
+		!strings.Contains(get.Body.String(), `"github_comment_feedback":false`) {
+		t.Fatalf("GET omitted explicit unlimited duration or disabled feedback: %s", get.Body)
 	}
 	headers["Idempotency-Key"] = "config-1"
 	headers["If-Match"] = `"base"`

@@ -26,12 +26,11 @@ type GHClient interface {
 	Actor(context.Context, config.Repo) (string, error)
 }
 
-// Poller drives the issue comment channel when selected or previously notified.
+// Poller drives the issue comment channel when enabled or previously notified.
 type Poller struct {
 	Store         *store.Store
 	GitHub        GHClient
 	Resolve       func(context.Context, string) (config.Repo, error)
-	APIEnabled    bool
 	BeforeResolve func(context.Context, *store.Tx, string) error
 }
 
@@ -69,7 +68,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		return nil, err
 	}
 	existingRef := attention.ExternalRefs[commentRef]
-	shouldNotify := repo.Enabled && p.selected(repo.FeedbackChannels) == p.Name()
+	shouldNotify := repo.Enabled && repo.GitHubCommentFeedback
 	if p.GitHub == nil || (!shouldNotify && existingRef == "") {
 		return nil, nil
 	}
@@ -114,22 +113,10 @@ func (p *Poller) Notify(ctx context.Context, attention store.Attention, task sto
 	if err != nil {
 		return err
 	}
-	if !repo.Enabled || p.selected(repo.FeedbackChannels) != p.Name() {
+	if p.GitHub == nil || !repo.Enabled || !repo.GitHubCommentFeedback {
 		return nil
 	}
 	return p.ask(ctx, attention, repo, task, attentionMarker(attention))
-}
-
-func (p *Poller) selected(channels []string) string {
-	for _, channel := range channels {
-		switch {
-		case channel == ChannelControlAPI && p.APIEnabled:
-			return ChannelControlAPI
-		case channel == ChannelGitHubComment && p.GitHub != nil:
-			return ChannelGitHubComment
-		}
-	}
-	return ""
 }
 
 func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config.Repo, task store.Task, marker string) error {

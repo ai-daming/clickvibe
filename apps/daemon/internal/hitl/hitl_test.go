@@ -69,16 +69,16 @@ func (f *fakeGitHub) PostComment(_ context.Context, _ config.Repo, issue int, bo
 	return comment, f.postError
 }
 
-func repoResolver(channels ...string) func(context.Context, string) (config.Repo, error) {
+func repoResolver(commentFeedback bool) func(context.Context, string) (config.Repo, error) {
 	return func(_ context.Context, ref string) (config.Repo, error) {
 		return config.Repo{
-			Repo: ref, Enabled: true, FeedbackChannels: channels,
+			Repo: ref, Enabled: true, GitHubCommentFeedback: commentFeedback,
 			AuthorizedResponders: []string{"maintainer", "daemon-bot"},
 		}, nil
 	}
 }
 
-func TestGitHubFallbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *testing.T) {
+func TestGitHubFeedbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *testing.T) {
 	ctx, db, task := fixture(t, store.Running)
 	control := ControlAPI{Store: db}
 	if err := control.Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "What behavior is desired?"}, task); err != nil {
@@ -86,7 +86,7 @@ func TestGitHubFallbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *test
 	}
 	fake := &fakeGitHub{postError: context.DeadlineExceeded}
 	poller := &Poller{
-		Store: db, GitHub: fake, Resolve: repoResolver(ChannelControlAPI, ChannelGitHubComment),
+		Store: db, GitHub: fake, Resolve: repoResolver(true),
 	}
 	if err := poller.Tick(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("first tick error = %v", err)
@@ -104,6 +104,7 @@ func TestGitHubFallbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *test
 		github.Comment{ID: 13, Author: "DAEMON-BOT", Body: "self-loop attempt", CreatedAt: sameSecond},
 		github.Comment{ID: 14, Author: "Maintainer", Body: "stale reply\n<!-- clickvibe:attention id=999 rev=1 kind=needs_input -->", CreatedAt: sameSecond},
 	)
+	poller.Resolve = repoResolver(false)
 	if err := poller.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -123,22 +124,21 @@ func TestGitHubFallbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *test
 	}
 }
 
-func TestFeedbackChannelsRaceThroughSingleAttention(t *testing.T) {
+func TestGitHubAndControlAPIRaceThroughSingleAttention(t *testing.T) {
 	ctx, db, task := fixture(t, store.Running)
 	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Which option?"}, task); err != nil {
 		t.Fatal(err)
 	}
 	fake := &fakeGitHub{}
 	poller := &Poller{
-		Store: db, GitHub: fake, APIEnabled: true,
-		Resolve: repoResolver(ChannelControlAPI, ChannelGitHubComment),
+		Store: db, GitHub: fake, Resolve: repoResolver(false),
 	}
 	if err := poller.Tick(ctx); err != nil || fake.posts != 0 {
-		t.Fatalf("control API preference: posts %d, err %v", fake.posts, err)
+		t.Fatalf("GitHub feedback disabled: posts %d, err %v", fake.posts, err)
 	}
-	poller.Resolve = repoResolver(ChannelGitHubComment, ChannelControlAPI)
+	poller.Resolve = repoResolver(true)
 	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
-		t.Fatalf("GitHub preference: posts %d, err %v", fake.posts, err)
+		t.Fatalf("GitHub feedback enabled: posts %d, err %v", fake.posts, err)
 	}
 	fake.comments = append(fake.comments, github.Comment{
 		ID: 11, Author: "maintainer", Body: "github answer", CreatedAt: fake.comments[0].CreatedAt,
@@ -188,7 +188,7 @@ func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := &fakeGitHub{}
-	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(ChannelGitHubComment)}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
 	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
 		t.Fatalf("ask for approval: %v posts=%d", err, fake.posts)
 	}

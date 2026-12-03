@@ -182,7 +182,7 @@ func serve(cfg config.Config, db *store.Store) error {
 		},
 	}
 	poller := &hitl.Poller{
-		Store: db, GitHub: client, Resolve: repos.Resolve, APIEnabled: cfg.ControlAPI.Enabled,
+		Store: db, GitHub: client, Resolve: repos.Resolve,
 		BeforeResolve: recovery.CheckTask,
 	}
 	runtime := service.NewRuntime(repos)
@@ -226,7 +226,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	}
 	handler := api.New(api.Options{
 		Store: repos.Store, Token: cfg.ControlAPI.Token, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
-		Workers: cfg.Workers, Backends: runner.Available,
+		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
 		Repos: repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)

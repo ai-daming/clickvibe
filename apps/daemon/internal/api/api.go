@@ -25,11 +25,11 @@ var ErrInvalid = errors.New("invalid request")
 type Options struct {
 	Store *store.Store
 
-	Token   string
-	NodeID  string
-	Version string
-	Workers int
-	LogRoot string
+	Token              string
+	NodeID             string
+	Version            string
+	MaxConcurrentTasks int
+	LogRoot            string
 
 	Backends    func() map[string]bool
 	Repos       func(context.Context) ([]config.Repo, error)

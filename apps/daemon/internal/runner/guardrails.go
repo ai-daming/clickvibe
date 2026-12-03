@@ -12,15 +12,18 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func startTaskBudget(ctx context.Context, task store.Task, minutes int) (context.Context, func()) {
-	return budget.Start(ctx, taskBudgetRemaining(task, minutes, time.Now()))
+func startTaskBudget(ctx context.Context, task store.Task, hours int) (context.Context, func()) {
+	if remaining, limited := taskBudgetRemaining(task, hours, time.Now()); limited {
+		return budget.Start(ctx, remaining)
+	}
+	return context.WithCancel(ctx)
 }
 
-func taskBudgetRemaining(task store.Task, minutes int, now time.Time) time.Duration {
-	if minutes <= 0 {
-		minutes = 45
+func taskBudgetRemaining(task store.Task, hours int, now time.Time) (time.Duration, bool) {
+	if hours == 0 {
+		return 0, false
 	}
-	return time.Duration(minutes)*time.Minute - task.ActiveTime(now)
+	return time.Duration(hours)*time.Hour - task.ActiveTime(now), true
 }
 
 func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {

@@ -534,7 +534,9 @@ func (c *TaskController) nextDeadline() time.Time {
 	}
 	if !c.task.ActiveSince.IsZero() {
 		now := time.Now()
-		add(now.Add(taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationMinutes, now)))
+		if remaining, limited := taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationHours, now); limited {
+			add(now.Add(remaining))
+		}
 	}
 	for _, rt := range c.actors {
 		if rt.turn != nil && rt.actor.Role == "worker" && rt.stop == nil {
@@ -552,7 +554,7 @@ func (c *TaskController) onDeadline(now time.Time) error {
 	if err := c.reloadTask(); err != nil {
 		return err
 	}
-	if !c.task.ActiveSince.IsZero() && taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationMinutes, now) <= 0 {
+	if remaining, limited := taskBudgetRemaining(c.task, c.config.Repo.MaxTaskDurationHours, now); limited && !c.task.ActiveSince.IsZero() && remaining <= 0 {
 		return budget.ErrTaskDuration
 	}
 	for _, rt := range c.actors {
@@ -591,13 +593,11 @@ func (c *TaskController) workerTurnTimeout() time.Duration {
 	return time.Duration(minutes) * time.Minute
 }
 
+const defaultWorkerIdleTimeout = 10 * time.Minute
+
 func (c *TaskController) workerIdleTimeout() time.Duration {
 	if c.workerIdleLimit > 0 {
 		return c.workerIdleLimit
 	}
-	minutes := c.config.Repo.WorkerIdleTimeoutMinutes
-	if minutes <= 0 {
-		minutes = 10
-	}
-	return time.Duration(minutes) * time.Minute
+	return defaultWorkerIdleTimeout
 }

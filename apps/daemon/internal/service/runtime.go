@@ -13,19 +13,19 @@ import (
 )
 
 type Runtime struct {
-	Repos       Repos
-	Discover    func(context.Context, config.Repo) error
-	Feedback    func(context.Context) error
-	Execute     func(context.Context, store.Task) error
-	Maintain    func(context.Context)
-	Workers     int
-	Interval    time.Duration
-	scanSignals map[string]chan struct{}
+	Repos              Repos
+	Discover           func(context.Context, config.Repo) error
+	Feedback           func(context.Context) error
+	Execute            func(context.Context, store.Task) error
+	Maintain           func(context.Context)
+	MaxConcurrentTasks int
+	Interval           time.Duration
+	scanSignals        map[string]chan struct{}
 }
 
 func NewRuntime(repos Repos) *Runtime {
 	rt := &Runtime{
-		Repos: repos, Workers: repos.Config.Workers,
+		Repos: repos, MaxConcurrentTasks: repos.Config.MaxConcurrentTasks,
 		Interval:    time.Duration(repos.Config.PollIntervalSeconds) * time.Second,
 		scanSignals: make(map[string]chan struct{}, len(repos.Config.Repos)),
 	}
@@ -59,7 +59,7 @@ func (rt *Runtime) Start(ctx context.Context) <-chan struct{} {
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.Dispatch(ctx, rt.Repos.Store, rt.Workers, rt.repoLimits, rt.Execute)
+		scheduler.Dispatch(ctx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.repoLimits, rt.Execute)
 	}()
 	go func() {
 		defer group.Done()
@@ -144,7 +144,7 @@ func (rt *Runtime) heartbeat(ctx context.Context) error {
 	}
 	return rt.Repos.Store.AppendEvent(ctx, "node.heartbeat", "", map[string]any{
 		"node_id": rt.Repos.Config.NodeID, "healthy": true,
-		"slots": map[string]int{"used": used, "capacity": rt.Workers},
+		"slots": map[string]int{"used": used, "capacity": rt.MaxConcurrentTasks},
 		"ts":    time.Now().UTC(),
 	})
 }

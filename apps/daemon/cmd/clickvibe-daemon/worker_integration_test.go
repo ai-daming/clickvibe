@@ -382,7 +382,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	defer db.Close()
 	repo := config.Repo{Repo: fixtureRepo, BaseBranch: "main", MergePolicy: "manual", MaxWorkersPerTask: 2,
-		MaxReviewRounds: 3, MaxTaskDurationMinutes: 45,
+		MaxReviewRounds: 3, MaxTaskDurationHours: 24,
 		Roles: config.Roles{Lead: config.Role{Backend: "codex", Model: "fixture-lead"},
 			Worker: config.Role{Backend: "pi", Model: "fixture-worker"}, Reviewer: config.Role{Backend: "codex", Model: "fixture-reviewer"}}}
 	resolve := func(context.Context, string) (config.Repo, error) { return repo, nil }

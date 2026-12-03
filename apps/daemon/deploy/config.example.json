@@ -1,11 +1,9 @@
 {
   "node_id": "daming-ubuntu",
-  "database": "/var/lib/clickvibe/state.sqlite",
-  "work_root": "/var/lib/clickvibe/worktrees",
-  "log_root": "/var/lib/clickvibe/logs",
+  "state_dir": "/var/lib/clickvibe",
   "log_retention_days": 30,
   "skills_dir": "/opt/clickvibe/skills",
-  "workers": 3,
+  "max_concurrent_tasks": 3,
   "poll_interval_seconds": 60,
   "control_api": {
     "enabled": true,
@@ -20,8 +18,7 @@
     "merge_policy": "manual",
     "max_concurrency_per_repo": 2,
     "max_workers_per_task": 3,
-    "max_task_duration_minutes": 45,
-    "worker_idle_timeout_minutes": 10,
+    "max_task_duration_hours": 24,
     "worker_turn_timeout_minutes": 20,
     "worktree_setup_cmd": "",
     "max_review_rounds": 3,
@@ -31,7 +28,7 @@
       "ignore_title_prefixes": ["[WIP]", "[Draft]"],
       "ignore_body_marker": "<!-- clickvibe:ignore -->"
     },
-    "feedback_channels": ["control_api", "github_comment"],
+    "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
     "roles": {
       "lead": { "backend": "codex", "model": "default" },

@@ -26,7 +26,7 @@
 3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
 4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
 5. **Lead `needs_input` 时后台 Worker 继续运行**：Lead 主动请求人工介入时，不中止正在 `running` 的 Worker；其完成事件按正常流程进入 Lead Mailbox 排队，待人工回复到达后一并交付给 Lead。
-6. **执行护栏**由 `max_task_duration_minutes` 限制累计活跃墙钟时长，`max_review_rounds` 限制独立审查轮次，Worker Watchdog 限制单个 Worker 的连续无输出时间和单轮时长。
+6. **执行护栏**由 `max_task_duration_hours` 限制累计活跃墙钟时长，`max_review_rounds` 限制独立审查轮次，Worker Watchdog 限制单个 Worker 的连续无输出时间和单轮时长。
 
 ---
 
@@ -241,12 +241,12 @@ sequenceDiagram
    - **分支 D：Lead 未输出终态 JSON，且已无任何 `running` Worker**
      - 防止任务永久死挂：Daemon 向 Lead Mailbox 投递一条 `system_nudge`（告知当前已无活跃 Worker，请继续 `spawn`/`send`、或合并验证后输出 `done`/`needs_input`）。若连续 N 次（如 3 次）无实质进展则转入 `reconcile`。
 4. **Watchdog（替代人工轮询）**：
-   - 配置新增 `worker_idle_timeout_minutes`（单 Worker 连续无任何事件输出超时，默认如 10 分钟）与 `worker_turn_timeout_minutes`（单次 turn 最大时长，默认如 20 分钟）。
+   - 单个 Worker 连续 10 分钟无事件输出时由 Watchdog 终止。单轮最长执行时间由 `worker_turn_timeout_minutes` 配置，默认 20 分钟。
    - 触发后 Daemon 主动调用该 Worker 的 `driver.Abort()`，将其置为 `failed`，向 Lead Mailbox 投递 `worker_stalled` 事件唤醒 Lead 决策。
 5. **并发槽位与 Task 级取消**：
-   - 全局 `workers` 槽位：当 Task 处于 `needs_input` 且**已无活跃 Worker**时释放全局槽位；
+   - `max_concurrent_tasks` 设置全局任务槽位数，默认 3。当 Task 处于 `needs_input` 且**已无活跃 Worker**时释放槽位；
    - `max_workers_per_task`：严格统计 `role='worker' AND state='running'` 的数量；超限时 `cv-worker spawn` 返回明确错误（提示先等某个 Worker 结束或 `close`/`abort`）；
-   - Task 被 `/cancel` 或在执行阶段达到 `max_task_duration_minutes` 时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。若 Lead 已提出问题且后台 Worker 耗尽活跃时长预算，则停止执行，保留原 Attention 和 Worker 工作区。仍可使用原 Attention 回复并续期。
+   - Task 被 `/cancel` 或在执行阶段达到 `max_task_duration_hours` 时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。若 Lead 已提出问题且后台 Worker 耗尽活跃时长预算，则停止执行，保留原 Attention 和 Worker 工作区。仍可使用原 Attention 回复并续期。
 
 ---
 
@@ -302,9 +302,9 @@ Usage: cv-worker <command> [arguments]
 在 `apps/daemon/internal/config/config.go` 和 `apps/daemon/internal/budget/budget.go` 中：
 
 - `max_workers_per_task`（默认 `3`）限制同时 `running` 的 Worker 数量。
-- `max_task_duration_minutes`（默认 `45`）限制累计活跃墙钟时长。计入 `running`、`reviewing`、`merging`，以及仍有运行中 Worker 的 `needs_input`。人工等待期间最后一个 Worker 结束时暂停计时，恢复执行时从剩余预算继续。`ready_to_merge`、`reconcile` 和排队期间暂停计时。
+- `max_task_duration_hours` 限制累计活跃墙钟时长，默认 24 小时，`0` 表示不限时。计入 `running`、`reviewing`、`merging`，以及仍有运行中 Worker 的 `needs_input`。人工等待期间最后一个 Worker 结束时暂停计时，恢复执行时从剩余预算继续。`ready_to_merge`、`reconcile` 和排队期间暂停计时。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
-- `worker_idle_timeout_minutes`（默认 `10`）和 `worker_turn_timeout_minutes`（默认 `20`）分别限制单个 Worker 连续无事件输出的时间和单轮执行时长。
+- Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
 
 ---
 
@@ -344,5 +344,5 @@ Usage: cv-worker <command> [arguments]
 4. **`needs_input` 期间不杀 Worker（方案 A）**：Lead 输出 `needs_input` 时，后台 Worker 仍在运行；Worker 完成后事件写入 Mailbox 排队但不提前唤醒 Lead；人工回复到达后，Lead 一次性收到人工回复与排队的 Worker 完成事件。
 5. **未收口拦截**：Lead 在仍有 `running` Worker 时输出 `done`，Daemon 拦截并向 Lead Mailbox 发送提醒，禁止提前进入 Review。
 6. **Watchdog 止损**：模拟 Worker 卡死无输出，超时后 Daemon 自动 `Abort` 并向 Lead 投递 `worker_stalled` 事件唤醒 Lead。
-7. **Task 取消与资源回收**。执行阶段收到 `/cancel` 或达到 `max_task_duration_minutes` 时，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。后台 Worker 在人工等待期间耗尽活跃时长时，保留原 Attention 和工作区以供恢复。
+7. **Task 取消与资源回收**。执行阶段收到 `/cancel` 或达到 `max_task_duration_hours` 时，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。后台 Worker 在人工等待期间耗尽活跃时长时，保留原 Attention 和工作区以供恢复。
 8. **真实驱动冒烟**：分别在 `pi --mode rpc` 与 `codex app-server` 上验证 `Start → Send(prompt) → Send(steer) → Abort → idle → Close → Resume` 全链路。

@@ -3,7 +3,7 @@ package service
 import (
 	"context"
 	"errors"
-	"path/filepath"
+	"fmt"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -12,16 +12,16 @@ import (
 
 func TestRepoHotOverridesPreserveEmptyRulesAndCredentialIdentity(t *testing.T) {
 	ctx := context.Background()
-	cfg, err := config.Parse([]byte(`{
-		"node_id":"test","database":"state.sqlite","work_root":"work","skills_dir":"skills",
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+		"node_id":"test","state_dir":%q,"skills_dir":"skills",
 		"control_api":{"enabled":false},
-		"defaults":{"gh_config_dir":"/test/company"},
+		"defaults":{"gh_config_dir":"/test/company","github_comment_feedback":true},
 		"repos":[{"repo":"acme/example"}]
-	}`))
+	}`, t.TempDir())))
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "state.sqlite")
+	path := cfg.Database
 	db, err := store.Open(path, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func TestRepoHotOverridesPreserveEmptyRulesAndCredentialIdentity(t *testing.T) {
 			return err
 		})
 	}
-	if err := update(initialTag, `{"admission":{"ignore_labels":[],"ignore_title_prefixes":[],"ignore_body_marker":""},"enabled":false}`); err != nil {
+	if err := update(initialTag, `{"admission":{"ignore_labels":[],"ignore_title_prefixes":[],"ignore_body_marker":""},"enabled":false,"max_task_duration_hours":0,"github_comment_feedback":false}`); err != nil {
 		t.Fatal(err)
 	}
 	if err := update(initialTag, `{"merge_policy":"auto-if-green"}`); !errors.Is(err, store.ErrConflict) {
@@ -53,7 +53,7 @@ func TestRepoHotOverridesPreserveEmptyRulesAndCredentialIdentity(t *testing.T) {
 	defer db.Close()
 	repos.Store = db
 	got, newTag, err := repos.Get(ctx, "acme/example")
-	if err != nil || got.Enabled || got.GHConfigDir != "/test/company" ||
+	if err != nil || got.Enabled || got.GHConfigDir != "/test/company" || got.MaxTaskDurationHours != 0 || got.GitHubCommentFeedback ||
 		len(got.Admission.IgnoreLabels) != 0 || len(got.Admission.IgnoreTitlePrefixes) != 0 ||
 		got.Admission.IgnoreBodyMarker != "" || newTag == initialTag {
 		t.Fatalf("unexpected effective config after reopening: %+v tag=%v err=%v", got, newTag, err)

@@ -117,7 +117,9 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	if task.State != store.Running {
 		return nil
 	}
-	budget.Arm(ctx, taskBudgetRemaining(*task, repo.MaxTaskDurationMinutes, time.Now()))
+	if remaining, limited := taskBudgetRemaining(*task, repo.MaxTaskDurationHours, time.Now()); limited {
+		budget.Arm(ctx, remaining)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

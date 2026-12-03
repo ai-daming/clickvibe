@@ -115,17 +115,18 @@ func (d *fixtureLeadDriver) Close() error                { close(d.events); retu
 
 func TestDeliveryLocalGit(t *testing.T) {
 	for _, scenario := range []struct {
-		name, mode      string
-		interruptCall   int
-		reviewCap       bool
-		lostMerge       bool
-		asks            bool
-		manualRework    bool
-		setupRetry      bool
-		durationLimit   bool
-		expireAfterEdit bool
-		lateApproval    bool
-		ciAction        string
+		name, mode        string
+		interruptCall     int
+		reviewCap         bool
+		lostMerge         bool
+		asks              bool
+		manualRework      bool
+		setupRetry        bool
+		durationLimit     bool
+		expireAfterEdit   bool
+		unlimitedDuration bool
+		lateApproval      bool
+		ciAction          string
 	}{
 		{name: "manual-delayed-approval", mode: "manual", lateApproval: true},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
@@ -136,6 +137,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
 		{name: "elapsed-time-budget", mode: "auto-if-green", durationLimit: true},
 		{name: "elapsed-time-budget-after-edit", mode: "auto-if-green", expireAfterEdit: true},
+		{name: "unlimited-duration-after-24-hours", mode: "auto-if-green", unlimitedDuration: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
 		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
 		{name: "failed-ci-can-be-cancelled", mode: "manual", ciAction: "cancel"},
@@ -179,7 +181,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: scenario.mode, MaxReviewRounds: 3,
 				Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
 			if scenario.durationLimit || scenario.expireAfterEdit {
-				repo.MaxTaskDurationMinutes = 1
+				repo.MaxTaskDurationHours = 1
 			}
 			if scenario.setupRetry {
 				marker := filepath.Join(root, "setup-first-attempt")
@@ -235,7 +237,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 								return Result{}, err
 							}
 							_, err := db.UpdateTask(agentCtx, req.Env["FIXTURE_TASK_ID"], store.Running, func(task *store.Task) error {
-								task.ActiveMS = time.Minute.Milliseconds()
+								task.ActiveMS = time.Hour.Milliseconds()
 								return nil
 							})
 							return Result{Text: "Saved the draft"}, err
@@ -308,8 +310,15 @@ func TestDeliveryLocalGit(t *testing.T) {
 				if err != nil || !found {
 					t.Fatalf("claim: %v %v", found, err)
 				}
-				if scenario.durationLimit {
-					task, err = db.UpdateTask(ctx, task.ID, store.Running, func(t *store.Task) error { t.ActiveMS = time.Minute.Milliseconds(); return nil })
+				if scenario.durationLimit || scenario.unlimitedDuration {
+					elapsed := time.Hour
+					if scenario.unlimitedDuration {
+						elapsed = 25 * time.Hour
+					}
+					task, err = db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+						task.ActiveMS = elapsed.Milliseconds()
+						return nil
+					})
 					if err != nil {
 						t.Fatal(err)
 					}

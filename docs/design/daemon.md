@@ -13,7 +13,7 @@
 - **Opt-out 自动发现**：默认抓托管仓库所有新 Open Issue，仅跳过显式排除的 Issue；按 Repo 公平轮询 + FIFO + `Depends-on` 依赖调度（无优先级概念）。
 - **省强模型额度的异构动态执行**：强模型（Codex / Gemini 4 Neon）担任 **Lead Agent** 与独立 **Reviewer**；脏活累活通过内置 **`cv-worker`** 动态并行派发给便宜管够的模型（如 `pi` + `glm-5.3-flash`）。
 - **端到端可观测性**：所有 Lead / Worker / Reviewer 形成带 `parent_run_id` 的 **Run Tree**，双层日志同时服务于 **未来看板（人）** 与 **Lead Agent（动态诊断纠偏）**。
-- **单通路按需人工介入（HITL）**：内置 `control_api`（SSE/HTTP）与 `github_comment`（零依赖兜底），仅在关键歧义、`manual` 合并审批或异常对账时找人。
+- **按需人工介入（HITL）**。Control API 提供 SSE 和 HTTP，仓库可以独立启用 GitHub 评论反馈。关键歧义、手动合并审批或异常对账时需要人工处理。
 
 ### 非目标（Out of Scope）
 - 不托管需求前期对话（Intake）或私有草稿队列；
@@ -24,11 +24,11 @@
 - **语言与存储**：Go `1.23+` + 纯 Go SQLite（`modernc.org/sqlite`，**零 CGO**，WAL 模式），支持一条命令静态交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64`。
 - **宿主机外部命令依赖**：仅依赖 `git`、`gh` 以及用户配置的 Agent CLI（`codex` / `pi` / `claude` / `acp`）。
 - **必须守住的 6 条不变量**：
-  1. **单实例互斥锁**：启动即对 `<database>.lock` 加 `flock` 独占锁，同一数据库禁止双实例。
+  1. **单实例互斥锁**。启动时对 `<state_dir>/daemon.sqlite.lock` 加 `flock` 独占锁，同一数据库禁止双实例。
   2. **去重幂等**：同一 `owner/repo#number` 在重启、重扫、并发下绝不重复建单或重复领单。
   3. **进程身份核对**：记录子进程 `pid + start_time`（进程 marker），启动恢复时先校验真实存活。
   4. **外部副作用不明即进 `reconcile`**：推分支、提 PR、合并期间崩溃导致远端结果不明时，必须进 `reconcile` 等人工核对放行，绝不盲目重放。
-  5. **等待态不占槽位**：`waiting_deps`、`needs_input`、`ready_to_merge`、`reconcile` 释放全局 `workers` 并发槽位。
+  5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile` 和无运行中 Worker 的 `needs_input` 不占全局 `max_concurrent_tasks` 槽位。
   6. **按 Repo 串行合并守卫**：合并前核对 PR HEAD SHA == `reviewed_sha` + 所需 CI 全绿 + 持有 `(repo, base_branch)` 合并锁。
 
 ---
@@ -44,11 +44,11 @@ apps/daemon/
 │   ├── store/                   # SQLite WAL、Schema 迁移、flock 单实例锁、Run Tree 与事件表
 │   ├── github/                  # gh CLI 封装（按 Repo 注入 GH_CONFIG_DIR）
 │   ├── discovery/               # 多 Repo 游标扫描、Opt-out 准入、Depends-on 依赖解析
-│   ├── scheduler/               # 全局 workers 槽位、单 Repo 上限、Round-Robin + FIFO 公平领单
+│   ├── scheduler/               # 全局任务槽位、单 Repo 上限、Round-Robin + FIFO 公平领单
 │   ├── runner/                  # Worktree 隔离、RoleRouter、Lead Agent 会话管理、cv-worker 调度与进程追踪
 │   ├── review/                  # 加载 skills/clickvibe-pr-analyze/、独立强模型 Review 门禁
 │   ├── merge/                   # (repo, base_branch) 合并锁、SHA/CI 核验、合并执行与对账
-│   ├── hitl/                    # FeedbackChannel 接口、control_api 事件通道、github_comment 兜底通道
+│   ├── hitl/                    # FeedbackChannel 接口、Control API 事件通道、可选 GitHub 评论通道
 │   ├── api/                     # Control HTTP API、Bearer 鉴权、Idempotency-Key、持久化 SSE 与日志端点
 │   ├── recovery/                # 启动恢复、进程存活校验、reconcile 显式放行原语
 │   └── service/                 # 主循环组装与 Repo 热配置管理
@@ -70,12 +70,10 @@ apps/daemon/
 ```json
 {
   "node_id": "daming-ubuntu",
-  "database": "/var/lib/clickvibe/state.sqlite",
-  "work_root": "/var/lib/clickvibe/worktrees",
-  "log_root": "/var/lib/clickvibe/logs",
+  "state_dir": "/var/lib/clickvibe",
   "log_retention_days": 30,
   "skills_dir": "/opt/clickvibe/skills",
-  "workers": 3,
+  "max_concurrent_tasks": 3,
   "poll_interval_seconds": 60,
   "control_api": {
     "enabled": true,
@@ -91,8 +89,7 @@ apps/daemon/
     "max_concurrency_per_repo": 2,
     "max_workers_per_task": 3,
     "max_review_rounds": 3,
-    "max_task_duration_minutes": 45,
-    "worker_idle_timeout_minutes": 10,
+    "max_task_duration_hours": 24,
     "worker_turn_timeout_minutes": 20,
     "worktree_setup_cmd": "",
     "admission": {
@@ -101,7 +98,7 @@ apps/daemon/
       "ignore_title_prefixes": ["[WIP]", "[Draft]"],
       "ignore_body_marker": "<!-- clickvibe:ignore -->"
     },
-    "feedback_channels": ["control_api", "github_comment"],
+    "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
     "roles": {
       "lead": { "backend": "codex", "model": "default" },
@@ -129,14 +126,18 @@ apps/daemon/
 }
 ```
 
+必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
+
+升级已有节点时，重启前确认 `<state_dir>/daemon.sqlite` 指向现有任务数据库，并按新字段集更新 `daemon.json` 和 `repo_overrides` 中的配置。热覆写校验会拒绝已删除的字段。
+
 ### 3.2 五层硬隔离与公平调度
 
 - **① 数据与游标隔离**：所有任务主键为规范化 `owner/repo#number`（repo 大小写不敏感去重）；`discovery_cursors` 按 `repo` 独立推进。
-- **② Git 工作区隔离**：本地缓存 `<work_root>/<owner>__<repo>/repo.git`，单任务独立 worktree `<work_root>/<owner>__<repo>/worktrees/issue-<num>` 及分支 `clickvibe/issue-<num>`。
+- **② Git 工作区隔离**。本地缓存为 `<state_dir>/worktrees/<owner>__<repo>/repo.git`，每个任务使用独立 worktree `<state_dir>/worktrees/<owner>__<repo>/worktrees/issue-<num>` 和分支 `clickvibe/issue-<num>`。
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
-- **⑤ 运行时策略隔离**：`merge_policy`、`roles`、`admission`、`feedback_channels`、`enabled` 支持 Repo 级 API 热覆写（`repo_overrides` 表）。
-- **公平调度**：全局并发 ≤ `workers`；单 Repo 并发 ≤ `max_concurrency_per_repo`；空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内严格 FIFO（`created_at ASC`）。
+- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`admission`、`github_comment_feedback`、并发配额、时长预算、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
+- **公平调度**。全局并发受 `max_concurrent_tasks` 限制，单 Repo 并发受 `max_concurrency_per_repo` 限制。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。
 
 ---
 
@@ -221,10 +222,10 @@ stateDiagram-v2
 - **合并守卫**：获取 `(repo, base_branch)` 串行锁 → 核对 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；命令超时或中断进入 `reconcile`。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
-- **任务活跃时长**由 `max_task_duration_minutes`（默认 `45` 分钟）限制。执行、审查、合并和仍有运行中 Worker 的人工等待计时。无运行中 Worker 的人工等待、待审批、待核对及排队期间暂停计时。
+- **任务活跃时长**由 `max_task_duration_hours` 限制，默认 `24` 小时，设为 `0` 时不限。执行、审查、合并和仍有运行中 Worker 的人工等待计时。无运行中 Worker 的人工等待、待审批、待核对及排队期间暂停计时。
   - 达到上限时，Daemon 停止在途执行、释放槽位并转 `needs_input`，附上进度和日志路径。执行阶段的 Lead 改动保存在本地任务分支，进程和 checkout 回收。人工回复续期后，从该分支重建 checkout。有待核实的远端操作时，先进入 `reconcile`。若后台 Worker 在 Lead 等待期间耗尽预算，Daemon 停止执行并保留原 Attention 和工作区，回复原问题即可续期。
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
-- **Worker Watchdog** 使用 `worker_idle_timeout_minutes`（默认 `10`）和 `worker_turn_timeout_minutes`（默认 `20`）约束单个 Worker 的连续无事件时间及单轮时长。触发后停止该 Worker 当前轮次，并向 Lead 报告。
+- **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在新建 worktree 后、交接 Lead 前自动执行，失败则记录日志并转 `needs_input`；
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词按 `log_retention_days`（默认 `30` 天）过期。
@@ -238,8 +239,8 @@ stateDiagram-v2
 ### 7.1 双层存储
 1. **SQLite 结构化树索引**：`actor_turns` 投影到 Run Tree，与独立阶段的记录一起通过 `parent_run_id` 表示 Lead、Worker 与 Reviewer 的关系。
 2. **本地日志文件（完整过程归档）**：
-   - 过程流：`<log_root>/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`，统一结构化事件格式：`{ "ts", "type": "turn|file_read|file_edit|bash|message|stderr|result", "detail", "tokens_in", "tokens_out" }`；
-   - 任务书原文：`<log_root>/<owner>__<repo>/issue-<num>/run-<run_id>-prompt.md`（归档 Lead 给 Worker 布置的作业原文）。
+   - 过程流归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`。事件字段为 `ts`、`type`、`detail`、`tokens_in` 和 `tokens_out`，类型包括 `turn`、`file_read`、`file_edit`、`bash`、`message`、`stderr` 和 `result`。
+   - Lead 给 Worker 的任务原文归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-prompt.md`。
 
 ### 7.2 看板实时与历史消费能力
 - **SSE 事件流**：
@@ -256,7 +257,7 @@ stateDiagram-v2
 ### 8.1 统一 HITL 接口与内置双通路
 - **4 类触发事件**：`needs_input`、`ready_to_merge`、`reconcile_required`、`completed`（可选静默）。
 - **内置通路 ① `control_api`（默认常开）**：写 `attentions` 表并推送 `attention.changed` SSE，供 `apps/dsh-plugin` 或 `apps/feishu-bridge` 消费并回传 `/reply` 或 `/actions/{action}`。
-- **内置通路 ② `github_comment`（零依赖兜底）**：在原 Issue 发表带隐藏标记 `<!-- clickvibe:attention id=<id> kind=<kind> -->` 的评论，轮询 `authorized_responders` 白名单用户的新评论（忽略机器人自身评论防自回环）：
+- **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `needs_input` 态：任意非空回复作为答复并继续；
   - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；
   - `reconcile_required` 态：识别 `/resume` 或 `/resolve-unmerged`。

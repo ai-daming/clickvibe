@@ -46,11 +46,10 @@ type hotConfig struct {
 	MergePolicy              string           `json:"merge_policy"`
 	Roles                    config.Roles     `json:"roles"`
 	Admission                config.Admission `json:"admission"`
-	FeedbackChannels         []string         `json:"feedback_channels"`
+	GitHubCommentFeedback    bool             `json:"github_comment_feedback"`
 	MaxConcurrencyPerRepo    int              `json:"max_concurrency_per_repo"`
 	MaxWorkersPerTask        int              `json:"max_workers_per_task"`
-	MaxTaskDurationMinutes   int              `json:"max_task_duration_minutes"`
-	WorkerIdleTimeoutMinutes int              `json:"worker_idle_timeout_minutes"`
+	MaxTaskDurationHours     int              `json:"max_task_duration_hours"`
 	WorkerTurnTimeoutMinutes int              `json:"worker_turn_timeout_minutes"`
 	Enabled                  bool             `json:"enabled"`
 }
@@ -58,10 +57,9 @@ type hotConfig struct {
 func persistedConfig(repo config.Repo) ([]byte, error) {
 	return json.Marshal(hotConfig{
 		MergePolicy: repo.MergePolicy, Roles: repo.Roles, Admission: repo.Admission,
-		FeedbackChannels: repo.FeedbackChannels, MaxConcurrencyPerRepo: repo.MaxConcurrencyPerRepo,
+		GitHubCommentFeedback: repo.GitHubCommentFeedback, MaxConcurrencyPerRepo: repo.MaxConcurrencyPerRepo,
 		MaxWorkersPerTask:        repo.MaxWorkersPerTask,
-		MaxTaskDurationMinutes:   repo.MaxTaskDurationMinutes,
-		WorkerIdleTimeoutMinutes: repo.WorkerIdleTimeoutMinutes,
+		MaxTaskDurationHours:     repo.MaxTaskDurationHours,
 		WorkerTurnTimeoutMinutes: repo.WorkerTurnTimeoutMinutes,
 		Enabled:                  repo.Enabled,
 	})

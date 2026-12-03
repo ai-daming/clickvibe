@@ -36,7 +36,7 @@ func (s *server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 		"node_id":  s.opts.NodeID,
 		"version":  s.opts.Version,
 		"healthy":  true,
-		"slots":    map[string]int{"used": used, "capacity": s.opts.Workers},
+		"slots":    map[string]int{"used": used, "capacity": s.opts.MaxConcurrentTasks},
 		"repos":    repos,
 		"backends": backends,
 	})

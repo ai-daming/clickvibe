@@ -46,10 +46,6 @@ var (
 		"all_open": true,
 		"label":    true,
 	}
-	validFeedbackChannels = map[string]bool{
-		"control_api":    true,
-		"github_comment": true,
-	}
 )
 
 // Default control API settings used when the control_api section is omitted.
@@ -73,12 +69,6 @@ type Roles struct {
 	Reviewer Role `json:"reviewer"`
 }
 
-// rolesDoc reads existing configuration and persisted overrides from v1.
-type rolesDoc struct {
-	Roles
-	Orchestrator Role `json:"orchestrator"`
-}
-
 // Admission controls which issues the daemon picks up.
 type Admission struct {
 	Mode                string   `json:"mode"`
@@ -99,13 +89,12 @@ type Repo struct {
 	Enabled                  bool      `json:"enabled"`
 	MaxConcurrencyPerRepo    int       `json:"max_concurrency_per_repo"`
 	MaxWorkersPerTask        int       `json:"max_workers_per_task"`
-	MaxTaskDurationMinutes   int       `json:"max_task_duration_minutes"`
-	WorkerIdleTimeoutMinutes int       `json:"worker_idle_timeout_minutes"`
+	MaxTaskDurationHours     int       `json:"max_task_duration_hours"`
 	WorkerTurnTimeoutMinutes int       `json:"worker_turn_timeout_minutes"`
 	WorktreeSetupCmd         string    `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds          int       `json:"max_review_rounds"`
 	Admission                Admission `json:"admission"`
-	FeedbackChannels         []string  `json:"feedback_channels"`
+	GitHubCommentFeedback    bool      `json:"github_comment_feedback"`
 	AuthorizedResponders     []string  `json:"authorized_responders"`
 	Roles                    Roles     `json:"roles"`
 }
@@ -145,12 +134,13 @@ func (c ControlConfig) ValidateStartup() error {
 // Config is the top-level daemon configuration.
 type Config struct {
 	NodeID              string        `json:"node_id"`
-	Database            string        `json:"database"`
-	WorkRoot            string        `json:"work_root"`
-	LogRoot             string        `json:"log_root"`
+	StateDir            string        `json:"state_dir"`
+	Database            string        `json:"-"`
+	WorkRoot            string        `json:"-"`
+	LogRoot             string        `json:"-"`
 	LogRetentionDays    int           `json:"log_retention_days"`
 	SkillsDir           string        `json:"skills_dir"`
-	Workers             int           `json:"workers"`
+	MaxConcurrentTasks  int           `json:"max_concurrent_tasks"`
 	PollIntervalSeconds int           `json:"poll_interval_seconds"`
 	ControlAPI          ControlConfig `json:"control_api"`
 	Repos               []Repo        `json:"repos"`
@@ -167,15 +157,14 @@ type defaultsDoc struct {
 	Enabled                  *bool         `json:"enabled,omitempty"`
 	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
 	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
-	MaxTaskDurationMinutes   *int          `json:"max_task_duration_minutes,omitempty"`
-	WorkerIdleTimeoutMinutes *int          `json:"worker_idle_timeout_minutes,omitempty"`
+	MaxTaskDurationHours     *int          `json:"max_task_duration_hours,omitempty"`
 	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
 	WorktreeSetupCmd         *string       `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds          *int          `json:"max_review_rounds,omitempty"`
 	Admission                *admissionDoc `json:"admission,omitempty"`
-	FeedbackChannels         []string      `json:"feedback_channels,omitempty"`
+	GitHubCommentFeedback    *bool         `json:"github_comment_feedback,omitempty"`
 	AuthorizedResponders     []string      `json:"authorized_responders,omitempty"`
-	Roles                    *rolesDoc     `json:"roles,omitempty"`
+	Roles                    *Roles        `json:"roles,omitempty"`
 
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
@@ -183,21 +172,17 @@ type defaultsDoc struct {
 }
 
 // hotOverrideDoc is the only set of members accepted in an HTTP override
-// payload (sections 3.2 and 8): merge_policy, roles, admission,
-// feedback_channels, max_concurrency_per_repo, max_workers_per_task, enabled. All other members,
-// including gh_config_dir, repo, base_branch, authorized_responders and
-// max_review_rounds, are rejected.
+// payload. Identity, credentials, and other startup-only settings are excluded.
 type hotOverrideDoc struct {
 	Enabled                  *bool         `json:"enabled,omitempty"`
 	MergePolicy              *string       `json:"merge_policy,omitempty"`
 	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
 	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
-	MaxTaskDurationMinutes   *int          `json:"max_task_duration_minutes,omitempty"`
-	WorkerIdleTimeoutMinutes *int          `json:"worker_idle_timeout_minutes,omitempty"`
+	MaxTaskDurationHours     *int          `json:"max_task_duration_hours,omitempty"`
 	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
 	Admission                *admissionDoc `json:"admission,omitempty"`
-	FeedbackChannels         []string      `json:"feedback_channels,omitempty"`
-	Roles                    *rolesDoc     `json:"roles,omitempty"`
+	GitHubCommentFeedback    *bool         `json:"github_comment_feedback,omitempty"`
+	Roles                    *Roles        `json:"roles,omitempty"`
 }
 
 // admissionDoc distinguishes a missing field from an explicit empty override.
@@ -212,12 +197,10 @@ type admissionDoc struct {
 // rawDoc is the raw JSON document shape used during parsing.
 type rawDoc struct {
 	NodeID              string            `json:"node_id"`
-	Database            string            `json:"database"`
-	WorkRoot            string            `json:"work_root"`
-	LogRoot             string            `json:"log_root"`
+	StateDir            string            `json:"state_dir"`
 	LogRetentionDays    *int              `json:"log_retention_days"`
 	SkillsDir           string            `json:"skills_dir"`
-	Workers             *int              `json:"workers"`
+	MaxConcurrentTasks  *int              `json:"max_concurrent_tasks"`
 	PollIntervalSeconds *int              `json:"poll_interval_seconds"`
 	ControlAPI          *controlDoc       `json:"control_api"`
 	Defaults            *defaultsDoc      `json:"defaults"`
@@ -254,23 +237,18 @@ func Parse(data []byte) (Config, error) {
 
 	cfg := Config{
 		NodeID:    strings.TrimSpace(raw.NodeID),
-		Database:  strings.TrimSpace(raw.Database),
-		WorkRoot:  strings.TrimSpace(raw.WorkRoot),
-		LogRoot:   strings.TrimSpace(raw.LogRoot),
+		StateDir:  strings.TrimSpace(raw.StateDir),
 		SkillsDir: strings.TrimSpace(raw.SkillsDir),
 	}
 	if cfg.NodeID == "" {
 		return Config{}, fmt.Errorf("config: node_id is required")
 	}
-	if cfg.Database == "" {
-		return Config{}, fmt.Errorf("config: database is required")
+	if cfg.StateDir == "" {
+		return Config{}, fmt.Errorf("config: state_dir is required")
 	}
-	if cfg.WorkRoot == "" {
-		return Config{}, fmt.Errorf("config: work_root is required")
-	}
-	if cfg.LogRoot == "" {
-		cfg.LogRoot = filepath.Join(filepath.Dir(cfg.Database), "logs")
-	}
+	cfg.Database = filepath.Join(cfg.StateDir, "daemon.sqlite")
+	cfg.WorkRoot = filepath.Join(cfg.StateDir, "worktrees")
+	cfg.LogRoot = filepath.Join(cfg.StateDir, "logs")
 	cfg.LogRetentionDays = 30
 	if raw.LogRetentionDays != nil {
 		if *raw.LogRetentionDays <= 0 || int64(*raw.LogRetentionDays) > math.MaxInt64/int64(24*time.Hour) {
@@ -281,12 +259,12 @@ func Parse(data []byte) (Config, error) {
 	if cfg.SkillsDir == "" {
 		return Config{}, fmt.Errorf("config: skills_dir is required")
 	}
-	cfg.Workers = 3
-	if raw.Workers != nil {
-		if *raw.Workers <= 0 {
-			return Config{}, fmt.Errorf("config: workers must be > 0")
+	cfg.MaxConcurrentTasks = 3
+	if raw.MaxConcurrentTasks != nil {
+		if *raw.MaxConcurrentTasks <= 0 {
+			return Config{}, fmt.Errorf("config: max_concurrent_tasks must be > 0")
 		}
-		cfg.Workers = *raw.Workers
+		cfg.MaxConcurrentTasks = *raw.MaxConcurrentTasks
 	}
 	cfg.PollIntervalSeconds = 60
 	if raw.PollIntervalSeconds != nil {
@@ -310,6 +288,9 @@ func Parse(data []byte) (Config, error) {
 	}
 
 	def := resolveDefaults(raw.Defaults)
+	if err := validateTaskDurationHours(def.MaxTaskDurationHours); err != nil {
+		return Config{}, fmt.Errorf("config: defaults: %w", err)
+	}
 
 	for i, r := range raw.Repos {
 		repo, err := buildRepo(def, r)
@@ -384,8 +365,7 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		Enabled:                  true,
 		MaxConcurrencyPerRepo:    2,
 		MaxWorkersPerTask:        3,
-		MaxTaskDurationMinutes:   45,
-		WorkerIdleTimeoutMinutes: 10,
+		MaxTaskDurationHours:     24,
 		WorkerTurnTimeoutMinutes: 20,
 		MaxReviewRounds:          3,
 		Admission: Admission{
@@ -394,7 +374,6 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 			IgnoreTitlePrefixes: []string{"[WIP]", "[Draft]"},
 			IgnoreBodyMarker:    "<!-- clickvibe:ignore -->",
 		},
-		FeedbackChannels:     []string{"control_api", "github_comment"},
 		AuthorizedResponders: []string{},
 		Roles: Roles{
 			Lead:     Role{Backend: BackendCodex, Model: "default"},
@@ -431,11 +410,8 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.MaxWorkersPerTask != nil {
 		dst.MaxWorkersPerTask = *ov.MaxWorkersPerTask
 	}
-	if ov.MaxTaskDurationMinutes != nil {
-		dst.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
-	}
-	if ov.WorkerIdleTimeoutMinutes != nil {
-		dst.WorkerIdleTimeoutMinutes = *ov.WorkerIdleTimeoutMinutes
+	if ov.MaxTaskDurationHours != nil {
+		dst.MaxTaskDurationHours = *ov.MaxTaskDurationHours
 	}
 	if ov.WorkerTurnTimeoutMinutes != nil {
 		dst.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
@@ -449,8 +425,8 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.Admission != nil {
 		applyAdmissionOverlay(&dst.Admission, ov.Admission)
 	}
-	if ov.FeedbackChannels != nil {
-		dst.FeedbackChannels = ov.FeedbackChannels
+	if ov.GitHubCommentFeedback != nil {
+		dst.GitHubCommentFeedback = *ov.GitHubCommentFeedback
 	}
 	if ov.AuthorizedResponders != nil {
 		dst.AuthorizedResponders = ov.AuthorizedResponders
@@ -480,8 +456,7 @@ func applyAdmissionOverlay(dst *Admission, ov *admissionDoc) {
 }
 
 // applyRolesOverlay sparsely merges role settings.
-func applyRolesOverlay(dst *Roles, ov *rolesDoc) {
-	applyRoleOverlay(&dst.Lead, ov.Orchestrator)
+func applyRolesOverlay(dst *Roles, ov *Roles) {
 	applyRoleOverlay(&dst.Lead, ov.Lead)
 	applyRoleOverlay(&dst.Worker, ov.Worker)
 	applyRoleOverlay(&dst.Reviewer, ov.Reviewer)
@@ -576,11 +551,8 @@ func validateRepo(r Repo) error {
 	if r.MaxWorkersPerTask <= 0 {
 		return fmt.Errorf("max_workers_per_task must be > 0")
 	}
-	if r.MaxTaskDurationMinutes <= 0 || int64(r.MaxTaskDurationMinutes) > math.MaxInt64/int64(time.Minute) {
-		return fmt.Errorf("max_task_duration_minutes is outside the supported positive range")
-	}
-	if r.WorkerIdleTimeoutMinutes <= 0 || int64(r.WorkerIdleTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
-		return fmt.Errorf("worker_idle_timeout_minutes is outside the supported positive range")
+	if err := validateTaskDurationHours(r.MaxTaskDurationHours); err != nil {
+		return err
 	}
 	if r.WorkerTurnTimeoutMinutes <= 0 || int64(r.WorkerTurnTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
 		return fmt.Errorf("worker_turn_timeout_minutes is outside the supported positive range")
@@ -595,11 +567,6 @@ func validateRepo(r Repo) error {
 	if mode == "label" && strings.TrimSpace(r.Admission.RequiredLabel) == "" {
 		return fmt.Errorf("admission.required_label is required when mode is label")
 	}
-	for _, ch := range r.FeedbackChannels {
-		if !validFeedbackChannels[ch] {
-			return fmt.Errorf("feedback channel %q must be one of control_api, github_comment", ch)
-		}
-	}
 	for _, entry := range []struct {
 		name string
 		role Role
@@ -611,6 +578,13 @@ func validateRepo(r Repo) error {
 		if !validBackends[entry.role.Backend] {
 			return fmt.Errorf("roles.%s.backend %q must be one of pi/codex/claude/acp", entry.name, entry.role.Backend)
 		}
+	}
+	return nil
+}
+
+func validateTaskDurationHours(hours int) error {
+	if hours < 0 || int64(hours) > math.MaxInt64/int64(time.Hour) {
+		return fmt.Errorf("max_task_duration_hours is outside the supported range")
 	}
 	return nil
 }
@@ -634,12 +608,8 @@ func buildRepo(def Repo, data []byte) (Repo, error) {
 }
 
 // WithOverride returns a copy of the repo with a sparse JSON overlay applied
-// (persisted HTTP overrides, sections 3.2 and 8). Only hot settings are
-// accepted: merge_policy, roles, admission, feedback_channels,
-// max_concurrency_per_repo, max_workers_per_task, enabled. Payloads containing gh_config_dir,
-// repo, base_branch, authorized_responders or max_review_rounds (or any
-// other unknown key), and non-object payloads, are rejected rather than
-// silently applied. Identity (repo key) and credential config cannot change.
+// (persisted HTTP overrides, sections 3.2 and 8). Only settings in
+// hotOverrideDoc are accepted. Non-object payloads and unknown keys are rejected.
 func (r Repo) WithOverride(data []byte) (Repo, error) {
 	if len(data) == 0 {
 		return r, nil
@@ -667,11 +637,8 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	if ov.MaxWorkersPerTask != nil {
 		out.MaxWorkersPerTask = *ov.MaxWorkersPerTask
 	}
-	if ov.MaxTaskDurationMinutes != nil {
-		out.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
-	}
-	if ov.WorkerIdleTimeoutMinutes != nil {
-		out.WorkerIdleTimeoutMinutes = *ov.WorkerIdleTimeoutMinutes
+	if ov.MaxTaskDurationHours != nil {
+		out.MaxTaskDurationHours = *ov.MaxTaskDurationHours
 	}
 	if ov.WorkerTurnTimeoutMinutes != nil {
 		out.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
@@ -679,8 +646,8 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	if ov.Admission != nil {
 		applyAdmissionOverlay(&out.Admission, ov.Admission)
 	}
-	if ov.FeedbackChannels != nil {
-		out.FeedbackChannels = ov.FeedbackChannels
+	if ov.GitHubCommentFeedback != nil {
+		out.GitHubCommentFeedback = *ov.GitHubCommentFeedback
 	}
 	if ov.Roles != nil {
 		applyRolesOverlay(&out.Roles, ov.Roles)
