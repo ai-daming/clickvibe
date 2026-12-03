@@ -478,6 +478,112 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 }
 
+func TestExecutionCardResumesAfterManualPause(t *testing.T) {
+	for _, scenario := range []struct {
+		name, pause, resume, role string
+		priorCard                 bool
+	}{
+		{"review recovery", stateReconcile, stateReviewing, "reviewer", true},
+		{"development recovery", stateReconcile, stateRunning, "lead", true},
+		{"merge recovery", stateReconcile, stateMerging, "", true},
+		{"merge feedback", stateReadyMerge, stateRunning, "lead", true},
+		{"merge approval", stateReadyMerge, stateMerging, "", true},
+		{"first card after merge approval", stateReadyMerge, stateMerging, "", false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			svc, st := newTestService(t, testRoute("compact"))
+			daemon := newMockDaemon()
+			ctx := t.Context()
+			binding := seedBinding(t, st, testIssue, testRequester, stateReviewing)
+			if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+				t.Fatal(err)
+			}
+			reviewing := testTask(stateReviewing)
+			daemon.setTask(reviewing, nil)
+			daemon.setSnapshot([]daemonclient.Task{reviewing}, "100")
+			startRunNode(t, svc, daemon)
+			send := func(id, kind string, payload any) {
+				t.Helper()
+				if err := daemon.sendEvent(id, kind, payload); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, st, func() bool {
+					cursor, err := st.Cursor(ctx, testNode)
+					return err == nil && cursor == id
+				}, "SSE cursor "+id)
+			}
+			if scenario.priorCard {
+				send("101", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "reviewer", RunID: 96})
+			}
+			pause := reviewing
+			pause.State, pause.Revision = scenario.pause, reviewing.Revision+1
+			daemon.setTask(pause, testAttention(attentionKindFor(pause.State), 13, pause.Revision))
+			send("102", "task.updated", pause)
+			anchor := executionCardKey(testIssue)
+			resumedKey := anchor
+			paused, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+			if scenario.priorCard {
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := decodePayload(t, paused)
+				if !before.IntakeCard.Finished || before.IntakeCard.WaitingForInput {
+					t.Fatalf("manual pause snapshot = %+v", before)
+				}
+				resumedKey = fmt.Sprintf("%s/resume/%d", anchor, paused.ID)
+			} else if !isNotFound(err) {
+				t.Fatalf("waiting task should have no progress card yet: %v", err)
+			}
+			queued := pause
+			queued.State, queued.Revision = stateQueued, pause.Revision+1
+			send("103", "task.updated", queued)
+			active := pause
+			active.State, active.Revision = scenario.resume, queued.Revision+1
+			daemon.setTask(active, nil)
+			send("104", "task.updated", active)
+			resumed, err := st.OutboxItem(ctx, resumedKey)
+			if err != nil {
+				t.Fatalf("resume did not post a new card: %v, keys = %v", err, pendingKeys(t, st))
+			}
+			card := decodePayload(t, resumed)
+			if card.ReplyTo != binding.RootMessageID || card.IntakeCard.Anchor != resumed.Key || card.IntakeCard.Finished ||
+				len(card.IntakeCard.ExecutionSteps) != 1 || card.IntakeCard.ExecutionSteps[0].Text != executionResumedText {
+				t.Fatalf("resumed card = %+v", card)
+			}
+			send("105", "task.updated", active)
+			if scenario.role != "" {
+				send("106", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: scenario.role, RunID: 97})
+				update, err := st.OutboxItem(ctx, resumedKey+"/update/106")
+				if err != nil {
+					t.Fatal(err)
+				}
+				steps := decodePayload(t, update).IntakeCard.ExecutionSteps
+				if len(steps) != 2 || steps[1].Text != executionRole(scenario.role, 97, "")+" 已开始" {
+					t.Fatalf("progress after resume = %+v", steps)
+				}
+			} else {
+				merged := active
+				merged.State, merged.Revision = stateMerged, active.Revision+1
+				send("106", "task.updated", merged)
+				update, err := st.LatestIntakeCardProgress(ctx, resumedKey, math.MaxInt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				final := decodePayload(t, update)
+				if !final.IntakeCard.Finished || final.Text != "已合并交付" {
+					t.Fatalf("merge completion did not update the new card: %+v", final)
+				}
+			}
+			if scenario.priorCard {
+				old, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+				if err != nil || old.ID != paused.ID || countKeys(t, st, anchor+"/resume/") != 2 {
+					t.Fatalf("unexpected progress cards after resume: %v, %v", pendingKeys(t, st), err)
+				}
+			}
+		})
+	}
+}
+
 // TestDeferredExternalPromotionAndResync: ErrPromotionPending defers the
 // task without blocking the cursor; the periodic retry promotes it through
 // the atomic reservation (reusing an existing topic on race, never queuing

@@ -295,8 +295,15 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	if err != nil && !first {
 		return err
 	}
-	if first && (final != "" || resumeCheck) {
-		return nil
+	if first {
+		if final != "" || (resumeCheck && ref.lastAttentionID == 0) {
+			return nil
+		}
+		if resumeCheck {
+			// A task can first enter Feishu while waiting for human action,
+			// before it has produced any progress card or run events.
+			line = executionResumedText
+		}
 	}
 	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true}
 	key := firstAnchor
@@ -312,10 +319,8 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 			if final != "" && old.Finished && final == previous.Text {
 				return nil
 			}
-			// Older snapshots only marked the waiting state in the result text.
-			wasWaiting := old.WaitingForInput || (old.Finished && previous.Text == executionWaitingText)
 			switch {
-			case active && wasWaiting:
+			case active && old.Finished:
 				card.Anchor = fmt.Sprintf("%s/resume/%d", firstAnchor, latest.ID)
 				key = card.Anchor
 				for _, previousWorker := range old.Workers {
@@ -377,8 +382,7 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 		final = "任务已取消"
 	}
 	if final != "" || (executionActive(task.State) && !executionActive(binding.LastNotifiedState)) {
-		ref := taskRef{issueKey: task.IssueKey, state: task.State, mode: route.NotifyMode, bot: binding.Bot,
-			chatID: binding.ChatID, threadID: binding.ThreadID, rootMessage: binding.RootMessageID}
+		ref := boundTaskRef(route, binding, &task)
 		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil); err != nil {
 			return err
 		}

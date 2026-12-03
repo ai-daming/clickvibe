@@ -27,16 +27,17 @@ type nodeState struct {
 }
 
 type taskRef struct {
-	issueKey    string
-	repo        string
-	issueNumber int
-	title       string
-	state       string
-	mode        string // route notify mode snapshot for progress gating
-	bot         string
-	chatID      string
-	threadID    string
-	rootMessage string
+	issueKey        string
+	repo            string
+	issueNumber     int
+	title           string
+	state           string
+	mode            string // route notify mode snapshot for progress gating
+	bot             string
+	chatID          string
+	threadID        string
+	rootMessage     string
+	lastAttentionID int64
 }
 
 // nodeWork is one unit of serialized work. All store mutations for a node —
@@ -635,20 +636,25 @@ func (s *Service) indexTask(st *nodeState, route config.Route, binding *store.Bi
 		delete(st.progress, task.IssueKey)
 		return
 	}
-	st.taskIndex[task.ID] = taskRef{
-		issueKey:    task.IssueKey,
-		repo:        task.Repo,
-		issueNumber: task.IssueNumber,
-		title:       task.Title,
-		state:       task.State,
-		mode:        route.NotifyMode,
-		bot:         binding.Bot,
-		chatID:      binding.ChatID,
-		threadID:    binding.ThreadID,
-		rootMessage: binding.RootMessageID,
-	}
+	st.taskIndex[task.ID] = boundTaskRef(route, binding, task)
 	if task.State != stateRunning && task.State != stateReviewing {
 		delete(st.progress, task.IssueKey)
+	}
+}
+
+func boundTaskRef(route config.Route, binding *store.Binding, task *daemonclient.Task) taskRef {
+	return taskRef{
+		issueKey:        task.IssueKey,
+		repo:            task.Repo,
+		issueNumber:     task.IssueNumber,
+		title:           task.Title,
+		state:           task.State,
+		mode:            route.NotifyMode,
+		bot:             binding.Bot,
+		chatID:          binding.ChatID,
+		threadID:        binding.ThreadID,
+		rootMessage:     binding.RootMessageID,
+		lastAttentionID: binding.LastAttentionID,
 	}
 }
 
