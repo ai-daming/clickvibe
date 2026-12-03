@@ -18,6 +18,15 @@ func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	review, err := w.PrepareReview(ctx, lead, gitT(t, lead.Dir, "rev-parse", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := w.CleanupReview(ctx, lead, review); err != nil {
+			t.Error(err)
+		}
+	})
 	common := gitT(t, lead.Dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	leadGit := gitT(t, lead.Dir, "rev-parse", "--absolute-git-dir")
 	workerGit := gitT(t, worker.Dir, "rev-parse", "--absolute-git-dir")
@@ -42,7 +51,7 @@ func TestCodexDriverLinkedGitWritableRoots(t *testing.T) {
 		},
 		{name: "worker", config: SessionConfig{WorkDir: worker.Dir},
 			writable: []string{workerGit, filepath.Join(common, "objects")}},
-		{name: "reviewer", config: SessionConfig{WorkDir: lead.Dir, ReadOnly: true}},
+		{name: "reviewer", config: SessionConfig{WorkDir: review.Dir}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			args, err := codexArgs(ctx, test.config)

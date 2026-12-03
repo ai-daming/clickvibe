@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,7 +10,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -27,9 +27,32 @@ func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Re
 		if err != nil {
 			return err
 		}
-		return e.confirmPR(ctx, task, repo, pr, head)
+		return e.syncPRBody(ctx, task, repo, pr, head)
 	}
 	return e.createPR(ctx, task, repo, head)
+}
+
+func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
+		return fmt.Errorf("PR identity does not match the pushed candidate")
+	}
+	if task.PRBody != "" && pr.Body != buildPRBody(task) {
+		if err := e.update(ctx, task, func(t *store.Task) {
+			t.PRNumber, t.PRURL = pr.Number, pr.URL
+			t.PendingEffect = "update_pr_body:" + head
+		}); err != nil {
+			return err
+		}
+		if err := e.GitHub.UpdatePRBody(ctx, repo, pr.Number, buildPRBody(task)); err != nil {
+			return err
+		}
+		var err error
+		pr, err = e.GitHub.GetPR(ctx, repo, pr.Number)
+		if err != nil {
+			return err
+		}
+	}
+	return e.confirmPR(ctx, task, repo, pr, head)
 }
 
 func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
@@ -46,6 +69,9 @@ func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Rep
 func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
+	}
+	if task.PRBody != "" && pr.Body != buildPRBody(task) {
+		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
 	return e.update(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
@@ -82,12 +108,27 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			return err
 		}
 		if exists {
+			if task.ReconcileAction == "resolve_unmerged" {
+				return e.syncPRBody(ctx, task, repo, pr, head)
+			}
 			return e.confirmPR(ctx, task, repo, pr, head)
 		}
 		if task.ReconcileAction != "resolve_unmerged" {
 			return fmt.Errorf("GitHub has no PR for the recorded branch; resolve the unmerged task to create it")
 		}
 		return e.afterPush(ctx, task, repo, head)
+	case "update_pr_body":
+		if task.State != store.Running || task.PRNumber <= 0 || task.PRBody == "" {
+			return store.ErrConflict
+		}
+		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return err
+		}
+		if task.ReconcileAction == "resolve_unmerged" {
+			return e.syncPRBody(ctx, task, repo, pr, head)
+		}
+		return e.confirmPR(ctx, task, repo, pr, head)
 	case "merge":
 		if task.State != store.Merging || task.ReviewedSHA != head {
 			return store.ErrConflict
@@ -127,9 +168,7 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 		// The report still identifies the previous reviewed branch head.
 		prior := task.ReviewedSHA
 		if prior == "" && task.ReviewReport != "" {
-			if verdict, err := review.Parse(task.ReviewReport); err == nil {
-				prior = verdict.Baseline
-			}
+			prior = storedReviewBaseline(task.ReviewReport)
 		}
 		if got != prior || task.PRNumber == 0 {
 			return fmt.Errorf("a different commit now occupies the recorded branch")
@@ -148,9 +187,28 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	return e.afterPush(ctx, task, repo, head)
 }
 
+func storedReviewBaseline(report string) string {
+	// Recovery uses the previous commit identity from the archived report.
+	// The report itself never authorizes a merge or a new approval.
+	var evidence struct {
+		Baseline string `json:"baseline"`
+	}
+	raw := strings.TrimSpace(report)
+	if body, ok := strings.CutPrefix(raw, "```json\n"); ok {
+		raw, ok = strings.CutSuffix(body, "\n```")
+		if !ok {
+			return ""
+		}
+	}
+	if err := json.Unmarshal([]byte(raw), &evidence); err != nil {
+		return ""
+	}
+	return evidence.Baseline
+}
+
 func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) error {
 	if task.ReviewedSHA == "" {
-		return fmt.Errorf("merge requires a passed review at the exact HEAD")
+		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
 		return e.readyForApproval(ctx, task, nil)

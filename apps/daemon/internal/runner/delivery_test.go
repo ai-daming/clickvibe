@@ -16,6 +16,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -23,7 +24,9 @@ type fakePRHost struct {
 	branchHead func(string) string
 	pr         merge.PullRequest
 	published  int
+	bodyEdits  int
 	merged     int
+	loseEdit   bool
 	loseMerge  bool
 	failChecks bool
 }
@@ -46,11 +49,25 @@ func (h *fakePRHost) FindPR(ctx context.Context, repo config.Repo, _ string) (me
 	return pr, true, err
 }
 
-func (h *fakePRHost) CreatePR(ctx context.Context, repo config.Repo, head, _, _ string) (merge.PullRequest, error) {
+func (h *fakePRHost) CreatePR(ctx context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
 	h.published++
 	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = 17, head, repo.BaseBranch
 	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", !h.failChecks
+	h.pr.Title, h.pr.Body = title, body
 	return h.GetPR(ctx, repo, h.pr.Number)
+}
+
+func (h *fakePRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int, body string) error {
+	if number != h.pr.Number {
+		return fmt.Errorf("PR body edit targets another PR")
+	}
+	h.pr.Body = body
+	h.bodyEdits++
+	if h.loseEdit {
+		h.loseEdit = false
+		return errors.New("PR body edit response was lost")
+	}
+	return nil
 }
 
 func (h *fakePRHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
@@ -127,6 +144,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 		unlimitedDuration bool
 		lateApproval      bool
 		ciAction          string
+		reviewWait        bool
+		bodyOnly          bool
+		lostBodyEdit      bool
 	}{
 		{name: "manual-delayed-approval", mode: "manual", lateApproval: true},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
@@ -139,6 +159,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "elapsed-time-budget-after-edit", mode: "auto-if-green", expireAfterEdit: true},
 		{name: "unlimited-duration-after-24-hours", mode: "auto-if-green", unlimitedDuration: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
+		{name: "review-wait-resumes-review-without-lead", mode: "auto-if-green", reviewWait: true},
+		{name: "pr-description-only-rework", mode: "auto-if-green", bodyOnly: true},
+		{name: "reconcile-lost-pr-body-edit-response", mode: "auto-if-green", bodyOnly: true, lostBodyEdit: true},
 		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
 		{name: "failed-ci-can-be-cancelled", mode: "manual", ciAction: "cancel"},
 		{name: "reconcile-lost-merge-response", mode: "auto-if-green", lostMerge: true},
@@ -172,7 +195,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			remote := &fakePRHost{pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "refs/heads/main")},
 				branchHead: func(branch string) string { return git(origin, "rev-parse", "refs/heads/"+branch) },
-				loseMerge:  scenario.lostMerge, failChecks: scenario.ciAction != ""}
+				loseMerge:  scenario.lostMerge, loseEdit: scenario.lostBodyEdit, failChecks: scenario.ciAction != ""}
 			db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
 			if err != nil {
 				t.Fatal(err)
@@ -187,6 +210,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 				marker := filepath.Join(root, "setup-first-attempt")
 				repo.WorktreeSetupCmd = fmt.Sprintf("if [ ! -f %q ]; then touch %q; echo fixture-setup-failed >&2; exit 4; fi; echo fixture-setup-retried", marker, marker)
 			}
+			if scenario.bodyOnly {
+				repo.WorktreeSetupCmd = `case "$PWD" in */.reviews/*) mkdir -p node_modules && touch node_modules/fixture-ready;; esac`
+			}
 			workspace := &Worktrees{Root: filepath.Join(root, "work"), Env: func(config.Repo) []string {
 				return append(os.Environ(), "HOME="+root)
 			}}
@@ -200,6 +226,15 @@ func TestDeliveryLocalGit(t *testing.T) {
 			const leadSession = "8fbce9cb-bff9-4c5e-8aa2-b08809daf18c"
 			var leadCalls, reviews int
 			var cleaned int
+			var leadDir string
+			var reviewDirs []string
+			const deliverySummary = "Lead completed and tested the change"
+			description := func() string {
+				if scenario.bodyOnly {
+					return fmt.Sprintf("## 修改说明\n\n兼容性说明第 %d 版\n\n- 类型检查通过", leadCalls)
+				}
+				return deliverySummary
+			}
 			engine := Engine{Store: db, GitHub: remote, Worktrees: workspace, Guard: merge.New(remote),
 				SkillsDir: filepath.Dir(skills), LogRoot: filepath.Join(root, "logs"),
 				ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
@@ -213,6 +248,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					switch req.Role.Backend {
 					case "codex":
 						leadCalls++
+						leadDir = req.WorkDir
 						if req.ReadOnly || req.WorkDir == "" || req.Env["FIXTURE_LEAD_RUN"] == "" {
 							return Result{}, errors.New("Lead does not have a writable checkout and worker environment")
 						}
@@ -277,17 +313,47 @@ func TestDeliveryLocalGit(t *testing.T) {
 							}
 							patch = "human revised\n"
 						}
-						return Result{Text: `{"status":"done","summary":"Lead completed and tested the change"}`},
-							os.WriteFile(path, []byte(patch), 0600)
+						verdict := leadResult{Status: "done", Summary: deliverySummary}
+						if scenario.bodyOnly {
+							verdict.PRBody, patch = description(), "draft\n"
+						}
+						result, err := json.Marshal(verdict)
+						if err != nil {
+							return Result{}, err
+						}
+						return Result{Text: string(result)}, os.WriteFile(path, []byte(patch), 0600)
 					case "claude":
 						reviews++
-						if !req.ReadOnly || req.Resume || len(req.Env) != 0 {
-							return Result{}, errors.New("review must be an independent read-only session")
+						if req.ReadOnly || req.Resume || len(req.Env) != 0 || req.WorkDir == leadDir {
+							return Result{}, errors.New("review must be an independent writable session")
 						}
+						reviewDirs = append(reviewDirs, req.WorkDir)
 						head := git(req.WorkDir, "rev-parse", "HEAD")
-						passed := (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap
-						data, err := json.Marshal(map[string]any{"passed": passed, "baseline": head,
-							"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict"})
+						if head != remote.branchHead(remote.pr.HeadBranch) || git(req.WorkDir, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD" {
+							return Result{}, errors.New("review worktree does not have the exact detached candidate")
+						}
+						if err := os.WriteFile(filepath.Join(req.WorkDir, "fixture.tsbuildinfo"), []byte("typecheck cache"), 0600); err != nil {
+							return Result{}, err
+						}
+						if scenario.bodyOnly {
+							if _, err := os.Stat(filepath.Join(req.WorkDir, "node_modules", "fixture-ready")); err != nil {
+								return Result{}, fmt.Errorf("setup did not run in the detached worktree: %w", err)
+							}
+						}
+						expectedBody := "Closes #1\n\n" + description()
+						if remote.pr.Body != expectedBody || !strings.Contains(req.Prompt, "PR Title: Update docs\nPR Body:\n"+expectedBody+"\n\nFrozen base SHA:") {
+							return Result{}, errors.New("the delivered PR title and body are missing from the frozen review prompt")
+						}
+						decision := review.ChangesRequired
+						if (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap {
+							decision = review.Approve
+						}
+						if scenario.reviewWait && reviews == 1 {
+							decision = review.Wait
+						}
+						data, err := json.Marshal(map[string]any{"decision": decision, "baseline": head,
+							"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict",
+							"decisionBrief": "Restore the external test service"})
 						return Result{Text: string(data)}, err
 					}
 					return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
@@ -374,6 +440,28 @@ func TestDeliveryLocalGit(t *testing.T) {
 				return final
 			}
 			final := dispatch()
+			if scenario.reviewWait || scenario.lostBodyEdit {
+				action, payload := "resume", []byte(nil)
+				if scenario.reviewWait {
+					attention, err := db.OpenAttention(ctx, final.ID)
+					if err != nil || !strings.Contains(attention.Prompt, "Restore the external test service") ||
+						final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewRounds != 0 ||
+						leadCalls != 1 || reviews != 1 || remote.merged != 0 {
+						t.Fatalf("WAIT did not pause for a direct review retry: %+v, attention: %+v (%v)", final, attention, err)
+					}
+					action, payload = "reply", []byte(`{"text":"External test service restored"}`)
+				} else if final.State != store.Reconcile || !strings.HasPrefix(final.PendingEffect, "update_pr_body:") ||
+					remote.bodyEdits != 1 || reviews != 1 {
+					t.Fatalf("lost PR body update was not journaled: %+v (%d edits, %d reviews)", final, remote.bodyEdits, reviews)
+				}
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, final.ID, action, "control_api", payload)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				final = dispatch()
+			}
 			if scenario.ciAction != "" {
 				attention, err := db.OpenAttention(ctx, final.ID)
 				slots, slotsErr := db.ActiveCount(ctx)
@@ -520,6 +608,18 @@ func TestDeliveryLocalGit(t *testing.T) {
 				final = dispatch()
 			}
 			wantRounds, wantText := 2, "fixed"
+			if scenario.reviewWait {
+				wantRounds, wantText = 1, "draft"
+				if leadCalls != 1 || reviews != 2 {
+					t.Fatalf("WAIT restarted the Lead or skipped a review: %d Lead calls, %d reviews", leadCalls, reviews)
+				}
+			}
+			if scenario.bodyOnly {
+				wantText = "draft"
+				if remote.bodyEdits != 1 || leadCalls != 2 {
+					t.Fatalf("body-only rework modified another PR or repeated the update: %d edits, %d Lead calls", remote.bodyEdits, leadCalls)
+				}
+			}
 			if scenario.manualRework {
 				wantRounds, wantText = 3, "human revised"
 			}
@@ -532,6 +632,14 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			if cleaned != wantCleaned {
 				t.Fatalf("task endpoints cleaned %d times, want %d", cleaned, wantCleaned)
+			}
+			for _, dir := range reviewDirs {
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					t.Fatalf("review worktree was not removed: %s (%v)", dir, err)
+				}
+			}
+			if git(leadDir, "status", "--porcelain") != "" || strings.Contains(git(leadDir, "worktree", "list", "--porcelain"), "/.reviews/") {
+				t.Fatal("review artifacts polluted the Lead workspace or remained registered in Git")
 			}
 			runs, err := db.Runs(ctx, final.ID, false)
 			if err != nil {

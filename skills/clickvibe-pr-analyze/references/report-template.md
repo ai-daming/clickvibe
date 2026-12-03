@@ -22,7 +22,7 @@
 
 ## 结论
 
-**建议动作**: {APPROVE | REQUEST CHANGES | COMMENT | WAIT}
+**建议动作**: {APPROVE | CHANGES_REQUIRED | WAIT}
 
 {两到四句人话：这个 PR 要改变什么；正常什么场景会出错或为什么可以通过；谁会看到什么后果。不要先写内部状态码。}
 

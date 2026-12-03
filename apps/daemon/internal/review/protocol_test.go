@@ -7,7 +7,7 @@ import (
 )
 
 func TestParseFindingFormats(t *testing.T) {
-	const rejected = `{"passed":false,"baseline":"84ea5e1ea03b39b29ae0deb362149a92799ef5b1","summary":"REQUEST CHANGES","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED",`
+	const rejected = `{"decision":"CHANGES_REQUIRED","baseline":"84ea5e1ea03b39b29ae0deb362149a92799ef5b1","summary":"REQUEST CHANGES","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED",`
 	// The Review Agent reported this blocking warning under both findings fields.
 	const productionFindings = `"findings":[{
 		"id":"F1","severity":"WARNING","blocking":true,"confidence":10,
@@ -33,7 +33,7 @@ func TestParseFindingFormats(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if *got.Passed || !slices.Equal(got.Findings, tc.want) {
+			if got.Decision != ChangesRequired || !slices.Equal(got.Findings, tc.want) {
 				t.Fatalf("unexpected verdict: %+v, want findings %q", got, tc.want)
 			}
 		})
@@ -41,7 +41,7 @@ func TestParseFindingFormats(t *testing.T) {
 }
 
 func TestStructuredFindingsRetainApprovalGate(t *testing.T) {
-	const approval = `{"passed":true,"baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"COMPLETE","findings":`
+	const approval = `{"decision":"APPROVE","baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"COMPLETE","findings":`
 	for _, tc := range []struct{ finding, message string }{
 		{`{"severity":"cRiTiCaL","summary":"Cannot proceed"}`, "critical finding"},
 		{`{"severity":"WARNING","blocking":true,"summary":"Unmet acceptance criterion"}`, "blocking finding"},
@@ -50,13 +50,13 @@ func TestStructuredFindingsRetainApprovalGate(t *testing.T) {
 			t.Errorf("expected gate to reject %s: %v", tc.finding, err)
 		}
 	}
-	if got, err := Parse(approval + `[{"severity":"WARNING","blocking":false,"summary":"Follow-up"}]}`); err != nil || !*got.Passed {
+	if got, err := Parse(approval + `[{"severity":"WARNING","blocking":false,"summary":"Follow-up"}]}`); err != nil || got.Decision != Approve {
 		t.Fatalf("non-blocking finding prevented approval: %+v, %v", got, err)
 	}
 }
 
 func TestParseRejectsInvalidFindingTypes(t *testing.T) {
-	const rejected = `{"passed":false,"baseline":"head","summary":"Changes required","findings":`
+	const rejected = `{"decision":"CHANGES_REQUIRED","baseline":"head","summary":"Changes required","findings":`
 	for _, findings := range []string{`{"summary":"no array"}`, `"no array"`, `null`, `[10]`, `[true]`, `[null]`, `[[]]`,
 		`[{"blocking":"true"}]`, `[{"summary":}]`} {
 		if _, err := Parse(rejected + findings + "}"); err == nil || !strings.Contains(err.Error(), "invalid review verdict") {
@@ -66,20 +66,34 @@ func TestParseRejectsInvalidFindingTypes(t *testing.T) {
 }
 
 func TestDoesNotAcceptContradictoryOrMultipleVerdicts(t *testing.T) {
-	const pass = `{"passed":true,"baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}`
+	const pass = `{"decision":"APPROVE","baseline":"head","summary":"Verified candidate","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}`
 	for _, raw := range []string{
-		`{"passed":true,"baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"CRITICAL","summary":"Test failed"}]}`,
+		`{"decision":"APPROVE","baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"CRITICAL","summary":"Test failed"}]}`,
+		`{"decision":"APPROVE","baseline":"head","summary":"OK","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","structuredFindings":[{"severity":"WARNING","blocking":true}]}`,
+		`{"decision":"MAYBE","baseline":"head","summary":"Unknown verdict"}`,
+		`{"decision":"wait","baseline":"head","summary":"Invalid case"}`,
+		`{"passed":false,"baseline":"head","summary":"Legacy verdict"}`,
+		`{"decision":"WAIT","passed":true,"baseline":"head","summary":"Conflicting verdict"}`,
+		`{"decision":"APPROVE","passed":false,"baseline":"head","summary":"Conflicting verdict","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED"}`,
 		pass + " " + pass,
 		"```json\n" + pass,
-		`{"passed":false,"summary":`,
+		`{"decision":"CHANGES_REQUIRED","summary":`,
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("accepted invalid review verdict %s", raw)
 		}
 	}
 	raw := "```json\n" + pass + "\n```"
-	if got, err := Parse(raw); err != nil || !*got.Passed {
+	if got, err := Parse(raw); err != nil || got.Decision != Approve {
 		t.Fatalf("parse fenced verdict: %+v %v", got, err)
+	}
+}
+
+func TestParseWaitDecision(t *testing.T) {
+	raw := `{"decision":"WAIT","baseline":"head","breakerState":"TRIPPED","scopeAudit":"INCOMPLETE","summary":"Runner unavailable","decisionBrief":"Restore the test environment","structuredFindings":[{"severity":"WARNING","blocking":true}]}`
+	got, err := Parse(raw)
+	if err != nil || got.Decision != Wait || got.DecisionBrief != "Restore the test environment" {
+		t.Fatalf("parse WAIT: %+v, %v", got, err)
 	}
 }
 

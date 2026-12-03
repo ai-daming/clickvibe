@@ -321,6 +321,54 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 	return Workspace{Dir: wtDir, Branch: branch, BaseSHA: base}, nil
 }
 
+// PrepareReview checks out the exact candidate in a temporary detached worktree.
+func (w *Worktrees) PrepareReview(ctx context.Context, task Workspace, head string) (Workspace, error) {
+	if task.Branch == "" {
+		return Workspace{}, errors.New("runner: review requires a task branch")
+	}
+	if err := w.validateWorkspace(ctx, nil, task); err != nil {
+		return Workspace{}, err
+	}
+	resolved, err := w.git(ctx, nil, task.Dir, "rev-parse", "--verify", "--end-of-options", head+"^{commit}")
+	if err != nil || resolved != head {
+		return Workspace{}, errors.New("runner: review requires an exact candidate SHA")
+	}
+	root := filepath.Join(filepath.Dir(task.Dir), ".reviews")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return Workspace{}, err
+	}
+	if info, err := os.Lstat(root); err != nil || !info.IsDir() {
+		return Workspace{}, errors.New("runner: review root must be a real directory")
+	}
+	dir, err := os.MkdirTemp(root, filepath.Base(task.Dir)+"-")
+	if err != nil {
+		return Workspace{}, err
+	}
+	ws := Workspace{Dir: dir, BaseSHA: task.BaseSHA}
+	if _, err := w.git(ctx, nil, task.Dir, "worktree", "add", "--detach", dir, head); err != nil {
+		// Git normally rolls back failed worktree creation. A cancelled
+		// process may have left the checkout or its registration behind.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		removeErr := os.RemoveAll(dir)
+		_, pruneErr := w.git(cleanupCtx, nil, task.Dir, "worktree", "prune", "--expire=now")
+		return Workspace{}, errors.Join(err, removeErr, pruneErr)
+	}
+	return ws, nil
+}
+
+// CleanupReview discards build artifacts and unregisters the detached checkout.
+func (w *Worktrees) CleanupReview(ctx context.Context, task, review Workspace) error {
+	root := filepath.Join(filepath.Dir(task.Dir), ".reviews")
+	if review.Branch != "" || filepath.Dir(review.Dir) != root ||
+		!strings.HasPrefix(filepath.Base(review.Dir), filepath.Base(task.Dir)+"-") {
+		return errors.New("runner: refusing to remove a non-review worktree")
+	}
+	_, err := w.git(ctx, nil, task.Dir, "worktree", "remove", "--force", review.Dir)
+	_, pruneErr := w.git(ctx, nil, task.Dir, "worktree", "prune")
+	return errors.Join(err, pruneErr)
+}
+
 func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws Workspace) error {
 	if ws.Dir == "" {
 		return errors.New("runner: workspace dir is empty")

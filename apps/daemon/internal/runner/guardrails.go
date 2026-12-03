@@ -27,10 +27,15 @@ func taskBudgetRemaining(task store.Task, hours int, now time.Time) (time.Durati
 }
 
 func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {
-	if task.SetupComplete {
+	stage := task.State
+	review := stage == store.Reviewing
+	if !review && task.SetupComplete {
 		return nil
 	}
 	if strings.TrimSpace(repo.WorktreeSetupCmd) == "" {
+		if review {
+			return nil
+		}
 		return e.update(ctx, task, func(t *store.Task) { t.SetupComplete = true })
 	}
 	cli := CLI{}
@@ -45,6 +50,16 @@ func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo confi
 		return err
 	}
 	record := store.Run{TaskID: task.ID, Role: roleLead, Label: "worktree setup", Backend: "shell"}
+	if review {
+		record.Role, record.Label = roleReview, "review worktree setup"
+		parent, err := e.latestRun(ctx, task.ID, roleLead)
+		if err != nil {
+			return err
+		}
+		if parent != nil {
+			record.ParentRunID = &parent.ID
+		}
+	}
 	writer, err := runlog.Open(ctx, e.Store, e.LogRoot, *task, record, repo.WorktreeSetupCmd)
 	if err != nil {
 		return err
@@ -69,8 +84,11 @@ func (e *Engine) setupWorktree(ctx context.Context, task *store.Task, repo confi
 	if runErr != nil {
 		prompt := fmt.Sprintf("工作区初始化失败。检查配置或依赖后回复即可重试。\n日志：%s\n%v", run.LogPath, finishErr)
 		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			t.ResumeState = store.Running
+			t.ResumeState = stage
 		})
+	}
+	if review {
+		return nil
 	}
 	return e.update(ctx, task, func(t *store.Task) { t.SetupComplete = true })
 }

@@ -66,13 +66,19 @@ func (h *deliveryHost) FindPR(ctx context.Context, repo config.Repo, _ string) (
 	return pr, err == nil, err
 }
 
-func (h *deliveryHost) CreatePR(ctx context.Context, repo config.Repo, branch, _, _ string) (merge.PullRequest, error) {
+func (h *deliveryHost) CreatePR(ctx context.Context, repo config.Repo, branch, title, body string) (merge.PullRequest, error) {
 	h.created++
 	h.pr.Number, h.pr.BaseBranch, h.pr.HeadBranch = 17, repo.BaseBranch, branch
 	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", true
+	h.pr.Title, h.pr.Body = title, body
 	h.pr.Mergeable, h.pr.MergeStatus = "MERGEABLE", "CLEAN"
 	h.pr.Checks = []merge.CheckEvidence{{Name: "daemon", Status: "COMPLETED", Conclusion: "SUCCESS"}}
 	return h.GetPR(ctx, repo, 17)
+}
+
+func (h *deliveryHost) UpdatePRBody(_ context.Context, _ config.Repo, _ int, body string) error {
+	h.pr.Body = body
+	return nil
 }
 
 func (h *deliveryHost) GetBranchSHA(ctx context.Context, _ config.Repo, branch string) (string, bool, error) {
@@ -108,9 +114,16 @@ type deliveryAgent struct {
 }
 
 func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runner.Hooks) (runner.Result, error) {
+	if req.ReadOnly || req.Resume {
+		return runner.Result{}, errors.New("review must be a fresh writable run")
+	}
 	sha, err := deliveryGit(ctx, req.WorkDir, "rev-parse", "HEAD")
-	if err != nil || !req.ReadOnly || req.Resume {
-		return runner.Result{}, errors.New("review must be a separate read-only fresh run")
+	if err != nil {
+		return runner.Result{}, err
+	}
+	branch, err := deliveryGit(ctx, req.WorkDir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil || branch != "HEAD" {
+		return runner.Result{}, fmt.Errorf("review requires a detached worktree, got %q (%v)", branch, err)
 	}
 	for _, evidence := range []string{
 		"Frozen head SHA: " + sha, "mergeStateStatus=CLEAN", `"name":"daemon"`, `"conclusion":"SUCCESS"`,
@@ -120,7 +133,7 @@ func (a *deliveryAgent) Run(ctx context.Context, req runner.AgentRequest, _ runn
 			return runner.Result{}, fmt.Errorf("reviewer missing evidence %q", evidence)
 		}
 	}
-	return runner.Result{Text: fmt.Sprintf(`{"passed":true,"baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Reviewed"}`, sha),
+	return runner.Result{Text: fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"Reviewed"}`, sha),
 		Usage: runner.Usage{In: 5, Out: 2}}, nil
 }
 

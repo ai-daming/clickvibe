@@ -52,11 +52,13 @@ func (w *Worktrees) Cleanup(ctx context.Context, repo config.Repo, number int) e
 	subtaskPrefix := issueNumber("clickvibe/"+issue) + "-sub-"
 	for _, line := range strings.Split(registered, "\x00") {
 		path, ok := strings.CutPrefix(line, "worktree ")
-		if !ok || filepath.Dir(path) != dir {
+		if !ok {
 			continue
 		}
 		base := filepath.Base(path)
-		if base != issue && !strings.HasPrefix(base, subtaskPrefix) {
+		taskWorktree := filepath.Dir(path) == dir && (base == issue || strings.HasPrefix(base, subtaskPrefix))
+		reviewWorktree := filepath.Dir(path) == filepath.Join(dir, ".reviews") && strings.HasPrefix(base, issue+"-")
+		if !taskWorktree && !reviewWorktree {
 			continue
 		}
 		if _, err := w.git(ctx, &repo, cache, "worktree", "remove", "--force", path); err != nil {

@@ -80,3 +80,28 @@ esac
 		t.Fatal(err)
 	}
 }
+
+func TestPRReadsAndUpdatesMarkdownBody(t *testing.T) {
+	fakeGH(t, `case "$1 $2" in
+  "pr view")
+    case "$*" in *number,url,title,body,*) ;; *) exit 32;; esac
+    printf '%s\n' '{"number":17,"url":"https://example.test/pull/17","state":"OPEN","title":"Candidate title","body":"Compatibility note\n\n- Test passed","headRefName":"candidate","headRefOid":"head","baseRefName":"main","baseRefOid":"base","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}';;
+  "pr checks") printf '%s\n' '[{"bucket":"pass"}]';;
+  "pr edit")
+    [ "$#" -eq 6 ] && [ "$3" = 17 ] && [ "$4" = --repo ] &&
+    [ "$5" = testorg/project ] && [ "$6" = "--body=$EXPECTED_BODY" ];;
+  *) exit 31;;
+esac
+`)
+	const body = "Compatibility note\n\n- Test passed"
+	t.Setenv("EXPECTED_BODY", body)
+	c := New(nil)
+	repo := config.Repo{Repo: "testorg/project"}
+	pr, err := c.GetPR(t.Context(), repo, 17)
+	if err != nil || pr.Title != "Candidate title" || pr.Body != body || !pr.ChecksGreen {
+		t.Fatalf("GitHub PR snapshot = %+v, error = %v", pr, err)
+	}
+	if err := c.UpdatePRBody(t.Context(), repo, pr.Number, body); err != nil {
+		t.Fatal(err)
+	}
+}

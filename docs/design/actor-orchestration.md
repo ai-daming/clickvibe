@@ -230,7 +230,7 @@ sequenceDiagram
 3. **Lead `turn_finished` 的 4 种分支判定**：
    - **分支 A：Lead 输出结构化终态 `{"status":"done", ...}`**
      - 若仍有 `running` Worker → **拒绝结束**，Daemon 向 Lead Mailbox 投递 `system_nudge`（列出仍在运行的 `worker_id`），要求 Lead 等待事件或显式 `close`/`abort` 后再宣告完成；
-     - 若无 `running` Worker → Daemon 统一 `close` 所有剩余 `idle`/`failed` Worker 并清理其 worktree，Task 流转到后续 delivery / review 阶段。
+     - 若无 `running` Worker → Daemon 保存 Lead 提供的 `pr_body`，省略时使用 `summary`，统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，Task 流转到 PR 交付和独立审查阶段。
    - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
      - Task 进入 `needs_input` 并创建 `attention` 通知管理员；
      - **不中止**后台正在 `running` 的 Worker；

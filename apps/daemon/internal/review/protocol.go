@@ -11,8 +11,14 @@ import (
 	"strings"
 )
 
+const (
+	Approve         = "APPROVE"
+	ChangesRequired = "CHANGES_REQUIRED"
+	Wait            = "WAIT"
+)
+
 type Verdict struct {
-	Passed             *bool    `json:"passed"`
+	Decision           string   `json:"decision"`
 	Baseline           string   `json:"baseline"`
 	BreakerState       string   `json:"breakerState"`
 	ScopeAudit         string   `json:"scopeAudit"`
@@ -22,6 +28,7 @@ type Verdict struct {
 	StructuredFindings []struct {
 		Severity string `json:"severity"`
 		Summary  string `json:"summary"`
+		Blocking bool   `json:"blocking"`
 	} `json:"structuredFindings"`
 }
 
@@ -100,16 +107,25 @@ func Parse(raw string) (*Verdict, error) {
 	// metadata from reviewers that put objects directly in that field.
 	var reply struct {
 		Verdict
-		Findings findingList `json:"findings"`
+		Findings findingList     `json:"findings"`
+		Passed   json.RawMessage `json:"passed"`
 	}
 	if err := json.Unmarshal([]byte(raw), &reply); err != nil {
 		return nil, fmt.Errorf("invalid review verdict: %w", err)
 	}
 	verdict := &reply.Verdict
-	if verdict.Passed == nil || strings.TrimSpace(verdict.Summary) == "" || verdict.Baseline == "" {
+	if reply.Passed != nil {
+		return nil, errors.New("review verdict must use decision")
+	}
+	switch verdict.Decision {
+	case Approve, ChangesRequired, Wait:
+	default:
+		return nil, fmt.Errorf("invalid review decision %q", verdict.Decision)
+	}
+	if strings.TrimSpace(verdict.Summary) == "" || strings.TrimSpace(verdict.Baseline) == "" {
 		return nil, errors.New("review verdict requires a decision, summary, and reviewed HEAD")
 	}
-	if *verdict.Passed {
+	if verdict.Decision == Approve {
 		if verdict.BreakerState != "NORMAL" && verdict.BreakerState != "RELEASED" {
 			return nil, errors.New("reviewer approved while the circuit breaker was unresolved")
 		}
@@ -119,6 +135,9 @@ func Parse(raw string) (*Verdict, error) {
 		for _, finding := range verdict.StructuredFindings {
 			if strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL") {
 				return nil, errors.New("reviewer approved despite a critical finding")
+			}
+			if finding.Blocking {
+				return nil, errors.New("reviewer approved despite a blocking finding")
 			}
 		}
 		for _, finding := range reply.Findings {

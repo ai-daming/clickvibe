@@ -2,7 +2,9 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -29,9 +31,6 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
 		return e.afterReview(ctx, task, repo)
-	}
-	if err := e.setupWorktree(ctx, task, repo, ws); err != nil || task.State != store.Reviewing {
-		return err
 	}
 	// The reviewer protocol requires live green gates at the frozen baseline.
 	// Wait for CI here so its pending status does not trigger Lead rework.
@@ -68,24 +67,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
-	var verdict *review.Verdict
-	var reviewText string
-	err = e.runAgent(ctx, task, record, AgentRequest{
-		Role: repo.Roles.Reviewer, WorkDir: ws.Dir, ReadOnly: true,
-		Prompt: reviewerPrompt(skill, issue, pr, execution, *task, diff),
-	}, func(result Result, run *store.Run) error {
-		parsed, err := review.Parse(result.Text)
-		if err != nil {
-			return err
-		}
-		if parsed.Baseline != head {
-			return fmt.Errorf("review verdict does not match the frozen candidate HEAD")
-		}
-		verdict, reviewText = parsed, result.Text
-		run.Summary = safeAttentionReport(parsed.Summary)
-		return nil
-	})
-	if err != nil {
+	verdict, reviewText, err := e.runReviewer(ctx, task, repo, ws, head, record,
+		reviewerPrompt(skill, issue, pr, execution, *task, diff))
+	if err != nil || task.State != store.Reviewing {
 		return err
 	}
 	local, err := e.Worktrees.Head(ctx, ws)
@@ -96,25 +80,43 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if err != nil {
 		return err
 	}
-	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" || latest.BaseSHA != pr.BaseSHA {
+	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" ||
+		latest.BaseSHA != pr.BaseSHA || latest.Title != pr.Title || latest.Body != pr.Body {
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
-	if *verdict.Passed {
-		if _, err := e.waitForChecks(ctx, task, repo, latest, head, pr.BaseSHA); err != nil {
+	if verdict.Decision == review.Approve {
+		checked, err := e.waitForChecks(ctx, task, repo, latest, head, pr.BaseSHA)
+		if err != nil {
 			return err
+		}
+		if checked.Title != pr.Title || checked.Body != pr.Body {
+			return fmt.Errorf("PR title or body changed while verifying required checks")
 		}
 	}
 
 	applyVerdict := func(t *store.Task) {
-		t.ReviewRounds++
 		t.ReviewReport = reviewText
 		t.ReviewedBaseSHA = pr.BaseSHA
-		t.ApprovedSHA = ""
-		if *verdict.Passed {
+		t.ReviewedSHA, t.ApprovedSHA = "", ""
+		if verdict.Decision != review.Wait {
+			t.ReviewRounds++
+		}
+		if verdict.Decision == review.Approve {
 			t.ReviewedSHA = head
 		}
 	}
-	if *verdict.Passed {
+	switch verdict.Decision {
+	case review.Wait:
+		brief := strings.TrimSpace(verdict.DecisionBrief)
+		if brief == "" {
+			brief = verdict.Summary
+		}
+		prompt := "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n" + safeAttentionReport(brief)
+		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+			applyVerdict(t)
+			t.ResumeState = store.Reviewing
+		})
+	case review.Approve:
 		if repo.MergePolicy == "manual" {
 			return e.readyForApproval(ctx, task, applyVerdict)
 		}
@@ -132,9 +134,43 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	return e.update(ctx, task, func(t *store.Task) {
 		applyVerdict(t)
-		t.ReviewedSHA = ""
 		t.State = store.Running
 	})
+}
+
+func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	head string, record store.Run, prompt string) (verdict *review.Verdict, raw string, err error) {
+	scratch, err := e.Worktrees.PrepareReview(ctx, ws, head)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		err = errors.Join(err, e.Worktrees.CleanupReview(cleanupCtx, ws, scratch))
+	}()
+	if err := e.setupWorktree(ctx, task, repo, scratch); err != nil || task.State != store.Reviewing {
+		return nil, "", err
+	}
+	err = e.runAgent(ctx, task, record, AgentRequest{
+		Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, ReadOnly: false, Prompt: prompt,
+	}, func(result Result, run *store.Run) error {
+		parsed, err := review.Parse(result.Text)
+		if err != nil {
+			return err
+		}
+		local, err := e.Worktrees.Head(ctx, scratch)
+		if err != nil {
+			return err
+		}
+		if parsed.Baseline != head || local != head {
+			return fmt.Errorf("review verdict does not match the frozen candidate HEAD")
+		}
+		verdict, raw = parsed, result.Text
+		run.Summary = safeAttentionReport(parsed.Summary)
+		return nil
+	})
+	return verdict, raw, err
 }
 
 func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.Repo) error {

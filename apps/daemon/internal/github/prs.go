@@ -16,6 +16,8 @@ import (
 type prIdentity struct {
 	Number            int    `json:"number"`
 	URL               string `json:"url"`
+	Title             string `json:"title"`
+	Body              string `json:"body"`
 	State             string `json:"state"`
 	HeadRefName       string `json:"headRefName"`
 	HeadRefOid        string `json:"headRefOid"`
@@ -32,7 +34,7 @@ type prPayload struct {
 	Checks []merge.CheckEvidence `json:"statusCheckRollup"`
 }
 
-const prFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
+const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
 
 func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPayload, error) {
 	out, err := c.run(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
@@ -98,7 +100,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 
 func (p prPayload) toPR() merge.PullRequest {
 	return merge.PullRequest{
-		Number: p.Number, URL: p.URL, State: strings.ToLower(p.State),
+		Number: p.Number, URL: p.URL, Title: p.Title, Body: p.Body, State: strings.ToLower(p.State),
 		HeadBranch: p.HeadRefName, HeadSHA: p.HeadRefOid, BaseBranch: p.BaseRefName, BaseSHA: p.BaseRefOid,
 		Mergeable: p.Mergeable, MergeStatus: p.MergeStateStatus, IsDraft: p.IsDraft, Checks: p.Checks,
 	}
@@ -184,6 +186,8 @@ type restRef struct {
 type restPR struct {
 	Number  int     `json:"number"`
 	HTMLURL string  `json:"html_url"`
+	Title   string  `json:"title"`
+	Body    string  `json:"body"`
 	State   string  `json:"state"`
 	Head    restRef `json:"head"`
 	Base    restRef `json:"base"`
@@ -200,9 +204,20 @@ func (c *Client) CreatePR(ctx context.Context, repo config.Repo, head, title, bo
 		return merge.PullRequest{}, fmt.Errorf("GitHub did not confirm the new PR identity")
 	}
 	return merge.PullRequest{
-		Number: p.Number, URL: p.HTMLURL, State: p.State, HeadSHA: p.Head.SHA,
+		Number: p.Number, URL: p.HTMLURL, Title: p.Title, Body: p.Body, State: p.State, HeadSHA: p.Head.SHA,
 		HeadBranch: p.Head.Ref, BaseSHA: p.Base.SHA, BaseBranch: p.Base.Ref,
 	}, nil
+}
+
+func (c *Client) UpdatePRBody(ctx context.Context, repo config.Repo, number int, body string) error {
+	if number <= 0 {
+		return fmt.Errorf("update PR body requires a PR number")
+	}
+	_, err := c.run(ctx, repo, "pr", "edit", strconv.Itoa(number), "--repo", repoSlug(repo), "--body="+body)
+	if err != nil {
+		return fmt.Errorf("update PR #%d body: %w", number, err)
+	}
+	return nil
 }
 
 func matchesPR(p restPR, repo config.Repo, head string) bool {

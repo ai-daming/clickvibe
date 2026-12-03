@@ -12,7 +12,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/budget"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -25,6 +24,7 @@ const (
 type leadResult struct {
 	Status   string   `json:"status"`
 	Summary  string   `json:"summary"`
+	PRBody   string   `json:"pr_body"`
 	Question string   `json:"question"`
 	Options  []string `json:"options"`
 }
@@ -144,10 +144,8 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	}); err != nil {
 		return err
 	}
-	if task.PRNumber > 0 && task.ReviewReport != "" {
-		if previous, err := review.Parse(task.ReviewReport); err == nil && previous.Baseline == head {
-			return e.afterPush(ctx, task, repo, head)
-		}
+	if task.PRNumber > 0 && storedReviewBaseline(task.ReviewReport) == head {
+		return e.afterPush(ctx, task, repo, head)
 	}
 	if err := e.update(ctx, task, func(t *store.Task) {
 		t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""

@@ -19,11 +19,14 @@ type GitHub interface {
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
+	UpdatePRBody(context.Context, config.Repo, int, string) error
 	GetBranchSHA(context.Context, config.Repo, string) (string, bool, error)
 }
 
 type WorktreeManager interface {
 	Prepare(context.Context, config.Repo, int) (Workspace, error)
+	PrepareReview(context.Context, Workspace, string) (Workspace, error)
+	CleanupReview(context.Context, Workspace, Workspace) error
 	Head(context.Context, Workspace) (string, error)
 	Diff(context.Context, Workspace) (string, error)
 	Commit(context.Context, Workspace) (string, error)

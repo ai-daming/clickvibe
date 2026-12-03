@@ -39,7 +39,10 @@ close its worker, and spawn a new worker from the resulting Lead HEAD.
 Review the complete candidate against base SHA %s and run the relevant local checks.
 The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
 End the task only after integrating the selected work, checking the candidate, and
-confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>"}.
+confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
+In pr_body, include the change summary, acceptance criteria covered, tests and actual results,
+and any version or compatibility notes requested by the issue. Omit the issue-closing line.
+Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
@@ -62,17 +65,23 @@ func reviewerPrompt(skill string, issue discovery.Issue, pr merge.PullRequest, r
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
 Produce its two-layer Chinese report and structured verdict. The daemon owns the PR and merge.
-The daemon fetched the attached live GitHub snapshot for this exact base and HEAD. Use it
-for the remote metadata and CI portions of the protocol. Assess the diff and run local
-read-only checks as appropriate. Return the report here; the daemon persists it.
+The daemon fetched the attached GitHub snapshot, including the PR title and body, for
+this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
+You are in an independent writable temporary worktree at the exact HEAD. Run the
+repository's build, typecheck, and tests directly. Temporary outputs are allowed.
+Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
 Use the daemon run records for execution evidence. When a criterion describes a result of
 this review or a later transition, mark it pending post-review verification. Do not require
 this review's own verdict or a later state as evidence before returning the verdict.
 Return one JSON object, with no Markdown fences:
-{"passed":false,"baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":["Brief description of the issue"],"structuredFindings":[{"severity":"CRITICAL","summary":"..."}]}
+{"decision":"CHANGES_REQUIRED","baseline":"<head SHA>","breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"...","decisionBrief":"...","findings":["Brief description of the issue"],"structuredFindings":[{"severity":"CRITICAL","blocking":true,"summary":"..."}]}
+Use APPROVE when the code, verification and acceptance criteria are all confirmed.
+Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
+Use WAIT for an external or environment blocker, or an unresolved contract that
+needs a human decision and cannot be resolved by Lead rework. Explain what would unblock review.
 Use findings for brief string summaries and structuredFindings for objects with severity and summary.
-A passing verdict cannot contain blocking findings, an incomplete scope audit, or a tripped breaker.
+APPROVE cannot contain critical or blocking findings, an incomplete scope audit, or a tripped breaker.
 
 %s
 
@@ -81,6 +90,10 @@ Issue body: %s
 Human response for this task: %s
 Current steering: %s
 GitHub PR #%d: %s
+PR Title: %s
+PR Body:
+%s
+
 Frozen base SHA: %s
 Frozen head SHA: %s
 GitHub snapshot: state=%s, mergeable=%s, mergeStateStatus=%s, isDraft=%t, requiredChecksGreen=%t, requiredChecksPending=%t
@@ -90,7 +103,7 @@ Prior review evidence (empty for first review): %s
 
 Exact committed diff:
 %s`, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
-		pr.Number, pr.URL, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
+		pr.Number, pr.URL, pr.Title, pr.Body, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport, diff)
 }
 
@@ -100,9 +113,11 @@ func requirements(issue discovery.Issue, steering []string, reply string) string
 }
 
 func buildPRBody(task *store.Task) string {
-	// Link the original issue without repeating its body or private
-	// Control-API steering in GitHub.
-	return fmt.Sprintf("Closes #%d\n\nAutomated delivery by ClickVibe.", task.IssueNumber)
+	body := fmt.Sprintf("Closes #%d", task.IssueNumber)
+	if task.PRBody != "" {
+		body += "\n\n" + task.PRBody
+	}
+	return body
 }
 
 func safeAttentionReport(report string) string {

@@ -162,13 +162,14 @@ stateDiagram-v2
 
   queued --> running: 领单 (占 1 槽位 · Lead Agent 接管)
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
-  needs_input --> queued: 收到人类答复 (关闭 Attention · 下次 resume Lead)
+  needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
-  running --> reviewing: Lead 自测通过并推 PR 分支 (Lead 退场)
-  reviewing --> running: Review 打回 (resume Lead 指挥 Worker 修复)
-  reviewing --> needs_input: 达到 max_review_rounds 仍未过 (发 HITL / 释放槽位)
-  reviewing --> merging: Review 通过 + CI 绿 + auto-if-green
-  reviewing --> ready_to_merge: Review 通过 + manual (发 HITL / 释放槽位)
+  running --> reviewing: Daemon 确认 PR 分支和正文
+  queued --> reviewing: 领单后恢复 WAIT 暂停的审查
+  reviewing --> running: CHANGES_REQUIRED 且还有返工轮次
+  reviewing --> needs_input: WAIT 或 CHANGES_REQUIRED 达到轮次上限
+  reviewing --> merging: APPROVE + CI 绿 + auto-if-green
+  reviewing --> ready_to_merge: APPROVE + manual (发 HITL / 释放槽位)
 
   ready_to_merge --> merging: 收到 approve_merge (占 1 槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
@@ -191,7 +192,7 @@ stateDiagram-v2
 | 表名 | 核心字段 | 用途 |
 |---|---|---|
 | `discovery_cursors` | `repo (PK)`, `started_at`, `cursor`, `enabled`, `last_dispatched_at` | 各 Repo 发现游标与 Round-Robin 时间戳 |
-| `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `lead_session_id`, `reviewed_sha`, `review_rounds`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态表 |
+| `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `pr_body`, `lead_session_id`, `reviewed_sha`, `review_rounds`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态及待同步的交付描述 |
 | `task_runs` | `id (PK)`, `task_id`, `parent_run_id (NULLABLE)`, `role (lead/worker/reviewer/merge)`, `label`, `prompt_path`, `target_files_json`, `backend`, `model`, `session_id`, `attempt`, `pid`, `process_start_time`, `status`, `changed_files_json`, `tokens_in`, `tokens_out`, `duration_ms`, `result_summary`, `log_path`, `started_at`, `finished_at` | **Run Tree 主表**：记录所有 Lead / Worker / Reviewer 的父子分工、进程 marker、日志路径与用量 |
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |
 | `repo_overrides` | `repo (PK)`, `config_json`, `etag`, `updated_at` | API 热更新的 Repo 级配置覆写 |
@@ -208,13 +209,19 @@ stateDiagram-v2
 
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
-| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后全权负责：① 判断是否有硬歧义（默认偏向直接做，仅真卡住时输出结构化提问）；② 读关键上下文、定接口方案；③ **大段编码、写单测、改错全部通过 `cv-worker` 派给便宜 Worker 并行干**（极小几行改动才亲自改）；④ 检查 `git diff`、跑通测试、提交推分支/提 PR 后退场。 |
+| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR。 |
 | **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
-| **`reviewer`**（独立门禁） | 强模型（全新上下文） | Lead 退场后由 Daemon 独立拉起，加载 `skills/clickvibe-pr-analyze/` 逐行审查最终 Diff；通过则锁定 `reviewed_sha`，打回后由 Daemon 在原 Lead 会话中开启返工轮次。 |
+| **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
 ### 6.2 Worker 调度与执行
 
 [Actor 编排规格](./actor-orchestration.md)定义了双工会话、持久 Mailbox、`cv-worker` 命令、结构化回报和重启恢复。Human input 和任意 Worker 完成事件均可唤醒 Lead。Lead 集成 Worker 的独立 worktree 产出，并使用 `cv-worker logs` 查看该 Worker 最近轮次的日志。
+
+### 6.3 PR 交付与独立 Review
+
+- Lead 在 `done` 结论中提供 `pr_body` Markdown，省略时使用 `summary`。Daemon 持久化内容，拼接 `Closes #<issue>` 创建 PR，返工时同步到原 PR 并回读确认。远端更新结果不明时进入 `reconcile`，恢复时先核对远端正文。
+- Reviewer 收到冻结的 PR 标题、正文、基线和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
+- `APPROVE` 锁定审查通过的提交并进入审批或合并。`CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
 
 ### 6.4 Steering、返工闭环与合并守卫
 - **Steering**：`POST /api/v1/tasks/{id}/steer` 落入 Lead Mailbox。空闲时启动轮次，运行中尝试实时投递；后端无法实时接收时保留到下一轮。
@@ -227,7 +234,7 @@ stateDiagram-v2
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
-  - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在新建 worktree 后、交接 Lead 前自动执行，失败则记录日志并转 `needs_input`；
+  - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词按 `log_retention_days`（默认 `30` 天）过期。
 
 ---

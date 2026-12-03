@@ -21,6 +21,7 @@ type Task struct {
 	Branch          string    `json:"branch,omitempty"`
 	PRNumber        int       `json:"pr_number,omitempty"`
 	PRURL           string    `json:"pr_url,omitempty"`
+	PRBody          string    `json:"-"`
 	ReviewedSHA     string    `json:"reviewed_sha,omitempty"`
 	ReviewRounds    int       `json:"review_rounds"`
 	Steering        []string  `json:"steering"`
@@ -48,7 +49,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	branch, pr_number, pr_url, reviewed_sha, review_rounds, steering_json, reconcile_reason,
 	created_at, updated_at, revision, resume_state, lead_session_id, pending_effect,
 	reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
-	active_since, active_ms, budget_started_at, budget_base_ms, budget_exceeded, setup_complete`
+	active_since, active_ms, budget_started_at, budget_base_ms, budget_exceeded, setup_complete, pr_body`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -64,7 +65,7 @@ func readTask(row rowScanner) (Task, error) {
 		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &activeSince, &task.ActiveMS, &budgetStartedAt, &task.BudgetBaseMS,
-		&task.BudgetExceeded, &task.SetupComplete)
+		&task.BudgetExceeded, &task.SetupComplete, &task.PRBody)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -218,12 +219,12 @@ func (tx *Tx) SaveTask(task *Task) error {
 		review_rounds=?,steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,active_since=?,active_ms=?,budget_started_at=?,
-		budget_base_ms=?,budget_exceeded=?,setup_complete=? WHERE id=? AND revision=?`,
+		budget_base_ms=?,budget_exceeded=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
 		steering, task.ReconcileReason, ns(now), task.ResumeState, task.LeadSessionID,
 		task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, ns(task.ActiveSince), task.ActiveMS, ns(task.BudgetStartedAt),
-		task.BudgetBaseMS, task.BudgetExceeded, task.SetupComplete, task.ID, task.Revision)
+		task.BudgetBaseMS, task.BudgetExceeded, task.SetupComplete, task.PRBody, task.ID, task.Revision)
 	if err != nil {
 		return err
 	}

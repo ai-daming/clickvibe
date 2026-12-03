@@ -230,6 +230,11 @@ FROM actor_turns r JOIN task_actors a ON r.actor_id=a.id;
 PRAGMA user_version = 3;
 `
 
+const migrationV4 = `
+ALTER TABLE tasks ADD COLUMN pr_body TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 4;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -259,8 +264,14 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 2:
-			return migrateV3(tx)
+			if err := migrateV3(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case 3:
+			_, err := tx.Exec(migrationV4)
+			return err
+		case 4:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)

@@ -181,7 +181,8 @@ func recoveryStage(task store.Task) string {
 	switch {
 	case strings.HasPrefix(task.PendingEffect, "merge:"):
 		return store.Merging
-	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"):
+	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"),
+		strings.HasPrefix(task.PendingEffect, "update_pr_body:"):
 		return store.Running
 	case task.ResumeState != "":
 		return task.ResumeState

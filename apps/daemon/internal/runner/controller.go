@@ -478,7 +478,11 @@ func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent,
 		if len(pending) > 0 {
 			return errUndeliveredLeadInput
 		}
-		return nil
+		task.PRBody = verdict.PRBody
+		if strings.TrimSpace(task.PRBody) == "" {
+			task.PRBody = strings.TrimSpace(verdict.Summary)
+		}
+		return tx.SaveTask(&task)
 	})
 	if errors.Is(err, errUndeliveredLeadInput) {
 		// The remaining Worker results or human input can race the Lead's

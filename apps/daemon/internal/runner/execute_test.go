@@ -31,15 +31,15 @@ func TestParseLeadResult(t *testing.T) {
 }
 
 func TestParseReviewVerdict(t *testing.T) {
-	v, err := review.Parse(`{"passed":true,"baseline":"head","breakerState":"NORMAL","scopeAudit":"COMPLETE","summary":"ok"}`)
-	if err != nil || !*v.Passed {
+	v, err := review.Parse(`{"decision":"APPROVE","baseline":"head","breakerState":"NORMAL","scopeAudit":"COMPLETE","summary":"ok"}`)
+	if err != nil || v.Decision != review.Approve {
 		t.Fatalf("approve: %v %+v", err, v)
 	}
 	invalid := []string{
-		`{"passed":true,"baseline":"head","breakerState":"NORMAL","scopeAudit":"INCOMPLETE","summary":"x"}`,
-		`{"passed":true,"baseline":"head","breakerState":"NORMAL","scopeAudit":"COMPLETE","summary":"x","structuredFindings":[{"severity":"CRITICAL"}]}`,
-		`{"passed":false,"baseline":"head","summary":"x"} {}`,
-		`{"passed":false,"summary":"x"}`,
+		`{"decision":"APPROVE","baseline":"head","breakerState":"NORMAL","scopeAudit":"INCOMPLETE","summary":"x"}`,
+		`{"decision":"APPROVE","baseline":"head","breakerState":"NORMAL","scopeAudit":"COMPLETE","summary":"x","structuredFindings":[{"severity":"CRITICAL"}]}`,
+		`{"decision":"CHANGES_REQUIRED","baseline":"head","summary":"x"} {}`,
+		`{"decision":"CHANGES_REQUIRED","summary":"x"}`,
 	}
 	for _, raw := range invalid {
 		if _, err := review.Parse(raw); err == nil {

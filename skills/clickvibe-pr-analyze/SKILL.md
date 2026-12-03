@@ -81,5 +81,5 @@ Follow `references/report-template.md`:
 2. **Technical Evidence Appendix（技术证据附录）**：精确 SHA、Closure Ledger、不变量/熔断器状态、逐条 finding 证据与验证命令。
 
 - Visible review identity: `**身份：Review Agent**`.
-- Use `LGTM` / `passed: true` **ONLY** when exact current HEAD has zero `CRITICAL` blocking findings, non-draft, green required gates, stable baseline, and no approval-blocking `INCOMPLETE` breaker audit.
+- Use `APPROVE` **ONLY** when exact current HEAD has no `CRITICAL` or blocking findings, is non-draft, has green required gates and a stable baseline, and has no approval-blocking `INCOMPLETE` breaker audit. Use `CHANGES_REQUIRED` for actionable defects and `WAIT` for blockers requiring external action or a human decision.
 - Never bury skipped/failed checks: record the failed action, raw error, impact on confidence, and fallback used.

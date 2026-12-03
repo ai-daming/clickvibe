@@ -50,6 +50,8 @@ var (
 type PullRequest struct {
 	Number int
 	URL    string
+	Title  string
+	Body   string
 
 	State      string // e.g. "open", "closed", "merged"
 	HeadSHA    string
