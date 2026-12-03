@@ -2,12 +2,14 @@ package bridge
 
 // Behavioral rendering tests for the ready_to_merge notification (issue
 // #226): task.ReviewReport carries the raw review JSON, but the approval
-// message must show a readable, bounded summary — decisionBrief first,
-// summary as fallback, trimmed original text for legacy/malformed input, a
-// nonempty placeholder when there is no content — while the complete
-// approval/rework prompt (including /approve) and the merge link always
-// survive inside maxFeishuText. Delivery itself is covered by the stream
-// tests; these exercise attentionOutbox directly.
+// message must show a readable, bounded summary — decisionBrief first
+// (including complete Markdown JSON fenced verdicts as accepted by
+// apps/daemon/internal/review.Parse), summary as fallback, trimmed original
+// text for legacy/malformed input and for partial or malformed fenced
+// reports, a nonempty placeholder when there is no content — while the
+// complete approval/rework prompt (including /approve) and the merge link
+// always survive inside maxFeishuText. Delivery itself is covered by the
+// stream tests; these exercise attentionOutbox directly.
 
 import (
 	"strings"
@@ -69,6 +71,57 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 				`"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`,
 			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
 			hidden:   []string{"{", "}", `\n`, "decisionBrief", "breakerState", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			// F1 regression guard: ReviewReport stores the complete Markdown
+			// JSON fenced verdict accepted by review.Parse (exact "```json\n"
+			// opener and "\n```" close, optional surrounding whitespace). The
+			// fence must be stripped before JSON decoding so the brief renders
+			// with real newlines and no envelope, metadata keys, or technical
+			// appendix leak into the summary.
+			name: "complete fenced verdict selects brief",
+			report: "```json\n" +
+				`{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",` +
+				`"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}` +
+				"\n```",
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", "```", "json", `\n`, "decisionBrief", "breakerState", "baseline", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced verdict tolerates surrounding whitespace",
+			report: " \n\t```json\n" +
+				`{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",` +
+				`"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}` +
+				"\n```\n ",
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", "```", "json", `\n`, "decisionBrief", "breakerState", "baseline", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced verdict blank brief falls back to summary",
+			report: "```json\n" +
+				`{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"发布包体积缩小近半：移除了冗余资源并合并重复请求。","decisionBrief":"   "}` +
+				"\n```",
+			wantText: "发布包体积缩小近半：移除了冗余资源并合并重复请求。",
+			hidden:   []string{"{", "}", "```", "json", "decisionBrief", `"summary"`},
+		},
+		{
+			// Unclosed code block: review.Parse rejects it, so the trimmed
+			// original (fence included) must be preserved verbatim.
+			name:     "unclosed fenced verdict keeps original text",
+			report:   "```json\n" + `{"decision":"APPROVE","summary":"围栏未闭合且 JSON 中段截断`,
+			original: true,
+		},
+		{
+			// Closed fence around malformed JSON: same trimmed-original
+			// preservation, with surrounding whitespace stripped.
+			name:     "malformed fenced verdict keeps original text",
+			report:   " \n```json\n" + `{"decision" "APPROVE", summary 修复说明}` + "\n```\n\t",
+			original: true,
 		},
 		{
 			name:     "blank brief falls back to summary",
