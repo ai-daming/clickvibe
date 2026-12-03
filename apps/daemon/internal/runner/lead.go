@@ -36,7 +36,10 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 		return fmt.Errorf("read issue: %w", err)
 	}
 	if issue.IsPullRequest || issue.State != "open" {
-		return e.update(ctx, task, func(t *store.Task) { t.State = store.Cancelled })
+		return e.update(ctx, task, func(t *store.Task) {
+			t.State = store.Cancelled
+			t.ReconcileReason, t.ReconcileAction = "", ""
+		})
 	}
 	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
 	if err != nil {
