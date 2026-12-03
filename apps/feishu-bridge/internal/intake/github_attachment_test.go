@@ -1298,6 +1298,157 @@ func TestGHResponseDiagnostics(t *testing.T) {
 			want:   []string{"HTTP 422", "field a\nfield b"},
 		},
 		{
+			// gh v2.96.0 parseErrorResponse reuses ONE object decode
+			// destination across the array: the message-less second entry
+			// keeps and repeats the first entry's message (real-gh loopback:
+			// "gh: invalid attachment\ninvalid attachment\n").
+			name:   "mixed objects repeat prior message via reused destination",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"invalid attachment"},{"resource":"Asset","field":"name","code":"invalid"}]}`,
+			want:   []string{"HTTP 422", "invalid attachment\ninvalid attachment"},
+		},
+		{
+			// Strings decode in their own branch; the trailing message-less
+			// object still repeats the previous destination value
+			// (real gh: "gh: a\nplain string\na\n").
+			name:   "mixed objects and strings",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"a"},"plain string",{"resource":"X"}]}`,
+			want:   []string{"HTTP 422", "a\nplain string\na"},
+		},
+		{
+			// Entries that are neither objects nor strings are skipped by
+			// gh's first-byte dispatch, including a bare null tail
+			// (real gh: "gh: a\n").
+			name:   "unrecognized entries and null tail are skipped",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"a"},42,true,[1,2],null]}`,
+			want:   []string{"HTTP 422", "a"},
+		},
+		{
+			// encoding/json defines null into a string field as a no-op, so
+			// an explicit null message repeats the prior value while a later
+			// explicit value overwrites it (real gh: "gh: a\na\nb\n").
+			name:   "explicit null message repeats prior message",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"a"},{"message":null},{"message":"b"}]}`,
+			want:   []string{"HTTP 422", "a\na\nb"},
+		},
+		{
+			// Explicit empty messages are appended verbatim, empty or not
+			// (real gh: "gh: a\n\nb\n").
+			name:   "explicit empty message appended verbatim",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"a"},{"message":""},{"message":"b"}]}`,
+			want:   []string{"HTTP 422", "a\n\nb"},
+		},
+		{
+			// Both the null message and the empty tail repeat "a"
+			// (real gh: "gh: a\na\na\n").
+			name:   "null mid and empty tail both repeat prior message",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"a"},{"message":null},{}]}`,
+			want:   []string{"HTTP 422", "a\na\na"},
+		},
+		{
+			name:   "array with empty tail repeats prior message",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"a"},{}]}`,
+			want:   []string{"HTTP 422", "a\na"},
+		},
+		{
+			// A joined result that is empty falls back to the generic
+			// diagnostic (real gh: "gh: HTTP 422\n").
+			name:   "single empty object falls back to generic",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{}]}`,
+			want:   []string{"HTTP 422"},
+		},
+		{
+			name:   "empty objects joined with blank lines",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{},{},{}]}`,
+			want:   []string{"HTTP 422", "\n\n"},
+		},
+		{
+			// Empty string entries are appended too; the joined diagnostic
+			// then ends with a blank line, which gh emits verbatim before
+			// its final line terminator (real gh: "gh: x\n\n\n" =
+			// "gh: " + "x\n" + "\n").
+			name:   "empty string entries yield trailing blank diagnostic",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":["x",""]}`,
+			want:   []string{"HTTP 422", "x\n"},
+		},
+		{
+			name:   "multiline array entries preserved verbatim",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":["p1\np2\n\n",{"message":"q\n"}]}`,
+			want:   []string{"HTTP 422", "p1\np2\n\n\nq\n"},
+		},
+		{
+			// A non-empty top-level message takes priority over the whole
+			// array (real gh: "gh: top (HTTP 422)\n").
+			name:   "top message ignores array errors",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"message":"top","errors":[{"message":"a"},{}]}`,
+			want:   []string{"HTTP 422", "top (HTTP 422)"},
+		},
+		{
+			// encoding/json: null into a string field is a no-op, so a null
+			// top message behaves as absent (real gh: "gh: s1\n").
+			name:   "null top message treated as absent",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"message":null,"errors":["s1"]}`,
+			want:   []string{"HTTP 422", "s1"},
+		},
+		{
+			name:   "empty top message treated as absent",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"message":"","errors":[{"message":"a"}]}`,
+			want:   []string{"HTTP 422", "a"},
+		},
+		{
+			name:   "bare null entry only falls back to generic",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[null]}`,
+			want:   []string{"HTTP 422"},
+		},
+		{
+			// An empty string error falls through to the message branch
+			// (real gh: "gh: top (HTTP 422)\n").
+			name:   "empty string error falls to message branch",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":"","message":"top"}`,
+			want:   []string{"HTTP 422", "top (HTTP 422)"},
+		},
+		{
+			// gh surfaces the raw json type error WITHOUT the "gh: " prefix
+			// and aborts the structured path; the text is never derivable
+			// from the body, so only the generic candidate stays.
+			name:   "object entry with typed message field aborts structured path",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":42},{"message":"b"}]}`,
+			want:   []string{"HTTP 422"},
+		},
+		{
 			name:   "error strings joined by newlines without status suffix",
 			status: 422,
 			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
@@ -1365,6 +1516,61 @@ func TestGHPostBodyCompletion(t *testing.T) {
 	}
 	for _, c := range cases {
 		if got := ghPostBodyCompletion(413, c.stdout, c.body, c.stderr); got != c.want {
+			t.Errorf("%s: ghPostBodyCompletion = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// F9: gh writes "gh: <diagnostic>\n" verbatim, so a multiline diagnostic
+// that itself ends with blank line(s) — joined from empty error entries —
+// must be matched with those trailing blanks intact; trimming them from
+// stderr before matching would wrongly reject a faithful capture. Only
+// scope/SSO hints and blanks may follow the block; anything else (extra
+// diagnostics, substring extensions, a stderr shorter than the emitted
+// block) still fails closed. All shapes below were observed from real gh
+// v2.96.0 on loopback.
+func TestGHPostBodyCompletionMultilineTrailingBlanks(t *testing.T) {
+	const jsonCT422 = "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\r\n\r\n"
+	const scopeHint = "gh: This API operation needs the \"repo\" scope. To request it, run:  gh auth refresh -h github.com -s repo\n"
+	const reviewBody = `{"errors":[{"message":"invalid attachment"},{"resource":"Asset","field":"name","code":"invalid"}]}`
+	const reviewStderr = "gh: invalid attachment\ninvalid attachment\n"
+	cases := []struct {
+		name   string
+		body   string
+		stderr string
+		want   bool
+	}{
+		// The review-loopback mixed 422 block: two joined lines, no suffix.
+		{"mixed objects exact block", reviewBody, reviewStderr, true},
+		{"mixed objects with scope hint", reviewBody, reviewStderr + scopeHint, true},
+		{"mixed objects with sso hint", reviewBody, reviewStderr + "Authorize in your web browser: https://github.com/login/device\n", true},
+		{"mixed objects extra trailing blanks", reviewBody, reviewStderr + "\n\n", true},
+		{"mixed objects substring extension", reviewBody, "gh: invalid attachment\ninvalid attachment and junk\n", false},
+		{"mixed objects followed by transport failure", reviewBody, reviewStderr + "gh: unexpected EOF\n", false},
+		{"mixed objects with non-hint line", reviewBody, reviewStderr + "something unexplained\n", false},
+		// Diagnostic ending in a blank line from empty string entries
+		// (real gh: "gh: x\n\n\n" — block is "gh: " + "x\n" + "\n").
+		{"trailing blank diagnostic exact", `{"errors":["x",""]}`, "gh: x\n\n", true},
+		{"trailing blank diagnostic with extra blanks", `{"errors":["x",""]}`, "gh: x\n\n\n\n", true},
+		{"trailing blank diagnostic with hint", `{"errors":["x",""]}`, "gh: x\n\n\n" + scopeHint, true},
+		// stderr shorter than the emitted block: the block is cut mid-line
+		// ("gh: " + "x\n\n" truncated to "gh: x") — substring semantics fail
+		// closed.
+		{"trailing blank diagnostic cut mid-block", `{"errors":["x",""]}`, "gh: x", false},
+		// stderr ending exactly at the diagnostic text (only gh's final line
+		// terminator absent) still carries the complete block.
+		{"trailing blank diagnostic without final terminator", `{"errors":["x",""]}`, "gh: x\n", true},
+		{"trailing blank diagnostic followed by transport failure", `{"errors":["x",""]}`, "gh: x\n\ngh: unexpected EOF\n", false},
+		// Multiline message with internal blank lines and status suffix
+		// (real gh: "gh: line1\nline2\n\n (HTTP 422)\n").
+		{"multiline message with internal blanks", `{"message":"line1\nline2\n\n"}`, "gh: line1\nline2\n\n (HTTP 422)\n", true},
+		{"multiline message with hints", `{"message":"line1\nline2\n\n"}`, "gh: line1\nline2\n\n (HTTP 422)\n" + scopeHint, true},
+		// Empty joined block (real gh: "gh: \n\n" for two empty objects).
+		{"empty objects joined blank lines", `{"errors":[{},{}]}`, "gh: \n\n", true},
+		{"empty objects with non-hint tail", `{"errors":[{},{}]}`, "gh: \n\njunk\n", false},
+	}
+	for _, c := range cases {
+		if got := ghPostBodyCompletion(422, jsonCT422, c.body, c.stderr); got != c.want {
 			t.Errorf("%s: ghPostBodyCompletion = %v, want %v", c.name, got, c.want)
 		}
 	}

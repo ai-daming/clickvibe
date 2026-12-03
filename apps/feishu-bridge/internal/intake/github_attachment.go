@@ -224,9 +224,21 @@ func attachmentIsJSONResponse(stdout string) bool {
 //     the documented error-only shapes "<stringError>",
 //     "<stringError> (<message>)" and "<errors joined by newlines>".
 //
+// The errors-array shape mirrors gh v2.96.0 parseErrorResponse exactly
+// (verified against real gh on loopback): one object decode destination is
+// REUSED across the whole array, so an entry without a "message" key — or
+// with an explicit JSON null there, which encoding/json defines as a
+// no-op on a string field — keeps and repeats the previous entry's
+// message; explicit empty messages are appended verbatim; entries that
+// are neither objects nor strings (numbers, booleans, nested arrays,
+// null) are skipped; a joined result that is empty (e.g. a single empty
+// entry) falls back to the generic diagnostic, exactly as gh does.
+//
 // Bodies that do not decode yield only the generic candidate: gh's raw
-// decode/transport failure text ("unexpected EOF", json errors) is never
-// derivable, so it can never confirm completion here.
+// decode/transport failure text ("unexpected EOF", json errors, including
+// its unprefixed "json: cannot unmarshal …" type-mismatch failures for
+// malformed error entries) is never derivable, so it can never confirm
+// completion here.
 func ghResponseDiagnostics(status int, stdout, body string) []string {
 	generic := fmt.Sprintf("HTTP %d", status)
 	if !attachmentIsJSONResponse(stdout) {
@@ -255,15 +267,21 @@ func ghResponseDiagnostics(status int, stdout, body string) []string {
 	if len(parsed.Errors) > 0 && parsed.Errors[0] == '[' {
 		var errorObjects []json.RawMessage
 		if json.Unmarshal(parsed.Errors, &errorObjects) == nil {
+			// gh reuses ONE decode destination across the entire array
+			// (declared before the loop, both in v2.96.0 and upstream): an
+			// object entry that omits "message", or carries an explicit
+			// JSON null there (a no-op into a string field), repeats the
+			// previous entry's message. Appends are unconditional — empty
+			// messages become empty joined lines.
+			var objectError struct {
+				Message string `json:"message"`
+			}
 			var errs []string
 			for _, rawErr := range errorObjects {
 				if len(rawErr) == 0 {
 					continue
 				}
 				if rawErr[0] == '{' {
-					var objectError struct {
-						Message string `json:"message"`
-					}
 					if json.Unmarshal(rawErr, &objectError) != nil {
 						return diags
 					}
@@ -276,8 +294,10 @@ func ghResponseDiagnostics(status int, stdout, body string) []string {
 					errs = append(errs, stringError)
 				}
 			}
-			if len(errs) > 0 {
-				return append(diags, strings.Join(errs, "\n"))
+			// gh emits the joined block only when it is non-empty: a single
+			// empty entry (e.g. "errors":[{}]) prints the generic "HTTP N".
+			if joined := strings.Join(errs, "\n"); joined != "" {
+				return append(diags, joined)
 			}
 		}
 	}
@@ -294,29 +314,32 @@ func ghHintLine(line string) bool {
 
 // ghPostBodyCompletion reports whether the captured gh stderr positively
 // evidences post-body completion for the typed status: the stderr must
-// START with the exact diagnostic gh prints only after the body has been
-// fully read, parsed and copied — the generic "gh: HTTP N" line or an exact
+// START with the complete diagnostic block gh prints only after the body
+// has been fully read, parsed and copied — written verbatim as
+// "gh: <diagnostic>\n" — either the generic "gh: HTTP N" line or an exact
 // response-derived structured diagnostic confirmed against the safely
-// decoded body with the matching status — optionally followed only by gh's
-// documented scope/SSO hint lines. Matching is exact per diagnostic block,
-// never substring: transport stderr ("gh: unexpected EOF", "unexpected
-// EOF"), arbitrary status tokens and JSON-looking bodies alone never
-// count.
+// decoded body with the matching status. stderr is never pre-trimmed: a
+// diagnostic that itself ends with blank line(s) (e.g. errors joined from
+// empty entries) is matched with those blank lines intact. After the block
+// only gh's documented scope/SSO hint lines and blank lines may follow.
+// Matching is exact per diagnostic block, never substring: transport
+// stderr ("gh: unexpected EOF", "unexpected EOF"), arbitrary status
+// tokens and JSON-looking bodies alone never count.
 func ghPostBodyCompletion(status int, stdout, body, stderr string) bool {
-	normalized := strings.TrimRight(stderr, "\n")
 	for _, diag := range ghResponseDiagnostics(status, stdout, body) {
-		rest, hasPrefix := strings.CutPrefix(normalized, "gh: "+diag)
+		// Match the complete emitted block "gh: <diagnostic>" at the start
+		// of stderr, keeping any blank lines that are part of the diagnostic
+		// itself; pre-trimming stderr would strip those same bytes the block
+		// ends with and wrongly reject a faithful capture.
+		rest, hasPrefix := strings.CutPrefix(stderr, "gh: "+diag)
 		if !hasPrefix {
 			continue
 		}
-		if rest == "" {
-			return true
-		}
-		if !strings.HasPrefix(rest, "\n") {
+		if rest != "" && !strings.HasPrefix(rest, "\n") {
 			continue // a mid-line match would be a substring match
 		}
 		hintsOnly := true
-		for _, line := range strings.Split(rest[1:], "\n") {
+		for _, line := range strings.Split(strings.TrimPrefix(rest, "\n"), "\n") {
 			line = strings.TrimSpace(line)
 			if line != "" && !ghHintLine(line) {
 				hintsOnly = false

@@ -365,3 +365,141 @@ func TestOfflineCompleteTypedRefusalManualControl(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// PR #230 F9 offline integration: the mixed structured 422 refusal observed
+// from real gh v2.96.0 (errors array with a message-bearing object followed
+// by a message-less object). gh reuses one object decode destination across
+// the array, so the emitted diagnostic block is
+// "gh: invalid attachment\ninvalid attachment\n" — the adapter must derive
+// the same block from the body to settle the refusal as definitive. The
+// truncated variant of the SAME status is the fail-closed comparison: a
+// declared Content-Length whose bytes were not captured stays ambiguous.
+// ---------------------------------------------------------------------------
+
+// offlineMixed422RefusalScript answers issue list/create/view with valid
+// replies and the upload POST with the observed mixed 422: complete carries
+// the exact JSON error body with a matching echoed Content-Length plus gh's
+// verbatim multiline diagnostic on stderr and exit 1; truncated declares
+// Content-Length 500 over a short text/plain body with a bare transport
+// failure instead.
+func offlineMixed422RefusalScript(truncated bool) string {
+	body := `{"errors":[{"message":"invalid attachment"},{"resource":"Asset","field":"name","code":"invalid"}]}`
+	const diag = `gh: invalid attachment\ninvalid attachment\n`
+	var postBlock string
+	if truncated {
+		postBlock = `    printf 'HTTP/2.0 422 Unprocessable Entity\n'
+    printf 'Content-Length: 500\n'
+    printf 'Content-Type: text/plain\r\n\r\n'
+    printf 'incomplete fixture body'
+    printf 'unexpected EOF\n' >&2
+    exit 1`
+	} else {
+		postBlock = `    printf 'HTTP/2.0 422 Unprocessable Entity\n'
+    printf 'Content-Length: ` + strconv.Itoa(len(body)) + `\n'
+    printf 'Content-Type: application/json\r\n\r\n'
+    printf '%s' '` + body + `'
+    printf '` + diag + `' >&2
+    exit 1`
+	}
+	return `#!/bin/sh
+# Issue operations bypass the strict attachment probe: the probe's
+# unconditional --hostname/--include fragment checks only guard gh api calls.
+case "$1 $2" in
+  "issue list") printf 'CALL %s\n' "$*" >> "$GHIT_LOG"; printf '[]\n'; exit 0 ;;
+  "issue create") printf 'CALL %s\n' "$*" >> "$GHIT_LOG"; printf 'https://github.com/1b-coach/mr-1b/issues/101\n'; exit 0 ;;
+  "issue view") printf 'CALL %s\n' "$*" >> "$GHIT_LOG"; printf '{"number":101,"title":"t","url":"https://github.com/1b-coach/mr-1b/issues/101","state":"open","body":"b"}\n'; exit 0 ;;
+esac
+` + attachmentFakeProbe + `
+case "$*" in
+  *"--method GET"*)
+    req_repo_get
+    printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n{"id":42}'
+    ;;
+  *"--method POST"*)
+    req_upload
+` + postBlock + `
+    ;;
+esac
+exit 0
+`
+}
+
+// The complete mixed 422 is a definitive refusal (manual_required, promotion
+// continues with exactly one successful issue creation, manual file + link
+// receipt, no admin reopen); the truncated comparison of the SAME status is
+// ambiguous (upload_unknown, reopen-only notice, no issue create). Both keep
+// exactly one POST, single-line redacted diagnostics and no retry.
+func TestOfflineMixedStructured422RefusalManualAndTruncatedComparison(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{
+		{name: "complete mixed 422 is manual", truncated: false},
+		{name: "truncated mixed 422 stays upload_unknown", truncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeFakeGH(t, offlineMixed422RefusalScript(tc.truncated))
+			log := filepath.Join(dir, "args.log")
+			t.Setenv("GHIT_LOG", log)
+			e := realGHEnv(t, dir)
+			a := e.addAttachment("om_p1", AttachmentKindImage, "shot.png", []byte("png"))
+			e.addUserMessage("om_p1", "可以了")
+			e.ag.results = []Result{completeResult("om_p1")}
+			e.process()
+
+			invocations := ghLog(t, log)
+			if got := strings.Count(invocations, "--method POST"); got != 1 {
+				t.Fatalf("POST invocations = %d, want exactly one (no blind retry):\n%s", got, invocations)
+			}
+			row := e.attachmentByID(a.ID)
+			if !tc.truncated {
+				if strings.Count(invocations, "issue create") != 1 {
+					t.Fatalf("want exactly one issue create after the definitive refusal:\n%s", invocations)
+				}
+				if row.UploadState != store.AttachmentManualRequired || row.AssetURL != "" {
+					t.Fatalf("row = %s/%q, want manual_required without url", row.UploadState, row.AssetURL)
+				}
+				if e.intake.State != StatePromoted {
+					t.Fatalf("intake state = %s, want promoted", e.intake.State)
+				}
+				receipt := e.receiptText()
+				for _, want := range []string{"shot.png", "issues/101"} {
+					if !strings.Contains(receipt, want) {
+						t.Errorf("receipt lacks %q: %s", want, receipt)
+					}
+				}
+				// No admin reopen: no promotion-unknown notice was emitted at all.
+				if notices := e.outboxTexts("intake:promotion-unknown:"); len(notices) != 0 {
+					t.Errorf("admin reopen notice present for a definitive refusal: %v", notices)
+				}
+				for _, key := range e.outboxKeys() {
+					if strings.HasSuffix(key, "issue-unknown") {
+						t.Errorf("generic create-unknown card present although create ran: %s", key)
+					}
+				}
+				return
+			}
+			if strings.Contains(invocations, "issue create") {
+				t.Fatalf("issue create dispatched after an ambiguous upload; want none:\n%s", invocations)
+			}
+			if row.UploadState != store.AttachmentUploadUnknown || row.AssetURL != "" {
+				t.Fatalf("row = %s/%q, want upload_unknown without url", row.UploadState, row.AssetURL)
+			}
+			if e.intake.State != StatePromotionUnknwn {
+				t.Fatalf("intake state = %s, want promotion_unknown", e.intake.State)
+			}
+			notice := e.adminNotice()
+			for _, want := range []string{
+				"附件上传阶段", "Issue 尚未创建", "unexpected EOF", "--resolve-promotion in_promo --reopen",
+			} {
+				if !strings.Contains(notice, want) {
+					t.Errorf("admin notice lacks %q: %s", want, notice)
+				}
+			}
+			if strings.Contains(notice, "已创建") {
+				t.Errorf("admin notice wrongly implies an issue exists: %s", notice)
+			}
+		})
+	}
+}
