@@ -436,7 +436,7 @@ func TestGHUploadAttachmentRefusalStatuses(t *testing.T) {
 `+attachmentFakeProbe+attResp+`
 req_upload
 resp "HTTP/2.0 GHIT_CODE Refused" '{"message":"payload refused"}'
-echo 'gh: upload denied by policy token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
+echo 'gh: payload refused (HTTP GHIT_CODE) token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
 exit 1
 `))
 		t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
@@ -454,7 +454,7 @@ exit 1
 		if strings.Contains(msg, "\n") {
 			t.Fatalf("upload HTTP %d: diagnostic must be single-line: %q", code, msg)
 		}
-		if !strings.Contains(msg, fmt.Sprintf("HTTP %d", code)) || !strings.Contains(msg, "denied by policy") {
+		if !strings.Contains(msg, fmt.Sprintf("HTTP %d", code)) || !strings.Contains(msg, "payload refused") {
 			t.Fatalf("upload HTTP %d: missing cause: %s", code, msg)
 		}
 		for _, leak := range []string{"ambient-secret-xyz", "TOPSECRET", "uploads.evil.test", "https://"} {
@@ -1050,17 +1050,17 @@ func TestGHValidationKeepsLocalReasonWithoutStderr(t *testing.T) {
 			want: "gh repository id lookup: invalid response (missing positive numeric id)",
 		},
 		{
-			name: "get nonpositive id",
+			name:   "get nonpositive id",
 			script: attGetValidationScript(`{"id":0}`, ""),
 			want:   "gh repository id lookup: invalid response (missing positive numeric id)",
 		},
 		{
-			name: "post truncated json",
+			name:   "post truncated json",
 			script: attPostValidationScript(`{"url":`, ""),
 			want:   "gh attachment upload: invalid response (missing url)",
 		},
 		{
-			name: "post invalid url",
+			name:   "post invalid url",
 			script: attPostValidationScript(`{"url":"https://evil.example/att"}`, ""),
 			want:   "gh attachment upload: refusing untrusted returned url: not a canonical user-attachments asset url",
 		},
@@ -1197,5 +1197,238 @@ exit 0
 	url, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
 	if err != nil || url != attURL {
 		t.Fatalf("UploadAttachment = %q, %v; want %q, nil", url, err, attURL)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// PR #230 F8: positive completion evidence for typed upload refusals.
+// gh --include prints its status line and headers BEFORE reading the body
+// (cli/cli pkg/cmd/api/api.go processResponse), and its final diagnostic —
+// generic "gh: HTTP N" or response-derived "gh: <message> (HTTP N)" — is
+// emitted only after the body has been fully read/processed. A typed
+// refusal header from a failed command is therefore insufficient when the
+// body transfer or parse failed: the classification must require positive
+// completion evidence and fail closed otherwise, never misreporting an
+// interrupted response as a definitive ErrAttachmentRejected.
+// ---------------------------------------------------------------------------
+
+func TestAttachmentDeclaredLength(t *testing.T) {
+	cases := []struct {
+		name                 string
+		stdout               string
+		wantLen              int64
+		wantPresent, wantVal bool
+	}{
+		{"crlf block", "HTTP/1.1 200 OK\r\nContent-Length: 23\r\nX-Trace: y\r\n\r\nb", 23, true, true},
+		{"lf block", "HTTP/1.1 413 Truncated\nContent-Length: 500\nContent-Type: text/plain\n\n", 500, true, true},
+		{"absent chunked", "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n", 0, false, true},
+		{"invalid value", "HTTP/1.1 200 OK\nContent-Length: abc\n\n", 0, true, false},
+		{"duplicate comma-joined", "HTTP/1.1 200 OK\nContent-Length: 5, 5\n\n", 0, true, false},
+		{"negative", "HTTP/1.1 200 OK\nContent-Length: -3\n\n", 0, true, false},
+		{"case-insensitive name", "HTTP/1.1 200 OK\ncontent-length: 7\n\n", 7, true, true},
+		{"no separator", "HTTP/1.1 200 OK\nContent-Length: 5\n", 0, false, false},
+		{"empty stdout", "", 0, false, false},
+	}
+	for _, c := range cases {
+		gotLen, present, valid := attachmentDeclaredLength(c.stdout)
+		if gotLen != c.wantLen || present != c.wantPresent || valid != c.wantVal {
+			t.Errorf("%s: attachmentDeclaredLength = (%d,%v,%v), want (%d,%v,%v)",
+				c.name, gotLen, present, valid, c.wantLen, c.wantPresent, c.wantVal)
+		}
+	}
+}
+
+func TestGHCompletionStatus(t *testing.T) {
+	cases := []struct {
+		name, stderr string
+		want         int
+	}{
+		{"structured form", "gh: payload refused (HTTP 413)\n", 413},
+		{"generic form", "gh: HTTP 413\n", 413},
+		{"last matching line wins", "warning upstream\ngh: HTTP 503\ngh: Not Found (HTTP 404)\n", 404},
+		{"last token on line wins", "gh: upstream said HTTP 503 then (HTTP 413)\n", 413},
+		{"bare transport error", "unexpected EOF\n", 0},
+		{"gh prefix without status", "gh: unexpected EOF\n", 0},
+		{"four digit code", "gh: HTTP 4130\n", 0},
+		{"version prefix never matches", "gh: got HTTP/1.1 413 header\n", 0},
+		{"weak code mention", "gh: dial tcp: connection refused upstream code 413 mystery\n", 0},
+		{"truncated code", "gh: HTTP 41\n", 0},
+		{"empty stderr", "", 0},
+	}
+	for _, c := range cases {
+		if got := ghCompletionStatus(c.stderr); got != c.want {
+			t.Errorf("%s: ghCompletionStatus(%q) = %d, want %d", c.name, c.stderr, got, c.want)
+		}
+	}
+}
+
+// attRefusalScript builds an upload fake that answers the POST with the
+// given raw stdout (a `gh api --include` shaped block), stderr text and
+// exit code, after enforcing the strict invocation probe.
+func attRefusalScript(stdout, stderr string, exitCode int) string {
+	return `#!/bin/sh
+` + attachmentFakeProbe + `
+req_upload
+printf '%s' '` + stdout + `'
+printf '%s' '` + stderr + `' >&2
+exit ` + strconv.Itoa(exitCode) + `
+`
+}
+
+func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
+	const body23 = "incomplete fixture body"       // exactly 23 bytes
+	const body29 = `{"message":"payload refused"}` // exactly 29 bytes
+	cases := []struct {
+		name       string
+		stdout     string
+		stderr     string
+		exitCode   int
+		wantReject bool
+		wantCause  string
+	}{
+		{
+			// The review loopback shape: gh printed the typed 413 header
+			// (Content-Length: 500) but the transfer broke after 23 bytes;
+			// stderr carries only the bare transport failure.
+			name:       "declared length not captured",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 500\nContent-Type: text/plain\r\n\r\n" + body23,
+			stderr:     "unexpected EOF\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "unexpected EOF",
+		},
+		{
+			// A declared length whose bytes were not captured vetoes the
+			// refusal unconditionally — even against a matching gh line.
+			name:       "length veto beats matching stderr line",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 500\nContent-Type: text/plain\r\n\r\n" + body23,
+			stderr:     "gh: payload refused (HTTP 413)\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "incomplete",
+		},
+		{
+			// Invalid framing (unparsable declared length) fails closed.
+			name:       "invalid framing",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: abc\nContent-Type: text/plain\r\n\r\n" + body23,
+			stderr:     "gh: payload refused (HTTP 413)\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "incomplete",
+		},
+		{
+			// Byte-exact framing proves completion even with silent stderr.
+			name:       "declared length fully captured",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 29\nContent-Type: application/json\r\n\r\n" + body29,
+			stderr:     "",
+			exitCode:   1,
+			wantReject: true,
+			wantCause:  "payload refused",
+		},
+		{
+			// gh's status-matched completion diagnostic proves the body was
+			// fully read and parsed even with no Content-Length (chunked).
+			name:       "status-matched gh completion line",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n" + body29,
+			stderr:     "gh: payload refused (HTTP 413)\n",
+			exitCode:   1,
+			wantReject: true,
+			wantCause:  "payload refused",
+		},
+		{
+			// A body that still decodes as a GitHub JSON error document
+			// evidences a fully transferred chunked response (silent stderr).
+			name:       "decoded github error body without stderr",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n" + body29,
+			stderr:     "",
+			exitCode:   1,
+			wantReject: true,
+			wantCause:  "payload refused",
+		},
+		{
+			// Chunked incomplete: no framing, no completion line, partial
+			// body — fail closed.
+			name:       "chunked incomplete statusless stderr",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n{\"mess",
+			stderr:     "gh: unexpected EOF\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "unexpected EOF",
+		},
+		{
+			// Chunked complete but plain-text body with silent stderr: no
+			// completion evidence — fail closed.
+			name:       "chunked complete plain body silent stderr",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\npayload refused",
+			stderr:     "",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "payload refused",
+		},
+		{
+			// A stderr diagnostic naming a DIFFERENT status is not
+			// completion evidence for the typed status.
+			name:       "stderr names a different status",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\npayload refused",
+			stderr:     "gh: HTTP 503\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "incomplete",
+		},
+		{
+			// Weak transport mentions ("code 413") are not status tokens.
+			name:       "weak transport status mention",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\npayload refused",
+			stderr:     "gh: dial tcp: connection refused upstream code 413 mystery\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "incomplete",
+		},
+		{
+			// A clean exit never upgrades an incomplete capture either.
+			name:       "exit zero with incomplete capture",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 500\nContent-Type: text/plain\r\n\r\n" + body23,
+			stderr:     "",
+			exitCode:   0,
+			wantReject: false,
+			wantCause:  "incomplete",
+		},
+		{
+			name:       "exit zero with complete capture",
+			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 29\nContent-Type: application/json\r\n\r\n" + body29,
+			stderr:     "gh: payload refused (HTTP 413)\n",
+			exitCode:   0,
+			wantReject: true,
+			wantCause:  "payload refused",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := writeFakeGH(t, attRefusalScript(c.stdout, c.stderr, c.exitCode))
+			t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
+			src := filepath.Join(dir, "a.bin")
+			if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			g := &GH{Bin: filepath.Join(dir, "gh")}
+			_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
+			if err == nil {
+				t.Fatal("want error")
+			}
+			if got := errors.Is(err, ErrAttachmentRejected); got != c.wantReject {
+				t.Fatalf("errors.Is(err, ErrAttachmentRejected) = %v, want %v: %v", got, c.wantReject, err)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, "\n") {
+				t.Fatalf("diagnostic must stay single-line: %q", msg)
+			}
+			if !strings.Contains(msg, c.wantCause) {
+				t.Fatalf("diagnostic lost the underlying cause %q: %s", c.wantCause, msg)
+			}
+			logged, readErr := os.ReadFile(filepath.Join(dir, "args.log"))
+			if readErr != nil || strings.Count(string(logged), "CALL ") != 1 {
+				t.Fatalf("want exactly one upload attempt (%v):\n%s", readErr, logged)
+			}
+		})
 	}
 }

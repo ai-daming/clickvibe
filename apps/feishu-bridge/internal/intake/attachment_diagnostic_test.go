@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -187,6 +188,180 @@ func TestRealGHRepositoryIDValidationFailureKeepsCollecting(t *testing.T) {
 	for _, leak := range []string{"ghp_synthetic_secret_value", `{"id":0}`} {
 		if strings.Contains(joined, leak) {
 			t.Errorf("preflight notice leaks %q: %s", leak, joined)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// PR #230 F8 offline integration: a typed refusal-status header from a
+// failed upload POST is insufficient when the body transfer or parse
+// failed. gh v2.96.0 (pkg/cmd/api/api.go processResponse) prints --include
+// status line and headers BEFORE reading the body; the final diagnostic —
+// generic "gh: HTTP N" or response-derived "gh: <message> (HTTP N)" — is
+// emitted only after the body has been fully processed and copied, while an
+// interrupted transfer surfaces a bare transport error instead. The fakes
+// below reproduce those faithful upstream shapes and drive the real *GH
+// adapter through the shared promotion fixture: truncated typed refusals
+// must land upload_unknown with exactly one POST, no Issue create and the
+// reopen-only admin notice; a complete typed 413 remains the definitive
+// manual-required control.
+// ---------------------------------------------------------------------------
+
+// offlineTruncatedRefusalScript dispatches issue list → `[]`, repository
+// GET → typed 200 {"id":42}, upload POST → a typed status header block
+// whose declared Content-Length (500) exceeds the 23 body bytes actually
+// printed, followed by a bare gh transport failure on stderr and exit 1 —
+// the faithful real-gh shape for a body transfer broken after the typed
+// headers were emitted.
+func offlineTruncatedRefusalScript(status int) string {
+	return `#!/bin/sh
+# Issue operations bypass the strict attachment probe: the probe's
+# unconditional --hostname/--include fragment checks only guard gh api calls.
+case "$1 $2" in
+  "issue list") printf '[]\n'; exit 0 ;;
+esac
+` + attachmentFakeProbe + `
+case "$*" in
+  *"--method GET"*)
+    req_repo_get
+    printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n{"id":42}'
+    ;;
+  *"--method POST"*)
+    req_upload
+    printf 'HTTP/2.0 ` + strconv.Itoa(status) + ` Truncated\n'
+    printf 'Content-Length: 500\n'
+    printf 'Content-Type: text/plain\r\n\r\n'
+    printf 'incomplete fixture body'
+    printf 'unexpected EOF\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+`
+}
+
+// Truncated typed refusal headers (413 and 503) are ambiguous, never
+// definitive: exactly one POST, upload_unknown without a url, promotion
+// stopped before any Issue create, and the attachment-phase admin notice
+// citing the transport cause with the reopen-only repair action.
+func TestOfflineTruncatedTypedRefusalStaysUploadUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{name: "truncated 413", status: 413},
+		{name: "truncated 503", status: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeFakeGH(t, offlineTruncatedRefusalScript(tc.status))
+			log := filepath.Join(dir, "args.log")
+			t.Setenv("GHIT_LOG", log)
+			e := realGHEnv(t, dir)
+			a := e.addAttachment("om_p1", AttachmentKindImage, "shot.png", []byte("png"))
+			e.addUserMessage("om_p1", "可以了")
+			e.ag.results = []Result{completeResult("om_p1")}
+			e.process()
+
+			invocations := ghLog(t, log)
+			if got := strings.Count(invocations, "--method POST"); got != 1 {
+				t.Fatalf("POST invocations = %d, want exactly one (no blind retry):\n%s", got, invocations)
+			}
+			if strings.Contains(invocations, "issue create") {
+				t.Fatalf("issue create dispatched after an ambiguous upload; want none:\n%s", invocations)
+			}
+			if row := e.attachmentByID(a.ID); row.UploadState != store.AttachmentUploadUnknown || row.AssetURL != "" {
+				t.Fatalf("row = %s/%q, want upload_unknown without url", row.UploadState, row.AssetURL)
+			}
+			if e.intake.State != StatePromotionUnknwn {
+				t.Fatalf("intake state = %s, want promotion_unknown", e.intake.State)
+			}
+			notice := e.adminNotice()
+			for _, want := range []string{
+				"附件上传阶段", "Issue 尚未创建", "unexpected EOF", "--resolve-promotion in_promo --reopen",
+			} {
+				if !strings.Contains(notice, want) {
+					t.Errorf("admin notice lacks %q: %s", want, notice)
+				}
+			}
+			if strings.Contains(notice, "已创建") {
+				t.Errorf("admin notice wrongly implies an issue exists: %s", notice)
+			}
+			for _, key := range e.outboxKeys() {
+				if strings.HasSuffix(key, "issue-unknown") {
+					t.Errorf("generic create-unknown card present although create never ran: %s", key)
+				}
+			}
+		})
+	}
+}
+
+// offlineCompleteRefusalScript answers the upload POST with a complete,
+// upstream-faithful typed 413 refusal — full `--include` block with an
+// echoed Content-Length matching the GitHub JSON error body exactly, gh's
+// structured completion diagnostic on stderr, exit 1 — plus valid issue
+// list/create/view replies so the refusal settles manual and the create
+// continues.
+func offlineCompleteRefusalScript() string {
+	body := `{"message":"payload refused"}` // exactly 29 bytes
+	return `#!/bin/sh
+# Issue operations bypass the strict attachment probe: the probe's
+# unconditional --hostname/--include fragment checks only guard gh api calls.
+case "$1 $2" in
+  "issue list") printf 'CALL %s\n' "$*" >> "$GHIT_LOG"; printf '[]\n'; exit 0 ;;
+  "issue create") printf 'CALL %s\n' "$*" >> "$GHIT_LOG"; printf 'https://github.com/1b-coach/mr-1b/issues/101\n'; exit 0 ;;
+  "issue view") printf 'CALL %s\n' "$*" >> "$GHIT_LOG"; printf '{"number":101,"title":"t","url":"https://github.com/1b-coach/mr-1b/issues/101","state":"open","body":"b"}\n'; exit 0 ;;
+esac
+` + attachmentFakeProbe + `
+case "$*" in
+  *"--method GET"*)
+    req_repo_get
+    printf 'HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n{"id":42}'
+    ;;
+  *"--method POST"*)
+    req_upload
+    printf 'HTTP/2.0 413 Request Entity Too Large\n'
+    printf 'Content-Length: ` + strconv.Itoa(len(body)) + `\n'
+    printf 'Content-Type: application/json\r\n\r\n'
+    printf '%s' '` + body + `'
+    printf 'gh: payload refused (HTTP 413)\n' >&2
+    exit 1
+    ;;
+esac
+exit 0
+`
+}
+
+// Manual control: a COMPLETE typed 413 refusal is definitive — the row
+// settles manual_required, the promotion continues and the Issue is created
+// (with the attachment listed for manual addition), proving the completion
+// gate only demotes incomplete captures.
+func TestOfflineCompleteTypedRefusalManualControl(t *testing.T) {
+	dir := writeFakeGH(t, offlineCompleteRefusalScript())
+	log := filepath.Join(dir, "args.log")
+	t.Setenv("GHIT_LOG", log)
+	e := realGHEnv(t, dir)
+	a := e.addAttachment("om_p1", AttachmentKindImage, "shot.png", []byte("png"))
+	e.addUserMessage("om_p1", "可以了")
+	e.ag.results = []Result{completeResult("om_p1")}
+	e.process()
+
+	invocations := ghLog(t, log)
+	if got := strings.Count(invocations, "--method POST"); got != 1 {
+		t.Fatalf("POST invocations = %d, want exactly one:\n%s", got, invocations)
+	}
+	if strings.Count(invocations, "issue create") != 1 {
+		t.Fatalf("want exactly one issue create after the definitive refusal:\n%s", invocations)
+	}
+	if row := e.attachmentByID(a.ID); row.UploadState != store.AttachmentManualRequired || row.AssetURL != "" {
+		t.Fatalf("row = %s/%q, want manual_required without url", row.UploadState, row.AssetURL)
+	}
+	if e.intake.State != StatePromoted {
+		t.Fatalf("intake state = %s, want promoted", e.intake.State)
+	}
+	receipt := e.receiptText()
+	for _, want := range []string{"issues/101", "shot.png"} {
+		if !strings.Contains(receipt, want) {
+			t.Errorf("receipt lacks %q: %s", want, receipt)
 		}
 	}
 }
