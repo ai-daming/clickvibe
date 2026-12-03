@@ -276,7 +276,7 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		if runes := []rune(status); len(runes) > 180 {
 			status = string(runes[:179]) + "…"
 		}
-		prefix := worker.Title + " · "
+		prefix := withExecutionRoleIcon(worker.Title) + " · "
 		if !worker.UpdatedAt.IsZero() {
 			prefix += executionTime(worker.UpdatedAt) + " · "
 		}
@@ -291,11 +291,34 @@ func executionTime(at time.Time) string {
 	return at.In(executionCardZone).Format("15:04:05")
 }
 
+func withExecutionRoleIcon(line string) string {
+	const dispatched = "已派发 "
+	prefix, name := "", line
+	if rest, ok := strings.CutPrefix(line, dispatched); ok {
+		prefix, name = dispatched, rest
+	}
+	role, _, _ := strings.Cut(name, " ")
+	role, _, _ = strings.Cut(role, "（")
+	switch role {
+	case "Lead":
+		return prefix + "🧑‍✈️ " + name
+	case "Worker":
+		return prefix + "🛠️ " + name
+	case "Review":
+		return prefix + "🔍 " + name
+	default:
+		return line
+	}
+}
+
 func cardTimeline(card *store.IntakeCard) []string {
-	if len(card.ExecutionSteps) == 0 {
+	if len(card.ExecutionSteps) == 0 && !strings.HasPrefix(card.Anchor, "execution-card:") {
 		return card.Timeline
 	}
-	lines := append([]string{}, card.Timeline...)
+	lines := make([]string, 0, len(card.Timeline)+len(card.ExecutionSteps))
+	for _, line := range card.Timeline {
+		lines = append(lines, withExecutionRoleIcon(line))
+	}
 	for _, step := range card.ExecutionSteps {
 		prefix := ""
 		if !step.At.IsZero() {
@@ -308,7 +331,7 @@ func cardTimeline(card *store.IntakeCard) []string {
 			}
 			prefix += " · "
 		}
-		line := prefix + step.Text
+		line := prefix + withExecutionRoleIcon(step.Text)
 		if step.Count > 1 {
 			line += fmt.Sprintf(" ×%d", step.Count)
 		}

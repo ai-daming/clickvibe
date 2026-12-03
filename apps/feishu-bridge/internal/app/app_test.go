@@ -158,13 +158,18 @@ func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
 }
 
 func TestExecutionCardTimelineTrimsExistingSnapshots(t *testing.T) {
-	card := store.IntakeCard{OmittedSteps: 4}
+	card := store.IntakeCard{Anchor: "execution-card:octo/demo#7", OmittedSteps: 4}
+	legacy := card
 	for i := range 31 {
-		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: fmt.Sprintf("动作 %d", i+1)})
+		line := fmt.Sprintf("动作 %d", i+1)
+		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: line})
+		legacy.Timeline = append(legacy.Timeline, line)
 	}
-	lines := cardTimeline(&card)
-	if len(lines) != 25 || lines[0] != "另有 11 条较早记录" || lines[1] != "动作 8" || lines[24] != "动作 31" {
-		t.Fatalf("unexpected timeline: %v", lines)
+	for _, snapshot := range []*store.IntakeCard{&card, &legacy} {
+		lines := cardTimeline(snapshot)
+		if len(lines) != 17 || lines[0] != "另有 19 条较早记录" || lines[1] != "动作 16" || lines[16] != "动作 31" {
+			t.Fatalf("unexpected timeline: %v", lines)
+		}
 	}
 }
 
@@ -185,7 +190,10 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 			WaitingForInput: result == "等待补充信息", CardOnly: true}
 		if result != "" {
 			at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
-			card.ExecutionSteps = []store.ExecutionStep{{Text: "Worker #8 · 查询依赖信息", At: at.Add(time.Second), Since: at, Count: 3}}
+			card.ExecutionSteps = []store.ExecutionStep{
+				{Text: "Worker #8 · 查询依赖信息", At: at.Add(time.Second), Since: at, Count: 3},
+				{Text: "Review · 运行测试", At: at.Add(2 * time.Second)},
+			}
 			card.Workers = []store.ExecutionWorker{
 				{RunID: 8, Title: "Worker #8（组件接入）", Status: "failed", Activity: "agent output error",
 					UpdatedAt: at},
@@ -207,7 +215,7 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	}
 	queue(anchor, anchor, "", "Lead 已开始")
 	queue(anchor, anchor+"/update/1", "", "Lead 已开始", "Worker · 运行构建")
-	queue(anchor, anchor+"/update/state/needs_input/5", "等待补充信息", "Lead 已开始", "Worker · 运行构建")
+	queue(anchor, anchor+"/update/state/needs_input/5", "等待补充信息", "Lead 已开始", "已派发 Worker #8（组件接入）", "Worker · 运行构建")
 	if err := h.db.CompleteOutbox(ctx, rootKey, "om_root1"); err != nil {
 		t.Fatal(err)
 	}
@@ -222,11 +230,13 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	if len(writes) != 4 || len(h.feishu.replies) != 2 || writes[0].method != http.MethodPost || writes[0].target != "om_root1" ||
 		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" || !strings.Contains(writes[1].content, `"expanded":false`) ||
 		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
-		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · Worker #8 · 查询依赖信息 ×3") ||
-		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "Worker #8（组件接入） · 23:46:13 · 未完成 · agent output error") ||
+		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · 🛠️ Worker #8 · 查询依赖信息 ×3") ||
+		!strings.Contains(writes[1].content, "23:46:15 · 🔍 Review · 运行测试") ||
+		!strings.Contains(writes[1].content, "已派发 🛠️ Worker #8（组件接入）") ||
+		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ Worker #8（组件接入） · 23:46:13 · 未完成 · agent output error") ||
 		writes[2].method != http.MethodPost || writes[2].target != "om_root1" || !strings.Contains(writes[2].content, "已收到回复，继续执行") ||
 		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":true`) ||
-		!strings.Contains(writes[3].content, "Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {
+		!strings.Contains(writes[3].content, "🧑‍✈️ Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {
 		t.Fatalf("unexpected execution card writes: %#v", writes)
 	}
 }

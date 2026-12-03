@@ -64,7 +64,7 @@ func TestExecutionTimelineRetainsMoreStepsAndGroupsRepeats(t *testing.T) {
 	lastAt := at.Add(64 * time.Second)
 	appendExecutionStep(&card, "step 64", lastAt.Add(time.Second))
 	appendExecutionStep(&card, "step 64", lastAt.Add(2*time.Second))
-	if card.OmittedSteps != 41 || len(card.ExecutionSteps) != 24 || card.ExecutionSteps[0].Text != "step 41" {
+	if card.OmittedSteps != 49 || len(card.ExecutionSteps) != 16 || card.ExecutionSteps[0].Text != "step 49" {
 		t.Fatalf("unexpected retained window: %d, %d, %+v", card.OmittedSteps, len(card.ExecutionSteps), card.ExecutionSteps[0])
 	}
 	last := card.ExecutionSteps[len(card.ExecutionSteps)-1]
