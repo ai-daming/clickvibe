@@ -61,10 +61,7 @@ func (e *Engine) Run(ctx context.Context, task store.Task) error {
 		activeCtx, stop := startTaskBudget(ctx, task, repo.MaxTaskDurationMinutes)
 		err = e.runPhase(activeCtx, &task, repo)
 		limit := budget.Exceeded(activeCtx)
-		switch {
-		case errors.Is(err, budget.ErrTaskTurns):
-			limit = budget.ErrTaskTurns
-		case errors.Is(err, budget.ErrTaskDuration):
+		if errors.Is(err, budget.ErrTaskDuration) {
 			limit = budget.ErrTaskDuration
 		}
 		stop()

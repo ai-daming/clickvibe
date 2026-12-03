@@ -11,10 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-var (
-	ErrTaskDuration = errors.New("已达到任务活跃执行时长上限")
-	ErrTaskTurns    = errors.New("已达到任务总轮次上限")
-)
+var ErrTaskDuration = errors.New("已达到任务活跃执行时长上限")
 
 type clockKey struct{}
 
@@ -75,18 +72,9 @@ func (c *taskClock) disarm() {
 	}
 }
 
-func Trip(ctx context.Context, reason error) {
-	if clock, ok := ctx.Value(clockKey{}).(*taskClock); ok {
-		clock.cancel(reason)
-	}
-}
-
 func Exceeded(ctx context.Context) error {
-	cause := context.Cause(ctx)
-	for _, limit := range []error{ErrTaskDuration, ErrTaskTurns} {
-		if errors.Is(cause, limit) {
-			return limit
-		}
+	if errors.Is(context.Cause(ctx), ErrTaskDuration) {
+		return ErrTaskDuration
 	}
 	return nil
 }

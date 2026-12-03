@@ -92,7 +92,6 @@ apps/daemon/
     "max_workers_per_task": 3,
     "max_review_rounds": 3,
     "max_task_duration_minutes": 45,
-    "max_task_turns": 60,
     "worker_idle_timeout_minutes": 10,
     "worker_turn_timeout_minutes": 20,
     "worktree_setup_cmd": "",
@@ -222,11 +221,10 @@ stateDiagram-v2
 - **合并守卫**：获取 `(repo, base_branch)` 串行锁 → 核对 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；命令超时或中断进入 `reconcile`。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
-- **死循环与强模型额度熔断**：单任务触及以下任一硬上限时，立即终止当前在途进程、释放槽位并转 `needs_input`（附当前进度与日志路径等待人工决定是否继续）：
-  - `max_task_duration_minutes`（默认 `45` 分钟）约束累计活跃墙钟时长。执行、审查、合并和仍有运行中 Worker 的人工等待计时。无运行中 Worker 的人工等待、待审批、待核对及排队期间暂停计时。
-  - `max_task_turns`（默认 `60`）约束 Lead 和 Worker 的总轮次数。
-  - Watchdog 使用 `worker_idle_timeout_minutes`（默认 `10`）和 `worker_turn_timeout_minutes`（默认 `20`）约束 Worker 无事件时间及单轮时长。
-  - 在执行阶段触发预算时，Daemon 在本地任务分支保留 Lead 工作区的 Git 改动，回收进程和 checkout。人工回复续期后，从该分支重建 checkout。有待核实的远端操作时，先进入 `reconcile`。若后台 Worker 在 Lead 等待期间耗尽预算，Daemon 停止执行并保留原 Attention 和工作区，回复原问题即可续期。
+- **任务活跃时长**由 `max_task_duration_minutes`（默认 `45` 分钟）限制。执行、审查、合并和仍有运行中 Worker 的人工等待计时。无运行中 Worker 的人工等待、待审批、待核对及排队期间暂停计时。
+  - 达到上限时，Daemon 停止在途执行、释放槽位并转 `needs_input`，附上进度和日志路径。执行阶段的 Lead 改动保存在本地任务分支，进程和 checkout 回收。人工回复续期后，从该分支重建 checkout。有待核实的远端操作时，先进入 `reconcile`。若后台 Worker 在 Lead 等待期间耗尽预算，Daemon 停止执行并保留原 Attention 和工作区，回复原问题即可续期。
+- **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
+- **Worker Watchdog** 使用 `worker_idle_timeout_minutes`（默认 `10`）和 `worker_turn_timeout_minutes`（默认 `20`）约束单个 Worker 的连续无事件时间及单轮时长。触发后停止该 Worker 当前轮次，并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在新建 worktree 后、交接 Lead 前自动执行，失败则记录日志并转 `needs_input`；
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词按 `log_retention_days`（默认 `30` 天）过期。

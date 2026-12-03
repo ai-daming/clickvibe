@@ -79,11 +79,12 @@ func (f fakeRole) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Resul
 }
 
 type fixtureLeadDriver struct {
-	fake      fakeRole
-	sessionID string
-	cfg       SessionConfig
-	events    chan SessionEvent
-	turns     int
+	fake       fakeRole
+	sessionID  string
+	cfg        SessionConfig
+	events     chan SessionEvent
+	turns      int
+	holdResult bool
 }
 
 func (d *fixtureLeadDriver) Start(_ context.Context, cfg SessionConfig) error {
@@ -100,7 +101,9 @@ func (d *fixtureLeadDriver) Send(ctx context.Context, prompt string, _ SendMode)
 	d.turns++
 	d.events <- SessionEvent{Kind: SessionTurnStarted, SessionID: d.sessionID}
 	result, err := d.fake.Run(ctx, cfg, Hooks{Session: func(string) error { return nil }})
-	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
+	if !d.holdResult || err != nil {
+		d.events <- SessionEvent{Kind: SessionTurnFinished, Text: result.Text, Usage: result.Usage, Err: err, SessionID: d.sessionID}
+	}
 	return nil
 }
 
@@ -112,17 +115,17 @@ func (d *fixtureLeadDriver) Close() error                { close(d.events); retu
 
 func TestDeliveryLocalGit(t *testing.T) {
 	for _, scenario := range []struct {
-		name, mode    string
-		interruptCall int
-		reviewCap     bool
-		lostMerge     bool
-		asks          bool
-		manualRework  bool
-		setupRetry    bool
-		turnLimit     bool
-		durationLimit bool
-		lateApproval  bool
-		ciAction      string
+		name, mode      string
+		interruptCall   int
+		reviewCap       bool
+		lostMerge       bool
+		asks            bool
+		manualRework    bool
+		setupRetry      bool
+		durationLimit   bool
+		expireAfterEdit bool
+		lateApproval    bool
+		ciAction        string
 	}{
 		{name: "manual-delayed-approval", mode: "manual", lateApproval: true},
 		{name: "manual-feedback-resumes-original-pr", mode: "manual", manualRework: true},
@@ -131,8 +134,8 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "recover-interrupted-review-rework", mode: "auto-if-green", interruptCall: 2},
 		{name: "human-reply-resumes-lead", mode: "auto-if-green", asks: true},
 		{name: "setup-failure-waits-and-retries-before-lead", mode: "auto-if-green", setupRetry: true},
-		{name: "task-turn-budget", mode: "auto-if-green", turnLimit: true},
 		{name: "elapsed-time-budget", mode: "auto-if-green", durationLimit: true},
+		{name: "elapsed-time-budget-after-edit", mode: "auto-if-green", expireAfterEdit: true},
 		{name: "review-round-limit", mode: "auto-if-green", reviewCap: true},
 		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
 		{name: "failed-ci-can-be-cancelled", mode: "manual", ciAction: "cancel"},
@@ -175,10 +178,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 			defer db.Close()
 			repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: scenario.mode, MaxReviewRounds: 3,
 				Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
-			if scenario.turnLimit {
-				repo.MaxTaskTurns = 1
-			}
-			if scenario.durationLimit {
+			if scenario.durationLimit || scenario.expireAfterEdit {
 				repo.MaxTaskDurationMinutes = 1
 			}
 			if scenario.setupRetry {
@@ -201,13 +201,13 @@ func TestDeliveryLocalGit(t *testing.T) {
 			engine := Engine{Store: db, GitHub: remote, Worktrees: workspace, Guard: merge.New(remote),
 				SkillsDir: filepath.Dir(skills), LogRoot: filepath.Join(root, "logs"),
 				ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
-				TaskEnvironment: func(_ context.Context, _ store.Task, ws Workspace, ctl *TaskController) (map[string]string, func() error, error) {
+				TaskEnvironment: func(_ context.Context, task store.Task, ws Workspace, ctl *TaskController) (map[string]string, func() error, error) {
 					if ws.Dir == "" || ctl == nil {
 						return nil, nil, fmt.Errorf("Lead environment received an invalid run")
 					}
-					return map[string]string{"FIXTURE_LEAD_RUN": "registered"}, func() error { cleaned++; return nil }, nil
+					return map[string]string{"FIXTURE_LEAD_RUN": "registered", "FIXTURE_TASK_ID": task.ID}, func() error { cleaned++; return nil }, nil
 				},
-				Agent: fakeRole(func(_ context.Context, req AgentRequest, hooks Hooks) (Result, error) {
+				Agent: fakeRole(func(agentCtx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
 					switch req.Role.Backend {
 					case "codex":
 						leadCalls++
@@ -230,6 +230,16 @@ func TestDeliveryLocalGit(t *testing.T) {
 							return Result{}, errors.New("the human answer was not supplied to the resumed Lead")
 						}
 						path := filepath.Join(req.WorkDir, "readme.txt")
+						if scenario.expireAfterEdit {
+							if err := os.WriteFile(path, []byte("draft\n"), 0600); err != nil {
+								return Result{}, err
+							}
+							_, err := db.UpdateTask(agentCtx, req.Env["FIXTURE_TASK_ID"], store.Running, func(task *store.Task) error {
+								task.ActiveMS = time.Minute.Milliseconds()
+								return nil
+							})
+							return Result{Text: "Saved the draft"}, err
+						}
 						if scenario.interruptCall > 0 && leadCalls == scenario.interruptCall+1 {
 							data, err := os.ReadFile(path)
 							if err != nil || string(data) != "retained edit\n" {
@@ -273,7 +283,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 							return Result{}, errors.New("review must be an independent read-only session")
 						}
 						head := git(req.WorkDir, "rev-parse", "HEAD")
-						passed := (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap && !scenario.turnLimit
+						passed := (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap
 						data, err := json.Marshal(map[string]any{"passed": passed, "baseline": head,
 							"breakerState": "NORMAL", "scopeAudit": "COMPLETE", "summary": "review verdict"})
 						return Result{Text: string(data)}, err
@@ -281,7 +291,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 					return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
 				})}
 			engine.NewDriver = func(config.Role) (SessionDriver, error) {
-				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)}, nil
+				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4), holdResult: scenario.expireAfterEdit}, nil
 			}
 			now := time.Now().UTC()
 			if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
@@ -386,13 +396,13 @@ func TestDeliveryLocalGit(t *testing.T) {
 				}
 				return
 			}
-			if scenario.turnLimit || scenario.durationLimit {
+			if scenario.durationLimit || scenario.expireAfterEdit {
 				slots, err := db.ActiveCount(ctx)
 				if err != nil || slots != 0 || final.State != store.NeedsInput || final.BudgetExceeded == "" || remote.merged != 0 {
 					t.Fatalf("budget did not pause and release the slot: state=%s slots=%d err=%v", final.State, slots, err)
 				}
 				wantCalls := 0
-				if scenario.turnLimit {
+				if scenario.expireAfterEdit {
 					wantCalls = 1
 					lead, err := db.Actor(ctx, final.ID, store.LeadActorID(final.ID))
 					if err != nil || final.SetupComplete {

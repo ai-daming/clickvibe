@@ -122,7 +122,7 @@ type controllerExit struct {
 	err     error
 }
 
-func newControllerHarness(t *testing.T, turns int, idle time.Duration, reclaim ...time.Duration) *controllerHarness {
+func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Duration) *controllerHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	root := t.TempDir()
@@ -142,7 +142,7 @@ func newControllerHarness(t *testing.T, turns int, idle time.Duration, reclaim .
 		}
 	})
 	repo := config.Repo{
-		Repo: "test/actors", MaxTaskTurns: turns,
+		Repo:  "test/actors",
 		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}},
 	}
 	now := time.Now().UTC()
@@ -253,7 +253,7 @@ func (h *controllerHarness) apply(t *testing.T, action, text string) {
 }
 
 func TestTaskControllerWakesOnAnyWorkerAndSteers(t *testing.T) {
-	h := newControllerHarness(t, 30, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	w1, d1 := h.startWorker(t, "first", "a.txt")
@@ -341,7 +341,7 @@ func TestTaskControllerWakesOnAnyWorkerAndSteers(t *testing.T) {
 }
 
 func TestTaskControllerQueuesWhileWaitingForHuman(t *testing.T) {
-	h := newControllerHarness(t, 30, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	w1, d1 := h.startWorker(t, "first", "a")
@@ -376,7 +376,7 @@ func TestTaskControllerQueuesWhileWaitingForHuman(t *testing.T) {
 }
 
 func TestTaskControllerWatchdogAndCancellation(t *testing.T) {
-	h := newControllerHarness(t, 30, 100*time.Millisecond)
+	h := newControllerHarness(t, 100*time.Millisecond)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	w1, d1 := h.startWorker(t, "stalled", "a")
@@ -395,17 +395,20 @@ func TestTaskControllerWatchdogAndCancellation(t *testing.T) {
 	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorClosed)
 }
 
-func TestTaskControllerTurnBudgetCleansWorkers(t *testing.T) {
-	h := newControllerHarness(t, 2, 0)
+func TestTaskControllerDurationBudgetCleansWorkers(t *testing.T) {
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	w1, _ := h.startWorker(t, "running", "a")
-	if _, err := h.c.Spawn(h.ctx, WorkerSpec{Label: "another", Prompt: "Do more work", TargetFiles: []string{"b"}}); !errors.Is(err, budget.ErrTaskTurns) {
-		t.Fatalf("unexpected attempt beyond budget: %v", err)
+	if _, err := h.db.UpdateTask(h.ctx, h.task.ID, store.Running, func(task *store.Task) error {
+		task.ActiveMS = (45 * time.Minute).Milliseconds()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	exit := nextValue(t, h.ctx, h.exit)
-	if !errors.Is(exit.err, budget.ErrTaskTurns) {
-		t.Fatalf("simulated task exceeded turns without pausing: %+v", exit)
+	if !errors.Is(exit.err, budget.ErrTaskDuration) {
+		t.Fatalf("simulated task exceeded the active duration without pausing: %+v", exit)
 	}
 	h.awaitActor(t, w1.WorkerID, store.ActorClosed)
 	if _, err := os.Stat(w1.WorktreePath); !errors.Is(err, os.ErrNotExist) {
@@ -413,8 +416,36 @@ func TestTaskControllerTurnBudgetCleansWorkers(t *testing.T) {
 	}
 }
 
+func TestTaskControllerHandlesManyWorkerTurns(t *testing.T) {
+	h := newControllerHarness(t, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	worker, driver := h.startWorker(t, "repeated assignments", "a")
+	const assignments = 64
+	for i := range assignments {
+		if i > 0 {
+			if status, err := h.c.Send(h.ctx, worker.WorkerID, "Continue the next assignment", false); err != nil || status.State != store.ActorRunning {
+				t.Fatalf("could not start assignment %d: %+v (%v)", i+1, status, err)
+			}
+			nextValue(t, h.ctx, driver.initial)
+		}
+		driver.finish(t, "Assignment completed")
+		if message := nextValue(t, h.ctx, lead.steers); !strings.Contains(message, "Assignment completed") {
+			t.Fatalf("Lead did not receive assignment %d: %s", i+1, message)
+		}
+	}
+	h.awaitLeadMailboxEmpty(t)
+	lead.finish(t, `{"status":"done","summary":"All assignments integrated"}`)
+	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || exit.outcome.Verdict.Status != "done" {
+		t.Fatalf("completion: %+v", exit)
+	}
+	if turns, err := h.db.ActorTurns(h.ctx, h.task.ID, worker.WorkerID); err != nil || len(turns) != assignments {
+		t.Fatalf("recorded %d worker turns, want %d (%v)", len(turns), assignments, err)
+	}
+}
+
 func TestTaskControllerDeliversLastWorkerBeforeAcceptingDone(t *testing.T) {
-	h := newControllerHarness(t, 15, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	lead.mu.Lock()
@@ -437,7 +468,7 @@ func TestTaskControllerDeliversLastWorkerBeforeAcceptingDone(t *testing.T) {
 }
 
 func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
-	h := newControllerHarness(t, 15, 0, 60*time.Millisecond)
+	h := newControllerHarness(t, 0, 60*time.Millisecond)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, initial := h.startWorker(t, "resumable", "b")
@@ -464,7 +495,7 @@ func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
 }
 
 func TestTaskControllerEscalatesAfterThreeTurnsWithoutProgress(t *testing.T) {
-	h := newControllerHarness(t, 15, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	lead.finish(t, "No verdict")
@@ -485,7 +516,7 @@ func TestTaskControllerEscalatesAfterThreeTurnsWithoutProgress(t *testing.T) {
 }
 
 func TestTaskControllerReportsFailedReplacementOnly(t *testing.T) {
-	h := newControllerHarness(t, 30, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "worker", "a")
@@ -507,7 +538,7 @@ func TestTaskControllerReportsFailedReplacementOnly(t *testing.T) {
 }
 
 func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testing.T) {
-	h := newControllerHarness(t, 30, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "worker", "a")
@@ -570,7 +601,7 @@ func TestTaskControllerPausesBudgetAfterLastWorkerWhileWaitingForHuman(t *testin
 }
 
 func TestTaskControllerPreservesQuestionWhenLiveWorkerExhaustsBudget(t *testing.T) {
-	h := newControllerHarness(t, 30, 0)
+	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, driver := h.startWorker(t, "worker", "a")

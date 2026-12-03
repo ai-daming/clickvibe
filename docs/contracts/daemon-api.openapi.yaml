@@ -539,7 +539,6 @@ components:
         max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
         max_task_duration_minutes: { type: integer, minimum: 1 }
-        max_task_turns: { type: integer, minimum: 1 }
         worker_idle_timeout_minutes: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
@@ -561,7 +560,7 @@ components:
     RepoConfig:
       type: object
       description: 生效配置（含覆盖与基础字段），仅列出可见配置。
-      required: [repo, base_branch, merge_policy, roles, admission, feedback_channels, max_concurrency_per_repo, max_workers_per_task, max_task_duration_minutes, max_task_turns, worker_idle_timeout_minutes, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
+      required: [repo, base_branch, merge_policy, roles, admission, feedback_channels, max_concurrency_per_repo, max_workers_per_task, max_task_duration_minutes, worker_idle_timeout_minutes, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
       properties:
         repo: { type: string }
         base_branch: { type: string }
@@ -586,7 +585,6 @@ components:
         max_concurrency_per_repo: { type: integer, minimum: 1 }
         max_workers_per_task: { type: integer, minimum: 1 }
         max_task_duration_minutes: { type: integer, minimum: 1 }
-        max_task_turns: { type: integer, minimum: 1 }
         worker_idle_timeout_minutes: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }

@@ -100,7 +100,6 @@ type Repo struct {
 	MaxConcurrencyPerRepo    int       `json:"max_concurrency_per_repo"`
 	MaxWorkersPerTask        int       `json:"max_workers_per_task"`
 	MaxTaskDurationMinutes   int       `json:"max_task_duration_minutes"`
-	MaxTaskTurns             int       `json:"max_task_turns"`
 	WorkerIdleTimeoutMinutes int       `json:"worker_idle_timeout_minutes"`
 	WorkerTurnTimeoutMinutes int       `json:"worker_turn_timeout_minutes"`
 	WorktreeSetupCmd         string    `json:"worktree_setup_cmd,omitempty"`
@@ -169,7 +168,6 @@ type defaultsDoc struct {
 	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
 	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
 	MaxTaskDurationMinutes   *int          `json:"max_task_duration_minutes,omitempty"`
-	MaxTaskTurns             *int          `json:"max_task_turns,omitempty"`
 	WorkerIdleTimeoutMinutes *int          `json:"worker_idle_timeout_minutes,omitempty"`
 	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
 	WorktreeSetupCmd         *string       `json:"worktree_setup_cmd,omitempty"`
@@ -195,7 +193,6 @@ type hotOverrideDoc struct {
 	MaxConcurrencyPerRepo    *int          `json:"max_concurrency_per_repo,omitempty"`
 	MaxWorkersPerTask        *int          `json:"max_workers_per_task,omitempty"`
 	MaxTaskDurationMinutes   *int          `json:"max_task_duration_minutes,omitempty"`
-	MaxTaskTurns             *int          `json:"max_task_turns,omitempty"`
 	WorkerIdleTimeoutMinutes *int          `json:"worker_idle_timeout_minutes,omitempty"`
 	WorkerTurnTimeoutMinutes *int          `json:"worker_turn_timeout_minutes,omitempty"`
 	Admission                *admissionDoc `json:"admission,omitempty"`
@@ -388,7 +385,6 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		MaxConcurrencyPerRepo:    2,
 		MaxWorkersPerTask:        3,
 		MaxTaskDurationMinutes:   45,
-		MaxTaskTurns:             60,
 		WorkerIdleTimeoutMinutes: 10,
 		WorkerTurnTimeoutMinutes: 20,
 		MaxReviewRounds:          3,
@@ -437,9 +433,6 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.MaxTaskDurationMinutes != nil {
 		dst.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
-	}
-	if ov.MaxTaskTurns != nil {
-		dst.MaxTaskTurns = *ov.MaxTaskTurns
 	}
 	if ov.WorkerIdleTimeoutMinutes != nil {
 		dst.WorkerIdleTimeoutMinutes = *ov.WorkerIdleTimeoutMinutes
@@ -586,9 +579,6 @@ func validateRepo(r Repo) error {
 	if r.MaxTaskDurationMinutes <= 0 || int64(r.MaxTaskDurationMinutes) > math.MaxInt64/int64(time.Minute) {
 		return fmt.Errorf("max_task_duration_minutes is outside the supported positive range")
 	}
-	if r.MaxTaskTurns <= 0 {
-		return fmt.Errorf("max_task_turns must be > 0")
-	}
 	if r.WorkerIdleTimeoutMinutes <= 0 || int64(r.WorkerIdleTimeoutMinutes) > math.MaxInt64/int64(time.Minute) {
 		return fmt.Errorf("worker_idle_timeout_minutes is outside the supported positive range")
 	}
@@ -679,9 +669,6 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	}
 	if ov.MaxTaskDurationMinutes != nil {
 		out.MaxTaskDurationMinutes = *ov.MaxTaskDurationMinutes
-	}
-	if ov.MaxTaskTurns != nil {
-		out.MaxTaskTurns = *ov.MaxTaskTurns
 	}
 	if ov.WorkerIdleTimeoutMinutes != nil {
 		out.WorkerIdleTimeoutMinutes = *ov.WorkerIdleTimeoutMinutes

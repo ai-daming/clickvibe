@@ -50,7 +50,6 @@ type hotConfig struct {
 	MaxConcurrencyPerRepo    int              `json:"max_concurrency_per_repo"`
 	MaxWorkersPerTask        int              `json:"max_workers_per_task"`
 	MaxTaskDurationMinutes   int              `json:"max_task_duration_minutes"`
-	MaxTaskTurns             int              `json:"max_task_turns"`
 	WorkerIdleTimeoutMinutes int              `json:"worker_idle_timeout_minutes"`
 	WorkerTurnTimeoutMinutes int              `json:"worker_turn_timeout_minutes"`
 	Enabled                  bool             `json:"enabled"`
@@ -62,7 +61,6 @@ func persistedConfig(repo config.Repo) ([]byte, error) {
 		FeedbackChannels: repo.FeedbackChannels, MaxConcurrencyPerRepo: repo.MaxConcurrencyPerRepo,
 		MaxWorkersPerTask:        repo.MaxWorkersPerTask,
 		MaxTaskDurationMinutes:   repo.MaxTaskDurationMinutes,
-		MaxTaskTurns:             repo.MaxTaskTurns,
 		WorkerIdleTimeoutMinutes: repo.WorkerIdleTimeoutMinutes,
 		WorkerTurnTimeoutMinutes: repo.WorkerTurnTimeoutMinutes,
 		Enabled:                  repo.Enabled,

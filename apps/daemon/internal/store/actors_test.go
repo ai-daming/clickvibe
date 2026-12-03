@@ -5,7 +5,6 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
@@ -165,9 +164,5 @@ func TestActorMailboxPreservesOrderAcrossRestart(t *testing.T) {
 	pending, err = reopened.PendingActorMessages(ctx, task.ID, lead.ID)
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("delivered messages still pending: %+v, %v", pending, err)
-	}
-	count, err := reopened.ActorTurnCount(ctx, task.ID, time.Time{})
-	if err != nil || count != 0 {
-		t.Fatalf("mailbox items consume no turns: %d, %v", count, err)
 	}
 }

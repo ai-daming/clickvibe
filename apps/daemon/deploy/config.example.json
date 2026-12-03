@@ -21,7 +21,6 @@
     "max_concurrency_per_repo": 2,
     "max_workers_per_task": 3,
     "max_task_duration_minutes": 45,
-    "max_task_turns": 60,
     "worker_idle_timeout_minutes": 10,
     "worker_turn_timeout_minutes": 20,
     "worktree_setup_cmd": "",

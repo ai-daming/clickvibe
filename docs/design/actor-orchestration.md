@@ -26,7 +26,7 @@
 3. **Wake-on-Any（任意事件唤醒）**：任意一个 Worker 结束当前 turn（进入 `idle` 或 `failed`）或触发 Watchdog 时，立刻向 Lead 的 Mailbox 投递事件并唤醒/注入 Lead。
 4. **Worktree 纯隔离（不提供 `cv-worker sync`）**：每个 Worker 持有不可变基线（创建时的主 worktree `HEAD` SHA），永不做 `git rebase/merge` 同步。跨依赖批次由 Lead 合并前置 Worker 产出、`close` 旧 Worker 后，基于最新主 worktree `HEAD` 重新 `spawn` 新 Worker。
 5. **Lead `needs_input` 时后台 Worker 继续运行**：Lead 主动请求人工介入时，不中止正在 `running` 的 Worker；其完成事件按正常流程进入 Lead Mailbox 排队，待人工回复到达后一并交付给 Lead。
-6. **预算模型替换**：废除 `max_lead_resumes`（事件驱动下 Lead 正常就会被短唤醒十余次），改为 **`max_task_duration_minutes`（累计活跃墙钟时长） + `max_task_turns`（任务内 Lead + Worker 总 turn 数上限） + 单 Worker Watchdog 超时**。
+6. **执行护栏**由 `max_task_duration_minutes` 限制累计活跃墙钟时长，`max_review_rounds` 限制独立审查轮次，Worker Watchdog 限制单个 Worker 的连续无输出时间和单轮时长。
 
 ---
 
@@ -246,7 +246,7 @@ sequenceDiagram
 5. **并发槽位与 Task 级取消**：
    - 全局 `workers` 槽位：当 Task 处于 `needs_input` 且**已无活跃 Worker**时释放全局槽位；
    - `max_workers_per_task`：严格统计 `role='worker' AND state='running'` 的数量；超限时 `cv-worker spawn` 返回明确错误（提示先等某个 Worker 结束或 `close`/`abort`）；
-   - Task 被 `/cancel` 或在执行阶段触发 `max_task_duration_minutes` / `max_task_turns` 上限时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。若 Lead 已提出问题且后台 Worker 耗尽预算，则停止执行，保留原 Attention 和 Worker 工作区。仍可使用原 Attention 回复并续期。
+   - Task 被 `/cancel` 或在执行阶段达到 `max_task_duration_minutes` 时，Daemon 关闭 Worker 和 Lead 进程，回收工作区和临时 IPC endpoint。若 Lead 已提出问题且后台 Worker 耗尽活跃时长预算，则停止执行，保留原 Attention 和 Worker 工作区。仍可使用原 Attention 回复并续期。
 
 ---
 
@@ -301,13 +301,10 @@ Usage: cv-worker <command> [arguments]
 
 在 `apps/daemon/internal/config/config.go` 和 `apps/daemon/internal/budget/budget.go` 中：
 
-- **移除**：`max_lead_resumes`、`max_worker_calls_per_task`（改为统一的 turn 预算）。
-- **新增 / 保留**：
-  - `max_workers_per_task`（默认 `3`）：同时 `running` 的 Worker 上限；
-  - `max_task_duration_minutes`（默认 `45`）：累计活跃墙钟时长。计入 `running`、`reviewing`、`merging`，以及仍有运行中 Worker 的 `needs_input`。最后一个 Worker 结束时暂停计时，恢复执行时从剩余预算继续。`ready_to_merge`、`reconcile` 和排队期间暂停计时；
-  - `max_task_turns`（默认 `60`）：Task 内 Lead + 所有 Worker 的总 turn 上限；
-  - `worker_idle_timeout_minutes`（默认 `10`）：单 Worker 连续无事件输出 Watchdog 超时；
-  - `worker_turn_timeout_minutes`（默认 `20`）：单 Worker 单次 turn 最长执行时间。
+- `max_workers_per_task`（默认 `3`）限制同时 `running` 的 Worker 数量。
+- `max_task_duration_minutes`（默认 `45`）限制累计活跃墙钟时长。计入 `running`、`reviewing`、`merging`，以及仍有运行中 Worker 的 `needs_input`。人工等待期间最后一个 Worker 结束时暂停计时，恢复执行时从剩余预算继续。`ready_to_merge`、`reconcile` 和排队期间暂停计时。
+- `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
+- `worker_idle_timeout_minutes`（默认 `10`）和 `worker_turn_timeout_minutes`（默认 `20`）分别限制单个 Worker 连续无事件输出的时间和单轮执行时长。
 
 ---
 
@@ -331,7 +328,7 @@ Usage: cv-worker <command> [arguments]
 | `apps/daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
 | `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`abort`/`close`/`list`/`status`/`logs` |
 | `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、4 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
-| `apps/daemon/internal/config/`, `budget/` | 更新 | 废弃 `max_lead_resumes` / `max_worker_calls_per_task`，切换为 `max_task_turns` + Watchdog 超时配置 |
+| `apps/daemon/internal/config/`, `budget/` | 更新 | 配置累计活跃时长、独立审查轮次和 Worker Watchdog |
 | `apps/daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
 | `apps/daemon/internal/api/` | 适配 | 将 `/tasks/{id}/runs`、SSE 事件流、人类回复/steering 端点对接到 `task_actors` / `actor_turns` / `actor_mailbox` |
 
@@ -347,5 +344,5 @@ Usage: cv-worker <command> [arguments]
 4. **`needs_input` 期间不杀 Worker（方案 A）**：Lead 输出 `needs_input` 时，后台 Worker 仍在运行；Worker 完成后事件写入 Mailbox 排队但不提前唤醒 Lead；人工回复到达后，Lead 一次性收到人工回复与排队的 Worker 完成事件。
 5. **未收口拦截**：Lead 在仍有 `running` Worker 时输出 `done`，Daemon 拦截并向 Lead Mailbox 发送提醒，禁止提前进入 Review。
 6. **Watchdog 止损**：模拟 Worker 卡死无输出，超时后 Daemon 自动 `Abort` 并向 Lead 投递 `worker_stalled` 事件唤醒 Lead。
-7. **Task 取消与资源回收**：`/cancel` 或 `max_task_turns` 耗尽时，所有 `running` / `idle` Worker 与 Lead 进程及 worktree 全部干净回收，无孤儿进程残留。
+7. **Task 取消与资源回收**。执行阶段收到 `/cancel` 或达到 `max_task_duration_minutes` 时，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。后台 Worker 在人工等待期间耗尽活跃时长时，保留原 Attention 和工作区以供恢复。
 8. **真实驱动冒烟**：分别在 `pi --mode rpc` 与 `codex app-server` 上验证 `Start → Send(prompt) → Send(steer) → Abort → idle → Close → Resume` 全链路。

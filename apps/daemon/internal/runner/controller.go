@@ -103,8 +103,7 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 		defer cancel()
 		cause := context.Cause(ctx)
 		switch {
-		case errors.Is(cause, budget.ErrTaskDuration) || errors.Is(cause, budget.ErrTaskTurns) ||
-			errors.Is(runErr, budget.ErrTaskDuration) || errors.Is(runErr, budget.ErrTaskTurns):
+		case errors.Is(cause, budget.ErrTaskDuration) || errors.Is(runErr, budget.ErrTaskDuration):
 			if c.task.State == store.NeedsInput {
 				runErr = errors.Join(runErr, c.suspend(cleanupCtx, "Task execution budget exhausted while waiting for human input"))
 			} else {
@@ -172,9 +171,7 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 				return ControllerResult{}, err
 			}
 		case call := <-c.requests:
-			if err := c.handleWorkerCall(call); errors.Is(err, budget.ErrTaskTurns) {
-				return ControllerResult{}, err
-			}
+			c.handleWorkerCall(call)
 		case now := <-alarm:
 			if err := c.onDeadline(now); err != nil {
 				return ControllerResult{}, err
@@ -289,22 +286,6 @@ func (c *TaskController) markMailDirty() {
 	}
 }
 
-func (c *TaskController) turnBudget(tx *store.Tx) error {
-	limit := c.config.Repo.MaxTaskTurns
-	if limit <= 0 {
-		limit = 60
-	}
-	count, err := tx.ActorTurnCount(c.task.ID, c.task.BudgetStartedAt)
-	if err != nil {
-		return err
-	}
-	if count >= limit {
-		budget.Trip(c.ctx, budget.ErrTaskTurns)
-		return budget.ErrTaskTurns
-	}
-	return nil
-}
-
 func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, create bool) error {
 	turn := store.ActorTurn{TaskID: c.task.ID, ActorID: rt.actor.ID, TriggerKind: trigger}
 	if rt.actor.Role == "worker" {
@@ -325,9 +306,6 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 		}
 		if rt.actor.Role == roleLead && task.State != store.Running {
 			return store.ErrConflict
-		}
-		if err := c.turnBudget(tx); err != nil {
-			return err
 		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {

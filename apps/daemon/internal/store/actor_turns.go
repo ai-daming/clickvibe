@@ -101,21 +101,6 @@ func collectActorTurns(rows *sql.Rows) ([]ActorTurn, error) {
 	return out, rows.Err()
 }
 
-const countBudgetedTurns = `SELECT COUNT(*) FROM actor_turns r JOIN task_actors a ON r.actor_id=a.id
-	WHERE r.task_id=? AND r.started_at>=? AND a.role IN ('lead','worker')`
-
-func (s *Store) ActorTurnCount(ctx context.Context, taskID string, since time.Time) (int, error) {
-	var count int
-	err := s.db.QueryRowContext(ctx, countBudgetedTurns, taskID, ns(since)).Scan(&count)
-	return count, err
-}
-
-func (tx *Tx) ActorTurnCount(taskID string, since time.Time) (int, error) {
-	var count int
-	err := tx.QueryRow(countBudgetedTurns, taskID, ns(since)).Scan(&count)
-	return count, err
-}
-
 // StartActorTurn creates the only active turn and updates the actor together.
 // prepare can open that turn's logs once the ID is assigned.
 func (tx *Tx) StartActorTurn(turn *ActorTurn, prepare func(*ActorTurn) error) error {

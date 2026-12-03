@@ -108,21 +108,21 @@ func answerWorker(reply chan workerResponse, result workerResponse) {
 	}
 }
 
-func (c *TaskController) handleWorkerCall(call workerCall) error {
+func (c *TaskController) handleWorkerCall(call workerCall) {
 	if err := c.reloadTask(); err != nil {
 		answerWorker(call.reply, workerResponse{err: err})
-		return err
+		return
 	}
 	if c.task.State != store.Running && c.task.State != store.NeedsInput {
 		answerWorker(call.reply, workerResponse{err: errors.New("task is not accepting Worker requests")})
-		return nil
+		return
 	}
 	switch call.action {
 	case "list":
 		actors, err := c.config.Store.Actors(c.ctx, c.task.ID)
 		if err != nil {
 			answerWorker(call.reply, workerResponse{err: err})
-			return err
+			return
 		}
 		list := make([]WorkerStatus, 0)
 		for _, actor := range actors {
@@ -133,7 +133,7 @@ func (c *TaskController) handleWorkerCall(call workerCall) error {
 		}
 		slices.SortFunc(list, func(a, b WorkerStatus) int { return strings.Compare(a.WorkerID, b.WorkerID) })
 		answerWorker(call.reply, workerResponse{list: list})
-		return nil
+		return
 	case "spawn":
 		rt, err := c.spawnWorker(call.spec)
 		if err != nil {
@@ -141,12 +141,12 @@ func (c *TaskController) handleWorkerCall(call workerCall) error {
 		} else {
 			answerWorker(call.reply, workerResponse{status: rt.status("")})
 		}
-		return err
+		return
 	}
 	rt := c.actors[call.id]
 	if rt == nil || rt.actor.Role != "worker" {
 		answerWorker(call.reply, workerResponse{err: fmt.Errorf("worker %q was not found in this task", call.id)})
-		return nil
+		return
 	}
 	switch call.action {
 	case "status":
@@ -160,7 +160,6 @@ func (c *TaskController) handleWorkerCall(call workerCall) error {
 		if err != nil {
 			answerWorker(call.reply, workerResponse{err: err})
 		}
-		return err
 	case "abort":
 		if rt.turn == nil {
 			answerWorker(call.reply, workerResponse{status: rt.status("")})
@@ -182,7 +181,6 @@ func (c *TaskController) handleWorkerCall(call workerCall) error {
 	default:
 		answerWorker(call.reply, workerResponse{err: errors.New("unknown worker operation")})
 	}
-	return nil
 }
 
 func (rt *controllerActor) status(delivery string) WorkerStatus {

@@ -426,8 +426,7 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 		default:
 			err = c.deliver(rt, messages, false, nil)
 		}
-		if err != nil && rt.turn == nil && c.task.State != store.Cancelled &&
-			c.ctx.Err() == nil && !errors.Is(err, budget.ErrTaskTurns) {
+		if err != nil && rt.turn == nil && c.task.State != store.Cancelled && c.ctx.Err() == nil {
 			// A backend failure after a new turn is recorded is reported
 			// through that turn's normal terminal event instead.
 			noticeErr := c.replacementCouldNotStart(rt, err)
