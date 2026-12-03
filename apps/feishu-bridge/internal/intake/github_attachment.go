@@ -73,14 +73,9 @@ var attachmentURLRe = regexp.MustCompile(`^https://github\.com/user-attachments/
 // part must be a valid HTTP version and the code exactly three digits.
 var statusLineRe = regexp.MustCompile(`^HTTP/[0-9]+(?:\.[0-9]+)? ([0-9]{3})(?:[ \t]+.*)?$`)
 
-// ghStatusTokenRe matches the HTTP status token inside gh's api error
-// diagnostics — the generic "gh: HTTP 413" form or parseErrorResponse's
-// structured "gh: <message> (HTTP 413)" form. The three-digit code must not
-// be followed by another digit, so "HTTP 4130" cannot match, and a version
-// prefix ("HTTP/1.1 413") never matches because "HTTP" must be followed by
-// whitespace. A message may mention other codes before the authoritative
-// trailing token, so the last token on the line wins.
-var ghStatusTokenRe = regexp.MustCompile(`HTTP[ \t]+([0-9]{3})(?:[^0-9]|$)`)
+// jsonContentTypeRe mirrors gh's jsonContentTypeRE (pkg/cmd/api/api.go):
+// parseErrorResponse's structured diagnostics only apply to JSON responses.
+var jsonContentTypeRe = regexp.MustCompile(`[/+]json(;|$)`)
 
 // Compile-time proof that *GH implements the attachment capability.
 var _ GitHubAttachments = (*GH)(nil)
@@ -168,100 +163,202 @@ func attachmentResponse(stdout string) (status int, body string, ok bool) {
 // attachmentDeclaredLength extracts the Content-Length declared by the
 // captured `gh api --include` header block (gh echoes response headers
 // verbatim via printHeaders). present=false means no Content-Length header
-// exists (e.g. Transfer-Encoding: chunked); valid=false means one exists
-// but is not a single non-negative decimal length — invalid framing that
-// must fail closed (duplicate headers are echoed comma-joined by gh and
-// therefore do not parse).
+// exists (e.g. Transfer-Encoding: chunked); valid=false means invalid
+// framing that must fail closed: a non-decimal or negative value, or more
+// than one Content-Length header — whether comma-joined into one line (gh
+// echoes duplicates via strings.Join) or emitted as separate lines.
 func attachmentDeclaredLength(stdout string) (length int64, present, valid bool) {
 	head, _, ok := attachmentHead(stdout)
 	if !ok {
 		return 0, false, false
 	}
 	lines := strings.Split(head, "\n")
+	var n int64
+	found := false
 	for _, line := range lines[1:] {
-		name, value, found := strings.Cut(line, ":")
-		if !found || !strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
+		name, value, cut := strings.Cut(line, ":")
+		if !cut || !strings.EqualFold(strings.TrimSpace(name), "Content-Length") {
 			continue
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-		if err != nil || n < 0 {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || parsed < 0 || found {
 			return 0, true, false
 		}
-		return n, true, true
+		n, found = parsed, true
 	}
-	return 0, false, true
+	if !found {
+		return 0, false, true
+	}
+	return n, true, true
 }
 
-// ghCompletionStatus scans the captured gh stderr for its final api error
-// diagnostic and returns the HTTP status it names (0 when absent).
-// processResponse prints the generic "gh: HTTP N" fallback or the response-
-// derived "gh: <message> (HTTP N)" only AFTER the body has been fully read
-// and processed (parseErrorResponse), so a status-matched line is positive
-// evidence the body transfer and parse completed. Bare transport failures
-// ("unexpected EOF") carry no such line; lines without the gh diagnostic
-// prefix and non-token matches ("code 413", "HTTP/1.1 413", "HTTP 4130")
-// never count.
-func ghCompletionStatus(stderr string) int {
-	found := 0
-	for _, line := range strings.Split(stderr, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "gh:") {
-			continue
+// attachmentIsJSONResponse reports whether the captured `gh api --include`
+// header block declares a JSON content type. gh (jsonContentTypeRE) only
+// runs parseErrorResponse — the source of every structured diagnostic — on
+// JSON responses; absent or non-JSON content types take the generic
+// "gh: HTTP N" path only, no matter how the body decodes.
+func attachmentIsJSONResponse(stdout string) bool {
+	head, _, ok := attachmentHead(stdout)
+	if !ok {
+		return false
+	}
+	lines := strings.Split(head, "\n")
+	for _, line := range lines[1:] {
+		name, value, cut := strings.Cut(line, ":")
+		if cut && strings.EqualFold(strings.TrimSpace(name), "Content-Type") &&
+			jsonContentTypeRe.MatchString(strings.TrimSpace(value)) {
+			return true
 		}
-		for _, m := range ghStatusTokenRe.FindAllStringSubmatch(line, -1) {
-			if code, err := strconv.Atoi(m[1]); err == nil {
-				found = code // last token on the last matching line wins
+	}
+	return false
+}
+
+// ghResponseDiagnostics lists the exact final stderr diagnostics gh api
+// (cli/cli v2.96.0) can print AFTER a fully read and processed response
+// body for the given typed status and captured body:
+//
+//   - the generic fallback "HTTP N" — processResponse's serverError for
+//     non-JSON responses and for error bodies without a usable message;
+//   - for JSON responses only, parseErrorResponse's structured forms,
+//     each derived from the safely decoded body: "<message> (HTTP N)" and
+//     the documented error-only shapes "<stringError>",
+//     "<stringError> (<message>)" and "<errors joined by newlines>".
+//
+// Bodies that do not decode yield only the generic candidate: gh's raw
+// decode/transport failure text ("unexpected EOF", json errors) is never
+// derivable, so it can never confirm completion here.
+func ghResponseDiagnostics(status int, stdout, body string) []string {
+	generic := fmt.Sprintf("HTTP %d", status)
+	if !attachmentIsJSONResponse(stdout) {
+		return []string{generic}
+	}
+	diags := []string{generic}
+	var parsed struct {
+		Message string          `json:"message"`
+		Errors  json.RawMessage `json:"errors"`
+	}
+	if json.Unmarshal([]byte(body), &parsed) != nil {
+		return diags
+	}
+	if len(parsed.Errors) > 0 && parsed.Errors[0] == '"' {
+		var stringError string
+		if json.Unmarshal(parsed.Errors, &stringError) == nil && stringError != "" {
+			if parsed.Message != "" {
+				return append(diags, fmt.Sprintf("%s (%s)", stringError, parsed.Message))
+			}
+			return append(diags, stringError)
+		}
+	}
+	if parsed.Message != "" {
+		return append(diags, fmt.Sprintf("%s (HTTP %d)", parsed.Message, status))
+	}
+	if len(parsed.Errors) > 0 && parsed.Errors[0] == '[' {
+		var errorObjects []json.RawMessage
+		if json.Unmarshal(parsed.Errors, &errorObjects) == nil {
+			var errs []string
+			for _, rawErr := range errorObjects {
+				if len(rawErr) == 0 {
+					continue
+				}
+				if rawErr[0] == '{' {
+					var objectError struct {
+						Message string `json:"message"`
+					}
+					if json.Unmarshal(rawErr, &objectError) != nil {
+						return diags
+					}
+					errs = append(errs, objectError.Message)
+				} else if rawErr[0] == '"' {
+					var stringError string
+					if json.Unmarshal(rawErr, &stringError) != nil {
+						return diags
+					}
+					errs = append(errs, stringError)
+				}
+			}
+			if len(errs) > 0 {
+				return append(diags, strings.Join(errs, "\n"))
 			}
 		}
 	}
-	return found
+	return diags
 }
 
-// ghErrorBodyDecodable reports whether the captured response body still
-// decodes as a complete GitHub JSON error document: a JSON object carrying
-// a non-empty message string — the shape parseErrorResponse consumes. It
-// derives that structured diagnostic only after io.ReadAll of the full
-// body succeeded, so a body that parses as this shape evidences a fully
-// transferred response (a truncated chunked or length-delimited body
-// almost never ends exactly on a well-formed object with a message).
-func ghErrorBodyDecodable(body string) bool {
-	var parsed struct {
-		Message string `json:"message"`
+// ghHintLine matches the documented hint lines processResponse may print
+// after the completion diagnostic: the scopes suggestion ("gh: …") and the
+// SSO device-flow pointer ("Authorize in your web browser: …").
+func ghHintLine(line string) bool {
+	return strings.HasPrefix(line, "gh: ") || strings.HasPrefix(line, "Authorize in your web browser: ")
+}
+
+// ghPostBodyCompletion reports whether the captured gh stderr positively
+// evidences post-body completion for the typed status: the stderr must
+// START with the exact diagnostic gh prints only after the body has been
+// fully read, parsed and copied — the generic "gh: HTTP N" line or an exact
+// response-derived structured diagnostic confirmed against the safely
+// decoded body with the matching status — optionally followed only by gh's
+// documented scope/SSO hint lines. Matching is exact per diagnostic block,
+// never substring: transport stderr ("gh: unexpected EOF", "unexpected
+// EOF"), arbitrary status tokens and JSON-looking bodies alone never
+// count.
+func ghPostBodyCompletion(status int, stdout, body, stderr string) bool {
+	normalized := strings.TrimRight(stderr, "\n")
+	for _, diag := range ghResponseDiagnostics(status, stdout, body) {
+		rest, hasPrefix := strings.CutPrefix(normalized, "gh: "+diag)
+		if !hasPrefix {
+			continue
+		}
+		if rest == "" {
+			return true
+		}
+		if !strings.HasPrefix(rest, "\n") {
+			continue // a mid-line match would be a substring match
+		}
+		hintsOnly := true
+		for _, line := range strings.Split(rest[1:], "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !ghHintLine(line) {
+				hintsOnly = false
+				break
+			}
+		}
+		if hintsOnly {
+			return true
+		}
 	}
-	return json.Unmarshal([]byte(body), &parsed) == nil && parsed.Message != ""
+	return false
 }
 
 // refusalComplete reports whether a captured typed refusal response is
 // positively complete. `gh api --include` prints its status line and
 // headers BEFORE reading the body (pkg/cmd/api/api.go processResponse), so
 // the typed header alone proves only that the status header arrived —
-// never that the body transferred or parsed; the final diagnostic, generic
-// ("gh: HTTP N") or response-derived ("gh: <message> (HTTP N)"), is
-// emitted only after the body has been fully processed and copied.
-// Completion evidence, in order:
+// never that the body transferred or parsed. Completion evidence, in
+// order:
 //
-//  1. framing: a declared Content-Length equal to the captured body byte
-//     length proves the transfer byte-exactly; a declared length whose
-//     bytes were not (all) captured, or invalid framing, vetoes completion
-//     unconditionally — even against a matching stderr diagnostic;
-//  2. gh's final stderr diagnostic naming the same status: only printed
-//     after the full body read and parse, while an interrupted transfer
-//     instead surfaces bare transport errors ("unexpected EOF");
-//  3. consistency with a safely decoded GitHub error body (above).
+//  1. framing veto: a declared Content-Length whose bytes were not (all)
+//     captured, or invalid framing (non-decimal, negative, duplicated —
+//     comma-joined or separate), vetoes completion unconditionally;
+//  2. positive gh post-body completion: the exact generic "gh: HTTP N"
+//     stderr line or an exact response-derived structured diagnostic
+//     (ghResponseDiagnostics) — gh prints these only after the full body
+//     read and parse, while an interrupted transfer instead surfaces bare
+//     transport errors ("unexpected EOF").
 //
-// Without any of these — chunked or unknown framing with no completion
-// line and an undecodable body — the capture is treated as incomplete and
-// the refusal fails closed. Cancellations, signals, per-call timeouts and
-// capture-limit truncation never reach here: they are terminal subprocess
-// failures classified separately and stay ambiguous.
+// A matching Content-Length or a merely parseable JSON body alone is
+// NEVER sufficient: HTTP/2 can still fail at frame or end-stream after all
+// declared bytes were counted, and a chunked body can end on a well-formed
+// JSON document with the terminating chunk omitted — both exit nonzero
+// with transport stderr and no completion diagnostic. Without positive
+// post-body completion the capture fails closed. Cancellations, signals,
+// per-call timeouts and capture-limit truncation never reach here: they
+// are terminal subprocess failures classified separately and stay
+// ambiguous.
 func refusalComplete(status int, stdout, body, stderr string) bool {
-	if length, present, valid := attachmentDeclaredLength(stdout); present {
-		return valid && length == int64(len(body))
+	if length, present, valid := attachmentDeclaredLength(stdout); present && (!valid || length != int64(len(body))) {
+		return false
 	}
-	if ghCompletionStatus(stderr) == status {
-		return true
-	}
-	return ghErrorBodyDecodable(body)
+	return ghPostBodyCompletion(status, stdout, body, stderr)
 }
 
 // isAttachmentRefusal reports whether the status is one of the exact

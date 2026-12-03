@@ -436,7 +436,8 @@ func TestGHUploadAttachmentRefusalStatuses(t *testing.T) {
 `+attachmentFakeProbe+attResp+`
 req_upload
 resp "HTTP/2.0 GHIT_CODE Refused" '{"message":"payload refused"}'
-echo 'gh: payload refused (HTTP GHIT_CODE) token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
+echo 'gh: payload refused (HTTP GHIT_CODE)' >&2
+echo 'gh: this API operation is not covered by your current token scopes token=ambient-secret-xyz ref https://uploads.evil.test/x?secret=TOPSECRET' >&2
 exit 1
 `))
 		t.Setenv("GHIT_LOG", filepath.Join(dir, "args.log"))
@@ -1201,14 +1202,17 @@ exit 0
 }
 
 // ---------------------------------------------------------------------------
-// PR #230 F8: positive completion evidence for typed upload refusals.
-// gh --include prints its status line and headers BEFORE reading the body
-// (cli/cli pkg/cmd/api/api.go processResponse), and its final diagnostic —
-// generic "gh: HTTP N" or response-derived "gh: <message> (HTTP N)" — is
-// emitted only after the body has been fully read/processed. A typed
-// refusal header from a failed command is therefore insufficient when the
-// body transfer or parse failed: the classification must require positive
-// completion evidence and fail closed otherwise, never misreporting an
+// PR #230 F8: positive gh post-body completion evidence for typed upload
+// refusals. gh --include prints its status line and headers BEFORE reading
+// the body (cli/cli pkg/cmd/api/api.go processResponse), and its final
+// diagnostic — the exact generic "gh: HTTP N" line or an exact
+// response-derived structured diagnostic — is emitted only after the body
+// has been fully read/processed. A typed refusal header is therefore
+// insufficient when the body transfer or parse failed: a matching
+// Content-Length can still precede an HTTP/2 frame or end-stream failure,
+// and a chunked body can end on a well-formed JSON document with the
+// terminating chunk omitted. Classification requires positive post-body
+// completion evidence and fails closed otherwise, never misreporting an
 // interrupted response as a definitive ErrAttachmentRejected.
 // ---------------------------------------------------------------------------
 
@@ -1222,9 +1226,10 @@ func TestAttachmentDeclaredLength(t *testing.T) {
 		{"crlf block", "HTTP/1.1 200 OK\r\nContent-Length: 23\r\nX-Trace: y\r\n\r\nb", 23, true, true},
 		{"lf block", "HTTP/1.1 413 Truncated\nContent-Length: 500\nContent-Type: text/plain\n\n", 500, true, true},
 		{"absent chunked", "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n", 0, false, true},
-		{"invalid value", "HTTP/1.1 200 OK\nContent-Length: abc\n\n", 0, true, false},
-		{"duplicate comma-joined", "HTTP/1.1 200 OK\nContent-Length: 5, 5\n\n", 0, true, false},
-		{"negative", "HTTP/1.1 200 OK\nContent-Length: -3\n\n", 0, true, false},
+		{"non-decimal value", "HTTP/1.1 200 OK\nContent-Length: abc\n\n", 0, true, false},
+		{"negative value", "HTTP/1.1 200 OK\nContent-Length: -3\n\n", 0, true, false},
+		{"comma-joined duplicate", "HTTP/1.1 200 OK\nContent-Length: 5, 5\n\n", 0, true, false},
+		{"separate duplicate headers", "HTTP/1.1 200 OK\nContent-Length: 5\nContent-Length: 5\n\n", 0, true, false},
 		{"case-insensitive name", "HTTP/1.1 200 OK\ncontent-length: 7\n\n", 7, true, true},
 		{"no separator", "HTTP/1.1 200 OK\nContent-Length: 5\n", 0, false, false},
 		{"empty stdout", "", 0, false, false},
@@ -1238,26 +1243,127 @@ func TestAttachmentDeclaredLength(t *testing.T) {
 	}
 }
 
-func TestGHCompletionStatus(t *testing.T) {
+// ghResponseDiagnostics must derive exactly the diagnostics gh api
+// (v2.96.0) prints after a fully processed body: the generic fallback plus
+// parseErrorResponse's structured forms for JSON responses only.
+func TestGHResponseDiagnostics(t *testing.T) {
 	cases := []struct {
-		name, stderr string
-		want         int
+		name   string
+		status int
+		stdout string
+		body   string
+		want   []string
 	}{
-		{"structured form", "gh: payload refused (HTTP 413)\n", 413},
-		{"generic form", "gh: HTTP 413\n", 413},
-		{"last matching line wins", "warning upstream\ngh: HTTP 503\ngh: Not Found (HTTP 404)\n", 404},
-		{"last token on line wins", "gh: upstream said HTTP 503 then (HTTP 413)\n", 413},
-		{"bare transport error", "unexpected EOF\n", 0},
-		{"gh prefix without status", "gh: unexpected EOF\n", 0},
-		{"four digit code", "gh: HTTP 4130\n", 0},
-		{"version prefix never matches", "gh: got HTTP/1.1 413 header\n", 0},
-		{"weak code mention", "gh: dial tcp: connection refused upstream code 413 mystery\n", 0},
-		{"truncated code", "gh: HTTP 41\n", 0},
-		{"empty stderr", "", 0},
+		{
+			name:   "non-json content type takes the generic path only",
+			status: 413,
+			stdout: "HTTP/1.1 413 Truncated\nContent-Type: text/plain\n\npayload",
+			body:   `{"message":"denied"}`,
+			want:   []string{"HTTP 413"},
+		},
+		{
+			name:   "absent content type takes the generic path only",
+			status: 413,
+			stdout: "HTTP/1.1 413 Truncated\nX-Trace: y\n\n",
+			body:   `{"message":"denied"}`,
+			want:   []string{"HTTP 413"},
+		},
+		{
+			name:   "json message",
+			status: 413,
+			stdout: "HTTP/1.1 413 Too Large\nContent-Type: application/json; charset=utf-8\n\n",
+			body:   `{"message":"payload refused"}`,
+			want:   []string{"HTTP 413", "payload refused (HTTP 413)"},
+		},
+		{
+			name:   "quoted error only",
+			status: 403,
+			stdout: "HTTP/2.0 403 Forbidden\nContent-Type: application/json\n\n",
+			body:   `{"errors":"quota exceeded"}`,
+			want:   []string{"HTTP 403", "quota exceeded"},
+		},
+		{
+			name:   "quoted error with message",
+			status: 403,
+			stdout: "HTTP/2.0 403 Forbidden\nContent-Type: application/json\n\n",
+			body:   `{"errors":"quota exceeded","message":"billing"}`,
+			want:   []string{"HTTP 403", "quota exceeded (billing)"},
+		},
+		{
+			name:   "error objects joined by newlines without status suffix",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":[{"message":"field a"},{"message":"field b"}]}`,
+			want:   []string{"HTTP 422", "field a\nfield b"},
+		},
+		{
+			name:   "error strings joined by newlines without status suffix",
+			status: 422,
+			stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\n\n",
+			body:   `{"errors":["a","b"]}`,
+			want:   []string{"HTTP 422", "a\nb"},
+		},
+		{
+			name:   "empty json error body keeps the generic fallback",
+			status: 413,
+			stdout: "HTTP/1.1 413 Too Large\nContent-Type: application/json\n\n",
+			body:   `{}`,
+			want:   []string{"HTTP 413"},
+		},
+		{
+			name:   "undecodable json body keeps the generic fallback",
+			status: 413,
+			stdout: "HTTP/1.1 413 Too Large\nContent-Type: application/json\n\n",
+			body:   `{"message":`,
+			want:   []string{"HTTP 413"},
+		},
 	}
 	for _, c := range cases {
-		if got := ghCompletionStatus(c.stderr); got != c.want {
-			t.Errorf("%s: ghCompletionStatus(%q) = %d, want %d", c.name, c.stderr, got, c.want)
+		got := ghResponseDiagnostics(c.status, c.stdout, c.body)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: ghResponseDiagnostics = %q, want %q", c.name, got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("%s: ghResponseDiagnostics[%d] = %q, want %q", c.name, i, got[i], c.want[i])
+			}
+		}
+	}
+}
+
+func TestGHPostBodyCompletion(t *testing.T) {
+	const jsonCT = "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n"
+	const plainCT = "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\n"
+	cases := []struct {
+		name   string
+		stdout string
+		body   string
+		stderr string
+		want   bool
+	}{
+		{"generic exact line", plainCT, "payload refused", "gh: HTTP 413\n", true},
+		{"generic with scope hint", plainCT, "payload refused", "gh: HTTP 413\ngh: this API operation is not covered by your current token scopes\n", true},
+		{"generic with sso hint", plainCT, "payload refused", "gh: HTTP 413\nAuthorize in your web browser: https://github.com/login/device\n", true},
+		{"structured exact", jsonCT, `{"message":"payload refused"}`, "gh: payload refused (HTTP 413)\n", true},
+		{"structured with hints", jsonCT, `{"message":"payload refused"}`,
+			"gh: payload refused (HTTP 413)\ngh: scopes suggestion\nAuthorize in your web browser: https://github.com/login/device\n", true},
+		{"quoted error only", jsonCT, `{"errors":"quota exceeded"}`, "gh: quota exceeded\n", true},
+		{"error objects multiline", jsonCT, `{"errors":[{"message":"field a"},{"message":"field b"}]}`, "gh: field a\nfield b\n", true},
+		{"trailing newline only tolerated", plainCT, "payload refused", "gh: HTTP 413\n\n", true},
+		{"bare transport error", jsonCT, `{"message":"payload refused"}`, "unexpected EOF\n", false},
+		{"gh-prefixed transport error", jsonCT, `{"message":"payload refused"}`, "gh: unexpected EOF\n", false},
+		{"different status on stderr", plainCT, "payload refused", "gh: HTTP 503\n", false},
+		{"weak status mention", plainCT, "payload refused", "gh: dial tcp: connection refused upstream code 413 mystery\n", false},
+		{"substring extension rejected", jsonCT, `{"message":"payload refused"}`, "gh: payload refused (HTTP 413) and junk\n", false},
+		{"forged structured line on non-json response", plainCT, "payload refused", "gh: payload refused (HTTP 413)\n", false},
+		{"four digit status", plainCT, "payload refused", "gh: HTTP 4130\n", false},
+		{"non-hint line after diagnostic", jsonCT, `{"message":"payload refused"}`, "gh: payload refused (HTTP 413)\nsomething unexplained\n", false},
+		{"empty stderr", jsonCT, `{"message":"payload refused"}`, "", false},
+	}
+	for _, c := range cases {
+		if got := ghPostBodyCompletion(413, c.stdout, c.body, c.stderr); got != c.want {
+			t.Errorf("%s: ghPostBodyCompletion = %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -1276,8 +1382,13 @@ exit ` + strconv.Itoa(exitCode) + `
 }
 
 func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
-	const body23 = "incomplete fixture body"       // exactly 23 bytes
-	const body29 = `{"message":"payload refused"}` // exactly 29 bytes
+	const body23 = "incomplete fixture body"                 // exactly 23 bytes
+	const body29 = `{"message":"payload refused"}`           // exactly 29 bytes
+	const jsonCT = "Content-Type: application/json\r\n\r\n"  // gh structured path
+	const plainCT = "Content-Type: text/plain\r\n\r\n"       // gh generic path
+	const status = "HTTP/2.0 413 Request Entity Too Large\n" // typed refusal header
+	const structured = "gh: payload refused (HTTP 413)\n"    // response-derived completion
+	const transport = "unexpected EOF\n"                     // bare interrupted-transfer stderr
 	cases := []struct {
 		name       string
 		stdout     string
@@ -1287,12 +1398,11 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 		wantCause  string
 	}{
 		{
-			// The review loopback shape: gh printed the typed 413 header
-			// (Content-Length: 500) but the transfer broke after 23 bytes;
-			// stderr carries only the bare transport failure.
+			// The review loopback shape: typed 413 header declared
+			// Content-Length: 500 but the transfer broke after 23 bytes.
 			name:       "declared length not captured",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 500\nContent-Type: text/plain\r\n\r\n" + body23,
-			stderr:     "unexpected EOF\n",
+			stdout:     status + "Content-Length: 500\n" + plainCT + body23,
+			stderr:     transport,
 			exitCode:   1,
 			wantReject: false,
 			wantCause:  "unexpected EOF",
@@ -1301,8 +1411,8 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 			// A declared length whose bytes were not captured vetoes the
 			// refusal unconditionally — even against a matching gh line.
 			name:       "length veto beats matching stderr line",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 500\nContent-Type: text/plain\r\n\r\n" + body23,
-			stderr:     "gh: payload refused (HTTP 413)\n",
+			stdout:     status + "Content-Length: 500\n" + plainCT + body23,
+			stderr:     structured,
 			exitCode:   1,
 			wantReject: false,
 			wantCause:  "incomplete",
@@ -1310,46 +1420,80 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 		{
 			// Invalid framing (unparsable declared length) fails closed.
 			name:       "invalid framing",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: abc\nContent-Type: text/plain\r\n\r\n" + body23,
-			stderr:     "gh: payload refused (HTTP 413)\n",
+			stdout:     status + "Content-Length: abc\n" + plainCT + body23,
+			stderr:     structured,
 			exitCode:   1,
 			wantReject: false,
 			wantCause:  "incomplete",
 		},
 		{
-			// Byte-exact framing proves completion even with silent stderr.
-			name:       "declared length fully captured",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 29\nContent-Type: application/json\r\n\r\n" + body29,
-			stderr:     "",
+			// Duplicate Content-Length headers (comma-joined or separate) are
+			// invalid framing: fail closed.
+			name:       "duplicate separate length headers",
+			stdout:     status + "Content-Length: 23\nContent-Length: 23\n" + plainCT + body23,
+			stderr:     structured,
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "incomplete",
+		},
+		{
+			// A matching byte count is NOT completion proof: HTTP/2 can fail
+			// at frame or end-stream after all declared bytes were counted.
+			// Transport stderr plus matching length stays ambiguous.
+			name:       "matching declared length with transport failure",
+			stdout:     status + "Content-Length: 23\n" + plainCT + body23,
+			stderr:     transport,
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "unexpected EOF",
+		},
+		{
+			// Matching length plus the faithful completion diagnostic is the
+			// definitive refusal.
+			name:       "matching length with completion diagnostic",
+			stdout:     status + "Content-Length: 29\n" + jsonCT + body29,
+			stderr:     structured,
 			exitCode:   1,
 			wantReject: true,
 			wantCause:  "payload refused",
 		},
 		{
-			// gh's status-matched completion diagnostic proves the body was
-			// fully read and parsed even with no Content-Length (chunked).
-			name:       "status-matched gh completion line",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n" + body29,
-			stderr:     "gh: payload refused (HTTP 413)\n",
+			// No-length complete status control: chunked transfer, no
+			// Content-Length at all, exact response-derived diagnostic.
+			name:       "no length with completion diagnostic",
+			stdout:     status + jsonCT + body29,
+			stderr:     structured,
 			exitCode:   1,
 			wantReject: true,
 			wantCause:  "payload refused",
 		},
 		{
-			// A body that still decodes as a GitHub JSON error document
-			// evidences a fully transferred chunked response (silent stderr).
-			name:       "decoded github error body without stderr",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n" + body29,
-			stderr:     "",
+			// The reviewer's chunked shape: the body ends on a well-formed
+			// JSON document but the terminating chunk was omitted — gh exits
+			// with a bare transport failure and NO completion diagnostic,
+			// so the merely decodable body alone can never confirm.
+			name:       "chunked fully decodable json with unexpected eof",
+			stdout:     status + jsonCT + `{"message":"denied"}`,
+			stderr:     transport,
 			exitCode:   1,
-			wantReject: true,
-			wantCause:  "payload refused",
+			wantReject: false,
+			wantCause:  "unexpected EOF",
+		},
+		{
+			// Same shape with a gh-prefixed transport error: still not the
+			// response-derived diagnostic, never a substring match.
+			name:       "chunked decodable json with gh-prefixed transport error",
+			stdout:     status + jsonCT + `{"message":"denied"}`,
+			stderr:     "gh: unexpected EOF\n",
+			exitCode:   1,
+			wantReject: false,
+			wantCause:  "unexpected EOF",
 		},
 		{
 			// Chunked incomplete: no framing, no completion line, partial
 			// body — fail closed.
 			name:       "chunked incomplete statusless stderr",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: application/json\r\n\r\n{\"mess",
+			stdout:     status + jsonCT + `{"mess`,
 			stderr:     "gh: unexpected EOF\n",
 			exitCode:   1,
 			wantReject: false,
@@ -1359,7 +1503,7 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 			// Chunked complete but plain-text body with silent stderr: no
 			// completion evidence — fail closed.
 			name:       "chunked complete plain body silent stderr",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\npayload refused",
+			stdout:     status + plainCT + "payload refused",
 			stderr:     "",
 			exitCode:   1,
 			wantReject: false,
@@ -1369,7 +1513,7 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 			// A stderr diagnostic naming a DIFFERENT status is not
 			// completion evidence for the typed status.
 			name:       "stderr names a different status",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\npayload refused",
+			stdout:     status + plainCT + "payload refused",
 			stderr:     "gh: HTTP 503\n",
 			exitCode:   1,
 			wantReject: false,
@@ -1378,7 +1522,7 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 		{
 			// Weak transport mentions ("code 413") are not status tokens.
 			name:       "weak transport status mention",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Type: text/plain\r\n\r\npayload refused",
+			stdout:     status + plainCT + "payload refused",
 			stderr:     "gh: dial tcp: connection refused upstream code 413 mystery\n",
 			exitCode:   1,
 			wantReject: false,
@@ -1387,16 +1531,16 @@ func TestGHUploadRefusalRequiresPositiveCompletion(t *testing.T) {
 		{
 			// A clean exit never upgrades an incomplete capture either.
 			name:       "exit zero with incomplete capture",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 500\nContent-Type: text/plain\r\n\r\n" + body23,
+			stdout:     status + "Content-Length: 500\n" + plainCT + body23,
 			stderr:     "",
 			exitCode:   0,
 			wantReject: false,
 			wantCause:  "incomplete",
 		},
 		{
-			name:       "exit zero with complete capture",
-			stdout:     "HTTP/2.0 413 Request Entity Too Large\nContent-Length: 29\nContent-Type: application/json\r\n\r\n" + body29,
-			stderr:     "gh: payload refused (HTTP 413)\n",
+			name:       "exit zero with completion diagnostic",
+			stdout:     status + "Content-Length: 29\n" + jsonCT + body29,
+			stderr:     structured,
 			exitCode:   0,
 			wantReject: true,
 			wantCause:  "payload refused",
