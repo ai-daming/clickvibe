@@ -27,6 +27,7 @@ type fakeStore struct {
 	bindings    map[string]*store.Binding
 	outbox      []store.Outbox
 	nextMsg     int
+	nextAtt     int64
 	completeLog []completeCall
 }
 
@@ -125,6 +126,26 @@ func (f *fakeStore) ClaimPromotion(ctx context.Context, id, through string) erro
 		}
 	}
 	in.State = StatePromoting
+	// Mirror the real journal-aware claim: every attempt starts from a
+	// clean pre-create marker with no manual snapshot.
+	in.PromotionPhase = store.PromotionPreCreate
+	in.ManualAttachmentNames = nil
+	return nil
+}
+func (f *fakeStore) MarkIssueCreateStarted(ctx context.Context, id string, manual []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in, ok := f.intakes[id]
+	if !ok {
+		return errNotFound
+	}
+	// Mirror the real CAS: only a promoting intake carrying the pre-create
+	// marker qualifies; the snapshot is committed together with the marker.
+	if in.State != StatePromoting || in.PromotionPhase != store.PromotionPreCreate {
+		return store.ErrConflict
+	}
+	in.PromotionPhase = store.PromotionIssueCreate
+	in.ManualAttachmentNames = append([]string(nil), manual...)
 	return nil
 }
 func (f *fakeStore) TransitionIntake(ctx context.Context, id, from, to string) error {
@@ -223,8 +244,44 @@ func (f *fakeStore) AddAttachment(ctx context.Context, a store.Attachment) error
 			return nil
 		}
 	}
+	// Mirror the store defaults: rows always start pending with no URL.
+	f.nextAtt++
+	a.ID = f.nextAtt
+	a.UploadState = store.AttachmentPending
+	a.AssetURL = ""
 	f.atts = append(f.atts, a)
 	return nil
+}
+
+func (f *fakeStore) TransitionAttachmentUpload(ctx context.Context, intakeID string, attachmentID int64, from, to, assetURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in, ok := f.intakes[intakeID]
+	if !ok {
+		return errNotFound
+	}
+	if in.State != StatePromoting {
+		return store.ErrConflict
+	}
+	for i := range f.atts {
+		a := &f.atts[i]
+		if a.IntakeID != intakeID || a.ID != attachmentID {
+			continue
+		}
+		if a.UploadState != from {
+			return store.ErrConflict
+		}
+		if to == store.AttachmentUploaded && assetURL == "" {
+			return store.ErrConflict
+		}
+		if to != store.AttachmentUploaded && assetURL != "" {
+			return store.ErrConflict
+		}
+		a.UploadState = to
+		a.AssetURL = assetURL
+		return nil
+	}
+	return errNotFound
 }
 func (f *fakeStore) Attachments(ctx context.Context, intakeID string) ([]store.Attachment, error) {
 	f.mu.Lock()
@@ -336,6 +393,71 @@ type fakeGH struct {
 	attempts  int
 	getCalled int
 	cfgDirs   []string
+
+	// Attachment-upload capability recording and controls.
+	repoIDCalls int
+	repoIDErr   error
+	uploads     []uploadCall
+	uploadErr   error
+	// uploadURL overrides the returned asset URL (empty = canonical).
+	uploadURL string
+	// onRepositoryID / onUpload / onCreate run inside the respective calls
+	// so tests can observe store state at the exact call moments.
+	onRepositoryID func()
+	onUpload       func(uploadCall)
+	onCreate       func()
+}
+
+// uploadCall records one UploadAttachment invocation.
+type uploadCall struct {
+	CfgDir       string
+	RepositoryID int64
+	Name         string
+	ContentType  string
+	LocalPath    string
+}
+
+func (g *fakeGH) RepositoryID(ctx context.Context, cfgDir, repo string) (int64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cfgDirs = append(g.cfgDirs, cfgDir)
+	g.repoIDCalls++
+	if g.onRepositoryID != nil {
+		g.onRepositoryID()
+	}
+	if g.repoIDErr != nil {
+		return 0, g.repoIDErr
+	}
+	return int64(4242 + g.repoIDCalls), nil
+}
+
+func (g *fakeGH) UploadAttachment(ctx context.Context, cfgDir string, repositoryID int64, name, contentType, localPath string) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cfgDirs = append(g.cfgDirs, cfgDir)
+	call := uploadCall{CfgDir: cfgDir, RepositoryID: repositoryID, Name: name, ContentType: contentType, LocalPath: localPath}
+	g.uploads = append(g.uploads, call)
+	if g.onUpload != nil {
+		g.onUpload(call)
+	}
+	if g.uploadErr != nil {
+		return "", g.uploadErr
+	}
+	if g.uploadURL != "" {
+		return g.uploadURL, nil
+	}
+	return canonicalUploadURL(len(g.uploads)), nil
+}
+
+func (g *fakeGH) uploadCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.uploads)
+}
+
+// canonicalUploadURL returns a distinct trusted asset URL per index.
+func canonicalUploadURL(i int) string {
+	return fmt.Sprintf("https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def0123456%02d", i%100)
 }
 
 func (g *fakeGH) ListOpenIssues(ctx context.Context, cfgDir, repo string) ([]IssueRef, error) {
@@ -363,6 +485,9 @@ func (g *fakeGH) CreateIssue(ctx context.Context, cfgDir, repo string, in Create
 	defer g.mu.Unlock()
 	g.cfgDirs = append(g.cfgDirs, cfgDir)
 	g.attempts++
+	if g.onCreate != nil {
+		g.onCreate()
+	}
 	if g.createErr != nil {
 		return IssueRef{}, g.createErr
 	}

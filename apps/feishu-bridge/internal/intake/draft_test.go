@@ -67,3 +67,61 @@ func TestIssueDraftProseDoesNotEmitSchedulingDirectives(t *testing.T) {
 		t.Fatalf("evidence was lost from Issue body:\n%s", body)
 	}
 }
+
+func TestAttachmentsSectionRendersCompleteImagesAndEscapesNames(t *testing.T) {
+	url := "https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678"
+	imgs := []issueAttachment{
+		{Name: "截图 [1].png", URL: url},
+		{Name: "bad\\name*(v2).webp", URL: url},
+	}
+	section := renderAttachmentsSection(imgs)
+	for _, want := range []string{
+		"\n## Attachments\n\n",
+		"![截图 \\[1\\].png](" + url + ")\n",
+		"![bad\\\\name*(v2).webp](" + url + ")\n",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("attachments section missing %q:\n%s", want, section)
+		}
+	}
+	// Control characters cannot survive into the rendered markup.
+	line := attachmentLine(issueAttachment{Name: "a\nb\tc.png", URL: url})
+	if strings.ContainsAny(line, "\n\t\x00") && !strings.Contains(line, "a b c.png") {
+		t.Errorf("control characters were not neutralized: %q", line)
+	}
+	if strings.Count(line, "\n") != 1 || !strings.HasSuffix(line, ")\n") {
+		t.Errorf("image line is not exactly one complete Markdown image: %q", line)
+	}
+	// A hostile name must not break out of the image syntax.
+	hostile := attachmentLine(issueAttachment{Name: "](evil)(x", URL: url})
+	if !strings.HasPrefix(hostile, "![\\](evil)(x") || strings.Contains(hostile, "![](evil)") {
+		t.Errorf("hostile file name broke the image syntax: %q", hostile)
+	}
+	if renderAttachmentsSection(nil) != "" {
+		t.Error("empty attachments must render nothing")
+	}
+}
+
+func TestAttachmentsSectionMeasurementUsesExactCanonicalURLLength(t *testing.T) {
+	if canonicalAssetURLLen != len("https://github.com/user-attachments/assets/0123abcd-1234-5678-9abc-def012345678") {
+		t.Fatalf("canonicalAssetURLLen = %d, want the exact canonical asset URL length", canonicalAssetURLLen)
+	}
+	if got := len(canonicalAssetURLPlaceholder()); got != canonicalAssetURLLen {
+		t.Fatalf("placeholder length = %d, want %d", got, canonicalAssetURLLen)
+	}
+	imgs := []issueAttachment{{Name: "a.png", URL: canonicalAssetURLPlaceholder()}}
+	if got, want := attachmentsSectionLen(imgs), len(renderAttachmentsSection(imgs)); got != want {
+		t.Fatalf("attachmentsSectionLen = %d, rendered = %d", got, want)
+	}
+	img := issueAttachment{Name: "a.png", URL: canonicalAssetURLPlaceholder()}
+	if baseLen := maxIssueBodyBytes - attachmentsSectionLen(imgs); !attachmentLineFits(baseLen, nil, img) {
+		t.Error("a fitting image must fit")
+	}
+	if baseLen := maxIssueBodyBytes - attachmentsSectionLen(imgs) + 1; attachmentLineFits(baseLen, nil, img) {
+		t.Error("an overflowing image must not fit")
+	}
+	body := appendAttachmentsSection("BASE", imgs)
+	if !strings.HasPrefix(body, "BASE") || len(body) != len("BASE")+attachmentsSectionLen(imgs) {
+		t.Errorf("appendAttachmentsSection changed the base body size accounting: %q", body)
+	}
+}

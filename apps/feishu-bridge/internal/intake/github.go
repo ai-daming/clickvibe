@@ -39,8 +39,11 @@ type CreateIssueRequest struct {
 
 // GitHub is the narrow GitHub access interface used by the service. All
 // implementations must be bounded, typed and offline-fakeable; no real
-// network calls happen in tests.
+// network calls happen in tests. The attachment-upload capability
+// (GitHubAttachments) is part of the same surface: orchestration code must
+// depend on this interface, never on the concrete *GH.
 type GitHub interface {
+	GitHubAttachments
 	ListOpenIssues(ctx context.Context, ghConfigDir, repo string) ([]IssueRef, error)
 	GetIssue(ctx context.Context, ghConfigDir, repo string, number int) (IssueRef, error)
 	CreateIssue(ctx context.Context, ghConfigDir, repo string, in CreateIssueRequest) (IssueRef, error)
@@ -103,19 +106,7 @@ func (g *GH) env(cfgDir string) []string {
 	if cfgDir != "" {
 		out = append(out, "GH_CONFIG_DIR="+cfgDir)
 	}
-	out = append(out,
-		"GH_PROMPT_DISABLED=1",
-		"GH_NO_UPDATE_NOTIFIER=1",
-		"GH_SPINNER_DISABLED=1",
-		"GH_PAGER=cat",
-		"GH_FORCE_TTY=0",
-		"NO_COLOR=1",
-		"TERM=dumb",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=echo",
-		"GH_TOKEN_PLACEHOLDER_NEVER_SET=1",
-	)
-	return out
+	return append(out, ghNonInteractiveEnv()...)
 }
 
 func isAmbientGHEnv(name string) bool {
@@ -146,9 +137,57 @@ func (g *GH) run(ctx context.Context, cfgDir string, args ...string) ([]byte, er
 	return g.runStdin(ctx, cfgDir, nil, args...)
 }
 
+// ghNonInteractiveEnv is the deterministic non-interactive gate set shared
+// by every gh child process.
+func ghNonInteractiveEnv() []string {
+	return []string{
+		"GH_PROMPT_DISABLED=1",
+		"GH_NO_UPDATE_NOTIFIER=1",
+		"GH_SPINNER_DISABLED=1",
+		"GH_PAGER=cat",
+		"GH_FORCE_TTY=0",
+		"NO_COLOR=1",
+		"TERM=dumb",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=echo",
+		"GH_TOKEN_PLACEHOLDER_NEVER_SET=1",
+	}
+}
+
 // runStdin runs gh with bounded capture and optional stdin payload (used to
 // pass issue bodies without leaking them into the process argv).
 func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...string) ([]byte, error) {
+	stdout, stderr, runErr := g.runCapture(ctx, g.env(cfgDir), stdin, args...)
+	if runErr == nil {
+		return []byte(stdout), nil
+	}
+	if ghTerminal(runErr) {
+		return nil, runErr
+	}
+	return nil, ghProcessError(args[0], stderr, runErr)
+}
+
+// ghTerminalError marks subprocess failures runCapture has already rendered
+// final (output limit, cancellation, timeout); failure classifiers must not
+// reinterpret them.
+type ghTerminalError struct{ err error }
+
+func (e *ghTerminalError) Error() string { return e.err.Error() }
+func (e *ghTerminalError) Unwrap() error { return e.err }
+
+func ghTerminal(err error) bool {
+	var t *ghTerminalError
+	return errors.As(err, &t)
+}
+
+// runCapture is the single subprocess engine for every gh child: the given
+// environment, bounded stdout/stderr capture via limitedBuffer, a temp dir
+// outside any worktree, no inherited tty, and per-call deadline handling.
+// It returns the captured streams and err: nil on clean exit; a terminal
+// *ghTerminalError (output limit, ctx cancellation, per-call timeout); or
+// the raw process error (*exec.ExitError, exec.Error, …) for callers that
+// classify failures with stream context.
+func (g *GH) runCapture(ctx context.Context, env []string, stdin []byte, args ...string) (stdout, stderr string, err error) {
 	bin := g.runBin()
 	timeout := g.Timeout
 	if timeout <= 0 {
@@ -161,46 +200,76 @@ func (g *GH) runStdin(ctx context.Context, cfgDir string, stdin []byte, args ...
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, args...)
-	cmd.Env = g.env(cfgDir)
+	cmd.Env = env
 	cmd.Dir = safeDir()
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr limitedBuffer
-	stdout.limit = max
-	stderr.limit = max
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var stdoutBuf, stderrBuf limitedBuffer
+	stdoutBuf.limit = max
+	stderrBuf.limit = max
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	} else {
 		cmd.Stdin = nil // never inherit an interactive tty
 	}
-	if err := cmd.Run(); err != nil {
-		if stdout.limitExceeded || stderr.limitExceeded {
-			return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
+	runErr := cmd.Run()
+	stdout, stderr = stdoutBuf.String(), stderrBuf.String()
+	if stdoutBuf.limitExceeded || stderrBuf.limitExceeded {
+		detail := ""
+		if stderrBuf.limitExceeded {
+			detail = ghTruncatedDiagnostic(stderr)
+		} else {
+			detail = ghDiagnostic(stderr)
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if detail == "" {
+			detail = "no complete diagnostic on stderr"
 		}
-		detail := ghDiagnostic(stderr.String())
-		if cctx.Err() == context.DeadlineExceeded {
-			if detail == "" {
-				detail = "no diagnostic on stderr"
-			}
-			return nil, fmt.Errorf("gh %s: timeout after %s: %s", args[0], timeout, detail)
-		}
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			if detail == "" {
-				detail = "no diagnostic on stderr"
-			}
-			return nil, fmt.Errorf("gh %s: command failed (exit %d): %s", args[0], ee.ExitCode(), detail)
-		}
-		return nil, fmt.Errorf("gh %s: command failed: %s", args[0], ghDiagnostic(err.Error()))
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: output exceeded %d bytes: %s", args[0], max, detail)}
 	}
-	if stdout.limitExceeded || stderr.limitExceeded {
-		return nil, fmt.Errorf("gh %s: output exceeded %d bytes", args[0], max)
+	if ctx.Err() != nil {
+		// Parent cancellation keeps the retained (redacted, single-line)
+		// stderr diagnostic and wraps ctx.Err() so errors.Is still matches
+		// for callers; a bare context error must not erase the evidence.
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: %w: %s", args[0], ctx.Err(), detail)}
 	}
-	return stdout.b, nil
+	if cctx.Err() == context.DeadlineExceeded {
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return stdout, stderr, &ghTerminalError{fmt.Errorf("gh %s: timeout after %s: %s", args[0], timeout, detail)}
+	}
+	return stdout, stderr, runErr
+}
+
+// ghProcessError turns a raw process error into a single redacted bounded
+// failure preserving the cause: the stderr diagnostic for normal non-zero
+// exits, the signal for signal termination, the exec failure otherwise.
+func ghProcessError(op, stderr string, runErr error) error {
+	var ee *exec.ExitError
+	if errors.As(runErr, &ee) {
+		if ee.ExitCode() < 0 {
+			// Signal-terminated: keep both the terminal reason and the
+			// retained stderr diagnostic, redacted and single-line.
+			sig := ghDiagnostic(ee.String())
+			detail := ghDiagnostic(stderr)
+			if detail == "" {
+				return fmt.Errorf("gh %s: command killed (%s): no diagnostic on stderr", op, sig)
+			}
+			return fmt.Errorf("gh %s: command killed (%s): %s", op, sig, detail)
+		}
+		detail := ghDiagnostic(stderr)
+		if detail == "" {
+			detail = "no diagnostic on stderr"
+		}
+		return fmt.Errorf("gh %s: command failed (exit %d): %s", op, ee.ExitCode(), detail)
+	}
+	return fmt.Errorf("gh %s: command failed: %s", op, ghDiagnostic(runErr.Error()))
 }
 
 type limitedBuffer struct {
@@ -212,6 +281,14 @@ type limitedBuffer struct {
 func (l *limitedBuffer) Write(p []byte) (int, error) {
 	if int64(len(l.b))+int64(len(p)) > l.limit {
 		l.limitExceeded = true
+		// Retain the leading bytes even when a single write blows past the
+		// limit, so a safe stderr prefix survives for diagnostics; the
+		// truncated tail is sanitized (incomplete trailing line dropped via
+		// ghTruncatedDiagnostic) before it can reach any rendered error.
+		if room := l.limit - int64(len(l.b)); room > 0 {
+			l.b = append(l.b, p[:room]...)
+			return int(room), io.ErrShortWrite
+		}
 		return 0, io.ErrShortWrite
 	}
 	l.b = append(l.b, p...)
@@ -219,6 +296,21 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (l *limitedBuffer) String() string { return string(l.b) }
+
+// ghTruncatedDiagnostic renders a single-line redacted diagnostic from
+// output that was captured only up to a hard byte limit. Everything after
+// the last newline (the incomplete trailing line, cut mid-stream by the
+// limit) is dropped before redaction so a secret split at the truncation
+// boundary can never be partially rendered; when no complete line was
+// captured, nothing is rendered at all.
+func ghTruncatedDiagnostic(detail string) string {
+	if i := strings.LastIndexByte(detail, '\n'); i >= 0 {
+		detail = detail[:i+1]
+	} else {
+		detail = ""
+	}
+	return ghDiagnostic(detail)
+}
 
 func ghDiagnostic(detail string) string {
 	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {

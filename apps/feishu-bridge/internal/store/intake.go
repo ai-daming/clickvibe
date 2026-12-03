@@ -3,28 +3,76 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 )
 
+// Intake promotion journal phases, persisted alongside the intake state.
+// Phase is empty for migrated older attempts and stays empty until the
+// first claim through the journal-aware API: an empty phase means the
+// dispatch journal is unavailable for that attempt and is never invented.
+const (
+	// PromotionPreCreate is set when a promotion is claimed: the intake is
+	// promoting but no issue create has been dispatched yet.
+	PromotionPreCreate = "pre_create"
+	// PromotionIssueCreate is set immediately before dispatching the issue
+	// create, together with the exact ordered manual attachment snapshot.
+	PromotionIssueCreate = "issue_create"
+)
+
 // Intake is one Feishu request-collection session bound to a repo route.
 type Intake struct {
-	ID                string    `json:"id"`
-	Bot               string    `json:"bot"`
-	ChatID            string    `json:"chat_id"`
-	Repo              string    `json:"repo"`
-	RootMessageID     string    `json:"root_message_id"`
-	ThreadID          string    `json:"thread_id"`
-	RequesterOpenID   string    `json:"requester_open_id"`
-	State             string    `json:"state"`
-	IssueKey          string    `json:"issue_key"`
-	DuplicateIssueKey string    `json:"duplicate_issue_key"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                string `json:"id"`
+	Bot               string `json:"bot"`
+	ChatID            string `json:"chat_id"`
+	Repo              string `json:"repo"`
+	RootMessageID     string `json:"root_message_id"`
+	ThreadID          string `json:"thread_id"`
+	RequesterOpenID   string `json:"requester_open_id"`
+	State             string `json:"state"`
+	IssueKey          string `json:"issue_key"`
+	DuplicateIssueKey string `json:"duplicate_issue_key"`
+	// PromotionPhase is the dispatch journal marker: empty (unavailable,
+	// migrated older attempts), PromotionPreCreate or PromotionIssueCreate.
+	PromotionPhase string `json:"promotion_phase"`
+	// ManualAttachmentNames is this attempt's exact ordered manual
+	// attachment file name snapshot, written together with the
+	// issue-create marker; nil when no snapshot was recorded.
+	ManualAttachmentNames []string  `json:"manual_attachment_names,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
-const intakeColumns = "id,bot,chat_id,repo,root_message_id,thread_id,requester_open_id,state,issue_key,duplicate_issue_key,created_at,updated_at"
+const intakeColumns = "id,bot,chat_id,repo,root_message_id,thread_id,requester_open_id,state,issue_key,duplicate_issue_key,promotion_phase,manual_attachment_names,created_at,updated_at"
+
+// decodeManualNames parses the persisted ordered manual attachment JSON
+// snapshot; an empty column means no snapshot was recorded.
+func decodeManualNames(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(raw), &names); err != nil {
+		return nil, fmt.Errorf("decode manual attachment names: %w", err)
+	}
+	return names, nil
+}
+
+// encodeManualNames renders the ordered manual attachment list as the
+// canonical JSON snapshot; an empty list stores as "[]" so a recorded
+// empty snapshot stays distinct from a missing one.
+func encodeManualNames(names []string) (string, error) {
+	if names == nil {
+		names = []string{}
+	}
+	data, err := json.Marshal(names)
+	if err != nil {
+		return "", fmt.Errorf("encode manual attachment names: %v", err)
+	}
+	return string(data), nil
+}
 
 // intakeTransitions is the explicit state model. promoted is only reachable
 // through CompletePromotion, which also commits the binding and outbox.
@@ -46,10 +94,17 @@ var intakeTransitions = map[string]map[string]bool{
 func scanIntake(row rowScanner) (Intake, error) {
 	var in Intake
 	var created, updated int64
+	var names string
 	if err := row.Scan(&in.ID, &in.Bot, &in.ChatID, &in.Repo, &in.RootMessageID, &in.ThreadID,
-		&in.RequesterOpenID, &in.State, &in.IssueKey, &in.DuplicateIssueKey, &created, &updated); err != nil {
+		&in.RequesterOpenID, &in.State, &in.IssueKey, &in.DuplicateIssueKey,
+		&in.PromotionPhase, &names, &created, &updated); err != nil {
 		return Intake{}, ifMissing(err)
 	}
+	manual, err := decodeManualNames(names)
+	if err != nil {
+		return Intake{}, err
+	}
+	in.ManualAttachmentNames = manual
 	in.CreatedAt = fromMS(created)
 	in.UpdatedAt = fromMS(updated)
 	return in, nil
@@ -282,9 +337,11 @@ func (s *Store) SetDuplicate(ctx context.Context, id, issueKey string) error {
 // ClaimPromotion atomically moves a collecting intake to promoting after
 // verifying that the source message exists and that no newer unhandled user
 // message arrived by sequence: feedback added after the claim is never
-// dropped from the promotion payload. A newer unhandled message or a state
-// other than collecting is ErrConflict; a missing intake or message is
-// ErrNotFound.
+// dropped from the promotion payload. The same transaction stamps the
+// pre-create journal phase and clears any prior manual attachment snapshot,
+// so every attempt starts from a clean journal. A newer unhandled message
+// or a state other than collecting is ErrConflict; a missing intake or
+// message is ErrNotFound.
 func (s *Store) ClaimPromotion(ctx context.Context, id, throughMessageID string) error {
 	if id == "" || throughMessageID == "" {
 		return errors.New("claim promotion requires intake id and message id")
@@ -314,8 +371,8 @@ func (s *Store) ClaimPromotion(ctx context.Context, id, throughMessageID string)
 			return fmt.Errorf("%w: intake %s has newer unhandled messages after %s", ErrConflict, id, throughMessageID)
 		}
 		if _, err := tx.Exec(
-			"UPDATE intakes SET state=?, updated_at=? WHERE id=? AND state=?",
-			IntakePromoting, ms(s.now()), id, IntakeCollecting); err != nil {
+			"UPDATE intakes SET state=?, promotion_phase=?, manual_attachment_names='', updated_at=? WHERE id=? AND state=?",
+			IntakePromoting, PromotionPreCreate, ms(s.now()), id, IntakeCollecting); err != nil {
 			return err
 		}
 		_, err = tx.Exec(
@@ -325,9 +382,73 @@ func (s *Store) ClaimPromotion(ctx context.Context, id, throughMessageID string)
 	})
 }
 
+// MarkIssueCreateStarted atomically compare-and-sets a promoting intake
+// carrying the pre-create marker to the issue-create phase and stores this
+// attempt's exact ordered manual attachment list (which may be empty),
+// immediately before the issue create dispatch. The marker is the
+// conservative permission to dispatch: a process death between the marker
+// and the actual subprocess is treated as an uncertain create that is
+// never replayed. A duplicate mark, a mismatched state or phase, or any
+// attachment still uploading or upload_unknown is ErrConflict; an unknown
+// intake is ErrNotFound.
+func (s *Store) MarkIssueCreateStarted(ctx context.Context, id string, manualAttachmentNames []string) error {
+	if id == "" {
+		return errors.New("mark issue create started requires intake id")
+	}
+	names, err := encodeManualNames(manualAttachmentNames)
+	if err != nil {
+		return err
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		intake, err := readIntakeTx(tx, id)
+		if err != nil {
+			return err
+		}
+		if intake.State != IntakePromoting || intake.PromotionPhase != PromotionPreCreate {
+			return fmt.Errorf("%w: intake %s is %s with phase %q; issue create marks only promoting intakes carrying %q",
+				ErrConflict, id, intake.State, intake.PromotionPhase, PromotionPreCreate)
+		}
+		var unsettled int
+		if err := tx.QueryRow(
+			"SELECT COUNT(*) FROM attachments WHERE intake_id=? AND upload_state IN (?, ?)",
+			id, AttachmentUploading, AttachmentUploadUnknown).Scan(&unsettled); err != nil {
+			return err
+		}
+		if unsettled > 0 {
+			return fmt.Errorf("%w: intake %s has %d attachment upload(s) uploading or upload_unknown; settle them before marking issue create",
+				ErrConflict, id, unsettled)
+		}
+		result, err := tx.Exec(
+			"UPDATE intakes SET promotion_phase=?, manual_attachment_names=?, updated_at=?"+
+				" WHERE id=? AND state=? AND promotion_phase=?",
+			PromotionIssueCreate, names, ms(s.now()), id, IntakePromoting, PromotionPreCreate)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return fmt.Errorf("%w: intake %s changed concurrently", ErrConflict, id)
+		}
+		return nil
+	})
+}
+
 // TransitionIntake moves an intake from one state to another and rejects
 // any transition outside the explicit state model, or when the current
-// state differs from from.
+// state differs from from. Two moves carry the attachments along in the
+// same transaction so an upload can never outlive its intake phase:
+// promoting -> promotion_unknown (uncertain outcome) reclassifies in-flight
+// uploads as upload_unknown while preserving the promotion journal (phase
+// marker and manual snapshot) exactly as crash recovery does, and any
+// explicit operator resolution of promotion_unknown (reopening or
+// cancelling) clears the journal and downgrades those rows to
+// manual_required. Already-uploaded rows keep their committed asset URLs,
+// and uncertain uploads are never rearmed. The legacy collecting ->
+// promoting transition intentionally leaves the journal untouched so
+// generic callers and tests keep their low-level behavior.
 func (s *Store) TransitionIntake(ctx context.Context, id, from, to string) error {
 	if id == "" || from == "" || to == "" {
 		return errors.New("transition intake requires id, from and to states")
@@ -356,20 +477,68 @@ func (s *Store) TransitionIntake(ctx context.Context, id, from, to string) error
 		if affected == 0 {
 			return ErrConflict
 		}
+		switch {
+		case from == IntakePromoting && to == IntakePromotionUnknown:
+			if _, err := tx.Exec(
+				"UPDATE attachments SET upload_state=? WHERE intake_id=? AND upload_state=?",
+				AttachmentUploadUnknown, id, AttachmentUploading); err != nil {
+				return err
+			}
+			// The phase marker and manual snapshot survive the uncertain
+			// outcome untouched: promotion_unknown keeps the journal so
+			// later decisions can distinguish pre-create from a dispatched
+			// issue create.
+		case from == IntakePromotionUnknown:
+			// Explicit manual resolution: the journal is cleared along with
+			// the intake, and the upload outcome stayed unknown, so the row
+			// lands in manual_required. Uploaded rows are left untouched
+			// with their URLs and nothing re-enters uploading.
+			if _, err := tx.Exec(
+				"UPDATE intakes SET promotion_phase='', manual_attachment_names='' WHERE id=?",
+				id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(
+				"UPDATE attachments SET upload_state=? WHERE intake_id=? AND upload_state=?",
+				AttachmentManualRequired, id, AttachmentUploadUnknown); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
 
 // RecoverPromotions moves every promoting intake to promotion_unknown after
-// a restart and returns how many rows changed.
+// a restart and, in the same transaction, reclassifies that intake's
+// in-flight uploads as upload_unknown. The promotion journal (phase marker
+// and manual snapshot) is preserved so recovery can still distinguish a
+// pre-create attempt from a dispatched issue create. It returns how many
+// intake rows changed; unaffected intakes and non-uploading attachment rows
+// are never touched.
 func (s *Store) RecoverPromotions(ctx context.Context) (int64, error) {
-	result, err := s.db.ExecContext(ctx,
-		"UPDATE intakes SET state=?, updated_at=? WHERE state=?",
-		IntakePromotionUnknown, ms(s.now()), IntakePromoting)
+	var changed int64
+	err := s.Change(ctx, func(tx *Tx) error {
+		// Attachments first, while the intake is still promoting, so the
+		// scope is exactly the rows this recovery is about.
+		if _, err := tx.Exec(
+			"UPDATE attachments SET upload_state=? WHERE upload_state=?"+
+				" AND intake_id IN (SELECT id FROM intakes WHERE state=?)",
+			AttachmentUploadUnknown, AttachmentUploading, IntakePromoting); err != nil {
+			return err
+		}
+		result, err := tx.Exec(
+			"UPDATE intakes SET state=?, updated_at=? WHERE state=?",
+			IntakePromotionUnknown, ms(s.now()), IntakePromoting)
+		if err != nil {
+			return err
+		}
+		changed, err = result.RowsAffected()
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	return changed, nil
 }
 
 // CompletePromotion commits the intake promotion atomically: the trusted
@@ -392,6 +561,14 @@ func (s *Store) CompletePromotion(ctx context.Context, id string, binding Bindin
 		reused := false
 		switch intake.State {
 		case IntakePromoting, IntakePromotionUnknown:
+			// A surviving pre-create marker proves the issue create was
+			// never dispatched, so even a direct link repair must not bind
+			// one: reopening is the only valid resolution. Live promoting
+			// intakes and legacy empty-phase evidence keep completing.
+			if intake.State == IntakePromotionUnknown && intake.PromotionPhase == PromotionPreCreate {
+				return fmt.Errorf("%w: intake %s still carries the pre-create marker; no issue was ever dispatched, reopen instead of binding",
+					ErrConflict, id)
+			}
 		case IntakePromoted:
 			key, keyErr := canonicalIssueKey(binding.IssueKey)
 			if keyErr != nil || intake.IssueKey != key {

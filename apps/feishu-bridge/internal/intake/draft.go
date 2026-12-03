@@ -11,6 +11,95 @@ import (
 
 const maxIssueBodyBytes = 30000
 
+// canonicalAssetURLLen is the exact byte length of every canonical
+// user-attachments asset URL (https scheme, github.com host, assets
+// collection, 36-byte lowercase UUID), so a pending upload can reserve its
+// final body space before dispatch.
+const canonicalAssetURLLen = len("https://github.com/user-attachments/assets/") + 36
+
+// attachmentsSectionHeader opens the rendered Attachments section.
+const attachmentsSectionHeader = "\n## Attachments\n\n"
+
+// issueAttachment is one trusted image to render into an issue body's
+// Attachments section. The URL must already have passed
+// validateAttachmentURL at the trust boundary; it is embedded verbatim.
+type issueAttachment struct {
+	Name string
+	URL  string
+}
+
+// canonicalAssetURLPlaceholder reserves the exact space of the asset URL a
+// pending upload will receive, for pre-dispatch body-size accounting.
+func canonicalAssetURLPlaceholder() string { return strings.Repeat("x", canonicalAssetURLLen) }
+
+// markdownImageAlt escapes a file name for safe use as Markdown image alt
+// text: control characters (including newlines) become spaces and Markdown
+// bracket markup is backslash-escaped, so a hostile file name can never
+// break out of the image syntax.
+func markdownImageAlt(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			b.WriteByte(' ')
+		case r == '[', r == ']', r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// attachmentLine renders one complete Markdown image with the escaped file
+// name as alt text and the trusted asset URL as target.
+func attachmentLine(a issueAttachment) string {
+	return "![" + markdownImageAlt(a.Name) + "](" + a.URL + ")\n"
+}
+
+// renderAttachmentsSection renders the complete Attachments section for the
+// given images; empty input renders nothing.
+func renderAttachmentsSection(imgs []issueAttachment) string {
+	if len(imgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(attachmentsSectionHeader)
+	for _, a := range imgs {
+		b.WriteString(attachmentLine(a))
+	}
+	return b.String()
+}
+
+// attachmentsSectionLen is the exact byte size renderAttachmentsSection
+// would produce, without building it.
+func attachmentsSectionLen(imgs []issueAttachment) int {
+	n := len(attachmentsSectionHeader)
+	for _, a := range imgs {
+		n += attachmentLineLen(a)
+	}
+	return n
+}
+
+// attachmentLineLen is the exact byte size attachmentLine produces.
+func attachmentLineLen(a issueAttachment) int {
+	return len("![") + len(markdownImageAlt(a.Name)) + len("](") + len(a.URL) + len(")\n")
+}
+
+// attachmentLineFits reports whether next can still be appended to the
+// rendered images against a base body of baseLen bytes without exceeding
+// maxIssueBodyBytes.
+func attachmentLineFits(baseLen int, rendered []issueAttachment, next issueAttachment) bool {
+	return baseLen+attachmentsSectionLen(rendered)+attachmentLineLen(next) <= maxIssueBodyBytes
+}
+
+// appendAttachmentsSection appends the complete Attachments section for the
+// given trusted images to an issue body.
+func appendAttachmentsSection(body string, imgs []issueAttachment) string {
+	return body + renderAttachmentsSection(imgs)
+}
+
 var criterionPrefix = regexp.MustCompile(`(?i)^(?:(?:[-*+]|[0-9]+[.)])[ \t]+)?(?:\[[ x]\](?:[ \t]+|$))?`)
 var dependencyDirective = regexp.MustCompile(`(?im)^([ \t]*(?:[-*][ \t]+)?depends-on):`)
 

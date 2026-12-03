@@ -469,17 +469,91 @@ func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through 
 	return true
 }
 
-// createIssue performs the atomic claim→gh-create→complete flow. It calls
-// gh exactly once per attempt; any failure or timeout after entering
-// promoting records promotion_unknown ONCE and never retries automatically.
+// markIssueCreateStarted writes the durable issue-create journal marker
+// together with this attempt's exact ordered manual attachment list,
+// directly before the gh issue create dispatch. It returns true only when
+// the marker is verified as written; the create is never dispatched
+// otherwise. On a marker failure the phase is classified from the durable
+// journal first: still promoting with the pre-create marker proves nothing
+// was dispatched (attachment-phase abort, reopen-only repair), while any
+// other durable state — including an unreadable row — is treated
+// conservatively as a possible create, because the exact external dispatch
+// cannot be made atomic with the local journal and a marker that may have
+// committed must not be replayed.
+func (s *Service) markIssueCreateStarted(ctx context.Context, in *store.Intake, manual []string, through string) bool {
+	err := s.be.MarkIssueCreateStarted(ctx, in.ID, manual)
+	if err == nil {
+		return true
+	}
+	slog.Warn("issue-create marker write did not verify; consulting durable journal",
+		"intake", in.ID, "error", ghDiagnostic(err.Error()))
+	readCtx, cancel := settleContext(ctx)
+	defer cancel()
+	if fresh, ferr := s.be.IntakeByID(readCtx, in.ID); ferr == nil && fresh != nil &&
+		fresh.State == StatePromoting && fresh.PromotionPhase == store.PromotionPreCreate {
+		// Provably still pre-create: no create was dispatched.
+		s.abortPromotionPreCreate(ctx, *fresh, through, fmt.Errorf("record issue-create marker: %w", err))
+		return false
+	}
+	// Conservative possible create: the marker may have committed or the
+	// row moved; never dispatch, and never offer --reopen.
+	s.markPromotionUnknown(ctx, *in, fmt.Errorf("issue-create marker write uncertain: %w", err))
+	s.finishIntakeCard(ctx, in, through, "issue-unknown", "本轮建单已暂停，管理员会跟进处理。")
+	return false
+}
+
+// createIssue performs the atomic claim→settle-attachments→mark→gh-create→
+// complete flow for a confirmed NEW issue. Attachment uploads settle before
+// the create is dispatched (see attachment_promotion.go); the durable
+// issue-create marker is written with this attempt's manual snapshot
+// directly before gh issue create, which is called exactly once per
+// attempt; any failure or timeout after entering promoting records
+// promotion_unknown ONCE and never retries automatically. A process death
+// in the marker→dispatch gap is conservatively treated as a possible
+// create: the create is never replayed.
 func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
-	body := buildIssueBody(in, res.Draft)
-	if len(body) > maxIssueBodyBytes {
+	base := buildIssueBody(in, res.Draft)
+	if len(base) > maxIssueBodyBytes {
 		s.noticeAndAdvance(ctx, in, "Issue 草稿超过正文长度上限。请精简背景或附件转述后，再确认建单。", through)
+		return
+	}
+	// Preflight BEFORE the claim: the only GitHub call here is the lazy
+	// repository-id GET, run only when a potentially uploadable pending
+	// image remains, and its failure keeps the intake collecting with a
+	// bounded redacted notice inviting a fresh confirmation.
+	plan, err := s.planAttachmentUploads(ctx, in, through, len(base))
+	if err != nil {
+		s.noticeAndAdvance(ctx, in, attachmentPreflightNotice(err), through)
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
 		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
+		return
+	}
+	attachments, manual, ok := s.settleAttachmentUploads(ctx, in, plan, through, len(base))
+	if !ok {
+		// The settle phase already recorded promotion_unknown with the
+		// attachment-phase notice; no create was dispatched.
+		return
+	}
+	body := appendAttachmentsSection(base, attachments)
+	if len(body) > maxIssueBodyBytes {
+		// Cannot happen by construction (each image reserves its exact
+		// final canonical-URL size before upload); guard anyway.
+		s.abortPromotionPreCreate(ctx, *in, through, errors.New("issue body exceeds the length limit after attachments"))
+		return
+	}
+	// Guard: never dispatch the create mutation on a canceled context; no
+	// call has run, so this aborts pre-create instead of guessing unknown.
+	if err := ctx.Err(); err != nil {
+		s.abortPromotionPreCreate(ctx, *in, through, err)
+		return
+	}
+	// Durable issue-create journal marker, stamped with this attempt's exact
+	// ordered manual list (possibly empty) directly before the dispatch —
+	// for every newly created issue, with or without files. If the marker
+	// cannot be verified as written, the create is never dispatched.
+	if !s.markIssueCreateStarted(ctx, in, manual, through) {
 		return
 	}
 	ref, err := s.opts.GitHub.CreateIssue(ctx, s.ghConfigDirFor(*in), in.Repo, CreateIssueRequest{
@@ -492,7 +566,7 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, fmt.Sprintf("需求已建 Issue：%s", ref.URL)) {
+	if !s.completePromotion(ctx, in, ref, through, PromotionReceipts("需求已建 Issue："+ref.URL, manual)) {
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.
@@ -514,18 +588,23 @@ func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, re
 		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)) {
+	if !s.completePromotion(ctx, in, ref, through, []string{fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)}) {
 		return
 	}
 	s.recordAssistantAndAdvance(ctx, in, "沿用已有 Issue：#"+fmt.Sprint(ref.Number), through)
 }
 
-// completePromotion atomically commits the binding plus exactly ONE receipt
-// outbox row and ONE durable scan outbox row. Both items carry the intake
-// root as RootMessageID and the actual thread metadata; the scan payload
-// carries the canonical repo. On ambiguous completion it records
-// promotion_unknown once and never replays.
-func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, through, receiptText string) bool {
+// completePromotion atomically commits the binding plus the durable outbox
+// rows: exactly ONE primary receipt reply, any additional bounded receipt
+// replies for a long manual-attachment list (each with a stable key), and
+// ONE durable scan row. Every receipt row carries the intake root as
+// RootMessageID and the actual thread metadata; the scan payload carries
+// the canonical repo. On ambiguous completion it records promotion_unknown
+// once and never replays.
+func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref IssueRef, through string, receiptTexts []string) bool {
+	if len(receiptTexts) == 0 {
+		receiptTexts = []string{""}
+	}
 	key := issueKey(in.Repo, ref.Number)
 	binding := store.Binding{
 		IssueKey:        key,
@@ -536,6 +615,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		RequesterOpenID: in.RequesterOpenID,
 	}
 	thread := threadMeta(in)
+	card := &store.IntakeCard{Anchor: intakeCardKey(in.ID, through), Finished: true}
 	receipt := store.Outbox{
 		Key:           "notify:" + key + ":promoted",
 		Bot:           in.Bot,
@@ -544,8 +624,7 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		ThreadID:      thread,
 		IssueKey:      key,
 		Payload: mustMarshal(store.OutboundPayload{
-			Text: receiptText, ReplyTo: in.RootMessageID,
-			IntakeCard: &store.IntakeCard{Anchor: intakeCardKey(in.ID, through), Finished: true},
+			Text: receiptTexts[0], ReplyTo: in.RootMessageID, IntakeCard: card,
 		}),
 	}
 	scan := store.Outbox{
@@ -557,7 +636,23 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 		IssueKey:      key,
 		Payload:       mustMarshal(store.OutboundPayload{ScanRepo: strings.ToLower(in.Repo)}),
 	}
-	if err := s.be.CompletePromotion(ctx, in.ID, binding, receipt, scan); err != nil {
+	// A long manual list continues in additional bounded receipt replies,
+	// each with its own stable key, all committed in this one transaction.
+	items := []store.Outbox{receipt, scan}
+	for i, text := range receiptTexts[1:] {
+		items = append(items, store.Outbox{
+			Key:           fmt.Sprintf("notify:%s:promoted:%d", key, i+2),
+			Bot:           in.Bot,
+			ChatID:        in.ChatID,
+			RootMessageID: in.RootMessageID,
+			ThreadID:      thread,
+			IssueKey:      key,
+			Payload: mustMarshal(store.OutboundPayload{
+				Text: text, ReplyTo: in.RootMessageID,
+			}),
+		})
+	}
+	if err := s.be.CompletePromotion(ctx, in.ID, binding, items...); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			// Maybe the same binding was already committed for this thread
 			// by a replay; if so treat it as success, otherwise unknown.
@@ -575,17 +670,12 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 
 // markPromotionUnknown transitions promoting→promotion_unknown, refetches
 // the intake to get the exact UpdatedAt, and enqueues the shared,
-// once-per-transition admin notice.
+// once-per-transition admin notice. The cause is tagged with the issue
+// create/completion phase: attachment uploads are contractually settled
+// before create, so this failure is genuinely ambiguous about the issue
+// only, and attachment rows are never re-fetched to reclassify it.
 func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake, cause error) {
-	_ = s.be.TransitionIntake(ctx, in.ID, StatePromoting, StatePromotionUnknwn)
-	fresh, err := s.be.IntakeByID(ctx, in.ID)
-	if err != nil || fresh == nil {
-		fresh = &in
-	}
-	route, _ := s.routeFor(fresh.Bot, fresh.ChatID)
-	if err := EnqueuePromotionUnknown(ctx, s.be, route, *fresh, cause); err != nil {
-		fmt.Printf("clickvibe-intake: %v\n", err)
-	}
+	s.recordPromotionUnknown(ctx, in, issueCreatePhaseCause(cause))
 }
 
 // noticeAndAdvance enqueues a reply notice, records the assistant history

@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS intakes (
 	state TEXT NOT NULL,
 	issue_key TEXT NOT NULL DEFAULT '',
 	duplicate_issue_key TEXT NOT NULL DEFAULT '',
+	promotion_phase TEXT NOT NULL DEFAULT '',
+	manual_attachment_names TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -63,8 +65,11 @@ CREATE TABLE IF NOT EXISTS attachments (
 	message_id TEXT NOT NULL,
 	file_type TEXT NOT NULL,
 	file_name TEXT NOT NULL,
+	display_name TEXT NOT NULL DEFAULT '',
 	local_path TEXT NOT NULL,
 	size_bytes INTEGER NOT NULL DEFAULT 0,
+	upload_state TEXT NOT NULL DEFAULT 'pending',
+	asset_url TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	UNIQUE (intake_id, message_id, local_path)
 );
@@ -131,6 +136,17 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // Post-create migrations must each be idempotent: ALTER TABLE ADD COLUMN is
 // retried until the duplicate-column error clears, and the duplicated
 // outbox (status,id) index is dropped in favor of outbox_pending.
+//
+// The attachment upload columns back the explicit upload state model: every
+// pre-existing attachment row was recorded before any upload attempt, so it
+// deterministically lands in upload_state='pending' with an empty asset_url.
+// display_name backfills empty: pre-existing rows keep working on their
+// stored local file_name alone.
+//
+// The promotion journal columns (promotion_phase, manual_attachment_names)
+// back the pre-create / issue-create dispatch markers. Existing rows migrate
+// with an empty phase and empty snapshot: an empty phase means the promotion
+// journal is unavailable for that (older) attempt and is never invented.
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		if _, err := tx.Exec(baseSchema); err != nil {
@@ -138,6 +154,36 @@ func (s *Store) migrate() error {
 		}
 		if _, err := tx.Exec(
 			"ALTER TABLE intakes ADD COLUMN duplicate_issue_key TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE attachments ADD COLUMN upload_state TEXT NOT NULL DEFAULT 'pending'"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE attachments ADD COLUMN asset_url TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE attachments ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE intakes ADD COLUMN promotion_phase TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE intakes ADD COLUMN manual_attachment_names TEXT NOT NULL DEFAULT ''"); err != nil {
 			if !strings.Contains(err.Error(), "duplicate column name") {
 				return err
 			}

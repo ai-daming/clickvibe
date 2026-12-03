@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -435,10 +436,20 @@ func (s *scriptAgent) Dedupe(ctx context.Context, req intake.DedupeRequest) (int
 }
 
 // fakeGH is the fake intake.GitHub: no duplicates, deterministic new issue.
+// The embedded attachment capability is unused by these flows; the stubs
+// exist only to satisfy the interface.
 type fakeGH struct{}
 
 func (fakeGH) ListOpenIssues(ctx context.Context, ghConfigDir, repo string) ([]intake.IssueRef, error) {
 	return nil, nil
+}
+
+func (fakeGH) RepositoryID(ctx context.Context, ghConfigDir, repo string) (int64, error) {
+	return 1, nil
+}
+
+func (fakeGH) UploadAttachment(ctx context.Context, ghConfigDir string, repositoryID int64, name, contentType, localPath string) (string, error) {
+	return "", errors.New("attachment upload not expected in app tests")
 }
 
 func (fakeGH) GetIssue(ctx context.Context, ghConfigDir, repo string, number int) (intake.IssueRef, error) {
