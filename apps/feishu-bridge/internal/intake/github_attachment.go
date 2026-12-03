@@ -331,15 +331,12 @@ func ghPostBodyCompletion(status int, stdout, body, stderr string) bool {
 		// of stderr, keeping any blank lines that are part of the diagnostic
 		// itself; pre-trimming stderr would strip those same bytes the block
 		// ends with and wrongly reject a faithful capture.
-		rest, hasPrefix := strings.CutPrefix(stderr, "gh: "+diag)
+		rest, hasPrefix := strings.CutPrefix(stderr, "gh: "+diag+"\n")
 		if !hasPrefix {
 			continue
 		}
-		if rest != "" && !strings.HasPrefix(rest, "\n") {
-			continue // a mid-line match would be a substring match
-		}
 		hintsOnly := true
-		for _, line := range strings.Split(strings.TrimPrefix(rest, "\n"), "\n") {
+		for _, line := range strings.Split(rest, "\n") {
 			line = strings.TrimSpace(line)
 			if line != "" && !ghHintLine(line) {
 				hintsOnly = false

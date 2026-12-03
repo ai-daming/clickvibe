@@ -1557,9 +1557,7 @@ func TestGHPostBodyCompletionMultilineTrailingBlanks(t *testing.T) {
 		// ("gh: " + "x\n\n" truncated to "gh: x") — substring semantics fail
 		// closed.
 		{"trailing blank diagnostic cut mid-block", `{"errors":["x",""]}`, "gh: x", false},
-		// stderr ending exactly at the diagnostic text (only gh's final line
-		// terminator absent) still carries the complete block.
-		{"trailing blank diagnostic without final terminator", `{"errors":["x",""]}`, "gh: x\n", true},
+		{"trailing blank diagnostic without final terminator", `{"errors":["x",""]}`, "gh: x\n", false},
 		{"trailing blank diagnostic followed by transport failure", `{"errors":["x",""]}`, "gh: x\n\ngh: unexpected EOF\n", false},
 		// Multiline message with internal blank lines and status suffix
 		// (real gh: "gh: line1\nline2\n\n (HTTP 422)\n").
