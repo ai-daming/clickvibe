@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS attachments (
 	file_name TEXT NOT NULL,
 	local_path TEXT NOT NULL,
 	size_bytes INTEGER NOT NULL DEFAULT 0,
+	upload_state TEXT NOT NULL DEFAULT 'pending',
+	asset_url TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	UNIQUE (intake_id, message_id, local_path)
 );
@@ -131,6 +133,10 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // Post-create migrations must each be idempotent: ALTER TABLE ADD COLUMN is
 // retried until the duplicate-column error clears, and the duplicated
 // outbox (status,id) index is dropped in favor of outbox_pending.
+//
+// The attachment upload columns back the explicit upload state model: every
+// pre-existing attachment row was recorded before any upload attempt, so it
+// deterministically lands in upload_state='pending' with an empty asset_url.
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		if _, err := tx.Exec(baseSchema); err != nil {
@@ -138,6 +144,18 @@ func (s *Store) migrate() error {
 		}
 		if _, err := tx.Exec(
 			"ALTER TABLE intakes ADD COLUMN duplicate_issue_key TEXT NOT NULL DEFAULT ''"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE attachments ADD COLUMN upload_state TEXT NOT NULL DEFAULT 'pending'"); err != nil {
+			if !strings.Contains(err.Error(), "duplicate column name") {
+				return err
+			}
+		}
+		if _, err := tx.Exec(
+			"ALTER TABLE attachments ADD COLUMN asset_url TEXT NOT NULL DEFAULT ''"); err != nil {
 			if !strings.Contains(err.Error(), "duplicate column name") {
 				return err
 			}

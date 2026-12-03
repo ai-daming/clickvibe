@@ -327,7 +327,13 @@ func (s *Store) ClaimPromotion(ctx context.Context, id, throughMessageID string)
 
 // TransitionIntake moves an intake from one state to another and rejects
 // any transition outside the explicit state model, or when the current
-// state differs from from.
+// state differs from from. Two moves carry the attachments along in the
+// same transaction so an upload can never outlive its intake phase:
+// promoting -> promotion_unknown (uncertain outcome) reclassifies in-flight
+// uploads as upload_unknown, and any explicit operator resolution of
+// promotion_unknown (reopening or cancelling) downgrades those to
+// manual_required. Already-uploaded rows keep their committed asset URLs,
+// and uncertain uploads are never rearmed.
 func (s *Store) TransitionIntake(ctx context.Context, id, from, to string) error {
 	if id == "" || from == "" || to == "" {
 		return errors.New("transition intake requires id, from and to states")
@@ -356,20 +362,56 @@ func (s *Store) TransitionIntake(ctx context.Context, id, from, to string) error
 		if affected == 0 {
 			return ErrConflict
 		}
+		switch {
+		case from == IntakePromoting && to == IntakePromotionUnknown:
+			if _, err := tx.Exec(
+				"UPDATE attachments SET upload_state=? WHERE intake_id=? AND upload_state=?",
+				AttachmentUploadUnknown, id, AttachmentUploading); err != nil {
+				return err
+			}
+		case from == IntakePromotionUnknown:
+			// Explicit manual resolution: the upload outcome stayed unknown,
+			// so the row lands in manual_required. Uploaded rows are left
+			// untouched with their URLs and nothing re-enters uploading.
+			if _, err := tx.Exec(
+				"UPDATE attachments SET upload_state=? WHERE intake_id=? AND upload_state=?",
+				AttachmentManualRequired, id, AttachmentUploadUnknown); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
 
 // RecoverPromotions moves every promoting intake to promotion_unknown after
-// a restart and returns how many rows changed.
+// a restart and, in the same transaction, reclassifies that intake's
+// in-flight uploads as upload_unknown. It returns how many intake rows
+// changed; unaffected intakes and non-uploading attachment rows are never
+// touched.
 func (s *Store) RecoverPromotions(ctx context.Context) (int64, error) {
-	result, err := s.db.ExecContext(ctx,
-		"UPDATE intakes SET state=?, updated_at=? WHERE state=?",
-		IntakePromotionUnknown, ms(s.now()), IntakePromoting)
+	var changed int64
+	err := s.Change(ctx, func(tx *Tx) error {
+		// Attachments first, while the intake is still promoting, so the
+		// scope is exactly the rows this recovery is about.
+		if _, err := tx.Exec(
+			"UPDATE attachments SET upload_state=? WHERE upload_state=?"+
+				" AND intake_id IN (SELECT id FROM intakes WHERE state=?)",
+			AttachmentUploadUnknown, AttachmentUploading, IntakePromoting); err != nil {
+			return err
+		}
+		result, err := tx.Exec(
+			"UPDATE intakes SET state=?, updated_at=? WHERE state=?",
+			IntakePromotionUnknown, ms(s.now()), IntakePromoting)
+		if err != nil {
+			return err
+		}
+		changed, err = result.RowsAffected()
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	return changed, nil
 }
 
 // CompletePromotion commits the intake promotion atomically: the trusted
