@@ -56,6 +56,9 @@ type Backend interface {
 	SetDuplicate(ctx context.Context, id, key string) error
 	ClaimPromotion(ctx context.Context, id, throughMessageID string) error
 	TransitionIntake(ctx context.Context, id, from, to string) error
+	// TransitionAttachmentUpload performs the scoped compare-and-set on one
+	// attachment's upload lifecycle; the owning intake must be promoting.
+	TransitionAttachmentUpload(ctx context.Context, intakeID string, attachmentID int64, from, to, assetURL string) error
 	CompletePromotion(ctx context.Context, id string, b store.Binding, items ...store.Outbox) error
 	AddMessage(ctx context.Context, m store.Message) (bool, error)
 	Messages(ctx context.Context, intakeID string) ([]store.Message, error)

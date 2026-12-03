@@ -469,17 +469,46 @@ func (s *Service) claimPromotion(ctx context.Context, in *store.Intake, through 
 	return true
 }
 
-// createIssue performs the atomic claim→gh-create→complete flow. It calls
-// gh exactly once per attempt; any failure or timeout after entering
+// createIssue performs the atomic claim→settle-attachments→gh-create→complete
+// flow for a confirmed NEW issue. Attachment uploads settle before the
+// create is dispatched (see attachment_promotion.go); gh issue create is
+// called exactly once per attempt; any failure or timeout after entering
 // promoting records promotion_unknown ONCE and never retries automatically.
 func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
-	body := buildIssueBody(in, res.Draft)
-	if len(body) > maxIssueBodyBytes {
+	base := buildIssueBody(in, res.Draft)
+	if len(base) > maxIssueBodyBytes {
 		s.noticeAndAdvance(ctx, in, "Issue 草稿超过正文长度上限。请精简背景或附件转述后，再确认建单。", through)
+		return
+	}
+	// Preflight BEFORE the claim: the only GitHub call here is the lazy
+	// repository-id GET, and its failure keeps the intake collecting with a
+	// bounded redacted notice inviting a fresh confirmation.
+	plan, err := s.planAttachmentUploads(ctx, in, through)
+	if err != nil {
+		s.noticeAndAdvance(ctx, in, attachmentPreflightNotice(err), through)
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
 		s.finishIntakeCard(ctx, in, through, "superseded", "本轮提交已暂停，点点会按最新消息继续处理。")
+		return
+	}
+	attachments, manual, ok := s.settleAttachmentUploads(ctx, in, plan, through, len(base))
+	if !ok {
+		// The settle phase already recorded promotion_unknown with the
+		// attachment-phase notice; no create was dispatched.
+		return
+	}
+	body := appendAttachmentsSection(base, attachments)
+	if len(body) > maxIssueBodyBytes {
+		// Cannot happen by construction (each image reserves its exact
+		// final canonical-URL size before upload); guard anyway.
+		s.abortPromotionPreCreate(ctx, *in, through, errors.New("issue body exceeds the length limit after attachments"))
+		return
+	}
+	// Guard: never dispatch the create mutation on a canceled context; no
+	// call has run, so this aborts pre-create instead of guessing unknown.
+	if err := ctx.Err(); err != nil {
+		s.abortPromotionPreCreate(ctx, *in, through, err)
 		return
 	}
 	ref, err := s.opts.GitHub.CreateIssue(ctx, s.ghConfigDirFor(*in), in.Repo, CreateIssueRequest{
@@ -492,7 +521,7 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		s.finishIntakeCard(ctx, in, through, "issue-unknown", "创建 Issue 的结果待核对。")
 		return
 	}
-	if !s.completePromotion(ctx, in, ref, through, fmt.Sprintf("需求已建 Issue：%s", ref.URL)) {
+	if !s.completePromotion(ctx, in, ref, through, promotionReceipt(ref.URL, manual)) {
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.
@@ -575,17 +604,12 @@ func (s *Service) completePromotion(ctx context.Context, in *store.Intake, ref I
 
 // markPromotionUnknown transitions promoting→promotion_unknown, refetches
 // the intake to get the exact UpdatedAt, and enqueues the shared,
-// once-per-transition admin notice.
+// once-per-transition admin notice. The cause is tagged with the issue
+// create/completion phase: attachment uploads are contractually settled
+// before create, so this failure is genuinely ambiguous about the issue
+// only, and attachment rows are never re-fetched to reclassify it.
 func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake, cause error) {
-	_ = s.be.TransitionIntake(ctx, in.ID, StatePromoting, StatePromotionUnknwn)
-	fresh, err := s.be.IntakeByID(ctx, in.ID)
-	if err != nil || fresh == nil {
-		fresh = &in
-	}
-	route, _ := s.routeFor(fresh.Bot, fresh.ChatID)
-	if err := EnqueuePromotionUnknown(ctx, s.be, route, *fresh, cause); err != nil {
-		fmt.Printf("clickvibe-intake: %v\n", err)
-	}
+	s.recordPromotionUnknown(ctx, in, issueCreatePhaseCause(cause))
 }
 
 // noticeAndAdvance enqueues a reply notice, records the assistant history

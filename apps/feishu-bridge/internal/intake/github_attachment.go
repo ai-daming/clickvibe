@@ -14,9 +14,8 @@ import (
 )
 
 // GitHubAttachments is the attachment-upload capability of the GitHub
-// adapter. It is intentionally a standalone interface (not embedded into
-// GitHub yet, so existing GitHub fakes keep compiling): orchestration code
-// must depend on GitHubAttachments, never on the concrete *GH.
+// adapter, embedded into the GitHub interface. Orchestration code must
+// depend on the interfaces, never on the concrete *GH.
 //
 // Each method runs exactly one gh subprocess per call; the upload write is
 // never retried — uncertain outcomes are reconciliation material for

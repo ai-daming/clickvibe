@@ -39,8 +39,11 @@ type CreateIssueRequest struct {
 
 // GitHub is the narrow GitHub access interface used by the service. All
 // implementations must be bounded, typed and offline-fakeable; no real
-// network calls happen in tests.
+// network calls happen in tests. The attachment-upload capability
+// (GitHubAttachments) is part of the same surface: orchestration code must
+// depend on this interface, never on the concrete *GH.
 type GitHub interface {
+	GitHubAttachments
 	ListOpenIssues(ctx context.Context, ghConfigDir, repo string) ([]IssueRef, error)
 	GetIssue(ctx context.Context, ghConfigDir, repo string, number int) (IssueRef, error)
 	CreateIssue(ctx context.Context, ghConfigDir, repo string, in CreateIssueRequest) (IssueRef, error)

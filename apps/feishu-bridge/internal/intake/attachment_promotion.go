@@ -1,0 +1,395 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// settleTimeout bounds the detached local bookkeeping that records upload
+// and promotion outcomes when the request context is already canceled; no
+// remote I/O may run on a settle context.
+const settleTimeout = 5 * time.Second
+
+// settleContext returns a short bounded context detached from ctx's
+// cancellation, for settling/unknown recording only (no remote I/O). It
+// keeps critical local bookkeeping alive when a request is canceled mid
+// promotion.
+func settleContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+}
+
+// attachmentImageMIME maps the supported image extensions to the explicit
+// MIME type declared on upload; classification is case-insensitive.
+var attachmentImageMIME = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+}
+
+// imageUploadClassification maps a stored display name to the upload MIME
+// type; only png/jpg/jpeg/gif/webp (case-insensitive) classify as uploads.
+func imageUploadClassification(name string) (string, bool) {
+	mime, ok := attachmentImageMIME[strings.ToLower(filepath.Ext(name))]
+	return mime, ok
+}
+
+// uploadRole is the promotion role one admitted attachment row plays.
+type uploadRole int
+
+const (
+	// roleUpload: a pending supported image to POST after the pending ->
+	// uploading CAS.
+	roleUpload uploadRole = iota
+	// roleFlagManual: a pending row that cannot upload (unsupported type,
+	// missing or invalid local file) and is flagged manual_required.
+	roleFlagManual
+	// roleRender: an already uploaded row with a trusted asset URL reused
+	// without a new POST.
+	roleRender
+	// roleListManual: receipt listing only — rows that must not transition
+	// and must never render (previously manual rows, untrusted stored
+	// URLs, rows stuck in uploading/upload_unknown).
+	roleListManual
+)
+
+// uploadEntry is one admitted attachment's planned promotion role.
+type uploadEntry struct {
+	att         store.Attachment
+	role        uploadRole
+	url         string // trusted asset URL, roleRender only
+	contentType string // roleUpload only
+	localPath   string // safe canonical path, roleUpload only
+}
+
+// uploadPlan is the preflight result for one confirmed new-issue promotion.
+type uploadPlan struct {
+	// repoID is resolved lazily by exactly one GET per attempt and only
+	// when a supported pending upload is planned; it is zero otherwise.
+	repoID  int64
+	entries []uploadEntry // ordered by attachment insertion order
+}
+
+// resolveAttachmentFile verifies that the recorded local path of a is a
+// regular file that resolves (following symlinks) inside the intended
+// per-message attachment directory, and returns the safe canonical path
+// used for the upload. Escapes — including a symlinked file or directory
+// pointing outside the intake workspace — are rejected before any open or
+// upload happens.
+func resolveAttachmentFile(baseDir string, a store.Attachment) (string, error) {
+	msgDir, err := attachmentMessageDir(baseDir, a.IntakeID, a.MessageID)
+	if err != nil {
+		return "", err
+	}
+	if !withinDir(msgDir, a.LocalPath) {
+		return "", errors.New("attachment path is outside the message attachment directory")
+	}
+	resolved, err := filepath.EvalSymlinks(a.LocalPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve attachment file: %s", ghDiagnostic(err.Error()))
+	}
+	evalBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve attachment workspace: %s", ghDiagnostic(err.Error()))
+	}
+	evalDir, err := filepath.EvalSymlinks(msgDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve attachment directory: %s", ghDiagnostic(err.Error()))
+	}
+	// The message directory must resolve to exactly the intended literal
+	// path inside the workspace: a symlinked message directory pointing
+	// anywhere else (another intake, outside the workspace) is an escape.
+	if wantDir := filepath.Join(evalBase, a.IntakeID, a.MessageID); evalDir != wantDir {
+		return "", errors.New("attachment message directory does not resolve to the intended path")
+	}
+	if !withinDir(evalDir, resolved) {
+		return "", errors.New("attachment file escapes the message attachment directory")
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("stat attachment file: %s", ghDiagnostic(err.Error()))
+	}
+	if !fi.Mode().IsRegular() {
+		return "", errors.New("attachment is not a regular file")
+	}
+	return resolved, nil
+}
+
+// admittedMessageIDs returns the message ids durably admitted at or before
+// the confirmation message; the confirmation row itself must exist.
+func admittedMessageIDs(msgs []store.Message, through string) (map[string]bool, error) {
+	admitted := make(map[string]bool)
+	found := false
+	for _, m := range msgs {
+		admitted[m.MessageID] = true
+		if m.MessageID == through {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("confirmation message %s is not durably admitted", through)
+	}
+	return admitted, nil
+}
+
+// classifyAttachmentForUpload maps one admitted attachment row to its
+// promotion role. Only a pending supported image whose local file resolves
+// to a regular file inside the intended message attachment directory may
+// upload; everything else either renders a trusted recovered URL, is
+// flagged manual_required, or is listed for manual inclusion only.
+func (s *Service) classifyAttachmentForUpload(a store.Attachment) uploadEntry {
+	switch a.UploadState {
+	case store.AttachmentUploaded:
+		if err := validateAttachmentURL(a.AssetURL); err != nil {
+			slog.Warn("stored attachment url fails the trust boundary; listing manual",
+				"intake", a.IntakeID, "attachment", a.ID)
+			return uploadEntry{att: a, role: roleListManual}
+		}
+		return uploadEntry{att: a, role: roleRender, url: a.AssetURL}
+	case store.AttachmentPending:
+		mime, ok := imageUploadClassification(a.FileName)
+		if !ok || validAttachmentName(a.FileName) != nil || validAttachmentContentType(mime) != nil {
+			return uploadEntry{att: a, role: roleFlagManual}
+		}
+		path, err := resolveAttachmentFile(s.opts.AttachmentDir, a)
+		if err != nil {
+			slog.Warn("attachment file unusable for upload; flagging manual",
+				"intake", a.IntakeID, "attachment", a.ID, "error", err)
+			return uploadEntry{att: a, role: roleFlagManual}
+		}
+		return uploadEntry{att: a, role: roleUpload, contentType: mime, localPath: path}
+	default:
+		// manual_required stays manual; rows stuck in uploading or
+		// upload_unknown are never rearmed and only listed.
+		return uploadEntry{att: a, role: roleListManual}
+	}
+}
+
+// planAttachmentUploads preflights the attachment upload work for one
+// confirmed NEW-issue promotion BEFORE the promotion claim: only rows
+// belonging to durably admitted messages through the confirmation are
+// selected (files downloaded ahead of admission or from later messages are
+// excluded), and the lazy repository-id GET runs exactly once per attempt
+// and only when a supported pending upload is planned, so a lookup failure
+// keeps the intake collecting with a bounded redacted notice.
+func (s *Service) planAttachmentUploads(ctx context.Context, in *store.Intake, through string) (*uploadPlan, error) {
+	msgs, err := s.be.Messages(ctx, in.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read intake messages: %w", err)
+	}
+	admitted, err := admittedMessageIDs(msgs, through)
+	if err != nil {
+		return nil, err
+	}
+	atts, err := s.be.Attachments(ctx, in.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read intake attachments: %w", err)
+	}
+	plan := &uploadPlan{}
+	pending := 0
+	for _, a := range atts {
+		if !admitted[a.MessageID] {
+			continue
+		}
+		e := s.classifyAttachmentForUpload(a)
+		if e.role == roleUpload {
+			pending++
+		}
+		plan.entries = append(plan.entries, e)
+	}
+	if pending == 0 {
+		return plan, nil
+	}
+	id, err := s.opts.GitHub.RepositoryID(ctx, s.ghConfigDirFor(*in), in.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("resolve repository id: %w", err)
+	}
+	if id <= 0 {
+		return nil, fmt.Errorf("repository id lookup returned %d", id)
+	}
+	plan.repoID = id
+	return plan, nil
+}
+
+// attachmentPreflightNotice renders the bounded redacted collecting-state
+// notice inviting a fresh confirmation after a preflight failure.
+func attachmentPreflightNotice(err error) string {
+	return "附件上传准备暂时失败：" + ghDiagnostic(err.Error()) + "。请稍后再说一次「可以了」，我再帮你建单。"
+}
+
+// sanitizeReceiptName bounds and strips control characters from a file name
+// quoted in a Feishu receipt.
+func sanitizeReceiptName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, name)
+	runes := []rune(name)
+	if len(runes) > 64 {
+		return string(runes[:64]) + "…"
+	}
+	return name
+}
+
+// promotionReceipt renders the persisted creation receipt: the actual Issue
+// URL plus, when attachments could not be included, their bounded manual
+// listing.
+func promotionReceipt(issueURL string, manual []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "需求已建 Issue：%s", issueURL)
+	if len(manual) > 0 {
+		b.WriteString("\n以下附件未能自动附到 Issue，请手动添加：")
+		for i, name := range manual {
+			if i == 20 {
+				fmt.Fprintf(&b, "\n…等共 %d 个附件", len(manual))
+				break
+			}
+			if i > 0 {
+				b.WriteString("、")
+			}
+			b.WriteString(sanitizeReceiptName(name))
+		}
+	}
+	return b.String()
+}
+
+// settleAttachmentUploads performs every planned upload for one confirmed
+// new-issue promotion AFTER the claim, and renders the Attachments section
+// contents. Per entry, in attachment insertion order:
+//
+//   - trusted recovered uploads render their stored URL without a new POST;
+//   - pending uploads reserve their exact final body size (canonical asset
+//     URL length) before dispatch, mark pending -> uploading atomically,
+//     POST exactly once, validate the returned URL at the trust boundary,
+//     and persist uploading -> uploaded with the asset URL;
+//   - a definitive refusal only marks uploading -> manual_required and
+//     continues;
+//   - any ambiguous POST outcome or post-POST persistence problem stops the
+//     create, records promotion_unknown (the intake transition reclassifies
+//     uploading -> upload_unknown) and reports false;
+//   - images that cannot fit the body are flagged manual_required (pending)
+//     or listed for manual inclusion (already uploaded) without changing
+//     their upload state beyond that.
+//
+// manual lists the file names to surface in the success receipt. No upload
+// is ever replayed: an aborted settle leaves the intake in
+// promotion_unknown until an operator reopens it.
+func (s *Service) settleAttachmentUploads(ctx context.Context, in *store.Intake, plan *uploadPlan, through string, baseLen int) (rendered []issueAttachment, manual []string, ok bool) {
+	cfgDir := s.ghConfigDirFor(*in)
+	abort := func(cause error) bool {
+		s.abortPromotionPreCreate(ctx, *in, through, cause)
+		return false
+	}
+	for _, e := range plan.entries {
+		switch e.role {
+		case roleRender:
+			img := issueAttachment{Name: e.att.FileName, URL: e.url}
+			if attachmentLineFits(baseLen, rendered, img) {
+				rendered = append(rendered, img)
+			} else {
+				// Uploaded stays uploaded; only the receipt lists it.
+				manual = append(manual, e.att.FileName)
+			}
+		case roleListManual:
+			manual = append(manual, e.att.FileName)
+		case roleFlagManual:
+			if err := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+				store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
+				return nil, nil, abort(fmt.Errorf("flag attachment %d manual_required: %w", e.att.ID, err))
+			}
+			manual = append(manual, e.att.FileName)
+		case roleUpload:
+			candidate := issueAttachment{Name: e.att.FileName, URL: canonicalAssetURLPlaceholder()}
+			if !attachmentLineFits(baseLen, rendered, candidate) {
+				// Skip the excess pending image before dispatch: never
+				// upload a file whose canonical URL cannot fit.
+				if err := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+					store.AttachmentPending, store.AttachmentManualRequired, ""); err != nil {
+					return nil, nil, abort(fmt.Errorf("flag overflow attachment %d manual_required: %w", e.att.ID, err))
+				}
+				manual = append(manual, e.att.FileName)
+				continue
+			}
+			if err := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+				store.AttachmentPending, store.AttachmentUploading, ""); err != nil {
+				return nil, nil, abort(fmt.Errorf("mark attachment %d uploading: %w", e.att.ID, err))
+			}
+			url, uerr := s.opts.GitHub.UploadAttachment(ctx, cfgDir, plan.repoID,
+				e.att.FileName, e.contentType, e.localPath)
+			if uerr != nil && errors.Is(uerr, ErrAttachmentRejected) {
+				// Definitive refusal only: settle manual and continue.
+				if terr := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+					store.AttachmentUploading, store.AttachmentManualRequired, ""); terr != nil {
+					return nil, nil, abort(fmt.Errorf("record upload refusal for attachment %d: %w", e.att.ID, terr))
+				}
+				manual = append(manual, e.att.FileName)
+				continue
+			}
+			if uerr != nil {
+				// Ambiguous outcome (timeout, 5xx, cancellation, transport):
+				// the POST may have happened. Never replay; stop create.
+				return nil, nil, abort(fmt.Errorf("attachment upload for %s: %w", sanitizeReceiptName(e.att.FileName), uerr))
+			}
+			if verr := validateAttachmentURL(url); verr != nil {
+				return nil, nil, abort(fmt.Errorf("attachment upload for %s returned an untrusted url: %w",
+					sanitizeReceiptName(e.att.FileName), verr))
+			}
+			if serr := s.be.TransitionAttachmentUpload(ctx, in.ID, e.att.ID,
+				store.AttachmentUploading, store.AttachmentUploaded, url); serr != nil {
+				return nil, nil, abort(fmt.Errorf("persist uploaded attachment %d: %w", e.att.ID, serr))
+			}
+			rendered = append(rendered, issueAttachment{Name: e.att.FileName, URL: url})
+		}
+	}
+	return rendered, manual, true
+}
+
+// recordPromotionUnknown transitions promoting→promotion_unknown, refetches
+// the intake for the exact UpdatedAt, and enqueues the once-per-transition
+// admin notice for the given (already phase-tagged) cause. All bookkeeping
+// runs on a short detached settle context so a canceled request never loses
+// it; there is no remote I/O here. A failed transition is logged and never
+// treated as a successful state change.
+func (s *Service) recordPromotionUnknown(ctx context.Context, in store.Intake, cause error) {
+	settleCtx, cancel := settleContext(ctx)
+	defer cancel()
+	if err := s.be.TransitionIntake(settleCtx, in.ID, StatePromoting, StatePromotionUnknwn); err != nil &&
+		!errors.Is(err, store.ErrConflict) {
+		slog.Warn("intake promotion unknown transition failed; state unchanged",
+			"intake", in.ID, "error", err)
+	}
+	fresh, err := s.be.IntakeByID(settleCtx, in.ID)
+	if err != nil || fresh == nil {
+		fresh = &in
+	}
+	route, _ := s.routeFor(fresh.Bot, fresh.ChatID)
+	if err := EnqueuePromotionUnknown(settleCtx, s.be, route, *fresh, cause); err != nil {
+		slog.Warn("could not enqueue promotion unknown notice", "intake", in.ID, "error", err)
+	}
+}
+
+// abortPromotionPreCreate handles a failure that happened after the claim
+// but before the gh issue create call was dispatched (upload ambiguity,
+// post-POST persistence problem, pre-create local error, or a canceled
+// context): no issue write happened, so the intake lands in
+// promotion_unknown with the attachment-phase admin notice whose only
+// repair is reopening — never a generic create-unknown card.
+func (s *Service) abortPromotionPreCreate(ctx context.Context, in store.Intake, through string, cause error) {
+	s.recordPromotionUnknown(ctx, in, attachmentPhaseCause(cause))
+	settleCtx, cancel := settleContext(ctx)
+	defer cancel()
+	s.finishIntakeCard(settleCtx, &in, through, "upload-interrupted",
+		"本轮建单未完成，管理员会跟进处理。")
+}
