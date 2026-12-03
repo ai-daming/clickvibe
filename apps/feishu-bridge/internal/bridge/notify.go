@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -190,12 +191,11 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = "任务想跟你确认几个问题：\n" + strings.TrimSpace(attention.PromptText)
 		link = issueURL(detail.Task)
 	case kindReadyToMerge:
-		body = "✅ 任务已完成，等待合并审批。\n改动摘要：\n" + strings.TrimSpace(detail.ReviewReport) +
-			"\n回复「批准」即可合并；直接回复修改意见会打回返工。"
 		link = detail.PRURL
 		if link == "" {
 			link = issueURL(detail.Task)
 		}
+		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
@@ -208,6 +208,134 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+// Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered
+// summary so the complete approval/rework prompt, its explicit /approve
+// alternative and the chosen link always fit inside one Feishu message
+// (maxFeishuText, see composeOutbound).
+const (
+	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要：\n"
+	mergeReadyPrompt = "\n回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
+	// emptyReviewSummary replaces blank or content-less review reports so an
+	// approval message never ships an empty summary section.
+	emptyReviewSummary = "（审查报告为空）"
+)
+
+// mergeSummaryBudget sizes the summary between the fixed header and prompt so
+// the complete approval/rework prompt, its explicit /approve alternative and
+// the actually chosen link (composeOutbound appends it as "\n"+link, with room
+// for truncateRunes' ellipsis) always fit inside one Feishu message.
+func mergeSummaryBudget(link string) int {
+	used := utf8.RuneCountInString(mergeReadyHeader) + utf8.RuneCountInString(mergeReadyPrompt) + 1 // ellipsis
+	if link != "" {
+		used += utf8.RuneCountInString("\n" + link)
+	}
+	if budget := maxFeishuText - used; budget > 0 {
+		return budget
+	}
+	return 0
+}
+
+// reviewContentField is one review report content field decoded tolerantly:
+// a wrong-typed member never fails the surrounding object nor hides a valid
+// sibling, while a string (or null, a no-op per plain Go string semantics)
+// marks the field as usable content even when blank.
+type reviewContentField struct {
+	text   string
+	usable bool
+}
+
+// UnmarshalJSON ignores wrong-typed members without touching any string
+// decoded earlier, so the last accepted string still wins for the field.
+func (f *reviewContentField) UnmarshalJSON(raw []byte) error {
+	if err := json.Unmarshal(raw, &f.text); err != nil {
+		return nil // wrong type isolated; earlier string content, if any, wins
+	}
+	f.usable = true
+	return nil
+}
+
+// reviewContent projects the readable content fields of a review report for
+// tagged-struct decoding with daemon review.Parse matching semantics.
+type reviewContent struct {
+	DecisionBrief reviewContentField `json:"decisionBrief"`
+	Summary       reviewContentField `json:"summary"`
+}
+
+// mergeReviewSummary renders detail.ReviewReport as a human-readable merge
+// summary bounded to budget runes. A complete Markdown JSON envelope (the
+// ```json code block form accepted by the daemon review protocol) is
+// unwrapped before parsing. Structured Review JSON shows decisionBrief (then
+// summary) with real newlines, matching the daemon review.Parse tagged
+// struct field semantics: keys fold case-insensitively (Unicode-aware, e.g.
+// "Summary" or "ſummary" match "summary") with exact keys preferred, the
+// last matching string in input order wins for a field, and null never
+// clears a string already decoded into the same field. Historical plain
+// text, malformed JSON, partial or unexpected JSON (including null), and
+// valid objects without a recognized review shape render the trimmed
+// original; review-shaped reports with empty content render a readable
+// placeholder.
+func mergeReviewSummary(report string, budget int) string {
+	trimmed := strings.TrimSpace(report)
+	if trimmed == "" {
+		return truncateRunes(emptyReviewSummary, budget)
+	}
+	// Recognize the complete Markdown JSON envelope accepted by the daemon
+	// review protocol (apps/daemon/internal/review/protocol.go Parse): an
+	// exact ```json\n opener plus \n``` closer after trimming. An opener
+	// without the closer is a partial envelope: keep the original text.
+	candidate := trimmed
+	if body, opened := strings.CutPrefix(trimmed, "```json\n"); opened {
+		inner, closed := strings.CutSuffix(body, "\n```")
+		if !closed {
+			return truncateRunes(trimmed, budget)
+		}
+		candidate = inner
+	}
+	// Single decode into the tagged projection: an error (plain text,
+	// malformed/truncated JSON, arrays, scalars) or a nil pointer (top-level
+	// null) keeps the original text, so a non-nil result is a decoded object.
+	var content *reviewContent
+	if err := json.Unmarshal([]byte(candidate), &content); err != nil || content == nil {
+		return truncateRunes(trimmed, budget)
+	}
+	// Literal escaped newlines (double-escaped JSON from model output)
+	// become real newlines, and trimming happens after normalization so
+	// whitespace-only text still falls through.
+	normalize := func(text string) string {
+		return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n"))
+	}
+	// decisionBrief is preferred; a blank or unusable field falls through to
+	// summary, so blank last strings still permit the fallback.
+	for _, field := range []*reviewContentField{&content.DecisionBrief, &content.Summary} {
+		if !field.usable {
+			continue // never decoded as a string: unusable without a valid sibling
+		}
+		if text := normalize(field.text); text != "" {
+			return truncateRunes(text, budget)
+		}
+	}
+	if content.DecisionBrief.usable || content.Summary.usable || emptyObjectLiteral(candidate) {
+		// Recognized review shape with empty content (e.g. blank
+		// decisionBrief/summary) or an empty object (emptyObjectLiteral
+		// tolerates whitespace left by the fence unwrap): placeholder rather
+		// than exposing the raw metadata/evidence envelope.
+		return truncateRunes(emptyReviewSummary, budget)
+	}
+	// Valid JSON object without readable fields or review shape: original text.
+	return truncateRunes(trimmed, budget)
+}
+
+// emptyObjectLiteral reports whether candidate is an empty JSON object:
+// only whitespace inside and around the braces (the fence unwrap may leave
+// newlines around the inner body), e.g. {} or { }.
+func emptyObjectLiteral(candidate string) bool {
+	candidate = strings.TrimSpace(candidate)
+	if !strings.HasPrefix(candidate, "{") || !strings.HasSuffix(candidate, "}") {
+		return false
+	}
+	return strings.TrimSpace(candidate[1:len(candidate)-1]) == ""
 }
 
 // notification wraps an outbound payload into the routing outbox item for a
