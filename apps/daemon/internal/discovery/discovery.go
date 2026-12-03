@@ -37,6 +37,8 @@ type Issue struct {
 type Source interface {
 	ListIssues(ctx context.Context, repo config.Repo, createdSince time.Time) ([]Issue, error)
 	GetIssue(ctx context.Context, repo config.Repo, issueKey string) (Issue, error)
+	// GetIssueWithDependencies includes native dependencies for open issues.
+	GetIssueWithDependencies(ctx context.Context, repo config.Repo, issueKey string) (Issue, error)
 }
 
 // Repository is the persistence side of discovery.
@@ -184,12 +186,9 @@ func (s *Scanner) now() time.Time {
 	return s.Now()
 }
 
-// fetchIssue reads a single issue by canonical key and validates its identity:
-// the number must be positive and, when the Source echoes back non-empty
-// identity fields, they must match the requested key. Any mismatch or read
-// failure is returned as an error so callers can fail closed.
-func (s *Scanner) fetchIssue(ctx context.Context, repo config.Repo, key string) (Issue, error) {
-	is, err := s.Source.GetIssue(ctx, repo, key)
+// fetchIssue reads an issue via the selected Source getter and verifies its canonical key.
+func fetchIssue(ctx context.Context, repo config.Repo, key string, get func(context.Context, config.Repo, string) (Issue, error)) (Issue, error) {
+	is, err := get(ctx, repo, key)
 	if err != nil {
 		return Issue{}, err
 	}
@@ -214,7 +213,7 @@ func (s *Scanner) depsAllClosed(ctx context.Context, repo config.Repo, key strin
 		}
 		closed, known := cache[dep]
 		if !known {
-			issue, err := s.fetchIssue(ctx, repo, dep)
+			issue, err := fetchIssue(ctx, repo, dep, s.Source.GetIssue)
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -278,7 +277,8 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		admitted[key] = is
 	}
 
-	// Re-check previously deferred issues by direct canonical-key refetch. A
+	// Re-check previously deferred issues by direct canonical-key refetch with
+	// native dependencies, so re-admission keeps GitHub blocked_by edges. A
 	// real read failure keeps the key deferred (fail closed, never lose
 	// admission); cancellation aborts the whole scan preserving state.
 	prevDeferred, err := s.Store.GetDeferred(ctx, repo.Repo)
@@ -295,7 +295,7 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		if _, ok := admitted[key]; ok {
 			continue // re-admitted in this scan's list
 		}
-		is, err := s.fetchIssue(ctx, repo, key)
+		is, err := fetchIssue(ctx, repo, key, s.Source.GetIssueWithDependencies)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr

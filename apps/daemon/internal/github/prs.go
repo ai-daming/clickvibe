@@ -37,7 +37,7 @@ type prPayload struct {
 const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
 
 func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPayload, error) {
-	out, err := c.run(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
+	out, err := c.runReadOnly(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
 	if err != nil {
 		return prPayload{}, fmt.Errorf("read PR #%d: %w", number, err)
 	}
@@ -73,7 +73,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 		return pr, nil
 	}
 
-	out, err := c.run(ctx, repo, "pr", "checks", strconv.Itoa(number), "--repo", repoSlug(repo),
+	out, err := c.runReadOnly(ctx, repo, "pr", "checks", strconv.Itoa(number), "--repo", repoSlug(repo),
 		"--required", "--json", "bucket,state")
 	var exit *commandError
 	noChecks := errors.As(err, &exit) && exit.noChecks

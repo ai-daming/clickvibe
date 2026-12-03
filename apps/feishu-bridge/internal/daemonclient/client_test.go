@@ -162,7 +162,7 @@ func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
 	responses := map[string]string{
 		"/api/v1/tasks/t-1": `{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
 			"issue_number":1,"state":"needs_input","depends_on":[],"steering":[],
-			"review_rounds":0,"revision":3,
+			"review_rounds":0,"revision":3,"pending_effect":"merge:abc123",
 			"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z",
 			"runs": [], "run_tree": [],
 			"attention":{"id":9,"task_id":"t-1","kind":"needs_input","revision":2,
@@ -206,6 +206,9 @@ func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
 	if a.ExternalRefs["feishu"] != "oc_x" {
 		t.Errorf("external_refs = %v", a.ExternalRefs)
 	}
+	if detail.PendingEffect != "merge:abc123" {
+		t.Errorf("Task(t-1).PendingEffect = %q, want \"merge:abc123\"", detail.PendingEffect)
+	}
 
 	detail, err = c.Task(context.Background(), "t-2")
 	if err != nil {
@@ -213,6 +216,9 @@ func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
 	}
 	if detail.Attention != nil {
 		t.Errorf("attention = %+v, want nil", detail.Attention)
+	}
+	if detail.PendingEffect != "" {
+		t.Errorf("Task(t-2).PendingEffect = %q, want empty", detail.PendingEffect)
 	}
 }
 

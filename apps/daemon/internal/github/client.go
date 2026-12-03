@@ -4,6 +4,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,10 @@ import (
 
 type Client struct {
 	resolve func(context.Context, string) (config.Repo, error)
+	// retryDelays overrides the read-only backoffs; tests point it at fast
+	// delays so the retry path is exercised without slowing the suite.
+	// Nil (the zero value) keeps the production defaults.
+	retryDelays *[2]time.Duration
 }
 
 func New(resolve func(context.Context, string) (config.Repo, error)) *Client {
@@ -23,13 +28,59 @@ func New(resolve func(context.Context, string) (config.Repo, error)) *Client {
 }
 
 type commandError struct {
-	code     int
-	noChecks bool
-	notFound bool
+	code      int
+	noChecks  bool
+	notFound  bool
+	detail    string
+	transient bool
 }
 
 func (e *commandError) Error() string {
+	if e.detail != "" {
+		return fmt.Sprintf("GitHub CLI exited with status %d: %s", e.code, e.detail)
+	}
 	return fmt.Sprintf("GitHub CLI exited with status %d", e.code)
+}
+
+func (e *commandError) retryable() bool {
+	return e.transient && !e.noChecks && !e.notFound
+}
+
+const stderrSummaryLimit = 240
+
+var (
+	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
+	// PATs, including suffixes that contain underscores.
+	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
+	// "Bearer <token>" / "token <token>" authorization material, short values included.
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=-]+`)
+)
+
+// Transient faults gh reports for backend hiccups (HTTP 5xx) and flaky
+// networks, matched case-insensitively against the folded stderr.
+var transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
+
+// Permanent statuses must never be replayed, even when the same stderr also
+// carries a transient-looking keyword.
+var permanentStderrPattern = regexp.MustCompile(`(?i)\bhttp 4(?:00|01|03|04|22)\b`)
+
+func isTransientCLIError(stderr string) bool {
+	message := strings.Join(strings.Fields(stderr), " ")
+	return !permanentStderrPattern.MatchString(message) && transientStderrPattern.MatchString(message)
+}
+
+// sanitizeCLIError folds a gh stderr into a single-line summary safe to embed
+// in errors and notifications: whitespace is collapsed, credential-looking
+// strings are redacted, and long output is rune-truncated with an ellipsis.
+func sanitizeCLIError(stderr string) string {
+	line := strings.Join(strings.Fields(stderr), " ")
+	line = authHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
+	line = ghTokenPattern.ReplaceAllString(line, "[REDACTED]")
+	runes := []rune(line)
+	if len(runes) > stderrSummaryLimit {
+		return string(runes[:stderrSummaryLimit]) + "..."
+	}
+	return line
 }
 
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
@@ -55,7 +106,9 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 				noChecks: strings.HasSuffix(message, "' branch") &&
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
-				notFound: strings.Contains(message, "(HTTP 404)"),
+				notFound:  strings.Contains(message, "(HTTP 404)"),
+				detail:    sanitizeCLIError(message),
+				transient: isTransientCLIError(message),
 			}
 		}
 		return nil, fmt.Errorf("start GitHub CLI: %w", err)
@@ -90,6 +143,48 @@ func (c *Client) run(ctx context.Context, repo config.Repo, args ...string) ([]b
 
 func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
 	return c.run(ctx, repo, append([]string{"api", "--hostname", "github.com"}, args...)...)
+}
+
+// defaultReadRetryDelays bounds read-only commands at three total attempts
+// (the initial run plus two retries) with short production backoffs.
+var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+
+// runReadOnly executes a gh command that is safe to repeat (pure reads) and
+// retries transient CLI failures within the retry budget. Cancellation while
+// waiting propagates ctx.Err() immediately. Writes must never run through
+// this wrapper: replaying them could duplicate irreversible side effects.
+func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
+	delays := defaultReadRetryDelays
+	if c.retryDelays != nil {
+		delays = *c.retryDelays
+	}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		out, err := c.run(ctx, repo, args...)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return out, ctxErr
+		}
+		var exit *commandError
+		if attempt >= len(delays) || !errors.As(err, &exit) || !exit.retryable() {
+			return out, err
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return out, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// apiGET runs an idempotent `gh api` GET against path with transient-failure
+// retries; mutating calls remain on api and are always single-shot.
+func (c *Client) apiGET(ctx context.Context, repo config.Repo, path string, args ...string) ([]byte, error) {
+	return c.runReadOnly(ctx, repo,
+		append([]string{"api", "--hostname", "github.com", path, "--method", "GET"}, args...)...)
 }
 
 func repoSlug(repo config.Repo) string {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -197,8 +198,12 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对：" + truncateRunes(detail.ReconcileReason, promptMax) +
-			"\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
+		body = "⚠️ 任务执行异常，需要人工核对：" + truncateRunes(detail.ReconcileReason, promptMax)
+		if strings.HasPrefix(detail.PendingEffect, "merge:") {
+			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
+		} else {
+			body += "\n管理员可回复 /resume 或 /cancel。"
+		}
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),

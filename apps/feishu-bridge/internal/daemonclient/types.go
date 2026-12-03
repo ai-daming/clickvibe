@@ -30,6 +30,7 @@ type Task struct {
 	PRURL           string    `json:"pr_url,omitempty"`
 	ReviewReport    string    `json:"review_report,omitempty"`
 	ReconcileReason string    `json:"reconcile_reason,omitempty"`
+	PendingEffect   string    `json:"pending_effect,omitempty"`
 	IssueNumber     int       `json:"issue_number"`
 	ReviewRounds    int       `json:"review_rounds"`
 	Revision        int64     `json:"revision"`

@@ -40,10 +40,9 @@ func (p commentPayload) toComment() Comment {
 // (e.g. the github_comment feedback channel) fail closed instead of silently
 // missing a responder reply.
 func (c *Client) Comments(ctx context.Context, repo config.Repo, number int) ([]Comment, error) {
-	out, err := c.api(ctx, repo,
+	out, err := c.apiGET(ctx, repo,
 		"repos/"+repoSlug(repo)+"/issues/"+strconv.Itoa(number)+"/comments",
 		"--paginate", "--slurp",
-		"-X", "GET",
 		"-f", "per_page=100",
 	)
 	if err != nil {
@@ -83,7 +82,7 @@ func (c *Client) PostComment(ctx context.Context, repo config.Repo, number int, 
 
 // Actor returns the login gh is authenticated as under repo's identity.
 func (c *Client) Actor(ctx context.Context, repo config.Repo) (string, error) {
-	out, err := c.api(ctx, repo, "user", "-X", "GET", "--jq", ".login")
+	out, err := c.apiGET(ctx, repo, "user", "--jq", ".login")
 	if err != nil {
 		return "", fmt.Errorf("github: resolve actor for %s: %w", repoSlug(repo), err)
 	}

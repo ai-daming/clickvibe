@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,10 @@ type fakeSource struct {
 	listFrom time.Time
 	issues   map[string]Issue // by issue key
 	getErrs  map[string]error
+	// call records per canonical key, used to assert which Source methods
+	// a scan triggered (base-only vs. dependency-backed reads).
+	baseCalls []string
+	depsCalls []string
 }
 
 func (f *fakeSource) ListIssues(_ context.Context, _ config.Repo, since time.Time) ([]Issue, error) {
@@ -30,7 +35,8 @@ func (f *fakeSource) ListIssues(_ context.Context, _ config.Repo, since time.Tim
 	return f.listed, nil
 }
 
-func (f *fakeSource) GetIssue(_ context.Context, _ config.Repo, key string) (Issue, error) {
+func (f *fakeSource) get(key string, calls *[]string) (Issue, error) {
+	*calls = append(*calls, key)
 	if err, ok := f.getErrs[key]; ok {
 		return Issue{}, err
 	}
@@ -39,6 +45,14 @@ func (f *fakeSource) GetIssue(_ context.Context, _ config.Repo, key string) (Iss
 		return Issue{}, errors.New("not found: " + key)
 	}
 	return is, nil
+}
+
+func (f *fakeSource) GetIssue(_ context.Context, _ config.Repo, key string) (Issue, error) {
+	return f.get(key, &f.baseCalls)
+}
+
+func (f *fakeSource) GetIssueWithDependencies(_ context.Context, _ config.Repo, key string) (Issue, error) {
+	return f.get(key, &f.depsCalls)
 }
 
 type fakeStore struct {
@@ -196,6 +210,83 @@ func TestDeferredKeptWhenRefetchFails(t *testing.T) {
 	}
 	if len(st.lastDefer) != 1 || st.lastDefer[0] != key {
 		t.Fatalf("deferred = %v", st.lastDefer)
+	}
+}
+
+func TestDeferredReAdmissionKeepsNativeDependencies(t *testing.T) {
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	key := "ai-daming/clickvibe#7"
+	dep := "other/service#34"
+	st := &fakeStore{
+		cursor:   store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-24 * time.Hour), Cursor: now.Add(-time.Hour)},
+		deferred: []string{key},
+	}
+	// Outside the created overlap window: the list returns nothing; the
+	// dependency-backed refetch must re-admit the issue without losing its
+	// GitHub-native blocked_by edge.
+	src := &fakeSource{
+		issues: map[string]Issue{
+			key: {Repo: "ai-daming/clickvibe", Number: 7, Title: "re-admit me", State: "open", CreatedAt: now.Add(-24 * time.Hour), Dependencies: []string{dep}},
+			dep: {Repo: "other/service", Number: 34, State: "open"},
+		},
+	}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].IssueKey != key {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+	if !slices.Contains(st.lastTasks[0].DependsOn, dep) {
+		t.Fatalf("native dependency lost: DependsOn = %v", st.lastTasks[0].DependsOn)
+	}
+	if st.lastTasks[0].State != StateWaitingDeps {
+		t.Fatalf("task bypassed the open dependency: state = %s", st.lastTasks[0].State)
+	}
+	if len(src.depsCalls) != 1 || src.depsCalls[0] != key || len(src.baseCalls) != 1 || src.baseCalls[0] != dep {
+		t.Fatalf("source calls: base=%v deps=%v", src.baseCalls, src.depsCalls)
+	}
+}
+
+func TestDeferredReAdmissionFailsClosedOnIdentityMismatch(t *testing.T) {
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	key := "ai-daming/clickvibe#7"
+	st := &fakeStore{
+		cursor:   store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-24 * time.Hour), Cursor: now.Add(-time.Hour)},
+		deferred: []string{key},
+	}
+	src := &fakeSource{issues: map[string]Issue{
+		key: {Repo: "ai-daming/clickvibe", Number: 8, State: "open", CreatedAt: now.Add(-time.Hour)},
+	}}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 0 || len(st.lastDefer) != 1 || st.lastDefer[0] != key {
+		t.Fatalf("mismatched refetch admitted a task: tasks=%v defer=%v", st.lastTasks, st.lastDefer)
+	}
+}
+
+func TestDepsAllClosedChecksUseBaseIssueOnly(t *testing.T) {
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	dep := "ai-daming/clickvibe#11"
+	st := &fakeStore{
+		cursor:  store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-24 * time.Hour), Cursor: now.Add(-time.Hour)},
+		waiting: []store.Task{{ID: "w1", IssueKey: "ai-daming/clickvibe#5", Repo: "ai-daming/clickvibe", DependsOn: []string{dep}}},
+	}
+	src := &fakeSource{issues: map[string]Issue{
+		dep: {Repo: "ai-daming/clickvibe", Number: 11, State: "closed"},
+	}}
+	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.unblocked) != 1 || st.unblocked[0] != "w1" {
+		t.Fatalf("unblocked = %v", st.unblocked)
+	}
+	// Upstream closed-state checks must never trigger dependency queries.
+	if len(src.depsCalls) != 0 {
+		t.Fatalf("unexpected dependency-backed reads: %v", src.depsCalls)
+	}
+	if len(src.baseCalls) != 1 || src.baseCalls[0] != dep {
+		t.Fatalf("base calls = %v", src.baseCalls)
 	}
 }
 

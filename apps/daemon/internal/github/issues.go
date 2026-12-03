@@ -71,25 +71,30 @@ func (p issuePayload) toIssue(repo string) discovery.Issue {
 	}
 }
 
-func (c *Client) GetIssue(ctx context.Context, repo config.Repo, key string) (discovery.Issue, error) {
+// issueRef resolves a possibly cross-repo issue reference ("owner/repo#N"
+// or "#N") against repo and fetches the base issue payload. For cross-repo
+// references it returns the resolved repository config so callers keep
+// routing credentials and policy by the resolved identity, and it fails
+// closed when GitHub returns a different issue than requested.
+func (c *Client) issueRef(ctx context.Context, repo config.Repo, key string) (config.Repo, issuePayload, error) {
 	ref, rawNumber, hasRepo := strings.Cut(strings.TrimSpace(key), "#")
 	if !hasRepo {
 		rawNumber, ref = ref, ""
 	}
 	number, err := strconv.Atoi(rawNumber)
 	if err != nil || number < 1 || (ref != "" && !validRepo(ref)) {
-		return discovery.Issue{}, fmt.Errorf("invalid issue reference")
+		return config.Repo{}, issuePayload{}, fmt.Errorf("invalid issue reference")
 	}
 	if ref != "" && !strings.EqualFold(ref, repo.Repo) {
 		if c.resolve != nil {
 			resolved, err := c.resolve(ctx, ref)
 			if err == nil {
 				if !strings.EqualFold(resolved.Repo, ref) {
-					return discovery.Issue{}, fmt.Errorf("repository resolver returned a different target")
+					return config.Repo{}, issuePayload{}, fmt.Errorf("repository resolver returned a different target")
 				}
 				repo = resolved
 			} else if !errors.Is(err, store.ErrNotFound) {
-				return discovery.Issue{}, fmt.Errorf("resolve dependency repository: %w", err)
+				return config.Repo{}, issuePayload{}, fmt.Errorf("resolve dependency repository: %w", err)
 			}
 		}
 		repo.Repo = ref
@@ -97,10 +102,35 @@ func (c *Client) GetIssue(ctx context.Context, repo config.Repo, key string) (di
 
 	var p issuePayload
 	if err := c.fetchAPI(ctx, repo, issueEndpoint(repo, number), &p); err != nil {
-		return discovery.Issue{}, err
+		return config.Repo{}, issuePayload{}, err
 	}
 	if p.Number != number {
-		return discovery.Issue{}, fmt.Errorf("GitHub returned a different issue")
+		return config.Repo{}, issuePayload{}, fmt.Errorf("GitHub returned a different issue")
+	}
+	return repo, p, nil
+}
+
+// GetIssue fetches only the base fields of a single issue. It never queries
+// the GitHub-native dependencies so read paths that do not need them (lead,
+// review, upstream closed-state checks) stay decoupled from
+// /dependencies/blocked_by.
+func (c *Client) GetIssue(ctx context.Context, repo config.Repo, key string) (discovery.Issue, error) {
+	repo, p, err := c.issueRef(ctx, repo, key)
+	if err != nil {
+		return discovery.Issue{}, err
+	}
+	return p.toIssue(repo.Repo), nil
+}
+
+// GetIssueWithDependencies additionally resolves the GitHub-native
+// blocked_by dependencies of an open, non-PR issue, reusing the resolved
+// cross-repo repository config (and its credentials) for the dependency
+// query. Deferred-issue re-admission relies on it to keep native
+// dependencies and fail-closed semantics.
+func (c *Client) GetIssueWithDependencies(ctx context.Context, repo config.Repo, key string) (discovery.Issue, error) {
+	repo, p, err := c.issueRef(ctx, repo, key)
+	if err != nil {
+		return discovery.Issue{}, err
 	}
 	if p.isPR() || p.State != "open" {
 		return p.toIssue(repo.Repo), nil
@@ -152,7 +182,7 @@ func dependencyRepo(p issuePayload) (string, error) {
 }
 
 func (c *Client) fetchAPI(ctx context.Context, repo config.Repo, path string, v any) error {
-	out, err := c.api(ctx, repo, path, "--method", "GET")
+	out, err := c.apiGET(ctx, repo, path)
 	if err != nil {
 		return err
 	}
@@ -163,11 +193,11 @@ func (c *Client) fetchAPI(ctx context.Context, repo config.Repo, path string, v 
 }
 
 func fetchPages[T any](ctx context.Context, c *Client, repo config.Repo, path string, fields ...string) ([]T, error) {
-	args := []string{path, "--method", "GET", "--paginate", "--slurp", "-f", "per_page=100"}
+	args := []string{"--paginate", "--slurp", "-f", "per_page=100"}
 	for _, field := range fields {
 		args = append(args, "-f", field)
 	}
-	out, err := c.api(ctx, repo, args...)
+	out, err := c.apiGET(ctx, repo, path, args...)
 	if err != nil {
 		return nil, err
 	}

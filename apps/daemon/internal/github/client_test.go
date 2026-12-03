@@ -2,8 +2,10 @@ package github
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +64,70 @@ esac
 	}
 }
 
+func TestGetIssueDoesNotQueryDependencies(t *testing.T) {
+	// Only the base issue endpoint is served: any /dependencies/blocked_by
+	// request would fall through to the failing wildcard case.
+	fakeGH(t, `case "$4" in
+  repos/testorg/project/issues/113)
+    echo '{"number":113,"state":"open","created_at":"2026-12-01T00:00:01Z","title":"a"}';;
+  *) exit 31;;
+esac
+`)
+	issue, err := New(nil).GetIssue(context.Background(), config.Repo{Repo: "testorg/project"}, "#113")
+	if err != nil || issue.Number != 113 || issue.State != "open" || len(issue.Dependencies) != 0 {
+		t.Fatalf("unexpected issue: issue=%+v err=%v", issue, err)
+	}
+}
+
+func TestGetIssueWithDependenciesGetsNativeCrossRepoDependencies(t *testing.T) {
+	fakeGH(t, `case "$4" in
+  repos/testorg/project/issues/113)
+    echo '{"number":113,"state":"open","created_at":"2026-12-01T00:00:01Z","title":"a"}';;
+  repos/testorg/project/issues/113/dependencies/blocked_by)
+    echo '[[{"number":17,"state":"open","repository_url":"https://api.github.com/repos/Other/Service"}]]';;
+  *) exit 31;;
+esac
+`)
+	issue, err := New(nil).GetIssueWithDependencies(context.Background(), config.Repo{Repo: "testorg/project"}, "#113")
+	if err != nil || issue.Number != 113 || strings.Join(issue.Dependencies, ",") != "other/service#17" {
+		t.Fatalf("unexpected dependencies: issue=%+v err=%v", issue, err)
+	}
+	// Closed issues must not trigger a dependency query: the blocked_by
+	// endpoint stays unserved and would exit 31 if requested.
+	fakeGH(t, `case "$4" in
+  repos/testorg/project/issues/113)
+    echo '{"number":113,"state":"closed"}';;
+  *) exit 31;;
+esac
+`)
+	issue, err = New(nil).GetIssueWithDependencies(context.Background(), config.Repo{Repo: "testorg/project"}, "#113")
+	if err != nil || issue.State != "closed" || len(issue.Dependencies) != 0 {
+		t.Fatalf("unexpected closed issue: issue=%+v err=%v", issue, err)
+	}
+}
+
+func TestGetIssueWithDependenciesPreservesResolvedCrossRepoConfig(t *testing.T) {
+	// Both the base fetch and the dependency query must run under the
+	// resolver-provided repository config (its GH_CONFIG_DIR credentials
+	// routing), not the originally configured repo; the slug follows the
+	// referenced name.
+	fakeGH(t, `case "$4 $GH_CONFIG_DIR" in
+  "repos/other/service/issues/17 /cfg/other")
+    echo '{"number":17,"state":"open","created_at":"2026-12-01T00:00:01Z","title":"x"}';;
+  "repos/other/service/issues/17/dependencies/blocked_by /cfg/other")
+    echo '[[{"number":5,"state":"open","repository_url":"https://api.github.com/repos/Other/Service"}]]';;
+  *) exit 31;;
+esac
+`)
+	resolve := func(_ context.Context, _ string) (config.Repo, error) {
+		return config.Repo{Repo: "Other/Service", GHConfigDir: "/cfg/other"}, nil
+	}
+	issue, err := New(resolve).GetIssueWithDependencies(context.Background(), config.Repo{Repo: "testorg/project"}, "other/service#17")
+	if err != nil || issue.Repo != "other/service" || strings.Join(issue.Dependencies, ",") != "other/service#5" {
+		t.Fatalf("unexpected cross-repo issue: issue=%+v err=%v", issue, err)
+	}
+}
+
 func TestMergeUsesExactHeadAndRequiresMergedReceipt(t *testing.T) {
 	fakeGH(t, `case "$*" in
   *"repos/testorg/project/pulls/17/merge --method PUT -f sha=exact-head"*)
@@ -104,4 +170,294 @@ esac
 	if err := c.UpdatePRBody(t.Context(), repo, pr.Number, body); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// countingGH installs a fake gh that records every invocation in the file
+// given by $RETRY_COUNTER_FILE. body runs after the counter is bumped.
+func countingGH(t *testing.T, counter string, body string) {
+	t.Helper()
+	fakeGH(t, `n=0
+[ -f "$RETRY_COUNTER_FILE" ] && n=$(cat "$RETRY_COUNTER_FILE")
+n=$((n+1))
+echo "$n" > "$RETRY_COUNTER_FILE"
+`+body)
+	t.Setenv("RETRY_COUNTER_FILE", counter)
+}
+
+func callCount(t *testing.T, counter string) int {
+	t.Helper()
+	raw, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("read call counter: %v", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse call counter %q: %v", raw, err)
+	}
+	return n
+}
+
+func TestReadOnlyRetriesTransientHTTPThenRecovers(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com user" ]; then
+  if [ "$n" -eq 1 ]; then printf 'gh: server error (HTTP 502)\n' >&2; exit 1; fi
+  printf 'octocat\n'
+  exit 0
+fi
+exit 31
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	login, err := c.Actor(context.Background(), config.Repo{Repo: "testorg/project"})
+	if err != nil || login != "octocat" {
+		t.Fatalf("actor = %q, error = %v", login, err)
+	}
+	if calls := callCount(t, counter); calls != 2 {
+		t.Fatalf("transient HTTP 502 recovered after %d calls, want 2", calls)
+	}
+}
+
+func TestReadOnlyRetriesTransientNetworkThenRecovers(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$n" -eq 1 ]; then
+  printf 'gh: Get "https://api.github.com/repos/testorg/project/git/ref/heads/main": dial tcp 140.82.112.3:443: connection reset by peer\n' >&2
+  exit 1
+fi
+printf '{"ref":"refs/heads/main","object":{"sha":"abc123","type":"commit"}}\n'
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	sha, found, err := c.GetBranchSHA(context.Background(), config.Repo{Repo: "testorg/project"}, "main")
+	if err != nil || !found || sha != "abc123" {
+		t.Fatalf("sha = %q, found = %v, error = %v", sha, found, err)
+	}
+	if calls := callCount(t, counter); calls != 2 {
+		t.Fatalf("transient network fault recovered after %d calls, want 2", calls)
+	}
+}
+
+func TestPermanentHTTPStatusStopsRetryDespiteTransientKeyword(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$n" -eq 1 ]; then
+  printf 'gh: Bad credentials\ntoken ghs_SECRETVALUE0123456789\ncould not resolve host api.github.com\n%0250d\n(HTTP 401)\n' 0 >&2
+  exit 1
+fi
+printf 'octocat\n'
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	_, err := c.Actor(context.Background(), config.Repo{Repo: "testorg/project"})
+	if err == nil {
+		t.Fatal("permanent HTTP 401 must surface as an error")
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("permanent HTTP 401 replayed %d times, want exactly 1", calls)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "Bad credentials") || !strings.Contains(msg, "[REDACTED]") || !strings.HasSuffix(msg, "...") {
+		t.Fatalf("error lost sanitized stderr: %q", msg)
+	}
+	if strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("error leaked the credential: %q", msg)
+	}
+}
+
+func TestPermanentNotFoundStopsRetryAndStaysTyped(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$n" -eq 1 ]; then printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1; fi
+exit 31
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	sha, found, err := c.GetBranchSHA(context.Background(), config.Repo{Repo: "testorg/project"}, "main")
+	if err != nil || found || sha != "" {
+		t.Fatalf("sha = %q, found = %v, error = %v", sha, found, err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("permanent HTTP 404 replayed %d times, want exactly 1", calls)
+	}
+}
+
+func TestMergePRNeverRetriesTransientFailure(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `case "$*" in
+  *"pulls/17/merge --method PUT"*) printf 'gh: server error (HTTP 502)\n' >&2; exit 1;;
+  *) exit 31;;
+esac
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	err := c.MergePR(context.Background(), config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	if err == nil {
+		t.Fatal("transient merge failure must surface as an error")
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("merge PUT replayed %d times, want exactly 1", calls)
+	}
+	if !strings.Contains(err.Error(), "HTTP 502") {
+		t.Fatalf("merge error lost HTTP 502 detail: %q", err)
+	}
+}
+
+func TestReadOnlyRetriesExhaustAfterThreeAttempts(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: server error (HTTP 503)\n' >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	if _, err := c.Actor(context.Background(), config.Repo{Repo: "testorg/project"}); err == nil {
+		t.Fatal("exhausted retries must surface as an error")
+	}
+	if calls := callCount(t, counter); calls != 3 {
+		t.Fatalf("retry budget allowed %d calls, want exactly 3", calls)
+	}
+}
+
+func TestReadOnlyRetryStopsWhenContextCancelledDuringWait(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: server error (HTTP 502)\n' >&2
+echo done > "$RETRY_DONE_FILE"
+exit 1
+`)
+	t.Setenv("RETRY_DONE_FILE", counter+".done")
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{5 * time.Second, 5 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelled := make(chan time.Time, 1)
+	// Cancel only once the first attempt has fully failed (marker on disk),
+	// so the abort lands inside the backoff wait regardless of spawn latency.
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if _, err := os.Stat(counter + ".done"); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		cancelled <- time.Now()
+	}()
+	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	select {
+	case at := <-cancelled:
+		if elapsed := time.Since(at); elapsed > time.Second {
+			t.Fatalf("cancellation during retry wait took %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel goroutine never fired")
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("cancelled wait produced %d calls, want 1", calls)
+	}
+}
+
+func TestTransientCLIErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		want         bool
+	}{
+		{"http 500", "gh: server error (HTTP 500)", true},
+		{"http 502", "gh: server error (HTTP 502)", true},
+		{"http 503", "gh: server error (HTTP 503)", true},
+		{"http 504", "gh: server error (HTTP 504)", true},
+		{"http 5020 is not an outage", "gh: server error (HTTP 5020)", false},
+		{"connection reset", "dial tcp 140.82.112.3:443: connection reset by peer", true},
+		{"eof", "rpc error: code = Internal desc = EOF", true},
+		{"io timeout", `Get "https://api.github.com/": i/o timeout`, true},
+		{"tls handshake timeout", "dial tcp: TLS handshake timeout", true},
+		{"temporary failure", "dial tcp: lookup api.github.com: Temporary failure in name resolution", true},
+		{"could not resolve host", "curl: (6) Could not resolve host: api.github.com", true},
+		{"folded whitespace still classifies", "gh: server error\t(HTTP\n503)", true},
+		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
+		{"http 400", "gh: Unprocessable Entity (HTTP 400)", false},
+		{"http 403", "gh: Forbidden (HTTP 403)", false},
+		{"http 404", "gh: Not Found (HTTP 404)", false},
+		{"http 422", "gh: Unprocessable Entity (HTTP 422)", false},
+		{"plain exit", "repository is not writable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientCLIError(tc.stderr); got != tc.want {
+				t.Fatalf("isTransientCLIError(%q) = %v, want %v", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
+	t.Run("collapses multiline whitespace", func(t *testing.T) {
+		got := sanitizeCLIError("gh: request failed\n  line two\ttabbed\n\nline three")
+		if strings.ContainsAny(got, "\n\t\r") {
+			t.Fatalf("summary kept raw line breaks: %q", got)
+		}
+		if want := "gh: request failed line two tabbed line three"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts gh token families", func(t *testing.T) {
+		in := "creds ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 gho_QQQQ123456 ghu_WWWW123456 ghs_EEEE123456 ghr_RRRR123456 github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890_ end"
+		got := sanitizeCLIError(in)
+		for _, secret := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"} {
+			if strings.Contains(got, secret) {
+				t.Fatalf("summary leaked %q credential: %q", secret, got)
+			}
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("summary lost redaction marker: %q", got)
+		}
+	})
+	t.Run("redacts bearer and token headers", func(t *testing.T) {
+		got := sanitizeCLIError("Authorization: Bearer abc123def456ghi789 and token 0123456789abcdefxyz")
+		if strings.Contains(got, "abc123def456") || strings.Contains(got, "0123456789abcdef") {
+			t.Fatalf("summary leaked header credentials: %q", got)
+		}
+		if want := "Authorization: Bearer [REDACTED] and token [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts short bearer and token headers", func(t *testing.T) {
+		got := sanitizeCLIError("Authorization: Bearer ab1 token xY")
+		if strings.Contains(got, "ab1") || strings.Contains(got, "xY") {
+			t.Fatalf("summary leaked short header credentials: %q", got)
+		}
+		if want := "Authorization: Bearer [REDACTED] token [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts underscore-suffixed gh tokens", func(t *testing.T) {
+		got := sanitizeCLIError("creds ghs_SECRET_VALUE_0123 ghp_A_B_C github_pat_ABC_123")
+		for _, secret := range []string{"ghs_SECRET_VALUE_0123", "ghp_A_B_C", "github_pat_ABC_123", "SECRET_VALUE", "A_B_C", "ABC_123"} {
+			if strings.Contains(got, secret) {
+				t.Fatalf("summary partially leaked %q credential: %q", secret, got)
+			}
+		}
+	})
+	t.Run("truncates long unicode by runes", func(t *testing.T) {
+		in := strings.Repeat("中文🎯", 500)
+		got := sanitizeCLIError(in)
+		runes := []rune(got)
+		if len(runes) != stderrSummaryLimit+3 {
+			t.Fatalf("truncated summary has %d runes, want %d", len(runes), stderrSummaryLimit+3)
+		}
+		if want := strings.Repeat("中文🎯", stderrSummaryLimit/3) + "..."; got != want {
+			t.Fatalf("truncated summary content mismatch: %d runes", len(runes))
+		}
+	})
+	t.Run("keeps empty stderr silent", func(t *testing.T) {
+		if got := sanitizeCLIError("   \n\t  "); got != "" {
+			t.Fatalf("summary = %q, want empty", got)
+		}
+		e := &commandError{code: 4}
+		if got := e.Error(); got != "GitHub CLI exited with status 4" {
+			t.Fatalf("legacy formatting = %q", got)
+		}
+	})
 }

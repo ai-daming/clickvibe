@@ -104,6 +104,20 @@ func (e *Engine) update(ctx context.Context, task *store.Task, fn func(*store.Ta
 	return err
 }
 
+// stageLabel maps internal task states to readable stage names for the
+// human-facing reconcile prompt; unknown states fall back verbatim.
+func stageLabel(state string) string {
+	switch state {
+	case store.Running:
+		return "开发执行"
+	case store.Reviewing:
+		return "代码审查"
+	case store.Merging:
+		return "合并交付"
+	}
+	return state
+}
+
 func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -116,7 +130,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
-	prompt := fmt.Sprintf("%s 阶段暂停，需要核对。%v", task.State, cause)
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State

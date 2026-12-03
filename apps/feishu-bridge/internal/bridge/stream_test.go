@@ -30,6 +30,44 @@ func TestReconcileAlertMentionsOnlyTheRequester(t *testing.T) {
 	}
 }
 
+func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pendingEffect string
+		wantUnmerged  bool
+	}{
+		{"no pending effect", "", false},
+		{"merge pending effect", "merge:abc123", true},
+		{"non-merge pending effect", "push:def456", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newTestService(t, testRoute("compact"))
+			daemon := newMockDaemon()
+			t.Cleanup(daemon.close)
+			const attentionID int64 = 10
+			eventTask := testTask(stateReconcile)
+			liveTask := eventTask
+			liveTask.PendingEffect = tc.pendingEffect
+			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
+			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, daemon.client()); err != nil {
+				t.Fatalf("notifyAttentionState: %v", err)
+			}
+			item, ok := notificationItem(t, st, fmt.Sprintf("notify:%s:%s:%d", testIssue, kindReconcile, attentionID))
+			if !ok {
+				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
+			}
+			payload := decodePayload(t, item)
+			if !strings.Contains(payload.Text, "/resume") || !strings.Contains(payload.Text, "/cancel") {
+				t.Fatalf("reconcile prompt lost /resume or /cancel: %q", payload.Text)
+			}
+			if got := strings.Contains(payload.Text, "/resolve-unmerged"); got != tc.wantUnmerged {
+				t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, tc.wantUnmerged, payload.Text)
+			}
+		})
+	}
+}
+
 // startRunNode launches RunNode in the background and stops it on cleanup.
 // Owners are keyed lower-case repo -> client, so both test repositories are
 // mapped to the mock daemon's client.
