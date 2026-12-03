@@ -1,0 +1,415 @@
+package bridge
+
+// Behavioral rendering tests for the ready_to_merge notification (issue
+// #226): task.ReviewReport carries the raw review JSON, but the approval
+// message must show a readable, bounded summary — decisionBrief first
+// (including complete Markdown JSON fenced verdicts as accepted by
+// apps/daemon/internal/review.Parse), summary as fallback, trimmed original
+// text for legacy/malformed input and for partial or malformed fenced
+// reports, a nonempty placeholder when there is no content — while the
+// complete approval/rework prompt (including /approve) and the merge link
+// always survive inside maxFeishuText. Delivery itself is covered by the
+// stream tests; these exercise attentionOutbox directly.
+
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+const (
+	prLink    = "https://github.com/1b-coach/mr-1b/pull/12"
+	issueLink = "https://github.com/1b-coach/mr-1b/issues/7"
+
+	// approveVerdictPrefix and approveVerdictSuffix frame each key-semantics
+	// case with the Reviewer repro's acceptance-valid APPROVE metadata; only
+	// the brief/summary middle varies.
+	approveVerdictPrefix = `{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",`
+	approveVerdictSuffix = `,"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`
+)
+
+// renderReadyToMerge renders one ready_to_merge payload for a review report.
+func renderReadyToMerge(t *testing.T, report, link string) store.OutboundPayload {
+	t.Helper()
+	detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
+	detail.ReviewReport = report
+	detail.PRURL = link
+	item := (&Service{}).attentionOutbox(&store.Binding{IssueKey: testIssue},
+		detail, daemonclient.Attention{ID: 12, Kind: kindReadyToMerge})
+	return decodePayload(t, item)
+}
+
+// TestReadyToMergeOutboxRendering covers the summary selection, fallback and
+// bounding matrix. The fixed header and prompt are calibrated from a legacy
+// plain-text probe (which passes through verbatim), so the assertions pin the
+// prompt block and summary section without hardcoding their wording.
+func TestReadyToMergeOutboxRendering(t *testing.T) {
+	probe := "判据探针段落：改动可直接阅读。"
+	control := renderReadyToMerge(t, probe, prLink)
+	i := strings.Index(control.Text, probe)
+	if i < 0 {
+		t.Fatalf("legacy plain text must pass through verbatim: %q", control.Text)
+	}
+	header, tail := control.Text[:i], control.Text[i+len(probe):]
+	prompt, ok := strings.CutSuffix(tail, "\n"+prLink)
+	if !ok || strings.TrimSpace(header) == "" {
+		t.Fatalf("control must be header + summary + prompt + link suffix: %q", control.Text)
+	}
+
+	bareVerdict := func(middle string) string { return approveVerdictPrefix + middle + approveVerdictSuffix }
+	fencedVerdict := func(middle string) string { return "```json\n" + bareVerdict(middle) + "\n```" }
+
+	for _, tc := range []struct {
+		name        string
+		report      string
+		noPR        bool     // render without a PR: the issue link becomes the suffix
+		wantText    string   // must appear inside the summary section
+		original    bool     // summary section is the trimmed report itself
+		placeholder bool     // summary section nonblank, wording unasserted
+		ellipsis    bool     // truncated with an ellipsis
+		hidden      []string // markers that must never leak into the summary
+	}{
+		{
+			name: "brief preferred over summary",
+			report: `{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",` +
+				`"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`,
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", `\n`, "decisionBrief", "breakerState", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			// F1 regression guard: ReviewReport stores the complete Markdown
+			// JSON fenced verdict accepted by review.Parse (exact "```json\n"
+			// opener and "\n```" close, optional surrounding whitespace). The
+			// fence must be stripped before JSON decoding so the brief renders
+			// with real newlines and no envelope, metadata keys, or technical
+			// appendix leak into the summary.
+			name: "complete fenced verdict selects brief",
+			report: "```json\n" +
+				`{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",` +
+				`"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}` +
+				"\n```",
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", "```", "json", `\n`, "decisionBrief", "breakerState", "baseline", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced verdict tolerates surrounding whitespace",
+			report: " \n\t```json\n" +
+				`{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",` +
+				`"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}` +
+				"\n```\n ",
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", "```", "json", `\n`, "decisionBrief", "breakerState", "baseline", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced verdict blank brief falls back to summary",
+			report: "```json\n" +
+				`{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",` +
+				`"summary":"发布包体积缩小近半：移除了冗余资源并合并重复请求。","decisionBrief":"   "}` +
+				"\n```",
+			wantText: "发布包体积缩小近半：移除了冗余资源并合并重复请求。",
+			hidden:   []string{"{", "}", "```", "json", "decisionBrief", `"summary"`},
+		},
+		{
+			// Unclosed code block: review.Parse rejects it, so the trimmed
+			// original (fence included) must be preserved verbatim.
+			name:     "unclosed fenced verdict keeps original text",
+			report:   "```json\n" + `{"decision":"APPROVE","summary":"围栏未闭合且 JSON 中段截断`,
+			original: true,
+		},
+		{
+			// Closed fence around malformed JSON: same trimmed-original
+			// preservation, with surrounding whitespace stripped.
+			name:     "malformed fenced verdict keeps original text",
+			report:   " \n```json\n" + `{"decision" "APPROVE", summary 修复说明}` + "\n```\n\t",
+			original: true,
+		},
+		{
+			name: "bare brief after summary keeps brief priority",
+			report: bareVerdict(`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。"`),
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", `\n`, "decisionBrief", `"summary"`, "breakerState", "完整技术证据附录"},
+		},
+		{
+			name: "fenced brief after summary keeps brief priority",
+			report: fencedVerdict(`"summary":"完整技术证据附录：基线对比、覆盖率与基准数据，仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。"`),
+			wantText: "批准合并：补丁恢复外部测试服务。\n单测与集成验证全部通过。",
+			hidden:   []string{"{", "}", "```", "json", `\n`, "decisionBrief", `"summary"`, "breakerState", "完整技术证据附录"},
+		},
+		{
+			name: "bare folded brief alias after exact key wins",
+			report: bareVerdict(`"decisionBrief":"首个简报。","DecisionBrief":"末次简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次简报胜出。",
+			hidden:   []string{"{", "}", "首个简报", "DecisionBrief", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced folded brief alias after exact key wins",
+			report: fencedVerdict(`"decisionBrief":"首个简报。","DecisionBrief":"末次简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次简报胜出。",
+			hidden:   []string{"{", "}", "```", "json", "首个简报", "DecisionBrief", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "bare exact brief after folded alias wins",
+			report: bareVerdict(`"DecisionBrief":"别名简报。","decisionBrief":"末次精确简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次精确简报胜出。",
+			hidden:   []string{"{", "}", "别名简报", "DecisionBrief", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name:     "bare folded summary key backs blank brief",
+			report:   bareVerdict(`"decisionBrief":"   ","Summary":"折叠摘要键兜底成功。"`),
+			wantText: "折叠摘要键兜底成功。",
+			hidden:   []string{"{", "}", "decisionBrief", `"Summary"`, "breakerState"},
+		},
+		{
+			name:     "fenced folded summary key backs blank brief",
+			report:   fencedVerdict(`"decisionBrief":"   ","Summary":"折叠摘要键兜底成功。"`),
+			wantText: "折叠摘要键兜底成功。",
+			hidden:   []string{"{", "}", "```", "json", "decisionBrief", `"Summary"`, "breakerState"},
+		},
+		{
+			name:     "bare unicode folded summary key backs blank brief",
+			report:   bareVerdict(`"decisionBrief":" ","ſummary":"长s折叠摘要兜底成功。"`),
+			wantText: "长s折叠摘要兜底成功。",
+			hidden:   []string{"{", "}", "ſummary", "decisionBrief", "breakerState"},
+		},
+		{
+			name:     "bare folded summary alias after exact key wins",
+			report:   bareVerdict(`"decisionBrief":" ","summary":"首次摘要。","Summary":"末次折叠摘要胜出。"`),
+			wantText: "末次折叠摘要胜出。",
+			hidden:   []string{"{", "}", "首次摘要", "Summary", "decisionBrief"},
+		},
+		{
+			name:     "bare exact summary after folded alias wins",
+			report:   bareVerdict(`"decisionBrief":" ","Summary":"折叠摘要在前。","summary":"末次精确摘要胜出。"`),
+			wantText: "末次精确摘要胜出。",
+			hidden:   []string{"{", "}", "折叠摘要在前", "Summary", "decisionBrief"},
+		},
+		{
+			name: "bare duplicate brief keys keep last value",
+			report: bareVerdict(`"decisionBrief":"首个简报。","decisionBrief":"末次简报胜出。",` +
+				`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。"`),
+			wantText: "末次简报胜出。",
+			hidden:   []string{"{", "}", "首个简报", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name:     "bare duplicate summary keys keep last value",
+			report:   bareVerdict(`"decisionBrief":" ","summary":"首次摘要。","summary":"末次摘要胜出。"`),
+			wantText: "末次摘要胜出。",
+			hidden:   []string{"{", "}", "decisionBrief", "首次摘要"},
+		},
+		{
+			name:     "bare blank duplicate brief falls back to summary",
+			report:   bareVerdict(`"decisionBrief":"首个简报。","decisionBrief":" ","summary":"发布包体积缩小近半：移除了冗余资源并合并重复请求。"`),
+			wantText: "发布包体积缩小近半：移除了冗余资源并合并重复请求。",
+			hidden:   []string{"{", "}", "首个简报", "decisionBrief"},
+		},
+		{
+			name: "bare null duplicate keeps prior brief",
+			report: bareVerdict(`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"空值前的简报保留。","decisionBrief":null`),
+			wantText: "空值前的简报保留。",
+			hidden:   []string{"{", "}", "null", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name: "fenced null duplicate keeps prior brief",
+			report: fencedVerdict(`"summary":"完整技术证据附录：仅供 Daemon 后续轮次解析，不应出现在飞书消息中。",` +
+				`"decisionBrief":"空值前的简报保留。","decisionBrief":null`),
+			wantText: "空值前的简报保留。",
+			hidden:   []string{"{", "}", "```", "json", "null", `"summary"`, "完整技术证据附录"},
+		},
+		{
+			name:     "bare null duplicate keeps prior summary",
+			report:   bareVerdict(`"decisionBrief":" ","summary":"空值前的摘要保留。","summary":null`),
+			wantText: "空值前的摘要保留。",
+			hidden:   []string{"{", "}", "null", "decisionBrief"},
+		},
+		{
+			name:     "blank brief falls back to summary",
+			report:   `{"decision":"APPROVE","summary":"发布包体积缩小近半：移除了冗余资源并合并重复请求。","decisionBrief":"   "}`,
+			wantText: "发布包体积缩小近半：移除了冗余资源并合并重复请求。",
+			hidden:   []string{"{", "}", "decisionBrief"},
+		},
+		{
+			name:     "missing brief falls back to summary",
+			report:   `{"decision":"APPROVE","baseline":"abc","summary":"发布包体积缩小近半：移除了冗余资源并合并重复请求。"}`,
+			wantText: "发布包体积缩小近半：移除了冗余资源并合并重复请求。",
+			hidden:   []string{"{", "}", "decisionBrief", "baseline"},
+		},
+		{
+			name:     "numeric brief sibling falls back to summary",
+			report:   `{"decision":"APPROVE","decisionBrief":42,"summary":"类型回退验证：修复了空指针崩溃并补齐回归测试。"}`,
+			wantText: "类型回退验证：修复了空指针崩溃并补齐回归测试。",
+			hidden:   []string{"{", "}", "decisionBrief"},
+		},
+		{
+			name:     "object brief sibling falls back to summary",
+			report:   `{"decision":"APPROVE","decisionBrief":{"text":"对象不应整体吐出"},"summary":"类型回退验证：修复了空指针崩溃并补齐回归测试。"}`,
+			wantText: "类型回退验证：修复了空指针崩溃并补齐回归测试。",
+			hidden:   []string{"{", "}", "decisionBrief"},
+		},
+		{
+			name:     "huge summary in json stays hidden",
+			report:   `{"decision":"APPROVE","summary":"` + strings.Repeat("超长技术证据附录勿外显", 600) + `","decisionBrief":"批准合并：补丁恢复外部测试服务。"}`,
+			wantText: "批准合并",
+			hidden:   []string{"超长技术证据附录勿外显"},
+		},
+		{
+			name:     "legacy plain text stays readable",
+			report:   "手动修复了登录超时：连接池上限提高并更新了驱动版本。",
+			original: true,
+		},
+		{
+			name:     "truncated json keeps original text",
+			report:   `{"decision":"APPROVE","summary":"解析在字符串中段被截断的摘要`,
+			original: true,
+		},
+		{
+			name:     "malformed json keeps original text",
+			report:   `{"decision" "APPROVE", summary 修复说明}`,
+			original: true,
+		},
+		{
+			name:     "json null keeps original text",
+			report:   `null`,
+			original: true,
+		},
+		{
+			name:     "json array keeps original text",
+			report:   `["不应", "渲染", "数组"]`,
+			original: true,
+		},
+		{
+			name:     "json string keeps original text",
+			report:   `"看着像字符串的审查报告"`,
+			original: true,
+		},
+		{
+			name:     "json number keeps original text",
+			report:   `404`,
+			original: true,
+		},
+		{
+			name:     "standalone unexpected object keeps original text",
+			report:   `{"other":"legacy"}`,
+			original: true,
+		},
+		{
+			name:        "empty object renders placeholder",
+			report:      `{}`,
+			placeholder: true,
+		},
+		{
+			name:        "fenced padded empty object renders placeholder",
+			report:      "```json\n  {}  \n```",
+			placeholder: true,
+			hidden:      []string{"{", "}", "```", "json"},
+		},
+		{
+			name:        "metadata-bearing object with blank fields renders placeholder",
+			report:      `{"decision":"APPROVE","baseline":"abc","decisionBrief":" ","summary":""}`,
+			placeholder: true,
+			hidden:      []string{"{", "}", "decision", "baseline", "decisionBrief", `"summary"`},
+		},
+		{
+			name:        "all-blank review fields render placeholder",
+			report:      `{"decisionBrief":" ","summary":"\n\t"}`,
+			placeholder: true,
+		},
+		{
+			name:        "blank report renders placeholder",
+			report:      "",
+			placeholder: true,
+		},
+		{
+			name:        "whitespace report renders placeholder",
+			report:      " \n\t ",
+			placeholder: true,
+		},
+		{
+			name:     "long legacy text truncates but keeps prompt and link",
+			report:   strings.Repeat("首页加载优化落地：懒渲染、图片压缩与请求合并均已验证通过🖱️。", 200),
+			wantText: string([]rune(strings.Repeat("首页加载优化落地：懒渲染、图片压缩与请求合并均已验证通过🖱️。", 200))[:12]),
+			ellipsis: true,
+		},
+		{
+			name:     "long brief truncates but keeps prompt and link",
+			report:   `{"decision":"APPROVE","summary":"普通长度的证据摘要。","decisionBrief":"` + strings.Repeat("改动详尽描述滚动滚动", 800) + `"}`,
+			wantText: "改动详尽描述滚动滚动改动详尽",
+			ellipsis: true,
+			hidden:   []string{"普通长度的证据摘要"},
+		},
+		{
+			name:     "without PR the issue link is used",
+			report:   `{"decision":"APPROVE","decisionBrief":"批准合并：回滚开关已就绪。","summary":"冗长证据不应出现。"}`,
+			noPR:     true,
+			wantText: "批准合并：回滚开关已就绪。",
+			hidden:   []string{"{", "}", "冗长证据不应出现"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prURL, wantLink := prLink, prLink
+			if tc.noPR {
+				prURL, wantLink = "", issueLink
+			}
+			payload := renderReadyToMerge(t, tc.report, prURL)
+			text := payload.Text
+			if n := utf8.RuneCountInString(text); n > maxFeishuText {
+				t.Fatalf("message exceeds maxFeishuText: %d > %d runes", n, maxFeishuText)
+			}
+			if !strings.HasSuffix(text, wantLink) {
+				t.Fatalf("link must be the preserved suffix: %q", text)
+			}
+			summary, ok := strings.CutPrefix(text, header)
+			if !ok {
+				t.Fatalf("summary header prefix missing: %q", text)
+			}
+			summary, ok = strings.CutSuffix(summary, prompt+"\n"+wantLink)
+			if !ok {
+				t.Fatalf("summary prompt+link suffix missing: %q", text)
+			}
+			switch {
+			case tc.original:
+				if summary != strings.TrimSpace(tc.report) {
+					t.Fatalf("summary must be the trimmed original: got %q, want %q", summary, strings.TrimSpace(tc.report))
+				}
+			case tc.placeholder:
+				if strings.TrimSpace(summary) == "" {
+					t.Fatalf("summary section must be a nonempty placeholder: %q", text)
+				}
+			}
+			if tc.wantText != "" && !strings.Contains(summary, tc.wantText) {
+				t.Fatalf("summary section must contain %q: %q", tc.wantText, summary)
+			}
+			if tc.ellipsis && !strings.Contains(text, "…") {
+				t.Fatalf("truncated summary must carry an ellipsis: %q", text)
+			}
+			for _, marker := range tc.hidden {
+				if strings.Contains(summary, marker) {
+					t.Fatalf("summary leaks marker %q: %q", marker, summary)
+				}
+			}
+			if !strings.Contains(text, prompt) {
+				t.Fatalf("complete approval/rework prompt must survive: %q", text)
+			}
+			if !strings.Contains(text, "/approve") {
+				t.Fatalf("approval prompt must name /approve: %q", text)
+			}
+			if !strings.Contains(text, "返工") && !strings.Contains(text, "修改意见") {
+				t.Fatalf("approval prompt must carry the rework affordance: %q", text)
+			}
+		})
+	}
+}
