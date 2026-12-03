@@ -603,29 +603,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 	}
 }
 
-// Runner transition inventory for the reconciliation bookkeeping pair
-// (ReconcileReason, ReconcileAction). Every state transition either clears
-// both fields locally or deliberately leaves them to the owning phase:
-//
-//   - lead push journaling: clears both together with the push:<sha> intent;
-//     the same-HEAD bypass skips journaling and hands off to afterPush.
-//   - lead early cancellation (closed issue or PR): terminal, clears both
-//     atomically with the cancelled state (covered below).
-//   - leadNeedsInput pause: clears the action; the attention row owns the
-//     prompt, so the reason is left to the next reconcile transition.
-//   - confirmPR (push, create_pr and update_pr_body recovery plus the bypass
-//     hand-off): clears both with the reviewing transition.
-//   - merge, live pre-existing approval without a frozen baseline: clears
-//     both with the fresh-review transition.
-//   - confirmMerge: terminal, clears both with the merged state (covered
-//     below).
-//   - handleBaseDrift (running or needs_input at the cap): clears both.
-//   - fail, CI-checks pause: clears both. fail, generic reconcile pause:
-//     overwrites the reason with the current prompt and clears the action
-//     (covered in execute_test.go).
-//   - review-cycle pauses and rework transitions: leave the pair untouched
-//     by design; their prompts live in attention rows.
-func TestTerminalTransitionsClearSeededReconcileBookkeeping(t *testing.T) {
+func TestConfirmMergeClearsSeededReconcileBookkeeping(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)

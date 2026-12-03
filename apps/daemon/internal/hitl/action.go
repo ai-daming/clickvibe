@@ -110,11 +110,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
-		// Leaving reconcile retires the stale pause reason in the same
-		// transaction that saves the new state; the resolved attention keeps
-		// the original prompt for audit. ReconcileAction survives until
-		// delivery consumes the pending effect so merge reconciliation and the
-		// recovery stage stay intact.
+		// Delivery still needs ReconcileAction to resolve any pending effect.
 		task.ReconcileReason = ""
 		// Human reconciliation of an indeterminate result is human intervention
 		// (§6.3); the task replays its stage with the drift streak cleared.
@@ -142,9 +138,6 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, store.ErrConflict
 		}
 		task.State = store.Cancelled
-		// Cancellation is terminal: reconciliation bookkeeping must not leak
-		// into the API surface of a finished task. The durable PendingEffect
-		// evidence and every guard above stay untouched.
 		task.ReconcileReason, task.ReconcileAction = "", ""
 	default:
 		return store.Task{}, fmt.Errorf("%w: unsupported action", ErrInvalid)

@@ -83,12 +83,6 @@ func TestFailPromptStoresReadableStage(t *testing.T) {
 	}
 }
 
-// The generic failure path must always save the current pause reason (not a
-// stale one from a previous reconcile pause) and a production HITL resume
-// must requeue the task with its recovery stage. Attention settlement right
-// after the resume is asserted by the HITL worker's own tests; this one only
-// verifies what the next dispatch needs, plus that prior attention history
-// survives alongside the newly opened pause.
 func TestFailResumeSecondFailKeepsCurrentReasonAndHistory(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
@@ -140,7 +134,6 @@ func TestFailResumeSecondFailKeepsCurrentReasonAndHistory(t *testing.T) {
 		t.Fatalf("first failure did not store the current pause reason: task=%+v attention=%+v", paused, attention)
 	}
 
-	// Production HITL resume; task fields only, per the worker boundary above.
 	var resumed store.Task
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		var err error
@@ -149,7 +142,8 @@ func TestFailResumeSecondFailKeepsCurrentReasonAndHistory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if resumed.State != store.Queued || resumed.ResumeState != store.Running || resumed.ReconcileAction != "resume" {
+	if resumed.State != store.Queued || resumed.ResumeState != store.Running ||
+		resumed.ReconcileReason != "" || resumed.ReconcileAction != "resume" {
 		t.Fatalf("resume did not requeue with the recovery stage: %+v", resumed)
 	}
 	claimed, found, err := db.Claim(ctx, 1, []string{repoName})

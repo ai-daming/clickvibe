@@ -36,9 +36,6 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 		return fmt.Errorf("read issue: %w", err)
 	}
 	if issue.IsPullRequest || issue.State != "open" {
-		// Terminal cleanup shares this one transition: a cancelled task keeps
-		// neither the pause reason nor the reconcile action from any earlier
-		// reconciliation pause.
 		return e.update(ctx, task, func(t *store.Task) {
 			t.State = store.Cancelled
 			t.ReconcileReason, t.ReconcileAction = "", ""
