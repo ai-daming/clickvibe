@@ -29,10 +29,17 @@ type fakePRHost struct {
 	loseEdit   bool
 	loseMerge  bool
 	failChecks bool
+	issueState string
+	issueIsPR  bool
 }
 
 func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
-	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: "open"}, nil
+	state := h.issueState
+	if state == "" {
+		state = "open"
+	}
+	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: state,
+		IsPullRequest: h.issueIsPR}, nil
 }
 
 func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
@@ -591,6 +598,160 @@ func TestDeliveryLocalGit(t *testing.T) {
 			}
 			if contents := git(origin, "show", "refs/heads/"+final.Branch+":readme.txt"); contents != wantText {
 				t.Fatalf("reviewed branch does not contain the Lead's integrated repair: %q", contents)
+			}
+		})
+	}
+}
+
+// Runner transition inventory for the reconciliation bookkeeping pair
+// (ReconcileReason, ReconcileAction). Every state transition either clears
+// both fields locally or deliberately leaves them to the owning phase:
+//
+//   - lead push journaling: clears both together with the push:<sha> intent;
+//     the same-HEAD bypass skips journaling and hands off to afterPush.
+//   - lead early cancellation (closed issue or PR): terminal, clears both
+//     atomically with the cancelled state (covered below).
+//   - leadNeedsInput pause: clears the action; the attention row owns the
+//     prompt, so the reason is left to the next reconcile transition.
+//   - confirmPR (push, create_pr and update_pr_body recovery plus the bypass
+//     hand-off): clears both with the reviewing transition.
+//   - merge, live pre-existing approval without a frozen baseline: clears
+//     both with the fresh-review transition.
+//   - confirmMerge: terminal, clears both with the merged state (covered
+//     below).
+//   - handleBaseDrift (running or needs_input at the cap): clears both.
+//   - fail, CI-checks pause: clears both. fail, generic reconcile pause:
+//     overwrites the reason with the current prompt and clears the action
+//     (covered in execute_test.go).
+//   - review-cycle pauses and rework transitions: leave the pair untouched
+//     by design; their prompts live in attention rows.
+func TestTerminalTransitionsClearSeededReconcileBookkeeping(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	const repoName = "testorg/project"
+	const head = "cafebabecafebabecafebabecafebabecafebabe"
+	legacyReason := "合并交付阶段暂停，需要核对：legacy merge pause"
+	if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{IssueKey: repoName + "#9",
+		Repo: repoName, IssueNumber: 9, Title: "legacy bookkeeping", State: store.Merging,
+		CreatedAt: now}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	seeded, _, err := db.Tasks(ctx, store.Filter{Repo: repoName, State: store.Merging})
+	if err != nil || len(seeded) != 1 {
+		t.Fatalf("seeded merging task: %v (%d)", err, len(seeded))
+	}
+	if _, err := db.UpdateTask(ctx, seeded[0].ID, store.Merging, func(t *store.Task) error {
+		t.Branch = "cv/issue-9"
+		t.PRNumber, t.ReviewedSHA = 17, head
+		t.BaseDriftRounds = 2
+		t.PendingEffect = "merge:" + head
+		t.ReconcileReason, t.ReconcileAction = legacyReason, "resume"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := db.Task(ctx, seeded[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := merge.PullRequest{Number: 17, State: "merged", HeadSHA: head, HeadBranch: task.Branch,
+		URL: "https://example.test/pull/17"}
+	engine := &Engine{Store: db}
+
+	// The merge/attention guard must reject a snapshot that does not confirm
+	// the merged reviewed head and leave the seeded bookkeeping untouched.
+	unmerged := pr
+	unmerged.State = "open"
+	if err := engine.confirmMerge(ctx, &task, unmerged); err == nil {
+		t.Fatal("confirmMerge accepted an unmerged PR snapshot")
+	}
+	guarded, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guarded.State != store.Merging || guarded.PendingEffect != "merge:"+head ||
+		guarded.ReconcileReason != legacyReason || guarded.ReconcileAction != "resume" {
+		t.Fatalf("guard mutated the seeded task: %+v", guarded)
+	}
+
+	if err := engine.confirmMerge(ctx, &task, pr); err != nil {
+		t.Fatalf("confirmMerge: %v", err)
+	}
+	// ReconcileAction is not JSON-serialized, so this is a SQLite read-back
+	// of the persisted row, not a check of the in-memory copy.
+	stored, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Merged || stored.PRURL != pr.URL || stored.PendingEffect != "" ||
+		stored.ReconcileReason != "" || stored.ReconcileAction != "" || stored.BaseDriftRounds != 0 {
+		t.Fatalf("merged task retained stale bookkeeping: %+v", stored)
+	}
+}
+
+func TestLeadCancelClearsSeededReconcileBookkeeping(t *testing.T) {
+	for name, tc := range map[string]struct {
+		issueState string
+		issueIsPR  bool
+	}{
+		"closed-issue": {issueState: "closed"},
+		"converted-pr": {issueState: "open", issueIsPR: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			now := time.Now().UTC()
+			const repoName = "testorg/project"
+			if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{IssueKey: repoName + "#3",
+				Repo: repoName, IssueNumber: 3, Title: "closed upstream", State: store.Running,
+				CreatedAt: now}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			seeded, _, err := db.Tasks(ctx, store.Filter{Repo: repoName, State: store.Running})
+			if err != nil || len(seeded) != 1 {
+				t.Fatalf("seeded running task: %v (%d)", err, len(seeded))
+			}
+			legacyReason := "开发执行阶段暂停，需要核对：legacy stale pause"
+			if _, err := db.UpdateTask(ctx, seeded[0].ID, store.Running, func(t *store.Task) error {
+				t.ReconcileReason, t.ReconcileAction = legacyReason, "resolve_unmerged"
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			task, err := db.Task(ctx, seeded[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := &fakePRHost{issueState: tc.issueState, issueIsPR: tc.issueIsPR}
+			engine := &Engine{Store: db, GitHub: remote}
+			if err := engine.lead(ctx, &task, config.Repo{Repo: repoName, BaseBranch: "main"}); err != nil {
+				t.Fatalf("lead: %v", err)
+			}
+			// ReconcileAction is not JSON-serialized, so this is a SQLite
+			// read-back of the persisted row, not a check of the in-memory copy.
+			stored, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.State != store.Cancelled || stored.ReconcileReason != "" || stored.ReconcileAction != "" {
+				t.Fatalf("cancelled task retained stale bookkeeping: %+v", stored)
 			}
 		})
 	}

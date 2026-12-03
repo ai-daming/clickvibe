@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -79,6 +80,126 @@ func TestFailPromptStoresReadableStage(t *testing.T) {
 				t.Fatalf("reconcile attention = %+v, want prompt %q", attention, want)
 			}
 		})
+	}
+}
+
+// The generic failure path must always save the current pause reason (not a
+// stale one from a previous reconcile pause) and a production HITL resume
+// must requeue the task with its recovery stage. Attention settlement right
+// after the resume is asserted by the HITL worker's own tests; this one only
+// verifies what the next dispatch needs, plus that prior attention history
+// survives alongside the newly opened pause.
+func TestFailResumeSecondFailKeepsCurrentReasonAndHistory(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	const repoName = "testorg/project"
+	if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{IssueKey: repoName + "#5",
+		Repo: repoName, IssueNumber: 5, Title: "reconcile history", State: store.Running,
+		CreatedAt: now}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	seeded, _, err := db.Tasks(ctx, store.Filter{Repo: repoName, State: store.Running})
+	if err != nil || len(seeded) != 1 {
+		t.Fatalf("seeded running task: %v (%d)", err, len(seeded))
+	}
+	// Legacy stale bookkeeping must be overwritten with the current reason
+	// and have its stale action cleared by the failure transition.
+	if _, err := db.UpdateTask(ctx, seeded[0].ID, store.Running, func(t *store.Task) error {
+		t.ReconcileReason, t.ReconcileAction = "过期旧原因", "resolve_unmerged"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := db.Task(ctx, seeded[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := &Engine{Store: db, ResolveRepo: func(context.Context, string) (config.Repo, error) {
+		return config.Repo{}, errors.New("boom one")
+	}}
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	firstPrompt := "开发执行阶段暂停，需要核对：boom one"
+	paused, _, attention, err := db.TaskDetails(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused.State != store.Reconcile || paused.ResumeState != store.Running ||
+		paused.ReconcileReason != firstPrompt || paused.ReconcileAction != "" ||
+		attention == nil || attention.Prompt != firstPrompt {
+		t.Fatalf("first failure did not store the current pause reason: task=%+v attention=%+v", paused, attention)
+	}
+
+	// Production HITL resume; task fields only, per the worker boundary above.
+	var resumed store.Task
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		var err error
+		resumed, err = hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelControlAPI, nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.State != store.Queued || resumed.ResumeState != store.Running || resumed.ReconcileAction != "resume" {
+		t.Fatalf("resume did not requeue with the recovery stage: %+v", resumed)
+	}
+	claimed, found, err := db.Claim(ctx, 1, []string{repoName})
+	if err != nil || !found || claimed.State != store.Running || claimed.ResumeState != "" {
+		t.Fatalf("claim: found=%v task=%+v err=%v", found, claimed, err)
+	}
+
+	engine.ResolveRepo = func(context.Context, string) (config.Repo, error) {
+		return config.Repo{}, errors.New("boom two")
+	}
+	if err := engine.Run(ctx, claimed); err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	secondPrompt := "开发执行阶段暂停，需要核对：boom two"
+	repause, _, open, err := db.TaskDetails(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repause.State != store.Reconcile || repause.ResumeState != store.Running ||
+		repause.ReconcileReason != secondPrompt || repause.ReconcileAction != "" ||
+		open == nil || open.Prompt != secondPrompt {
+		t.Fatalf("second failure did not save the current reason: task=%+v open=%+v", repause, open)
+	}
+
+	type attentionRow struct {
+		id     int64
+		status string
+		prompt string
+	}
+	var history []attentionRow
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		rows, err := tx.Query("SELECT id, status, prompt_text FROM attentions WHERE task_id=? ORDER BY id", task.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row attentionRow
+			if err := rows.Scan(&row.id, &row.status, &row.prompt); err != nil {
+				return err
+			}
+			history = append(history, row)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 || history[0].status != "resolved" || history[0].prompt != firstPrompt ||
+		history[1].status != "open" || history[1].prompt != secondPrompt {
+		t.Fatalf("prior attention history was not preserved: %+v", history)
 	}
 }
 

@@ -338,7 +338,11 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 			return err
 		}
 		current.State = store.Merged
-		current.PRURL, current.PendingEffect, current.ReconcileAction = pr.URL, "", ""
+		// Terminal cleanup shares this one transition: a merged task keeps
+		// neither the journaled merge intent nor stale reconciliation
+		// bookkeeping from the pause that preceded the merge.
+		current.PRURL = pr.URL
+		current.PendingEffect, current.ReconcileAction, current.ReconcileReason = "", "", ""
 		// A confirmed merge is the definitive end of consecutive drift; later
 		// branch advances never resurrect a merged task.
 		current.BaseDriftRounds = 0
