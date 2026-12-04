@@ -2,106 +2,60 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-// runInboxCtx stops polling as soon as the drain (admission) context is
-// cancelled; already-started items finish on the operation context with
-// their durable SQL ack.
-func (a *App) runInboxCtx(drain, op context.Context) error {
-	ticker := time.NewTicker(inboxPollInterval)
-	defer ticker.Stop()
-	for {
-		// Stop before the first poll after cancellation.
-		if drain.Err() != nil {
-			return nil
-		}
-		if err := a.pollInboundCtx(drain, op); err != nil {
-			return err
-		}
-		select {
-		case <-drain.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
-}
-
 // pollInbound is the single-context wrapper for direct callers/tests.
 func (a *App) pollInbound(ctx context.Context) error { return a.pollInboundCtx(ctx, ctx) }
 
 func (a *App) pollInboundCtx(drain, op context.Context) error {
-	items, err := a.Store.PendingInbound(drain, inboxBatchLimit)
+	rows, err := a.readInbox(drain, inboxBatchLimit)
 	if err != nil {
-		if drain.Err() != nil {
-			return nil
-		}
-		return fmt.Errorf("pending inbound: %w", err)
+		return err
 	}
-	// Errors keep the failed item pending. Later items of the same topic
-	// are skipped in this batch to preserve per-topic order, while
-	// unrelated topics keep progressing. A topic is identified by its root
-	// key and thread key SEPARATELY: Feishu fills RootID and ThreadID at
-	// different times, so a concatenated key would not be stable for one
-	// topic. When handling or acking fails, BOTH scoped nonempty keys are
-	// blocked, so the next message sharing either alias waits.
-	blocked := make(map[string]bool, len(items))
-	for _, item := range items {
-		// Drain gate between items: admitted items already delivered to
-		// handling keep their operation context (and durable ack), but the
-		// next not-yet-started item stays pending for the next process.
+	topics := make(inboxTopics)
+	for _, row := range rows {
+		topics.add(row)
+	}
+	blocked := make(map[string]bool)
+	for _, row := range rows {
 		if drain.Err() != nil {
-			return nil
+			break
 		}
-		var msg feishu.Message
-		if err := json.Unmarshal(item.Payload, &msg); err != nil {
-			// A payload we can no longer decode can never succeed; park it
-			// as complete so it cannot wedge the queue, and log loudly.
-			a.logger().Error("undecodable inbound payload dropped", "bot", item.Bot)
-			_ = a.Store.CompleteInbound(op, item.Bot, item.EventID)
-			continue
-		}
-		rootKey, threadKey := inboxTopicKeys(item.Bot, msg)
-		if (rootKey != "" && blocked[rootKey]) || (threadKey != "" && blocked[threadKey]) {
-			continue
-		}
-		consumed, err := a.handleInbound(op, item.Bot, msg)
-		if err != nil {
-			if rootKey != "" {
-				blocked[rootKey] = true
-			}
-			if threadKey != "" {
-				blocked[threadKey] = true
-			}
-			a.logger().Error("inbound handling failed; kept pending", "bot", item.Bot)
-			continue
-		}
-		if !consumed {
-			// Nothing matched any rule (chat is configured but the message
-			// is plain group chatter without @Bot): complete it silently.
-			consumed = true
-		}
-		err = a.Store.CompleteInbound(op, item.Bot, item.EventID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			// Ack failure: block the topic aliases just like a handling
-			// failure, so replies sharing this topic keep their order.
-			if rootKey != "" {
-				blocked[rootKey] = true
-			}
-			if threadKey != "" {
-				blocked[threadKey] = true
-			}
-			a.logger().Error("complete inbound failed", "bot", item.Bot)
+		topic := topics.find(row.keys[0])
+		if !blocked[topic] && !a.processInboxItem(op, row, false).acked {
+			blocked[topic] = true
 		}
 	}
 	return nil
+}
+
+// processInboxItem owns handling and the durable ack for one admission.
+// Once handling succeeds, an ack retry can skip dispatch in this process.
+func (a *App) processInboxItem(ctx context.Context, row inboxItem, handled bool) inboxResult {
+	result := inboxResult{id: row.id, handled: handled}
+	if !handled {
+		if row.decodeErr != nil {
+			a.logger().Error("undecodable inbound payload dropped", "bot", row.id.bot)
+		} else if _, err := a.handleInbound(ctx, row.id.bot, row.msg); err != nil {
+			a.logger().Error("inbound handling failed; kept pending", "bot", row.id.bot)
+			return result
+		}
+		result.handled = true
+	}
+
+	// Both handled messages and unmatched chatter are complete.
+	if err := a.Store.CompleteInbound(ctx, row.id.bot, row.id.event); err != nil && !errors.Is(err, store.ErrNotFound) {
+		a.logger().Error("complete inbound failed", "bot", row.id.bot)
+		return result
+	}
+	result.acked = true
+	return result
 }
 
 // inboxTopicKeys returns the scoped per-topic ordering keys: a root key and

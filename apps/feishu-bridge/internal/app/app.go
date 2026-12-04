@@ -265,7 +265,9 @@ func (a *App) run(ctx context.Context) error {
 			return a.listenBot(drain, botName)
 		})
 	}
-	spawn("inbox", a.runInboxCtx)
+	spawn("inbox", func(drain, op context.Context) error {
+		return a.runInboxCtx(drain, op, func(err error) { fail("inbox", err) })
+	})
 	spawn("outbox", a.runOutboxCtx)
 	spawn("reactions", a.runRootReactions)
 	spawn("intake", a.Intake.RunDrain)
