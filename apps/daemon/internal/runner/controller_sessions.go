@@ -228,8 +228,9 @@ func (c *TaskController) drainExited(rt *controllerActor, driver SessionDriver) 
 // leadSessionResetDue decides once at the seeded Lead control-round
 // boundary whether the new round must start a fresh backend session instead
 // of resuming the previous one. The full issue/review/reply prompt re-seeds
-// the whole context, so dropping the session loses nothing durable.
-// Rotation fires unconditionally for DESIGN_TRIPPED Design Reset rework, and
+// the whole context, so dropping the session loses nothing durable. A hot
+// takeover without the Issue snapshot defers rotation to ordinary Lead entry.
+// With the snapshot, rotation fires unconditionally for DESIGN_TRIPPED rework, and
 // otherwise when the last completed successful Lead turn carries a
 // trustworthy Codex native reading (thread/tokenUsage/updated
 // last.inputTokens — never the cumulative total) at or above
@@ -241,7 +242,7 @@ func (c *TaskController) drainExited(rt *controllerActor, driver SessionDriver) 
 // against the shim, so rotation is confined to fresh launches at this
 // boundary.
 func (c *TaskController) leadSessionResetDue(rt *controllerActor) bool {
-	if rt.actor.ID != c.leadID || rt.driver != nil {
+	if c.config.LeadIssueUnavailable || rt.actor.ID != c.leadID || rt.driver != nil {
 		return false
 	}
 	if rt.actor.SessionID == "" && c.task.LeadSessionID == "" {
@@ -267,6 +268,9 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 	var initialPrompt string
 	if initial {
 		initialPrompt = c.config.LeadPrompt
+		if c.config.LeadIssueUnavailable {
+			initialPrompt = resumeLeadPrompt(c.config.Repo, c.task, c.config.Workspace.BaseSHA)
+		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
 	if rt.turn == nil {

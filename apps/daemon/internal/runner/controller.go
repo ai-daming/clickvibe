@@ -30,19 +30,21 @@ const (
 var errStageDrain = errors.New("node is draining; new turns are paused")
 
 type ControllerConfig struct {
-	Store          *store.Store
-	Task           store.Task
-	Repo           config.Repo
-	Workspace      Workspace
-	LeadPrompt     string
-	LeadSessionDir string
-	LeadEnv        map[string]string
-	LogRoot        string
-	NewDriver      func(config.Role) (SessionDriver, error)
-	CreateWorker   func(context.Context, string) (Workspace, error)
-	RemoveWorker   func(context.Context, store.Actor) error
-	WorkerChanges  func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
-	NeedsInput     func(*store.Tx, leadResult) error
+	Store      *store.Store
+	Task       store.Task
+	Repo       config.Repo
+	Workspace  Workspace
+	LeadPrompt string
+	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
+	LeadIssueUnavailable bool
+	LeadSessionDir       string
+	LeadEnv              map[string]string
+	LogRoot              string
+	NewDriver            func(config.Role) (SessionDriver, error)
+	CreateWorker         func(context.Context, string) (Workspace, error)
+	RemoveWorker         func(context.Context, store.Actor) error
+	WorkerChanges        func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
+	NeedsInput           func(*store.Tx, leadResult) error
 	// DrainMode optionally reports the node drain mode: "" when not
 	// draining, otherwise "stage" or "task".
 	DrainMode func(context.Context) (string, error)
