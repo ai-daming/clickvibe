@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -65,7 +64,7 @@ func (a *App) deliverRootReaction(ctx context.Context, item store.RootReaction) 
 	if client == nil {
 		// Configuration drift: the owning bot has no transport. Park the
 		// record for human reconciliation instead of spinning forever.
-		a.parkRootReaction(ctx, item, fmt.Errorf("no feishu transport for the owning bot"), "dispatch")
+		a.parkRootReaction(item, errors.New("no feishu transport for the owning bot"), "dispatch")
 		return
 	}
 	opCtx, cancel := context.WithTimeout(ctx, sendTimeout)
@@ -90,7 +89,7 @@ func (a *App) settleRootReaction(ctx context.Context, item store.RootReaction, r
 		// Any failed or ambiguous remote outcome — including a cancellation
 		// after dispatch, where the write may still have landed — parks the
 		// record as uncertain. Dynamic writes are never blindly retried.
-		a.parkRootReaction(ctx, item, remoteErr, phase)
+		a.parkRootReaction(item, remoteErr, phase)
 		return
 	}
 	if err := a.persistRootReactionOutcome(func(ctx context.Context) error {
@@ -107,20 +106,17 @@ func (a *App) settleRootReaction(ctx context.Context, item store.RootReaction, r
 // secret-redacted, and nothing else from the exchange is ever echoed). The
 // detached persistence window keeps the durable park effective even while
 // the process is shutting down.
-func (a *App) parkRootReaction(ctx context.Context, item store.RootReaction, cause error, phase string) {
+func (a *App) parkRootReaction(item store.RootReaction, cause error, phase string) {
 	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
 		return a.Store.MarkRootReactionUncertain(ctx, item)
 	})
-	if ctx.Err() != nil {
-		return
-	}
 	log := a.logger()
 	if err != nil {
 		// The uncertainty could not be persisted: the residual sending state
 		// converts to uncertain on the next writable restart, and the remote
 		// write is never reopened meanwhile (sending is not claimable).
-		log.Error("root reaction uncertainty persist failed; restart conversion will park it",
-			"phase", phase, "bot", item.Bot, "message", item.MessageID)
+		log.Warn("root reaction failed; could not persist uncertainty",
+			"phase", phase, "bot", item.Bot, "message", item.MessageID, "cause", cause.Error())
 		return
 	}
 	log.Warn("root reaction failed; parked as uncertain",

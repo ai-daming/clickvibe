@@ -637,8 +637,8 @@ CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (status, id);
 		t.Fatal(err)
 	}
 	if _, err := legacy.Exec(
-		"INSERT INTO thread_bindings (issue_key,daemon_node_id,task_id,bot,chat_id,root_message_id,thread_id,"+
-			"requester_open_id,created_at,updated_at) VALUES"+
+		"INSERT INTO thread_bindings (issue_key,daemon_node_id,task_id,bot,chat_id,root_message_id,thread_id," +
+			"requester_open_id,created_at,updated_at) VALUES" +
 			" ('1b-coach/mr-1b#61','daming-ubuntu','task-61','main-bot','oc_group','om_root61','om_root61','ou_r',11,12)",
 	); err != nil {
 		t.Fatal(err)
@@ -662,7 +662,7 @@ CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (status, id);
 	}
 	var tables int
 	if err := reader.db.QueryRow(
-		"SELECT COUNT(*) FROM sqlite_master WHERE type='table'"+
+		"SELECT COUNT(*) FROM sqlite_master WHERE type='table'" +
 			" AND name IN ('root_reactions','root_reaction_staging')").Scan(&tables); err != nil {
 		t.Fatal(err)
 	}

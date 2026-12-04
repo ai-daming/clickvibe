@@ -575,6 +575,42 @@ func TestRootReactionFailureWarningIsRedacted(t *testing.T) {
 	}
 }
 
+func TestRootReactionMarkFailureLogKeepsRemoteCause(t *testing.T) {
+	h := newReactionHarness(t, nil, true)
+	ctx := context.Background()
+	issue := h.seedBoundIssue(t, 16, "om_mark16")
+	h.setDesired(t, issue, "OK")
+
+	// Claim, then make the local uncertainty write fail (store closed) while
+	// the remote create keeps failing with a semantic rejection: the
+	// mark-failure warning must still carry the safe remote cause so the
+	// operator sees why the Feishu write failed.
+	item, err := h.db.ClaimRootReaction(ctx)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := h.db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	h.feishu.failCreate(http.StatusOK, `{"code":99991668,"msg":"too many requests"}`)
+	h.app.deliverRootReaction(ctx, item)
+
+	logs := h.logs.String()
+	for _, want := range []string{
+		"could not persist uncertainty", "phase=create", "bot=main-bot", "message=om_mark16",
+		"rejected status=200 code=99991668",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("mark-failure log %q missing %q", logs, want)
+		}
+	}
+	for _, leak := range []string{"127.0.0.1", "http://", "test-token", "Bearer"} {
+		if strings.Contains(logs, leak) {
+			t.Fatalf("mark-failure log leaks %q: %q", leak, logs)
+		}
+	}
+}
+
 func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 	h := newReactionHarness(t, nil, false)
 	ctx, cancel := context.WithCancel(context.Background())

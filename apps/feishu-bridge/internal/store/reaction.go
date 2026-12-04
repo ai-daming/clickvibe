@@ -195,9 +195,9 @@ func (s *Store) ClaimRootReaction(ctx context.Context) (RootReaction, error) {
 		// Then the oldest staged intent whose binding root has since been
 		// confirmed, resolved with one join instead of per-row reads.
 		staged, err := scanStagedRootReaction(tx.QueryRow(
-			"SELECT s.issue_key, s.desired_emoji, b.bot, b.root_message_id"+
-				" FROM root_reaction_staging s JOIN thread_bindings b ON b.issue_key=s.issue_key"+
-				" WHERE b.bot!='' AND b.root_message_id!=''"+
+			"SELECT s.issue_key, s.desired_emoji, b.bot, b.root_message_id" +
+				" FROM root_reaction_staging s JOIN thread_bindings b ON b.issue_key=s.issue_key" +
+				" WHERE b.bot!='' AND b.root_message_id!=''" +
 				" ORDER BY s.rowid LIMIT 1"))
 		if errors.Is(err, ErrNotFound) {
 			// Nothing deliverable: the transaction still commits, persisting
