@@ -465,6 +465,11 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 			t.Error("resume prompt includes Issue #0")
 		}
 	}
+	// The driver publishes the prompt before Send returns. Wait for the
+	// controller to persist driver identity and delivery receipts before detaching.
+	if err := engine.QuiesceActors(ctx); err != nil {
+		t.Fatalf("quiesce resumed actors: %v", err)
+	}
 	cancel(ErrHotDetach)
 	err = <-exit
 	if !errors.Is(err, context.Canceled) {
@@ -475,8 +480,8 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 		t.Fatalf("fresh lead endpoint was not re-registered: %+v", m)
 	}
 	// The same checkpointed workspace was reused, no remote issue read or
-	// worktree preparation happened, and the hot detach leaves the task and
-	// the checkpoint untouched for the next daemon.
+	// worktree preparation happened, and the hot detach preserves the task
+	// and records a clean checkpoint for the next daemon.
 	readCtx := context.WithoutCancel(ctx)
 	stored, err := db.Task(readCtx, task.ID)
 	if err != nil {
@@ -495,8 +500,12 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 	if _, detached, closed := leadDriver.snapshot(); !detached || closed {
 		t.Fatalf("hot detach must detach (not close) the lead driver: detached=%v closed=%v", detached, closed)
 	}
-	if _, err := os.Stat(ckPath); err != nil {
+	ck, path, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil {
 		t.Fatalf("checkpoint must survive a hot detach: %v", err)
+	}
+	if path != ckPath || ck.Workspace != ws || ck.Before != head || !ck.CleanDetach {
+		t.Fatalf("unexpected clean detach checkpoint at %s: %+v", path, ck)
 	}
 }
 
