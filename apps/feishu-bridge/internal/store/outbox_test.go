@@ -184,6 +184,112 @@ func TestBeginExecutionCardPatchConcurrentClaims(t *testing.T) {
 	}
 }
 
+func TestParkExecutionCardPatchHumanReconciliation(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bridge.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+
+	// Park refusals while the checkpoint is pending: unclaimed, non-card,
+	// mismatched and invalid targets never mutate anything.
+	unclaimed := executionTestAnchor + "/update/502"
+	seedOutboxRow(t, db, unclaimed, nil)
+	if err := db.ParkExecutionCardPatch(ctx, unclaimed, executionTestCardMsg); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unclaimed row: %v", err)
+	}
+	seedOutboxRow(t, db, "reply:text", []byte(`{"text":"hi","reply_to":"om_topic_root"}`))
+	if err := db.ParkExecutionCardPatch(ctx, "reply:text", executionTestCardMsg); !errors.Is(err, ErrConflict) {
+		t.Fatalf("text-only row: %v", err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, "om_other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched target: %v", err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, ""); err == nil {
+		t.Fatal("empty target must fail")
+	}
+	if err := db.ParkExecutionCardPatch(ctx, "missing/update/9", executionTestCardMsg); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing row: %v", err)
+	}
+	if item, err := db.OutboxItem(ctx, executionTestUpdateKey); err != nil {
+		t.Fatal(err)
+	} else if item.Status != OutboxPending || claimedMarker(t, db, executionTestUpdateKey) != executionTestCardMsg {
+		t.Fatalf("refusal mutated the row: %+v marker=%s", item, claimedMarker(t, db, executionTestUpdateKey))
+	}
+
+	// The committed checkpoint survives a restart and then parks.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil {
+		t.Fatalf("park committed checkpoint: %v", err)
+	}
+	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Parked rows keep the journaled target and an empty receipt.
+	if item.Status != OutboxParked || item.MessageID != "" ||
+		claimedMarker(t, db, executionTestUpdateKey) != executionTestCardMsg {
+		t.Fatalf("parked row: %+v marker=%s", item, claimedMarker(t, db, executionTestUpdateKey))
+	}
+
+	// Parked rows leave PendingOutbox and show up in ListParkedOutbox.
+	pending, err := db.PendingOutbox(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pending {
+		if p.Key == executionTestUpdateKey {
+			t.Fatalf("parked row still pending: %+v", p)
+		}
+	}
+	parked, err := db.ListParkedOutbox(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parked) != 1 || parked[0].Key != executionTestUpdateKey {
+		t.Fatalf("parked listing: %+v", parked)
+	}
+
+	// Parking the same already-parked row with the same target is idempotent;
+	// a stale target on the parked row is still refused.
+	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil {
+		t.Fatalf("idempotent park: %v", err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, "om_other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched target on parked row: %v", err)
+	}
+
+	// A confirmed send is never overwritten by parking.
+	confirmed := executionTestAnchor + "/update/503"
+	seedOutboxRow(t, db, confirmed, nil)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, confirmed, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("claim confirmed: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.CompleteOutbox(ctx, confirmed, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, confirmed, executionTestCardMsg); !errors.Is(err, ErrConflict) {
+		t.Fatalf("park a sent row: %v", err)
+	}
+	if item, err = db.OutboxItem(ctx, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if item.Status != OutboxSent || item.MessageID != executionTestCardMsg {
+		t.Fatalf("park disturbed the sent row: %+v", item)
+	}
+}
+
 func TestBeginExecutionCardPatchPreservesUnknownPayloadKeys(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)

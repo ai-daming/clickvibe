@@ -321,6 +321,23 @@ func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// decodeExecutionCardUpdate decodes the row's payload and verifies it is an
+// execution-card update (<anchor>/update/ key, execution-card: anchor).
+// Undecodable, non-card or non-update rows are ErrConflict; callers check
+// the status and the journaled ExecutionCardPatchMessageID themselves.
+func decodeExecutionCardUpdate(item Outbox, key string) (OutboundPayload, error) {
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		return p, fmt.Errorf("%w: execution card patch %s refused: undecodable payload", ErrConflict, key)
+	}
+	if p.IntakeCard == nil || !strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) ||
+		!strings.HasPrefix(item.Key, p.IntakeCard.Anchor+executionCardUpdateInfix) {
+		return p, fmt.Errorf("%w: execution card patch %s refused: not an update row of an execution card",
+			ErrConflict, key)
+	}
+	return p, nil
+}
+
 // BeginExecutionCardPatch is the durable dispatch checkpoint before an
 // execution-card PATCH: in one transaction it verifies the row is a pending
 // execution-card update (<anchor>/update/ key, execution-card: anchor) and
@@ -329,10 +346,11 @@ func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
 // read-only false, so a restarted sender re-checks through this call, while
 // a mismatched target or any missing, undecodable, non-card or non-pending
 // row errors out — a stale caller can neither send to nor read a wrong
-// target. No schema, status or receipt field changes: the row stays pending
-// for the ordinary polling/parking path and CompleteOutbox sets message_id
-// only after the PATCH is confirmed. Callers must not touch Feishu before
-// this commit succeeded.
+// target. No schema or receipt field changes: the row stays pending for the
+// ordinary polling path, CompleteOutbox sets message_id only after the PATCH
+// is confirmed, and ParkExecutionCardPatch moves a claimed row to parked for
+// local human reconciliation. Callers must not touch Feishu before this
+// commit succeeded.
 func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string) (bool, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return false, errors.New("execution card patch requires the target feishu message id")
@@ -347,14 +365,9 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 		if item.Status != OutboxPending {
 			return fmt.Errorf("%w: execution card patch %s refused: status %s", ErrConflict, key, item.Status)
 		}
-		var p OutboundPayload
-		if err := json.Unmarshal(item.Payload, &p); err != nil {
-			return fmt.Errorf("%w: execution card patch %s refused: undecodable payload", ErrConflict, key)
-		}
-		if p.IntakeCard == nil || !strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) ||
-			!strings.HasPrefix(item.Key, p.IntakeCard.Anchor+executionCardUpdateInfix) {
-			return fmt.Errorf("%w: execution card patch %s refused: not a pending update row of an execution card",
-				ErrConflict, key)
+		p, err := decodeExecutionCardUpdate(item, key)
+		if err != nil {
+			return err
 		}
 		switch p.ExecutionCardPatchMessageID {
 		case "":
@@ -388,6 +401,59 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 		return false, err
 	}
 	return first, nil
+}
+
+// ParkExecutionCardPatch parks a claimed execution-card update row for local
+// human reconciliation, with zero Feishu I/O. In one transaction it verifies
+// the row is an execution-card update whose durable marker equals messageID
+// exactly (the target BeginExecutionCardPatch journaled) and then transitions
+// the status pending -> parked. Parking the same already-parked row with the
+// same target is idempotent. A missing row is ErrNotFound; a sent, unclaimed
+// or different-target row — and any undecodable, non-card or non-update row —
+// is ErrConflict, so parking never overwrites a confirmed receipt and never
+// parks a row against a stale target. The payload keeps the journaled target
+// and the receipt field stays empty, leaving the exact dispatch checkpoint
+// visible for the human follow-up.
+func (s *Store) ParkExecutionCardPatch(ctx context.Context, key, messageID string) error {
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("execution card patch parking requires the target feishu message id")
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		p, err := decodeExecutionCardUpdate(item, key)
+		if err != nil {
+			return err
+		}
+		switch p.ExecutionCardPatchMessageID {
+		case messageID:
+			if item.Status == OutboxParked {
+				// Already parked for the same target: idempotent no-op.
+				return nil
+			}
+			if item.Status != OutboxPending {
+				return fmt.Errorf("%w: execution card patch %s refused: status %s", ErrConflict, key, item.Status)
+			}
+			result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+				OutboxParked, key, OutboxPending)
+			if err != nil {
+				return err
+			}
+			if affected, err := result.RowsAffected(); err != nil {
+				return err
+			} else if affected != 1 {
+				return fmt.Errorf("%w: execution card patch %s changed concurrently", ErrConflict, key)
+			}
+			return nil
+		case "":
+			return fmt.Errorf("%w: execution card patch %s refused: no claimed target to park", ErrConflict, key)
+		default:
+			return fmt.Errorf("%w: execution card patch %s claimed for %s, not %s",
+				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
+		}
+	})
 }
 
 // ListParkedOutbox returns items parked past the retry deadline, for status
