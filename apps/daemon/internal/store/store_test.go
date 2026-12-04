@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,6 +64,19 @@ func TestIsTaskMergedUsesCanonicalIssueKey(t *testing.T) {
 	cancel()
 	if got, err := db.IsTaskMerged(ctx, "test/project#1"); got || !errors.Is(err, context.Canceled) {
 		t.Fatalf("failed SQLite lookup = %t, %v", got, err)
+	}
+}
+
+func TestIsTaskMergedSurfacesDatabaseErrors(t *testing.T) {
+	db := openTestStore(t, 25)
+	if err := db.Change(t.Context(), func(tx *Tx) error {
+		_, err := tx.Exec("DROP TABLE tasks")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.IsTaskMerged(t.Context(), "test/project#1"); got || err == nil || !strings.Contains(err.Error(), "no such table: tasks") {
+		t.Fatalf("IsTaskMerged without tasks table = %t, %v; want false with the underlying SQLite error", got, err)
 	}
 }
 

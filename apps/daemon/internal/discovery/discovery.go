@@ -229,12 +229,22 @@ func (s *Scanner) depsSatisfied(ctx context.Context, repo config.Repo, key strin
 			if !satisfied {
 				issue, remoteErr := fetchIssue(ctx, repo, dep, s.Source.GetIssue)
 				satisfied = remoteErr == nil && !issue.IsPullRequest && strings.EqualFold(issue.State, "closed")
-				if localErr != nil {
+				switch {
+				case localErr != nil:
 					diagnostic := fmt.Errorf("discovery: read local task state for dependency %s: %w", dep, localErr)
 					if remoteErr != nil {
 						diagnostic = fmt.Errorf("%w; check GitHub closure: %w", diagnostic, remoteErr)
 					}
 					checks.failures = append(checks.failures, diagnostic)
+				case remoteErr != nil:
+					// The local record read cleanly but proves no merge, and the
+					// GitHub closure fallback failed: keep the dependency blocked
+					// and surface the remote cause. Production GetIssue errors are
+					// already single-line, secret-redacted and length-bounded by
+					// github.Client.Command, so they are wrapped as-is here (no
+					// duplicate sanitizer).
+					checks.failures = append(checks.failures,
+						fmt.Errorf("discovery: check GitHub closure for dependency %s: %w", dep, remoteErr))
 				}
 			}
 			checks.satisfied[dep] = satisfied
@@ -376,8 +386,9 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Report local read errors without discarding decisions supported by
-	// other evidence or preventing unrelated issues from being discovered.
+	// Report failed dependency evidence (local read errors and GitHub closure
+	// fallback failures) without discarding decisions supported by other
+	// evidence or preventing unrelated issues from being discovered.
 	diagnostics := errors.Join(checks.failures...)
 	if err := s.Store.CommitDiscovery(ctx, repo.Repo, now, tasks, deferredList); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

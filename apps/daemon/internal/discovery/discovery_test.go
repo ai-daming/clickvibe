@@ -336,19 +336,40 @@ func TestOpenDependencyGatesToWaiting(t *testing.T) {
 
 func TestUnknownDependencyFailsClosed(t *testing.T) {
 	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	dep := "ai-daming/clickvibe#404"
+	remoteErr := errors.New("read failed")
 	src := &fakeSource{
 		listed: []Issue{
 			{Repo: "ai-daming/clickvibe", Number: 10, Title: "child", State: "open",
 				Body: "Depends-on: #404", CreatedAt: now.Add(time.Second)},
+			{Repo: "ai-daming/clickvibe", Number: 12, Title: "unrelated", State: "open", CreatedAt: now.Add(time.Second)},
 		},
-		getErrs: map[string]error{"ai-daming/clickvibe#404": errors.New("read failed")},
+		getErrs: map[string]error{dep: remoteErr},
 	}
 	st := &fakeStore{}
-	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
-		t.Fatalf("scan: %v", err)
+	// The local task state reads cleanly (no merge recorded), so the failed
+	// GitHub closure fallback must surface even though the local read
+	// succeeded.
+	err := newScanner(src, st, now).Scan(context.Background(), testRepo())
+	if !errors.Is(err, remoteErr) || !strings.Contains(err.Error(), dep) {
+		t.Fatalf("scan must report the remote dependency failure with its canonical identity: %v", err)
 	}
-	if len(st.lastTasks) != 1 || st.lastTasks[0].State != StateWaitingDeps {
-		t.Fatalf("tasks = %+v", st.lastTasks)
+	if st.commitCall != 1 {
+		t.Fatalf("commit calls = %d", st.commitCall)
+	}
+	states := make(map[int]string)
+	for _, tk := range st.lastTasks {
+		states[tk.IssueNumber] = tk.State
+	}
+	if states[10] != StateWaitingDeps {
+		t.Fatalf("failed fallback must keep the new task waiting: %+v", st.lastTasks)
+	}
+	if states[12] != StateQueued {
+		t.Fatalf("unrelated discovery must still commit: %+v", st.lastTasks)
+	}
+	// One cached GitHub read for the shared dependency identity.
+	if len(src.baseCalls) != 1 || src.baseCalls[0] != dep {
+		t.Fatalf("base calls = %v", src.baseCalls)
 	}
 }
 
@@ -422,23 +443,34 @@ func TestWaitingTaskPromotedWhenCrossRepoDependencyCloses(t *testing.T) {
 
 func TestWaitingTaskStaysWhenDepUnknown(t *testing.T) {
 	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	dep := "ai-daming/clickvibe#11"
+	remoteErr := errors.New("boom")
 	waiting := store.Task{
 		ID: "waiting-task", IssueKey: "ai-daming/clickvibe#10", Repo: "ai-daming/clickvibe",
 		IssueNumber: 10, Title: "child", State: StateWaitingDeps,
-		CreatedAt: now.Add(-time.Hour), DependsOn: []string{"ai-daming/clickvibe#11"},
+		CreatedAt: now.Add(-time.Hour), DependsOn: []string{dep},
 	}
 	st := &fakeStore{
 		cursor:  store.Cursor{Repo: "ai-daming/clickvibe", StartedAt: now.Add(-2 * time.Hour), Cursor: now.Add(-time.Hour)},
 		waiting: []store.Task{waiting},
 	}
-	src := &fakeSource{getErrs: map[string]error{"ai-daming/clickvibe#11": errors.New("boom")}}
-	if err := newScanner(src, st, now).Scan(context.Background(), testRepo()); err != nil {
-		t.Fatalf("scan: %v", err)
+	src := &fakeSource{getErrs: map[string]error{dep: remoteErr}}
+	// The local task record reads fine but proves no merge, so the failed
+	// GitHub closure fallback must surface instead of being swallowed while
+	// the scan still commits and keeps the task waiting.
+	err := newScanner(src, st, now).Scan(context.Background(), testRepo())
+	if !errors.Is(err, remoteErr) || !strings.Contains(err.Error(), dep) {
+		t.Fatalf("scan must report the remote dependency failure with its canonical identity: %v", err)
 	}
-	for _, tk := range st.lastTasks {
-		if tk.IssueKey == waiting.IssueKey && tk.State != StateWaitingDeps {
-			t.Fatalf("unexpected promotion: %+v", tk)
-		}
+	if st.commitCall != 1 {
+		t.Fatalf("commit calls = %d", st.commitCall)
+	}
+	if slices.Contains(st.unblocked, waiting.ID) {
+		t.Fatalf("waiting task must not be promoted: %v", st.unblocked)
+	}
+	// One cached GitHub read for the shared dependency identity.
+	if len(src.baseCalls) != 1 || src.baseCalls[0] != dep {
+		t.Fatalf("base calls = %v", src.baseCalls)
 	}
 }
 
