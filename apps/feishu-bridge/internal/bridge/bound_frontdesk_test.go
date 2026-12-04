@@ -142,7 +142,7 @@ func TestAcceptedAnswerAckAppendsQueueSnapshot(t *testing.T) {
 		"id": "t1", "issue_key": testIssue, "repo": testRepo,
 		"issue_number": 7, "state": "queued", "revision": 3,
 	})
-	used, capacity := 1, 2
+	used, capacity := 2, 2
 	draining := false
 	// status 0 = healthy probe (any non-zero injects a failure).
 	daemon.setNodeInfo(&daemonclient.NodeInfo{
@@ -152,14 +152,15 @@ func TestAcceptedAnswerAckAppendsQueueSnapshot(t *testing.T) {
 	}, 0)
 	queuedCopy := testTask("queued")
 	queuedCopy.Revision = 3
-	daemon.setSnapshot([]daemonclient.Task{queuedCopy}, "")
+	active := daemonclient.Task{ID: "t2", IssueKey: "owner/project#8", Repo: "owner/project", IssueNumber: 8, State: stateRunning}
+	daemon.setSnapshot([]daemonclient.Task{queuedCopy, active}, "")
 
 	deliver(t, svc, testOther, "蓝色")
 	text := outboxText(t, st, testActKey)
 	if !strings.Contains(text, "已收到你的答复，任务已重新排队，继续处理。") {
 		t.Fatalf("base ack missing: %q", text)
 	}
-	if !strings.Contains(text, "节点当前排队任务共 1 个") || !strings.Contains(text, "节点并发槽位 1/2 已占用") {
+	if !strings.Contains(text, "节点当前排队任务共 1 个") || !strings.Contains(text, "节点并发槽位 2/2 已占用") || !strings.Contains(text, active.IssueKey) {
 		t.Fatalf("queue snapshot missing from ack: %q", text)
 	}
 }
@@ -265,8 +266,8 @@ func TestPunctuatedQuestionCommandsNeverMutate(t *testing.T) {
 
 // TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate: model-classified
 // approve/cancel never fire on question-shaped messages or on mention /
-// attachment disqualifiers, and a disqualified reconcile slash command falls
-// back to read-only triage.
+// attachment disqualifiers. Disqualified reconcile slash commands receive
+// deterministic guidance.
 func TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -305,7 +306,7 @@ func TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate(t *testing.T) {
 			model: stubIntent(responder.IntentCancel, ""),
 		},
 		{
-			name: "disqualified reconcile slash falls back to triage", state: "reconcile",
+			name: "disqualified reconcile slash receives guidance", state: "reconcile",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resume", shape: []func(*Message){mentionOthers},
 			model: stubIntent(responder.IntentChat, "请单独发送指令。"),
@@ -379,9 +380,8 @@ func TestNaturalApprovalCarriesAttentionCAS(t *testing.T) {
 }
 
 // TestReconcileCancelGatekeeping: reconcile cancel keeps its daemon
-// allowance (open attention + empty pending effect, approvers only); a
-// pending merge effect forces /resolve-unmerged instead, and the natural
-// cancel carries the attention CAS.
+// allowance (open attention, approvers only). The daemon checks unresolved
+// active runs, and both dispatch paths carry the attention CAS.
 func TestReconcileCancelGatekeeping(t *testing.T) {
 	t.Run("slash cancel allowed with open attention and no pending effect", func(t *testing.T) {
 		svc, _, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
@@ -393,18 +393,17 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 			t.Fatalf("reconcile cancel not dispatched: %+v", calls)
 		}
 	})
-	t.Run("slash cancel refused while a merge effect is pending", func(t *testing.T) {
-		svc, st, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+	t.Run("slash cancel is sent for daemon validation during a pending merge", func(t *testing.T) {
+		svc, _, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
 		task := testTask("reconcile")
 		task.PendingEffect = "merge:pr-12"
 		daemon.setTask(task, testAttention("reconcile_required", 11, 8))
 
 		deliver(t, svc, testApprover, "/cancel")
-		if got := daemon.countMutations("/t1/"); got != 0 {
-			t.Fatalf("cancel must be refused while a merge effect is pending: %+v", daemon.recorded())
-		}
-		if countKeys(t, st, "hint:") == 0 {
-			t.Fatalf("expected guidance pointing at /resolve-unmerged")
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/cancel") ||
+			!strings.Contains(calls[0].Body, `"revision":8`) {
+			t.Fatalf("expected a reconcile cancel with CAS: %+v", calls)
 		}
 	})
 	t.Run("natural cancel carries attention CAS", func(t *testing.T) {
@@ -427,9 +426,8 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 	})
 }
 
-// TestQueuedCancelRequiresNoPendingEffect: queued cancel dispatches bare
-// (no attention id / revision) even though a stale pending_effect could be
-// present on the wire — the queued phase never binds to an attention.
+// Queued cancellation sends a bare command only when the daemon has no
+// pending side effect.
 func TestQueuedCancelRequiresNoPendingEffect(t *testing.T) {
 	svc, st, daemon := frontDeskHarness(t, "queued", nil)
 	task := testTask("queued")
@@ -437,16 +435,13 @@ func TestQueuedCancelRequiresNoPendingEffect(t *testing.T) {
 	daemon.setTask(task, nil)
 
 	deliver(t, svc, testRequester, "/cancel")
-	calls := daemon.recorded()
-	if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/cancel") {
-		t.Fatalf("queued cancel not dispatched: %+v", calls)
+	if calls := daemon.recorded(); len(calls) != 0 {
+		t.Fatalf("queued cancellation with a pending effect must not dispatch: %+v", calls)
 	}
-	if strings.TrimSpace(calls[0].Body) != "{}" {
-		t.Fatalf("queued cancel must be bare, got %s", calls[0].Body)
+	if text := outboxText(t, st, "hint:"+testIssue+":cancel-pending-effect:"+testMsgID); !strings.Contains(text, "暂不能取消") {
+		t.Fatalf("expected phase-specific guidance, got %q", text)
 	}
-	if got := outboxText(t, st, testActKey); got != "已接受取消指令，任务已取消。" {
-		t.Fatalf("cancel ack = %q", got)
-	}
+
 }
 
 // TestTriageFailureConsumedWithRedactedSafeGuidance: a failing classifier

@@ -276,8 +276,8 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 // authoritative when the message mentions others or carries attachments.
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if !hasGuardDisqualifier(msg) {
-		if cmd, payload, attempt := slashAttempt(msg.Text); attempt {
+	if cmd, payload, attempt := slashAttempt(msg.Text); attempt {
+		if !hasGuardDisqualifier(msg) {
 			var command string
 			switch cmd {
 			case "/resume":
@@ -306,6 +306,8 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 			_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command, msg.Text)
 			return err
 		}
+		return s.enqueueHint(ctx, binding, msg,
+			slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
@@ -470,7 +472,7 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 		s.logger().Info("question-form message classified as action; staying read-only",
 			"issue_key", binding.IssueKey, "state", detail.State, "intent", responder.SafeText(intent))
 		return s.enqueueHint(ctx, binding, msg,
-			"为防止误操作，问句形式的消息不会被执行为指令；如需下达指令请去掉问号后重新发送。"+slashLawfulSuffix(lawful), "triage-question")
+			"你想了解这个操作，还是确认要执行它？"+slashLawfulSuffix(lawful), "triage-question")
 	}
 	switch intent {
 	case responder.IntentAnswer:
@@ -841,12 +843,14 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		task, err = client.ActionTask(ctx, plan.TaskID, plan.Kind, plan.Key, plan.Command)
 	}
 	if err == nil {
-		if task.ID != plan.TaskID ||
-			repoOfIssueKey(binding.IssueKey) != strings.ToLower(strings.TrimSpace(task.Repo)) {
+		emptyResult := task.ID == "" && task.Repo == "" && task.State == ""
+		if !emptyResult && (task.ID != plan.TaskID ||
+			repoOfIssueKey(binding.IssueKey) != strings.ToLower(strings.TrimSpace(task.Repo)) ||
+			(task.IssueKey != "" && !sameIssueKey(task.IssueKey, binding.IssueKey))) {
 			// A mutation response naming a different task or repo is not
 			// evidence that the write landed on the bound task: never shape
 			// an acknowledgement from it — the outcome stays uncertain.
-			err = fmt.Errorf("bridge: mutation response does not match bound task (id %q repo %q)", task.ID, task.Repo)
+			err = errors.New("bridge: mutation response does not match bound task")
 		} else {
 			return true, s.acknowledge(ctx, binding, msg, client, plan, task, outcomeKey)
 		}
