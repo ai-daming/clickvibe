@@ -59,13 +59,50 @@ func shimRecords(runtimeDir string) ([]shim.Meta, error) {
 }
 
 type taskAdoption struct {
-	task     store.Task
-	reviewer *shim.Meta
-	actors   []shim.Meta
+	task       store.Task
+	reviewer   *shim.Meta
+	reviewerCI bool
+	actors     []shim.Meta
 }
 
 func eligibleRunners(ctx context.Context, db *store.Store, task store.Task, records []shim.Meta) (taskAdoption, error) {
 	plan := taskAdoption{task: task}
+	// CI handoffs may have successors and the old run may already be
+	// terminal. Only the exact continuation can select those reviewers.
+	for _, meta := range records {
+		if task.PendingEffect != "" || (task.State != store.Cancelled && task.State != store.NeedsInput &&
+			task.State != store.Running && task.State != store.Queued) {
+			break
+		}
+		if meta.Role != "reviewer" || meta.ProtocolVersion != shim.ProtocolVersion ||
+			meta.ShimPID <= 0 || meta.ShimStartTime == "" || meta.ChildStartTime == "" {
+			continue
+		}
+		proven, err := runner.CommittedReviewerCIHandoff(ctx, db, task.ID, meta)
+		if err != nil || !proven {
+			continue
+		}
+		count := 0
+		for _, record := range records {
+			if record.Role == meta.Role && record.RunID == meta.RunID {
+				count++
+			}
+		}
+		if count != 1 || plan.reviewer != nil {
+			return taskAdoption{task: task, reviewerCI: true}, fmt.Errorf("ambiguous detached Reviewer CI handoff for task %s", task.ID)
+		}
+		available, err := runnerAvailable(ctx, meta)
+		if err != nil {
+			return taskAdoption{task: task, reviewerCI: true}, err
+		}
+		if available {
+			selected := meta
+			plan.reviewer, plan.reviewerCI = &selected, true
+		}
+	}
+	if plan.reviewerCI {
+		return plan, nil
+	}
 	if task.PendingEffect != "" || task.State == store.Reconcile || task.State == store.Merged || task.State == store.Cancelled {
 		return plan, nil
 	}
@@ -205,7 +242,8 @@ func (runners unattachedRunners) refresh(ctx context.Context, db *store.Store) {
 	for taskID, records := range runners {
 		active := false
 		for i, meta := range records {
-			if exit, err := shim.ReadExit(meta.Dir); err == nil && !exit.FinishedAt.IsZero() {
+			if exit, err := shim.ReadExit(meta.Dir); err == nil && !exit.FinishedAt.IsZero() &&
+				!recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) {
 				continue
 			}
 			if meta.ChildPID <= 0 {
@@ -254,7 +292,9 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 		}
 		plan, err := eligibleRunners(ctx, db, task, metas)
 		if err != nil {
-			if err := markAttachFailure(ctx, db, task, err); err != nil {
+			if plan.reviewerCI {
+				log.Printf("select detached Reviewer CI handoff for %s: %v", task.IssueKey, err)
+			} else if err := markAttachFailure(ctx, db, task, err); err != nil {
 				return nil, nil, err
 			}
 			skip[taskID] = true
@@ -295,13 +335,26 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 	}
 	executions := make([]scheduler.Adopted, 0, len(plans))
 	for _, plan := range pendingPlans {
-		executions = append(executions, plan.execution)
+		if !plan.plan.reviewerCI {
+			executions = append(executions, plan.execution)
+		}
 	}
 	for _, plan := range pendingPlans {
 		select {
 		case err := <-plan.ready:
 			taskID := plan.execution.Task.ID
 			if err == nil {
+				if plan.plan.reviewerCI {
+					current, err := db.Task(ctx, taskID)
+					if err != nil {
+						return executions, unattached, err
+					}
+					// Cleanup has finished. Only an executing successor
+					// needs ownership registered with the dispatcher.
+					if store.IsActive(current.State) {
+						executions = append(executions, plan.execution)
+					}
+				}
 				unattached[taskID] = slices.DeleteFunc(unattached[taskID], func(meta shim.Meta) bool {
 					if plan.plan.reviewer != nil && meta.ShimID == plan.plan.reviewer.ShimID {
 						return true
@@ -310,6 +363,10 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 						return meta.ShimID == actor.ShimID
 					})
 				})
+				continue
+			}
+			if plan.plan.reviewerCI {
+				log.Printf("clean up detached Reviewer CI handoff for %s: %v", plan.execution.Task.IssueKey, err)
 				continue
 			}
 			if err := markAttachFailure(ctx, db, plan.execution.Task, err); err != nil {

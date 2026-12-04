@@ -463,8 +463,12 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 		limit        int
 		worker       bool
 		stalePlan    bool
-		wrongPrompt  bool
+		stripRef     bool
+		wrongReply   bool
+		steer        bool
 		autoApproval bool
+		repliedFirst bool
+		finishedRun  bool
 	}{
 		{name: "attention"},
 		{name: "automatic", limit: 2},
@@ -476,8 +480,22 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 		{name: "queued_reply_after_auto_approval", action: "reply", autoApproval: true},
 		{name: "running_reply", action: "reply", limit: 2, worker: true},
 		{name: "running_reply_after_plan", action: "reply", limit: 2, worker: true, stalePlan: true},
-		{name: "reply_to_mismatched_attention", action: "reply", limit: 2, wrongPrompt: true},
-		{name: "cancel", action: "cancel", limit: 2},
+		// A legal steer after the reply must preserve the accepted reply and
+		// still settle the same failed reviewer run.
+		{name: "running_reply_then_steer", action: "reply", limit: 2, worker: true, steer: true},
+		// The journaled route says the handoff was correlated, but the
+		// attention's reviewer_run ref was lost: the reply cannot be proven,
+		// so the resume fails closed instead of trusting presentation copy.
+		{name: "reply_with_missing_correlation_ref", action: "reply", limit: 2, stripRef: true},
+		// The attention was resolved to a different text than the successor
+		// carries: an unrelated resolution never proves this successor.
+		{name: "reply_with_mismatched_resolution_text", action: "reply", limit: 2, wrongReply: true},
+		{name: "cancel_active_run_from_stale_plan", action: "cancel", limit: 2, stalePlan: true},
+		// The reply is a preserved successor: the later cancel keeps it.
+		{name: "reply_then_cancel", action: "cancel", limit: 2, repliedFirst: true, stalePlan: true},
+		// The old daemon finalized the run (failed-check summary intact) but
+		// crashed before teardown: settle without refinish, close, clean.
+		{name: "cancel_already_finished_run", action: "cancel", limit: 2, finishedRun: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
@@ -581,12 +599,18 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				routed.ReviewedSHA != "" || routed.ApprovedSHA != "" || routed.ReviewedBaseSHA != "" {
 				t.Fatalf("CI transition was not durable: %+v (%v)", routed, err)
 			}
-			if active, err := engine.Store.Run(ctx, task.ID, run.ID); err != nil || active.Status != "running" {
-				t.Fatalf("reviewer run should still be active: %+v (%v)", active, err)
+			if !tc.finishedRun {
+				if active, err := engine.Store.Run(ctx, task.ID, run.ID); err != nil || active.Status != "running" {
+					t.Fatalf("reviewer run should still be active: %+v (%v)", active, err)
+				}
 			}
 			planned := routed
 			if tc.action != "" {
-				routed = applyReviewerCIHumanAction(t, engine.Store, routed, tc.action, tc.wrongPrompt)
+				if tc.repliedFirst {
+					routed = applyReviewerCIHumanAction(t, engine.Store, routed, "reply", false, false)
+					planned = routed
+				}
+				routed = applyReviewerCIHumanAction(t, engine.Store, routed, tc.action, tc.stripRef, tc.wrongReply)
 				wantState = store.Queued
 				wantResume, wantReply := store.Running, "retry after billing was restored"
 				wantDrift, wantTrips := 0, 0
@@ -594,14 +618,53 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 					wantState, wantResume = store.Running, ""
 				}
 				if tc.action == "cancel" {
-					wantState, wantReply, wantRounds = store.Cancelled, "", 0
-					wantDrift, wantTrips = 2, 3
+					wantState, wantRounds = store.Cancelled, 0
+					if tc.repliedFirst {
+						// The earlier reply stays preserved across the cancel;
+						// the reply already cleared the drift streak.
+						wantDrift, wantTrips = 0, 0
+					} else {
+						wantReply, wantDrift, wantTrips = "", 2, 3
+					}
 				}
 				if routed.State != wantState || routed.ResumeState != wantResume || routed.ReplyText != wantReply ||
 					routed.BaseDriftRounds != wantDrift || routed.ConsecutiveDesignTrips != wantTrips ||
 					routed.CIRepairRounds != wantRounds || routed.ReviewRounds != wantReviewRounds {
 					t.Fatalf("unexpected HITL successor: %+v, reply=%q", routed, routed.ReplyText)
 				}
+			}
+			if tc.steer {
+				if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, task.ID, "steer", hitl.ChannelControlAPI,
+						[]byte(`{"text":"Also reproduce the build locally"}`))
+					return err
+				}); err != nil {
+					t.Fatalf("legal steer was not accepted: %v", err)
+				}
+				if routed, err = engine.Store.Task(ctx, task.ID); err != nil || len(routed.Steering) != 1 ||
+					routed.ReplyText != "retry after billing was restored" || routed.State != store.Running {
+					t.Fatalf("steer did not preserve the accepted reply: %+v (%v)", routed, err)
+				}
+			}
+			var finishedAtBefore time.Time
+			if tc.finishedRun {
+				// The old daemon finalized the run (preserving the failed-check
+				// summary) but crashed before teardown: binding and scratch stay.
+				writer, err := runlog.Reopen(ctx, engine.Store, engine.LogRoot, run)
+				if err != nil {
+					t.Fatal(err)
+				}
+				run.Status = "failed"
+				run.Summary = (&ciFailure{prNumber: task.PRNumber, head: reviewCandidateHEAD,
+					summary: "compile (FAILURE)"}).Error()
+				if err := writer.Finish(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+				stored, err := engine.Store.Run(ctx, task.ID, run.ID)
+				if err != nil || stored.Status != "failed" || stored.FinishedAt == nil {
+					t.Fatalf("seed finished run: %+v (%v)", stored, err)
+				}
+				finishedAtBefore = *stored.FinishedAt
 			}
 			leadID := store.LeadActorID(task.ID)
 			beforeMailbox, err := engine.Store.PendingActorMessages(ctx, task.ID, leadID)
@@ -640,20 +703,66 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				planned = routed
 			}
 			err = engine.ResumeReviewer(ctx, planned, meta, probe.ready)
-			if tc.wrongPrompt || tc.action == "cancel" {
+			switch {
+			case tc.stripRef || tc.wrongReply:
+				// Fail closed: nothing attaches, nothing settles, the run and
+				// the task successor stay exactly as the human left them.
 				active, runErr := engine.Store.Run(ctx, task.ID, run.ID)
-				if err == nil || !strings.Contains(err.Error(), "does not belong to the reviewing task") ||
-					probe.calls != 1 || probe.err != err || attaches != 0 || worktrees.cleanups != 0 ||
-					runErr != nil || active.Status != "running" || runHasTerminalResult(t, run.LogPath) {
-					t.Fatalf("unsafe successor was adopted: err=%v, ready=%+v, attaches=%d, cleanups=%d, run=%+v (%v)",
+				if err == nil || probe.calls != 1 || probe.err != err || attaches != 0 ||
+					worktrees.cleanups != 0 || runErr != nil || active.Status != "running" ||
+					runHasTerminalResult(t, run.LogPath) {
+					t.Fatalf("unprovable CI evidence must fail closed: err=%v, ready=%+v, attaches=%d, cleanups=%d, run=%+v (%v)",
 						err, probe, attaches, worktrees.cleanups, active, runErr)
 				}
-			} else if tc.worker {
+				final, err := engine.Store.Task(ctx, task.ID)
+				if err != nil || !reflect.DeepEqual(final, routed) {
+					t.Fatalf("failed proof changed the successor: %+v (%v), reply=%q", final, err, final.ReplyText)
+				}
+				return
+			case tc.action == "cancel":
+				// Verified cancel evidence settles the same old run exactly
+				// once, preserving the failed-check summary; the cancelled task
+				// is never reopened and never handed to Lead.
+				finished, finErr := engine.Store.Run(ctx, task.ID, run.ID)
+				if err != nil || probe.calls != 1 || probe.err != nil || attaches != 1 ||
+					attached.closes != 1 || worktrees.cleanups != 1 || worktrees.pushes != 0 ||
+					finErr != nil || finished.Status != "failed" ||
+					!strings.Contains(finished.Summary, "compile (FAILURE)") {
+					t.Fatalf("verified cancel evidence did not settle the old run: err=%v, ready=%+v, attaches=%d, closes=%d, cleanups=%d, run=%+v (%v)",
+						err, probe, attaches, attached.closes, worktrees.cleanups, finished, finErr)
+				}
+				final, err := engine.Store.Task(ctx, task.ID)
+				if err != nil || !reflect.DeepEqual(final, routed) {
+					t.Fatalf("settlement changed the cancelled task: %+v (%v), reply=%q", final, err, final.ReplyText)
+				}
+				if _, err := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("settlement should leave the attention resolved: %v", err)
+				}
+				if tc.finishedRun && !finished.FinishedAt.Equal(finishedAtBefore) {
+					t.Fatalf("already finished run was refinished: %v vs %v", finished.FinishedAt, finishedAtBefore)
+				}
+				// Exactly once: after settlement the binding is gone, so a
+				// second resume fails closed without touching anything.
+				again := resumeProbe{}
+				if err := engine.ResumeReviewer(ctx, planned, meta, again.ready); err == nil ||
+					again.calls != 1 || again.err != err || attaches != 1 || attached.closes != 1 ||
+					worktrees.cleanups != 1 {
+					t.Fatalf("settled run was finalized twice: err=%v, ready=%+v, attaches=%d, closes=%d, cleanups=%d",
+						err, again, attaches, attached.closes, worktrees.cleanups)
+				}
+				settled, err := engine.Store.Run(ctx, task.ID, run.ID)
+				if err != nil || settled.Status != "failed" || !strings.Contains(settled.Summary, "compile (FAILURE)") {
+					t.Fatalf("second resume changed the settled run: %+v (%v)", settled, err)
+				}
+				return
+			case tc.worker:
 				if !errors.Is(err, ErrHotDetach) || leadBoundaries != 1 {
 					t.Fatalf("retained slot did not reach Lead after cleanup: err=%v, phase boundaries=%d", err, leadBoundaries)
 				}
-			} else if err != nil {
-				t.Fatal(err)
+			default:
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.action != "" {
 				final, err := engine.Store.Task(ctx, task.ID)
@@ -664,12 +773,15 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 					t.Fatalf("reviewer should leave attention resolved: %v", err)
 				}
 				afterMailbox, err := engine.Store.PendingActorMessages(ctx, task.ID, leadID)
-				if err != nil || !reflect.DeepEqual(beforeMailbox, afterMailbox) ||
-					tc.action == "reply" && (len(afterMailbox) != 1 || afterMailbox[0].Kind != "human_reply") {
-					t.Fatalf("unexpected mailbox: before=%+v after=%+v (%v)", beforeMailbox, afterMailbox, err)
+				wantMailbox := 1
+				if tc.steer {
+					// The accepted reply is preserved; the later legal steer is
+					// delivered next to it without disturbing either.
+					wantMailbox = 2
 				}
-				if tc.wrongPrompt || tc.action == "cancel" {
-					return
+				if err != nil || !reflect.DeepEqual(beforeMailbox, afterMailbox) ||
+					tc.action == "reply" && (len(afterMailbox) != wantMailbox || afterMailbox[0].Kind != "human_reply") {
+					t.Fatalf("unexpected mailbox: before=%+v after=%+v (%v)", beforeMailbox, afterMailbox, err)
 				}
 			}
 			finished, err := engine.Store.Run(ctx, task.ID, run.ID)
@@ -716,28 +828,49 @@ func (h *noReviewerRecoveryPRRead) GetPR(context.Context, config.Repo, int) (mer
 	return merge.PullRequest{}, nil
 }
 
-func applyReviewerCIHumanAction(t *testing.T, db *store.Store, task store.Task, action string, wrongPrompt bool) store.Task {
+func applyReviewerCIHumanAction(t *testing.T, db *store.Store, task store.Task, action string,
+	stripRef bool, mismatch ...bool,
+) store.Task {
 	t.Helper()
+	wrongResponse := len(mismatch) != 0 && mismatch[0]
 	ctx := t.Context()
-	attention, err := db.OpenAttention(ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	reply := ""
 	if action == "reply" {
 		reply = "retry after billing was restored"
 	}
-	payload := fmt.Appendf(nil, `{"text":%q,"attention_id":%d,"revision":%d}`, reply, attention.ID, attention.Revision)
+	payload := map[string]any{"text": reply}
+	// Cancel after a reply has no open attention left: the payload must not
+	// pin one, mirroring the real control-channel shape.
+	if attention, err := db.OpenAttention(ctx, task.ID); err == nil {
+		payload["attention_id"], payload["revision"] = attention.ID, attention.Revision
+	} else if !errors.Is(err, store.ErrNotFound) {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Change(ctx, func(tx *store.Tx) error {
-		if wrongPrompt {
-			if _, err := tx.Exec("UPDATE attentions SET prompt_text=? WHERE id=?", "unrelated question", attention.ID); err != nil {
-				return err
-			}
-		}
-		_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, payload)
+		_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, data)
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+	// Corrupt the durable evidence instead of the presentation copy: either
+	// the run correlation ref disappears, or the attention resolves to a
+	// different text than the successor carries.
+	if stripRef || wrongResponse {
+		column, value := "external_refs_json", "{}"
+		if wrongResponse {
+			column, value = "response_text", "an unrelated human answer"
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec("UPDATE attentions SET "+column+"=? WHERE task_id=? AND kind='needs_input'",
+				value, task.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Compare persisted representations, including fields initialized by SQLite.
 	successor, err := db.Task(ctx, task.ID)

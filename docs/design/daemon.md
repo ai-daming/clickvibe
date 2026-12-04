@@ -233,6 +233,7 @@ stateDiagram-v2
 - `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead 无条件使用全新会话（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见 §6.5 Lead 会话轮换。
 - **审查阶段 CI 修复**：审查门禁确认当前 PR、HEAD 和冻结基线匹配但检查失败时，Daemon 使用已有快照中的失败检查名称和结论（脱敏并限制长度）。CI 失败转回开发时清除 `reviewed_sha`、`approved_sha` 和冻结的 `reviewed_base_sha`，保留历史审查报告供 Lead、Reviewer 和 Design Reset 使用。原 HEAD 再次提交时仍须经过 Done Gate 和独立审查。无待确认的远端操作且仍有额度时，Daemon 在同一事务中递增 `ci_repair_rounds`、切回 `running` 并投递 `ci_checks_failed` 给原 Lead。Lead 按需在任务环境运行 `cv-worker ci-diagnose --head <候选完整 SHA>`。命令通过已认证的任务 IPC 调用 Daemon，校验当前任务和故障事件，再使用仓库配置的 GitHub 身份（包括 `gh_config_dir`）读取匹配 PR 的检查和候选提交的失败步骤日志。响应限时、限量并脱敏。若 GitHub 无法提供可选日志，Lead 结合已有检查摘要和本地复现继续诊断，再修复代码或测试并本地验证。遇到外部服务、账单、权限、密钥或基础设施阻断时，Lead 立即请求人工处理，说明原因和处理动作。推送及其他远端写入仍由 Daemon 执行。
 - **CI 修复配置与暂停**：`defaults.max_ci_repair_rounds` 默认 `3`，仓库可在 `repos` 中覆盖，`0` 禁用自动修复。额度耗尽或禁用时，任务在开发恢复点暂停，提示失败检查，支持回复，Daemon 控制面也可取消任务。确认匹配候选的 CI 转绿时清零；普通重试保留计数。CI 修复不消耗审查轮次，合并阶段仍执行原有合并守卫。
+- Daemon 在提交 detached Reviewer 的 CI 交接时，将原执行的冻结记录与同一事务中的暂停提醒或 Lead 邮箱消息关联。重启后验证原执行、会话和工作树，完成尚未结束的 Reviewer 运行并清理其 Shim 与临时工作树。回复、后续指导与取消保留在任务上；清理过程不重放审查或 CI，也不重新计算审查轮次。
 - **基线返工独立计数与防活锁**：因外部 `base_branch` 推进触发的基线同步返工**不消耗 `max_review_rounds`**，改由 `base_drift_rounds` 单独记录连续漂移次数（每次成功进入最新基线合并或人工介入后清零）；达到连续上限（默认 `3` 次）仍持续漂移时转入 `needs_input` 等待人工协调，防止高并发下无限重审活锁。
 
 ### 6.4 Steering、返工闭环与合并守卫

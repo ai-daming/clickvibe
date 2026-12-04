@@ -71,11 +71,12 @@ func summarizeFailedChecks(evidence []merge.CheckEvidence, required bool) string
 }
 
 type ciRepairEvent struct {
-	PRNumber int    `json:"pr_number"`
-	Head     string `json:"head_sha"`
-	Round    int    `json:"round"`
-	Limit    int    `json:"limit"`
-	Summary  string `json:"summary"`
+	PRNumber        int    `json:"pr_number"`
+	Head            string `json:"head_sha"`
+	Round           int    `json:"round"`
+	Limit           int    `json:"limit"`
+	Summary         string `json:"summary"`
+	ReviewerHandoff string `json:"reviewer_handoff,omitempty"`
 }
 
 // sameCIReview protects candidate evidence while allowing unrelated steering
@@ -106,6 +107,14 @@ func (e *Engine) resetCIRepair(ctx context.Context, task *store.Task) error {
 }
 
 func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo config.Repo, cause error) error {
+	return e.commitReviewCIHandoff(ctx, task, repo, cause, "")
+}
+
+// commitReviewCIHandoff records the frozen Reviewer correlation in the same
+// transaction as the task transition and its attention or Lead mailbox message.
+func (e *Engine) commitReviewCIHandoff(ctx context.Context, task *store.Task, repo config.Repo,
+	cause error, handoff string,
+) error {
 	var failure *ciFailure
 	if task.State != store.Reviewing || task.PendingEffect != "" || !errors.As(cause, &failure) {
 		return cause
@@ -123,7 +132,9 @@ func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo 
 		if err != nil {
 			return err
 		}
-		if !sameCIReview(&current, task) || current.PRNumber != failure.prNumber {
+		if !sameCIReview(&current, task) || current.PRNumber != failure.prNumber ||
+			handoff != "" && (current.ReviewRounds != task.ReviewRounds ||
+				current.CIRepairRounds != task.CIRepairRounds || current.BaseDriftRounds != task.BaseDriftRounds) {
 			return store.ErrConflict
 		}
 		// Keep the last report for Lead, Reviewer, and the Design Reset guard.
@@ -142,7 +153,7 @@ func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo 
 		}
 		if automatic {
 			event := ciRepairEvent{PRNumber: failure.prNumber, Head: failure.head,
-				Round: current.CIRepairRounds, Limit: limit, Summary: failure.summary}
+				Round: current.CIRepairRounds, Limit: limit, Summary: failure.summary, ReviewerHandoff: handoff}
 			payload, err := json.Marshal(event)
 			if err != nil {
 				return err
@@ -157,7 +168,11 @@ func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo 
 			}
 			prompt := fmt.Sprintf("代码审查阶段的 GitHub CI 未通过。PR #%d，HEAD %s。%s。%s。请处理外部阻断或回复修复指示，Lead 将继续开发。",
 				failure.prNumber, failure.head, failure.summary, reason)
-			if err := tx.NewAttention(current, store.NeedsInput, prompt); err != nil {
+			if handoff != "" {
+				if err := tx.NewReviewerCIAttention(current, prompt, handoff); err != nil {
+					return err
+				}
+			} else if err := tx.NewAttention(current, store.NeedsInput, prompt); err != nil {
 				return err
 			}
 		}
