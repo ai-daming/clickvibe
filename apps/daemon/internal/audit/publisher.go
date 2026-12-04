@@ -23,17 +23,20 @@ const (
 	pollInterval = time.Second
 	postTimeout  = 5 * time.Second
 	maxFindings  = 5
-	// Even with six-character JSON escapes these fields fit the store limit.
-	maxSummary  = 350
-	maxFinding  = 180
+	// Fields are folded before encoding, so JSON escapes at most double
+	// their size. These bounds leave room for metadata and truncation suffixes.
+	maxSummary  = 140
+	maxFinding  = 160
+	maxDetail   = 450
 	maxEvidence = 8192
 )
 
 var (
-	taskIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,64}$`)
-	repoPattern   = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[a-zA-Z0-9_.-]+$`)
-	headPattern   = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	mergeKey      = regexp.MustCompile(`^merge/pr=[1-9][0-9]*:head=([0-9a-f]{40}|unknown)$`)
+	taskIDPattern       = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,64}$`)
+	repoPattern         = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[a-zA-Z0-9_.-]+$`)
+	headPattern         = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	mergeKey            = regexp.MustCompile(`^merge/pr=[1-9][0-9]*:head=([0-9a-f]{40}|unknown)$`)
+	errAuditHeadChanged = errors.New("audit claim reached an unprepared event")
 )
 
 // GitHub is the issue comment write surface used by Publisher.
@@ -66,6 +69,7 @@ type reviewEvidence struct {
 	Head     string   `json:"head"`
 	Summary  string   `json:"summary,omitempty"`
 	Findings []string `json:"findings,omitempty"`
+	Details  []string `json:"details,omitempty"`
 }
 
 type reconcileEvidence struct {
@@ -94,14 +98,28 @@ func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID in
 		return errors.New("invalid audit review metadata")
 	}
 	privacy, _ := LoadPrivacy(ctx, p.store, task)
-	summary := verdict.DecisionBrief
-	if strings.TrimSpace(summary) == "" {
-		summary = verdict.Summary
+	safeLine := func(text string) string {
+		return foldLine(privacy.Text(text).String())
 	}
-	evidence := reviewEvidence{Round: round, PR: pr, Head: strings.ToLower(head), Summary: bound(privacy.Text(summary).String(), maxSummary)}
+	summary, brief := safeLine(verdict.Summary), safeLine(verdict.DecisionBrief)
+	if brief == "" {
+		brief = summary
+	}
+	evidence := reviewEvidence{Round: round, PR: pr, Head: strings.ToLower(head), Summary: bound(brief, maxSummary)}
+	if summary != "" && summary != evidence.Summary {
+		evidence.Details = append(evidence.Details, bound(summary, maxDetail))
+	} else if brief != evidence.Summary {
+		evidence.Details = append(evidence.Details, bound(brief, maxDetail))
+	}
 	addFinding := func(text string) {
-		if safe := bound(privacy.Text(text).String(), maxFinding); safe != "" {
-			evidence.Findings = append(evidence.Findings, safe)
+		safe := safeLine(text)
+		if safe == "" {
+			return
+		}
+		finding := bound(safe, maxFinding)
+		evidence.Findings = append(evidence.Findings, finding)
+		if finding != safe {
+			evidence.Details = append(evidence.Details, bound(safe, maxDetail))
 		}
 	}
 	for _, finding := range verdict.StructuredFindings {
@@ -182,16 +200,8 @@ func (p *Publisher) Run(ctx context.Context) {
 	timer := time.NewTimer(pollInterval)
 	defer timer.Stop()
 	for ctx.Err() == nil {
-		event, ok, err := p.store.ClaimAuditMarker(ctx)
-		if err == nil && ok {
-			p.deliver(ctx, event)
+		if p.dispatchNext(ctx) {
 			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			p.warn("claim", 0, &Privacy{suspect: reasonUnreadable}, err)
 		}
 		timer.Reset(pollInterval)
 		select {
@@ -203,16 +213,64 @@ func (p *Publisher) Run(ctx context.Context) {
 	}
 }
 
-func (p *Publisher) deliver(ctx context.Context, event store.AuditEvent) {
+func (p *Publisher) dispatchNext(ctx context.Context) bool {
+	pending, err := p.store.AuditEvents(ctx, 1)
+	if err != nil {
+		p.warn("read queue", 0, &Privacy{suspect: reasonUnreadable}, err)
+		return false
+	}
+	if len(pending) == 0 {
+		return false
+	}
+	for event := pending[0]; ctx.Err() == nil; {
+		post, ready := p.prepare(ctx, event)
+		if !ready || ctx.Err() != nil {
+			return false
+		}
+		var claimed store.AuditEvent
+		var ok bool
+		err := p.store.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			claimed, ok, err = tx.ClaimAuditMarker()
+			if err == nil && ok && claimed.ID != event.ID {
+				// The claim skipped a stale head. Roll it back so the next
+				// event stays queued until its own preparation succeeds.
+				return errAuditHeadChanged
+			}
+			return err
+		})
+		if errors.Is(err, errAuditHeadChanged) {
+			event = claimed
+			continue
+		}
+		if err != nil {
+			p.warn("claim", event.ID, &Privacy{suspect: reasonUnreadable}, err)
+			return false
+		}
+		if ok && post != nil && ctx.Err() == nil {
+			post()
+		}
+		return ok
+	}
+	return false
+}
+
+// prepare resolves local inputs before the durable attempt. A ready event
+// with no POST is permanently invalid and can be retired.
+func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post func(), ready bool) {
 	task, err := p.store.Task(ctx, event.TaskID)
 	if err != nil {
 		p.warn("read task", event.ID, &Privacy{suspect: reasonUnreadable}, err)
-		return
+		return nil, errors.Is(err, store.ErrNotFound)
 	}
-	privacy, _ := LoadPrivacy(ctx, p.store, task)
 	if err := validateTarget(task); err != nil {
 		p.logger.Warn("audit delivery skipped: invalid task or issue identity", "event", event.ID)
-		return
+		return nil, true
+	}
+	privacy, err := LoadPrivacy(ctx, p.store, task)
+	if err != nil && privacy.suspect == reasonUnreadable {
+		p.warn("read reply history", event.ID, privacy, err)
+		return nil, false
 	}
 
 	repo := config.Repo{Repo: task.Repo}
@@ -220,22 +278,24 @@ func (p *Publisher) deliver(ctx context.Context, event store.AuditEvent) {
 		repo, err = p.resolve(ctx, task.Repo)
 		if err != nil {
 			p.warn("resolve repository", event.ID, privacy, err)
-			return
+			return nil, false
 		}
 	}
 	if !validRepo(repo.Repo) || !strings.EqualFold(repo.Repo, task.Repo) {
 		p.logger.Warn("audit delivery skipped: invalid repository routing", "event", event.ID)
-		return
+		return nil, true
 	}
 	body := renderEvent(event, task, repo.Repo)
-	if body == "" || ctx.Err() != nil {
-		return
+	if body == "" {
+		return nil, true
 	}
-	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	defer cancel()
-	if _, err := p.github.PostComment(postCtx, repo, task.IssueNumber, body); err != nil {
-		p.warn("post comment", event.ID, privacy, err)
-	}
+	return func() {
+		postCtx, cancel := context.WithTimeout(ctx, postTimeout)
+		defer cancel()
+		if _, err := p.github.PostComment(postCtx, repo, task.IssueNumber, body); err != nil {
+			p.warn("post comment", event.ID, privacy, err)
+		}
+	}, true
 }
 
 func (p *Publisher) warn(phase string, id int64, privacy *Privacy, err error) {
@@ -367,18 +427,25 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 		var evidence reviewEvidence
 		decision := decisionLabel(event.Decision)
 		if decision != "" && decodeEvidence(event, &evidence) && evidence.Round > 0 && evidence.PR > 0 &&
-			headPattern.MatchString(evidence.Head) && len(evidence.Findings) <= maxFindings {
+			headPattern.MatchString(evidence.Head) && len(evidence.Findings) <= maxFindings && len(evidence.Details) <= maxFindings+1 {
 			fmt.Fprintf(&body, "Decision: %s (round %d)\nPR: https://github.com/%s/pull/%d\nReviewed HEAD: %s\n",
 				decision, evidence.Round, repo, evidence.PR, evidence.Head)
 			fmt.Fprintf(&body, "Reviewer run: %d\n", event.Round)
 			if evidence.Summary != "" {
-				fmt.Fprintf(&body, "\n%s\n", escapeMarkdown(evidence.Summary))
+				fmt.Fprintf(&body, "\n**Summary:** %s\n", renderReviewProse(evidence.Summary))
 			}
 			if len(evidence.Findings) != 0 {
 				body.WriteString("\nFindings:\n")
 				for _, finding := range evidence.Findings {
-					fmt.Fprintf(&body, "- %s\n", escapeMarkdown(foldLine(finding)))
+					fmt.Fprintf(&body, "- %s\n", renderReviewProse(finding))
 				}
+			}
+			if len(evidence.Details) != 0 {
+				body.WriteString("\n<details>\n<summary>Engineering evidence</summary>\n\n")
+				for _, detail := range evidence.Details {
+					fmt.Fprintf(&body, "- %s\n", renderReviewProse(detail))
+				}
+				body.WriteString("\n</details>\n")
 			}
 		} else {
 			if decision != "" {
@@ -413,4 +480,9 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 		body.WriteString("\nCheck the pending operation before resuming the task.\n")
 	}
 	return body.String() + "\n" + marker + "\n"
+}
+
+func renderReviewProse(text string) string {
+	// Also neutralize tilde fences inside Markdown list items.
+	return strings.ReplaceAll(escapeMarkdown(foldLine(text)), "~", "&#126;")
 }
