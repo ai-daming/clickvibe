@@ -48,6 +48,9 @@ func run(args []string) error {
 	if len(args) != 0 && args[0] == "shim" {
 		return runShim(args[1:])
 	}
+	if len(args) != 0 && args[0] == "browser-qa" {
+		args = append([]string{"worker"}, args...)
+	}
 	if len(args) != 0 && args[0] == "worker" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
@@ -177,7 +180,6 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	client.Proxy = cfg.Proxy
 	scanner := &discovery.Scanner{Source: client, Store: db}
 	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment, Proxy: cfg.Proxy}
-	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy}
 	manager, err := worker.Listen(runCtx, worker.Options{
 		Store: db, LogRoot: cfg.LogRoot, StateDir: cfg.StateDir,
 	})
@@ -189,6 +191,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("resolve daemon executable for detached runners: %w", err)
 	}
+	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	engine := &runner.Engine{
 		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,

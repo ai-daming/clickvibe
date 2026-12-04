@@ -86,8 +86,9 @@ func Available() map[string]bool {
 }
 
 type CLI struct {
-	ControlTokenEnv string
-	Proxy           config.Proxy
+	ControlTokenEnv     string
+	Proxy               config.Proxy
+	BrowserQAExecutable string
 }
 
 func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
@@ -110,6 +111,9 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 			return nil, fmt.Errorf("refusing protected child env override %q", key)
 		}
 		env = append(env, key+"="+value)
+	}
+	if cli.BrowserQAExecutable != "" {
+		env = append(env, "CLICKVIBE_BROWSER_QA="+cli.BrowserQAExecutable)
 	}
 	return cli.Proxy.ApplyEnv(env), nil
 }
