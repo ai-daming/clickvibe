@@ -403,7 +403,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}}
 	agents := &deliveryAgent{binary: native}
 	logRoot := filepath.Join(root, "logs")
-	control, err := worker.Listen(ctx, worker.Options{Store: db, LogRoot: logRoot, Executable: native})
+	control, err := worker.Listen(ctx, worker.Options{Store: db, LogRoot: logRoot, StateDir: root, Executable: native})
 	if err != nil {
 		t.Fatal(err)
 	}

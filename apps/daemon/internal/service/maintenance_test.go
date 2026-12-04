@@ -179,9 +179,14 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 	if err := os.Mkdir(worker.Run.LogPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	workerCleanups := make(map[string]int)
 	m := Maintenance{
 		Repos:     Repos{Config: config.Config{LogRoot: logRoot}, Store: db},
 		Worktrees: &runner.Worktrees{Root: workRoot},
+		CleanupRuntime: func(_ context.Context, task store.Task) error {
+			workerCleanups[task.ID]++
+			return nil
+		},
 	}
 	if err := m.cleanTerminalResources(ctx); err == nil {
 		t.Fatal("cleanup did not report the obstructed raw log")
@@ -199,6 +204,9 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if len(workerCleanups) != 1 || workerCleanups[merged.ID] != 2 {
+		t.Fatalf("worker cleanup must retry only the eligible merged task: %v", workerCleanups)
+	}
 	checkMaintenancePaths(t, false, worker.Run.LogPath)
 	checkMaintenancePaths(t, true, lead.Run.PromptPath, worker.Run.PromptPath, worktree(paused), pausedLog.Run.LogPath,
 		worktree(active), activeLog.Run.LogPath)
@@ -210,6 +218,9 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 	finish(activeLog)
 	if err := m.cleanTerminalResources(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if len(workerCleanups) != 2 || workerCleanups[active.ID] != 1 {
+		t.Fatalf("worker cleanup did not wait for the active run: %v", workerCleanups)
 	}
 	checkMaintenancePaths(t, false, worktree(active), activeLog.Run.LogPath)
 	checkMaintenancePaths(t, true, worktree(paused), pausedLog.Run.LogPath)

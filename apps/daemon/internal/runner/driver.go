@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 type SendMode string
@@ -53,6 +54,19 @@ type SessionEvent struct {
 	Err       error
 	Aborted   bool
 	Trace     runlog.Entry
+	// SourceSeq is the shim journal seq of the raw frame the event was
+	// derived from (hot-upgrade.md §5.5). It is zero for direct pipes
+	// and lets the database dedup events re-emitted by a replay.
+	SourceSeq uint64
+	// SourceIndex is the stable zero-based ordinal of the parsed line
+	// inside that raw frame, paired with SourceSeq. It is computed as
+	// lineOrdinal*4 plus an event-category code (activity=0,
+	// turn_started=1, turn_finished=2), so an activity and the final
+	// result derived from the same raw line never collide, and replaying
+	// the same journal always assigns identical indices. Synthetic
+	// events unrelated to a parsed line (process started/exited,
+	// synthesized terminals) carry SourceSeq 0 and no index.
+	SourceIndex uint32
 }
 
 type SessionDriver interface {
@@ -104,6 +118,36 @@ type stdioDriver struct {
 	startupError string
 	nextID       atomic.Uint64
 
+	// Detached transport (hot-upgrade.md §5/§6): when transport is set
+	// the child runs behind an M4 shim and all I/O flows through its
+	// control protocol instead of local pipes.
+	transport     *detachedTransport
+	detachedFlag  atomic.Bool
+	detachOnce    sync.Once
+	stopOnce      sync.Once
+	subCancel     context.CancelFunc
+	anchorPending string
+	anchorArmed   bool
+	srcSeq        atomic.Uint64
+	srcIdx        atomic.Uint32
+	emitFloor     uint64 // journal seq floor below which replayed events are suppressed
+
+	// Replay state, guarded by mu and touched only by the single
+	// subscription goroutine plus attach-time readers.
+	subFromSeq     uint64
+	watermark      uint64
+	gateFired      bool
+	replayDone     chan struct{}
+	replaying      bool
+	flushOnGate    bool
+	subErr         error
+	sentRequests   map[string]string
+	replied        map[string]bool
+	pendingReplies []pendingReply
+	carryOut       []byte
+	carryErr       []byte
+	carryIn        []byte
+
 	done      chan struct{}
 	stop      chan struct{}
 	closeOnce sync.Once
@@ -119,9 +163,14 @@ func NewSessionDriver(controlTokenEnv string) SessionDriver {
 }
 
 func NewSessionDriverWithCLI(cli CLI) SessionDriver {
+	return newStdioDriver(cli, SessionConfig{}, nil)
+}
+
+func newStdioDriver(cli CLI, cfg SessionConfig, proto driverProtocol) *stdioDriver {
 	return &stdioDriver{
-		cli: cli, waiting: make(map[string]chan driverFrame),
-		done: make(chan struct{}), stop: make(chan struct{}), events: make(chan SessionEvent),
+		cli: cli, config: cfg, proto: proto,
+		waiting: make(map[string]chan driverFrame),
+		done:    make(chan struct{}), stop: make(chan struct{}), events: make(chan SessionEvent),
 		wake: make(chan struct{}, 1),
 	}
 }
@@ -150,9 +199,15 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	if err != nil {
 		return err
 	}
+	if d.transport != nil {
+		if d.transport.client != nil {
+			return errors.New("agent session already started")
+		}
+		return d.launchDetached(ctx, spec, env)
+	}
 	cmd := exec.Command(executable(cfg.Role.Backend), spec...)
 	cmd.Dir, cmd.Env = cfg.WorkDir, env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	sysproc.SetProcessGroup(cmd)
 	return d.launch(ctx, cmd)
 }
 
@@ -198,21 +253,33 @@ func (d *stdioDriver) launch(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	d.cmd, d.input, d.output, d.stderr = cmd, input, output, stderr
 	d.pid = cmd.Process.Pid
-	identity, identityErr := processIdentity(ctx, d.pid)
-	if identityErr == nil && !identity.zombie {
-		d.marker = identity.marker
+	marker, identityErr := sysproc.ProcessMarker(ctx, d.pid)
+	d.marker = marker
+	if identityErr != nil && !errors.Is(identityErr, sysproc.ErrProcessAbsent) {
+		// Only an ambiguous identity inspection preempts startup. A known
+		// zombie or absent child still delivers its stderr and EOF through
+		// the normal protocol path, which produces the usual diagnostics.
+		d.lifecycleMu.Unlock()
+		_ = d.Close()
+		return fmt.Errorf("identify %s session: %w", d.config.Role.Backend, identityErr)
 	}
 	d.emit(SessionEvent{Kind: SessionProcessStarted})
 	go d.deliverEvents()
 	go d.readProcess()
 	d.lifecycleMu.Unlock()
-	if identityErr != nil {
-		_ = d.Close()
-		return fmt.Errorf("identify %s session: %w", d.config.Role.Backend, identityErr)
-	}
+	return d.initialize(ctx)
+}
+
+// initialize runs the protocol handshake over whatever transport the
+// driver uses (local pipes or shim write_stdin).
+func (d *stdioDriver) initialize(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
 	defer cancel()
 	if err := d.proto.init(ctx, d); err != nil {
+		if d.transport != nil && errors.Is(context.Cause(ctx), ErrHotDetach) {
+			_ = d.Detach()
+			return ErrHotDetach
+		}
 		_ = d.Close()
 		d.mu.Lock()
 		detail := d.startupError
@@ -254,10 +321,45 @@ func (d *stdioDriver) setSession(id string) error {
 func (d *stdioDriver) Events() <-chan SessionEvent { return d.events }
 
 func (d *stdioDriver) emit(ev SessionEvent) {
+	if d.transport != nil {
+		seq := d.srcSeq.Load()
+		if seq != 0 && seq < d.emitFloor {
+			// Pre-floor replayed history: processed for internal state
+			// reconstruction only, never re-emitted into this controller.
+			return
+		}
+		ev.SourceSeq = seq
+		if seq != 0 {
+			if category, ok := sourceIndexCategory(ev.Kind); ok {
+				line := d.srcIdx.Load()
+				if line > 0 {
+					line--
+				}
+				ev.SourceIndex = line*4 + category
+			} else {
+				// Synthetic events unrelated to a parsed line carry no index.
+				ev.SourceSeq, ev.SourceIndex = 0, 0
+			}
+		}
+	}
 	d.queueMu.Lock()
 	d.queue = append(d.queue, ev)
 	d.queueMu.Unlock()
 	d.notifyRelay()
+}
+
+// sourceIndexCategory maps an event kind onto its category code within
+// a parsed line's SourceIndex slot (lineOrdinal*4 + category).
+func sourceIndexCategory(kind string) (uint32, bool) {
+	switch kind {
+	case SessionActivity:
+		return 0, true
+	case SessionTurnStarted:
+		return 1, true
+	case SessionTurnFinished:
+		return 2, true
+	}
+	return 0, false
 }
 
 func (d *stdioDriver) notifyRelay() {
@@ -381,7 +483,7 @@ func (d *stdioDriver) ready(ctx context.Context) error {
 	case <-d.done:
 		return errSessionClosed
 	default:
-		if d.cmd == nil {
+		if d.cmd == nil && d.transport == nil {
 			return errors.New("agent session has not started")
 		}
 		return nil
@@ -393,10 +495,14 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 		backend: d.config.Role.Backend, workDir: d.config.WorkDir,
 	}}
 	d.mu.Lock()
+	// Arm the pending turn anchor so it rides exactly the first prompt
+	// write (never initialization or async protocol replies).
+	d.anchorArmed = true
 	d.turn = turn
 	d.mu.Unlock()
 	if err := d.proto.prompt(ctx, d, turn, content); err != nil {
 		d.mu.Lock()
+		d.anchorArmed = false
 		if d.turn == turn {
 			d.turn = nil
 			close(turn.done)
@@ -405,6 +511,7 @@ func (d *stdioDriver) prompt(ctx context.Context, content string) error {
 		return err
 	}
 	d.mu.Lock()
+	d.anchorArmed = false
 	if d.turn == turn {
 		d.markStarted(turn)
 	}
@@ -486,10 +593,20 @@ func (d *stdioDriver) finish(turn *driverTurn, aborted bool, err error) {
 	}
 }
 
+// stopRelay terminates the local event relay exactly once; both
+// Detach and Close funnel through it.
+func (d *stdioDriver) stopRelay() {
+	d.stopOnce.Do(func() { close(d.stop) })
+}
+
 func (d *stdioDriver) Close() error {
 	d.closeOnce.Do(func() {
+		if d.transport != nil {
+			d.closeDetached()
+			return
+		}
 		d.lifecycleMu.Lock()
-		close(d.stop)
+		d.stopRelay()
 		if d.cmd == nil {
 			close(d.events)
 			d.lifecycleMu.Unlock()
@@ -502,13 +619,13 @@ func (d *stdioDriver) Close() error {
 			return
 		default:
 		}
-		_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+		_ = sysproc.SignalGroup(d.pid, syscall.SIGTERM)
 		timer := time.NewTimer(driverCloseGrace)
 		defer timer.Stop()
 		select {
 		case <-d.done:
 		case <-timer.C:
-			_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+			_ = sysproc.SignalGroup(d.pid, syscall.SIGKILL)
 			_ = d.output.Close()
 			_ = d.stderr.Close()
 			<-d.done
@@ -530,12 +647,12 @@ func (d *stdioDriver) readProcess() {
 			remaining--
 			if err != nil && readErr == nil {
 				readErr = err
-				_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+				_ = sysproc.SignalGroup(d.pid, syscall.SIGKILL)
 			}
 		case exitErr = <-wait:
 			wait = nil
 			// A tool that outlives the agent can still own an inherited pipe.
-			_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+			_ = sysproc.SignalGroup(d.pid, syscall.SIGTERM)
 			_ = d.output.SetReadDeadline(time.Now().Add(driverCloseGrace))
 			_ = d.stderr.SetReadDeadline(time.Now().Add(driverCloseGrace))
 		}
@@ -543,7 +660,7 @@ func (d *stdioDriver) readProcess() {
 	if wait != nil {
 		exitErr = <-wait
 	}
-	_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+	_ = sysproc.SignalGroup(d.pid, syscall.SIGKILL)
 	for _, file := range []*os.File{d.input, d.output, d.stderr} {
 		_ = file.Close()
 	}
@@ -612,6 +729,13 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 	if err := driver.Send(ctx, req.Prompt, SendSteer); err != nil {
 		return Result{}, err
 	}
+	return waitSingleTurn(ctx, driver, hooks)
+}
+
+// waitSingleTurn drains one turn's events until it finishes (or the
+// session exits). It is usable both after Send on a fresh session and
+// after attaching to a live one whose turn is already running.
+func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Result, error) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -623,7 +747,10 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 			switch event.Kind {
 			case SessionActivity:
 				if hooks.Trace != nil {
-					if err := hooks.Trace(event.Trace); err != nil {
+					entry := event.Trace
+					entry.SourceSeq = event.SourceSeq
+					entry.SourceIndex = event.SourceIndex
+					if err := hooks.Trace(entry); err != nil {
 						return Result{}, err
 					}
 				}
@@ -648,16 +775,22 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 					return res, errors.New("agent did not return a final result")
 				}
 				if hooks.Trace != nil {
-					if err := hooks.Trace(runlog.Entry{
+					entry := runlog.Entry{
 						TS: time.Now(), Type: "result",
 						Detail:   map[string]string{"text": res.Text, "session_id": res.SessionID},
 						TokensIn: res.Usage.In, TokensOut: res.Usage.Out,
-					}); err != nil {
+					}
+					entry.SourceSeq = event.SourceSeq
+					entry.SourceIndex = event.SourceIndex
+					if err := hooks.Trace(entry); err != nil {
 						return res, err
 					}
 				}
 				return res, nil
 			case SessionExited:
+				if event.Err == nil {
+					return Result{}, errors.New("agent session exited cleanly before the awaited turn produced a result; no process error was reported — inspect the session journal and re-send the turn")
+				}
 				return Result{}, event.Err
 			}
 		}

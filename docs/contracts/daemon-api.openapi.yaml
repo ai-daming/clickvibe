@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ClickVibe Daemon Control API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Go ClickVibe Daemon 的控制 API，包含 Lead / Worker / Reviewer 执行树、日志与人工反馈。
 servers:
@@ -31,6 +31,112 @@ paths:
                 $ref: '#/components/schemas/NodeInfo'
         '401': { $ref: '#/components/responses/Unauthorized' }
         '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/node/config:
+    put:
+      tags: [node]
+      summary: 热更新节点并发容量
+      operationId: putNodeConfig
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [max_concurrent_tasks]
+              properties:
+                max_concurrent_tasks: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: 已持久化的节点容量
+          headers:
+            ETag:
+              schema: { type: string }
+            Idempotent-Replay: { $ref: '#/components/headers/IdempotentReplay' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [max_concurrent_tasks, etag]
+                properties:
+                  max_concurrent_tasks: { type: integer, minimum: 1 }
+                  etag: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/node/drain:
+    post:
+      tags: [node]
+      summary: 停止领单并排空活动执行
+      operationId: postNodeDrain
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode: { type: string, enum: [stage, task], default: stage }
+      responses:
+        '200': { $ref: '#/components/responses/DrainState' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/node/undrain:
+    post:
+      tags: [node]
+      summary: 结束排空并恢复领单
+      operationId: postNodeUndrain
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200': { $ref: '#/components/responses/DrainState' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/node/shutdown:
+    post:
+      tags: [node]
+      summary: 关闭 Daemon 并终止执行进程
+      operationId: postNodeShutdown
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: kill_runners
+          in: query
+          required: true
+          schema: { type: boolean, const: true }
+      responses:
+        '202':
+          description: 已接受彻底停机请求
+          headers:
+            Idempotent-Replay: { $ref: '#/components/headers/IdempotentReplay' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shutting_down]
+                properties:
+                  shutting_down: { type: boolean, const: true }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503':
+          description: 该节点未启用彻底停机
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 
   /api/v1/repos/{owner}/{repo}/config:
     get:
@@ -454,6 +560,18 @@ components:
       schema: { type: string }
 
   responses:
+    DrainState:
+      description: 已持久化的排空状态
+      headers:
+        Idempotent-Replay: { $ref: '#/components/headers/IdempotentReplay' }
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [draining, drain_mode]
+            properties:
+              draining: { type: boolean }
+              drain_mode: { type: string, enum: ['', stage, task] }
     Unauthorized:
       description: 未授权
       content:
@@ -494,17 +612,20 @@ components:
 
     NodeInfo:
       type: object
-      required: [node_id, version, healthy, slots, repos, backends]
+      required: [node_id, version, healthy, slots, repos, backends, draining, drain_mode, active_runners]
       properties:
         node_id: { type: string }
         version: { type: string }
         healthy: { type: boolean }
+        draining: { type: boolean }
+        drain_mode: { type: string, enum: ['', stage, task] }
+        active_runners: { type: integer, minimum: 0 }
         slots:
           type: object
           required: [used, capacity]
           properties:
             used: { type: integer }
-            capacity: { type: integer }
+            capacity: { type: integer, minimum: 0, description: 排空期间为零 }
         repos:
           type: array
           items: { type: string }

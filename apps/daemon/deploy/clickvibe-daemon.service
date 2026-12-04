@@ -10,11 +10,15 @@ Group=clickvibe
 WorkingDirectory=/var/lib/clickvibe
 EnvironmentFile=/etc/clickvibe/env
 ExecStart=/opt/clickvibe/bin/clickvibe-daemon --config /etc/clickvibe/config.json
+ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGTERM
-KillMode=mixed
-TimeoutStopSec=60
+KillMode=process
+TimeoutStopSec=45
+# A timed-out restart leaves any in-flight remote write under the old
+# daemon's lock until it has finished recording its result.
+SendSIGKILL=no
 Restart=on-failure
-RestartSec=5
+RestartSec=3
 StateDirectory=clickvibe
 UMask=0077
 

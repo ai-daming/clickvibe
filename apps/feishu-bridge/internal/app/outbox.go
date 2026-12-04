@@ -13,32 +13,46 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-// runOutbox delivers durable Feishu sends, one bounded batch per tick.
-func (a *App) runOutbox(ctx context.Context) error {
+// runOutboxCtx stops polling as soon as the drain (admission) context is
+// cancelled; the in-flight item finishes on the operation context.
+func (a *App) runOutboxCtx(drain, op context.Context) error {
 	ticker := time.NewTicker(outboxPollEvery)
 	defer ticker.Stop()
 	for {
-		if err := a.pollOutbox(ctx); err != nil {
+		// Stop before the first poll after cancellation.
+		if drain.Err() != nil {
+			return nil
+		}
+		if err := a.pollOutboxCtx(drain, op); err != nil {
 			return err
 		}
 		select {
-		case <-ctx.Done():
+		case <-drain.Done():
 			return nil
 		case <-ticker.C:
 		}
 	}
 }
 
-func (a *App) pollOutbox(ctx context.Context) error {
-	items, err := a.Store.PendingOutbox(ctx, outboxBatchLimit)
+// pollOutbox is the single-context wrapper for direct callers/tests.
+func (a *App) pollOutbox(ctx context.Context) error { return a.pollOutboxCtx(ctx, ctx) }
+
+func (a *App) pollOutboxCtx(drain, op context.Context) error {
+	items, err := a.Store.PendingOutbox(drain, outboxBatchLimit)
 	if err != nil {
-		if ctx.Err() != nil {
+		if drain.Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("pending outbox: %w", err)
 	}
 	for _, item := range items {
-		a.deliver(ctx, item)
+		// Drain gate between items: an admitted item is delivered to
+		// completion (durable ack included) on the operation context; the
+		// next untouched item stays pending for the next process.
+		if drain.Err() != nil {
+			return nil
+		}
+		a.deliver(op, item)
 	}
 	return nil
 }

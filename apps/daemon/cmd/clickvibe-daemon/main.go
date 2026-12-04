@@ -45,6 +45,9 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) != 0 && args[0] == "shim" {
+		return runShim(args[1:])
+	}
 	if len(args) != 0 && args[0] == "worker" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
@@ -90,7 +93,7 @@ func run(args []string) error {
 	if *resolve != "" {
 		return offlineAction(db, *resolve, "resolve_unmerged")
 	}
-	return serve(cfg, db)
+	return serve(cfg, *configPath, db)
 }
 
 func printStatus(cfg config.Config) error {
@@ -154,31 +157,44 @@ func offlineAction(db *store.Store, taskID, action string) error {
 	return json.NewEncoder(os.Stdout).Encode(task)
 }
 
-func serve(cfg config.Config, db *store.Store) error {
+func serve(cfg config.Config, configPath string, db *store.Store) error {
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithCancel(signalCtx)
-	defer cancel()
-	if err := recovery.Startup(ctx, db); err != nil {
-		return err
-	}
+	ctx, stopAdmission := context.WithCancel(signalCtx)
+	defer stopAdmission()
+	runCtx, stopExecutions := context.WithCancelCause(context.Background())
+	defer stopExecutions(runner.ErrHotDetach)
+	requestCtx, stopRequests := context.WithCancel(context.Background())
+	defer stopRequests()
+	// SIGHUP reloads hot node settings without disturbing normal work; the
+	// handler runs on its own bounded lifecycle channel.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	reloadDone := make(chan struct{})
 	repos := service.Repos{Config: cfg, Store: db}
 	client := github.New(repos.Resolve)
 	client.Proxy = cfg.Proxy
 	scanner := &discovery.Scanner{Source: client, Store: db}
 	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment, Proxy: cfg.Proxy}
 	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy}
-	manager, err := worker.Listen(ctx, worker.Options{
-		Store: db, LogRoot: cfg.LogRoot,
+	manager, err := worker.Listen(runCtx, worker.Options{
+		Store: db, LogRoot: cfg.LogRoot, StateDir: cfg.StateDir,
 	})
 	if err != nil {
 		return fmt.Errorf("worker control: %w", err)
 	}
 	defer manager.Close()
+	binary, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve daemon executable for detached runners: %w", err)
+	}
+	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	engine := &runner.Engine{
 		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
 		TaskEnvironment: manager.TaskEnvironment,
+		Detached:        runner.NewDetachedSessions(*agent, shimRoot, binary),
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
 			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
@@ -189,31 +205,129 @@ func serve(cfg config.Config, db *store.Store) error {
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
-	runtime.Maintain = (service.Maintenance{Repos: repos, Worktrees: worktrees}).Run
+	engine.DrainMode = runtime.DrainMode
 
-	server, listening, err := controlServer(ctx, cfg, repos, runtime)
+	adopted, unattached, err := adoptRunners(ctx, runCtx, runtime, engine, shimRoot)
 	if err != nil {
+		stopExecutions(runner.ErrHotDetach)
+		for _, execution := range adopted {
+			<-execution.Done
+		}
 		return err
 	}
-	done := runtime.Start(ctx)
+	runtime.Maintain = (service.Maintenance{
+		Repos: repos, Worktrees: worktrees,
+		CleanupRuntime: func(ctx context.Context, task store.Task) error {
+			return errors.Join(manager.CleanupTask(ctx, task), cleanupTerminalShims(ctx, shimRoot, task))
+		},
+		RefreshSlots: func(ctx context.Context) { unattached.refresh(ctx, db) },
+	}).Run
+	hardStop := make(chan struct{}, 1)
+	server, listening, err := controlServer(requestCtx, cfg, repos, runtime, func() {
+		select {
+		case hardStop <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		stopExecutions(runner.ErrHotDetach)
+		for _, execution := range adopted {
+			<-execution.Done
+		}
+		return err
+	}
+	go func() {
+		defer close(reloadDone)
+		reloadOnSignal(ctx, hup, configPath, db, runtime.RequestWake)
+	}()
+	done := runtime.StartOwned(ctx, runCtx, adopted)
 	var serveErr error
+	var hard bool
 	select {
 	case <-ctx.Done():
+	case <-hardStop:
+		hard = true
 	case serveErr = <-listening:
 	}
-	cancel()
-	stopCtx, stopTimeout := context.WithTimeout(context.Background(), 55*time.Second)
-	defer stopTimeout()
-	stopErr := server.Shutdown(stopCtx)
-	select {
-	case <-done:
-	case <-stopCtx.Done():
-		stopErr = errors.Join(stopErr, errors.New("daemon workers did not stop before the shutdown deadline"))
+	stopAdmission()
+	stopErr := quiesceExecution(engine, manager)
+	stopRequests()
+	stopCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+	stopErr = errors.Join(stopErr, server.drain(stopCtx))
+	cancelHTTP()
+	if hard {
+		killCtx, cancelKill := context.WithTimeout(context.Background(), 10*time.Second)
+		stopErr = errors.Join(stopErr, stopRunners(killCtx, shimRoot))
+		cancelKill()
+		stopExecutions(context.Canceled)
+	} else {
+		stopExecutions(runner.ErrHotDetach)
 	}
+	<-done
+	<-reloadDone
 	return errors.Join(serveErr, stopErr)
 }
 
-func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime) (*http.Server, <-chan error, error) {
+func quiesceExecution(engine *runner.Engine, manager *worker.Manager) error {
+	effects := engine.StopEffects()
+	workers := make(chan error, 1)
+	actors := make(chan error, 1)
+	go func() { workers <- manager.Drain(context.Background()) }()
+	go func() { actors <- engine.QuiesceActors(context.Background()) }()
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	var result error
+	for effects != nil || workers != nil || actors != nil {
+		select {
+		case <-effects:
+			effects = nil
+		case err := <-workers:
+			result = errors.Join(result, err)
+			workers = nil
+		case err := <-actors:
+			result = errors.Join(result, err)
+			actors = nil
+		case <-timer.C:
+			log.Print("hot restart is still waiting for active writes or actor commands; the daemon retains the database lock until they settle")
+		}
+	}
+	return result
+}
+
+// reloadOnSignal applies SIGHUP config reloads: only the hot node field
+// max_concurrent_tasks is read and validated; a valid file durably replaces
+// the API capacity override under a store transaction and wakes the scheduler,
+// an invalid one keeps the active configuration and logs a concise sanitized
+// cause (path, size or JSON syntax only — never file contents or credentials).
+// It returns when the serve context is cancelled; each reload is bounded by a
+// timeout derived from that context so no write outlives serving.
+func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, db *store.Store, wake func()) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			capacity, err := config.ReloadCapacity(path)
+			if err != nil {
+				log.Printf("config reload skipped, keeping active config: %v", err)
+				continue
+			}
+			persistCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err = db.Change(persistCtx, func(tx *store.Tx) error { return tx.SetNodeCapacity(capacity) })
+			cancel()
+			if err != nil {
+				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %v", err)
+				continue
+			}
+			log.Printf("config reload applied: max_concurrent_tasks=%d", capacity)
+			if wake != nil {
+				wake()
+			}
+		}
+	}
+}
+
+func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API: %w", err)
@@ -221,7 +335,9 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	handler := api.New(api.Options{
 		Store: repos.Store, Token: cfg.ControlToken, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
-		Repos: repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
+		Wake: runtime.RequestWake, ActiveRunners: runtime.ActiveRunners,
+		RequestShutdown: requestShutdown,
+		Repos:           repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)
 			if errors.Is(err, service.ErrInvalidConfig) {
@@ -253,10 +369,11 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 			return repos.Store.Statistics(ctx, time.Now().UTC().Add(-window))
 		},
 	})
-	server := &http.Server{
+	server := &controlHTTP{Server: &http.Server{
 		Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
+	}, idle: make(map[net.Conn]struct{})}
+	server.ConnState = server.trackConnection
 	listening := make(chan error, 1)
 	go func() {
 		err := server.Serve(listener)

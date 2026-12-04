@@ -3,8 +3,51 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
+
+	"github.com/ai-daming/clickvibe/apps/internal/sqlitebackup"
 )
+
+// schemaVersion is the schema version this binary migrates to. It is the
+// single authority for the migration boundary: prepareMigration uses it to
+// reject databases from a newer binary and to skip the pre-migration
+// snapshot for databases already at the current version.
+const schemaVersion = 8
+
+// prepareMigration snapshots the database before an ascending migration
+// (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
+// and no write transaction begun. Fresh and current databases skip the
+// snapshot, and unsupported versions are rejected before migration.
+func prepareMigration(ctx context.Context, db *sql.DB, path string) error {
+	version, err := sqlitebackup.UserVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+	if version < 0 {
+		return fmt.Errorf("invalid database schema version %d", version)
+	}
+	if version > schemaVersion {
+		return fmt.Errorf("database schema version %d is newer than this daemon supports (%d); run a newer daemon before opening it", version, schemaVersion)
+	}
+	if version == schemaVersion {
+		return nil
+	}
+	if version == 0 {
+		empty, err := sqlitebackup.IsEmpty(ctx, db)
+		if err != nil {
+			return err
+		}
+		if empty {
+			return nil // brand-new database: nothing to migrate or back up
+		}
+		return fmt.Errorf("database contains another application's schema; configure a separate Go daemon state file")
+	}
+	if _, err := sqlitebackup.Backup(ctx, db, path); err != nil {
+		return fmt.Errorf("pre-migration snapshot: %w", err)
+	}
+	return nil
+}
 
 // baseSchema is the immutable version-1 schema. Fresh databases create it
 // verbatim and then run migrations; v1 databases run migrations directly.
@@ -245,6 +288,29 @@ ALTER TABLE tasks ADD COLUMN consecutive_design_trips INTEGER NOT NULL DEFAULT 0
 PRAGMA user_version = 6;
 `
 
+// migrationV7 adds the node-level hot configuration table (hot-upgrade.md §8):
+// persisted max_concurrent_tasks override and drain mode. It is additive and
+// isomorphic to repo_overrides; a single row keyed by 'local' holds the node
+// settings document.
+const migrationV7 = `
+CREATE TABLE IF NOT EXISTS node_overrides (
+	node TEXT PRIMARY KEY,
+	config_json TEXT NOT NULL,
+	etag TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+PRAGMA user_version = 7;
+`
+
+const migrationV8 = `
+CREATE TABLE IF NOT EXISTS shim_progress (
+	run_id INTEGER PRIMARY KEY,
+	seq INTEGER NOT NULL,
+	frame_index INTEGER NOT NULL
+);
+PRAGMA user_version = 8;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -289,9 +355,19 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 5:
-			_, err := tx.Exec(migrationV6)
-			return err
+			if _, err := tx.Exec(migrationV6); err != nil {
+				return err
+			}
+			fallthrough
 		case 6:
+			if _, err := tx.Exec(migrationV7); err != nil {
+				return err
+			}
+			fallthrough
+		case 7:
+			_, err := tx.Exec(migrationV8)
+			return err
+		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)

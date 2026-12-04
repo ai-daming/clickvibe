@@ -9,11 +9,14 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // Each task has a private endpoint for its Lead.
 const (
 	envEndpoint = "CLICKVIBE_WORKER_ENDPOINT"
+	envSocket   = "CLICKVIBE_WORKER_SOCKET"
 	envToken    = "CLICKVIBE_WORKER_CONTEXT"
 
 	defaultTail      = 100
@@ -50,6 +53,9 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// One stable UUID per CLI operation, replayed across transport
+	// switches and retries so the daemon can deduplicate safely.
+	req.RequestID = uuid.NewString()
 	resp, err := post(ctx, req)
 	if err != nil {
 		return err

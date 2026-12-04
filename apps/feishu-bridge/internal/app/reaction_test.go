@@ -337,7 +337,7 @@ func (h *reactionHarness) setDesired(t *testing.T, issue, emoji string) {
 
 func (h *reactionHarness) pollReactions(t *testing.T, ctx context.Context) {
 	t.Helper()
-	h.app.pollRootReactions(ctx)
+	h.app.pollRootReactions(ctx, ctx)
 }
 
 func (h *reactionHarness) pollOutbox(t *testing.T, ctx context.Context) {
@@ -719,7 +719,7 @@ func TestRootReactionClaimFailureLogCarriesSQLiteCause(t *testing.T) {
 	if err := h.db.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
-	h.app.pollRootReactions(ctx)
+	h.app.pollRootReactions(ctx, ctx)
 
 	logs := h.logs.String()
 	for _, want := range []string{
@@ -965,7 +965,7 @@ func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.app.pollRootReactions(ctx)
+		h.app.pollRootReactions(ctx, ctx)
 	}()
 	waitFor(t, "create request to reach the stall server", func() bool {
 		return h.feishu.countOps("create") == 1
@@ -993,7 +993,7 @@ func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 	}
 	h.mustNotClaim(t)
 	fresh := context.Background()
-	h.app.pollRootReactions(fresh)
+	h.app.pollRootReactions(fresh, fresh)
 	h.mustNotClaim(t)
 	if got := h.feishu.countOps("create"); got != 1 {
 		t.Fatalf("parked record must stay parked after cancel, got %d attempts", got)
@@ -1061,7 +1061,7 @@ func TestTextAndCardDeliveryFlowWhileReactionLoopBlocked(t *testing.T) {
 	loopDone := make(chan struct{})
 	go func() {
 		defer close(loopDone)
-		_ = h.app.runRootReactions(loopCtx)
+		_ = h.app.runRootReactions(loopCtx, t.Context())
 	}()
 	waitFor(t, "reaction loop to dispatch the stalled create", func() bool {
 		return h.feishu.countOps("create") == 1
@@ -1098,13 +1098,25 @@ func TestTextAndCardDeliveryFlowWhileReactionLoopBlocked(t *testing.T) {
 		t.Fatalf("blocked loop must not have retried, got %d creates", got)
 	}
 
-	// Shutdown: cancel and release; the loop must terminate promptly.
+	// Begin drain with the first write still in flight and a second reaction queued.
+	second := h.seedBoundIssue(t, 16, "om_wait16")
+	h.setDesired(t, second, "OK")
 	cancelLoop()
 	h.feishu.unblock()
 	select {
 	case <-loopDone:
 	case <-time.After(10 * time.Second):
 		t.Fatal("reaction loop did not stop after cancellation")
+	}
+	if got := h.feishu.countOps("create"); got != 1 {
+		t.Fatalf("drain began a new write, got %d creates", got)
+	}
+	if state := h.rootReactionState(t, "om_block14"); state != store.RootReactionIdle {
+		t.Fatalf("in-flight reaction did not settle during drain: %q", state)
+	}
+	item, err := h.db.ClaimRootReaction(ctx)
+	if err != nil || item.MessageID != "om_wait16" {
+		t.Fatalf("queued reaction missing after drain: %+v, %v", item, err)
 	}
 }
 

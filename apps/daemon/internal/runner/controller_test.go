@@ -122,11 +122,11 @@ type controllerExit struct {
 	err     error
 }
 
-func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Duration) *controllerHarness {
+func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...any) *controllerHarness {
 	return newControllerHarnessWithReview(t, idle, "", 0, reclaim...)
 }
 
-func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...time.Duration) *controllerHarness {
+func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...any) *controllerHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	root := t.TempDir()
@@ -203,8 +203,13 @@ func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewRepo
 		},
 	})
 	h.c.workerIdleLimit = idle
-	if len(reclaim) > 0 {
-		h.c.idleReclaimLimit = reclaim[0]
+	for _, extra := range reclaim {
+		switch v := extra.(type) {
+		case time.Duration:
+			h.c.idleReclaimLimit = v
+		case func(context.Context) (string, error):
+			h.c.config.DrainMode = v
+		}
 	}
 	go func() { result, err := h.c.Run(ctx); h.exit <- controllerExit{result, err} }()
 	return h

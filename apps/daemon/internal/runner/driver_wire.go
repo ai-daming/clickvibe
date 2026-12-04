@@ -24,7 +24,12 @@ type driverFrame struct {
 	Data       json.RawMessage `json:"data"`
 	Success    bool            `json:"success"`
 	RequestID  string          `json:"request_id"`
-	Response   struct {
+	UUID       string          `json:"uuid"`
+	SessionRef string          `json:"session_id"`
+	Request    struct {
+		Subtype string `json:"subtype"`
+	} `json:"request"`
+	Response struct {
 		Subtype   string          `json:"subtype"`
 		RequestID string          `json:"request_id"`
 		Error     string          `json:"error"`
@@ -33,6 +38,14 @@ type driverFrame struct {
 }
 
 func (d *stdioDriver) write(ctx context.Context, frame any) error {
+	return d.writeFrame(ctx, frame, true)
+}
+
+// writeFrame serialises one protocol line to the child's stdin. On the
+// shim transport allowAnchor lets the pending turn anchor ride this
+// write; async replies and internal control writes must pass false so
+// the anchor is only ever recorded on the first prompt write.
+func (d *stdioDriver) writeFrame(ctx context.Context, frame any, allowAnchor bool) error {
 	payload, err := json.Marshal(frame)
 	if err != nil {
 		return err
@@ -41,6 +54,24 @@ func (d *stdioDriver) write(ctx context.Context, frame any) error {
 	defer d.writeMu.Unlock()
 	if err := d.ready(ctx); err != nil {
 		return err
+	}
+	if t := d.transport; t != nil {
+		if t.client == nil {
+			return errSessionClosed
+		}
+		anchor := ""
+		if allowAnchor {
+			d.mu.Lock()
+			if d.anchorArmed && d.anchorPending != "" {
+				anchor = d.anchorPending
+				d.anchorPending = ""
+			}
+			d.mu.Unlock()
+		}
+		// The shim journals raw stdin bytes verbatim; the NDJSON framing
+		// newline that the direct pipe path appends must ride here too,
+		// otherwise replayed frames concatenate adjacent protocol lines.
+		return t.client.WriteStdin(ctx, append(payload, '\n'), false, anchor)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := d.input.SetWriteDeadline(deadline); err != nil {
@@ -169,24 +200,56 @@ func (d *stdioDriver) onLine(line []byte) {
 	}
 	if waiter := d.waiting[key]; key != "" && waiter != nil {
 		delete(d.waiting, key)
+		// A live native waiter owns this reply: never let it enter the
+		// historical request mapping for a second processing.
+		delete(d.sentRequests, key)
+		delete(d.sentRequests, "ctrl:"+key)
 		frame.activeTurn = d.turn
 		waiter <- frame
 		return
 	}
 	if len(frame.ID) != 0 && frame.Method != "" {
+		if d.transport != nil && d.deferServerReply(frame) {
+			return
+		}
 		d.rejectServerRequest(frame)
 		return
 	}
 	if frame.Type == "control_request" {
+		if d.transport != nil && d.deferClaudeReply(frame) {
+			return
+		}
 		d.rejectClaudeRequest(frame)
 		return
 	}
 	if turn := d.turn; turn != nil {
+		if d.transport != nil {
+			if cmd, historic := d.takeHistoricCommandReply(frame); historic {
+				d.applyHistoricReply(frame, cmd)
+				return
+			}
+		}
 		d.proto.consume(d, turn, frame, json.RawMessage(bytes.Clone(line)))
+	} else if d.transport != nil {
+		if cmd, historic := d.takeHistoricCommandReply(frame); historic {
+			// Session handshakes can complete while no turn is open.
+			d.applyHistoricReply(frame, cmd)
+		}
+	}
+	if d.transport != nil && d.session == "" {
+		if p, ok := d.proto.(*claudeProtocol); ok && p.sessionID != "" {
+			d.session = p.sessionID // recovered from replayed events
+		}
 	}
 }
 
 func (d *stdioDriver) rejectServerRequest(frame driverFrame) {
+	d.writeReply(d.serverRejectReply(frame))
+}
+
+// serverRejectReply builds the canned client reply for an inbound
+// JSON-RPC server request; split out so replay can defer it verbatim.
+func (d *stdioDriver) serverRejectReply(frame driverFrame) map[string]any {
 	id := frame.ID
 	reply := map[string]any{"id": id}
 	switch d.config.Role.Backend {
@@ -204,23 +267,27 @@ func (d *stdioDriver) rejectServerRequest(frame driverFrame) {
 	if reply["result"] == nil {
 		reply["error"] = map[string]any{"code": -32601, "message": "Client capability is unavailable"}
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), driverRequestTimeout)
-		defer cancel()
-		_ = d.write(ctx, reply)
-	}()
+	return reply
+}
+
+func (d *stdioDriver) claudeRejectReply(frame driverFrame) map[string]any {
+	return map[string]any{
+		"type": "control_response", "response": map[string]any{
+			"subtype": "success", "request_id": frame.RequestID,
+			"response": map[string]string{"behavior": "deny", "message": "Interactive approval is unavailable"},
+		},
+	}
 }
 
 func (d *stdioDriver) rejectClaudeRequest(frame driverFrame) {
+	d.writeReply(d.claudeRejectReply(frame))
+}
+
+func (d *stdioDriver) writeReply(reply map[string]any) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), driverRequestTimeout)
 		defer cancel()
-		_ = d.write(ctx, map[string]any{
-			"type": "control_response", "response": map[string]any{
-				"subtype": "success", "request_id": frame.RequestID,
-				"response": map[string]string{"behavior": "deny", "message": "Interactive approval is unavailable"},
-			},
-		})
+		_ = d.writeFrame(ctx, reply, false)
 	}()
 }
 

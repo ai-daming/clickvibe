@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -118,11 +119,11 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 }
 
 func TestActorStartupRestoresWorkerEvidenceAndRespectsHumanPause(t *testing.T) {
-	for _, paused := range []bool{false, true} {
-		name := "running"
-		if paused {
-			name = "needs_input"
-		}
+	for _, tc := range []struct {
+		paused, live bool
+	}{{live: true}, {live: false}, {paused: true, live: true}, {paused: true, live: false}} {
+		name := fmt.Sprintf("state=%s,process=%s", map[bool]string{false: "running", true: "needs_input"}[tc.paused],
+			map[bool]string{false: "dead", true: "live"}[tc.live])
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
@@ -174,7 +175,7 @@ func TestActorStartupRestoresWorkerEvidenceAndRespectsHumanPause(t *testing.T) {
 				if err := tx.SaveActor(&worker); err != nil {
 					return err
 				}
-				if !paused {
+				if !tc.paused {
 					leadTurn := store.ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "initial"}
 					return tx.StartActorTurn(&leadTurn, nil)
 				}
@@ -186,8 +187,63 @@ func TestActorStartupRestoresWorkerEvidenceAndRespectsHumanPause(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if !tc.live {
+				if err := child.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				_, _ = child.Process.Wait()
+			}
 			if err := Startup(ctx, db); err != nil {
 				t.Fatal(err)
+			}
+			if tc.live {
+				if tc.paused {
+					// A positively identified live orphan of a waiting task
+					// gets the baseline cleanup without changing the human
+					// attention: the process is stopped, the Worker evidence
+					// lands in the Lead mailbox, the task stays NeedsInput.
+					if runner.ProcessAlive(ctx, child.Process.Pid, marker) {
+						t.Fatal("live orphan of a waiting task must be cleaned up")
+					}
+					got, err := db.Actor(ctx, task.ID, worker.ID)
+					if err != nil || got.State != store.ActorFailed || got.PID != 0 || got.SessionID != worker.SessionID {
+						t.Fatalf("waiting-task orphan recovery: %+v (%v)", got, err)
+					}
+					messages, err := db.PendingActorMessages(ctx, task.ID, lead.ID)
+					if err != nil || len(messages) != 1 || messages[0].Kind != "worker_failed" {
+						t.Fatalf("waiting-task orphan mailbox: %+v (%v)", messages, err)
+					}
+					current, err := db.Task(ctx, task.ID)
+					if err != nil || current.State != store.NeedsInput {
+						t.Fatalf("waiting task must keep its waiting state: %+v (%v)", current, err)
+					}
+					attention, err := db.OpenAttention(ctx, task.ID)
+					if err != nil || attention.Kind != "needs_input" {
+						t.Fatalf("existing human attention must survive the cleanup: %+v (%v)", attention, err)
+					}
+					if _, claimed, err := db.Claim(ctx, 1, limits); err != nil || claimed {
+						t.Fatalf("waiting task must not be claimable: %t (%v)", claimed, err)
+					}
+					return
+				}
+				// A live actor process of active work stays intact: no kill,
+				// no evidence rewrite; the task waits in reconcile.
+				if !runner.ProcessAlive(ctx, child.Process.Pid, marker) {
+					t.Fatal("live actor process did not survive recovery")
+				}
+				got, err := db.Actor(ctx, task.ID, worker.ID)
+				if err != nil || got.State != store.ActorRunning || got.PID != child.Process.Pid ||
+					got.ProcessStartTime != marker {
+					t.Fatalf("live worker record must stay intact: %+v (%v)", got, err)
+				}
+				current, err := db.Task(ctx, task.ID)
+				if err != nil || current.State != store.Reconcile {
+					t.Fatalf("live task state: %+v (%v)", current, err)
+				}
+				if _, claimed, err := db.Claim(ctx, 1, limits); err != nil || claimed {
+					t.Fatalf("protected task must not be claimable: %t (%v)", claimed, err)
+				}
+				return
 			}
 			if runner.ProcessAlive(ctx, worker.PID, marker) {
 				t.Fatal("identified orphan survived recovery")
@@ -209,15 +265,357 @@ func TestActorStartupRestoresWorkerEvidenceAndRespectsHumanPause(t *testing.T) {
 			}
 			current, err := db.Task(ctx, task.ID)
 			want := store.Queued
-			if paused {
+			if tc.paused {
 				want = store.NeedsInput
 			}
 			if err != nil || current.State != want {
 				t.Fatalf("task after restart: %+v (%v)", current, err)
 			}
-			if _, claimed, err := db.Claim(ctx, 1, limits); err != nil || claimed == paused {
+			if _, claimed, err := db.Claim(ctx, 1, limits); err != nil || claimed == tc.paused {
 				t.Fatalf("claim after restart: %t (%v)", claimed, err)
 			}
 		})
+	}
+}
+
+// fixtureTask creates one queued task and claims it into the given state.
+func fixtureTask(t *testing.T, ctx context.Context, db *store.Store, repo string) store.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{{
+		Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok {
+		t.Fatalf("claim: %v, %t", err, ok)
+	}
+	return task
+}
+
+func TestStartupDeadReviewRequeuesWithoutRerunning(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/dead-review"
+	task := fixtureTask(t, ctx, db, repo)
+	limits := []string{repo}
+	lead := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "codex", SessionID: "lead-saved"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&lead); err != nil {
+			return err
+		}
+		task.State, task.ResumeState = store.Reviewing, ""
+		task.ReviewedBaseSHA, task.ReviewedSHA, task.ReviewReport = "base-1", "head-1", "## Review\napproved"
+		task.PRNumber = 17
+		return tx.SaveTask(&task)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "reviewer", Stage: "review"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No process was ever registered: the reviewer never started or died
+	// without leaving a pid.
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != store.Queued || current.ResumeState != store.Reviewing {
+		t.Fatalf("dead review must requeue with its resume state: %+v", current)
+	}
+	if current.ReviewReport == "" || current.ReviewedSHA != "head-1" || current.PRNumber != 17 {
+		t.Fatalf("durable review evidence was lost: %+v", current)
+	}
+	finished, err := db.Run(ctx, task.ID, run.ID)
+	if err != nil || finished.Status != "interrupted" {
+		t.Fatalf("review run must be marked interrupted: %+v (%v)", finished, err)
+	}
+	// A reviewing task has no controller mailbox contract; no system_nudge
+	// note is created for it.
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type == "attention.opened" {
+			t.Fatalf("dead review must not open an attention: %+v", event)
+		}
+	}
+	// The scheduler can immediately re-claim the parked review.
+	if _, claimed, err := db.Claim(ctx, 1, limits); err != nil || !claimed {
+		t.Fatalf("requeued review must be claimable: %t (%v)", claimed, err)
+	}
+}
+
+func TestStartupPendingMergeGoesReconcileWithAction(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/pending-merge"
+	task := fixtureTask(t, ctx, db, repo)
+	const effect = "merge:abc123"
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.Branch = "issue-1"
+		task.State, task.PendingEffect, task.ResumeState = store.Merging, effect, store.Merging
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Reconcile || current.PendingEffect != effect {
+		t.Fatalf("pending merge must reconcile: %+v (%v)", current, err)
+	}
+	if !strings.Contains(current.ReconcileReason, "merging") || !strings.Contains(current.ReconcileReason, effect) {
+		t.Fatalf("reconcile prompt must name the phase and effect: %q", current.ReconcileReason)
+	}
+	if !strings.Contains(current.ReconcileReason, "resolve_unmerged") {
+		t.Fatalf("reconcile prompt must offer the valid merge action: %q", current.ReconcileReason)
+	}
+}
+
+func TestStartupSkipsAttachedTasksEntirely(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/attached"
+	task := fixtureTask(t, ctx, db, repo)
+	lead := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "codex"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&lead); err != nil {
+			return err
+		}
+		turn := store.ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "initial"}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		lead.PID, lead.ProcessStartTime, lead.State = 999999, "999999-stale", store.ActorRunning
+		return tx.SaveActor(&lead)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "worker", Stage: "wave"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Startup(ctx, db, map[string]bool{task.ID: true}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Running {
+		t.Fatalf("attached task must stay untouched: %+v (%v)", current, err)
+	}
+	got, err := db.Actor(ctx, task.ID, lead.ID)
+	if err != nil || got.PID != 999999 || got.State != store.ActorRunning {
+		t.Fatalf("attached actor records must stay untouched: %+v (%v)", got, err)
+	}
+	if _, err := db.Run(ctx, task.ID, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type == "attention.opened" || event.Type == "run.finished" {
+			t.Fatalf("attached task must produce no recovery notes: %+v", event)
+		}
+	}
+}
+
+// TestStartupLiveActorOfTerminalPendingEffectKeepsRecords pins the
+// pending-effect protection: a positively identified live actor of a
+// terminal task with an uncertain remote write keeps its records intact
+// and the task reconciles, even though the state is not active.
+func TestStartupLiveActorOfTerminalPendingEffectKeepsRecords(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/terminal-effect"
+	task := fixtureTask(t, ctx, db, repo)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(t *store.Task) error {
+		t.State, t.PendingEffect = store.Merged, "merge:abc123"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	worker := store.Actor{ID: "w-effect", TaskID: task.ID, Role: "worker", Backend: "pi", Label: "worker"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&worker); err != nil {
+			return err
+		}
+		turn := store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		worker.PID, worker.ProcessStartTime, worker.State = 4242, "live-marker", store.ActorRunning
+		return tx.SaveActor(&worker)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous := processState
+	processState = func(context.Context, int, string) (bool, bool) { return true, false }
+	defer func() { processState = previous }()
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	// The terminal task stays untouched (settleTask leaves non-active
+	// protected tasks alone), but the pending effect and actor records are
+	// retained and the live actor is never orphan-killed.
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Merged || current.PendingEffect != "merge:abc123" {
+		t.Fatalf("terminal pending effect with a live actor must stay untouched: %+v (%v)", current, err)
+	}
+	got, err := db.Actor(ctx, task.ID, worker.ID)
+	if err != nil || got.PID != 4242 || got.State != store.ActorRunning {
+		t.Fatalf("live actor records must be kept while the effect is uncertain: %+v (%v)", got, err)
+	}
+}
+
+func TestStartupAmbiguousActorProcessFailsClosedToReconcile(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/ambiguous"
+	task := fixtureTask(t, ctx, db, repo)
+	worker := store.Actor{ID: "w-amb", TaskID: task.ID, Role: "worker", Backend: "pi", Label: "worker"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&worker); err != nil {
+			return err
+		}
+		turn := store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		worker.PID, worker.ProcessStartTime, worker.State = 4242, "ambiguous-marker", store.ActorRunning
+		return tx.SaveActor(&worker)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous := processState
+	processState = func(context.Context, int, string) (bool, bool) { return false, true }
+	defer func() { processState = previous }()
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Reconcile {
+		t.Fatalf("ambiguous process must reconcile without killing: %+v (%v)", current, err)
+	}
+	got, err := db.Actor(ctx, task.ID, worker.ID)
+	if err != nil || got.PID != 4242 || got.ProcessStartTime != "ambiguous-marker" {
+		t.Fatalf("ambiguous actor evidence must be retained: %+v (%v)", got, err)
+	}
+	// CheckTask fails closed for the ambiguous process and keeps evidence.
+	check := func() error {
+		return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
+	}
+	if err := check(); !errors.Is(err, store.ErrConflict) || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("CheckTask must fail closed on ambiguity: %v", err)
+	}
+	if got, err = db.Actor(ctx, task.ID, worker.ID); err != nil || got.PID != 4242 {
+		t.Fatalf("blocked check must retain evidence: %+v (%v)", got, err)
+	}
+}
+
+// TestStartupLiveActorWithoutMarkerFailsClosed uses a real live process
+// recorded without a start-time marker: identity is ambiguous, so recovery
+// keeps the records intact and CheckTask blocks until the process is proved
+// absent; afterwards the stale evidence is restored cleanly.
+func TestStartupLiveActorWithoutMarkerFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/unmarked"
+	task := fixtureTask(t, ctx, db, repo)
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	worker := store.Actor{ID: "w-unmarked", TaskID: task.ID, Role: "worker", Backend: "pi", Label: "worker",
+		WorktreePath: "/fixture/work", BaseSHA: "unchanged-base",
+		PID: child.Process.Pid, ProcessStartTime: ""}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&worker); err != nil {
+			return err
+		}
+		turn := store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "initial"}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		worker.State = store.ActorRunning
+		return tx.SaveActor(&worker)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	// The live process survived and its record stays intact for reconcile.
+	if _, err := runner.ProcessMarker(ctx, child.Process.Pid); err != nil {
+		t.Fatalf("unmarked live process must not be signalled by recovery: %v", err)
+	}
+	got, err := db.Actor(ctx, task.ID, worker.ID)
+	if err != nil || got.State != store.ActorRunning || got.PID != child.Process.Pid {
+		t.Fatalf("unmarked live actor record must stay intact: %+v (%v)", got, err)
+	}
+	// The conservative cleanup helper must treat the unverified pid as
+	// potentially live; only the verified read may report not-live.
+	if IsLive(ctx, store.Run{PID: child.Process.Pid, ProcessStartTime: ""}) {
+		t.Fatal("unmarked pid must not count as verified live")
+	}
+	if !ProcessMayBeLive(ctx, child.Process.Pid, "") {
+		t.Fatal("ProcessMayBeLive must stay conservative for an unmarked live pid")
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Reconcile || !strings.Contains(current.ReconcileReason, "could not be verified") {
+		t.Fatalf("unmarked live process must reconcile: %+v (%v)", current, err)
+	}
+	check := func() error {
+		return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
+	}
+	if err := check(); !errors.Is(err, store.ErrConflict) || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("CheckTask must block on the unverified pid: %v", err)
+	}
+	// Proving the process absent unblocks the check and restores evidence.
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = child.Process.Wait()
+	if err := check(); err != nil {
+		t.Fatalf("proved-absent pid must allow the check: %v", err)
+	}
+	if got, err = db.Actor(ctx, task.ID, worker.ID); err != nil || got.State != store.ActorFailed || got.PID != 0 {
+		t.Fatalf("stale evidence must be restored after the check: %+v (%v)", got, err)
 	}
 }

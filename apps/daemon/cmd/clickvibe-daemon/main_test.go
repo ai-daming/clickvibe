@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -279,6 +280,11 @@ func TestDaemonBearerStatusAndSIGTERM(t *testing.T) {
 	if status := readSmokeStatus(t, fixture); status.NodeID != smokeNode {
 		t.Fatalf("--status node identity = %q", status.NodeID)
 	}
+	idle, err := (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(fixture.baseURL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
 	stream, err := smokeGET(ctx, fixture.baseURL+"/api/v1/events/stream", smokeToken)
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +309,8 @@ func TestDaemonBearerStatusAndSIGTERM(t *testing.T) {
 	}
 	daemon.wait(t)
 	if daemon.err != nil {
-		t.Fatalf("daemon did not exit gracefully: %v", daemon.err)
+		log, _ := os.ReadFile(daemon.log)
+		t.Fatalf("daemon did not exit gracefully: %v\n%s", daemon.err, log)
 	}
 }
 

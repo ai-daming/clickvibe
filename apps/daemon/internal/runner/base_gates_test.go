@@ -715,7 +715,8 @@ func (f *strictFixture) seedMergingAdmission(apply func(*store.Task)) {
 	f.taskID = queued[0].ID
 }
 
-// claimMerging admits the queued merge even when the coding slot is held.
+// claimMerging admits the queued merge hand-off; callers seed a slot
+// holder only afterwards, since M2 claims enforce the global cap.
 func (f *strictFixture) claimMerging() store.Task {
 	f.t.Helper()
 	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
@@ -737,8 +738,10 @@ func (f *strictFixture) claimQueued() store.Task {
 	return task
 }
 
-// occupySlot persists a second running task so the single coding slot is
-// already taken by a heavy task when the parked task wants back in.
+// occupySlot persists a second running task so the single global slot is
+// held by a heavy task when the parked task wants back in. Callers must
+// claim the merging hand-off first: M2 claims enforce the global cap, so a
+// merge can no longer be admitted while the slot is held.
 func (f *strictFixture) occupySlot() {
 	f.t.Helper()
 	now := time.Now().UTC()
@@ -768,8 +771,9 @@ func (f *strictFixture) releaseSlot() {
 }
 
 // TestStrictMergingDriftWaitsForSlot covers the slot-free merging drift
-// failure path end to end: the merge is admitted with the coding slot held,
-// and the guarded merge's BaseBranchStaleError must
+// failure path end to end: the merge is admitted first (M2 claims enforce
+// the global cap, so the holder is seeded only afterwards) and the guarded
+// merge's BaseBranchStaleError must
 // park the task as queued/running with zero agent runs and one pending
 // base_branch_stale mailbox event, stay unclaimable while the slot is full,
 // and merge at the new baseline only after the slot is released.
@@ -784,8 +788,8 @@ func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
 		t.ReviewedBaseSHA = f.originBase()
 		t.ResumeState = store.Merging
 	})
-	f.occupySlot()
 	task := f.claimMerging()
+	f.occupySlot()
 	f.advanceOrigin("merge-drift")
 	newBase := f.originBase()
 

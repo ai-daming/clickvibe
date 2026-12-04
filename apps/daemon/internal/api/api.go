@@ -31,6 +31,14 @@ type Options struct {
 	MaxConcurrentTasks int
 	LogRoot            string
 
+	// Wake is invoked after a successful node-level mutation commits so the
+	// scheduler performs an immediate admission pass. It must never block.
+	Wake func()
+	// ActiveRunners optionally overrides the node-info runner count; callers
+	// fall back to the database slot count when unset.
+	ActiveRunners   func(context.Context) (int, error)
+	RequestShutdown func()
+
 	Backends    func() map[string]bool
 	Repos       func(context.Context) ([]config.Repo, error)
 	Repo        func(context.Context, string) (config.Repo, string, error)
@@ -51,6 +59,10 @@ func New(opts Options) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/node/info", s.auth(s.handleNodeInfo))
+	mux.HandleFunc("PUT /api/v1/node/config", s.auth(s.handlePutNodeConfig))
+	mux.HandleFunc("POST /api/v1/node/drain", s.auth(s.handleNodeDrain))
+	mux.HandleFunc("POST /api/v1/node/undrain", s.auth(s.handleNodeUndrain))
+	mux.HandleFunc("POST /api/v1/node/shutdown", s.auth(s.handleNodeShutdown))
 	mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/config", s.auth(s.handleGetRepoConfig))
 	mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/config", s.auth(s.handlePutRepoConfig))
 	mux.HandleFunc("POST /api/v1/discovery/scan", s.auth(s.handleDiscoveryScan))

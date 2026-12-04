@@ -17,8 +17,17 @@ import (
 // serializes processing per intake while allowing bounded parallelism
 // across intakes, and drives the promotion state machine. Startup recovery
 // of stuck promotions is performed by the app, not here. It returns when
-// ctx is cancelled.
-func (s *Service) Run(ctx context.Context) error {
+// ctx is cancelled. Single-context wrapper preserving behavior for direct
+// callers/tests.
+func (s *Service) Run(ctx context.Context) error { return s.RunDrain(ctx, ctx) }
+
+// RunDrain is the drain-aware entry: drain is the admission context (its
+// cancellation stops the poll loop and any queued-but-not-yet-started
+// promotion acquire), while op is the operation context for work that has
+// already started, including current agent/pre-research calls and the
+// durable post-create persistence. A promotion attempt that already passed
+// semaphore acquisition is allowed to settle on op.
+func (s *Service) RunDrain(drain, op context.Context) error {
 	if s.be == nil && s.opts.Store == nil {
 		return errors.New("intake: Store is required")
 	}
@@ -54,15 +63,25 @@ func (s *Service) Run(ctx context.Context) error {
 	defer t.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-drain.Done():
+			return drain.Err()
 		case <-t.C:
 		}
-		pending, err := s.be.ListPendingIntakes(ctx)
+		// Cancellation may have raced the ticker tick (both select cases
+		// ready is a random pick): stop before listing a fresh batch.
+		if err := drain.Err(); err != nil {
+			return err
+		}
+		pending, err := s.be.ListPendingIntakes(drain)
 		if err != nil {
 			continue // transient store failure: quiet retry next tick
 		}
 		for i := range pending {
+			// Stop admitting mid-batch: a cancellation racing the loop must
+			// not launch more attempts.
+			if err := drain.Err(); err != nil {
+				return err
+			}
 			in := pending[i]
 			if in.State != StateCollecting {
 				// A live promoting row belongs to an in-flight attempt in
@@ -85,18 +104,32 @@ func (s *Service) Run(ctx context.Context) error {
 				continue
 			}
 			// Launch without blocking the ticker: the semaphore is acquired
-			// inside the goroutine, keeping bounded parallelism.
+			// inside the goroutine to keep processing parallelism bounded.
 			wg.Add(1)
 			go func(in store.Intake) {
 				defer wg.Done()
-				sem <- struct{}{}
+				// Release the inflight marker on every exit path, including
+				// the drain-aware semaphore loss below.
 				defer func() {
-					<-sem
 					s.mu.Lock()
 					delete(s.inflight, in.ID)
 					s.mu.Unlock()
 				}()
-				s.processIntake(ctx, in)
+				// A promotion waiting for a slot stays in durable storage when
+				// drain begins so the next process can pick it up.
+				select {
+				case sem <- struct{}{}:
+				case <-drain.Done():
+					return
+				}
+				defer func() { <-sem }()
+				// select with both cases ready picks randomly, so a drain
+				// cancellation can win the semaphore branch after drain
+				// began: re-check before doing any work.
+				if err := drain.Err(); err != nil {
+					return
+				}
+				s.processIntake(op, in)
 			}(in)
 		}
 	}

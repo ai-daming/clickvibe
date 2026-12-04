@@ -10,9 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 	_ "modernc.org/sqlite"
 )
 
@@ -36,11 +37,12 @@ var (
 )
 
 type Store struct {
-	db        *sql.DB
-	lock      *os.File
-	retention int
-	watchMu   sync.Mutex
-	watches   map[string]map[chan struct{}]struct{}
+	db                *sql.DB
+	lock              *os.File
+	retention         int
+	watchMu           sync.Mutex
+	watches           map[string]map[chan struct{}]struct{}
+	unattachedRunners atomic.Int64
 }
 
 func Open(path string, retention int) (*Store, error) {
@@ -54,9 +56,9 @@ func Open(path string, retention int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := sysproc.TryLock(lock); err != nil {
 		_ = lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, sysproc.ErrLockBusy) {
 			return nil, ErrLocked
 		}
 		return nil, err
@@ -68,6 +70,10 @@ func Open(path string, retention int) (*Store, error) {
 	}
 	s.lock = lock
 	s.retention = retention
+	if err := prepareMigration(context.Background(), s.db, path); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	if err := s.migrate(); err != nil {
 		_ = s.Close()
 		return nil, err

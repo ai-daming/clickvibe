@@ -10,10 +10,13 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-// listenBot subscribes one bot's WebSocket stream. The receive callback is
-// deliberately minimal: reject self/app/unconfigured traffic, normalize,
-// durably admit, return. No Feishu send, no agent, no daemon call happens
-// here, so callback latency stays tiny even under reconnect storms.
+// listenBot subscribes one bot's WebSocket stream. ctx is the app's
+// admission context: cancelling it stops the SDK run (which itself waits
+// for shutdown) so no new events are accepted after drain. The receive
+// callback is deliberately minimal: reject self/app/unconfigured traffic,
+// normalize, durably admit, return. No Feishu send, no agent, no daemon
+// call happens here, so callback latency stays tiny even under reconnect
+// storms.
 func (a *App) listenBot(ctx context.Context, name string) error {
 	client := a.Bots[name]
 	if client == nil {
@@ -29,6 +32,15 @@ func (a *App) listenBot(ctx context.Context, name string) error {
 // onMessage builds the admission callback for one bot.
 func (a *App) onMessage(name string, bot config.Bot) func(context.Context, feishu.Message) error {
 	return func(ctx context.Context, msg feishu.Message) error {
+		// Drain gate: the SDK dispatch context derives from the admission
+		// context. Once drained, an in-flight configured event must NOT be
+		// admitted (and therefore never success-acked); the returned error
+		// surfaces to the SDK as an unhandled event. Whether Feishu actually
+		// redelivers it after restart is outside this process's control and
+		// is not guaranteed here.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Strict anti-self-loop: never process the bot's own messages or
 		// any app-sent message.
 		if msg.SenderType == "app" || msg.SenderOpenID == bot.OpenID {

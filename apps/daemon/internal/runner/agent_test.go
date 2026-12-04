@@ -77,6 +77,7 @@ func TestActivityUsesWorktreeRelativePaths(t *testing.T) {
 func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 	t.Setenv("CLICKVIBE_TASK_ID", "stale-task")
 	t.Setenv("CLICKVIBE_PARENT_RUN_ID", "stale-run")
+	t.Setenv("CLICKVIBE_WORKER_SOCKET", "stale-socket")
 	t.Setenv("CLICKVIBE_DAEMON_TOKEN", "secret-token")
 	t.Setenv("GH_TOKEN", "gh-secret")
 	t.Setenv("CUSTOM_TOKEN", "custom-secret")
@@ -88,6 +89,7 @@ func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 	cli := CLI{ControlTokenEnv: "CUSTOM_TOKEN", Proxy: config.Proxy{URL: proxyURL, NoProxy: []string{".corp.example"}}}
 	env, err := cli.childEnv(AgentRequest{Env: map[string]string{
 		"CLICKVIBE_WORKER_ENDPOINT": "/tmp/clickvibe-testing",
+		"CLICKVIBE_WORKER_SOCKET":   "/tmp/clickvibe-testing.sock",
 		"MY_OVERRIDE":               "child-value",
 		"http_proxy":                "http://request.example",
 		"no_proxy":                  ".request.example",
@@ -99,13 +101,14 @@ func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 	const bypass = "127.0.0.1,localhost,::1,.ambient.example,.request.example,.corp.example"
 	for _, want := range []string{
 		"CLICKVIBE_WORKER_ENDPOINT=/tmp/clickvibe-testing", "MY_OVERRIDE=child-value",
+		"CLICKVIBE_WORKER_SOCKET=/tmp/clickvibe-testing.sock",
 		"http_proxy=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "NO_PROXY=" + bypass, "no_proxy=" + bypass,
 	} {
 		if !slices.Contains(env, want) {
 			t.Errorf("child environment missing %s", want)
 		}
 	}
-	for _, unwanted := range []string{"parent-value", "stale-task", "stale-run", "secret-token", "gh-secret", "custom-secret", "http://ambient.example", "http://request.example"} {
+	for _, unwanted := range []string{"parent-value", "stale-task", "stale-run", "stale-socket", "secret-token", "gh-secret", "custom-secret", "http://ambient.example", "http://request.example"} {
 		if strings.Contains(joined, unwanted) {
 			t.Error("child environment leaked a protected value")
 		}

@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 	"github.com/google/uuid"
 )
 
@@ -58,31 +58,68 @@ func openMailbox(dir string) (*os.Root, error) {
 	return root, nil
 }
 
-func post(ctx context.Context, req Request) (Response, error) {
-	return postTo(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
+// transportOutcome reports a final CLI-side failure. Once request bytes
+// were submitted for a mutation, the outcome is unknowable and the Lead
+// must check worker status before resubmitting; the underlying cause
+// stays wrapped so errors.Is checks keep working.
+func transportOutcome(req Request, sent bool, err error) error {
+	if isMutation(req.Op) && sent {
+		return fmt.Errorf("worker: request %s was sent but its outcome is unknown; check worker status before resubmitting: %w", req.RequestID, err)
+	}
+	return fmt.Errorf("worker: request %s was not delivered: %w", req.RequestID, err)
 }
 
+// postTo is the standalone mailbox caller wrapper: it preserves the
+// historical transportOutcome wrapping on top of one postToAttempt.
 func postTo(ctx context.Context, dir, token string, req Request) (Response, error) {
+	resp, err, sent := postToAttempt(ctx, dir, token, req)
+	if err == nil {
+		return resp, nil
+	}
+	return Response{}, transportOutcome(req, sent, err)
+}
+
+// postToAttempt performs one mailbox delivery attempt and reports whether
+// the request file was durably published, so callers can distinguish a
+// submitted mutation with an unknown outcome from a request that never
+// reached the mailbox. The returned error carries no outcome prefix; the
+// caller adds the final phrasing exactly once.
+func postToAttempt(ctx context.Context, dir, token string, req Request) (Response, error, bool) {
 	if token == "" {
-		return Response{}, fmt.Errorf("worker: %s is not set", envToken)
+		return Response{}, fmt.Errorf("worker: %s is not set", envToken), false
+	}
+	// A cancelled caller must never publish anything: before cancellation
+	// the outcome stays fully known (nothing was sent).
+	if err := ctx.Err(); err != nil {
+		return Response{}, ctx.Err(), false
+	}
+	if req.RequestID != "" && !isRequestID(req.RequestID) {
+		return Response{}, errors.New("worker: request id must be a UUID"), false
 	}
 	root, err := openMailbox(dir)
 	if err != nil {
-		return Response{}, fmt.Errorf("open worker endpoint: %w", err)
+		return Response{}, fmt.Errorf("open worker endpoint: %w", err), false
 	}
 	defer root.Close()
-	ID := uuid.NewString()
+	ID := req.RequestID
+	if ID == "" {
+		ID = uuid.NewString()
+	}
 	request, claim, reply := fileNames(ID)
 	data, err := json.Marshal(requestEnvelope{Context: token, Request: req})
 	if err != nil {
-		return Response{}, err
+		return Response{}, err, false
 	}
 	if len(data) > requestFileMax {
-		return Response{}, errors.New("worker request exceeds 32 MiB")
+		return Response{}, errors.New("worker request exceeds 32 MiB"), false
 	}
 	if err := writeAtomic(root, request, data); err != nil {
-		return Response{}, err
+		return Response{}, err, false
 	}
+	// The request file is durably in the mailbox from here on: a cancelled
+	// or timed-out wait means the outcome is unknown and the Lead must
+	// check worker status before resubmitting. errors.Is still matches
+	// the underlying cancellation cause.
 	defer func() {
 		_ = root.Remove(request)
 		_ = root.Remove(claim)
@@ -100,24 +137,26 @@ func postTo(ctx context.Context, dir, token string, req Request) (Response, erro
 		if err == nil {
 			var response Response
 			err = json.Unmarshal(data, &response)
-			return response, err
+			return response, err, true
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return Response{}, err
+			return Response{}, err, true
 		}
 		select {
 		case <-ctx.Done():
-			return Response{}, ctx.Err()
+			// The request file is already durable: report the raw cause so
+			// the caller adds the outcome phrasing exactly once.
+			return Response{}, ctx.Err(), true
 		case <-ticker.C:
 		case <-health.C:
 			if _, err := os.Lstat(dir); err != nil {
-				return Response{}, errors.New("worker task endpoint closed")
+				return Response{}, errors.New("worker task endpoint closed"), true
 			}
 			if info, err := root.Lstat(heartbeatName); err == nil && !info.ModTime().Equal(lastBeat) {
 				lastChange, lastBeat = time.Now(), info.ModTime()
 			}
 			if time.Since(lastChange) >= mailboxStale {
-				return Response{}, errors.New("worker endpoint stopped responding")
+				return Response{}, errors.New("worker endpoint stopped responding"), true
 			}
 		}
 	}
@@ -138,6 +177,150 @@ func requestID(name string) (string, bool) {
 	}
 	parsed, err := uuid.Parse(id)
 	return id, err == nil && parsed.String() == id
+}
+
+// serveMailboxDurable serves the stable mailbox of one task.
+func serveMailboxDurable(ctx context.Context, dir, token string, dispatch func(context.Context, string, Request) (Response, error)) error {
+	root, err := openMailbox(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	ctx, shutdown := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { shutdown(); wg.Wait() }()
+	if err := writeAtomic(root, heartbeatName, nil); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(mailboxPoll)
+	defer ticker.Stop()
+	heartbeat := time.NewTicker(mailboxHeartbeat)
+	defer heartbeat.Stop()
+	active := make(map[string]context.CancelFunc)
+	// Durable mode: the journal-backed gate deduplicates, so no seen map
+	// here — a re-polled request ID after a lost response still gets its
+	// stored reply instead of being swallowed.
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-heartbeat.C:
+			if err := writeAtomic(root, heartbeatName, nil); err != nil {
+				return err
+			}
+		case <-ticker.C:
+			for claim, cancel := range active {
+				// Removing the claim cancels the client request.
+				if _, err := root.Lstat(claim); errors.Is(err, os.ErrNotExist) {
+					cancel()
+					delete(active, claim)
+				}
+			}
+			entries, err := fs.ReadDir(root.FS(), ".")
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				id, ok := requestID(entry.Name())
+				if !ok || ctx.Err() != nil {
+					continue
+				}
+				request, claim, reply := fileNames(id)
+				if _, err := root.Lstat(claim); err == nil {
+					// An active claim already owns this ID; never overwrite
+					// it with a same-ID queued copy.
+					_ = root.Remove(request)
+					continue
+				}
+				if err := root.Rename(request, claim); err != nil {
+					continue
+				}
+				requestCtx, cancel := context.WithCancel(ctx)
+				active[claim] = cancel
+				wg.Go(func() {
+					defer cancel()
+					if handleClaim(requestCtx, root, claim, reply, token, dispatch) {
+						_ = root.Remove(claim)
+					}
+					// An unresponded stable claim keeps its claimed name so
+					// a successor registration reclaims it via reclaimMailbox.
+				})
+			}
+		}
+	}
+}
+
+// reclaimMailbox recovers claimed requests left by a crashed predecessor
+// of a stable mailbox: each claimed-<uuid>.json is moved back to its req-
+// name exactly once, preserving the durable journal semantics. Replies
+// and the heartbeat are left untouched so a same-ID retry still finds its
+// stored response.
+func reclaimMailbox(dir, token string) error {
+	root, err := openMailbox(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		id, ok := claimID(entry.Name())
+		if !ok {
+			continue
+		}
+		claim := entry.Name()
+		data, err := readRegular(root, claim, requestFileMax)
+		if err != nil {
+			// Unreadable claimed entry: drop it rather than loop forever.
+			_ = root.Remove(claim)
+			continue
+		}
+		var env requestEnvelope
+		if json.Unmarshal(data, &env) != nil {
+			_ = root.Remove(claim)
+			continue
+		}
+		if env.Request.RequestID != "" && env.Request.RequestID != id {
+			// Envelope and file name disagree; the entry cannot be served
+			// safely under either identity.
+			_ = root.Remove(claim)
+			continue
+		}
+		// Authentication precedes any reclaim decision, and an
+		// unauthenticated claim can never be served under any identity.
+		if subtle.ConstantTimeCompare([]byte(env.Context), []byte(token)) != 1 {
+			_ = root.Remove(claim)
+			continue
+		}
+		request, _, _ := fileNames(id)
+		if _, err := root.Lstat(request); err == nil {
+			// A queued twin with the same ID arrived while the claim was
+			// unanswered. The claim predates it and carries the payload the
+			// crashed predecessor accepted, so the claim wins and the queued
+			// substitute is dropped rather than served instead.
+			_ = root.Remove(request)
+		}
+		if err := root.Rename(claim, request); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// claimID derives the strict request UUID from a claimed request file
+// name, supporting baseline envelopes that carry no request_id field.
+func claimID(claim string) (string, bool) {
+	id, ok := strings.CutPrefix(claim, "claimed-")
+	if !ok {
+		return "", false
+	}
+	id, ok = strings.CutSuffix(id, ".json")
+	if !ok {
+		return "", false
+	}
+	return id, isRequestID(id)
 }
 
 // A single task scanner owns claims. Completed IDs stay seen until the task
@@ -198,6 +381,7 @@ func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.
 				active[claim] = cancel
 				wg.Go(func() {
 					defer cancel()
+					// Legacy behavior stays: the claim is always removed.
 					defer root.Remove(claim)
 					handleClaim(requestCtx, root, claim, reply, token, dispatch)
 				})
@@ -206,30 +390,41 @@ func serveMailbox(ctx context.Context, dir, token string, dispatch func(context.
 	}
 }
 
-func handleClaim(ctx context.Context, root *os.Root, claim, reply, token string, dispatch func(context.Context, string, Request) (Response, error)) {
+// handleClaim serves one claimed request and reports whether the reply was
+// delivered. A false return leaves a stable claim in place for the reclaim
+// path after restart.
+func handleClaim(ctx context.Context, root *os.Root, claim, reply, token string, dispatch func(context.Context, string, Request) (Response, error)) bool {
+	id, valid := claimID(claim)
 	data, err := readRegular(root, claim, requestFileMax)
 	var env requestEnvelope
 	if err == nil {
-		err = json.Unmarshal(data, &env)
+		if err = json.Unmarshal(data, &env); err != nil {
+			err = errors.New("worker request is not valid JSON")
+		}
 	}
+	// Authentication precedes any journal inspection or dispatch, and
+	// error messages never expose the worker context token.
 	if err == nil && subtle.ConstantTimeCompare([]byte(env.Context), []byte(token)) != 1 {
 		err = errUnauthorized
 	}
+	if err == nil && !valid {
+		err = errors.New("worker request id must be a UUID")
+	}
 	var response Response
 	if err == nil && ctx.Err() == nil {
-		response, err = dispatch(ctx, token, env.Request)
+		response, err = dispatch(ctx, id, env.Request)
 	}
 	if err != nil {
-		response = Response{Error: err.Error()}
+		response = Response{Error: redactToken(err.Error(), token)}
 	}
 	if _, err := root.Lstat(claim); err != nil || ctx.Err() != nil {
-		return
+		return false
 	}
 	data, err = json.Marshal(response)
 	if err != nil || len(data) > maxResponseBytes {
 		data = []byte(`{"error":"worker response exceeds the transport limit; request fewer log entries"}`)
 	}
-	_ = writeAtomic(root, reply, data)
+	return writeAtomic(root, reply, data) == nil
 }
 
 func writeAtomic(root *os.Root, name string, data []byte) error {
@@ -257,7 +452,7 @@ func readRegular(root *os.Root, name string, limit int64) ([]byte, error) {
 	if !before.Mode().IsRegular() {
 		return nil, errors.New("worker mailbox entry is not a private regular file")
 	}
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := sysproc.OpenReadNoFollow(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -266,8 +461,7 @@ func readRegular(root *os.Root, name string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	stat, _ := info.Sys().(*syscall.Stat_t)
-	if !os.SameFile(before, info) || !info.Mode().IsRegular() || stat == nil || stat.Nlink != 1 {
+	if !os.SameFile(before, info) || !info.Mode().IsRegular() || !sysproc.HasSingleLink(info) {
 		return nil, errors.New("worker mailbox entry is not a private regular file")
 	}
 	if info.Size() > limit {

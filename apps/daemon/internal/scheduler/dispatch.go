@@ -11,9 +11,40 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// Dispatch is the legacy entry point: admission wakes only on its internal
+// ticker and task-completion signal.
 func Dispatch(ctx context.Context, db *store.Store, capacity int,
 	enabledRepos func(context.Context) ([]string, error),
 	execute func(context.Context, store.Task) error,
+) {
+	DispatchWithWake(ctx, db, capacity, enabledRepos, execute, nil)
+}
+
+// DispatchWithWake additionally accepts an optional buffered wake channel.
+// A value on wake triggers an immediate admission pass (after successful
+// control-API mutations or config reloads). Wake channels are buffered with
+// capacity one and producers never block; a pending wake already guarantees
+// the next pass observes current state, so wakes are never replayed or
+// coalesced beyond the buffer.
+func DispatchWithWake(ctx context.Context, db *store.Store, capacity int,
+	enabledRepos func(context.Context) ([]string, error),
+	execute func(context.Context, store.Task) error,
+	wake <-chan struct{},
+) {
+	DispatchOwned(ctx, ctx, db, capacity, enabledRepos, execute, wake, nil)
+}
+
+type Adopted struct {
+	Task store.Task
+	Done <-chan error
+}
+
+// DispatchOwned stops admitting work with admissionCtx while already-owned
+// executions retain runCtx until the daemon has settled its remote writes.
+// Adopted executions are registered before the first claim.
+func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capacity int,
+	enabledRepos func(context.Context) ([]string, error),
+	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
 ) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -22,14 +53,37 @@ func Dispatch(ctx context.Context, db *store.Store, capacity int,
 	finished := make(chan struct{}, 1)
 	var sessionsMu sync.Mutex
 	sessions := make(map[string]bool)
-	for ctx.Err() == nil {
-		repos, err := enabledRepos(ctx)
+	track := func(task store.Task, run func() error) {
+		running.Add(1)
+		go func() {
+			defer running.Done()
+			err := run()
+			sessionsMu.Lock()
+			// A parked controller normally consumes the re-claim itself.
+			// Finalization must share the Claim lock.
+			finishTask(admissionCtx, db, task, err, sessions[task.ID])
+			delete(sessions, task.ID)
+			sessionsMu.Unlock()
+			select {
+			case finished <- struct{}{}:
+			default:
+			}
+		}()
+	}
+	for _, execution := range adopted {
+		sessionsMu.Lock()
+		sessions[execution.Task.ID] = false
+		sessionsMu.Unlock()
+		track(execution.Task, func() error { return <-execution.Done })
+	}
+	for admissionCtx.Err() == nil {
+		repos, err := enabledRepos(admissionCtx)
 		if err == nil {
-			for ctx.Err() == nil {
+			for admissionCtx.Err() == nil {
 				var task store.Task
 				var claimed bool
 				sessionsMu.Lock()
-				task, claimed, err = db.Claim(ctx, capacity, repos)
+				task, claimed, err = db.Claim(admissionCtx, capacity, repos)
 				if err != nil || !claimed {
 					sessionsMu.Unlock()
 					break
@@ -41,31 +95,17 @@ func Dispatch(ctx context.Context, db *store.Store, capacity int,
 				}
 				sessions[task.ID] = false
 				sessionsMu.Unlock()
-				running.Add(1)
-				go func() {
-					defer running.Done()
-					err := execute(ctx, task)
-					sessionsMu.Lock()
-					// A parked controller normally consumes the re-claim itself.
-					// Finalize under the same lock as Claim so a finishing
-					// execution cannot reconcile a newly admitted execution.
-					finishTask(ctx, db, task, err, sessions[task.ID])
-					delete(sessions, task.ID)
-					sessionsMu.Unlock()
-					select {
-					case finished <- struct{}{}:
-					default:
-					}
-				}()
+				track(task, func() error { return execute(runCtx, task) })
 			}
 		}
-		if err != nil && ctx.Err() == nil {
+		if err != nil && admissionCtx.Err() == nil {
 			log.Printf("scheduler: %v", err)
 		}
 		select {
 		case <-ticker.C:
 		case <-finished:
-		case <-ctx.Done():
+		case <-wake:
+		case <-admissionCtx.Done():
 			return
 		}
 	}

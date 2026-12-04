@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -27,6 +29,13 @@ type leadResult struct {
 	Question string   `json:"question"`
 	Options  []string `json:"options"`
 }
+
+// errTaskParked signals that the controller parked the task for a drain at
+// its final boundary: sessions are closed, nothing was delivered, and the
+// task was already reclaimed back to the queue by a concurrent undrain.
+// Engine.Run recognizes the sentinel before any failure write and returns
+// cleanly so the scheduler's reclaimed branch requeues the task.
+var errTaskParked = errors.New("runner: task parked for drain at the controller boundary")
 
 // lead keeps the task controller alive across Lead and Worker turns, then
 // hands the verified Lead worktree to the existing delivery phase.
@@ -59,11 +68,41 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	if err != nil {
 		return err
 	}
+	// A detached production run leaves a small private checkpoint so a
+	// restarted daemon can re-attach to the live controller without
+	// repeating this remote read, preparation or worktree setup.
+	checkpoint := ""
+	if e.Detached != nil && e.LogRoot != "" {
+		if checkpoint, err = writeLeadCheckpoint(e.LogRoot, task.ID, ws, before, false); err != nil {
+			return fmt.Errorf("persist lead checkpoint: %w", err)
+		}
+	}
+	return e.controlLead(ctx, task, repo, issue, ws, before, e.Detached, nil, nil, checkpoint, false)
+}
+
+// controlLead drives the shared Lead control phase: the task controller
+// (with identical callbacks, worker TaskEnvironment creation and delivery
+// phase for both the fresh lead path and ResumeActors), then hands the
+// verified Lead worktree to the existing delivery phase. det routes fresh
+// sessions through detached shim processes; adopted carries the shim metas
+// of processes left running by a previous daemon; ready is fired exactly
+// once by the controller once initialization and adoption attach completed.
+// checkpoint is the durable lead checkpoint path, removed only after an
+// ordinary successful phase completion or a hard cancellation with no live
+// actor left; a hot detach preserves it.
+func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
+	issue discovery.Issue, ws Workspace, before string, det *DetachedSessions,
+	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
-		LogRoot:        e.LogRoot,
-		LeadSessionDir: filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
-		LeadPrompt:     leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport),
+		DrainMode:            e.DrainMode,
+		LogRoot:              e.LogRoot,
+		Detached:             det,
+		Adopted:              adopted,
+		CheckPendingDelivery: checkPendingDelivery,
+		Ready:                ready,
+		LeadSessionDir:       filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
+		LeadPrompt:           leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport),
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error {
 			return leadNeedsInput(tx, task.ID, verdict)
 		},
@@ -86,10 +125,39 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			return nil, errors.New("runner: worker worktree is unavailable")
 		},
 	})
+	// The Lead layer joins the hand-off registry before the task IPC
+	// endpoint is built, and leaves it when the control phase ends.
+	if !ctrl.joinHandoff(ctx) {
+		// A rejection means the hand-off quiesce already started: a fresh
+		// lead here would fake reconciliation while the scheduler shuts
+		// down. Hold until cancellation and surface the cancellation.
+		<-ctx.Done()
+		err := ctx.Err()
+		if ready != nil {
+			ready(err)
+		}
+		return err
+	}
+	defer ctrl.leaveHandoff()
 	var closeEndpoint func() error
 	if e.TaskEnvironment != nil {
 		env, cleanup, err := e.TaskEnvironment(ctx, *task, ws, ctrl)
 		if err != nil {
+			if ctrl.handoffRequested() {
+				// The controller is already paused on this failure and its
+				// live processes are untouched: hold this daemon until
+				// cancellation so the restart takes ownership instead of a
+				// false clean reconcile.
+				<-ctx.Done()
+				err = ctx.Err()
+				if ready != nil {
+					ready(err)
+				}
+				return err
+			}
+			if ready != nil {
+				ready(err)
+			}
 			return err
 		}
 		ctrl.SetLeadEnv(env)
@@ -108,12 +176,34 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 		*task = current
 	}
 	if err != nil || readErr != nil {
+		// Any controller failure, including a hot detach, preserves the
+		// checkpoint so the next daemon can adopt the live actors again. A
+		// hot detach additionally records whether the outbound delivery had
+		// already settled, so an unclean replay can refuse redelivery.
+		if readErr == nil && checkpoint != "" && ctx.Err() != nil && errors.Is(context.Cause(ctx), ErrHotDetach) {
+			if _, werr := writeLeadCheckpoint(e.LogRoot, task.ID, ws, before, ctrl.handoffSettled()); werr != nil {
+				err = errors.Join(err, fmt.Errorf("mark lead checkpoint clean-detach state: %w", werr))
+			}
+		}
 		return errors.Join(err, readErr)
+	}
+	if outcome.Parked {
+		// Sessions were closed and the task was concurrently reclaimed for
+		// the queue; rereading task state above may already show the parked
+		// row. Never fall through to delivery with a zero verdict. The
+		// checkpoint is preserved for the eventual resume.
+		return errTaskParked
 	}
 	if outcome.Cancelled {
 		if w, ok := e.Worktrees.(*Worktrees); ok {
-			return w.Cleanup(cleanupCtx, repo, task.IssueNumber)
+			if err := w.Cleanup(cleanupCtx, repo, task.IssueNumber); err != nil {
+				return err
+			}
 		}
+		// A hard cancellation leaves no live actor behind: drop the stale
+		// checkpoint. Removal is best-effort; a leftover file only reserves
+		// a hashed name and never resurrects a cancelled task.
+		removeLeadCheckpoint(checkpoint)
 		return nil
 	}
 	if task.State != store.Running {
@@ -173,19 +263,22 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 				return err
 			}
 		}
-		return e.afterPush(ctx, task, repo, head)
+		if err := e.afterPush(ctx, task, repo, head); err != nil {
+			return err
+		}
+		// Only a fully delivered phase serves the checkpoint; a failed
+		// afterPush must keep it for the resume path.
+		removeLeadCheckpoint(checkpoint)
+		return nil
 	}
-	if err := e.update(ctx, task, func(t *store.Task) {
-		t.ResumeState, t.ReconcileReason, t.ReconcileAction = "", "", ""
-		t.PendingEffect = "push:" + head
-		t.ReviewedBaseSHA = latest
-	}); err != nil {
+	// The controller completed cleanly and the lead phase is delivering:
+	// the checkpoint is only served once pushLeadCandidate succeeded, so a
+	// failed push keeps it for the resume path.
+	if err := e.pushLeadCandidate(ctx, task, repo, ws, head, latest); err != nil {
 		return err
 	}
-	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
-		return err
-	}
-	return e.afterPush(ctx, task, repo, head)
+	removeLeadCheckpoint(checkpoint)
+	return nil
 }
 
 func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
