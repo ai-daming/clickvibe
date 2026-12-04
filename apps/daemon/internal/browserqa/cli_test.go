@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -102,27 +101,9 @@ func TestServiceReadinessFailureIncludesBoundedRootCause(t *testing.T) {
 	t.Setenv("FIXTURE_SECRET", "private-fixture-value")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	marker := filepath.Join(t.TempDir(), "second-health-check")
-	// Wait for a later request so startup time does not consume the time
-	// available to complete the first health check.
-	go func() {
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, err := os.Stat(marker); err == nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	spec := scenario{Path: "/", Service: helperService("unhealthy", marker)}
+	spec := scenario{Path: "/", Service: helperService("startup_error", "")}
 	_, err := runScenario(ctx, nil, spec, t.TempDir(), t.TempDir())
-	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "health endpoint returned HTTP 503") {
+	if err == nil || !strings.HasPrefix(err.Error(), "Browser QA service readiness: service exited:") {
 		t.Fatalf("readiness error = %v", err)
 	}
 	_, stderr, found := strings.Cut(err.Error(), "; stderr: ")
@@ -198,7 +179,7 @@ func TestWaitReadyReportsInvalidServicePort(t *testing.T) {
 	}
 }
 
-// This test binary doubles as a local foreground HTTP fixture.
+// This test binary doubles as a local foreground service fixture.
 func TestHTTPFixture(t *testing.T) {
 	if os.Getenv("QA_TEST_FIXTURE") != "1" {
 		return
@@ -206,8 +187,9 @@ func TestHTTPFixture(t *testing.T) {
 	mode, marker := os.Args[len(os.Args)-2], os.Args[len(os.Args)-1]
 	portPath := os.Getenv("BROWSER_QA_PORT_FILE")
 	fmt.Fprintln(os.Stderr, "fixture stderr token=private-fixture-value")
-	if mode == "unhealthy" {
+	if mode == "startup_error" {
 		fmt.Fprintln(os.Stderr, strings.Repeat("fixture detail ", 30))
+		os.Exit(1)
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("HOST"), os.Getenv("PORT")))
 	if err != nil {
@@ -221,10 +203,8 @@ func TestHTTPFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var markRequest sync.Once
-	var healthChecks atomic.Int32
 	handler := func(w http.ResponseWriter, r *http.Request) {
-		secondUnhealthyCheck := mode == "unhealthy" && r.URL.Path == "/healthz" && healthChecks.Add(1) == 2
-		if marker != "" && (r.URL.Path == "/change" || r.URL.Path == "/drop" || secondUnhealthyCheck) {
+		if marker != "" && (r.URL.Path == "/change" || r.URL.Path == "/drop") {
 			markRequest.Do(func() {
 				data, _ := json.Marshal(appMarker{PID: os.Getpid(), Port: port})
 				if err := os.WriteFile(marker+".tmp", data, 0o600); err != nil {
@@ -237,11 +217,7 @@ func TestHTTPFixture(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/healthz":
-			if mode == "unhealthy" {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			} else {
-				w.WriteHeader(http.StatusNoContent)
-			}
+			w.WriteHeader(http.StatusNoContent)
 		case "/":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			fmt.Fprint(w, "<button id=go>Go</button><p id=status>Ready</p>")
