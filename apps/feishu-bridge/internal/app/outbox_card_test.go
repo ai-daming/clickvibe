@@ -385,39 +385,43 @@ func TestExecutionCardPatchOutboxOutcomes(t *testing.T) {
 		cardOnly    bool
 		wantStatus  string
 		wantMessage string // final receipt; "" for the receipt-less completion
+		wantMarker  string // journaled checkpoint after the outcome
 		wantLog     []string
 		decision    string
 	}{
 		{
 			name: "ack completes with receipt and zero reads", cardOnly: true,
-			wantStatus: store.OutboxSent, wantMessage: execCardMessage,
+			wantStatus: store.OutboxSent, wantMessage: execCardMessage, wantMarker: execCardMessage,
 			decision: "",
 		},
 		{
 			name: "rejection completes cardonly without receipt", cardOnly: true,
 			patchStatus: rejection, patchBody: rejectionBody,
-			wantStatus: store.OutboxSent, wantMessage: "",
+			wantStatus: store.OutboxSent, wantMessage: "", wantMarker: execCardMessage,
 			wantLog:  []string{"status=403", "code=99991672"},
 			decision: "execution card patch rejected",
 		},
 		{
+			// The durable text conversion removes the card payload and the
+			// journaled marker from the delivered text row, so no second card
+			// PATCH can ever be attempted for the final response.
 			name: "rejection falls back to finished text", cardOnly: false,
 			patchStatus: rejection, patchBody: rejectionBody, text: "评审完成，可合并。",
-			wantStatus: store.OutboxSent, wantMessage: "om_sent_new",
+			wantStatus: store.OutboxSent, wantMessage: "om_sent_new", wantMarker: "",
 			wantLog:  []string{"status=403", "code=99991672"},
 			decision: "execution card patch rejected",
 		},
 		{
 			name: "5xx stays uncertain and parks", cardOnly: true,
 			patchStatus: http.StatusInternalServerError, patchBody: `{"code":0}`,
-			wantStatus: store.OutboxParked, wantMessage: "",
+			wantStatus: store.OutboxParked, wantMessage: "", wantMarker: execCardMessage,
 			wantLog:  []string{"patch not confirmed status=500"},
 			decision: "parked for human verification",
 		},
 		{
 			name: "malformed response stays uncertain and parks", cardOnly: true,
 			patchBody:  `not json at all`,
-			wantStatus: store.OutboxParked, wantMessage: "",
+			wantStatus: store.OutboxParked, wantMessage: "", wantMarker: execCardMessage,
 			wantLog:  []string{"patch not confirmed status=200"},
 			decision: "parked for human verification",
 		},
@@ -437,8 +441,8 @@ func TestExecutionCardPatchOutboxOutcomes(t *testing.T) {
 			if status != tc.wantStatus || messageID != tc.wantMessage {
 				t.Fatalf("status=%q messageID=%q, want %q/%q", status, messageID, tc.wantStatus, tc.wantMessage)
 			}
-			if marker != execCardMessage {
-				t.Fatalf("dispatch checkpoint %q, want %q", marker, execCardMessage)
+			if marker != tc.wantMarker {
+				t.Fatalf("dispatch checkpoint %q, want %q", marker, tc.wantMarker)
 			}
 			if got := fx.patches.Load(); got != 1 {
 				t.Fatalf("PATCHes=%d, want exactly 1", got)
