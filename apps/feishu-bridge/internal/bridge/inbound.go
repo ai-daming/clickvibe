@@ -240,17 +240,21 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 			command = actResume
 		case "/resolve-unmerged", "/resolve_unmerged":
 			command = actResolveUnmerged
+		case "/retry-merge":
+			if mergePending(detail.PendingEffect) {
+				command = actResolveUnmerged
+			}
 		case "/cancel":
 			command = actCancel
 		}
 	}
 	if command == "" {
 		return s.enqueueHint(ctx, binding, msg,
-			"任务正在人工核对中，管理员可回复 /resume、/resolve-unmerged 或 /cancel。", "reconcile-hint")
+			"任务正在人工核对中。"+reconcileGuidance(detail.PendingEffect), "reconcile-hint")
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员：请由管理员回复 /resume、/resolve-unmerged 或 /cancel。", "not-approver")
+			"核对操作仅限项目管理员。"+reconcileGuidance(detail.PendingEffect), "not-approver")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)

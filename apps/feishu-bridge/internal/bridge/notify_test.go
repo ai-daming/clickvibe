@@ -31,6 +31,54 @@ const (
 	approveVerdictSuffix = `,"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`
 )
 
+const (
+	mergeReconcileGuidance   = "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
+	defaultReconcileGuidance = "管理员可回复 /resume 或 /cancel。"
+)
+
+var reconcileCases = []struct {
+	name, pendingEffect, wantGuidance string
+}{
+	{"merge", "merge:abc123", mergeReconcileGuidance},
+	{"push", "push:abc123", defaultReconcileGuidance},
+	{"create_pr", "create_pr:abc123", defaultReconcileGuidance},
+	{"update_pr_body", "update_pr_body:abc123", defaultReconcileGuidance},
+	{"empty", "", defaultReconcileGuidance},
+	{"unknown", "other:merge:abc123", defaultReconcileGuidance},
+}
+
+func TestReconcileOutboxGuidance(t *testing.T) {
+	const cause = "The daemon stopped during delivery. HTTP 499 from https://api.github.com/graphql."
+	for _, tc := range reconcileCases {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+			detail.PendingEffect = tc.pendingEffect
+			detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged.\n" +
+				"Reply with /resolve-unmerged or /retry-merge。If the remote write did not happen, use resume."
+			attention := *testAttention(kindReconcile, 12, 3)
+			attention.PromptText = "Reply /retry-merge immediately."
+			binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+			got := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention)).Text
+			want := "⚠️ 任务执行异常，需要人工核对。\n" + tc.wantGuidance + "\n原因：" + cause + "\n" + issueLink
+			if got != want {
+				t.Fatalf("reconcile notification = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestReconcileOutboxKeepsGuidanceWithLongReason(t *testing.T) {
+	detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+	detail.PendingEffect = "merge:abc123"
+	detail.ReconcileReason = strings.Repeat("问", maxFeishuText)
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	item := (&Service{}).attentionOutbox(binding, detail, *testAttention(kindReconcile, 12, 3))
+	got := decodePayload(t, item).Text
+	if !strings.Contains(got, mergeReconcileGuidance) || !strings.HasSuffix(got, "\n"+issueLink) {
+		t.Fatalf("long reconcile notification lost its guidance or issue link")
+	}
+}
+
 // renderReadyToMerge renders one ready_to_merge payload for a review report.
 func renderReadyToMerge(t *testing.T, report, link string) store.OutboundPayload {
 	t.Helper()

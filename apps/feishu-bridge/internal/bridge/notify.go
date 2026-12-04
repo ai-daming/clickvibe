@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -198,16 +199,48 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
-		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
-		} else {
-			body += "\n管理员可回复 /resume 或 /cancel。"
+		body = "⚠️ 任务执行异常，需要人工核对。\n" + reconcileGuidance(detail.PendingEffect)
+		if reason := reconcileDiagnostic(detail.ReconcileReason); reason != "" {
+			body += "\n原因：" + reason
 		}
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+func mergePending(pendingEffect string) bool {
+	return strings.HasPrefix(pendingEffect, "merge:")
+}
+
+func reconcileGuidance(pendingEffect string) string {
+	if mergePending(pendingEffect) {
+		return "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
+	}
+	return "管理员可回复 /resume 或 /cancel。"
+}
+
+var (
+	reconcileSentenceEnd = regexp.MustCompile(`[.!?][ \t]+|[。！？\r\n]+`)
+	reconcileCommandText = regexp.MustCompile(`(?i)/resume\b|/cancel\b|\b(?:retry-merge|resolve[-_]unmerged|use[ \t]+resume)\b`)
+)
+
+// The daemon historically stores its whole prompt in ReconcileReason.
+// Keep diagnostic sentences and render commands from the current effect.
+func reconcileDiagnostic(reason string) string {
+	var diagnostic strings.Builder
+	start := 0
+	for _, end := range reconcileSentenceEnd.FindAllStringIndex(reason, -1) {
+		sentence := reason[start:end[1]]
+		if !reconcileCommandText.MatchString(sentence) {
+			diagnostic.WriteString(sentence)
+		}
+		start = end[1]
+	}
+	if sentence := reason[start:]; !reconcileCommandText.MatchString(sentence) {
+		diagnostic.WriteString(sentence)
+	}
+	return strings.TrimSpace(diagnostic.String())
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

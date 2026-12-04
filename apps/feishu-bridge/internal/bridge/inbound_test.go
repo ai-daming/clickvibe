@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,7 @@ var staleMsgAt = time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
 type inboundCase struct {
 	name           string
 	taskState      string
+	pendingEffect  string
 	attention      *daemonclient.Attention
 	sender         string
 	text           string
@@ -64,16 +66,35 @@ type inboundCase struct {
 	wantPath      string   // mutation path substring
 	wantBodySub   []string // substrings expected in the JSON body
 	wantHintKey   string   // outbox hint/react/notify key prefix
+	wantHintText  string   // exact text for guidance hints
 	wantErr       bool     // transient error must propagate
+}
+
+type taskHandlerTransport struct{ handler http.HandlerFunc }
+
+func (tr taskHandlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response := httptest.NewRecorder()
+	tr.handler.ServeHTTP(response, req)
+	return response.Result(), nil
+}
+
+func newDaemonTaskMock() (*mockDaemon, *daemonclient.Client) {
+	daemon := &mockDaemon{
+		tasks:      make(map[string]daemonclient.Task),
+		attention:  make(map[string]*daemonclient.Attention),
+		failStatus: make(map[string]int),
+	}
+	client := daemonclient.New(testNode, "http://daemon.test", "test-token",
+		&http.Client{Transport: taskHandlerTransport{daemon.handleTask}})
+	return daemon, client
 }
 
 func runInboundCase(t *testing.T, tc inboundCase) {
 	t.Helper()
 	svc, st := newTestService(t, testRoute("compact"))
-	daemon := newMockDaemon()
-	defer daemon.close()
+	daemon, client := newDaemonTaskMock()
 	// Owners contract: lower-case repo -> client (not node id).
-	svc.Owners[testRepo] = daemon.client()
+	svc.Owners[testRepo] = client
 
 	binding := seedBinding(t, st, testIssue, testRequester, "running")
 	if !tc.emptyTaskID {
@@ -81,7 +102,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			t.Fatalf("link task: %v", err)
 		}
 	}
-	daemon.setTask(testTask(tc.taskState), tc.attention)
+	task := testTask(tc.taskState)
+	task.PendingEffect = tc.pendingEffect
+	daemon.setTask(task, tc.attention)
 	if tc.failStatus != 0 {
 		daemon.setFailure("/t1/", tc.failStatus)
 	}
@@ -132,8 +155,14 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 		}
 	}
 	if tc.wantHintKey != "" {
-		if countKeys(t, st, tc.wantHintKey) == 0 {
+		item, ok := notificationItem(t, st, tc.wantHintKey)
+		if !ok {
 			t.Fatalf("expected outbox key prefix %q, got %v", tc.wantHintKey, pendingKeys(t, st))
+		}
+		if tc.wantHintText != "" {
+			if got := decodePayload(t, item).Text; got != tc.wantHintText {
+				t.Fatalf("hint text = %q, want %q", got, tc.wantHintText)
+			}
 		}
 	}
 }
@@ -325,6 +354,74 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runInboundCase(t, tc) })
+	}
+}
+
+func TestReconcileReplyGuidance(t *testing.T) {
+	for _, tc := range reconcileCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, reply := range []struct {
+				name, sender, text, hintTag, hintPrefix string
+			}{
+				{"unknown reply", testApprover, "现在怎么样了", "reconcile-hint", "任务正在人工核对中。"},
+				{"non-approver", testOther, "/resume", "not-approver", "核对操作仅限项目管理员。"},
+			} {
+				t.Run(reply.name, func(t *testing.T) {
+					runInboundCase(t, inboundCase{
+						taskState: stateReconcile, pendingEffect: tc.pendingEffect,
+						attention: testAttention(kindReconcile, 11, 8),
+						sender:    reply.sender, text: reply.text,
+						wantHintKey:  "hint:" + testIssue + ":" + reply.hintTag + ":",
+						wantHintText: reply.hintPrefix + tc.wantGuidance,
+					})
+				})
+			}
+			if tc.name != "merge" {
+				t.Run("retry-merge rejected", func(t *testing.T) {
+					runInboundCase(t, inboundCase{
+						taskState: stateReconcile, pendingEffect: tc.pendingEffect,
+						attention: testAttention(kindReconcile, 11, 8),
+						sender:    testApprover, text: "/retry-merge",
+						wantHintKey:  "hint:" + testIssue + ":reconcile-hint:",
+						wantHintText: "任务正在人工核对中。" + tc.wantGuidance,
+					})
+				})
+			}
+		})
+	}
+}
+
+func TestReconcileRetryMergeActions(t *testing.T) {
+	for _, command := range []string{" /Retry-Merge ", "/resolve-unmerged", "/resolve_unmerged"} {
+		t.Run(command, func(t *testing.T) {
+			runInboundCase(t, inboundCase{
+				taskState: stateReconcile, pendingEffect: "merge:abc123",
+				attention: testAttention(kindReconcile, 11, 8),
+				sender:    testApprover, text: command,
+				wantMutations: 1, wantPath: "/actions/resolve_unmerged",
+				wantBodySub: []string{`"attention_id":11`, `"revision":8`},
+				wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			})
+		})
+	}
+	for _, tc := range []inboundCase{
+		{name: "non-approver", sender: testRequester, wantHintKey: "not-approver"},
+		{name: "mentions others", sender: testApprover, mentionsOthers: true, wantHintKey: "reconcile-hint"},
+		{name: "has attachments", sender: testApprover, hasAttachments: true, wantHintKey: "reconcile-hint"},
+		{name: "daemon rejects stale revision", sender: testApprover, failStatus: http.StatusConflict,
+			wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "stale"},
+		{name: "closed attention", sender: testApprover, wantHintKey: "stale-attention"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "closed attention" {
+				tc.attention = closedAttention(kindReconcile, 11, 8)
+			} else {
+				tc.attention = testAttention(kindReconcile, 11, 8)
+			}
+			tc.taskState, tc.pendingEffect, tc.text = stateReconcile, "merge:abc123", "/retry-merge"
+			tc.wantHintKey = "hint:" + testIssue + ":" + tc.wantHintKey + ":"
+			runInboundCase(t, tc)
+		})
 	}
 }
 

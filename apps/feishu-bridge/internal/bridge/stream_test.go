@@ -34,7 +34,7 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		pendingEffect string
-		wantUnmerged  bool
+		wantRetry     bool
 	}{
 		{"no pending effect", "", false},
 		{"merge pending effect", "merge:abc123", true},
@@ -42,15 +42,14 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
-			daemon := newMockDaemon()
-			t.Cleanup(daemon.close)
+			daemon, client := newDaemonTaskMock()
 			const attentionID int64 = 10
 			eventTask := testTask(stateReconcile)
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
 			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
 			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
-			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, daemon.client()); err != nil {
+			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, client); err != nil {
 				t.Fatalf("notifyAttentionState: %v", err)
 			}
 			item, ok := notificationItem(t, st, fmt.Sprintf("notify:%s:%s:%d", testIssue, kindReconcile, attentionID))
@@ -61,8 +60,8 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			if !strings.Contains(payload.Text, "/resume") || !strings.Contains(payload.Text, "/cancel") {
 				t.Fatalf("reconcile prompt lost /resume or /cancel: %q", payload.Text)
 			}
-			if got := strings.Contains(payload.Text, "/resolve-unmerged"); got != tc.wantUnmerged {
-				t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, tc.wantUnmerged, payload.Text)
+			if got := strings.Contains(payload.Text, "/retry-merge"); got != tc.wantRetry {
+				t.Fatalf("/retry-merge present = %t, want %t: %q", got, tc.wantRetry, payload.Text)
 			}
 		})
 	}
