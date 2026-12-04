@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/browserqa"
 	"github.com/google/uuid"
 )
 
@@ -35,6 +36,7 @@ const helpText = `Usage: cv-worker <command> [arguments]
   status WORKER_ID
   logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
   logs WORKER_ID --raw [--offset BYTES]
+  browser-qa --scenario PATH [--timeout 1m]
 `
 
 func CLI(ctx context.Context, args []string, stdout io.Writer) error {
@@ -44,6 +46,9 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 	if args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := io.WriteString(stdout, helpText)
 		return err
+	}
+	if args[0] == "browser-qa" {
+		return browserqa.CLI(ctx, args[1:], stdout)
 	}
 	req, err := cliRequest(args[0], args[1:])
 	if errors.Is(err, flag.ErrHelp) {
