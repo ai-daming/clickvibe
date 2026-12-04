@@ -798,4 +798,8 @@ func TestLeadSessionResetDecisionGuardsAdoptedDriver(t *testing.T) {
 	if !c.leadSessionResetDue(rt) {
 		t.Fatal("the same state on a fresh launch must rotate by threshold")
 	}
+	c.config.Repo.Roles.Lead.Backend = config.BackendPi
+	if !c.leadSessionResetDue(rt) {
+		t.Fatal("a persisted Codex lead must still rotate by threshold after the configured backend changes")
+	}
 }

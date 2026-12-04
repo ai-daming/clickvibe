@@ -253,7 +253,7 @@ func (c *TaskController) leadSessionResetDue(rt *controllerActor) bool {
 	// Token-based rotation reads Codex native usage evidence only; other
 	// backends never produce the thread/tokenUsage/updated frame and must
 	// not rotate by threshold.
-	if threshold := c.config.Repo.LeadSessionResetTokens; threshold > 0 && c.config.Repo.Roles.Lead.Backend == config.BackendCodex {
+	if threshold := c.config.Repo.LeadSessionResetTokens; threshold > 0 && rt.actor.Backend == config.BackendCodex {
 		done := rt.lastDone
 		if done == nil {
 			return false
