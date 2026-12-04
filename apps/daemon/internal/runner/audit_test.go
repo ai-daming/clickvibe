@@ -214,7 +214,7 @@ func newAuditFlow(t *testing.T, mutate func(*config.Repo)) *auditFlow {
 				}
 				// The published audit fields need privacy constraints, while
 				// the reviewer keeps its full context and protocol.
-				requireContains(t, req.Prompt, "public GitHub issue as an audit trail",
+				requireContains(t, req.Prompt, "the GitHub issue as an audit trail",
 					"repo-relative paths", "Never quote the private human reply",
 					"Human response for this task:", "Current steering:", "Frozen base SHA:")
 				head := git(req.WorkDir, "rev-parse", "HEAD")
