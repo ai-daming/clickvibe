@@ -449,4 +449,3 @@ func TestPatchExecutionCardDispatchGate(t *testing.T) {
 		t.Fatalf("cancelled context must send zero PATCH, got %d", got)
 	}
 }
-

@@ -152,6 +152,17 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, "execution-card:")
+	// A journaled dispatch checkpoint (written by a prior process or
+	// version) makes this update row ambiguous: its PATCH may already have
+	// landed. Park it for human verification before auth or any other
+	// Feishu call; ParkExecutionCardPatch re-verifies the stored target in
+	// the parking transaction. Newer phase snapshots keep their normal
+	// unclaimed path.
+	if execution && p.ExecutionCardPatchMessageID != "" {
+		a.parkExecutionCardPatch(item, p.ExecutionCardPatchMessageID, card.Phase,
+			"dispatch checkpoint journaled by a prior process")
+		return true
+	}
 	root := p.ReplyTo
 	if execution && root == "" {
 		// The external issue can begin before its topic root is sent.
@@ -240,67 +251,98 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	return true
 }
 
+// errExecutionCardClaimBlocked blocks the HTTP PATCH when the durable claim
+// finds the row already journaled for the same target: the earlier
+// claimant's dispatch outcome is unknown, so this attempt must not write.
+var errExecutionCardClaimBlocked = errors.New("execution card patch already claimed for this target")
+
 // deliverExecutionCardPatch delivers one execution-card update row through
 // the durable single-write PATCH contract and reports whether the item is
 // handled (true) or the ordinary final text send should proceed (false).
-// BeginExecutionCardPatch journals the target message id before any network
-// call: only the first claim PATCHes, exactly once. An acknowledged PATCH
-// completes with the anchor receipt; a definite Feishu refusal (wrapped
-// ErrIntakeCardRejected) keeps the prior finished-text fallback rules; every
-// uncertain outcome (transport drop, timeout after dispatch, 5xx) stays
-// pending — the write may have landed, so it is never replayed and never
-// replaced by fallback text. A repeated claim reconciles through one
-// read-only ExecutionCardMatches GET per poll: only a positive match
-// completes with the anchor receipt, while a mismatch or an
-// unavailable/inconclusive read stays pending for later read-only checks
-// until the ordinary outbox expiry parks the row.
+// The claim (BeginExecutionCardPatch) runs inside the client's
+// beforeDispatch gate, immediately before the one HTTP PATCH: nothing is
+// journaled for a write that never reaches the wire, and a CAS miss returns
+// a sentinel that blocks the request. An acknowledged PATCH completes with
+// the anchor receipt; a definite Feishu refusal (wrapped
+// ErrIntakeCardRejected) is logged with its bounded status and Feishu code
+// and keeps the prior fallback rules; every uncertain outcome after a
+// successful claim (torn connection, cancellation after dispatch, 5xx,
+// unparseable response) parks the row against its journaled target for
+// local human verification — never replayed, never read back, never
+// replaced by fallback text, never given a fabricated receipt. A
+// pre-dispatch failure (auth, cancellation before the gate, claim store
+// error) sends nothing and leaves the row unclaimed and pending so a later
+// poll can attempt its first PATCH.
 func (a *App) deliverExecutionCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string)) bool {
-	claimed, err := a.Store.BeginExecutionCardPatch(ctx, item.Key, messageID)
-	if err != nil {
-		if ctx.Err() == nil {
-			a.logger().Error("begin execution card patch failed", "key", item.Key, "phase", card.Phase, "error", err)
-		}
-		return true
-	}
+	claimed := false
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
-	if claimed {
-		err = client.PatchExecutionCard(sendCtx, messageID, content)
-		if err == nil {
-			complete(messageID)
-			return true
+	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
+		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID)
+		if err != nil {
+			return err
 		}
-	} else {
-		// An earlier attempt already dispatched this PATCH (its receipt was
-		// lost or never confirmed): reconcile read-only, never re-PATCH.
-		var matches bool
-		matches, err = client.ExecutionCardMatches(sendCtx, messageID, content)
-		if err == nil && matches {
-			complete(messageID)
-			return true
+		if !first {
+			return errExecutionCardClaimBlocked
 		}
-		if err == nil {
-			a.logger().Warn("execution card readback mismatch; kept pending",
-				"key", item.Key, "phase", card.Phase)
-			return true
-		}
-	}
-	if errors.Is(err, feishu.ErrIntakeCardRejected) {
+		claimed = true
+		return nil
+	})
+	switch {
+	case err == nil:
+		complete(messageID)
+	case errors.Is(err, feishu.ErrIntakeCardRejected):
 		// Feishu definitively processed and refused the write, so no
 		// uncertainty remains and the prior fallback rules apply unchanged.
+		// The typed cause carries the bounded status and Feishu code.
+		a.logger().Warn("execution card patch rejected",
+			"key", item.Key, "phase", card.Phase, "error", err)
 		if card.Finished && !card.CardOnly && p.Text != "" {
 			return false
 		}
 		complete("")
-		return true
+	case errors.Is(err, errExecutionCardClaimBlocked):
+		// This attempt sent nothing, but the earlier claimant may already
+		// have dispatched: the row is ambiguous, so park it like any other
+		// claimed row.
+		a.parkExecutionCardPatch(item, messageID, card.Phase, err.Error())
+	case claimed:
+		// Dispatched but not acknowledged: the write may have landed (a
+		// cancellation after dispatch obscures the receipt too). Park for
+		// human verification.
+		a.parkExecutionCardPatch(item, messageID, card.Phase, err.Error())
+	default:
+		// Failed before any dispatch (auth, cancellation, claim store
+		// error): nothing was sent and the row stayed unclaimed and
+		// pending, so a later poll can attempt its first PATCH.
+		if ctx.Err() == nil {
+			a.logger().Warn("execution card patch blocked before dispatch; kept pending",
+				"key", item.Key, "phase", card.Phase, "error", err)
+		}
 	}
-	// Uncertain outcome: the write may have landed. Cancellation after
-	// dispatch also obscures the receipt, so the bounded client cause is
-	// logged even then; it is a fixed classification carrying no raw URLs,
-	// card bodies or credentials.
-	a.logger().Warn("execution card update failed; kept pending",
-		"key", item.Key, "phase", card.Phase, "error", err)
 	return true
+}
+
+// parkExecutionCardPatch parks a claimed execution-card row against its
+// journaled target for local human verification, on a short detached
+// context (the shared persistence window of persistRootReactionOutcome) so
+// an app shutdown cannot lose the park. ParkExecutionCardPatch re-verifies
+// the stored target in the parking transaction itself. If the park cannot
+// persist, the marker still blocks every future PATCH and the next poll or
+// restart parks the row locally before any Feishu call.
+func (a *App) parkExecutionCardPatch(item store.Outbox, target, phase, cause string) {
+	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
+		return a.Store.ParkExecutionCardPatch(ctx, item.Key, target)
+	})
+	log := a.logger()
+	if err != nil {
+		log.Warn("execution card park failed; claimed row stays pending for a local park",
+			"key", item.Key, "phase", phase, "message", target, "cause", cause,
+			"persist_cause", err.Error())
+		return
+	}
+	log.Warn("execution card parked for human verification",
+		"key", item.Key, "phase", phase, "message", target, "cause", cause)
 }
 
 func cardWorkerSummary(card *store.IntakeCard) []string {
