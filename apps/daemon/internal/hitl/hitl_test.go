@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -44,10 +45,14 @@ func fixture(t *testing.T, state string) (context.Context, *store.Store, store.T
 }
 
 type fakeGitHub struct {
+	mu             sync.Mutex
 	posts          int
 	commentFetches int
 	comments       []github.Comment
 	postError      error
+	// dropOnError models an uncertain POST that GitHub never accepted: the
+	// call fails and no comment shows up in the issue thread.
+	dropOnError bool
 }
 
 func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
@@ -55,6 +60,8 @@ func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
 }
 
 func (f *fakeGitHub) Comments(_ context.Context, _ config.Repo, issue int) ([]github.Comment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.commentFetches++
 	if issue != 6 {
 		return nil, errors.New("comments requested against the wrong issue")
@@ -63,12 +70,19 @@ func (f *fakeGitHub) Comments(_ context.Context, _ config.Repo, issue int) ([]gi
 }
 
 func (f *fakeGitHub) PostComment(_ context.Context, _ config.Repo, issue int, body string) (github.Comment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if issue != 6 {
 		return github.Comment{}, errors.New("comment posted against the wrong issue")
 	}
 	f.posts++
 	comment := github.Comment{
 		ID: 10, Author: "daemon-bot", Body: body, CreatedAt: time.Unix(1, 0).UTC(),
+	}
+	if f.postError != nil && f.dropOnError {
+		// Uncertain outcome with the write not accepted: the claim stays, no
+		// comment ever appears.
+		return github.Comment{}, f.postError
 	}
 	f.comments = append(f.comments, comment)
 	return comment, f.postError
@@ -269,6 +283,249 @@ func TestGitHubReconcileFeedbackEnabledKeepsHITLPromptAsOnlyComment(t *testing.T
 	poller.Resolve = repoResolver(false)
 	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
 		t.Fatalf("bound comment must suppress further comments across the config switch: err=%v posts=%d", err, fake.posts)
+	}
+}
+
+func TestGitHubAuditNoteAnchorsFeedbackEnabledMidPause(t *testing.T) {
+	ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+	poller.Resolve = repoResolver(false)
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("initial reconcile audit: err=%v posts=%d", err, fake.posts)
+	}
+	note := fake.comments[0]
+	if !generatedAuditComment(note.Body) {
+		t.Fatalf("first POST must be the audit note: %q", note.Body)
+	}
+
+	// Feedback hot-enabled over the same open attention: the audit note owns
+	// the notification, so no second POST ever happens.
+	poller.Resolve = repoResolver(true)
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("same pause triggered %d POSTs after enabling feedback (audit then HITL)", fake.posts)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := attention.ExternalRefs[commentRef]; got != fmt.Sprintf("%d", note.ID) {
+		t.Fatalf("audit note not bound as the comment anchor: ref=%q want %d", got, note.ID)
+	}
+	// The shared journal key is claimed exactly once for this pause.
+	if claimed, err := db.ClaimAuditMarker(ctx, task.ID, audit.ReconcileMarkerKey(attention.Revision)); err != nil || claimed {
+		t.Fatalf("audit journal must hold exactly one claim: claimed=%v err=%v", claimed, err)
+	}
+
+	// Repeated ticks on either config side stay at one POST: the bound note
+	// anchors response parsing, and toggling back to disabled follows the
+	// existing bound-ref behavior (no fresh audit note either).
+	for _, feedback := range []bool{true, false, true} {
+		poller.Resolve = repoResolver(feedback)
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("feedback=%v tick reposted: err=%v posts=%d", feedback, err, fake.posts)
+		}
+	}
+}
+
+func TestGitHubHumanCommandsAfterAuditAnchorSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pendingEffect string
+		command       string
+		wantAction    string
+		wantStage     string
+	}{
+		{name: "resume after audit note", pendingEffect: "push:abc123", command: "/resume",
+			wantAction: "resume", wantStage: store.Running},
+		{name: "resolve-unmerged after audit note", pendingEffect: "merge:abc123", command: "/resolve-unmerged",
+			wantAction: "resolve_unmerged", wantStage: store.Merging},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, db, task, fake, poller := openReconcileAttention(t, tc.pendingEffect)
+			poller.Resolve = repoResolver(false)
+			if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+				t.Fatalf("audit note not posted: err=%v posts=%d", err, fake.posts)
+			}
+			// Feedback flips on, and an authorized responder answers the
+			// audit note directly — no HITL prompt was ever posted.
+			poller.Resolve = repoResolver(true)
+			if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+				t.Fatalf("anchor tick reposted: err=%v posts=%d", err, fake.posts)
+			}
+			fake.comments = append(fake.comments, github.Comment{
+				ID: 11, Author: "maintainer", Body: tc.command, CreatedAt: fake.comments[0].CreatedAt,
+			})
+			if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+				t.Fatalf("command tick reposted: err=%v posts=%d", err, fake.posts)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Queued || got.ResumeState != tc.wantStage ||
+				got.ReconcileAction != tc.wantAction || got.PendingEffect != tc.pendingEffect {
+				t.Fatalf("%s after the audit note did not parse: %+v err=%v", tc.command, got, err)
+			}
+			if _, err := db.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("reconcile attention is still open: %v", err)
+			}
+		})
+	}
+	t.Run("unauthorized responder is skipped, later authorized one still lands", func(t *testing.T) {
+		ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+		poller.Resolve = repoResolver(false)
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("audit note not posted: err=%v posts=%d", err, fake.posts)
+		}
+		poller.Resolve = repoResolver(true)
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("anchor tick reposted: err=%v posts=%d", err, fake.posts)
+		}
+		at := fake.comments[0].CreatedAt
+		fake.comments = append(fake.comments,
+			github.Comment{ID: 11, Author: "passerby", Body: "/resume", CreatedAt: at},
+			github.Comment{ID: 12, Author: "maintainer", Body: "/resume", CreatedAt: at})
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("command tick reposted: err=%v posts=%d", err, fake.posts)
+		}
+		got, err := db.Task(ctx, task.ID)
+		if err != nil || got.State != store.Queued || got.ReconcileAction != "resume" {
+			t.Fatalf("authorized /resume after an intruder was lost: %+v err=%v", got, err)
+		}
+	})
+}
+
+func TestGitHubAuditAcceptedBeforeTimeoutAnchorsRecovery(t *testing.T) {
+	ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+	poller.Resolve = repoResolver(false)
+	var logs strings.Builder
+	old := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	// The audit POST times out after GitHub accepted the comment: the fake
+	// records the note and then fails, leaving an uncertain outcome.
+	fake.postError = context.DeadlineExceeded
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("uncertain audit attempt: err=%v posts=%d", err, fake.posts)
+	}
+	if !strings.Contains(logs.String(), "post failed, claim kept") {
+		t.Fatalf("expected the redacted uncertainty warning: %q", logs.String())
+	}
+
+	// Feedback enables before the next poll: the accepted-but-unconfirmed
+	// note is recognized as the anchor — no second POST — and the human
+	// answer that followed it on GitHub is still consumed.
+	fake.postError = nil
+	poller.Resolve = repoResolver(true)
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("uncertain outcome must not repost: err=%v posts=%d", err, fake.posts)
+	}
+	fake.comments = append(fake.comments, github.Comment{
+		ID: 11, Author: "maintainer", Body: "/resume", CreatedAt: fake.comments[0].CreatedAt,
+	})
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("recovery tick reposted: err=%v posts=%d", err, fake.posts)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Queued || got.ReconcileAction != "resume" ||
+		got.ResumeState != store.Merging || got.PendingEffect != "merge:abc123" {
+		t.Fatalf("/resume after the accepted-before-timeout note was lost: %+v err=%v", got, err)
+	}
+}
+
+func TestGitHubAuditPostMissingKeepsOtherRecoveryChannels(t *testing.T) {
+	ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+	poller.Resolve = repoResolver(false)
+	var logs strings.Builder
+	old := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	// The audit POST fails outright: the note never reached GitHub.
+	fake.postError = errors.New("gh: comment post refused")
+	fake.dropOnError = true
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 || len(fake.comments) != 0 {
+		t.Fatalf("failed audit attempt: err=%v posts=%d comments=%d", err, fake.posts, len(fake.comments))
+	}
+
+	// Feedback enables with no note on the issue: the missing comment cannot
+	// be assumed to exist, so nothing is reposted and no comment is consumed
+	// as a response to a prompt nobody ever saw.
+	fake.postError = nil
+	poller.Resolve = repoResolver(true)
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("missing note must not repost: err=%v posts=%d", err, fake.posts)
+	}
+	fake.comments = append(fake.comments, github.Comment{
+		ID: 11, Author: "maintainer", Body: "/resume", CreatedAt: time.Unix(2, 0).UTC(),
+	})
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("tick without an anchor must stay silent: err=%v posts=%d", err, fake.posts)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Reconcile || got.ReconcileAction != "" {
+		t.Fatalf("unanchored /resume was consumed: %+v err=%v", got, err)
+	}
+	if _, err := db.OpenAttention(ctx, task.ID); err != nil {
+		t.Fatalf("attention must stay open behind the missing note: %v", err)
+	}
+
+	// The Control API recovery channel remains fully available.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := Apply(ctx, tx, task.ID, "resume", ChannelControlAPI, nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Queued || got.ReconcileAction != "resume" ||
+		got.ResumeState != store.Merging {
+		t.Fatalf("Control API recovery broke: %+v err=%v", got, err)
+	}
+}
+
+func TestGitHubAuditAndHITLClaimsRaceToOnePost(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+		attention, err := db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		poller.Resolve = repoResolver(true)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			// The audit path as the disabled-config observer runs it.
+			repo, err := repoResolver(false)(ctx, task.Repo)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			publisher := audit.Publisher{Store: db, GitHub: fake}
+			publisher.Reconcile(ctx, repo, task, attention.Revision, task.ResumeState, errors.New(attention.Prompt))
+		}()
+		go func() {
+			defer wg.Done()
+			// The poller tick with feedback enabled, racing the same pause.
+			if err := poller.Tick(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+		wg.Wait()
+		if fake.posts != 1 {
+			t.Fatalf("round %d: competing claims produced %d POSTs, want exactly one", round, fake.posts)
+		}
+		// Whichever path won, later ticks never add a second POST.
+		if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+			t.Fatalf("round %d: follow-up tick reposted: err=%v posts=%d", round, err, fake.posts)
+		}
+		open, err := db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The winning path left its notification evidence on the attention:
+		// a bound comment (either side) or the attempted sentinel (HITL).
+		if open.ExternalRefs[commentRef] == "" {
+			t.Fatalf("round %d: no notification evidence on the attention: %+v", round, open.ExternalRefs)
+		}
 	}
 }
 

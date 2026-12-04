@@ -106,10 +106,26 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		return nil, err
 	}
 	marker := attentionMarker(attention)
+	// A reconcile pause whose audit note already won the shared claim is
+	// audit-owned: the note itself is the response anchor, and the HITL
+	// prompt must never be posted on top of it. Ownership survives the bind
+	// (the ref then points at the note), so later ticks keep parsing
+	// authorized responses after the note without a second POST.
+	auditOwned := false
+	if attention.Kind == KindReconcileRequired {
+		claimed, err := p.Store.AuditMarkerClaimed(ctx, task.ID, audit.ReconcileMarkerKey(attention.Revision))
+		if err != nil {
+			return nil, err
+		}
+		auditOwned = claimed
+	}
+	anchor := audit.ReconcileMarkerLine(task.ID, attention.Revision)
 	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
 	for i, comment := range comments {
 		id := strconv.FormatInt(comment.ID, 10)
-		if !strings.EqualFold(comment.Author, bot) || !hasMarkerLine(comment.Body, marker) ||
+		annotated := hasMarkerLine(comment.Body, marker) ||
+			(auditOwned && hasMarkerLine(comment.Body, anchor))
+		if !strings.EqualFold(comment.Author, bot) || !annotated ||
 			(existingRef != "" && existingRef != "attempted" && existingRef != id) {
 			continue
 		}
@@ -120,7 +136,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 		}
 		return firstResponse(attention, repo, bot, marker, comments[i+1:]), nil
 	}
-	if !shouldNotify || existingRef != "" {
+	if !shouldNotify || existingRef != "" || auditOwned {
 		return nil, nil
 	}
 	return nil, p.Notify(ctx, attention, task)
@@ -154,6 +170,19 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		if current.ID != attention.ID || current.Revision != attention.Revision || current.ExternalRefs[commentRef] != "" {
 			return nil
 		}
+		shared := current.Kind == KindReconcileRequired
+		if shared {
+			// The reconcile pause dedupes through the shared audit journal:
+			// an audit note that already claimed this attention revision owns
+			// the notification, and the HITL prompt must not duplicate it.
+			taken, err := tx.AuditMarkerClaimed(attention.TaskID, audit.ReconcileMarkerKey(current.Revision))
+			if err != nil {
+				return err
+			}
+			if taken {
+				return nil
+			}
+		}
 		if current.ExternalRefs == nil {
 			current.ExternalRefs = map[string]string{}
 		}
@@ -163,8 +192,19 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 			return err
 		}
 		_, err = tx.Exec("UPDATE attentions SET external_refs_json=? WHERE id=? AND status='open'", string(raw), attention.ID)
-		claimed = err == nil
-		return err
+		if err != nil {
+			return err
+		}
+		if shared {
+			// Persist the shared claim with the attempted ref in this one
+			// transaction, so the audit note can never fire for this pause
+			// whatever the prompt POST outcome turns out to be.
+			if _, err := tx.ClaimAuditMarker(attention.TaskID, audit.ReconcileMarkerKey(current.Revision)); err != nil {
+				return err
+			}
+		}
+		claimed = true
+		return nil
 	}); err != nil || !claimed {
 		return err
 	}

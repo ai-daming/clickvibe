@@ -136,6 +136,53 @@ func lastLine(body string) string {
 	return body[strings.LastIndex(body, "\n")+1:]
 }
 
+// openReconcileAttention pauses the task through the public state machine and
+// returns its fresh snapshot. The open attention revision equals the task
+// revision, which is exactly what the reconcile audit claim verifies — the
+// engine and the poller always publish against such a live attention.
+func openReconcileAttention(t *testing.T, db *store.Store, ctx context.Context, task store.Task, prompt string) store.Task {
+	t.Helper()
+	if err := db.SetAttention(ctx, task.ID, task.State, store.Reconcile, "reconcile_required", prompt); err != nil {
+		t.Fatalf("open reconcile attention: %v", err)
+	}
+	paused, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Revision != paused.Revision {
+		t.Fatalf("attention revision %+v does not match task revision %d (err=%v)", attention, paused.Revision, err)
+	}
+	return paused
+}
+
+// resolvePause resumes a paused task in one transaction, superseding its open
+// attention the way the Control API recovery path does.
+func resolvePause(t *testing.T, db *store.Store, ctx context.Context, taskID string) store.Task {
+	t.Helper()
+	var resumed store.Task
+	err := db.Change(ctx, func(tx *store.Tx) error {
+		attention, err := tx.OpenAttention(taskID)
+		if err != nil {
+			return err
+		}
+		if err := tx.ResolveAttention(attention, "control_api", "resume"); err != nil {
+			return err
+		}
+		current, err := tx.Task(taskID)
+		if err != nil {
+			return err
+		}
+		current.State, current.ReconcileReason = store.Queued, ""
+		resumed = current
+		return tx.SaveTask(&resumed)
+	})
+	if err != nil {
+		t.Fatalf("resume paused task: %v", err)
+	}
+	return resumed
+}
+
 func TestReviewPublishesStructuredComment(t *testing.T) {
 	ctx, db, task := fixture(t, func(task *store.Task) error {
 		task.ReplyText = "please do not leak this private note verbatim here"
@@ -363,8 +410,9 @@ func TestReconcileSuppressesFeedbackAndSanitizesCause(t *testing.T) {
 	}
 
 	cause := fmt.Errorf("GitHub CLI exited with status 1: gh: ghp_ABCDEF123456789abcdef rejected\n  second line")
-	p.Reconcile(ctx, testRepoConfig(false), task, 4, "review", cause)
-	p.Reconcile(ctx, testRepoConfig(false), task, 4, "review", cause) // same revision: deduped
+	paused := openReconcileAttention(t, db, ctx, task, "merge: ci checks not green")
+	p.Reconcile(ctx, testRepoConfig(false), paused, paused.Revision, "review", cause)
+	p.Reconcile(ctx, testRepoConfig(false), paused, paused.Revision, "review", cause) // same revision: deduped
 	if gh.posts() != 1 {
 		t.Fatalf("posts = %d, want 1", gh.posts())
 	}
@@ -385,13 +433,24 @@ func TestReconcileSuppressesFeedbackAndSanitizesCause(t *testing.T) {
 		}
 	}
 
+	// A superseded pause is never published: the open attention moved on, so
+	// the attention-aware claim refuses instead of noting a dead pause.
+	p.Reconcile(ctx, testRepoConfig(false), paused, paused.Revision, "review", cause)
+	if gh.posts() != 1 {
+		t.Fatalf("superseded reconcile posted: posts = %d, want 1", gh.posts())
+	}
+	if claimed, err := db.ClaimAuditMarker(ctx, task.ID, fmt.Sprintf("reconcile/rev=%d", paused.Revision)); err != nil || claimed {
+		t.Fatalf("superseded pause must not claim the journal: claimed=%v err=%v", claimed, err)
+	}
+
 	// A new attention revision is a new milestone.
-	p.Reconcile(ctx, testRepoConfig(false), task, 5, "merging", nil)
+	repaused := openReconcileAttention(t, db, ctx, resolvePause(t, db, ctx, paused.ID), "merge: push rejected")
+	p.Reconcile(ctx, testRepoConfig(false), repaused, repaused.Revision, "merging", nil)
 	if gh.posts() != 2 {
 		t.Fatalf("posts = %d, want 2 after new revision", gh.posts())
 	}
 	if !strings.Contains(gh.bodies[1], "Phase: merge delivery") ||
-		!strings.Contains(lastLine(gh.bodies[1]), "key=reconcile/rev=5") {
+		!strings.Contains(lastLine(gh.bodies[1]), fmt.Sprintf("key=reconcile/rev=%d", repaused.Revision)) {
 		t.Fatalf("second reconcile wrong:\n%s", gh.bodies[1])
 	}
 }
@@ -716,10 +775,12 @@ func TestReconcileCauseRedactsBeforeTruncation(t *testing.T) {
 	// The long reply sits deep enough in the cause that truncate-first
 	// ordering would cut it mid-text and leak the excerpt near the cutoff.
 	long := errors.New("gh reconcile failed while replaying the replied guidance: " + longReply + "end of transcript")
-	p.Reconcile(ctx, testRepoConfig(false), task, 4, "review", long)
+	paused := openReconcileAttention(t, db, ctx, task, "apply failed quoting")
+	p.Reconcile(ctx, testRepoConfig(false), paused, paused.Revision, "review", long)
 	// A short steering entry is redacted as a whole token, not skipped.
 	short := errors.New("worker denied the merge after applying the guidance")
-	p.Reconcile(ctx, testRepoConfig(false), task, 5, "review", short)
+	repaused := openReconcileAttention(t, db, ctx, resolvePause(t, db, ctx, paused.ID), "apply failed quoting")
+	p.Reconcile(ctx, testRepoConfig(false), repaused, repaused.Revision, "review", short)
 
 	if gh.posts() != 2 {
 		t.Fatalf("posts = %d, want 2", gh.posts())
@@ -817,6 +878,70 @@ func TestClaimAuditMarkerOnlySkipsDuplicates(t *testing.T) {
 	}
 }
 
+func TestReconcileAuditClaimIsAttentionAware(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	// An unknown task identity surfaces as an error, never a silent skip.
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, "t-unknown", 1); err == nil || claimed {
+		t.Fatalf("unknown task must surface: claimed=%v err=%v", claimed, err)
+	}
+	// Without a live pause there is nothing to publish and nothing to claim.
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, 1); err != nil || claimed {
+		t.Fatalf("missing pause must refuse silently: claimed=%v err=%v", claimed, err)
+	}
+
+	paused := openReconcileAttention(t, db, ctx, task, "merge: ci checks not green")
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, paused.Revision); err != nil || !claimed {
+		t.Fatalf("live pause must claim: claimed=%v err=%v", claimed, err)
+	}
+	// The claim is keyed by task ID plus attention revision: a repeat — from
+	// a restarted daemon or the concurrent audit path — never wins twice.
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, paused.Revision); err != nil || claimed {
+		t.Fatalf("duplicate reconcile claim must refuse: claimed=%v err=%v", claimed, err)
+	}
+
+	// A HITL notification chosen before the journal existed — the legacy
+	// attempted sentinel or a bound comment ID — still suppresses the note.
+	for _, ref := range []string{"attempted", "42"} {
+		superseded := openReconcileAttention(t, db, ctx, resolvePause(t, db, ctx, paused.ID), "merge: push rejected")
+		open, err := db.OpenAttention(ctx, superseded.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.AttentionRef(ctx, open.ID, "github_comment", ref); err != nil {
+			t.Fatal(err)
+		}
+		if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, open.Revision); err != nil || claimed {
+			t.Fatalf("HITL ref %q must suppress the audit claim: claimed=%v err=%v", ref, claimed, err)
+		}
+		paused = superseded
+	}
+
+	// A pause superseded by a resume is dead: its revision neither posts nor
+	// claims, while the fresh revision stays claimable.
+	resumed := resolvePause(t, db, ctx, paused.ID)
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, paused.Revision); err != nil || claimed {
+		t.Fatalf("superseded revision must refuse: claimed=%v err=%v", claimed, err)
+	}
+	fresh := openReconcileAttention(t, db, ctx, resumed, "merge: push rejected again")
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, fresh.Revision); err != nil || !claimed {
+		t.Fatalf("fresh revision must claim: claimed=%v err=%v", claimed, err)
+	}
+
+	// The claim is reconcile-specific: a non-reconcile open attention at the
+	// same revision is never audited as a reconcile pause.
+	asks := resolvePause(t, db, ctx, fresh.ID)
+	if err := db.SetAttention(ctx, task.ID, asks.State, store.NeedsInput, "needs_input", "which option?"); err != nil {
+		t.Fatal(err)
+	}
+	asks, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := db.ClaimReconcileAuditComment(ctx, task.ID, asks.Revision); err != nil || claimed {
+		t.Fatalf("non-reconcile attention must refuse: claimed=%v err=%v", claimed, err)
+	}
+}
+
 func TestReviewFailsClosedWhenTranscriptUncoverable(t *testing.T) {
 	big := strings.Repeat("confidential plan ", 400) // exceeds maxVerbatimChars
 	ctx, db, task := fixture(t, func(task *store.Task) error {
@@ -828,7 +953,8 @@ func TestReviewFailsClosedWhenTranscriptUncoverable(t *testing.T) {
 
 	p.Review(ctx, testRepoConfig(false), task, 1, 91, merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
 		&review.Verdict{Decision: review.ChangesRequired, Summary: "reviewer echoed: " + big[:200]})
-	p.Reconcile(ctx, testRepoConfig(false), task, 7, "review", errors.New("apply failed quoting: "+big[:100]))
+	paused := openReconcileAttention(t, db, ctx, task, "apply failed quoting")
+	p.Reconcile(ctx, testRepoConfig(false), paused, paused.Revision, "review", errors.New("apply failed quoting: "+big[:100]))
 
 	if gh.posts() != 2 {
 		t.Fatalf("posts = %d, want 2", gh.posts())

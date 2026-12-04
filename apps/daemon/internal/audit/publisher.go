@@ -80,7 +80,7 @@ func (p *Publisher) Review(ctx context.Context, repo config.Repo, task store.Tas
 		return
 	}
 	body, key := renderReview(repo, task, round, runID, pr, verdict)
-	p.publish(ctx, repo, task, kindReview, key, body)
+	p.publish(ctx, repo, task, kindReview, key, body, nil)
 }
 
 // Merged publishes the merged-awaiting-acceptance note and asks readers to
@@ -92,7 +92,7 @@ func (p *Publisher) Merged(ctx context.Context, repo config.Repo, task store.Tas
 		return
 	}
 	body, key := renderMerged(repo, pr)
-	p.publish(ctx, repo, task, kindMerged, key, body)
+	p.publish(ctx, repo, task, kindMerged, key, body, nil)
 }
 
 // Reconcile publishes the paused-for-reconciliation audit note with a human
@@ -101,13 +101,22 @@ func (p *Publisher) Merged(ctx context.Context, repo config.Repo, task store.Tas
 // entirely when the repo runs the GitHub comment feedback channel: the HITL
 // bridge already posts reconcile_required prompts there, and two duplicate
 // blocking comments would invite contradictory replies.
+//
+// The pause shares its single notification with the HITL comment channel, so
+// the claim is attention-aware: one atomic SQLite claim keyed by task ID plus
+// attention revision re-verifies the live open attention (also covering async
+// runner dispatch after the pause commit) and refuses when a HITL prompt was
+// already attempted or bound — in either configuration order.
 func (p *Publisher) Reconcile(ctx context.Context, repo config.Repo, task store.Task,
 	revision int64, phase string, cause error) {
 	if !p.ready(task, repo) || repo.GitHubCommentFeedback {
 		return
 	}
 	body, key := renderReconcile(task, revision, phase, cause)
-	p.publish(ctx, repo, task, kindReconcile, key, body)
+	p.publish(ctx, repo, task, kindReconcile, key, body,
+		func(ctx context.Context) (bool, error) {
+			return p.Store.ClaimReconcileAuditComment(ctx, task.ID, revision)
+		})
 }
 
 // ready reports whether a milestone can be attempted at all. Nil receivers
@@ -127,14 +136,19 @@ func (p *Publisher) ready(task store.Task, repo config.Repo) bool {
 // outside any SQLite transaction. On a claim error nothing is posted and no
 // state changes; on a POST error the claim is retained on purpose — the write
 // outcome is uncertain, so neither this process nor a restarted daemon may
-// ever repost the milestone.
-func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Task, kind, key, body string) {
+// ever repost the milestone. A nil claim function defaults to the plain
+// journal claim for the milestone key.
+func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Task, kind, key, body string,
+	claim func(ctx context.Context) (bool, error)) {
 	timeout := p.timeout
 	if timeout <= 0 {
 		timeout = publishTimeout
 	}
 	side, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if claim == nil {
+		claim = func(ctx context.Context) (bool, error) { return p.Store.ClaimAuditMarker(ctx, task.ID, key) }
+	}
 
 	// Warning lines live on the task's privacy envelope too: the cause is
 	// redacted against private replies and steering before any truncation,
@@ -142,7 +156,7 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 	// built only on failure — the success path runs on every reconcile poll
 	// and must not pay for pattern compilation.
 	taskField, keyField := logField(task.ID), logField(key)
-	claimed, err := p.Store.ClaimAuditMarker(side, task.ID, key)
+	claimed, err := claim(side)
 	if err != nil {
 		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField,
 			sanitizeCause(newRedactor(task.ReplyText, task.Steering), err))
@@ -160,9 +174,31 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 // finalBody bounds the assembled body and appends the canonical hidden
 // marker as the last line, so pollers can filter audit comments reliably.
 func (p *Publisher) finalBody(task store.Task, kind, key, body string) string {
-	marker := fmt.Sprintf("%stask=%s kind=%s key=%s -->", MarkerPrefix,
-		canonicalMarkerField(task.ID, markerTaskLimit), kind, canonicalMarkerField(key, markerKeyLimit))
-	return bound(body, maxBodyRunes) + "\n\n" + marker + "\n"
+	return bound(body, maxBodyRunes) + "\n\n" + markerLine(task.ID, kind, key) + "\n"
+}
+
+// markerLine composes the canonical hidden audit marker line shared by the
+// published bodies and the HITL response anchor below.
+func markerLine(taskID, kind, key string) string {
+	return fmt.Sprintf("%stask=%s kind=%s key=%s -->", MarkerPrefix,
+		canonicalMarkerField(taskID, markerTaskLimit), kind, canonicalMarkerField(key, markerKeyLimit))
+}
+
+// ReconcileMarkerKey is the shared audit journal key for one reconcile pause:
+// the audit claim and the HITL comment claim both dedupe on it in SQLite, so
+// the same pause can never surface as two comments.
+func ReconcileMarkerKey(revision int64) string {
+	return fmt.Sprintf("reconcile/rev=%d", revision)
+}
+
+// ReconcileMarkerLine returns the exact standalone trailing marker line the
+// publisher writes on a reconcile audit note for one attention revision. The
+// HITL poller uses it as a read-only response anchor when comment feedback is
+// enabled over a pause whose audit note already posted, so an authorized
+// /resume or /resolve-unmerged after the note is still consumed without a
+// second POST.
+func ReconcileMarkerLine(taskID string, revision int64) string {
+	return markerLine(taskID, kindReconcile, ReconcileMarkerKey(revision))
 }
 
 func (p *Publisher) warnf(format string, args ...any) {
@@ -353,7 +389,7 @@ func renderMerged(repo config.Repo, pr merge.PullRequest) (string, string) {
 // sanitized bounded cause, and deliberately no recovery commands.
 func renderReconcile(task store.Task, revision int64, phase string, cause error) (string, string) {
 	r := newRedactor(task.ReplyText, task.Steering)
-	key := fmt.Sprintf("reconcile/rev=%d", revision)
+	key := ReconcileMarkerKey(revision)
 
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — paused for reconciliation\n\n")
