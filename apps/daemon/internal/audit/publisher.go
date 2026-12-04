@@ -225,23 +225,59 @@ func ReconcileMarkerLine(taskID string, revision int64) string {
 //
 // Failure lines redact against the same task privacy envelope as the
 // synchronous milestones. The envelope lives on the task row — never in the
-// outbox — so it is loaded locally only when a warning is actually emitted;
-// if it cannot be loaded, suspect details are withheld rather than printed
-// unredacted. A claim error leaves the row pending (nothing was attempted,
-// so recovery stays possible) and is returned so the dispatcher can back
-// off instead of refetching in a hot loop.
+// outbox — so it is snapshotted with one local read before the claim and
+// POST, while the caller's context is still live: after a failed POST the
+// context may already be cancelled (a bounded shutdown expiry), and a
+// cancelled context can no longer read SQLite, so a lookup deferred to the
+// warning would needlessly withhold the diagnostic the CLI wrote before
+// dying. If even that snapshot fails, suspect details stay withheld rather
+// than printed unredacted — but the safe contextual cancellation/deadline
+// reason still survives. A claim error leaves the row pending (nothing was
+// attempted, so recovery stays possible) and is returned so the dispatcher
+// can back off instead of refetching in a hot loop.
 func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDelivery) error {
 	if p == nil || p.Store == nil || p.GitHub == nil {
 		return nil
 	}
 	taskField, keyField := logField(delivery.TaskID), logField(delivery.MarkerKey)
-	// cause builds one privacy-safe failure detail for the warning lines and
-	// never compiles the redactor on the success path. The withheld fallback
-	// keeps suspect details (GitHub stderr, local store errors) out of the
-	// log when the task envelope cannot be loaded to redact them.
+	// Snapshot the task privacy envelope once, up front, while the caller's
+	// context is still live: it redacts every failure path below. After a
+	// POST failure the context may already be cancelled (a bounded shutdown
+	// expiry), and a cancelled context can no longer read SQLite, so a
+	// lookup deferred to the warning would needlessly withhold the
+	// diagnostic the CLI wrote before dying. This stays a plain local task
+	// read — never a remote or scheduling lookup — and costs one row per
+	// delivery attempt, which the once-only claim already bounds to one per
+	// milestone.
+	envelope, withheld := func() (*redactor, bool) {
+		if task, err := p.Store.Task(ctx, delivery.TaskID); err == nil {
+			return newRedactor(task.ReplyText, task.Steering), false
+		}
+		return nil, true
+	}()
+	// cause builds one privacy-safe failure detail for the warning lines.
+	// When the eager snapshot failed — a transient local store hiccup, not a
+	// cancelled context — it retries once here, because the context may have
+	// recovered by warning time; it never re-reads a cancelled context. When
+	// the envelope is truly unavailable, suspect details (GitHub stderr,
+	// local store errors) stay out of the log — but the daemon-generated
+	// context reason is allowlisted verbatim, so a shutdown cancellation or
+	// deadline still explains itself instead of degrading to a bare
+	// withheld line.
 	cause := func(failure error) string {
-		if task, taskErr := p.Store.Task(ctx, delivery.TaskID); taskErr == nil {
-			return sanitizeCause(newRedactor(task.ReplyText, task.Steering), failure)
+		if withheld && ctx.Err() == nil {
+			if task, err := p.Store.Task(ctx, delivery.TaskID); err == nil {
+				envelope, withheld = newRedactor(task.ReplyText, task.Steering), false
+			}
+		}
+		if !withheld {
+			return sanitizeCause(envelope, failure)
+		}
+		switch {
+		case errors.Is(failure, context.Canceled):
+			return "context canceled; details withheld: task privacy envelope unavailable"
+		case errors.Is(failure, context.DeadlineExceeded):
+			return "context deadline exceeded; details withheld: task privacy envelope unavailable"
 		}
 		return "details withheld: task privacy envelope unavailable"
 	}
