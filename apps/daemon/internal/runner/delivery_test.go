@@ -31,10 +31,6 @@ type fakePRHost struct {
 	failChecks bool
 	issueState string
 	issueIsPR  bool
-	// getPRCalls counts GetPR invocations; onGetPR, when set, runs with the
-	// call count so tests can stage remote changes mid-flight.
-	getPRCalls int
-	onGetPR    func(calls int)
 }
 
 func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
@@ -47,10 +43,6 @@ func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (disco
 }
 
 func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
-	h.getPRCalls++
-	if h.onGetPR != nil {
-		h.onGetPR(h.getPRCalls)
-	}
 	actual := h.pr
 	actual.HeadSHA = h.branchHead(actual.HeadBranch)
 	return actual, nil
@@ -657,7 +649,7 @@ func TestConfirmMergeClearsSeededReconcileBookkeeping(t *testing.T) {
 	// the merged reviewed head and leave the seeded bookkeeping untouched.
 	unmerged := pr
 	unmerged.State = "open"
-	if err := engine.confirmMerge(ctx, &task, config.Repo{Repo: repoName, BaseBranch: "main"}, unmerged); err == nil {
+	if err := engine.confirmMerge(ctx, &task, unmerged); err == nil {
 		t.Fatal("confirmMerge accepted an unmerged PR snapshot")
 	}
 	guarded, err := db.Task(ctx, task.ID)
@@ -669,7 +661,7 @@ func TestConfirmMergeClearsSeededReconcileBookkeeping(t *testing.T) {
 		t.Fatalf("guard mutated the seeded task: %+v", guarded)
 	}
 
-	if err := engine.confirmMerge(ctx, &task, config.Repo{Repo: repoName, BaseBranch: "main"}, pr); err != nil {
+	if err := engine.confirmMerge(ctx, &task, pr); err != nil {
 		t.Fatalf("confirmMerge: %v", err)
 	}
 	// ReconcileAction is not JSON-serialized, so this is a SQLite read-back

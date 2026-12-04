@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 8 {
-		t.Fatalf("fresh schema version = %d, want 8", version)
+	if version != 6 {
+		t.Fatalf("fresh schema version = %d, want 6", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -315,8 +315,8 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -360,8 +360,8 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 		t.Fatalf("reopen after migration: %v", err)
 	}
 	defer reopened.Close()
-	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
-		t.Fatalf("reopened version = %d, %v; want 8", version, err)
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
+		t.Fatalf("reopened version = %d, %v; want 6", version, err)
 	}
 	got, err = reopened.Task(ctx, "t-old")
 	if err != nil || got.ConsecutiveDesignTrips != 2 {
@@ -370,7 +370,7 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 }
 
 // seedV5 replays the v1..v5 migrations on a raw database and inserts legacy
-// rows, bypassing migrate() so Open performs the v8 convergence on real data.
+// rows, bypassing migrate() so Open performs the v6 migration on real data.
 func seedV5(t *testing.T, path string) {
 	t.Helper()
 	s, err := open(path, false)
@@ -393,244 +393,6 @@ func seedV5(t *testing.T, path string) {
 		strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body')`
 	if _, err := s.db.Exec(stmt); err != nil {
 		t.Fatalf("seed: %v\n%s", err, stmt)
-	}
-}
-
-// insertLegacyReviewedTask seeds the reviewed legacy task shared by the
-// pre-8 upgrade fixtures; a non-zero streak seeds a persisted design streak
-// for the lineage whose schema already carries the column.
-func insertLegacyReviewedTask(t *testing.T, db *Store, streak int) {
-	t.Helper()
-	now := ns(time.Now().UTC())
-	column, value := "", ""
-	if streak > 0 {
-		column, value = ",consecutive_design_trips", ","+strconv.Itoa(streak)
-	}
-	stmt := `INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at,
-		review_rounds,reviewed_base_sha,pr_body` + column + `) VALUES
-		('t-old','legacy/repo#7','legacy/repo',7,'pre-8 upgrade survivor','reviewing',` +
-		strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body'` + value + `)`
-	if _, err := db.db.Exec(stmt); err != nil {
-		t.Fatalf("seed task: %v\n%s", err, stmt)
-	}
-}
-
-// seedStreakLineageV6 builds the origin/v2 v6 shape: the v1..v5 chain, then
-// the design-streak column arrives at version 6 while neither audit table
-// exists. The seeded non-zero streak proves the v8 convergence never resets
-// stored streaks.
-func seedStreakLineageV6(t *testing.T, path string) {
-	t.Helper()
-	s, err := open(path, false)
-	if err != nil {
-		t.Fatalf("open raw: %v", err)
-	}
-	defer s.db.Close()
-	if _, err := s.db.Exec(baseSchema); err != nil {
-		t.Fatalf("create v1 schema: %v", err)
-	}
-	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5} {
-		if _, err := s.db.Exec(schema); err != nil {
-			t.Fatalf("apply migration: %v", err)
-		}
-	}
-	if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN
-		consecutive_design_trips INTEGER NOT NULL DEFAULT 0`); err != nil {
-		t.Fatalf("origin/v2 v6 streak column: %v", err)
-	}
-	insertLegacyReviewedTask(t, s, 3)
-	if _, err := s.db.Exec("PRAGMA user_version = 6"); err != nil {
-		t.Fatalf("set version: %v", err)
-	}
-}
-
-// seedAuditLineageV6 builds the #224 v6 shape: the audit-comment journal
-// exists with one durable claim, while the pending queue and the
-// design-streak column do not exist yet.
-func seedAuditLineageV6(t *testing.T, path string) {
-	t.Helper()
-	s, err := open(path, false)
-	if err != nil {
-		t.Fatalf("open raw: %v", err)
-	}
-	defer s.db.Close()
-	if _, err := s.db.Exec(baseSchema); err != nil {
-		t.Fatalf("create v1 schema: %v", err)
-	}
-	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5, migrationV6} {
-		if _, err := s.db.Exec(schema); err != nil {
-			t.Fatalf("apply migration: %v", err)
-		}
-	}
-	insertLegacyReviewedTask(t, s, 0)
-	if _, err := s.db.Exec(`INSERT INTO audit_comments(task_id, marker_key, claimed_at)
-		VALUES ('t-old', 'review/run=1', ` + strconv.FormatInt(ns(time.Now().UTC()), 10) + `)`); err != nil {
-		t.Fatalf("seed claim: %v", err)
-	}
-	if _, err := s.db.Exec("PRAGMA user_version = 6"); err != nil {
-		t.Fatalf("set version: %v", err)
-	}
-}
-
-// seedAuditLineageV7 builds the former #224 v7 shape: both audit tables
-// exist — one claimed journal row, one queued pending delivery — and the
-// design-streak column is still missing.
-func seedAuditLineageV7(t *testing.T, path string) {
-	t.Helper()
-	s, err := open(path, false)
-	if err != nil {
-		t.Fatalf("open raw: %v", err)
-	}
-	defer s.db.Close()
-	if _, err := s.db.Exec(baseSchema); err != nil {
-		t.Fatalf("create v1 schema: %v", err)
-	}
-	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5, migrationV6, migrationV7} {
-		if _, err := s.db.Exec(schema); err != nil {
-			t.Fatalf("apply migration: %v", err)
-		}
-	}
-	insertLegacyReviewedTask(t, s, 0)
-	if _, err := s.db.Exec(`INSERT INTO audit_comments(task_id, marker_key, claimed_at)
-		VALUES ('t-old', 'review/run=1', ` + strconv.FormatInt(ns(time.Now().UTC()), 10) + `)`); err != nil {
-		t.Fatalf("seed claim: %v", err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO audit_pending(task_id, repo, issue_number, kind, marker_key, body, created_at)
-		VALUES ('t-old', 'legacy/repo', 7, 'merge', 'merge/pr=2:head=a', 'merged audit body', ` +
-		strconv.FormatInt(ns(time.Now().UTC()), 10) + `)`); err != nil {
-		t.Fatalf("seed pending: %v", err)
-	}
-	if _, err := s.db.Exec("PRAGMA user_version = 7"); err != nil {
-		t.Fatalf("set version: %v", err)
-	}
-}
-
-// TestMigrateStreakLineageV6ConvergesToV8 upgrades an origin/v2 v6 database:
-// the design-streak column already exists with a persisted streak, neither
-// audit table does. The convergence must keep the stored streak untouched
-// and leave usable audit journal and pending tables behind.
-func TestMigrateStreakLineageV6ConvergesToV8(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "streak-lineage-v6.db")
-	seedStreakLineageV6(t, path)
-
-	db, err := Open(path, 100)
-	if err != nil {
-		t.Fatalf("migrate origin/v2 v6: %v", err)
-	}
-	defer db.Close()
-	var version int
-	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
-	}
-	// A second ALTER or a default backfill would fail or reset the streak;
-	// the persisted value must survive untouched.
-	legacy, err := db.Task(ctx, "t-old")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if legacy.ConsecutiveDesignTrips != 3 {
-		t.Fatalf("persisted consecutive_design_trips = %d, want 3", legacy.ConsecutiveDesignTrips)
-	}
-	if legacy.ReviewRounds != 1 || legacy.ReviewedBaseSHA != "frozen-base" || legacy.PRBody != "old body" {
-		t.Fatalf("legacy task columns lost: %+v", legacy)
-	}
-	// Both audit tables become live: the journal claims once-only and the
-	// pending queue accepts durable rows.
-	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || !claimed {
-		t.Fatalf("journal claim after convergence: claimed=%v err=%v", claimed, err)
-	}
-	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || claimed {
-		t.Fatalf("duplicate claim must lose: claimed=%v err=%v", claimed, err)
-	}
-	id, inserted, err := db.EnqueueAuditDelivery(ctx, AuditDelivery{TaskID: "t-old",
-		Repo: "legacy/repo", IssueNumber: 7, Kind: "review", MarkerKey: "review/run=2", Body: "body"})
-	if err != nil || !inserted || id == 0 {
-		t.Fatalf("pending enqueue after convergence: id=%d inserted=%v err=%v", id, inserted, err)
-	}
-}
-
-// TestMigrateAuditLineageV6ConvergesToV8 upgrades a #224 v6 database: the
-// audit journal exists with a durable claim, the pending queue and the
-// design-streak column do not. The claim must stay claimed and the streak
-// must arrive with the zero default without touching existing rows.
-func TestMigrateAuditLineageV6ConvergesToV8(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "audit-lineage-v6.db")
-	seedAuditLineageV6(t, path)
-
-	db, err := Open(path, 100)
-	if err != nil {
-		t.Fatalf("migrate #224 v6: %v", err)
-	}
-	defer db.Close()
-	var version int
-	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
-	}
-	// The journal claim survives the convergence: the milestone is never
-	// re-attempted by the upgraded daemon.
-	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || claimed {
-		t.Fatalf("claim did not survive convergence: claimed=%v err=%v", claimed, err)
-	}
-	// The streak column arrives with the zero default for pre-existing rows
-	// and round-trips through UpdateTask like any native v8 column.
-	legacy, err := db.Task(ctx, "t-old")
-	if err != nil || legacy.ConsecutiveDesignTrips != 0 {
-		t.Fatalf("legacy task after convergence: %+v, %v", legacy, err)
-	}
-	if _, err := db.UpdateTask(ctx, "t-old", legacy.State, func(task *Task) error {
-		task.ConsecutiveDesignTrips = 1
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	got, err := db.Task(ctx, "t-old")
-	if err != nil || got.ConsecutiveDesignTrips != 1 {
-		t.Fatalf("streak update after convergence: %+v, %v", got, err)
-	}
-}
-
-// TestMigrateAuditLineageV7ConvergesToV8 upgrades the former #224 v7
-// database: both audit tables exist with a claimed journal row and a queued
-// pending delivery. Convergence must keep the claim, keep the pending row
-// deliverable with its body, and add the missing streak column.
-func TestMigrateAuditLineageV7ConvergesToV8(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "audit-lineage-v7.db")
-	seedAuditLineageV7(t, path)
-
-	db, err := Open(path, 100)
-	if err != nil {
-		t.Fatalf("migrate #224 v7: %v", err)
-	}
-	defer db.Close()
-	var version int
-	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
-	}
-	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || claimed {
-		t.Fatalf("claim did not survive convergence: claimed=%v err=%v", claimed, err)
-	}
-	pending, err := db.PendingAuditDeliveries(ctx, 10)
-	if err != nil || len(pending) != 1 || pending[0].MarkerKey != "merge/pr=2:head=a" {
-		t.Fatalf("pending rows lost in convergence: %+v, %v", pending, err)
-	}
-	if pending[0].Body != "merged audit body" || pending[0].TaskID != "t-old" {
-		t.Fatalf("pending row lost body or routing: %+v", pending[0])
-	}
-	legacy, err := db.Task(ctx, "t-old")
-	if err != nil || legacy.ConsecutiveDesignTrips != 0 {
-		t.Fatalf("legacy task after convergence: %+v, %v", legacy, err)
 	}
 }
 
@@ -672,222 +434,6 @@ func seedV4(t *testing.T, path string) {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatalf("seed: %v\n%s", err, stmt)
 		}
-	}
-}
-
-// TestAuditJournalClaimsOnceAcrossReopen verifies the migration adds the
-// internal audit journal and that claims dedupe durably: the winner returns
-// true exactly once per (task, key), a foreign task ID fails the foreign-key
-// claim (no retry, no state change), and the claim survives reopen so an
-// uncertain POST outcome is never re-attempted by a restarted daemon.
-func TestAuditJournalClaimsOnceAcrossReopen(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "audit-journal.db")
-	first, err := Open(path, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedTasks(t, first, "example/repo", Queued)
-	tasks, _, err := first.Tasks(ctx, Filter{})
-	if err != nil || len(tasks) != 2 {
-		first.Close()
-		t.Fatalf("seed: %v, %v", tasks, err)
-	}
-	taskID := tasks[0].ID
-
-	if claimed, err := first.ClaimAuditMarker(ctx, taskID, "review/run=7"); err != nil || !claimed {
-		t.Fatalf("first claim: claimed=%v err=%v", claimed, err)
-	}
-	if claimed, err := first.ClaimAuditMarker(ctx, taskID, "review/run=7"); err != nil || claimed {
-		t.Fatalf("duplicate claim must lose: claimed=%v err=%v", claimed, err)
-	}
-	if claimed, err := first.ClaimAuditMarker(ctx, taskID, "review/run=8"); err != nil || !claimed {
-		t.Fatalf("distinct milestone key claims independently: claimed=%v err=%v", claimed, err)
-	}
-	if _, err := first.ClaimAuditMarker(ctx, "t-unknown", "review/run=7"); err == nil {
-		t.Fatalf("claim on unknown task must fail the foreign key")
-	}
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Reopen: claimed milestones stay claimed across restarts.
-	second, err := Open(path, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	for _, key := range []string{"review/run=7", "review/run=8"} {
-		if claimed, err := second.ClaimAuditMarker(ctx, taskID, key); err != nil || claimed {
-			t.Fatalf("claim %s survived reopen: claimed=%v err=%v", key, claimed, err)
-		}
-	}
-}
-
-// TestAuditPendingDeliveryEnqueueDedupesAndClaimsAtomically covers the
-// durable pending-delivery queue: enqueue dedupes against both the attempt
-// journal and earlier pending rows before any POST, the FIFO scan never
-// claims, the claim transition retires the row in the same transaction, a
-// lost claim still retires the stale row, and an unknown task fails the
-// foreign key instead of being swallowed.
-func TestAuditPendingDeliveryEnqueueDedupesAndClaimsAtomically(t *testing.T) {
-	ctx := t.Context()
-	db, err := Open(filepath.Join(t.TempDir(), "audit-pending.db"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	seedTasks(t, db, "example/repo", Queued)
-	tasks, _, err := db.Tasks(ctx, Filter{})
-	if err != nil || len(tasks) != 2 {
-		t.Fatalf("seed: %v, %v", tasks, err)
-	}
-	task := tasks[0]
-
-	delivery := AuditDelivery{TaskID: task.ID, Repo: task.Repo, IssueNumber: task.IssueNumber,
-		Kind: "review", MarkerKey: "review/run=5", Body: "final sanitized body"}
-	id, inserted, err := db.EnqueueAuditDelivery(ctx, delivery)
-	if err != nil || !inserted || id == 0 {
-		t.Fatalf("first enqueue: id=%d inserted=%v err=%v", id, inserted, err)
-	}
-	// Same milestone key: pending dedupe must skip, never enqueue twice.
-	if _, inserted, err = db.EnqueueAuditDelivery(ctx, delivery); err != nil || inserted {
-		t.Fatalf("duplicate pending enqueue must skip: inserted=%v err=%v", inserted, err)
-	}
-	// A milestone already attempted (journal claim) never enqueues again.
-	if claimed, err := db.ClaimAuditMarker(ctx, task.ID, "review/run=6"); err != nil || !claimed {
-		t.Fatalf("journal claim: %v %v", claimed, err)
-	}
-	attempted := delivery
-	attempted.MarkerKey = "review/run=6"
-	if _, inserted, err = db.EnqueueAuditDelivery(ctx, attempted); err != nil || inserted {
-		t.Fatalf("attempted milestone must not enqueue: inserted=%v err=%v", inserted, err)
-	}
-	// Unknown task identity fails the foreign key instead of being skipped.
-	if _, _, err = db.EnqueueAuditDelivery(ctx, AuditDelivery{TaskID: "t-unknown",
-		Repo: "example/repo", IssueNumber: 1, Kind: "review", MarkerKey: "review/run=9", Body: "x"}); err == nil {
-		t.Fatal("enqueue on unknown task must fail the foreign key")
-	}
-
-	// FIFO scan returns rows in insertion order without claiming them.
-	second := delivery
-	second.MarkerKey = "review/run=7"
-	if _, inserted, err = db.EnqueueAuditDelivery(ctx, second); err != nil || !inserted {
-		t.Fatalf("second enqueue: %v %v", inserted, err)
-	}
-	pending, err := db.PendingAuditDeliveries(ctx, 10)
-	if err != nil || len(pending) != 2 {
-		t.Fatalf("pending scan: %d rows, %v", len(pending), err)
-	}
-	if pending[0].MarkerKey != "review/run=5" || pending[1].MarkerKey != "review/run=7" {
-		t.Fatalf("pending scan is not FIFO: %q, %q", pending[0].MarkerKey, pending[1].MarkerKey)
-	}
-	if pending[0].ID != id || pending[0].Body != "final sanitized body" || pending[0].TaskID != task.ID {
-		t.Fatalf("pending row lost routing evidence or body: %+v", pending[0])
-	}
-
-	// Claim transitions pending→claimed atomically: row retired, journal
-	// claimed, milestone returned for the one POST.
-	claimedDelivery, claimed, err := db.ClaimAuditDelivery(ctx, id)
-	if err != nil || !claimed || claimedDelivery.MarkerKey != "review/run=5" {
-		t.Fatalf("claim: claimed=%v delivery=%+v err=%v", claimed, claimedDelivery, err)
-	}
-	if claimedJournal, err := db.AuditMarkerClaimed(ctx, task.ID, "review/run=5"); err != nil || !claimedJournal {
-		t.Fatalf("claim did not record the shared journal row: %v %v", claimedJournal, err)
-	}
-	// The claim is once-only: a second claim of the same id finds no row, and
-	// the journal keeps the milestone from ever being re-claimed.
-	if _, claimedAgain, err := db.ClaimAuditDelivery(ctx, id); err != nil || claimedAgain {
-		t.Fatalf("second claim must find no row: claimed=%v err=%v", claimedAgain, err)
-	}
-	if claimed, err = db.ClaimAuditMarker(ctx, task.ID, "review/run=5"); err != nil || claimed {
-		t.Fatalf("journal claim must stay: claimed=%v err=%v", claimed, err)
-	}
-
-	// A stale pending row whose journal claim already exists (an uncertain
-	// earlier attempt) retires without re-claiming or POSTing.
-	stale := AuditDelivery{TaskID: task.ID, Repo: task.Repo, IssueNumber: task.IssueNumber,
-		Kind: "review", MarkerKey: "review/run=6", Body: "stale"}
-	if err := db.Change(ctx, func(tx *Tx) error {
-		_, err := tx.Exec(`INSERT INTO audit_pending(task_id, repo, issue_number, kind, marker_key, body, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`, stale.TaskID, stale.Repo, stale.IssueNumber, stale.Kind,
-			stale.MarkerKey, stale.Body, ns(time.Now().UTC()))
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	stalePending, err := db.PendingAuditDeliveries(ctx, 10)
-	if err != nil || len(stalePending) != 2 || stalePending[1].MarkerKey != "review/run=6" {
-		t.Fatalf("stale seed: %+v, %v", stalePending, err)
-	}
-	if _, claimed, err = db.ClaimAuditDelivery(ctx, stalePending[1].ID); err != nil || claimed {
-		t.Fatalf("stale row must retire with a lost claim: claimed=%v err=%v", claimed, err)
-	}
-	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 1 {
-		t.Fatalf("stale row was not retired: %d rows, %v", len(remaining), err)
-	}
-
-	// Retire removes an unroutable row without recording any attempt.
-	last, err := db.PendingAuditDeliveries(ctx, 10)
-	if err != nil || len(last) != 1 {
-		t.Fatalf("last row: %d, %v", len(last), err)
-	}
-	if retired, err := db.RetireAuditDelivery(ctx, last[0].ID); err != nil || !retired {
-		t.Fatalf("retire: %v %v", retired, err)
-	}
-	if claimedJournal, err := db.AuditMarkerClaimed(ctx, task.ID, "review/run=7"); err != nil || claimedJournal {
-		t.Fatalf("retire must not claim the journal: %v %v", claimedJournal, err)
-	}
-	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 0 {
-		t.Fatalf("drained queue: %d rows, %v", len(remaining), err)
-	}
-}
-
-// TestAuditPendingDeliverySurvivesReopen pins the recovery contract: pending
-// rows are durable across a daemon restart, keep their FIFO order, and are
-// delivered (claimed and retired) exactly once by the restarted process.
-func TestAuditPendingDeliverySurvivesReopen(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "audit-reopen.db")
-	first, err := Open(path, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedTasks(t, first, "example/repo", Queued)
-	tasks, _, err := first.Tasks(ctx, Filter{})
-	if err != nil || len(tasks) != 2 {
-		first.Close()
-		t.Fatalf("seed: %v, %v", tasks, err)
-	}
-	task := tasks[0]
-	for _, key := range []string{"review/run=1", "merge/pr=2:head=a"} {
-		if _, inserted, err := first.EnqueueAuditDelivery(ctx, AuditDelivery{TaskID: task.ID,
-			Repo: task.Repo, IssueNumber: task.IssueNumber, Kind: "review",
-			MarkerKey: key, Body: "body " + key}); err != nil || !inserted {
-			first.Close()
-			t.Fatalf("enqueue %s: inserted=%v err=%v", key, inserted, err)
-		}
-	}
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	second, err := Open(path, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	pending, err := second.PendingAuditDeliveries(ctx, 10)
-	if err != nil || len(pending) != 2 || pending[0].MarkerKey != "review/run=1" {
-		t.Fatalf("pending rows did not survive reopen in order: %+v, %v", pending, err)
-	}
-	delivered, claimed, err := second.ClaimAuditDelivery(ctx, pending[0].ID)
-	if err != nil || !claimed || delivered.Body != "body review/run=1" {
-		t.Fatalf("restarted claim: claimed=%v delivery=%+v err=%v", claimed, delivered, err)
-	}
-	remaining, err := second.PendingAuditDeliveries(ctx, 10)
-	if err != nil || len(remaining) != 1 || remaining[0].MarkerKey != "merge/pr=2:head=a" {
-		t.Fatalf("remaining pending after restart delivery: %+v, %v", remaining, err)
 	}
 }
 

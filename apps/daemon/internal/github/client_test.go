@@ -3,7 +3,6 @@ package github
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -298,7 +297,7 @@ printf 'octocat\n'
 		t.Fatalf("permanent HTTP 401 replayed %d times, want exactly 1", calls)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "Bad credentials") || !strings.Contains(msg, "[REDACTED]") || !strings.Contains(msg, "... "+cliClipIndicator) {
+	if !strings.Contains(msg, "Bad credentials") || !strings.Contains(msg, "[REDACTED]") || !strings.HasSuffix(msg, "...") {
 		t.Fatalf("error lost sanitized stderr: %q", msg)
 	}
 	if strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
@@ -487,12 +486,11 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 	t.Run("truncates long unicode by runes", func(t *testing.T) {
 		in := strings.Repeat("中文🎯", 500)
 		got := sanitizeCLIError(in)
-		tail := "... " + cliClipIndicator
 		runes := []rune(got)
-		if len(runes) != stderrSummaryLimit+len([]rune(tail)) {
-			t.Fatalf("truncated summary has %d runes, want %d", len(runes), stderrSummaryLimit+len([]rune(tail)))
+		if len(runes) != stderrSummaryLimit+3 {
+			t.Fatalf("truncated summary has %d runes, want %d", len(runes), stderrSummaryLimit+3)
 		}
-		if want := strings.Repeat("中文🎯", stderrSummaryLimit/3) + tail; got != want {
+		if want := strings.Repeat("中文🎯", stderrSummaryLimit/3) + "..."; got != want {
 			t.Fatalf("truncated summary content mismatch: %d runes", len(runes))
 		}
 	})
@@ -505,243 +503,4 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			t.Fatalf("legacy formatting = %q", got)
 		}
 	})
-}
-
-func TestInterruptedCLIErrorKeepsBareContextWithoutStderr(t *testing.T) {
-	cause := context.DeadlineExceeded
-	if got := interruptedCLIError(cause, ""); got != cause {
-		t.Fatalf("empty stderr must stay a bare context error, got %T", got)
-	}
-	err := interruptedCLIError(cause, "gh: slow response from comment API")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("wrapped error lost the context cause: %v", err)
-	}
-	want := "GitHub CLI interrupted: context deadline exceeded: gh: slow response from comment API"
-	if got := err.Error(); got != want {
-		t.Fatalf("Error() = %q, want %q", got, want)
-	}
-}
-
-// TestCommandTimeoutKeepsRedactedDiagnosticAndContextCause pins the F7
-// contract: a context timeout against a real gh process keeps one redacted,
-// bounded, single-line diagnostic of the stderr the CLI already wrote, the
-// underlying context error stays reachable via errors.Is, and a read makes
-// exactly one attempt — cancellation never triggers a retry.
-func TestCommandTimeoutKeepsRedactedDiagnosticAndContextCause(t *testing.T) {
-	counter := filepath.Join(t.TempDir(), "calls")
-	countingGH(t, counter, `printf 'gh: slow response from comment API\nAuthorization: Bearer supersecrettimeoutvalue\n' >&2
-exec sleep 30
-`)
-	c := New(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
-	elapsed := time.Since(start)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("want context.DeadlineExceeded via errors.Is, got %v", err)
-	}
-	msg := err.Error()
-	if strings.ContainsAny(msg, "\n\r") {
-		t.Fatalf("timeout diagnostic must stay one line: %q", msg)
-	}
-	if !strings.Contains(msg, "slow response from comment API") {
-		t.Fatalf("timeout error lost the stderr the CLI already wrote: %q", msg)
-	}
-	if strings.Contains(msg, "supersecrettimeoutvalue") {
-		t.Fatalf("timeout diagnostic leaked the credential: %q", msg)
-	}
-	if calls := callCount(t, counter); calls != 1 {
-		t.Fatalf("cancelled read produced %d calls, want exactly 1", calls)
-	}
-	if elapsed > 10*time.Second {
-		t.Fatalf("timeout path took %v, want a single fast attempt", elapsed)
-	}
-}
-
-// TestCommandTimeoutClippedStderrCarriesIndicator pins the producer half of
-// the F4 contract for timeouts: when the stderr a timed-out gh already wrote
-// exceeds the summary bound, the interrupted error carries the ellipsis plus
-// the explicit clip indicator, so downstream boundaries can recognize the
-// clipped diagnostic wherever it is joined, wrapped, or persisted.
-func TestCommandTimeoutClippedStderrCarriesIndicator(t *testing.T) {
-	counter := filepath.Join(t.TempDir(), "calls")
-	countingGH(t, counter, `printf 'gh: %s\n' "$LONG_STDERR" >&2
-exec sleep 30
-`)
-	t.Setenv("LONG_STDERR", strings.Repeat("slow response ", 40))
-	c := New(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("want context.DeadlineExceeded via errors.Is, got %v", err)
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, "GitHub CLI interrupted: context deadline exceeded:") ||
-		!strings.Contains(msg, "... "+cliClipIndicator) {
-		t.Fatalf("clipped timeout error lost the shape or clip indicator: %q", msg)
-	}
-	if calls := callCount(t, counter); calls != 1 {
-		t.Fatalf("cancelled read produced %d calls, want exactly 1", calls)
-	}
-}
-
-// TestClippedExitErrorKeepsBoundedLocalShape pins the F4 local contract: the
-// commandError string keeps its meaningful class ("invalid input"), its
-// stable clipped shape ("GitHub CLI exited with status N: <prefix>..."), and
-// its rune bound — the audit boundary fails closed on this shape, so the
-// local shape itself must not drift.
-func TestClippedExitErrorKeepsBoundedLocalShape(t *testing.T) {
-	fakeGH(t, "printf 'gh: invalid input: %s\\n' \"$LONG_PRIVATE\" >&2\nexit 1\n")
-	t.Setenv("LONG_PRIVATE", strings.Repeat("secret sentence ", 30))
-	_, err := New(nil).Actor(context.Background(), config.Repo{Repo: "testorg/project"})
-	if err == nil {
-		t.Fatal("clipped CLI failure must surface as an error")
-	}
-	msg := err.Error()
-	const shape = "GitHub CLI exited with status 1: "
-	clipTail := "... " + cliClipIndicator
-	if !strings.Contains(msg, shape) || !strings.Contains(msg, "invalid input") || !strings.HasSuffix(msg, clipTail) {
-		t.Fatalf("clipped local error lost its bounded shape, class, or clip indicator: %q", msg)
-	}
-	// Unwrap the caller's wrapping: the commandError itself carries the
-	// stderr bound — shape + stderrSummaryLimit runes + clip tail.
-	core := errors.Unwrap(err)
-	if runes := len([]rune(core.Error())); runes > len(shape)+stderrSummaryLimit+len([]rune(clipTail)) {
-		t.Fatalf("local error exceeded the stderr bound: %d runes", runes)
-	}
-}
-
-func TestSanitizeCLIErrorRedactsUnicodeBearerBeforeTruncation(t *testing.T) {
-	t.Run("folds unicode separators before matching", func(t *testing.T) {
-		got := sanitizeCLIError("Authorization: Bearer\u00a0supersecretvalue01 token\u2003secondsecretvalue99")
-		if strings.Contains(got, "supersecretvalue01") || strings.Contains(got, "secondsecretvalue99") {
-			t.Fatalf("unicode-separated credentials leaked: %q", got)
-		}
-		if want := "Authorization: Bearer [REDACTED] token [REDACTED]"; got != want {
-			t.Fatalf("summary = %q, want %q", got, want)
-		}
-	})
-	t.Run("redacts full value before truncating", func(t *testing.T) {
-		// The value straddles the truncation bound: truncating first would
-		// strand a partial credential no pattern can match.
-		in := "x " + strings.Repeat("a", 228) + " Bearer supersecrettruncatedvalue tail"
-		got := sanitizeCLIError(in)
-		if !strings.HasSuffix(got, "... "+cliClipIndicator) {
-			t.Fatalf("expected a clipped summary with the clip indicator: %q", got)
-		}
-		if strings.Contains(got, "supersecret") {
-			t.Fatalf("truncated summary leaked a partial credential: %q", got)
-		}
-	})
-}
-
-// TestCLIDiagnosticEvidenceContract pins the F13 producer contract: the
-// typed CLI failure privately retains the complete, unredacted, folded
-// stderr behind a closure, hands it only through ComposeCLIDiagnostic, keeps
-// the local Error() masked view, and never exposes the raw bytes to value
-// formatting (%#v / %+v). Single-chain wraps stay attributable; joined
-// composites and plain errors do not.
-func TestCLIDiagnosticEvidenceContract(t *testing.T) {
-	fakeGH(t, `printf 'gh: rejected rotate bearer synthEvBearerValue extra detail\n' >&2
-exit 1
-`)
-	_, err := New(nil).Actor(context.Background(), config.Repo{Repo: "testorg/project"})
-	if err == nil {
-		t.Fatal("CLI failure must surface as an error")
-	}
-	if strings.Contains(err.Error(), "synthEvBearerValue") {
-		t.Fatalf("local error leaked the credential: %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "[REDACTED]") {
-		t.Fatalf("local error lost the source mask: %q", err.Error())
-	}
-	var exit *commandError
-	if !errors.As(err, &exit) {
-		t.Fatalf("expected a typed commandError, got %T", err)
-	}
-	for name, formatted := range map[string]string{
-		"typed %#v": fmt.Sprintf("%#v", exit),
-		"typed %+v": fmt.Sprintf("%+v", exit),
-		"wrap %#v":  fmt.Sprintf("%#v", err),
-	} {
-		if strings.Contains(formatted, "synthEvBearerValue") {
-			t.Fatalf("%s formatting exposed retained evidence: %q", name, formatted)
-		}
-	}
-	wrapped := fmt.Errorf("read PR #7: %w", err)
-	composed, ok := ComposeCLIDiagnostic(wrapped, func(ev CLIDiagnostic) string {
-		if !ev.Complete || !strings.Contains(ev.Original, "synthEvBearerValue") {
-			t.Fatalf("compose callback lost the complete unredacted evidence: %+v", ev)
-		}
-		if want := "GitHub CLI exited with status 1: "; ev.Source() != want {
-			t.Fatalf("Source() = %q, want %q", ev.Source(), want)
-		}
-		return ev.Source() + "composed"
-	})
-	if !ok || composed != "GitHub CLI exited with status 1: composed" {
-		t.Fatalf("wrapped typed failure not composed: ok=%v out=%q", ok, composed)
-	}
-	if _, ok := ComposeCLIDiagnostic(errors.Join(err, errors.New("secondary")), func(CLIDiagnostic) string {
-		return "x"
-	}); ok {
-		t.Fatal("joined composite must not attribute to the typed failure")
-	}
-	if _, ok := ComposeCLIDiagnostic(errors.New("plain failure"), func(CLIDiagnostic) string { return "x" }); ok {
-		t.Fatal("plain error must not attribute to a typed CLI failure")
-	}
-}
-
-// TestCLIInterruptedEvidenceContract pins the interrupted half of the
-// producer contract: the interrupt cause is fixed daemon metadata, evidence
-// is only handed to the callback, and an interrupted error without retained
-// evidence (empty or clipped stderr) declines the typed path.
-func TestCLIInterruptedEvidenceContract(t *testing.T) {
-	err := newInterruptedCLIError(context.DeadlineExceeded,
-		"GitHub CLI interrupted: context deadline exceeded: gh: detail", "raw evidence kept private")
-	if formatted := fmt.Sprintf("%#v", err); strings.Contains(formatted, "raw evidence kept private") {
-		t.Fatalf("%%#v formatting exposed retained evidence: %q", formatted)
-	}
-	out, ok := ComposeCLIDiagnostic(err, func(ev CLIDiagnostic) string {
-		if ev.InterruptCause != "context deadline exceeded" || ev.Original != "raw evidence kept private" || !ev.Complete {
-			t.Fatalf("unexpected interrupted diagnostic: %+v", ev)
-		}
-		if want := cliInterruptedShape + "context deadline exceeded: "; ev.Source() != want {
-			t.Fatalf("Source() = %q, want %q", ev.Source(), want)
-		}
-		return ev.Source() + "composed"
-	})
-	if !ok || out != cliInterruptedShape+"context deadline exceeded: composed" {
-		t.Fatalf("interrupted evidence not composed: ok=%v out=%q", ok, out)
-	}
-	if _, ok := ComposeCLIDiagnostic(interruptedCLIError(context.Canceled, "detail"), func(CLIDiagnostic) string {
-		return ""
-	}); ok {
-		t.Fatal("interrupted error without retained evidence must decline the typed path")
-	}
-	if _, ok := ComposeCLIDiagnostic(context.DeadlineExceeded, func(CLIDiagnostic) string { return "x" }); ok {
-		t.Fatal("bare context error must not attribute to a typed CLI failure")
-	}
-}
-
-// TestCLIEvidenceCompletenessRule pins the retention bound: evidence is kept
-// only when the folded stderr fits the summary limit, so a truncated
-// remainder is never stored unredacted.
-func TestCLIEvidenceCompletenessRule(t *testing.T) {
-	if got := cliEvidence(strings.Repeat("x", stderrSummaryLimit+1)); got != "" {
-		t.Fatalf("over-bound stderr retained %d runes", len(got))
-	}
-	if got := cliEvidence("  spaced \n\t folded  "); got != "spaced folded" {
-		t.Fatalf("cliEvidence fold = %q", got)
-	}
-	if folded := strings.Repeat("x", stderrSummaryLimit); cliEvidence(folded) != folded {
-		t.Fatal("at-bound stderr must be retained complete")
-	}
-	if evidenceHolder("") != nil {
-		t.Fatal("empty evidence must hold nil")
-	}
-	if evidenceHolder("kept")() != "kept" {
-		t.Fatal("evidence holder lost its payload")
-	}
 }

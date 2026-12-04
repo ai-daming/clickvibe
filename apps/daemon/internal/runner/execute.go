@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -57,52 +55,21 @@ type Engine struct {
 	CIPollInterval time.Duration
 	CIWaitLimit    time.Duration
 
-	// Audit is the non-blocking GitHub milestone side channel (nil-safe: the
-	// nil interface and the zero value are no-ops). It is invoked only after
-	// the corresponding main-state persistence has committed, never inside a
-	// store transaction. Production wires audit.NewDispatcher so a stalled
-	// milestone POST cannot delay lifecycle transitions; tests keep the
-	// synchronous *audit.Publisher for deterministic ordering.
-	Audit audit.Sink
-
 	// LogRoot is the base directory for run telemetry (runlog) and sessions.
 	LogRoot         string
 	NewDriver       func(config.Role) (SessionDriver, error)
 	TaskEnvironment func(context.Context, store.Task, Workspace, *TaskController) (map[string]string, func() error, error)
 }
 
-// nopAudit is the no-op side channel for an unwired Engine.Audit.
-type nopAudit struct{}
-
-func (nopAudit) Review(context.Context, config.Repo, store.Task, int, int64, merge.PullRequest, *review.Verdict) {
-}
-
-func (nopAudit) Merged(context.Context, config.Repo, store.Task, merge.PullRequest) {
-}
-
-func (nopAudit) Reconcile(context.Context, config.Repo, store.Task, int64, string, error) {
-}
-
-// auditSink returns the milestone side channel, degrading an unwired engine
-// to a no-op instead of panicking on the nil interface.
-func (e *Engine) auditSink() audit.Sink {
-	if e.Audit == nil {
-		return nopAudit{}
-	}
-	return e.Audit
-}
-
 func (e *Engine) Run(ctx context.Context, task store.Task) error {
 	for ctx.Err() == nil && store.IsActive(task.State) {
 		repo, err := e.ResolveRepo(ctx, task.Repo)
 		if err != nil {
-			// The repo config is unresolved: fail without a repo identity so
-			// the audit side channel cannot POST with guessed credentials.
-			return e.fail(ctx, task, config.Repo{}, err)
+			return e.fail(ctx, task, err)
 		}
 		err = e.runPhase(ctx, &task, repo)
 		if err != nil {
-			return e.fail(ctx, task, repo, err)
+			return e.fail(ctx, task, err)
 		}
 	}
 	return ctx.Err()
@@ -151,7 +118,7 @@ func stageLabel(state string) string {
 	return state
 }
 
-func (e *Engine) fail(ctx context.Context, task store.Task, repo config.Repo, cause error) error {
+func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -163,22 +130,14 @@ func (e *Engine) fail(ctx context.Context, task store.Task, repo config.Repo, ca
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
-	phase := task.State
-	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(phase), cause)
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
-		t.ResumeState = phase
+		t.ResumeState = task.State
 		t.ReconcileAction = ""
 	})
 	if err != nil {
 		return errors.Join(cause, err)
-	}
-	// The reconcile_required commit succeeded: record the pause on the public
-	// trail with the persisted revision and the phase the task failed in. An
-	// unresolved repo (Run's initial ResolveRepo) stays silent — the POST
-	// needs the same resolved credentials, never guessed values.
-	if repo.Repo != "" {
-		e.auditSink().Reconcile(ctx, repo, task, task.Revision, phase, cause)
 	}
 	return nil
 }

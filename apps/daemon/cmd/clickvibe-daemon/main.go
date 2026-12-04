@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -176,28 +175,9 @@ func serve(cfg config.Config, db *store.Store) error {
 		return fmt.Errorf("worker control: %w", err)
 	}
 	defer manager.Close()
-	// Milestone audit comments are dispatched asynchronously off the task
-	// lifecycle: a stalled GitHub POST must never delay a review→merge
-	// transition, confirmMerge's return, or a reconcile pause. Review and
-	// merged milestones queue durably in SQLite (surviving saturation and
-	// restarts), reconcile pauses use the bounded closure queue with the
-	// observer as its retry path. The dispatcher runs on daemon lifetime
-	// (detached from per-turn contexts) and is drained with a bounded wait
-	// before serve returns, so the store below is not raced by an in-flight
-	// audit claim on shutdown; durable rows the bound does not reach stay
-	// pending for the next daemon. The repo resolver rehydrates a pending
-	// row's stored slug into the live repo configuration at send time — a
-	// local config read, never a remote call.
-	dispatcher := audit.NewDispatcher(ctx, &audit.Publisher{Store: db, GitHub: client, Resolve: repos.Resolve}, 0)
-	defer func() {
-		if err := dispatcher.Close(); err != nil {
-			log.Printf("clickvibe audit dispatch: bounded shutdown expired, unattempted milestones stay pending in the store for restart recovery: %v", err)
-		}
-	}()
 	engine := &runner.Engine{
 		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
-		Audit:           dispatcher,
 		TaskEnvironment: manager.TaskEnvironment,
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
 			return runner.NewSessionDriverWithCLI(*agent), nil
@@ -206,11 +186,6 @@ func serve(cfg config.Config, db *store.Store) error {
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve,
 		BeforeResolve: recovery.CheckTask,
-		// Same daemon-owned dispatcher as the engine: the startup/scheduler
-		// recovery note enqueues on the one bounded audit queue, so a held
-		// GitHub POST never holds back this observer tick or another
-		// eligible attention behind it (see hitl.Poller.Audit).
-		Audit: dispatcher,
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
