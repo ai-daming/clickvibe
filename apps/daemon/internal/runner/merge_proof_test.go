@@ -285,6 +285,75 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 				stored, f.host.mergeCalls, f.host.issueCloseCalls)
 		}
 	})
+	t.Run("merge-resume-with-drifted-acknowledged-merge", func(t *testing.T) {
+		f, head, frozen := newProofFixture(t)
+		// The acknowledged merge PUT really lands, but on a drifted base, and
+		// the daemon loses the response: one indeterminate PUT whose real
+		// two-parent commit carries the drifted base plus the reviewed head.
+		f.host.driftBeforeMaterialize = true
+		f.host.loseMergePutResponse = errors.New("fixture lost the acknowledged merge response")
+		seedProofAdmission(f, head, frozen, "", "")
+		task := f.claimMerging()
+		if err := f.engine.Run(f.ctx, task); err != nil {
+			t.Fatalf("engine run: %v", err)
+		}
+		if f.host.mergeCalls != 1 || f.host.merged != 1 {
+			t.Fatalf("the drifted merge was not acknowledged exactly once: calls=%d confirmed=%d", f.host.mergeCalls, f.host.merged)
+		}
+		// Real ordered parents from git rev-list on the exact OID: drifted
+		// base first, exact reviewed head second.
+		base, mergedHead := f.mergedParents()
+		if base == frozen || mergedHead != head {
+			t.Fatalf("the real merge commit parents [%s, %s] do not pair a drifted base with the reviewed head", base, mergedHead)
+		}
+		stored, err := f.db.Task(f.ctx, f.taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The original failure persists the merge intent with the lost
+		// response cause, and reads no proof evidence before the resume.
+		requireProofReconcile(t, f, stored, "merge:"+head, "fixture lost the acknowledged merge response")
+		if f.host.commitReads != 0 {
+			t.Fatalf("the lost-PUT reconcile fetched commit evidence %d times before resume", f.host.commitReads)
+		}
+		// The persisted failed merge run carries the lost response cause and
+		// never the observed-merged readback summary.
+		runs, err := f.db.Runs(f.ctx, f.taskID, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mergeRuns := 0
+		for _, run := range runs {
+			if run.Role != "merge" {
+				continue
+			}
+			mergeRuns++
+			if run.Status != "failed" || !strings.Contains(run.Summary, "fixture lost the acknowledged merge response") ||
+				strings.Contains(run.Summary, "readback observed merged") {
+				t.Fatalf("failed merge run = %q (%s), want the lost response cause without observed-merged text", run.Summary, run.Status)
+			}
+		}
+		if mergeRuns != 1 {
+			t.Fatalf("merge run count = %d, want 1", mergeRuns)
+		}
+		// The real /resume re-runs only the proof: one commit read against the
+		// drifted real parents, zero additional PUTs, zero Issue calls, same
+		// pending intent parked with the parent-mismatch cause.
+		f.host.mergeCalls, f.host.commitReads, f.host.issueReads = 0, 0, 0
+		resumed := resumeProofTask(t, f)
+		if err := f.engine.Run(f.ctx, resumed); err != nil {
+			t.Fatalf("resume run: %v", err)
+		}
+		stored, err = f.db.Task(f.ctx, f.taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.host.commitReads != 1 || f.host.mergeCalls != 0 || f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
+			t.Fatalf("the drifted merge resume was not proof-only: GETs=%d PUTs=%d reads=%d closes=%d",
+				f.host.commitReads, f.host.mergeCalls, f.host.issueReads, f.host.issueCloseCalls)
+		}
+		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base and head in order")
+	})
 	t.Run("close-issue-resume-stays-verification-only", func(t *testing.T) {
 		f, head, frozen := newProofFixture(t)
 		// The daemon crashed after a drifted merge was journaled all the way

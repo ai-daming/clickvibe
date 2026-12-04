@@ -314,11 +314,15 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		}
 		if writer != nil {
 			record := writer.Run
-			// The readback is a merged-PR snapshot, not delivery success:
-			// the merge-commit proof and issue closure verify afterwards.
-			record.Summary = fmt.Sprintf("PR #%d readback observed merged; delivery verification pending", pr.Number)
-			if err := finishRun(effectCtx, writer, record, err); err != nil {
-				return err
+			// Only an acknowledged, confirmed readback may carry the
+			// observed-merged summary — and even then it stays a snapshot, not
+			// delivery success: the merge-commit proof and issue closure
+			// verify afterwards. Failed guards keep finishRun's own report.
+			if err == nil {
+				record.Summary = fmt.Sprintf("PR #%d readback observed merged; delivery verification pending", pr.Number)
+			}
+			if finishErr := finishRun(effectCtx, writer, record, err); finishErr != nil {
+				return finishErr
 			}
 		}
 		if err == nil {
