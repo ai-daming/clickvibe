@@ -231,10 +231,10 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	if len(writes) != 4 || len(h.feishu.replies) != 2 || writes[0].method != http.MethodPost || writes[0].target != "om_root1" ||
 		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" || !strings.Contains(writes[1].content, `"expanded":false`) ||
 		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
-		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · 🛠️ Worker #8 · 查询依赖信息 ×3") ||
+		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · 🛠️ Worker · 查询依赖信息 ×3") ||
 		!strings.Contains(writes[1].content, "23:46:15 · 🔍 Review · 运行测试") ||
-		!strings.Contains(writes[1].content, "已派发 🛠️ Worker #8（组件接入）") ||
-		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ Worker #8（组件接入） · 23:46:13 · 未完成 · agent output error") ||
+		!strings.Contains(writes[1].content, "已派发 🛠️ 组件接入") ||
+		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ 组件接入 · 23:46:13 · 未完成 · agent output error") ||
 		writes[2].method != http.MethodPost || writes[2].target != "om_root1" || !strings.Contains(writes[2].content, "已收到回复，继续执行") ||
 		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":true`) ||
 		!strings.Contains(writes[3].content, "🧑‍✈️ Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {

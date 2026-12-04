@@ -443,9 +443,9 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 		texts = append(texts, step.Text)
 	}
 	timeline := strings.Join(texts, "\n")
-	for _, want := range []string{"Lead 已开始", "已派发 Worker #8（组件接入）", "Worker #8（组件接入） · 正在分析",
-		"Worker #8（组件接入） · 运行构建", "Worker #8（组件接入） 未完成", "Worker #9（Flow 迁移） · 读取文件 web/src/FlowBoardPage.tsx",
-		"Worker #9（Flow 迁移） · " + search} {
+	for _, want := range []string{"Lead 已开始", "已派发 🛠️ 组件接入", "🛠️ 组件接入 · 正在分析",
+		"🛠️ 组件接入 · 运行构建", "🛠️ 组件接入 未完成", "🛠️ Flow 迁移 · 读取文件 web/src/FlowBoardPage.tsx",
+		"🛠️ Flow 迁移 · " + search} {
 		if !strings.Contains(timeline, want) {
 			t.Fatalf("timeline missing %q: %s", want, timeline)
 		}
@@ -455,6 +455,7 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 	workers := open.IntakeCard.Workers
 	if len(workers) != 2 || workers[0].RunID != 8 || workers[0].Status != "failed" || workers[0].Activity != "缺少模型凭据" ||
+		workers[0].Title != "🛠️ 组件接入" ||
 		!workers[0].UpdatedAt.Equal(at.Add(time.Second)) ||
 		workers[1].RunID != 9 || workers[1].Activity != search {
 		t.Fatalf("worker inventory = %+v", workers)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -285,7 +286,9 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 			status = "未完成"
 		}
 		if worker.Status != "running" && worker.Activity != "" {
-			status += " · " + worker.Activity
+			// Legacy persisted rows predate the bridge-side redaction, so the
+			// rendered failure cause is filtered defensively here too.
+			status += " · " + bridge.SanitizeSummary(worker.Activity, 120)
 		}
 		if runes := []rune(status); len(runes) > 180 {
 			status = string(runes[:179]) + "…"
@@ -317,7 +320,9 @@ func withExecutionRoleIcon(line string) string {
 	case "Lead":
 		return prefix + "🧑‍✈️ " + name
 	case "Worker":
-		return prefix + "🛠️ " + name
+		// Legacy persisted "Worker #<id>…" titles/lines lose the misleading
+		// global run id here; current 🛠️-prefixed text passes through.
+		return prefix + bridge.DisplayWorkerTitle(name)
 	case "Review":
 		return prefix + "🔍 " + name
 	default:

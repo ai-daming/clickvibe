@@ -3,6 +3,9 @@ package bridge
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,5 +73,314 @@ func TestExecutionTimelineRetainsMoreStepsAndGroupsRepeats(t *testing.T) {
 	last := card.ExecutionSteps[len(card.ExecutionSteps)-1]
 	if last.Count != 3 || !last.Since.Equal(lastAt) || !last.At.Equal(lastAt.Add(2*time.Second)) {
 		t.Fatalf("repeat grouping lost its time range: %+v", last)
+	}
+}
+
+// sendRunFrame drives one encoded SSE frame through the normal handleEvent
+// entry with the task pre-indexed, mirroring a live stream.
+func sendRunFrame(t *testing.T, svc *Service, node *nodeState, id, event string, payload any) {
+	t.Helper()
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.handleEvent(t.Context(), node, daemonclient.Event{ID: id, Type: event, Data: data}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func latestExecutionCard(t *testing.T, st *store.Store, anchor string) (store.Outbox, store.OutboundPayload) {
+	t.Helper()
+	item, err := st.LatestIntakeCardProgress(t.Context(), anchor, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return item, decodePayload(t, item)
+}
+
+func timelineTexts(card *store.IntakeCard) []string {
+	texts := make([]string, 0, len(card.ExecutionSteps))
+	for _, step := range card.ExecutionSteps {
+		texts = append(texts, step.Text)
+	}
+	return texts
+}
+
+func TestExecutionActorTurnsCollapseRowsAndRejectStaleFrames(t *testing.T) {
+	svc, st := newTestService(t)
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+	anchor := executionCardKey(testIssue)
+
+	started := func(eventID string, runID, attempt int64) {
+		t.Helper()
+		sendRunFrame(t, svc, node, eventID, "run.started", daemonclient.RunLifecycle{
+			TaskID: "t1", Role: "worker", RunID: runID, ActorID: "w-1", Attempt: attempt, Label: "组件接入"})
+	}
+	analyzing := func(eventID string, runID, attempt int64) {
+		t.Helper()
+		sendRunFrame(t, svc, node, eventID, "run.progress", daemonclient.Progress{
+			TaskID: "t1", Role: "worker", RunID: runID, ActorID: "w-1", Attempt: attempt,
+			Label: "组件接入", Type: "thinking", TS: time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)})
+	}
+
+	// Turn 1 dispatch, then a failure whose summary carries a credential.
+	started("11", 8, 1)
+	analyzing("12", 8, 1)
+	secret := "ghp_" + strings.Repeat("a", 30)
+	sendRunFrame(t, svc, node, "13", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1, Label: "组件接入",
+		Status: "failed", Summary: "exit 1: token " + secret + " rejected",
+		FinishedAt: time.Date(2026, 12, 2, 15, 1, 0, 0, time.UTC)})
+	_, card := latestExecutionCard(t, st, anchor)
+	if len(card.IntakeCard.Workers) != 1 || card.IntakeCard.Workers[0].Turn != 1 ||
+		card.IntakeCard.Workers[0].Status != "failed" ||
+		card.IntakeCard.Workers[0].Activity != "exit 1: token [REDACTED] rejected" ||
+		card.IntakeCard.Workers[0].Title != "🛠️ 组件接入" {
+		t.Fatalf("turn 1 worker row = %+v", card.IntakeCard.Workers)
+	}
+	if got, want := timelineTexts(card.IntakeCard),
+		[]string{"已派发 🛠️ 组件接入", "🛠️ 组件接入 · 正在分析", "🛠️ 组件接入 未完成 · exit 1: token [REDACTED] rejected"}; !slices.Equal(got, want) {
+		t.Fatalf("turn 1 timeline = %q", got)
+	}
+	if strings.Contains(card.IntakeCard.ExecutionSteps[2].Text, secret) {
+		t.Fatalf("timeline leaked the credential: %q", card.IntakeCard.ExecutionSteps[2].Text)
+	}
+
+	// Turn 2 of the same actor collapses onto the same row with the round
+	// suffix, transitioning straight from failed to running.
+	started("14", 9, 2)
+	_, card = latestExecutionCard(t, st, anchor)
+	workers := card.IntakeCard.Workers
+	if len(workers) != 1 || workers[0].RunID != 9 || workers[0].Turn != 2 ||
+		workers[0].ActorID != "w-1" || workers[0].Status != "running" ||
+		workers[0].Title != "🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("turn 2 worker row = %+v", workers)
+	}
+	if got := timelineTexts(card.IntakeCard); len(got) != 4 || got[3] != "已派发 🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("turn 2 timeline = %q", got)
+	}
+
+	// Late old progress/finish from turn 1 is rejected wholesale, timeline
+	// line included.
+	analyzing("15", 8, 1)
+	sendRunFrame(t, svc, node, "16", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1, Label: "组件接入",
+		Status: "failed", Summary: "迟到的原因", FinishedAt: time.Date(2026, 12, 2, 15, 2, 0, 0, time.UTC)})
+	item, card := latestExecutionCard(t, st, anchor)
+	if item.Key != anchor+"/update/14" || len(card.IntakeCard.Workers) != 1 ||
+		card.IntakeCard.Workers[0].RunID != 9 || len(card.IntakeCard.ExecutionSteps) != 4 {
+		t.Fatalf("stale frames mutated the card: key=%s card=%+v", item.Key, card.IntakeCard)
+	}
+
+	// Turn 2 completes; then same-turn progress and a duplicate start after
+	// the terminal outcome are rejected while exact-replay idempotency holds.
+	sendRunFrame(t, svc, node, "17", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2, Label: "组件接入",
+		Status: "completed", Summary: "交付完成", FinishedAt: time.Date(2026, 12, 2, 15, 3, 0, 0, time.UTC)})
+	_, card = latestExecutionCard(t, st, anchor)
+	if card.IntakeCard.Workers[0].Status != "completed" || card.IntakeCard.Workers[0].Activity != "交付完成" ||
+		len(card.IntakeCard.ExecutionSteps) != 5 ||
+		card.IntakeCard.ExecutionSteps[4].Text != "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成" {
+		t.Fatalf("turn 2 completion = %+v", card.IntakeCard)
+	}
+	analyzing("18", 9, 2)
+	started("19", 9, 2)
+	sendRunFrame(t, svc, node, "17", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2, Label: "组件接入",
+		Status: "completed", Summary: "交付完成", FinishedAt: time.Date(2026, 12, 2, 15, 3, 0, 0, time.UTC)})
+	item, card = latestExecutionCard(t, st, anchor)
+	if item.Key != anchor+"/update/17" || card.IntakeCard.Workers[0].Status != "completed" ||
+		len(card.IntakeCard.ExecutionSteps) != 5 || countKeys(t, st, anchor+"/update/") != 4 {
+		t.Fatalf("post-terminal frames mutated the card: key=%s card=%+v keys=%v",
+			item.Key, card.IntakeCard, pendingKeys(t, st))
+	}
+}
+
+func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := t.Context()
+	anchor := executionCardKey(testIssue)
+	// A legacy persisted snapshot: old ExecutionWorker JSON without actor id
+	// or turn, title carrying the global run id.
+	previous, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+		Anchor: anchor, CardOnly: true,
+		ExecutionSteps: []store.ExecutionStep{{Text: "已派发 Worker #8（组件接入）"}},
+		Workers:        []store.ExecutionWorker{{RunID: 8, Title: "Worker #8（组件接入）", Status: "running"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor + "/update/100", Payload: previous}); err != nil {
+		t.Fatal(err)
+	}
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+
+	// Legacy daemon frame (no actor id/attempt, no label) matches by the
+	// exact run id: the known label survives from the legacy title while the
+	// misleading global run id is dropped, and no actor turn is claimed.
+	sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, Attempt: 3, Type: "bash", Action: "bash npm run build"})
+	_, card := latestExecutionCard(t, st, anchor)
+	workers := card.IntakeCard.Workers
+	if len(workers) != 1 || workers[0].RunID != 8 || workers[0].Activity != "运行构建" ||
+		workers[0].ActorID != "" || workers[0].Turn != 0 || workers[0].Label != "组件接入" ||
+		workers[0].Title != "🛠️ 组件接入" {
+		t.Fatalf("legacy frame update = %+v", workers)
+	}
+
+	// The actor id reconciles onto that exact-run legacy row instead of
+	// duplicating it, and the identity persists in the stored JSON.
+	sendRunFrame(t, svc, node, "102", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1, Type: "thinking"})
+	_, card = latestExecutionCard(t, st, anchor)
+	workers = card.IntakeCard.Workers
+	if len(workers) != 1 || workers[0].ActorID != "w-1" || workers[0].Turn != 1 ||
+		workers[0].Title != "🛠️ 组件接入" {
+		t.Fatalf("actor enrichment = %+v", workers)
+	}
+
+	// The actor's next turn keeps one row per actor.
+	sendRunFrame(t, svc, node, "103", "run.started", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2, Label: "组件接入"})
+	_, card = latestExecutionCard(t, st, anchor)
+	workers = card.IntakeCard.Workers
+	if len(workers) != 1 || workers[0].RunID != 9 || workers[0].Turn != 2 ||
+		workers[0].Title != "🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("actor next turn = %+v", workers)
+	}
+
+	// A distinct legacy run id is never inferred into the known identity:
+	// it gets its own anonymous row, updated by its own legacy finish.
+	sendRunFrame(t, svc, node, "104", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 12, Type: "thinking"})
+	sendRunFrame(t, svc, node, "105", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 12, Status: "aborted", Summary: "人工中止",
+		FinishedAt: time.Date(2026, 12, 2, 15, 5, 0, 0, time.UTC)})
+	_, card = latestExecutionCard(t, st, anchor)
+	workers = card.IntakeCard.Workers
+	if len(workers) != 2 || workers[0].ActorID != "w-1" || workers[0].Status != "running" ||
+		workers[1].ActorID != "" || workers[1].RunID != 12 || workers[1].Status != "aborted" {
+		t.Fatalf("distinct legacy run rows = %+v", workers)
+	}
+}
+
+func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
+	token := "ghp_" + strings.Repeat("x", 36)
+	cases := []struct{ in, want string }{
+		{"缺少模型凭据", "缺少模型凭据"},
+		{"exit 1: token " + token + " rejected", "exit 1: token [REDACTED] rejected"},
+		{"auth failed: bearer " + strings.Repeat("k", 20) + " expired", "auth failed: bearer [REDACTED] expired"},
+		{"clone https://user:secret123@github.com/o/r failed", "clone [REDACTED]github.com/o/r failed"},
+	}
+	for _, tc := range cases {
+		if got := SanitizeSummary(tc.in, 120); got != tc.want {
+			t.Errorf("SanitizeSummary(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// Bounding happens after redaction so no fragment of the secret can
+	// survive at the cut.
+	got := SanitizeSummary("deployment failed with exit status 1: "+token+" tail", 20)
+	if strings.Contains(got, "ghp_") || len([]rune(got)) > 21 || !strings.HasSuffix(got, "…") {
+		t.Errorf("bounded sanitize = %q", got)
+	}
+}
+
+func TestExecutionActorIdentityEdges(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := t.Context()
+	anchor := executionCardKey(testIssue)
+	// A run-only row sits EARLIER in the slice than the actor row.
+	previous, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+		Anchor: anchor, CardOnly: true,
+		Workers: []store.ExecutionWorker{
+			{RunID: 12, Title: "🛠️ Worker", Status: "running"},
+			{RunID: 9, ActorID: "w-1", Turn: 1, Label: "组件接入", Title: "🛠️ 组件接入",
+				Status: "failed", Activity: "boom"},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueOutbox(ctx, store.Outbox{Key: anchor + "/update/100", Payload: previous}); err != nil {
+		t.Fatal(err)
+	}
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+
+	// A run-only row earlier in the slice never wins over the actor row: the
+	// same-run frame is rejected as a same-turn restart after terminal
+	// instead of being folded into the run-only row.
+	sendRunFrame(t, svc, node, "101", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 1, Type: "thinking"})
+	_, card := latestExecutionCard(t, st, anchor)
+	if len(card.IntakeCard.Workers) != 2 || card.IntakeCard.Workers[0].RunID != 12 ||
+		card.IntakeCard.Workers[0].Activity != "" || card.IntakeCard.Workers[1].Activity != "boom" {
+		t.Fatalf("run-only row captured the actor frame: %+v", card.IntakeCard.Workers)
+	}
+
+	// The actor's newer run folds into the actor row wherever it sits, and
+	// the run-only duplicate of the same run is reconciled away so the
+	// aggregated counts never double-count. The labelless started frame
+	// keeps the known label with the current round suffix in row and
+	// timeline alike.
+	sendRunFrame(t, svc, node, "102", "run.started", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 12, ActorID: "w-1", Attempt: 2})
+	item, card := latestExecutionCard(t, st, anchor)
+	workers := card.IntakeCard.Workers
+	if item.Key != anchor+"/update/102" || len(workers) != 1 ||
+		workers[0].RunID != 12 || workers[0].ActorID != "w-1" || workers[0].Turn != 2 ||
+		workers[0].Status != "running" || workers[0].Title != "🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("actor fold over earlier run-only row = key=%s %+v", item.Key, workers)
+	}
+	if got := timelineTexts(card.IntakeCard); len(got) != 1 ||
+		got[0] != "已派发 🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("resolved timeline line = %q", got)
+	}
+
+	// The turn completes; a newer run of the same actor starts a new turn
+	// even though the frame carries no attempt at all.
+	sendRunFrame(t, svc, node, "103", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 12, ActorID: "w-1", Attempt: 2, Label: "组件接入",
+		Status: "failed", Summary: "再次失败", FinishedAt: time.Date(2026, 12, 2, 15, 7, 0, 0, time.UTC)})
+	sendRunFrame(t, svc, node, "104", "run.started", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 13, ActorID: "w-1"})
+	_, card = latestExecutionCard(t, st, anchor)
+	workers = card.IntakeCard.Workers
+	if len(workers) != 1 || workers[0].RunID != 13 || workers[0].Status != "running" ||
+		workers[0].Turn != 2 || workers[0].Title != "🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("attempt-less new turn = %+v", workers)
+	}
+
+	// A legacy attempt without an actor id is never adopted as an actor
+	// turn: the row keeps its identity and current turn, only refreshing
+	// the activity.
+	sendRunFrame(t, svc, node, "105", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 13, Attempt: 5, Type: "bash", Action: "bash go test ./..."})
+	_, card = latestExecutionCard(t, st, anchor)
+	workers = card.IntakeCard.Workers
+	if len(workers) != 1 || workers[0].RunID != 13 || workers[0].ActorID != "w-1" ||
+		workers[0].Turn != 2 || workers[0].Activity != "运行测试" ||
+		workers[0].Title != "🛠️ 组件接入（第 2 轮）" {
+		t.Fatalf("legacy attempt must not claim the actor turn: %+v", workers)
+	}
+}
+
+func TestDisplayWorkerTitleDropsLegacyRunID(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"Worker #8（组件接入）", "🛠️ 组件接入"},
+		{"Worker #8", "🛠️ Worker"},
+		{"Worker #8 · 运行构建", "🛠️ Worker · 运行构建"},
+		{"Worker #8（组件接入） · 正在分析", "🛠️ 组件接入 · 正在分析"},
+		{"Worker · 运行构建", "🛠️ Worker · 运行构建"},
+		{"🛠️ 组件接入（第 2 轮）", "🛠️ 组件接入（第 2 轮）"},
+	} {
+		if got := DisplayWorkerTitle(tc.in); got != tc.want {
+			t.Errorf("DisplayWorkerTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
