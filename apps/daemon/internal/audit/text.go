@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Output bounds. Every untrusted string is rune-truncated before it is
@@ -330,19 +331,21 @@ var (
 	auditTildePathPattern = regexp.MustCompile(`~/[^\s"'<>()\[\]{};,]+`)
 )
 
-// redactSecrets strips credential-shaped material: GitHub tokens, bearer and
-// basic auth values, URL userinfo, key/value secret assignments, and local
-// absolute paths — known sensitive roots plus any nonstandard multi-segment
-// absolute path at a token boundary. Repo-relative file references are left
-// intact. The order matters: the auth rule runs first so a quoted value
-// embedding "token <material>" keeps its quote structure for the key/value
-// rule's complete-value consumption, and the key/value rule runs before the
-// path rules so a secret value that is itself a path disappears whole.
+// redactSecrets strips credential-shaped material: key/value secret
+// assignments, GitHub tokens, bearer and basic auth values, URL userinfo,
+// and local absolute paths — known sensitive roots plus any nonstandard
+// multi-segment absolute path at a token boundary. Repo-relative file
+// references are left intact. The order matters: the key/value rule runs
+// first so a complete quoted JSON credential is consumed in one piece
+// before the token/auth/URL rules mutate its interior — the URL userinfo
+// class allows '"' and can shift the JSON string boundaries the quoted-value
+// scan relies on — and before the path rules so a secret value that is
+// itself a path disappears whole.
 func redactSecrets(text string) string {
+	text = redactKVSecrets(text)
 	text = auditTokenPattern.ReplaceAllString(text, "[REDACTED]")
 	text = auditAuthPattern.ReplaceAllString(text, "$1 [REDACTED]")
 	text = auditURLCredentialPattern.ReplaceAllString(text, "$1[REDACTED]@")
-	text = redactKVSecrets(text)
 	text = auditAbsPathPattern.ReplaceAllStringFunc(text, redactPath)
 	text = auditAnyAbsPathPattern.ReplaceAllString(text, "$1[REDACTED]")
 	text = auditWinPathPattern.ReplaceAllStringFunc(text, redactPath)
@@ -350,16 +353,44 @@ func redactSecrets(text string) string {
 	return text
 }
 
+// kvValueTerminator reports whether r ends an unquoted credential value:
+// the ASCII whitespace and delimiters the value class excludes, plus the
+// JSON closing brace that ends an embedded object value. Unicode whitespace
+// is deliberately not a terminator — the unquoted class consumes it, so a
+// value glued to material across an NBSP is one credential token for the
+// same reason.
+func kvValueTerminator(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', ' ', ',', ';', '\'', '"', ')', '}':
+		return true
+	}
+	return false
+}
+
+// kvValueTerminatorAt reports whether the rune at byte offset k ends an
+// unquoted credential value.
+func kvValueTerminatorAt(text string, k int) bool {
+	r, _ := utf8.DecodeRuneInString(text[k:])
+	return kvValueTerminator(r)
+}
+
 // redactKVSecrets applies the key/value credential rule. A value that is
-// exactly the placeholder — the unquoted class cannot consume its closing
-// bracket, so the group reads "[REDACTED" and the bracket must follow — is
-// left untouched, so rendering pipelines may run the secret rules twice (a
+// exactly the placeholder, closed by its bracket and followed by a real
+// lexical terminator — end of text, whitespace, or a delimiter — is left
+// untouched, so rendering pipelines may run the secret rules twice (a
 // sanitized cause is re-quoted downstream) without shredding the marker.
-// Any other value beginning with the marker's text, such as a crafted
-// "token=[REDACTEDsecretSuffix", is a live credential shape and is redacted
-// like every other value. Complete quoted values are consumed by the same
-// pass, so earlier rules (auth material) can only stop at the quote and
-// never truncate a quoted secret before this rule sees it.
+// The bracket is only a terminator when nothing credential-shaped follows:
+// an unquoted value ends at the first excluded delimiter, so when that
+// delimiter is ']' the credential continues behind it — a crafted
+// "token=[REDACTED]secretSuffix", a live value truncated by the bracket
+// ("password=github_pat_X]secretTail"), or the doubled-bracket residue the
+// truncated form leaves on re-rendering. The consumed range is then extended
+// over the bracket run and the glued continuation, emitting one placeholder,
+// so no suffix survives; a single trailing sentence period is kept,
+// mirroring redactPath. Complete quoted values are consumed by the same
+// pass, and this rule runs before the token/auth/URL rules so those can
+// never mutate quote characters first and shift the string boundaries the
+// quoted-value scan relies on.
 func redactKVSecrets(text string) string {
 	const redacted = "[REDACTED"
 	var b strings.Builder
@@ -372,10 +403,38 @@ func redactKVSecrets(text string) string {
 		s, e := pos+loc[0], pos+loc[1]
 		b.WriteString(text[cursor:s])
 		vs, ve := pos+loc[8], pos+loc[9]
-		if text[vs:ve] == redacted && ve < len(text) && text[ve] == ']' {
-			// Exact placeholder: the unquoted class cannot consume its closing
-			// bracket, so the group reads "[REDACTED" and the bracket follows in
-			// the text itself. Keep it verbatim so re-quoted causes stay intact.
+		verbatim := false
+		if e < len(text) && text[e] == ']' {
+			// The value group ends at the first ']' (the unquoted class cannot
+			// consume it, and the quoted alternatives end at a quote); the
+			// credential may continue behind the bracket run.
+			k := e
+			for k < len(text) && text[k] == ']' {
+				k++
+			}
+			if k < len(text) && !kvValueTerminatorAt(text, k) {
+				// Glued continuation: consume the brackets and the rest of the
+				// credential token so no suffix survives behind them. Brackets
+				// inside the continuation stay consumed material.
+				for k < len(text) {
+					r, size := utf8.DecodeRuneInString(text[k:])
+					if r != ']' && kvValueTerminator(r) {
+						break
+					}
+					k += size
+				}
+				if k > ve && text[k-1] == '.' {
+					// Keep a sentence period, mirroring redactPath.
+					k--
+				}
+				e = k
+			} else if text[vs:ve] == redacted {
+				// Exactly the placeholder, lexically terminated: keep it verbatim
+				// so re-quoted causes stay intact.
+				verbatim = true
+			}
+		}
+		if verbatim {
 			b.WriteString(text[s:e])
 		} else {
 			b.WriteString(text[s:vs])

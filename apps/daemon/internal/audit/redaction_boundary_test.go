@@ -103,6 +103,42 @@ func TestRedactionBoundaryQueueBodyPrivacy(t *testing.T) {
 			want:    []string{"retry after token=[REDACTED] rotation"},
 		},
 		{
+			// The exact-marker skip must check the lexical terminator behind
+			// the bracket: a placeholder fronting glued credential material is
+			// a live value, not an idempotent one.
+			name:    "exact placeholder fronts live suffix",
+			payload: "leak probe token=[REDACTED]secretSuffix end",
+			banned:  []string{"secretSuffix"},
+			want:    []string{"token=[REDACTED] end"},
+		},
+		{
+			// Pipeline-reachable doubled-bracket shape: the PAT rule truncates
+			// at ']' and the key/value rule must consume the continuation.
+			name:    "live value truncated by bracket consumes continuation",
+			payload: "leak probe password=github_pat_X]secretTail end",
+			banned:  []string{"secretTail"},
+			want:    []string{"password=[REDACTED] end"},
+		},
+		{
+			name:    "adjacent public text after placeholder preserved",
+			payload: "token=[REDACTED], rotation done and token=[REDACTED] fine",
+			want:    []string{"token=[REDACTED], rotation done", "token=[REDACTED] fine"},
+		},
+		{
+			// Complete quoted JSON credentials are consumed before the bearer
+			// rule mutates inside the string, so the whole value disappears.
+			name:    "quoted JSON credential with bearer inside consumed whole",
+			payload: `{"secret":"rotate bearer synthAuthVal77 now","pub":"keep"}`,
+			banned:  []string{"synthAuthVal77"},
+			want:    []string{"secret\":[REDACTED],\"pub\":\"keep\""},
+		},
+		{
+			name:    "quoted JSON credential with PAT inside consumed whole",
+			payload: `{"secret":"keep github_pat_synthPatVal88 tail","pub":"keep"}`,
+			banned:  []string{"synthPatVal88"},
+			want:    []string{"secret\":[REDACTED],\"pub\":\"keep\""},
+		},
+		{
 			name:    "unicode separator between key and value",
 			payload: "password\u2003:\u2003synthUnicodeValue88 end",
 			banned:  []string{"synthUnicodeValue88"},
@@ -197,6 +233,20 @@ func TestRedactionBoundarySiblingOutlets(t *testing.T) {
 	}
 	if got := SanitizePrompt(`cause: token=[REDACTEDsuffix ok`, reply, steering); strings.Contains(got, "suffix") {
 		t.Fatalf("marker-prefixed value was skipped instead of redacted: %q", got)
+	}
+	// The closed-bracket variant: the exact placeholder fronts a live suffix,
+	// which must go while the placeholder and safe tail stay.
+	if got := SanitizePrompt("cause: token=[REDACTED]secretSuffix ok", reply, steering); strings.Contains(got, "secretSuffix") || got != "cause: token=[REDACTED] ok" {
+		t.Fatalf("placeholder-fronted suffix was skipped instead of redacted: %q", got)
+	}
+	// Adjacent public text behind a lexically terminated placeholder stays.
+	if got := SanitizePrompt("cause: token=[REDACTED], rotation done", reply, steering); got != "cause: token=[REDACTED], rotation done" {
+		t.Fatalf("adjacent public text after the placeholder must stay: %q", got)
+	}
+	// An embedded JSON credential already reduced to the placeholder stays
+	// byte-identical under re-quoting.
+	if got := SanitizePrompt(`dump {"password":[REDACTED],"pub":"keep"}`, reply, steering); got != `dump {"password":[REDACTED],"pub":"keep"}` {
+		t.Fatalf("embedded JSON placeholder must stay idempotent: %q", got)
 	}
 
 	// Reconcile cause and publisher failure warning share one fixture task
