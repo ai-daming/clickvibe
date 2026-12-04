@@ -344,10 +344,17 @@ func dynamicReactionClient(base *http.Client) (*http.Client, error) {
 // bounded; failures surface as transportError values with typed causes, the
 // known HTTP status is preserved when only the body read failed, and body
 // bytes are never echoed. Shared by the dynamic reaction endpoints and the
-// execution-card PATCH/readback paths, which all need strict single-request
-// semantics (writes must never be replayed; reconciliation reads must see
-// exactly one consistent response).
-func (c *Client) exchange(ctx context.Context, op, method, path string, body []byte) (exchangeResult, error) {
+// execution-card PATCH path, which all need strict single-request semantics
+// (writes must never be replayed).
+//
+// beforeDispatch is the optional write gate: after the transport is derived,
+// the tenant token acquired and the request fully prepared, a non-nil gate
+// runs immediately before http.Client.Do with the request-scoped context.
+// A cancelled caller context is guarded before the gate, so the gate is
+// never invoked for a write that cannot even be attempted; a gate failure
+// returns without sending any request (and is never retried); and between a
+// successful gate and Do no other remote call happens. Reactions pass nil.
+func (c *Client) exchange(ctx context.Context, op, method, path string, body []byte, beforeDispatch func(context.Context) error) (exchangeResult, error) {
 	// Derive and validate the dedicated client before any network call, so
 	// an unsupported transport policy fails closed with zero requests.
 	noRedirect, err := dynamicReactionClient(c.httpClient)
@@ -373,6 +380,18 @@ func (c *Client) exchange(ctx context.Context, op, method, path string, body []b
 	req.Header.Set("Authorization", "Bearer "+token)
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	}
+	// Cancelled caller contexts must never reach the write gate: the request
+	// cannot even be attempted, so the caller must not take its durable side
+	// effect. After the gate succeeds, Do is the very next statement — no
+	// remote call may slip in between.
+	if err := ctx.Err(); err != nil {
+		return exchangeResult{}, &transportError{op: op, reason: "cancelled", err: err}
+	}
+	if beforeDispatch != nil {
+		if err := beforeDispatch(ctx); err != nil {
+			return exchangeResult{}, fmt.Errorf("%s: before dispatch: %w", op, err)
+		}
 	}
 	resp, err := noRedirect.Do(req)
 	if err != nil {
@@ -603,7 +622,7 @@ func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (s
 	// messageID is format-validated above; the escape is belt-and-braces so
 	// the segment can never change URL structure.
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"
-	res, err := c.exchange(ctx, op, http.MethodPost, path, payload)
+	res, err := c.exchange(ctx, op, http.MethodPost, path, payload, nil)
 	if err != nil {
 		return "", err
 	}
@@ -645,7 +664,7 @@ func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID strin
 		return fmt.Errorf("%s: invalid reaction id", op)
 	}
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions/" + url.PathEscape(reactionID)
-	res, err := c.exchange(ctx, op, http.MethodDelete, path, nil)
+	res, err := c.exchange(ctx, op, http.MethodDelete, path, nil, nil)
 	if err != nil {
 		return err
 	}

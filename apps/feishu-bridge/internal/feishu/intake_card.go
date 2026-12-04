@@ -1,12 +1,10 @@
 package feishu
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -175,9 +173,13 @@ func executionCardPatchCheck(op string, res exchangeResult) error {
 
 // PatchExecutionCard updates the execution-progress card with exactly one
 // HTTP PATCH (no replay, no redirects); see executionCardPatchCheck for the
-// acknowledgement contract. Ordinary intake creation/updates keep using the
+// acknowledgement contract. beforeDispatch is the caller's write gate: it
+// runs after transport, tenant auth and request preparation, immediately
+// before the write is sent (the app acquires its durable dispatch marker
+// there); a gate failure returns without sending any PATCH, and no failed
+// write is ever retried. Ordinary intake creation/updates keep using the
 // SDK-backed ReplyIntakeCard/UpdateIntakeCard paths.
-func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card IntakeCardContent) error {
+func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card IntakeCardContent, beforeDispatch func(context.Context) error) error {
 	const op = "feishu patch execution card"
 	if !validMessageID(messageID) {
 		return fmt.Errorf("%s: invalid card message id", op)
@@ -189,158 +191,11 @@ func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card 
 	// messageID is format-validated above; the escape is belt-and-braces so
 	// the segment can never change URL structure.
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID)
-	res, err := c.exchange(ctx, op, http.MethodPatch, path, payload)
+	res, err := c.exchange(ctx, op, http.MethodPatch, path, payload, beforeDispatch)
 	if err != nil {
 		return err
 	}
 	return executionCardPatchCheck(op, res)
-}
-
-// cardReadEnvelope decodes only the code and raw data of one GET
-// /im/v1/messages/{message_id} envelope, so the numeric Feishu code survives
-// failures even when the payload itself is unusable.
-type cardReadEnvelope struct {
-	Code *int            `json:"code"`
-	Data json.RawMessage `json:"data"`
-}
-
-func decodeCardRead(body []byte) (cardReadEnvelope, bool) {
-	var env cardReadEnvelope
-	if json.Unmarshal(body, &env) != nil {
-		return cardReadEnvelope{}, false
-	}
-	return env, true
-}
-
-// cardReadItem is one message item of a read response.
-type cardReadItem struct {
-	MessageID *string `json:"message_id"`
-	MsgType   *string `json:"msg_type"`
-	Deleted   *bool   `json:"deleted"`
-	Body      *struct {
-		Content *string `json:"content"`
-	} `json:"body"`
-}
-
-// decodeCardItems strictly decodes the data payload of a code=0 read; a
-// wrong-typed field leaves the read inconclusive (nil, false).
-func decodeCardItems(data []byte) ([]cardReadItem, bool) {
-	var payload struct {
-		Items []cardReadItem `json:"items"`
-	}
-	if json.Unmarshal(data, &payload) != nil {
-		return nil, false
-	}
-	return payload.Items, true
-}
-
-// cardReadSchema probes the top-level "schema" of returned card content.
-// With card_msg_content_type=user_card_content the API returns the raw card
-// JSON as sent; the default response is a lossy transformed structure, so a
-// missing schema (ours is always "2.0") fails the read closed instead of
-// concluding a false mismatch.
-func cardReadSchema(content []byte) (string, bool) {
-	var probe struct {
-		Schema *string `json:"schema"`
-	}
-	if json.Unmarshal(content, &probe) != nil || probe.Schema == nil {
-		return "", false
-	}
-	return *probe.Schema, true
-}
-
-// executionCardContentEqual reports full-document JSON equality ignoring
-// whitespace and key order, via canonical re-encoding. Never equal on
-// invalid JSON or any nested difference (not even a title-only match).
-func executionCardContentEqual(sent, got []byte) bool {
-	sc, ok := canonicalJSON(sent)
-	if !ok {
-		return false
-	}
-	gc, ok := canonicalJSON(got)
-	if !ok {
-		return false
-	}
-	return bytes.Equal(sc, gc)
-}
-
-// canonicalJSON re-encodes a JSON document with sorted object keys and no
-// whitespace. Numbers are preserved as json.Number literals (UseNumber), so
-// distinct large integers can never round to the same float64 and falsely
-// match.
-func canonicalJSON(doc []byte) ([]byte, bool) {
-	dec := json.NewDecoder(bytes.NewReader(doc))
-	dec.UseNumber()
-	var v, extra any
-	if err := dec.Decode(&v); err != nil {
-		return nil, false
-	}
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, false // trailing garbage is not a document
-	}
-	out, err := json.Marshal(v)
-	if err != nil {
-		return nil, false
-	}
-	return out, true
-}
-
-// ExecutionCardMatches reports whether the stored card at messageID already
-// equals the given execution-progress card. Strictly read-only (never a
-// PATCH): one GET with card_msg_content_type=user_card_content, exactly one
-// item whose message_id is the requested message and whose interactive
-// body.content is the raw 2.0 card JSON, semantically equal (whitespace and
-// key order ignored). (true,nil) matches; (false,nil) definitively differs
-// (including a deleted message); (false,err) is inconclusive — transport,
-// non-200/nonzero code, malformed/oversized/truncated, wrong item/message/
-// msg_type, missing content, or the documented default lossy representation
-// (fail closed via cardReadSchema). Never infer a mismatch from an error.
-func (c *Client) ExecutionCardMatches(ctx context.Context, messageID string, card IntakeCardContent) (bool, error) {
-	const op = "feishu read execution card"
-	if !validMessageID(messageID) {
-		return false, fmt.Errorf("%s: invalid card message id", op)
-	}
-	// user_card_content asks for the raw card JSON as sent; the default
-	// response shape is a lossy transformed structure, failed closed below.
-	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) +
-		"?card_msg_content_type=user_card_content"
-	res, err := c.exchange(ctx, op, http.MethodGet, path, nil)
-	if err != nil {
-		return false, err
-	}
-	env, ok := decodeCardRead(res.body)
-	code := "unknown"
-	if ok && env.Code != nil {
-		code = fmt.Sprint(*env.Code)
-	}
-	if res.status != http.StatusOK || res.truncated || !ok || env.Code == nil || *env.Code != 0 || env.Data == nil {
-		return false, fmt.Errorf("%s: inconclusive card read status=%d code=%s", op, res.status, code)
-	}
-	items, ok := decodeCardItems(env.Data)
-	if !ok {
-		return false, fmt.Errorf("%s: inconclusive card read status=%d code=%s", op, res.status, code)
-	}
-	if len(items) != 1 {
-		return false, fmt.Errorf("%s: inconclusive card read: %d items", op, len(items))
-	}
-	item := items[0]
-	if item.MessageID == nil || *item.MessageID != messageID {
-		return false, fmt.Errorf("%s: inconclusive card read: response does not match requested message", op)
-	}
-	if item.MsgType == nil || *item.MsgType != "interactive" {
-		return false, fmt.Errorf("%s: inconclusive card read: response is not an interactive message", op)
-	}
-	if item.Deleted != nil && *item.Deleted {
-		return false, nil // recalled message: definitively gone
-	}
-	if item.Body == nil || item.Body.Content == nil || *item.Body.Content == "" {
-		return false, fmt.Errorf("%s: inconclusive card read: response carries no card content", op)
-	}
-	got := []byte(*item.Body.Content)
-	if schema, ok := cardReadSchema(got); !ok || schema != "2.0" {
-		return false, fmt.Errorf("%s: inconclusive card read: response content is not the raw 2.0 card JSON", op)
-	}
-	return executionCardContentEqual([]byte(intakeCardJSON(card)), got), nil
 }
 
 // ReplyIntakeCard creates one shared card inside the original topic.

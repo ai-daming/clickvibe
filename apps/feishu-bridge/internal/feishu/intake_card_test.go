@@ -1,13 +1,13 @@
 package feishu
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -174,8 +174,8 @@ func TestIntakeCardJSONFoldFollowsFinished(t *testing.T) {
 	}
 }
 
-// --- Issue #237 F2: execution-progress card PATCH + read-only reconciliation
-// GET over the strict single-request exchange machinery.
+// --- Issue #237 round 2: execution-progress card PATCH over the strict
+// single-request exchange machinery, gated by a beforeDispatch hook.
 
 // okPatchAck is a Feishu message-PATCH success envelope.
 const okPatchAck = `{"code":0,"msg":"success"}`
@@ -184,77 +184,28 @@ func executionSampleCard() IntakeCardContent {
 	return IntakeCardContent{Phase: "running", Timeline: []string{"拉取 Issue", "编写补丁"}}
 }
 
-func cardReadOK(messageID, content string) string {
-	return cardReadShape(map[string]any{
-		"message_id": messageID, "msg_type": "interactive", "updated": true,
-		"body": map[string]any{"content": content},
-	})
-}
-
-func cardReadShape(item map[string]any) string {
-	b, err := json.Marshal(map[string]any{
-		"code": 0, "msg": "success", "data": map[string]any{"items": []any{item}},
-	})
-	if err != nil {
-		panic(err)
-	}
-	return string(b)
-}
-
-// indentedCard reformats the rendered card JSON with extra whitespace.
-func indentedCard(t *testing.T, card IntakeCardContent) string {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := json.Indent(&buf, []byte(intakeCardJSON(card)), "", "\t"); err != nil {
-		t.Fatalf("indent: %v", err)
-	}
-	return buf.String()
-}
-
-// newCardRoutes extends the shared mock with the message PATCH and GET
-// routes; nil handlers get default success envelopes (GET echoes the sample
-// card, whitespace-reformatted).
-func newCardRoutes(t *testing.T, patch, get func(w http.ResponseWriter, r *http.Request)) (*mockFeishu, *reactionHits) {
+// newCardRoutes extends the shared mock with the message PATCH route; a nil
+// handler gets the default success envelope.
+func newCardRoutes(t *testing.T, patch func(w http.ResponseWriter, r *http.Request)) (*mockFeishu, *reactionHits) {
 	t.Helper()
 	m := newMockFeishu(t)
 	hits := &reactionHits{}
 	if patch == nil {
 		patch = func(w http.ResponseWriter, r *http.Request) { respondJSON(w, http.StatusOK, okPatchAck) }
 	}
-	if get == nil {
-		get = func(w http.ResponseWriter, r *http.Request) {
-			respondJSON(w, http.StatusOK, cardReadOK("om_1", indentedCard(t, executionSampleCard())))
-		}
-	}
-	wrap := func(f func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			hits.add(r)
-			f(w, r)
-		}
-	}
 	mux := m.srv.Config.Handler.(*http.ServeMux)
-	mux.HandleFunc("PATCH /open-apis/im/v1/messages/om_1", wrap(patch))
-	mux.HandleFunc("GET /open-apis/im/v1/messages/om_1", wrap(get))
+	mux.HandleFunc("PATCH /open-apis/im/v1/messages/om_1", func(w http.ResponseWriter, r *http.Request) {
+		hits.add(r)
+		patch(w, r)
+	})
 	return m, hits
-}
-
-// assertOneReadOnlyGet asserts the read back stayed exactly one GET and
-// initiated no PATCH.
-func assertOneReadOnlyGet(t *testing.T, hits *reactionHits, patches *atomic.Int64) {
-	t.Helper()
-	if got := hits.count(); got != 1 {
-		t.Fatalf("expected exactly one GET, got %d", got)
-	}
-	if got := patches.Load(); got != 0 {
-		t.Fatalf("read-only reconciliation must never PATCH, got %d patches", got)
-	}
 }
 
 func TestPatchExecutionCardWire(t *testing.T) {
 	card := executionSampleCard()
-	m, hits := newCardRoutes(t, nil, nil)
+	m, hits := newCardRoutes(t, nil)
 	c := newTestClient(m.srv.URL, m.srv.Client())
-	if err := c.PatchExecutionCard(context.Background(), "om_1", card); err != nil {
+	if err := c.PatchExecutionCard(context.Background(), "om_1", card, nil); err != nil {
 		t.Fatalf("patch: %v", err)
 	}
 	method, path, auth, body, hdr := hits.last()
@@ -270,7 +221,7 @@ func TestPatchExecutionCardWire(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &sent); err != nil {
 		t.Fatalf("body not JSON: %v", err)
 	}
-	if !executionCardContentEqual([]byte(intakeCardJSON(card)), []byte(sent.Content)) {
+	if sent.Content != intakeCardJSON(card) {
 		t.Fatal("patched content must equal the rendered card JSON")
 	}
 	if got := hits.count(); got != 1 {
@@ -311,9 +262,9 @@ func TestPatchExecutionCardAcknowledgement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, hits := newCardRoutes(t, func(w http.ResponseWriter, r *http.Request) {
 				respondJSON(w, tc.status, tc.payload)
-			}, nil)
+			})
 			c := newTestClient(m.srv.URL, m.srv.Client())
-			err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard())
+			err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), nil)
 			if tc.name == "success" {
 				if err != nil {
 					t.Fatalf("success ack failed: %v", err)
@@ -353,7 +304,7 @@ func TestPatchExecutionCardSingleWrite(t *testing.T) {
 				respondRedirect(w, status, targetPath)
 			})
 			c := newTestClient(m.srv.URL, m.srv.Client())
-			err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard())
+			err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), nil)
 			assertSafeFailure(t, err)
 			if !strings.Contains(err.Error(), "status="+strconv.Itoa(status)) {
 				t.Fatalf("redirect status lost: %v", err)
@@ -382,7 +333,7 @@ func TestPatchExecutionCardSingleWrite(t *testing.T) {
 		_ = conn.Close()
 	})
 	c2 := newTestClient(m2.srv.URL, m2.srv.Client())
-	err := c2.PatchExecutionCard(context.Background(), "om_1", executionSampleCard())
+	err := c2.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), nil)
 	assertSafeFailure(t, err)
 	switch cause := strings.TrimPrefix(err.Error(), "feishu patch execution card: "); cause {
 	case "connection closed", "connection reset":
@@ -393,14 +344,11 @@ func TestPatchExecutionCardSingleWrite(t *testing.T) {
 		t.Fatalf("cause not errors.Is-inspectable: %v", err)
 	}
 
-	m3, hits3 := newCardRoutes(t, nil, nil)
+	m3, hits3 := newCardRoutes(t, nil)
 	c3 := newTestClient(m3.srv.URL, m3.srv.Client())
 	for _, id := range []string{"", "bad/../id", "om_" + strings.Repeat("a", 65)} {
-		if err := c3.PatchExecutionCard(context.Background(), id, executionSampleCard()); err == nil {
+		if err := c3.PatchExecutionCard(context.Background(), id, executionSampleCard(), nil); err == nil {
 			t.Fatalf("PatchExecutionCard(%q) must fail", id)
-		}
-		if _, err := c3.ExecutionCardMatches(context.Background(), id, executionSampleCard()); err == nil {
-			t.Fatalf("ExecutionCardMatches(%q) must fail", id)
 		}
 	}
 	if got := hits3.count(); got != 0 {
@@ -408,179 +356,97 @@ func TestPatchExecutionCardSingleWrite(t *testing.T) {
 	}
 }
 
-func TestExecutionCardMatchesReadback(t *testing.T) {
-	card := executionSampleCard()
-
-	// A whitespace-reformatted echo of the exact card matches, via one GET
-	// carrying card_msg_content_type=user_card_content and no PATCH.
-	var patches atomic.Int64
-	m, hits := newCardRoutes(t, func(w http.ResponseWriter, r *http.Request) {
-		patches.Add(1)
-		respondJSON(w, http.StatusOK, okPatchAck)
-	}, func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("card_msg_content_type"); got != "user_card_content" {
-			t.Errorf("card_msg_content_type = %q, want user_card_content", got)
+// TestPatchExecutionCardDispatchGate pins the beforeDispatch contract: the
+// gate runs only after transport and tenant auth are prepared and
+// immediately before the single PATCH. Auth failure leaves it uninvoked
+// and sends nothing; a failed gate sends nothing; a passed gate is followed
+// by exactly one PATCH. Neither auth failures nor gate failures are ever
+// retried, and a cancelled context never reaches the gate.
+func TestPatchExecutionCardDispatchGate(t *testing.T) {
+	// authUnavailable serves 503 at the token endpoint until flipped; the
+	// failed token fetch is never cached, so the retry re-authenticates.
+	authOK := atomic.Bool{}
+	mux := http.NewServeMux()
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		if !authOK.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
-		respondJSON(w, http.StatusOK, cardReadOK("om_1", indentedCard(t, card)))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"msg":"ok","tenant_access_token":"t-mock-token","expire":7200}`)
 	})
-	c := newTestClient(m.srv.URL, m.srv.Client())
-	matches, err := c.ExecutionCardMatches(context.Background(), "om_1", card)
-	if err != nil || !matches {
-		t.Fatalf("matches=%v err=%v, want (true,nil)", matches, err)
-	}
-	method, path, _, _, _ := hits.last()
-	if method != http.MethodGet || path != "/open-apis/im/v1/messages/om_1" {
-		t.Fatalf("wire wrong: %s %s", method, path)
-	}
-	assertOneReadOnlyGet(t, hits, &patches)
-
-	// Same header title (点点正在开发中), different body: a mismatch.
-	other := IntakeCardContent{Phase: "running", Timeline: []string{"别的步骤"}}
-	m2, hits2 := newCardRoutes(t, func(w http.ResponseWriter, r *http.Request) {
+	var patches atomic.Int64
+	var patchAuth atomic.Value
+	mux.HandleFunc("PATCH /open-apis/im/v1/messages/om_1", func(w http.ResponseWriter, r *http.Request) {
 		patches.Add(1)
+		patchAuth.Store(r.Header.Get("Authorization"))
 		respondJSON(w, http.StatusOK, okPatchAck)
-	}, func(w http.ResponseWriter, r *http.Request) {
-		respondJSON(w, http.StatusOK, cardReadOK("om_1", intakeCardJSON(other)))
 	})
-	c2 := newTestClient(m2.srv.URL, m2.srv.Client())
-	if matches, err := c2.ExecutionCardMatches(context.Background(), "om_1", card); err != nil || matches {
-		t.Fatalf("title-same body-different: matches=%v err=%v, want (false,nil)", matches, err)
-	}
-	assertOneReadOnlyGet(t, hits2, &patches)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := newTestClient(srv.URL, srv.Client())
 
-	// A recalled message definitively no longer matches.
-	m3, hits3 := newCardRoutes(t, nil, func(w http.ResponseWriter, r *http.Request) {
-		respondJSON(w, http.StatusOK, cardReadShape(map[string]any{
-			"message_id": "om_1", "msg_type": "interactive", "deleted": true,
-			"body": map[string]any{"content": intakeCardJSON(card)},
-		}))
-	})
-	c3 := newTestClient(m3.srv.URL, m3.srv.Client())
-	if matches, err := c3.ExecutionCardMatches(context.Background(), "om_1", card); err != nil || matches {
-		t.Fatalf("deleted: matches=%v err=%v, want (false,nil)", matches, err)
-	}
-	assertOneReadOnlyGet(t, hits3, &patches)
-}
+	var gates atomic.Int64
+	gate := func(context.Context) error { gates.Add(1); return nil }
 
-func TestExecutionCardMatchesInconclusive(t *testing.T) {
-	// Malformed, unavailable, wrong-message, non-interactive, content-less
-	// and transformed/lossy shapes are inconclusive — an error that must
-	// never be read as a mismatch — with numeric status/code retained where
-	// parseable. The read never initiates a PATCH.
-	lossy := `{"type":"card","text":"点点正在开发中","elements":[]}`
-	cases := []struct {
-		name    string
-		status  int
-		payload string
-		want    []string
-	}{
-		{"http-500-code", 500, `{"code":230002,"msg":"internal"}`, []string{"inconclusive card read", "status=500", "code=230002"}},
-		{"http-404-html", 404, "<html>gone</html>", []string{"inconclusive card read", "status=404", "code=unknown"}},
-		{"http-200-nonzero-code", 200, `{"code":230002}`, []string{"inconclusive card read", "status=200", "code=230002"}},
-		{"http-200-html", 200, "<html>busy</html>", []string{"inconclusive card read", "status=200", "code=unknown"}},
-		{"http-200-truncated", 200, `{"code":0,"data":{"items":[`, []string{"inconclusive card read", "status=200", "code=unknown"}},
-		{"http-200-oversized", 200, `{"code":0,"msg":"` + strings.Repeat("a", maxReactionAckBytes+16) + `"}`, []string{"inconclusive card read", "status=200", "code=unknown"}},
-		{"zero-items", 200, `{"code":0,"data":{"items":[]}}`, []string{"inconclusive card read", "0 items"}},
-		{"wrong-typed-items", 200, `{"code":0,"data":{"items":"nope"}}`, []string{"inconclusive card read", "status=200", "code=0"}},
-		{"wrong-message-id", 200, cardReadOK("om_other", intakeCardJSON(executionSampleCard())), []string{"inconclusive card read", "does not match requested message"}},
-		{"text-message", 200, cardReadShape(map[string]any{"message_id": "om_1", "msg_type": "text", "body": map[string]any{"content": `{"schema":"2.0"}`}}), []string{"inconclusive card read", "not an interactive message"}},
-		{"no-content", 200, cardReadShape(map[string]any{"message_id": "om_1", "msg_type": "interactive"}), []string{"inconclusive card read", "no card content"}},
-		{"lossy-default-shape", 200, cardReadOK("om_1", lossy), []string{"inconclusive card read", "not the raw 2.0 card JSON"}},
-		{"invalid-content-json", 200, cardReadOK("om_1", `{"schema":`), []string{"inconclusive card read", "not the raw 2.0 card JSON"}},
-	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			var patches atomic.Int64
-			m, hits := newCardRoutes(t, func(w http.ResponseWriter, r *http.Request) {
-				patches.Add(1)
-				respondJSON(w, http.StatusOK, okPatchAck)
-			}, func(w http.ResponseWriter, r *http.Request) {
-				respondJSON(w, tc.status, tc.payload)
-			})
-			c := newTestClient(m.srv.URL, m.srv.Client())
-			matches, err := c.ExecutionCardMatches(context.Background(), "om_1", executionSampleCard())
-			if err == nil {
-				t.Fatal("expected inconclusive error")
-			}
-			if matches {
-				t.Fatal("inconclusive shape must never report a match")
-			}
-			assertSafeFailure(t, err)
-			for _, want := range tc.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Fatalf("error %q missing %q", err.Error(), want)
-				}
-			}
-			assertOneReadOnlyGet(t, hits, &patches)
-		})
-	}
-
-	// Read transport failures keep the typed redacted cause and stay
-	// inconclusive, never ErrIntakeCardRejected.
-	m1, _ := newCardRoutes(t, nil, nil)
-	c1 := newTestClient(m1.srv.URL, &http.Client{Transport: &http.Transport{DisableKeepAlives: true}})
-	if _, err := c1.ExecutionCardMatches(context.Background(), "om_1", executionSampleCard()); err != nil {
-		t.Fatalf("prime: %v", err)
-	}
-	m1.srv.Close()
-	matches, err := c1.ExecutionCardMatches(context.Background(), "om_1", executionSampleCard())
+	// Auth 503: the gate stays uninvoked and no PATCH is sent (bounded,
+	// redacted token cause preserved).
+	err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), gate)
 	assertSafeFailure(t, err)
-	if got := err.Error(); got != "feishu read execution card: connection refused" {
-		t.Fatalf("refused cause: %q", got)
+	if want := "feishu patch execution card: feishu token: rejected status=503 code=unknown"; err.Error() != want {
+		t.Fatalf("auth 503 cause: %q, want %q", err.Error(), want)
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) || matches || errors.Is(err, ErrIntakeCardRejected) {
-		t.Fatalf("inconclusive read: matches=%v err=%v", matches, err)
+	if gates.Load() != 0 || patches.Load() != 0 {
+		t.Fatalf("auth failure invoked gate=%d patches=%d, want 0/0", gates.Load(), patches.Load())
 	}
 
-	// A GET redirect is never followed: inconclusive, target uncontacted.
-	const targetPath = "/open-apis/im/v1/redirected-read-target"
-	var target atomic.Int64
-	m2 := newMockFeishu(t)
-	mux := m2.srv.Config.Handler.(*http.ServeMux)
-	mux.HandleFunc(targetPath, func(w http.ResponseWriter, r *http.Request) { target.Add(1) })
-	mux.HandleFunc("GET /open-apis/im/v1/messages/om_1", func(w http.ResponseWriter, r *http.Request) {
-		respondRedirect(w, 307, targetPath)
-	})
-	c2 := newTestClient(m2.srv.URL, m2.srv.Client())
-	matches, err = c2.ExecutionCardMatches(context.Background(), "om_1", executionSampleCard())
+	// Auth recovers: the retry passes the gate immediately before exactly
+	// one authenticated PATCH — never two, and the gate ran only once.
+	authOK.Store(true)
+	if err := c.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(), gate); err != nil {
+		t.Fatalf("retry after auth recovery: %v", err)
+	}
+	if gates.Load() != 1 || patches.Load() != 1 {
+		t.Fatalf("recovered retry gates=%d patches=%d, want 1/1", gates.Load(), patches.Load())
+	}
+	if auth, _ := patchAuth.Load().(string); auth != "Bearer t-mock-token" {
+		t.Fatalf("patched auth header: %q", auth)
+	}
+
+	// A failed gate returns without sending any PATCH; its cause stays
+	// errors.Is-inspectable under the transport op.
+	m, hits := newCardRoutes(t, nil)
+	cg := newTestClient(m.srv.URL, m.srv.Client())
+	sentinel := errors.New("durable marker already claimed")
+	err = cg.PatchExecutionCard(context.Background(), "om_1", executionSampleCard(),
+		func(context.Context) error { return sentinel })
 	assertSafeFailure(t, err)
-	if matches || !strings.Contains(err.Error(), "status=307") || target.Load() != 0 {
-		t.Fatalf("redirected read must stay inconclusive: matches=%v err=%v target=%d", matches, err, target.Load())
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("gate failure not inspectable: %v", err)
+	}
+	if want := "feishu patch execution card: before dispatch: durable marker already claimed"; err.Error() != want {
+		t.Fatalf("gate failure wording: %q, want %q", err.Error(), want)
+	}
+	if got := hits.count(); got != 0 {
+		t.Fatalf("gate failure must send zero PATCH, got %d", got)
+	}
+
+	// A cancelled context is guarded before the gate: the gate never runs
+	// and no request is issued.
+	m2, hits2 := newCardRoutes(t, nil)
+	cc := newTestClient(m2.srv.URL, m2.srv.Client())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = cc.PatchExecutionCard(ctx, "om_1", executionSampleCard(), func(context.Context) error {
+		t.Error("gate must not run on a cancelled context")
+		return nil
+	})
+	assertSafeFailure(t, err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled cause not inspectable: %v", err)
+	}
+	if got := hits2.count(); got != 0 {
+		t.Fatalf("cancelled context must send zero PATCH, got %d", got)
 	}
 }
 
-func TestExecutionCardContentEqualSemantic(t *testing.T) {
-	// Key order and whitespace ignored; any nested difference, numeric
-	// literal difference (UseNumber: no float rounding), trailing garbage,
-	// truncation or invalid JSON is a mismatch.
-	const sent = `{"a":1,"b":{"c":[1,2],"d":"x"},"t":"标题"}`
-	cases := []struct {
-		name string
-		got  string
-		want bool
-	}{
-		{"identical", sent, true},
-		{"whitespace-and-key-order", `{ "t": "标题",
-	"b": { "d": "x" , "c": [ 1 , 2 ] }, "a": 1 }`, true},
-		{"same-title-different-body", `{"a":1,"b":{"c":[1,2],"d":"y"},"t":"标题"}`, false},
-		{"same-title-missing-field", `{"a":1,"b":{"c":[1,2]},"t":"标题"}`, false},
-		{"array-order-matters", `{"a":1,"b":{"c":[2,1],"d":"x"},"t":"标题"}`, false},
-		{"big-int-literals-differ", `{"a":100000000000000001,"b":{"c":[1,2],"d":"x"},"t":"标题"}`, false},
-		{"trailing-garbage", sent + ` garbage`, false},
-		{"truncated", `{"a":1,`, false},
-		{"title-only", `{"t":"标题"}`, false},
-	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			if got := executionCardContentEqual([]byte(sent), []byte(tc.got)); got != tc.want {
-				t.Fatalf("equal(%q, %q) = %v, want %v", sent, tc.got, got, tc.want)
-			}
-		})
-	}
-	card := executionSampleCard()
-	if !executionCardContentEqual([]byte(intakeCardJSON(card)), []byte(indentedCard(t, card))) {
-		t.Fatal("indented echo of rendered card must match")
-	}
-}
