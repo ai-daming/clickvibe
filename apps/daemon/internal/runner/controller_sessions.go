@@ -44,11 +44,32 @@ type actorUpdate struct {
 	err       error
 }
 
+// actorRole builds the runtime Role for a Lead or Worker actor, keeping its
+// persisted backend/model while preserving configured execution settings such
+// as Sandbox and DelegatePi when the backend still matches the repo role.
+func (c *TaskController) actorRole(actor store.Actor) config.Role {
+	role := config.Role{Backend: actor.Backend, Model: actor.Model}
+	var configured config.Role
+	switch actor.Role {
+	case roleLead:
+		configured = c.config.Repo.Roles.Lead
+	case "worker":
+		configured = c.config.Repo.Roles.Worker
+	default:
+		return role
+	}
+	if configured.Backend == "" || configured.Backend == actor.Backend {
+		role.Sandbox = configured.Sandbox
+		role.DelegatePi = configured.DelegatePi
+	}
+	return role
+}
+
 // sessionConfig builds the driver start configuration shared by fresh
 // launches and adopted attach paths.
 func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	cfg := SessionConfig{
-		Role:    config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model},
+		Role:    c.actorRole(rt.actor),
 		WorkDir: rt.actor.WorktreePath, SessionID: rt.actor.SessionID, SessionDir: rt.actor.SessionDir,
 		Resume: rt.actor.SessionID != "",
 	}
@@ -84,7 +105,7 @@ func (c *TaskController) newDriver(rt *controllerActor) (SessionDriver, error) {
 		return c.config.Detached.New(identity), nil
 	}
 	if c.config.NewDriver != nil {
-		return c.config.NewDriver(config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model})
+		return c.config.NewDriver(c.actorRole(rt.actor))
 	}
 	return NewSessionDriver(""), nil
 }
