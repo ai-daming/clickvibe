@@ -856,13 +856,15 @@ func TestTaskControllerLeadFailureSummariesSurfaceRedactedCause(t *testing.T) {
 	fixture := failureFixture{
 		partial: "Drafting the integration plan for the worker changes.",
 		errText: "Lead backend stream broke mid-turn: 500 upstream crash\n" +
+			"Proxy-Authorization: Basic cHJveHk6c2VjcmV0\n" +
 			"Authorization: Bearer sk-lead-c0ffee0123456789abcdef\n" +
 			"x-api-key: ak-lead-beadfeed998877665544",
 		markers: []string{"Lead backend stream broke mid-turn", "500 upstream crash"},
-		secrets: append(
-			credentialProbes("bearer", "sk-lead-c0ffee0123456789abcdef", 13, 12),
-			credentialProbes("x-api-key", "ak-lead-beadfeed998877665544", 12, 12)...,
-		),
+		secrets: []secretProbe{
+			{"proxy authorization", "cHJveHk6c2VjcmV0"},
+			{"bearer", "c0ffee0123456789abcdef"},
+			{"x-api-key", "beadfeed998877665544"},
+		},
 	}
 	h := newControllerHarness(t, 0)
 	lead := nextValue(t, h.ctx, h.lead)

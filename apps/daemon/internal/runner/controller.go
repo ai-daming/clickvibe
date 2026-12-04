@@ -718,8 +718,7 @@ func shortActorSummary(text string) string {
 	return safeAttentionReport(strings.TrimSpace(text))
 }
 
-// failureSummaryLimit matches the GitHub CLI stderr summary bound so failed
-// turn summaries stay single-line, bounded diagnostic bites.
+// failureSummaryLimit matches the GitHub CLI stderr summary rune limit.
 const failureSummaryLimit = 240
 
 // Failure summaries reuse the GitHub CLI stderr sanitizing patterns:
@@ -731,15 +730,14 @@ const failureSummaryLimit = 240
 // allowlisted prefix.
 var (
 	failureAuthHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=%:-]+`)
+	failureOtherAuthPattern   = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:basic|digest|negotiate)[ \t]+[^\r\n\x{0085}\x{2028}\x{2029}]+`)
 	failureGHTokenPattern     = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
 	failureURLUserinfoPattern = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
 	failureNamedKeyPattern    = regexp.MustCompile(`(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|authorization|passwords?|passwds?|credentials?|secrets?|tokens?)(["']??\s*[:=]\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
 )
 
-// failureAuthSchemes are Authorization scheme labels that are not secrets on
-// their own; the credential material following them is redacted by
-// failureAuthHeaderPattern instead.
-var failureAuthSchemes = []string{"bearer", "token", "basic", "digest", "negotiate"}
+// Bearer and token credentials are already redacted when matching named keys.
+var failureAuthSchemes = []string{"bearer", "token"}
 
 const failureRedactedMarker = "[REDACTED]"
 
@@ -782,6 +780,9 @@ func failureNamedKeyRedact(match string) string {
 // ellipsis (consistent with the GitHub CLI stderr sanitizing). It is for
 // failed turns only; successful prose keeps shortActorSummary.
 func failureSummary(text string) string {
+	// Redact these header values before folding newlines. Digest values can
+	// contain spaces and commas, so keep only the header name.
+	text = failureOtherAuthPattern.ReplaceAllString(text, "${1}"+failureRedactedMarker)
 	line := strings.Join(strings.Fields(safeAttentionReport(text)), " ")
 	line = failureAuthHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
 	line = failureGHTokenPattern.ReplaceAllString(line, "[REDACTED]")
