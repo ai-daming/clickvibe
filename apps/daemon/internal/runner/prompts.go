@@ -50,7 +50,7 @@ func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering [
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes."
+	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries. When a worker completes with out_of_scope_files, review those extra files before integrating."
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
@@ -103,6 +103,29 @@ pauses for a human decision.
 %s
 %s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, repo.BaseBranch, repo.BaseBranch,
 		maxBaseDriftRounds, review, requirements(issue, steering, reply))
+}
+
+func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
+	prompt := spec.Prompt
+	if len(spec.TargetFiles) > 0 {
+		prompt += "\n\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
+	}
+	if role.Backend == config.BackendCodex && role.DelegatePi != nil {
+		provider := strings.TrimSpace(role.DelegatePi.Provider)
+		model := strings.TrimSpace(role.DelegatePi.Model)
+		prompt += fmt.Sprintf(`
+
+Local Pi sub-execution protocol:
+- Act as the supervising subagent in this detached worktree.
+- Delegate substantive code edits and initial targeted test runs to the Pi CLI in this worktree:
+  pi --provider %s --model %s -p -- "<focused task brief>"
+- After Pi finishes, inspect git status and git diff and run targeted checks yourself.
+- If gaps or test failures remain, drive short, surgical follow-ups with:
+  pi --continue --provider %s --model %s -p -- "<focused follow-up>"
+- Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
+	}
+	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication. For UI acceptance, run \"$CLICKVIBE_BROWSER_QA\" browser-qa --help, then report the tested revision, assertions, JSON report and screenshot path."
+	return prompt
 }
 
 type reviewRunEvidence struct {

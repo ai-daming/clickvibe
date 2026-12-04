@@ -227,11 +227,7 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 		Backend: role.Backend, Model: role.Model, SessionDir: c.workerSessionDir(id),
 		WorktreePath: ws.Dir, BaseSHA: ws.BaseSHA, TargetFiles: spec.TargetFiles, State: store.ActorIdle,
 	}}
-	prompt := spec.Prompt
-	if len(spec.TargetFiles) > 0 {
-		prompt += "\n\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
-	}
-	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication. For UI acceptance, run \"$CLICKVIBE_BROWSER_QA\" browser-qa --help, then report the tested revision, assertions, JSON report and screenshot path."
+	prompt := workerAssignmentPrompt(spec, role)
 	if err := c.beginTurn(rt, "initial", prompt, true); err != nil {
 		if c.config.RemoveWorker != nil {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
@@ -347,6 +343,22 @@ func (c *TaskController) runningWorkerIDs() []string {
 	return ids
 }
 
+func (c *TaskController) activePeerScopes(excludeID string) []PeerScope {
+	var peers []PeerScope
+	for id, rt := range c.actors {
+		if id == excludeID || rt.actor.Role != "worker" || rt.turn == nil {
+			continue
+		}
+		peers = append(peers, PeerScope{
+			WorkerID:    rt.actor.ID,
+			Label:       rt.actor.Label,
+			TargetFiles: append([]string{}, rt.actor.TargetFiles...),
+		})
+	}
+	slices.SortFunc(peers, func(a, b PeerScope) int { return strings.Compare(a.WorkerID, b.WorkerID) })
+	return peers
+}
+
 type workerSnapshot struct {
 	WorkerID   string `json:"worker_id"`
 	Label      string `json:"label"`
@@ -356,17 +368,18 @@ type workerSnapshot struct {
 }
 
 type workerEventPayload struct {
-	WorkerID     string           `json:"worker_id"`
-	Label        string           `json:"label"`
-	State        string           `json:"state"`
-	WorktreePath string           `json:"worktree_path"`
-	ChangedFiles []string         `json:"changed_files"`
-	Summary      string           `json:"summary"`
-	LogPath      string           `json:"log_path"`
-	TokensIn     int              `json:"tokens_in"`
-	TokensOut    int              `json:"tokens_out"`
-	DurationMS   int64            `json:"duration_ms"`
-	Workers      []workerSnapshot `json:"workers"`
+	WorkerID        string           `json:"worker_id"`
+	Label           string           `json:"label"`
+	State           string           `json:"state"`
+	WorktreePath    string           `json:"worktree_path"`
+	ChangedFiles    []string         `json:"changed_files"`
+	OutOfScopeFiles []string         `json:"out_of_scope_files,omitempty"`
+	Summary         string           `json:"summary"`
+	LogPath         string           `json:"log_path"`
+	TokensIn        int              `json:"tokens_in"`
+	TokensOut       int              `json:"tokens_out"`
+	DurationMS      int64            `json:"duration_ms"`
+	Workers         []workerSnapshot `json:"workers"`
 }
 
 func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor, event SessionEvent, kind, state, action string) error {
@@ -374,9 +387,11 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 		return nil
 	}
 	ok := event.Err == nil && !event.Aborted
+	var outOfScope []string
 	if c.config.WorkerChanges != nil {
-		changed, err := c.config.WorkerChanges(ctx, rt.actor, ok)
+		changed, extra, err := c.config.WorkerChanges(ctx, rt.actor, ok, c.activePeerScopes(rt.actor.ID))
 		rt.actor.ChangedFiles = changed
+		outOfScope = extra
 		if ok && err != nil {
 			event.Err = err
 			event.Text = err.Error()
@@ -401,8 +416,9 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 	turn := *rt.turn
 	payload := workerEventPayload{
 		WorkerID: rt.actor.ID, Label: rt.actor.Label, State: state, WorktreePath: rt.actor.WorktreePath,
-		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), Summary: shortActorSummary(event.Text),
-		LogPath: turn.LogPath, TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
+		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), OutOfScopeFiles: append([]string{}, outOfScope...),
+		Summary: shortActorSummary(event.Text), LogPath: turn.LogPath,
+		TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
 		DurationMS: time.Since(turn.StartedAt).Milliseconds(),
 	}
 	return c.finishTurn(ctx, rt, event, state, action, func(tx *store.Tx) error {

@@ -583,7 +583,7 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 		err = c.closeActor(c.ctx, rt)
 	case stop.interrupted:
 		if rt.turn != nil && c.config.WorkerChanges != nil {
-			rt.actor.ChangedFiles, _ = c.config.WorkerChanges(c.ctx, rt.actor, false)
+			rt.actor.ChangedFiles, _, _ = c.config.WorkerChanges(c.ctx, rt.actor, false, nil)
 		}
 		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, "worker_interrupted", nil)
 	case rt.turn != nil:
