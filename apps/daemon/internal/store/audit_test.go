@@ -31,6 +31,20 @@ func seedAuditTask(t *testing.T, db *Store, id string) {
 	}
 }
 
+func seedAuditReconcile(t *testing.T, db *Store, revision int64) {
+	t.Helper()
+	ctx := t.Context()
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET revision=? WHERE id='t-audit'`, revision-1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAttention(ctx, "t-audit", Reviewing, Reconcile, AttentionReconcile, "pending operation"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAuditEventValidation(t *testing.T) {
 	valid := AuditEvent{TaskID: "t", Key: "review/run=1", Kind: AuditReview, Round: 1}
 	for _, tc := range []struct {
@@ -95,6 +109,7 @@ func TestAuditEnqueueClaimFIFO(t *testing.T) {
 	ctx := t.Context()
 	db := openTestStore(t, 25)
 	seedAuditTask(t, db, "t-audit")
+	seedAuditReconcile(t, db, 4)
 
 	evidence := `{"summary":"sanitized bounded evidence"}`
 	fixtures := []AuditEvent{
@@ -175,6 +190,7 @@ func TestAuditClaimedUncertainNeverRetriedAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedAuditTask(t, db, "t-audit")
+	seedAuditReconcile(t, db, 2)
 	first := AuditEvent{TaskID: "t-audit", Key: "review/run=1", Kind: AuditReview, Round: 1, Version: AuditEventVersion}
 	second := AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=2", Kind: AuditReconcile, Round: 2}
 	for _, event := range []AuditEvent{first, second} {
@@ -469,16 +485,7 @@ func TestAuditClaimMarkerReconcile(t *testing.T) {
 	db := openTestStore(t, 25)
 	seedAuditTask(t, db, "t-audit")
 
-	// Put the task into an open reconcile attention at revision 7.
-	if err := db.Change(ctx, func(tx *Tx) error {
-		_, err := tx.Exec(`UPDATE tasks SET revision=7 WHERE id='t-audit'`)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SetAttention(ctx, "t-audit", "reviewing", Reconcile, AttentionReconcile, "merge stalled"); err != nil {
-		t.Fatalf("open reconcile attention: %v", err)
-	}
+	seedAuditReconcile(t, db, 7)
 	attention := mustOpenAttention(t, ctx, db)
 	enqueue := func(events ...AuditEvent) {
 		t.Helper()
@@ -634,4 +641,148 @@ func mustOpenAttention(t *testing.T, ctx context.Context, db *Store) Attention {
 		t.Fatalf("open attention: %v", err)
 	}
 	return attention
+}
+
+func TestExactReconcileClaimSharesJournalAcrossReopen(t *testing.T) {
+	for _, first := range []string{"HITL", "FIFO", "legacy-ref"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "audit.db")
+			db, err := Open(path, 25)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			seedAuditTask(t, db, "t-audit")
+			seedAuditReconcile(t, db, 7)
+			const taskID = "t-audit"
+			event := AuditEvent{TaskID: taskID, Key: "reconcile/rev=7", Kind: AuditReconcile, Round: 7}
+			unrelated := AuditEvent{TaskID: taskID, Key: "review/run=1", Kind: AuditReview, Round: 1}
+			if err := db.EnqueueAuditEvent(ctx, unrelated); err != nil {
+				t.Fatal(err)
+			}
+
+			tryExact := func(db *Store, revision int64, want bool, rollback error) error {
+				return db.Change(ctx, func(tx *Tx) error {
+					got, err := tx.ClaimReconcileAuditMarker(taskID, revision)
+					if err != nil {
+						return err
+					}
+					if got != want {
+						t.Errorf("claim revision %d = %v, want %v", revision, got, want)
+					}
+					if !got {
+						return nil
+					}
+					_, err = tx.Exec(`UPDATE attentions SET external_refs_json='{"github_comment":"attempted"}'
+						WHERE task_id=? AND status='open'`, taskID)
+					if err != nil {
+						return err
+					}
+					return rollback
+				})
+			}
+			if err := tryExact(db, 6, false, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			if first == "HITL" {
+				rollback := errors.New("abort attempted ref transaction")
+				if err := tryExact(db, 7, true, rollback); !errors.Is(err, rollback) {
+					t.Fatalf("rollback result = %v", err)
+				}
+				if ref := mustOpenAttention(t, ctx, db).ExternalRefs[AttentionCommentRef]; ref != "" {
+					t.Fatalf("rollback retained ref %q", ref)
+				}
+				if err := tryExact(db, 7, true, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if first == "legacy-ref" {
+				attention := mustOpenAttention(t, ctx, db)
+				if err := db.AttentionRef(ctx, attention.ID, AttentionCommentRef, "123"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.EnqueueAuditEvent(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+			if first != "legacy-ref" {
+				if err := tryExact(db, 7, false, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if claimed, ok, err := db.ClaimAuditMarker(ctx); err != nil || !ok || claimed.Key != unrelated.Key {
+				t.Fatalf("exact claim touched the unrelated FIFO head: %+v, %v, %v", claimed, ok, err)
+			}
+			if claimed, ok, err := db.ClaimAuditMarker(ctx); err != nil || ok != (first == "FIFO") ||
+				(ok && claimed.Key != event.Key) {
+				t.Fatalf("FIFO reconcile claim: %+v, %v, %v", claimed, ok, err)
+			}
+
+			// Stop before recording any POST result, then verify both paths
+			// continue to suppress duplicate writes after a fresh Store open.
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path, 25)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if err := tryExact(reopened, 7, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.EnqueueAuditEvent(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+			if events, err := reopened.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
+				t.Fatalf("uncertain attempt requeued after reopening: %+v, %v", events, err)
+			}
+		})
+	}
+}
+
+func TestExactReconcileClaimRacesFIFO(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 25)
+	seedAuditTask(t, db, "t-audit")
+	seedAuditReconcile(t, db, 7)
+	event := AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=7", Kind: AuditReconcile, Round: 7}
+
+	type result struct {
+		claimed bool
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	go func() {
+		<-start
+		var claimed bool
+		err := db.Change(ctx, func(tx *Tx) error {
+			var err error
+			claimed, err = tx.ClaimReconcileAuditMarker(event.TaskID, event.Round)
+			if err != nil || !claimed {
+				return err
+			}
+			_, err = tx.Exec(`UPDATE attentions SET external_refs_json='{"github_comment":"attempted"}'
+				WHERE task_id=? AND status='open'`, event.TaskID)
+			return err
+		})
+		results <- result{claimed, err}
+	}()
+	go func() {
+		<-start
+		if err := db.EnqueueAuditEvent(ctx, event); err != nil {
+			results <- result{err: err}
+			return
+		}
+		_, claimed, err := db.ClaimAuditMarker(ctx)
+		results <- result{claimed, err}
+	}()
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || first.claimed == second.claimed {
+		t.Fatalf("wanted exactly one claimant: %+v %+v", first, second)
+	}
 }
