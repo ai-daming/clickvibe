@@ -1,0 +1,365 @@
+// Package audit publishes terse milestone comments on GitHub issues so the
+// engineering trail — independent review verdicts, merged PRs, reconcile
+// pauses — survives outside local SQLite. It is a strictly non-blocking side
+// channel: every failure degrades to a single redacted warning line and never
+// changes the main state machine, and each milestone comment is claimed
+// durably before its one POST so an uncertain outcome is never retried.
+//
+// The publisher is invoked only after the corresponding main-state
+// persistence has committed, and it must never hold a SQLite transaction
+// while talking to GitHub.
+package audit
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// MarkerPrefix identifies ClickVibe audit comments. Feedback pollers rely on
+// it to ignore audit trails instead of parsing them as human replies.
+const MarkerPrefix = "<!-- clickvibe:audit "
+
+// publishTimeout bounds the whole side channel — the durable claim plus the
+// single POST — so a stalled GitHub call can never delay a lifecycle step.
+const publishTimeout = 5 * time.Second
+
+// maxKeyFindings caps the headline findings; the full evidence is folded into
+// the details section.
+const maxKeyFindings = 3
+
+// Milestone kinds recorded in the audit journal.
+const (
+	kindReview    = "review"
+	kindMerged    = "merged"
+	kindReconcile = "reconcile"
+)
+
+// GitHub is the write surface the publisher needs. PostComment is an external
+// write: neither the implementation nor the publisher may retry it, because a
+// timeout may hide an accepted comment. Audit milestones are claimed durably
+// instead and attempted exactly once.
+type GitHub interface {
+	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+}
+
+// Publisher posts milestone audit comments. It is a bypass: a nil *Publisher
+// and the zero value are safe no-ops, and every error path degrades to one
+// redacted warning line.
+type Publisher struct {
+	Store  *store.Store
+	GitHub GitHub
+
+	// timeout overrides publishTimeout in tests; zero keeps the default.
+	timeout time.Duration
+	// logf receives one-line redacted warnings; production defaults to the
+	// standard logger and tests capture it.
+	logf func(format string, args ...any)
+}
+
+// Review publishes the independent review verdict for one reviewer run.
+// runID — not the round — keys the milestone: WAIT can repeat at the same
+// round, and each reviewer run is a distinct audit event. The comment speaks
+// GitHub's vocabulary (CHANGES_REQUIRED is surfaced as REQUEST_CHANGES) and
+// reports the actual PR HeadSHA, never a reviewer-claimed baseline.
+func (p *Publisher) Review(ctx context.Context, repo config.Repo, task store.Task,
+	round int, runID int64, pr merge.PullRequest, verdict *review.Verdict) {
+	if !p.ready(task, repo) {
+		return
+	}
+	if verdict == nil {
+		p.warnf("task %s review round %d skipped: nil verdict", task.ID, round)
+		return
+	}
+	body, key := renderReview(repo, task, round, runID, pr, verdict)
+	p.publish(ctx, repo, task, kindReview, key, body)
+}
+
+// Merged publishes the merged-awaiting-acceptance note and asks readers to
+// verify the change before closing the issue. The PR number plus the merged
+// HEAD SHA keys the milestone, so re-delivery of the same merge never
+// duplicates the comment while a genuinely new merge (new HEAD) posts again.
+func (p *Publisher) Merged(ctx context.Context, repo config.Repo, task store.Task, pr merge.PullRequest) {
+	if !p.ready(task, repo) {
+		return
+	}
+	body, key := renderMerged(repo, task, pr)
+	p.publish(ctx, repo, task, kindMerged, key, body)
+}
+
+// Reconcile publishes the paused-for-reconciliation audit note with a human
+// phase and a sanitized, bounded cause — and no recovery commands, because
+// recovery runs through the daemon lifecycle, not this thread. It is skipped
+// entirely when the repo runs the GitHub comment feedback channel: the HITL
+// bridge already posts reconcile_required prompts there, and two duplicate
+// blocking comments would invite contradictory replies.
+func (p *Publisher) Reconcile(ctx context.Context, repo config.Repo, task store.Task,
+	revision int64, phase string, cause error) {
+	if !p.ready(task, repo) || repo.GitHubCommentFeedback {
+		return
+	}
+	body, key := renderReconcile(task, revision, phase, cause)
+	p.publish(ctx, repo, task, kindReconcile, key, body)
+}
+
+// ready reports whether a milestone can be attempted at all. Nil receivers
+// and missing wiring are silent no-ops; anything else logs.
+func (p *Publisher) ready(task store.Task, repo config.Repo) bool {
+	if p == nil || p.Store == nil || p.GitHub == nil {
+		return false
+	}
+	if task.ID == "" || task.IssueNumber <= 0 || strings.TrimSpace(repo.Repo) == "" {
+		p.warnf("skipped: incomplete task %q or repo %q identity", singleLine(task.ID), singleLine(repo.Repo))
+		return false
+	}
+	return true
+}
+
+// publish claims the milestone durably and then issues exactly one POST
+// outside any SQLite transaction. On a claim error nothing is posted and no
+// state changes; on a POST error the claim is retained on purpose — the write
+// outcome is uncertain, so neither this process nor a restarted daemon may
+// ever repost the milestone.
+func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Task, kind, key, body string) {
+	timeout := p.timeout
+	if timeout <= 0 {
+		timeout = publishTimeout
+	}
+	side, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	claimed, err := p.Store.ClaimAuditMarker(side, task.ID, key)
+	if err != nil {
+		p.warnf("task %s %s claim failed, comment skipped: %s", task.ID, key, sanitizeCause(err))
+		return
+	}
+	if !claimed {
+		return
+	}
+	if _, err := p.GitHub.PostComment(side, repo, task.IssueNumber, p.finalBody(task, kind, key, body)); err != nil {
+		p.warnf("task %s %s post failed, claim kept: %s", task.ID, key, sanitizeCause(err))
+	}
+}
+
+// finalBody bounds the assembled body and appends the canonical hidden
+// marker as the last line, so pollers can filter audit comments reliably.
+func (p *Publisher) finalBody(task store.Task, kind, key, body string) string {
+	marker := fmt.Sprintf("%stask=%s kind=%s key=%s -->", MarkerPrefix,
+		canonicalMarkerField(task.ID, markerTaskLimit), kind, canonicalMarkerField(key, markerKeyLimit))
+	return bound(body, maxBodyRunes) + "\n\n" + marker + "\n"
+}
+
+func (p *Publisher) warnf(format string, args ...any) {
+	if p == nil {
+		return
+	}
+	logf := p.logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("clickvibe audit: "+format, args...)
+}
+
+// renderReview composes the review audit body from allowlisted structured
+// verdict fields only — never the raw reviewer transcript. Terse conclusions
+// and key findings lead; longer evidence folds into a details block.
+func renderReview(repo config.Repo, task store.Task, round int, runID int64,
+	pr merge.PullRequest, verdict *review.Verdict) (string, string) {
+	r := newRedactor(task.ReplyText, task.Steering)
+	key := fmt.Sprintf("review/run=%d", runID)
+
+	var b strings.Builder
+	b.WriteString("🤖 ClickVibe — independent review\n\n")
+	fmt.Fprintf(&b, "Decision: %s (round %d)\n", externalDecision(verdict.Decision), round)
+	fmt.Fprintf(&b, "PR: %s\n", prLink(repo.Repo, pr.Number, pr.URL))
+	fmt.Fprintf(&b, "Reviewed HEAD: %s\n", canonicalSHA(pr.HeadSHA))
+	fmt.Fprintf(&b, "Reviewer run: %d\n", runID)
+	if gates := gateLine(r, verdict); gates != "" {
+		b.WriteString(gates)
+	}
+	if brief := strings.TrimSpace(verdict.DecisionBrief); brief != "" {
+		b.WriteString("\n" + quote(r, brief, headlineLimit) + "\n")
+	} else if summary := strings.TrimSpace(verdict.Summary); summary != "" {
+		b.WriteString("\n" + quote(r, summary, headlineLimit) + "\n")
+	}
+	if findings := keyFindings(verdict); len(findings) > 0 {
+		b.WriteString("\nKey findings:\n")
+		for _, finding := range findings {
+			fmt.Fprintf(&b, "- %s\n", quote(r, finding, findingLimit))
+		}
+	}
+	if details := detailSection(r, verdict); details != "" {
+		b.WriteString("\n<details>\n<summary>Review evidence</summary>\n\n" + details + "\n</details>\n")
+	}
+	return b.String(), key
+}
+
+// externalDecision maps the internal reviewer vocabulary to GitHub's review
+// decision names; the audit trail must speak the reader's language.
+func externalDecision(decision string) string {
+	switch strings.ToUpper(strings.TrimSpace(decision)) {
+	case review.Approve:
+		return "APPROVE"
+	case review.ChangesRequired:
+		return "REQUEST_CHANGES"
+	case review.Wait:
+		return "WAIT"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// gateLine surfaces the structured approval gates only when they are worth
+// a reader's attention (an unusual breaker or an explicit scope audit). The
+// values are allowlisted but still model-generated, so they pass through the
+// same escaping and bounding as every other quoted field.
+func gateLine(r *redactor, verdict *review.Verdict) string {
+	var parts []string
+	if scope := strings.TrimSpace(verdict.ScopeAudit); scope != "" && !strings.EqualFold(scope, "NOT_REQUIRED") {
+		parts = append(parts, "scope audit "+quote(r, scope, gateLimit))
+	}
+	if breaker := strings.TrimSpace(verdict.BreakerState); breaker != "" && !strings.EqualFold(breaker, "NORMAL") {
+		parts = append(parts, "circuit breaker "+quote(r, breaker, gateLimit))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " · ") + "\n"
+}
+
+// keyFindings picks the headline findings: blocking and high-severity
+// structured findings first, falling back to text findings for refusals.
+func keyFindings(verdict *review.Verdict) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(tag, text string) {
+		text = strings.TrimSpace(text)
+		if text == "" || seen[strings.ToLower(text)] || len(out) >= maxKeyFindings {
+			return
+		}
+		seen[strings.ToLower(text)] = true
+		if tag != "" {
+			text = "[" + tag + "] " + text
+		}
+		out = append(out, text)
+	}
+	for _, finding := range verdict.StructuredFindings {
+		severity := strings.ToUpper(strings.TrimSpace(finding.Severity))
+		var tag string
+		switch {
+		case finding.Blocking:
+			tag = "blocking"
+		case severity == "CRITICAL", severity == "HIGH":
+			tag = severity
+		}
+		if tag != "" {
+			add(tag, finding.Summary)
+		}
+	}
+	if len(out) == 0 && externalDecision(verdict.Decision) != "APPROVE" {
+		for _, finding := range verdict.Findings {
+			add("", finding)
+		}
+	}
+	return out
+}
+
+// detailSection folds the fuller evidence — the complete summary, every
+// structured and text finding — into a bounded details block.
+func detailSection(r *redactor, verdict *review.Verdict) string {
+	var parts []string
+	if summary := strings.TrimSpace(verdict.Summary); summary != "" {
+		parts = append(parts, "Summary: "+quote(r, summary, detailLimit))
+	}
+	if len(verdict.StructuredFindings) > 0 {
+		lines := make([]string, 0, len(verdict.StructuredFindings))
+		for _, finding := range verdict.StructuredFindings {
+			tag := strings.ToUpper(strings.TrimSpace(finding.Severity))
+			if finding.Blocking {
+				tag = strings.TrimSpace(tag + " BLOCKING")
+			}
+			text := strings.TrimSpace(tag + " " + finding.Summary)
+			if text == "" {
+				continue
+			}
+			lines = append(lines, "- "+quote(r, text, detailLimit))
+		}
+		if len(lines) > 0 {
+			parts = append(parts, "Structured findings:\n"+strings.Join(lines, "\n"))
+		}
+	}
+	if len(verdict.Findings) > 0 {
+		lines := make([]string, 0, len(verdict.Findings))
+		for _, finding := range verdict.Findings {
+			if strings.TrimSpace(finding) == "" {
+				continue
+			}
+			lines = append(lines, "- "+quote(r, finding, detailLimit))
+		}
+		if len(lines) > 0 {
+			parts = append(parts, "Findings:\n"+strings.Join(lines, "\n"))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// renderMerged composes the merged audit body.
+func renderMerged(repo config.Repo, task store.Task, pr merge.PullRequest) (string, string) {
+	head := canonicalSHA(pr.HeadSHA)
+	key := fmt.Sprintf("merge/pr=%d:head=%s", pr.Number, head)
+
+	var b strings.Builder
+	b.WriteString("🤖 ClickVibe — merged, awaiting acceptance\n\n")
+	fmt.Fprintf(&b, "PR: %s\n", prLink(repo.Repo, pr.Number, pr.URL))
+	fmt.Fprintf(&b, "Merged HEAD: %s\n", head)
+	b.WriteString("\nThe pull request has been merged by the automation. " +
+		"Please verify the change actually resolves this issue before closing it.\n")
+	return b.String(), key
+}
+
+// renderReconcile composes the reconcile audit body: a human phase plus a
+// sanitized bounded cause, and deliberately no recovery commands.
+func renderReconcile(task store.Task, revision int64, phase string, cause error) (string, string) {
+	r := newRedactor(task.ReplyText, task.Steering)
+	key := fmt.Sprintf("reconcile/rev=%d", revision)
+
+	var b strings.Builder
+	b.WriteString("🤖 ClickVibe — paused for reconciliation\n\n")
+	fmt.Fprintf(&b, "Phase: %s\n", quote(r, humanPhase(phase), headlineLimit))
+	if causeText := sanitizeCause(cause); causeText != "" {
+		fmt.Fprintf(&b, "Cause: %s\n", quote(r, causeText, causeLimit))
+	}
+	b.WriteString("\nThis is an automated audit note; no reply is needed in this thread. " +
+		"Recovery runs through the daemon lifecycle.\n")
+	return b.String(), key
+}
+
+// humanPhase maps internal lifecycle states to reader-friendly phase labels;
+// unknown values fall back verbatim and are escaped downstream.
+func humanPhase(phase string) string {
+	switch strings.TrimSpace(strings.ToLower(phase)) {
+	case "":
+		return "unspecified"
+	case store.Queued:
+		return "queued"
+	case store.Running, "lead", "worker":
+		return "development"
+	case store.Reviewing, "review":
+		return "independent review"
+	case store.Merging, "merge":
+		return "merge delivery"
+	default:
+		return strings.TrimSpace(phase)
+	}
+}

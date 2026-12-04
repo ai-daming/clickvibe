@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("fresh schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("fresh schema version = %d, want 6", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -339,6 +339,55 @@ func seedV4(t *testing.T, path string) {
 	for _, stmt := range seed {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatalf("seed: %v\n%s", err, stmt)
+		}
+	}
+}
+
+// TestAuditJournalClaimsOnceAcrossReopen verifies the migration adds the
+// internal audit journal and that claims dedupe durably: the winner returns
+// true exactly once per (task, key), a foreign task ID fails the foreign-key
+// claim (no retry, no state change), and the claim survives reopen so an
+// uncertain POST outcome is never re-attempted by a restarted daemon.
+func TestAuditJournalClaimsOnceAcrossReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "audit-journal.db")
+	first, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTasks(t, first, "example/repo", Queued)
+	tasks, _, err := first.Tasks(ctx, Filter{})
+	if err != nil || len(tasks) != 2 {
+		first.Close()
+		t.Fatalf("seed: %v, %v", tasks, err)
+	}
+	taskID := tasks[0].ID
+
+	if claimed, err := first.ClaimAuditMarker(ctx, taskID, "review/run=7"); err != nil || !claimed {
+		t.Fatalf("first claim: claimed=%v err=%v", claimed, err)
+	}
+	if claimed, err := first.ClaimAuditMarker(ctx, taskID, "review/run=7"); err != nil || claimed {
+		t.Fatalf("duplicate claim must lose: claimed=%v err=%v", claimed, err)
+	}
+	if claimed, err := first.ClaimAuditMarker(ctx, taskID, "review/run=8"); err != nil || !claimed {
+		t.Fatalf("distinct milestone key claims independently: claimed=%v err=%v", claimed, err)
+	}
+	if _, err := first.ClaimAuditMarker(ctx, "t-unknown", "review/run=7"); err == nil {
+		t.Fatalf("claim on unknown task must fail the foreign key")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: claimed milestones stay claimed across restarts.
+	second, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	for _, key := range []string{"review/run=7", "review/run=8"} {
+		if claimed, err := second.ClaimAuditMarker(ctx, taskID, key); err != nil || claimed {
+			t.Fatalf("claim %s survived reopen: claimed=%v err=%v", key, claimed, err)
 		}
 	}
 }

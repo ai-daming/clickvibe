@@ -237,6 +237,20 @@ ALTER TABLE tasks ADD COLUMN base_drift_rounds INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 5;
 `
 
+// migrationV6 adds the internal audit-comment journal: one durable claim per
+// (task, milestone key) so GitHub audit comments are attempted exactly once,
+// even when a POST outcome is uncertain or the daemon restarts afterwards.
+// It stays internal: API and scheduling paths never read it.
+const migrationV6 = `
+CREATE TABLE IF NOT EXISTS audit_comments (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	marker_key TEXT NOT NULL,
+	claimed_at INTEGER NOT NULL,
+	PRIMARY KEY (task_id, marker_key)
+);
+PRAGMA user_version = 6;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -276,9 +290,14 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 4:
-			_, err := tx.Exec(migrationV5)
-			return err
+			if _, err := tx.Exec(migrationV5); err != nil {
+				return err
+			}
+			fallthrough
 		case 5:
+			_, err := tx.Exec(migrationV6)
+			return err
+		case 6:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
