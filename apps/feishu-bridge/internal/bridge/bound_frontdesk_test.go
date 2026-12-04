@@ -1,0 +1,495 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// frontDeskHarness wires the offline front-desk fixture: a bound thread for
+// testIssue linked to task t1, an in-memory (RoundTripper-only) daemon and
+// the given task state/attention. No httptest server is ever created.
+func frontDeskHarness(t *testing.T, state string, attention *daemonclient.Attention) (*Service, *store.Store, *mockDaemon) {
+	t.Helper()
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	t.Cleanup(daemon.close)
+	svc.Owners[testRepo] = daemon.roundTripperClient()
+	seedTaskBinding(t, st)
+	task := testTask(state)
+	daemon.setTask(task, attention)
+	return svc, st, daemon
+}
+
+// deliver submits one inbound message for the harness's fixed message id.
+func deliver(t *testing.T, svc *Service, sender, text string, shape ...func(*Message)) {
+	t.Helper()
+	msg := Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: testMsgID, SenderOpenID: sender, Text: text, CreatedAt: testMsgAt,
+	}
+	for _, f := range shape {
+		f(&msg)
+	}
+	if handled, err := svc.HandleMessage(context.Background(), msg); err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+}
+
+// mentionOthers / attach mark the disqualifier DTO fields.
+func mentionOthers(m *Message) { m.MentionsOthers = true }
+
+func attach(m *Message) { m.HasAttachments = true }
+
+// TestInformationalIntentsAcrossStates pins the read-only contract for
+// chat / clarify / question outcomes in every writable phase: the model
+// answer is queued verbatim under the ask key and NOTHING is ever mutated.
+func TestInformationalIntentsAcrossStates(t *testing.T) {
+	phases := []struct {
+		state     string
+		attention *daemonclient.Attention
+	}{
+		{"running", nil},
+		{"needs_input", testAttention("needs_input", 7, 3)},
+		{"ready_to_merge", testAttention("ready_to_merge", 9, 5)},
+		{"queued", nil},
+		{"reconcile", testAttention("reconcile_required", 11, 8)},
+	}
+	intents := []struct {
+		intent string
+		reply  string
+	}{
+		{responder.IntentChat, "你好，这里是小助手。"},
+		{responder.IntentClarify, "你想调整哪一部分？"},
+		{responder.IntentReply, "任务正在运行，已完成约一半。"},
+	}
+	for _, phase := range phases {
+		for _, it := range intents {
+			t.Run(phase.state+"/"+it.intent, func(t *testing.T) {
+				svc, st, daemon := frontDeskHarness(t, phase.state, phase.attention)
+				model := stubIntent(it.intent, it.reply)
+				svc.Responder = model
+
+				deliver(t, svc, testOther, "随便问点什么")
+				if got := daemon.countMutations("/t1/"); got != 0 {
+					t.Fatalf("informational intent mutated the task: %+v", daemon.recorded())
+				}
+				if model.callCount() != 1 {
+					t.Fatalf("model calls = %d, want 1", model.callCount())
+				}
+				text := outboxText(t, st, "hint:"+testIssue+":ask:"+testMsgID)
+				if !strings.Contains(text, it.reply) {
+					t.Fatalf("ask reply %q missing model text %q", text, it.reply)
+				}
+			})
+		}
+	}
+}
+
+// TestNaturalAnswerAndSteerAccepted: natural answer / steering classified by
+// the responder dispatch with the exact user text (never model-derived) and
+// acknowledge under the single action-outcome key.
+func TestNaturalAnswerAndSteerAccepted(t *testing.T) {
+	t.Run("steer in running", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, "running", nil)
+		svc.Responder = stubIntent(responder.IntentSteer, "")
+
+		deliver(t, svc, testOther, "把标题改短")
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/steer") {
+			t.Fatalf("steer not dispatched: %+v", calls)
+		}
+		if !strings.Contains(calls[0].Body, `"text":"把标题改短"`) {
+			t.Fatalf("steer body must carry the exact user text: %s", calls[0].Body)
+		}
+		if got := outboxText(t, st, testActKey); got != "已收到，修改意见已转达给 Lead。" {
+			t.Fatalf("steer ack = %q", got)
+		}
+	})
+	t.Run("answer in needs_input carries attention CAS", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+		svc.Responder = stubIntent(responder.IntentAnswer, "")
+
+		deliver(t, svc, testOther, "蓝色")
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/reply") {
+			t.Fatalf("answer not dispatched: %+v", calls)
+		}
+		for _, sub := range []string{`"text":"蓝色"`, `"attention_id":7`, `"revision":3`} {
+			if !strings.Contains(calls[0].Body, sub) {
+				t.Fatalf("answer body %s missing %s", calls[0].Body, sub)
+			}
+		}
+		if got := outboxText(t, st, testActKey); got != "已收到，任务已按你的回复继续推进。" {
+			t.Fatalf("answer ack = %q", got)
+		}
+	})
+}
+
+// TestAcceptedAnswerAckAppendsQueueSnapshot: when the accepted answer sends
+// the task back to the queue, the acknowledgement is enriched with the live
+// (bounded) queue snapshot.
+func TestAcceptedAnswerAckAppendsQueueSnapshot(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+	svc.Responder = stubIntent(responder.IntentAnswer, "")
+	daemon.setMutationResult(map[string]any{
+		"id": "t1", "issue_key": testIssue, "repo": testRepo,
+		"issue_number": 7, "state": "queued", "revision": 3,
+	})
+	used, capacity := 1, 2
+	draining := false
+	// status 0 = healthy probe (any non-zero injects a failure).
+	daemon.setNodeInfo(&daemonclient.NodeInfo{
+		NodeID: testNode, Healthy: true,
+		Slots:    &daemonclient.NodeSlots{Used: &used, Capacity: &capacity},
+		Draining: &draining,
+	}, 0)
+	queuedCopy := testTask("queued")
+	queuedCopy.Revision = 3
+	daemon.setSnapshot([]daemonclient.Task{queuedCopy}, "")
+
+	deliver(t, svc, testOther, "蓝色")
+	text := outboxText(t, st, testActKey)
+	if !strings.Contains(text, "已收到你的答复，任务已重新排队，继续处理。") {
+		t.Fatalf("base ack missing: %q", text)
+	}
+	if !strings.Contains(text, "节点当前排队任务共 1 个") || !strings.Contains(text, "节点并发槽位 1/2 已占用") {
+		t.Fatalf("queue snapshot missing from ack: %q", text)
+	}
+}
+
+// TestMissingQueueSnapshotKeepsBaseAck: a failed snapshot probe and an
+// unavailable node-info probe degrade silently — the base acknowledgement
+// survives unchanged.
+func TestMissingQueueSnapshotKeepsBaseAck(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, "needs_input", testAttention("needs_input", 7, 3))
+	svc.Responder = stubIntent(responder.IntentAnswer, "")
+	daemon.setMutationResult(map[string]any{
+		"id": "t1", "issue_key": testIssue, "repo": testRepo,
+		"issue_number": 7, "state": "queued", "revision": 3,
+	})
+	daemon.setSnapshotFailure(http.StatusServiceUnavailable)
+	// GET /api/v1/node/info stays 404 (probe degrades).
+
+	deliver(t, svc, testOther, "蓝色")
+	if got := outboxText(t, st, testActKey); got != "已收到你的答复，任务已重新排队，继续处理。" {
+		t.Fatalf("ack must survive a missing queue snapshot unchanged, got %q", got)
+	}
+}
+
+// TestKnownSlashBypassesModel: recognized slash attempts dispatch
+// deterministically; an error-injected model proves they never triage.
+func TestKnownSlashBypassesModel(t *testing.T) {
+	cases := []struct {
+		name      string
+		state     string
+		attention *daemonclient.Attention
+		sender    string
+		text      string
+		path      string
+		ack       string
+	}{
+		{
+			name: "/steer", state: "running", sender: testOther,
+			text: "/steer 把标题改短", path: "/steer", ack: "已收到，修改意见已转达给 Lead。",
+		},
+		{
+			name: "/reply", state: "needs_input", attention: testAttention("needs_input", 7, 3),
+			sender: testOther, text: "/reply 蓝色", path: "/reply", ack: "已收到，任务已按你的回复继续推进。",
+		},
+		{
+			name: "/resume", state: "reconcile", attention: testAttention("reconcile_required", 11, 8),
+			sender: testApprover, text: "/resume", path: "/actions/resume", ack: "已接受恢复指令，任务会继续执行。",
+		},
+		{
+			name: "/cancel", state: "queued", sender: testRequester,
+			text: "/cancel", path: "/actions/cancel", ack: "已接受取消指令，任务已取消。",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, tc.state, tc.attention)
+			model := stubErr(errors.New("model must never be called for known slash commands"))
+			svc.Responder = model
+
+			deliver(t, svc, tc.sender, tc.text)
+			if model.callCount() != 0 {
+				t.Fatalf("known slash command reached the model (%d calls)", model.callCount())
+			}
+			calls := daemon.recorded()
+			if len(calls) != 1 || !strings.Contains(calls[0].Path, tc.path) {
+				t.Fatalf("expected one POST %s, got %+v", tc.path, calls)
+			}
+			if got := outboxText(t, st, testActKey); got != tc.ack {
+				t.Fatalf("ack = %q, want %q", got, tc.ack)
+			}
+		})
+	}
+}
+
+// TestPunctuatedQuestionCommandsNeverMutate: a trailing question mark makes
+// "/cancel?" and "/resume?" non-authoritative — they may never dispatch the
+// privileged action.
+func TestPunctuatedQuestionCommandsNeverMutate(t *testing.T) {
+	cases := []struct {
+		name      string
+		state     string
+		attention *daemonclient.Attention
+		sender    string
+		text      string
+	}{
+		{"running /cancel?", "running", nil, testApprover, "/cancel?"},
+		{"needs_input /cancel?", "needs_input", testAttention("needs_input", 7, 3), testRequester, "/cancel?"},
+		{"reconcile /resume?", "reconcile", testAttention("reconcile_required", 11, 8), testApprover, "/resume?"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, tc.state, tc.attention)
+
+			deliver(t, svc, tc.sender, tc.text)
+			if got := daemon.countMutations("/t1/"); got != 0 {
+				t.Fatalf("punctuated question mutated the task: %+v", daemon.recorded())
+			}
+			if countKeys(t, st, "hint:") == 0 {
+				t.Fatalf("expected a safe hint for the punctuated question")
+			}
+		})
+	}
+}
+
+// TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate: model-classified
+// approve/cancel never fire on question-shaped messages or on mention /
+// attachment disqualifiers, and a disqualified reconcile slash command falls
+// back to read-only triage.
+func TestNaturalQuestionAndDisqualifiedPrivilegedNeverMutate(t *testing.T) {
+	cases := []struct {
+		name      string
+		state     string
+		attention *daemonclient.Attention
+		sender    string
+		text      string
+		shape     []func(*Message)
+		model     *stubResponder
+	}{
+		{
+			name: "natural approve in question form", state: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "可以合并吗？", model: stubIntent(responder.IntentApproveMerge, ""),
+		},
+		{
+			name: "natural approve with mention disqualifier", state: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "批准", shape: []func(*Message){mentionOthers},
+			model: stubIntent(responder.IntentApproveMerge, ""),
+		},
+		{
+			name: "natural approve with attachment disqualifier", state: "ready_to_merge",
+			attention: testAttention("ready_to_merge", 9, 5), sender: testApprover,
+			text: "批准", shape: []func(*Message){attach},
+			model: stubIntent(responder.IntentApproveMerge, ""),
+		},
+		{
+			name: "natural cancel in question form", state: "queued",
+			sender: testRequester, text: "先取消掉吧？",
+			model: stubIntent(responder.IntentCancel, ""),
+		},
+		{
+			name: "natural cancel with attachment disqualifier", state: "queued",
+			sender: testRequester, text: "取消这个任务", shape: []func(*Message){attach},
+			model: stubIntent(responder.IntentCancel, ""),
+		},
+		{
+			name: "disqualified reconcile slash falls back to triage", state: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume", shape: []func(*Message){mentionOthers},
+			model: stubIntent(responder.IntentChat, "请单独发送指令。"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, tc.state, tc.attention)
+			svc.Responder = tc.model
+
+			deliver(t, svc, tc.sender, tc.text, tc.shape...)
+			if got := daemon.countMutations("/t1/"); got != 0 {
+				t.Fatalf("disqualified/question message mutated the task: %+v", daemon.recorded())
+			}
+			if countKeys(t, st, "hint:") == 0 {
+				t.Fatalf("expected a consumed-with-guidance hint")
+			}
+		})
+	}
+}
+
+// TestUnauthorizedNaturalApproveAndResume: model-classified privileged
+// intents are re-checked in Go against the approver list before any write.
+func TestUnauthorizedNaturalApproveAndResume(t *testing.T) {
+	t.Run("natural approve by non-approver", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, "ready_to_merge", testAttention("ready_to_merge", 9, 5))
+		svc.Responder = stubIntent(responder.IntentApproveMerge, "")
+
+		deliver(t, svc, testOther, "我觉得可以合并了")
+		if got := daemon.countMutations("/t1/"); got != 0 {
+			t.Fatalf("unauthorized natural approval mutated the task: %+v", daemon.recorded())
+		}
+		if got := countKeys(t, st, "hint:"); got == 0 {
+			t.Fatalf("expected the approver-required hint")
+		}
+	})
+	t.Run("natural resume by non-approver", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+		svc.Responder = stubIntent(responder.IntentResume, "")
+
+		deliver(t, svc, testOther, "让它继续跑吧")
+		if got := daemon.countMutations("/t1/"); got != 0 {
+			t.Fatalf("unauthorized natural resume mutated the task: %+v", daemon.recorded())
+		}
+		if got := countKeys(t, st, "hint:"); got == 0 {
+			t.Fatalf("expected the approver-required hint")
+		}
+	})
+}
+
+// TestNaturalApprovalCarriesAttentionCAS: the accepted natural approval posts
+// the open attention's id and revision (CAS) and acknowledges under the
+// outcome key.
+func TestNaturalApprovalCarriesAttentionCAS(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, "ready_to_merge", testAttention("ready_to_merge", 9, 5))
+	svc.Responder = stubIntent(responder.IntentApproveMerge, "")
+
+	deliver(t, svc, testApprover, "可以合并，谢谢")
+	calls := daemon.recorded()
+	if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/approve_merge") {
+		t.Fatalf("approval not dispatched: %+v", calls)
+	}
+	for _, sub := range []string{`"attention_id":9`, `"revision":5`} {
+		if !strings.Contains(calls[0].Body, sub) {
+			t.Fatalf("approval body %s missing %s", calls[0].Body, sub)
+		}
+	}
+	if got := outboxText(t, st, testActKey); got != "已接受合并确认，任务进入合并流程。" {
+		t.Fatalf("approval ack = %q", got)
+	}
+}
+
+// TestReconcileCancelGatekeeping: reconcile cancel keeps its daemon
+// allowance (open attention + empty pending effect, approvers only); a
+// pending merge effect forces /resolve-unmerged instead, and the natural
+// cancel carries the attention CAS.
+func TestReconcileCancelGatekeeping(t *testing.T) {
+	t.Run("slash cancel allowed with open attention and no pending effect", func(t *testing.T) {
+		svc, _, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+		daemon.setTask(testTask("reconcile"), testAttention("reconcile_required", 11, 8))
+
+		deliver(t, svc, testApprover, "/cancel")
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/cancel") {
+			t.Fatalf("reconcile cancel not dispatched: %+v", calls)
+		}
+	})
+	t.Run("slash cancel refused while a merge effect is pending", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+		task := testTask("reconcile")
+		task.PendingEffect = "merge:pr-12"
+		daemon.setTask(task, testAttention("reconcile_required", 11, 8))
+
+		deliver(t, svc, testApprover, "/cancel")
+		if got := daemon.countMutations("/t1/"); got != 0 {
+			t.Fatalf("cancel must be refused while a merge effect is pending: %+v", daemon.recorded())
+		}
+		if countKeys(t, st, "hint:") == 0 {
+			t.Fatalf("expected guidance pointing at /resolve-unmerged")
+		}
+	})
+	t.Run("natural cancel carries attention CAS", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, "reconcile", testAttention("reconcile_required", 11, 8))
+		svc.Responder = stubIntent(responder.IntentCancel, "")
+
+		deliver(t, svc, testApprover, "取消这个任务")
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/cancel") {
+			t.Fatalf("natural cancel not dispatched: %+v", calls)
+		}
+		for _, sub := range []string{`"attention_id":11`, `"revision":8`} {
+			if !strings.Contains(calls[0].Body, sub) {
+				t.Fatalf("cancel body %s missing %s", calls[0].Body, sub)
+			}
+		}
+		if got := outboxText(t, st, testActKey); got != "已接受取消指令，任务已取消。" {
+			t.Fatalf("cancel ack = %q", got)
+		}
+	})
+}
+
+// TestQueuedCancelRequiresNoPendingEffect: queued cancel dispatches bare
+// (no attention id / revision) even though a stale pending_effect could be
+// present on the wire — the queued phase never binds to an attention.
+func TestQueuedCancelRequiresNoPendingEffect(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, "queued", nil)
+	task := testTask("queued")
+	task.PendingEffect = "merge:pr-12" // ignored by the queued cancel path
+	daemon.setTask(task, nil)
+
+	deliver(t, svc, testRequester, "/cancel")
+	calls := daemon.recorded()
+	if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/cancel") {
+		t.Fatalf("queued cancel not dispatched: %+v", calls)
+	}
+	if strings.TrimSpace(calls[0].Body) != "{}" {
+		t.Fatalf("queued cancel must be bare, got %s", calls[0].Body)
+	}
+	if got := outboxText(t, st, testActKey); got != "已接受取消指令，任务已取消。" {
+		t.Fatalf("cancel ack = %q", got)
+	}
+}
+
+// TestTriageFailureConsumedWithRedactedSafeGuidance: a failing classifier
+// consumes the message with a single-line, credential-redacted cause and
+// only the commands lawful in the current phase — never a fallback write.
+func TestTriageFailureConsumedWithRedactedSafeGuidance(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, "running", nil)
+	svc.Responder = stubErr(errors.New("engine crashed\nGITHUB_TOKEN=ghp_SECRETVALUE123"))
+
+	deliver(t, svc, testOther, "顺便把文档也更新一下")
+	if got := daemon.countMutations("/t1/"); got != 0 {
+		t.Fatalf("triage failure must never write: %+v", daemon.recorded())
+	}
+	text := outboxText(t, st, "hint:"+testIssue+":triage-failed:"+testMsgID)
+	if !strings.Contains(text, "暂时无法处理这条消息") {
+		t.Fatalf("expected conservative guidance, got %q", text)
+	}
+	if !strings.Contains(text, "/steer") {
+		t.Fatalf("guidance must list the lawful running-phase command: %q", text)
+	}
+	if strings.Contains(text, "ghp_SECRETVALUE123") {
+		t.Fatalf("credential leaked into guidance: %q", text)
+	}
+	if strings.ContainsAny(text, "\n\r") {
+		t.Fatalf("guidance must be single-line: %q", text)
+	}
+}
+
+// staleAt returns a message timestamp older than every test attention.
+func staleAt(m *Message) { m.CreatedAt = staleMsgAt }
+
+// TestNaturalApprovalFreshnessGuard: a model-classified approval from an
+// older-than-attention timestamp is consumed with a prompt, never approved —
+// the same trusted-source freshness gate as the deterministic path.
+func TestNaturalApprovalFreshnessGuard(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, "ready_to_merge", testAttention("ready_to_merge", 9, 5))
+	svc.Responder = stubIntent(responder.IntentApproveMerge, "")
+
+	deliver(t, svc, testApprover, "批准吧", staleAt)
+	if got := daemon.countMutations("/t1/"); got != 0 {
+		t.Fatalf("stale natural approval mutated the task: %+v", daemon.recorded())
+	}
+	if countKeys(t, st, "hint:") == 0 {
+		t.Fatalf("expected the re-send-confirmation prompt")
+	}
+}

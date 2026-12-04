@@ -82,7 +82,12 @@ type mockDaemon struct {
 	sse chan string
 
 	mux    *http.ServeMux
-	server *httptest.Server
+	server *httptest.Server // lazily created on first client() call
+
+	// snapStatus injects a failure into the GET /api/v1/tasks snapshot
+	// probe only (boundQueueSummary degradation); mutation routes, the
+	// per-task detail GET and POSTs are unaffected.
+	snapStatus int
 }
 
 func newMockDaemon() *mockDaemon {
@@ -99,26 +104,64 @@ func newMockDaemon() *mockDaemon {
 	m.mux.HandleFunc("/api/v1/tasks/", m.handleTask)
 	m.mux.HandleFunc("/api/v1/events/stream", m.handleStream)
 	m.mux.HandleFunc("/api/v1/node/info", m.handleNodeInfo)
-	m.server = httptest.NewServer(m.mux)
 	return m
 }
 
-func (m *mockDaemon) close() { m.server.Close() }
+// close releases the TCP server if one was ever created; in-memory
+// (RoundTripper-only) tests never allocate one.
+func (m *mockDaemon) close() {
+	m.mu.Lock()
+	server := m.server
+	m.mu.Unlock()
+	if server != nil {
+		server.Close()
+	}
+}
 
+// client returns a client over a lazily created loopback server. Offline
+// inbound tests prefer roundTripperClient / postFailClient (no TCP).
 func (m *mockDaemon) client() *daemonclient.Client {
-	return daemonclient.New(testNode, m.server.URL, "test-token", nil)
+	m.mu.Lock()
+	server := m.server
+	if server == nil {
+		server = httptest.NewServer(m.mux)
+		m.server = server
+	}
+	m.mu.Unlock()
+	return daemonclient.New(testNode, server.URL, "test-token", nil)
 }
 
 // roundTripperClient serves the same mock daemon entirely in-memory (no
-// TCP), so new tests run even without loopback networking.
+// TCP, no httptest.NewServer), so tests run without loopback networking.
 func (m *mockDaemon) roundTripperClient() *daemonclient.Client {
-	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+	return daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{Transport: m.transport(nil)})
+}
+
+// postFailClient is an in-memory client whose transport fails every
+// mutation POST at the transport layer with err (simulated timeout /
+// connection reset with an unknown write outcome); reads keep hitting the
+// mock mux. Like roundTripperClient it never creates a server.
+func (m *mockDaemon) postFailClient(err error) *daemonclient.Client {
+	return daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{Transport: m.transport(err)})
+}
+
+// transport wraps the mock mux: when postErr is non-nil, POSTs fail with it
+// before reaching the mux (so they are never recorded as mutations).
+func (m *mockDaemon) transport(postErr error) roundTripperFunc {
+	return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if postErr != nil && r.Method == http.MethodPost {
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
+			return nil, postErr
+		}
 		rec := httptest.NewRecorder()
 		m.mux.ServeHTTP(rec, r)
-		_ = r.Body.Close()
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
 		return rec.Result(), nil
 	})
-	return daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{Transport: rt})
 }
 
 // roundTripperFunc adapts a function to an http.RoundTripper.
@@ -139,6 +182,22 @@ func (m *mockDaemon) setMutationResult(result map[string]any) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.mutationResult = result
+}
+
+// setSnapshotFailure injects a failure into the GET /api/v1/tasks snapshot
+// probe (status 0 = healthy) without affecting task detail or mutations.
+func (m *mockDaemon) setSnapshotFailure(status int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapStatus = status
+}
+
+// clearTask unregisters a task so its detail GET reports 404.
+func (m *mockDaemon) clearTask(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.tasks, id)
+	delete(m.attention, id)
 }
 
 // setFailureBody injects a raw response body with a status for mutations
@@ -232,6 +291,12 @@ func (m *mockDaemon) sendEvent(id, eventType string, payload any) error {
 
 func (m *mockDaemon) handleTasks(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
+	if m.snapStatus != 0 {
+		status := m.snapStatus
+		m.mu.Unlock()
+		writeJSON(w, status, errBody("unavailable", "injected snapshot failure"))
+		return
+	}
 	tasks := append([]daemonclient.Task(nil), m.snapshot...)
 	cursor := m.cur
 	m.mu.Unlock()
@@ -358,6 +423,16 @@ func externalRoute() config.Route {
 	}
 }
 
+// stubIntent returns a stubResponder that classifies every message as the
+// given intent with a fixed public reply.
+func stubIntent(intent, reply string) *stubResponder {
+	return &stubResponder{result: responder.Result{Intent: intent, Reply: reply}}
+}
+
+// stubErr returns a stubResponder that always fails; any model call under it
+// is a bug in bypass/guard paths.
+func stubErr(err error) *stubResponder { return &stubResponder{err: err} }
+
 // newTestService builds a Service over a temp SQLite store.
 // stubResponder is the injectable offline classifier for bridge tests: it
 // records every request and returns a scripted result or error.
@@ -478,6 +553,17 @@ func testRoute(mode string) config.Route {
 		AllowIntake:    true,
 		MergeApprovers: []string{testApprover},
 	}
+}
+
+// outboxText fetches the pending payload stored under key and returns its
+// rendered text.
+func outboxText(t *testing.T, st *store.Store, key string) string {
+	t.Helper()
+	item, err := st.OutboxItem(context.Background(), key)
+	if err != nil {
+		t.Fatalf("outbox %s: %v", key, err)
+	}
+	return decodePayload(t, item).Text
 }
 
 func decodePayload(t *testing.T, item store.Outbox) store.OutboundPayload {
