@@ -283,10 +283,21 @@ var permanentFetchStderrPattern = regexp.MustCompile(`(?i)` +
 	`|\binvalid refspec\b` +
 	`|\bssl certificate problem\b|\bcertificate verification failed\b`)
 
-// isTransientFetchStderr folds the git stderr into one line before matching,
-// so multi-line diagnostics still hit the keyword patterns.
+// Git echoes operands alongside its reasons, for example
+// "unable to access '<url>': <cause>". Keep the surrounding text and the
+// quoted operand slot in "repository '<url>' not found".
+var fetchStderrOperandPattern = regexp.MustCompile(`(?i)` +
+	`(\b(?:unable to access|repository|unsupported proxy syntax in)[ \t]+)'[^'\r\n]*'` +
+	`|'[a-z][a-z0-9+.-]*://[^'\r\n]*'` +
+	`|"[a-z][a-z0-9+.-]*://[^"\r\n]*"` +
+	`|\b[a-z][a-z0-9+.-]*://[^\s'"<>]+`)
+
+// Mask operands and credentials for both retry checks while preserving the
+// original stderr for the bounded, redacted execution error.
 func isTransientFetchStderr(stderr string) bool {
-	message := strings.Join(strings.Fields(stderr), " ")
+	message := fetchStderrOperandPattern.ReplaceAllString(stderr, "${1}'<operand>'")
+	message = agentErrorSecret.ReplaceAllString(message, " ")
+	message = strings.Join(strings.Fields(message), " ")
 	return !permanentFetchStderrPattern.MatchString(message) && transientFetchStderrPattern.MatchString(message)
 }
 

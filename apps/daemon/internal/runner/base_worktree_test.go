@@ -14,6 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
 // originTip returns the current tip SHA of origin's base branch.
@@ -535,6 +537,7 @@ func TestFetchBaseRetriesTransientFailuresAndRecovers(t *testing.T) {
 		{"connection reset", "fatal: unable to access 'https://github.com/octo/demo.git/': Connection was reset"},
 		{"connect timeout", "fatal: unable to access 'https://github.com/octo/demo.git/': Failed to connect to github.com port 443 after 30010 ms: Timed out\nerror: RPC failed; curl 28 Operation timed out after 30000 milliseconds with 0 bytes received"},
 		{"early eof", "fatal: early EOF"},
+		{"early eof with permanent marker in URL", "fatal: unable to access 'https://github.com/octo/repository not found.git/': early EOF"},
 		{"http 502", "fatal: unable to access 'https://github.com/octo/demo.git/info/refs?service=git-upload-pack': The requested URL returned error: 502"},
 		{"http 503", "fatal: unable to access 'https://github.com/octo/demo.git/info/refs?service=git-upload-pack': The requested URL returned error: 503"},
 		{"dns temporary failure", "fatal: unable to access 'https://github.com/octo/demo.git/': Temporary failure in name resolution"},
@@ -557,6 +560,55 @@ func TestFetchBaseRetriesTransientFailuresAndRecovers(t *testing.T) {
 			}
 			if n := shimAttempts(t, state, "fetch"); n != 2 {
 				t.Fatalf("fetch attempts = %d, want exactly 2 (1 transient failure + 1 recovery)", n)
+			}
+		})
+	}
+}
+
+func TestFetchBaseMalformedProxyDoesNotRetry(t *testing.T) {
+	origin := newOriginRepo(t)
+	ctx := context.Background()
+	const proxy = "http://proxy-user:proxy-secret@127.0.0.1:65536"
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("CV_SHIM_FETCH_FAILS", "")
+
+	for _, name := range []string{"demo", "eof"} {
+		t.Run(name, func(t *testing.T) {
+			repo := testRepo("unused")
+			repo.Repo = "octo/" + name
+			w := newWorktrees(t, origin)
+			useRetryDelays(w, time.Millisecond, time.Millisecond)
+			ws, err := w.Prepare(ctx, repo, 21)
+			if err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+
+			// Git rejects the proxy port before connecting. Use a reserved
+			// host and override the proxy for this fixture's origin.
+			url := "https://fixture.invalid/" + repo.Repo + ".git"
+			cache := w.cacheDir(w.Root, "octo", name)
+			gitT(t, cache, "remote", "set-url", "origin", url)
+			gitT(t, cache, "config", "remote.origin.proxy", proxy)
+			w.resolveURL = func(_ config.Repo) string { return url }
+			state := installCountedGitShim(t)
+
+			_, err = w.FetchBase(ctx, repo, ws)
+			if err == nil {
+				t.Fatal("FetchBase succeeded with a malformed proxy")
+			}
+			msg := err.Error()
+			if !strings.HasPrefix(msg, "runner: fetch base branch:") ||
+				!strings.Contains(msg, "Unsupported proxy syntax") ||
+				!strings.Contains(msg, "https://fixture.invalid") ||
+				!strings.Contains(msg, "127.0.0.1:65536") {
+				t.Fatalf("FetchBase dropped the phase, host, or proxy cause: %q", msg)
+			}
+			if strings.Contains(msg, "proxy-user") || strings.Contains(msg, "proxy-secret") {
+				t.Fatal("FetchBase exposed proxy credentials")
+			}
+			if n := shimAttempts(t, state, "fetch"); n != 1 {
+				t.Fatalf("fetch attempts = %d, want 1", n)
 			}
 		})
 	}
@@ -631,8 +683,10 @@ func TestFetchBasePermanentFailuresDoNotRetry(t *testing.T) {
 		{"http 403", "fatal: unable to access 'https://github.com/octo/demo.git/info/refs?service=git-upload-pack': The requested URL returned error: 403", "returned error: 403"},
 		{"http 404", "fatal: unable to access 'https://github.com/octo/demo.git/info/refs?service=git-upload-pack': The requested URL returned error: 404", "returned error: 404"},
 		{"authentication failed", "fatal: Authentication failed for 'https://github.com/octo/demo.git/'", "Authentication failed"},
+		{"eof in proxy operand", "fatal: unable to access 'https://github.com/octo/demo.git/': Unsupported proxy syntax in 'eof:65536': Port number was not a decimal number between 0 and 65535", "Unsupported proxy syntax"},
 		{"permission denied", "remote: Permission to octo/demo.git denied to deploy-key.\nfatal: unable to access 'https://github.com/octo/demo.git/': The requested URL returned error: 403", "Permission to octo/demo.git denied"},
 		{"permanent wins over transient marker", "warning: Connection was reset\nfatal: unable to access 'https://github.com/octo/demo.git/': Authentication failed for 'https://github.com/octo/demo.git/'", "Authentication failed"},
+		{"quoted missing repository wins over early eof", "fatal: early EOF\nfatal: repository 'https://github.com/octo/demo.git/' not found", "not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorktrees(t, origin)
