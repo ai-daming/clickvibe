@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -178,6 +179,7 @@ func serve(cfg config.Config, db *store.Store) error {
 	engine := &runner.Engine{
 		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
+		Audit:           &audit.Publisher{Store: db, GitHub: client},
 		TaskEnvironment: manager.TaskEnvironment,
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
 			return runner.NewSessionDriverWithCLI(*agent), nil

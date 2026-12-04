@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -55,6 +56,11 @@ type Engine struct {
 	CIPollInterval time.Duration
 	CIWaitLimit    time.Duration
 
+	// Audit is the non-blocking GitHub milestone side channel (nil-safe: the
+	// zero value and nil are no-ops). It is invoked only after the
+	// corresponding main-state persistence has committed.
+	Audit *audit.Publisher
+
 	// LogRoot is the base directory for run telemetry (runlog) and sessions.
 	LogRoot         string
 	NewDriver       func(config.Role) (SessionDriver, error)
@@ -65,11 +71,13 @@ func (e *Engine) Run(ctx context.Context, task store.Task) error {
 	for ctx.Err() == nil && store.IsActive(task.State) {
 		repo, err := e.ResolveRepo(ctx, task.Repo)
 		if err != nil {
-			return e.fail(ctx, task, err)
+			// The repo config is unresolved: fail without a repo identity so
+			// the audit side channel cannot POST with guessed credentials.
+			return e.fail(ctx, task, config.Repo{}, err)
 		}
 		err = e.runPhase(ctx, &task, repo)
 		if err != nil {
-			return e.fail(ctx, task, err)
+			return e.fail(ctx, task, repo, err)
 		}
 	}
 	return ctx.Err()
@@ -118,7 +126,7 @@ func stageLabel(state string) string {
 	return state
 }
 
-func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
+func (e *Engine) fail(ctx context.Context, task store.Task, repo config.Repo, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -130,14 +138,22 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
-	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
+	phase := task.State
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(phase), cause)
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
-		t.ResumeState = task.State
+		t.ResumeState = phase
 		t.ReconcileAction = ""
 	})
 	if err != nil {
 		return errors.Join(cause, err)
+	}
+	// The reconcile_required commit succeeded: record the pause on the public
+	// trail with the persisted revision and the phase the task failed in. An
+	// unresolved repo (Run's initial ResolveRepo) stays silent — the POST
+	// needs the same resolved credentials, never guessed values.
+	if repo.Repo != "" {
+		e.Audit.Reconcile(ctx, repo, task, task.Revision, phase, cause)
 	}
 	return nil
 }

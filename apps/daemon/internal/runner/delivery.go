@@ -141,7 +141,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			return fmt.Errorf("PR moved after the recorded merge operation")
 		}
 		if pr.State == "merged" {
-			return e.confirmMerge(ctx, task, pr)
+			return e.confirmMerge(ctx, task, repo, pr)
 		}
 		if pr.State != "open" || task.ReconcileAction != "resolve_unmerged" {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
@@ -281,7 +281,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			}
 		}
 		if err == nil {
-			return e.confirmMerge(ctx, task, pr)
+			return e.confirmMerge(ctx, task, repo, pr)
 		}
 		var staleBase *merge.BaseBranchStaleError
 		if errors.As(err, &staleBase) {
@@ -315,7 +315,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 }
 
-func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
 	if pr.State != "merged" || pr.Number != task.PRNumber || pr.HeadSHA != task.ReviewedSHA ||
 		pr.HeadBranch != task.Branch {
 		return fmt.Errorf("GitHub did not confirm the reviewed PR was merged")
@@ -356,6 +356,10 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 	})
 	if err == nil {
 		*task = merged
+		// The merge transaction committed: publish the merged milestone with
+		// the exact verified snapshot and the repo config already resolved by
+		// the merge/recovery caller, outside any SQLite transaction.
+		e.Audit.Merged(ctx, repo, *task, pr)
 	}
 	return err
 }
