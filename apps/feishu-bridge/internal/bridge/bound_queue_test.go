@@ -207,7 +207,8 @@ func TestBoundQueueSummaryReportsNewerSnapshotState(t *testing.T) {
 	}
 }
 
-// waiting_deps is reported distinctly and no dependency identities are guessed.
+// waiting_deps is reported distinctly and no dependency identities are
+// guessed; internal phrasing ("这里不猜测清单"-style) never reaches users.
 func TestBoundQueueSummaryWaitingDepsDistinct(t *testing.T) {
 	base := time.Date(2025, 6, 1, 8, 0, 0, 0, time.UTC)
 	target := queueTask("t-target", testRepo, 245, stateWaitingDeps, base)
@@ -224,8 +225,11 @@ func TestBoundQueueSummaryWaitingDepsDistinct(t *testing.T) {
 	defer m.close()
 
 	summary := boundQueueSummary(context.Background(), m.client(), target)
-	if !strings.Contains(summary, "等待前置依赖") {
+	if !strings.Contains(summary, "等待前置依赖") || !strings.Contains(summary, "暂不占用执行槽位") {
 		t.Errorf("summary = %q, want distinct waiting_deps clause", summary)
+	}
+	if strings.Contains(summary, "猜测") || strings.Contains(summary, "调度器") {
+		t.Errorf("summary leaks internal phrasing: %s", summary)
 	}
 	if strings.Contains(summary, "t-other-1") || strings.Contains(summary, "t-other-2") || strings.Contains(summary, "依赖：") {
 		t.Errorf("summary guesses dependency identities: %s", summary)
@@ -389,6 +393,82 @@ func TestComposeQueueSummaryWithoutTargetInSnapshot(t *testing.T) {
 	}
 	if strings.Contains(summary, "排在它前面") {
 		t.Errorf("summary grounds a position without the target in the snapshot: %s", summary)
+	}
+}
+
+// A snapshot older than the caller's action result must never downgrade the
+// caller's newer state or claim a stale queue position — even when the
+// snapshot itself still shows the task queued (the task may have advanced
+// before the slot query). Node inventory clauses stay, and a snapshot at the
+// caller's revision remains trusted for the FIFO estimate.
+func TestComposeQueueSummaryPrefersCallerOverStaleSnapshot(t *testing.T) {
+	base := time.Date(2025, 6, 1, 8, 0, 0, 0, time.UTC)
+	stale := queueTask("t-target", testRepo, 245, stateQueued, base.Add(9*time.Minute))
+	stale.Revision = 11
+	snap := &daemonclient.Snapshot{Tasks: []daemonclient.Task{
+		stale,
+		queueTask("q-1", testRepo, 243, stateQueued, base.Add(time.Minute)),
+	}}
+	info := &daemonclient.NodeInfo{Slots: &daemonclient.NodeSlots{Used: ptrInt(1), Capacity: ptrInt(4)}}
+
+	t.Run("action result newer and running", func(t *testing.T) {
+		running := queueTask("t-target", testRepo, 245, stateRunning, base)
+		running.Revision = 12
+		summary := composeQueueSummary(info, snap, running)
+		if !strings.Contains(summary, "它当前状态是「运行中」") {
+			t.Errorf("summary = %q, want caller's newer running state", summary)
+		}
+		for _, banned := range []string{"不再是排队等待", "排队中", "排在它前面"} {
+			if strings.Contains(summary, banned) {
+				t.Errorf("summary contradicts the newer action result with %q: %s", banned, summary)
+			}
+		}
+		if !strings.Contains(summary, "排队任务共 2 个") {
+			t.Errorf("summary = %q, want node inventory clauses preserved", summary)
+		}
+	})
+
+	t.Run("action result newer but still queued", func(t *testing.T) {
+		queued := queueTask("t-target", testRepo, 245, stateQueued, base.Add(9*time.Minute))
+		queued.Revision = 12
+		summary := composeQueueSummary(info, snap, queued)
+		if strings.Contains(summary, "排在它前面") {
+			t.Errorf("summary claims a position from a stale snapshot: %s", summary)
+		}
+		if !strings.Contains(summary, "排队任务共 2 个") {
+			t.Errorf("summary = %q, want node inventory clauses preserved", summary)
+		}
+	})
+
+	t.Run("same revision snapshot is trusted", func(t *testing.T) {
+		queued := queueTask("t-target", testRepo, 245, stateQueued, base.Add(9*time.Minute))
+		queued.Revision = 11
+		summary := composeQueueSummary(info, snap, queued)
+		if !strings.Contains(summary, "本仓库内约 1 个排队任务排在它前面") {
+			t.Errorf("summary = %q, want FIFO position from fresh-enough snapshot", summary)
+		}
+	})
+}
+
+// The position estimate is computed against the snapshot's own copy of the
+// target: a caller view without ordering data (zero created_at) must not turn
+// the estimate into "nothing is ahead".
+func TestComposeQueueSummaryPositionUsesSnapshotCopy(t *testing.T) {
+	base := time.Date(2025, 6, 1, 8, 0, 0, 0, time.UTC)
+	snapTarget := queueTask("t-target", testRepo, 245, stateQueued, base.Add(9*time.Minute))
+	snapTarget.Revision = 12
+	snap := &daemonclient.Snapshot{Tasks: []daemonclient.Task{
+		queueTask("q-ahead-1", testRepo, 243, stateQueued, base.Add(time.Minute)),
+		queueTask("q-ahead-2", testRepo, 244, stateQueued, base.Add(2*time.Minute)),
+		snapTarget,
+	}}
+	// Caller view: no created_at and no extra ordering data — only the
+	// snapshot copy can ground the FIFO order.
+	caller := daemonclient.Task{ID: "t-target", Repo: testRepo, IssueNumber: 245, State: stateQueued, Revision: 12}
+
+	summary := composeQueueSummary(nil, snap, caller)
+	if !strings.Contains(summary, "本仓库内约 2 个排队任务排在它前面") {
+		t.Errorf("summary = %q, want position computed from the snapshot copy", summary)
 	}
 }
 

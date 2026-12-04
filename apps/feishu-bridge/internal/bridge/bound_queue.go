@@ -44,12 +44,15 @@ const (
 //   - the Snapshot is same-node only and never grounds an exact global
 //     position (the scheduler fairs across repos and admits parked merges
 //     first, neither of which is fully observable on the wire);
-//   - a same-repo "约 N 个排在前面" estimate is reported only when the
-//     snapshot itself places the target in its repo's queued set, FIFO by
-//     (created_at, issue_number), and only in approximate terms;
-//   - if the snapshot shows the target in a newer state (e.g. already
-//     running), that newer state is reported instead of claiming it is
-//     still queued;
+//   - a same-repo "约 N 个排在前面" estimate is reported only when a snapshot
+//     at least as fresh as the caller's view itself places the target in its
+//     queued set, FIFO by (created_at, issue_number), and only in approximate
+//     terms;
+//   - a snapshot older than the caller's view (its revision is below the
+//     action result's revision) never downgrades the caller's newer state nor
+//     claims a stale queue position: a queued task may have advanced before
+//     the slot query, and contradicting the action result is worse than
+//     omitting the estimate;
 //   - needs_input tasks may hold worker slots that are not observable from
 //     the snapshot, so they are counted as "占用不可见" rather than guessed;
 //   - waiting_deps is reported distinctly and no dependency identities are
@@ -107,30 +110,47 @@ func boundQueueSummary(ctx context.Context, client *daemonclient.Client, task da
 // composeQueueSummary renders the summary text from whatever probes landed.
 // It is pure and offline-testable.
 func composeQueueSummary(info *daemonclient.NodeInfo, snap *daemonclient.Snapshot, task daemonclient.Task) string {
-	// The snapshot is fresher than the caller's task view: when it holds the
-	// target, its state is the reported one.
+	// The caller's view may be newer than the snapshot: an action result
+	// carries the task's post-mutation revision while the snapshot probe
+	// may have raced that mutation. The snapshot copy therefore grounds the
+	// reported state and the queue position only when it is at least as
+	// fresh as the caller's view (revision compare; a zero caller revision
+	// means freshness is unknown, so the snapshot copy is trusted).
 	current := task
-	var snapQueued bool // target present in the snapshot's queued set
-	if snapTask := findTask(snap, task.ID); snapTask != nil {
-		current = *snapTask
-		snapQueued = current.State == stateQueued
+	var snapTarget *daemonclient.Task // the snapshot's own copy of the target
+	if st := findTask(snap, task.ID); st != nil {
+		snapTarget = st
+		if task.Revision == 0 || st.Revision >= task.Revision {
+			current = *st
+		}
 	}
+	// snapQueued: a fresh-enough snapshot itself places the target in its
+	// queued set — the only grounding for the position estimate below.
+	snapQueued := snapTarget != nil &&
+		snapTarget.State == stateQueued &&
+		(task.Revision == 0 || snapTarget.Revision >= task.Revision)
 
 	var parts []string
 
-	// Target state clause: report the observable state distinctly, without
-	// guessing anything not on the wire.
+	// Target state clause: label only states actually observed (the
+	// snapshot's when it is fresh enough, otherwise the caller's view).
 	switch current.State {
 	case stateWaitingDeps:
-		parts = append(parts, "它正在等待前置依赖完成，暂不占用执行槽位（依赖由调度器核对，这里不猜测清单）")
+		parts = append(parts, "它正在等待前置依赖完成，暂不占用执行槽位")
 	case stateQueued:
 		// Slot / queue clauses are appended below.
 	case "":
 		// No state known on either side: say nothing about the state.
 	default:
-		if snap != nil && findTask(snap, task.ID) != nil && current.State != task.State {
-			parts = append(parts, fmt.Sprintf("节点快照显示它最新状态已是「%s」，不再是排队等待", queueStateLabel(current.State)))
-		} else if current.State == task.State {
+		if current.State != task.State {
+			// Only a fresh-enough snapshot can contradict the caller's
+			// view; phrase the observed advance without internal jargon.
+			if task.State == stateQueued {
+				parts = append(parts, fmt.Sprintf("节点快照显示它最新状态已是「%s」，不再是排队等待", queueStateLabel(current.State)))
+			} else {
+				parts = append(parts, fmt.Sprintf("节点快照显示它当前状态是「%s」", queueStateLabel(current.State)))
+			}
+		} else {
 			parts = append(parts, fmt.Sprintf("它当前状态是「%s」", queueStateLabel(current.State)))
 		}
 	}
@@ -177,11 +197,16 @@ func composeQueueSummary(info *daemonclient.NodeInfo, snap *daemonclient.Snapsho
 		} else {
 			parts = append(parts, "节点当前没有排队任务")
 		}
-		// Approximate same-repo position, only when the snapshot itself
-		// places the target in its repo's queued set. Parked merges and
-		// cross-repo fairness are not observable, so it stays approximate.
+		// Approximate same-repo position, only when a fresh-enough snapshot
+		// itself places the target in its queued set; a snapshot older than
+		// the action result must not claim a stale position, because the
+		// task may have advanced before the slot query. The estimate follows
+		// the observable same-repo FIFO order (created_at, then
+		// issue_number) — resume_state is not on the wire and the daemon's
+		// merge priority is not observable, so it stays approximate. The
+		// ordering uses the snapshot's own copy of the target.
 		if snapQueued {
-			if ahead := sameRepoAhead(snap, task); ahead > 0 {
+			if ahead := sameRepoAhead(snap, current); ahead > 0 {
 				parts = append(parts, fmt.Sprintf("本仓库内约 %d 个排队任务排在它前面", ahead))
 			}
 		}

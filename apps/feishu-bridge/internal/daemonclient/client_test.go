@@ -737,6 +737,144 @@ func TestSameOriginRedirectKeepsAuth(t *testing.T) {
 	}
 }
 
+// Reads keep the documented same-origin redirect behavior even for 307/308:
+// keyless GETs are followed and keep auth; only mutations are no-follow.
+func TestReadFollowsSameOrigin308(t *testing.T) {
+	var redirectedAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/node/info" {
+			requireBearer(t, r)
+			http.Redirect(w, r, "/api/v1/node/info2", http.StatusPermanentRedirect)
+			return
+		}
+		redirectedAuth = r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":[],"backends":{}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	if _, err := c.NodeInfo(context.Background()); err != nil {
+		t.Fatalf("NodeInfo with same-origin 308: %v", err)
+	}
+	if redirectedAuth != "Bearer "+testToken {
+		t.Errorf("redirected Authorization = %q", redirectedAuth)
+	}
+}
+
+// Mutations never follow redirects: a 307/308 (same- or cross-origin) is
+// surfaced as a typed error and exactly one request is sent — following a
+// redirect could apply the same mutation twice.
+func TestMutationRedirectNotFollowed(t *testing.T) {
+	cases := []struct {
+		name     string
+		code     int
+		location string
+	}{
+		{"307 same-origin", http.StatusTemporaryRedirect, "/api/v1/tasks/t-1/moved"},
+		{"308 same-origin", http.StatusPermanentRedirect, "/api/v1/tasks/t-1/moved"},
+		{"307 cross-origin", http.StatusTemporaryRedirect, "EVIL/steal"},
+		{"308 cross-origin", http.StatusPermanentRedirect, "EVIL/steal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var evilMu sync.Mutex
+			var evilHits int
+			var evilAuth string
+			evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				evilMu.Lock()
+				evilHits++
+				evilAuth = r.Header.Get("Authorization")
+				evilMu.Unlock()
+			}))
+			defer evil.Close()
+
+			var hits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				requireBearer(t, r)
+				http.Redirect(w, r, strings.ReplaceAll(tc.location, "EVIL", evil.URL), tc.code)
+			}))
+			defer srv.Close()
+
+			c := newNodeClient(t, srv)
+			err := c.Reply(context.Background(), "t-1", "k-redir", Command{Text: "x"})
+			errMustNotLeakToken(t, err)
+			var apiErr *Error
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %v (%T), want *Error", err, err)
+			}
+			if apiErr.Status != tc.code || apiErr.Code != "redirect_not_followed" {
+				t.Errorf("apiErr = %+v, want status %d code redirect_not_followed", apiErr, tc.code)
+			}
+			if hits != 1 {
+				t.Errorf("origin hits = %d, want exactly 1 (redirect must not be followed)", hits)
+			}
+			evilMu.Lock()
+			defer evilMu.Unlock()
+			if evilHits != 0 {
+				t.Errorf("redirect target saw %d requests (Authorization %q), want 0", evilHits, evilAuth)
+			}
+		})
+	}
+}
+
+// transportCapture records the wire facts the no-replay contract hinges on:
+// whether the request body was rewindable (GetBody) and which idempotency
+// key travelled with it.
+type transportCapture struct {
+	mu      sync.Mutex
+	method  string
+	getBody bool
+	key     string
+}
+
+func (tc *transportCapture) RoundTrip(req *http.Request) (*http.Response, error) {
+	tc.mu.Lock()
+	tc.method, tc.getBody, tc.key = req.Method, req.GetBody != nil, req.Header.Get("Idempotency-Key")
+	tc.mu.Unlock()
+	body := `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+		"issue_number":1,"state":"running","depends_on":[],"steering":[],
+		"review_rounds":0,"revision":8,
+		"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`
+	if req.URL.Path == "/api/v1/node/info" {
+		body = `{"node_id":"node-a","version":"1","healthy":true,"repos":[],"slots":{"used":0,"capacity":1},"backends":{}}`
+	}
+	return &http.Response{
+		Status:     "200 OK",
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+// Mutations keep the stable Idempotency-Key for daemon-side journaling but
+// drop the rewindable body: net/http's transport would otherwise classify the
+// request as replayable and silently re-POST it on a reused connection.
+func TestMutationKeepsKeyButBodyNotRewindable(t *testing.T) {
+	tc := &transportCapture{}
+	c := New("node-a", "http://node.test", testToken, &http.Client{Transport: tc})
+
+	task, err := c.ReplyTask(context.Background(), "t-1", "k-stable", Command{Text: "x"})
+	if err != nil {
+		t.Fatalf("ReplyTask: %v", err)
+	}
+	if task.ID != "t-1" {
+		t.Errorf("task = %+v", task)
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.method != http.MethodPost {
+		t.Errorf("method = %q, want POST", tc.method)
+	}
+	if tc.key != "k-stable" {
+		t.Errorf("Idempotency-Key = %q, want the stable key retained for daemon semantics", tc.key)
+	}
+	if tc.getBody {
+		t.Error("GetBody set on mutation request: net/http could rewind and replay it on a reused connection")
+	}
+}
+
 // --- Discover -----------------------------------------------------------------
 
 // stubNode serves /api/v1/node/info with a canned payload.
@@ -1182,6 +1320,75 @@ func TestNonJSONErrorSnippetSanitized(t *testing.T) {
 	}
 	if !strings.Contains(msg, "password="+"[REDACTED]") {
 		t.Errorf("password= pair not redacted: %q", msg)
+	}
+}
+
+// The daemon-provided error code goes through the same sanitization gate as
+// the message: bounded, single-line, credentials redacted, with truncation
+// keeping an ellipsis so cut diagnostics stay recognizable.
+func TestErrorCodeBoundedAndSanitized(t *testing.T) {
+	code := "internal\nerror " + testToken + " bearer abcdef123456ghi " + strings.Repeat("c", 200)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"error":{"code":%s,"message":"boom"}}`, mustJSON(t, code))
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.Snapshot(context.Background())
+	errMustNotLeakToken(t, err)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+		t.Fatalf("err = %v, want typed 500", err)
+	}
+	if len([]rune(apiErr.Code)) > maxErrorCode {
+		t.Errorf("code length %d exceeds bound %d", len([]rune(apiErr.Code)), maxErrorCode)
+	}
+	if strings.ContainsAny(apiErr.Code, "\n\r\t") {
+		t.Errorf("code is not single-line: %q", apiErr.Code)
+	}
+	if strings.Contains(apiErr.Code, testToken) || strings.Contains(apiErr.Code, "abcdef123456ghi") {
+		t.Errorf("credentials not redacted from code: %q", apiErr.Code)
+	}
+	if !strings.HasPrefix(apiErr.Code, "internal error") {
+		t.Errorf("diagnostic prefix dropped from code: %q", apiErr.Code)
+	}
+	if !strings.HasSuffix(apiErr.Code, "…") {
+		t.Errorf("truncated code lost its ellipsis: %q", apiErr.Code)
+	}
+	if apiErr.Message != "boom" {
+		t.Errorf("message = %q, want daemon message kept", apiErr.Message)
+	}
+}
+
+// Overlapping credential renderings ("Authorization: Bearer ...", compact
+// "Bearer:..."/"Bearer=..." forms, JSON-quoted headers, and bearer values
+// nested inside key=value pairs) must all redact the token value: the bearer
+// rule consumes the credential before the key=value rule can match it only
+// partially and leak the remainder.
+func TestBearerOverlapFormatsRedacted(t *testing.T) {
+	secret := "abc.defGHI123456"
+	snippets := []string{
+		"Authorization: Bearer " + secret,
+		"authorization: bearer " + secret,
+		"Authorization:Bearer " + secret,
+		"AUTHORIZATION: BEARER " + secret,
+		`"Authorization": "Bearer ` + secret + `"`,
+		"Authorization: Bearer\t" + secret,
+		"Bearer:" + secret,
+		"bearer=" + secret,
+		"token=Bearer " + secret,
+		"key='Bearer " + secret + "'",
+	}
+	for _, s := range snippets {
+		got := sanitizeErrorText("", s, maxErrorMessage)
+		if strings.Contains(got, secret) {
+			t.Errorf("credential leaked for %q → %q", s, got)
+		}
+		if !strings.Contains(got, redactedPlaceholder) {
+			t.Errorf("no redaction marker for %q → %q", s, got)
+		}
 	}
 }
 

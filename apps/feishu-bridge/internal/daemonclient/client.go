@@ -5,7 +5,10 @@
 //   - discovery: NodeInfo / Discover build the owner/repo -> node routing map;
 //   - snapshot:  Snapshot / Task mirror the task store for resync;
 //   - mutations: Scan / Reply / Steer / Action carry Idempotency-Key headers
-//     and are never retried by this client (callers own stable keys);
+//     and are never retried by this client (callers own stable keys). They
+//     never follow redirects and their bodies are sent non-rewindable so
+//     net/http's transport cannot silently replay them on a reused
+//     connection;
 //   - streaming: Stream subscribes to GET /api/v1/events/stream with
 //     Last-Event-ID resume support; cursor bookkeeping stays with the caller.
 //
@@ -66,6 +69,10 @@ const (
 	// *Error. Both bounds count runes of the sanitized (single-line,
 	// redacted) text.
 	maxErrorMessage = 512
+	// maxErrorCode bounds daemon-provided JSON error codes kept in *Error,
+	// counted the same way (sanitized runes). Codes are short by contract;
+	// the bound only guards against a misbehaving daemon.
+	maxErrorCode = 64
 	// maxRedirects bounds same-origin redirect chains.
 	maxRedirects = 5
 )
@@ -111,10 +118,11 @@ func (e *Error) Error() string {
 
 // Client talks to a single daemon node.
 type Client struct {
-	nodeID string
-	base   string
-	token  string
-	http   *http.Client
+	nodeID  string
+	base    string
+	token   string
+	http    *http.Client
+	mutHTTP *http.Client // mutations: never follows redirects
 
 	// initErr is set by New when the base URL is unusable; every request
 	// deterministically fails with it instead of panicking.
@@ -126,7 +134,10 @@ type Client struct {
 // appended to it. httpClient is optional; when nil a fresh client without a
 // global timeout is used (JSON requests are bounded by a short context
 // deadline instead, so SSE streams can stay hot indefinitely). The returned
-// client never follows cross-origin redirects.
+// client never follows cross-origin redirects. Mutation requests
+// additionally never follow any redirect (a 3xx is surfaced as a typed
+// error) and carry a non-rewindable body so the transport cannot replay
+// them.
 func New(nodeID, baseURL, token string, httpClient *http.Client) *Client {
 	c := &Client{nodeID: nodeID, token: token}
 	base := strings.TrimSuffix(baseURL, "/")
@@ -148,7 +159,24 @@ func New(nodeID, baseURL, token string, httpClient *http.Client) *Client {
 		c.base = base
 	}
 	c.http = redirectSafeClient(httpClient)
+	c.mutHTTP = noRedirectClient(c.http)
 	return c
+}
+
+// noRedirectClient derives a mutation client from hc (sharing its transport
+// and settings) that hands every 3xx straight back to the caller instead of
+// following it: a followed 307/308 would re-send the mutation body to the
+// redirect target, applying the same mutation twice — something this client
+// must never do.
+func noRedirectClient(hc *http.Client) *http.Client {
+	return &http.Client{
+		Transport: hc.Transport,
+		Jar:       hc.Jar,
+		Timeout:   hc.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // redirectSafeClient wraps an injected http.Client (or a default one),
@@ -223,28 +251,47 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body []byt
 	return req, nil
 }
 
-// doJSON performs exactly one JSON round trip — mutations are never retried
-// here; idempotency is the caller's job via stable keys. A short deadline is
-// applied when ctx carries none.
+// doJSON performs exactly one JSON round trip for a read: same-origin
+// redirects are followed, cross-origin refused. A short deadline is applied
+// when ctx carries none.
 func (c *Client) doJSON(ctx context.Context, method, path string, payload []byte, out any) error {
-	return c.doJSONKey(ctx, method, path, payload, out, "")
+	return c.roundTripJSON(ctx, false, method, path, payload, out, "")
 }
 
-// doJSONKey is doJSON with an optional idempotency key attached to the
-// request. Mutations (Scan / Reply / Steer / Action) pass their caller's
-// stable key; reads pass the empty string.
-func (c *Client) doJSONKey(ctx context.Context, method, path string, payload []byte, out any, key string) error {
+// doMutationJSON performs exactly one mutation round trip. Mutations are
+// never retried here (idempotency is the caller's job via stable keys),
+// never follow redirects (a 3xx comes back as a typed error instead) and are
+// sent with a non-rewindable body so net/http's transport cannot replay them
+// on a reused connection.
+func (c *Client) doMutationJSON(ctx context.Context, method, path string, payload []byte, out any, key string) error {
+	return c.roundTripJSON(ctx, true, method, path, payload, out, key)
+}
+
+// roundTripJSON performs one HTTP round trip via the read or mutation path
+// and decodes the JSON response.
+func (c *Client) roundTripJSON(ctx context.Context, mutation bool, method, path string, payload []byte, out any, key string) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultJSONTimeout)
 		defer cancel()
 	}
-	resp, err := c.send(ctx, method, path, payload, key)
+	resp, err := c.send(mutation, ctx, method, path, payload, key)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
+	if mutation && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		// No-follow semantics handed the 3xx straight back: classify it so
+		// callers see a deterministic redirect refusal with actionable
+		// context, not a bare 30x (the daemon must not advertise new
+		// mutation targets after the fact).
+		return &Error{
+			Status:  resp.StatusCode,
+			Code:    "redirect_not_followed",
+			Message: strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode),
+		}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponse+1))
 	if err != nil {
 		return fmt.Errorf("daemonclient: %s %s: read response: %w", method, path, err)
@@ -264,8 +311,10 @@ func (c *Client) doJSONKey(ctx context.Context, method, path string, payload []b
 	return nil
 }
 
-// send performs a single HTTP round trip with bounded transport errors.
-func (c *Client) send(ctx context.Context, method, path string, payload []byte, key string) (*http.Response, error) {
+// send performs a single HTTP round trip with bounded transport errors,
+// via the mutation client (no redirects, non-rewindable body) when mutation
+// is set, and via the regular read client otherwise.
+func (c *Client) send(mutation bool, ctx context.Context, method, path string, payload []byte, key string) (*http.Response, error) {
 	req, err := c.newRequest(ctx, method, path, payload)
 	if err != nil {
 		return nil, err
@@ -273,7 +322,22 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	if key != "" {
 		req.Header.Set("Idempotency-Key", key)
 	}
-	resp, err := c.http.Do(req)
+	if mutation {
+		// The stable key stays on the wire for the daemon's idempotency
+		// journal, but the body must not be rewindable: net/http treats a
+		// request carrying Idempotency-Key with a GetBody-rewindable body
+		// as replayable and silently re-POSTs it when a reused connection
+		// fails before any bytes are written. Clearing GetBody (plus the
+		// JSON body this client always sends, which makes the request
+		// non-idempotent to the transport) keeps the replay decision
+		// client-owned: this client never retries a mutation.
+		req.GetBody = nil
+	}
+	hc := c.http
+	if mutation {
+		hc = c.mutHTTP
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -286,9 +350,10 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 // decodeErrorResponse converts a non-2xx response into *Error following the
 // contract's Error schema {"error":{"code","message"}}; non-JSON bodies fall
 // back to a bounded snippet so nothing unbounded is retained. Whatever text
-// is surfaced (daemon message or raw snippet) is sanitized: the configured
-// daemon token and common credential formats are redacted, the result is
-// flattened onto a single line and bounded in length.
+// is surfaced (daemon code, daemon message or raw snippet) is sanitized: the
+// configured daemon token and common credential formats are redacted, the
+// result is flattened onto a single line and bounded in length (truncation
+// keeps an ellipsis so cut diagnostics stay recognizable).
 func (c *Client) decodeErrorResponse(status int, body []byte) error {
 	apiErr := &Error{
 		Status:  status,
@@ -302,7 +367,7 @@ func (c *Client) decodeErrorResponse(status int, body []byte) error {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &wire); err == nil && wire.Error.Code != "" {
-		apiErr.Code = wire.Error.Code
+		apiErr.Code = sanitizeErrorText(c.token, wire.Error.Code, maxErrorCode)
 		if wire.Error.Message != "" {
 			apiErr.Message = sanitizeErrorText(c.token, wire.Error.Message, maxErrorMessage)
 		}
@@ -324,12 +389,15 @@ type secretPattern struct {
 }
 
 // secretPatterns covers the credential shapes most likely to appear in a
-// misbehaving daemon's error output: bearer headers, GitHub PATs, AWS access
-// keys, Slack, OpenAI-style and Google API keys, plus key=value / JSON
-// "key":"value" pairs whose name looks credential-bearing. This is a best
-// effort net under the no-token-logging invariant, not a parser.
+// misbehaving daemon's error output: bearer headers (including overlapping
+// "Authorization: Bearer ...", "Bearer:..." and "Bearer=..." renderings),
+// GitHub PATs, AWS access keys, Slack, OpenAI-style and Google API keys, plus
+// key=value / JSON "key":"value" pairs whose name looks credential-bearing.
+// The bearer rule runs before the key=value rule so the credential value is
+// consumed first and can never be re-emitted as part of a pair match. This is
+// a best effort net under the no-token-logging invariant, not a parser.
 var secretPatterns = []secretPattern{
-	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`), "Bearer " + redactedPlaceholder},
+	{regexp.MustCompile(`(?i)\bbearer[\s:=]+[A-Za-z0-9._~+/=-]{6,}`), "Bearer " + redactedPlaceholder},
 	{regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{16,}\b`), redactedPlaceholder},
 	{regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{16,}\b`), redactedPlaceholder},
 	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), redactedPlaceholder},
@@ -457,35 +525,44 @@ func (c *Client) ActionTask(ctx context.Context, id, action, key string, command
 	return c.taskMutationTask(ctx, id, actionsPath+action, key, command)
 }
 
-// taskMutation posts a Command to a task endpoint with the idempotency key.
-func (c *Client) taskMutation(ctx context.Context, id, suffix, key string, command Command) error {
+// validateMutationTask applies the client-side validation shared by every
+// task mutation variant and encodes the command payload, so the plain and
+// envelope variants stay wire-identical by construction.
+func validateMutationTask(id, key string, command Command) ([]byte, error) {
 	if id == "" {
-		return fmt.Errorf("%w: empty task id", ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: empty task id", ErrInvalidArgument)
+	}
+	if key == "" {
+		return nil, ErrMissingKey
 	}
 	payload, err := json.Marshal(command)
 	if err != nil {
-		return fmt.Errorf("daemonclient: encode command: %w", err)
+		return nil, fmt.Errorf("daemonclient: encode command: %w", err)
+	}
+	return payload, nil
+}
+
+// taskMutation posts a Command to a task endpoint with the idempotency key.
+func (c *Client) taskMutation(ctx context.Context, id, suffix, key string, command Command) error {
+	payload, err := validateMutationTask(id, key, command)
+	if err != nil {
+		return err
 	}
 	return c.mutate(ctx, http.MethodPost, taskPath+url.PathEscape(id)+suffix, key, payload)
 }
 
 // taskMutationTask is taskMutation with the success envelope decoded into a
-// Task (see ReplyTask). The client-side validation order matches taskMutation.
+// Task (see ReplyTask). It shares validateMutationTask with taskMutation and
+// takes the same no-redirect, no-replay mutation path.
 func (c *Client) taskMutationTask(ctx context.Context, id, suffix, key string, command Command) (Task, error) {
-	if id == "" {
-		return Task{}, fmt.Errorf("%w: empty task id", ErrInvalidArgument)
-	}
-	payload, err := json.Marshal(command)
+	payload, err := validateMutationTask(id, key, command)
 	if err != nil {
-		return Task{}, fmt.Errorf("daemonclient: encode command: %w", err)
-	}
-	if key == "" {
-		return Task{}, ErrMissingKey
+		return Task{}, err
 	}
 	var envelope struct {
 		Task Task `json:"task"`
 	}
-	if err := c.doJSONKey(ctx, http.MethodPost, taskPath+url.PathEscape(id)+suffix, payload, &envelope, key); err != nil {
+	if err := c.doMutationJSON(ctx, http.MethodPost, taskPath+url.PathEscape(id)+suffix, payload, &envelope, key); err != nil {
 		return Task{}, err
 	}
 	return envelope.Task, nil
@@ -497,7 +574,7 @@ func (c *Client) mutate(ctx context.Context, method, path, key string, payload [
 	if key == "" {
 		return ErrMissingKey
 	}
-	return c.doJSONKey(ctx, method, path, payload, nil, key)
+	return c.doMutationJSON(ctx, method, path, payload, nil, key)
 }
 
 // allowedActions mirrors the contract enum for
