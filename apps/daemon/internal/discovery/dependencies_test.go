@@ -119,16 +119,18 @@ func TestScanLeavesOpenUnmergedDependenciesWaiting(t *testing.T) {
 	ctx := t.Context()
 	repo := testRepo()
 	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
-	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 50)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
-		t.Fatal(err)
-	}
 	for i, state := range []string{store.Cancelled, store.ReadyToMerge, store.Reconcile, store.Running} {
 		t.Run(state, func(t *testing.T) {
+			// Isolated store per case: earlier non-merged dependency records
+			// must not leak into later GitHub fallback expectations.
+			db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
+				t.Fatal(err)
+			}
 			depNumber, childNumber := i+1, i+100
 			dep := issueKey(repo.Repo, depNumber)
 			child := store.Task{
