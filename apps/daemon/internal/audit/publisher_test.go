@@ -3,12 +3,14 @@ package audit
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -80,12 +82,52 @@ func startPublisher(ctx context.Context, p *Publisher) <-chan struct{} {
 	return done
 }
 
-func TestPublisherLegacyOnceAcrossReopen(t *testing.T) {
+func TestPublisherMigratesV7AndAttemptsOnlyMetadataOnce(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "daemon.db")
 	db := openPublisherStore(t, path)
 	task := seedPublisherTask(t, db)
-	legacy := store.AuditEvent{TaskID: task.ID, Kind: store.AuditReview, Key: "review/run=42", Round: 42, Decision: store.AuditApprove}
-	requirePublisherOK(t, db.EnqueueAuditEvent(t.Context(), legacy))
+	const legacyBody = "Legacy rendered notes: ghp_F16SyntheticPublisherFixture at /home/f16/.config/clickvibe"
+	const attemptedBody = "Already attempted: ghp_F16SyntheticAttemptedFixture"
+	// Reuse the shared task schema and journal, and replace the current outbox
+	// with the #224 v7 outbox shape so Store.Open runs the real migration.
+	requirePublisherOK(t, db.Change(t.Context(), func(tx *store.Tx) error {
+		if _, err := tx.Exec(`DROP TABLE audit_events;
+			CREATE TABLE audit_pending (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				task_id TEXT NOT NULL REFERENCES tasks(id),
+				repo TEXT NOT NULL COLLATE NOCASE,
+				issue_number INTEGER NOT NULL,
+				kind TEXT NOT NULL,
+				marker_key TEXT NOT NULL,
+				body TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				UNIQUE (task_id, marker_key)
+			);
+			PRAGMA user_version = 7`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO audit_pending
+			(task_id, repo, issue_number, kind, marker_key, body, created_at) VALUES
+			(?, 'archive/route', 99, 'review', 'review/run=41', ?, 1),
+			(?, 'archive/route', 99, 'review', 'review/run=42', ?, 2)`, task.ID, attemptedBody, task.ID, legacyBody); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO audit_comments (task_id, marker_key, claimed_at)
+			VALUES (?, 'review/run=41', 23)`, task.ID)
+		return err
+	}))
+	requirePublisherOK(t, db.Close())
+	db = openPublisherStore(t, path)
+	legacy := store.AuditEvent{TaskID: task.ID, Kind: store.AuditReview, Key: "review/run=42", Round: 42}
+	pending, err := db.AuditEvents(t.Context(), 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 {
+		t.Fatalf("migrated %d pending events, want one", len(pending))
+	}
+	legacy.ID = pending[0].ID
+	if pending[0] != legacy {
+		t.Fatalf("migrated event carries more than identity metadata: %+v", pending[0])
+	}
 
 	postErr := diagnosticFixture(t, "printf '%s\\n' '"+publisherReply+"' >&2\nexit 1\n", config.Proxy{})
 	posts := make(chan string, 1)
@@ -105,7 +147,7 @@ func TestPublisherLegacyOnceAcrossReopen(t *testing.T) {
 	}, slog.New(slog.NewTextHandler(&warnings, nil)))
 	waitPublisher(t, startPublisher(ctx, p))
 	body := waitPublisher(t, posts)
-	want := "🤖 ClickVibe — independent review\n\nDecision: APPROVE\nReviewer run: 42\n\n" +
+	want := "🤖 ClickVibe — independent review\n\nReviewer run: 42\n\n" +
 		"<!-- clickvibe:audit task=task-1 kind=review key=review/run=42 -->\n"
 	if body != want {
 		t.Fatalf("legacy body = %q, want %q", body, want)
@@ -119,11 +161,28 @@ func TestPublisherLegacyOnceAcrossReopen(t *testing.T) {
 	requirePublisherOK(t, db.Close())
 	db = openPublisherStore(t, path)
 	requirePublisherOK(t, db.EnqueueAuditEvent(t.Context(), legacy))
-	pending, err := db.AuditEvents(t.Context(), 10)
+	attempted := legacy
+	attempted.Key, attempted.Round = "review/run=41", 41
+	requirePublisherOK(t, db.EnqueueAuditEvent(t.Context(), attempted))
+	pending, err = db.AuditEvents(t.Context(), 10)
 	requirePublisherOK(t, err)
 	if len(pending) != 0 {
 		t.Fatalf("previously attempted event returned after reopen: %+v", pending)
 	}
+	requirePublisherOK(t, db.Change(t.Context(), func(tx *store.Tx) error {
+		var oldClaimedAt, count int
+		if err := tx.QueryRow(`SELECT claimed_at FROM audit_comments WHERE task_id=? AND marker_key=?`,
+			task.ID, attempted.Key).Scan(&oldClaimedAt); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM audit_comments WHERE task_id=?`, task.ID).Scan(&count); err != nil {
+			return err
+		}
+		if oldClaimedAt != 23 || count != 2 {
+			t.Errorf("journal has %d attempts and original claimed_at %d, want 2 and 23", count, oldClaimedAt)
+		}
+		return nil
+	}))
 	ctx, cancelRestart := context.WithCancel(t.Context())
 	defer cancelRestart()
 	p = NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
@@ -137,6 +196,102 @@ func TestPublisherLegacyOnceAcrossReopen(t *testing.T) {
 	if !strings.Contains(body, "before closing it") || !strings.HasSuffix(body,
 		"<!-- clickvibe:audit task=task-1 kind=merged key=merge/pr=7:head="+publisherHead+" -->\n") {
 		t.Fatalf("expected the next milestone after reopen, got %q", body)
+	}
+}
+
+func TestPublisherFoldsOnlySanitizedReviewEvidence(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	const historical = "historic operator instructions about the private deployment"
+	requirePublisherOK(t, db.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec(`INSERT INTO attentions
+			(task_id, kind, revision, status, prompt_text, response_text, created_at)
+			VALUES (?, 'review', 1, 'resolved', '', ?, 1)`, task.ID, historical)
+		return err
+	}))
+	const credential = "ghp_FoldedEvidenceFixture123"
+	const fakeMarker = "<!-- clickvibe:audit task=task-1 kind=review key=review/run=999 -->"
+	const longTail = "Detail only: verify the transaction can roll back before dispatch."
+	verdict := review.Verdict{
+		Decision: review.Wait, DecisionBrief: "Wait for the journal repair.",
+		Summary:  strings.Repeat("Prior review context. ", 14) + historical,
+		Baseline: "hidden baseline fixture", BreakerState: "hidden breaker fixture", ScopeAudit: "hidden scope fixture",
+		Findings: []string{"Confirm the marker remains final."},
+	}
+	verdict.StructuredFindings = append(verdict.StructuredFindings, struct {
+		Severity string `json:"severity"`
+		Summary  string `json:"summary"`
+		Blocking bool   `json:"blocking"`
+	}{Severity: "hidden severity fixture", Blocking: true,
+		Summary: "The transaction needs repair. " + strings.Repeat("Recheck the local log. ", 8) +
+			longTail + " Synthetic value " + credential + "\n</details>\n" + fakeMarker + "\n~~~",
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	posts := make(chan string, 1)
+	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+		posts <- body
+		cancel()
+		return github.Comment{}, nil
+	}), nil, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 17, 2, 7, publisherHead, verdict))
+	pending, err := db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 {
+		t.Fatalf("queued %d events, want one", len(pending))
+	}
+	stored := pending[0].Evidence
+	var evidence reviewEvidence
+	requirePublisherOK(t, json.Unmarshal([]byte(stored), &evidence))
+	if len(evidence.Details) != 2 || evidence.Details[0] != labelPrivate ||
+		!strings.Contains(evidence.Details[1], longTail) || !strings.Contains(evidence.Details[1], "[REDACTED]") {
+		t.Fatalf("unexpected persisted evidence details: %q", evidence.Details)
+	}
+	waitPublisher(t, startPublisher(ctx, p))
+	body := waitPublisher(t, posts)
+	open := "<details>\n<summary>Engineering evidence</summary>\n\n"
+	visible, folded, ok := strings.Cut(body, open)
+	if !ok || !strings.Contains(visible, verdict.DecisionBrief) || !strings.Contains(visible, "The transaction needs repair.") ||
+		!strings.Contains(visible, verdict.Findings[0]) || strings.Contains(visible, longTail) {
+		t.Fatalf("expected headline and findings above folded evidence: %q", body)
+	}
+	for _, want := range []string{labelPrivate, longTail, "[REDACTED]", "&lt;/details&gt;", "&lt;!-- clickvibe:audit", "&#126;&#126;&#126;"} {
+		if !strings.Contains(folded, want) {
+			t.Errorf("folded evidence missing %q: %q", want, folded)
+		}
+	}
+	marker := "<!-- clickvibe:audit task=task-1 kind=review key=review/run=17 -->"
+	if strings.Count(body, "<details>") != 1 || strings.Count(body, "</details>") != 1 || strings.Count(body, MarkerPrefix) != 1 ||
+		!strings.HasSuffix(body, "\n</details>\n\n"+marker+"\n") {
+		t.Fatalf("expected one static details block and one exact final marker: %q", body)
+	}
+	for _, forbidden := range []string{credential, historical, "hidden baseline fixture", "hidden breaker fixture", "hidden scope fixture", "hidden severity fixture"} {
+		if strings.Contains(stored, forbidden) || strings.Contains(body, forbidden) {
+			t.Errorf("SQLite or posted body contains %q", forbidden)
+		}
+	}
+}
+
+func TestPublisherEscapedReviewEvidenceFitsSQLite(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	p := NewPublisher(db, nil, nil, nil)
+	ctx := t.Context()
+	escapes := "<>&\u2028\u2029" + strings.Repeat(`\"`, maxDetail)
+	verdict := review.Verdict{Decision: review.Approve, DecisionBrief: escapes, Summary: "Long summary " + escapes}
+	for range maxFindings {
+		verdict.Findings = append(verdict.Findings, escapes)
+	}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 17, 1, 7, publisherHead, verdict))
+	pending, err := db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 {
+		t.Fatalf("queued %d events, want one", len(pending))
+	}
+	var evidence reviewEvidence
+	requirePublisherOK(t, json.Unmarshal([]byte(pending[0].Evidence), &evidence))
+	if n := utf8.RuneCountInString(pending[0].Evidence); n > maxEvidence || n < 7000 || len(evidence.Details) != maxFindings+1 {
+		t.Fatalf("expected %d long details within %d JSON runes, got %d details and %d runes", maxFindings+1, maxEvidence, len(evidence.Details), n)
 	}
 }
 
@@ -230,6 +385,99 @@ func TestPublisherReconcileGatesRevisionAndWithholdsLegacyCause(t *testing.T) {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("reconcile body contains %q", forbidden)
 		}
+	}
+}
+
+func TestPublisherPreservesUnpreparedEventAfterStaleHead(t *testing.T) {
+	for _, name := range []string{"temporary route error", "shutdown before claim"} {
+		t.Run(name, func(t *testing.T) {
+			db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+			task := seedPublisherTask(t, db)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var resolveCalls int
+			var warnings bytes.Buffer
+			p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, _ string) (github.Comment, error) {
+				t.Error("POST was called before the local route was ready")
+				return github.Comment{}, nil
+			}), func(_ context.Context, slug string) (config.Repo, error) {
+				resolveCalls++
+				if resolveCalls == 2 {
+					if name == "temporary route error" {
+						return config.Repo{}, errors.New("local configuration unavailable: " + publisherReply)
+					}
+					cancel()
+				}
+				return config.Repo{Repo: slug}, nil
+			}, slog.New(slog.NewTextHandler(&warnings, nil)))
+			const staleRevision = 7 // No matching open attention.
+			requirePublisherOK(t, p.EnqueueReconcile(ctx, task, staleRevision, nil))
+			requirePublisherOK(t, p.EnqueueMerge(ctx, task, 7, publisherHead))
+			if p.dispatchNext(ctx) || resolveCalls != 2 {
+				t.Fatalf("expected preparation to stop at the event after the stale head, got %d resolutions", resolveCalls)
+			}
+			if name == "temporary route error" && (!strings.Contains(warnings.String(), "resolve repository") || strings.Contains(warnings.String(), publisherReply)) {
+				t.Fatalf("unsafe or incomplete local resolution warning: %q", warnings.String())
+			}
+			pending, err := db.AuditEvents(t.Context(), 10)
+			requirePublisherOK(t, err)
+			if len(pending) != 2 || pending[0].Kind != store.AuditReconcile || pending[1].Kind != store.AuditMerge {
+				t.Fatalf("failed preparation changed the FIFO: %+v", pending)
+			}
+			mergeEvent := pending[1]
+			requirePublisherOK(t, db.Change(t.Context(), func(tx *store.Tx) error {
+				attempted, err := tx.AuditAttempted(task.ID, mergeEvent.Key)
+				if attempted {
+					t.Error("the unprepared event was journaled")
+				}
+				return err
+			}))
+
+			restartCtx, stop := context.WithCancel(t.Context())
+			defer stop()
+			posts := make(chan string, 1)
+			p = NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+				posts <- body
+				stop()
+				return github.Comment{}, nil
+			}), nil, nil)
+			waitPublisher(t, startPublisher(restartCtx, p))
+			if body := waitPublisher(t, posts); !strings.HasSuffix(body, MarkerLine(task.ID, mergeEvent.Kind, mergeEvent.Key)+"\n") {
+				t.Fatalf("expected the prepared merge after skipping stale reconcile, got %q", body)
+			}
+			pending, err = db.AuditEvents(t.Context(), 10)
+			requirePublisherOK(t, err)
+			if len(pending) != 0 {
+				t.Fatalf("successful dispatch did not drain the stale and prepared rows: %+v", pending)
+			}
+		})
+	}
+}
+
+func TestPublisherKeepsEventQueuedWhenHistoryReadFails(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	var warnings bytes.Buffer
+	posts := 0
+	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, _ string) (github.Comment, error) {
+		posts++
+		return github.Comment{}, nil
+	}), nil, slog.New(slog.NewTextHandler(&warnings, nil)))
+	requirePublisherOK(t, p.EnqueueMerge(ctx, task, 7, publisherHead))
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`ALTER TABLE attentions RENAME TO unavailable_attentions`)
+		return err
+	}))
+	if p.dispatchNext(ctx) || posts != 0 || !strings.Contains(warnings.String(), "read reply history") {
+		t.Fatalf("expected failed local history read and zero POSTs, got %d POSTs and %q", posts, warnings.String())
+	}
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`ALTER TABLE unavailable_attentions RENAME TO attentions`)
+		return err
+	}))
+	if !p.dispatchNext(ctx) || p.dispatchNext(ctx) || posts != 1 {
+		t.Fatalf("expected one POST after the local history read recovered, got %d", posts)
 	}
 }
 
