@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +38,20 @@ const (
 
 	downloadTimeout = 60 * time.Second
 	sniffLen        = 512
+
+	// maxTokenAckBytes bounds how much of a token response body is ever
+	// read for parsing.
+	maxTokenAckBytes = 1 << 20
 )
+
+// tokenEnvelope is the bounded Feishu token endpoint envelope; Code is a
+// pointer so an absent or malformed semantic code stays distinguishable
+// from an explicit code=0.
+type tokenEnvelope struct {
+	Code              *int   `json:"code"`
+	TenantAccessToken string `json:"tenant_access_token"`
+	Expire            int64  `json:"expire"`
+}
 
 // resourceKeyRe restricts resource/message-id path segments to strictly safe
 // characters, so traversal or injection into the resource URL is impossible.
@@ -122,22 +136,55 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("feishu token: transport error")
+		// Typed, bounded, single-line cause (refused/reset/timeout/dns/tls),
+		// wrapped so the root cause stays errors.Is-inspectable; the raw
+		// net/http error text (URLs, dial details, credentials) is never
+		// echoed.
+		return "", &transportError{op: "feishu token", reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("feishu token: http status %d", resp.StatusCode)
+	// Bounded read: a body I/O failure is typed (known HTTP status kept
+	// alongside the errors.Is-inspectable cause, no body bytes echoed and no
+	// code guessed from an incomplete body); invalid JSON and oversized
+	// bodies are a separate safe category.
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTokenAckBytes+1))
+	if readErr != nil {
+		return "", &transportError{op: "feishu token", reason: "read failed: " + reactionTransportCause(readErr), status: resp.StatusCode, err: readErr}
 	}
-	var data struct {
-		Code              int    `json:"code"`
-		TenantAccessToken string `json:"tenant_access_token"`
-		Expire            int64  `json:"expire"`
+	status := resp.StatusCode
+	rejected := status < 200 || status >= 300
+	oversized := len(body) > maxTokenAckBytes
+	// The semantic code is decoded independently of the rest of the bounded
+	// envelope via the shared semantic probe (probeSemanticCode), so a
+	// wrong-typed unrelated field (expire, token, …) cannot mask a known
+	// numeric code; truncated, oversized or unparseable bodies never yield a
+	// guessed code. Success still requires the full envelope to decode
+	// strictly.
+	probeCode, probeOK := probeSemanticCode(body, oversized)
+	code := "unknown"
+	if probeCode != nil {
+		code = strconv.Itoa(*probeCode)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
-		return "", fmt.Errorf("feishu token: bad response")
+	switch {
+	case rejected:
+		return "", fmt.Errorf("feishu token: rejected status=%d code=%s", status, code)
+	case oversized:
+		return "", fmt.Errorf("feishu token: oversize status=%d code=unknown", status)
+	case !probeOK || probeCode == nil:
+		// An absent or malformed semantic code stays "unknown": it must
+		// never be mistaken for the explicit success code=0.
+		return "", fmt.Errorf("feishu token: malformed status=%d code=%s", status, code)
+	case *probeCode != 0:
+		return "", fmt.Errorf("feishu token: rejected status=%d code=%s", status, code)
 	}
-	if data.Code != 0 || data.TenantAccessToken == "" {
-		return "", fmt.Errorf("feishu token: code=%d", data.Code)
+	var data tokenEnvelope
+	if json.Unmarshal(body, &data) != nil {
+		return "", fmt.Errorf("feishu token: malformed status=%d code=%s", status, code)
+	}
+	if data.TenantAccessToken == "" {
+		// Explicit success code but no usable token: distinct safe
+		// diagnostic. Nothing is cached on any failure path.
+		return "", fmt.Errorf("feishu token: missing access token status=%d code=%s", status, code)
 	}
 	ttl := time.Duration(data.Expire) * time.Second
 	if ttl <= 0 {
