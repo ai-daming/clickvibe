@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -47,6 +48,20 @@ func TestWorkerCLIParsesActorCommands(t *testing.T) {
 		if _, err := cliRequest(args[0], args[1:]); err == nil {
 			t.Errorf("%v accepted", args)
 		}
+	}
+}
+
+func TestBrowserQAHelpNeedsNoWorkerTransport(t *testing.T) {
+	t.Setenv(envEndpoint, "")
+	t.Setenv(envSocket, "")
+	t.Setenv(envToken, "")
+	var help bytes.Buffer
+	if err := CLI(t.Context(), []string{"browser-qa", "--help"}, &help); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(help.String(), "BROWSER_QA_PORT_FILE") ||
+		!strings.Contains(help.String(), "expect_text") {
+		t.Fatalf("missing standalone Browser QA instructions: %s", &help)
 	}
 }
 

@@ -74,6 +74,23 @@ func TestActivityUsesWorktreeRelativePaths(t *testing.T) {
 	}
 }
 
+func TestLocalBrowserQAExecutableIsDaemonSupplied(t *testing.T) {
+	t.Setenv("CLICKVIBE_BROWSER_QA", "/inherited/command")
+	cli := CLI{BrowserQAExecutable: "/installed/clickvibe-daemon"}
+	env, err := cli.childEnv(AgentRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := strings.Join(env, "\n")
+	if !strings.Contains(visible, "CLICKVIBE_BROWSER_QA=/installed/clickvibe-daemon") ||
+		strings.Contains(visible, "/inherited/command") {
+		t.Fatal("agent did not receive the configured Browser QA executable")
+	}
+	if _, err := cli.childEnv(AgentRequest{Env: map[string]string{"CLICKVIBE_BROWSER_QA": "/override"}}); err == nil {
+		t.Fatal("agent request overrode the daemon Browser QA executable")
+	}
+}
+
 func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 	t.Setenv("CLICKVIBE_TASK_ID", "stale-task")
 	t.Setenv("CLICKVIBE_PARENT_RUN_ID", "stale-run")

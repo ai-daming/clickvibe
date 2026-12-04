@@ -50,7 +50,7 @@ func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering [
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes."
+	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries. When a worker completes with out_of_scope_files, review those extra files before integrating."
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
@@ -74,6 +74,8 @@ worktree before closing the worker. For dependent work, integrate the prerequisi
 close its worker, and spawn a new worker from the resulting Lead HEAD.
 
 Review the complete candidate against base SHA %s and run the relevant local checks.
+For UI acceptance, run "$CLICKVIBE_BROWSER_QA" browser-qa --help, then use a local
+scenario and record the revision, assertions, JSON report and screenshot path.
 For any change touching external I/O, CLI/API error handling, retries, or user-facing
 notifications: keep scheduling-only remote lookups out of execution hot paths, preserve
 redacted/truncated error details instead of bare exit codes, retry only idempotent reads
@@ -103,6 +105,29 @@ pauses for a human decision.
 		maxBaseDriftRounds, review, requirements(issue, steering, reply))
 }
 
+func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
+	prompt := spec.Prompt
+	if len(spec.TargetFiles) > 0 {
+		prompt += "\n\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
+	}
+	if role.Backend == config.BackendCodex && role.DelegatePi != nil {
+		provider := strings.TrimSpace(role.DelegatePi.Provider)
+		model := strings.TrimSpace(role.DelegatePi.Model)
+		prompt += fmt.Sprintf(`
+
+Local Pi sub-execution protocol:
+- Act as the supervising subagent in this detached worktree.
+- Delegate substantive code edits and initial targeted test runs to the Pi CLI in this worktree:
+  pi --provider %s --model %s -p -- "<focused task brief>"
+- After Pi finishes, inspect git status and git diff and run targeted checks yourself.
+- If gaps or test failures remain, drive short, surgical follow-ups with:
+  pi --continue --provider %s --model %s -p -- "<focused follow-up>"
+- Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
+	}
+	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication. For UI acceptance, run \"$CLICKVIBE_BROWSER_QA\" browser-qa --help, then report the tested revision, assertions, JSON report and screenshot path."
+	return prompt
+}
+
 type reviewRunEvidence struct {
 	ID          int64  `json:"id"`
 	ParentRunID *int64 `json:"parent_run_id,omitempty"`
@@ -121,6 +146,8 @@ The daemon fetched the attached GitHub snapshot, including the PR title and body
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
 You are in an independent writable temporary worktree at the exact HEAD. Run the
 repository's build, typecheck, and tests directly. Temporary outputs are allowed.
+For UI acceptance, "$CLICKVIBE_BROWSER_QA" browser-qa --help describes how to reproduce
+the local scenario in this worktree and record the evidence against the candidate HEAD.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
