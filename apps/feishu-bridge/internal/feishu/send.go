@@ -210,31 +210,33 @@ const (
 	maxReactionAckBytes = 64 << 10
 )
 
-// reactionEnvelope is the Feishu JSON envelope returned by reaction
-// endpoints; code is a pointer so an absent field stays distinguishable.
-type reactionEnvelope struct {
+// exchangeEnvelope is the Feishu JSON envelope shared by the strict exchange
+// endpoints (dynamic reactions, execution-card writes); code is a pointer so
+// an absent field stays distinguishable.
+type exchangeEnvelope struct {
 	Code *int `json:"code"`
 	Data *struct {
 		ReactionID *string `json:"reaction_id"`
 	} `json:"data"`
 }
 
-// reactionHTTPResult is one completed reaction HTTP exchange.
-type reactionHTTPResult struct {
+// exchangeResult is one completed strict HTTP exchange.
+type exchangeResult struct {
 	status    int
 	body      []byte
 	truncated bool // body exceeded maxReactionAckBytes
 }
 
-// decodeReactionAck strictly decodes one reaction endpoint response into the
-// Feishu envelope. A valid acknowledgement must be well-formed JSON carrying
-// an explicit semantic "code" — the Feishu contract returns {"code":N,...}
-// for both create and delete — so anything else, including bodies cut off by
-// the bounded read, decodes as not-ok. Raw body bytes are never surfaced.
-func decodeReactionAck(body []byte) (reactionEnvelope, bool) {
-	var env reactionEnvelope
+// decodeExchangeAck strictly decodes one endpoint response into the Feishu
+// envelope. A valid acknowledgement must be well-formed JSON carrying an
+// explicit semantic "code" — the Feishu contract returns {"code":N,...} for
+// reaction create/delete and message patch — so anything else, including
+// bodies cut off by the bounded read, decodes as not-ok. Raw body bytes are
+// never surfaced.
+func decodeExchangeAck(body []byte) (exchangeEnvelope, bool) {
+	var env exchangeEnvelope
 	if json.Unmarshal(body, &env) != nil || env.Code == nil {
-		return reactionEnvelope{}, false
+		return exchangeEnvelope{}, false
 	}
 	return env, true
 }
@@ -333,27 +335,30 @@ func dynamicReactionClient(base *http.Client) (*http.Client, error) {
 	return &dyn, nil
 }
 
-// reactionExchange performs exactly one HTTP request for a dynamic reaction
-// against the configured domain. It reuses the tenant token cache and a
-// dedicated HTTP/1.1-only, no-keep-alive client derived by
-// dynamicReactionClient: exactly one request is ever written, no redirect is
-// followed, and neither the shared client nor any request is mutated. Only
-// Authorization and (for bodies) Content-Type headers are set — no
-// idempotency header. The single response read is bounded; failures surface
-// as transportError values with typed causes, the known HTTP status is
-// preserved when only the body read failed, and body bytes are never echoed.
-func (c *Client) reactionExchange(ctx context.Context, op, method, path string, body []byte) (reactionHTTPResult, error) {
+// exchange performs exactly one HTTP request against the configured domain.
+// It reuses the tenant token cache and a dedicated HTTP/1.1-only,
+// no-keep-alive client derived by dynamicReactionClient: exactly one request
+// is ever written, no redirect is followed, and neither the shared client nor
+// any request is mutated. Only Authorization and (for bodies) Content-Type
+// headers are set — no idempotency header. The single response read is
+// bounded; failures surface as transportError values with typed causes, the
+// known HTTP status is preserved when only the body read failed, and body
+// bytes are never echoed. Shared by the dynamic reaction endpoints and the
+// execution-card PATCH/readback paths, which all need strict single-request
+// semantics (writes must never be replayed; reconciliation reads must see
+// exactly one consistent response).
+func (c *Client) exchange(ctx context.Context, op, method, path string, body []byte) (exchangeResult, error) {
 	// Derive and validate the dedicated client before any network call, so
 	// an unsupported transport policy fails closed with zero requests.
 	noRedirect, err := dynamicReactionClient(c.httpClient)
 	if err != nil {
-		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+		return exchangeResult{}, fmt.Errorf("%s: %w", op, err)
 	}
 	token, err := c.tokens.get(ctx)
 	if err != nil {
 		// tokenCache errors are already bounded, single-line and redacted;
 		// %w is safe here and keeps typed causes errors.Is-inspectable.
-		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+		return exchangeResult{}, fmt.Errorf("%s: %w", op, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, reactionReqTimeout)
 	defer cancel()
@@ -363,7 +368,7 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.domain, "/")+path, reader)
 	if err != nil {
-		return reactionHTTPResult{}, fmt.Errorf("%s: bad request", op)
+		return exchangeResult{}, fmt.Errorf("%s: bad request", op)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if len(body) > 0 {
@@ -371,15 +376,15 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 	}
 	resp, err := noRedirect.Do(req)
 	if err != nil {
-		return reactionHTTPResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
+		return exchangeResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
-	res := reactionHTTPResult{status: resp.StatusCode}
+	res := exchangeResult{status: resp.StatusCode}
 	res.body, err = io.ReadAll(io.LimitReader(resp.Body, maxReactionAckBytes+1))
 	if err != nil {
 		// A response arrived, so the known status must survive the read
 		// failure instead of being discarded with it.
-		return reactionHTTPResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
+		return exchangeResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
 	}
 	res.truncated = len(res.body) > maxReactionAckBytes
 	return res, nil
@@ -399,9 +404,9 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 // nonzero code is still a rejection, while known code=0 plus a wrong-typed
 // remainder stays a malformed acknowledgement — never success. Raw body
 // text is never echoed.
-func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, error) {
+func reactionAckCheck(op string, res exchangeResult) (exchangeEnvelope, error) {
 	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
-	env, ok := decodeReactionAck(res.body)
+	env, ok := decodeExchangeAck(res.body)
 	if res.status != http.StatusOK {
 		if probeOK && probeCode != nil {
 			return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *probeCode)
@@ -598,7 +603,7 @@ func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (s
 	// messageID is format-validated above; the escape is belt-and-braces so
 	// the segment can never change URL structure.
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"
-	res, err := c.reactionExchange(ctx, op, http.MethodPost, path, payload)
+	res, err := c.exchange(ctx, op, http.MethodPost, path, payload)
 	if err != nil {
 		return "", err
 	}
@@ -640,7 +645,7 @@ func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID strin
 		return fmt.Errorf("%s: invalid reaction id", op)
 	}
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions/" + url.PathEscape(reactionID)
-	res, err := c.reactionExchange(ctx, op, http.MethodDelete, path, nil)
+	res, err := c.exchange(ctx, op, http.MethodDelete, path, nil)
 	if err != nil {
 		return err
 	}
