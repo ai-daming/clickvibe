@@ -330,10 +330,13 @@ func TestUnconfirmedExternalRootStagesReaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := context.Background()
+			// The reservation and the staged reaction commit as two independent
+			// transactions, so the staging row (not binding visibility) is the
+			// sync point for every assertion below.
 			waitFor(t, st, func() bool {
-				_, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
-				return err == nil
-			}, "external binding")
+				staged, ok := stagedReaction(t, st, "ai-daming/clickvibe#9")
+				return ok && staged == tc.emoji
+			}, "staged reaction")
 			binding, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
 			if err != nil {
 				t.Fatalf("external binding: %v", err)
@@ -488,9 +491,13 @@ func TestReactionStoreFailureContinuesNotificationFlow(t *testing.T) {
 	}
 	// Force a deterministic store-side failure on the reaction write while
 	// the binding stays valid: a trigger aborts every root_reactions INSERT
-	// with a long multi-line diagnostic that must render bounded and safe.
-	triggerMessage := "reaction write blocked: deliberately long multi-line trigger diagnostic\n"
-	triggerMessage += strings.Repeat("with row details padding ", 12) + "\nsecond trigger line"
+	// with a diagnostic embedding representative synthetic secrets (a token
+	// and a URL/path), newlines and oversized padding. None of that raw
+	// content — not even in bounded truncated form — may reach the warning
+	// log, which must carry a typed SQLite cause instead.
+	triggerMessage := "reaction write blocked token=sk-synthetic-000000 " +
+		"path=file:///tmp/private/clickvibe.db\n" +
+		strings.Repeat("oversized row padding ", 60) + "\nsecond trigger line"
 	if err := st.Change(context.Background(), func(tx *store.Tx) error {
 		_, err := tx.Exec("CREATE TRIGGER fail_root_reaction BEFORE INSERT ON root_reactions" +
 			" BEGIN SELECT RAISE(ABORT, '" + triggerMessage + "'); END")
@@ -517,17 +524,25 @@ func TestReactionStoreFailureContinuesNotificationFlow(t *testing.T) {
 	if !strings.Contains(logs.String(), "root reaction desired update failed") {
 		t.Fatalf("bounded warning not logged: %q", logs.String())
 	}
-	if !strings.Contains(logs.String(), "reaction write blocked") {
-		t.Fatalf("warning must keep the failure cause: %q", logs.String())
+	// The typed SQLite category (RAISE(ABORT) surfaces as a constraint
+	// violation) keeps the warning diagnosable without echoing any of the
+	// raw trigger content.
+	if !strings.Contains(logs.String(), "constraint violation") {
+		t.Fatalf("warning must keep a useful typed cause: %q", logs.String())
+	}
+	for _, leak := range []string{
+		"reaction write blocked", // raw trigger text
+		"sk-synthetic-000000",    // synthetic token
+		"file:///tmp/private",    // synthetic URL/path
+		"oversized row padding",  // oversized padding
+		"second trigger line",    // truncated-away trigger line
+	} {
+		if strings.Contains(logs.String(), leak) {
+			t.Fatalf("warning log leaks raw trigger content %q: %q", leak, logs.String())
+		}
 	}
 	if strings.Count(logs.String(), "\n") != 1 {
 		t.Fatalf("warning must stay a single bounded line: %q", logs.String())
-	}
-	if strings.Contains(logs.String(), "second trigger line") {
-		t.Fatalf("warning must be bounded, not carry the whole trigger text: %q", logs.String())
-	}
-	if !strings.Contains(logs.String(), "…") {
-		t.Fatalf("bounded diagnostic must end truncated with an ellipsis: %q", logs.String())
 	}
 	if len(logs.String()) > 512 {
 		t.Fatalf("warning must stay length-bounded, got %d bytes: %q", len(logs.String()), logs.String())

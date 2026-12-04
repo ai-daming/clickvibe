@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
 // Root-topic reaction emoji keys (Feishu im/v1 emoji_type wire values from
@@ -67,14 +68,13 @@ func (s *Service) syncRootReaction(ctx context.Context, task *daemonclient.Task)
 		return
 	}
 	if err := s.Store.SetRootReactionDesired(ctx, task.IssueKey, emoji); err != nil {
-		// Local SQLite errors can embed row details or arbitrary trigger
-		// text; render them as one bounded safe line for the warning.
+		// Local persistence failures are rendered through the shared store
+		// classifier: typed SQLite/store categories only, never the raw
+		// error text — driver and trigger diagnostics can embed row details,
+		// paths or arbitrary injected content. The SSE flow continues; the
+		// next state observation re-synchronizes from the normal paths.
 		s.logger().Warn("root reaction desired update failed; continuing",
 			"issue_key", task.IssueKey, "task_id", task.ID, "state", task.State,
-			"err", oneLine(err.Error(), maxReactionWarnErrRunes))
+			"cause", store.RootReactionPersistenceCause(err))
 	}
 }
-
-// maxReactionWarnErrRunes bounds the rendered storage failure in reaction
-// warnings (see oneLine).
-const maxReactionWarnErrRunes = 200

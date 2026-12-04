@@ -357,6 +357,24 @@ func (h *reactionHarness) mustNotClaim(t *testing.T) {
 	}
 }
 
+// rootReactionState reads the persisted lifecycle state of one root reaction
+// record straight from the test SQL store, distinguishing a successful
+// completion (idle) from a persisted uncertain park — neither of which is
+// claimable, so the claim sentinel alone cannot tell them apart.
+func (h *reactionHarness) rootReactionState(t *testing.T, root string) string {
+	t.Helper()
+	var state string
+	if err := h.db.Change(context.Background(), func(tx *store.Tx) error {
+		return tx.QueryRow(
+			"SELECT state FROM root_reactions WHERE bot=? AND root_message_id=?",
+			testBotName, root,
+		).Scan(&state)
+	}); err != nil {
+		t.Fatalf("read root reaction state for %s: %v", root, err)
+	}
+	return state
+}
+
 func TestRootReactionWireOrderCreateDeleteCreate(t *testing.T) {
 	h := newReactionHarness(t, nil, false)
 	ctx := context.Background()
@@ -372,6 +390,9 @@ func TestRootReactionWireOrderCreateDeleteCreate(t *testing.T) {
 	}
 	firstID := acks[0]
 	h.mustNotClaim(t) // converged after the create
+	if state := h.rootReactionState(t, "om_wire1"); state != store.RootReactionIdle {
+		t.Fatalf("successful create must persist the idle state, got %q", state)
+	}
 
 	// 2. Emoji switch (OK -> the literal documented wait wire key
 	// OneSecond): delete by the persisted id first, then the replacement
@@ -622,13 +643,18 @@ func TestReactionPersistCauseClassification(t *testing.T) {
 		}{
 			{"nil", nil, "unknown persistence failure"},
 			{"cancelled", context.Canceled, "cancelled"},
-			{"deadline", context.DeadlineExceeded, "persistence deadline exceeded"},
+			// Generic across boundaries: the deadline may come from the
+			// delivery loop's detached persistence grace window or from an
+			// SSE-side runtime context — the category does not claim which.
+			{"deadline", context.DeadlineExceeded, "deadline exceeded"},
+			{"store-not-found", fmt.Errorf("wrapped: %w", store.ErrNotFound), "record not found"},
+			{"store-conflict", fmt.Errorf("wrapped: %w", store.ErrConflict), "record state conflict"},
 			{"tx-done", sql.ErrTxDone, "transaction already finished"},
 			{"conn-done", sql.ErrConnDone, "database handle closed"},
 			{"unknown", errors.New("boom"), "unknown persistence failure"},
 		}
 		for _, tc := range cases {
-			got := reactionPersistCause(tc.err)
+			got := store.RootReactionPersistenceCause(tc.err)
 			if got != tc.want {
 				t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 			}
@@ -650,7 +676,7 @@ func TestReactionPersistCauseClassification(t *testing.T) {
 
 		if _, err := raw.Exec("INSERT INTO root_reactions (bot) VALUES ('x')"); err == nil {
 			t.Fatal("expected a NOT NULL constraint failure")
-		} else if got := reactionPersistCause(err); got != "constraint violation" {
+		} else if got := store.RootReactionPersistenceCause(err); got != "constraint violation" {
 			t.Fatalf("constraint failure classified as %q, want %q (raw: %v)", got, "constraint violation", err)
 		} else {
 			requireBoundedCause(t, got)
@@ -659,7 +685,7 @@ func TestReactionPersistCauseClassification(t *testing.T) {
 		_ = raw.Close()
 		if _, err := raw.Exec("INSERT INTO root_reactions (bot) VALUES ('x')"); err == nil {
 			t.Fatal("expected a closed-handle failure")
-		} else if got := reactionPersistCause(err); got != "database handle closed" {
+		} else if got := store.RootReactionPersistenceCause(err); got != "database handle closed" {
 			t.Fatalf("closed handle classified as %q, want %q", got, "database handle closed")
 		} else {
 			requireBoundedCause(t, got)
@@ -675,7 +701,7 @@ func TestReactionPersistCauseClassification(t *testing.T) {
 		defer raw2.Close()
 		if _, err := raw2.Exec("SELECT * FROM no_such_table"); err == nil {
 			t.Fatal("expected an unclassified sqlite failure")
-		} else if got := reactionPersistCause(err); got != "sqlite failure code=1" {
+		} else if got := store.RootReactionPersistenceCause(err); got != "sqlite failure code=1" {
 			t.Fatalf("unclassified sqlite error classified as %q, want %q (raw: %v)", got, "sqlite failure code=1", err)
 		} else {
 			requireBoundedCause(t, got)
@@ -864,6 +890,11 @@ func TestRootReactionConnectionCutAfterFullRequestParksUncertain(t *testing.T) {
 		t.Fatalf("create must be fully received exactly once: %v", ops)
 	}
 	h.mustNotClaim(t) // parked uncertain, not claimable
+	// Distinguish the outcome directly in the durable record: the cut create
+	// persisted uncertain (a successful completion would persist idle).
+	if state := h.rootReactionState(t, "om_cut17"); state != store.RootReactionUncertain {
+		t.Fatalf("cut create must persist the uncertain state, got %q", state)
+	}
 	logs := h.logs.String()
 	for _, want := range []string{
 		"parked as uncertain", "phase=create", "bot=main-bot", "message=om_cut17",
@@ -891,6 +922,9 @@ func TestRootReactionConnectionCutAfterFullRequestParksUncertain(t *testing.T) {
 		t.Fatalf("the second create must be fully acknowledged: %v", acks)
 	}
 	owned := acks[0]
+	if state := h.rootReactionState(t, "om_cut18"); state != store.RootReactionIdle {
+		t.Fatalf("fully acknowledged create must persist the idle state, got %q", state)
+	}
 	h.feishu.cutDeleteAfterFullRequest()
 	h.setDesired(t, issue2, "")
 	h.pollReactions(t, ctx)
@@ -899,6 +933,9 @@ func TestRootReactionConnectionCutAfterFullRequestParksUncertain(t *testing.T) {
 		t.Fatalf("delete must be fully received exactly once: %v", ops)
 	}
 	h.mustNotClaim(t)
+	if state := h.rootReactionState(t, "om_cut18"); state != store.RootReactionUncertain {
+		t.Fatalf("cut delete must persist the uncertain state, got %q", state)
+	}
 	logs = h.logs.String()
 	if !strings.Contains(logs, "phase=delete") || !strings.Contains(logs, `cause="feishu delete reaction: connection closed"`) {
 		t.Fatalf("cut-delete park log must carry the delete phase and typed cause: %q", logs)
@@ -949,7 +986,11 @@ func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 		t.Fatalf("cancelled write must not be retried, got %d attempts", got)
 	}
 	// The detached persistence window recorded the uncertainty despite the
-	// cancelled runtime context; the parked record never auto-retries.
+	// cancelled runtime context: the durable record is uncertain (idle would
+	// mean the write completed) and never auto-retries.
+	if state := h.rootReactionState(t, "om_shutd11"); state != store.RootReactionUncertain {
+		t.Fatalf("cancelled in-flight write must persist the uncertain state, got %q", state)
+	}
 	h.mustNotClaim(t)
 	fresh := context.Background()
 	h.app.pollRootReactions(fresh)
