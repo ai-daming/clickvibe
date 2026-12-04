@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -40,6 +41,33 @@ var errTaskParked = errors.New("runner: task parked for drain at the controller 
 // lead keeps the task controller alive across Lead and Worker turns, then
 // hands the verified Lead worktree to the existing delivery phase.
 func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) error {
+	// Fresh Lead preflight: a recorded PR may already be merged — possibly
+	// externally onto a non-default base — which ends the task without any
+	// Lead session, worktree preparation or remote write. A PR closed without
+	// merge initially pauses with valid instructions (reopen the same PR
+	// before requesting delivery, or explicitly confirm no further code);
+	// after a human reply the Lead is allowed to run, and the closed startup
+	// snapshot keeps a normal done verdict from pushing to the known-closed
+	// PR.
+	pr, merged, err := e.provenMergedPR(ctx, task, repo)
+	if err != nil {
+		return err
+	}
+	if merged {
+		if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+			return err
+		}
+		e.dropStaleLeadCheckpoint(task.ID)
+		return nil
+	}
+	closed := task.PRNumber > 0 && pr.State == "closed"
+	if closed && strings.TrimSpace(task.ReplyText) == "" {
+		if err := e.pauseClosedPR(ctx, task, pr, ""); err != nil {
+			return err
+		}
+		e.dropStaleLeadCheckpoint(task.ID)
+		return nil
+	}
 	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
 		return fmt.Errorf("read issue: %w", err)
@@ -77,7 +105,7 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			return fmt.Errorf("persist lead checkpoint: %w", err)
 		}
 	}
-	return e.controlLead(ctx, task, repo, issue, ws, before, e.Detached, nil, nil, checkpoint, false)
+	return e.controlLead(ctx, task, repo, issue, ws, before, pr, e.Detached, nil, nil, checkpoint, false)
 }
 
 // controlLead drives the shared Lead control phase: the task controller
@@ -87,12 +115,15 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 // sessions through detached shim processes; adopted carries the shim metas
 // of processes left running by a previous daemon; ready is fired exactly
 // once by the controller once initialization and adoption attach completed.
-// checkpoint is the durable lead checkpoint path, removed only after an
-// ordinary successful phase completion or a hard cancellation with no live
-// actor left; a hot detach preserves it.
+// startupPR carries the preflight PR snapshot of the fresh lead path (zero
+// for resumes): while that snapshot is closed, a normal done verdict must
+// never push to the known-closed PR. checkpoint is the durable lead
+// checkpoint path, removed only after an ordinary successful phase completion
+// or a hard cancellation with no live actor left; a hot detach preserves it.
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
-	issue discovery.Issue, ws Workspace, before string, det *DetachedSessions,
-	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
+	issue discovery.Issue, ws Workspace, before string, startupPR merge.PullRequest,
+	det *DetachedSessions, adopted map[string]shim.Meta, ready func(error), checkpoint string,
+	checkPendingDelivery bool) error {
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
 		DrainMode:            e.DrainMode,
@@ -212,8 +243,41 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if outcome.Verdict.Status == "no_changes" {
+		return e.concludeNoChanges(ctx, task, repo, ws, before, checkpoint)
+	}
+	// A closed startup PR must never receive a push: recheck once and pause
+	// again when a delivery is attempted while it is still closed. A PR that
+	// merged meanwhile converges, and a human-reopened PR falls through to
+	// the ordinary delivery gates.
+	if startupPR.Number > 0 && startupPR.State == "closed" {
+		pr, err := e.GitHub.GetPR(ctx, repo, startupPR.Number)
+		if err != nil {
+			return fmt.Errorf("recheck recorded PR #%d: %s", startupPR.Number, summarizeExecutionError(err.Error()))
+		}
+		switch {
+		case pr.State == "merged":
+			if err := verifyPRIdentity(task, repo, pr); err != nil {
+				return err
+			}
+			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+				return err
+			}
+			removeLeadCheckpoint(checkpoint)
+			return nil
+		case pr.State == "closed":
+			if err := e.pauseClosedPR(ctx, task, pr, "交付尝试被拒绝：关联 PR 仍处于已关闭状态。"); err != nil {
+				return err
+			}
+			removeLeadCheckpoint(checkpoint)
+			return nil
+		}
+	}
 	head, err := e.Worktrees.Commit(ctx, ws)
 	if err != nil {
+		if errors.Is(err, ErrNoChanges) {
+			return e.pauseNoChanges(ctx, task, repo, err, checkpoint)
+		}
 		return err
 	}
 	changed, err := e.Worktrees.LeadChangedFiles(ctx, ws, before, head)
@@ -281,6 +345,201 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 	return nil
 }
 
+// provenMergedPR runs the single read-only PR preflight for tasks with a
+// recorded PR: it reports whether GitHub proves that PR merged onto the
+// configured base with the task's own identity (number, task branch,
+// configured base). Tasks without a PR never trigger a remote PR read; a
+// merged PR with a foreign identity is rejected without any terminal
+// transition, and an unmerged PR leaves journal recovery untouched. Read
+// failures reuse the existing execution sanitizer and carry the PR context.
+func (e *Engine) provenMergedPR(ctx context.Context, task *store.Task, repo config.Repo) (merge.PullRequest, bool, error) {
+	if task.PRNumber <= 0 {
+		return merge.PullRequest{}, false, nil
+	}
+	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+	if err != nil {
+		return merge.PullRequest{}, false, fmt.Errorf("recheck recorded PR #%d: %s",
+			task.PRNumber, summarizeExecutionError(err.Error()))
+	}
+	if pr.State != "merged" {
+		return pr, false, nil
+	}
+	if err := verifyPRIdentity(task, repo, pr); err != nil {
+		return merge.PullRequest{}, false, err
+	}
+	return pr, true, nil
+}
+
+// verifyPRIdentity matches a remote PR against the task's recorded identity:
+// the PR number, the task branch and the configured base. It deliberately
+// does not compare the PR head against the old ReviewedSHA — an external
+// merge may sit on a newer commit — and it is the identity boundary for both
+// the proven-merge finalization and the explicit no-change closure.
+func verifyPRIdentity(task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	if pr.Number != task.PRNumber || pr.HeadBranch != task.Branch || pr.BaseBranch != repo.BaseBranch || pr.URL == "" {
+		return fmt.Errorf("PR #%d identity does not match the task branch %q and base %q",
+			task.PRNumber, task.Branch, repo.BaseBranch)
+	}
+	return nil
+}
+
+// dropStaleLeadCheckpoint removes a leftover Lead checkpoint from an earlier
+// control phase when the fresh Lead preflight ends the phase before any new
+// checkpoint is written. Best-effort: a leftover file only reserves a hashed
+// name and never resurrects anything on its own.
+func (e *Engine) dropStaleLeadCheckpoint(taskID string) {
+	if e.LogRoot == "" {
+		return
+	}
+	if path, _, err := leadCheckpointPath(e.LogRoot, taskID); err == nil {
+		removeLeadCheckpoint(path)
+	}
+}
+
+// pauseClosedPR parks a task whose recorded PR was closed without merging:
+// the daemon never pushes to the known-closed PR. The needs_input pause
+// states the valid choices — reopen the same PR before requesting delivery,
+// or explicitly confirm that no further code is needed so the task closes as
+// cancelled — plus an explicit cancel closure. cause, when non-empty,
+// preserves the diagnostic that triggered the pause.
+func (e *Engine) pauseClosedPR(ctx context.Context, task *store.Task, pr merge.PullRequest, cause string) error {
+	prompt := fmt.Sprintf("关联 PR #%d（%s）已关闭且未合入，任务不会向已关闭的 PR 推送提交。请先在 GitHub 上重新打开该 PR 后再要求继续交付；如果确认无需继续改动并结单，请明确回复「无需继续改动，结单」；也可以执行取消操作明确结束任务。", task.PRNumber, pr.URL)
+	if cause != "" {
+		prompt += "\n" + cause
+	}
+	return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+		t.ResumeState = store.Running
+		t.ReconcileReason, t.ReconcileAction = "", ""
+	})
+}
+
+// concludeNoChanges closes a task whose Lead reported the explicit
+// "no_changes" verdict, which the controller accepts only on a persistent
+// human reply. The read-only workspace guard first verifies the claim: the
+// worktree must be clean (no staged, tracked or untracked edits) and its
+// HEAD must still be the checkpoint captured before the turn, so pre-existing
+// commits may remain but the turn left nothing new. Commit, push and the
+// whole delivery phase are skipped. The recorded PR is rechecked once at this
+// explicit closure and its identity is verified before any terminal
+// transition: a proven merge converges the task to merged, and a verified
+// unmerged PR — open or closed — ends cancelled under the human-confirmed
+// no-change closure. An identity mismatch or a failed recheck transitions
+// nothing and surfaces the sanitized cause.
+func (e *Engine) concludeNoChanges(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, before, checkpoint string) error {
+	// The controller accepts the explicit no-change closure only on a
+	// persistent human reply; this durable daemon-side gate keeps that true
+	// even against a stale or regressed controller.
+	if strings.TrimSpace(task.ReplyText) == "" {
+		return errors.New("runner: no_changes closure requires a persisted human reply")
+	}
+	if err := assertUnchangedWorkspace(ctx, e.Worktrees, ws, before); err != nil {
+		return err
+	}
+	pr, merged, err := e.provenMergedPR(ctx, task, repo)
+	if err != nil {
+		return err
+	}
+	if task.PRNumber > 0 {
+		if err := verifyPRIdentity(task, repo, pr); err != nil {
+			return err
+		}
+	}
+	if merged {
+		if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+			return err
+		}
+		removeLeadCheckpoint(checkpoint)
+		return nil
+	}
+	if err := e.cancelNoChanges(ctx, task); err != nil {
+		return err
+	}
+	// The control phase already released its sessions; the terminal closure
+	// also releases the retained Lead worktree and serves the checkpoint
+	// exactly like a cancelled run.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := e.Worktrees.Cleanup(cleanupCtx, repo, task.IssueNumber); err != nil {
+		return err
+	}
+	removeLeadCheckpoint(checkpoint)
+	return nil
+}
+
+// cancelNoChanges applies the human-confirmed no-change closure under the
+// state CAS: the task ends cancelled with any stale reconciliation
+// bookkeeping cleared and no remote write.
+func (e *Engine) cancelNoChanges(ctx context.Context, task *store.Task) error {
+	return e.update(ctx, task, func(t *store.Task) {
+		t.State = store.Cancelled
+		t.ResumeState = ""
+		t.ReconcileReason, t.ReconcileAction = "", ""
+	})
+}
+
+// assertUnchangedWorkspace is the read-only no_changes workspace guard: the
+// Lead worktree must be clean and its HEAD must still be the checkpoint
+// captured before the turn.
+func assertUnchangedWorkspace(ctx context.Context, m WorktreeManager, ws Workspace, before string) error {
+	clean, err := m.LeadWorkspaceClean(ctx, ws)
+	if err != nil {
+		return err
+	}
+	if !clean {
+		return errors.New("runner: Lead reported no changes but the worktree has staged, tracked or untracked edits")
+	}
+	head, err := m.Head(ctx, ws)
+	if err != nil {
+		return err
+	}
+	if head != before {
+		return fmt.Errorf("runner: Lead reported no changes but the worktree HEAD moved from %s to %s during the turn",
+			shortSHA(before), shortSHA(head))
+	}
+	return nil
+}
+
+// pauseNoChanges turns a real ErrNoChanges delivery failure into the
+// actionable needs_input pause: the recorded PR is rechecked once and a
+// proven merge converges the task to merged, a closed-unmerged PR pauses
+// with its instructions while preserving the no-change diagnostic, and
+// otherwise the human is asked for the concrete remaining changes or an
+// explicit no-further-change confirmation. A failed PR recheck preserves
+// both diagnostics and never claims a terminal state.
+func (e *Engine) pauseNoChanges(ctx context.Context, task *store.Task, repo config.Repo,
+	cause error, checkpoint string) error {
+	pr, merged, err := e.provenMergedPR(ctx, task, repo)
+	if err != nil {
+		return fmt.Errorf("%w (%v)", cause, err)
+	}
+	if merged {
+		if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+			return err
+		}
+		removeLeadCheckpoint(checkpoint)
+		return nil
+	}
+	if task.PRNumber > 0 && pr.State == "closed" {
+		if err := e.pauseClosedPR(ctx, task, pr,
+			fmt.Sprintf("交付失败原因：%v。", cause)); err != nil {
+			return err
+		}
+	} else {
+		prompt := fmt.Sprintf("工作区相对基线没有任何待交付改动（%v）。请回复仍需完成的具体改动；如果确认无需继续改动并结单，请明确回复「无需继续改动，结单」。", cause)
+		if err := e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+			t.ResumeState = store.Running
+			t.ReconcileReason, t.ReconcileAction = "", ""
+		}); err != nil {
+			return err
+		}
+	}
+	// The controller completed, so its sessions are closed; the paused task
+	// resumes through a fresh Lead phase and never through this checkpoint.
+	removeLeadCheckpoint(checkpoint)
+	return nil
+}
+
 func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	task, err := tx.Task(taskID)
 	if err != nil {
@@ -339,6 +598,13 @@ func parseLeadResult(text string) (leadResult, error) {
 	case "needs_input":
 		if strings.TrimSpace(res.Question) == "" {
 			return leadResult{}, errors.New(`lead status "needs_input" requires a non-empty question`)
+		}
+	case "no_changes":
+		if strings.TrimSpace(res.Summary) == "" {
+			return leadResult{}, errors.New(`lead status "no_changes" requires a non-empty summary`)
+		}
+		if strings.TrimSpace(res.Question) != "" || len(res.Options) > 0 || strings.TrimSpace(res.PRBody) != "" {
+			return leadResult{}, errors.New(`lead status "no_changes" rejects a question, options and a PR body`)
 		}
 	default:
 		return leadResult{}, fmt.Errorf("lead returned an unknown status %q", res.Status)

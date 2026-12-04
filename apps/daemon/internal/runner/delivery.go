@@ -340,6 +340,17 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 		pr.HeadBranch != task.Branch {
 		return fmt.Errorf("GitHub did not confirm the reviewed PR was merged")
 	}
+	return e.finalizeMergedTask(ctx, task, pr)
+}
+
+// finalizeMergedTask is confirmMerge's durable finalization transaction for a
+// PR whose merge GitHub has already proven: it closes and drains the Lead
+// actor, converges the task to merged and clears any stale journal and
+// reconcile bookkeeping under an optimistic CAS on the task state. The
+// reviewed merge guards above stay unchanged; callers on preflight or closure
+// paths must have verified the merged PR identity (number, task branch,
+// configured base) for their own path.
+func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
 	var merged store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)

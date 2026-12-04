@@ -38,6 +38,13 @@ type WorktreeManager interface {
 	// ContainsBase reports whether the workspace HEAD already contains the
 	// given base SHA as an ancestor (git merge-base --is-ancestor).
 	ContainsBase(context.Context, Workspace, string) (bool, error)
+	// LeadWorkspaceClean reports, strictly read-only, whether the workspace
+	// has no staged, tracked or untracked changes relative to HEAD.
+	LeadWorkspaceClean(context.Context, Workspace) (bool, error)
+	// Cleanup removes the registered worktrees of a terminal issue while
+	// retaining Git history; it is only invoked after a durable terminal
+	// transition.
+	Cleanup(context.Context, config.Repo, int) error
 }
 
 // Engine drives the Lead-based execution kernel. The Lead agent owns dynamic
@@ -174,6 +181,19 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 		return err
 	}
 	if task.PendingEffect != "" {
+		// A Running task whose recorded PR is proven merged is already
+		// finished on the remote: the stale journal record clears only on
+		// that proof, and an unmerged PR keeps the ordinary journal
+		// recovery below untouched.
+		if task.State == store.Running {
+			pr, merged, err := e.provenMergedPR(ctx, task, repo)
+			if err != nil {
+				return err
+			}
+			if merged {
+				return e.finalizeMergedTask(ctx, task, pr)
+			}
+		}
 		return e.recoverEffect(ctx, task, repo)
 	}
 	switch task.State {

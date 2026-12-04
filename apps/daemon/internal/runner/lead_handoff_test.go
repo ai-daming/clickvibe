@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +49,13 @@ func (f *fakeWorktrees) FetchBase(context.Context, config.Repo, Workspace) (stri
 }
 func (f *fakeWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {
 	return true, nil
+}
+func (f *fakeWorktrees) LeadWorkspaceClean(context.Context, Workspace) (bool, error) {
+	return true, nil
+}
+
+func (f *fakeWorktrees) Cleanup(context.Context, config.Repo, int) error {
+	return nil
 }
 
 func checkpointDir(t *testing.T) (string, string) {
@@ -143,7 +151,7 @@ func TestLeadCheckpointMissingOrIncomplete(t *testing.T) {
 	}
 }
 
-func newResumeTask(t *testing.T, db *store.Store, repoName, branch string) store.Task {
+func newResumeTask(t *testing.T, db *store.Store, repoName, branch string, issue int) store.Task {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -151,7 +159,8 @@ func newResumeTask(t *testing.T, db *store.Store, repoName, branch string) store
 		t.Fatal(err)
 	}
 	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{
-		Repo: repoName, IssueKey: repoName + "#7", IssueNumber: 7, Title: "resume fixture",
+		Repo: repoName, IssueKey: repoName + "#" + strconv.Itoa(issue),
+		IssueNumber: issue, Title: "resume fixture",
 		State: store.Queued, CreatedAt: now,
 	}}, nil); err != nil {
 		t.Fatal(err)
@@ -182,7 +191,7 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 	}
 	defer db.Close()
 	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	ws := Workspace{Dir: filepath.Join(root, "ws"), Branch: "cv/issue-7", BaseSHA: ""}
 	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", false); err != nil {
 		t.Fatal(err)
@@ -213,10 +222,16 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 			{ActorID: "a1", TaskID: task.ID}, {ActorID: "a1", TaskID: task.ID}},
 			errParts: []string{"duplicate adopted shim"}},
 		"branch-mismatch": {branch: "cv/other", errParts: []string{"branch", "does not match"}},
+		"merged-state": {branch: "cv/issue-7", errParts: []string{"resume requires a running or parked task"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			probe := task
 			probe.Branch = tc.branch
+			if name == "merged-state" {
+				// A converged task must never re-attach to a controller: the
+				// resume refuses before touching any engine state.
+				probe.State = store.Merged
+			}
 			logRoot := logs
 			if tc.logRoot != "" {
 				logRoot = tc.logRoot
@@ -290,7 +305,7 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	}
 	defer db.Close()
 	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
 	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
 	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, false)

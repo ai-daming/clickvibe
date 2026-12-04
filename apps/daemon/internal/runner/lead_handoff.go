@@ -13,6 +13,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -164,6 +165,14 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 		}
 		adopted[meta.ActorID] = meta
 	}
+	// Rejecting a resume of a merged or cancelled task is pure input
+	// validation: it runs before any checkpoint or session plumbing is
+	// touched so a stale trigger fails fast with a state-specific error.
+	if task.State != store.Running && task.State != store.NeedsInput {
+		err := fmt.Errorf("runner: resume requires a running or parked task, state is %q", task.State)
+		notify(err)
+		return err
+	}
 	ck, ckPath, err := readLeadCheckpoint(e.LogRoot, task.ID)
 	if err != nil {
 		err = fmt.Errorf("load lead checkpoint: %w", err)
@@ -192,11 +201,6 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 		notify(err)
 		return err
 	}
-	if task.State != store.Running && task.State != store.NeedsInput {
-		err := fmt.Errorf("runner: resume requires a running or parked task, state is %q", task.State)
-		notify(err)
-		return err
-	}
 	// The resumed control phase starts from a clean slate: rewrite the
 	// checkpoint as an unclean replay before any controller is launched, so
 	// a crash of this daemon mid-resume can never look like a clean detach.
@@ -206,7 +210,7 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 		return err
 	}
 	if err := e.controlLead(ctx, &task, repo, discovery.Issue{}, ck.Workspace, ck.Before,
-		e.Detached, adopted, ready, ckPath, !clean); err != nil {
+		merge.PullRequest{}, e.Detached, adopted, ready, ckPath, !clean); err != nil {
 		// A parked outcome is a normal terminal state at this boundary: the
 		// task stays parked for the queue and the remaining phases run on
 		// the ordinary engine loop after a later resume, so it is not an
