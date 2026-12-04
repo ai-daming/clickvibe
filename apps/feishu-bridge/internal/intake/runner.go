@@ -314,9 +314,7 @@ func (s *Service) intakeWithProgress(ctx context.Context, in *store.Intake, thro
 		if !first {
 			key = fmt.Sprintf("%s/update/%d", anchor, update)
 		}
-		// Snapshots render unfinished cards, so every publish — the final
-		// fold included — carries the active phase; the separate Finished
-		// completion stays phase-free.
+		// The final progress snapshot stays open until the completion card.
 		if err := s.enqueueIntakeCard(ctx, in, key, "", store.IntakeCard{Anchor: anchor, Timeline: lines, Phase: "intake"}); err != nil {
 			if ctx.Err() == nil {
 				slog.Warn("could not enqueue intake progress", "intake", in.ID, "error", err)

@@ -65,8 +65,7 @@ func TestIntakeProgressCarriesPhaseUntilCompletion(t *testing.T) {
 			second.IntakeCard.Phase != "intake" || second.IntakeCard.Finished {
 			t.Fatalf("second progress card = %+v", second)
 		}
-		// Completion: the final snapshot folds the pending progress without
-		// the active phase, and the finished card keeps existing semantics.
+		// The last progress snapshot retains the analysis header until completion.
 		stages <- toolProgress("write", "web/src/App.tsx", false, false)
 		close(stages)
 		stages = nil
