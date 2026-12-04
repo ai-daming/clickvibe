@@ -124,7 +124,8 @@ type Dispatcher struct {
 	closed bool
 
 	// logf receives one-line safe loss warnings; production defaults to the
-	// standard logger and tests capture it.
+	// standard logger and tests capture it. Immutable once the worker starts:
+	// it is installed by newDispatcher before the loop goroutine exists.
 	logf func(format string, args ...any)
 }
 
@@ -134,6 +135,16 @@ type Dispatcher struct {
 // Sink calls and must be shut down (Shutdown or Close) before the store is
 // closed. Startup drains any durable rows a previous daemon left pending.
 func NewDispatcher(parent context.Context, publisher *Publisher, capacity int) *Dispatcher {
+	return newDispatcher(parent, publisher, capacity, nil)
+}
+
+// newDispatcher is the single construction point: it installs every field
+// the worker loop reads — including the loss-warning sink, which tests
+// capture — before the worker goroutine starts. The callback is immutable
+// for the dispatcher's lifetime, so the loop never reads a field that is
+// still being written (a nil logf keeps the standard-logger default).
+func newDispatcher(parent context.Context, publisher *Publisher, capacity int,
+	logf func(format string, args ...any)) *Dispatcher {
 	if capacity <= 0 {
 		capacity = dispatchQueueCapacity
 	}
@@ -150,6 +161,7 @@ func NewDispatcher(parent context.Context, publisher *Publisher, capacity int) *
 		ctx:        ctx,
 		cancel:     cancel,
 		closeLimit: dispatchCloseLimit,
+		logf:       logf,
 	}
 	go d.loop()
 	return d

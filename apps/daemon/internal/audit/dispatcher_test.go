@@ -70,16 +70,21 @@ func (g *gatedHost) posts() []string {
 	return append([]string(nil), g.bodies...)
 }
 
-// captureDispatchLines captures the dispatcher's shed warnings.
-func captureDispatchLines(d *Dispatcher) func() []string {
+// captureDispatchLines constructs a dispatcher whose safe loss lines are
+// captured, returning the dispatcher and a snapshot reader. The capture
+// callback is installed by newDispatcher before the worker goroutine starts
+// — logf is immutable for the dispatcher's lifetime — so capturing never
+// races the loop that emits the warnings.
+func captureDispatchLines(parent context.Context, publisher *Publisher,
+	capacity int) (*Dispatcher, func() []string) {
 	var mu sync.Mutex
 	var lines []string
-	d.logf = func(format string, args ...any) {
+	d := newDispatcher(parent, publisher, capacity, func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
 		lines = append(lines, fmt.Sprintf(format, args...))
-	}
-	return func() []string {
+	})
+	return d, func() []string {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]string(nil), lines...)
@@ -165,8 +170,7 @@ func TestDispatcherPostsAsynchronouslyInEnqueueOrder(t *testing.T) {
 func TestDispatcherShedsOverflowWithSafeLoss(t *testing.T) {
 	ctx, db, task := fixture(t, nil)
 	gated := newGatedHost()
-	d := NewDispatcher(ctx, &Publisher{Store: db, GitHub: gated}, 1)
-	lines := captureDispatchLines(d)
+	d, lines := captureDispatchLines(ctx, &Publisher{Store: db, GitHub: gated}, 1)
 	t.Cleanup(func() { _ = d.Close() })
 	repo := testRepoConfig(false)
 
@@ -212,8 +216,7 @@ func TestDispatcherShedsOverflowWithSafeLoss(t *testing.T) {
 // shutdown sheds with an explicit log line, and Shutdown stays idempotent.
 func TestDispatcherShutdownDrainsAndStopsAdmission(t *testing.T) {
 	ctx, db, task := fixture(t, nil)
-	d := NewDispatcher(ctx, &Publisher{Store: db, GitHub: &recordingGitHub{}}, 0)
-	lines := captureDispatchLines(d)
+	d, lines := captureDispatchLines(ctx, &Publisher{Store: db, GitHub: &recordingGitHub{}}, 0)
 	repo := testRepoConfig(false)
 
 	d.Review(ctx, repo, task, 1, 81, testPR(17, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), testVerdict())
@@ -402,8 +405,7 @@ func TestDispatcherCloseIsBoundedWhenPostStalled(t *testing.T) {
 // no-op instead of panicking.
 func TestDispatcherWithNilPublisherIsSafe(t *testing.T) {
 	ctx, _, task := fixture(t, nil)
-	d := NewDispatcher(ctx, nil, 0)
-	lines := captureDispatchLines(d)
+	d, lines := captureDispatchLines(ctx, nil, 0)
 	d.Review(ctx, testRepoConfig(false), task, 1, 85, testPR(17, "ffffffffffffffffffffffffffffffffffffffff"), testVerdict())
 	d.Reconcile(ctx, testRepoConfig(false), task, 7, store.Merging, errors.New("boom"))
 	if err := d.Close(); err != nil {
@@ -431,8 +433,7 @@ func TestDispatcherDurableQueueDeliversInInsertionOrderUnderSaturation(t *testin
 	// The drain must never block on the test double's signal buffer, so it
 	// holds every milestone's entry signal (same as the runner-level probe).
 	gated.entered = make(chan struct{}, 128)
-	d := NewDispatcher(ctx, &Publisher{Store: db, GitHub: gated}, 0)
-	lines := captureDispatchLines(d)
+	d, lines := captureDispatchLines(ctx, &Publisher{Store: db, GitHub: gated}, 0)
 	t.Cleanup(func() { _ = d.Close() })
 	repo := testRepoConfig(false)
 	pr := testPR(17, "dddddddddddddddddddddddddddddddddddddddd")
@@ -773,8 +774,7 @@ func TestDispatcherRescansAfterLocalScanFailure(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	d := NewDispatcher(context.Background(), &Publisher{Store: db, GitHub: &recordingGitHub{}}, 0)
-	lines := captureDispatchLines(d)
+	d, lines := captureDispatchLines(context.Background(), &Publisher{Store: db, GitHub: &recordingGitHub{}}, 0)
 	time.Sleep(1200 * time.Millisecond)
 	if err := d.Close(); err != nil {
 		t.Fatalf("bounded shutdown over a persistently failing store: %v", err)
