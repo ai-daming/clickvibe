@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -36,31 +37,99 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
-	if task.PRBody != "" && pr.Body != buildPRBody(task) {
-		effectCtx, leave, err := e.beginEffect(ctx)
-		if err != nil {
+	if task.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(task)) {
+		return e.confirmPR(ctx, task, repo, pr, head)
+	}
+	if err := e.checkDeliveryReplayBase(ctx, task, repo, head); err != nil {
+		return err
+	}
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	if err := e.update(ctx, task, func(t *store.Task) {
+		t.PRNumber, t.PRURL = pr.Number, pr.URL
+		t.PendingEffect = "update_pr_body:" + head
+	}); err != nil {
+		return err
+	}
+	return e.updatePRBody(ctx, task, repo, head)
+}
+
+func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	body := buildPRBody(task)
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		defer leave()
-		ctx = effectCtx
-		if err := e.update(ctx, task, func(t *store.Task) {
-			t.PRNumber, t.PRURL = pr.Number, pr.URL
-			t.PendingEffect = "update_pr_body:" + head
-		}); err != nil {
+		writeErr := e.GitHub.UpdatePRBody(ctx, repo, task.PRNumber, body)
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := e.GitHub.UpdatePRBody(ctx, repo, pr.Number, buildPRBody(task)); err != nil {
+		if writeErr != nil && !github.IsTransientPRBodyUpdate(writeErr) {
+			return writeErr
+		}
+		if writeErr != nil && attempt < maxAttempts {
+			timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+
+		// The previous write may have landed. A matching, open PR is the
+		// evidence required to either confirm delivery or replay the write.
+		pr, readErr := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		pr, err = e.GitHub.GetPR(ctx, repo, pr.Number)
-		if err != nil {
-			return err
+		if writeErr == nil {
+			if readErr != nil {
+				return readErr
+			}
+			return e.confirmPR(ctx, task, repo, pr, head)
+		}
+		if readErr != nil {
+			return fmt.Errorf("could not reconcile the PR body update: %w (PR read failed: %v)", writeErr, readErr)
+		}
+		if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
+			return fmt.Errorf("could not reconcile the PR body update: %w (PR identity or open state changed)", writeErr)
+		}
+		if deliveredBodyMatches(pr.Body, body) {
+			return e.confirmPR(ctx, task, repo, pr, head)
+		}
+		if attempt == maxAttempts {
+			return writeErr
 		}
 	}
-	return e.confirmPR(ctx, task, repo, pr, head)
 }
 
 func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	pr, exists, err := e.GitHub.FindPR(ctx, repo, task.Branch)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return e.syncPRBody(ctx, task, repo, pr, head)
+	}
+	if task.PRNumber != 0 {
+		return fmt.Errorf("GitHub did not find the recorded PR for the branch")
+	}
+	if err := e.checkDeliveryReplayBase(ctx, task, repo, head); err != nil {
+		return err
+	}
+	// Confirm the branch after the PR lookup and before journaling the create.
+	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
+	if err != nil {
+		return err
+	}
+	if !exists || actual != head {
+		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
+	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
 		return err
@@ -69,18 +138,23 @@ func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Rep
 	if err := e.update(ctx, task, func(t *store.Task) { t.PendingEffect = "create_pr:" + head }); err != nil {
 		return err
 	}
-	pr, err := e.GitHub.CreatePR(ctx, repo, task.Branch, task.Title, buildPRBody(task))
+	pr, err = e.GitHub.CreatePR(ctx, repo, task.Branch, task.Title, buildPRBody(task))
 	if err != nil {
 		return err
 	}
 	return e.confirmPR(ctx, task, repo, pr, head)
 }
 
+func deliveredBodyMatches(actual, expected string) bool {
+	return strings.TrimSpace(strings.ReplaceAll(actual, "\r\n", "\n")) ==
+		strings.TrimSpace(strings.ReplaceAll(expected, "\r\n", "\n"))
+}
+
 func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
-	if task.PRBody != "" && pr.Body != buildPRBody(task) {
+	if task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)) {
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
 	return e.update(ctx, task, func(t *store.Task) {
@@ -113,20 +187,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if task.State != store.Running {
 			return store.ErrConflict
 		}
-		pr, exists, err := e.GitHub.FindPR(ctx, repo, task.Branch)
-		if err != nil {
-			return err
-		}
-		if exists {
-			if task.ReconcileAction == "resolve_unmerged" {
-				return e.syncPRBody(ctx, task, repo, pr, head)
-			}
-			return e.confirmPR(ctx, task, repo, pr, head)
-		}
-		if task.ReconcileAction != "resolve_unmerged" {
-			return fmt.Errorf("GitHub has no PR for the recorded branch; resolve the unmerged task to create it")
-		}
-		return e.afterPush(ctx, task, repo, head)
+		return e.createPR(ctx, task, repo, head)
 	case "update_pr_body":
 		if task.State != store.Running || task.PRNumber <= 0 || task.PRBody == "" {
 			return store.ErrConflict
@@ -135,12 +196,9 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if err != nil {
 			return err
 		}
-		if task.ReconcileAction == "resolve_unmerged" {
-			return e.syncPRBody(ctx, task, repo, pr, head)
-		}
-		return e.confirmPR(ctx, task, repo, pr, head)
+		return e.syncPRBody(ctx, task, repo, pr, head)
 	case "merge":
-		if task.State != store.Merging || task.ReviewedSHA != head {
+		if task.State != store.Merging || task.PRNumber <= 0 || task.ReviewedSHA != head {
 			return store.ErrConflict
 		}
 		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
@@ -153,8 +211,11 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if pr.State == "merged" {
 			return e.confirmMerge(ctx, task, pr)
 		}
-		if pr.State != "open" || task.ReconcileAction != "resolve_unmerged" {
+		if pr.State != "open" {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
+		}
+		if task.ReconcileAction != "resolve_unmerged" {
+			return fmt.Errorf("the matching PR is still open on GitHub. After verifying the merge did not land, reply with /retry-merge to try again")
 		}
 		return e.merge(ctx, task, repo)
 	default:
@@ -169,9 +230,6 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	}
 	if exists && got == head {
 		return e.afterPush(ctx, task, repo, head)
-	}
-	if task.ReconcileAction != "resolve_unmerged" {
-		return fmt.Errorf("GitHub did not confirm the recorded push completed")
 	}
 	if exists {
 		// After a rejected or manually reopened review ReviewedSHA is cleared.
@@ -188,8 +246,8 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return err
 	}
-	if ws.Branch != task.Branch {
-		return fmt.Errorf("local branch differs from the recorded operation")
+	if err := e.checkDeliveryBase(ctx, task, repo, ws, head); err != nil {
+		return err
 	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
@@ -200,6 +258,44 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 		return err
 	}
 	return e.afterPush(ctx, task, repo, head)
+}
+
+// A landed effect can be confirmed from GitHub alone. Before a resumed
+// delivery performs a new write, apply the Done gate to the journaled HEAD.
+func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	if task.ReconcileAction == "" {
+		return nil
+	}
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return err
+	}
+	return e.checkDeliveryBase(ctx, task, repo, ws, head)
+}
+
+func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head string) error {
+	if ws.Branch != task.Branch {
+		return fmt.Errorf("local branch differs from the recorded operation")
+	}
+	current, err := e.Worktrees.Head(ctx, ws)
+	if err != nil {
+		return err
+	}
+	if current != head {
+		return fmt.Errorf("local HEAD differs from the recorded operation")
+	}
+	base, err := e.Worktrees.FetchBase(ctx, repo, ws)
+	if err != nil {
+		return err
+	}
+	contains, err := e.Worktrees.ContainsBase(ctx, ws, base)
+	if err != nil {
+		return err
+	}
+	if !contains {
+		return fmt.Errorf("the recorded candidate does not contain the current base branch %s", repo.BaseBranch)
+	}
+	return nil
 }
 
 func storedReviewBaseline(report string) string {

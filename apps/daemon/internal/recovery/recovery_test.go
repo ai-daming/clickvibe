@@ -386,7 +386,8 @@ func TestStartupPendingMergeGoesReconcileWithAction(t *testing.T) {
 	if !strings.Contains(current.ReconcileReason, "merging") || !strings.Contains(current.ReconcileReason, effect) {
 		t.Fatalf("reconcile prompt must name the phase and effect: %q", current.ReconcileReason)
 	}
-	if !strings.Contains(current.ReconcileReason, "resolve_unmerged") {
+	if !strings.Contains(current.ReconcileReason, "/resume") || !strings.Contains(current.ReconcileReason, "/retry-merge") ||
+		strings.Contains(current.ReconcileReason, "resolve_unmerged") || strings.Contains(current.ReconcileReason, "/resolve-unmerged") {
 		t.Fatalf("reconcile prompt must offer the valid merge action: %q", current.ReconcileReason)
 	}
 }

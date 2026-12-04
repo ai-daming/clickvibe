@@ -504,3 +504,32 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 		}
 	})
 }
+
+func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
+	for _, tc := range []struct {
+		stderr    string
+		transient bool
+	}{
+		{"connection reset by peer", true},
+		{"server unavailable (HTTP 499)", true},
+		{"upstream failure (HTTP 520)", true},
+		{"forbidden (HTTP 403): connection reset", false},
+		{"not found (HTTP 404)", false},
+		{"unprocessable (HTTP 422)", false},
+		{"rate limited (HTTP 429) after EOF", false},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "count")
+			countingGH(t, counter, `printf '%s\n' "$CV_PR_BODY_STDERR" >&2; exit 1
+`)
+			t.Setenv("CV_PR_BODY_STDERR", tc.stderr)
+			err := New(nil).UpdatePRBody(t.Context(), config.Repo{Repo: "testorg/project"}, 17, "body")
+			if err == nil || IsTransientPRBodyUpdate(err) != tc.transient || !strings.Contains(err.Error(), tc.stderr) {
+				t.Fatalf("unexpected classification for %q: %v", tc.stderr, err)
+			}
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("PR body edit invoked gh %d times, want once", calls)
+			}
+		})
+	}
+}

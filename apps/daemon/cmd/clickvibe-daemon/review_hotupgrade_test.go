@@ -1083,7 +1083,8 @@ func TestReviewHotUpgradeTrueCrashMergingReconcile(t *testing.T) {
 	if final.State != store.Reconcile || final.PendingEffect != "merge:"+fx.candidate {
 		t.Fatalf("crashed merge = %+v, want reconcile with pending_effect merge:<sha>", final)
 	}
-	if !strings.Contains(final.ReconcileReason, "resolve_unmerged") {
+	if !strings.Contains(final.ReconcileReason, "/resume") || !strings.Contains(final.ReconcileReason, "/retry-merge") ||
+		strings.Contains(final.ReconcileReason, "resolve_unmerged") || strings.Contains(final.ReconcileReason, "/resolve-unmerged") {
 		t.Fatalf("reconcile prompt does not offer the merge recovery action: %+v", final)
 	}
 	if !strings.Contains(final.ReconcileReason, "merging") ||

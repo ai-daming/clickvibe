@@ -49,6 +49,7 @@ type strictPRHost struct {
 	frozenBase string
 
 	published  int
+	finds      int
 	bodyEdits  int
 	mergeCalls int // MergePR invocations, including refused ones
 	merged     int
@@ -73,6 +74,7 @@ func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.Pul
 }
 
 func (h *strictPRHost) FindPR(_ context.Context, _ config.Repo, _ string) (merge.PullRequest, bool, error) {
+	h.finds++
 	if h.pr.Number == 0 {
 		return h.pr, false, nil
 	}
@@ -97,9 +99,16 @@ func (h *strictPRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int
 	return nil
 }
 
-func (h *strictPRHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
-	sha := h.branchHead(branch)
-	return sha, sha != "", nil
+func (h *strictPRHost) GetBranchSHA(ctx context.Context, _ config.Repo, branch string) (string, bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", h.origin, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return h.branchHead(branch), true, nil
 }
 
 func (h *strictPRHost) MergePR(_ context.Context, repo config.Repo, n int, sha string) error {
@@ -698,9 +707,8 @@ func (f *strictFixture) seedPR17() {
 		"https://example.test/pull/17", "open", true, "Update docs"
 }
 
-// seedMergingAdmission turns the fixture's queued discovery row into the
-// durable state an approve_merge reply leaves behind.
-func (f *strictFixture) seedMergingAdmission(apply func(*store.Task)) {
+// seedQueuedTask sets up a phase admission or a pending human action.
+func (f *strictFixture) seedQueuedTask(apply func(*store.Task)) {
 	f.t.Helper()
 	queued, _, err := f.db.Tasks(f.ctx, store.Filter{Repo: f.repo.Repo, State: store.Queued})
 	if err != nil || len(queued) != 1 {
@@ -781,7 +789,7 @@ func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
 	f := newStrictFixture(t, "auto-if-green")
 	head := f.commitCandidate("candidate")
 	f.seedPR17()
-	f.seedMergingAdmission(func(t *store.Task) {
+	f.seedQueuedTask(func(t *store.Task) {
 		t.Branch = strictIssueBranch
 		t.PRNumber = 17
 		t.ReviewedSHA = head

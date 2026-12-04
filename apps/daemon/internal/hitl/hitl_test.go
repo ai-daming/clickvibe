@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -547,5 +548,61 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 			got.ReconcileAction != action || got.ResumeState != store.Merging {
 			t.Fatalf("%s did not clear the drift streak: %+v", action, got)
 		}
+	}
+}
+
+func TestGitHubReconcileGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		pendingEffect, reply, action string
+	}{
+		{"", "/resume", "resume"},
+		{"push:abc", "/cancel", "cancel"},
+		{"create_pr:abc", "/resume", "resume"},
+		{"update_pr_body:abc", "/resume", "resume"},
+		{"merge:abc", "/retry-merge", "resolve_unmerged"},
+		{"merge:abc", "/resolve-unmerged", "resolve_unmerged"},
+	} {
+		t.Run(tc.pendingEffect+tc.reply, func(t *testing.T) {
+			ctx, db, task := fixture(t, store.Running)
+			task, err := db.UpdateTask(ctx, task.ID, task.State, func(current *store.Task) error {
+				current.PendingEffect = tc.pendingEffect
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attention := store.Attention{Kind: KindReconcileRequired, Prompt: "Recovery required."}
+			if err := (ControlAPI{Store: db}).Notify(ctx, attention, task); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeGitHub{}
+			poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+			if err := poller.Tick(ctx); err != nil || len(fake.comments) != 1 {
+				t.Fatalf("failed to post reconcile comment: %v", err)
+			}
+			comment := fake.comments[0]
+			merge := strings.HasPrefix(tc.pendingEffect, "merge:")
+			if !strings.Contains(comment.Body, "/resume") || !strings.Contains(comment.Body, "/cancel") ||
+				strings.Contains(comment.Body, "/retry-merge") != merge || strings.Contains(comment.Body, "/resolve-unmerged") {
+				t.Fatalf("invalid guidance for %q: %s", tc.pendingEffect, comment.Body)
+			}
+			fake.comments = append(fake.comments, github.Comment{
+				ID: comment.ID + 1, Author: "maintainer", Body: tc.reply, CreatedAt: comment.CreatedAt,
+			})
+			if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+				t.Fatalf("failed to consume %q: posts=%d error=%v", tc.reply, fake.posts, err)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.action == "cancel" {
+				if got.State != store.Cancelled || got.PendingEffect != tc.pendingEffect || got.ReconcileAction != "" {
+					t.Fatalf("cancel did not stop the task with its recorded effect: %+v", got)
+				}
+			} else if got.State != store.Queued || got.ReconcileAction != tc.action || got.PendingEffect != tc.pendingEffect {
+				t.Fatalf("reply %q did not persist %q: %+v", tc.reply, tc.action, got)
+			}
+		})
 	}
 }

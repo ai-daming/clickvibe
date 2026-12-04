@@ -148,9 +148,9 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 		if task.PendingEffect != "" {
 			prompt = fmt.Sprintf("The daemon stopped during the %s stage while %s was in flight. Verify the remote result before resolving this task.", stage, task.PendingEffect)
 			if strings.HasPrefix(task.PendingEffect, "merge:") {
-				prompt += " If the merge did not land, use resolve_unmerged."
+				prompt += " Use /resume to check whether the PR merged. If you verify it is still open, use /retry-merge."
 			} else {
-				prompt += " If the remote write did not happen, use resume."
+				prompt += " Use /resume to check the remote result and continue delivery."
 			}
 		}
 		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt}, task)

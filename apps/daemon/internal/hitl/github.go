@@ -154,7 +154,10 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
-		instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		instructions = "Reply with `/resume` to continue recovery or `/cancel` to cancel the task."
+		if strings.HasPrefix(task.PendingEffect, "merge:") {
+			instructions = "Reply with `/resume` to check whether the PR merged, `/retry-merge` after verifying it is still open, or `/cancel` to cancel the task."
+		}
 	}
 	body := attention.Prompt
 	if task.PRURL != "" {
@@ -212,7 +215,7 @@ func commandFor(kind, text string) string {
 		return "reply"
 	case kind == KindReconcileRequired && text == "/resume":
 		return "resume"
-	case kind == KindReconcileRequired && text == "/resolve-unmerged":
+	case kind == KindReconcileRequired && (text == "/retry-merge" || text == "/resolve-unmerged"):
 		return "resolve_unmerged"
 	default:
 		return ""

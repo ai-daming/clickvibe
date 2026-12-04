@@ -274,7 +274,7 @@ stateDiagram-v2
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `needs_input` 态：任意非空回复作为答复并继续；
   - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；
-  - `reconcile_required` 态：识别 `/resume` 或 `/resolve-unmerged`。
+  - `reconcile_required` 态：提示 `/resume`（核对并继续交付）和 `/cancel`。仅 `merge:` 挂起时，`/resume` 只核对合并结果，并提示在确认 PR 仍开放后使用 `/retry-merge`。系统仍识别历史别名 `/resolve-unmerged`。
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
 
 ### 8.2 Control HTTP API & SSE 契约
