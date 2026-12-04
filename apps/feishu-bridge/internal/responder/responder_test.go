@@ -19,7 +19,7 @@ func seamResponder(dirs []string, fn func(ctx context.Context, prompt string, ti
 }
 
 func TestValidIntentsComplete(t *testing.T) {
-	for _, intent := range []string{IntentChat, IntentClarify, IntentReply, IntentSteer,
+	for _, intent := range []string{IntentChat, IntentClarify, IntentReply, IntentAnswer, IntentSteer,
 		IntentApproveMerge, IntentResume, IntentResolveUnmerged, IntentCancel} {
 		if !validIntent(intent) {
 			t.Fatalf("%s must be a valid intent", intent)

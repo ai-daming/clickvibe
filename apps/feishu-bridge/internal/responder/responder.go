@@ -43,6 +43,8 @@ const (
 	// IntentReply covers questions about the task, review report, progress or
 	// queue: answer from the provided data, no state.
 	IntentReply = "reply"
+	// IntentAnswer is a clear answer to an open question or a rework request.
+	IntentAnswer = "answer"
 	// IntentSteer is a clear directive to adjust running work.
 	IntentSteer = "steer"
 	// IntentApproveMerge is a clear approval to merge.
@@ -201,7 +203,7 @@ func (r *Responder) Respond(ctx context.Context, req Request) (Result, error) {
 // validIntent reports whether s is one of the eight schema intents.
 func validIntent(s string) bool {
 	switch s {
-	case IntentChat, IntentClarify, IntentReply, IntentSteer,
+	case IntentChat, IntentClarify, IntentReply, IntentAnswer, IntentSteer,
 		IntentApproveMerge, IntentResume, IntentResolveUnmerged, IntentCancel:
 		return true
 	}
@@ -212,7 +214,7 @@ func validIntent(s string) bool {
 // dispatched; chat/clarify/reply are informational only.
 func isActionIntent(s string) bool {
 	switch s {
-	case IntentSteer, IntentApproveMerge, IntentResume, IntentResolveUnmerged, IntentCancel:
+	case IntentAnswer, IntentSteer, IntentApproveMerge, IntentResume, IntentResolveUnmerged, IntentCancel:
 		return true
 	}
 	return false
@@ -279,12 +281,12 @@ func buildPrompt(req Request, excerpts []reportExcerpt, unreadable []string) str
 - 必须用用户消息的语言回复。
 - 保守分诊：只有当用户用清晰、明确、不含糊的措辞下达指令时才输出动作类 intent；提问、客套、抱怨、转述都不算指令。在多种可能之间拿不准时输出 clarify，并只问一个简短的确认问题。
 - 只能输出 allowed_actions 中列出的动作 intent；如果用户想执行的动作不在其中，输出 clarify，并如实说明该操作当前阶段不可用，绝不能暗示已执行任何动作。
-- intent 含义：chat=闲聊问候；reply=就任务/审查报告/进度/队列提问；steer=明确要求调整正在运行的工作方向；approve_merge=明确批准合并；resume=明确要求恢复暂停的任务；resolve_unmerged=明确要求按未合并收尾；cancel=明确要求取消任务；clarify=意图模糊需要反问。
+- intent 含义：chat=闲聊问候；reply=就任务/审查报告/进度/队列提问；answer=明确回应当前待办中的提问并选定方案，或明确要求在合并前返工；steer=明确要求调整正在运行的工作方向；approve_merge=明确批准合并；resume=明确要求恢复暂停的任务；resolve_unmerged=明确要求按未合并收尾；cancel=明确要求取消任务；clarify=意图模糊需要反问。
 - 绝不编造编号、链接或报告内容；下方资料里没有的信息就直说你不知道。
 - reply 为一到两句可直接公开的短句，不要列表、不要代码块。
 
 只输出一个 JSON 对象，不要多余文字、不要代码块标记：
-{"intent":"chat|clarify|reply|steer|approve_merge|resume|resolve_unmerged|cancel","reply":"<用用户语言的公开回复>"}
+{"intent":"chat|clarify|reply|answer|steer|approve_merge|resume|resolve_unmerged|cancel","reply":"<用用户语言的公开回复>"}
 
 `)
 	if v := plainText(req.IssueKey, maxMetaRunes); v != "" {
