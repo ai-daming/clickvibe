@@ -44,6 +44,102 @@ func seedTasks(t *testing.T, db *Store, repo, firstState string) {
 	}
 }
 
+func TestChangeCanceledAfterSQLRollback(t *testing.T) {
+	for _, stage := range []string{"query", "commit"} {
+		t.Run(stage, func(t *testing.T) {
+			db := openTestStore(t, 25)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			watch, unsubscribe := db.WatchTask("test-task")
+			defer unsubscribe()
+
+			err := db.Change(ctx, func(tx *Tx) error {
+				if _, err := tx.Exec("CREATE TABLE rollback_test (id INTEGER)"); err != nil {
+					t.Fatal(err)
+				}
+				tx.signalTask("test-task")
+				cancel(errors.New("hot detach"))
+
+				// The pool has one connection. Its release proves that
+				// database/sql finished the automatic rollback.
+				readCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+				defer stop()
+				var tables int
+				if err := db.db.QueryRowContext(readCtx, "SELECT count(*) FROM sqlite_schema WHERE name = 'rollback_test'").Scan(&tables); err != nil {
+					t.Fatal(err)
+				}
+				if tables != 0 {
+					t.Fatal("canceled transaction persisted its table")
+				}
+				if stage == "query" {
+					// A live query context lets database/sql reach its
+					// transaction state check after the rollback.
+					var value int
+					err := tx.QueryRowContext(readCtx, "SELECT 1").Scan(&value)
+					if err != sql.ErrTxDone {
+						t.Fatalf("query after rollback = %v, want sql.ErrTxDone", err)
+					}
+					return err
+				}
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Change() = %v, want context.Canceled", err)
+			}
+			select {
+			case <-watch:
+				t.Fatal("canceled transaction notified task watcher")
+			default:
+			}
+		})
+	}
+}
+
+func TestChangePreservesErrors(t *testing.T) {
+	db := openTestStore(t, 25)
+	t.Run("database error during cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var queryErr error
+		err := db.Change(ctx, func(tx *Tx) error {
+			_, queryErr = tx.Exec("SELECT * FROM missing_table")
+			cancel()
+			return queryErr
+		})
+		if queryErr == nil || err != queryErr {
+			t.Fatalf("Change() = %v, want SQLite error %v", err, queryErr)
+		}
+	})
+	t.Run("wrapped cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		want := fmt.Errorf("callback stopped: %w", context.Canceled)
+		err := db.Change(ctx, func(*Tx) error {
+			cancel()
+			return want
+		})
+		if err != want {
+			t.Fatalf("Change() = %v, want %v", err, want)
+		}
+	})
+	t.Run("explicit rollback with live context", func(t *testing.T) {
+		err := db.Change(t.Context(), func(tx *Tx) error {
+			return tx.Rollback()
+		})
+		if err != sql.ErrTxDone {
+			t.Fatalf("Change() = %v, want sql.ErrTxDone", err)
+		}
+	})
+}
+
+func TestChangeErrorPreservesDeadlineIdentity(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := changeError(ctx, sql.ErrTxDone); err != context.DeadlineExceeded {
+		t.Fatalf("changeError() = %v, want context.DeadlineExceeded", err)
+	}
+}
+
 func TestIsTaskMergedUsesCanonicalIssueKey(t *testing.T) {
 	db := openTestStore(t, 25)
 	seedTasks(t, db, "test/project", Merged)

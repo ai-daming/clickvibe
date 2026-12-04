@@ -137,15 +137,26 @@ func (s *Store) Change(ctx context.Context, fn func(*Tx) error) error {
 	defer tx.Rollback()
 	change := &Tx{Tx: tx, context: ctx, retention: s.retention}
 	if err := fn(change); err != nil {
-		return err
+		return changeError(ctx, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return changeError(ctx, err)
 	}
 	if len(change.changedTasks) > 0 {
 		s.signalTasks(change.changedTasks)
 	}
 	return nil
+}
+
+func changeError(ctx context.Context, err error) error {
+	// database/sql can roll back a canceled transaction before the next
+	// operation observes cancellation, causing it to return ErrTxDone.
+	if err == sql.ErrTxDone {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
 }
 
 type Tx struct {
