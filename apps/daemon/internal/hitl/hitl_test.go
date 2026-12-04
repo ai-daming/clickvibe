@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,6 +76,55 @@ func repoResolver(commentFeedback bool) func(context.Context, string) (config.Re
 			Repo: ref, Enabled: true, GitHubCommentFeedback: commentFeedback,
 			AuthorizedResponders: []string{"maintainer", "daemon-bot"},
 		}, nil
+	}
+}
+
+// TestReconcileNotificationMatchesPendingEffect keeps the GitHub reconcile
+// notification honest about the current state: /resolve-unmerged is only
+// advertised while a merge effect is pending; every other pending effect
+// offers /resume with a phase-appropriate hint and never the merge-only
+// command.
+func TestReconcileNotificationMatchesPendingEffect(t *testing.T) {
+	seed := func(t *testing.T, effect string) (context.Context, *store.Store, *fakeGitHub) {
+		t.Helper()
+		ctx, db, task := fixture(t, store.Reconcile)
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = effect
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "执行阶段暂停，需要核对：interrupted"}, task); err != nil {
+			t.Fatal(err)
+		}
+		return ctx, db, &fakeGitHub{}
+	}
+
+	// A pending merge keeps both recovery actions.
+	ctx, db, fake := seed(t, "merge:expected-head")
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("merge-effect notify: %v posts=%d", err, fake.posts)
+	}
+	body := fake.comments[0].Body
+	if !strings.Contains(body, "/resume") || !strings.Contains(body, "/resolve-unmerged") {
+		t.Fatalf("merge-effect notification %q misses a valid command", body)
+	}
+
+	// A pending push effect resumes only: /resolve-unmerged must stay absent,
+	// and the hint names the development stage the resume replays.
+	ctx, db, fake = seed(t, "push:deadbeefcafe")
+	poller = &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("push-effect notify: %v posts=%d", err, fake.posts)
+	}
+	body = fake.comments[0].Body
+	if !strings.Contains(body, "/resume") || strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resolve_unmerged") {
+		t.Fatalf("push-effect notification must offer /resume only: %s", body)
+	}
+	if !strings.Contains(body, "development") {
+		t.Fatalf("push-effect notification lost the phase-appropriate hint: %s", body)
 	}
 }
 

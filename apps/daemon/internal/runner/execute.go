@@ -191,7 +191,13 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 				return err
 			}
 			if merged {
-				return e.finalizeMergedTask(ctx, task, pr)
+				if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+					return err
+				}
+				// The durable merge also serves any stale Lead checkpoint left
+				// behind by the interrupted delivery attempt.
+				e.dropStaleLeadCheckpoint(task.ID)
+				return nil
 			}
 		}
 		return e.recoverEffect(ctx, task, repo)
@@ -246,6 +252,19 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		return e.setAttention(ctx, &task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
 			t.ResumeState = store.Running
 			t.ReviewedSHA, t.ApprovedSHA = "", ""
+			t.ReconcileReason, t.ReconcileAction = "", ""
+		})
+	}
+	// A real ErrNoChanges delivery failure on a Running task without a
+	// pending effect never enters the generic reconcile slash-command flow:
+	// the path never wrote a branch or PR, so it is not an indeterminate
+	// external effect. When the PR recheck inside pauseNoChanges already
+	// failed, cause carries both diagnostics (errors.Is still matches); the
+	// pause asks for concrete remaining changes or the explicit no-change
+	// closure — never /resume or /resolve-unmerged hints.
+	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
+		return e.setAttention(ctx, &task, store.NeedsInput, "needs_input", noChangesPrompt(cause), func(t *store.Task) {
+			t.ResumeState = store.Running
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}

@@ -71,7 +71,7 @@ func checkpointDir(t *testing.T) (string, string) {
 func TestLeadCheckpointRoundTrip(t *testing.T) {
 	_, logs := checkpointDir(t)
 	ws := Workspace{Dir: filepath.Join(logs, "ws"), Branch: "cv/issue-3", BaseSHA: "abc123"}
-	path, err := writeLeadCheckpoint(logs, "task-1", ws, "abc123", false)
+	path, err := writeLeadCheckpoint(logs, "task-1", ws, "abc123", 0, false)
 	if err != nil {
 		t.Fatalf("write checkpoint: %v", err)
 	}
@@ -96,17 +96,24 @@ func TestLeadCheckpointRoundTrip(t *testing.T) {
 	if gotPath != path {
 		t.Fatalf("read returned %s, want %s", gotPath, path)
 	}
-	if got.Workspace != ws || got.Before != "abc123" {
+	if got.Workspace != ws || got.Before != "abc123" || got.StartupClosedPR != 0 {
 		t.Fatalf("round trip mismatch: %+v", got)
 	}
-	// Rewriting the same task atomically replaces the checkpoint.
+	// Rewriting the same task atomically replaces the checkpoint, including
+	// the closed-startup-PR marker.
 	ws2 := Workspace{Dir: filepath.Join(logs, "ws2"), Branch: "cv/issue-3", BaseSHA: "def456"}
-	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", false); err != nil {
+	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", 0, false); err != nil {
 		t.Fatalf("rewrite checkpoint: %v", err)
 	}
 	got, _, err = readLeadCheckpoint(logs, "task-1")
 	if err != nil || got.Workspace != ws2 || got.Before != "def456" {
 		t.Fatalf("checkpoint was not replaced: %+v (%v)", got, err)
+	}
+	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", 9, false); err != nil {
+		t.Fatalf("rewrite checkpoint with marker: %v", err)
+	}
+	if got, _, err = readLeadCheckpoint(logs, "task-1"); err != nil || got.StartupClosedPR != 9 {
+		t.Fatalf("closed-startup-PR marker did not round trip: %+v (%v)", got, err)
 	}
 	entries, err := os.ReadDir(logs)
 	if err != nil {
@@ -128,7 +135,7 @@ func TestLeadCheckpointMissingOrIncomplete(t *testing.T) {
 	if _, _, err := readLeadCheckpoint(logs, "task-none"); !os.IsNotExist(err) {
 		t.Fatalf("missing checkpoint must surface a not-exist error, got %v", err)
 	}
-	path, err := writeLeadCheckpoint(logs, "task-x", Workspace{Dir: "d", Branch: "b"}, "before", false)
+	path, err := writeLeadCheckpoint(logs, "task-x", Workspace{Dir: "d", Branch: "b"}, "before", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +200,7 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 	const repoName = "testorg/project"
 	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	ws := Workspace{Dir: filepath.Join(root, "ws"), Branch: "cv/issue-7", BaseSHA: ""}
-	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", false); err != nil {
+	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	repo := config.Repo{Repo: repoName, BaseBranch: "main"}
@@ -222,7 +229,7 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 			{ActorID: "a1", TaskID: task.ID}, {ActorID: "a1", TaskID: task.ID}},
 			errParts: []string{"duplicate adopted shim"}},
 		"branch-mismatch": {branch: "cv/other", errParts: []string{"branch", "does not match"}},
-		"merged-state": {branch: "cv/issue-7", errParts: []string{"resume requires a running or parked task"}},
+		"merged-state":    {branch: "cv/issue-7", errParts: []string{"resume requires a running or parked task"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			probe := task
@@ -308,7 +315,7 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
 	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
-	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, false)
+	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, 51, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,15 +420,24 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	if _, err := os.Stat(ckPath); err != nil {
 		t.Fatalf("checkpoint must survive a hot detach: %v", err)
 	}
+	// Both checkpoint rewrites (the resume clean-slate rewrite and the hot
+	// detach rewrite) must carry the closed-startup-PR marker forward, so an
+	// adopted controller keeps refusing delivery to the known-closed PR.
+	ck, _, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil || ck.StartupClosedPR != 51 {
+		t.Fatalf("hot detach lost the closed-startup-PR marker: %+v (%v)", ck, err)
+	}
 }
 
 // TestLeadCheckpointCleanDetachRoundTrip verifies the clean-detach marker:
 // fresh checkpoints are false, and only an explicitly marked rewrite is
-// read back as true.
+// read back as true. It also proves older checkpoints without the
+// closed-startup-PR field decode as 0 (hot detach / older checkpoint
+// compatibility).
 func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	_, logs := checkpointDir(t)
 	ws := Workspace{Dir: filepath.Join(logs, "ws"), Branch: "cv/issue-3", BaseSHA: "abc123"}
-	path, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", false)
+	path, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,12 +445,20 @@ func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	if err != nil || got.CleanDetach {
 		t.Fatalf("fresh checkpoint must not be a clean detach: %+v (%v)", got, err)
 	}
-	if _, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", true); err != nil {
+	if _, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", 7, true); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err = readLeadCheckpoint(logs, "task-clean")
-	if err != nil || !got.CleanDetach {
-		t.Fatalf("marked checkpoint must round-trip as a clean detach: %+v (%v)", got, err)
+	if err != nil || !got.CleanDetach || got.StartupClosedPR != 7 {
+		t.Fatalf("marked checkpoint must round-trip clean detach and PR marker: %+v (%v)", got, err)
+	}
+	// An older checkpoint JSON without the marker field keeps working and
+	// decodes as "no closed startup PR".
+	if err := os.WriteFile(path, []byte(`{"workspace":{"dir":"d","branch":"b"},"before":"x"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err = readLeadCheckpoint(logs, "task-clean"); err != nil || got.StartupClosedPR != 0 || got.CleanDetach {
+		t.Fatalf("older checkpoint without the marker must stay compatible: %+v (%v)", got, err)
 	}
 	removeLeadCheckpoint(path)
 }

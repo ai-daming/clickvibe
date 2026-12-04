@@ -343,6 +343,24 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 	return e.finalizeMergedTask(ctx, task, pr)
 }
 
+// closeLeadActorTerminal closes a task's Lead actor and drops its mailbox
+// inside the caller's terminal transition transaction. A missing actor is
+// not an error; an already-closed actor is left untouched.
+func closeLeadActorTerminal(tx *store.Tx, taskID string) error {
+	lead, err := tx.Actor(taskID, store.LeadActorID(taskID))
+	switch {
+	case err == nil && lead.State != store.ActorClosed:
+		lead.State = store.ActorClosed
+		if err := tx.SaveActor(&lead); err != nil {
+			return err
+		}
+		return tx.DropActorMessages(taskID, lead.ID)
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		return err
+	}
+	return nil
+}
+
 // finalizeMergedTask is confirmMerge's durable finalization transaction for a
 // PR whose merge GitHub has already proven: it closes and drains the Lead
 // actor, converges the task to merged and clears any stale journal and
@@ -360,17 +378,7 @@ func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr me
 		if current.State != task.State {
 			return store.ErrConflict
 		}
-		lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
-		switch {
-		case err == nil && lead.State != store.ActorClosed:
-			lead.State = store.ActorClosed
-			if err := tx.SaveActor(&lead); err != nil {
-				return err
-			}
-			if err := tx.DropActorMessages(task.ID, lead.ID); err != nil {
-				return err
-			}
-		case err != nil && !errors.Is(err, store.ErrNotFound):
+		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
 			return err
 		}
 		current.State = store.Merged

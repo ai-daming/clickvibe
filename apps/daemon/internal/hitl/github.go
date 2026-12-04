@@ -154,7 +154,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
-		instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		instructions = reconcileInstructions(task)
 	}
 	body := attention.Prompt
 	if task.PRURL != "" {
@@ -217,6 +217,32 @@ func commandFor(kind, text string) string {
 	default:
 		return ""
 	}
+}
+
+// reconcileInstructions renders only the actions valid for the task's
+// current reconcile state: `/resolve-unmerged` is valid exclusively while a
+// durable merge effect is pending; every other pending effect resumes the
+// recorded stage with `/resume`, so the notification never advertises a
+// command the channel would reject for that state.
+func reconcileInstructions(task store.Task) string {
+	if strings.HasPrefix(task.PendingEffect, "merge:") {
+		return "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+	}
+	return "After checking the result, reply with `/resume` to continue the paused " + reconcileStageLabel(task) + " stage."
+}
+
+// reconcileStageLabel names the stage a `/resume` will replay, so the
+// phase-appropriate hint tells the human what continues after the command.
+func reconcileStageLabel(task store.Task) string {
+	switch recoveryStage(task) {
+	case store.Running:
+		return "development"
+	case store.Reviewing:
+		return "review"
+	case store.Merging:
+		return "merge"
+	}
+	return "execution"
 }
 
 func earlierComment(a, b github.Comment) bool {

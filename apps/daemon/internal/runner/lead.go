@@ -98,10 +98,12 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	}
 	// A detached production run leaves a small private checkpoint so a
 	// restarted daemon can re-attach to the live controller without
-	// repeating this remote read, preparation or worktree setup.
+	// repeating this remote read, preparation or worktree setup. The
+	// closed-startup-PR snapshot above is carried as a minimal marker so an
+	// adopted controller keeps refusing delivery to the known-closed PR.
 	checkpoint := ""
 	if e.Detached != nil && e.LogRoot != "" {
-		if checkpoint, err = writeLeadCheckpoint(e.LogRoot, task.ID, ws, before, false); err != nil {
+		if checkpoint, err = writeLeadCheckpoint(e.LogRoot, task.ID, ws, before, startupClosedPR(pr), false); err != nil {
 			return fmt.Errorf("persist lead checkpoint: %w", err)
 		}
 	}
@@ -212,7 +214,7 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		// hot detach additionally records whether the outbound delivery had
 		// already settled, so an unclean replay can refuse redelivery.
 		if readErr == nil && checkpoint != "" && ctx.Err() != nil && errors.Is(context.Cause(ctx), ErrHotDetach) {
-			if _, werr := writeLeadCheckpoint(e.LogRoot, task.ID, ws, before, ctrl.handoffSettled()); werr != nil {
+			if _, werr := writeLeadCheckpoint(e.LogRoot, task.ID, ws, before, startupClosedPR(startupPR), ctrl.handoffSettled()); werr != nil {
 				err = errors.Join(err, fmt.Errorf("mark lead checkpoint clean-detach state: %w", werr))
 			}
 		}
@@ -383,6 +385,17 @@ func verifyPRIdentity(task *store.Task, repo config.Repo, pr merge.PullRequest) 
 	return nil
 }
 
+// startupClosedPR reports the number of the PR whose startup snapshot was
+// closed and unmerged; 0 when there is no PR or the startup PR is open, so
+// the checkpoint marker stays minimal and no-PR tasks never gain a remote
+// PR read on resume.
+func startupClosedPR(pr merge.PullRequest) int {
+	if pr.Number > 0 && pr.State == "closed" {
+		return pr.Number
+	}
+	return 0
+}
+
 // dropStaleLeadCheckpoint removes a leftover Lead checkpoint from an earlier
 // control phase when the fresh Lead preflight ends the phase before any new
 // checkpoint is written. Best-effort: a leftover file only reserves a hashed
@@ -398,12 +411,14 @@ func (e *Engine) dropStaleLeadCheckpoint(taskID string) {
 
 // pauseClosedPR parks a task whose recorded PR was closed without merging:
 // the daemon never pushes to the known-closed PR. The needs_input pause
-// states the valid choices — reopen the same PR before requesting delivery,
-// or explicitly confirm that no further code is needed so the task closes as
-// cancelled — plus an explicit cancel closure. cause, when non-empty,
-// preserves the diagnostic that triggered the pause.
+// states the only valid choices — reopen the same PR before requesting
+// delivery, or explicitly confirm that no further code is needed so the
+// task closes as cancelled. The generic cancel command is deliberately not
+// offered: the Feishu channel rejects /cancel while a task is in
+// needs_input. cause, when non-empty, preserves the diagnostic that
+// triggered the pause.
 func (e *Engine) pauseClosedPR(ctx context.Context, task *store.Task, pr merge.PullRequest, cause string) error {
-	prompt := fmt.Sprintf("关联 PR #%d（%s）已关闭且未合入，任务不会向已关闭的 PR 推送提交。请先在 GitHub 上重新打开该 PR 后再要求继续交付；如果确认无需继续改动并结单，请明确回复「无需继续改动，结单」；也可以执行取消操作明确结束任务。", task.PRNumber, pr.URL)
+	prompt := fmt.Sprintf("关联 PR #%d（%s）已关闭且未合入，任务不会向已关闭的 PR 推送提交。请先在 GitHub 上重新打开该 PR 后再要求继续交付；如果确认无需继续改动并结单，请明确回复「无需继续改动，结单」。", task.PRNumber, pr.URL)
 	if cause != "" {
 		prompt += "\n" + cause
 	}
@@ -467,15 +482,40 @@ func (e *Engine) concludeNoChanges(ctx context.Context, task *store.Task, repo c
 	return nil
 }
 
-// cancelNoChanges applies the human-confirmed no-change closure under the
-// state CAS: the task ends cancelled with any stale reconciliation
-// bookkeeping cleared and no remote write.
+// cancelNoChanges applies the human-confirmed no-change closure in one
+// transaction: the task ends cancelled with any pending-effect and
+// reconciliation bookkeeping cleared, and any remaining Lead actor is closed
+// with its mailbox dropped — exactly like the merged finalization, since the
+// control phase's terminal closure must not strand a live actor or an
+// undelivered message against a terminal task.
 func (e *Engine) cancelNoChanges(ctx context.Context, task *store.Task) error {
-	return e.update(ctx, task, func(t *store.Task) {
-		t.State = store.Cancelled
-		t.ResumeState = ""
-		t.ReconcileReason, t.ReconcileAction = "", ""
+	var cancelled store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		// CAS on the expected state only: this closure never widens to other
+		// transitions.
+		if current.State != task.State {
+			return store.ErrConflict
+		}
+		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
+			return err
+		}
+		current.State = store.Cancelled
+		current.ResumeState = ""
+		current.PendingEffect, current.ReconcileAction, current.ReconcileReason = "", "", ""
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		cancelled = current
+		return nil
 	})
+	if err == nil {
+		*task = cancelled
+	}
+	return err
 }
 
 // assertUnchangedWorkspace is the read-only no_changes workspace guard: the
@@ -526,8 +566,7 @@ func (e *Engine) pauseNoChanges(ctx context.Context, task *store.Task, repo conf
 			return err
 		}
 	} else {
-		prompt := fmt.Sprintf("工作区相对基线没有任何待交付改动（%v）。请回复仍需完成的具体改动；如果确认无需继续改动并结单，请明确回复「无需继续改动，结单」。", cause)
-		if err := e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+		if err := e.setAttention(ctx, task, store.NeedsInput, "needs_input", noChangesPrompt(cause), func(t *store.Task) {
 			t.ResumeState = store.Running
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		}); err != nil {
@@ -538,6 +577,16 @@ func (e *Engine) pauseNoChanges(ctx context.Context, task *store.Task, repo conf
 	// resumes through a fresh Lead phase and never through this checkpoint.
 	removeLeadCheckpoint(checkpoint)
 	return nil
+}
+
+// noChangesPrompt is the actionable needs_input text for a real ErrNoChanges
+// delivery failure: it names both diagnostics (the no-change cause, which may
+// already carry a failed PR recheck summary) and offers only the choices
+// valid for needs_input — concrete remaining changes or the explicit
+// no-change closure. It never advertises slash recovery commands, which are
+// reserved for the reconcile state and a pending merge effect.
+func noChangesPrompt(cause error) string {
+	return fmt.Sprintf("工作区相对基线没有任何待交付改动（%v）。请回复仍需完成的具体改动；如果确认无需继续改动并结单，请明确回复「无需继续改动，结单」。", cause)
 }
 
 func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
