@@ -36,12 +36,34 @@ func TestNodeEndpointsRequireAuth(t *testing.T) {
 		{"PUT", "/api/v1/node/config", `{"max_concurrent_tasks":2}`},
 		{"POST", "/api/v1/node/drain", `{}`},
 		{"POST", "/api/v1/node/undrain", ``},
+		{"POST", "/api/v1/node/shutdown?kill_runners=true", ``},
 		{"GET", "/api/v1/node/info", ``},
 	} {
 		rec := request(h, spec.method, spec.path, spec.body, nil)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s %s without token: status = %d, want 401", spec.method, spec.path, rec.Code)
 		}
+	}
+}
+
+func TestHardShutdownRequiresExplicitRequestAndDeduplicatesIt(t *testing.T) {
+	db := openStore(t, 100)
+	calls := 0
+	h := New(Options{Store: db, Token: "test-token", RequestShutdown: func() { calls++ }})
+	const path = "/api/v1/node/shutdown"
+	for _, query := range []string{"", "?kill_runners=false"} {
+		if rec := nodeRequest(h, "POST", path+query, "", nil); rec.Code != http.StatusBadRequest {
+			t.Fatalf("hard shutdown without explicit request = %d", rec.Code)
+		}
+	}
+	key := map[string]string{"Idempotency-Key": "hard-shutdown"}
+	for range 2 {
+		if rec := nodeRequest(h, "POST", path+"?kill_runners=true", "", key); rec.Code != http.StatusAccepted {
+			t.Fatalf("hard shutdown status = %d, body = %s", rec.Code, rec.Body)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("shutdown requested %d times", calls)
 	}
 }
 

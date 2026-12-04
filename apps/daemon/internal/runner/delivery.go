@@ -37,6 +37,12 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
 	if task.PRBody != "" && pr.Body != buildPRBody(task) {
+		effectCtx, leave, err := e.beginEffect(ctx)
+		if err != nil {
+			return err
+		}
+		defer leave()
+		ctx = effectCtx
 		if err := e.update(ctx, task, func(t *store.Task) {
 			t.PRNumber, t.PRURL = pr.Number, pr.URL
 			t.PendingEffect = "update_pr_body:" + head
@@ -46,7 +52,6 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 		if err := e.GitHub.UpdatePRBody(ctx, repo, pr.Number, buildPRBody(task)); err != nil {
 			return err
 		}
-		var err error
 		pr, err = e.GitHub.GetPR(ctx, repo, pr.Number)
 		if err != nil {
 			return err
@@ -56,6 +61,11 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 }
 
 func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if err := e.update(ctx, task, func(t *store.Task) { t.PendingEffect = "create_pr:" + head }); err != nil {
 		return err
 	}
@@ -181,6 +191,11 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	if ws.Branch != task.Branch {
 		return fmt.Errorf("local branch differs from the recorded operation")
 	}
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
 		return err
 	}
@@ -240,9 +255,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			// the next phase cannot replay a journaled merge:<sha> from the
 			// wrong (fresh-review) state.
 			t.PendingEffect, t.ReconcileAction, t.ReconcileReason = "", "", ""
-			// Both merge callers run with state=merging, which holds no coding
-			// slot: requeue the heavy re-review for capacity-gated admission
-			// instead of parking directly as reviewing.
+			// Return the re-review to the coding queue for admission.
 			t.State, t.ResumeState = store.Queued, store.Reviewing
 		}); err != nil {
 			return err
@@ -261,18 +274,26 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 	for {
 		var writer *runlog.Writer
+		var leave func()
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
+			_, endEffect, err := e.beginEffect(waitCtx)
+			if err != nil {
+				return err
+			}
+			leave = endEffect
 			record := store.Run{TaskID: task.ID, Role: roleMerge, Label: "guarded merge", Backend: "github"}
 			if parent != nil {
 				record.ParentRunID = &parent.ID
 			}
-			var err error
 			writer, err = runlog.Open(waitCtx, e.Store, e.LogRoot, *task, record, "")
 			if err != nil {
 				return err
 			}
 			return e.update(waitCtx, task, func(t *store.Task) { t.PendingEffect = "merge:" + t.ReviewedSHA })
 		})
+		if leave != nil {
+			defer leave()
+		}
 		if writer != nil {
 			record := writer.Run
 			record.Summary = fmt.Sprintf("Merged PR #%d at %s", pr.Number, task.ReviewedSHA)

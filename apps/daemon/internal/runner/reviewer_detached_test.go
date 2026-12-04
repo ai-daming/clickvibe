@@ -1,0 +1,623 @@
+package runner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+const (
+	reviewCandidateHEAD = "1111111111111111111111111111111111111111"
+	reviewFrozenBase    = "2222222222222222222222222222222222222222"
+	reviewMovedBase     = "5555555555555555555555555555555555555555"
+)
+
+var reviewPRDigest = prDigest("fixture title", "fixture body")
+
+type fakeReviewWorktrees struct {
+	WorktreeManager
+	root     string
+	head     map[string]string
+	fetchSHA string
+	cleanups int
+}
+
+func (f *fakeReviewWorktrees) PrepareReview(_ context.Context, ws Workspace, _ string) (Workspace, error) {
+	f.prepareScratch(ws)
+	return Workspace{Dir: f.scratchDir(ws), BaseSHA: ws.BaseSHA}, nil
+}
+
+func (f *fakeReviewWorktrees) prepareScratch(ws Workspace) {
+	dir := f.scratchDir(ws)
+	_ = os.MkdirAll(dir, 0o700)
+	if _, ok := f.head[dir]; !ok {
+		f.head[dir] = reviewCandidateHEAD
+	}
+}
+
+func (f *fakeReviewWorktrees) scratchDir(ws Workspace) string {
+	return filepath.Join(filepath.Dir(ws.Dir), ".reviews", filepath.Base(ws.Dir)+"-review1")
+}
+
+func (f *fakeReviewWorktrees) Head(_ context.Context, ws Workspace) (string, error) {
+	if head, ok := f.head[ws.Dir]; ok {
+		return head, nil
+	}
+	return "", fmt.Errorf("fixture: %s is not a live worktree", ws.Dir)
+}
+
+func (f *fakeReviewWorktrees) FetchBase(_ context.Context, _ config.Repo, _ Workspace) (string, error) {
+	if f.fetchSHA == "" {
+		return reviewFrozenBase, nil
+	}
+	return f.fetchSHA, nil
+}
+
+func (f *fakeReviewWorktrees) CleanupReview(_ context.Context, task, reviewWs Workspace) error {
+	if err := validateReviewLayout(task.Dir, reviewWs.Dir); err != nil {
+		return err
+	}
+	f.cleanups++
+	delete(f.head, reviewWs.Dir)
+	return os.RemoveAll(reviewWs.Dir)
+}
+
+type fakeReviewGitHub struct {
+	GitHub
+	pr merge.PullRequest
+}
+
+func (f *fakeReviewGitHub) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	return f.pr, nil
+}
+
+type fakeDetachable struct {
+	events    chan SessionEvent
+	cfg       SessionConfig
+	sent      []string
+	anchors   []string
+	sessionID string
+	pid       int
+	marker    string
+	detaches  int
+	closes    int
+	onSend    func()
+}
+
+func (s *fakeDetachable) Start(_ context.Context, cfg SessionConfig) error {
+	s.cfg = cfg
+	return nil
+}
+
+func (s *fakeDetachable) Send(_ context.Context, content string, _ SendMode) error {
+	s.sent = append(s.sent, content)
+	if s.onSend != nil {
+		s.onSend()
+	}
+	return nil
+}
+
+func (s *fakeDetachable) Abort(context.Context) error { return nil }
+func (s *fakeDetachable) Close() error                { s.closes++; return nil }
+func (s *fakeDetachable) Events() <-chan SessionEvent { return s.events }
+func (s *fakeDetachable) SessionID() string           { return s.sessionID }
+func (s *fakeDetachable) ProcessInfo() (int, string)  { return s.pid, s.marker }
+func (s *fakeDetachable) SetTurnAnchor(id string)     { s.anchors = append(s.anchors, id) }
+func (s *fakeDetachable) Detach() error               { s.detaches++; return nil }
+
+type resumeProbe struct {
+	calls int
+	err   error
+}
+
+func (p *resumeProbe) ready(err error) {
+	p.calls++
+	p.err = err
+}
+
+func approveVerdictText() string {
+	return fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":"ok"}`,
+		reviewCandidateHEAD)
+}
+
+// newReviewerFixture seeds a reviewing task with the detached review layout.
+func newReviewerFixture(t *testing.T) (*Engine, store.Task, config.Repo, *fakeReviewWorktrees, string) {
+	t.Helper()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := t.Context()
+	now := time.Now().UTC()
+	const repoKey = "testorg/project"
+	if _, err := db.GetOrStartCursor(ctx, repoKey, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoKey, now, []store.Task{{IssueKey: repoKey + "#7",
+		Repo: repoKey, IssueNumber: 7, Title: "fixture", Branch: "ck/task-7",
+		PRNumber: 21, State: store.Reviewing, CreatedAt: now}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	seeded, _, err := db.Tasks(ctx, store.Filter{Repo: repoKey, State: store.Reviewing})
+	if err != nil || len(seeded) != 1 {
+		t.Fatalf("seeded reviewing task: %v (%d)", err, len(seeded))
+	}
+	task := seeded[0]
+	// Discovery inserts only the issue identity; branch and PR metadata are
+	// attached when the candidate PR is confirmed.
+	if _, err := db.UpdateTask(ctx, task.ID, store.Reviewing, func(t *store.Task) error {
+		t.Branch, t.PRNumber, t.PRURL = "ck/task-7", 21, "https://github.com/testorg/project/pull/21"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if task, err = db.Task(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	wsDir := filepath.Join(root, "workspaces", "task-7")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	worktrees := &fakeReviewWorktrees{root: root, head: map[string]string{wsDir: reviewCandidateHEAD}}
+	repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MaxReviewRounds: 3,
+		MergePolicy: "manual",
+		Roles:       config.Roles{Reviewer: config.Role{Backend: "pi", Model: "test-model"}}}
+	pr := merge.PullRequest{Number: 21, URL: "https://github.com/testorg/project/pull/21",
+		Title: "fixture title", Body: "fixture body", State: "open", HeadSHA: reviewCandidateHEAD,
+		HeadBranch: "ck/task-7", BaseBranch: "main", BaseSHA: reviewFrozenBase,
+		ChecksGreen: true}
+	engine := &Engine{Store: db, GitHub: &fakeReviewGitHub{pr: pr}, Worktrees: worktrees,
+		LogRoot: filepath.Join(root, "logs"), ResolveRepo: func(context.Context, string) (config.Repo, error) {
+			return repo, nil
+		}}
+	return engine, task, repo, worktrees, wsDir
+}
+
+func reviewerRecord(task *store.Task) store.Run {
+	return store.Run{Role: roleReview, Label: "independent review", Attempt: task.ReviewRounds + 1}
+}
+
+// seedHotDetachedReview launches the detached reviewer and hot-detaches it
+// right after the prompt is sent, leaving an active run and a frozen
+// continuation without any terminal log event.
+func seedHotDetachedReview(t *testing.T, engine *Engine, task *store.Task, repo config.Repo,
+	wsDir string, session *fakeDetachable) store.Run {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	sent := make(chan struct{})
+	session.onSend = func() { close(sent) }
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return session }}
+	go func() {
+		<-sent
+		cancel(ErrHotDetach)
+	}()
+	err := engine.reviewDetached(ctx, task, repo, Workspace{Dir: wsDir}, reviewCandidateHEAD,
+		reviewFrozenBase, reviewPRDigest, reviewerRecord(task), "prompt")
+	if !errors.Is(err, ErrHotDetach) {
+		t.Fatalf("seed hot detach: err = %v, want ErrHotDetach", err)
+	}
+	run, err := engine.latestRun(t.Context(), task.ID, roleReview)
+	if err != nil || run == nil {
+		t.Fatalf("latest reviewer run: %v (%v)", run, err)
+	}
+	return *run
+}
+
+func runHasTerminalResult(t *testing.T, logPath string) bool {
+	t.Helper()
+	file, err := os.Open(logPath)
+	if err != nil {
+		t.Fatalf("open run log: %v", err)
+	}
+	defer file.Close()
+	scan := bufio.NewScanner(file)
+	for scan.Scan() {
+		var entry struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(scan.Bytes(), &entry) == nil && entry.Type == "result" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDetachedReviewerHotDetachPreservesScratchAndRun(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42", sessionID: "sess-1"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	if session.detaches != 1 || session.closes != 0 {
+		t.Fatalf("detaches=%d closes=%d, want detach only", session.detaches, session.closes)
+	}
+	if len(session.sent) != 1 {
+		t.Fatalf("prompt sent %d times, want exactly once", len(session.sent))
+	}
+	if len(session.anchors) == 0 || session.anchors[len(session.anchors)-1] == "" {
+		t.Fatal("missing turn anchor")
+	}
+	if worktrees.cleanups != 0 {
+		t.Fatalf("scratch cleaned %d times during hot detach", worktrees.cleanups)
+	}
+	// The run stays active for the next owner with its process and session
+	// identity persisted, and the binding is on disk.
+	if run.Status != "starting" && run.Status != "running" {
+		t.Fatalf("run status = %q, want active", run.Status)
+	}
+	if run.PID != 42 || run.ProcessStartTime != "start-42" {
+		t.Fatalf("run process identity = %d/%q", run.PID, run.ProcessStartTime)
+	}
+	if run.SessionID != "sess-1" {
+		t.Fatalf("run session id = %q, want sess-1 persisted before the gap", run.SessionID)
+	}
+	if _, err := loadReviewContinuation(run, &task); err != nil {
+		t.Fatalf("frozen continuation missing after launch: %v", err)
+	}
+	if runHasTerminalResult(t, run.LogPath) {
+		t.Fatal("hot-detached run log must not contain a terminal result")
+	}
+}
+
+func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	session1 := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session1)
+	// The replayed turn finishes through Attach events only.
+	events := make(chan SessionEvent, 2)
+	events <- SessionEvent{Kind: SessionActivity, Trace: runlogEntryForTest("stderr", 7, 1)}
+	events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
+		SessionID: "sess-2", Usage: Usage{In: 10, Out: 5}, SourceSeq: 8, SourceIndex: 2}
+	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
+	engine.Detached.Attach = func(_ context.Context, _ SessionConfig, _ shim.Meta, runID string) (DetachableSession, error) {
+		if runID == "" {
+			return nil, errors.New("missing run id")
+		}
+		return session2, nil
+	}
+	probe := resumeProbe{}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+		Kind:  shim.KindDuplex,
+		RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+		t.Fatalf("ResumeReviewer: %v", err)
+	}
+	if probe.calls != 1 || probe.err != nil {
+		t.Fatalf("ready called %d times with %v, want once with nil", probe.calls, probe.err)
+	}
+	if len(session2.sent) != 0 {
+		t.Fatalf("resume re-sent the prompt %d times", len(session2.sent))
+	}
+	if session2.anchors != nil {
+		t.Fatal("resume must not re-anchor the turn")
+	}
+	if session2.detaches != 0 {
+		t.Fatalf("successful resume detached %d times", session2.detaches)
+	}
+	if session2.closes == 0 {
+		t.Fatal("resumed session was not closed after the durable outcome")
+	}
+	if worktrees.cleanups == 0 {
+		t.Fatal("scratch was not cleaned after durable completion")
+	}
+	fresh, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Manual merge policy: the approved verdict becomes ReadyToMerge only
+	// after the baseline and CI gates passed before the verdict write.
+	if fresh.State != store.ReadyToMerge || fresh.ReviewedSHA != reviewCandidateHEAD || fresh.ReviewRounds != 1 {
+		t.Fatalf("task after resume: state=%q reviewed=%q rounds=%d", fresh.State, fresh.ReviewedSHA, fresh.ReviewRounds)
+	}
+	completed, err := engine.Store.Run(t.Context(), task.ID, run.ID)
+	if err != nil || completed.Status != "done" {
+		t.Fatalf("resumed run status = %v (%v)", completed.Status, err)
+	}
+	if completed.TokensIn != 10 || completed.TokensOut != 5 {
+		t.Fatalf("resumed run usage = %d/%d", completed.TokensIn, completed.TokensOut)
+	}
+	runs, err := engine.Store.Runs(t.Context(), task.ID, false)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("resume created extra runs: %d (%v)", len(runs), err)
+	}
+	if _, err := loadReviewContinuation(completed, &task); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("continuation should be removed after durable completion: %v", err)
+	}
+}
+
+func TestDetachedReviewerOfflineGapExitResume(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	session1 := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session1)
+	// The old daemon's partial log must not contain a terminal result: the
+	// offline resume works from the Attach replay only.
+	if runHasTerminalResult(t, run.LogPath) {
+		t.Fatal("gap log unexpectedly contains a terminal result")
+	}
+	// Shim is gone: exit.json exists and Attach replays the finished turn.
+	metaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(metaDir, "exit.json"),
+		[]byte(`{"exit_code":0,"finished_at":"2026-01-01T00:00:00Z","last_seq":9}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	attachCalls := 0
+	events := make(chan SessionEvent, 1)
+	events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
+		SessionID: "sess-2", Usage: Usage{In: 3, Out: 2}}
+	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
+	engine.Detached.Attach = func(_ context.Context, _ SessionConfig, _ shim.Meta, _ string) (DetachableSession, error) {
+		attachCalls++
+		return session2, nil
+	}
+	probe := resumeProbe{}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+		Kind:  shim.KindDuplex,
+		RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: metaDir}
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+		t.Fatalf("ResumeReviewer offline: %v", err)
+	}
+	if probe.calls != 1 || probe.err != nil {
+		t.Fatalf("ready called %d times with %v, want once with nil", probe.calls, probe.err)
+	}
+	if attachCalls != 1 {
+		t.Fatalf("attach attempted %d times", attachCalls)
+	}
+	fresh, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.State != store.ReadyToMerge || fresh.ReviewedSHA != reviewCandidateHEAD || fresh.ReviewRounds != 1 {
+		t.Fatalf("task after offline resume: state=%q reviewed=%q rounds=%d", fresh.State, fresh.ReviewedSHA, fresh.ReviewRounds)
+	}
+	if worktrees.cleanups != 1 {
+		t.Fatalf("scratch cleaned %d times, want once", worktrees.cleanups)
+	}
+}
+
+func TestResumeReviewerReusesAppliedOutcome(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	session1 := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session1)
+	// Persist the typed result as if the old daemon finished the turn and
+	// applied the verdict before dying: reuse, no new review, no round bump.
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding.Result = &reviewerTurnResult{Text: approveVerdictText(), SessionID: "sess-1",
+		TokensIn: 4, TokensOut: 3}
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	if updated, uerr := engine.Store.UpdateTask(t.Context(), task.ID, store.Reviewing, func(t *store.Task) error {
+		t.ReviewReport = approveVerdictText()
+		t.ReviewedBaseSHA = reviewFrozenBase
+		t.ReviewedSHA = reviewCandidateHEAD
+		t.ReviewRounds++
+		return nil
+	}); uerr != nil {
+		t.Fatal(uerr)
+	} else {
+		task = updated
+	}
+	events := make(chan SessionEvent)
+	attached := &fakeDetachable{events: events, sessionID: "sess-1"}
+	engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+		return attached, nil
+	}
+	probe := resumeProbe{}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+		Kind:  shim.KindDuplex,
+		RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+		t.Fatalf("ResumeReviewer applied: %v", err)
+	}
+	if probe.calls != 1 || probe.err != nil {
+		t.Fatalf("ready called %d times with %v, want once with nil", probe.calls, probe.err)
+	}
+	fresh, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.ReviewRounds != 1 {
+		t.Fatalf("applied outcome re-incremented review rounds: %d", fresh.ReviewRounds)
+	}
+	if fresh.State != store.ReadyToMerge {
+		t.Fatalf("applied outcome state = %q, want ready_to_merge", fresh.State)
+	}
+	if worktrees.cleanups == 0 {
+		t.Fatal("applied outcome did not clean the scratch")
+	}
+}
+
+func TestCompleteReviewManualGateRejectsMovedBase(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	// The true latest Git base advanced past the frozen baseline: the manual
+	// approval gate must reject before any verdict or ReadyToMerge write.
+	worktrees.fetchSHA = reviewMovedBase
+	verdict, err := review.Parse(approveVerdictText())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		reviewCandidateHEAD, reviewFrozenBase, reviewPRDigest, verdict, "report"); err != nil {
+		t.Fatalf("completeReview moved base: %v", err)
+	}
+	fresh, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.State != store.Running || fresh.ReviewedSHA != "" || fresh.ReviewRounds != 0 {
+		t.Fatalf("task after moved base: state=%q reviewed=%q rounds=%d", fresh.State, fresh.ReviewedSHA, fresh.ReviewRounds)
+	}
+	if fresh.BaseDriftRounds != 1 {
+		t.Fatalf("base drift rounds = %d, want 1", fresh.BaseDriftRounds)
+	}
+}
+
+func TestResumeReviewerFailsClosed(t *testing.T) {
+	t.Run("missing-binding", func(t *testing.T) {
+		engine, task, repo, _, wsDir := newReviewerFixture(t)
+		attachSession := &fakeDetachable{events: make(chan SessionEvent)}
+		attachCalled := false
+		engine.Detached = &DetachedSessions{Attach: func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+			attachCalled = true
+			return attachSession, nil
+		}}
+		run := seedHotDetachedReview(t, engine, &task, repo, wsDir, &fakeDetachable{events: make(chan SessionEvent)})
+		// Remove the frozen binding.
+		if err := os.Remove(continuationPath(run)); err != nil {
+			t.Fatal(err)
+		}
+		probe := resumeProbe{}
+		meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+			Kind: shim.KindDuplex, RunID: fmt.Sprint(run.ID)}
+		if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err == nil {
+			t.Fatal("ResumeReviewer without a binding must fail closed")
+		} else if probe.calls != 1 || probe.err == nil {
+			t.Fatalf("ready called %d times with %v", probe.calls, probe.err)
+		}
+		if attachCalled {
+			t.Fatal("attach must not run with an invalid binding")
+		}
+		if attachSession.closes != 0 || attachSession.detaches != 0 {
+			t.Fatal("a rejected binding must not close or detach any handle")
+		}
+	})
+	t.Run("tampered-scratch-layout", func(t *testing.T) {
+		engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+		run := seedHotDetachedReview(t, engine, &task, repo, wsDir,
+			&fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "m"})
+		// Tamper with the binding: point the scratch outside .reviews.
+		binding, err := loadReviewContinuation(run, &task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding.ScratchWorkspace = filepath.Join(worktrees.root, "elsewhere")
+		if err := saveReviewContinuation(run, binding); err != nil {
+			t.Fatal(err)
+		}
+		attachSession := &fakeDetachable{events: make(chan SessionEvent)}
+		engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+			return attachSession, nil
+		}
+		probe := resumeProbe{}
+		meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+			Kind:  shim.KindDuplex,
+			RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "m"}
+		if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err == nil {
+			t.Fatal("ResumeReviewer with a tampered binding must fail closed")
+		} else if !strings.Contains(err.Error(), "not a detached review checkout") {
+			t.Fatalf("tampered binding error = %v", err)
+		}
+		if attachSession.closes != 0 {
+			t.Fatal("a rejected binding must not close any handle")
+		}
+	})
+	t.Run("candidate-head-mismatch", func(t *testing.T) {
+		engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+		run := seedHotDetachedReview(t, engine, &task, repo, wsDir,
+			&fakeDetachable{events: make(chan SessionEvent)})
+		// The candidate advanced after the old review: the scratch HEAD no
+		// longer matches the frozen candidate.
+		scratch := worktrees.scratchDir(Workspace{Dir: wsDir})
+		worktrees.head[scratch] = "9999999999999999999999999999999999999999"
+		attachSession := &fakeDetachable{events: make(chan SessionEvent)}
+		engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+			return attachSession, nil
+		}
+		probe := resumeProbe{}
+		meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+			Kind: shim.KindDuplex, RunID: fmt.Sprint(run.ID)}
+		if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err == nil {
+			t.Fatal("ResumeReviewer with a candidate mismatch must fail closed")
+		} else if !strings.Contains(err.Error(), "frozen candidate") {
+			t.Fatalf("candidate mismatch error = %v", err)
+		}
+		if attachSession.closes != 0 {
+			t.Fatal("a rejected binding must not close any handle")
+		}
+	})
+	t.Run("wrong-child-identity", func(t *testing.T) {
+		engine, task, repo, _, wsDir := newReviewerFixture(t)
+		run := seedHotDetachedReview(t, engine, &task, repo, wsDir,
+			&fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"})
+		attachSession := &fakeDetachable{events: make(chan SessionEvent)}
+		engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+			return attachSession, nil
+		}
+		probe := resumeProbe{}
+		meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID,
+			Kind:  shim.KindDuplex,
+			RunID: fmt.Sprint(run.ID), ChildPID: 43, ChildStartTime: "other"}
+		if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err == nil {
+			t.Fatal("ResumeReviewer with a wrong child identity must fail closed")
+		} else if probe.calls != 1 || probe.err == nil {
+			t.Fatalf("ready called %d times with %v", probe.calls, probe.err)
+		}
+		if attachSession.closes != 0 || attachSession.detaches != 0 {
+			t.Fatal("a rejected shim must not be closed or detached")
+		}
+	})
+}
+
+// TestResumeReviewerOfflineTurnFailureFinishesRunBeforeFail proves that a
+// determinate offline turn failure durably finishes the run row (failed
+// status with the redacted cause) BEFORE the driver is closed, and that
+// ready is signalled once with the error instead of silently replaying.
+func TestResumeReviewerOfflineTurnFailureFinishesRunBeforeFail(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir,
+		&fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"})
+	metaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(metaDir, "exit.json"),
+		[]byte(`{"exit_code":1,"finished_at":"2026-01-01T00:00:00Z","last_seq":9}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("reviewer backend crashed: git exited 128 (details redacted)")
+	events := make(chan SessionEvent, 1)
+	events <- SessionEvent{Kind: SessionExited, Err: cause}
+	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
+	engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+		return session2, nil
+	}
+	probe := resumeProbe{}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+		RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: metaDir}
+	// e.fail settles the attention state; a successfully settled failure is
+	// ready(nil), and the durable run row must carry the failed status.
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+		t.Fatalf("ResumeReviewer offline turn failure: %v", err)
+	}
+	if probe.calls != 1 || probe.err != nil {
+		t.Fatalf("ready called %d times with %v, want once with nil after settled failure", probe.calls, probe.err)
+	}
+	if session2.closes == 0 || session2.detaches != 0 {
+		t.Fatalf("driver closes=%d detaches=%d, want close only after the durable failure", session2.closes, session2.detaches)
+	}
+	completed, err := engine.Store.Run(t.Context(), task.ID, run.ID)
+	if err != nil || completed.Status != "failed" {
+		t.Fatalf("failed run status = %v (%v)", completed.Status, err)
+	}
+	if !strings.Contains(completed.Summary, "git exited 128") {
+		t.Fatalf("failed run summary lost the redacted cause: %q", completed.Summary)
+	}
+}
+
+func runlogEntryForTest(kind string, seq uint64, index uint32) runlog.Entry {
+	return runlog.Entry{Type: kind, SourceSeq: seq, SourceIndex: index}
+}

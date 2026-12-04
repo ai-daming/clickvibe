@@ -170,6 +170,25 @@ func (s *server) handleNodeUndrain(w http.ResponseWriter, r *http.Request) {
 	}, s.wakeScheduler)
 }
 
+func (s *server) handleNodeShutdown(w http.ResponseWriter, r *http.Request) {
+	if s.opts.RequestShutdown == nil {
+		writeError(w, http.StatusServiceUnavailable, "shutdown_unavailable", "node shutdown is unavailable")
+		return
+	}
+	body, err := readBody(w, r)
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if r.URL.Query().Get("kill_runners") != "true" || len(bytes.TrimSpace(body)) != 0 {
+		writeError(w, http.StatusBadRequest, "invalid_shutdown", "hard shutdown requires kill_runners=true and an empty request body")
+		return
+	}
+	s.writeIdempotent(w, r, body, func(context.Context, *store.Tx) (writeResult, error) {
+		return jsonResult(http.StatusAccepted, map[string]bool{"shutting_down": true})
+	}, s.opts.RequestShutdown)
+}
+
 func (s *server) repos(ctx context.Context) ([]string, error) {
 	if s.opts.Repos == nil {
 		return []string{}, nil

@@ -96,45 +96,13 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 	}
 	defer j.close()
 
-	child, stdin, stdout, stderr, err := spawnChild(cfg)
+	shimMarker, err := sysproc.ProcessMarker(context.Background(), os.Getpid())
 	if err != nil {
-		return fail(err)
+		return fail(fmt.Errorf("shim: inspect own process: %w", err))
 	}
-	// From here on any startup failure must close the pipes, kill the
-	// original child group before waiting, and reap the child.
-	failAfterSpawn := func(cause error) error {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
-		killChildGroup(child.Process.Pid)
-		_, _ = child.Process.Wait()
-		return fail(cause)
-	}
-
-	// The shim's own marker is mandatory; the child marker is optional
-	// because an already-definitely-exited fast child cannot be
-	// inspected.
-	bgCtx := context.Background()
-	shimMarker, merr := sysproc.ProcessMarker(bgCtx, os.Getpid())
-	if merr != nil {
-		return failAfterSpawn(fmt.Errorf("shim: inspect own process: %w", merr))
-	}
-	childMarker, _ := sysproc.ProcessMarker(bgCtx, child.Process.Pid)
-
-	// Output pumps start before any stdin feed so large bidirectional
-	// traffic cannot deadlock the pipes.
-	outDone := make(chan error, 1)
-	errDone := make(chan error, 1)
-	go pump(stdout, streamStdout, j, outDone)
-	go pump(stderr, streamStderr, j, errDone)
-
-	listener, err := sysproc.ListenUnix(cfg.SocketPath)
+	dirAbs, err := filepath.Abs(dir)
 	if err != nil {
-		return failAfterSpawn(fmt.Errorf("shim: bind control socket: %w", err))
-	}
-	dirAbs, aerr := filepath.Abs(dir)
-	if aerr != nil {
-		dirAbs = dir
+		return fail(fmt.Errorf("shim: resolve state directory: %w", err))
 	}
 	meta := Meta{
 		ProtocolVersion: ProtocolVersion,
@@ -147,11 +115,45 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		Dir:             dirAbs,
 		SocketPath:      cfg.SocketPath,
 		ShimPID:         os.Getpid(),
-		ChildPID:        child.Process.Pid,
 		ShimStartTime:   shimMarker,
-		ChildStartTime:  childMarker,
-		StartedAt:       nowUTC(),
 	}
+	// Associate the directory with the run before any child can start.
+	// Zero ChildPID/StartedAt is an incomplete launch, never availability.
+	if err := writeJSONAtomic(metaJSONPath(dir), &meta); err != nil {
+		return fail(err)
+	}
+	child, stdin, stdout, stderr, err := spawnChild(cfg)
+	if err != nil {
+		return fail(errors.Join(err, os.Remove(metaJSONPath(dir))))
+	}
+	// From here on any startup failure must close the pipes, kill the
+	// original child group before waiting, and reap the child.
+	failAfterSpawn := func(cause error) error {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		killChildGroup(child.Process.Pid)
+		_, _ = child.Process.Wait()
+		return fail(cause)
+	}
+
+	// A fast one-shot process can already be a zombie.
+	childMarker, _ := sysproc.ProcessMarker(context.Background(), child.Process.Pid)
+
+	// Output pumps start before any stdin feed so large bidirectional
+	// traffic cannot deadlock the pipes.
+	outDone := make(chan error, 1)
+	errDone := make(chan error, 1)
+	go pump(stdout, streamStdout, j, outDone)
+	go pump(stderr, streamStderr, j, errDone)
+
+	listener, err := sysproc.ListenUnix(cfg.SocketPath)
+	if err != nil {
+		return failAfterSpawn(fmt.Errorf("shim: bind control socket: %w", err))
+	}
+	meta.ChildPID = child.Process.Pid
+	meta.ChildStartTime = childMarker
+	meta.StartedAt = nowUTC()
 	if err := writeJSONAtomic(metaJSONPath(dir), &meta); err != nil {
 		// The control socket is already bound: an early failure here must
 		// unlink it, otherwise a stale node blocks every retry.

@@ -103,14 +103,22 @@ func (rt *Runtime) ActiveRunners(ctx context.Context) (int, error) {
 }
 
 func (rt *Runtime) Start(ctx context.Context) <-chan struct{} {
+	return rt.StartOwned(ctx, ctx, nil)
+}
+
+func (rt *Runtime) TrackExecution(run func() error) error {
+	rt.executing.Add(1)
+	defer rt.executing.Add(-1)
+	return run()
+}
+
+func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.Adopted) <-chan struct{} {
 	var group sync.WaitGroup
 	dispatch := rt.Execute
 	if dispatch != nil {
 		wrapped := dispatch
 		dispatch = func(ctx context.Context, task store.Task) error {
-			rt.executing.Add(1)
-			defer rt.executing.Add(-1)
-			return wrapped(ctx, task)
+			return rt.TrackExecution(func() error { return wrapped(ctx, task) })
 		}
 	}
 	for name, signal := range rt.scanSignals {
@@ -123,7 +131,7 @@ func (rt *Runtime) Start(ctx context.Context) <-chan struct{} {
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.DispatchWithWake(ctx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.enabledRepos, dispatch, rt.wake)
+		scheduler.DispatchOwned(ctx, runCtx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.enabledRepos, dispatch, rt.wake, adopted)
 	}()
 	go func() {
 		defer group.Done()

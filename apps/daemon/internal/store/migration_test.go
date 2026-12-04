@@ -369,6 +369,45 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 	}
 }
 
+func TestMigrateFromV2BranchSchemaPreservesDesignTrips(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v6.db")
+	seedV5(t, path)
+	legacy, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = legacy.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(migrationV6); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE tasks SET consecutive_design_trips=2 WHERE id='t-old'")
+		return err
+	})
+	if closeErr := legacy.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed v6: %v, close: %v", err, closeErr)
+	}
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.ConsecutiveDesignTrips != 2 {
+		t.Fatalf("design trips after migration: %+v, %v", task, err)
+	}
+	if _, err := db.NodeSettings(ctx, 2); err != nil {
+		t.Fatalf("node settings after migration: %v", err)
+	}
+	if err := db.recordProgressAt(ctx, 7, 1, 0, func(*Tx) error { return nil }); err != nil {
+		t.Fatalf("Shim progress after migration: %v", err)
+	}
+	snapshots := snapshotPaths(t, path)
+	if len(snapshots) != 1 {
+		t.Fatalf("want a single v6 snapshot, got %v", snapshots)
+	}
+}
+
 // seedV5 replays the v1..v5 migrations on a raw database and inserts legacy
 // rows, bypassing migrate() so Open performs the v6 migration on real data.
 func seedV5(t *testing.T, path string) {

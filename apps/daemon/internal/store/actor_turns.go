@@ -227,7 +227,13 @@ func (tx *Tx) UpdateActorTurnFiles(taskID string, id int64, files []string) erro
 }
 
 func (s *Store) RecordActorProgress(ctx context.Context, turn ActorTurn, action string, in, out int, payload any) error {
-	return s.Change(ctx, func(tx *Tx) error { return tx.RecordActorProgress(turn, action, in, out, payload) })
+	return s.RecordActorProgressAt(ctx, turn, action, in, out, payload, 0, 0)
+}
+
+func (s *Store) RecordActorProgressAt(ctx context.Context, turn ActorTurn, action string, in, out int, payload any, seq uint64, index uint32) error {
+	return s.recordProgressAt(ctx, turn.ID, seq, index, func(tx *Tx) error {
+		return tx.RecordActorProgress(turn, action, in, out, payload)
+	})
 }
 
 func (tx *Tx) RecordActorProgress(turn ActorTurn, action string, in, out int, payload any) error {

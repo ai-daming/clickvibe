@@ -20,9 +20,10 @@ import (
 const logRetention = 30 * 24 * time.Hour
 
 type Maintenance struct {
-	Repos         Repos
-	Worktrees     *runner.Worktrees
-	CleanupWorker func(context.Context, store.Task) error
+	Repos          Repos
+	Worktrees      *runner.Worktrees
+	CleanupRuntime func(context.Context, store.Task) error
+	RefreshSlots   func(context.Context)
 }
 
 func (m Maintenance) Run(ctx context.Context) {
@@ -30,6 +31,9 @@ func (m Maintenance) Run(ctx context.Context) {
 	defer ticker.Stop()
 	var nextLogSweep time.Time
 	for ctx.Err() == nil {
+		if m.RefreshSlots != nil {
+			m.RefreshSlots(ctx)
+		}
 		if err := m.cleanTerminalResources(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("clean terminal worktrees and run logs: %v", err)
 		}
@@ -89,8 +93,8 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	if err := m.Worktrees.Cleanup(ctx, repo, task.IssueNumber); err != nil {
 		return err
 	}
-	if m.CleanupWorker != nil {
-		if err := m.CleanupWorker(ctx, task); err != nil {
+	if m.CleanupRuntime != nil {
+		if err := m.CleanupRuntime(ctx, task); err != nil {
 			return err
 		}
 	}

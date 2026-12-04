@@ -183,7 +183,7 @@ func TestMergedTaskReclaimsWorktreesAndRawLogsWithRetry(t *testing.T) {
 	m := Maintenance{
 		Repos:     Repos{Config: config.Config{LogRoot: logRoot}, Store: db},
 		Worktrees: &runner.Worktrees{Root: workRoot},
-		CleanupWorker: func(_ context.Context, task store.Task) error {
+		CleanupRuntime: func(_ context.Context, task store.Task) error {
 			workerCleanups[task.ID]++
 			return nil
 		},

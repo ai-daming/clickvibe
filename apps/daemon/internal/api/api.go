@@ -36,7 +36,8 @@ type Options struct {
 	Wake func()
 	// ActiveRunners optionally overrides the node-info runner count; callers
 	// fall back to the database slot count when unset.
-	ActiveRunners func(context.Context) (int, error)
+	ActiveRunners   func(context.Context) (int, error)
+	RequestShutdown func()
 
 	Backends    func() map[string]bool
 	Repos       func(context.Context) ([]config.Repo, error)
@@ -61,6 +62,7 @@ func New(opts Options) http.Handler {
 	mux.HandleFunc("PUT /api/v1/node/config", s.auth(s.handlePutNodeConfig))
 	mux.HandleFunc("POST /api/v1/node/drain", s.auth(s.handleNodeDrain))
 	mux.HandleFunc("POST /api/v1/node/undrain", s.auth(s.handleNodeUndrain))
+	mux.HandleFunc("POST /api/v1/node/shutdown", s.auth(s.handleNodeShutdown))
 	mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/config", s.auth(s.handleGetRepoConfig))
 	mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/config", s.auth(s.handlePutRepoConfig))
 	mux.HandleFunc("POST /api/v1/discovery/scan", s.auth(s.handleDiscoveryScan))

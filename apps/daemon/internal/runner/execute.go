@@ -60,6 +60,11 @@ type Engine struct {
 	NewDriver       func(config.Role) (SessionDriver, error)
 	TaskEnvironment func(context.Context, store.Task, Workspace, *TaskController) (map[string]string, func() error, error)
 
+	// Detached, when non-nil, runs the independent reviewer as one native
+	// duplex turn inside a detached shim so a hot restart can reattach
+	// without re-sending the prompt. When nil, Engine.Agent is used unchanged.
+	Detached *DetachedSessions
+
 	// DrainMode optionally reports the node drain mode: "" when the node
 	// is not draining, otherwise "stage" or "task". It is consulted only at
 	// phase boundaries (and at CI polling iteration boundaries), never
@@ -208,6 +213,11 @@ func stageLabel(state string) string {
 }
 
 func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
+	// A hot detach only cancels this daemon's ownership: it must never write
+	// a failure state for the still-running detached work.
+	if errors.Is(cause, ErrHotDetach) || errors.Is(context.Cause(ctx), ErrHotDetach) {
+		return ErrHotDetach
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

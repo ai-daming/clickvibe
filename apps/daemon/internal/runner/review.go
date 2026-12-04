@@ -93,21 +93,41 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
+	if e.Detached != nil {
+		// The detached path owns the scratch checkout until the post-review
+		// gates completed and the outcome is durable.
+		return e.reviewDetached(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
+			record, reviewerPrompt(skill, issue, pr, execution, *task, diff))
+	}
 	verdict, reviewText, err := e.runReviewer(ctx, task, repo, ws, head, record,
 		reviewerPrompt(skill, issue, pr, execution, *task, diff))
 	if err != nil || task.State != store.Reviewing {
+		return err
+	}
+	// The PR title/body digest binds the verdict to the exact snapshot the
+	// reviewer saw, so a resume validates against the same frozen text.
+	return e.completeReview(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body), verdict, reviewText)
+}
+
+// completeReview is the shared post-review path for fresh direct turns and
+// resumed detached turns. It restores the original gate ordering: the
+// candidate is revalidated against the exact frozen digest, the true latest
+// Git base is confirmed for every approval, and green CI is awaited BEFORE
+// any verdict or ReadyToMerge state is written, so a detached resume applies
+// the same gates as a fresh direct turn.
+func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	head, frozen, digest string, verdict *review.Verdict, reviewText string,
+) error {
+	latest, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+	if err != nil {
 		return err
 	}
 	local, err := e.Worktrees.Head(ctx, ws)
 	if err != nil {
 		return err
 	}
-	latest, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
-	if err != nil {
-		return err
-	}
 	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" ||
-		latest.Title != pr.Title || latest.Body != pr.Body {
+		prDigest(latest.Title, latest.Body) != digest {
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
 	if verdict.Decision == review.Approve || latest.BaseSHA != frozen {
@@ -136,7 +156,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			}
 			return err
 		}
-		if checked.Title != pr.Title || checked.Body != pr.Body {
+		if prDigest(checked.Title, checked.Body) != digest {
 			return fmt.Errorf("PR title or body changed while verifying required checks")
 		}
 	}
@@ -307,8 +327,15 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return err
 	}
-	// The approved verdict is durable (ReviewedSHA/ReviewReport), so a stage
-	// drain may yield here without re-running the reviewer.
+	return e.finishApprovedReview(ctx, task, repo, ws, pr)
+}
+
+// finishApprovedReview runs the remaining approval gates after the verdict
+// is durable. The approved verdict (ReviewedSHA/ReviewReport) allows a stage
+// drain to yield here without re-running the reviewer.
+func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, pr merge.PullRequest,
+) error {
 	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
 		switch {
 		case errors.Is(err, baseDriftHandled):

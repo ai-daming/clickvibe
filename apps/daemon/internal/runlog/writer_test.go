@@ -224,3 +224,79 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 		t.Fatalf("unexpected actor event order: %v", got)
 	}
 }
+
+func TestReopenAppendsToTheSameRunFile(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+
+	w, err := Open(ctx, db, root, task, store.Run{TaskID: task.ID, Role: "reviewer"}, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	run := w.Run
+	if err := w.Trace(ctx, Entry{Type: "stdout", Detail: "before"}); err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	// Hot detach: close without finishing the run row.
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// Reopen computes the same issue-scoped path Open created.
+	reopened, err := Reopen(ctx, db, root, run)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if reopened.Run.ID != run.ID || reopened.Run.LogPath != run.LogPath {
+		t.Fatalf("reopened run = %+v, want the same run", reopened.Run)
+	}
+	if err := reopened.Trace(ctx, Entry{Type: "stdout", Detail: "after", SourceSeq: 9, SourceIndex: 3}); err != nil {
+		t.Fatalf("trace after reopen: %v", err)
+	}
+	fin := reopened.Run
+	fin.Status = "done"
+	if err := reopened.Finish(ctx, fin); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	page, err := Read(root, run, 0, 100)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(page.Entries) != 3 {
+		t.Fatalf("entries = %d, want append without truncation", len(page.Entries))
+	}
+}
+
+func TestReopenRejectsUnsafeOrMovedLogs(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+
+	w, err := Open(ctx, db, root, task, store.Run{TaskID: task.ID, Role: "reviewer"}, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	run := w.Run
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// A finished run must not be reopened for appending.
+	fin := run
+	fin.Status = "done"
+	if err := db.FinishRun(ctx, fin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Reopen(ctx, db, root, run); err == nil {
+		t.Fatal("reopen of a finished run must fail closed")
+	}
+	if _, err := Reopen(ctx, db, root, fin); err == nil {
+		t.Fatal("reopen of a finished run must fail closed")
+	}
+	// Reopen must never create a missing file.
+	if err := os.Remove(run.LogPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Reopen(ctx, db, root, fin); err == nil {
+		t.Fatal("reopen must not create a missing log")
+	}
+}

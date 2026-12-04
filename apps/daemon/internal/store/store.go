@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -36,11 +37,12 @@ var (
 )
 
 type Store struct {
-	db        *sql.DB
-	lock      *os.File
-	retention int
-	watchMu   sync.Mutex
-	watches   map[string]map[chan struct{}]struct{}
+	db                *sql.DB
+	lock              *os.File
+	retention         int
+	watchMu           sync.Mutex
+	watches           map[string]map[chan struct{}]struct{}
+	unattachedRunners atomic.Int64
 }
 
 func Open(path string, retention int) (*Store, error) {

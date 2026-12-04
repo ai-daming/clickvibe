@@ -104,6 +104,9 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 	if json.Unmarshal(raw, &ev) != nil {
 		return
 	}
+	if p.sessionID == "" && ev.SessionID != "" {
+		p.sessionID = ev.SessionID // recovered during reattach replay
+	}
 	if ev.SessionID != "" && ev.SessionID != p.sessionID {
 		d.finish(turn, false, errors.New("Claude switched the session identity"))
 		return

@@ -150,7 +150,11 @@ func (s *Store) SetRunSession(ctx context.Context, id int64, sessionID string) e
 }
 
 func (s *Store) RecordRunProgress(ctx context.Context, run Run, action string, in, out int, payload any) error {
-	return s.Change(ctx, func(tx *Tx) error {
+	return s.RecordRunProgressAt(ctx, run, action, in, out, payload, 0, 0)
+}
+
+func (s *Store) RecordRunProgressAt(ctx context.Context, run Run, action string, in, out int, payload any, seq uint64, index uint32) error {
+	return s.recordProgressAt(ctx, run.ID, seq, index, func(tx *Tx) error {
 		result, err := tx.Exec(`UPDATE task_runs SET last_action=?,tokens_in=MAX(tokens_in,?),
 			tokens_out=MAX(tokens_out,?) WHERE id=? AND task_id=? AND status IN ('starting','running')`,
 			action, in, out, run.ID, run.TaskID)

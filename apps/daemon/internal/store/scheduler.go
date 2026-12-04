@@ -36,7 +36,14 @@ func (tx *Tx) HasRunningWorkers(id string) (bool, error) {
 func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive).Scan(&count)
-	return count, err
+	return count + int(s.unattachedRunners.Load()), err
+}
+
+// SetUnattachedRunners accounts for old executions that startup isolated for
+// reconciliation but could not prove had exited. A task consumes one
+// reservation even if several of its retained actors are still running.
+func (s *Store) SetUnattachedRunners(count int) {
+	s.unattachedRunners.Store(int64(count))
 }
 
 // Claim admits one queued task from the enabled repos under the effective
@@ -68,7 +75,7 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE " + taskSlotActive).Scan(&total); err != nil {
 			return err
 		}
-		if total >= limit {
+		if total+int(s.unattachedRunners.Load()) >= limit {
 			return nil
 		}
 		// The merge pass scans every enabled repo, so gate it on one global
