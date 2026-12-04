@@ -18,56 +18,45 @@ type IntakeCardContent struct {
 	Summary, Timeline         []string
 	Result, IssueURL          string
 	Finished, WaitingForInput bool
-	// Phase selects the card header from the closed set below. Empty or
-	// unknown values keep the legacy defaults, so a title/template pair can
-	// never be customized freely by callers.
+	// Phase picks the header in intakeCardHeader's closed set; empty or
+	// unknown values keep the legacy defaults.
 	Phase string
 }
 
-// Card lifecycle phases. Each known phase fixes both the header title and
-// the Feishu card template color together; there is no free-form override.
-const (
-	CardPhaseIntake       = "intake"
-	CardPhaseRunning      = "running"
-	CardPhaseReviewing    = "reviewing"
-	CardPhaseMerging      = "merging"
-	CardPhaseNeedsInput   = "needs_input"
-	CardPhaseReadyToMerge = "ready_to_merge"
-	CardPhaseReconcile    = "reconcile"
-	CardPhaseMerged       = "merged"
-	CardPhaseCancelled    = "cancelled"
-)
+// legacyFinishedTitle is the title a finished card had before phases; body
+// result dedup keeps keying on it (see intakeCardJSON).
+func legacyFinishedTitle(waiting bool) string {
+	if waiting {
+		return "等待补充信息"
+	}
+	return "本轮处理结束"
+}
 
-// intakeCardHeader resolves the header title and template for a card. Known
-// phases map to their fixed title/template pair; empty or unknown phases fall
-// back to the legacy defaults, where a finished card turns grey and a legacy
-// WaitingForInput card keeps the 等待补充信息 title under the grey template.
+// intakeCardHeader resolves the header title and template together from the
+// closed phase set; empty or unknown phases use the legacy defaults.
 func intakeCardHeader(card IntakeCardContent) (title, template string) {
 	switch card.Phase {
-	case CardPhaseIntake:
+	case "intake":
 		return "点点正在分析需求", "blue"
-	case CardPhaseRunning:
+	case "running":
 		return "点点正在开发中", "blue"
-	case CardPhaseReviewing:
+	case "reviewing":
 		return "点点正在审查代码", "indigo"
-	case CardPhaseMerging:
+	case "merging":
 		return "点点正在合并 PR", "wathet"
-	case CardPhaseNeedsInput:
+	case "needs_input":
 		return "等待补充信息", "orange"
-	case CardPhaseReadyToMerge:
+	case "ready_to_merge":
 		return "等待合并审批", "orange"
-	case CardPhaseReconcile:
+	case "reconcile":
 		return "需要人工核对", "red"
-	case CardPhaseMerged:
+	case "merged":
 		return "已完成并合并", "green"
-	case CardPhaseCancelled:
+	case "cancelled":
 		return "本轮处理结束", "grey"
 	default:
 		if card.Finished {
-			if card.WaitingForInput {
-				return "等待补充信息", "grey"
-			}
-			return "本轮处理结束", "grey"
+			return legacyFinishedTitle(card.WaitingForInput), "grey"
 		}
 		return "点点正在处理", "blue"
 	}
@@ -96,7 +85,9 @@ func intakeCardJSON(card IntakeCardContent) string {
 		if card.IssueURL != "" {
 			result = strings.Trim(strings.ReplaceAll(result, card.IssueURL, ""), " ：:\n")
 		}
-		if result != "" && result != title {
+		// Dedup keys on the legacy finished title, not the phase header, so
+		// body layout stays identical to the pre-phase renderer.
+		if result != "" && result != legacyFinishedTitle(card.WaitingForInput) {
 			resultBlock := map[string]any{"tag": "div", "text": plain(clipOutgoing(result, 0))}
 			elements = append([]any{resultBlock}, elements...)
 		}
