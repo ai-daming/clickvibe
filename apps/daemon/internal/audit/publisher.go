@@ -37,6 +37,12 @@ const publishTimeout = 5 * time.Second
 // the details section.
 const maxKeyFindings = 3
 
+// maxHistoryReplies bounds how many resolved attention responses join the
+// privacy envelope for one task. The read probes one entry past the bound so
+// a task sitting exactly at it still proves its history fully loaded; anything
+// more is excessive history and fails closed (see historyEnvelope).
+const maxHistoryReplies = 64
+
 // Milestone kinds recorded in the audit journal.
 const (
 	kindReview    = "review"
@@ -86,8 +92,9 @@ func (p *Publisher) Review(ctx context.Context, repo config.Repo, task store.Tas
 		p.warnf("task %s review round %d skipped: nil verdict", task.ID, round)
 		return
 	}
-	body, key := renderReview(repo, task, round, runID, pr, verdict)
-	p.publish(ctx, repo, task, kindReview, key, body, nil)
+	envelope := p.taskEnvelope(ctx, task)
+	body, key := renderReview(repo, task, round, runID, pr, verdict, envelope)
+	p.publish(ctx, repo, task, kindReview, key, body, envelope, nil)
 }
 
 // Merged publishes the merged-awaiting-acceptance note and asks readers to
@@ -99,7 +106,7 @@ func (p *Publisher) Merged(ctx context.Context, repo config.Repo, task store.Tas
 		return
 	}
 	body, key := renderMerged(repo, pr)
-	p.publish(ctx, repo, task, kindMerged, key, body, nil)
+	p.publish(ctx, repo, task, kindMerged, key, body, p.taskEnvelope(ctx, task), nil)
 }
 
 // Reconcile publishes the paused-for-reconciliation audit note with a human
@@ -119,8 +126,9 @@ func (p *Publisher) Reconcile(ctx context.Context, repo config.Repo, task store.
 	if !p.ready(task, repo) || repo.GitHubCommentFeedback {
 		return
 	}
-	body, key := renderReconcile(task, revision, phase, cause)
-	p.publish(ctx, repo, task, kindReconcile, key, body,
+	envelope := p.taskEnvelope(ctx, task)
+	body, key := renderReconcile(task, revision, phase, cause, envelope)
+	p.publish(ctx, repo, task, kindReconcile, key, body, envelope,
 		func(ctx context.Context) (bool, error) {
 			return p.Store.ClaimReconcileAuditComment(ctx, task.ID, revision)
 		})
@@ -145,8 +153,17 @@ func (p *Publisher) ready(task store.Task, repo config.Repo) bool {
 // outcome is uncertain, so neither this process nor a restarted daemon may
 // ever repost the milestone. A nil claim function defaults to the plain
 // journal claim for the milestone key.
+//
+// envelope is the task's full privacy redactor (live reply and steering plus
+// the durable resolved replies): callers that render untrusted body text pass
+// the same envelope they rendered with, and a nil envelope loads one here.
+// Warning lines redact their cause against it before any truncation, and
+// identifiers stay single-line and control-free. The durable claim gates the
+// polled reconcile path — a tick that finds nothing to claim returns before
+// any envelope is used — so the per-poll loop never pays for pattern
+// compilation on the common path.
 func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Task, kind, key, body string,
-	claim func(ctx context.Context) (bool, error)) {
+	envelope *redactor, claim func(ctx context.Context) (bool, error)) {
 	timeout := p.timeout
 	if timeout <= 0 {
 		timeout = publishTimeout
@@ -156,17 +173,15 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 	if claim == nil {
 		claim = func(ctx context.Context) (bool, error) { return p.Store.ClaimAuditMarker(ctx, task.ID, key) }
 	}
+	if envelope == nil {
+		envelope = p.taskEnvelope(ctx, task)
+	}
 
-	// Warning lines live on the task's privacy envelope too: the cause is
-	// redacted against private replies and steering before any truncation,
-	// and identifiers stay single-line and control-free. The redactor is
-	// built only on failure — the success path runs on every reconcile poll
-	// and must not pay for pattern compilation.
 	taskField, keyField := logField(task.ID), logField(key)
 	claimed, err := claim(side)
 	if err != nil {
 		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField,
-			sanitizeCause(newRedactor(task.ReplyText, task.Steering), err))
+			sanitizeCause(envelope, err))
 		return
 	}
 	if !claimed {
@@ -174,7 +189,7 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 	}
 	if _, err := p.GitHub.PostComment(side, repo, task.IssueNumber, p.finalBody(task, kind, key, body)); err != nil {
 		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField,
-			sanitizeCause(newRedactor(task.ReplyText, task.Steering), err))
+			sanitizeCause(envelope, err))
 	}
 }
 
@@ -182,6 +197,64 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 // marker as the last line, so pollers can filter audit comments reliably.
 func (p *Publisher) finalBody(task store.Task, kind, key, body string) string {
 	return bound(body, maxBodyRunes) + "\n\n" + markerLine(task.ID, kind, key) + "\n"
+}
+
+// taskEnvelope builds the task's full private-transcript redactor: the live
+// reply and steering entries from the task row plus the durable resolved
+// attention responses (Store.ResolvedReplies) — earlier replies that
+// hitl.Apply overwrote on the task row but that a prior review report can
+// quote into the next reviewer transcript. The task value itself is never
+// mutated: history joins the envelope only for outbound rendering, logging,
+// and warning redaction, and nothing historical is persisted to audit_pending
+// (durable milestones store the final sanitized body only).
+func (p *Publisher) taskEnvelope(ctx context.Context, task store.Task) *redactor {
+	var db *store.Store
+	if p != nil {
+		db = p.Store
+	}
+	return historyEnvelope(ctx, db, task.ID, task.ReplyText, task.Steering)
+}
+
+// historyEnvelope is the store-level envelope builder behind taskEnvelope and
+// SanitizeTaskPrompt. Failure and excess fail closed while static safe
+// metadata survives: a history read that errors (a store hiccup, a cancelled
+// context) or that shows more entries than the bounded read loads cannot
+// prove coverage of every quoted transcript, so the returned redactor is
+// marked uncovered and every dynamic field renders as the withheld constant —
+// allowlisted structured metadata (decision, PR link, HEAD, run id) never
+// depends on the envelope. The same bounded verbatim caps in text.go guard
+// oversized or too-numerous entries: excessive history degrades the same way
+// instead of risking an uncovered excerpt.
+func historyEnvelope(ctx context.Context, db *store.Store, taskID, reply string, steering []string) *redactor {
+	var history []string
+	known := false
+	if db != nil && taskID != "" && ctx.Err() == nil {
+		replies, err := db.ResolvedReplies(ctx, taskID, maxHistoryReplies+1)
+		if err == nil {
+			history, known = replies, true
+		}
+	}
+	entries := make([]string, 0, len(steering)+len(history))
+	entries = append(entries, steering...)
+	entries = append(entries, history...)
+	r := newRedactor(reply, entries)
+	if !known || len(history) > maxHistoryReplies {
+		// Unavailable or excessive history: quoted transcripts cannot be
+		// proven covered, so dynamic text fails closed while the live reply
+		// and steering still redact.
+		r.uncovered = true
+	}
+	return r
+}
+
+// SanitizeTaskPrompt prepares one untrusted attention prompt for a public
+// HITL comment body through exactly the publisher's quoting pipeline, over
+// the task's full private envelope: the live reply and steering entries plus
+// the durable resolved attention responses. It behaves like SanitizePrompt
+// with the historical replies added, so a pause cause quoting an earlier
+// (overwritten) reply fails closed the same way an audit comment would.
+func SanitizeTaskPrompt(ctx context.Context, db *store.Store, task store.Task, text string) string {
+	return quote(historyEnvelope(ctx, db, task.ID, task.ReplyText, task.Steering), text, causeLimit)
 }
 
 // markerLine composes the canonical hidden audit marker line shared by the
@@ -251,7 +324,7 @@ func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDeli
 	// milestone.
 	envelope, withheld := func() (*redactor, bool) {
 		if task, err := p.Store.Task(ctx, delivery.TaskID); err == nil {
-			return newRedactor(task.ReplyText, task.Steering), false
+			return p.taskEnvelope(ctx, task), false
 		}
 		return nil, true
 	}()
@@ -359,8 +432,7 @@ func (p *Publisher) warnf(format string, args ...any) {
 // verdict fields only — never the raw reviewer transcript. Terse conclusions
 // and key findings lead; longer evidence folds into a details block.
 func renderReview(repo config.Repo, task store.Task, round int, runID int64,
-	pr merge.PullRequest, verdict *review.Verdict) (string, string) {
-	r := newRedactor(task.ReplyText, task.Steering)
+	pr merge.PullRequest, verdict *review.Verdict, r *redactor) (string, string) {
 	key := fmt.Sprintf("review/run=%d", runID)
 
 	var b strings.Builder
@@ -530,8 +602,7 @@ func renderMerged(repo config.Repo, pr merge.PullRequest) (string, string) {
 
 // renderReconcile composes the reconcile audit body: a human phase plus a
 // sanitized bounded cause, and deliberately no recovery commands.
-func renderReconcile(task store.Task, revision int64, phase string, cause error) (string, string) {
-	r := newRedactor(task.ReplyText, task.Steering)
+func renderReconcile(task store.Task, revision int64, phase string, cause error, r *redactor) (string, string) {
 	key := ReconcileMarkerKey(revision)
 
 	var b strings.Builder

@@ -266,11 +266,13 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	if attention.Kind == KindReconcileRequired {
 		// The reconcile prompt is the comment channel's substitute for the
 		// audit note, so it inherits the audit side channel's privacy bar:
-		// the cause is escaped and redacted against this same task's private
-		// transcripts and secrets before it reaches a public thread, while
-		// the meaningful reason and the recovery instructions appended below
+		// the cause is escaped and redacted against this same task's full
+		// private envelope — the live reply and steering texts plus the
+		// durable resolved attention responses (earlier replies the task row
+		// no longer carries) — before it reaches a public thread, while the
+		// meaningful reason and the recovery instructions appended below
 		// stay intact. Other attention kinds keep their prompts verbatim.
-		body = audit.SanitizePrompt(attention.Prompt, task.ReplyText, task.Steering)
+		body = audit.SanitizeTaskPrompt(ctx, p.Store, task, attention.Prompt)
 	}
 	if task.PRURL != "" {
 		body += "\n\n" + task.PRURL

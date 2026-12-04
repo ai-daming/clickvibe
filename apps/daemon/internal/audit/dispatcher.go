@@ -315,7 +315,7 @@ func (d *Dispatcher) Review(_ context.Context, repo config.Repo, task store.Task
 		return
 	}
 	if row, fallback := d.persist(repo, task, kindReview, func() (string, string) {
-		return renderReview(repo, task, round, runID, pr, verdict)
+		return renderReview(repo, task, round, runID, pr, verdict, d.pub.taskEnvelope(d.ctx, task))
 	}); fallback {
 		// Persistence failed (a store hiccup): keep the in-memory attempt
 		// path instead of losing the milestone — still once-only through the
