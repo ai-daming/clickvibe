@@ -274,7 +274,54 @@ func verifyClosedReviewer(ctx context.Context, meta shim.Meta) error {
 	}
 }
 
-func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecution, meta shim.Meta,
+// closeAndCleanupReviewerCIHandoff is the exact committed-CI teardown shared
+// by every committed Reviewer settle path. The production stdio driver's
+// Close returns nil even on an unconfirmed teardown, so ownership is released
+// only after the immutable transport.meta snapshot (both PID and start
+// identities required) proves bounded absence of the shim and child through
+// verifyClosedReviewer — even for an offline replay with no live client.
+// A session that already closed successfully skips the redundant Close;
+// injected drivers own their definite Close contract and skip the process
+// proof. Any failure before the scratch cleanup preserves the frozen
+// sidecar, scratch and recovery run, and the returned error stops successor
+// and Lead progression.
+func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *reviewerSession,
+	ws, scratch Workspace, run store.Run,
+) error {
+	if hotDetach(ctx, nil) {
+		return ErrHotDetach
+	}
+	d, production := session.DetachableSession.(*stdioDriver)
+	var meta shim.Meta
+	if production {
+		if d.transport == nil {
+			return errors.New("runner: committed Reviewer teardown has no shim transport identity")
+		}
+		meta = d.transport.meta
+		if meta.ShimPID <= 0 || meta.ShimStartTime == "" || meta.ChildPID <= 0 || meta.ChildStartTime == "" {
+			return fmt.Errorf("runner: committed Reviewer teardown lacks the immutable identity of shim %s", meta.ShimID)
+		}
+	}
+	if !session.closed {
+		if err := session.Close(); err != nil {
+			return err
+		}
+	}
+	if production {
+		if err := verifyClosedReviewer(ctx, meta); err != nil {
+			return err
+		}
+	}
+	if err := e.cleanupDetachedReview(ctx, ws, scratch); err != nil {
+		return err
+	}
+	if err := os.Remove(continuationPath(run)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove detached Reviewer continuation: %w", err)
+	}
+	return nil
+}
+
+func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecution,
 	ws, scratch Workspace, session *reviewerSession, writer *runlog.Writer, notify func(),
 ) error {
 	if hotDetach(ctx, nil) {
@@ -287,19 +334,8 @@ func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecut
 			return err
 		}
 	}
-	if err := session.Close(); err != nil {
+	if err := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run); err != nil {
 		return err
-	}
-	if _, production := session.DetachableSession.(*stdioDriver); production {
-		if err := verifyClosedReviewer(ctx, meta); err != nil {
-			return err
-		}
-	}
-	if err := e.cleanupDetachedReview(ctx, ws, scratch); err != nil {
-		return err
-	}
-	if err := os.Remove(continuationPath(run)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove detached Reviewer continuation: %w", err)
 	}
 	notify()
 

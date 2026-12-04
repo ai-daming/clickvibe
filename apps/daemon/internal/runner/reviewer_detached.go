@@ -437,8 +437,14 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 			}
 		}
 		notify()
-		_ = e.teardownDetachedReviewer(ctx, session, ws, scratch, *run)
 		if handoff != "" && routeErr == nil {
+			// A committed CI route owns this teardown: a failed or unconfirmed
+			// close preserves the frozen sidecar, the scratch and the finished
+			// recovery run, and the returned error stops the pipeline so no
+			// successor starts over a possibly live Reviewer child.
+			if teardownErr := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, *run); teardownErr != nil {
+				return teardownErr
+			}
 			// A reply, steer or cancel can arrive while the old execution
 			// closes. Give the pipeline the task as it stands after cleanup.
 			current, err := e.Store.Task(ctx, task.ID)
@@ -446,7 +452,9 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 				return err
 			}
 			*task = current
+			return nil
 		}
+		_ = e.teardownDetachedReviewer(ctx, session, ws, scratch, *run)
 		return nil
 	}
 	// Durable review state: finish the existing run row.
@@ -688,7 +696,7 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 		return fmt.Errorf("runner: reviewer run %d finished without a durable result", run.ID)
 	}
 	if ciRouted {
-		return e.settleReviewerCIHandoff(ctx, old, meta, ws, scratch, session, writer, notify)
+		return e.settleReviewerCIHandoff(ctx, old, ws, scratch, session, writer, notify)
 	}
 	if applied {
 		return e.resumeAppliedReviewer(ctx, task, run, binding, ws, scratch, session, writer, notify)
@@ -855,8 +863,10 @@ func (e *Engine) finishResumedReviewer(ctx context.Context, task store.Task, rep
 // durably applied before the restart. It runs only behind the local
 // worktree proof and a verified Attach: the active idle shim is closed only
 // after a durable same-run finish (no new run, no round increment), the
-// remaining gates run only for a task still reviewing, and the scratch is
-// cleaned. ready is signalled after the run finish and the task continues
+// remaining gates run only for a task still reviewing, and a committed CI
+// handoff is torn down through the exact verified close-and-cleanup helper
+// so an unconfirmed close never deletes recovery state or starts a
+// successor. ready is signalled after the run finish and the task continues
 // through the standard pipeline when active.
 func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run store.Run,
 	binding reviewContinuation, ws, scratch Workspace, session *reviewerSession,
@@ -885,13 +895,14 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 		return err
 	}
 	notify()
+	var handoff string
 	if task.State == store.Reviewing {
 		repo, err := e.ResolveRepo(ctx, task.Repo)
 		if err != nil {
 			return err
 		}
 		cause := e.afterReview(ctx, &task, repo, ws)
-		handoff, err := prepareDetachedCIHandoff(&task, repo, run, &binding, cause)
+		handoff, err = prepareDetachedCIHandoff(&task, repo, run, &binding, cause)
 		if err != nil {
 			return err
 		}
@@ -902,14 +913,22 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 			return err
 		}
 	}
-	// The scratch and sidecar stay until the remaining afterReview gates
-	// are complete; only then are they removed.
-	if err := e.cleanupDetachedReview(context.WithoutCancel(ctx), ws, scratch); err != nil {
-		slog.Warn("runner: detached review scratch cleanup failed", "error", safeAttentionReport(err.Error()))
-		return err
-	}
-	if err := os.Remove(continuationPath(run)); err != nil && !os.IsNotExist(err) {
-		slog.Warn("runner: reviewer continuation removal failed", "error", safeAttentionReport(err.Error()))
+	// The scratch and sidecar stay until the remaining afterReview gates are
+	// complete; only then are they removed. A committed CI handoff requires
+	// the exact verified teardown; without one the ordinary best-effort
+	// cleanup ordering stays untouched.
+	if handoff != "" {
+		if err := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run); err != nil {
+			return err
+		}
+	} else {
+		if err := e.cleanupDetachedReview(context.WithoutCancel(ctx), ws, scratch); err != nil {
+			slog.Warn("runner: detached review scratch cleanup failed", "error", safeAttentionReport(err.Error()))
+			return err
+		}
+		if err := os.Remove(continuationPath(run)); err != nil && !os.IsNotExist(err) {
+			slog.Warn("runner: reviewer continuation removal failed", "error", safeAttentionReport(err.Error()))
+		}
 	}
 	task, err := e.Store.Task(ctx, task.ID)
 	if err != nil {
