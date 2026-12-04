@@ -19,11 +19,15 @@ const (
 	maxCIMetadata = 256 << 10
 	maxCILog      = 8 << 10
 	maxCIRuns     = 3
+
+	ciCredentialKey = `[\w.-]*(?:password|passwd|token|secret|api[_-]?key)`
 )
 
 var (
 	candidateSHA           = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
-	ciCredentialAssignment = regexp.MustCompile(`(?i)\b([\w.-]*(?:password|passwd|token|secret|api[_-]?key)["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,]+)`)
+	ciCredentialAssignment = regexp.MustCompile(`(?i)\b(` + ciCredentialKey + `["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,]+)`)
+	ciOpenCredentialQuote  = regexp.MustCompile(`(?i)\b((?:` + ciCredentialKey + `|authorization)["'\x60]?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*|'[^'\r\n]*|\x60[^\x60\r\n]*)\z`)
+	ciPartialURLAuthority  = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>@]+\z`)
 )
 
 func ValidCandidateSHA(head string) bool { return candidateSHA.MatchString(head) }
@@ -172,7 +176,12 @@ func readCIEvidence(ctx context.Context, env []string, limit int, args ...string
 		}
 		detail := stderr.buf.String()
 		if stderr.truncated {
-			detail = detail[:strings.LastIndexByte(detail, '\n')+1]
+			// Prefer complete lines when they provide a diagnostic.
+			if end := strings.LastIndexByte(detail, '\n'); end >= 0 && strings.TrimSpace(detail[:end]) != "" {
+				detail = detail[:end]
+			} else {
+				detail = redactTruncatedCIStderr(detail, env)
+			}
 		}
 		if detail := SummarizeDiagnostic(redactCIEvidence(detail, env)); detail != "" {
 			return nil, false, fmt.Errorf("GitHub CLI: %s (%w)", detail, cause)
@@ -198,14 +207,40 @@ func (w *ciOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// The capture cap may cut off bytes needed by the regular redactors, such as
+// the rest of a configured token, a closing quote, or the @ after URL userinfo.
+func redactTruncatedCIStderr(detail string, env []string) string {
+	tokenSuffixLen := 0
+	for _, kv := range env {
+		token := ciAuthToken(kv)
+		for n := min(len(detail), len(token)); n > tokenSuffixLen; n-- {
+			if strings.HasSuffix(detail, token[:n]) {
+				tokenSuffixLen = n
+				break
+			}
+		}
+	}
+	if tokenSuffixLen > 0 {
+		detail = detail[:len(detail)-tokenSuffixLen] + redacted
+	}
+	detail = ciOpenCredentialQuote.ReplaceAllString(detail, "${1}"+redacted)
+	return ciPartialURLAuthority.ReplaceAllString(detail, "${1}"+redacted)
+}
+
+func ciAuthToken(kv string) string {
+	name, value, _ := strings.Cut(kv, "=")
+	switch name {
+	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+		return value
+	default:
+		return ""
+	}
+}
+
 func redactCIEvidence(detail string, env []string) string {
 	for _, kv := range env {
-		name, value, _ := strings.Cut(kv, "=")
-		switch name {
-		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
-			if value != "" {
-				detail = strings.ReplaceAll(detail, value, "[REDACTED]")
-			}
+		if token := ciAuthToken(kv); token != "" {
+			detail = strings.ReplaceAll(detail, token, redacted)
 		}
 	}
 	detail = strings.Map(func(r rune) rune {

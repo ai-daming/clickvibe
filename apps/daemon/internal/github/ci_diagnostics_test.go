@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,11 +96,11 @@ func TestCIEvidenceLimits(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	script := `#!/bin/sh
-if [ "$1" = slow ]; then
-  printf 'upstream stalled\n' >&2
-  exec sleep 20
-fi
-head -c 300000 /dev/zero
+case "$1" in
+  slow) printf 'upstream stalled\n' >&2; exec sleep 20 ;;
+  slow-large) printf 'upstream stalled: %09000d' 0 >&2; exec sleep 20 ;;
+  *) head -c 300000 /dev/zero ;;
+esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -111,10 +112,66 @@ head -c 300000 /dev/zero
 	if _, _, err := readCIEvidence(t.Context(), os.Environ(), maxCIMetadata, "large"); err == nil || !strings.Contains(err.Error(), "output limit") {
 		t.Fatalf("metadata error = %v", err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	if _, _, err := readCIEvidence(ctx, os.Environ(), maxCILog, "slow"); !errors.Is(err, context.DeadlineExceeded) ||
-		!strings.Contains(err.Error(), "upstream stalled") {
-		t.Fatalf("deadline error = %v", err)
+	for _, command := range []string{"slow", "slow-large"} {
+		t.Run(command, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			if _, _, err := readCIEvidence(ctx, os.Environ(), maxCILog, command); !errors.Is(err, context.DeadlineExceeded) ||
+				!strings.Contains(err.Error(), "upstream stalled") {
+				t.Fatalf("deadline error = %v", err)
+			}
+		})
+	}
+}
+
+func TestCIEvidenceStderrSummary(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const script = `#!/bin/sh
+printf '%s' 'stdout must stay separate'
+printf '%s' "$CI_STDERR" >&2
+exit 7
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	const reason = "billing spending limit reached"
+	const token = "opaque-fixture-credential"
+	t.Setenv("GH_TOKEN", token)
+	// Padding makes bytes at the capture boundary visible in the folded summary
+	// if redaction fails.
+	atBoundary := func(partial, rest string) string {
+		return reason + strings.Repeat(" ", maxCILog-len(reason)-len(partial)) + partial + rest
+	}
+	for _, tc := range []struct {
+		name, stderr, want, secret string
+	}{
+		{name: "short stderr", stderr: "backend unavailable\nretry later", want: "backend unavailable retry later"},
+		{name: "oversized first line", stderr: reason + ": " + strings.Repeat("0", maxCILog), want: reason},
+		{name: "complete line before overflow", stderr: reason + "\n" + strings.Repeat("0", maxCILog), want: reason},
+		{name: "full credential before summary limit", stderr: reason + strings.Repeat(".", stderrSummaryLimit-len(reason)-1) + " " + token, want: reason, secret: "opaque"},
+		{name: "credential at capture boundary", stderr: atBoundary("opaque-fixture", "-credential"), want: reason + " [REDACTED]", secret: "opaque-fixture"},
+		{name: "complete credential at capture boundary", stderr: atBoundary(token, "!"), want: reason + " [REDACTED]", secret: "opaque-fixture"},
+		{name: "quoted credential at capture boundary", stderr: atBoundary(`DEPLOY_PASSWORD="first secret`, ` words"`), want: reason + " DEPLOY_PASSWORD=[REDACTED]", secret: "secret"},
+		{name: "URL userinfo at capture boundary", stderr: atBoundary("https://private-user:private-pass", "@example.com"), want: reason + " https://[REDACTED]", secret: "private-user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CI_STDERR", tc.stderr)
+			out, truncated, err := readCIEvidence(t.Context(), os.Environ(), maxCIMetadata, "pr", "view")
+			var exitErr *exec.ExitError
+			if out != nil || truncated || !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+				t.Fatalf("output = %q, truncated = %v, error = %v", out, truncated, err)
+			}
+			msg := err.Error()
+			summary := strings.TrimSuffix(strings.TrimPrefix(msg, "GitHub CLI: "), " ("+exitErr.Error()+")")
+			if !strings.Contains(summary, tc.want) || strings.ContainsAny(summary, "\r\n") ||
+				strings.Contains(summary, "stdout must stay separate") || (tc.secret != "" && strings.Contains(summary, tc.secret)) {
+				t.Fatalf("unexpected stderr summary %q", summary)
+			}
+			if len([]rune(summary)) > stderrSummaryLimit+len("...") {
+				t.Fatalf("stderr summary exceeds limit: %q", summary)
+			}
+		})
 	}
 }
