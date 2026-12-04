@@ -72,7 +72,7 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			assertReconcileCommands(t, payload.Text, tc.wantUnmerged)
+			assertReconcileCommands(t, payload.Text, tc.wantUnmerged || tc.pendingEffect == "", tc.wantUnmerged)
 			if !strings.Contains(payload.Text, "操作结果不明。") {
 				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
 			}
@@ -88,16 +88,16 @@ func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return w.Result(), nil
 }
 
-func assertReconcileCommands(t *testing.T, text string, wantUnmerged bool) {
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantUnmerged bool) {
 	t.Helper()
-	if !strings.Contains(text, "/resume") || !strings.Contains(text, "/cancel") {
-		t.Fatalf("reconcile prompt lost /resume or /cancel: %q", text)
+	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
+		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
 	}
 	if got := strings.Contains(text, "/resolve-unmerged"); got != wantUnmerged {
 		t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, wantUnmerged, text)
 	}
 	if wantUnmerged {
-		for _, phrase := range []string{"/resume 回查已记录操作的结果", "核实操作未完成后", "/resolve-unmerged 明确授权恢复"} {
+		for _, phrase := range []string{"/resume 回查已记录操作的结果", "核实操作未完成且目标可用后", "/resolve-unmerged 明确授权恢复"} {
 			if !strings.Contains(text, phrase) {
 				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
 			}

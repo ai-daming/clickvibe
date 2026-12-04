@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // ErrInvalid indicates a malformed or unsupported action.
@@ -106,9 +107,16 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		attentionKind = KindReadyToMerge
 		task.State, task.ResumeState = store.Queued, store.Merging
 		task.ApprovedSHA = task.ReviewedSHA
-	case "resume", "resolve_unmerged":
-		if task.State != store.Reconcile {
+	case reconcile.Resume, reconcile.ResolveUnmerged:
+		if task.State != store.Reconcile || !reconcile.Parse(task.PendingEffect).Allows(action) {
 			return store.Task{}, store.ErrConflict
+		}
+		runs, err := tx.ActiveRuns(id)
+		if err != nil {
+			return store.Task{}, err
+		}
+		if len(runs) != 0 {
+			return store.Task{}, fmt.Errorf("%w: prior runs have not been reconciled", store.ErrConflict)
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
@@ -117,7 +125,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		// Human reconciliation of an indeterminate result is human intervention
 		// (§6.3); the task replays its stage with the drift streak cleared.
 		task.BaseDriftRounds = 0
-	case "cancel":
+	case reconcile.Cancel:
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput
@@ -185,18 +193,27 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	return task, nil
 }
 
-func recoveryStage(task store.Task) string {
-	switch {
-	case strings.HasPrefix(task.PendingEffect, "merge:"):
+// EffectPhase maps journaled operations to the daemon phase allowed to recover them.
+func EffectPhase(kind reconcile.Kind) string {
+	switch kind {
+	case reconcile.Merge:
 		return store.Merging
-	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"),
-		strings.HasPrefix(task.PendingEffect, "update_pr_body:"):
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
 		return store.Running
-	case task.ResumeState != "":
-		return task.ResumeState
-	case task.PRNumber > 0:
-		return store.Reviewing
 	default:
-		return store.Running
+		return ""
 	}
+}
+
+func recoveryStage(task store.Task) string {
+	if phase := EffectPhase(reconcile.Parse(task.PendingEffect).Kind); phase != "" {
+		return phase
+	}
+	if task.ResumeState != "" {
+		return task.ResumeState
+	}
+	if task.PRNumber > 0 {
+		return store.Reviewing
+	}
+	return store.Running
 }

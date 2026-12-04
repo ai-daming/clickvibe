@@ -116,13 +116,36 @@ func TestReconcileNotificationMatchesPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile notify: %v posts=%d", err, fake.posts)
 			}
 			body := fake.comments[0].Body
-			if !strings.Contains(body, "/resume") || !strings.Contains(body, tc.stage) {
-				t.Fatalf("notification lost resume or stage: %q", body)
+			wantResume := tc.explicitRecovery || tc.effect == ""
+			if strings.Contains(body, "/resume") != wantResume || !strings.Contains(body, tc.stage) || !strings.Contains(body, "/cancel") {
+				t.Fatalf("incorrect notification, want resume=%t: %q", wantResume, body)
 			}
 			if got := strings.Contains(body, explicitCommand); got != tc.explicitRecovery {
 				t.Fatalf("%s present = %t, want %t: %q", explicitCommand, got, tc.explicitRecovery, body)
 			}
 			if !tc.explicitRecovery {
+				for _, action := range []string{"resume", "resolve_unmerged"} {
+					if action == "resume" && wantResume {
+						continue
+					}
+					err := db.Change(ctx, func(tx *store.Tx) error {
+						_, err := Apply(ctx, tx, task.ID, action, ChannelControlAPI, nil)
+						return err
+					})
+					if !errors.Is(err, store.ErrConflict) {
+						t.Fatalf("unsupported %s accepted: %v", action, err)
+					}
+				}
+				fake.comments = append(fake.comments,
+					github.Comment{ID: 11, Author: "maintainer", Body: explicitCommand, CreatedAt: time.Unix(2, 0).UTC()},
+					github.Comment{ID: 12, Author: "maintainer", Body: "/cancel", CreatedAt: time.Unix(3, 0).UTC()})
+				if err := poller.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+				got, err := db.Task(ctx, task.ID)
+				if err != nil || got.State != store.Cancelled {
+					t.Fatalf("cancel after unavailable command: %+v (%v)", got, err)
+				}
 				return
 			}
 			for _, text := range []string{"read back the recorded result", "After verifying the operation did not complete", "explicitly authorize recovery"} {

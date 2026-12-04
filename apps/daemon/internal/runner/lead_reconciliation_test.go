@@ -1232,3 +1232,60 @@ func TestControlLeadHoldsDeliveryOnClosedStartupPR(t *testing.T) {
 		t.Fatalf("closed delivery pause was not persisted: %+v (%v)", stored, err)
 	}
 }
+
+func TestConcludeNoChangesRechecksWorktreeAfterPRRead(t *testing.T) {
+	for _, edit := range []string{"clean", "untracked", "staged", "tracked", "commit"} {
+		t.Run(edit, func(t *testing.T) {
+			ctx := t.Context()
+			engine, host, rw, ws, head, checkpoint, db, task, repo := concludeFixture(t, 69)
+			task = claimAfterNoChangesReply(t, db, task, "暂不修复")
+			turn := completeNoChangesTurn(t, db, task, repo, ws)
+			host.pr = mergedPR(69, ws.Branch, repo.BaseBranch)
+			host.pr.State = "open"
+			path := filepath.Join(ws.Dir, "late.txt")
+			if edit == "tracked" {
+				path = filepath.Join(ws.Dir, "earlier.txt")
+			}
+			host.onLifecycleRead = func() {
+				if edit == "clean" {
+					return
+				}
+				if err := os.WriteFile(path, []byte("user edit"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				switch edit {
+				case "staged":
+					gitT(t, ws.Dir, "add", "late.txt")
+				case "commit":
+					if _, err := rw.Worktrees.Commit(ctx, ws); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			runErr := engine.concludeNoChanges(ctx, &task, repo, ws, head, checkpoint, turn)
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || host.getPRs != 1 || rw.pushes != 0 {
+				t.Fatalf("unexpected PR I/O: reads=%d pushes=%d (%v)", host.getPRs, rw.pushes, err)
+			}
+			if edit == "clean" {
+				if runErr != nil || got.State != store.Cancelled {
+					t.Fatalf("clean task did not cancel: %s (%v)", got.State, runErr)
+				}
+				if _, err := os.Stat(ws.Dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("clean checkout remains: %v", err)
+				}
+				return
+			}
+			want := "staged, tracked or untracked edits"
+			if edit == "commit" {
+				want = "HEAD moved"
+			}
+			if runErr == nil || !strings.Contains(runErr.Error(), want) || got.State != store.Running {
+				t.Fatalf("late %s allowed cancellation or lost cause: %s (%v)", edit, got.State, runErr)
+			}
+			if content, err := os.ReadFile(path); err != nil || string(content) != "user edit" {
+				t.Fatalf("lost late %s change: %q (%v)", edit, content, err)
+			}
+		})
+	}
+}

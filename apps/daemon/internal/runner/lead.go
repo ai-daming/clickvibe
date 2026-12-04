@@ -472,7 +472,7 @@ func (e *Engine) concludeNoChanges(ctx context.Context, task *store.Task, repo c
 	if err != nil {
 		return err
 	}
-	if err := e.settleNoChanges(ctx, task, pr, merged, turnID); err != nil {
+	if err := e.settleNoChanges(ctx, task, pr, merged, ws, before, turnID); err != nil {
 		return err
 	}
 	removeLeadCheckpoint(checkpoint)
@@ -493,7 +493,7 @@ func (e *Engine) cleanupCancelledWorktrees(ctx context.Context, repo config.Repo
 
 // settleNoChanges rechecks ownership, authorization and mailbox state after
 // the read-only PR lookup, in the same transaction as the terminal write.
-func (e *Engine) settleNoChanges(ctx context.Context, task *store.Task, pr merge.PullRequest, merged bool, turnID int64) error {
+func (e *Engine) settleNoChanges(ctx context.Context, task *store.Task, pr merge.PullRequest, merged bool, ws Workspace, before string, turnID int64) error {
 	var settled store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
@@ -539,6 +539,9 @@ func (e *Engine) settleNoChanges(ctx context.Context, task *store.Task, pr merge
 		}
 		current.ResumeState = ""
 		current.ReconcileAction, current.ReconcileReason = "", ""
+		if err := assertUnchangedWorkspace(ctx, e.Worktrees, ws, before); err != nil {
+			return err
+		}
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}

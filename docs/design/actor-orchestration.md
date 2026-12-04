@@ -243,7 +243,7 @@ sequenceDiagram
      - 待人工回复到达，Daemon 将 `human_reply` 也写入 Lead Mailbox，Task 切回 `running`，一次性唤醒 Lead 并把“人工回复 + 期间排队的 Worker 事件”一起交付。
    - **分支 C：Lead 输出 `{"status":"no_changes","summary":"..."}`（显式无改动结单）**
      - 仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认时才合法；控制器检查最新 attention 的已解决答复及其与 Lead 回合的时间关系，已有上一轮时还要求本轮由人工输入触发，同时校验无 `running` Worker、Lead Mailbox 无未消费消息，任一不满足即按违反终态协议处理（拒绝收单并向 Lead Mailbox 投递 `system_nudge`），不静默放行；
-     - 接受后 Daemon 先以只读护栏复核主 worktree 无新增改动且 HEAD 未前移；该护栏失败不是投递给 Lead 的 `system_nudge`，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）；随后**不做任何 PR 交付**（不推分支、不建/改 PR）：`task.PRNumber > 0` 时先用只读取状态和身份的 `GetPRLifecycle` 核对既有 PR，已合入目标基线 → `merged`，未合入或无 PR → `cancelled`（两者均在同一事务内关闭并清理 Lead Actor 与 Mailbox，记录人工授权与结单摘要）。终态事务重新验证回合、授权、Worker 和 Mailbox。取消后的 worktree 清理失败只记录脱敏原因，状态保持 `cancelled`；
+     - 接受后 Daemon 先以只读护栏复核主 worktree 无新增改动且 HEAD 未前移；该护栏失败不是投递给 Lead 的 `system_nudge`，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）；随后**不做任何 PR 交付**（不推分支、不建/改 PR）：`task.PRNumber > 0` 时先用只读取状态和身份的 `GetPRLifecycle` 核对既有 PR，已合入目标基线 → `merged`，未合入或无 PR → `cancelled`（两者均在同一事务内关闭并清理 Lead Actor 与 Mailbox，记录人工授权与结单摘要）。PR 复查后，终态事务重新验证回合、授权、Worker 和 Mailbox，并在写入终态前再次检查主 worktree 干净且 HEAD 未前移。即时和周期清理都对 Lead 主 worktree 使用 Git 非强制删除，保留晚到的未提交改动。Worker 与审查 worktree 仍可强制清理。清理失败记录脱敏原因，状态保持 `cancelled`；
      - 未知 `status` 或缺少必填字段仍被严格 JSON 协议拒绝；既有 `done` / `needs_input` 语义不变。
    - **分支 D：Lead 未输出终态 JSON，且存在 `running` Worker**
      - **这是正常且推荐的“派完活去休眠”路径**：Lead 进入 `idle`（0 token 消耗），等待下一个任意 Worker 事件或人工输入唤醒。
@@ -323,7 +323,7 @@ Usage: cv-worker <command> [arguments]
 1. Daemon 重启时扫描所有非终态 Task 下 `state='running'` 的 `task_actors`：
    - 用 `pid + process_start_time` 核对真实进程存活（因双工 stdio 管道已随旧 daemon 断开，存活的孤儿进程统一清理终止）。
    - 将中断的 `running` Worker 标为 `failed`（保留 worktree 和 `session_id`），并向 Lead Mailbox 投递 `worker_failed`（reason: daemon restarted）事件。
-   - 将中断的 `running` Lead 标为 `idle`（或按外部副作用边界进 `reconcile`：若 `pending_effect != ""` 仍严格遵守原不变量进 `reconcile`）。
+   - 将中断的 `running` Lead 标为 `idle`。若有 `pending_effect`，任务进入 `reconcile` 并保留操作记录。阶段与故障原因落库，GitHub 与 Feishu 依据共享分类提供适用动作。恢复交付先核对已有 PR 的身份与状态，已合并即收口，已关闭未合并则暂停并要求重开同一 PR。显式恢复执行前还须回读记录中的操作结果并核对目标（见 [daemon.md](./daemon.md) §8.1）。
 2. Task 恢复调度后，若 Lead Mailbox 有未投递事件，自动唤醒 Lead 盘点各 Worker 现场决定 `send` 续跑还是 `close` 重派；**新鲜启动恢复（重新领单）**进入 Lead 前同样先执行已合并 PR 启动预检（见 §5 与 [daemon.md](./daemon.md) §6.6），PR 已合入的直接收敛 `merged`，不再空转占用槽位；**接管热分离留下的存活控制器则直接延续原阶段，不重复预检**，checkpoint 标记延续已知的关闭 PR 启动快照。
 
 ---

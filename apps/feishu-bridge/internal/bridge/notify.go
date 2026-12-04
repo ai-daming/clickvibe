@@ -11,6 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // This file implements the notification policy: which state transitions and
@@ -199,7 +200,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对\n" + reconcileReplyInstructions(detail.PendingEffect)
-		if reason := strings.TrimSpace(detail.ReconcileReason); reason != "" {
+		if reason := reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)); reason != "" {
 			body += "\n原因：" + reason
 		}
 		link = issueURL(detail.Task)
@@ -209,14 +210,15 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 }
 
 func reconcileReplyInstructions(pendingEffect string) string {
-	kind, identity, _ := strings.Cut(pendingEffect, ":")
-	if strings.TrimSpace(identity) != "" {
-		switch kind {
-		case "push", "create_pr", "update_pr_body", "merge":
-			return "管理员可回复 /resume 回查已记录操作的结果。核实操作未完成后，可回复 /resolve-unmerged 明确授权恢复该操作。也可回复 /cancel 取消任务。"
-		}
+	effect := reconcile.Parse(pendingEffect)
+	switch {
+	case effect.Allows(reconcile.ResolveUnmerged):
+		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实操作未完成且目标可用后，可回复 /resolve-unmerged 明确授权恢复该操作。也可回复 /cancel 取消任务。"
+	case effect.Allows(reconcile.Resume):
+		return "核对上一次运行后，管理员可回复 /resume 继续暂停的阶段，或回复 /cancel 取消任务。"
+	default:
+		return "待确认的操作记录无效，请人工检查。核对上一次运行后，管理员可回复 /cancel 取消任务。"
 	}
-	return "管理员核对后可回复 /resume 继续暂停的阶段，或回复 /cancel 取消任务。"
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

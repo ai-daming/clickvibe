@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -359,35 +362,92 @@ func TestStartupDeadReviewRequeuesWithoutRerunning(t *testing.T) {
 	}
 }
 
-func TestStartupPendingMergeGoesReconcileWithAction(t *testing.T) {
-	ctx := t.Context()
-	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	const repo = "fixture/pending-merge"
-	task := fixtureTask(t, ctx, db, repo)
-	const effect = "merge:abc123"
-	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
-		task.Branch = "issue-1"
-		task.State, task.PendingEffect, task.ResumeState = store.Merging, effect, store.Merging
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := Startup(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	current, err := db.Task(ctx, task.ID)
-	if err != nil || current.State != store.Reconcile || current.PendingEffect != effect {
-		t.Fatalf("pending merge must reconcile: %+v (%v)", current, err)
-	}
-	if !strings.Contains(current.ReconcileReason, "merging") || !strings.Contains(current.ReconcileReason, effect) {
-		t.Fatalf("reconcile prompt must name the phase and effect: %q", current.ReconcileReason)
-	}
-	if !strings.Contains(current.ReconcileReason, "resolve_unmerged") {
-		t.Fatalf("reconcile prompt must offer the valid merge action: %q", current.ReconcileReason)
+type startupComments struct {
+	comments []github.Comment
+}
+
+func (f *startupComments) Actor(context.Context, config.Repo) (string, error) { return "bot", nil }
+
+func (f *startupComments) Comments(context.Context, config.Repo, int) ([]github.Comment, error) {
+	return append([]github.Comment(nil), f.comments...), nil
+}
+
+func (f *startupComments) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	comment := github.Comment{ID: 1, Author: "bot", Body: body, CreatedAt: time.Unix(1, 0)}
+	f.comments = append(f.comments, comment)
+	return comment, nil
+}
+
+func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
+	for _, tc := range []struct {
+		name, effect, phase string
+		resume, explicit    bool
+	}{
+		{"no effect", "", store.Merging, true, false},
+		{"push", "push:abc123", store.Running, true, true},
+		{"create", "create_pr:abc123", store.Running, true, true},
+		{"body update", "update_pr_body:abc123", store.Running, true, true},
+		{"merge", "merge:abc123", store.Merging, true, true},
+		{"unknown", "future:abc123", store.Running, false, false},
+		{"blank identity", "push: ", store.Running, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			task := fixtureTask(t, ctx, db, "fixture/pending")
+			if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+				task.Branch = "clickvibe/issue-1"
+				task.State, task.PendingEffect = tc.phase, tc.effect
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := Startup(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Reconcile || got.PendingEffect != tc.effect {
+				t.Fatalf("startup lost durable recovery evidence: %+v (%v)", got, err)
+			}
+			attention, err := db.OpenAttention(ctx, task.ID)
+			if err != nil || attention.Prompt != got.ReconcileReason || !strings.Contains(attention.Prompt, tc.phase) ||
+				strings.Contains(attention.Prompt, "resume") || strings.Contains(attention.Prompt, "resolve_unmerged") {
+				t.Fatalf("expected diagnostic-only persisted attention: %+v (%v)", attention, err)
+			}
+			comments := &startupComments{}
+			poller := &hitl.Poller{Store: db, GitHub: comments, BeforeResolve: CheckTask,
+				Resolve: func(context.Context, string) (config.Repo, error) {
+					return config.Repo{Enabled: true, GitHubCommentFeedback: true, AuthorizedResponders: []string{"maintainer"}}, nil
+				}}
+			if err := poller.Tick(ctx); err != nil || len(comments.comments) != 1 {
+				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
+			}
+			body := comments.comments[0].Body
+			if (strings.Count(body, "/resume") == 1) != tc.resume ||
+				(strings.Count(body, "/resolve-unmerged") == 1) != tc.explicit || strings.Count(body, "/cancel") != 1 {
+				t.Fatalf("commands disagree with pending effect %q: %q", tc.effect, body)
+			}
+			command, want := "/cancel", store.Cancelled
+			if tc.explicit {
+				command, want = "/resolve-unmerged", store.Queued
+			} else if tc.resume {
+				command, want = "/resume", store.Queued
+			}
+			comments.comments = append(comments.comments, github.Comment{ID: 2, Author: "maintainer",
+				Body: command, CreatedAt: time.Unix(2, 0)})
+			if err := poller.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, err = db.Task(ctx, task.ID)
+			if err != nil || got.State != want || got.PendingEffect != tc.effect ||
+				(want == store.Queued && got.ResumeState != tc.phase) {
+				t.Fatalf("consume startup command %s: %+v (%v)", command, got, err)
+			}
+		})
 	}
 }
 

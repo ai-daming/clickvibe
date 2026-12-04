@@ -11,6 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // reply/steer/action kinds used inside durable action plans.
@@ -18,9 +19,9 @@ const (
 	actReply           = "reply"
 	actSteer           = "steer"
 	actApproveMerge    = "approve_merge"
-	actResume          = "resume"
-	actResolveUnmerged = "resolve_unmerged"
-	actCancel          = "cancel"
+	actResume          = reconcile.Resume
+	actResolveUnmerged = reconcile.ResolveUnmerged
+	actCancel          = reconcile.Cancel
 )
 
 // handleBoundMessage dispatches one message inside a bound topic thread.
@@ -244,13 +245,13 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 			command = actCancel
 		}
 	}
-	if command == "" {
-		return s.enqueueHint(ctx, binding, msg,
-			"任务正在人工核对中。"+reconcileReplyInstructions(detail.PendingEffect), "reconcile-hint")
-	}
-	if !isApprover(route, msg.SenderOpenID) {
+	if command != "" && !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
 			"对账操作仅限项目管理员。"+reconcileReplyInstructions(detail.PendingEffect), "not-approver")
+	}
+	if !reconcile.Parse(detail.PendingEffect).Allows(command) {
+		return s.enqueueHint(ctx, binding, msg,
+			"任务正在人工核对中。"+reconcileReplyInstructions(detail.PendingEffect), "reconcile-hint")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -397,7 +398,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 	}
 	if err == nil {
 		if plan.Kind == actResume || plan.Kind == actResolveUnmerged {
-			return true, s.enqueueHint(ctx, binding, msg, "已接受恢复指令，任务会继续执行。", "resume-accepted")
+			return true, s.enqueueHint(ctx, binding, msg, "已接受恢复指令，任务将核对当前状态后处理。", "resume-accepted")
 		}
 		return true, nil
 	}

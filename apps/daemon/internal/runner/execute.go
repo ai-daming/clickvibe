@@ -182,25 +182,6 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 		return err
 	}
 	if task.PendingEffect != "" {
-		// A Running task whose recorded PR is proven merged is already
-		// finished on the remote: the stale journal record clears only on
-		// that proof, and an unmerged PR keeps the ordinary journal
-		// recovery below untouched.
-		if task.State == store.Running {
-			pr, merged, err := e.provenMergedPR(ctx, task, repo)
-			if err != nil {
-				return err
-			}
-			if merged {
-				if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
-					return err
-				}
-				// The durable merge also serves any stale Lead checkpoint left
-				// behind by the interrupted delivery attempt.
-				e.dropStaleLeadCheckpoint(task.ID)
-				return nil
-			}
-		}
 		return e.recoverEffect(ctx, task, repo)
 	}
 	switch task.State {
@@ -261,7 +242,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
 		return e.pauseForNoChanges(ctx, &task, cause)
 	}
-	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State

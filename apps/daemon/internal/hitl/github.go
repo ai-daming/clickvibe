@@ -12,6 +12,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 const (
@@ -96,7 +97,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, repo, bot, marker, comments[i+1:]), nil
+		return firstResponse(attention, repo, bot, marker, comments[i+1:], task.PendingEffect), nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
@@ -157,6 +158,9 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		instructions = reconcileInstructions(task)
 	}
 	body := attention.Prompt
+	if attention.Kind == KindReconcileRequired {
+		body = reconcile.Diagnostic(body)
+	}
 	if task.PRURL != "" {
 		body += "\n\n" + task.PRURL
 	}
@@ -170,7 +174,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	return p.Store.AttentionRef(ctx, attention.ID, commentRef, strconv.FormatInt(comment.ID, 10))
 }
 
-func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
+func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment, pendingEffect string) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
@@ -180,7 +184,7 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 			continue
 		}
 		action := commandFor(attention.Kind, text)
-		if action != "" {
+		if action != "" && (attention.Kind != KindReconcileRequired || reconcile.Parse(pendingEffect).Allows(action)) {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text}
 		}
@@ -203,7 +207,7 @@ func authorized(author, bot string, responders []string) bool {
 func commandFor(kind, text string) string {
 	switch {
 	case text == "/cancel":
-		return "cancel"
+		return reconcile.Cancel
 	case kind == KindNeedsInput:
 		return "reply"
 	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):
@@ -211,9 +215,9 @@ func commandFor(kind, text string) string {
 	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
 		return "reply"
 	case kind == KindReconcileRequired && text == "/resume":
-		return "resume"
+		return reconcile.Resume
 	case kind == KindReconcileRequired && text == "/resolve-unmerged":
-		return "resolve_unmerged"
+		return reconcile.ResolveUnmerged
 	default:
 		return ""
 	}
@@ -221,15 +225,16 @@ func commandFor(kind, text string) string {
 
 func reconcileInstructions(task store.Task) string {
 	stage := reconcileStageLabel(task)
-	kind, identity, _ := strings.Cut(task.PendingEffect, ":")
-	if strings.TrimSpace(identity) != "" {
-		switch kind {
-		case "push", "create_pr", "update_pr_body", "merge":
-			return "Reply with `/resume` to read back the recorded result before continuing the paused " + stage + " stage. " +
-				"After verifying the operation did not complete, reply with `/resolve-unmerged` to explicitly authorize recovery of the pending operation."
-		}
+	effect := reconcile.Parse(task.PendingEffect)
+	switch {
+	case effect.Allows(reconcile.ResolveUnmerged):
+		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded result in the paused " + stage + " stage. " +
+			"After verifying the operation did not complete and its target is usable, reply with `/resolve-unmerged` to explicitly authorize recovery of that operation. You can also reply with `/cancel`."
+	case effect.Allows(reconcile.Resume):
+		return "Once prior runs are reconciled, reply with `/resume` to continue the paused " + stage + " stage, or `/cancel` to cancel."
+	default:
+		return "Inspect the invalid operation record for the " + stage + " stage. Once prior runs are reconciled, reply with `/cancel` to cancel."
 	}
-	return "After checking the result, reply with `/resume` to continue the paused " + stage + " stage."
 }
 
 // reconcileStageLabel names the stage a `/resume` will replay, so the

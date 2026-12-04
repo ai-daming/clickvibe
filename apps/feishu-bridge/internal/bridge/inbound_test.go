@@ -49,6 +49,7 @@ var staleMsgAt = time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
 type inboundCase struct {
 	name           string
 	taskState      string
+	pendingEffect  string
 	attention      *daemonclient.Attention
 	sender         string
 	text           string
@@ -81,7 +82,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			t.Fatalf("link task: %v", err)
 		}
 	}
-	daemon.setTask(testTask(tc.taskState), tc.attention)
+	task := testTask(tc.taskState)
+	task.PendingEffect = tc.pendingEffect
+	daemon.setTask(task, tc.attention)
 	if tc.failStatus != 0 {
 		daemon.setFailure("/t1/", tc.failStatus)
 	}
@@ -256,9 +259,19 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
 		{
-			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile",
+			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile", pendingEffect: "push:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+		},
+		{
+			name: "reconcile explicit recovery requires a pending effect", taskState: "reconcile",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve-unmerged", wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile malformed journal denies resume", taskState: "reconcile", pendingEffect: "push: ",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume", wantHintKey: "hint:",
 		},
 		{
 			name: "reconcile cancel by approver", taskState: "reconcile",
@@ -360,7 +373,7 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing %s hint: %v", reply.tag, pendingKeys(t, st))
 				}
-				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantUnmerged)
+				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantUnmerged || tc.pendingEffect == "", tc.wantUnmerged)
 			}
 		})
 	}
@@ -638,5 +651,50 @@ func TestApprovalWordMatching(t *testing.T) {
 		if isApprovalWord(s) {
 			t.Errorf("isApprovalWord(%q) = true, want false", s)
 		}
+	}
+}
+
+func TestReconcileReplyDispatchMatchesJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, effect, text, action string
+	}{
+		{"resume without effect", "", "/resume", "resume"},
+		{"explicit without effect", "", "/resolve-unmerged", ""},
+		{"explicit known effect", "push:abc123", "/resolve-unmerged", "resolve_unmerged"},
+		{"resume malformed effect", "push: ", "/resume", ""},
+		{"explicit unknown effect", "future:abc123", "/resolve-unmerged", ""},
+		{"cancel malformed effect", "push: ", "/cancel", "cancel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testRoute("compact")
+			svc, st := newTestService(t, route)
+			binding := seedBinding(t, st, testIssue, testRequester, stateReconcile)
+			binding.TaskID, binding.DaemonNodeID = "t1", testNode
+			task := testTask(stateReconcile)
+			task.PendingEffect = tc.effect
+			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 8)}
+			var writes int
+			client := daemonclient.New(testNode, "http://daemon.test", "test-token", &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					writes++
+					if tc.action == "" || r.Method != http.MethodPost || r.URL.Path != "/api/v1/tasks/t1/actions/"+tc.action {
+						t.Fatalf("unexpected mutation: %s %s", r.Method, r.URL.Path)
+					}
+					var cmd daemonclient.Command
+					if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil ||
+						cmd.AttentionID != 11 || cmd.Revision != 8 {
+						t.Fatalf("missing original attention CAS: %+v (%v)", cmd, err)
+					}
+					writeJSON(w, http.StatusOK, detail)
+				}),
+			})
+			msg := Message{MessageID: "journal-reply", SenderOpenID: testApprover, Text: tc.text, CreatedAt: testMsgAt}
+			if err := svc.handleReconcileReply(t.Context(), binding, route, msg, client, detail); err != nil {
+				t.Fatal(err)
+			}
+			if (writes == 1) != (tc.action != "") {
+				t.Fatalf("action %q produced %d writes", tc.action, writes)
+			}
+		})
 	}
 }

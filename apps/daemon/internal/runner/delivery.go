@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
@@ -33,6 +35,9 @@ func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Re
 }
 
 func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	if pr.State == "closed" && matchesTaskPRBranches(task, repo, pr) {
+		return closedRecoveryPR(pr.Number)
+	}
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
@@ -91,61 +96,111 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 }
 
 func matchesTaskPR(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) bool {
+	return matchesTaskPRBranches(task, repo, pr) && pr.HeadSHA == head && head != ""
+}
+
+func matchesTaskPRBranches(task *store.Task, repo config.Repo, pr merge.PullRequest) bool {
 	return pr.Number > 0 && (task.PRNumber == 0 || task.PRNumber == pr.Number) && pr.URL != "" &&
-		pr.HeadSHA == head && head != "" && pr.HeadBranch == task.Branch && pr.BaseBranch == repo.BaseBranch
+		pr.HeadBranch == task.Branch && pr.BaseBranch == repo.BaseBranch
 }
 
 func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo config.Repo) error {
-	if task.ReconcileAction != "resume" && task.ReconcileAction != "resolve_unmerged" {
-		return fmt.Errorf("interrupted external operation requires explicit reconciliation")
-	}
-	kind, head, found := strings.Cut(task.PendingEffect, ":")
-	if !found || head == "" {
-		return fmt.Errorf("invalid durable operation identity")
-	}
-	switch kind {
-	case "push":
-		if task.State != store.Running {
-			return store.ErrConflict
+	// Running recovery uses the same lifecycle evidence as fresh Lead
+	// startup. Merge recovery keeps its exact-head PR read and merge guard.
+	var associated merge.PullRequest
+	if task.State == store.Running {
+		pr, err := e.readRecordedPR(ctx, task, repo)
+		if err != nil {
+			return err
 		}
-		return e.recoverPush(ctx, task, repo, head)
-	case "create_pr":
-		if task.State != store.Running {
-			return store.ErrConflict
+		switch pr.State {
+		case "merged":
+			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+				return err
+			}
+			e.dropStaleLeadCheckpoint(task.ID)
+			return nil
+		case "closed":
+			return closedRecoveryPR(pr.Number)
+		case "open":
+			associated = pr
+		default:
+			if task.PRNumber > 0 {
+				return fmt.Errorf("PR #%d has invalid lifecycle state", task.PRNumber)
+			}
 		}
-		pr, exists, err := e.GitHub.FindPR(ctx, repo, task.Branch)
+	}
+	effect := reconcile.Parse(task.PendingEffect)
+	if effect.Kind == reconcile.Invalid || effect.Kind == reconcile.None {
+		return fmt.Errorf("invalid durable operation record")
+	}
+	if task.State != hitl.EffectPhase(effect.Kind) || strings.TrimSpace(task.Branch) == "" {
+		return fmt.Errorf("durable operation does not match the current phase or task branch")
+	}
+
+	action := task.ReconcileAction
+	if action == reconcile.Cancel || !effect.Allows(action) {
+		return fmt.Errorf("interrupted external operation has no reconciliation authorization")
+	}
+	explicit := action == reconcile.ResolveUnmerged
+	head := effect.Identity
+	switch effect.Kind {
+	case reconcile.Push:
+		return e.recoverPush(ctx, task, repo, head, explicit)
+	case reconcile.CreatePR:
+		var pr merge.PullRequest
+		var err error
+		exists := associated.Number > 0
+		if exists {
+			// Lifecycle evidence omits the body. Read the recorded PR for
+			// delivery confirmation and never search for a replacement.
+			pr, err = e.GitHub.GetPR(ctx, repo, associated.Number)
+		} else {
+			pr, exists, err = e.GitHub.FindPR(ctx, repo, task.Branch)
+		}
 		if err != nil {
 			return err
 		}
 		if exists {
-			if task.ReconcileAction == "resolve_unmerged" {
-				return e.syncPRBody(ctx, task, repo, pr, head)
+			if pr.State == "closed" && matchesTaskPRBranches(task, repo, pr) {
+				return closedRecoveryPR(pr.Number)
 			}
+			// A found PR is evidence about creation. The create recovery
+			// authorization does not authorize rewriting its body.
 			return e.confirmPR(ctx, task, repo, pr, head)
 		}
-		if task.ReconcileAction != "resolve_unmerged" {
-			return fmt.Errorf("GitHub has no PR for the recorded branch; resolve the unmerged task to create it")
+		if !explicit {
+			return fmt.Errorf("GitHub has no PR for the recorded branch")
 		}
 		return e.afterPush(ctx, task, repo, head)
-	case "update_pr_body":
-		if task.State != store.Running || task.PRNumber <= 0 || task.PRBody == "" {
-			return store.ErrConflict
+	case reconcile.UpdatePRBody:
+		if associated.Number <= 0 || task.PRBody == "" {
+			return fmt.Errorf("recorded PR body update is missing its PR or intended body")
 		}
-		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		pr, err := e.GitHub.GetPR(ctx, repo, associated.Number)
 		if err != nil {
 			return err
 		}
-		if task.ReconcileAction == "resolve_unmerged" {
+		if pr.State == "closed" && matchesTaskPRBranches(task, repo, pr) {
+			return closedRecoveryPR(pr.Number)
+		}
+		if explicit {
 			return e.syncPRBody(ctx, task, repo, pr, head)
 		}
 		return e.confirmPR(ctx, task, repo, pr, head)
-	case "merge":
-		if task.State != store.Merging || task.ReviewedSHA != head {
-			return store.ErrConflict
+	case reconcile.Merge:
+		if task.PRNumber <= 0 || task.ReviewedSHA != head {
+			return fmt.Errorf("recorded merge does not match the reviewed PR and HEAD")
 		}
 		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 		if err != nil {
 			return err
+		}
+		if err := verifyPRIdentity(task, repo, pr); err != nil {
+			return err
+		}
+		if pr.State == "closed" {
+			return closedRecoveryPR(pr.Number)
 		}
 		if !matchesTaskPR(task, repo, pr, head) {
 			return fmt.Errorf("PR moved after the recorded merge operation")
@@ -153,24 +208,30 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if pr.State == "merged" {
 			return e.confirmMerge(ctx, task, pr)
 		}
-		if pr.State != "open" || task.ReconcileAction != "resolve_unmerged" {
+		if pr.State != "open" || !explicit {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
 		}
 		return e.merge(ctx, task, repo)
 	default:
-		return fmt.Errorf("unknown durable GitHub operation")
+		return fmt.Errorf("invalid durable operation record")
 	}
 }
 
-func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+func closedRecoveryPR(number int) error {
+	return fmt.Errorf("PR #%d is closed and unmerged. Reopen the same PR on GitHub before requesting recovery", number)
+}
+
+func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string, explicit bool) error {
 	got, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
 	if err != nil {
 		return err
 	}
 	if exists && got == head {
+		// The push is confirmed. Proceed with normal delivery and journal
+		// any subsequent write as a separate operation.
 		return e.afterPush(ctx, task, repo, head)
 	}
-	if task.ReconcileAction != "resolve_unmerged" {
+	if !explicit {
 		return fmt.Errorf("GitHub did not confirm the recorded push completed")
 	}
 	if exists {
