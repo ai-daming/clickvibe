@@ -39,14 +39,22 @@ func runScenario(ctx context.Context, d driver, spec scenario, cwd, run string) 
 	stopOnCancel := context.AfterFunc(ctx, func() { app.stop(time.Second) })
 	defer stopOnCancel()
 
-	origin, err := waitReady(ctx, app, portFile, spec.Service.Ready)
+	// The child owns the ephemeral bind. Probing only its published port avoids
+	// the listen-close-rebind race between parallel worktrees.
+	client := &http.Client{
+		Timeout:       400 * time.Millisecond,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	origin, err := waitReady(ctx, app, client, portFile, spec.Service.Ready)
 	if err != nil {
 		app.stop(time.Second)
 		detail := diagnostic(app.stderr.String())
 		if detail != "" {
 			return browserResult{}, fmt.Errorf("Browser QA service readiness: %w; stderr: %s", err, detail)
 		}
-		return browserResult{}, commandError("Browser QA service readiness", err, "")
+		return browserResult{}, fmt.Errorf("Browser QA service readiness: %w", err)
 	}
 	call.URL = origin + spec.Path
 	browserCtx, cancel := context.WithCancelCause(ctx)
@@ -81,15 +89,7 @@ func serviceEnvironment(portFile string) []string {
 	return append(env, "HOST=127.0.0.1", "PORT=0", "BROWSER_QA_PORT_FILE="+portFile)
 }
 
-func waitReady(ctx context.Context, p *localProcess, portFile, path string) (string, error) {
-	// The child owns the ephemeral bind. Probing only its published port avoids
-	// the listen-close-rebind race between parallel worktrees.
-	client := &http.Client{
-		Timeout:       400 * time.Millisecond,
-		Transport:     &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	defer client.CloseIdleConnections()
+func waitReady(ctx context.Context, p *localProcess, client *http.Client, portFile, path string) (string, error) {
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	last := "service has not published a local port"
@@ -111,6 +111,9 @@ func waitReady(ctx context.Context, p *localProcess, portFile, path string) (str
 			}
 			if err == nil {
 				last = fmt.Sprintf("health endpoint returned HTTP %d", resp)
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				// Cancellation can interrupt the probe or stop the service mid-request.
+				return "", fmt.Errorf("%w, last check: %s", ctxErr, last)
 			} else {
 				last = diagnostic(err.Error())
 			}
