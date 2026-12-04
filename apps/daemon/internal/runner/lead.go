@@ -290,15 +290,15 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	if task.State != store.Running {
 		return store.ErrConflict
 	}
-	question := verdict.Question
+	question := github.RedactDiagnostic(verdict.Question)
 	for _, option := range verdict.Options {
-		question += "\n- " + option
+		question += "\n- " + github.RedactDiagnostic(option)
 	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
 	if err := tx.SaveTask(&task); err != nil {
 		return err
 	}
-	return tx.NewAttention(task, "needs_input", safeAttentionReport(github.RedactDiagnostic(question)))
+	return tx.NewAttention(task, "needs_input", safeAttentionReport(question))
 }
 
 func (w *Worktrees) LeadChangedFiles(ctx context.Context, ws Workspace, before, after string) ([]string, error) {
