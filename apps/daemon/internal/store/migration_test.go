@@ -174,6 +174,18 @@ func TestMigrateFreshV0(t *testing.T) {
 			t.Errorf("fresh schema column %s: count=%d (%v)", column, count, err)
 		}
 	}
+	// The audit enforcement boundary exists on every fresh database: the
+	// shared journal and the outbox, but no legacy pending archive.
+	for _, table := range []string{"audit_comments", "audit_events"} {
+		var count int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 1 {
+			t.Errorf("fresh schema table %s: count=%d (%v)", table, count, err)
+		}
+	}
+	var pending int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='audit_pending'`).Scan(&pending); err != nil || pending != 0 {
+		t.Errorf("fresh schema audit_pending: count=%d (%v)", pending, err)
+	}
 }
 
 func TestOpenV4WithRetiredTaskClockColumns(t *testing.T) {
@@ -473,6 +485,423 @@ func seedV4(t *testing.T, path string) {
 		if _, err := s.db.Exec(stmt); err != nil {
 			t.Fatalf("seed: %v\n%s", err, stmt)
 		}
+	}
+}
+
+// Legacy #224-lineage audit shapes, kept verbatim from the removed design:
+// migration_test replays them to build upgrade fixtures, and migrateV9
+// re-ensures the journal with the same columns so claims made by earlier
+// binaries still gate delivery.
+const legacyAuditV6 = `
+CREATE TABLE IF NOT EXISTS audit_comments (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	marker_key TEXT NOT NULL,
+	claimed_at INTEGER NOT NULL,
+	PRIMARY KEY (task_id, marker_key)
+);
+`
+
+const legacyAuditV7 = `
+CREATE TABLE IF NOT EXISTS audit_pending (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	repo TEXT NOT NULL COLLATE NOCASE,
+	issue_number INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	marker_key TEXT NOT NULL,
+	body TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	UNIQUE (task_id, marker_key)
+);
+`
+
+// f16LegacyBody is the original F16 fixture shape: a fully rendered legacy
+// review body — carrying a synthetic credential, a private path, and a raw
+// verdict — persisted by the removed pre-reset renderer. Its provenance is
+// untrusted, so migration must keep it in the local archive and never copy
+// any fragment into a sendable outbox row.
+const f16LegacyBody = "🤖 ClickVibe — review round 1\n\n" +
+	"Reviewed HEAD: f16f16f16f16f16f16f16f16f16f16f16f16f16f16f16\n\n" +
+	"Reviewer notes: leaked credential GITHUB_TOKEN=ghp_F16SyntheticCredentialToken123456 " +
+	"while reading /home/f16/.config/clickvibe.\n\n" +
+	"Verdict: APPROVE — the fix looks good to me.\n"
+
+const f16MergedBody = "🤖 ClickVibe — merged, awaiting acceptance\n\n" +
+	"token ghp_F16SyntheticCredentialToken123456\n"
+
+// f16Credential is the distinctive fragment no sendable row may carry.
+const f16Credential = "ghp_F16SyntheticCredentialToken123456"
+
+// seedLegacy224Audit applies the #224-lineage audit tables plus fixture
+// statements on top of a seedV5 database and closes at the given version,
+// so Open performs the real converge on legacy data.
+func seedLegacy224Audit(t *testing.T, path string, version int, stmts []string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	failed := true
+	defer func() {
+		if err := s.db.Close(); failed && err != nil {
+			t.Errorf("close raw: %v", err)
+		}
+	}()
+	for _, schema := range []string{legacyAuditV6, legacyAuditV7} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply legacy audit schema: %v", err)
+		}
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("seed legacy audit row: %v\n%s", err, stmt)
+		}
+	}
+	if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", version)); err != nil {
+		t.Fatalf("set version: %v", err)
+	}
+	failed = false
+}
+
+// dumpTable reads every column of every row into one string for leak and
+// archive assertions.
+func dumpTable(t *testing.T, db *Store, table string) string {
+	t.Helper()
+	rows, err := db.db.Query("SELECT * FROM " + table)
+	if err != nil {
+		t.Fatalf("dump %s: %v", table, err)
+	}
+	names, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("dump %s columns: %v", table, err)
+	}
+	values := make([]any, len(names))
+	pointers := make([]any, len(names))
+	for i := range values {
+		pointers[i] = &values[i]
+	}
+	var b strings.Builder
+	for rows.Next() {
+		if err := rows.Scan(pointers...); err != nil {
+			t.Fatalf("dump %s scan: %v", table, err)
+		}
+		for i, value := range values {
+			fmt.Fprintf(&b, "%s=%v;\n", names[i], value)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("dump %s: %v", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("dump %s close: %v", table, err)
+	}
+	return b.String()
+}
+
+func TestMigrateLegacy224V7ArchivesBodiesWithoutSendableCopy(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v7.db")
+	seedV5(t, path)
+	now := ns(time.Now().UTC())
+	seedLegacy224Audit(t, path, 7, []string{
+		// A legacy-claimed identity: the removed dispatcher journaled this
+		// attempt before stopping, so migration must not re-enqueue it.
+		`INSERT INTO audit_comments(task_id,marker_key,claimed_at) VALUES ('t-old','review/run=2',` + strconv.FormatInt(now, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'review','review/run=1','` + f16LegacyBody + `',` + strconv.FormatInt(now-1, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'merged','merge/pr=7:head=abcdef0123456789abcdef0123456789abcdef01','` + f16MergedBody + `',` + strconv.FormatInt(now, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'review','review/run=2','claimed before stop',` + strconv.FormatInt(now+1, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'report','review/run=3','unknown milestone kind',` + strconv.FormatInt(now+2, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'review','junk-marker','malformed identity',` + strconv.FormatInt(now+3, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'reconcile','reconcile/rev=4','reconcile pause',` + strconv.FormatInt(now+4, 10) + `)`,
+	})
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate legacy v7: %v", err)
+	}
+	defer db.Close()
+
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
+	}
+	// The upstream pieces the #224 lineage never built are ensured, and the
+	// missing design-trip column was detected and added.
+	if _, err := db.NodeSettings(ctx, 2); err != nil {
+		t.Fatalf("node_overrides after migration: %v", err)
+	}
+	if err := db.recordProgressAt(ctx, 77, 1, 0, func(*Tx) error { return nil }); err != nil {
+		t.Fatalf("shim_progress after migration: %v", err)
+	}
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.ConsecutiveDesignTrips != 0 {
+		t.Fatalf("design-trip column after migration: %+v, %v", task, err)
+	}
+	if snapshots := snapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("want one v7 pre-migration snapshot, got %v", snapshots)
+	}
+
+	// Sendable rows are metadata-only: bounded identity and safe numeric
+	// metadata derived from the marker, no evidence, no decision, no body.
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("outbox after migration: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("sendable rows = %d, want 3 (claimed and untrustworthy rows skipped): %+v", len(events), events)
+	}
+	want := []AuditEvent{
+		{Key: "review/run=1", Kind: AuditReview, Round: 1},
+		{Key: "merge/pr=7:head=abcdef0123456789abcdef0123456789abcdef01", Kind: AuditMerge, PRNumber: 7,
+			HeadSHA: "abcdef0123456789abcdef0123456789abcdef01"},
+		{Key: "reconcile/rev=4", Kind: AuditReconcile, Round: 4},
+	}
+	for i, event := range events {
+		if event.TaskID != "t-old" || event.Key != want[i].Key || event.Kind != want[i].Kind ||
+			event.PRNumber != want[i].PRNumber || event.HeadSHA != want[i].HeadSHA ||
+			event.Round != want[i].Round || event.Decision != "" || event.Evidence != "" || event.Version != 0 {
+			t.Fatalf("migrated ref %d = %+v, want metadata-only %+v", i, event, want[i])
+		}
+	}
+
+	// The frozen invariant, over every column of every sendable row: no
+	// fragment of the legacy rendered bodies — credential, path, verdict —
+	// reached the outbox.
+	dump := dumpTable(t, db, "audit_events")
+	for _, fragment := range []string{f16Credential, "GITHUB_TOKEN", "Verdict", "/home/f16", "leaked credential", "awaiting acceptance"} {
+		if strings.Contains(dump, fragment) {
+			t.Fatalf("legacy body fragment %q reached a sendable row:\n%s", fragment, dump)
+		}
+	}
+
+	// The archive keeps the legacy rows locally, exactly as persisted.
+	archive := dumpTable(t, db, "audit_pending")
+	var archiveRows int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM audit_pending`).Scan(&archiveRows); err != nil {
+		t.Fatal(err)
+	}
+	if archiveRows != 6 || !strings.Contains(archive, f16Credential) || !strings.Contains(archive, "Verdict") {
+		t.Fatalf("legacy archive must keep all %d rows with bodies intact:\n%s", archiveRows, archive)
+	}
+
+	// The legacy journal gates delivery: the previously attempted identity
+	// is honored, FIFO claim serves the three refs in id order, and every
+	// claim is journaled and retired so a restart cannot re-deliver it.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		got, err := tx.AuditAttempted("t-old", "review/run=2")
+		if !got {
+			t.Fatal("legacy claimed identity lost")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	order := []string{"review/run=1", "merge/pr=7:head=abcdef0123456789abcdef0123456789abcdef01", "reconcile/rev=4"}
+	for i, key := range order {
+		event, ok, err := db.ClaimAuditEvent(ctx)
+		if err != nil || !ok || event.Key != key {
+			t.Fatalf("FIFO claim %d = %+v, ok=%v, %v; want %s", i, event, ok, err, key)
+		}
+	}
+	if _, ok, err := db.ClaimAuditEvent(ctx); ok || err != nil {
+		t.Fatalf("empty queue claim = ok=%v, %v", ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if _, ok, err := reopened.ClaimAuditEvent(ctx); ok || err != nil {
+		t.Fatalf("claimed events re-delivered after restart: ok=%v, %v", ok, err)
+	}
+	if err := reopened.Change(ctx, func(tx *Tx) error {
+		for _, key := range append(order, "review/run=2") {
+			attempted, err := tx.AuditAttempted("t-old", key)
+			if err != nil {
+				return err
+			}
+			if !attempted {
+				t.Fatalf("journal lost identity %s across restart", key)
+			}
+		}
+		// Migration/reopen cannot enqueue a stale attempted key: the enqueue
+		// of a journaled identity is silently skipped.
+		return tx.EnqueueAuditEvent(AuditEvent{TaskID: "t-old", Key: "review/run=2", Kind: AuditReview, Round: 2})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = reopened.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
+		t.Fatalf("stale attempted key re-enqueued: %+v, %v", events, err)
+	}
+}
+
+func TestMigrate224V8ConvergesUpstreamPiecesAndOutbox(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v8.db")
+	seedV5(t, path)
+	now := ns(time.Now().UTC())
+	seedLegacy224Audit(t, path, 8, []string{
+		`ALTER TABLE tasks ADD COLUMN consecutive_design_trips INTEGER NOT NULL DEFAULT 0`,
+		`UPDATE tasks SET consecutive_design_trips=2 WHERE id='t-old'`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'merged','merge/pr=9:head=0123456789abcdef0123456789abcdef01234567','` + f16MergedBody + `',` + strconv.FormatInt(now, 10) + `)`,
+	})
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate draft v8: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	// The upstream v8 pieces the draft lineage lacked are ensured without
+	// touching stored state.
+	if _, err := db.NodeSettings(ctx, 2); err != nil {
+		t.Fatalf("node_overrides after migration: %v", err)
+	}
+	if err := db.recordProgressAt(ctx, 88, 1, 0, func(*Tx) error { return nil }); err != nil {
+		t.Fatalf("shim_progress after migration: %v", err)
+	}
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.ConsecutiveDesignTrips != 2 {
+		t.Fatalf("stored streak must survive convergence: %+v, %v", task, err)
+	}
+	if snapshots := snapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("want one v8 pre-migration snapshot, got %v", snapshots)
+	}
+
+	// The unclaimed legacy merged row became a metadata-only ref; the body
+	// stayed behind in the archive.
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("outbox after draft v8 migration: %+v, %v", events, err)
+	}
+	event := events[0]
+	if event.Key != "merge/pr=9:head=0123456789abcdef0123456789abcdef01234567" || event.Kind != AuditMerge ||
+		event.PRNumber != 9 || event.HeadSHA != "0123456789abcdef0123456789abcdef01234567" ||
+		event.Version != 0 || event.Evidence != "" {
+		t.Fatalf("migrated ref wrong: %+v", event)
+	}
+	if dump := dumpTable(t, db, "audit_events"); strings.Contains(dump, f16Credential) {
+		t.Fatalf("legacy body fragment reached a sendable row:\n%s", dump)
+	}
+	if archive := dumpTable(t, db, "audit_pending"); !strings.Contains(archive, f16Credential) {
+		t.Fatalf("legacy archive lost:\n%s", archive)
+	}
+	if _, ok, err := db.ClaimAuditEvent(ctx); err != nil || !ok || events[0].Key == "" {
+		t.Fatalf("claim migrated ref: ok=%v, %v", ok, err)
+	}
+}
+
+func TestMigrateUpstreamV8AddsAuditOutbox(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "upstream-v8.db")
+	func() {
+		s, err := open(path, false)
+		if err != nil {
+			t.Fatalf("open raw: %v", err)
+		}
+		defer s.db.Close()
+		if _, err := s.db.Exec(baseSchema); err != nil {
+			t.Fatalf("create v1 schema: %v", err)
+		}
+		for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5, migrationV6, migrationV7, migrationV8} {
+			if _, err := s.db.Exec(schema); err != nil {
+				t.Fatalf("apply migration: %v", err)
+			}
+		}
+		// migrationV8 left the database at version 8; seed one task for the
+		// outbox foreign key.
+		now := ns(time.Now().UTC())
+		if _, err := s.db.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at)
+			VALUES ('t-up','upstream/repo#3','upstream/repo',3,'upstream v8','reviewing',` +
+			strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `)`); err != nil {
+			t.Fatalf("seed task: %v", err)
+		}
+	}()
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate upstream v8: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	var pending int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='audit_pending'`).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("upstream lineage must not grow a legacy archive: %d (%v)", pending, err)
+	}
+	// Design trips survive untouched and the outbox is usable immediately.
+	task, err := db.Task(ctx, "t-up")
+	if err != nil || task.ConsecutiveDesignTrips != 0 {
+		t.Fatalf("upstream task after migration: %+v, %v", task, err)
+	}
+	evidence := `{"summary":"sanitized bounded evidence","paths":["pkg/x.go"]}`
+	fixtures := []AuditEvent{
+		{TaskID: "t-up", Key: "review/run=1", Kind: AuditReview, Round: 1, Decision: AuditApprove,
+			Evidence: evidence, Version: AuditEventVersion},
+		{TaskID: "t-up", Key: "merge/pr=11:head=0123456789abcdef0123456789abcdef01234567", Kind: AuditMerge,
+			PRNumber: 11, HeadSHA: "0123456789abcdef0123456789abcdef01234567"},
+	}
+	for _, event := range fixtures {
+		if err := db.EnqueueAuditEvent(ctx, event); err != nil {
+			t.Fatalf("enqueue %s: %v", event.Key, err)
+		}
+	}
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 2 || events[0].Evidence != evidence || events[0].Decision != AuditApprove ||
+		events[0].Version != AuditEventVersion {
+		t.Fatalf("FIFO read with evidence: %+v, %v", events, err)
+	}
+	claimed, ok, err := db.ClaimAuditEvent(ctx)
+	if err != nil || !ok || claimed.Key != "review/run=1" || claimed.Evidence != evidence {
+		t.Fatalf("claim: %+v ok=%v %v", claimed, ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	claimed, ok, err = reopened.ClaimAuditEvent(ctx)
+	if err != nil || !ok || claimed.Key != fixtures[1].Key || claimed.PRNumber != 11 {
+		t.Fatalf("claim after restart: %+v ok=%v %v", claimed, ok, err)
+	}
+	if _, ok, err := reopened.ClaimAuditEvent(ctx); ok || err != nil {
+		t.Fatalf("drained queue claim: ok=%v, %v", ok, err)
+	}
+	if err := reopened.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-up", "review/run=1")
+		if err != nil {
+			return err
+		}
+		if !attempted {
+			t.Fatal("journal lost claimed identity across restart")
+		}
+		return tx.EnqueueAuditEvent(fixtures[0])
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = reopened.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
+		t.Fatalf("claimed identity re-enqueued after restart: %+v, %v", events, err)
 	}
 }
 
