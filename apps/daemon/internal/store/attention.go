@@ -53,6 +53,37 @@ func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error)
 		" FROM attentions WHERE task_id=? AND status='open'", id))
 }
 
+// ResolvedReplies returns the response texts recorded on the task's resolved
+// attentions, newest first, bounded to limit entries. These are the earlier
+// human replies and merge-queue feedback that hitl.Apply overwrote on the
+// task row but that stay durable here; the outbound audit privacy envelope
+// reads them so a historical reply quoted back by a later reviewer report
+// cannot reach GitHub. A pure local read of existing rows — no scheduling
+// semantics, no remote calls — it never returns open attention prompts and
+// never mutates anything. The caller bounds usage: a result of exactly limit
+// entries says nothing about older rows beyond the cut.
+func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT response_text FROM attentions
+		WHERE task_id=? AND status='resolved' AND response_text<>''
+		ORDER BY id DESC LIMIT ?`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var replies []string
+	for rows.Next() {
+		var reply string
+		if err := rows.Scan(&reply); err != nil {
+			return nil, err
+		}
+		replies = append(replies, reply)
+	}
+	return replies, rows.Err()
+}
+
 func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+attentionFields+" FROM attentions WHERE status='open' ORDER BY id")
 	if err != nil {

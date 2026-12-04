@@ -1,0 +1,546 @@
+package audit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// stubSource is a ReplySource stub for envelope provenance tests.
+type stubSource struct {
+	replies []string
+	err     error
+}
+
+func (s stubSource) ResolvedReplies(_ context.Context, _ string, limit int) ([]string, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+	if len(s.replies) > limit {
+		return s.replies[:limit], nil
+	}
+	return s.replies, nil
+}
+
+func taskFixture(reply string, steering []string) store.Task {
+	return store.Task{ID: "t-1", Repo: "test/org", ReplyText: reply, Steering: steering}
+}
+
+// healthyEnvelope is an envelope with one live reply, one steering entry and
+// two historical replies.
+func healthyEnvelope(t *testing.T) *Privacy {
+	t.Helper()
+	p, err := LoadPrivacy(context.Background(), stubSource{replies: []string{
+		"newer historical reply", "older historical reply",
+	}}, taskFixture("the live private reply", []string{"steer the review scope please"}))
+	if err != nil {
+		t.Fatalf("healthy load failed: %v", err)
+	}
+	return p
+}
+
+// TestTextRecognizedSensitiveShapes pins the recognized credential/path
+// shapes on healthy envelopes: each is redacted surgically with its safe
+// context kept, while ordinary diagnostics — repo-relative references,
+// Unicode text, quoted JSON, dates — survive untouched.
+func TestTextRecognizedSensitiveShapes(t *testing.T) {
+	p := healthyEnvelope(t)
+	for _, tc := range []struct {
+		name        string
+		in          string
+		wantText    string   // exact expected rendering; "" when wantContains drives the assert
+		wantReason  string   // expected Reason(); "" when clean
+		wantWithout string   // substring that must never survive
+		wantWith    []string // substrings that must survive
+	}{
+		{
+			name:        "github token",
+			in:          "auth failed for ghp_Abc123Def ghi_xyz",
+			wantWith:    []string{"auth failed for [REDACTED] ghi_xyz"},
+			wantWithout: "ghp_Abc123Def",
+		},
+		{
+			name:        "bearer value keeps scheme",
+			in:          "request rejected: Bearer syntheticBearerValue",
+			wantText:    "request rejected: Bearer [REDACTED]",
+			wantWithout: "syntheticBearerValue",
+		},
+		{
+			name:        "url userinfo keeps scheme",
+			in:          "clone of https://user:pass@github.com/org/repo failed",
+			wantWith:    []string{"clone of https://[REDACTED]@github.com/org/repo failed"},
+			wantWithout: "user:pass",
+		},
+		{
+			name:        "kv secret keeps key",
+			in:          "export GITHUB_TOKEN=abc123secret before retry",
+			wantText:    "export GITHUB_TOKEN=[REDACTED] before retry",
+			wantWithout: "abc123secret",
+		},
+		{
+			name:        "quoted json secret keeps key",
+			in:          `payload {"api_key": "abc123secret", "repo": "org/repo"}`,
+			wantWith:    []string{`{"api_key": [REDACTED], "repo": "org/repo"}`},
+			wantWithout: "abc123secret",
+		},
+		{
+			name:        "json secret with escapes consumed whole",
+			in:          `log line "password": "ab\"cd\\ef" end`,
+			wantWith:    []string{`"password": [REDACTED] end`},
+			wantWithout: `cd\\ef`,
+		},
+		{
+			name:        "sensitive absolute path",
+			in:          "wrote /home/agent/work/file.go and /tmp/scratch.txt",
+			wantText:    "wrote [REDACTED] and [REDACTED]",
+			wantWithout: "agent",
+		},
+		{
+			name:        "nonstandard absolute path at token boundary",
+			in:          "missing /var/data/store.bin, see docs/build.md",
+			wantWith:    []string{"missing [REDACTED], see docs/build.md"},
+			wantWithout: "store.bin",
+		},
+		{
+			name:        "windows and tilde paths",
+			in:          `check C:\Users\agent\cfg and ~/notes.md`,
+			wantWith:    []string{"check [REDACTED] and [REDACTED]"},
+			wantWithout: "notes.md",
+		},
+		{
+			name:       "repo-relative reference preserved",
+			in:         "edit apps/daemon/internal/store/store.go:12 and tests/board.test.ts",
+			wantText:   "edit apps/daemon/internal/store/store.go:12 and tests/board.test.ts",
+			wantReason: "",
+		},
+		{
+			name:       "ordinary diagnostics preserved",
+			in:         "gh exited with status 1, retry after 2026/12/04, view at https://github.com/org/repo/pull/7",
+			wantText:   "gh exited with status 1, retry after 2026/12/04, view at https://github.com/org/repo/pull/7",
+			wantReason: "",
+		},
+		{
+			name:       "unicode text preserved",
+			in:         "审查失败：缺少必要的标签 ✓",
+			wantText:   "审查失败：缺少必要的标签 ✓",
+			wantReason: "",
+		},
+		{
+			name:        "overlapping shapes union to one placeholder",
+			in:          "password=https://user:secret@host.example",
+			wantText:    "password=[REDACTED]",
+			wantWithout: "user:secret",
+		},
+		{
+			name:       "unterminated quoted secret fails closed",
+			in:         `config has "password": "unterminated-value`,
+			wantText:   labelBudget,
+			wantReason: reasonAmbiguous,
+		},
+		{
+			name:        "private transcript withheld wholesale even with a token present",
+			in:          "reviewer said steer the review scope please with token ghp_LeakMe123",
+			wantText:    labelPrivate,
+			wantReason:  reasonPrivate,
+			wantWithout: "ghp_LeakMe123",
+		},
+		{
+			name:       "empty field stays empty",
+			in:         "",
+			wantText:   "",
+			wantReason: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.Text(tc.in)
+			if tc.wantText != "" && got.String() != tc.wantText {
+				t.Fatalf("Text(%q) = %q, want %q", tc.in, got.String(), tc.wantText)
+			}
+			if got.Reason() != tc.wantReason {
+				t.Fatalf("Text(%q) reason = %q, want %q", tc.in, got.Reason(), tc.wantReason)
+			}
+			if tc.wantWithout != "" && strings.Contains(got.String(), tc.wantWithout) {
+				t.Fatalf("Text(%q) = %q leaked %q", tc.in, got.String(), tc.wantWithout)
+			}
+			for _, want := range tc.wantWith {
+				if !strings.Contains(got.String(), want) {
+					t.Fatalf("Text(%q) = %q, want it to contain %q", tc.in, got.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// TestTextCurrentAndHistoricalOverlappingReplies pins transcript detection
+// across all three envelope sources, including entries that overlap each
+// other and quotes reformatted across whitespace or newlines.
+func TestTextCurrentAndHistoricalOverlappingReplies(t *testing.T) {
+	p := healthyEnvelope(t)
+	for _, tc := range []struct {
+		name   string
+		in     string
+		reason string
+	}{
+		{"live reply quoted", "the reviewer insists: the live private reply must ship", reasonPrivate},
+		{"steering entry quoted", "plan: steer the review scope please", reasonPrivate},
+		{"newest history quoted", "quoting newer historical reply back", reasonPrivate},
+		{"oldest history quoted", "older historical reply was superseded", reasonPrivate},
+		// Overlapping entries: a history reply that extends another is
+		// detected in both directions, and quoting the shared core too.
+		{"overlap subset of live reply", "the live private reply", reasonPrivate},
+		// Whitespace-reformatted quotes still match (separator class).
+		{"reformatted across newline", "steer\nthe  review\t scope please", reasonPrivate},
+		{"reformatted across unicode space", "steer\u00a0the review scope\u2003please", reasonPrivate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.Text(tc.in)
+			if got.Reason() != tc.reason || got.String() != labelPrivate {
+				t.Fatalf("Text(%q) = %q reason %q, want %q/%q", tc.in, got.String(), got.Reason(), labelPrivate, tc.reason)
+			}
+		})
+	}
+	// Overlapping history entries: one reply extends another; both are
+	// detected and neither masks the other.
+	over, err := LoadPrivacy(context.Background(), stubSource{replies: []string{
+		"unique reply one and more context", "unique reply one",
+	}}, taskFixture("", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, quote := range []string{"merged: unique reply one", "full: unique reply one and more context"} {
+		if got := over.Text(quote); got.Reason() != reasonPrivate {
+			t.Fatalf("Text(%q) reason = %q, want %q", quote, got.Reason(), reasonPrivate)
+		}
+	}
+	// The same private sentence appearing twice (dedup) stays detected.
+	if got := over.Text("unique reply one and unique reply one"); got.Reason() != reasonPrivate {
+		t.Fatalf("self-overlapping quote reason = %q, want %q", got.Reason(), reasonPrivate)
+	}
+	// Clean neighbor text is unaffected.
+	if got := over.Text("unrelated clean finding about the build"); got.Reason() != "" {
+		t.Fatalf("clean field withheld: %q / %q", got.String(), got.Reason())
+	}
+}
+
+// TestLoadPrivacyProvenanceCaps pins the bounded, fail-closed envelope load:
+// unreadable or cancelled history, history over the probe cap, and
+// oversized entries each fail the envelope closed with a distinct provenance
+// reason, while a healthy load stays clean.
+func TestLoadPrivacyProvenanceCaps(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) {
+		p, err := LoadPrivacy(context.Background(), stubSource{replies: []string{"kept reply"}},
+			taskFixture("live", nil))
+		if err != nil {
+			t.Fatalf("healthy load errored: %v", err)
+		}
+		if got := p.Text("clean finding"); got.Reason() != "" || got.String() != "clean finding" {
+			t.Fatalf("healthy Text = %q/%q, want clean passthrough", got.String(), got.Reason())
+		}
+		if got := p.Text("kept reply quoted"); got.Reason() != reasonPrivate {
+			t.Fatalf("history quote reason = %q, want %q", got.Reason(), reasonPrivate)
+		}
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		p, err := LoadPrivacy(context.Background(), stubSource{err: errors.New("disk error")},
+			taskFixture("", nil))
+		if err == nil || !strings.Contains(err.Error(), "disk error") {
+			t.Fatalf("load err = %v, want the underlying cause preserved", err)
+		}
+		if got := p.Text("anything dynamic"); got.String() != labelSuspect || got.Reason() != reasonUnreadable {
+			t.Fatalf("Text = %q/%q, want %q/%q", got.String(), got.Reason(), labelSuspect, reasonUnreadable)
+		}
+	})
+	t.Run("cancelled context fails closed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		p, err := LoadPrivacy(ctx, stubSource{replies: []string{"never read"}},
+			taskFixture("live", []string{"steer"}))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("load err = %v, want context.Canceled identity", err)
+		}
+		if got := p.Text("live"); got.Reason() != reasonUnreadable {
+			t.Fatalf("shutdown Text reason = %q, want %q", got.Reason(), reasonUnreadable)
+		}
+		// The cancelled load's own error renders as a typed safe cause.
+		if got := p.Diagnostic(err); got.String() != "interrupted: canceled" {
+			t.Fatalf("Diagnostic = %q, want the typed cancel reason", got.String())
+		}
+	})
+	t.Run("over cap", func(t *testing.T) {
+		replies := make([]string, maxHistoryReplies+1)
+		for i := range replies {
+			replies[i] = fmt.Sprintf("bulk history reply %d", i)
+		}
+		p, err := LoadPrivacy(context.Background(), stubSource{replies: replies}, taskFixture("", nil))
+		if err == nil || !strings.Contains(err.Error(), "over cap") {
+			t.Fatalf("load err = %v, want over-cap cause", err)
+		}
+		if got := p.Text("dynamic field"); got.Reason() != reasonOverCap {
+			t.Fatalf("Text reason = %q, want %q", got.Reason(), reasonOverCap)
+		}
+	})
+	t.Run("oversized entry", func(t *testing.T) {
+		p, err := LoadPrivacy(context.Background(), stubSource{replies: []string{
+			strings.Repeat("x", maxTranscriptRunes+1), "normal reply",
+		}}, taskFixture("", nil))
+		if err == nil || !strings.Contains(err.Error(), "budget") {
+			t.Fatalf("load err = %v, want oversized-cause", err)
+		}
+		// The patterned entry still classifies precisely…
+		if got := p.Text("normal reply quoted"); got.Reason() != reasonPrivate {
+			t.Fatalf("Text reason = %q, want %q", got.Reason(), reasonPrivate)
+		}
+		// …but everything unpatternable fails closed with the provenance reason.
+		if got := p.Text("an unrelated dynamic field"); got.String() != labelSuspect || got.Reason() != reasonOversize {
+			t.Fatalf("Text = %q/%q, want %q/%q", got.String(), got.Reason(), labelSuspect, reasonOversize)
+		}
+	})
+	t.Run("field bounded after redaction", func(t *testing.T) {
+		p := healthyEnvelope(t)
+		got := p.Text(strings.Repeat("clean ", maxFieldRunes))
+		if runes := len([]rune(got.String())); runes > maxFieldRunes+3 {
+			t.Fatalf("field bound exceeded: %d runes", runes)
+		}
+	})
+}
+
+// fakeGH installs a fake gh executable that runs the given shell body.
+func fakeGH(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// diagnosticFixture runs one gh invocation through the real typed client and
+// returns the error it produced.
+func diagnosticFixture(t *testing.T, script string, proxy config.Proxy) error {
+	t.Helper()
+	fakeGH(t, script)
+	client := github.New(nil)
+	client.Proxy = proxy
+	_, err := client.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh")
+	if err == nil {
+		t.Fatal("fixture invocation unexpectedly succeeded")
+	}
+	return err
+}
+
+// TestDiagnosticCompleteTypedCLI pins the fresh typed path: a complete
+// captured stderr is evaluated through the same field policy, an incomplete
+// capture is never evaluated and falls back to fixed metadata, and a quoted
+// private transcript keeps only the metadata plus the classification. All of
+// it must hold while the envelope is healthy and while it is suspect
+// (shutdown/cancel composition).
+func TestDiagnosticCompleteTypedCLI(t *testing.T) {
+	p := healthyEnvelope(t)
+
+	t.Run("complete stderr redacted, metadata kept", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'lookup failed: token ghp_SyntheticSecret\n' >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		if !strings.Contains(got.String(), "stderr=complete") || !strings.Contains(got.String(), "exit=1") {
+			t.Fatalf("Diagnostic = %q, want fixed metadata with exit and integrity", got.String())
+		}
+		if !strings.Contains(got.String(), "lookup failed: token [REDACTED]") {
+			t.Fatalf("Diagnostic = %q, want the redacted complete stderr evidence", got.String())
+		}
+		if strings.Contains(got.String(), "ghp_SyntheticSecret") {
+			t.Fatalf("Diagnostic leaked the raw token: %q", got.String())
+		}
+		if got.Reason() != "" {
+			t.Fatalf("reason = %q, want clean typed evidence", got.Reason())
+		}
+	})
+	t.Run("quoted transcript keeps metadata only", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'steer the review scope please\n' >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		if !strings.Contains(got.String(), "stderr=complete") {
+			t.Fatalf("Diagnostic = %q, want fixed metadata", got.String())
+		}
+		if strings.Contains(got.String(), "steer the review scope") {
+			t.Fatalf("Diagnostic leaked the private transcript: %q", got.String())
+		}
+		if got.Reason() != reasonPrivate {
+			t.Fatalf("reason = %q, want %q", got.Reason(), reasonPrivate)
+		}
+	})
+	t.Run("unavailable stderr is metadata only", func(t *testing.T) {
+		err := diagnosticFixture(t, "exit 1\n", config.Proxy{})
+		got := p.Diagnostic(err)
+		if got.String() == "" || !strings.Contains(got.String(), "stderr=unavailable") {
+			t.Fatalf("Diagnostic = %q, want the fixed metadata label", got.String())
+		}
+		if got.Reason() != "" {
+			t.Fatalf("reason = %q, want empty (metadata is complete information)", got.Reason())
+		}
+	})
+	t.Run("truncated stderr never evaluated", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'oversized-marker-secret %09999d\n' 0 >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		if !strings.Contains(got.String(), "stderr=truncated") {
+			t.Fatalf("Diagnostic = %q, want truncated integrity label", got.String())
+		}
+		if strings.Contains(got.String(), "oversized-marker-secret") {
+			t.Fatalf("Diagnostic evaluated a truncated capture: %q", got.String())
+		}
+	})
+	t.Run("mutated stderr never evaluated", func(t *testing.T) {
+		proxy := config.Proxy{URL: "http://proxy-user:proxy-secret@proxy.example:7890"}
+		err := diagnosticFixture(t, `printf 'via %s\n' "$HTTPS_PROXY" >&2
+exit 1
+`, proxy)
+		got := p.Diagnostic(err)
+		if !strings.Contains(got.String(), "stderr=mutated") {
+			t.Fatalf("Diagnostic = %q, want mutated integrity label", got.String())
+		}
+		if strings.Contains(got.String(), "proxy-secret") || strings.Contains(got.String(), "proxy-user") {
+			t.Fatalf("Diagnostic leaked proxy credentials: %q", got.String())
+		}
+	})
+	t.Run("wrapped diagnostic keeps its typed cause", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'boom\n' >&2
+exit 7
+`, config.Proxy{})
+		wrapped := fmt.Errorf("post milestone comment: %w", err)
+		got := p.Diagnostic(wrapped)
+		if !strings.Contains(got.String(), "exit=7") {
+			t.Fatalf("Diagnostic = %q, want the wrapped diagnostic's metadata", got.String())
+		}
+	})
+}
+
+// TestDiagnosticShutdownCancelAndLegacyContext pins the shutdown/cancel
+// composition and the legacy persisted-string policy: typed cancel reasons
+// always render, incomplete captures stay metadata-only even mid-shutdown,
+// and stored free-form failure strings are withheld with only their
+// identifiable status kept.
+func TestDiagnosticShutdownCancelAndLegacyContext(t *testing.T) {
+	p := healthyEnvelope(t)
+
+	t.Run("cancelled typed diagnostic", func(t *testing.T) {
+		fakeGH(t, "sleep 5\n")
+		client := github.New(nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		_, err := client.Command(ctx, config.Repo{Repo: "testorg/project"}, "gh")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("fixture err = %v, want deadline identity", err)
+		}
+		got := p.Diagnostic(err)
+		if !strings.Contains(got.String(), "cancel=deadline") || !strings.Contains(got.String(), "exit=none") {
+			t.Fatalf("Diagnostic = %q, want typed cancellation metadata", got.String())
+		}
+		if strings.Contains(got.String(), "sleep 5") {
+			t.Fatalf("Diagnostic leaked invocation detail: %q", got.String())
+		}
+	})
+	t.Run("cancelled envelope still renders typed metadata", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		suspect, loadErr := LoadPrivacy(ctx, stubSource{replies: []string{"hidden"}}, taskFixture("", nil))
+		if suspect == nil || suspect.Text("hidden").Reason() == "" {
+			t.Fatalf("suspect envelope failed to withhold: %+v", suspect)
+		}
+		fakeGH(t, `printf 'stale token ghp_StaleLeak\n' >&2
+exit 1
+`)
+		client := github.New(nil)
+		_, err := client.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh")
+		got := suspect.Diagnostic(err)
+		if !strings.Contains(got.String(), "stderr=complete") || !strings.Contains(got.String(), "exit=1") {
+			t.Fatalf("Diagnostic = %q, want fixed metadata during shutdown", got.String())
+		}
+		if strings.Contains(got.String(), "ghp_StaleLeak") || strings.Contains(got.String(), "stale token") {
+			t.Fatalf("suspect envelope evaluated fresh evidence: %q", got.String())
+		}
+		if got.Reason() != reasonUnreadable {
+			t.Fatalf("reason = %q, want %q", got.Reason(), reasonUnreadable)
+		}
+		if loadErr == nil {
+			t.Fatal("suspect load must report its degraded cause")
+		}
+	})
+	t.Run("plain context reasons", func(t *testing.T) {
+		if got := p.Diagnostic(context.Canceled); got.String() != "interrupted: canceled" {
+			t.Fatalf("Diagnostic = %q, want typed cancel", got.String())
+		}
+		if got := p.Diagnostic(fmt.Errorf("delivery loop: %w", context.DeadlineExceeded)); got.String() != "interrupted: deadline exceeded" {
+			t.Fatalf("Diagnostic = %q, want typed deadline", got.String())
+		}
+	})
+	t.Run("legacy persisted strings withheld with safe status", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			in         error
+			want       string
+			wantReason string
+		}{
+			{"exit only", errors.New("GitHub CLI exited with status 128: gh: pre-redacted detail"),
+				labelPersisted + " (exit=128)", reasonPersisted},
+			{"http status", errors.New("GitHub CLI exited with status 1: gh: (HTTP 403) leaked-path /home/agent"),
+				labelPersisted + " (http=403)", reasonPersisted},
+			{"no recognizable status", errors.New("some opaque stored failure"),
+				labelPersisted, reasonPersisted},
+			{"legacy interrupted shape", errors.New("gh read attempt 1 interrupted: context canceled"),
+				"interrupted: canceled", ""},
+		} {
+			got := p.Diagnostic(tc.in)
+			if got.String() != tc.want || got.Reason() != tc.wantReason {
+				t.Fatalf("%s: Diagnostic(%v) = %q/%q, want %q/%q",
+					tc.name, tc.in, got.String(), got.Reason(), tc.want, tc.wantReason)
+			}
+		}
+		// Pre-redacted legacy detail must never survive the rendering.
+		legacy := errors.New("GitHub CLI exited with status 1: gh: Bearer storedCredential /home/agent/secret")
+		if got := p.Diagnostic(legacy); strings.Contains(got.String(), "storedCredential") ||
+			strings.Contains(got.String(), "secret") {
+			t.Fatalf("legacy detail survived: %q", got.String())
+		}
+	})
+	t.Run("nil error", func(t *testing.T) {
+		if got := p.Diagnostic(nil); got.String() != "" || got.Reason() != "" {
+			t.Fatalf("Diagnostic(nil) = %q/%q, want empty", got.String(), got.Reason())
+		}
+	})
+}
+
+// TestSafeRendering pins the two renderings of a Safe value: plain text is
+// verbatim, Markdown neutralizes HTML, mentions and fences, and the withheld
+// labels pass through unchanged so persisted reason strings stay stable.
+func TestSafeRendering(t *testing.T) {
+	got := healthyEnvelope(t).Text("finding <b>bold</b> ping @owner ```fence```")
+	if got.Reason() != "" {
+		t.Fatalf("reason = %q, want clean", got.Reason())
+	}
+	if got.String() != "finding <b>bold</b> ping @owner ```fence```" {
+		t.Fatalf("plain rendering mutated the field: %q", got.String())
+	}
+	want := "finding &lt;b&gt;bold&lt;/b&gt; ping &#64;owner ''fence''"
+	if got.Markdown() != want {
+		t.Fatalf("Markdown = %q, want %q", got.Markdown(), want)
+	}
+	label := Safe{text: labelPrivate, reason: reasonPrivate}
+	if label.Markdown() != labelPrivate || label.String() != labelPrivate {
+		t.Fatalf("withheld label mutated by rendering: %q", label.Markdown())
+	}
+}
