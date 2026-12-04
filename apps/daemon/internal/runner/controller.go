@@ -41,7 +41,7 @@ type ControllerConfig struct {
 	NewDriver      func(config.Role) (SessionDriver, error)
 	CreateWorker   func(context.Context, string) (Workspace, error)
 	RemoveWorker   func(context.Context, store.Actor) error
-	WorkerChanges  func(context.Context, store.Actor, bool) ([]string, error)
+	WorkerChanges  func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
 	NeedsInput     func(*store.Tx, leadResult) error
 	// DrainMode optionally reports the node drain mode: "" when not
 	// draining, otherwise "stage" or "task".
