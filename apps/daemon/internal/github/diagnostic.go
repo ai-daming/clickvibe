@@ -144,7 +144,7 @@ func (e *cliFailure) PersistLabel() string {
 		exit = strconv.Itoa(e.exit)
 	}
 	return fmt.Sprintf("%s mode=%s attempt=%d cancel=%s exit=%s stderr=%s",
-		e.tool, e.mode, e.attempt, cancelKind(e.cancel), exit, e.state)
+		e.tool, e.mode, e.attempt, cancelKind(e.cancel), exit, stderrToken(e.state))
 }
 
 // cancelKind folds a context cause into the fixed persistence vocabulary.
@@ -182,7 +182,22 @@ func (e *commandError) PersistLabel() string {
 		class = "transient"
 	}
 	return fmt.Sprintf("%s mode=%s attempt=%d exit=%d stderr=%s class=%s",
-		e.tool, e.mode, e.attempt, e.code, e.state, class)
+		e.tool, e.mode, e.attempt, e.code, stderrToken(e.state), class)
+}
+
+// stderrToken folds a source integrity label into the compact fixed
+// vocabulary used by PersistLabel.
+func stderrToken(state string) string {
+	switch state {
+	case SourceComplete:
+		return "complete"
+	case SourceTruncated:
+		return "truncated"
+	case SourceMutated:
+		return "mutated"
+	default:
+		return "unavailable"
+	}
 }
 
 // Format pins every verb to the bounded redacted Error text; see cliFailure.

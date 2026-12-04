@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,12 +49,193 @@ exit 1
 `)
 	client := New(nil)
 	client.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret'fixture@proxy.example:7890"}
+	var d Diagnostic
+	client.OnDiagnostic = func(_ context.Context, diag Diagnostic) { d = diag }
 	_, err := client.Actor(context.Background(), config.Repo{Repo: "testorg/project"})
 	if err == nil || !strings.Contains(err.Error(), "proxy.example:7890 connection refused") {
 		t.Fatalf("missing proxy failure detail: %v", err)
 	}
 	if strings.Contains(err.Error(), "proxy-secret") || strings.Contains(err.Error(), "proxy-user") {
 		t.Fatal("GitHub CLI error exposed proxy credentials")
+	}
+	// Proxy credential redaction already mutated the capture, so the intact
+	// pre-redaction source no longer exists and must not be handed off.
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	if got := d.StderrState(); got != SourceMutated {
+		t.Fatalf("proxy-redacted capture state = %q, want %q", got, SourceMutated)
+	}
+	if _, complete := d.Stderr(); complete {
+		t.Fatal("mutated capture handed off as a complete source")
+	}
+}
+
+// F18: cancellation during the read-only backoff keeps the context identity
+// (errors.Is deadline), exactly one CLI invocation, and the latest bounded
+// redacted stderr — locally in Error() and, intact and pre-redaction, only
+// through Diagnostic.Stderr.
+func TestReadOnlyBackoffCancellationPreservesRedactedStderr(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: temporary response (HTTP 503), Bearer syntheticBackoffCredential\n' >&2
+exit 1
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	c.retryDelays = &[2]time.Duration{5 * time.Second, 5 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded identity, got %v", err)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("backoff cancellation produced %d CLI invocations, want exactly 1", n)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "HTTP 503") {
+		t.Errorf("backoff cancellation lost the last attempt's stderr: %v", err)
+	}
+	if strings.Contains(msg, "syntheticBackoffCredential") {
+		t.Errorf("cancellation error leaked the credential: %v", err)
+	}
+	if runes := len([]rune(msg)); runes > stderrSummaryLimit+128 {
+		t.Errorf("cancellation error is unbounded: %d runes", runes)
+	}
+	if rendered := fmt.Sprintf("%+v", err); strings.Contains(rendered, "syntheticBackoffCredential") {
+		t.Errorf("ordinary formatting leaked the raw source: %q", rendered)
+	}
+	if len(events) != 2 {
+		t.Fatalf("egress produced %d events, want the failed attempt plus the abort", len(events))
+	}
+	attempt, ok := events[0].(*commandError)
+	if !ok {
+		t.Fatalf("event 0 is %T, want *commandError", events[0])
+	}
+	if attempt.Tool() != "gh" || attempt.Mode() != ModeRead || attempt.Attempt() != 1 {
+		t.Errorf("attempt event lost its structured source: %s/%s/%d", attempt.Tool(), attempt.Mode(), attempt.Attempt())
+	}
+	if code, exited := attempt.ExitCode(); !exited || code != 1 {
+		t.Errorf("attempt exit = (%d, %v), want (1, true)", code, exited)
+	}
+	if attempt.Cancelled() != nil {
+		t.Error("attempt event must not carry a cancellation")
+	}
+	if got, complete := attempt.Stderr(); !complete ||
+		!strings.Contains(got, "HTTP 503") || !strings.Contains(got, "syntheticBackoffCredential") {
+		t.Errorf("complete pre-redaction source not handed off: %q (complete=%v)", got, complete)
+	}
+	var abort *cliFailure
+	if !errors.As(err, &abort) {
+		t.Fatalf("returned error chain lost the typed cancellation: %v", err)
+	}
+	if abort != events[1] {
+		t.Fatalf("returned cancellation %v differs from the reported abort event", err)
+	}
+	if !errors.Is(abort.Cancelled(), context.DeadlineExceeded) {
+		t.Errorf("abort event lost the deadline cause: %v", abort.Cancelled())
+	}
+	if got, complete := abort.Stderr(); !complete || !strings.Contains(got, "HTTP 503") {
+		t.Errorf("abort event lost the intact last-attempt source: %q (complete=%v)", got, complete)
+	}
+	if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=deadline exit=1 stderr=complete" {
+		t.Errorf("persist label = %q, want the deterministic classification without stderr material", got)
+	}
+}
+
+// F18: a write killed in flight keeps the context identity, is never
+// replayed, keeps a redacted bounded stderr in Error(), and never hands the
+// partial capture off as a complete source — in the error, its formatting,
+// or its persistence label.
+func TestInFlightWriteCancellationKeepsContextIdentityAndPrivacy(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
+  printf 'gh: merge conflict after token ghs_SECRETVALUE0123456789\n' >&2
+  sleep 5
+  exit 1
+fi
+exit 31
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := c.MergePR(ctx, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded identity, got %v", err)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("write replayed %d times, want exactly 1", n)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "merge conflict") || !strings.Contains(msg, "[REDACTED]") {
+		t.Fatalf("in-flight cancellation lost the redacted captured stderr: %v", err)
+	}
+	if strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("cancellation error leaked the credential: %v", err)
+	}
+	for verb, rendered := range map[string]string{
+		"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err), "%q": fmt.Sprintf("%q", err),
+	} {
+		if strings.Contains(rendered, "ghs_SECRETVALUE0123456789") {
+			t.Errorf("%s formatting leaked the raw in-memory source: %q", verb, rendered)
+		}
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("returned error is not a Diagnostic: %v", err)
+	}
+	if code, exited := d.ExitCode(); exited || code != 0 {
+		t.Errorf("killed process reported exit (%d, %v), want none", code, exited)
+	}
+	if !errors.Is(d.Cancelled(), context.DeadlineExceeded) {
+		t.Errorf("diagnostic lost the deadline cause: %v", d.Cancelled())
+	}
+	if got := d.StderrState(); got != SourceTruncated {
+		t.Errorf("in-flight capture state = %q, want %q", got, SourceTruncated)
+	}
+	if source, complete := d.Stderr(); complete || source != "" {
+		t.Errorf("partial source handed off as complete: %q", source)
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 cancel=deadline exit=none stderr=truncated" {
+		t.Errorf("persist label = %q, want the deterministic classification without stderr material", got)
+	}
+	if len(events) != 1 || events[0] != d {
+		t.Fatalf("egress produced %d events, want exactly the returned in-flight failure", len(events))
+	}
+}
+
+func TestOversizedStderrIsLabelledTruncatedNotHandedOff(t *testing.T) {
+	fakeGH(t, `printf 'gh: %09000d\n' 0 >&2
+exit 1
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "api", "x")
+	if err == nil {
+		t.Fatal("exit failure must surface as an error")
+	}
+	if !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("oversized stderr was not bounded in Error(): %q", err.Error())
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	if got := d.StderrState(); got != SourceTruncated {
+		t.Fatalf("oversized capture state = %q, want %q", got, SourceTruncated)
+	}
+	if _, complete := d.Stderr(); complete {
+		t.Fatal("oversized capture handed off as a complete source")
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 exit=1 stderr=truncated class=permanent" {
+		t.Fatalf("persist label = %q", got)
+	}
+	if len(events) != 1 {
+		t.Fatalf("egress produced %d events, want 1", len(events))
 	}
 }
 
