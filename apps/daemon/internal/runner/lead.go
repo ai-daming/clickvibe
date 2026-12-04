@@ -78,7 +78,16 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			return fmt.Errorf("persist lead checkpoint: %w", err)
 		}
 	}
-	return e.controlLead(ctx, task, repo, issue, ws, before, e.Detached, nil, nil, checkpoint, false)
+	return e.controlLead(ctx, task, repo, &issue, ws, before, e.Detached, nil, nil, checkpoint, false)
+}
+
+func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
+	issue := discovery.Issue{
+		Number: task.IssueNumber,
+		Title:  task.Title,
+		Body:   "Use the existing Lead conversation for the original requirements if it is available.",
+	}
+	return leadPrompt(repo, issue, base, task.Steering, task.ReplyText, task.ReviewReport)
 }
 
 // controlLead drives the shared Lead control phase: the task controller
@@ -90,10 +99,15 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 // once by the controller once initialization and adoption attach completed.
 // checkpoint is the durable lead checkpoint path, removed only after an
 // ordinary successful phase completion or a hard cancellation with no live
-// actor left; a hot detach preserves it.
+// actor left; a hot detach preserves it. The issue is nil on hot takeover,
+// which skips the remote issue read.
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
-	issue discovery.Issue, ws Workspace, before string, det *DetachedSessions,
+	issue *discovery.Issue, ws Workspace, before string, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
+	var prompt string
+	if issue != nil {
+		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
+	}
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
 		DrainMode:            e.DrainMode,
@@ -103,7 +117,8 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		CheckPendingDelivery: checkPendingDelivery,
 		Ready:                ready,
 		LeadSessionDir:       filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
-		LeadPrompt:           leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport),
+		LeadPrompt:           prompt,
+		LeadIssueUnavailable: issue == nil,
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error {
 			return leadNeedsInput(tx, task.ID, verdict)
 		},

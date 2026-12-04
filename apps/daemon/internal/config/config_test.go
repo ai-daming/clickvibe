@@ -593,6 +593,61 @@ func TestMaxCIRepairRoundsRejectsNegative(t *testing.T) {
 	}
 }
 
+func TestLeadSessionResetTokensDefaultsAndOverrides(t *testing.T) {
+	// Omitted everywhere: the session-rotation threshold defaults to 200000.
+	omitted := `{
+      "node_id":"n","state_dir":"/state","skills_dir":"/s",
+      "repos":[{"repo":"a/b"}]
+    }`
+	cfg, err := Parse([]byte(omitted))
+	if err != nil {
+		t.Fatalf("Parse omitted: %v", err)
+	}
+	r, _ := cfg.FindRepo("a/b")
+	if r.LeadSessionResetTokens != DefaultLeadSessionResetTokens {
+		t.Fatalf("default lead_session_reset_tokens = %d, want %d", r.LeadSessionResetTokens, DefaultLeadSessionResetTokens)
+	}
+
+	// Defaults block inheritance and per-repo overrides both apply; explicit 0
+	// is valid and disables token-based session rotation.
+	explicit := `{
+      "node_id":"n","state_dir":"/state","skills_dir":"/s",
+      "defaults":{"lead_session_reset_tokens":150000},
+      "repos":[{"repo":"a/b","lead_session_reset_tokens":0},{"repo":"c/d"}]
+    }`
+	cfg, err = Parse([]byte(explicit))
+	if err != nil {
+		t.Fatalf("Parse explicit: %v", err)
+	}
+	if r, _ = cfg.FindRepo("a/b"); r.LeadSessionResetTokens != 0 {
+		t.Fatalf("per-repo lead_session_reset_tokens = %d, want 0", r.LeadSessionResetTokens)
+	}
+	if r, _ = cfg.FindRepo("c/d"); r.LeadSessionResetTokens != 150000 {
+		t.Fatalf("defaulted lead_session_reset_tokens = %d, want 150000", r.LeadSessionResetTokens)
+	}
+
+	// Negative values are rejected in every lookup path, including a negative
+	// default that no resolved repo ever inherits (all repos override it, or
+	// there are no repositories at all).
+	for _, doc := range []string{
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":{"lead_session_reset_tokens":-1},"repos":[{"repo":"a/b"}]}`,
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","repos":[{"repo":"a/b","lead_session_reset_tokens":-5}]}`,
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":{"lead_session_reset_tokens":-1},"repos":[{"repo":"a/b","lead_session_reset_tokens":1}]}`,
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":{"lead_session_reset_tokens":-1}}`,
+	} {
+		_, err := Parse([]byte(doc))
+		if err == nil || !strings.Contains(err.Error(), "lead_session_reset_tokens") {
+			t.Errorf("negative lead_session_reset_tokens accepted or unclear error: %s -> %v", doc, err)
+		}
+	}
+
+	// Startup-only member: the Control API hot override must reject it like
+	// any other unknown field.
+	if _, err := r.WithOverride([]byte(`{"lead_session_reset_tokens":100000}`)); err == nil {
+		t.Fatal("lead_session_reset_tokens hot override accepted")
+	}
+}
+
 func TestLoadAndValidateSkills(t *testing.T) {
 	dir := t.TempDir()
 	skills := filepath.Join(dir, "skills")
