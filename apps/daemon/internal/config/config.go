@@ -76,19 +76,20 @@ type Roles struct {
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
 type Repo struct {
-	Repo                     string   `json:"repo"`
-	GHConfigDir              string   `json:"gh_config_dir,omitempty"`
-	BaseBranch               string   `json:"base_branch"`
-	MergePolicy              string   `json:"merge_policy"`
-	Enabled                  bool     `json:"enabled"`
-	MaxWorkersPerTask        int      `json:"max_workers_per_task"`
-	WorkerTurnTimeoutMinutes int      `json:"worker_turn_timeout_minutes"`
-	WorktreeSetupCmd         string   `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds          int      `json:"max_review_rounds"`
-	RequiredLabel            string   `json:"required_label,omitempty"`
-	GitHubCommentFeedback    bool     `json:"github_comment_feedback"`
-	AuthorizedResponders     []string `json:"authorized_responders"`
-	Roles                    Roles    `json:"roles"`
+	Repo                      string   `json:"repo"`
+	GHConfigDir               string   `json:"gh_config_dir,omitempty"`
+	BaseBranch                string   `json:"base_branch"`
+	MergePolicy               string   `json:"merge_policy"`
+	Enabled                   bool     `json:"enabled"`
+	MaxWorkersPerTask         int      `json:"max_workers_per_task"`
+	WorkerTurnTimeoutMinutes  int      `json:"worker_turn_timeout_minutes"`
+	WorktreeSetupCmd          string   `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds           int      `json:"max_review_rounds"`
+	MaxConsecutiveDesignTrips int      `json:"max_consecutive_design_trips"`
+	RequiredLabel             string   `json:"required_label,omitempty"`
+	GitHubCommentFeedback     bool     `json:"github_comment_feedback"`
+	AuthorizedResponders      []string `json:"authorized_responders"`
+	Roles                     Roles    `json:"roles"`
 }
 
 // ValidateStartup requires the API token for serving. Offline commands can
@@ -120,18 +121,19 @@ type Config struct {
 // empty array: a nil slice means "not set" (inherit), while a non-nil slice
 // (including empty) replaces the inherited value.
 type defaultsDoc struct {
-	GHConfigDir              string   `json:"gh_config_dir,omitempty"`
-	BaseBranch               string   `json:"base_branch,omitempty"`
-	MergePolicy              string   `json:"merge_policy,omitempty"`
-	Enabled                  *bool    `json:"enabled,omitempty"`
-	MaxWorkersPerTask        *int     `json:"max_workers_per_task,omitempty"`
-	WorkerTurnTimeoutMinutes *int     `json:"worker_turn_timeout_minutes,omitempty"`
-	WorktreeSetupCmd         *string  `json:"worktree_setup_cmd,omitempty"`
-	MaxReviewRounds          *int     `json:"max_review_rounds,omitempty"`
-	RequiredLabel            *string  `json:"required_label,omitempty"`
-	GitHubCommentFeedback    *bool    `json:"github_comment_feedback,omitempty"`
-	AuthorizedResponders     []string `json:"authorized_responders,omitempty"`
-	Roles                    *Roles   `json:"roles,omitempty"`
+	GHConfigDir               string   `json:"gh_config_dir,omitempty"`
+	BaseBranch                string   `json:"base_branch,omitempty"`
+	MergePolicy               string   `json:"merge_policy,omitempty"`
+	Enabled                   *bool    `json:"enabled,omitempty"`
+	MaxWorkersPerTask         *int     `json:"max_workers_per_task,omitempty"`
+	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
+	WorktreeSetupCmd          *string  `json:"worktree_setup_cmd,omitempty"`
+	MaxReviewRounds           *int     `json:"max_review_rounds,omitempty"`
+	MaxConsecutiveDesignTrips *int     `json:"max_consecutive_design_trips,omitempty"`
+	RequiredLabel             *string  `json:"required_label,omitempty"`
+	GitHubCommentFeedback     *bool    `json:"github_comment_feedback,omitempty"`
+	AuthorizedResponders      []string `json:"authorized_responders,omitempty"`
+	Roles                     *Roles   `json:"roles,omitempty"`
 
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
@@ -141,13 +143,14 @@ type defaultsDoc struct {
 // hotOverrideDoc is the only set of members accepted in an HTTP override
 // payload. Identity, credentials, and other startup-only settings are excluded.
 type hotOverrideDoc struct {
-	Enabled                  *bool   `json:"enabled,omitempty"`
-	MergePolicy              *string `json:"merge_policy,omitempty"`
-	MaxWorkersPerTask        *int    `json:"max_workers_per_task,omitempty"`
-	WorkerTurnTimeoutMinutes *int    `json:"worker_turn_timeout_minutes,omitempty"`
-	RequiredLabel            *string `json:"required_label,omitempty"`
-	GitHubCommentFeedback    *bool   `json:"github_comment_feedback,omitempty"`
-	Roles                    *Roles  `json:"roles,omitempty"`
+	Enabled                   *bool   `json:"enabled,omitempty"`
+	MergePolicy               *string `json:"merge_policy,omitempty"`
+	MaxWorkersPerTask         *int    `json:"max_workers_per_task,omitempty"`
+	WorkerTurnTimeoutMinutes  *int    `json:"worker_turn_timeout_minutes,omitempty"`
+	MaxConsecutiveDesignTrips *int    `json:"max_consecutive_design_trips,omitempty"`
+	RequiredLabel             *string `json:"required_label,omitempty"`
+	GitHubCommentFeedback     *bool   `json:"github_comment_feedback,omitempty"`
+	Roles                     *Roles  `json:"roles,omitempty"`
 }
 
 // rawDoc is the raw JSON document shape used during parsing.
@@ -223,6 +226,11 @@ func Parse(data []byte) (Config, error) {
 
 	def := resolveDefaults(raw.Defaults)
 
+	// Validate the default even if every repo supplies its own threshold.
+	if def.MaxConsecutiveDesignTrips < 0 {
+		return Config{}, fmt.Errorf("config: defaults.max_consecutive_design_trips must be >= 0")
+	}
+
 	for i, r := range raw.Repos {
 		repo, err := buildRepo(def, r)
 		if err != nil {
@@ -259,13 +267,14 @@ func decodeConfig(data []byte, dst any) error {
 // populated Repo template.
 func resolveDefaults(raw *defaultsDoc) Repo {
 	def := Repo{
-		BaseBranch:               "main",
-		MergePolicy:              "manual",
-		Enabled:                  true,
-		MaxWorkersPerTask:        3,
-		WorkerTurnTimeoutMinutes: 20,
-		MaxReviewRounds:          3,
-		AuthorizedResponders:     []string{},
+		BaseBranch:                "main",
+		MergePolicy:               "manual",
+		Enabled:                   true,
+		MaxWorkersPerTask:         3,
+		WorkerTurnTimeoutMinutes:  20,
+		MaxReviewRounds:           3,
+		MaxConsecutiveDesignTrips: 2,
+		AuthorizedResponders:      []string{},
 		Roles: Roles{
 			Lead:     Role{Backend: BackendCodex, Model: "default"},
 			Worker:   Role{Backend: BackendPi, Model: "zai/glm-5.3-flash"},
@@ -306,6 +315,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.MaxReviewRounds != nil {
 		dst.MaxReviewRounds = *ov.MaxReviewRounds
+	}
+	if ov.MaxConsecutiveDesignTrips != nil {
+		dst.MaxConsecutiveDesignTrips = *ov.MaxConsecutiveDesignTrips
 	}
 	if ov.RequiredLabel != nil {
 		dst.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
@@ -423,6 +435,10 @@ func validateRepo(r Repo) error {
 	if r.MaxReviewRounds <= 0 {
 		return fmt.Errorf("max_review_rounds must be > 0")
 	}
+	// Zero is a valid opt-out: it disables the design-trip early escalation.
+	if r.MaxConsecutiveDesignTrips < 0 {
+		return fmt.Errorf("max_consecutive_design_trips must be >= 0")
+	}
 	for _, entry := range []struct {
 		name string
 		role Role
@@ -486,6 +502,9 @@ func (r Repo) WithOverride(data []byte) (Repo, error) {
 	}
 	if ov.WorkerTurnTimeoutMinutes != nil {
 		out.WorkerTurnTimeoutMinutes = *ov.WorkerTurnTimeoutMinutes
+	}
+	if ov.MaxConsecutiveDesignTrips != nil {
+		out.MaxConsecutiveDesignTrips = *ov.MaxConsecutiveDesignTrips
 	}
 	if ov.RequiredLabel != nil {
 		out.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)

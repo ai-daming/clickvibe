@@ -130,6 +130,8 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		}
 	}
 
+	// Count only persisted verdicts. Baseline drift returns before this point.
+	designTrip := isDesignTrip(verdict)
 	applyVerdict := func(t *store.Task) {
 		t.ReviewReport = reviewText
 		t.ReviewedBaseSHA = frozen
@@ -139,6 +141,11 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		}
 		if verdict.Decision == review.Approve {
 			t.ReviewedSHA = head
+		}
+		if designTrip {
+			t.ConsecutiveDesignTrips++
+		} else {
+			t.ConsecutiveDesignTrips = 0
 		}
 	}
 	switch verdict.Decision {
@@ -168,10 +175,82 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			t.ResumeState = store.Running
 		})
 	}
+	// A zero limit disables early escalation.
+	if limit := repo.MaxConsecutiveDesignTrips; limit > 0 && designTrip && task.ConsecutiveDesignTrips+1 >= limit {
+		prompt := designTripPrompt(task.ConsecutiveDesignTrips+1, verdict, task)
+		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+			applyVerdict(t)
+			t.ResumeState = store.Running
+		})
+	}
 	return e.update(ctx, task, func(t *store.Task) {
 		applyVerdict(t)
 		t.State = store.Running
 	})
+}
+
+const designTripSummaryLimit = 600
+
+// Omit a component that quotes private input, so overlapping quotations
+// cannot leave fragments exposed through sequential replacement.
+func sanitizeVerdictComponent(text string, task *store.Task) string {
+	normalized := safeAttentionReport(text)
+	if normalized == "" {
+		return ""
+	}
+	private := make([]string, 0, len(task.Steering)+1)
+	if reply := safeAttentionReport(task.ReplyText); reply != "" {
+		private = append(private, reply)
+	}
+	for _, entry := range task.Steering {
+		if trimmed := safeAttentionReport(entry); trimmed != "" {
+			private = append(private, trimmed)
+		}
+	}
+	for _, entry := range private {
+		if strings.Contains(normalized, entry) {
+			return ""
+		}
+	}
+	return summarizeExecutionError(normalized)
+}
+
+func designTripDigest(verdict *review.Verdict, task *store.Task) string {
+	if s := sanitizeVerdictComponent(verdict.DecisionBrief, task); s != "" {
+		return s
+	}
+	entries := make([]string, 0, len(verdict.Findings)+len(verdict.StructuredFindings))
+	entries = append(entries, verdict.Findings...)
+	for _, finding := range verdict.StructuredFindings {
+		entries = append(entries, finding.Summary)
+	}
+	lines := make([]string, 0, 3)
+	for _, entry := range entries {
+		if len(lines) == 3 {
+			break
+		}
+		if s := sanitizeVerdictComponent(entry, task); s != "" {
+			lines = append(lines, "- "+s)
+		}
+	}
+	if len(lines) > 0 {
+		return strings.Join(lines, "\n")
+	}
+	if s := sanitizeVerdictComponent(verdict.Summary, task); s != "" {
+		return s
+	}
+	return "审查说明包含人工内容或敏感信息，已整体省略。"
+}
+
+func designTripPrompt(trips int, verdict *review.Verdict, task *store.Task) string {
+	digest := designTripDigest(verdict, task)
+	if runes := []rune(digest); len(runes) > designTripSummaryLimit {
+		digest = string(runes[:designTripSummaryLimit]) + "…"
+	}
+	return fmt.Sprintf("连续 %d 轮独立审查判定设计熔断（CHANGES_REQUIRED + DESIGN_TRIPPED），"+
+		"已按配置提前暂停，等待人工决定。\n\n审查结论：\n%s\n\n"+
+		"请回复设计修复方向或范围调整决定；回复后任务将回到开发阶段按答复继续。",
+		trips, safeAttentionReport(digest))
 }
 
 func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,

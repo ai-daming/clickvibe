@@ -9,8 +9,40 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+// designTrippedBreaker is the reviewer breakerState that marks an
+// architecture-level circuit breaker requiring a Design Reset rework.
+const designTrippedBreaker = "DESIGN_TRIPPED"
+
+// isDesignTrip is the shared nil-safe verdict predicate: exactly
+// CHANGES_REQUIRED + DESIGN_TRIPPED trips the architecture breaker.
+func isDesignTrip(verdict *review.Verdict) bool {
+	return verdict != nil && verdict.Decision == review.ChangesRequired && verdict.BreakerState == designTrippedBreaker
+}
+
+// isDesignTripReport parses a persisted review report and reports whether it
+// trips the architecture breaker. Fenced verdict blocks are accepted; blank,
+// malformed, or other valid verdicts fall back to an ordinary rework round.
+func isDesignTripReport(report string) bool {
+	verdict, err := review.Parse(report)
+	return err == nil && isDesignTrip(verdict)
+}
+
+// designResetBrief replaces the parallel-dispatch instruction while a task
+// reworks under a tripped architecture circuit breaker.
+const designResetBrief = `The prior review tripped the architecture circuit breaker (DESIGN_TRIPPED):
+run this round as a Design Reset. Restate the frozen contract invariant the
+findings violate and trace the applicable enforcement points as one coherent
+chain across the candidate. Choose a centralized fix that restores the
+invariant where applicable. Do not stack incremental per-finding patches and
+do not rewrite working components without need. Verify the original repro and
+the applicable adjacent frozen-scope points together before returning the
+candidate. This round allows one active worker: keep at most one worker
+active, and spawn the next worker only after the previous one finishes or is
+closed.`
 
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
 func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
@@ -18,10 +50,15 @@ func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering [
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
 	}
+	scoping := "Give parallel workers disjoint file scopes."
+	if isDesignTripReport(priorReview) {
+		review = "Prior review evidence.\n" + priorReview + "\n"
+		scoping = designResetBrief
+	}
 	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
 Read the repository and decide the plan. Delegate substantive edits and tests using
 cv-worker spawn --label LABEL --task-file PATH --files a,b. Put task briefs in
-$CLICKVIBE_WORKER_ROOT outside Git. Give parallel workers disjoint file scopes.
+$CLICKVIBE_WORKER_ROOT outside Git. %s
 
 After dispatch, briefly state the plan and end the turn. Do not poll or sleep. The
 daemon wakes you when any worker finishes, fails, or stalls, and includes a snapshot
@@ -62,7 +99,7 @@ rebasing. Sync rounds do not consume review rounds; after %d consecutive drifts 
 pauses for a human decision.
 
 %s
-%s`, issue.Number, repo.Repo, repo.BaseBranch, base, repo.BaseBranch, repo.BaseBranch,
+%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, repo.BaseBranch, repo.BaseBranch,
 		maxBaseDriftRounds, review, requirements(issue, steering, reply))
 }
 
