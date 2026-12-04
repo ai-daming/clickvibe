@@ -1,0 +1,505 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// desiredReaction reads the durable desired emoji of a confirmed binding
+// root (bot, root message), reporting whether a record row exists.
+func desiredReaction(t *testing.T, st *store.Store, bot, root string) (string, bool) {
+	t.Helper()
+	var emoji string
+	err := st.Change(context.Background(), func(tx *store.Tx) error {
+		return tx.QueryRow(
+			"SELECT desired_emoji FROM root_reactions WHERE bot=? AND root_message_id=?", bot, root,
+		).Scan(&emoji)
+	})
+	if err != nil {
+		return "", false
+	}
+	return emoji, true
+}
+
+// stagedReaction reads the staged desired emoji of an issue whose binding
+// root is not confirmed yet, reporting whether a staging row exists.
+func stagedReaction(t *testing.T, st *store.Store, issueKey string) (string, bool) {
+	t.Helper()
+	var emoji string
+	err := st.Change(context.Background(), func(tx *store.Tx) error {
+		return tx.QueryRow(
+			"SELECT desired_emoji FROM root_reaction_staging WHERE issue_key=?", issueKey,
+		).Scan(&emoji)
+	})
+	if err != nil {
+		return "", false
+	}
+	return emoji, true
+}
+
+// rootReactionRecords counts the durable reaction records stored for an
+// issue key (zero while the root is unconfirmed).
+func rootReactionRecords(t *testing.T, st *store.Store, issueKey string) int {
+	t.Helper()
+	var n int
+	if err := st.Change(context.Background(), func(tx *store.Tx) error {
+		return tx.QueryRow("SELECT COUNT(*) FROM root_reactions WHERE issue_key=?", issueKey).Scan(&n)
+	}); err != nil {
+		t.Fatalf("count root reactions: %v", err)
+	}
+	return n
+}
+
+// waitForCursor waits until the node's persisted cursor reaches id.
+func waitForCursor(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	ctx := context.Background()
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(ctx, testNode)
+		return err == nil && c == id
+	}, "cursor "+id)
+}
+
+// revTask mirrors testTask with an explicit revision so stale/protection
+// sequences can order observations deterministically.
+func revTask(rev int64, state string) daemonclient.Task {
+	task := testTask(state)
+	task.Revision = rev
+	return task
+}
+
+// TestDesiredRootReactionMapping pins the exact state -> emoji matrix:
+// in-flight states carry StatusInFlight, human-input states EYES, reconcile
+// ERROR, merged DONE; cancelled removes the bot's own reaction (empty
+// desired) and unknown states leave the desired reaction alone.
+func TestDesiredRootReactionMapping(t *testing.T) {
+	cases := []struct {
+		state string
+		emoji string
+		ok    bool
+	}{
+		{stateWaitingDeps, reactionInFlight, true},
+		{stateQueued, reactionInFlight, true},
+		{stateRunning, reactionInFlight, true},
+		{stateReviewing, reactionInFlight, true},
+		{stateMerging, reactionInFlight, true},
+		{stateNeedsInput, reactionEyes, true},
+		{stateReadyMerge, reactionEyes, true},
+		{stateReconcile, reactionError, true},
+		{stateMerged, reactionDone, true},
+		{stateCancelled, "", true},
+		{"", "", false},
+		{"on_hold", "", false},
+		{"Running", "", false}, // wire values are matched case-sensitively
+	}
+	for _, tc := range cases {
+		emoji, ok := desiredRootReaction(tc.state)
+		if ok != tc.ok || emoji != tc.emoji {
+			t.Fatalf("desiredRootReaction(%q) = (%q,%t), want (%q,%t)",
+				tc.state, emoji, ok, tc.emoji, tc.ok)
+		}
+	}
+}
+
+// TestLiveTaskUpdatedTracksRootReaction drives the normal SSE paths against
+// a bound topic with a confirmed root: the existing bound bootstrap entry
+// already refreshes the desired reaction (even though nothing notifies) and
+// live task.updated frames walk the full state matrix, while an unknown
+// state leaves the desired reaction untouched.
+func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	reaction := func(emoji string) bool {
+		got, ok := desiredReaction(t, st, testBot, "omroot_7")
+		return ok && got == emoji
+	}
+
+	// Existing bound snapshot: the queued bootstrap entry alone keeps the
+	// reaction fresh while the notify matrix stays silent.
+	queued := revTask(2, stateQueued)
+	daemon.setTask(queued, nil)
+	daemon.setSnapshot([]daemonclient.Task{queued}, "100")
+	startRunNode(t, svc, daemon)
+	waitForCursor(t, st, "100")
+	waitFor(t, st, func() bool { return reaction(reactionInFlight) },
+		"queued snapshot sets StatusInFlight")
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("queued snapshot must not notify (%v)", pendingKeys(t, st))
+	}
+
+	// Live task.updated: running starts the topic (compact) and keeps the
+	// in-flight reaction.
+	daemon.setTask(revTask(4, stateRunning), nil)
+	if err := daemon.sendEvent("101", "task.updated", revTask(4, stateRunning)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":start")
+		return ok
+	}, "start notification")
+	waitFor(t, st, func() bool { return reaction(reactionInFlight) }, "running reaction")
+
+	// needs_input switches to EYES.
+	daemon.setTask(revTask(5, stateNeedsInput), testAttention("needs_input", 11, 2))
+	if err := daemon.sendEvent("102", "task.updated", revTask(5, stateNeedsInput)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "needs_input sets EYES")
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:11")
+		return ok
+	}, "needs_input notification")
+
+	// An unknown state leaves the desired reaction alone.
+	daemon.setTask(revTask(6, "transit"), nil)
+	if err := daemon.sendEvent("103", "task.updated", revTask(6, "transit")); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "103")
+	time.Sleep(60 * time.Millisecond)
+	if !reaction(reactionEyes) {
+		t.Fatalf("unknown state must leave the desired reaction alone")
+	}
+
+	// reconcile switches to ERROR, ready_to_merge back to EYES.
+	daemon.setTask(revTask(7, stateReconcile), testAttention(kindReconcile, 21, 3))
+	if err := daemon.sendEvent("104", "task.updated", revTask(7, stateReconcile)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionError) }, "reconcile sets ERROR")
+	ready := revTask(8, stateReadyMerge)
+	daemon.setTask(ready, testAttention("ready_to_merge", 12, 4))
+	if err := daemon.sendEvent("105", "task.updated", ready); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "ready_to_merge sets EYES")
+
+	// merged lands DONE...
+	daemon.setTask(revTask(9, stateMerged), nil)
+	if err := daemon.sendEvent("106", "task.updated", revTask(9, stateMerged)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionDone) }, "merged sets DONE")
+
+	// ...and cancelled empties the desired reaction (remove our own), while
+	// the record row itself stays for reconciliation bookkeeping.
+	daemon.setTask(revTask(10, stateCancelled), nil)
+	if err := daemon.sendEvent("107", "task.updated", revTask(10, stateCancelled)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction("") }, "cancelled clears the desired reaction")
+
+	// The reaction updates never duplicated the notification matrix.
+	if got, want := countKeys(t, st, "notify:"), 5; got != want {
+		t.Fatalf("notify items = %d, want %d (%v)", got, want, pendingKeys(t, st))
+	}
+}
+
+// TestResyncSnapshotReassertsReaction: a daemon-requested resync pulls a
+// fresh snapshot; a silent waiting_deps entry (no notification due) still
+// re-asserts the in-flight reaction through the normal snapshot path.
+func TestResyncSnapshotReassertsReaction(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	queued := revTask(2, stateQueued)
+	daemon.setTask(queued, nil)
+	daemon.setSnapshot([]daemonclient.Task{queued}, "100")
+	startRunNode(t, svc, daemon)
+	waitForCursor(t, st, "100")
+	waitFor(t, st, func() bool {
+		got, ok := desiredReaction(t, st, testBot, "omroot_7")
+		return ok && got == reactionInFlight
+	}, "bootstrap snapshot sets StatusInFlight")
+
+	// Resync: the fresh snapshot carries a waiting_deps entry that owes no
+	// notification, yet must keep the reaction desired state fresh.
+	waiting := revTask(3, stateWaitingDeps)
+	daemon.setTask(waiting, nil)
+	daemon.setSnapshot([]daemonclient.Task{waiting}, "160")
+	if err := daemon.sendFrame("event: resync\ndata: {\"reason\":\"cursor_outside_window\"}\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "160")
+	binding, err := st.BindingByIssue(context.Background(), testIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding.LastNotifiedState != stateWaitingDeps {
+		t.Fatalf("resync snapshot not processed: last notified %q", binding.LastNotifiedState)
+	}
+	got, ok := desiredReaction(t, st, testBot, "omroot_7")
+	if !ok || got != reactionInFlight {
+		t.Fatalf("resync lost the in-flight reaction: got (%q,%t)", got, ok)
+	}
+	if count := countKeys(t, st, "notify:"); count != 0 {
+		t.Fatalf("resync must not replay notifications (%v)", pendingKeys(t, st))
+	}
+}
+
+// TestQuietRouteStillTracksReaction: the desired reaction is recorded
+// independently of the text/progress baselines — a quiet route suppresses
+// the start ping entirely, and a same-state replay (already-notified
+// baseline) still refreshes the reaction without enqueueing anything.
+func TestQuietRouteStillTracksReaction(t *testing.T) {
+	svc, st := newTestService(t, testRoute("quiet"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := revTask(3, stateRunning)
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+	waitForCursor(t, st, "10")
+	waitFor(t, st, func() bool {
+		got, ok := desiredReaction(t, st, testBot, "omroot_7")
+		return ok && got == reactionInFlight
+	}, "quiet running snapshot sets StatusInFlight")
+	if got := countKeys(t, st, "notify:"); got != 0 {
+		t.Fatalf("quiet must suppress the start ping (%v)", pendingKeys(t, st))
+	}
+	if got := countKeys(t, st, "execution-card:"); got != 0 {
+		t.Fatalf("quiet must not build execution cards (%v)", pendingKeys(t, st))
+	}
+
+	// Same-state replay: baseline already running, nothing notifies, but the
+	// desired reaction is still refreshed (store no-op write).
+	if err := daemon.sendEvent("11", "task.updated", running); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "11")
+	time.Sleep(60 * time.Millisecond)
+	got, ok := desiredReaction(t, st, testBot, "omroot_7")
+	if !ok || got != reactionInFlight {
+		t.Fatalf("same-state replay lost the reaction: got (%q,%t)", got, ok)
+	}
+	if count := countKeys(t, st, "notify:"); count != 0 {
+		t.Fatalf("same-state replay must stay silent (%v)", pendingKeys(t, st))
+	}
+}
+
+// TestUnconfirmedExternalRootStagesReaction: a just-reserved external topic
+// has no confirmed root yet (empty root message id), so the desired reaction
+// is staged by issue key until the root outbox item confirms it; no
+// root_reactions record may exist before that.
+func TestUnconfirmedExternalRootStagesReaction(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		emoji string
+	}{
+		{"needs_input stages EYES", stateNeedsInput, reactionEyes},
+		{"merged stages DONE", stateMerged, reactionDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newTestService(t, externalRoute())
+			daemon := newMockDaemon()
+			ext := daemonclient.Task{
+				ID: "t_ext", IssueKey: "ai-daming/clickvibe#9", Repo: "ai-daming/clickvibe",
+				Title: "外部任务", State: tc.state, IssueNumber: 9, Revision: 5,
+				PRURL: "https://github.com/ai-daming/clickvibe/pull/4",
+			}
+			var attention *daemonclient.Attention
+			if tc.state == stateNeedsInput {
+				attention = extAttention("needs_input", 31, 3)
+			}
+			daemon.setTask(ext, attention)
+			// A detached external task reaches the reservation path through a
+			// live task.updated frame (snapshot history never opens topics for
+			// merged entries and needs the attention to justify one).
+			startRunNode(t, svc, daemon)
+			if err := daemon.sendEvent("2", "task.updated", ext); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			waitFor(t, st, func() bool {
+				_, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+				return err == nil
+			}, "external binding")
+			binding, err := st.BindingByIssue(ctx, "ai-daming/clickvibe#9")
+			if err != nil {
+				t.Fatalf("external binding: %v", err)
+			}
+			if binding.RootMessageID != "" {
+				t.Fatalf("freshly reserved external root must be unconfirmed, got %q", binding.RootMessageID)
+			}
+			staged, ok := stagedReaction(t, st, "ai-daming/clickvibe#9")
+			if !ok || staged != tc.emoji {
+				t.Fatalf("staged reaction = (%q,%t), want (%q,true)", staged, ok, tc.emoji)
+			}
+			if n := rootReactionRecords(t, st, "ai-daming/clickvibe#9"); n != 0 {
+				t.Fatalf("unconfirmed root must not create reaction records (%d)", n)
+			}
+		})
+	}
+}
+
+// TestStaleObservationsCannotRevertReaction: a stale task.updated frame
+// (revision strictly older than the applied one) and a stale attention.changed
+// frame (attention id superseded on the live task) must both leave the fresh
+// desired reaction untouched; the next fresh observation still updates it.
+func TestStaleObservationsCannotRevertReaction(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	reaction := func(emoji string) bool {
+		got, ok := desiredReaction(t, st, testBot, "omroot_7")
+		return ok && got == emoji
+	}
+	daemon.setTask(revTask(5, stateRunning), nil)
+	daemon.setSnapshot(nil, "1")
+	startRunNode(t, svc, daemon)
+	waitForCursor(t, st, "1")
+
+	// Fresh running observation: StatusInFlight.
+	if err := daemon.sendEvent("2", "task.updated", revTask(5, stateRunning)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionInFlight) }, "running sets StatusInFlight")
+
+	// Stale task.updated (revision 4 < 5) claims needs_input: rejected by
+	// the revision guard before any reaction write.
+	if err := daemon.sendEvent("3", "task.updated", revTask(4, stateNeedsInput)); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "3")
+	time.Sleep(60 * time.Millisecond)
+	if !reaction(reactionInFlight) {
+		t.Fatalf("stale revision must not revert the desired reaction")
+	}
+	if got := countKeys(t, st, "notify:"+testIssue+":needs_input"); got != 0 {
+		t.Fatalf("stale revision must not notify (%v)", pendingKeys(t, st))
+	}
+
+	// Stale attention.changed: the live detail carries a *different* current
+	// attention, so the dispatch is skipped before the reaction seam.
+	daemon.setTask(revTask(6, stateNeedsInput), testAttention("needs_input", 30, 4))
+	if err := daemon.sendEvent("4", "attention.changed", testAttention("needs_input", 9, 2)); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "4")
+	time.Sleep(60 * time.Millisecond)
+	if !reaction(reactionInFlight) {
+		t.Fatalf("stale attention dispatch must not revert the desired reaction")
+	}
+
+	// The genuinely fresh needs_input observation does update to EYES.
+	if err := daemon.sendEvent("5", "task.updated", revTask(6, stateNeedsInput)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "fresh needs_input sets EYES")
+}
+
+// TestReactionStoreFailureContinuesNotificationFlow: a failing local
+// reaction write is logged as a bounded warning and never blocks the
+// notification flow — the same state observation still enqueues its
+// notification, and no claimable reaction garbage is left behind.
+func TestReactionStoreFailureContinuesNotificationFlow(t *testing.T) {
+	var logs bytes.Buffer
+	svc, st := newTestService(t, testRoute("compact"))
+	svc.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	daemon := newMockDaemon()
+	binding := seedBinding(t, st, testIssue, testRequester, "")
+	// Corrupt the stored binding so SetRootReactionDesired deterministically
+	// fails (confirmed root without a bot) — simulating a store-side error.
+	// The notification flow reads the binding only for delivery metadata, so
+	// it must continue unaffected.
+	if err := st.Change(context.Background(), func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE thread_bindings SET bot='' WHERE issue_key=?", testIssue)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := revTask(5, stateRunning)
+	nst := &nodeState{
+		client:    daemon.client(),
+		taskIndex: make(map[string]taskRef),
+		progress:  make(map[string]*progressWindow),
+		revs:      make(map[string]int64),
+	}
+	route, ok := svc.Config.Route(testBot, testChat)
+	if !ok {
+		t.Fatalf("route missing")
+	}
+	if err := svc.notifyIndexedTask(context.Background(), nst, route, binding, task); err != nil {
+		t.Fatalf("reaction failure must not fail the notification flow: %v", err)
+	}
+
+	if !strings.Contains(logs.String(), "root reaction desired update failed") {
+		t.Fatalf("bounded warning not logged: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "\n\n") {
+		t.Fatalf("warning must stay single-line bounded: %q", logs.String())
+	}
+	// The start notification of the same observation was still enqueued —
+	// OutboxItem reads the durable row regardless of delivery eligibility.
+	if _, err := st.OutboxItem(context.Background(), "notify:"+testIssue+":start"); err != nil {
+		t.Fatalf("start notification must still be enqueued after reaction failure: %v", err)
+	}
+	if n := rootReactionRecords(t, st, testIssue); n != 0 {
+		t.Fatalf("failed update must not create reaction records (%d)", n)
+	}
+	if _, err := st.ClaimRootReaction(context.Background()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed update must leave nothing claimable, got err=%v", err)
+	}
+}
+
+// TestDeferredRetryTracksReaction: a task parked behind a pending promotion
+// is reconciled by the deferred retry through the same bound path — the
+// reaction desired state is applied and the marker cleared.
+func TestDeferredRetryTracksReaction(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	// Placeholder binding (task link empty) with a confirmed root, plus a
+	// deferred marker: exactly what the promotion-pending path leaves behind.
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.MarkDeferredTask(context.Background(), testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(revTask(2, stateNeedsInput), testAttention("needs_input", 11, 2))
+	client := daemon.client()
+	svc.Owners[strings.ToLower(testRepo)] = client
+	nst := &nodeState{
+		client:    client,
+		taskIndex: make(map[string]taskRef),
+		progress:  make(map[string]*progressWindow),
+		revs:      make(map[string]int64),
+	}
+	if err := svc.retryDeferredTasks(context.Background(), nst); err != nil {
+		t.Fatalf("retryDeferredTasks: %v", err)
+	}
+	got, ok := desiredReaction(t, st, testBot, "omroot_7")
+	if !ok || got != reactionEyes {
+		t.Fatalf("deferred retry reaction = (%q,%t), want (%q,true)", got, ok, reactionEyes)
+	}
+	remaining, err := st.DeferredTasks(context.Background(), testNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("deferred marker not cleared: %v", remaining)
+	}
+	if _, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:11"); !ok {
+		t.Fatalf("deferred retry must notify through the normal path (%v)", pendingKeys(t, st))
+	}
+}
