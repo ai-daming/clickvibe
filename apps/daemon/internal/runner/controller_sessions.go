@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -38,6 +42,186 @@ type actorUpdate struct {
 	operation *actorOperation
 	event     *SessionEvent
 	err       error
+}
+
+// sessionConfig builds the driver start configuration shared by fresh
+// launches and adopted attach paths.
+func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
+	cfg := SessionConfig{
+		Role:    config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model},
+		WorkDir: rt.actor.WorktreePath, SessionID: rt.actor.SessionID, SessionDir: rt.actor.SessionDir,
+		Resume: rt.actor.SessionID != "",
+	}
+	if rt.actor.ID == c.leadID {
+		cfg.Env = c.config.LeadEnv
+	}
+	return cfg
+}
+
+// watch starts forwarding driver events into the controller loop.
+func (c *TaskController) watch(rt *controllerActor, driver SessionDriver) {
+	eventsCtx, stop := context.WithCancel(c.ctx)
+	rt.stopEvents = stop
+	go c.readSessionEvents(eventsCtx, rt.actor.ID, driver)
+}
+
+// turnAnchor renders the persisted turn ID used as the shim turn anchor.
+func turnAnchor(turn *store.ActorTurn) string {
+	if turn == nil {
+		return ""
+	}
+	return strconv.FormatInt(turn.ID, 10)
+}
+
+// newDriver creates the session driver for a fresh launch: a detached shim
+// session when configured, the injected constructor otherwise.
+func (c *TaskController) newDriver(rt *controllerActor) (SessionDriver, error) {
+	if c.config.Detached != nil {
+		if c.config.Detached.New == nil {
+			return nil, errors.New("runner: detached session support configured without a session constructor")
+		}
+		identity := ShimIdentity{TaskID: c.task.ID, ActorID: rt.actor.ID, Role: rt.actor.Role, RunID: turnAnchor(rt.turn)}
+		return c.config.Detached.New(identity), nil
+	}
+	if c.config.NewDriver != nil {
+		return c.config.NewDriver(config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model})
+	}
+	return NewSessionDriver(""), nil
+}
+
+// attachAdopted re-attaches the drivers of processes left running by a
+// previous daemon. Active turns get their existing raw log reopened
+// append-only; idle actors attach without starting a new turn. On any
+// partial failure every already attached driver is detached again without
+// killing the running processes, and the original error is returned.
+func (c *TaskController) attachAdopted() error {
+	if c.config.Detached == nil || len(c.config.Adopted) == 0 {
+		return nil
+	}
+	// Watch live actors once and in a deterministic order: shims that
+	// already completed are drained synchronously (terminal state applied
+	// before Ready), Workers before the Lead, then by actor ID.
+	type adoptedEntry struct {
+		id      string
+		meta    shim.Meta
+		offline bool
+	}
+	entries := make([]adoptedEntry, 0, len(c.config.Adopted))
+	for id, meta := range c.config.Adopted {
+		_, exitErr := shim.ReadExit(meta.Dir)
+		entries = append(entries, adoptedEntry{id: id, meta: meta, offline: exitErr == nil})
+	}
+	slices.SortFunc(entries, func(a, b adoptedEntry) int {
+		if a.offline != b.offline {
+			if a.offline {
+				return -1
+			}
+			return 1
+		}
+		rank := func(e adoptedEntry) int {
+			switch {
+			case e.offline && e.id != c.leadID:
+				return 0
+			case e.offline:
+				return 1
+			case e.id != c.leadID:
+				return 2
+			default:
+				return 3
+			}
+		}
+		if rank(a) != rank(b) {
+			return rank(a) - rank(b)
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	var attached []*controllerActor
+	var errs error
+	for _, entry := range entries {
+		id, meta := entry.id, entry.meta
+		rt := c.actors[id]
+		if rt == nil {
+			errs = errors.Join(errs, fmt.Errorf("adopted shim has no persisted actor %q", id))
+			continue
+		}
+		if meta.TaskID != c.task.ID || meta.ActorID != id || meta.Role != rt.actor.Role {
+			errs = errors.Join(errs, fmt.Errorf("adopted shim %q does not match persisted actor identity (task=%s actor=%s role=%s)", id, meta.TaskID, meta.ActorID, meta.Role))
+			continue
+		}
+		if rt.actor.State == store.ActorClosed {
+			errs = errors.Join(errs, fmt.Errorf("adopted shim %q targets a closed actor", id))
+			continue
+		}
+		driver, err := c.config.Detached.Attach(c.ctx, c.sessionConfig(rt), meta, turnAnchor(rt.turn))
+		if err != nil {
+			errs = errors.Join(errs, fmt.Errorf("adopt shim %q: %w", id, err))
+			continue
+		}
+		rt.driver = driver
+		// Idle adopted sessions must not be instantly reclaimed by the
+		// watchdog: anchor their activity clocks at the attach moment.
+		now := time.Now()
+		rt.lastActivity, rt.idleSince = now, now
+		attached = append(attached, rt)
+		if entry.offline {
+			// The attach was verified; read the exit record again so an exit
+			// that landed during the attach window is included, and a corrupt
+			// exit record is rejected with its cause instead of being ignored.
+			if _, err := shim.ReadExit(meta.Dir); err != nil {
+				errs = errors.Join(errs, fmt.Errorf("adopted shim %q exit after attach: %w", id, err))
+				continue
+			}
+			// The shim already exited: consume the already-buffered driver
+			// events through the existing state machine until SessionExited
+			// so the terminal state is applied before Ready. The driver is
+			// not watched: its whole buffered stream is drained here.
+			if err := c.drainExited(rt, driver); err != nil {
+				errs = errors.Join(errs, fmt.Errorf("drain exited shim %q: %w", id, err))
+			}
+		} else {
+			c.watch(rt, driver)
+		}
+	}
+	if errs != nil {
+		for _, rt := range attached {
+			if rt.stopEvents != nil {
+				rt.stopEvents()
+				rt.stopEvents = nil
+			}
+			if d, ok := rt.driver.(DetachableSession); ok {
+				errs = errors.Join(errs, d.Detach())
+			}
+			rt.driver = nil
+		}
+	}
+	return errs
+}
+
+// drainExited processes the buffered events of an already completed shim
+// through the normal controller state machine until SessionExited, bounded
+// by the controller context.
+func (c *TaskController) drainExited(rt *controllerActor, driver SessionDriver) error {
+	events := driver.Events()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		case event, ok := <-events:
+			if !ok {
+				// A missing terminal event must not silently pass (and let
+				// Ready report a healthy adopt): the persisted actor would
+				// stay running forever without anyone noticing.
+				return fmt.Errorf("adopted actor %s ended its buffered events without a terminal exit event", rt.actor.ID)
+			}
+			exited := event.Kind == SessionExited
+			if err := c.receive(actorUpdate{id: rt.actor.ID, driver: driver, event: &event}); err != nil {
+				return err
+			}
+			if exited {
+				return nil
+			}
+		}
+	}
 }
 
 func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMessage, initial bool, reply chan workerResponse) error {
@@ -81,28 +265,15 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 
 func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64) error {
 	var initialize bool
-	cfg := SessionConfig{
-		Role:    config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model},
-		WorkDir: rt.actor.WorktreePath, SessionID: rt.actor.SessionID, SessionDir: rt.actor.SessionDir,
-		Resume: rt.actor.SessionID != "",
-	}
-	if rt.actor.ID == c.leadID {
-		cfg.Env = c.config.LeadEnv
-	}
+	cfg := c.sessionConfig(rt)
 	if rt.driver == nil {
-		constructor := c.config.NewDriver
-		if constructor == nil {
-			constructor = func(config.Role) (SessionDriver, error) { return NewSessionDriver(""), nil }
-		}
-		driver, err := constructor(cfg.Role)
+		driver, err := c.newDriver(rt)
 		if err != nil {
 			rt.blocked = true
 			return c.finishFromEvent(rt, SessionEvent{Err: err})
 		}
 		rt.driver = driver
-		eventsCtx, stop := context.WithCancel(c.ctx)
-		rt.stopEvents = stop
-		go c.readSessionEvents(eventsCtx, rt.actor.ID, driver)
+		c.watch(rt, driver)
 		initialize = true
 	}
 	c.startOperation(rt, actorLaunch, ids, nil, func(ctx context.Context, driver SessionDriver) error {
@@ -110,6 +281,12 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 			if err := driver.Start(ctx, cfg); err != nil {
 				return err
 			}
+		}
+		// Anchor the shim journal at the persisted turn before the send that
+		// opens it, so a restarted daemon can attribute replayed frames to
+		// this exact turn.
+		if d, ok := driver.(DetachableSession); ok {
+			d.SetTurnAnchor(turnAnchor(rt.turn))
 		}
 		return driver.Send(ctx, prompt, SendSteer)
 	})
@@ -265,7 +442,9 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 		rt.turn.TokensOut = max(rt.turn.TokensOut, event.Usage.Out)
 	}
 	if event.Trace.Type != "" {
-		if err := rt.log.Trace(c.ctx, c.config.Store, event.Trace); err != nil {
+		entry := event.Trace
+		entry.SourceSeq, entry.SourceIndex = event.SourceSeq, event.SourceIndex
+		if err := rt.log.Trace(c.ctx, c.config.Store, entry); err != nil {
 			return err
 		}
 	}
@@ -415,7 +594,9 @@ func (c *TaskController) applyStop(rt *controllerActor, event SessionEvent) erro
 		rt.blocked = true
 		err = c.workerFinished(c.ctx, rt, event, stop.eventKind, store.ActorFailed, action)
 	}
-	if err == nil && stop.interrupted {
+	if err == nil && stop.interrupted && !c.handoffRequested() {
+		// During a hot hand-off quiesce no replacement turn may launch; the
+		// pending input is retained in the mailbox for the next daemon.
 		messages, readErr := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, rt.actor.ID)
 		switch {
 		case readErr != nil:
@@ -453,7 +634,10 @@ func (c *TaskController) releaseDriver(ctx context.Context, rt *controllerActor)
 		}
 		rt.operation = nil
 	}
-	rt.stopEvents()
+	if rt.stopEvents != nil {
+		rt.stopEvents()
+		rt.stopEvents = nil
+	}
 	driver := rt.driver
 	rt.driver, rt.stopEvents = nil, nil
 	closeErr := driver.Close()
@@ -525,6 +709,9 @@ func (rt *controllerActor) canReclaim() bool {
 }
 
 func (c *TaskController) nextDeadline() time.Time {
+	if c.quiescing {
+		return time.Time{}
+	}
 	var at time.Time
 	add := func(when time.Time) {
 		if at.IsZero() || when.Before(at) {
@@ -584,6 +771,109 @@ func (c *TaskController) workerTurnTimeout() time.Duration {
 }
 
 const defaultWorkerIdleTimeout = 10 * time.Minute
+
+// drainStage reports whether the node is currently draining in stage mode,
+// refreshing the cached mode from the optional callback.
+func (c *TaskController) drainStage(ctx context.Context) bool {
+	if c.drain == nil {
+		return false
+	}
+	mode, err := c.drain(ctx)
+	if err != nil || mode == "" {
+		return false
+	}
+	c.drainMode = mode
+	return mode == "stage"
+}
+
+// observeDrain runs on the drain ticker (only installed when a DrainMode
+// callback is configured) so idle controllers observe a drain without any
+// other traffic. Once everything is quiet (no running turns, no in-flight
+// operations), idle sessions are suspended. In either drain mode a task
+// waiting at NeedsInput parks: its sessions are closed and the controller
+// returns while the waiting state, pending mailboxes and Worker worktrees
+// stay intact, so the scheduler slot is released for the rest of the drain.
+// In task mode the controller otherwise stays alive until the task reaches
+// a terminal state; in stage mode a still-running task parks back to the
+// scheduler queue after its sessions were suspended.
+func (c *TaskController) observeDrain() error {
+	mode, err := c.drain(c.ctx)
+	if err != nil {
+		return fmt.Errorf("node drain mode: %w", err)
+	}
+	c.drainMode = mode
+	if mode == "" || !c.quiet() {
+		return nil
+	}
+	if c.task.State == store.NeedsInput {
+		// Either drain mode releases a waiting task: the controller closes
+		// its sessions and parks while the NeedsInput state, pending mail
+		// and worktrees are preserved for the next driver. Keeping the
+		// controller alive would hold a scheduler slot for a task only a
+		// human can advance.
+		if err := c.suspend(c.ctx, ""); err != nil {
+			return err
+		}
+		c.result = &ControllerResult{Parked: true}
+		return nil
+	}
+	if mode == "task" {
+		return nil
+	}
+	if err := c.reloadTask(); err != nil {
+		return err
+	}
+	if c.task.PendingEffect != "" {
+		return nil
+	}
+	if err := c.suspend(c.ctx, ""); err != nil {
+		return err
+	}
+	return c.parkQueued(c.ctx)
+}
+
+// quiet reports whether no actor currently has a running turn, an in-flight
+// operation or a pending stop; existing turns are always allowed to finish
+// naturally before a drain boundary is taken.
+func (c *TaskController) quiet() bool {
+	for _, rt := range c.actors {
+		if rt.turn != nil || rt.operation != nil || rt.stop != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// parkQueued persists the drained task back to the scheduler queue after
+// every session was closed, so no new claim can overlap the old driver. The
+// transactional re-read skips tasks that reached a waiting/terminal state or
+// still owe a remote write; the task's actual resume state is preserved.
+func (c *TaskController) parkQueued(ctx context.Context) error {
+	var parked bool
+	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		task, err := tx.Task(c.task.ID)
+		if err != nil {
+			return err
+		}
+		if !store.IsActive(task.State) || task.PendingEffect != "" {
+			return nil
+		}
+		if task.ResumeState == "" {
+			task.ResumeState = task.State
+		}
+		task.State = store.Queued
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		c.task = task
+		parked = true
+		return nil
+	})
+	if err == nil && parked {
+		c.result = &ControllerResult{Parked: true}
+	}
+	return err
+}
 
 func (c *TaskController) workerIdleTimeout() time.Duration {
 	if c.workerIdleLimit > 0 {

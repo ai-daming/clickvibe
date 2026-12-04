@@ -736,16 +736,19 @@ func TestLeadCancelClearsSeededReconcileBookkeeping(t *testing.T) {
 }
 
 // runMergingReviewFailure drives a seeded merging row through a merge-phase
-// review fallback under a full coding slot, asserting the shared contract:
-// the approval is cleared, the task parks as queued with
-// resume_state=reviewing, no agent or remote merge runs before capacity
-// readmission, no drift mailbox event is enqueued, the queued return cannot
-// be claimed while the slot is occupied, and the delivery completes through a
-// direct re-review after the slot is released. Returns the parked row.
+// review fallback while the single global slot is held by a second task.
+// M2 enforces the global capacity cap on claims, so the merge is admitted
+// first (slot free) and the holder is only then seeded, reproducing the
+// capacity loss when the parked review re-queues: the approval is cleared,
+// the task parks as queued with resume_state=reviewing, no agent or remote
+// merge runs before capacity readmission, no drift mailbox event is
+// enqueued, the queued return cannot be claimed while the slot is occupied,
+// and the delivery completes through a direct re-review after the slot is
+// released. Returns the parked row.
 func runMergingReviewFailure(t *testing.T, f *strictFixture) store.Task {
 	t.Helper()
-	f.occupySlot()
 	task := f.claimMerging()
+	f.occupySlot()
 	if err := f.engine.Run(f.ctx, task); err != nil {
 		t.Fatalf("engine run: %v", err)
 	}

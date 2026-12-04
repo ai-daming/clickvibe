@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -180,12 +181,12 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // The root reaction tables (root_reactions, root_reaction_staging) back the
 // durable desired/applied emoji state for issue topics. They are created
 // idempotently by baseSchema, so pre-#228 databases gain them during this
-// transaction without any change to existing rows; read-only opens never
-// run this migration at all. A root reaction left in the sending state by a
-// crashed process means the remote Feishu write may or may not have
-// happened, so writable startup converts residual sending states to
-// uncertain right here: the applied data is kept and the record is never
-// claimed again automatically.
+// transaction without any change to existing rows. Read-only opens skip
+// the migration.
+//
+// On success the authoritative schemaVersion is stamped; the surrounding
+// transaction rolls both the DDL and the stamp back on any failure, so a
+// failed migration never advances the version.
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		if _, err := tx.Exec(baseSchema); err != nil {
@@ -236,9 +237,7 @@ func (s *Store) migrate() error {
 		if _, err := tx.Exec("DROP INDEX IF EXISTS intake_dup_issue"); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(
-			"UPDATE root_reactions SET state=?, updated_at=? WHERE state=?",
-			RootReactionUncertain, ms(s.now()), RootReactionSending); err != nil {
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 			return err
 		}
 		return nil

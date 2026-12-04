@@ -109,12 +109,22 @@ func answerWorker(reply chan workerResponse, result workerResponse) {
 }
 
 func (c *TaskController) handleWorkerCall(call workerCall) {
+	if c.handoffRequested() && (call.action == "spawn" || call.action == "send" || call.action == "abort" || call.action == "close") {
+		// Hot hand-off: new writes are rejected with an actionable error so
+		// the caller is never left hung; the next daemon owns new turns.
+		answerWorker(call.reply, workerResponse{err: errors.New("task controller is handing off for a hot restart; retry this request against the next daemon")})
+		return
+	}
 	if err := c.reloadTask(); err != nil {
 		answerWorker(call.reply, workerResponse{err: err})
 		return
 	}
 	if c.task.State != store.Running && c.task.State != store.NeedsInput {
 		answerWorker(call.reply, workerResponse{err: errors.New("task is not accepting Worker requests")})
+		return
+	}
+	if (call.action == "spawn" || call.action == "send") && c.drainStage(c.ctx) {
+		answerWorker(call.reply, workerResponse{err: errors.New("task is draining; new Worker spawn and send requests are paused")})
 		return
 	}
 	switch call.action {
@@ -228,6 +238,9 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 			defer cancel()
 			err = errors.Join(err, c.config.RemoveWorker(cleanup, rt.actor))
 		}
+		if errors.Is(err, errStageDrain) {
+			return nil, errors.New("task is draining; new Worker spawn is paused")
+		}
 		return nil, err
 	}
 	c.actors[id] = rt
@@ -264,6 +277,13 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 	}
 	wasIdle := rt.turn == nil
 	if err := c.deliver(rt, pending, false, call.reply); err != nil {
+		if errors.Is(err, errStageDrain) {
+			// The steer message is already persisted; report it as queued and
+			// keep the mailbox dirty so dispatch retries after undrain.
+			rt.mailDirty = true
+			answerWorker(call.reply, workerResponse{status: rt.status("queued")})
+			return nil
+		}
 		return err
 	}
 	if wasIdle {

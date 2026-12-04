@@ -28,7 +28,7 @@
   2. **去重幂等**：同一 `owner/repo#number` 在重启、重扫、并发下绝不重复建单或重复领单。
   3. **进程身份核对**：记录子进程 `pid + start_time`（进程 marker），启动恢复时先校验真实存活。
   4. **外部副作用不明即进 `reconcile`**：推分支、提 PR、合并期间崩溃导致远端结果不明时，必须进 `reconcile` 等人工核对放行，绝不盲目重放。
-  5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile`、`merging` 和无运行中 Worker 的 `needs_input` 不占全局 `max_concurrent_tasks` 槽位；排队中的合并交割单（`resume_state='merging'`）在领单时优先于容量检查被直接恢复执行。
+  5. **等待态释放任务槽位**。`waiting_deps`、`ready_to_merge`、`reconcile` 和无运行中 Worker 的 `needs_input` 释放全局 `max_concurrent_tasks` 槽位。排队中的合并交割单（`resume_state='merging'`）在有空闲槽位时优先恢复执行。
   6. **按 Repo 串行合并守卫与严格基线一致**：合并前核对 PR HEAD SHA == `reviewed_sha`、远端 `origin/<base_branch>` HEAD == `reviewed_base_sha`、所需 CI 全绿且无冲突，并持有 `(repo, base_branch)` 合并锁。
 
 ---
@@ -130,7 +130,7 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
 - **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。`max_concurrent_tasks` 统一限制全局任务并发，仅 `running`、`reviewing` 和带运行中 Worker 的 `needs_input` 占槽位（`merging` 不占）。空闲槽位优先分配给**活跃槽位最少、其次上次领单最早**的 Repo，Repo 内按 `created_at ASC` 领单。排队中的合并交割单（`resume_state='merging'`）不受容量限制，在普通领单前按相同的 Repo 公平规则和 FIFO 顺序被恢复为 `merging`，且不推进 `last_dispatched_at`——该游标仅跟踪编码派单，等载 Repo 间的编码公平不受合并恢复影响。
+- **公平调度**。`max_concurrent_tasks` 限制全局执行并发。`running`、`reviewing`、`merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。Drain 暂停全部领单。
 
 ### 3.3 分支策略与 `main / dev` 最佳实践
 
@@ -162,7 +162,7 @@ stateDiagram-v2
   waiting_deps --> queued: 前置依赖全部关闭
 
   queued --> running: 领单 (占 1 槽位 · Lead Agent 接管)
-  queued --> merging: 领单恢复合并交割 (优先于容量 · 不占槽位)
+  queued --> merging: 有空闲槽位时优先恢复合并交割
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
   needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
@@ -282,7 +282,10 @@ stateDiagram-v2
 
 | 分组 | 端点 | 说明 |
 |---|---|---|
-| **节点与配置** | `GET /api/v1/node/info` | 节点 ID、版本、健康度、槽位 `used/capacity`、托管 Repo、可用后端探测 |
+| **节点状态** | `GET /api/v1/node/info` | 节点 ID、版本、健康度、槽位 `used/capacity`、Drain 状态、活跃执行数、托管 Repo、可用后端探测 |
+| **节点容量** | `PUT /api/v1/node/config` | 设置运行中的 `max_concurrent_tasks` 并持久化。调低容量后，已开始的任务继续执行 |
+| **节点排空** | `POST /api/v1/node/drain`、`POST /api/v1/node/undrain` | 开始或结束排空。默认 `stage`，也可用 `{"mode":"task"}` |
+| **彻底停机** | `POST /api/v1/node/shutdown?kill_runners=true` | 等待正在进行的远端写入收尾，关闭执行进程和 Daemon |
 | | `GET / PUT /api/v1/repos/{owner}/{repo}/config` | Repo 级配置热读写（ETag 乐观锁） |
 | **发现** | `POST /api/v1/discovery/scan` | 立即触发一轮发现扫描（仍走正常 FIFO） |
 | **任务与可观测性** | `GET /api/v1/tasks` | 任务列表（支持 `repo`、`state`、`needs_attention` 过滤） |
@@ -299,10 +302,30 @@ stateDiagram-v2
 ## 9. 构建、部署与运维（`daming-ubuntu`）
 
 - **交叉编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon`
-- **部署清单**：含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`（同时建软链 `/opt/clickvibe/bin/cv-worker`）、配置 `/etc/clickvibe/config.json`（`0600`）、密钥 `EnvironmentFile=/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。
+- **部署清单**。含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`、配置 `/etc/clickvibe/config.json`（`0600`）、凭据文件 `/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。Daemon 在 `state_dir/runtime/bin/` 维护 Lead 使用的 `cv-worker` 入口。
 - **维护协议**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
 - **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
-- **离线运维**：`--status` 只读查看全局状态与 Run Tree 摘要；`--resume <task-id>`、`--resolve-unmerged <task-id>` 离线恢复；`SIGTERM` 优雅停机（停领新单、关 SSE、终止子进程组、`TimeoutStopSec=60`）。
+- **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。
+
+### 9.1 热升级与排空
+
+`SIGTERM` 停止领单和轮询。Daemon 等当前远端写入及其确认落库后解除执行进程连接，随后释放 SQLite 实例锁。新进程先接管仍在运行的 Shim、处理已有退出记录和恢复槽位，再启动调度。首次从旧版启用 Shim 时，先等已有执行结束，再切换二进制和服务模板。
+
+启动日志出现 `scheduler claims paused` 时，仍有未接管的旧执行，节点保留控制 API 并暂停领单。旧执行确认退出后自动恢复领单。运维需要结束残留执行时可使用下文的彻底停机接口。
+
+Linux 使用 [systemd 单元模板](../../apps/daemon/deploy/clickvibe-daemon.service)。更新单元后运行 `systemctl daemon-reload`。使用同目录的临时文件原子替换二进制，再重启服务。
+
+```sh
+install -m 0755 apps/daemon/dist/clickvibe-daemon-linux-amd64 /opt/clickvibe/bin/clickvibe-daemon.new
+mv -f /opt/clickvibe/bin/clickvibe-daemon.new /opt/clickvibe/bin/clickvibe-daemon
+systemctl restart clickvibe-daemon
+```
+
+`systemctl reload clickvibe-daemon` 应用配置文件中的节点并发值。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
+
+macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
+
+宿主机维护前用 `POST /api/v1/node/drain` 排空，轮询 `GET /api/v1/node/info` 直到 `active_runners=0`。排空跨重启保留，恢复服务后调用 `POST /api/v1/node/undrain`。需要终止执行进程时，使用经过 Bearer 鉴权的 `POST /api/v1/node/shutdown?kill_runners=true`。
 
 使用用户级 systemd 的节点可以把本机代理变量放在 `~/.config/clickvibe/proxy.env`，通过服务 drop-in 加载。文件中的变量用 `KEY=value` 格式。
 

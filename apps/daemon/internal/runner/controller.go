@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -21,6 +22,12 @@ const (
 	leadDone            = "lead_done"
 	leadWaiting         = "lead_waiting"
 )
+
+// errStageDrain is the private sentinel returned by beginTurn when the
+// persisted node override demands a stage drain. It is raised inside the
+// Store.Change transaction before any actor, turn or log write so no partial
+// execution evidence is committed.
+var errStageDrain = errors.New("node is draining; new turns are paused")
 
 type ControllerConfig struct {
 	Store          *store.Store
@@ -36,12 +43,33 @@ type ControllerConfig struct {
 	RemoveWorker   func(context.Context, store.Actor) error
 	WorkerChanges  func(context.Context, store.Actor, bool) ([]string, error)
 	NeedsInput     func(*store.Tx, leadResult) error
+	// DrainMode optionally reports the node drain mode: "" when not
+	// draining, otherwise "stage" or "task".
+	DrainMode func(context.Context) (string, error)
+	// Detached, when configured, routes fresh Lead/Worker sessions through
+	// detached shim processes so a daemon restart can re-attach to them.
+	Detached *DetachedSessions
+	// Adopted holds the shim meta of processes left running by a previous
+	// daemon, keyed by persisted actor ID.
+	Adopted map[string]shim.Meta
+	// CheckPendingDelivery marks an unclean replay resume: the previous
+	// daemon crashed without settling mailbox delivery. Initialization then
+	// refuses adopted active actors that still hold pending messages, so no
+	// message is silently redelivered into a live turn.
+	CheckPendingDelivery bool
+	// Ready is fired exactly once after controller initialization and
+	// adoption attach completed (or failed with the original error).
+	Ready func(error)
 }
 
 type ControllerResult struct {
 	Verdict    leadResult
 	LeadTurnID int64
 	Cancelled  bool
+	// Parked reports a drain park: every session was closed and the task
+	// was left in a safe persisted state (queued with its resume state, or
+	// still waiting at NeedsInput) with mailboxes and worktrees retained.
+	Parked bool
 }
 
 // TaskController serializes state transitions and mailbox delivery for a task.
@@ -61,6 +89,15 @@ type TaskController struct {
 	noProgress       int
 	workerIdleLimit  time.Duration
 	idleReclaimLimit time.Duration
+	drain            func(context.Context) (string, error)
+	drainMode        string
+	readyDone        bool
+	adoptionFailed   bool
+	initFailed       bool
+	handoffSignal    <-chan struct{}
+	handoffAck       chan struct{}
+	handoffAckClosed bool
+	quiescing        bool
 }
 
 type controllerActor struct {
@@ -93,15 +130,77 @@ func (c *TaskController) SetLeadEnv(env map[string]string) {
 	c.config.LeadEnv = env
 }
 
+// notifyReady fires the optional Ready callback exactly once.
+func (c *TaskController) notifyReady(err error) {
+	if c.config.Ready == nil || c.readyDone {
+		return
+	}
+	c.readyDone = true
+	c.config.Ready(err)
+}
+
+// hotDetach releases this daemon's ownership of every session without
+// killing the underlying processes: subscriptions are cancelled, drivers
+// are detached (not closed), and only log handles are closed. Persisted
+// actor PIDs, active turns, worktrees and mailboxes stay untouched so the
+// next daemon can adopt the live processes again.
+func (c *TaskController) hotDetach(ctx context.Context) error {
+	var errs error
+	for _, rt := range c.actors {
+		if rt.stopEvents != nil {
+			rt.stopEvents()
+			rt.stopEvents = nil
+		}
+		if rt.operation != nil {
+			rt.operation.cancel()
+			select {
+			case <-rt.operation.done:
+			case <-ctx.Done():
+			}
+			rt.operation = nil
+		}
+		if d, ok := rt.driver.(DetachableSession); ok && rt.driver != nil {
+			errs = errors.Join(errs, d.Detach())
+		}
+		rt.driver = nil
+		// Only the log handle is closed; the active turn and actor PID stay
+		// persisted for re-attach.
+		errs = errors.Join(errs, rt.log.Close())
+		rt.log = nil
+	}
+	return errs
+}
+
 func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr error) {
 	c.ctx = ctx
+	c.drain = c.config.DrainMode
+	// Direct Run joins the hand-off registry idempotently; a Lead engine
+	// that already called joinHandoff keeps its registration. A controller
+	// rejected by a closed registry never reconciles state on its own: it
+	// waits for the (hot-detach) cancellation, reports it through Ready and
+	// returns it so no known clean restart produces a false reconcile.
+	if !c.joinHandoff(ctx) {
+		<-ctx.Done()
+		err := ctx.Err()
+		c.notifyReady(err)
+		return ControllerResult{}, err
+	}
+	defer c.leaveHandoff()
 	defer close(c.done)
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), actorCommandTimeout)
 		defer cancel()
 		switch {
+		case c.adoptionFailed || c.initFailed:
+			// Attached drivers were already detached without killing the
+			// running processes; the persisted state stays untouched.
+		case ctx.Err() != nil && errors.Is(context.Cause(ctx), ErrHotDetach):
+			runErr = errors.Join(runErr, c.hotDetach(cleanupCtx))
 		case ctx.Err() != nil:
 			runErr = errors.Join(runErr, c.suspend(cleanupCtx, ""))
+		case c.result != nil && c.result.Parked:
+			// Sessions were already closed by the drain path; pending mailboxes
+			// and Worker worktrees stay intact for the next driver.
 		case c.result != nil:
 			runErr = errors.Join(runErr, c.finishResources(cleanupCtx, c.result.Cancelled))
 		default:
@@ -111,15 +210,33 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 	watch, unsubscribe := c.config.Store.WatchTask(c.task.ID)
 	defer unsubscribe()
 	if err := c.reloadTask(); err != nil {
+		c.notifyReady(err)
 		return ControllerResult{}, err
 	}
 	if err := c.initialize(); err != nil {
+		c.notifyReady(err)
 		return ControllerResult{}, err
 	}
+	c.notifyReady(nil)
 
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
+	var drainTick <-chan time.Time
+	if c.drain != nil {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		drainTick = ticker.C
+	}
 	for {
+		select {
+		case <-c.handoffSignal:
+			c.startHandoff()
+			drainTick = nil // hot quiesce: no further drain observation
+		default:
+		}
+		if c.quiescing {
+			c.ackHandoffIfSettled()
+		}
 		if c.task.State == store.Cancelled {
 			c.result = &ControllerResult{Cancelled: true}
 		}
@@ -167,8 +284,30 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 			if err := c.onDeadline(now); err != nil {
 				return ControllerResult{}, err
 			}
+		case <-c.handoffSignal:
+			// An otherwise idle controller must still observe a quiesce
+			// requested while it was parked here.
+			c.startHandoff()
+			drainTick = nil
+		case <-drainTick:
+			if err := c.observeDrain(); err != nil {
+				return ControllerResult{}, err
+			}
+		}
+		if c.quiescing {
+			c.ackHandoffIfSettled()
 		}
 	}
+}
+
+// initFailure marks an initialization failure and detaches every already
+// opened log or driver handle without writing any actor state, so a failed
+// resume never disturbs the adopted processes for the next attempt.
+func (c *TaskController) initFailure(err error) error {
+	c.initFailed = true
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), actorCommandTimeout)
+	defer cancel()
+	return errors.Join(err, c.hotDetach(cleanupCtx))
 }
 
 func (c *TaskController) reloadTask() error {
@@ -195,12 +334,12 @@ func newLeadActor(taskID string, repo config.Repo, sessionDir string, ws Workspa
 func (c *TaskController) initialize() error {
 	actors, err := c.config.Store.Actors(c.ctx, c.task.ID)
 	if err != nil {
-		return err
+		return c.initFailure(err)
 	}
 	for _, actor := range actors {
 		turns, err := c.config.Store.ActorTurns(c.ctx, c.task.ID, actor.ID)
 		if err != nil {
-			return err
+			return c.initFailure(err)
 		}
 		rt := &controllerActor{actor: actor, mailDirty: true}
 		rt.blocked = actor.State == store.ActorFailed && (actor.LastAction == "worker_aborted" || actor.LastAction == "worker_stalled")
@@ -208,10 +347,34 @@ func (c *TaskController) initialize() error {
 			rt.latest = &turns[len(turns)-1]
 		}
 		if actor.State == store.ActorRunning {
-			if c.task.State != store.Cancelled {
-				return fmt.Errorf("actor %s still has a running turn after recovery", actor.ID)
+			if _, adopted := c.config.Adopted[actor.ID]; adopted && c.config.Detached != nil && c.task.State != store.Cancelled {
+				// A live adopted actor keeps its running turn; its raw log is
+				// reopened append-only during the attach below.
+				if rt.latest == nil || rt.latest.Status != store.TurnRunning {
+					return c.initFailure(fmt.Errorf("adopted actor %s is running without an active persisted turn", actor.ID))
+				}
+				if c.config.CheckPendingDelivery {
+					// Unclean replay: an active actor with undelivered mailbox
+					// input means the previous daemon crashed before settling
+					// delivery; refuse before adopting or redelivering anything.
+					messages, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, actor.ID)
+					if err != nil {
+						return c.initFailure(err)
+					}
+					if len(messages) > 0 {
+						return c.initFailure(fmt.Errorf("task %s actor %s has %d undelivered mailbox messages from an unclean hand-off; delivery cannot be replayed safely, inspect the actor and retry the resume", c.task.ID, actor.ID, len(messages)))
+					}
+				}
+				log, err := runlog.ResumeActorLog(c.config.LogRoot, c.task, actor, rt.latest)
+				if err != nil {
+					return c.initFailure(err)
+				}
+				rt.turn, rt.log = rt.latest, log
+			} else if c.task.State != store.Cancelled {
+				return c.initFailure(fmt.Errorf("actor %s still has a running turn after recovery", actor.ID))
+			} else {
+				rt.turn = rt.latest
 			}
-			rt.turn = rt.latest
 		}
 		c.actors[actor.ID] = rt
 	}
@@ -224,27 +387,43 @@ func (c *TaskController) initialize() error {
 		if err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
 			return tx.CreateActor(&actor)
 		}); err != nil {
-			return err
+			return c.initFailure(err)
 		}
 		lead = &controllerActor{actor: actor, mailDirty: true}
 		c.actors[actor.ID] = lead
 	}
 	c.seedLead = lead.latest == nil || lead.actor.LastAction == leadDone || lead.actor.LastAction == "lead_failed"
-	if c.task.State == store.Running && !c.seedLead {
+	if err := c.attachAdopted(); err != nil {
+		c.adoptionFailed = true
+		return c.initFailure(err)
+	}
+	if c.task.State == store.Running && !c.seedLead && lead.driver == nil {
 		messages, err := c.config.Store.PendingActorMessages(c.ctx, c.task.ID, c.leadID)
 		if err != nil {
 			return err
 		}
 		if len(messages) == 0 {
-			return c.enqueue(c.ctx, c.leadID, "", "system_nudge", false, map[string]string{
+			if err := c.enqueue(c.ctx, c.leadID, "", "system_nudge", false, map[string]string{
 				"message": "The daemon resumed orchestration. Inspect the retained worktree and workers, then continue from their recorded state.",
-			})
+			}); err != nil {
+				return c.initFailure(err)
+			}
 		}
 	}
 	return nil
 }
 
 func (c *TaskController) dispatch() error {
+	if c.handoffRequested() {
+		// Hot hand-off: no new turns or steering; pending mailbox input is
+		// retained for the next daemon.
+		return nil
+	}
+	if c.drainStage(c.ctx) {
+		// Stage drain: stop sending any new turns or steering; pending
+		// mailbox input is preserved for the next driver.
+		return nil
+	}
 	ids := make([]string, 0, len(c.actors))
 	for id := range c.actors {
 		ids = append(ids, id)
@@ -273,6 +452,12 @@ func (c *TaskController) dispatch() error {
 			}
 		}
 		if err := c.deliver(rt, pending, initial, nil); err != nil {
+			if errors.Is(err, errStageDrain) {
+				// A committed stage drain is a safe paused condition: restore
+				// the mailbox flag so the input is retried after undrain.
+				rt.mailDirty = true
+				return nil
+			}
 			return err
 		}
 	}
@@ -286,6 +471,11 @@ func (c *TaskController) markMailDirty() {
 }
 
 func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, create bool) error {
+	if err := c.ctx.Err(); err != nil {
+		// No new turn is accepted once the controller context is cancelled;
+		// during a hot detach the running processes stay owned by the shim.
+		return fmt.Errorf("task controller is stopping: %w", err)
+	}
 	turn := store.ActorTurn{TaskID: c.task.ID, ActorID: rt.actor.ID, TriggerKind: trigger}
 	if rt.actor.Role == "worker" {
 		if lead := c.actors[c.leadID]; lead != nil && lead.latest != nil {
@@ -305,6 +495,15 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 		}
 		if rt.actor.Role == roleLead && task.State != store.Running {
 			return store.ErrConflict
+		}
+		// The persisted stage-drain check shares this transaction so no
+		// actor, turn or log row is written once the drain is committed.
+		settings, err := tx.NodeOverride()
+		if err != nil {
+			return err
+		}
+		if settings.Draining && settings.DrainMode == store.DrainStage {
+			return errStageDrain
 		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {

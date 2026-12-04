@@ -13,6 +13,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// errDrainYield marks a stage-drain yield taken at a safe CI polling
+// iteration boundary: no durable state was written, so the caller parks the
+// task with its review state preserved.
+var errDrainYield = errors.New("stage drain: yielding at CI iteration boundary")
+
 func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo) error {
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -48,10 +53,14 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	// The reviewer protocol requires live green gates at the frozen baseline.
 	// Wait for CI here so its pending status does not trigger Lead rework.
-	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen)
+	// Stage drain may yield only here: the verdict is not yet recorded.
+	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
 	if err != nil {
-		if errors.Is(err, baseDriftHandled) {
+		switch {
+		case errors.Is(err, baseDriftHandled):
 			return nil
+		case errors.Is(err, errDrainYield):
+			return e.parkAndStop(ctx, task)
 		}
 		return err
 	}
@@ -84,21 +93,41 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 			Role: run.Role, Model: run.Model, Status: run.Status,
 		})
 	}
+	if e.Detached != nil {
+		// The detached path owns the scratch checkout until the post-review
+		// gates completed and the outcome is durable.
+		return e.reviewDetached(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
+			record, reviewerPrompt(skill, issue, pr, execution, *task, diff))
+	}
 	verdict, reviewText, err := e.runReviewer(ctx, task, repo, ws, head, record,
 		reviewerPrompt(skill, issue, pr, execution, *task, diff))
 	if err != nil || task.State != store.Reviewing {
+		return err
+	}
+	// The PR title/body digest binds the verdict to the exact snapshot the
+	// reviewer saw, so a resume validates against the same frozen text.
+	return e.completeReview(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body), verdict, reviewText)
+}
+
+// completeReview is the shared post-review path for fresh direct turns and
+// resumed detached turns. It restores the original gate ordering: the
+// candidate is revalidated against the exact frozen digest, the true latest
+// Git base is confirmed for every approval, and green CI is awaited BEFORE
+// any verdict or ReadyToMerge state is written, so a detached resume applies
+// the same gates as a fresh direct turn.
+func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
+	head, frozen, digest string, verdict *review.Verdict, reviewText string,
+) error {
+	latest, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+	if err != nil {
 		return err
 	}
 	local, err := e.Worktrees.Head(ctx, ws)
 	if err != nil {
 		return err
 	}
-	latest, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
-	if err != nil {
-		return err
-	}
 	if local != head || !matchesTaskPR(task, repo, latest, head) || latest.State != "open" ||
-		latest.Title != pr.Title || latest.Body != pr.Body {
+		prDigest(latest.Title, latest.Body) != digest {
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
 	if verdict.Decision == review.Approve || latest.BaseSHA != frozen {
@@ -118,14 +147,16 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if verdict.Decision == review.Approve {
 		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
 		// so CI pending/failure observed after the reviewer turn is honored.
-		checked, err := e.waitForChecks(ctx, task, repo, ws, latest, head, frozen)
+		// The verdict is not durable yet, so this wait never yields to a
+		// stage drain; finishing it records the verdict or fails loudly.
+		checked, err := e.waitForChecks(ctx, task, repo, ws, latest, head, frozen, false)
 		if err != nil {
 			if errors.Is(err, baseDriftHandled) {
 				return nil
 			}
 			return err
 		}
-		if checked.Title != pr.Title || checked.Body != pr.Body {
+		if prDigest(checked.Title, checked.Body) != digest {
 			return fmt.Errorf("PR title or body changed while verifying required checks")
 		}
 	}
@@ -296,9 +327,21 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return err
 	}
-	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA); err != nil {
-		if errors.Is(err, baseDriftHandled) {
+	return e.finishApprovedReview(ctx, task, repo, ws, pr)
+}
+
+// finishApprovedReview runs the remaining approval gates after the verdict
+// is durable. The approved verdict (ReviewedSHA/ReviewReport) allows a stage
+// drain to yield here without re-running the reviewer.
+func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, repo config.Repo,
+	ws Workspace, pr merge.PullRequest,
+) error {
+	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
+		switch {
+		case errors.Is(err, baseDriftHandled):
 			return nil
+		case errors.Is(err, errDrainYield):
+			return e.parkAndStop(ctx, task)
 		}
 		return err
 	}
@@ -306,7 +349,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 }
 
 func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
-	pr merge.PullRequest, head, base string) (merge.PullRequest, error) {
+	pr merge.PullRequest, head, base string, yieldOnDrain bool) (merge.PullRequest, error) {
 	interval, limit := e.CIPollInterval, e.CIWaitLimit
 	if interval <= 0 {
 		interval = 15 * time.Second
@@ -348,6 +391,12 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 		}
 		if !pr.ChecksPending {
 			return merge.PullRequest{}, merge.ErrChecksFailed
+		}
+		// Only an opt-in boundary may yield to a stage drain; the caller
+		// enables it where the review state is durable, preserving it so the
+		// next dispatch continues from the same frozen baseline.
+		if yieldOnDrain && e.drainStage(ctx) {
+			return merge.PullRequest{}, errDrainYield
 		}
 		timer := time.NewTimer(interval)
 		select {

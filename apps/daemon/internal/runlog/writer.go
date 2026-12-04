@@ -25,6 +25,12 @@ type Entry struct {
 	Action    string    `json:"-"`
 	// AnalysisSummary is explicitly public model commentary or a provider summary.
 	AnalysisSummary string `json:"-"`
+	// SourceSeq/SourceIndex carry the shim journal sequence of the frame that
+	// produced the entry. A non-zero SourceSeq routes the store progress
+	// record through the deduplicated sequenced path; the raw file always
+	// keeps every entry.
+	SourceSeq   uint64 `json:"source_seq,omitempty"`
+	SourceIndex uint32 `json:"source_index,omitempty"`
 }
 
 type Writer struct {
@@ -125,6 +131,11 @@ func rawLogName(run store.Run) string {
 }
 
 func (w *Writer) Trace(ctx context.Context, entry Entry) error {
+	if entry.SourceSeq != 0 {
+		return w.trace(ctx, entry, func(action string, in, out int, payload any) error {
+			return w.db.RecordRunProgressAt(ctx, w.Run, action, in, out, payload, entry.SourceSeq, entry.SourceIndex)
+		})
+	}
 	return w.trace(ctx, entry, func(action string, in, out int, payload any) error {
 		return w.db.RecordRunProgress(ctx, w.Run, action, in, out, payload)
 	})
@@ -193,6 +204,74 @@ func (w *Writer) Finish(ctx context.Context, updated store.Run) error {
 		return logErr
 	}
 	return errors.Join(logErr, w.db.FinishRun(ctx, updated))
+}
+
+// Reopen reattaches to an already-started run: the same NDJSON file is
+// reopened in append mode, no new run row or prompt file is created, and no
+// file is created or truncated. It fails closed unless the run exists in the
+// store under the same task (indexed scope) and its recorded log path is the
+// expected regular file at absRoot/issueLogDir(task)/rawLogName(run) — the
+// same path Open computes — opened through os.OpenRoot so symlinks and
+// escaped paths are rejected.
+func Reopen(ctx context.Context, db *store.Store, root string, run store.Run) (*Writer, error) {
+	if root == "" || run.ID <= 0 || run.TaskID == "" {
+		return nil, errors.New("runlog: reopen requires a run identity")
+	}
+	stored, err := db.Run(ctx, run.TaskID, run.ID)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: reopen run %d: %w", run.ID, err)
+	}
+	if stored.Role != run.Role || stored.Status != run.Status {
+		return nil, fmt.Errorf("runlog: run %d changed identity since reopen request", run.ID)
+	}
+	// Only an unfinished run may be reopened for appending.
+	if stored.Status != "starting" && stored.Status != "running" {
+		return nil, fmt.Errorf("runlog: run %d is already %s", run.ID, stored.Status)
+	}
+	task, err := db.Task(ctx, run.TaskID)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: reopen run %d task: %w", run.ID, err)
+	}
+	dir, err := issueLogDir(task)
+	if err != nil {
+		return nil, fmt.Errorf("runlog: reopen run %d: %w", run.ID, err)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	rel := filepath.Join(dir, rawLogName(stored))
+	expected := filepath.Join(absRoot, rel)
+	if stored.LogPath == "" || filepath.Clean(stored.LogPath) != filepath.Clean(expected) {
+		return nil, fmt.Errorf("runlog: run %d log path %q escapes the log root or was renamed", run.ID, stored.LogPath)
+	}
+	scope, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer scope.Close()
+	// OpenRoot rejects symlink traversal; an explicit Lstat additionally
+	// rejects any non-regular file, and O_APPEND never truncates or creates.
+	if info, lstatErr := os.Lstat(expected); lstatErr != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("runlog: run %d log %s is missing or not a regular file", run.ID, rel)
+	}
+	file, err := scope.OpenFile(rel, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	return &Writer{db: db, Run: stored, file: file}, nil
+}
+
+// Close syncs and closes the log file without finishing the run in the
+// store; a resumed owner keeps appending through Reopen.
+func (w *Writer) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return errClosed
+	}
+	w.closed = true
+	return errors.Join(w.file.Sync(), w.file.Close())
 }
 
 var errClosed = errors.New("runlog: writer closed")

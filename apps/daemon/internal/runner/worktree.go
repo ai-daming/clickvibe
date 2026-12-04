@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 // ErrNoChanges is returned by Commit when the workspace has no changes
@@ -181,11 +181,11 @@ func lockRepo(ctx context.Context, lockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("runner: open repo lock: %w", err)
 	}
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := sysproc.TryLock(f)
 		if err == nil {
 			return f, nil
 		}
-		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN {
+		if !errors.Is(err, sysproc.ErrLockBusy) {
 			_ = f.Close()
 			return nil, fmt.Errorf("runner: flock repo lock: %w", err)
 		}

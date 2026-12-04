@@ -196,7 +196,7 @@ func parkResume(t *testing.T, db *Store, issueKey, resume string) {
 	t.Fatalf("task %s not found", issueKey)
 }
 
-func TestClaimMergeHandoffBypassesFullSlots(t *testing.T) {
+func TestClaimMergeHandoffObeysCapacityKeepsPriority(t *testing.T) {
 	db := openTestStore(t, 25)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -219,17 +219,23 @@ func TestClaimMergeHandoffBypassesFullSlots(t *testing.T) {
 	if err != nil || !ok || task.IssueKey != repo+"#1" || task.State != Running {
 		t.Fatalf("coding claim: %+v claimed=%t err=%v", task, ok, err)
 	}
-	// approve_merge parks the second task while the slot stays held.
+	// approve_merge parks the second task; the executing merge now counts
+	// against the effective limit, so nothing is admitted while slots are full.
 	parkResume(t, db, repo+"#2", Merging)
+	if _, ok, err := db.Claim(ctx, 1, limits); err != nil || ok {
+		t.Fatalf("merge hand-off must obey full capacity: claimed=%t err=%v", ok, err)
+	}
+	// Free the slot; the queued merge hand-off still beats the coding candidate.
+	running, _, err := db.Tasks(ctx, Filter{Repo: repo, State: Running})
+	if err != nil || len(running) != 1 {
+		t.Fatalf("find running task: %v, %v", running, err)
+	}
+	if err := db.SetAttention(ctx, running[0].ID, Running, NeedsInput, NeedsInput, "Which option?"); err != nil {
+		t.Fatal(err)
+	}
 	task, ok, err = db.Claim(ctx, 1, limits)
 	if err != nil || !ok || task.IssueKey != repo+"#2" || task.State != Merging || task.ResumeState != "" {
-		t.Fatalf("merge hand-off did not bypass the full slot: %+v claimed=%t err=%v", task, ok, err)
-	}
-	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
-		t.Fatalf("executing merge must hold no slot: count=%d err=%v", active, err)
-	}
-	if _, ok, err := db.Claim(ctx, 1, limits); err != nil || ok {
-		t.Fatalf("ordinary queued work must obey capacity: claimed=%t err=%v", ok, err)
+		t.Fatalf("merge hand-off lost the priority race: %+v claimed=%t err=%v", task, ok, err)
 	}
 }
 
@@ -257,7 +263,7 @@ func TestClaimMergeHandoffPriorityAcrossRepos(t *testing.T) {
 	}
 }
 
-func TestClaimCodingCapacityStaysFreeWhileMerging(t *testing.T) {
+func TestClaimMergingConsumesCapacity(t *testing.T) {
 	db := openTestStore(t, 25)
 	ctx := context.Background()
 	seedTasks(t, db, "test/merge", Queued)
@@ -268,15 +274,13 @@ func TestClaimCodingCapacityStaysFreeWhileMerging(t *testing.T) {
 	if err != nil || !ok || task.IssueKey != "test/merge#1" || task.State != Merging {
 		t.Fatalf("merge hand-off claim: %+v claimed=%t err=%v", task, ok, err)
 	}
-	if active, err := db.ActiveCount(ctx); err != nil || active != 0 {
-		t.Fatalf("merging task must release the coding slot: count=%d err=%v", active, err)
+	// The executing merge now holds one slot of the effective limit.
+	if _, ok, err := db.Claim(ctx, 1, limits); err != nil || ok {
+		t.Fatalf("merging task must hold a slot: claimed=%t err=%v", ok, err)
 	}
-	task, ok, err = db.Claim(ctx, 1, limits)
+	task, ok, err = db.Claim(ctx, 2, limits)
 	if err != nil || !ok || task.IssueKey != "test/merge#2" || task.State != Running {
-		t.Fatalf("coding task could not use the slot freed by merging: %+v claimed=%t err=%v", task, ok, err)
-	}
-	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
-		t.Fatalf("running task must hold exactly one slot: count=%d err=%v", active, err)
+		t.Fatalf("coding claim under raised limit: %+v claimed=%t err=%v", task, ok, err)
 	}
 }
 

@@ -354,17 +354,20 @@ exit 0
 func TestGHIssueOpCanceledContextKeepsDiagnostic(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 echo 'gh: interrupted while listing secret=TOPSECRET' >&2
-sleep 5
-exit 0
+: > "${0%/*}/stderr-written"
+exec sleep 30
 `)
-	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 2 * time.Second}
+	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 10 * time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
 	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cancel()
+		_, err := g.GetIssue(ctx, dir, "o/r", 7)
+		result <- err
 	}()
-	_, err := g.GetIssue(ctx, dir, "o/r", 7)
+	awaitFakeGHStderr(t, dir)
 	cancel()
+	err := <-result
 	if err == nil {
 		t.Fatal("want error")
 	}
@@ -377,6 +380,21 @@ exit 0
 	}
 	if strings.Contains(msg, "TOPSECRET") || strings.Contains(msg, "\n") {
 		t.Fatalf("diagnostic leaked or multi-line: %s", msg)
+	}
+}
+
+func awaitFakeGHStderr(t *testing.T, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := os.Stat(filepath.Join(dir, "stderr-written"))
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("fake gh did not write its diagnostic: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

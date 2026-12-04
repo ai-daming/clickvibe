@@ -12,27 +12,35 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-// runInbox drains durable inbound events, one bounded batch per tick.
-func (a *App) runInbox(ctx context.Context) error {
+// runInboxCtx stops polling as soon as the drain (admission) context is
+// cancelled; already-started items finish on the operation context with
+// their durable SQL ack.
+func (a *App) runInboxCtx(drain, op context.Context) error {
 	ticker := time.NewTicker(inboxPollInterval)
 	defer ticker.Stop()
 	for {
-		// Drain immediately so shutdown and catch-up are fast.
-		if err := a.pollInbound(ctx); err != nil {
+		// Stop before the first poll after cancellation.
+		if drain.Err() != nil {
+			return nil
+		}
+		if err := a.pollInboundCtx(drain, op); err != nil {
 			return err
 		}
 		select {
-		case <-ctx.Done():
+		case <-drain.Done():
 			return nil
 		case <-ticker.C:
 		}
 	}
 }
 
-func (a *App) pollInbound(ctx context.Context) error {
-	items, err := a.Store.PendingInbound(ctx, inboxBatchLimit)
+// pollInbound is the single-context wrapper for direct callers/tests.
+func (a *App) pollInbound(ctx context.Context) error { return a.pollInboundCtx(ctx, ctx) }
+
+func (a *App) pollInboundCtx(drain, op context.Context) error {
+	items, err := a.Store.PendingInbound(drain, inboxBatchLimit)
 	if err != nil {
-		if ctx.Err() != nil {
+		if drain.Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("pending inbound: %w", err)
@@ -46,19 +54,25 @@ func (a *App) pollInbound(ctx context.Context) error {
 	// blocked, so the next message sharing either alias waits.
 	blocked := make(map[string]bool, len(items))
 	for _, item := range items {
+		// Drain gate between items: admitted items already delivered to
+		// handling keep their operation context (and durable ack), but the
+		// next not-yet-started item stays pending for the next process.
+		if drain.Err() != nil {
+			return nil
+		}
 		var msg feishu.Message
 		if err := json.Unmarshal(item.Payload, &msg); err != nil {
 			// A payload we can no longer decode can never succeed; park it
 			// as complete so it cannot wedge the queue, and log loudly.
 			a.logger().Error("undecodable inbound payload dropped", "bot", item.Bot)
-			_ = a.Store.CompleteInbound(ctx, item.Bot, item.EventID)
+			_ = a.Store.CompleteInbound(op, item.Bot, item.EventID)
 			continue
 		}
 		rootKey, threadKey := inboxTopicKeys(item.Bot, msg)
 		if (rootKey != "" && blocked[rootKey]) || (threadKey != "" && blocked[threadKey]) {
 			continue
 		}
-		consumed, err := a.handleInbound(ctx, item.Bot, msg)
+		consumed, err := a.handleInbound(op, item.Bot, msg)
 		if err != nil {
 			if rootKey != "" {
 				blocked[rootKey] = true
@@ -74,7 +88,7 @@ func (a *App) pollInbound(ctx context.Context) error {
 			// is plain group chatter without @Bot): complete it silently.
 			consumed = true
 		}
-		err = a.Store.CompleteInbound(ctx, item.Bot, item.EventID)
+		err = a.Store.CompleteInbound(op, item.Bot, item.EventID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			// Ack failure: block the topic aliases just like a handling
 			// failure, so replies sharing this topic keep their order.

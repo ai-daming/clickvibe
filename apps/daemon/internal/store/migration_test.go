@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("fresh schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("fresh schema version = %d, want %d", version, schemaVersion)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -315,8 +315,8 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -360,12 +360,51 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 		t.Fatalf("reopen after migration: %v", err)
 	}
 	defer reopened.Close()
-	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
-		t.Fatalf("reopened version = %d, %v; want 6", version, err)
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
 	}
 	got, err = reopened.Task(ctx, "t-old")
 	if err != nil || got.ConsecutiveDesignTrips != 2 {
 		t.Fatalf("streak did not persist across reopen: %+v, %v", got, err)
+	}
+}
+
+func TestMigrateFromV2BranchSchemaPreservesDesignTrips(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v6.db")
+	seedV5(t, path)
+	legacy, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = legacy.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(migrationV6); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE tasks SET consecutive_design_trips=2 WHERE id='t-old'")
+		return err
+	})
+	if closeErr := legacy.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed v6: %v, close: %v", err, closeErr)
+	}
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.ConsecutiveDesignTrips != 2 {
+		t.Fatalf("design trips after migration: %+v, %v", task, err)
+	}
+	if _, err := db.NodeSettings(ctx, 2); err != nil {
+		t.Fatalf("node settings after migration: %v", err)
+	}
+	if err := db.recordProgressAt(ctx, 7, 1, 0, func(*Tx) error { return nil }); err != nil {
+		t.Fatalf("Shim progress after migration: %v", err)
+	}
+	snapshots := snapshotPaths(t, path)
+	if len(snapshots) != 1 {
+		t.Fatalf("want a single v6 snapshot, got %v", snapshots)
 	}
 }
 
@@ -397,7 +436,7 @@ func seedV5(t *testing.T, path string) {
 }
 
 // seedV4 replays the v1..v4 migrations on a raw database and inserts legacy
-// rows, bypassing migrate() so Open performs the v5 migration on real data.
+// rows, bypassing migrate() so Open performs the current migration on real data.
 func seedV4(t *testing.T, path string) {
 	t.Helper()
 	s, err := open(path, false)

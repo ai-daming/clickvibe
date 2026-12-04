@@ -20,8 +20,10 @@ import (
 const logRetention = 30 * 24 * time.Hour
 
 type Maintenance struct {
-	Repos     Repos
-	Worktrees *runner.Worktrees
+	Repos          Repos
+	Worktrees      *runner.Worktrees
+	CleanupRuntime func(context.Context, store.Task) error
+	RefreshSlots   func(context.Context)
 }
 
 func (m Maintenance) Run(ctx context.Context) {
@@ -29,6 +31,9 @@ func (m Maintenance) Run(ctx context.Context) {
 	defer ticker.Stop()
 	var nextLogSweep time.Time
 	for ctx.Err() == nil {
+		if m.RefreshSlots != nil {
+			m.RefreshSlots(ctx)
+		}
 		if err := m.cleanTerminalResources(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("clean terminal worktrees and run logs: %v", err)
 		}
@@ -66,7 +71,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		return err
 	}
 	for _, run := range runs {
-		if task.State == store.Merged || recovery.IsLive(ctx, run) {
+		if task.State == store.Merged || recovery.ProcessMayBeLive(ctx, run.PID, run.ProcessStartTime) {
 			return nil
 		}
 	}
@@ -75,7 +80,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		return err
 	}
 	for _, actor := range actors {
-		if actor.State == store.ActorRunning || runner.ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
+		if actor.State == store.ActorRunning || recovery.ProcessMayBeLive(ctx, actor.PID, actor.ProcessStartTime) {
 			return nil
 		}
 	}
@@ -87,6 +92,11 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	}
 	if err := m.Worktrees.Cleanup(ctx, repo, task.IssueNumber); err != nil {
 		return err
+	}
+	if m.CleanupRuntime != nil {
+		if err := m.CleanupRuntime(ctx, task); err != nil {
+			return err
+		}
 	}
 	if task.State == store.Merged {
 		runs, err := m.Repos.Store.Runs(ctx, task.ID, false)

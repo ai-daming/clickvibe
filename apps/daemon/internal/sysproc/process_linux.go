@@ -1,0 +1,63 @@
+//go:build linux
+
+package sysproc
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// bootID is constant for the lifetime of the kernel; cache the read,
+// including the error so a failing boot id never flaps to "no id".
+var bootID = sync.OnceValues(func() (string, error) {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return "", fmt.Errorf("sysproc: read kernel boot id: %w", err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+})
+
+// inspectProcess reads /proc/<pid>/stat: after the comm field (inside
+// the last ')'), fields[0] is state (field 3) and fields[19] is
+// starttime (field 22). Combined with the boot ID this is stable across
+// pid reuse. The marker format is unchanged from previous releases so
+// recorded markers keep matching.
+func inspectProcess(pid int) (procState, error) {
+	statRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return procState{}, ErrProcessAbsent
+		}
+		return procState{}, fmt.Errorf("sysproc: read /proc/%d/stat: %w", pid, err)
+	}
+	s := string(statRaw)
+	i := strings.LastIndex(s, ")")
+	if i < 0 {
+		return procState{}, fmt.Errorf("sysproc: malformed /proc/%d/stat", pid)
+	}
+	fields := strings.Fields(s[i+1:])
+	if len(fields) < 20 {
+		return procState{}, fmt.Errorf("sysproc: short /proc/%d/stat", pid)
+	}
+	id, err := bootID()
+	if err != nil {
+		return procState{}, err
+	}
+	start := fields[19]
+	return procState{
+		zombie: fields[0] == "Z",
+		marker: "linux/" + id + "/" + start,
+	}, nil
+}
+
+// legacyMarkerMatch reports whether a stored pre-M1 marker matches the
+// observed process. Linux markers never changed format, so the exact
+// comparison in ProcessMatches is sufficient.
+func legacyMarkerMatch(_ time.Time, _ string) bool {
+	return false
+}

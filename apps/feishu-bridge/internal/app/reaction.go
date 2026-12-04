@@ -16,13 +16,13 @@ import (
 // bounded batch per tick and only returns when the runtime context is
 // cancelled — no transient claim/store/API failure ever reaches the fatal
 // supervisor.
-func (a *App) runRootReactions(ctx context.Context) error {
+func (a *App) runRootReactions(drain, op context.Context) error {
 	ticker := time.NewTicker(reactionPollEvery)
 	defer ticker.Stop()
 	for {
-		a.pollRootReactions(ctx)
+		a.pollRootReactions(drain, op)
 		select {
-		case <-ctx.Done():
+		case <-drain.Done():
 			return nil
 		case <-ticker.C:
 		}
@@ -35,23 +35,23 @@ func (a *App) runRootReactions(ctx context.Context) error {
 // not): they are logged and end the pass — the idempotent claim resumes on
 // the next tick, never inside a tight loop, and no error is returned to the
 // supervisor. Unknown records are the normal empty-queue answer.
-func (a *App) pollRootReactions(ctx context.Context) {
+func (a *App) pollRootReactions(drain, op context.Context) {
 	for range reactionBatchLimit {
-		item, err := a.Store.ClaimRootReaction(ctx)
+		if drain.Err() != nil {
+			return
+		}
+		item, err := a.Store.ClaimRootReaction(drain)
 		if errors.Is(err, store.ErrNotFound) {
 			return
 		}
 		if err != nil {
-			if ctx.Err() == nil {
+			if drain.Err() == nil {
 				a.logger().Warn("root reaction claim failed; pass ends, resumed on next tick",
 					"cause", store.RootReactionPersistenceCause(err))
 			}
 			return
 		}
-		a.deliverRootReaction(ctx, item)
-		if ctx.Err() != nil {
-			return
-		}
+		a.deliverRootReaction(op, item)
 	}
 }
 

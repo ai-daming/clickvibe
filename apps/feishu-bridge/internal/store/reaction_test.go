@@ -594,9 +594,25 @@ func TestRootReactionMigrationFromOldSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The pre-#228 schema: thread_bindings and outbox already exist, the
-	// root reaction tables do not.
+	// The relevant pre-#228 tables, including the historical bridge's
+	// intakes table used to identify an unversioned database.
 	oldSchema := `
+CREATE TABLE IF NOT EXISTS intakes (
+	id TEXT PRIMARY KEY,
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	root_message_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	requester_open_id TEXT NOT NULL,
+	state TEXT NOT NULL,
+	issue_key TEXT NOT NULL DEFAULT '',
+	duplicate_issue_key TEXT NOT NULL DEFAULT '',
+	promotion_phase TEXT NOT NULL DEFAULT '',
+	manual_attachment_names TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS thread_bindings (
 	issue_key TEXT PRIMARY KEY,
 	daemon_node_id TEXT NOT NULL DEFAULT '',
@@ -678,6 +694,9 @@ CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (status, id);
 	db, err := Open(path)
 	if err != nil {
 		t.Fatalf("migrating open: %v", err)
+	}
+	if snapshots := bridgeSnapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("want one pre-migration snapshot, got %v", snapshots)
 	}
 	if _, err := db.ClaimRootReaction(ctx); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("migrated database must start with nothing deliverable: %v", err)

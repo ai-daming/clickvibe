@@ -53,6 +53,15 @@ type nodeWork struct {
 // Clean bootstraps and resyncs pull a snapshot first; persisted cursors
 // resume via Last-Event-ID.
 func (s *Service) RunNode(ctx context.Context, client *daemonclient.Client) error {
+	return s.RunDrain(ctx, ctx, client)
+}
+
+// RunDrain is the drain-aware entry: drain is the admission context (its
+// cancellation promptly stops the SSE subscription and the ticker loops),
+// while op is the operation context handed to the coordinator so an already
+// admitted event runs to completion — outbox enqueue and durable cursor
+// write included — even after drain begins.
+func (s *Service) RunDrain(drain, op context.Context, client *daemonclient.Client) error {
 	if client == nil {
 		return errors.New("bridge: nil daemon client")
 	}
@@ -66,14 +75,23 @@ func (s *Service) RunNode(ctx context.Context, client *daemonclient.Client) erro
 	work := make(chan nodeWork)
 	// The coordinator never has work closed underneath producers: shutdown
 	// is signalled via stopCoord while ticking producers unblock through
-	// their own ctx.Done branch.
+	// their own drain.Done branch. Closures execute on the operation
+	// context: admitted events and maintenance closures settle through
+	// store writes even after the SSE subscription stopped.
 	stopCoord := make(chan struct{})
 	coordDone := make(chan error, 1)
 	go func() {
 		for {
 			select {
 			case w := <-work:
-				w.done <- w.run(ctx)
+				// select with both cases ready picks randomly, so a work
+				// item can be received after drain began: never execute new
+				// work then — hand the cancellation back over w.done.
+				if err := drain.Err(); err != nil {
+					w.done <- err
+					continue
+				}
+				w.done <- w.run(op)
 			case <-stopCoord:
 				coordDone <- nil
 				return
@@ -81,7 +99,10 @@ func (s *Service) RunNode(ctx context.Context, client *daemonclient.Client) erro
 		}
 	}()
 
-	tickCtx, stopTicks := context.WithCancel(ctx)
+	// Ticking producers stop with their own tick context (derived from the
+	// admission context); their queued closures still run on the operation
+	// context via the coordinator.
+	tickCtx, stopTicks := context.WithCancel(drain)
 	defer stopTicks()
 	go s.tickLoop(tickCtx, work, s.progressFlushEvery(), func(ctx context.Context) error {
 		return s.flushProgressWindows(ctx, st)
@@ -90,15 +111,15 @@ func (s *Service) RunNode(ctx context.Context, client *daemonclient.Client) erro
 		return s.retryDeferredTasks(ctx, st)
 	})
 
-	err := s.streamLoop(ctx, st, work)
+	err := s.streamLoop(drain, st, work)
 	// Stop the ticking producers first, then signal the coordinator to
 	// drain whatever is queued and exit — the work channel is never closed
 	// while a producer may still be sending.
 	stopTicks()
 	close(stopCoord)
 	<-coordDone
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if drain.Err() != nil {
+		return drain.Err()
 	}
 	return err
 }
@@ -163,8 +184,8 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 
 // submitEvent serializes one event through the coordinator: the handler runs
 // to completion (outbox + dedup writes included) and only then does the
-// cursor advance. Any error leaves the cursor untouched so the daemon
-// replays the event after reconnect.
+// cursor advance. If the handler fails or drain prevents admission, the
+// cursor stays in place so the daemon replays the event after reconnect.
 func (s *Service) submitEvent(ctx context.Context, st *nodeState, work chan nodeWork, ev daemonclient.Event) error {
 	w := nodeWork{done: make(chan error, 1), run: func(ctx context.Context) error {
 		err := s.handleEvent(ctx, st, ev)
