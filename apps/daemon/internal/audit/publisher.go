@@ -225,6 +225,28 @@ func (p *Publisher) taskEnvelope(ctx context.Context, task store.Task) *redactor
 // depends on the envelope. The same bounded verbatim caps in text.go guard
 // oversized or too-numerous entries: excessive history degrades the same way
 // instead of risking an uncovered excerpt.
+// taskPrivacyEnvelope is the one task privacy lookup behind DeliverPending:
+// it reads the task row and builds its full outbound envelope — the live
+// reply and steering entries plus the durable resolved-reply history —
+// through taskEnvelope. The eager startup snapshot and the recovery re-read
+// inside the failure-warning closure both go through this helper, so a
+// recovery read can never bypass history and quietly leak an overwritten
+// reply. A cancelled context is refused outright — a cancelled context can
+// no longer read SQLite, and the bounded shutdown typed diagnosis below
+// covers that shape — and unavailability (a failed read, a store hiccup, or
+// a torn-down handle) reports withheld, so suspect details stay out of the
+// log while safe metadata still renders.
+func (p *Publisher) taskPrivacyEnvelope(ctx context.Context, taskID string) (*redactor, bool) {
+	if p == nil || p.Store == nil || ctx.Err() != nil {
+		return nil, true
+	}
+	task, err := p.Store.Task(ctx, taskID)
+	if err != nil {
+		return nil, true
+	}
+	return p.taskEnvelope(ctx, task), false
+}
+
 func historyEnvelope(ctx context.Context, db *store.Store, taskID, reply string, steering []string) *redactor {
 	var history []string
 	known := false
@@ -255,6 +277,40 @@ func historyEnvelope(ctx context.Context, db *store.Store, taskID, reply string,
 // (overwritten) reply fails closed the same way an audit comment would.
 func SanitizeTaskPrompt(ctx context.Context, db *store.Store, task store.Task, text string) string {
 	return quote(historyEnvelope(ctx, db, task.ID, task.ReplyText, task.Steering), text, causeLimit)
+}
+
+// SanitizeReconcilePrompt renders the comment channel's reconcile prompt —
+// the substitute for the audit reconcile note while GitHub comment feedback
+// is enabled — through the exact publisher pipeline: the shared trusted
+// phase line (ReconcilePhase on the actual task, never text derived from
+// the prompt) followed by the pause prompt, the untrusted dynamic cause,
+// through one quote pass over the task's full private envelope. A known
+// phase therefore survives even when the reply history is unavailable or
+// over cap and the prompt itself fails closed, and the raw prompt is never
+// appended behind its sanitized form.
+func SanitizeReconcilePrompt(ctx context.Context, db *store.Store, task store.Task, prompt string) string {
+	r := historyEnvelope(ctx, db, task.ID, task.ReplyText, task.Steering)
+	var b strings.Builder
+	b.WriteString(reconcilePhaseLine(ReconcilePhase(task, ""), r))
+	if cause := quote(r, prompt, causeLimit); cause != "" {
+		b.WriteString("\n\n" + cause)
+	}
+	return b.String()
+}
+
+// ReconcilePhase resolves the trusted phase input for one task paused for
+// reconciliation: the stored original phase the pause paths persist in
+// task.ResumeState (SetAttention and the engine's fail path both record
+// it), falling back to the caller-passed phase and then to no phase at all.
+// Both reconciliation outlets — the audit note and the HITL substitute
+// prompt — resolve the phase through this one helper, never from the pause
+// cause or prompt text, so recovery rendering cannot invent or downgrade a
+// known phase and stays independent of cause redaction.
+func ReconcilePhase(task store.Task, phase string) string {
+	if stored := strings.TrimSpace(task.ResumeState); stored != "" {
+		return stored
+	}
+	return strings.TrimSpace(phase)
 }
 
 // markerLine composes the canonical hidden audit marker line shared by the
@@ -298,49 +354,48 @@ func ReconcileMarkerLine(taskID string, revision int64) string {
 //
 // Failure lines redact against the same task privacy envelope as the
 // synchronous milestones. The envelope lives on the task row — never in the
-// outbox — so it is snapshotted with one local read before the claim and
-// POST, while the caller's context is still live: after a failed POST the
-// context may already be cancelled (a bounded shutdown expiry), and a
-// cancelled context can no longer read SQLite, so a lookup deferred to the
-// warning would needlessly withhold the diagnostic the CLI wrote before
-// dying. If even that snapshot fails, suspect details stay withheld rather
-// than printed unredacted — but the safe contextual cancellation/deadline
-// reason still survives. A claim error leaves the row pending (nothing was
-// attempted, so recovery stays possible) and is returned so the dispatcher
-// can back off instead of refetching in a hot loop.
+// outbox — so it is snapshotted once, up front through the unified
+// taskPrivacyEnvelope helper, while the caller's context is still live:
+// after a failed POST the context may already be cancelled (a bounded
+// shutdown expiry), and a cancelled context can no longer read SQLite, so a
+// lookup deferred to the warning would needlessly withhold the diagnostic
+// the CLI wrote before dying. When even that snapshot fails — a transient
+// local store hiccup — the warning closure retries once through the same
+// helper, so a recovery re-read can never bypass the resolved-reply
+// history; it never re-reads a cancelled context. If the envelope stays
+// unavailable, suspect details stay withheld rather than printed unredacted
+// — but the safe contextual cancellation/deadline reason still survives. A
+// claim error leaves the row pending (nothing was attempted, so recovery
+// stays possible) and is returned so the dispatcher can back off instead of
+// refetching in a hot loop.
 func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDelivery) error {
 	if p == nil || p.Store == nil || p.GitHub == nil {
 		return nil
 	}
 	taskField, keyField := logField(delivery.TaskID), logField(delivery.MarkerKey)
-	// Snapshot the task privacy envelope once, up front, while the caller's
-	// context is still live: it redacts every failure path below. After a
-	// POST failure the context may already be cancelled (a bounded shutdown
-	// expiry), and a cancelled context can no longer read SQLite, so a
-	// lookup deferred to the warning would needlessly withhold the
-	// diagnostic the CLI wrote before dying. This stays a plain local task
-	// read — never a remote or scheduling lookup — and costs one row per
-	// delivery attempt, which the once-only claim already bounds to one per
-	// milestone.
-	envelope, withheld := func() (*redactor, bool) {
-		if task, err := p.Store.Task(ctx, delivery.TaskID); err == nil {
-			return p.taskEnvelope(ctx, task), false
-		}
-		return nil, true
-	}()
+	// Snapshot the task privacy envelope once, up front, through the unified
+	// taskPrivacyEnvelope helper: it redacts every failure path below and
+	// always covers the resolved-reply history. This stays a plain local
+	// task read — never a remote or scheduling lookup — and costs one row
+	// per delivery attempt, which the once-only claim already bounds to one
+	// per milestone.
+	envelope, withheld := p.taskPrivacyEnvelope(ctx, delivery.TaskID)
 	// cause builds one privacy-safe failure detail for the warning lines.
-	// When the eager snapshot failed — a transient local store hiccup, not a
-	// cancelled context — it retries once here, because the context may have
-	// recovered by warning time; it never re-reads a cancelled context. When
-	// the envelope is truly unavailable, suspect details (GitHub stderr,
-	// local store errors) stay out of the log — but the daemon-generated
-	// context reason is allowlisted verbatim, so a shutdown cancellation or
-	// deadline still explains itself instead of degrading to a bare
-	// withheld line.
+	// When the eager snapshot failed — a transient local store hiccup — it
+	// retries once here, through the same helper, because the context may
+	// have recovered by warning time and a recovery re-read must never
+	// bypass the reply history; the helper refuses a cancelled context
+	// outright. When the envelope is truly unavailable, suspect details
+	// (GitHub stderr, local store errors) stay out of the log — but the
+	// daemon-generated context reason is allowlisted verbatim, so a shutdown
+	// cancellation or deadline still explains itself instead of degrading to
+	// a bare withheld line.
 	cause := func(failure error) string {
-		if withheld && ctx.Err() == nil {
-			if task, err := p.Store.Task(ctx, delivery.TaskID); err == nil {
-				envelope, withheld = newRedactor(task.ReplyText, task.Steering), false
+		if withheld {
+			// ok is the withheld flag: false means the full envelope (live
+			// reply, steering, and history) came back.
+			if recovered, ok := p.taskPrivacyEnvelope(ctx, delivery.TaskID); !ok {
+				envelope, withheld = recovered, false
 			}
 		}
 		if !withheld {
@@ -655,25 +710,22 @@ func renderMerged(repo config.Repo, pr merge.PullRequest) (string, string) {
 }
 
 // renderReconcile composes the reconcile audit body: a human phase plus a
-// sanitized bounded cause, and deliberately no recovery commands. Trusted
-// phase labels and typed context causes are fixed daemon vocabulary: they
-// render — HTML-escaped — even when private coverage is unavailable, while
-// untrusted values still go through the failing-closed quote path.
+// sanitized bounded cause, and deliberately no recovery commands. The phase
+// resolves through the shared ReconcilePhase mapping on the actual task —
+// task.ResumeState is the stored original phase — and renders through the
+// same reconcilePhaseLine helper the HITL substitute prompt uses, so both
+// reconciliation outlets share one trusted state-to-phase mapping,
+// independent of cause redaction. Trusted phase labels and typed context
+// causes are fixed daemon vocabulary: they render — HTML-escaped — even
+// when private coverage is unavailable, while untrusted values still go
+// through the failing-closed quote path.
 func renderReconcile(task store.Task, revision int64, phase string, cause error, r *redactor) (string, string) {
 	key := ReconcileMarkerKey(revision)
 
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — paused for reconciliation\n\n")
-	if label, trusted := phaseLabel(phase); trusted {
-		// Trusted allowlisted metadata skips redaction entirely: the label is
-		// fixed daemon vocabulary, so only presentation (escaping plus the
-		// final bound) applies, and an uncovered envelope cannot re-withhold it.
-		fmt.Fprintf(&b, "Phase: %s\n", presentSanitized(label, headlineLimit))
-	} else {
-		// Untrusted raw phase text takes the one shared sanitize pass (quote:
-		// normalize, redact, bound) exactly once.
-		fmt.Fprintf(&b, "Phase: %s\n", quote(r, label, headlineLimit))
-	}
+	b.WriteString(reconcilePhaseLine(ReconcilePhase(task, phase), r))
+	b.WriteString("\n")
 	if causeText, _ := safeCause(r, cause); causeText != "" {
 		// safeCause output is terminal — trusted errors.Is context causes are
 		// daemon constants, and untrusted text already left the single shared
@@ -685,6 +737,28 @@ func renderReconcile(task store.Task, revision int64, phase string, cause error,
 	b.WriteString("\nThis is an automated audit note; no reply is needed in this thread. " +
 		"Recovery runs through the daemon lifecycle.\n")
 	return b.String(), key
+}
+
+// reconcilePhaseLine renders the reader-facing "Phase:" line shared by both
+// reconciliation outlets — the audit note (renderReconcile) and the HITL
+// substitute prompt (SanitizeReconcilePrompt) — through the one trusted
+// state-to-phase mapping (phaseLabel). Trusted labels are fixed daemon
+// vocabulary with no task text, so they render — HTML-escaped — even when
+// private-transcript coverage is unavailable. Any other value is not
+// trusted: it falls back verbatim through the caller's quote path, which
+// escapes it and fails closed to the withheld constant when coverage cannot
+// be proven — never an invented phase name.
+func reconcilePhaseLine(phase string, r *redactor) string {
+	label, trusted := phaseLabel(phase)
+	if trusted {
+		// Trusted allowlisted metadata skips redaction entirely: the label is
+		// fixed daemon vocabulary, so only presentation (escaping plus the
+		// final bound) applies, and an uncovered envelope cannot re-withhold it.
+		return "Phase: " + presentSanitized(label, headlineLimit)
+	}
+	// Untrusted raw phase text takes the one shared sanitize pass (quote:
+	// normalize, redact, bound) exactly once.
+	return "Phase: " + quote(r, label, headlineLimit)
 }
 
 // phaseLabel maps internal lifecycle states to reader-friendly phase labels
