@@ -36,6 +36,11 @@ type commandError struct {
 	transient bool
 }
 
+// The commandError and cliInterruptedError shapes are public-infra text: the
+// daemon persists cause strings into attention prompts and reconcile reasons,
+// so internal/audit recognizes clipped GitHub CLI diagnostics by their
+// stable shape ("GitHub CLI exited with status N: …" / "GitHub CLI
+// interrupted: …" ending in the truncation ellipsis). Keep the two in sync.
 func (e *commandError) Error() string {
 	if e.detail != "" {
 		return fmt.Sprintf("GitHub CLI exited with status %d: %s", e.code, e.detail)
@@ -45,6 +50,41 @@ func (e *commandError) Error() string {
 
 func (e *commandError) retryable() bool {
 	return e.transient && !e.noChecks && !e.notFound
+}
+
+// cliInterruptedError reports a gh invocation that ended because the daemon's
+// context expired or was cancelled rather than through a normal exit. When
+// the child wrote anything to stderr before dying, that text is the only
+// diagnostic of why the call stalled, so the error carries one redacted,
+// bounded, single-line summary next to the underlying context error, which
+// stays reachable via errors.Is. With no useful stderr the bare context error
+// is returned unchanged.
+//
+// This is a read/write-neutral wrapper: the write path still attempts
+// exactly once (an interrupted POST may have been accepted), and reads keep
+// their retry classification — cancellation always short-circuits retries.
+type cliInterruptedError struct {
+	cause  error
+	detail string
+}
+
+func (e *cliInterruptedError) Error() string {
+	if e.detail != "" {
+		return fmt.Sprintf("GitHub CLI interrupted: %s: %s", e.cause.Error(), e.detail)
+	}
+	return fmt.Sprintf("GitHub CLI interrupted: %s", e.cause.Error())
+}
+
+func (e *cliInterruptedError) Unwrap() error { return e.cause }
+
+// interruptedCLIError pairs a context expiry with the child's stderr. The
+// stderr is pre-sanitized (single-line, redacted, rune-bounded): detail should
+// come from sanitizeCLIError or an existing commandError.detail.
+func interruptedCLIError(cause error, detail string) error {
+	if detail == "" {
+		return cause
+	}
+	return &cliInterruptedError{cause: cause, detail: detail}
 }
 
 const stderrSummaryLimit = 240
@@ -71,8 +111,13 @@ func isTransientCLIError(stderr string) bool {
 }
 
 // sanitizeCLIError folds a gh stderr into a single-line summary safe to embed
-// in errors and notifications: whitespace is collapsed, credential-looking
-// strings are redacted, and long output is rune-truncated with an ellipsis.
+// in errors and notifications: whitespace is collapsed (Unicode-aware via
+// strings.Fields, so NBSP-style separators normalize before credential
+// matching), credential-looking strings are redacted in full before any
+// truncation, and long output is rune-truncated with an ellipsis. The
+// ellipsis is appended only on truncation — together with the commandError /
+// cliInterruptedError shapes it is the stable clip signal the audit boundary
+// fails closed on.
 func sanitizeCLIError(stderr string) string {
 	line := strings.Join(strings.Fields(stderr), " ")
 	line = authHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
@@ -97,11 +142,16 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
+		message := strings.TrimSpace(stderr.String())
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			// The context ended the call. Keep the stderr the child managed to
+			// write (redacted, single-line, bounded) next to the context cause
+			// instead of discarding the only diagnostic of the stall; a bare
+			// context error survives when the child said nothing useful.
+			return nil, interruptedCLIError(ctx.Err(),
+				sanitizeCLIError(c.Proxy.RedactURLCredentials(message)))
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
-			message := strings.TrimSpace(stderr.String())
 			return stdout.Bytes(), &commandError{
 				code: exit.ExitCode(),
 				noChecks: strings.HasSuffix(message, "' branch") &&
@@ -165,7 +215,24 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 		}
 		out, err := c.run(ctx, repo, args...)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return out, ctxErr
+			// Cancellation always ends the read here — before any retry
+			// consideration. A run error that already wraps the context cause
+			// keeps its stderr diagnostic; otherwise reuse the sanitized
+			// detail of a child that exited right at the deadline, and stay
+			// bare when there is nothing useful to add.
+			var interrupted *cliInterruptedError
+			switch {
+			case errors.As(err, &interrupted):
+				return out, err
+			case err == nil:
+				return out, ctxErr
+			default:
+				var exit *commandError
+				if errors.As(err, &exit) && exit.detail != "" {
+					return out, interruptedCLIError(ctxErr, exit.detail)
+				}
+				return out, ctxErr
+			}
 		}
 		var exit *commandError
 		if attempt >= len(delays) || !errors.As(err, &exit) || !exit.retryable() {

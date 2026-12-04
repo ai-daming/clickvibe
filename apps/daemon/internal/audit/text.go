@@ -173,12 +173,17 @@ var (
 	// GitHub OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_) and fine-grained PATs,
 	// including suffixes containing underscores.
 	auditTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	// Bearer/basic/token authorization material, short values included.
-	auditAuthPattern = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]+`)
+	// Bearer/basic/token authorization material, short values included. The
+	// separator is Unicode-aware: quote() renders Unicode spacing (NBSP,
+	// ideographic space, …) instead of folding it, so an ASCII \s would let
+	// "Bearer<NBSP><value>" slip through unredacted. The class is exactly the
+	// whitespace set strings.Fields folds (see redactionSep).
+	auditAuthPattern = regexp.MustCompile(`(?i)\b(bearer|basic|token)[\s\p{Z}\x{0085}]+[A-Za-z0-9._~+/=-]+`)
 	// URL-embedded credentials (https://user:pass@host).
 	auditURLCredentialPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git)://)[^\s:@/]+:[^\s@/]+@`)
-	// key=value / key: value secret assignments, quoted values included.
-	auditKVSecretPattern = regexp.MustCompile(`(?i)\b(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;'")\]]+)`)
+	// key=value / key: value secret assignments, quoted values included; the
+	// assignment separator is Unicode-aware for the same reason as above.
+	auditKVSecretPattern = regexp.MustCompile(`(?i)\b(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b((?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*))("[^"]*"|'[^']*'|[^\s,;'")\]]+)`)
 	// Sensitive local absolute paths: homes, temp, system, container and
 	// workspace roots; repo-relative references are preserved.
 	auditAbsPathPattern = regexp.MustCompile(`(?i)/(?:home|users|user|root|tmp|temp|var|private|mnt|media|srv|opt|etc|data|usr|library|logs|config|run|app|apps|workspace|workspaces|builds?|deploys?|services?|downloads?)/[^\s"'<>()\[\]{};,]+`)
@@ -278,26 +283,97 @@ func quote(r *redactor, text string, limit int) string {
 // result is rune-bounded. The meaningful reason stays readable; only what
 // the audit side channel itself would never post is removed. When the
 // private transcripts cannot be covered by a bounded pattern set it fails
-// closed to the standard withheld constant, so a user-facing prompt can
-// never leak more than an audit comment would.
+// closed to the standard withheld constant, and a clipped GitHub CLI
+// diagnostic collapses to its safe source/status diagnosis, so a
+// user-facing prompt can never leak more than an audit comment would.
 func SanitizePrompt(text, reply string, steering []string) string {
+	if clippedCLIDiagnostic(text) {
+		return bound(safeCLIDiagnosis(foldLine(text)), causeLimit)
+	}
 	return quote(newRedactor(reply, steering), text, causeLimit)
+}
+
+// GitHub CLI diagnostic shapes, kept in sync with internal/github's
+// commandError / cliInterruptedError formatting. A clipped stderr keeps the
+// bounded prefix and ends in the truncation ellipsis, so this shape — plain
+// text embedded in the error string itself — is the clip signal that
+// survives fmt wrapping, whitespace folding, and persistence through
+// attention prompts and reconcile reasons, including legacy diagnostics
+// stored before this boundary existed.
+const (
+	cliExitShape        = "GitHub CLI exited with status "
+	cliInterruptedShape = "GitHub CLI interrupted: "
+	cliClipSuffix       = "..."
+)
+
+// withholdMarker is the explicit withhold signal embedded in the safe
+// diagnosis of a clipped CLI diagnostic: the clipped remainder may quote
+// private task text, so nothing verbatim survives the boundary.
+const withholdMarker = "[withheld: clipped GitHub CLI output may quote private context]"
+
+var (
+	cliExitStatusPattern = regexp.MustCompile(regexp.QuoteMeta(cliExitShape) + `(\d+)`)
+	// The interrupted cause is daemon-generated ("context deadline
+	// exceeded" / "context canceled"), so it is allowlisted verbatim and can
+	// safely survive the withhold.
+	cliInterruptCausePattern = regexp.MustCompile(regexp.QuoteMeta(cliInterruptedShape) + `(context (?:deadline exceeded|canceled))`)
+)
+
+// foldLine strips control characters and folds whitespace so clip detection
+// sees text exactly the way log lines and single-line causes render it.
+func foldLine(text string) string {
+	return singleLine(stripControls(text))
+}
+
+// clippedCLIDiagnostic reports whether text wraps a GitHub CLI summary whose
+// stderr was truncated: a recognizable CLI shape whose folded text ends in
+// the truncation ellipsis. Truncation strands a cut-off prefix that verbatim
+// redaction cannot prove coverage for, so public renderers must fail closed
+// before any fragment escapes. Natural trailing ellipses in non-CLI text do
+// not match; a genuine CLI summary that merely ends in "..." is withheld
+// conservatively.
+func clippedCLIDiagnostic(text string) bool {
+	folded := foldLine(text)
+	if !strings.Contains(folded, cliExitShape) && !strings.Contains(folded, cliInterruptedShape) {
+		return false
+	}
+	return strings.HasSuffix(folded, cliClipSuffix)
+}
+
+// safeCLIDiagnosis renders the actionable stand-in for a clipped GitHub CLI
+// diagnostic: the recognizable source, exit status or context cause, and an
+// explicit withhold marker — never the clipped (potentially private)
+// remainder. folded must already be whitespace-folded.
+func safeCLIDiagnosis(folded string) string {
+	if status := cliExitStatusPattern.FindStringSubmatch(folded); status != nil {
+		return cliExitShape + status[1] + ": " + withholdMarker
+	}
+	if cause := cliInterruptCausePattern.FindStringSubmatch(folded); cause != nil {
+		return cliInterruptedShape + cause[1] + ": " + withholdMarker
+	}
+	return "GitHub CLI diagnostic clipped: " + withholdMarker
 }
 
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
 // safe for both the warning log and the GitHub body. Private transcripts are
 // removed before the length bound — truncating first would strand cut-off
 // excerpts no pattern can match — and when redaction coverage is incomplete
-// it fails closed to a constant. It never returns a bare exit code without
-// the underlying diagnostic text.
+// it fails closed to a constant. A clipped GitHub CLI diagnostic fails
+// closed first: its truncated remainder cannot be proven covered by the
+// verbatim patterns, so only the safe source/status diagnosis survives. It
+// never returns a bare exit code without an actionable diagnosis.
 func sanitizeCause(r *redactor, err error) string {
 	if err == nil {
 		return ""
 	}
+	text := logField(err.Error())
+	if clippedCLIDiagnostic(text) {
+		return bound(safeCLIDiagnosis(foldLine(text)), causeLimit)
+	}
 	if !r.coversAll() {
 		return bound(withheldText, causeLimit)
 	}
-	return bound(redactSecrets(r.redact(logField(err.Error()))), causeLimit)
+	return bound(redactSecrets(r.redact(text)), causeLimit)
 }
 
 // logField renders text for one warning line: control-free and collapsed to

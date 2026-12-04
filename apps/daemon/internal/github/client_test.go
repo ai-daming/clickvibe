@@ -504,3 +504,104 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 		}
 	})
 }
+
+func TestInterruptedCLIErrorKeepsBareContextWithoutStderr(t *testing.T) {
+	cause := context.DeadlineExceeded
+	if got := interruptedCLIError(cause, ""); got != cause {
+		t.Fatalf("empty stderr must stay a bare context error, got %T", got)
+	}
+	err := interruptedCLIError(cause, "gh: slow response from comment API")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wrapped error lost the context cause: %v", err)
+	}
+	want := "GitHub CLI interrupted: context deadline exceeded: gh: slow response from comment API"
+	if got := err.Error(); got != want {
+		t.Fatalf("Error() = %q, want %q", got, want)
+	}
+}
+
+// TestCommandTimeoutKeepsRedactedDiagnosticAndContextCause pins the F7
+// contract: a context timeout against a real gh process keeps one redacted,
+// bounded, single-line diagnostic of the stderr the CLI already wrote, the
+// underlying context error stays reachable via errors.Is, and a read makes
+// exactly one attempt — cancellation never triggers a retry.
+func TestCommandTimeoutKeepsRedactedDiagnosticAndContextCause(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: slow response from comment API\nAuthorization: Bearer supersecrettimeoutvalue\n' >&2
+exec sleep 30
+`)
+	c := New(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded via errors.Is, got %v", err)
+	}
+	msg := err.Error()
+	if strings.ContainsAny(msg, "\n\r") {
+		t.Fatalf("timeout diagnostic must stay one line: %q", msg)
+	}
+	if !strings.Contains(msg, "slow response from comment API") {
+		t.Fatalf("timeout error lost the stderr the CLI already wrote: %q", msg)
+	}
+	if strings.Contains(msg, "supersecrettimeoutvalue") {
+		t.Fatalf("timeout diagnostic leaked the credential: %q", msg)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("cancelled read produced %d calls, want exactly 1", calls)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("timeout path took %v, want a single fast attempt", elapsed)
+	}
+}
+
+// TestClippedExitErrorKeepsBoundedLocalShape pins the F4 local contract: the
+// commandError string keeps its meaningful class ("invalid input"), its
+// stable clipped shape ("GitHub CLI exited with status N: <prefix>..."), and
+// its rune bound — the audit boundary fails closed on this shape, so the
+// local shape itself must not drift.
+func TestClippedExitErrorKeepsBoundedLocalShape(t *testing.T) {
+	fakeGH(t, "printf 'gh: invalid input: %s\\n' \"$LONG_PRIVATE\" >&2\nexit 1\n")
+	t.Setenv("LONG_PRIVATE", strings.Repeat("secret sentence ", 30))
+	_, err := New(nil).Actor(context.Background(), config.Repo{Repo: "testorg/project"})
+	if err == nil {
+		t.Fatal("clipped CLI failure must surface as an error")
+	}
+	msg := err.Error()
+	const shape = "GitHub CLI exited with status 1: "
+	if !strings.Contains(msg, shape) || !strings.Contains(msg, "invalid input") || !strings.HasSuffix(msg, "...") {
+		t.Fatalf("clipped local error lost its bounded shape or class: %q", msg)
+	}
+	// Unwrap the caller's wrapping: the commandError itself carries the
+	// stderr bound — shape + stderrSummaryLimit runes + ellipsis.
+	core := errors.Unwrap(err)
+	if runes := len([]rune(core.Error())); runes > len(shape)+stderrSummaryLimit+3 {
+		t.Fatalf("local error exceeded the stderr bound: %d runes", runes)
+	}
+}
+
+func TestSanitizeCLIErrorRedactsUnicodeBearerBeforeTruncation(t *testing.T) {
+	t.Run("folds unicode separators before matching", func(t *testing.T) {
+		got := sanitizeCLIError("Authorization: Bearer\u00a0supersecretvalue01 token\u2003secondsecretvalue99")
+		if strings.Contains(got, "supersecretvalue01") || strings.Contains(got, "secondsecretvalue99") {
+			t.Fatalf("unicode-separated credentials leaked: %q", got)
+		}
+		if want := "Authorization: Bearer [REDACTED] token [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts full value before truncating", func(t *testing.T) {
+		// The value straddles the truncation bound: truncating first would
+		// strand a partial credential no pattern can match.
+		in := "x " + strings.Repeat("a", 228) + " Bearer supersecrettruncatedvalue tail"
+		got := sanitizeCLIError(in)
+		if !strings.HasSuffix(got, "...") {
+			t.Fatalf("expected a clipped summary: %q", got)
+		}
+		if strings.Contains(got, "supersecret") {
+			t.Fatalf("truncated summary leaked a partial credential: %q", got)
+		}
+	})
+}
