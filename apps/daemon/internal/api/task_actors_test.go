@@ -153,6 +153,8 @@ func TestTaskActorsQuotedCredentials(t *testing.T) {
 	for _, tc := range []struct{ name, summary, want string }{
 		{"json key", `Tool output: {"password":"synthetic json-tail", "status":"done"}`,
 			`Tool output: {[REDACTED], "status":"done"}`},
+		{"json cookie key", `Tool output: {"Cookie":"color=synthetic; view=synthetic", "status":"done"}`,
+			`Tool output: {[REDACTED], "status":"done"}`},
 		{"escaped double quote", `before OPENAI_API_KEY="synthetic \"double-tail"; after`,
 			`before [REDACTED]; after`},
 		{"escaped single quote", `before --password 'synthetic \'single-tail'; after`,
@@ -184,6 +186,51 @@ func TestTaskActorsQuotedCredentials(t *testing.T) {
 				t.Errorf("summary = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTaskActorsCookieHeaders(t *testing.T) {
+	db := openStore(t, 100)
+	task := insertTask(t, db)
+	lead := store.Actor{
+		ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead",
+		Label: `Cookie: alpha="synthetic-label-first"; beta=synthetic-label-last`,
+		LastSummary: "Request details\n" +
+			"Sent cOoKiE: color=synthetic-first; region=synthetic-second; view=synthetic-third\n" +
+			"Request completed\r\n" +
+			"sEt-CoOkIe: theme=synthetic-response; Path=/\r\n" +
+			"\t; zone=synthetic-folded\r\n" +
+			" ; locale=synthetic-folded-again\r\n" +
+			"Response completed\n" +
+			`Set-Cookie: "layout=synthetic-quoted"; Secure; density=synthetic-after-quote` + "\n" +
+			"Cookie: \"layout=synthetic-folded-quote\" \r\n\t; density=synthetic-after-fold\r\n" +
+			`Received Cookie: "layout=synthetic-whole; density=synthetic-whole-tail"; done`,
+	}
+	if err := db.Change(t.Context(), func(tx *store.Tx) error { return tx.CreateActor(&lead) }); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(Options{Store: db, Token: "test-token"})
+	rec := nodeRequest(h, http.MethodGet, "/api/v1/tasks/"+task.ID+"/actors", "", nil)
+	requireCode(t, rec, http.StatusOK)
+	if strings.Contains(rec.Body.String(), "synthetic-") {
+		t.Error("actor response contains a synthetic cookie value")
+	}
+	var response taskActorsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Actors) != 1 {
+		t.Fatalf("actor count = %d, want 1", len(response.Actors))
+	}
+	actor := response.Actors[0]
+	if want := "[REDACTED]"; actor.Label != want {
+		t.Errorf("label = %q, want %q", actor.Label, want)
+	}
+	want := "Request details\nSent [REDACTED]\nRequest completed\r\n[REDACTED]\r\n" +
+		"Response completed\n[REDACTED]\n[REDACTED]\r\nReceived [REDACTED]; done"
+	if actor.LastSummary != want {
+		t.Errorf("summary = %q, want %q", actor.LastSummary, want)
 	}
 }
 

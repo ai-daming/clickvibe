@@ -109,19 +109,32 @@ func taskMailboxLimit(rawQuery string) (int, error) {
 	return limit, nil
 }
 
-const displayCredentialKey = `(?:[a-z][a-z0-9]*[_-])*(?:api[_ -]?key|token|password|secret|secret[_ -]?access[_ -]?key)`
+const (
+	displayCredentialKey = `(?:[a-z][a-z0-9]*[_-])*(?:api[_ -]?key|token|password|secret|secret[_ -]?access[_ -]?key)`
+	// A backslash escapes the next character. Without a closing quote, redact
+	// through the end of the field, including a possible trailing backslash.
+	displayQuotedValue = `(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?\z))`
+	displayCookieLine  = `[^\r\n]*`
+	displayCookieFold  = `(?:\r\n|\r|\n)[ \t]+` + displayCookieLine
+	// Set-Cookie can include flag attributes between name=value pairs.
+	displayNextCookiePair = `;[ \t]*(?:[^;=\s]+[ \t]*;[ \t]*)*[^;=\s]+[ \t]*=`
+)
 
 var (
 	// Display text can include tool errors or user-provided labels.
 	displayURL = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	// A backslash escapes the next character. Without a closing quote, redact
-	// through the end of the field, including a possible trailing backslash.
-	displayQuotedCredential = regexp.MustCompile(`(?i)(?:` +
+	// A plain cookie header extends through the line and any folded lines. A
+	// leading quote can enclose the whole value or be followed by more pairs.
+	displayCookieHeaderOrQuotedCredential = regexp.MustCompile(`(?i)\b(?:set-)?cookie[ \t]*:[ \t]*(?:` +
+		`[^ \t\r\n"']` + displayCookieLine + `|` +
+		displayQuotedValue + `[ \t]*(?:=|` + displayNextCookiePair + `)` + displayCookieLine + `|` +
+		`(?:` + displayQuotedValue + `[ \t]*)?` + displayCookieFold +
+		`)(?:` + displayCookieFold + `)*|(?:` +
 		`["']?\b(?:authorization|cookie)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?|` +
 		`\bbearer\s+|` +
 		`(?:--|["']?\b)` + displayCredentialKey + `["']?\s*[:=]\s*|` +
 		`--` + displayCredentialKey + `\s+` +
-		`)(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?\z))`)
+		`)` + displayQuotedValue)
 	displayCredential   = regexp.MustCompile(`(?i)\b(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|` + displayCredentialKey + `["']?\s*[:=]\s*["']?)[^\s,"';]+|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+`)
 	displayAbsolutePath = regexp.MustCompile(`(^|[\s"'=<(:,\x60])(?:[A-Za-z]:[/\\]|/|\\\\)[^\s"'<>\x60]+`)
 	windowsVolume       = regexp.MustCompile(`^[A-Za-z]:`)
@@ -138,7 +151,7 @@ func newActorResponse(actor store.Actor, token string) actorResponse {
 	redact := strings.NewReplacer(replacements...)
 	display := func(value string) string {
 		// URL redaction can remove backslashes that determine quote boundaries.
-		value = displayQuotedCredential.ReplaceAllString(value, "[REDACTED]")
+		value = displayCookieHeaderOrQuotedCredential.ReplaceAllString(value, "[REDACTED]")
 		value = displayURL.ReplaceAllString(value, "[URL]")
 		value = displayCredential.ReplaceAllString(value, "[REDACTED]")
 		value = displayAbsolutePath.ReplaceAllString(value, "${1}[PATH]")
