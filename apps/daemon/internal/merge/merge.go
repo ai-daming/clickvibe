@@ -9,6 +9,8 @@
 //   - The PR's current HEAD SHA must match the reviewed SHA.
 //   - CI checks must be verified green and no conflicts may exist.
 //   - The begin() hook persists intent *before* the mutating remote call.
+//   - After an acknowledged merge PUT, a fresh PR snapshot under the lock
+//     must show merged state at the exact number, reviewed HEAD and base.
 //   - An indeterminate write outcome is reported as ErrUnknownOutcome; no
 //     retries are attempted. The parent may reconcile.
 //   - An already-merged PR whose identity matches is a definitive success.
@@ -195,10 +197,9 @@ func (g *Guard) acquire(ctx context.Context, key lockKey) (func(), error) {
 // is not re-verified (the merge itself is what advanced it) and no remote
 // merge is issued.
 //
-// On success the returned PullRequest is reported as merged. If the merge
-// command's outcome cannot be determined, ErrUnknownOutcome is returned and
-// the caller must reconcile — Merge never retries and never reports success
-// on failure.
+// After an acknowledged PUT, Merge returns the fresh PR snapshot once it
+// confirms the merge. If confirmation fails, Merge returns ErrUnknownOutcome
+// for reconciliation and wraps the underlying read error when available.
 func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewedSHA, reviewedBaseSHA string, fetchBase func(context.Context) (string, error), begin func() error) (PullRequest, error) {
 	// Validate configuration and intent before any remote interaction.
 	base := strings.TrimSpace(repo.BaseBranch)
@@ -301,8 +302,25 @@ func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewe
 		return pr, fmt.Errorf("%w: pr #%d: %v", ErrUnknownOutcome, number, err)
 	}
 
-	pr.State = "merged"
-	return pr, nil
+	// Confirm the merged PR while still holding the lock and using the
+	// caller's context.
+	fresh, err := g.remote.GetPR(ctx, repo, number)
+	if err != nil {
+		return pr, fmt.Errorf("%w: pr #%d: verifying the merged PR failed: %w", ErrUnknownOutcome, number, err)
+	}
+	if fresh.Number != number {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed PR #%d", ErrUnknownOutcome, number, fresh.Number)
+	}
+	if fresh.State != "merged" {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed state %q after the acknowledged merge", ErrUnknownOutcome, number, fresh.State)
+	}
+	if fresh.HeadSHA != reviewedSHA {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed head %q, reviewed %q", ErrUnknownOutcome, number, fresh.HeadSHA, reviewedSHA)
+	}
+	if fresh.BaseBranch != base {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed base %q, want %q", ErrUnknownOutcome, number, fresh.BaseBranch, base)
+	}
+	return fresh, nil
 }
 
 // check validates an open PR under lock: head identity, conflicts and CI.

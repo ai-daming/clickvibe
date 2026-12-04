@@ -48,11 +48,21 @@ type strictPRHost struct {
 	// caches a stale base). Cleared on Lead resync.
 	frozenBase string
 
-	published   int
-	bodyEdits   int
-	mergeCalls  int // MergePR invocations, including refused ones
-	merged      int
-	issueClosed bool
+	published       int
+	bodyEdits       int
+	mergeCalls      int // MergePR invocations, including refused ones
+	merged          int
+	issueClosed     bool
+	issueReads      int
+	issueCloseCalls int
+	// onMerge, when set, runs inside MergePR after the PUT has been
+	// acknowledged (the PR is already reported merged), modelling an external
+	// actor mutating the PR during the acknowledged merge.
+	onMerge func()
+	// readErrAfterMerge makes GetPR fail for a merged PR, modelling evidence
+	// that is unavailable exactly when the guard verifies the acknowledged
+	// merge. It never affects reads of an open PR.
+	readErrAfterMerge error
 }
 
 func (h *strictPRHost) branchHead(branch string) string {
@@ -60,6 +70,7 @@ func (h *strictPRHost) branchHead(branch string) string {
 }
 
 func (h *strictPRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
+	h.issueReads++
 	state := "open"
 	if h.issueClosed {
 		state = "closed"
@@ -68,6 +79,7 @@ func (h *strictPRHost) GetIssue(_ context.Context, r config.Repo, _ string) (dis
 }
 
 func (h *strictPRHost) CloseIssue(_ context.Context, _ config.Repo, number int) error {
+	h.issueCloseCalls++
 	if number != 1 || h.merged != 1 || h.issueClosed {
 		return fmt.Errorf("unexpected source issue closure")
 	}
@@ -81,6 +93,9 @@ func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.Pul
 	pr.BaseSHA = h.branchHead(pr.BaseBranch)
 	if h.frozenBase != "" {
 		pr.BaseSHA = h.frozenBase
+	}
+	if h.readErrAfterMerge != nil && pr.State == "merged" {
+		return merge.PullRequest{}, h.readErrAfterMerge
 	}
 	return pr, nil
 }
@@ -123,6 +138,9 @@ func (h *strictPRHost) MergePR(_ context.Context, repo config.Repo, n int, sha s
 	}
 	h.pr.State = "merged"
 	h.merged++
+	if h.onMerge != nil {
+		h.onMerge()
+	}
 	return nil
 }
 
@@ -866,5 +884,91 @@ func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
 	}
 	if !strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], newBase) {
 		t.Fatalf("re-admitted Lead missed the stale event with head %s: %.400q", newBase, f.prompts[0])
+	}
+}
+
+// TestStrictMergingReadbackKeepsMergePending covers the blocking guard
+// readback on the real state machine: an acknowledged merge PUT whose fresh
+// snapshot does not prove merged state at the exact number, reviewed HEAD and
+// configured base — or whose verification read fails outright — must never
+// finalize. The task parks for reconciliation with the journaled merge
+// intent intact, zero Issue I/O and exactly one merge PUT.
+func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
+	readOutage := errors.New("fixture GitHub read outage: token [REDACTED]")
+	for _, tc := range []struct {
+		name   string
+		setup  func(f *strictFixture)
+		wantIn []string // substrings the reconcile prompt must carry
+	}{
+		{
+			name: "head-retargeted-to-another-base-during-acknowledged-put",
+			setup: func(f *strictFixture) {
+				// The retarget target must exist so the fake host can resolve
+				// its BaseSHA from the real origin.
+				f.git(f.editor, "push", "origin", "main:refs/heads/release")
+				f.host.onMerge = func() { f.host.pr.BaseBranch = "release" }
+			},
+			wantIn: []string{"readback observed base", `"release"`},
+		},
+		{
+			name: "readback-evidence-unavailable",
+			setup: func(f *strictFixture) {
+				f.host.readErrAfterMerge = readOutage
+			},
+			wantIn: []string{"verifying the merged PR failed", readOutage.Error()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			head := f.commitCandidate("candidate")
+			frozen := f.originBase()
+			f.seedPR17()
+			f.seedMergingAdmission(func(t *store.Task) {
+				t.Branch = strictIssueBranch
+				t.PRNumber = 17
+				t.ReviewedSHA, t.ReviewedBaseSHA = head, frozen
+				t.ResumeState = store.Merging
+			})
+			tc.setup(f)
+			task := f.claimMerging()
+
+			if err := f.engine.Run(f.ctx, task); err != nil {
+				t.Fatalf("engine run: %v", err)
+			}
+			parked, err := f.db.Task(f.ctx, f.taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parked.State != store.Reconcile || parked.ResumeState != store.Merging {
+				t.Fatalf("unproven merge did not park for reconciliation: state=%s resume=%s",
+					parked.State, parked.ResumeState)
+			}
+			if parked.PendingEffect != "merge:"+head || parked.ReconcileAction != "" {
+				t.Fatalf("the journaled merge intent was not preserved: %+v", parked)
+			}
+			if parked.ReviewedSHA != head || parked.ReviewedBaseSHA != frozen {
+				t.Fatalf("the frozen candidate was disturbed by an unproven merge: %+v", parked)
+			}
+			attention, err := f.db.OpenAttention(f.ctx, parked.ID)
+			if err != nil || attention.Kind != hitl.KindReconcileRequired {
+				t.Fatalf("reconciliation lacks a durable attention: %+v (%v)", attention, err)
+			}
+			for _, want := range tc.wantIn {
+				if !strings.Contains(attention.Prompt, want) {
+					t.Fatalf("reconcile prompt lacks the actionable cause %q: %s", want, attention.Prompt)
+				}
+			}
+			if f.host.mergeCalls != 1 || f.host.merged != 1 {
+				t.Fatalf("merge endpoint calls=%d confirmed=%d, want exactly one acknowledged PUT",
+					f.host.mergeCalls, f.host.merged)
+			}
+			if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
+				t.Fatalf("issue I/O ran before the merge was proven: reads=%d close calls=%d",
+					f.host.issueReads, f.host.issueCloseCalls)
+			}
+			if f.agentRuns != 0 {
+				t.Fatalf("an agent ran on the unproven merge path: %d", f.agentRuns)
+			}
+		})
 	}
 }
