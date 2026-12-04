@@ -191,6 +191,56 @@ exit 1
 	}
 }
 
+func TestCLIDeadlinePreservesStderr(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, prefix string
+		call                 func(*Client, context.Context, config.Repo) error
+	}{
+		{"close issue", "PATCH", "close issue testorg/project#113", func(c *Client, ctx context.Context, repo config.Repo) error {
+			return c.CloseIssue(ctx, repo, 113)
+		}},
+		{"read actor", "GET", "github: resolve actor for testorg/project", func(c *Client, ctx context.Context, repo config.Repo) error {
+			_, err := c.Actor(ctx, repo)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("EXPECTED_METHOD", tc.method)
+			countingGH(t, counter, `[ "$5 $6" = "--method $EXPECTED_METHOD" ] || exit 31
+printf 'gh: connection reset while calling %s\nAuthorization: Bearer short-secret\nghp_FIXTURE_TOKEN\nproxy %s\n%0300d\n' "$6" "$HTTPS_PROXY" 0 >&2
+exec sleep 30
+`)
+			c := New(nil)
+			c.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret@proxy.example:7890"}
+			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+
+			err := tc.call(c, ctx, config.Repo{Repo: "testorg/project"})
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatalf("want context deadline exceeded, got %v", err)
+			}
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("deadline produced %d calls, want 1", calls)
+			}
+			prefix := tc.prefix + ": context deadline exceeded: "
+			detail, ok := strings.CutPrefix(err.Error(), prefix)
+			wantDetail := "gh: connection reset while calling " + tc.method +
+				" Authorization: Bearer [REDACTED] [REDACTED] proxy http://[REDACTED]@proxy.example:7890 "
+			if !ok || !strings.HasPrefix(detail, wantDetail) ||
+				len(detail) != stderrSummaryLimit+len("...") || !strings.HasSuffix(detail, "...") {
+				t.Fatal("deadline error lost its operation or bounded, sanitized CLI diagnostic")
+			}
+			if strings.ContainsAny(detail, "\r\n\t") ||
+				strings.Contains(detail, "short-secret") || strings.Contains(detail, "FIXTURE_TOKEN") ||
+				strings.Contains(detail, "proxy-user") || strings.Contains(detail, "proxy-secret") {
+				t.Fatal("deadline error retained raw whitespace or exposed credentials")
+			}
+		})
+	}
+}
+
 func TestGetIssueWithDependenciesGetsNativeCrossRepoDependencies(t *testing.T) {
 	fakeGH(t, `case "$4" in
   repos/testorg/project/issues/113)
@@ -456,8 +506,11 @@ exit 1
 		cancelled <- time.Now()
 	}()
 	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
-	if !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "gh: server error (HTTP 502)") {
+		t.Fatalf("cancelled wait lost the last CLI diagnostic: %v", err)
 	}
 	select {
 	case at := <-cancelled:
