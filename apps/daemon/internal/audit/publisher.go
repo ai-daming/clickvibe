@@ -180,16 +180,16 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 	taskField, keyField := logField(task.ID), logField(key)
 	claimed, err := claim(side)
 	if err != nil {
-		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField,
-			sanitizeCause(envelope, err))
+		cause, _ := safeCause(envelope, err)
+		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField, cause)
 		return
 	}
 	if !claimed {
 		return
 	}
 	if _, err := p.GitHub.PostComment(side, repo, task.IssueNumber, p.finalBody(task, kind, key, body)); err != nil {
-		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField,
-			sanitizeCause(envelope, err))
+		cause, _ := safeCause(envelope, err)
+		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField, cause)
 	}
 }
 
@@ -344,13 +344,11 @@ func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDeli
 			}
 		}
 		if !withheld {
-			return sanitizeCause(envelope, failure)
+			text, _ := safeCause(envelope, failure)
+			return text
 		}
-		switch {
-		case errors.Is(failure, context.Canceled):
-			return "context canceled; details withheld: task privacy envelope unavailable"
-		case errors.Is(failure, context.DeadlineExceeded):
-			return "context deadline exceeded; details withheld: task privacy envelope unavailable"
+		if label := typedContextCause(failure); label != "" {
+			return label + "; details withheld: task privacy envelope unavailable"
 		}
 		return "details withheld: task privacy envelope unavailable"
 	}
@@ -415,6 +413,47 @@ func (p *Publisher) retirePending(ctx context.Context, delivery store.AuditDeliv
 	p.warnf("task %s %s pending milestone retired unroutable: %s",
 		logField(delivery.TaskID), delivery.Kind, singleLine(cause))
 	return retireErr
+}
+
+// Trusted, daemon-generated context reasons: they name Go stdlib sentinels
+// the daemon itself produces, carry no error or transcript text, and
+// therefore stay safe to print even when every suspect detail is withheld.
+const (
+	contextCanceledCause = "context canceled"
+	contextDeadlineCause = "context deadline exceeded"
+)
+
+// typedContextCause reports the trusted daemon-generated label for a typed
+// context interruption — matched via errors.Is, so wrapped errors count — or
+// "" for anything else.
+func typedContextCause(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return contextCanceledCause
+	case errors.Is(err, context.DeadlineExceeded):
+		return contextDeadlineCause
+	}
+	return ""
+}
+
+// safeCause is the publisher-level safe wrapper around sanitizeCause for
+// outbound warning lines and reconcile causes. A normal sanitized cause is
+// returned exactly as the sanitizer produced it — never duplicated behind a
+// fallback. When the sanitizer withholds every detail (coverage unavailable
+// or redaction unproven), a wrapped context.Canceled or
+// context.DeadlineExceeded still names itself deterministically, with no raw
+// error text; anything else stays at the withheld constant. The bool reports
+// the trusted-fallback shape, so render paths can escape it directly instead
+// of re-running the quote pipeline that would re-withhold the label.
+func safeCause(r *redactor, err error) (text string, trusted bool) {
+	text = sanitizeCause(r, err)
+	if text != withheldText {
+		return text, false
+	}
+	if label := typedContextCause(err); label != "" {
+		return label + "; details withheld", true
+	}
+	return text, false
 }
 
 func (p *Publisher) warnf(format string, args ...any) {
@@ -601,36 +640,55 @@ func renderMerged(repo config.Repo, pr merge.PullRequest) (string, string) {
 }
 
 // renderReconcile composes the reconcile audit body: a human phase plus a
-// sanitized bounded cause, and deliberately no recovery commands.
+// sanitized bounded cause, and deliberately no recovery commands. Trusted
+// phase labels and typed context causes are fixed daemon vocabulary: they
+// render — HTML-escaped — even when private coverage is unavailable, while
+// untrusted values still go through the failing-closed quote path.
 func renderReconcile(task store.Task, revision int64, phase string, cause error, r *redactor) (string, string) {
 	key := ReconcileMarkerKey(revision)
 
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — paused for reconciliation\n\n")
-	fmt.Fprintf(&b, "Phase: %s\n", quote(r, humanPhase(phase), headlineLimit))
-	if causeText := sanitizeCause(r, cause); causeText != "" {
-		fmt.Fprintf(&b, "Cause: %s\n", quote(r, causeText, causeLimit))
+	if label, trusted := phaseLabel(phase); trusted {
+		// HTML escaping only: the label comes from the closed phase allowlist,
+		// so escaping cannot re-withhold it the way an uncovered quote would.
+		fmt.Fprintf(&b, "Phase: %s\n", escapeMarkdown(bound(label, headlineLimit)))
+	} else {
+		fmt.Fprintf(&b, "Phase: %s\n", quote(r, label, headlineLimit))
+	}
+	if causeText, trusted := safeCause(r, cause); causeText != "" {
+		if trusted {
+			fmt.Fprintf(&b, "Cause: %s\n", escapeMarkdown(bound(causeText, causeLimit)))
+		} else {
+			fmt.Fprintf(&b, "Cause: %s\n", quote(r, causeText, causeLimit))
+		}
 	}
 	b.WriteString("\nThis is an automated audit note; no reply is needed in this thread. " +
 		"Recovery runs through the daemon lifecycle.\n")
 	return b.String(), key
 }
 
-// humanPhase maps internal lifecycle states to reader-friendly phase labels;
-// unknown values fall back verbatim and are escaped downstream.
-func humanPhase(phase string) string {
+// phaseLabel maps internal lifecycle states to reader-friendly phase labels
+// through a closed allowlist of the phases the daemon itself generates (the
+// store state constants plus their established aliases). Trusted labels are
+// fixed daemon vocabulary with no task text, so they render regardless of
+// private-transcript coverage. Any other value is not trusted: it falls back
+// verbatim through the caller's quote path, which escapes it and fails closed
+// to the withheld constant when coverage cannot be proven — never an invented
+// phase name.
+func phaseLabel(phase string) (label string, trusted bool) {
 	switch strings.TrimSpace(strings.ToLower(phase)) {
 	case "":
-		return "unspecified"
+		return "unspecified", true
 	case store.Queued:
-		return "queued"
+		return "queued", true
 	case store.Running, "lead", "worker":
-		return "development"
+		return "development", true
 	case store.Reviewing, "review":
-		return "independent review"
+		return "independent review", true
 	case store.Merging, "merge":
-		return "merge delivery"
+		return "merge delivery", true
 	default:
-		return strings.TrimSpace(phase)
+		return strings.TrimSpace(phase), false
 	}
 }
