@@ -1,0 +1,282 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+type auditCommentEndpoint func(context.Context, config.Repo, int, string) (github.Comment, error)
+
+func (f auditCommentEndpoint) PostComment(ctx context.Context, repo config.Repo, issue int, body string) (github.Comment, error) {
+	return f(ctx, repo, issue, body)
+}
+
+type auditMergeHost struct {
+	*strictPRHost
+	reviewPostStarted <-chan struct{}
+}
+
+func (h auditMergeHost) MergePR(ctx context.Context, repo config.Repo, number int, head string) error {
+	select {
+	case <-h.reviewPostStarted:
+		return h.strictPRHost.MergePR(ctx, repo, number, head)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func startRunnerAudit(t *testing.T, p *audit.Publisher) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Run(ctx)
+	}()
+	stop := func() {
+		t.Helper()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("publisher did not stop")
+		}
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestExecutionAuditAllowsMergeWhileReviewPostIsBlocked(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	task := f.claimQueued()
+	f.taskID = task.ID
+	reviewPostStarted := make(chan struct{})
+	reviewPostReturned := make(chan struct{})
+	reviewPosts := make(chan string, 1)
+	endpoint := auditCommentEndpoint(func(ctx context.Context, repo config.Repo, issue int, body string) (github.Comment, error) {
+		select {
+		case <-reviewPostStarted:
+			t.Error("publisher made a second POST before restart")
+			return github.Comment{}, nil
+		default:
+		}
+		defer close(reviewPostReturned)
+		if repo.Repo != f.repo.Repo || issue != 1 {
+			t.Errorf("review POST target = %s#%d", repo.Repo, issue)
+		}
+		saved, err := f.db.Task(ctx, task.ID)
+		if err != nil || saved.ReviewRounds != 1 || saved.ReviewedSHA == "" {
+			t.Errorf("review POST started before commit: state=%s rounds=%d err=%v", saved.State, saved.ReviewRounds, err)
+		}
+		reviewPosts <- body
+		close(reviewPostStarted)
+		<-ctx.Done()
+		return github.Comment{}, ctx.Err()
+	})
+	f.engine.Guard = merge.New(auditMergeHost{f.host, reviewPostStarted})
+	f.engine.Publisher = audit.NewPublisher(f.db, endpoint, f.engine.ResolveRepo, nil)
+	stop := startRunnerAudit(t, f.engine.Publisher)
+
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	final, err := f.db.Task(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.State != store.Merged || f.host.merged != 1 {
+		t.Fatalf("blocked review POST held up merge: state=%s, merges=%d", final.State, f.host.merged)
+	}
+	select {
+	case <-reviewPostReturned:
+		t.Fatal("review POST returned before the merge committed")
+	default:
+	}
+	run, err := f.engine.latestRun(f.ctx, final.ID, roleReview)
+	if err != nil || run == nil {
+		t.Fatalf("load actual reviewer run: %v", err)
+	}
+	reviewKey := fmt.Sprintf("review/run=%d", run.ID)
+	if body := <-reviewPosts; !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditReview, reviewKey)) {
+		t.Fatalf("review POST did not use run %d: %q", run.ID, body)
+	}
+	stop()
+
+	// Replay the same accepted run after the uncertain POST. The persisted
+	// claim suppresses it, and the pending merge remains available to a new loop.
+	mergePosts := make(chan string, 2)
+	f.engine.Publisher = audit.NewPublisher(f.db, auditCommentEndpoint(func(_ context.Context, repo config.Repo, issue int, body string) (github.Comment, error) {
+		if repo.Repo != f.repo.Repo || issue != 1 {
+			t.Errorf("resumed POST target = %s#%d", repo.Repo, issue)
+		}
+		mergePosts <- body
+		return github.Comment{ID: 1}, nil
+	}), f.engine.ResolveRepo, nil)
+	verdict, err := review.Parse(final.ReviewReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.engine.enqueueReview(f.ctx, final, run.ID, run.Attempt, final.ReviewedSHA, *verdict)
+	mergeKey := fmt.Sprintf("merge/pr=%d:head=%s", final.PRNumber, final.ReviewedSHA)
+	events, err := f.db.AuditEvents(f.ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Key != mergeKey {
+		t.Fatalf("outbox after replay = %+v, %v; want only %s", events, err, mergeKey)
+	}
+	stopResumed := startRunnerAudit(t, f.engine.Publisher)
+	select {
+	case body := <-mergePosts:
+		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditMerge, mergeKey)) {
+			t.Fatalf("resumed POST did not identify the verified merge: %q", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("resumed publisher did not POST pending merge")
+	}
+	stopResumed()
+	if len(mergePosts) != 0 {
+		t.Fatalf("resumed publisher duplicated POSTs: %d extra", len(mergePosts))
+	}
+}
+
+func TestExecutionAuditSkipsReviewRejectedByFinalCIGate(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	f.repo.Enabled = true
+	f.engine.Publisher = audit.NewPublisher(f.db, nil, f.engine.ResolveRepo, nil)
+	agent := f.engine.Agent
+	f.engine.Agent = fakeRole(func(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
+		result, err := agent.Run(ctx, req, hooks)
+		if req.Role.Backend == "claude" {
+			events, queryErr := f.db.AuditEvents(ctx, 10)
+			if queryErr != nil || len(events) != 0 {
+				t.Errorf("outbox before acceptance = %+v, %v", events, queryErr)
+			}
+			f.host.pr.ChecksGreen = false
+		}
+		return result, err
+	})
+	final := f.dispatch()
+	attention, err := f.db.OpenAttention(f.ctx, final.ID)
+	if err != nil || final.State != store.NeedsInput || final.ResumeState != store.Running ||
+		final.ReviewRounds != 0 || attention.Kind != "needs_input" || f.host.mergeCalls != 0 {
+		t.Fatalf("rejected approval changed CI recovery: task=%+v attention=%+v err=%v", final, attention, err)
+	}
+	events, err := f.db.AuditEvents(f.ctx, 10)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("outbox after rejected approval = %+v, %v", events, err)
+	}
+}
+
+func TestExecutionAuditPublishesRecoveredMerge(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	f.host.pr.State = "merged"
+	base := f.originBase()
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber = strictIssueBranch, 17
+		task.ReviewedSHA, task.ReviewedBaseSHA = head, base
+		task.ResumeState, task.ReconcileAction = store.Merging, "resume"
+		task.PendingEffect = "merge:" + head
+	})
+	f.engine.Publisher = audit.NewPublisher(f.db, nil, f.engine.ResolveRepo, nil)
+	final := f.dispatch()
+	if final.State != store.Merged || final.PendingEffect != "" || f.host.mergeCalls != 0 {
+		t.Fatalf("recovered merge state=%s effect=%q merge calls=%d", final.State, final.PendingEffect, f.host.mergeCalls)
+	}
+	events, err := f.db.AuditEvents(f.ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Kind != store.AuditMerge ||
+		events[0].PRNumber != 17 || events[0].HeadSHA != head {
+		t.Fatalf("recovered merge outbox = %+v, %v", events, err)
+	}
+}
+
+func TestExecutionAuditResumesAppliedDetachedReview(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := approveVerdictText()
+	binding.Result = &reviewerTurnResult{Text: raw, SessionID: "sess-1"}
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	verdict, err := review.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate shutdown in the gap between acceptance and enqueue.
+	err = engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, raw, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.Publisher = audit.NewPublisher(engine.Store, nil, engine.ResolveRepo, nil)
+	engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+		return &fakeDetachable{events: make(chan SessionEvent), sessionID: "sess-1"}, nil
+	}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+		RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+	probe := resumeProbe{}
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := engine.Store.Task(t.Context(), task.ID)
+	if err != nil || fresh.State != store.ReadyToMerge || fresh.ReviewRounds != 1 {
+		t.Fatalf("resumed task = %s, rounds=%d, err=%v", fresh.State, fresh.ReviewRounds, err)
+	}
+	events, err := engine.Store.AuditEvents(t.Context(), 10)
+	if err != nil || len(events) != 1 || events[0].Key != fmt.Sprintf("review/run=%d", run.ID) {
+		t.Fatalf("resumed review outbox = %+v, %v", events, err)
+	}
+}
+
+func TestExecutionAuditReconcileUsesLiveCauseWithFeedbackOff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		feedback bool
+	}{
+		{name: "audit"},
+		{name: "HITL", feedback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, _, _ := newReviewerFixture(t)
+			repo.Enabled, repo.GitHubCommentFeedback = true, tc.feedback
+			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+			engine.Publisher = audit.NewPublisher(engine.Store, nil, engine.ResolveRepo, nil)
+			cause := fmt.Errorf("private operation text: %w", context.DeadlineExceeded)
+			if err := engine.fail(t.Context(), task, cause); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := engine.Store.Task(t.Context(), task.ID)
+			if err != nil || fresh.State != store.Reconcile || fresh.ResumeState != store.Reviewing {
+				t.Fatalf("reconcile state = %s, resume=%s, err=%v", fresh.State, fresh.ResumeState, err)
+			}
+			attention, err := engine.Store.OpenAttention(t.Context(), task.ID)
+			if err != nil || attention.Kind != store.AttentionReconcile {
+				t.Fatalf("attention = %+v, %v", attention, err)
+			}
+			event, ok, err := engine.Store.ClaimAuditEvent(t.Context())
+			if err != nil || ok == tc.feedback {
+				t.Fatalf("reconcile claim = %+v, ok=%v, err=%v", event, ok, err)
+			}
+			if ok && (event.Key != audit.ReconcileMarkerKey(attention.Revision) ||
+				!strings.Contains(event.Evidence, "interrupted: deadline exceeded") ||
+				strings.Contains(event.Evidence, "private operation text")) {
+				t.Fatalf("reconcile evidence = %+v", event)
+			}
+		})
+	}
+}

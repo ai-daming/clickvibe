@@ -604,6 +604,10 @@ func TestMigrateLegacy224V7ArchivesBodiesWithoutSendableCopy(t *testing.T) {
 	seedV5(t, path)
 	now := ns(time.Now().UTC())
 	seedLegacy224Audit(t, path, 7, []string{
+		// Keep the legacy reconcile milestone eligible for FIFO delivery.
+		`UPDATE tasks SET state='reconcile',resume_state='reviewing',revision=4 WHERE id='t-old'`,
+		`INSERT INTO attentions(task_id,kind,revision,prompt_text,created_at) VALUES
+			('t-old','reconcile_required',4,'legacy pause',` + strconv.FormatInt(now, 10) + `)`,
 		// A legacy-claimed identity: the removed dispatcher journaled this
 		// attempt before stopping, so migration must not re-enqueue it.
 		`INSERT INTO audit_comments(task_id,marker_key,claimed_at) VALUES ('t-old','review/run=2',` + strconv.FormatInt(now, 10) + `)`,
