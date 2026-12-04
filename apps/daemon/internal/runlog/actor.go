@@ -23,7 +23,7 @@ func PrepareActorLog(root string, task store.Task, actor store.Actor, turn *stor
 	}
 	run := store.Run{
 		ID: turn.ID, TaskID: turn.TaskID, ActorID: actor.ID, Role: actor.Role, Label: actor.Label,
-		ParentRunID: turn.ParentRunID, StartedAt: turn.StartedAt,
+		Attempt: turn.TurnIndex, ParentRunID: turn.ParentRunID, StartedAt: turn.StartedAt,
 	}
 	scope, root, dir, err := openRunDir(root, task, run)
 	if err != nil {
@@ -49,7 +49,7 @@ func ResumeActorLog(root string, task store.Task, actor store.Actor, turn *store
 	}
 	run := store.Run{
 		ID: turn.ID, TaskID: turn.TaskID, ActorID: actor.ID, Role: actor.Role, Label: actor.Label,
-		ParentRunID: turn.ParentRunID, StartedAt: turn.StartedAt,
+		Attempt: turn.TurnIndex, ParentRunID: turn.ParentRunID, StartedAt: turn.StartedAt,
 	}
 	scope, root, dir, err := openRunDir(root, task, run)
 	if err != nil {
