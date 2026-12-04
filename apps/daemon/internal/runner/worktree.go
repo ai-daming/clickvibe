@@ -251,12 +251,15 @@ func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref st
 // other git invocations stay single-shot.
 var defaultFetchRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
-// Transient faults git reports for GitHub backend hiccups (HTTP 5xx in the
-// classic curl forms), flaky TLS/network transports and resolver failures,
-// matched case-insensitively against the folded stderr of a failed fetch.
+// Transient faults git reports for GitHub backend hiccups (bare HTTP 5xx,
+// curl's "The requested URL returned error" form and proxy CONNECT tunnel
+// 5xx), flaky TLS/network transports and resolver failures, matched
+// case-insensitively against the folded stderr of a failed fetch.
 var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
 	`\bthe requested url returned error: 5[0-9][0-9]\b` +
-	`|\brpc failed; http 5[0-9][0-9]\b` +
+	`|\bhttp 5[0-9][0-9]\b` +
+	`|\bconnect tunnel failed, response 5[0-9][0-9]\b` +
+	`|\btls handshake\b` +
 	`|\bgnutls[ _]handshake\b|\bgnutls recv error\b` +
 	`|\bopenssl ssl[_ ]connect\b` +
 	`|\bconnection reset\b` +
@@ -266,15 +269,17 @@ var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
 	`|\bcould not resolve host\b`)
 
 // Permanent fetch failures must never be replayed, even when the same stderr
-// also carries a transient-looking keyword: HTTP 4xx, auth/permission
-// rejections, missing repository or remote ref, invalid refs and certificate
-// verification failures are all deterministic.
+// also carries a transient-looking keyword: HTTP 4xx (incl. proxy CONNECT
+// 407), auth/permission rejections, missing repository or remote ref, invalid
+// refs and certificate verification failures are all deterministic.
 var permanentFetchStderrPattern = regexp.MustCompile(`(?i)` +
 	`\bthe requested url returned error: 4[0-9][0-9]\b` +
-	`|\brpc failed; http 4[0-9][0-9]\b` +
+	`|\bhttp 4[0-9][0-9]\b` +
+	`|\bconnect tunnel failed, response 4[0-9][0-9]\b` +
 	`|\bauthentication failed\b|\bpermission denied\b` +
 	`|\bcould not read from remote repository\b` +
-	`|\bcouldn't find remote ref\b|\brepository '[^']*' not found\b` +
+	`|\bcouldn't find remote ref\b` +
+	`|\brepository not found\b|\brepository '[^']*' not found\b` +
 	`|\binvalid refspec\b` +
 	`|\bssl certificate problem\b|\bcertificate verification failed\b`)
 
@@ -374,18 +379,12 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 // branch and returns the exact fetched commit SHA. The leading + in the
 // refspec keeps the fetch working after an upstream force push. The caller
 // must hold the per-repo cache lock so no concurrent FetchBase/Prepare can
-// interleave. The fetch is an idempotent read, so transient git exit
-// diagnostics (5xx, flaky TLS/network, resolver faults) are retried within
-// defaultFetchRetryDelays; permanent diagnostics (HTTP 4xx, auth/permission,
-// missing repository/remote ref, invalid refs, certificate verification)
-// and local git failures (start errors, the per-attempt timeout) fail
-// immediately. A canceled or expired caller context returns ctx.Err()
-// directly and starts no further attempts. The returned SHA is resolved from
-// this fetch's own FETCH_HEAD snapshot, not from the shared
-// refs/remotes/origin/<base> tracking ref: FETCH_HEAD lives in the bare
-// cache's own GIT_DIR, while the tracking ref lives in the shared common dir
-// and can be rewritten by a plain `git fetch` from a linked Lead/Worker
-// worktree that holds no cache.lock.
+// interleave. The idempotent fetch retries transient git exit diagnostics
+// within defaultFetchRetryDelays; permanent diagnostics and local git
+// failures fail immediately, and a canceled or expired caller context
+// returns ctx.Err() directly. The returned SHA is resolved from this fetch's
+// own FETCH_HEAD snapshot, not from the shared refs/remotes/origin/<base>
+// tracking ref, which a foreign fetch may rewrite without holding cache.lock.
 func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache string) (string, error) {
 	baseRef := "refs/heads/" + repo.BaseBranch
 	if _, err := w.git(ctx, repo, cache, "check-ref-format", baseRef); err != nil {
