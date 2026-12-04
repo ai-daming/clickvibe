@@ -3,6 +3,7 @@ package bridge
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -53,9 +54,81 @@ func normalizeCommand(text string) string {
 
 // isApprovalWord reports whether the message is exactly one allowlisted
 // approval word (no embedded punctuation, suffixes or extra content).
+// Question-mark forms ("合并？", "approve?") are never approval words: they
+// are questions about merging and go through read-only triage instead.
 func isApprovalWord(text string) bool {
+	if isQuestionForm(text) {
+		return false
+	}
 	_, ok := approvalWords[normalizeCommand(text)]
 	return ok
+}
+
+// isQuestionForm reports whether the message asks a question rather than
+// issuing a directive: any ? / ？ in the text marks it as a question, so a
+// bare "合并？" or "approve?" is triaged read-only and never approved
+// deterministically (defense in depth also blocks natural approvals on
+// question-shaped messages).
+func isQuestionForm(text string) bool {
+	return strings.ContainsAny(strings.TrimSpace(text), "?？")
+}
+
+// slashPayload parses a "<cmd> <payload>" command such as "/steer 把标题改短"
+// or "/reply 蓝色". cmd must be the exact lower-cased, whitespace-trimmed
+// prefix followed by a word boundary; the payload is the exact remaining
+// user text (never model-derived). ok=false for bare commands without a
+// payload and for look-alike prefixes ("/steered"): those are invalid or
+// misplaced commands and fall through to read-only triage, never to writes.
+func slashPayload(text, cmd string) (payload string, ok bool) {
+	t := strings.TrimSpace(text)
+	if !strings.HasPrefix(strings.ToLower(t), cmd) {
+		return "", false
+	}
+	rest := t[len(cmd):]
+	if rest == "" {
+		return "", false
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	if !unicode.IsSpace(r) {
+		return "", false
+	}
+	payload = strings.TrimSpace(rest)
+	if payload == "" {
+		return "", false
+	}
+	return payload, true
+}
+
+// knownSlashCommands is the set of command words the bridge understands.
+// A message whose FIRST token is one of these is a slash-command attempt:
+// recognized-and-lawful attempts dispatch directly; invalid or misplaced
+// attempts get deterministic guidance (lawful commands for the state) —
+// never a model call and never a write.
+var knownSlashCommands = map[string]bool{
+	"/steer": true, "/reply": true, "/cancel": true, "/resume": true,
+	"/resolve-unmerged": true, "/resolve_unmerged": true,
+	"/approve": true, "/merge": true,
+}
+
+// slashAttempt reports whether the message opens with a KNOWN command word
+// (first whitespace-delimited token, case-insensitive), returning the
+// command word and the exact remaining payload. Unknown leading tokens
+// (pasted paths, "/usr/bin") are not attempts: they stay natural text for
+// read-only triage.
+func slashAttempt(text string) (cmd, payload string, attempt bool) {
+	t := strings.TrimSpace(text)
+	if t == "" || t[0] != '/' {
+		return "", "", false
+	}
+	head, rest := t, ""
+	if i := strings.IndexFunc(t, unicode.IsSpace); i >= 0 {
+		head, rest = t[:i], strings.TrimSpace(t[i+1:])
+	}
+	cmd = strings.ToLower(head)
+	if !knownSlashCommands[cmd] {
+		return "", "", false
+	}
+	return cmd, rest, true
 }
 
 // isCancelCommand matches a standalone "/cancel".

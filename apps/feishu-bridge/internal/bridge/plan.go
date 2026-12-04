@@ -22,13 +22,24 @@ type actionPlan struct {
 	Key             string               `json:"key"`
 	Command         daemonclient.Command `json:"command"`
 	SourceMessageID string               `json:"source_message_id,omitempty"`
+	// ReplyKind labels actReply plans ("answer" for a needs_input decision,
+	// "rework" for a ready_to_merge send-back) so acknowledgements label a
+	// re-queued task as continued work vs rework deterministically, including
+	// on replay. Empty for every other kind.
+	ReplyKind string `json:"reply_kind,omitempty"`
 }
+
+// reply kinds for actReply plans (see actionPlan.ReplyKind).
+const (
+	replyAnswer = "answer"
+	replyRework = "rework"
+)
 
 // planAction loads the saved plan for this message or builds and saves a new
 // one. SaveAction is first-write-wins, so concurrent deliveries converge on
 // one plan.
 func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Binding,
-	action string, cmd daemonclient.Command) (*actionPlan, error) {
+	action string, cmd daemonclient.Command, replyKind string) (*actionPlan, error) {
 	key := store.ActionKey(msg.Bot, msg.MessageID)
 	raw, err := s.Store.LoadAction(ctx, key)
 	if err == nil {
@@ -48,6 +59,7 @@ func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Bi
 		Key:             key,
 		Command:         cmd,
 		SourceMessageID: msg.MessageID,
+		ReplyKind:       replyKind,
 	}
 	encoded, err := json.Marshal(plan)
 	if err != nil {

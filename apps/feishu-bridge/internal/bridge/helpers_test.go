@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -67,25 +68,38 @@ type mockDaemon struct {
 	snapshot   []daemonclient.Task
 	cur        string
 	mutations  []mutation
-	failStatus map[string]int // path substring -> status override
+	failStatus map[string]int    // path substring -> status override
+	failBody   map[string]string // path substring -> raw body override
+	// mutationResult is the {task: ...} envelope payload returned by
+	// accepted mutations (default: empty object).
+	mutationResult map[string]any
+	// nodeInfo / nodeInfoStatus drive GET /api/v1/node/info for the
+	// boundQueueSummary probes; status 0 (default) answers 404 so probes
+	// degrade.
+	nodeInfo       *daemonclient.NodeInfo
+	nodeInfoStatus int
 
 	sse chan string
 
+	mux    *http.ServeMux
 	server *httptest.Server
 }
 
 func newMockDaemon() *mockDaemon {
 	m := &mockDaemon{
-		tasks:      make(map[string]daemonclient.Task),
-		attention:  make(map[string]*daemonclient.Attention),
-		failStatus: make(map[string]int),
-		sse:        make(chan string, 64),
+		tasks:          make(map[string]daemonclient.Task),
+		attention:      make(map[string]*daemonclient.Attention),
+		failStatus:     make(map[string]int),
+		failBody:       make(map[string]string),
+		mutationResult: map[string]any{},
+		sse:            make(chan string, 64),
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v1/tasks", m.handleTasks)
-	mux.HandleFunc("/api/v1/tasks/", m.handleTask)
-	mux.HandleFunc("/api/v1/events/stream", m.handleStream)
-	m.server = httptest.NewServer(mux)
+	m.mux = http.NewServeMux()
+	m.mux.HandleFunc("/api/v1/tasks", m.handleTasks)
+	m.mux.HandleFunc("/api/v1/tasks/", m.handleTask)
+	m.mux.HandleFunc("/api/v1/events/stream", m.handleStream)
+	m.mux.HandleFunc("/api/v1/node/info", m.handleNodeInfo)
+	m.server = httptest.NewServer(m.mux)
 	return m
 }
 
@@ -93,6 +107,62 @@ func (m *mockDaemon) close() { m.server.Close() }
 
 func (m *mockDaemon) client() *daemonclient.Client {
 	return daemonclient.New(testNode, m.server.URL, "test-token", nil)
+}
+
+// roundTripperClient serves the same mock daemon entirely in-memory (no
+// TCP), so new tests run even without loopback networking.
+func (m *mockDaemon) roundTripperClient() *daemonclient.Client {
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		m.mux.ServeHTTP(rec, r)
+		_ = r.Body.Close()
+		return rec.Result(), nil
+	})
+	return daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{Transport: rt})
+}
+
+// roundTripperFunc adapts a function to an http.RoundTripper.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// setNodeInfo configures the node info probe response (status 0 -> 404).
+func (m *mockDaemon) setNodeInfo(info *daemonclient.NodeInfo, status int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nodeInfo, m.nodeInfoStatus = info, status
+}
+
+// setMutationResult overrides the {task: ...} envelope payload returned by
+// accepted mutations.
+func (m *mockDaemon) setMutationResult(result map[string]any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mutationResult = result
+}
+
+// setFailureBody injects a raw response body with a status for mutations
+// matching pathSubstring (status 0 means 200 with the raw body).
+func (m *mockDaemon) setFailureBody(pathSubstring string, status int, body string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failStatus[pathSubstring] = status
+	m.failBody[pathSubstring] = body
+}
+
+func (m *mockDaemon) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
+	m.mu.Lock()
+	info, status := m.nodeInfo, m.nodeInfoStatus
+	m.mu.Unlock()
+	if status != 0 {
+		writeJSON(w, status, errBody("unavailable", "injected node info failure"))
+		return
+	}
+	if info == nil {
+		writeJSON(w, http.StatusNotFound, errBody("not_found", "no node info"))
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 // setTask registers the task detail served by GET /tasks/{id} and the
@@ -177,11 +247,24 @@ func (m *mockDaemon) handleTask(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(rest, "/") {
 		// Mutation: /reply, /steer or /actions/{action}.
 		m.recordMutation(r)
+		if body, ok := m.bodyFor(r.URL.Path); ok {
+			status := m.failureFor(r.URL.Path)
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
 		if status := m.failureFor(r.URL.Path); status != 0 {
 			writeJSON(w, status, errBody("conflict", "injected failure"))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"task": map[string]any{}})
+		m.mu.Lock()
+		envelope := map[string]any{"task": m.mutationResult}
+		m.mu.Unlock()
+		writeJSON(w, http.StatusOK, envelope)
 		return
 	}
 	taskID := rest
@@ -226,6 +309,17 @@ func (m *mockDaemon) failureFor(path string) int {
 	return 0
 }
 
+func (m *mockDaemon) bodyFor(path string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for substr, body := range m.failBody {
+		if strings.Contains(path, substr) {
+			return body, true
+		}
+	}
+	return "", false
+}
+
 func (m *mockDaemon) handleStream(w http.ResponseWriter, r *http.Request) {
 	if ct := r.Header.Get("Last-Event-ID"); ct != "" {
 		// Recorded for debugging; resume semantics are the daemon's concern.
@@ -265,6 +359,40 @@ func externalRoute() config.Route {
 }
 
 // newTestService builds a Service over a temp SQLite store.
+// stubResponder is the injectable offline classifier for bridge tests: it
+// records every request and returns a scripted result or error.
+type stubResponder struct {
+	mu     sync.Mutex
+	calls  []responder.Request
+	result responder.Result
+	err    error
+}
+
+func (s *stubResponder) Respond(_ context.Context, req responder.Request) (responder.Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, req)
+	if s.err != nil {
+		return responder.Result{}, s.err
+	}
+	return s.result, nil
+}
+
+func (s *stubResponder) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func (s *stubResponder) lastRequest() responder.Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.calls) == 0 {
+		return responder.Request{}
+	}
+	return s.calls[len(s.calls)-1]
+}
+
 func newTestService(t *testing.T, routes ...config.Route) (*Service, *store.Store) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))

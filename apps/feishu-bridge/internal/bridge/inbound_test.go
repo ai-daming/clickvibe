@@ -59,6 +59,11 @@ type inboundCase struct {
 	hasAttachments bool      // file/image resources
 	dropTimestamp  bool      // leave CreatedAt zero on the message
 	msgAt          time.Time // overridden message creation time
+	pendingEffect  string    // task.PendingEffect (reconcile gates)
+
+	// model injects the offline classifier; nil = production nil responder.
+	model          *stubResponder
+	wantModelCalls int
 
 	wantMutations int      // daemon writes expected afterwards
 	wantPath      string   // mutation path substring
@@ -72,8 +77,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 	svc, st := newTestService(t, testRoute("compact"))
 	daemon := newMockDaemon()
 	defer daemon.close()
-	// Owners contract: lower-case repo -> client (not node id).
-	svc.Owners[testRepo] = daemon.client()
+	// In-memory RoundTripper: the whole table runs without TCP networking.
+	svc.Owners[testRepo] = daemon.roundTripperClient()
+	svc.Responder = tc.model
 
 	binding := seedBinding(t, st, testIssue, testRequester, "running")
 	if !tc.emptyTaskID {
@@ -81,7 +87,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			t.Fatalf("link task: %v", err)
 		}
 	}
-	daemon.setTask(testTask(tc.taskState), tc.attention)
+	task := testTask(tc.taskState)
+	task.PendingEffect = tc.pendingEffect
+	daemon.setTask(task, tc.attention)
 	if tc.failStatus != 0 {
 		daemon.setFailure("/t1/", tc.failStatus)
 	}
@@ -135,6 +143,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 		if countKeys(t, st, tc.wantHintKey) == 0 {
 			t.Fatalf("expected outbox key prefix %q, got %v", tc.wantHintKey, pendingKeys(t, st))
 		}
+	}
+	if tc.model != nil && tc.model.callCount() != tc.wantModelCalls {
+		t.Fatalf("model calls = %d, want %d", tc.model.callCount(), tc.wantModelCalls)
 	}
 }
 

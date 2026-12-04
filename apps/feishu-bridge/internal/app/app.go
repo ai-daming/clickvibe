@@ -19,6 +19,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -157,12 +158,7 @@ func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	// bridge.Service.Owners is repo-keyed routing (see daemonclient.Discover);
 	// the per-node stream consumers live in a.Nodes.
-	bridgeSvc := &bridge.Service{
-		Config: &cfg,
-		Store:  db,
-		Owners: routing,
-		Logger: logger,
-	}
+	bridgeSvc := newBridgeService(cfg, db, routing, logger)
 	a := &App{
 		Config:  &cfg,
 		Store:   db,
@@ -308,4 +304,22 @@ func (a *App) run(ctx context.Context) error {
 
 func lowerRepo(repo string) string {
 	return strings.ToLower(strings.TrimSpace(repo))
+}
+
+// newBridgeService assembles the bridge service for production: the
+// bound-thread front-desk responder runs over the intake Pi engine with the
+// configured model and the configured report-file whitelist
+// (front_desk_report_dirs; empty disables report file reading). The
+// responder is the ONLY path natural-language messages take — a nil
+// responder would consume them conservatively without writes — so production
+// always wires it here.
+func newBridgeService(cfg config.Config, db *store.Store, routing map[string]*daemonclient.Client,
+	logger *slog.Logger) *bridge.Service {
+	return &bridge.Service{
+		Config:    &cfg,
+		Store:     db,
+		Owners:    routing,
+		Responder: responder.New(cfg.IntakeAgent.Model, cfg.FrontDeskReportDirs),
+		Logger:    logger,
+	}
 }
