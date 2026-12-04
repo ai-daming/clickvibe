@@ -274,6 +274,21 @@ func verifyClosedReviewer(ctx context.Context, meta shim.Meta) error {
 	}
 }
 
+// errDeferredReviewerCleanup marks a committed Reviewer CI handoff whose
+// verified teardown was deferred: the route, sidecar, scratch and recovery
+// run are already committed, so Engine.fail passes the actual error to the
+// scheduler without a failure write; only the restart settle path recovers.
+var errDeferredReviewerCleanup = errors.New("runner: committed Reviewer CI handoff cleanup deferred")
+
+// deferCommittedCleanup tags a committed-route settle failure while keeping
+// its cause; only an actual ErrHotDetach passes through unchanged.
+func deferCommittedCleanup(err error) error {
+	if errors.Is(err, ErrHotDetach) {
+		return ErrHotDetach
+	}
+	return fmt.Errorf("%w: %w", errDeferredReviewerCleanup, err)
+}
+
 // closeAndCleanupReviewerCIHandoff is the exact committed-CI teardown shared
 // by every committed Reviewer settle path. The production stdio driver's
 // Close returns nil even on an unconfirmed teardown, so ownership is released
@@ -331,11 +346,13 @@ func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecut
 	if writer != nil {
 		run.TokensIn, run.TokensOut = b.Result.TokensIn, b.Result.TokensOut
 		if err := e.finishCIRouteRun(ctx, writer, run, b.CIRoute.Summary); err != nil {
-			return err
+			// The committed route owns the durable state: a failed finish
+			// defers the cleanup instead of surfacing as a task failure.
+			return deferCommittedCleanup(err)
 		}
 	}
 	if err := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run); err != nil {
-		return err
+		return deferCommittedCleanup(err)
 	}
 	notify()
 

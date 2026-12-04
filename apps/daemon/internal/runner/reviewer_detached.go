@@ -426,30 +426,38 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 				return errors.Join(err, ferr)
 			}
 		}
-		current, ferr := e.Store.Task(ctx, task.ID)
-		if ferr != nil {
-			return errors.Join(err, ferr)
+		committed := handoff != "" && routeErr == nil
+		if !committed {
+			current, ferr := e.Store.Task(ctx, task.ID)
+			if ferr != nil {
+				return errors.Join(err, ferr)
+			}
+			*task = current
 		}
-		*task = current
 		if writer != nil {
 			if ferr := finishReviewerRun(ctx, writer, *run, err); ferr != nil {
+				if committed {
+					// The committed route already owns the durable state:
+					// defer the cleanup instead of a task failure.
+					return deferCommittedCleanup(errors.Join(err, ferr))
+				}
 				return errors.Join(err, ferr)
 			}
 		}
 		notify()
-		if handoff != "" && routeErr == nil {
-			// A committed CI route owns this teardown: a failed or unconfirmed
-			// close preserves the frozen sidecar, the scratch and the finished
-			// recovery run, and the returned error stops the pipeline so no
-			// successor starts over a possibly live Reviewer child.
+		if committed {
+			// The committed route owns this teardown: a failed or
+			// unconfirmed close preserves the frozen sidecar, the scratch
+			// and the finished recovery run, and Engine.fail passes the
+			// wrapped error to the scheduler without a failure write.
 			if teardownErr := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, *run); teardownErr != nil {
-				return teardownErr
+				return deferCommittedCleanup(teardownErr)
 			}
 			// A reply, steer or cancel can arrive while the old execution
 			// closes. Give the pipeline the task as it stands after cleanup.
-			current, err := e.Store.Task(ctx, task.ID)
-			if err != nil {
-				return err
+			current, ferr := e.Store.Task(ctx, task.ID)
+			if ferr != nil {
+				return ferr
 			}
 			*task = current
 			return nil
@@ -919,7 +927,7 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 	// cleanup ordering stays untouched.
 	if handoff != "" {
 		if err := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run); err != nil {
-			return err
+			return deferCommittedCleanup(err)
 		}
 	} else {
 		if err := e.cleanupDetachedReview(context.WithoutCancel(ctx), ws, scratch); err != nil {

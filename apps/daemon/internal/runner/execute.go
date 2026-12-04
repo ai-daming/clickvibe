@@ -213,6 +213,13 @@ func stageLabel(state string) string {
 }
 
 func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
+	if errors.Is(cause, errDeferredReviewerCleanup) {
+		// A committed Reviewer CI handoff deferred its verified teardown:
+		// the durable route is already committed, so pass the actual error
+		// to the scheduler without a failure write — a produced cleanup
+		// error wins a concurrent hot-detach context.
+		return cause
+	}
 	// A hot detach only cancels this daemon's ownership: it must never write
 	// a failure state for the still-running detached work.
 	if errors.Is(cause, ErrHotDetach) || errors.Is(context.Cause(ctx), ErrHotDetach) {
