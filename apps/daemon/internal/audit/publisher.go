@@ -442,9 +442,12 @@ func typedContextCause(err error) string {
 // fallback. When the sanitizer withholds every detail (coverage unavailable
 // or redaction unproven), a wrapped context.Canceled or
 // context.DeadlineExceeded still names itself deterministically, with no raw
-// error text; anything else stays at the withheld constant. The bool reports
-// the trusted-fallback shape, so render paths can escape it directly instead
-// of re-running the quote pipeline that would re-withhold the label.
+// error text; anything else stays at the withheld constant. Both shapes are
+// terminal output of the single shared sanitize pass (constants only for the
+// trusted fallback, matched via errors.Is): callers apply only presentation
+// — escapeMarkdown plus the final bound — and never feed the result back
+// through transcript matching, which would re-match the emitted [REDACTED]
+// placeholders and degrade an already-safe diagnosis.
 func safeCause(r *redactor, err error) (text string, trusted bool) {
 	text = sanitizeCause(r, err)
 	if text != withheldText {
@@ -454,6 +457,18 @@ func safeCause(r *redactor, err error) (text string, trusted bool) {
 		return label + "; details withheld", true
 	}
 	return text, false
+}
+
+// presentSanitized applies the public-comment presentation to text that has
+// already left the one shared sanitize pass (sanitizeCause/safeCause or an
+// allowlisted daemon constant): hostile markup is escaped and the final body
+// bound applied. It deliberately never re-runs transcript or credential
+// redaction — the emitted [REDACTED] placeholders and withhold markers are
+// daemon-generated, not private text, and re-matching them (against a
+// transcript that literally contains the placeholder) can only fail closed
+// on coverage the first pass already proved.
+func presentSanitized(text string, limit int) string {
+	return bound(escapeMarkdown(text), limit)
 }
 
 func (p *Publisher) warnf(format string, args ...any) {
@@ -650,18 +665,22 @@ func renderReconcile(task store.Task, revision int64, phase string, cause error,
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — paused for reconciliation\n\n")
 	if label, trusted := phaseLabel(phase); trusted {
-		// HTML escaping only: the label comes from the closed phase allowlist,
-		// so escaping cannot re-withhold it the way an uncovered quote would.
-		fmt.Fprintf(&b, "Phase: %s\n", escapeMarkdown(bound(label, headlineLimit)))
+		// Trusted allowlisted metadata skips redaction entirely: the label is
+		// fixed daemon vocabulary, so only presentation (escaping plus the
+		// final bound) applies, and an uncovered envelope cannot re-withhold it.
+		fmt.Fprintf(&b, "Phase: %s\n", presentSanitized(label, headlineLimit))
 	} else {
+		// Untrusted raw phase text takes the one shared sanitize pass (quote:
+		// normalize, redact, bound) exactly once.
 		fmt.Fprintf(&b, "Phase: %s\n", quote(r, label, headlineLimit))
 	}
-	if causeText, trusted := safeCause(r, cause); causeText != "" {
-		if trusted {
-			fmt.Fprintf(&b, "Cause: %s\n", escapeMarkdown(bound(causeText, causeLimit)))
-		} else {
-			fmt.Fprintf(&b, "Cause: %s\n", quote(r, causeText, causeLimit))
-		}
+	if causeText, _ := safeCause(r, cause); causeText != "" {
+		// safeCause output is terminal — trusted errors.Is context causes are
+		// daemon constants, and untrusted text already left the single shared
+		// sanitize pass. Only presentation remains; re-quoting here would feed
+		// the emitted [REDACTED] markers back through transcript matching and
+		// withhold an already-safe diagnosis.
+		fmt.Fprintf(&b, "Cause: %s\n", presentSanitized(causeText, causeLimit))
 	}
 	b.WriteString("\nThis is an automated audit note; no reply is needed in this thread. " +
 		"Recovery runs through the daemon lifecycle.\n")
