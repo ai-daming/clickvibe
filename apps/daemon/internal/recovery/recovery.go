@@ -132,7 +132,11 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 			return nil
 		}
 		if task.PendingEffect != "" {
-			reason += fmt.Sprintf(" Verify the result of %s on GitHub.", task.PendingEffect)
+			if strings.HasPrefix(task.PendingEffect, "close_issue:") {
+				reason += " " + issueClosureResume("Only after resolving the process blocker, use /resume to finish recovery")
+			} else {
+				reason += fmt.Sprintf(" Verify the result of %s on GitHub.", task.PendingEffect)
+			}
 		}
 		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: reason}, task)
 	case (task.State == store.Merging || task.PendingEffect != "") && store.IsActive(task.State):
@@ -146,11 +150,14 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 		}
 		prompt := fmt.Sprintf("The daemon stopped during the %s stage with an unfinished remote operation. Check the worktree and GitHub before resolving this task.", stage)
 		if task.PendingEffect != "" {
-			prompt = fmt.Sprintf("The daemon stopped during the %s stage while %s was in flight. Verify the remote result before resolving this task.", stage, task.PendingEffect)
-			if strings.HasPrefix(task.PendingEffect, "merge:") {
-				prompt += " If the merge did not land, use resolve_unmerged."
-			} else {
-				prompt += " If the remote write did not happen, use resume."
+			prompt = fmt.Sprintf("The daemon stopped during the %s stage while %s was in flight.", stage, task.PendingEffect)
+			switch {
+			case strings.HasPrefix(task.PendingEffect, "merge:"):
+				prompt += " Verify the remote result before resolving this task. If the merge did not land, use resolve_unmerged."
+			case strings.HasPrefix(task.PendingEffect, "close_issue:"):
+				prompt += " " + issueClosureResume("Use /resume to finish recovery")
+			default:
+				prompt += " Verify the remote result before resolving this task. If the remote write did not happen, use resume."
 			}
 		}
 		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt}, task)
@@ -160,6 +167,13 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 		return requeueTask(ctx, db, task)
 	}
 	return nil
+}
+
+// issueClosureResume renders the recovery guidance for an interrupted
+// close_issue:<sha> effect. The lead clause states when /resume may be
+// used; /resume itself reads the source Issue back before finishing.
+func issueClosureResume(lead string) string {
+	return "The PR has merged. Source Issue closure is incomplete. " + lead + ". If the source Issue is already closed, the daemon finishes the local task. If it is still open, the daemon closes it and confirms closure."
 }
 
 // requeueTask requeues a dead, side-effect-free task preserving its resume
