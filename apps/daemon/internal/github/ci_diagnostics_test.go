@@ -98,7 +98,7 @@ func TestCIEvidenceLimits(t *testing.T) {
 	script := `#!/bin/sh
 case "$1" in
   slow) printf 'upstream stalled\n' >&2; exec sleep 20 ;;
-  slow-large) printf 'upstream stalled: %09000d' 0 >&2; exec sleep 20 ;;
+  slow-large) printf 'request started\n\nupstream stalled: %09000d' 0 >&2; exec sleep 20 ;;
   *) head -c 300000 /dev/zero ;;
 esac
 `
@@ -138,23 +138,30 @@ exit 7
 
 	const reason = "billing spending limit reached"
 	const token = "opaque-fixture-credential"
+	const preface = "\nrequest started\n\n"
+	const foldedPreface = "request started "
 	t.Setenv("GH_TOKEN", token)
 	// Padding makes bytes at the capture boundary visible in the folded summary
 	// if redaction fails.
-	atBoundary := func(partial, rest string) string {
-		return reason + strings.Repeat(" ", maxCILog-len(reason)-len(partial)) + partial + rest
+	atBoundary := func(prefix, partial, rest string) string {
+		return prefix + strings.Repeat(" ", maxCILog-len(prefix)-len(partial)) + partial + rest
 	}
+	beforeSummaryLimit := reason + strings.Repeat(".", stderrSummaryLimit-len(reason)-len(redacted)-1) + " "
 	for _, tc := range []struct {
 		name, stderr, want, secret string
 	}{
 		{name: "short stderr", stderr: "backend unavailable\nretry later", want: "backend unavailable retry later"},
 		{name: "oversized first line", stderr: reason + ": " + strings.Repeat("0", maxCILog), want: reason},
+		{name: "oversized cause after progress", stderr: preface + reason + ": " + strings.Repeat("0", maxCILog), want: foldedPreface + reason},
 		{name: "complete line before overflow", stderr: reason + "\n" + strings.Repeat("0", maxCILog), want: reason},
-		{name: "full credential before summary limit", stderr: reason + strings.Repeat(".", stderrSummaryLimit-len(reason)-1) + " " + token, want: reason, secret: "opaque"},
-		{name: "credential at capture boundary", stderr: atBoundary("opaque-fixture", "-credential"), want: reason + " [REDACTED]", secret: "opaque-fixture"},
-		{name: "complete credential at capture boundary", stderr: atBoundary(token, "!"), want: reason + " [REDACTED]", secret: "opaque-fixture"},
-		{name: "quoted credential at capture boundary", stderr: atBoundary(`DEPLOY_PASSWORD="first secret`, ` words"`), want: reason + " DEPLOY_PASSWORD=[REDACTED]", secret: "secret"},
-		{name: "URL userinfo at capture boundary", stderr: atBoundary("https://private-user:private-pass", "@example.com"), want: reason + " https://[REDACTED]", secret: "private-user"},
+		{name: "full credential crosses summary limit", stderr: beforeSummaryLimit + token, want: redacted, secret: "opaque"},
+		{name: "credential at capture boundary", stderr: atBoundary(reason, "opaque-fixture", "-credential"), want: reason + " [REDACTED]", secret: "opaque-fixture"},
+		{name: "complete credential at capture boundary", stderr: atBoundary(reason, token, "!"), want: reason + " [REDACTED]", secret: "opaque-fixture"},
+		{name: "quoted credential at capture boundary", stderr: atBoundary(reason, `DEPLOY_PASSWORD="first secret`, ` words"`), want: reason + " DEPLOY_PASSWORD=[REDACTED]", secret: "secret"},
+		{name: "URL userinfo at capture boundary", stderr: atBoundary(reason, "https://private-user:private-pass", "@example.com"), want: reason + " https://[REDACTED]", secret: "private-user"},
+		{name: "credential at capture boundary after progress", stderr: atBoundary(preface+reason, "opaque-fixture", "-credential"), want: foldedPreface + reason + " [REDACTED]", secret: "opaque-fixture"},
+		{name: "quoted credential at capture boundary after progress", stderr: atBoundary(preface+reason, `DEPLOY_PASSWORD="first secret`, ` words"`), want: foldedPreface + reason + " DEPLOY_PASSWORD=[REDACTED]", secret: "secret"},
+		{name: "URL userinfo at capture boundary after progress", stderr: atBoundary(preface+reason, "https://private-user:private-pass", "@example.com"), want: foldedPreface + reason + " https://[REDACTED]", secret: "private-user"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CI_STDERR", tc.stderr)

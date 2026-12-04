@@ -176,12 +176,7 @@ func readCIEvidence(ctx context.Context, env []string, limit int, args ...string
 		}
 		detail := stderr.buf.String()
 		if stderr.truncated {
-			// Prefer complete lines when they provide a diagnostic.
-			if end := strings.LastIndexByte(detail, '\n'); end >= 0 && strings.TrimSpace(detail[:end]) != "" {
-				detail = detail[:end]
-			} else {
-				detail = redactTruncatedCIStderr(detail, env)
-			}
+			detail = redactTruncatedCIStderr(detail, env)
 		}
 		if detail := SummarizeDiagnostic(redactCIEvidence(detail, env)); detail != "" {
 			return nil, false, fmt.Errorf("GitHub CLI: %s (%w)", detail, cause)
