@@ -385,7 +385,9 @@ func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, erro
 		return env, fmt.Errorf("%s: rejected status=%d code=unknown", op, res.status)
 	}
 	if res.truncated || !ok {
-		return env, fmt.Errorf("%s: malformed reaction acknowledgement", op)
+		// Malformed, absent-code or oversized acknowledgements never carry a
+		// trustworthy code, so they stay "unknown".
+		return env, fmt.Errorf("%s: malformed reaction acknowledgement status=%d code=unknown", op, res.status)
 	}
 	if *env.Code != 0 {
 		return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
@@ -573,12 +575,12 @@ func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (s
 		return "", err
 	}
 	if env.Data == nil || env.Data.ReactionID == nil || *env.Data.ReactionID == "" {
-		return "", fmt.Errorf("%s: missing reaction id in reply", op)
+		return "", fmt.Errorf("%s: missing reaction id in reply status=%d code=%d", op, res.status, *env.Code)
 	}
 	id := *env.Data.ReactionID
 	if !validReactionSegment(id) {
 		// Only ids DeleteReaction could safely replay are acknowledged.
-		return "", fmt.Errorf("%s: unusable reaction id in reply", op)
+		return "", fmt.Errorf("%s: unusable reaction id in reply status=%d code=%d", op, res.status, *env.Code)
 	}
 	return id, nil
 }

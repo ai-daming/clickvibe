@@ -259,17 +259,17 @@ func TestReactionCreateAcknowledgementContract(t *testing.T) {
 		payload string
 		want    string
 	}{
-		{"static-ok-no-id", `{"code":0,"msg":"success","data":{}}`, "missing reaction id"},
-		{"empty-id", `{"code":0,"msg":"success","data":{"reaction_id":""}}`, "missing reaction id"},
-		{"no-data", `{"code":0,"msg":"success"}`, "missing reaction id"},
-		{"malformed-200-html", "<html>busy</html>", "malformed reaction acknowledgement"},
-		{"truncated-200-json", `{"code":0,"data":{"reaction_id":"x"`, "malformed reaction acknowledgement"},
+		{"static-ok-no-id", `{"code":0,"msg":"success","data":{}}`, "missing reaction id in reply status=200 code=0"},
+		{"empty-id", `{"code":0,"msg":"success","data":{"reaction_id":""}}`, "missing reaction id in reply status=200 code=0"},
+		{"no-data", `{"code":0,"msg":"success"}`, "missing reaction id in reply status=200 code=0"},
+		{"malformed-200-html", "<html>busy</html>", "malformed reaction acknowledgement status=200 code=unknown"},
+		{"truncated-200-json", `{"code":0,"data":{"reaction_id":"x"`, "malformed reaction acknowledgement status=200 code=unknown"},
 		{"semantic-code-200", `{"code":230001,"msg":"rejected"}`, "rejected status=200 code=230001"},
-		{"missing-code", `{"msg":"ok","data":{"reaction_id":"` + docStyleReactionID + `"}}`, "malformed reaction acknowledgement"},
-		{"oversized-body", `{"code":0,"msg":"` + strings.Repeat("a", maxReactionAckBytes+16) + `","data":{"reaction_id":"x"}}`, "malformed reaction acknowledgement"},
-		{"id-with-slash", `{"code":0,"msg":"success","data":{"reaction_id":"../evil"}}`, "unusable reaction id"},
-		{"id-over-long", `{"code":0,"msg":"success","data":{"reaction_id":"` + strings.Repeat("a", 257) + `"}}`, "unusable reaction id"},
-		{"id-with-space", `{"code":0,"msg":"success","data":{"reaction_id":"a b"}}`, "unusable reaction id"},
+		{"missing-code", `{"msg":"ok","data":{"reaction_id":"` + docStyleReactionID + `"}}`, "malformed reaction acknowledgement status=200 code=unknown"},
+		{"oversized-body", `{"code":0,"msg":"` + strings.Repeat("a", maxReactionAckBytes+16) + `","data":{"reaction_id":"x"}}`, "malformed reaction acknowledgement status=200 code=unknown"},
+		{"id-with-slash", `{"code":0,"msg":"success","data":{"reaction_id":"../evil"}}`, "unusable reaction id in reply status=200 code=0"},
+		{"id-over-long", `{"code":0,"msg":"success","data":{"reaction_id":"` + strings.Repeat("a", 257) + `"}}`, "unusable reaction id in reply status=200 code=0"},
+		{"id-with-space", `{"code":0,"msg":"success","data":{"reaction_id":"a b"}}`, "unusable reaction id in reply status=200 code=0"},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -300,9 +300,10 @@ func TestReactionDeleteAcknowledgementContract(t *testing.T) {
 		payload string
 		want    string
 	}{
-		{"empty-body-200", 200, "", "malformed reaction acknowledgement"},
-		{"html-body-200", 200, "<html>ok</html>", "malformed reaction acknowledgement"},
-		{"missing-code-200", 200, `{"msg":"ok"}`, "malformed reaction acknowledgement"},
+		{"empty-body-200", 200, "", "malformed reaction acknowledgement status=200 code=unknown"},
+		{"html-body-200", 200, "<html>ok</html>", "malformed reaction acknowledgement status=200 code=unknown"},
+		{"missing-code-200", 200, `{"msg":"ok"}`, "malformed reaction acknowledgement status=200 code=unknown"},
+		{"wrong-code-type-200", 200, `{"code":"zero"}`, "malformed reaction acknowledgement status=200 code=unknown"},
 		{"semantic-code-200", 200, `{"code":230002,"msg":"not found"}`, "rejected status=200 code=230002"},
 	}
 	for _, tc := range cases {

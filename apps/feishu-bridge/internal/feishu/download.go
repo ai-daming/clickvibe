@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -143,38 +144,49 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 	}
 	defer resp.Body.Close()
 	// Bounded read: a body I/O failure is typed (known HTTP status kept
-	// alongside the errors.Is-inspectable cause, no body bytes echoed);
-	// invalid JSON and oversized bodies are a separate safe category.
+	// alongside the errors.Is-inspectable cause, no body bytes echoed and no
+	// code guessed from an incomplete body); invalid JSON and oversized
+	// bodies are a separate safe category.
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTokenAckBytes+1))
 	if readErr != nil {
 		return "", &transportError{op: "feishu token", reason: "read failed: " + reactionTransportCause(readErr), status: resp.StatusCode, err: readErr}
 	}
+	status := resp.StatusCode
+	rejected := status < 200 || status >= 300
+	oversized := len(body) > maxTokenAckBytes
+	// The semantic code is decoded independently of the rest of the bounded
+	// envelope, so a wrong-typed unrelated field (expire, token, …) cannot
+	// mask a known numeric code; truncated, oversized or unparseable bodies
+	// never yield a guessed code. Success still requires the full envelope
+	// to decode strictly.
+	var probe struct {
+		Code *int `json:"code"`
+	}
+	envelopeOK := !oversized && json.Unmarshal(body, &probe) == nil
+	code := "unknown"
+	if envelopeOK && probe.Code != nil {
+		code = strconv.Itoa(*probe.Code)
+	}
+	switch {
+	case rejected:
+		return "", fmt.Errorf("feishu token: rejected status=%d code=%s", status, code)
+	case oversized:
+		return "", fmt.Errorf("feishu token: oversize status=%d code=unknown", status)
+	case !envelopeOK || probe.Code == nil:
+		// An absent or malformed semantic code stays "unknown": it must
+		// never be mistaken for the explicit success code=0.
+		return "", fmt.Errorf("feishu token: malformed status=%d code=%s", status, code)
+	case *probe.Code != 0:
+		return "", fmt.Errorf("feishu token: rejected status=%d code=%s", status, code)
+	}
 	var data tokenEnvelope
-	parsed := len(body) <= maxTokenAckBytes && json.Unmarshal(body, &data) == nil
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// The known status survives even when the code cannot be recovered;
-		// a plainly parsed explicit code rides along as the semantic reason.
-		if parsed && data.Code != nil {
-			return "", fmt.Errorf("feishu token: rejected status=%d code=%d", resp.StatusCode, *data.Code)
-		}
-		return "", fmt.Errorf("feishu token: http status %d", resp.StatusCode)
-	}
-	if !parsed {
-		return "", fmt.Errorf("feishu token: bad response")
-	}
-	// An absent or malformed semantic code stays "unknown": it must never
-	// be mistaken for the explicit success code=0.
-	if data.Code == nil {
-		return "", fmt.Errorf("feishu token: code=unknown")
-	}
-	if *data.Code != 0 {
-		return "", fmt.Errorf("feishu token: code=%d", *data.Code)
+	if json.Unmarshal(body, &data) != nil {
+		return "", fmt.Errorf("feishu token: malformed status=%d code=%s", status, code)
 	}
 	if data.TenantAccessToken == "" {
 		// Explicit success code but no usable token: distinct safe
-		// diagnostic so the failure shapes stay tellable apart. Nothing is
-		// cached on any failure path.
-		return "", fmt.Errorf("feishu token: code=0 missing access token")
+		// diagnostic. Nothing is cached on any failure path.
+		return "", fmt.Errorf("feishu token: missing access token status=%d code=%s", status, code)
 	}
 	ttl := time.Duration(data.Expire) * time.Second
 	if ttl <= 0 {
