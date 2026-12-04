@@ -37,11 +37,14 @@ const (
 
 // Stderr source integrity labels reported by Diagnostic.StderrState.
 const (
-	// SourceComplete: the capture is bounded and holds the full stderr;
-	// Stderr() hands the intact pre-redaction source to the consumer.
+	// SourceComplete: the capture is bounded and intact — for a killed
+	// process only a line-terminated capture proves the final record was
+	// fully written; Stderr() hands the intact pre-redaction source to the
+	// consumer.
 	SourceComplete = "stderr-complete"
-	// SourceTruncated: the capture was cut short (oversized output or an
-	// in-flight kill); no source is handed off.
+	// SourceTruncated: the capture was cut short (oversized output, or an
+	// in-flight capture without its terminating newline); no source is
+	// handed off.
 	SourceTruncated = "stderr-truncated"
 	// SourceMutated: proxy credential redaction already altered the capture,
 	// so the intact pre-redaction source no longer exists.
@@ -60,8 +63,6 @@ const stderrSourceLimit = 8 * 1024
 // consumers can errors.As it out of any returned error chain.
 type Diagnostic interface {
 	error
-	// Tool names the executable that produced the failure ("gh" today).
-	Tool() string
 	// Mode reports the invocation mode (ModeRead or ModeSingle).
 	Mode() string
 	// Attempt reports the 1-based invocation attempt the failure belongs to.
@@ -90,7 +91,6 @@ type Diagnostic interface {
 // keeps the context identity (Unwrap), the last known exit status, and the
 // latest bounded redacted stderr as local detail.
 type cliFailure struct {
-	tool    string
 	mode    string
 	attempt int
 	cancel  error // context.Canceled or context.DeadlineExceeded
@@ -124,7 +124,6 @@ func (e *cliFailure) Format(s fmt.State, verb rune) {
 	fmt.Fprintf(s, fmt.FormatString(s, verb), e.Error())
 }
 
-func (e *cliFailure) Tool() string          { return e.tool }
 func (e *cliFailure) Mode() string          { return e.mode }
 func (e *cliFailure) Attempt() int          { return e.attempt }
 func (e *cliFailure) StderrState() string   { return e.state }
@@ -143,8 +142,26 @@ func (e *cliFailure) PersistLabel() string {
 	if e.exited {
 		exit = strconv.Itoa(e.exit)
 	}
-	return fmt.Sprintf("%s mode=%s attempt=%d cancel=%s exit=%s stderr=%s",
-		e.tool, e.mode, e.attempt, cancelKind(e.cancel), exit, stderrToken(e.state))
+	return fmt.Sprintf("gh mode=%s attempt=%d cancel=%s exit=%s stderr=%s",
+		e.mode, e.attempt, cancelKind(e.cancel), exit, stderrToken(e.state))
+}
+
+// readAbortFailure composes the typed abort for a read-only loop
+// cancellation: the context identity rides Unwrap and the latest failed
+// attempt rides as evidence (exit status, redacted bounded stderr, intact
+// source when captured). fallbackDetail fills the summary only when no
+// attempt evidence exists (e.g. a spawn failure before the first gh run).
+func readAbortFailure(attempt int, cancel error, last *commandError, fallbackDetail string) *cliFailure {
+	abort := &cliFailure{
+		mode: ModeRead, attempt: attempt, cancel: cancel,
+		state: SourceUnavailable, summary: fallbackDetail,
+	}
+	if last != nil {
+		abort.attempt = last.attempt
+		abort.exit, abort.exited = last.code, true
+		abort.state, abort.source, abort.summary = last.state, last.source, last.detail
+	}
+	return abort
 }
 
 // cancelKind folds a context cause into the fixed persistence vocabulary.
@@ -162,7 +179,6 @@ func cancelKind(err error) string {
 // Diagnostic implementation for exit failures. commandError stays the
 // upstream type; its local Error() formatting is unchanged.
 
-func (e *commandError) Tool() string          { return e.tool }
 func (e *commandError) Mode() string          { return e.mode }
 func (e *commandError) Attempt() int          { return e.attempt }
 func (e *commandError) StderrState() string   { return e.state }
@@ -181,8 +197,8 @@ func (e *commandError) PersistLabel() string {
 	if e.retryable() {
 		class = "transient"
 	}
-	return fmt.Sprintf("%s mode=%s attempt=%d exit=%d stderr=%s class=%s",
-		e.tool, e.mode, e.attempt, e.code, stderrToken(e.state), class)
+	return fmt.Sprintf("gh mode=%s attempt=%d exit=%d stderr=%s class=%s",
+		e.mode, e.attempt, e.code, stderrToken(e.state), class)
 }
 
 // stderrToken folds a source integrity label into the compact fixed
@@ -229,12 +245,21 @@ func (c *Client) sourceIntegrity(raw string) (state, source string) {
 	return SourceComplete, raw
 }
 
-// partialCaptureState labels an in-flight capture: a killed process cannot
-// prove it finished writing, so captured output is truncated and absent
-// output unavailable. Only sourceIntegrity may award SourceComplete.
-func partialCaptureState(raw string) string {
+// partialCaptureIntegrity classifies an in-flight capture. A killed process
+// cannot prove it finished writing: gh composes diagnostics line by line, so
+// only a bounded, line-terminated capture may hand off as a complete record.
+// Unterminated, oversized or already proxy-redacted captures stay
+// metadata-only. Only sourceIntegrity may award SourceComplete to a finished
+// invocation.
+func (c *Client) partialCaptureIntegrity(raw string) (state, source string) {
 	if strings.TrimSpace(raw) == "" {
-		return SourceUnavailable
+		return SourceUnavailable, ""
 	}
-	return SourceTruncated
+	if c.Proxy.RedactURLCredentials(raw) != raw {
+		return SourceMutated, ""
+	}
+	if len(raw) > stderrSourceLimit || !strings.HasSuffix(raw, "\n") {
+		return SourceTruncated, ""
+	}
+	return SourceComplete, raw
 }

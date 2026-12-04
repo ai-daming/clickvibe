@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -113,8 +114,8 @@ exit 1
 	if !ok {
 		t.Fatalf("event 0 is %T, want *commandError", events[0])
 	}
-	if attempt.Tool() != "gh" || attempt.Mode() != ModeRead || attempt.Attempt() != 1 {
-		t.Errorf("attempt event lost its structured source: %s/%s/%d", attempt.Tool(), attempt.Mode(), attempt.Attempt())
+	if attempt.Mode() != ModeRead || attempt.Attempt() != 1 {
+		t.Errorf("attempt event lost its structured source: %s/%d", attempt.Mode(), attempt.Attempt())
 	}
 	if code, exited := attempt.ExitCode(); !exited || code != 1 {
 		t.Errorf("attempt exit = (%d, %v), want (1, true)", code, exited)
@@ -151,7 +152,7 @@ exit 1
 func TestInFlightWriteCancellationKeepsContextIdentityAndPrivacy(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
-  printf 'gh: merge conflict after token ghs_SECRETVALUE0123456789\n' >&2
+  printf 'gh: merge conflict after token ghs_SECRETVALUE0123456789' >&2
   sleep 5
   exit 1
 fi
@@ -685,4 +686,236 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			t.Fatalf("legacy formatting = %q", got)
 		}
 	})
+}
+
+// windowContext is a minimal test context whose Err flips only when expire
+// runs, so a deadline can be landed deterministically inside the gap between
+// command() returning and runReadOnly's context check (triggered from the
+// egress callback, which fires just before command() returns).
+type windowContext struct {
+	mu   sync.Mutex
+	done chan struct{}
+	err  error
+}
+
+func newWindowContext() *windowContext { return &windowContext{done: make(chan struct{})} }
+
+func (c *windowContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *windowContext) Done() <-chan struct{}       { return c.done }
+func (c *windowContext) Value(any) any               { return nil }
+
+func (c *windowContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *windowContext) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = context.DeadlineExceeded
+		close(c.done)
+	}
+}
+
+// F18 window A: when the parent deadline lands after command() returned an
+// exit failure, runReadOnly must surface a typed abort with context identity
+// and the latest attempt's evidence — never the bare uncanceled commandError
+// — and report at most one abort event.
+func TestReadOnlyDeadlineWindowKeepsIdentityAndSingleAbort(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com user" ]; then
+  printf 'gh: temporary response (HTTP 503)\n' >&2
+  exit 1
+fi
+exit 31
+`)
+	wc := newWindowContext()
+	var events []Diagnostic
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{5 * time.Second, 5 * time.Second}
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+		events = append(events, d)
+		wc.expire() // land the deadline where command() reports its attempt event
+	}
+	_, err := c.runReadOnly(wc, config.Repo{Repo: "testorg/project"},
+		"api", "--hostname", "github.com", "user")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("window abort lost the context identity: %v", err)
+	}
+	var uncanceled *commandError
+	if errors.As(err, &uncanceled) {
+		t.Fatalf("window surfaced the bare uncanceled exit failure: %v", err)
+	}
+	var abort *cliFailure
+	if !errors.As(err, &abort) {
+		t.Fatalf("window abort is not typed: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want the attempt plus exactly one abort", len(events))
+	}
+	if attempt, ok := events[0].(*commandError); !ok || attempt.Cancelled() != nil {
+		t.Fatalf("event 0 is not the plain attempt: %v", events[0])
+	}
+	if abort != events[1] {
+		t.Fatal("returned abort differs from the single reported abort event")
+	}
+	if code, exited := abort.ExitCode(); !exited || code != 1 {
+		t.Errorf("abort lost the last exit: (%d, %v)", code, exited)
+	}
+	if got, complete := abort.Stderr(); !complete || !strings.Contains(got, "HTTP 503") {
+		t.Errorf("abort lost the last attempt's source: %q (complete=%v)", got, complete)
+	}
+	if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=deadline exit=1 stderr=complete" {
+		t.Errorf("persist label = %q", got)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("attempts = %d, want 1", n)
+	}
+}
+
+// Cancellation before any attempt runs composes a metadata-only abort with
+// context identity, zero invocations, and exactly one abort event.
+func TestRunReadOnlyAbortsBeforeFirstAttempt(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, "exit 0\n")
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.runReadOnly(ctx, config.Repo{Repo: "testorg/project"},
+		"api", "--hostname", "github.com", "user")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want canceled identity, got %v", err)
+	}
+	var abort *cliFailure
+	if !errors.As(err, &abort) {
+		t.Fatalf("abort is not typed: %v", err)
+	}
+	if code, exited := abort.ExitCode(); exited || code != 0 {
+		t.Errorf("abort claimed an exit: (%d, %v)", code, exited)
+	}
+	if got := abort.StderrState(); got != SourceUnavailable {
+		t.Errorf("state = %q, want %q", got, SourceUnavailable)
+	}
+	if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=canceled exit=none stderr=unavailable" {
+		t.Errorf("persist label = %q", got)
+	}
+	if len(events) != 1 || events[0] != Diagnostic(abort) {
+		t.Fatalf("events = %d, want exactly one abort and no attempt events", len(events))
+	}
+	if _, err := os.Stat(counter); !os.IsNotExist(err) {
+		t.Fatalf("pre-cancelled loop still invoked gh: %v", err)
+	}
+}
+
+// F7/F10 consumers of in-flight kills: a bounded capture that ends in a
+// newline is a complete record and composes a full source hand-off, while
+// the error text stays redacted.
+func TestInFlightTerminatedCaptureComposesCompleteRecord(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
+  printf 'gh: merge aborted after token ghs_SECRETVALUE0123456789\n' >&2
+  sleep 5
+  exit 1
+fi
+exit 31
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := c.MergePR(ctx, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want deadline identity, got %v", err)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("write replayed %d times, want exactly 1", n)
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("returned error is not a Diagnostic: %v", err)
+	}
+	if got := d.StderrState(); got != SourceComplete {
+		t.Fatalf("line-terminated capture state = %q, want %q", got, SourceComplete)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.HasSuffix(source, "\n") || !strings.Contains(source, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("complete pre-redaction record not composed: %q (complete=%v)", source, complete)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "[REDACTED]") || strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("error text lost redaction: %v", err)
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 cancel=deadline exit=none stderr=complete" {
+		t.Fatalf("persist label = %q", got)
+	}
+	if len(events) != 1 || events[0] != d {
+		t.Fatalf("events = %d, want exactly the returned in-flight failure", len(events))
+	}
+}
+
+func TestReadAbortFailureComposition(t *testing.T) {
+	t.Run("composes latest attempt evidence", func(t *testing.T) {
+		last := &commandError{
+			mode: ModeRead, attempt: 2, code: 1,
+			detail: "gh: server error (HTTP 502)", transient: true,
+			state: SourceComplete, source: "gh: server error (HTTP 502)\n",
+		}
+		abort := readAbortFailure(3, context.Canceled, last, "")
+		if abort.Mode() != ModeRead || abort.Attempt() != 2 {
+			t.Fatalf("abort lost the evidence attempt: %s/%d", abort.Mode(), abort.Attempt())
+		}
+		if code, exited := abort.ExitCode(); !exited || code != 1 {
+			t.Fatalf("exit = (%d, %v), want (1, true)", code, exited)
+		}
+		if source, complete := abort.Stderr(); !complete || source != "gh: server error (HTTP 502)\n" {
+			t.Fatalf("source = %q (complete=%v)", source, complete)
+		}
+		if got := abort.PersistLabel(); got != "gh mode=read attempt=2 cancel=canceled exit=1 stderr=complete" {
+			t.Fatalf("persist label = %q", got)
+		}
+	})
+	t.Run("stays metadata-only without attempt evidence", func(t *testing.T) {
+		abort := readAbortFailure(1, context.DeadlineExceeded, nil, "start GitHub CLI: exec failure")
+		if code, exited := abort.ExitCode(); exited || code != 0 {
+			t.Fatalf("exit = (%d, %v), want none", code, exited)
+		}
+		if abort.StderrState() != SourceUnavailable {
+			t.Fatalf("state = %q, want %q", abort.StderrState(), SourceUnavailable)
+		}
+		if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=deadline exit=none stderr=unavailable" {
+			t.Fatalf("persist label = %q", got)
+		}
+	})
+}
+
+// PersistLabel is fixed vocabulary even when the public Command gets a
+// non-gh executable: neither its path nor any free-form stderr material may
+// reach durable records.
+func TestPersistLabelStaysFixedVocabularyForForeignExecutable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gh-weird-1.2.3")
+	script := "#!/bin/sh\nprintf 'secretary output from %s\\n' \"$0\" >&2\nexit 7\n"
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var d Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, dg Diagnostic) { d = dg }
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, path, "anything")
+	if err == nil {
+		t.Fatal("exit failure must surface as an error")
+	}
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	label := d.PersistLabel()
+	if label != "gh mode=single-shot attempt=1 exit=7 stderr=complete class=permanent" {
+		t.Fatalf("persist label = %q, want fixed vocabulary", label)
+	}
+	if strings.Contains(label, path) || strings.Contains(label, "secretary") || strings.Contains(label, "gh-weird") {
+		t.Fatalf("persist label emitted free-form material: %q", label)
+	}
 }

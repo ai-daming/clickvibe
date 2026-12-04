@@ -132,10 +132,12 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 			// Diagnostic.Stderr. A killed process cannot prove it finished
 			// writing, so the capture is never marked complete.
 			raw := stderr.String()
+			state, source := c.partialCaptureIntegrity(raw)
 			failure := &cliFailure{
-				tool: executable, mode: mode, attempt: attempt, cancel: ctxErr,
+				mode: mode, attempt: attempt, cancel: ctxErr,
 				summary: sanitizeCLIError(c.Proxy.RedactURLCredentials(raw)),
-				state:   partialCaptureState(raw),
+				state:   state,
+				source:  source,
 			}
 			c.report(ctx, failure)
 			return nil, failure
@@ -144,7 +146,7 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 			message := strings.TrimSpace(stderr.String())
 			state, source := c.sourceIntegrity(stderr.String())
 			failure := &commandError{
-				tool: executable, mode: mode, attempt: attempt,
+				mode: mode, attempt: attempt,
 				code: exit.ExitCode(),
 				noChecks: strings.HasSuffix(message, "' branch") &&
 					(strings.HasPrefix(message, "no checks reported on the '") ||
@@ -197,39 +199,52 @@ func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]b
 var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
 // runReadOnly executes a gh command that is safe to repeat (pure reads) and
-// retries transient CLI failures within the retry budget. Cancellation while
-// waiting propagates ctx.Err() immediately. Writes must never run through
-// this wrapper: replaying them could duplicate irreversible side effects.
+// runReadOnly executes a gh command that is safe to repeat (pure reads) and
+// retries transient CLI failures within the retry budget. Cancellation in any
+// window — at loop entry, in flight, around command completion, or during the
+// backoff wait — surfaces exactly one typed abort carrying the context
+// identity and the latest failed attempt's evidence (exit status, bounded
+// redacted stderr, intact source when captured); the abort event is reported
+// at most once per cancellation. Writes must never run through this wrapper:
+// replaying them could duplicate irreversible side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
 	delays := defaultReadRetryDelays
 	if c.retryDelays != nil {
 		delays = *c.retryDelays
 	}
+	var last *commandError // latest failed attempt's evidence across the loop
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			// Cancelled before this attempt ran: context already dead at entry,
+			// or the backoff timer won its race against a dying context.
+			abort := readAbortFailure(attempt+1, err, last, "")
+			c.report(ctx, abort)
+			return nil, abort
 		}
 		out, err := c.command(ctx, repo, ModeRead, attempt+1, "gh", args...)
+		var exit *commandError
+		if errors.As(err, &exit) {
+			last = exit
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			var surfaced Diagnostic
-			if errors.As(err, &surfaced) {
-				// command() already reported its own typed diagnostic for this
-				// cancellation; pass it through without re-reporting.
-				return out, err
+			if cli, ok := err.(*cliFailure); ok {
+				// command() already reported this typed in-flight abort; pass it
+				// through without re-reporting.
+				return out, cli
 			}
-			// The context died around a completion command() typed nothing for
-			// (success race or spawn failure): still surface the abort with its
-			// context identity, without CLI evidence.
-			abort := &cliFailure{tool: "gh", mode: ModeRead, attempt: attempt + 1,
-				cancel: ctxErr, state: SourceUnavailable}
-			if err != nil {
-				abort.summary = sanitizeCLIError(c.Proxy.RedactURLCredentials(err.Error()))
+			// The context died around command() completing without an in-flight
+			// abort (exit failure, success race or spawn failure): surface the
+			// cancellation identity instead of the bare exit failure, keeping
+			// the latest attempt's evidence when this attempt produced none.
+			fallback := ""
+			if last == nil && err != nil {
+				fallback = sanitizeCLIError(c.Proxy.RedactURLCredentials(err.Error()))
 			}
+			abort := readAbortFailure(attempt+1, ctxErr, last, fallback)
 			c.report(ctx, abort)
 			return out, abort
 		}
-		var exit *commandError
-		if attempt >= len(delays) || !errors.As(err, &exit) || !exit.retryable() {
+		if attempt >= len(delays) || exit == nil || !exit.retryable() {
 			return out, err
 		}
 		timer := time.NewTimer(delays[attempt])
@@ -237,13 +252,8 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 		case <-ctx.Done():
 			timer.Stop()
 			// Cancelled during the read-only backoff (F18): keep the context
-			// identity and the latest attempt's exit, redacted bounded stderr
-			// and — when its capture was intact — its pre-redaction source.
-			abort := &cliFailure{
-				tool: exit.tool, mode: ModeRead, attempt: attempt + 1, cancel: ctx.Err(),
-				exit: exit.code, exited: true,
-				state: exit.state, source: exit.source, summary: exit.detail,
-			}
+			// identity and the latest attempt's evidence.
+			abort := readAbortFailure(attempt+1, ctx.Err(), last, "")
 			c.report(ctx, abort)
 			return out, abort
 		case <-timer.C:
