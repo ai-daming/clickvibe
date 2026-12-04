@@ -153,3 +153,37 @@ func TestComposedRedactionClipOverlapStaysAttributable(t *testing.T) {
 		t.Fatalf("unattributable clip under an uncoverable envelope must degrade to the generic diagnosis: %q", got)
 	}
 }
+
+// TestComposedRedactionCrossingClipSpanWithholdsUnion pins the crossing
+// rule on the quote boundary: a private transcript straddling the clip span
+// boundary — its head inside the replaced diagnostic, its tail outside —
+// merges with the span into one withheld union. Replacing the span before
+// the scans (the pre-mutation design) breaks the transcript match and
+// publishes the surviving tail verbatim.
+func TestComposedRedactionCrossingClipSpanWithholdsUnion(t *testing.T) {
+	const reply = "crossingConfidentialHead ... crossingPrivateTail"
+	r := newRedactor(reply, nil)
+	got := quote(r, "GitHub CLI exited with status 1: gh: boom: "+reply, 900)
+	if strings.Contains(got, "crossingConfidentialHead") || strings.Contains(got, "crossingPrivateTail") {
+		t.Fatalf("transcript crossing the clip span leaked a fragment: %q", got)
+	}
+	if got != safeCLIDiagnosis("") {
+		t.Fatalf("crossing union did not withhold to the generic diagnosis: %q", got)
+	}
+}
+
+// TestComposedRedactionCrossingClipCauseKeepsPublicTail pins the same
+// crossing rule on the warning-cause boundary with an interrupted shape:
+// the straddled transcript withholds with the span into the generic
+// diagnosis while the harmless public tail outside the union survives.
+func TestComposedRedactionCrossingClipCauseKeepsPublicTail(t *testing.T) {
+	const reply = "crossingSecretHead ... crossingPrivateSuffix"
+	err := errors.New("GitHub CLI interrupted: context deadline exceeded: gh: boom: " + reply + " then public tail")
+	got := sanitizeCause(newRedactor(reply, nil), err)
+	if strings.Contains(got, "crossingSecretHead") || strings.Contains(got, "crossingPrivateSuffix") {
+		t.Fatalf("transcript crossing the clip span leaked a fragment: %q", got)
+	}
+	if !strings.Contains(got, withholdMarker) || !strings.Contains(got, "then public tail") {
+		t.Fatalf("crossing union lost the safe diagnosis or the public tail: %q", got)
+	}
+}

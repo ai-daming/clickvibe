@@ -125,10 +125,15 @@ const redactedPlaceholder = "[REDACTED]"
 // replaced by a placeholder. repl is the replacement for a standalone edit;
 // whenever edits overlap, the union renders the plain placeholder instead, so
 // a kept prefix (a credential key or an auth scheme) is never re-inserted
-// over text a merged transcript edit proves private.
+// over text a merged transcript edit proves private. A clip edit (clip set)
+// replaces a clipped CLI diagnostic span with its safe diagnosis; when such
+// an edit crosses a transcript or credential range, the withheld union
+// renders the generic diagnosis constant instead — the merged range can no
+// longer be attributed to one bounded diagnostic.
 type redactionEdit struct {
 	start, end int
 	repl       string
+	clip       bool
 }
 
 // redactionSep replaces the single spaces that normalization produced: on
@@ -273,17 +278,21 @@ func (r *redactor) transcriptEdits(text string) ([]redactionEdit, bool) {
 			if len(edits) >= maxRedactSpans {
 				return nil, false
 			}
-			edits = append(edits, redactionEdit{s, e, redactedPlaceholder})
+			edits = append(edits, redactionEdit{s, e, redactedPlaceholder, false})
 		}
 	}
 	return edits, true
 }
 
 // applyEdits substitutes the collected ranges in one left-to-right sweep.
-// Overlapping edits collapse into a single plain-placeholder replacement so
-// an earlier substitution can never rewrite text another edit still needs;
-// ranges that merely touch keep their separating characters, so adjacent
-// repeats and shared delimiters render as distinct placeholders.
+// Overlapping edits collapse into a single replacement so an earlier
+// substitution can never rewrite text another edit still needs: the plain
+// placeholder keeps a merged transcript/credential union safe, and a union
+// involving a clip span — a detection crossing the span boundary — renders
+// the generic diagnosis constant instead, because the merged range can no
+// longer be attributed to one bounded diagnostic. Ranges that merely touch
+// keep their separating characters, so adjacent repeats and shared
+// delimiters render as distinct placeholders.
 func applyEdits(text string, edits []redactionEdit) string {
 	if len(edits) == 0 {
 		return text
@@ -306,12 +315,18 @@ func applyEdits(text string, edits []redactionEdit) string {
 	}
 	for _, next := range edits[1:] {
 		if next.start < cur.end {
-			// Overlapping private coverage: replace the union once with the
-			// plain placeholder so a kept prefix cannot survive inside it.
+			// Overlapping coverage: replace the union once so a kept prefix
+			// cannot survive inside it. A clip span in the union costs the
+			// span's own diagnosis (it may quote only bounded public shapes):
+			// the generic constant keeps the actionable clip note instead.
 			if next.end > cur.end {
 				cur.end = next.end
 			}
+			cur.clip = cur.clip || next.clip
 			cur.repl = redactedPlaceholder
+			if cur.clip {
+				cur.repl = safeCLIDiagnosis("")
+			}
 			continue
 		}
 		emit(cur)
@@ -535,7 +550,7 @@ func secretEdits(text string, budget int) ([]redactionEdit, bool) {
 			if full() {
 				return nil, false
 			}
-			edits = append(edits, redactionEdit{vs, end, redactedPlaceholder})
+			edits = append(edits, redactionEdit{vs, end, redactedPlaceholder, false})
 		}
 		pos = e
 	}
@@ -544,7 +559,7 @@ func secretEdits(text string, budget int) ([]redactionEdit, bool) {
 		if full() {
 			return nil, false
 		}
-		edits = append(edits, redactionEdit{loc[0], loc[1], redactedPlaceholder})
+		edits = append(edits, redactionEdit{loc[0], loc[1], redactedPlaceholder, false})
 	}
 	// Bearer/basic/token values: the edit starts behind the kept scheme word
 	// and replaces the separator run plus value with a single normalized
@@ -554,14 +569,14 @@ func secretEdits(text string, budget int) ([]redactionEdit, bool) {
 		if full() {
 			return nil, false
 		}
-		edits = append(edits, redactionEdit{loc[3], loc[1], " [REDACTED]"})
+		edits = append(edits, redactionEdit{loc[3], loc[1], " [REDACTED]", false})
 	}
 	// URL userinfo: the scheme and the trailing @ stay in the text.
 	for _, loc := range auditURLCredentialPattern.FindAllStringSubmatchIndex(text, -1) {
 		if full() {
 			return nil, false
 		}
-		edits = append(edits, redactionEdit{loc[3], loc[1] - 1, redactedPlaceholder})
+		edits = append(edits, redactionEdit{loc[3], loc[1] - 1, redactedPlaceholder, false})
 	}
 	// Absolute paths: a trailing sentence period the greedy match swallowed
 	// stays in the text, mirroring redactPath.
@@ -574,7 +589,7 @@ func secretEdits(text string, budget int) ([]redactionEdit, bool) {
 			if strings.HasSuffix(text[loc[0]:loc[1]], ".") {
 				end--
 			}
-			edits = append(edits, redactionEdit{loc[0], end, redactedPlaceholder})
+			edits = append(edits, redactionEdit{loc[0], end, redactedPlaceholder, false})
 		}
 	}
 	// Nonstandard absolute POSIX paths: only the path group is replaced, the
@@ -583,24 +598,30 @@ func secretEdits(text string, budget int) ([]redactionEdit, bool) {
 		if full() {
 			return nil, false
 		}
-		edits = append(edits, redactionEdit{loc[4], loc[5], redactedPlaceholder})
+		edits = append(edits, redactionEdit{loc[4], loc[5], redactedPlaceholder, false})
 	}
 	return edits, true
 }
 
 // compose discovers transcript and credential coverage on one normalized
-// field and applies every substitution in a single merged sweep. Both scans
-// run on the same unmodified text and their ranges are combined before
-// anything is replaced — sequencing the passes would let one transform
-// destroy the other's match evidence: a private reply that is itself a
-// credential label erases the key the credential rule needs and strands the
-// value, while a credential value inside a longer private transcript erases
-// the head of the transcript match and strands its tail. The redactor is
-// marked incomplete — the caller then fails closed — when either scan
-// overflows its bounded span budget, or when a transcript pattern would
-// match the placeholder a substitution emits, so coverage of every
-// published byte stays proven.
-func (r *redactor) compose(text string) string {
+// field and applies every substitution — including the caller's clip span
+// edits (see clipSpanEdits) — in a single merged sweep. All scans run on the
+// same unmodified text and their ranges are combined before anything is
+// replaced — sequencing the passes would let one transform destroy the
+// other's match evidence: a private reply that is itself a credential label
+// erases the key the credential rule needs and strands the value, a
+// credential value inside a longer private transcript erases the head of the
+// transcript match and strands its tail, and a clip span rewritten first
+// would break a transcript match straddling the span boundary and publish
+// the surviving prefix or suffix verbatim. Detections fully inside a clip
+// span are dropped — the span's safe diagnosis replaces them together with
+// the whole clipped diagnostic — while a detection crossing the boundary
+// merges with the span into one withheld union. The redactor is marked
+// incomplete — the caller then fails closed — when any scan overflows its
+// bounded span budget, or when a transcript pattern would match the
+// placeholder a substitution emits, so coverage of every published byte
+// stays proven.
+func (r *redactor) compose(text string, clips []redactionEdit) string {
 	r.incomplete = false
 	transcripts, ok := r.transcriptEdits(text)
 	if !ok {
@@ -618,7 +639,37 @@ func (r *redactor) compose(text string) string {
 		r.incomplete = true
 		return text
 	}
-	return applyEdits(text, append(transcripts, secrets...))
+	if len(clips) > maxRedactSpans-len(transcripts)-len(secrets) {
+		r.incomplete = true
+		return text
+	}
+	edits := make([]redactionEdit, 0, len(transcripts)+len(secrets)+len(clips))
+	edits = append(edits, clips...)
+	for _, ed := range transcripts {
+		if !insideClipSpan(ed, clips) {
+			edits = append(edits, ed)
+		}
+	}
+	for _, ed := range secrets {
+		if !insideClipSpan(ed, clips) {
+			edits = append(edits, ed)
+		}
+	}
+	return applyEdits(text, edits)
+}
+
+// insideClipSpan reports whether ed lies entirely within one clip span: the
+// span's replacement removes the whole clipped diagnostic, so such a
+// detection goes with it and the span can keep its status/reason diagnosis.
+// A detection crossing the boundary stays — applyEdits merges it into a
+// withheld union — because its uncovered remainder still needs coverage.
+func insideClipSpan(ed redactionEdit, clips []redactionEdit) bool {
+	for _, c := range clips {
+		if ed.start >= c.start && ed.end <= c.end {
+			return true
+		}
+	}
+	return false
 }
 
 // kvSecretResidue reports whether, after redaction, a sensitive key still
@@ -677,46 +728,61 @@ func stripControls(text string) string {
 	}, text)
 }
 
-// clipSafe collapses every embedded clipped GitHub CLI diagnostic to its
-// safe source/status diagnosis and reports whether nothing clipped remains.
-// Spans are replaced surgically so joined or wrapped composites keep their
-// public segments. When a clip signal survives outside any recognizable
-// span — an ellipsis or indicator that cannot be attributed to a bounded
-// diagnostic — the caller must fail closed to the whole-text diagnosis: the
-// stranded fragment may quote private task text.
-func clipSafe(text string) (string, bool) {
+// clipSpanEdits discovers the attributable clip spans on the normalized text
+// as redactionEdits — the cliClipSpanPattern locations — whose replacement is
+// the span's safe source/status diagnosis: every clipped (potentially
+// private) byte goes, while the recognizable shape and the exit status or
+// interrupt cause survive. A diagnosis that would itself reproduce a private
+// transcript match — a reply crafted to overlap the surviving shape, which
+// the merged sweep cannot see inside an emitted replacement — has that
+// overlap redacted inside the diagnosis, or degrades to the generic constant
+// when even that form could re-emit a transcript (a reply matching the
+// placeholder). The bool result reports whether every clip signal in text is
+// attributable to a discovered span; it is decided by rebuilding the text
+// with the spans replaced (never published) and re-running the clip-signal
+// check: a signal surviving outside any recognizable span — a multi-line
+// composite, an ellipsis before the shape — must fail the caller closed to
+// the whole-text diagnosis, because the stranded fragment may quote private
+// task text.
+func (r *redactor) clipSpanEdits(text string) (clips []redactionEdit, attributed bool) {
 	if !clippedCLIDiagnostic(text) {
-		return text, true
+		return nil, true
 	}
-	replaced := cliClipSpanPattern.ReplaceAllStringFunc(text, func(span string) string {
-		return safeCLIDiagnosis(foldLine(span))
-	})
-	if clippedCLIDiagnostic(replaced) {
-		return text, false
+	for _, loc := range cliClipSpanPattern.FindAllStringIndex(text, -1) {
+		repl := safeCLIDiagnosis(foldLine(text[loc[0]:loc[1]]))
+		if matches, ok := r.transcriptEdits(repl); len(matches) > 0 || !ok {
+			if ok && !r.replCollides {
+				repl = applyEdits(repl, matches)
+			} else {
+				repl = safeCLIDiagnosis("")
+			}
+		}
+		clips = append(clips, redactionEdit{start: loc[0], end: loc[1], repl: repl, clip: true})
 	}
-	return replaced, true
+	return clips, !clippedCLIDiagnostic(applyEdits(text, clips))
 }
 
-// quote prepares one untrusted string for the comment body. A copied clipped
-// GitHub CLI diagnostic is collapsed to its safe diagnosis first — the
-// stranded prefix cannot be proven covered by the verbatim patterns — and an
-// unattributable clip signal fails closed to the whole-text diagnosis. When
-// the redactor cannot cover every private transcript it fails closed to a
-// constant; otherwise control characters are dropped, transcript and
-// credential coverage is discovered on the normalized text and applied as
-// one merged sweep (so neither transform can destroy the other's match
-// evidence), hostile markup and mentions are escaped, and the result is
-// rune-bounded. Normal short diagnostics — clipped or not — keep their
-// useful text.
+// quote prepares one untrusted string for the comment body. Control
+// characters are dropped first, then every downstream transform — clip span
+// discovery, transcript and credential coverage — runs as redactionEdits on
+// the one normalized text and is applied as a single merged sweep, so no
+// transform can destroy another's match evidence (a transcript straddling a
+// clip span boundary stays provable). An unattributable clip signal fails
+// closed to the whole-text diagnosis, an uncoverable transcript set or an
+// unproven sweep fails closed to a constant, and a clipped diagnostic keeps
+// its safe source/status diagnosis while harmless surrounding text survives.
+// Hostile markup and mentions are escaped and the result is rune-bounded.
+// Normal short diagnostics — clipped or not — keep their useful text.
 func quote(r *redactor, text string, limit int) string {
-	clipped, safe := clipSafe(text)
-	if !safe {
-		return bound(r.clipDiagnosis(text), limit)
+	normalized := stripControls(text)
+	clips, attributed := r.clipSpanEdits(normalized)
+	if !attributed {
+		return bound(r.clipDiagnosis(normalized), limit)
 	}
 	if !r.coversAll() {
 		return bound(withheldText, limit)
 	}
-	redacted := r.compose(stripControls(clipped))
+	redacted := r.compose(normalized, clips)
 	if r.incomplete || kvSecretResidue(redacted) {
 		return bound(withheldText, limit)
 	}
@@ -738,7 +804,7 @@ func (r *redactor) clipDiagnosis(text string) string {
 	if !r.coversAll() {
 		return safeCLIDiagnosis("")
 	}
-	if redacted := r.compose(diagnosis); !r.incomplete {
+	if redacted := r.compose(diagnosis, nil); !r.incomplete {
 		return redacted
 	}
 	return safeCLIDiagnosis("")
@@ -833,8 +899,8 @@ func safeCLIDiagnosis(folded string) string {
 }
 
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
-// safe for both the warning log and the GitHub body. Transcript and
-// credential coverage is discovered on the normalized text and applied as
+// safe for both the warning log and the GitHub body. Transcript, credential,
+// and clip span coverage is discovered on the normalized text and applied as
 // one merged sweep before the length bound — truncating first would strand
 // cut-off excerpts no pattern can match — and when redaction coverage cannot
 // be proven (an uncoverable transcript, an exhausted span budget, or an
@@ -852,11 +918,11 @@ func sanitizeCause(r *redactor, err error) string {
 	if !r.coversAll() {
 		return bound(withheldText, causeLimit)
 	}
-	clipped, safe := clipSafe(text)
-	if !safe {
+	clips, attributed := r.clipSpanEdits(text)
+	if !attributed {
 		return bound(r.clipDiagnosis(text), causeLimit)
 	}
-	redacted := r.compose(clipped)
+	redacted := r.compose(text, clips)
 	if r.incomplete || kvSecretResidue(redacted) {
 		return bound(withheldText, causeLimit)
 	}

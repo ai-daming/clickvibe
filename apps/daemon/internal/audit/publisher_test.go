@@ -981,9 +981,9 @@ func TestReviewFailsClosedWhenTranscriptUncoverable(t *testing.T) {
 	if !strings.HasPrefix(lastLine(body), MarkerPrefix) {
 		t.Fatalf("marker must stay the last line: %q", lastLine(body))
 	}
-	if !strings.Contains(gh.bodies[1], "Phase: "+withheldText) ||
+	if !strings.Contains(gh.bodies[1], "Phase: independent review") ||
 		!strings.Contains(gh.bodies[1], "Cause: "+withheldText) {
-		t.Fatalf("reconcile phase and cause must fail closed too:\n%s", gh.bodies[1])
+		t.Fatalf("reconcile phase label must survive while the cause fails closed:\n%s", gh.bodies[1])
 	}
 }
 
