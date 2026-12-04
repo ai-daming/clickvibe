@@ -45,6 +45,9 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) != 0 && args[0] == "shim" {
+		return runShim(args[1:])
+	}
 	if len(args) != 0 && args[0] == "worker" {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
