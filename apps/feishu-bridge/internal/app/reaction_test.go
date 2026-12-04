@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -192,6 +193,28 @@ func (f *reactionFake) stallDelete() {
 		case <-r.Context().Done():
 		}
 		return true
+	}
+}
+
+// cutCreateAfterFullRequest aborts the connection after the create request
+// has been fully received (op recorded, body consumed) but before any
+// acknowledgement byte is written: the remote side already holds the whole
+// write while the client observes an ambiguous transport failure.
+func (f *reactionFake) cutCreateAfterFullRequest() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.create = func(w http.ResponseWriter, r *http.Request) bool {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// cutDeleteAfterFullRequest is the delete counterpart of
+// cutCreateAfterFullRequest.
+func (f *reactionFake) cutDeleteAfterFullRequest() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.del = func(w http.ResponseWriter, r *http.Request) bool {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -575,6 +598,73 @@ func TestRootReactionFailureWarningIsRedacted(t *testing.T) {
 	}
 }
 
+// requireBoundedCause asserts the redaction invariants every persistence
+// cause must keep: non-empty, single-line, short, and free of anything that
+// could smuggle raw driver text (SQL fragments, sqlite codes, paths).
+func requireBoundedCause(t *testing.T, cause string) {
+	t.Helper()
+	if cause == "" || len(cause) > 64 {
+		t.Fatalf("persist cause must be non-empty and bounded, got %q", cause)
+	}
+	if strings.ContainsAny(cause, "\n\r\t()") || strings.Contains(cause, "sql:") || strings.Contains(cause, "root_") {
+		t.Fatalf("persist cause must be single-line redacted text, got %q", cause)
+	}
+}
+
+func TestReactionPersistCauseClassification(t *testing.T) {
+	t.Run("synthetic", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want string
+		}{
+			{"nil", nil, "unknown persistence failure"},
+			{"cancelled", context.Canceled, "cancelled"},
+			{"deadline", context.DeadlineExceeded, "persistence deadline exceeded"},
+			{"tx-done", sql.ErrTxDone, "transaction already finished"},
+			{"conn-done", sql.ErrConnDone, "database handle closed"},
+			{"unknown", errors.New("boom"), "unknown persistence failure"},
+		}
+		for _, tc := range cases {
+			got := reactionPersistCause(tc.err)
+			if got != tc.want {
+				t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+			}
+			requireBoundedCause(t, got)
+		}
+	})
+
+	// Real driver errors from a live store-backed database: the classifier
+	// must map typed sqlite result codes without echoing the raw messages,
+	// which embed table/column names ("NOT NULL constraint failed: ...") or
+	// sqlite codes ("(5) (SQLITE_BUSY)").
+	t.Run("real-driver-errors", func(t *testing.T) {
+		h := newReactionHarness(t, nil, false)
+		raw, err := sql.Open("sqlite", "file:"+h.dbPath)
+		if err != nil {
+			t.Fatalf("open raw sqlite handle: %v", err)
+		}
+		defer raw.Close()
+
+		if _, err := raw.Exec("INSERT INTO root_reactions (bot) VALUES ('x')"); err == nil {
+			t.Fatal("expected a NOT NULL constraint failure")
+		} else if got := reactionPersistCause(err); got != "constraint violation" {
+			t.Fatalf("constraint failure classified as %q, want %q (raw: %v)", got, "constraint violation", err)
+		} else {
+			requireBoundedCause(t, got)
+		}
+
+		_ = raw.Close()
+		if _, err := raw.Exec("INSERT INTO root_reactions (bot) VALUES ('x')"); err == nil {
+			t.Fatal("expected a closed-handle failure")
+		} else if got := reactionPersistCause(err); got != "database handle closed" {
+			t.Fatalf("closed handle classified as %q, want %q", got, "database handle closed")
+		} else {
+			requireBoundedCause(t, got)
+		}
+	})
+}
+
 func TestRootReactionMarkFailureLogKeepsRemoteCause(t *testing.T) {
 	h := newReactionHarness(t, nil, true)
 	ctx := context.Background()
@@ -599,16 +689,185 @@ func TestRootReactionMarkFailureLogKeepsRemoteCause(t *testing.T) {
 	for _, want := range []string{
 		"could not persist uncertainty", "phase=create", "bot=main-bot", "message=om_mark16",
 		"rejected status=200 code=99991668",
+		// The local SQLite failure gets its own typed, redacted cause while
+		// the remote Feishu cause above is retained in the same line.
+		`persist_cause="database handle closed"`,
 	} {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("mark-failure log %q missing %q", logs, want)
 		}
 	}
-	for _, leak := range []string{"127.0.0.1", "http://", "test-token", "Bearer"} {
+	for _, leak := range []string{"127.0.0.1", "http://", "test-token", "Bearer", "sql:"} {
 		if strings.Contains(logs, leak) {
 			t.Fatalf("mark-failure log leaks %q: %q", leak, logs)
 		}
 	}
+}
+
+func TestRootReactionMarkFailureLogClassifiesSQLiteBusy(t *testing.T) {
+	h := newReactionHarness(t, nil, true)
+	ctx := context.Background()
+	issue := h.seedBoundIssue(t, 19, "om_busy19")
+	h.setDesired(t, issue, "OK")
+
+	// Claim while the store is still available: the claim transaction itself
+	// would contend for the same write lock.
+	item, err := h.db.ClaimRootReaction(ctx)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	// Hold the SQLite write lock from an independent raw connection — the
+	// single-instance flock is process-scoped and already held by the
+	// harness, so only SQLite's own locking applies. The uncertainty write
+	// runs as a deferred transaction whose read must upgrade to a write
+	// under the held lock, so SQLite fails it with SQLITE_BUSY at once
+	// (deadlock avoidance: no busy-handler wait on read→write upgrade).
+	raw, err := sql.Open("sqlite", "file:"+h.dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite handle: %v", err)
+	}
+	defer raw.Close()
+	lockTx, err := raw.Begin()
+	if err != nil {
+		t.Fatalf("begin raw tx: %v", err)
+	}
+	t.Cleanup(func() { _ = lockTx.Rollback() })
+	if _, err := lockTx.Exec("INSERT INTO root_reactions" +
+		" (bot,root_message_id,issue_key,created_at,updated_at)" +
+		" VALUES ('locker','om_lock','om_lock_issue',0,0)"); err != nil {
+		t.Fatalf("take write lock: %v", err)
+	}
+
+	h.feishu.failCreate(http.StatusOK, `{"code":99991668,"msg":"too many requests"}`)
+	h.app.deliverRootReaction(ctx, item)
+
+	logs := h.logs.String()
+	for _, want := range []string{
+		"could not persist uncertainty", "phase=create", "bot=main-bot", "message=om_busy19",
+		// Both causes in one line: the safe remote Feishu cause and the
+		// typed SQLite lock-contention classification.
+		"rejected status=200 code=99991668",
+		`persist_cause="database locked or busy"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("busy mark-failure log %q missing %q", logs, want)
+		}
+	}
+	for _, leak := range []string{"SQLITE_", "is locked (5)", "sql:", "root_reactions"} {
+		if strings.Contains(logs, leak) {
+			t.Fatalf("busy mark-failure log leaks raw driver text %q: %q", leak, logs)
+		}
+	}
+}
+
+func TestRootReactionCompleteFailureLogCarriesSQLiteCause(t *testing.T) {
+	h := newReactionHarness(t, nil, true)
+	ctx := context.Background()
+	issue := h.seedBoundIssue(t, 18, "om_ack18")
+	h.setDesired(t, issue, "OK")
+
+	// Claim, then take the local acknowledgement store away before delivery:
+	// the remote create lands exactly once, its completion cannot persist,
+	// and the error log must carry the typed SQLite cause alongside the
+	// routing context — with no transport or credential leakage.
+	item, err := h.db.ClaimRootReaction(ctx)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := h.db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	h.app.deliverRootReaction(ctx, item)
+
+	if got := h.feishu.countOps("create"); got != 1 {
+		t.Fatalf("the remote write must land exactly once, got %d", got)
+	}
+	logs := h.logs.String()
+	for _, want := range []string{
+		"root reaction completion failed", "the landed write stays parked, never reopened",
+		"phase=create", "bot=main-bot", "message=om_ack18",
+		`persist_cause="database handle closed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("completion-failure log %q missing %q", logs, want)
+		}
+	}
+	for _, leak := range []string{"127.0.0.1", "http://", "test-token", "Bearer", "sql:"} {
+		if strings.Contains(logs, leak) {
+			t.Fatalf("completion-failure log leaks %q: %q", leak, logs)
+		}
+	}
+}
+
+func TestRootReactionConnectionCutAfterFullRequestParksUncertain(t *testing.T) {
+	// Baseline transport: the default HTTP client against a plain local
+	// server — no TLS or HTTP/2 specifics are asserted here.
+	h := newReactionHarness(t, nil, true)
+	ctx := context.Background()
+
+	// 1. Create: the mock fully receives the write, then cuts the connection
+	// before any acknowledgement. The client cannot know whether the write
+	// landed, so the record must park uncertain — never be re-sent.
+	issue := h.seedBoundIssue(t, 17, "om_cut17")
+	h.feishu.cutCreateAfterFullRequest()
+	h.setDesired(t, issue, "OK")
+	h.pollReactions(t, ctx)
+	ops := h.feishu.opsSnapshot()
+	if len(ops) != 1 || ops[0] != (reactionOp{"create", "om_cut17", "OK"}) {
+		t.Fatalf("create must be fully received exactly once: %v", ops)
+	}
+	h.mustNotClaim(t) // parked uncertain, not claimable
+	logs := h.logs.String()
+	for _, want := range []string{
+		"parked as uncertain", "phase=create", "bot=main-bot", "message=om_cut17",
+		`cause="feishu create reaction: connection closed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("cut-create park log %q missing %q", logs, want)
+		}
+	}
+	for _, leak := range []string{"127.0.0.1", "http://", "test-token", "Bearer", "tenant_access_token"} {
+		if strings.Contains(logs, leak) {
+			t.Fatalf("cut-create park log leaks %q: %q", leak, logs)
+		}
+	}
+
+	// 2. Delete: with a fully landed create, the mock receives the delete
+	// and cuts the connection before its acknowledgement — the delete parks
+	// uncertain the same way.
+	h.feishu.reset()
+	issue2 := h.seedBoundIssue(t, 117, "om_cut18")
+	h.setDesired(t, issue2, "OK")
+	h.pollReactions(t, ctx)
+	acks := h.feishu.ackSnapshot()
+	if len(acks) != 1 || acks[0] == "" {
+		t.Fatalf("the second create must be fully acknowledged: %v", acks)
+	}
+	owned := acks[0]
+	h.feishu.cutDeleteAfterFullRequest()
+	h.setDesired(t, issue2, "")
+	h.pollReactions(t, ctx)
+	ops = h.feishu.opsSnapshot()
+	if len(ops) != 3 || ops[2] != (reactionOp{"delete", "om_cut18", owned}) {
+		t.Fatalf("delete must be fully received exactly once: %v", ops)
+	}
+	h.mustNotClaim(t)
+	logs = h.logs.String()
+	if !strings.Contains(logs, "phase=delete") || !strings.Contains(logs, `cause="feishu delete reaction: connection closed"`) {
+		t.Fatalf("cut-delete park log must carry the delete phase and typed cause: %q", logs)
+	}
+
+	// 3. Further polls never resend either parked operation — not even after
+	// desired changes: uncertain records are never automatically retried.
+	h.setDesired(t, issue, "DONE")
+	h.setDesired(t, issue2, "DONE")
+	h.pollReactions(t, ctx)
+	h.pollReactions(t, ctx)
+	if got := len(h.feishu.opsSnapshot()); got != 3 {
+		t.Fatalf("parked uncertain operations must never be resent, got %d ops", got)
+	}
+	h.mustNotClaim(t)
 }
 
 func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {

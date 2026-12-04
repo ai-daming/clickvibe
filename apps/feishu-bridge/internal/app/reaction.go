@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // runRootReactions delivers durable dynamic root-topic reaction writes
@@ -96,7 +99,8 @@ func (a *App) settleRootReaction(ctx context.Context, item store.RootReaction, r
 		return a.Store.CompleteRootReaction(ctx, item, reactionID)
 	}); err != nil && ctx.Err() == nil {
 		a.logger().Error("root reaction completion failed; the landed write stays parked, never reopened",
-			"phase", phase, "bot", item.Bot, "message", item.MessageID)
+			"phase", phase, "bot", item.Bot, "message", item.MessageID,
+			"persist_cause", reactionPersistCause(err))
 	}
 }
 
@@ -116,11 +120,64 @@ func (a *App) parkRootReaction(item store.RootReaction, cause error, phase strin
 		// converts to uncertain on the next writable restart, and the remote
 		// write is never reopened meanwhile (sending is not claimable).
 		log.Warn("root reaction failed; could not persist uncertainty",
-			"phase", phase, "bot", item.Bot, "message", item.MessageID, "cause", cause.Error())
+			"phase", phase, "bot", item.Bot, "message", item.MessageID,
+			"cause", cause.Error(), "persist_cause", reactionPersistCause(err))
 		return
 	}
 	log.Warn("root reaction failed; parked as uncertain",
 		"phase", phase, "bot", item.Bot, "message", item.MessageID, "cause", cause.Error())
+}
+
+// reactionPersistCause classifies a local SQLite persistence failure into a
+// fixed, bounded, single-line cause for the persist-failure logs. Typed
+// database/sql sentinels and the modernc driver's sqlite result codes map to
+// actionable categories (closed handle, lock contention, constraint
+// violation, cancellation/interruption, disk-level failures); the raw error
+// text is never echoed, because driver messages can embed SQL fragments,
+// table/column names and file paths — and the line must stay
+// secret-redacted by construction.
+func reactionPersistCause(err error) string {
+	switch {
+	case err == nil:
+		return "unknown persistence failure"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		// Only the detached persistence grace window carries a deadline here:
+		// expiry means the outcome write itself stalled.
+		return "persistence deadline exceeded"
+	case errors.Is(err, sql.ErrTxDone):
+		return "transaction already finished"
+	case errors.Is(err, sql.ErrConnDone), err.Error() == "sql: database is closed":
+		// A closed handle surfaces as the unexported errDBClosed text or, on
+		// released connections, as the exported ErrConnDone sentinel.
+		return "database handle closed"
+	}
+	var sqlErr *sqlite.Error
+	if errors.As(err, &sqlErr) {
+		// Primary result code: extended codes carry their reason in the
+		// higher bits, so mask before matching.
+		switch sqlErr.Code() & 0xff {
+		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
+			return "database locked or busy"
+		case sqlite3.SQLITE_CONSTRAINT:
+			return "constraint violation"
+		case sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_ABORT:
+			return "operation interrupted"
+		case sqlite3.SQLITE_READONLY:
+			return "database is read-only"
+		case sqlite3.SQLITE_IOERR:
+			return "disk i/o failure"
+		case sqlite3.SQLITE_FULL:
+			return "database full"
+		case sqlite3.SQLITE_CANTOPEN:
+			return "cannot open database file"
+		case sqlite3.SQLITE_CORRUPT:
+			return "database corruption detected"
+		}
+		return "sqlite failure"
+	}
+	return "unknown persistence failure"
 }
 
 // persistRootReactionOutcome runs a standalone store write on a short
