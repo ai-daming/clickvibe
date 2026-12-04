@@ -191,8 +191,11 @@ func validIntent(s string) bool {
 //     duplicate instructions.
 //   - Every other intent must not carry preflight evidence.
 //   - While a preflight notice is pending, complete requires a nonblank
-//     business difference cited by a requester turn annotated AfterPreflight
-//     positioned at or before the decision turn; the citation may be an
+//     business difference that is an exact verbatim excerpt of a requester
+//     turn annotated AfterPreflight positioned at or before the decision
+//     turn; straightforward generic authorization-only phrases are refused
+//     (narrow static matching, no broad NLP), while the semantic sufficiency
+//     of the difference stays the model's judgment. The citation may be an
 //     earlier handled clarification. Cancel's decision turn must itself be
 //     AfterPreflight, on top of the existing decision authorization, which
 //     still applies unchanged.
@@ -285,9 +288,31 @@ func isWindowsDrivePath(p string) bool {
 
 // preflightCitation verifies the pending-complete difference citation: it
 // must point at a requester turn annotated AfterPreflight positioned at or
-// before the decision turn; the cited turn may be an earlier handled
-// clarification.
+// before the decision turn (the cited turn may be an earlier handled
+// clarification while the decision turn carries the current authorization
+// to create), and the difference itself must be the exact nonblank excerpt
+// of that cited message. This ties the claimed difference to real requester
+// provenance so a generic go-ahead turn cannot back an invented one; whether
+// the excerpted business difference truly leaves the preflight conclusion
+// uncovered remains the model's judgment.
 func preflightCitation(res Result, req Request) error {
+	cited, err := locatePreflightCitation(res, req)
+	if err != nil {
+		return err
+	}
+	diff := strings.TrimSpace(res.PreflightDifference)
+	if !strings.Contains(cited.Text, diff) {
+		return errors.New("pending complete difference must be copied verbatim from the cited requester message")
+	}
+	if isGenericAuthorizationExcerpt(diff) {
+		return errors.New("pending complete difference is only a generic authorization phrase, not a business difference")
+	}
+	return nil
+}
+
+// locatePreflightCitation finds the cited difference turn (requester,
+// AfterPreflight) and the decision turn, enforcing cited <= decision.
+func locatePreflightCitation(res Result, req Request) (Turn, error) {
 	cited := -1
 	for i, t := range req.Turns {
 		if t.MessageID == res.PreflightDifferenceMessageID &&
@@ -297,7 +322,7 @@ func preflightCitation(res Result, req Request) error {
 		}
 	}
 	if cited < 0 {
-		return errors.New("pending complete difference citation does not match a requester turn sent after the preflight notice")
+		return Turn{}, errors.New("pending complete difference citation does not match a requester turn sent after the preflight notice")
 	}
 	decision := -1
 	for i, t := range req.Turns {
@@ -307,12 +332,33 @@ func preflightCitation(res Result, req Request) error {
 		}
 	}
 	if decision < 0 {
-		return errors.New("pending complete decision evidence does not match a batch turn")
+		return Turn{}, errors.New("pending complete decision evidence does not match a batch turn")
 	}
 	if cited > decision {
-		return errors.New("pending complete difference citation must not be later than the decision turn")
+		return Turn{}, errors.New("pending complete difference citation must not be later than the decision turn")
 	}
-	return nil
+	return req.Turns[cited], nil
+}
+
+// genericAuthorizationExcerpts are plain go-ahead formulas that carry no
+// business difference. Matching is deliberately narrow — exact equality
+// after collapsing whitespace and ASCII case-folding, no broad NLP — so a
+// genuine excerpt is never refused for merely containing one of them.
+var genericAuthorizationExcerpts = []string{
+	"开始", "开始吧", "好的", "可以", "同意", "继续", "继续吧",
+	"新建吧", "按差异新建", "开始吧，按差异新建", "同意新建", "开工", "ok", "go",
+}
+
+// isGenericAuthorizationExcerpt reports whether the trimmed difference is
+// exactly a plain authorization formula without any business content.
+func isGenericAuthorizationExcerpt(diff string) bool {
+	norm := strings.Join(strings.Fields(diff), " ")
+	for _, p := range genericAuthorizationExcerpts {
+		if strings.EqualFold(norm, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // preflightAfterTurn reports whether a turn with the given id and sender

@@ -151,11 +151,11 @@ func preflightPendingRequest() Request {
 		Turns: []Turn{
 			{MessageID: "om_1", SenderOpenID: "ou_req", Role: "requester", Handled: true, Text: "做个导出功能"},
 			{MessageID: "om_2", SenderOpenID: "ou_req", Role: "requester", Handled: true, Text: "说完了，开始吧"},
-			{MessageID: "assistant:om_2", Role: RoleAssistant, Handled: true, Text: "经只读核查，该诉求现网已支持"},
+			{MessageID: "assistant:om_2", Role: RoleAssistant, Handled: true, Text: "经只读核查，该诉求已被现有代码支持"},
 			{MessageID: "om_3", SenderOpenID: "ou_req", Role: "requester", Text: "开始吧"}, // pre-notice straggler
 			{MessageID: "om_4", SenderOpenID: "ou_other", AfterPreflight: true, Text: "我觉得还是要做"},
 			{MessageID: "om_5", SenderOpenID: "ou_req", Role: "requester", Handled: true, AfterPreflight: true, Text: "那 CSV 编码这块算差异吗"},
-			{MessageID: "om_6", SenderOpenID: "ou_req", Role: "requester", AfterPreflight: true, Text: "按我说的差异新建：要支持 GBK 编码的 CSV 导出"},
+			{MessageID: "om_6", SenderOpenID: "ou_req", Role: "requester", AfterPreflight: true, Text: "开始吧，按我说的差异新建：要支持 GBK 编码的 CSV 导出"},
 			{MessageID: "om_7", SenderOpenID: "ou_other", AfterPreflight: true, Text: "顶"},
 		},
 	}
@@ -244,15 +244,18 @@ func TestValidatePreflightResultPendingComplete(t *testing.T) {
 		Intent: IntentComplete, Reply: "好的，按差异新建",
 		DecisionMessageID: "om_6", DecisionSenderOpenID: "ou_req",
 		Draft:                        draft,
-		PreflightDifference:          "证据未覆盖：要支持 GBK 编码的 CSV 导出",
+		PreflightDifference:          "要支持 GBK 编码的 CSV 导出",
 		PreflightDifferenceMessageID: "om_6",
 	}
 	if err := validatePreflightResult(valid, req); err != nil {
 		t.Fatalf("valid pending complete rejected: %v", err)
 	}
-	// The citation may be an earlier handled clarification.
+	// The citation may be an earlier handled clarification; its difference
+	// must then be an excerpt of that clarification, while the decision
+	// turn carries the current authorization to create.
 	earlier := valid
 	earlier.PreflightDifferenceMessageID = "om_5"
+	earlier.PreflightDifference = "CSV 编码这块算差异吗"
 	if err := validatePreflightResult(earlier, req); err != nil {
 		t.Fatalf("handled earlier clarification citation rejected: %v", err)
 	}
@@ -267,6 +270,15 @@ func TestValidatePreflightResultPendingComplete(t *testing.T) {
 		{"citation before preflight", func(r Result) Result { r.PreflightDifferenceMessageID = "om_1"; return r }},
 		{"citation from other member", func(r Result) Result { r.PreflightDifferenceMessageID = "om_4"; return r }},
 		{"citation later than decision", func(r Result) Result { r.PreflightDifferenceMessageID = "om_7"; return r }},
+		// The difference must be an exact verbatim excerpt of the cited turn,
+		// so an invented business difference cannot ride on a real citation.
+		{"paraphrased difference", func(r Result) Result {
+			r.PreflightDifference = "证据未覆盖：要支持 GBK 编码的 CSV 导出"
+			return r
+		}},
+		{"difference absent from cited turn", func(r Result) Result { r.PreflightDifference = "需要支持 UTF-16"; return r }},
+		// A plain go-ahead copied verbatim is still not a business difference.
+		{"generic authorization-only difference", func(r Result) Result { r.PreflightDifference = "开始吧"; return r }},
 	}
 	for _, c := range refuse {
 		if err := validatePreflightResult(c.mut(valid), req); err == nil {
@@ -363,6 +375,86 @@ func TestValidPreflightPath(t *testing.T) {
 	}
 }
 
+func TestVerifyPreflightEvidenceScoped(t *testing.T) {
+	snap := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(snap, "apps", "daemon"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "apps", "daemon", "runner.go"), []byte("package runner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(snap, "docs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.go")
+	if err := os.WriteFile(outside, []byte("package outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(snap, "escape.go")); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+
+	// A real snapshot file passes, using exactly the whitespace-trimmed
+	// normalization the reply presents.
+	ok := []PreflightEvidence{
+		{Path: "apps/daemon/runner.go", Fact: "f"},
+		{Path: " apps/daemon/runner.go ", Fact: "f"},
+		{Path: "带中文/路径.md", Fact: "f"},
+	}
+	if err := os.MkdirAll(filepath.Join(snap, "带中文"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "带中文", "路径.md"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyPreflightEvidence(snap, ok); err != nil {
+		t.Fatalf("real snapshot file rejected: %v", err)
+	}
+
+	bad := []struct {
+		name string
+		ev   PreflightEvidence
+	}{
+		{"nonexistent", PreflightEvidence{Path: "docs/ghost.go", Fact: "f"}},
+		{"directory is not a file", PreflightEvidence{Path: "apps/daemon", Fact: "f"}},
+		{"snapshot root itself", PreflightEvidence{Path: ".", Fact: "f"}},
+		{"docs directory", PreflightEvidence{Path: "docs", Fact: "f"}},
+		{"symlink outside snapshot", PreflightEvidence{Path: "escape.go", Fact: "f"}},
+		{"parent traversal", PreflightEvidence{Path: "../outside.go", Fact: "f"}},
+	}
+	for _, c := range bad {
+		err := verifyPreflightEvidence(snap, []PreflightEvidence{c.ev})
+		if err == nil {
+			t.Errorf("%s: expected rejection", c.name)
+			continue
+		}
+		// Static failure text never echoes untrusted path values or OS errors.
+		for _, secret := range []string{"ghost", "escape.go", "outside.go", snap} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("%s: error echoes untrusted value %q: %v", c.name, secret, err)
+			}
+		}
+	}
+}
+
+// isGenericAuthorizationExcerpt must stay narrow: only a WHOLE difference
+// consisting of a plain go-ahead formula is refused; a genuine excerpt that
+// merely contains such words is business content and passes.
+func TestGenericAuthorizationExcerptBoundaries(t *testing.T) {
+	for _, generic := range []string{"开始吧", "好的", "OK", "  开始吧  "} {
+		if !isGenericAuthorizationExcerpt(generic) {
+			t.Errorf("generic authorization %q not detected", generic)
+		}
+	}
+	// Matching is narrow: only whole go-ahead formulas (whitespace runs
+	// collapsed) are refused; anything with extra tokens or content passes.
+	for _, business := range []string{"要支持 GBK 编码", "开始吧，但要 GBK 编码", "同意，但仅限导出场景", "开始 吧"} {
+		if isGenericAuthorizationExcerpt(business) {
+			t.Errorf("business difference %q wrongly flagged as generic authorization", business)
+		}
+	}
+}
+
 func TestParseBoundedJSONPreflightFields(t *testing.T) {
 	var res Result
 	if err := parseBoundedJSON([]byte(`{"intent":"already_satisfied","reply":"r","preflight_evidence":[{"path":"a.go","fact":"f"}]}`), &res); err != nil {
@@ -391,7 +483,7 @@ func promptFixture() (Request, []AttachmentRef) {
 		Turns: []Turn{
 			{MessageID: "om_1", SenderOpenID: "ou_req", Role: "requester", Handled: true, Text: "做个导出功能"},
 			{MessageID: "om_2", SenderOpenID: "ou_req", Role: "requester", Handled: true, Text: "说完了，开始吧"},
-			{MessageID: "assistant:om_2", Role: RoleAssistant, Handled: true, Text: "经只读核查，该诉求现网已支持"},
+			{MessageID: "assistant:om_2", Role: RoleAssistant, Handled: true, Text: "经只读核查，该诉求已被现有代码支持"},
 			{MessageID: "om_4", SenderOpenID: "ou_other", AfterPreflight: true, Text: "我觉得还是要做"},
 			{MessageID: "om_5", SenderOpenID: "ou_req", Role: "requester", AfterPreflight: true, Text: "开始吧，按差异新建"},
 		},
@@ -409,10 +501,14 @@ func TestBuildIntakePromptPreflightRules(t *testing.T) {
 		"read/grep/find/ls", "只读工具", "只读技术体检", "数据结构、代码入口、影响面与异常分支",
 		// Ask exactly one missing business boundary in plain language.
 		"平实的业务语言", "一个关键问题", "业务边界",
-		// Preflight before approving creation, even on 开始吧.
-		"即使需求提出人已说「开始吧」", "现网已支持或问题已在代码中修复", "绝不能建单",
-		// Snapshot is not live rollout; uncertainty must be stated; no inference from absence.
-		"不代表线上已发布或已生效", "如实说明不确定", "不能因为没看到证据就推断",
+		// Preflight before approving creation, even on 开始吧; snapshot-only
+		// wording never claims live rollout, and facts must be inspected.
+		"即使需求提出人已说「开始吧」", "先用只读工具核查", "已被现有代码支持或问题已在代码中修复", "绝不能建单",
+		// Snapshot is not live rollout; no production inference from branch contents;
+		// uncertainty must be stated, absence is not evidence.
+		"不代表线上已发布或已生效", "仅凭分支内容", "推断生产环境行为", "如实说明不确定", "不能因为没看到证据就推断",
+		// Evidence discipline: paths actually inspected, facts personally verified.
+		"实际打开核对过", "真实存在的文件", "绝不编造路径或事实",
 		// already_satisfied contract: human reply, structured evidence, no draft/create.
 		"already_satisfied", "preflight_evidence", "仓库内相对路径", "不要输出 issue_draft", "绝不建单",
 		// Updated JSON example: verified facts only, unknown stays unknown, new draft fields.
@@ -442,8 +538,12 @@ func TestBuildIntakePromptPendingPreflightRules(t *testing.T) {
 	prompt := buildIntakePrompt(req, skipped, protocols)
 	for _, want := range []string{
 		"预检待定",
-		"泛泛的「开始吧」", "其他群成员的表态", "早于预检证据出现的事实", "不能推翻已满足的结论",
-		"preflight_difference", "preflight_difference_message_id", "[预检通知之后]", "不晚于本次授权消息",
+		// The pending state must not claim live rollout either (no 现网已支持).
+		"已被现有代码支持", "泛泛的「开始吧」", "其他群成员的表态", "早于预检证据出现的事实", "不能推翻已满足的结论",
+		// The difference must be a verbatim excerpt of the cited message;
+		// generic authorization-only phrases are not a business difference.
+		"preflight_difference", "preflight_difference_message_id", "原样摘自", "不得转述或自行发挥", "纯授权短语不算业务差异",
+		"[预检通知之后]", "不晚于本次授权消息",
 		"继续追问并收集缺失的业务边界",
 	} {
 		if !strings.Contains(prompt, want) {
@@ -934,6 +1034,54 @@ func TestIntakeLoadsProductProtocols(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestIntakeVerifiesPreflightEvidenceAgainstSnapshot drives the full local
+// offline pipeline (bare origin -> snapshot -> fake pi): an already_satisfied
+// result is only accepted when every cited path is a real regular file in the
+// extracted snapshot. Symlink entries are never materialized, so an evidence
+// path naming one must fail closed; failure text stays static.
+func TestIntakeVerifiesPreflightEvidenceAgainstSnapshot(t *testing.T) {
+	requireGit(t)
+	bare := initOrigin(t) // README.md plus evil-link (symlink, skipped in snapshot)
+	newAgent := func(output string) *PiAgent {
+		dir := t.TempDir()
+		fakePi(t, dir, output)
+		p := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(dir, "cache"), FetchMinInterval: time.Hour})
+		p.bin = filepath.Join(dir, "fakepi")
+		p.githubRepo = func(string) string { return bare }
+		return p
+	}
+	req := Request{Repo: "acme/app", BaseBranch: "v2"}
+
+	// A real snapshot file is accepted, with the trimmed normalization the
+	// reply presents.
+	p := newAgent(`{"intent":"already_satisfied","reply":"已支持","preflight_evidence":[{"path":" README.md ","fact":"快照中 README 存在"}]}`)
+	if _, err := p.Intake(context.Background(), req); err != nil {
+		t.Fatalf("real evidence path rejected: %v", err)
+	}
+
+	for _, c := range []struct {
+		name    string
+		output  string
+		secrets []string
+	}{
+		{"nonexistent", `{"intent":"already_satisfied","reply":"r","preflight_evidence":[{"path":"ghost-file.go","fact":"f"}]}`, []string{"ghost-file.go"}},
+		{"symlink never materialized", `{"intent":"already_satisfied","reply":"r","preflight_evidence":[{"path":"evil-link","fact":"f"}]}`, []string{"evil-link"}},
+		{"archive never includes .git", `{"intent":"already_satisfied","reply":"r","preflight_evidence":[{"path":".git","fact":"f"}]}`, []string{".git"}},
+	} {
+		p := newAgent(c.output)
+		_, err := p.Intake(context.Background(), req)
+		if err == nil {
+			t.Errorf("%s: expected rejection", c.name)
+			continue
+		}
+		for _, s := range c.secrets {
+			if strings.Contains(err.Error(), s) {
+				t.Errorf("%s: error echoes untrusted value %q: %v", c.name, s, err)
+			}
+		}
 	}
 }
 
