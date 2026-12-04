@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -126,9 +127,8 @@ func LastCodexInputTokens(root string, turn store.ActorTurn) int {
 		// so no reading rather than possibly stale evidence.
 		return 0
 	}
-	if latest <= 0 {
-		return 0
-	}
+	// latest is already normalized: 0 for invalid readings, else a positive
+	// one.
 	return latest
 }
 
@@ -184,7 +184,10 @@ func openWithin(root, path string) (*os.File, error) {
 		return nil, err
 	}
 	defer scope.Close()
-	f, err := scope.Open(relative)
+	// O_NONBLOCK keeps a named pipe in the log root from blocking the open
+	// until a writer appears (a no-op on regular files): the regular-file
+	// check below rejects it immediately instead of stalling callers.
+	f, err := scope.OpenFile(relative, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNoLog
 	}

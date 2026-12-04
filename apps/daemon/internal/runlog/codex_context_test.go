@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -116,7 +118,7 @@ func TestLastCodexInputTokensRejectsInvalidNewestFrame(t *testing.T) {
 
 func TestLastCodexInputTokensMissingUnsafeOrMalformedLogs(t *testing.T) {
 	root := t.TempDir()
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		root string
 		turn store.ActorTurn
@@ -125,32 +127,80 @@ func TestLastCodexInputTokensMissingUnsafeOrMalformedLogs(t *testing.T) {
 		{"missing log", root, store.ActorTurn{LogPath: filepath.Join(root, "absent.ndjson")}},
 		{"empty root", "", store.ActorTurn{LogPath: "x"}},
 		{"path escape", root, store.ActorTurn{LogPath: filepath.Join(root, "../../etc/passwd")}},
-		{"directory path", root, store.ActorTurn{LogPath: root}},
-		{"empty log", root, writeTurnLog(t, t.TempDir())},
-		{"no usage frames", root, writeTurnLog(t, t.TempDir(), messageEntry(t, "no usage frames here"))},
-		{"corrupt log", root, writeTurnLog(t, t.TempDir(), "{corrupt\n")},
-		// A corrupt line destroys ordering guarantees, so evidence is dropped
-		// even when an earlier frame was complete.
-		{"corrupt tail", root, writeTurnLog(t, t.TempDir(), usageEntry(700, 30, 77, 6), `{"oops":`+"\n")},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := LastCodexInputTokens(tc.root, tc.turn); got != 0 {
 				t.Fatalf("LastCodexInputTokens = %d, want 0", got)
 			}
 		})
 	}
+	t.Run("directory inside allowed root", func(t *testing.T) {
+		root := t.TempDir()
+		nested := filepath.Join(root, "ai-daming__clickvibe", "issue-248")
+		if err := os.MkdirAll(nested, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if got := LastCodexInputTokens(root, store.ActorTurn{LogPath: nested}); got != 0 {
+			t.Fatalf("LastCodexInputTokens = %d, want 0", got)
+		}
+	})
+	// Content conditions need the log written inside the same allowed root;
+	// each subtest gets its own root so rejection cannot mask the fixture.
+	for _, tc := range []struct {
+		name  string
+		lines []string
+	}{
+		{"empty log", nil},
+		{"no usage frames", []string{messageEntry(t, "no usage frames here")}},
+		{"corrupt log", []string{"{corrupt\n"}},
+		// A corrupt line destroys ordering guarantees, so evidence is dropped
+		// even when an earlier frame was complete.
+		{"corrupt tail", []string{usageEntry(700, 30, 77, 6), `{"oops":` + "\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if got := LastCodexInputTokens(root, writeTurnLog(t, root, tc.lines...)); got != 0 {
+				t.Fatalf("LastCodexInputTokens = %d, want 0", got)
+			}
+		})
+	}
 	// Symlink escape.
+	outroot := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "secret.ndjson")
 	if err := os.WriteFile(outside, []byte(usageEntry(1, 1, 9, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(root, "link.ndjson")
+	link := filepath.Join(outroot, "link.ndjson")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	if got := LastCodexInputTokens(root, store.ActorTurn{LogPath: link}); got != 0 {
+	if got := LastCodexInputTokens(outroot, store.ActorTurn{LogPath: link}); got != 0 {
 		t.Fatalf("symlink escape: LastCodexInputTokens = %d, want 0", got)
+	}
+}
+
+func TestLastCodexInputTokensRejectsNamedPipe(t *testing.T) {
+	// A FIFO inside the allowed root must be rejected without blocking on a
+	// writer: openWithin opens with O_NONBLOCK and validates the regular
+	// file mode before any reading. The watchdog turns a regression into a
+	// fast failure instead of a hung suite.
+	root := t.TempDir()
+	fifo := filepath.Join(root, "ai-daming__clickvibe", "issue-248", "run-248-lead.ndjson")
+	if err := os.MkdirAll(filepath.Dir(fifo), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	done := make(chan int, 1)
+	go func() { done <- LastCodexInputTokens(root, store.ActorTurn{LogPath: fifo}) }()
+	select {
+	case got := <-done:
+		if got != 0 {
+			t.Fatalf("LastCodexInputTokens = %d, want 0 for a named pipe", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LastCodexInputTokens blocked opening a named pipe in the log root")
 	}
 }
 
