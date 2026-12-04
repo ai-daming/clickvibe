@@ -11,6 +11,11 @@ package runner
 //     the approval; the merge endpoint must not be called for the stale candidate.
 //   - Anti-livelock: consecutive Done drifts are counted in base_drift_rounds
 //     (independent of ReviewRounds) and pause for a human at the limit.
+//   - Lead session rotation (controller_sessions.go leadSessionResetDue): a
+//     seeded Design Reset launch — the full reset brief in the seed prompt,
+//     never a merely quoted report fragment — must start a fresh backend
+//     session, and the fake backend mints and reports a distinct identity
+//     for it; every ordinary launch resumes the latest minted identity.
 //
 // These tests exercise the real Engine with a local bare origin and a PR host
 // whose BaseSHA always reflects the real current origin (read via git).
@@ -145,6 +150,13 @@ type strictFixture struct {
 	prompts   []string
 	leadDir   string
 	taskID    string
+	// leadLaunches records the session contract of every fake Lead call so
+	// flows can pin rotation expectations explicitly.
+	leadLaunches []leadLaunch
+	// mintedLeadSessions drives mintLeadSession's distinct identities, and
+	// leadSessionLatest is the identity ordinary launches must resume.
+	mintedLeadSessions int
+	leadSessionLatest  string
 	// agentRuns counts every Agent.Run invocation; heavy work must only
 	// happen after capacity readmission.
 	agentRuns int
@@ -187,6 +199,47 @@ func (f *strictFixture) syncBase() {
 	f.t.Helper()
 	f.git(f.leadDir, "fetch", "origin", "main")
 	f.git(f.leadDir, "merge", "--no-edit", "FETCH_HEAD")
+}
+
+// leadLaunch is one fake Lead call's session contract: a resume carries the
+// persisted identity, a fresh Start passes an empty one and the driver mints
+// the new backend identity afterwards.
+type leadLaunch struct {
+	resume  bool
+	session string
+}
+
+// mintLeadSession fabricates the next distinct backend session identity,
+// records it as the latest, and returns it: the fake backend reports it for
+// the fresh launch, so ordinary launches must resume exactly this one.
+func (f *strictFixture) mintLeadSession() string {
+	f.mintedLeadSessions++
+	f.leadSessionLatest = fmt.Sprintf("9f%08d-4c5e-8aa2-b088-%012d", f.mintedLeadSessions, f.mintedLeadSessions)
+	return f.leadSessionLatest
+}
+
+// sessionRotatingDriver adapts the shared fixture Lead driver to Lead
+// session rotation: a real backend mints and reports a fresh identity
+// whenever the daemon starts it without one (the first launch, or a seeded
+// Design Reset after the atomic ResetActorSession), and a resumed start
+// adopts the persisted identity so saveDriverIdentity keeps confirming it.
+// Every fresh Start mints a distinct identity, so an ordinary follow-up
+// launch always resumes the latest minted session.
+type sessionRotatingDriver struct {
+	fixtureLeadDriver
+	mint func() string
+}
+
+func (d *sessionRotatingDriver) Start(ctx context.Context, cfg SessionConfig) error {
+	switch {
+	case cfg.Resume && cfg.SessionID != "":
+		d.sessionID = cfg.SessionID
+	case !cfg.Resume && cfg.SessionID == "":
+		d.sessionID = d.mint()
+	default:
+		return fmt.Errorf("inconsistent Lead session launch: resume=%v session=%q", cfg.Resume, cfg.SessionID)
+	}
+	return d.fixtureLeadDriver.Start(ctx, cfg)
 }
 
 func newStrictFixture(t *testing.T, mode string) *strictFixture {
@@ -278,10 +331,23 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 				if f.leadCalls == 1 && (req.Resume || req.SessionID != "") {
 					return Result{}, errors.New("a new Lead incorrectly inherited a session")
 				}
-				if f.leadCalls > 1 && (!req.Resume || req.SessionID != leadSession) {
-					return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)
+				// Lead session rotation (controller_sessions.go): a seeded
+				// Design Reset launch drops the previous backend session and
+				// must arrive as a fresh Start, while an ordinary launch
+				// resumes the latest minted identity. The full reset brief is
+				// the marker: a quoted DESIGN_TRIPPED report alone (an ordinary
+				// rework seed) must keep resuming.
+				f.leadLaunches = append(f.leadLaunches, leadLaunch{resume: req.Resume, session: req.SessionID})
+				if f.leadCalls > 1 {
+					if strings.Contains(req.Prompt, designResetBrief) {
+						if req.Resume || req.SessionID != "" {
+							return Result{}, fmt.Errorf("a seeded Design Reset launch must start a fresh backend session: %+v", req)
+						}
+					} else if !req.Resume || req.SessionID != f.leadSessionLatest {
+						return Result{}, fmt.Errorf("Lead did not resume its latest session %q: %+v", f.leadSessionLatest, req)
+					}
 				}
-				if err := hooks.Session(leadSession); err != nil {
+				if err := hooks.Session(f.leadSessionLatest); err != nil {
 					return Result{}, err
 				}
 				path := filepath.Join(req.WorkDir, "readme.txt")
@@ -345,7 +411,10 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 			return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
 		})}
 	f.engine.NewDriver = func(config.Role) (SessionDriver, error) {
-		return &fixtureLeadDriver{fake: f.engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)}, nil
+		return &sessionRotatingDriver{
+			fixtureLeadDriver: fixtureLeadDriver{fake: f.engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)},
+			mint:              f.mintLeadSession,
+		}, nil
 	}
 	now := time.Now().UTC()
 	if _, err := db.GetOrStartCursor(ctx, f.repo.Repo, now); err != nil {

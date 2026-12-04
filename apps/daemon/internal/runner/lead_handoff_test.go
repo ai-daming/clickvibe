@@ -302,9 +302,52 @@ func initGitWorkspace(t *testing.T, root, branch string) (string, string) {
 	return dir, head
 }
 
+type resumeLeadDriver struct {
+	*mockDetached
+	sessionID string
+	release   chan struct{}
+}
+
+func (d *resumeLeadDriver) Start(ctx context.Context, cfg SessionConfig) error {
+	d.sessionID = d.mockSession.SessionID()
+	if cfg.Resume {
+		d.sessionID = cfg.SessionID
+	}
+	return d.mockDetached.Start(ctx, cfg)
+}
+
+func (d *resumeLeadDriver) Send(ctx context.Context, prompt string, mode SendMode) error {
+	select {
+	case <-d.release:
+		return d.mockDetached.Send(ctx, prompt, mode)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *resumeLeadDriver) SessionID() string { return d.sessionID }
+
 func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
-	ctx, cancel := context.WithCancelCause(t.Context())
-	t.Cleanup(func() { cancel(errors.New("test finished")) })
+	testResumeActorsAttachesSameWorkspace(t, "", 0)
+}
+
+func TestResumeActorsDefersLeadSessionRotation(t *testing.T) {
+	t.Run("design reset with token guard disabled", func(t *testing.T) {
+		testResumeActorsAttachesSameWorkspace(t, designResetReport, 0)
+	})
+	t.Run("latest call at token threshold", func(t *testing.T) {
+		threshold := config.DefaultLeadSessionResetTokens
+		testResumeActorsAttachesSameWorkspace(t, normalReviewReport, threshold,
+			codexUsageLine(200000, 100000), codexUsageLine(400000, threshold))
+	})
+}
+
+func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshold int, usage ...string) {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(ErrHotDetach)
 	root, logs := checkpointDir(t)
 	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
 	if err != nil {
@@ -319,8 +362,39 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := config.Repo{Repo: repoName, BaseBranch: "main",
+	repo := config.Repo{Repo: repoName, BaseBranch: "main", LeadSessionResetTokens: threshold,
 		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}}}
+
+	leadID := store.LeadActorID(task.ID)
+	var wantSession string
+	if report != "" {
+		wantSession = "persisted-lead-session"
+		task, err = db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.ReviewReport = report
+			task.ReplyText = "latest human reply"
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			lead := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+			lead.SessionID = wantSession
+			if err := tx.CreateActor(&lead); err != nil {
+				return err
+			}
+			_, err := tx.EnqueueActorMessage(store.ActorMessage{
+				TaskID: task.ID, ToActorID: leadID, Kind: "steer",
+				Payload: []byte(`{"message":"latest mailbox input"}`),
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h := leadResetHarness{ctx: ctx, db: db, task: task, repo: repo, root: root}
+		h.seedPriorLeadRound(t, wantSession, usage...)
+		task = h.task
+	}
 
 	// Seed a live worker actor with an active persisted turn and a raw log
 	// under the shared log root, so the resumed controller can adopt it.
@@ -346,7 +420,7 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	}
 
 	var adoptedLead, adoptedWorker atomic.Pointer[shim.Meta]
-	var leadDriver = newMockDetached()
+	leadDriver := &resumeLeadDriver{mockDetached: newMockDetached(), release: make(chan struct{})}
 	engine := &Engine{Store: db, LogRoot: logs, GitHub: nil,
 		Worktrees:   &fakeWorktrees{t: t},
 		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
@@ -357,39 +431,67 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 			},
 			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
 				if anchor != turnAnchor(&turn) || cfg.WorkDir != filepath.Join(root, "worker-wt") {
-					t.Fatalf("unexpected attach config %+v anchor %q", cfg, anchor)
+					return nil, errors.New("unexpected worker attach configuration")
 				}
 				adoptedWorker.Store(&meta)
 				return newMockDetached(), nil
 			},
 		}}
-	var calls atomic.Int32
+	ready := make(chan error, 1)
 	exit := make(chan error, 1)
 	go func() {
 		exit <- engine.ResumeActors(ctx, task, []shim.Meta{
-			{ActorID: task.ID + "-w1", TaskID: task.ID, Role: "worker", ShimPID: 4242},
+			{ActorID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Dir: root, ShimPID: 4242},
 		}, func(err error) {
-			calls.Add(1)
+			ready <- err
 		})
+		close(exit)
 	}()
-	// Ready fires exactly once after the controller adopted the live worker
-	// and re-registered the fresh lead endpoint.
-	deadline := time.Now().Add(5 * time.Second)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("ready fired %d times, want exactly once", calls.Load())
+	defer func() {
+		cancel(ErrHotDetach)
+		<-exit
+	}()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatal(err)
 	}
 	if m := adoptedWorker.Load(); m == nil || m.ActorID != task.ID+"-w1" || m.Role != "worker" {
 		t.Fatalf("worker driver was not adopted: %+v", m)
 	}
-	// The fresh lead receives its prompt through the re-registered endpoint.
-	// A hot detach then hands the still-running controller to the next
-	// daemon: the resume error surfaces, no engine state is rewritten, and
-	// the checkpoint stays in place for the next ResumeActors.
+	// Inspect the persisted IDs before the first Send can report an identity.
+	if cfg := nextValue(t, ctx, leadDriver.starts); cfg.Resume != (wantSession != "") || cfg.SessionID != wantSession {
+		t.Errorf("Lead Start used Resume=%v SessionID=%q, want %v and %q",
+			cfg.Resume, cfg.SessionID, wantSession != "", wantSession)
+	}
+	if wantSession != "" {
+		stored, err := db.Task(ctx, task.ID)
+		if err != nil || stored.LeadSessionID != wantSession {
+			t.Errorf("task Lead session at Start = %q (%v), want %q", stored.LeadSessionID, err, wantSession)
+		}
+		actor, err := db.Actor(ctx, task.ID, leadID)
+		if err != nil || actor.SessionID != wantSession {
+			t.Errorf("actor Lead session at Start = %q (%v), want %q", actor.SessionID, err, wantSession)
+		}
+	}
+	close(leadDriver.release)
 	prompt := nextValue(t, ctx, leadDriver.initial)
-	_ = prompt
+	if wantSession != "" {
+		for _, want := range []string{
+			"issue #7", "Issue #7: resume fixture", "existing Lead conversation for the original requirements",
+			report, "latest human reply", "latest mailbox input",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("resume prompt missing %q", want)
+			}
+		}
+		if strings.Contains(strings.ToLower(prompt), "issue #0") {
+			t.Error("resume prompt includes Issue #0")
+		}
+	}
+	// The driver publishes the prompt before Send returns. Wait for the
+	// controller to persist driver identity and delivery receipts before detaching.
+	if err := engine.QuiesceActors(ctx); err != nil {
+		t.Fatalf("quiesce resumed actors: %v", err)
+	}
 	cancel(ErrHotDetach)
 	err = <-exit
 	if !errors.Is(err, context.Canceled) {
@@ -400,8 +502,8 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 		t.Fatalf("fresh lead endpoint was not re-registered: %+v", m)
 	}
 	// The same checkpointed workspace was reused, no remote issue read or
-	// worktree preparation happened, and the hot detach leaves the task and
-	// the checkpoint untouched for the next daemon.
+	// worktree preparation happened, and the hot detach preserves the task
+	// and records a clean checkpoint for the next daemon.
 	readCtx := context.WithoutCancel(ctx)
 	stored, err := db.Task(readCtx, task.ID)
 	if err != nil {
@@ -414,18 +516,21 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	if err != nil || actor.WorktreePath != wsDir {
 		t.Fatalf("lead actor workspace %s (%v), want %s", actor.WorktreePath, err, wsDir)
 	}
+	if wantSession != "" && (stored.LeadSessionID != wantSession || actor.SessionID != wantSession) {
+		t.Errorf("session IDs after detach: task=%q actor=%q, want %q", stored.LeadSessionID, actor.SessionID, wantSession)
+	}
 	if _, detached, closed := leadDriver.snapshot(); !detached || closed {
 		t.Fatalf("hot detach must detach (not close) the lead driver: detached=%v closed=%v", detached, closed)
 	}
-	if _, err := os.Stat(ckPath); err != nil {
+	ck, path, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil {
 		t.Fatalf("checkpoint must survive a hot detach: %v", err)
 	}
 	// Both checkpoint rewrites (the resume clean-slate rewrite and the hot
 	// detach rewrite) must carry the closed-startup-PR marker forward, so an
 	// adopted controller keeps refusing delivery to the known-closed PR.
-	ck, _, err := readLeadCheckpoint(logs, task.ID)
-	if err != nil || ck.StartupClosedPR != 51 {
-		t.Fatalf("hot detach lost the closed-startup-PR marker: %+v (%v)", ck, err)
+	if path != ckPath || ck.Workspace != ws || ck.Before != head || !ck.CleanDetach || ck.StartupClosedPR != 51 {
+		t.Fatalf("unexpected clean detach checkpoint at %s: %+v", path, ck)
 	}
 }
 

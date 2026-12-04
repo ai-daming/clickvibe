@@ -82,6 +82,7 @@ apps/daemon/
     "worktree_setup_cmd": "",
     "max_review_rounds": 3,
     "max_consecutive_design_trips": 2,
+    "lead_session_reset_tokens": 200000,
     "required_label": "",
     "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
@@ -231,7 +232,7 @@ stateDiagram-v2
   - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
   - 若已推进（严格模式）：不进入审批或合并，直接打回 `running` 并向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 同步最新基线后重走独立 Review。
 - `CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
-- `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。
+- `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead 无条件使用全新会话（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见 §6.5 Lead 会话轮换。
 - **基线返工独立计数与防活锁**：因外部 `base_branch` 推进触发的基线同步返工**不消耗 `max_review_rounds`**，改由 `base_drift_rounds` 单独记录连续漂移次数（每次成功进入最新基线合并或人工介入后清零）；达到连续上限（默认 `3` 次）仍持续漂移时转入 `needs_input` 等待人工协调，防止高并发下无限重审活锁。
 
 ### 6.4 Steering、返工闭环与合并守卫
@@ -242,6 +243,8 @@ stateDiagram-v2
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **连续设计熔断**由 `max_consecutive_design_trips`（默认 `2`）限制。可通过 `defaults`、仓库配置或 Repo 配置 API 的热覆写设置。设为 `0` 时关闭提前暂停，Design Reset 继续生效。配置负值会报错。已有任务迁移后从零开始计连续轮次。
+- **Lead 会话轮换**在具备完整 Issue 的新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮仅在最近一次成功完成的 Lead turn 的持久化会话 ID 与 Lead actor 将恢复的会话一致时读取该 turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。会话 ID 缺失或不匹配，或日志缺失、不可读或缺少有效记录时沿用当前会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒继续复用当前会话。热升级接管不读取远程 Issue，仅接管 Worker shim 时也会恢复既有 Lead 会话，并将两种轮换延后到常规 Lead 入口取得完整 Issue 时。恢复提示使用任务保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，同时保留最新审查、人工回复和邮箱消息。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
+- **轮换配置** `lead_session_reset_tokens` 可在 `defaults` 或仓库配置中设置。既有 `daemon.json` 可直接加载，省略字段时使用默认值 `200000`。显式 `0` 关闭按 token 轮换，Design Reset 仍会换用新会话。负值会使配置加载失败。该字段在启动时加载，复用现有 SQLite 会话字段。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
@@ -268,7 +271,7 @@ stateDiagram-v2
 ### 7.1 双层存储
 1. **SQLite 结构化树索引**：`actor_turns` 投影到 Run Tree，与独立阶段的记录一起通过 `parent_run_id` 表示 Lead、Worker 与 Reviewer 的关系。
 2. **本地日志文件（完整过程归档）**：
-   - 过程流归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`。事件字段为 `ts`、`type`、`detail`、`tokens_in` 和 `tokens_out`，类型包括 `turn`、`file_read`、`file_edit`、`bash`、`message`、`stderr` 和 `result`。
+   - 过程流归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`。事件字段为 `ts`、`type`、`detail`、`tokens_in` 和 `tokens_out`，类型包括 `turn`、`file_read`、`file_edit`、`bash`、`message`、`stderr` 和 `result`。`detail` 保留后端原生帧：Codex 的 `thread/tokenUsage/updated` 事件同时携带累计 `total` 与最近一次模型调用的 `last` token 用量，是 §6.5 Lead 会话轮换护栏判定上下文规模（`last.inputTokens`）的数据来源，也可用于离线排障。
    - Lead 给 Worker 的任务原文归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-prompt.md`。
 
 ### 7.2 看板实时与历史消费能力

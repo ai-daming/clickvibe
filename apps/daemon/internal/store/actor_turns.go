@@ -15,6 +15,7 @@ type ActorTurn struct {
 	TurnIndex   int
 	TriggerKind string
 	Status      string
+	SessionID   string
 	TokensIn    int
 	TokensOut   int
 	DurationMS  int64
@@ -28,14 +29,14 @@ type ActorTurn struct {
 	FinishedAt  time.Time
 }
 
-const turnFields = `id,task_id,actor_id,turn_index,trigger_kind,status,tokens_in,tokens_out,duration_ms,summary,
+const turnFields = `id,task_id,actor_id,turn_index,trigger_kind,status,session_id,tokens_in,tokens_out,duration_ms,summary,
 	last_action,log_path,prompt_path,parent_run_id,resumed_from,started_at,finished_at`
 
 func readActorTurn(row rowScanner) (ActorTurn, error) {
 	var t ActorTurn
 	var parent, resumed sql.NullInt64
 	var startedAt, finishedAt int64
-	err := row.Scan(&t.ID, &t.TaskID, &t.ActorID, &t.TurnIndex, &t.TriggerKind, &t.Status, &t.TokensIn, &t.TokensOut,
+	err := row.Scan(&t.ID, &t.TaskID, &t.ActorID, &t.TurnIndex, &t.TriggerKind, &t.Status, &t.SessionID, &t.TokensIn, &t.TokensOut,
 		&t.DurationMS, &t.Summary, &t.LastAction, &t.LogPath, &t.PromptPath, &parent, &resumed, &startedAt, &finishedAt)
 	if err != nil {
 		return ActorTurn{}, ifMissing(err)

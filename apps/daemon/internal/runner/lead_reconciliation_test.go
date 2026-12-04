@@ -1205,7 +1205,7 @@ func TestControlLeadHoldsDeliveryOnClosedStartupPR(t *testing.T) {
 		NewDriver: func(config.Role) (SessionDriver, error) { return driver, nil }}
 	startup := host.pr
 	if err := engine.controlLead(ctx, &task, repo,
-		discovery.Issue{Repo: repo.Repo, Number: 51, Title: "fixture", State: "open"},
+		&discovery.Issue{Repo: repo.Repo, Number: 51, Title: "fixture", State: "open"},
 		ws, before, startup, nil, nil, nil, "", false); err != nil {
 		t.Fatalf("controlLead: %v", err)
 	}

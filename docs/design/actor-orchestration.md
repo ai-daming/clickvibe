@@ -310,7 +310,14 @@ Usage: cv-worker <command> [arguments]
 ## 7. 配置与执行护栏
 
 - `max_workers_per_task`（默认 `3`）限制同时 `running` 的 Worker 数量。
-- **Design Reset**。最近一次有效审查为 `CHANGES_REQUIRED` 且带有 `DESIGN_TRIPPED` 时，Lead 根据审查报告梳理根不变量及冻结范围内的各执行点，交给一个 Worker 处理共同根因，覆盖原复现和同范围的相邻路径。Daemon 将此任务的活跃 Worker 上限设为 `1`，包括启动或恢复 Worker。已结束轮次的 Worker 释放并发槽位。其他结论、空报告和无法解析的旧报告沿用普通 Worker 调度。
+- **Design Reset**。最近一次有效审查为 `CHANGES_REQUIRED` 且带有 `DESIGN_TRIPPED` 时，Lead 根据审查报告梳理根不变量及冻结范围内的各执行点，交给一个 Worker 处理共同根因，覆盖原复现和同范围的相邻路径。Daemon 将此任务的活跃 Worker 上限设为 `1`，包括启动或恢复 Worker。已结束轮次的 Worker 释放并发槽位。其他结论、空报告和无法解析的旧报告沿用普通 Worker 调度。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead **无条件使用全新会话**（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见下文 Lead 会话轮换。
+- **Lead 会话轮换（Session Reset）**。长会话无限复用会让 Codex rollout 文件与单次请求上下文滚雪球（实测事故 `ai-daming/clickvibe#224`/#221：单次请求 `last.inputTokens` 达 `418,102`，逼近 `475,000` 窗口上限，因 KV cache 失效导致 prefill 数分钟无工具输出）。因此仅在**具备完整 Issue 的新一轮 Lead 控制轮启动边界**评估是否放弃旧 Lead 会话（`tasks.lead_session_id` 与 Lead actor `session_id`）；新会话一律由完整任务提示词播种——Issue 原文、最新审查报告与人类回复均已由 `leadPrompt` 注入，放弃旧会话不丢失决策上下文。判定规则：
+  - **Design Reset 无条件重置**：新一轮 Lead 以 `DESIGN_TRIPPED` 返工模式启动时，无条件放弃旧会话，不受阈值配置影响；
+  - **上下文规模阈值轮换**：已有 Lead 会话进入普通返工、基线同步等新控制轮时，仅当最近一次成功完成的 Lead turn 的 `actor_turns.session_id` 非空且与 Lead actor 将恢复的会话一致时，才读取该 turn 的 NDJSON 日志。后续失败的 turn 不覆盖这条成功记录。最后一个 Codex 原生用量事件（`thread/tokenUsage/updated`）中的 `last.inputTokens` 表示最近一次模型调用的上下文输入规模。达到 `lead_session_reset_tokens`（默认 `200000`）即换新会话。累计用量继续用于运行统计；
+  - **轮内连续性保留**：同一轮编排内的 `worker_event`、`watchdog`、`steer`、`human_reply` 唤醒继续复用当前活跃会话；热升级接管时不读取远程 Issue。有活跃 Lead shim 时直接接管当前会话。只有 Worker shim 时，如有既有 Lead 会话则恢复它，两种轮换均延后到取得完整 Issue 的常规 Lead 入口。恢复提示使用任务中保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，并继续提供最新审查、人工回复和邮箱消息；
+  - **安全回退**：成功 turn 的会话 ID 缺失或与当前会话不一致，或日志缺失、不可读或无有效 token 事件（非 Codex 后端、历史旧记录等）时跳过按 token 轮换，沿用既有会话复用行为；不 panic、不阻塞 Lead 启动；判定只读取已落盘的本地日志，不新增任何 GitHub / CLI 外部 I/O；
+  - **原子持久化**：创建新轮次时，在同一事务中清空任务和 Lead actor 的旧会话 ID，保留历史轮次。后端返回新会话 ID 后，Daemon 在同一事务中写入两个字段。
+- `lead_session_reset_tokens`（默认 `200000`）经 `defaults` 继承与仓库配置覆写，不纳入 Repo 配置 API 热覆写；显式 `0` 关闭按 token 轮换（Design Reset 重置不受影响），负值在配置加载时明确报错。字段可选，既有 `daemon.json` 无需修改即可加载（内置默认值生效）；复用既有 SQLite 字段，不修改 Schema。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
 - `max_consecutive_design_trips`（默认 `2`）可让仍处于设计熔断的任务提前暂停。回复架构方向后，Lead 在原分支继续返工并开始新一段连续计数，总审查轮次保留。
 - Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
