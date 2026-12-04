@@ -118,11 +118,11 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 			}
 			return errors.New("runner: worker worktree removal is unavailable")
 		},
-		WorkerChanges: func(ctx context.Context, actor store.Actor, commit bool) ([]string, error) {
+		WorkerChanges: func(ctx context.Context, actor store.Actor, commit bool, activePeers []PeerScope) ([]string, []string, error) {
 			if w, ok := e.Worktrees.(*Worktrees); ok {
-				return w.FinalizeActorWorktree(ctx, ws, actor, commit)
+				return w.FinalizeActorWorktree(ctx, ws, actor, commit, activePeers)
 			}
-			return nil, errors.New("runner: worker worktree is unavailable")
+			return nil, nil, errors.New("runner: worker worktree is unavailable")
 		},
 	})
 	// The Lead layer joins the hand-off registry before the task IPC
