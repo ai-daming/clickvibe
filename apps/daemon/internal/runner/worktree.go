@@ -260,7 +260,7 @@ var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
 	`|\bhttp 5[0-9][0-9]\b` +
 	`|\bconnect tunnel failed, response 5[0-9][0-9]\b` +
 	`|\btls handshake\b` +
-	`|\bgnutls[ _]handshake\b|\bgnutls recv error\b` +
+	`|\bgnutls(,? |_)handshake\b|\bgnutls recv error\b` +
 	`|\bopenssl ssl[_ ]connect\b` +
 	`|\bconnection( was)? reset\b` +
 	`|\btimed? ?out\b` +
