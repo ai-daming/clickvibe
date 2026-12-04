@@ -29,6 +29,8 @@ var (
 type Worktrees struct {
 	// Root is the work root; caches live at <Root>/<owner>__<name>/repo.git.
 	Root string
+	// StateDir enables lifecycle cleanup of managed agent temporary directories.
+	StateDir string
 	// Env supplies per-repo environment (e.g. GH_CONFIG_DIR) for git/gh runs.
 	Env   func(config.Repo) []string
 	Proxy config.Proxy
@@ -180,19 +182,25 @@ func lockRepo(ctx context.Context, lockPath string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runner: open repo lock: %w", err)
 	}
+	if err := waitRepoLock(ctx, f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func waitRepoLock(ctx context.Context, f *os.File) error {
 	for {
 		err := sysproc.TryLock(f)
 		if err == nil {
-			return f, nil
+			return nil
 		}
 		if !errors.Is(err, sysproc.ErrLockBusy) {
-			_ = f.Close()
-			return nil, fmt.Errorf("runner: flock repo lock: %w", err)
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			_ = f.Close()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -484,9 +492,30 @@ func (w *Worktrees) CleanupReview(ctx context.Context, task, review Workspace) e
 		!strings.HasPrefix(filepath.Base(review.Dir), filepath.Base(task.Dir)+"-") {
 		return errors.New("runner: refusing to remove a non-review worktree")
 	}
+	var state *os.Root
+	var checkout managedCheckout
+	if w.StateDir != "" {
+		var err error
+		state, err = openManagedState(w.StateDir, w.Proxy)
+		if err != nil {
+			return err
+		}
+		defer state.Close()
+		taskID, _, taskErr := identifyManagedCheckout(state, w.StateDir, task.Dir)
+		reviewID, _, reviewErr := identifyManagedCheckout(state, w.StateDir, review.Dir)
+		if taskErr != nil || reviewErr != nil || taskID.temp != taskTempName || taskID.issue != filepath.Base(task.Dir) ||
+			reviewID.repoKey != taskID.repoKey || reviewID.issue != taskID.issue || reviewID.temp == taskTempName {
+			return errors.New("runner: refusing to remove a review with an invalid managed checkout identity")
+		}
+		checkout = reviewID
+	}
 	_, err := w.git(ctx, nil, task.Dir, "worktree", "remove", "--force", review.Dir)
 	_, pruneErr := w.git(ctx, nil, task.Dir, "worktree", "prune")
-	return errors.Join(err, pruneErr)
+	if state == nil {
+		return errors.Join(err, pruneErr)
+	}
+	_, tempErr := w.removeManagedTemp(ctx, state, checkout.repoKey, checkout.issue, checkout.temp, nil)
+	return errors.Join(err, pruneErr, tempErr)
 }
 
 func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws Workspace) error {

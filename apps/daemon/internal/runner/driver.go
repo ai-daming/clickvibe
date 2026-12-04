@@ -178,7 +178,7 @@ func newStdioDriver(cli CLI, cfg SessionConfig, proto driverProtocol) *stdioDriv
 func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
-	if d.cmd != nil {
+	if d.cmd != nil || d.transport != nil && d.transport.client != nil {
 		return errors.New("agent session already started")
 	}
 	select {
@@ -188,6 +188,14 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	cfg.managed = managedPaths{}
+	if d.cli.StateDir != "" {
+		paths, workDir, err := d.cli.prepareManagedPaths(ctx, cfg.WorkDir)
+		if err != nil {
+			return err
+		}
+		cfg.managed, cfg.WorkDir = paths, workDir
 	}
 	d.config = cfg
 	spec, protocol, err := d.cli.sessionProtocol(ctx, cfg)
@@ -200,9 +208,6 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 		return err
 	}
 	if d.transport != nil {
-		if d.transport.client != nil {
-			return errors.New("agent session already started")
-		}
 		return d.launchDetached(ctx, spec, env)
 	}
 	cmd := exec.Command(executable(cfg.Role.Backend), spec...)

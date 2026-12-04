@@ -377,3 +377,75 @@ func TestPathTraversalRejected(t *testing.T) {
 func testRepoRepo(owner string) config.Repo {
 	return config.Repo{Repo: owner + "/demo", BaseBranch: "main"}
 }
+
+func TestManagedReviewCleanupKeepsConcurrentSiblings(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 5)
+	other := mustPrepare(t, w, 50)
+	first := prepareManagedReview(t, w, lead)
+	second := prepareManagedReview(t, w, lead)
+	cli := CLI{StateDir: w.StateDir}
+	prepare := func(ws Workspace) managedPaths {
+		t.Helper()
+		paths, _, err := cli.prepareManagedPaths(t.Context(), ws.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	leadPaths := prepare(lead)
+	firstPaths := prepare(first)
+	otherPaths := prepare(other)
+
+	if err := os.Remove(firstPaths.tempDir); err != nil {
+		t.Fatal(err)
+	}
+	// Cleanup must unlink the redirected review leaf without entering it.
+	if err := os.Symlink(otherPaths.tempDir, firstPaths.tempDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.CleanupReview(t.Context(), other, first); err == nil {
+		t.Fatal("cleanup accepted a review from a different issue")
+	}
+	done := make(chan error, 1)
+	go func() { done <- w.CleanupReview(t.Context(), lead, first) }()
+	secondPaths := prepare(second)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{first.Dir, firstPaths.tempDir} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("review path remains %s: %v", path, err)
+		}
+	}
+	for _, path := range []string{second.Dir, secondPaths.tempDir, leadPaths.tempDir, otherPaths.tempDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("review cleanup affected %s: %v", path, err)
+		}
+	}
+}
+
+func TestManagedReviewCleanupRejectsRedirectedIssueAncestor(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 6)
+	review := prepareManagedReview(t, w, lead)
+	repoTemp := filepath.Join(w.StateDir, "agent-tmp", "octo__demo")
+	if err := os.MkdirAll(repoTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	target := filepath.Join(outside, filepath.Base(review.Dir))
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repoTemp, "issue-6")); err != nil {
+		t.Fatal(err)
+	}
+	err := w.CleanupReview(t.Context(), lead, review)
+	if err == nil || !strings.Contains(err.Error(), "reject symlink") {
+		t.Fatalf("redirected issue ancestor: %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("review cleanup entered redirected issue: %v", err)
+	}
+}

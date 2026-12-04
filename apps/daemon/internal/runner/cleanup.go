@@ -11,8 +11,30 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
-// Cleanup removes only registered worktrees for a terminal issue, retaining Git history.
+// Cleanup removes the terminal issue's registered worktrees and managed temp
+// directory, retaining Git history.
 func (w *Worktrees) Cleanup(ctx context.Context, repo config.Repo, number int) error {
+	if w.StateDir == "" {
+		return w.cleanupGitWorktrees(ctx, repo, number)
+	}
+	key, err := managedRepoKey(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("invalid issue number for worktree cleanup")
+	}
+	gitErr := w.cleanupGitWorktrees(ctx, repo, number)
+	state, err := openManagedState(w.StateDir, w.Proxy)
+	if err != nil {
+		return errors.Join(gitErr, err)
+	}
+	defer state.Close()
+	_, tempErr := w.removeManagedTemp(ctx, state, key, fmt.Sprintf("issue-%d", number), "", nil)
+	return errors.Join(gitErr, tempErr)
+}
+
+func (w *Worktrees) cleanupGitWorktrees(ctx context.Context, repo config.Repo, number int) error {
 	owner, err := sanitize(repoOwner(repo), "owner")
 	if err != nil {
 		return err
