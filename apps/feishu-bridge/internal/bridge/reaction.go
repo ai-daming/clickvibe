@@ -39,30 +39,40 @@ func desiredRootReaction(state string) (emoji string, ok bool) {
 }
 
 // syncRootReaction records the desired root-topic reaction for one bound
-// task state observation. It runs through the shared notifyIndexedTask seam
-// on every observation — live task.updated frames, bootstrap and resync
-// snapshot entries, attention dispatches reusing their fresh task detail,
-// external topic reservations and deferred retries — independently of the
-// text/progress notification baselines: quiet routes, same-state replays and
-// unchanged bound snapshot entries all refresh the desired emoji (the store
-// collapses same-emoji writes to no-ops). A just-reserved external root
-// (empty root message id) is staged by issue key until the root outbox item
-// confirms it.
+// task state observation. The reaction is a projection of normal ordered
+// task observations: it runs from processTask (live task.updated frames,
+// bootstrap and resync snapshot entries, deferred retries) and
+// processExternalTask (external topic reservations) after their eligibility,
+// ownership and revision checks pass, before notifications. Attention-only
+// dispatches never advance this projection — their live detail can be ahead
+// of the stream cursor, and letting them write would let an older queued
+// task.updated frame overwrite a fresher observation. The write happens
+// independently of the text/progress notification baselines: quiet routes,
+// same-state replays and unchanged bound snapshot entries all refresh the
+// desired emoji (the store collapses same-emoji writes to no-ops). A
+// just-reserved external root (empty root message id) is staged by issue key
+// until the root outbox item confirms it.
 //
-// The write is authoritative for the route/owner/task-checked binding: the
-// callers resolve the owning route and binding and validate task identity
-// and revision freshness (observeRevision; attention dispatch fetches live
-// detail) before dispatching here, so a stale observation can never revert a
-// newer desired reaction. Local storage failures are logged as warnings and
-// never block the text/card/SSE flow — the next state observation
-// re-synchronizes from the normal event/snapshot paths.
+// The callers already validated task identity and revision freshness before
+// dispatching here, so the desired emoji only ever moves forward with the
+// ordered task.updated stream. Local storage failures are logged as warnings
+// with single-line bounded diagnostics and never block the text/card/SSE
+// flow — the next state observation re-synchronizes from the normal
+// event/snapshot paths.
 func (s *Service) syncRootReaction(ctx context.Context, task *daemonclient.Task) {
 	emoji, ok := desiredRootReaction(task.State)
 	if !ok {
 		return
 	}
 	if err := s.Store.SetRootReactionDesired(ctx, task.IssueKey, emoji); err != nil {
+		// Local SQLite errors can embed row details or arbitrary trigger
+		// text; render them as one bounded safe line for the warning.
 		s.logger().Warn("root reaction desired update failed; continuing",
-			"issue_key", task.IssueKey, "task_id", task.ID, "state", task.State, "err", err)
+			"issue_key", task.IssueKey, "task_id", task.ID, "state", task.State,
+			"err", oneLine(err.Error(), maxReactionWarnErrRunes))
 	}
 }
+
+// maxReactionWarnErrRunes bounds the rendered storage failure in reaction
+// warnings (see oneLine).
+const maxReactionWarnErrRunes = 200

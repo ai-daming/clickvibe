@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -167,8 +166,9 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 	if err := daemon.sendEvent("103", "task.updated", revTask(6, "transit")); err != nil {
 		t.Fatal(err)
 	}
+	// The cursor advance acknowledges the fully handled frame; the reaction
+	// projection was already applied (or skipped) before it.
 	waitForCursor(t, st, "103")
-	time.Sleep(60 * time.Millisecond)
 	if !reaction(reactionEyes) {
 		t.Fatalf("unknown state must leave the desired reaction alone")
 	}
@@ -285,7 +285,6 @@ func TestQuietRouteStillTracksReaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForCursor(t, st, "11")
-	time.Sleep(60 * time.Millisecond)
 	got, ok := desiredReaction(t, st, testBot, "omroot_7")
 	if !ok || got != reactionInFlight {
 		t.Fatalf("same-state replay lost the reaction: got (%q,%t)", got, ok)
@@ -383,7 +382,6 @@ func TestStaleObservationsCannotRevertReaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForCursor(t, st, "3")
-	time.Sleep(60 * time.Millisecond)
 	if !reaction(reactionInFlight) {
 		t.Fatalf("stale revision must not revert the desired reaction")
 	}
@@ -398,7 +396,6 @@ func TestStaleObservationsCannotRevertReaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForCursor(t, st, "4")
-	time.Sleep(60 * time.Millisecond)
 	if !reaction(reactionInFlight) {
 		t.Fatalf("stale attention dispatch must not revert the desired reaction")
 	}
@@ -410,51 +407,128 @@ func TestStaleObservationsCannotRevertReaction(t *testing.T) {
 	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "fresh needs_input sets EYES")
 }
 
+// TestAttentionAheadOfTaskUpdatedDoesNotAdvanceReaction: an attention.changed
+// dispatch whose live detail (revision 8) is ahead of the stream cursor must
+// notify normally but must NOT advance the reaction projection; the older
+// queued task.updated frame (revision 6) then cannot overwrite a fresher
+// reaction, and the genuinely fresh task.updated frame (revision 8) moves it.
+func TestAttentionAheadOfTaskUpdatedDoesNotAdvanceReaction(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	reaction := func(emoji string) bool {
+		got, ok := desiredReaction(t, st, testBot, "omroot_7")
+		return ok && got == emoji
+	}
+	daemon.setTask(revTask(5, stateRunning), nil)
+	daemon.setSnapshot(nil, "1")
+	startRunNode(t, svc, daemon)
+	waitForCursor(t, st, "1")
+
+	// Fresh running observation: StatusInFlight, revision guard at 5.
+	if err := daemon.sendEvent("2", "task.updated", revTask(5, stateRunning)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionInFlight) }, "running sets StatusInFlight")
+
+	// The live daemon already moved to needs_input revision 8 with a current
+	// attention; the attention.changed dispatch notifies but must not touch
+	// the reaction projection.
+	daemon.setTask(revTask(8, stateNeedsInput), testAttention("needs_input", 30, 4))
+	if err := daemon.sendEvent("3", "attention.changed", testAttention("needs_input", 30, 4)); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "3")
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:30")
+		return ok
+	}, "current attention still notifies")
+	if !reaction(reactionInFlight) {
+		t.Fatalf("attention-only dispatch must not advance the reaction projection")
+	}
+
+	// The older queued task.updated (revision 6, still running) is newer than
+	// the revision guard, so it is applied — and cannot overwrite a fresher
+	// reaction because attention dispatch never wrote one.
+	daemon.setTask(revTask(6, stateRunning), nil)
+	if err := daemon.sendEvent("4", "task.updated", revTask(6, stateRunning)); err != nil {
+		t.Fatal(err)
+	}
+	waitForCursor(t, st, "4")
+	if !reaction(reactionInFlight) {
+		t.Fatalf("older queued task.updated must not produce a divergent reaction")
+	}
+
+	// The genuinely fresh needs_input frame (revision 8) moves the reaction.
+	daemon.setTask(revTask(8, stateNeedsInput), testAttention("needs_input", 30, 4))
+	if err := daemon.sendEvent("5", "task.updated", revTask(8, stateNeedsInput)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "fresh task.updated sets EYES")
+}
+
 // TestReactionStoreFailureContinuesNotificationFlow: a failing local
-// reaction write is logged as a bounded warning and never blocks the
-// notification flow — the same state observation still enqueues its
-// notification, and no claimable reaction garbage is left behind.
+// reaction write on the normal authoritative bridge path is logged as a
+// bounded single-line warning and never blocks the SSE flow — the frame is
+// acknowledged (cursor advances) and the notification is still enqueued,
+// leaving no claimable reaction garbage behind.
 func TestReactionStoreFailureContinuesNotificationFlow(t *testing.T) {
 	var logs bytes.Buffer
 	svc, st := newTestService(t, testRoute("compact"))
 	svc.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	daemon := newMockDaemon()
-	binding := seedBinding(t, st, testIssue, testRequester, "")
-	// Corrupt the stored binding so SetRootReactionDesired deterministically
-	// fails (confirmed root without a bot) — simulating a store-side error.
-	// The notification flow reads the binding only for delivery metadata, so
-	// it must continue unaffected.
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	// Force a deterministic store-side failure on the reaction write while
+	// the binding stays valid: a trigger aborts every root_reactions INSERT
+	// with a long multi-line diagnostic that must render bounded and safe.
+	triggerMessage := "reaction write blocked: deliberately long multi-line trigger diagnostic\n"
+	triggerMessage += strings.Repeat("with row details padding ", 12) + "\nsecond trigger line"
 	if err := st.Change(context.Background(), func(tx *store.Tx) error {
-		_, err := tx.Exec("UPDATE thread_bindings SET bot='' WHERE issue_key=?", testIssue)
+		_, err := tx.Exec("CREATE TRIGGER fail_root_reaction BEFORE INSERT ON root_reactions" +
+			" BEGIN SELECT RAISE(ABORT, '" + triggerMessage + "'); END")
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	task := revTask(5, stateRunning)
-	nst := &nodeState{
-		client:    daemon.client(),
-		taskIndex: make(map[string]taskRef),
-		progress:  make(map[string]*progressWindow),
-		revs:      make(map[string]int64),
+	daemon.setTask(revTask(3, stateRunning), nil)
+	daemon.setSnapshot(nil, "1")
+	startRunNode(t, svc, daemon)
+	waitForCursor(t, st, "1")
+
+	if err := daemon.sendEvent("2", "task.updated", revTask(3, stateRunning)); err != nil {
+		t.Fatal(err)
 	}
-	route, ok := svc.Config.Route(testBot, testChat)
-	if !ok {
-		t.Fatalf("route missing")
-	}
-	if err := svc.notifyIndexedTask(context.Background(), nst, route, binding, task); err != nil {
-		t.Fatalf("reaction failure must not fail the notification flow: %v", err)
-	}
+	// The cursor advance proves the handler completed despite the reaction
+	// failure — the event is not stuck in a replay loop.
+	waitForCursor(t, st, "2")
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":start")
+		return ok
+	}, "start notification still enqueued after reaction failure")
 
 	if !strings.Contains(logs.String(), "root reaction desired update failed") {
 		t.Fatalf("bounded warning not logged: %q", logs.String())
 	}
-	if strings.Contains(logs.String(), "\n\n") {
-		t.Fatalf("warning must stay single-line bounded: %q", logs.String())
+	if !strings.Contains(logs.String(), "reaction write blocked") {
+		t.Fatalf("warning must keep the failure cause: %q", logs.String())
 	}
-	// The start notification of the same observation was still enqueued —
-	// OutboxItem reads the durable row regardless of delivery eligibility.
-	if _, err := st.OutboxItem(context.Background(), "notify:"+testIssue+":start"); err != nil {
-		t.Fatalf("start notification must still be enqueued after reaction failure: %v", err)
+	if strings.Count(logs.String(), "\n") != 1 {
+		t.Fatalf("warning must stay a single bounded line: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "second trigger line") {
+		t.Fatalf("warning must be bounded, not carry the whole trigger text: %q", logs.String())
+	}
+	if !strings.Contains(logs.String(), "…") {
+		t.Fatalf("bounded diagnostic must end truncated with an ellipsis: %q", logs.String())
+	}
+	if len(logs.String()) > 512 {
+		t.Fatalf("warning must stay length-bounded, got %d bytes: %q", len(logs.String()), logs.String())
 	}
 	if n := rootReactionRecords(t, st, testIssue); n != 0 {
 		t.Fatalf("failed update must not create reaction records (%d)", n)

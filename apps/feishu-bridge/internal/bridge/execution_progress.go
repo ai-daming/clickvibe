@@ -368,10 +368,6 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 }
 
 func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task) error {
-	// The root-topic reaction tracks every state observation independent of
-	// the text/progress notification baselines below; storage failures are
-	// logged and never block the notification flow.
-	s.syncRootReaction(ctx, &task)
 	var final string
 	switch task.State {
 	case stateNeedsInput:
