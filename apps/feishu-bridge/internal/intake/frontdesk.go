@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -23,7 +24,7 @@ var FrontDeskPassEnv = []string{"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY", "PI_CODI
 // invocation. It is IDENTICAL to the dedupe path: no repo, no session, no
 // extensions, no MCP, no skills, no context files and ALL tools excluded,
 // so the model is a pure read-only classifier with no side channels. The
-// prompt is delivered via stdin by runPi, so user/report data can never
+// prompt is delivered via stdin, so user/report data can never
 // parse as option flags.
 func piFrontDeskArgs(model string) []string {
 	return piDedupeArgs(model)
@@ -39,31 +40,49 @@ func clampFrontDeskTimeout(timeout time.Duration) time.Duration {
 	return timeout
 }
 
-// RunFrontDesk runs one strictly bounded, tool-free Pi invocation over an
-// EMPTY scope for the front-desk responder, reusing the intake Pi engine
-// (runPi), the sanitized environment allowlist and bounded output capture.
-// The timeout is clamped by clampFrontDeskTimeout; the parent ctx (already
-// carrying the caller's deadline) and the clamped timeout jointly form the
-// wall-clock bound, and lingering process I/O cannot extend it (runPi sets
-// WaitDelay). The returned bytes are the bounded final assistant text.
-// Unlike intake/dedupe, failures preserve a redacted, bounded, single-line
-// stderr reason (opt-in via withStderrReason); context cancellation and
-// timeout errors stay matchable via errors.Is.
+// RunFrontDesk runs one bounded, tool-free Pi invocation in an empty scope.
+// Its deadline includes process setup and output capture. The worker owns
+// process and pipe cleanup even if the caller's deadline expires first.
 func (p *PiAgent) RunFrontDesk(ctx context.Context, prompt string, timeout time.Duration) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Same empty-scope workdir contract as Dedupe: never touches the repo
-	// cache, never fetches, no scope roots exist at all.
-	tmp, err := os.MkdirTemp("", "clickvibe-frontdesk-")
+	if len(prompt) > maxPromptBytes {
+		return nil, fmt.Errorf("pi: prompt exceeds %d bytes", maxPromptBytes)
+	}
+	budget := clampFrontDeskTimeout(timeout)
+	if p.timeout > 0 {
+		budget = min(budget, p.timeout)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, start.Add(budget))
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	type invocation struct {
+		output []byte
+		err    error
+	}
+	done := make(chan invocation, 1)
+	go func() {
+		output, err := p.runFrontDeskProcess(ctx, prompt)
+		done <- invocation{output, err}
+	}()
+	var result invocation
+	select {
+	case <-ctx.Done():
+	case result = <-done:
+	}
+	err := ctx.Err()
+	if err == nil && !time.Now().Before(deadline) {
+		err = context.DeadlineExceeded
+	}
+	if err == context.DeadlineExceeded {
+		return nil, fmt.Errorf("pi: timeout after %s: %w", deadline.Sub(start), err)
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmp)
-	_ = os.Chmod(tmp, 0o700)
-	cctx, cancel := context.WithTimeout(ctx, clampFrontDeskTimeout(timeout))
-	defer cancel()
-	return p.runPi(cctx, tmp, piFrontDeskArgs(p.model), prompt, nil, nil, nil, withStderrReason())
+	return result.output, result.err
 }
 
 // frontDeskStderrReason renders the last non-empty stderr line of a failed
@@ -77,19 +96,22 @@ func frontDeskStderrReason(stderr *limitedBuffer, passEnv []string) string {
 	if stderr == nil || stderr.limitExceeded || len(stderr.b) == 0 {
 		return ""
 	}
-	detail := string(stderr.b)
+	var line string
+	for _, ln := range strings.Split(string(stderr.b), "\n") {
+		if strings.TrimSpace(ln) != "" {
+			line = ln
+		}
+	}
+	return frontDeskDiagnostic(line, passEnv)
+}
+
+func frontDeskDiagnostic(detail string, passEnv []string) string {
 	for _, name := range passEnv {
 		if v := forwardedCredentialValue(name); v != "" {
 			detail = strings.ReplaceAll(detail, v, "[REDACTED]")
 		}
 	}
-	var line string
-	for _, ln := range strings.Split(detail, "\n") {
-		if strings.TrimSpace(ln) != "" {
-			line = ln
-		}
-	}
-	return SanitizeDiagnostic(line)
+	return SanitizeDiagnostic(detail)
 }
 
 // forwardedCredentialValue returns the current value of a forwarded env

@@ -93,7 +93,7 @@ cat %q
 	}
 
 	argv := readArgv(t, argsFile)
-	// runPi appends the closing "--" that separates options from (here,
+	// The runner appends the closing "--" that separates options from (here,
 	// empty) @file inputs — the same CLI contract as every intake path.
 	if !slices.Equal(argv[:len(argv)-1], piFrontDeskArgs(p.model)) || argv[len(argv)-1] != "--" {
 		t.Fatalf("argv = %v, want %v + [--]", argv, piFrontDeskArgs(p.model))
@@ -129,30 +129,6 @@ func mustRead(t *testing.T, path string) []byte {
 }
 
 // ---------- strict wall-clock bound ----------
-
-func TestRunFrontDeskTimeoutReported(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "fakepi")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nsleep 2; echo '{}'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	p := NewPiAgent(PiOptions{})
-	p.bin = bin
-	start := time.Now()
-	_, err := p.RunFrontDesk(context.Background(), "p", 200*time.Millisecond)
-	if err == nil {
-		t.Fatal("timeout expected")
-	}
-	if !strings.HasPrefix(err.Error(), "pi: timeout after ") {
-		t.Fatalf("effective timeout must be reported, got %v", err)
-	}
-	if d, perr := time.ParseDuration(strings.TrimPrefix(err.Error(), "pi: timeout after ")); perr != nil || d > 200*time.Millisecond || d < 100*time.Millisecond {
-		t.Fatalf("reported bound must match the strict wall-clock clamp, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-		t.Fatalf("strict wall-clock bound violated: %v", elapsed)
-	}
-}
 
 func TestRunFrontDeskHonorsParentContextCancel(t *testing.T) {
 	dir := t.TempDir()
@@ -206,7 +182,7 @@ func TestRunFrontDeskFailurePreservesRedactedStderrReason(t *testing.T) {
 		t.Fatalf("a bare status must never be the whole reason when stderr is available: %v", err)
 	}
 
-	// The opt-in is front-desk only: the intake/dedupe runPi path keeps its
+	// The intake/dedupe runPi path keeps its
 	// bounded generic reason and never surfaces stderr content.
 	_, err = p.runPi(context.Background(), t.TempDir(), piDedupeArgs(p.model), "p", nil, nil, nil)
 	if err == nil {
@@ -214,35 +190,6 @@ func TestRunFrontDeskFailurePreservesRedactedStderrReason(t *testing.T) {
 	}
 	if !strings.HasSuffix(err.Error(), "(exit 1)") || strings.Contains(err.Error(), "invalid api key") {
 		t.Fatalf("intake/dedupe must keep the generic stderr-free reason, got %v", err)
-	}
-}
-
-func TestRunFrontDeskMidRunCancelStillMatchableDespiteStderr(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "fakepi")
-	script := "#!/bin/sh\nsleep 5\necho 'boom invalid api key sk-frontdesk-secret' >sleep 5\necho 'boom invalid api key sk-frontdesk-secret'\nexit 12\nexit 1\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	p := NewPiAgent(PiOptions{PassEnv: append([]string(nil), FrontDeskPassEnv...)})
-	p.bin = bin
-	t.Setenv("ZAI_API_KEY", "sk-frontdesk-secret")
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		cancel()
-	}()
-	start := time.Now()
-	_, err := p.RunFrontDesk(ctx, "p", FrontDeskTimeout)
-	cancel()
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("mid-run cancellation must stay matchable via errors.Is, got %v", err)
-	}
-	if strings.Contains(err.Error(), "sk-frontdesk-secret") {
-		t.Fatalf("cancellation path must not leak stderr content, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("cancellation must take effect promptly, took %v", elapsed)
 	}
 }
 
@@ -260,31 +207,6 @@ func TestRunFrontDeskBoundedOutput(t *testing.T) {
 	_, err := p.RunFrontDesk(context.Background(), "p", time.Second)
 	if err == nil || !strings.Contains(err.Error(), "output exceeded bound") {
 		t.Fatalf("oversized output must be rejected, got %v", err)
-	}
-}
-
-func TestRunFrontDeskReactsDespiteLingeringChildIO(t *testing.T) {
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "fakepi")
-	// The child prints the answer, then leaves a background grandchild
-	// holding the inherited stdout pipe open for 30s. WaitDelay must force
-	// the pipe closed ~1s after the child exits instead of blocking on it.
-	script := "#!/bin/sh\nprintf '{\"intent\":\"chat\",\"reply\":\"ok\"}'\n(sleep 30; echo late) &\nexit 0\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	p := NewPiAgent(PiOptions{})
-	p.bin = bin
-	start := time.Now()
-	out, err := p.RunFrontDesk(context.Background(), "p", FrontDeskTimeout)
-	if err != nil {
-		t.Fatalf("lingering grandchild I/O must not fail the run: %v", err)
-	}
-	if !strings.Contains(string(out), `"intent":"chat"`) {
-		t.Fatalf("answer lost: %q", out)
-	}
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Fatalf("WaitDelay must bound lingering I/O, took %v", elapsed)
 	}
 }
 

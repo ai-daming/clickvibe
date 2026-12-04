@@ -211,6 +211,9 @@ func (r *Responder) Respond(ctx context.Context, req Request) (Result, error) {
 		return Result{}, errors.New("front desk: reply exceeds bound")
 	}
 	downgradeDisallowedActions(&res, req)
+	if err := ctx.Err(); err != nil {
+		return Result{}, fmt.Errorf("front desk: %w", err)
+	}
 	return res, nil
 }
 
