@@ -558,11 +558,16 @@ func TestAttachReplacementRejectsStaleMutations(t *testing.T) {
 func TestFastExitTTLOfflineReplay(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
+	const payload = "fast exit stdout\n"
+	// A silent child can exit before the asynchronous stdin feed records
+	// any frames. Stdout is drained before the journal is sealed.
 	// The exit TTL reaches the spawned test-binary shim through the
 	// private launch pipe via launchForTest, never the environment:
 	// Launch deliberately empties the shim's env.
 	meta, err := launchForTest(ctx, os.Args[0], runtime, LaunchSpec{
-		ShimID: "fast-exit", Kind: KindOneshot, Path: "/usr/bin/true", Env: []string{"PATH=/usr/bin:/bin"},
+		ShimID: "fast-exit", Kind: KindOneshot, Path: "/bin/sh",
+		Args: []string{"-c", `printf '%s' "$1"`, "sh", payload},
+		Env:  []string{"PATH=/usr/bin:/bin"},
 	}, 700*time.Millisecond)
 	if err != nil {
 		t.Fatalf("Launch: %v", err)
@@ -582,12 +587,17 @@ func TestFastExitTTLOfflineReplay(t *testing.T) {
 	if _, err := os.Lstat(meta.SocketPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket still present after TTL: %v", err)
 	}
-	var frames int
-	if err := Replay(ctx, meta.Dir, 0, func(Frame) error { frames++; return nil }); err != nil {
+	var stdout bytes.Buffer
+	if err := Replay(ctx, meta.Dir, 0, func(f Frame) error {
+		if f.Stream == streamStdout {
+			stdout.Write(f.Data)
+		}
+		return nil
+	}); err != nil {
 		t.Fatalf("offline Replay: %v", err)
 	}
-	if frames == 0 {
-		t.Fatal("no frames replayed")
+	if got := stdout.String(); got != payload {
+		t.Fatalf("offline replay stdout = %q, want %q", got, payload)
 	}
 }
 
