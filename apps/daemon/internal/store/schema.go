@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 8
+const schemaVersion = 9
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -311,6 +311,176 @@ CREATE TABLE IF NOT EXISTS shim_progress (
 PRAGMA user_version = 8;
 `
 
+// migrationV9 adds the durable audit enforcement boundary (issue #224 design
+// reset) and converges the remaining pre-9 lineages. Every statement is
+// additive and idempotent so any pre-9 shape upgrades in one pass:
+//
+//   - upstream v8 (origin/v2 lineage): gains the shared journal and the
+//     outbox; node_overrides/shim_progress and the design-trip column are
+//     already present, so the IF NOT EXISTS ensures and the pragma probe
+//     below are no-ops;
+//   - #224 draft v8 (audit_comments + audit_pending + design-trip column):
+//     gains the upstream pieces it never created, the journal ensure is a
+//     no-op, and its legacy audit_pending rows converge through
+//     migrateLegacyAuditPending;
+//   - #224 draft v7 (version 7, audit tables, no design-trip column): the
+//     v8 step above only added shim_progress, so the upstream ensures and
+//     the column probe complete the shape here.
+//
+// audit_comments is kept exactly on the legacy shape
+// (task_id, marker_key, claimed_at) so attempts journaled by earlier
+// binaries still gate delivery, and the marker identities stay
+// review/run=N, merge/pr=N:head=SHA, reconcile/rev=N. audit_events is the
+// new metadata-only outbox: milestone identity plus an optional versioned,
+// already-sanitized evidence document. It never stores rendered Markdown or
+// raw verdict/cause text, and legacy bodies never transfer into it
+// (migrateLegacyAuditPending below).
+const migrationV9 = `
+CREATE TABLE IF NOT EXISTS node_overrides (
+	node TEXT PRIMARY KEY,
+	config_json TEXT NOT NULL,
+	etag TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shim_progress (
+	run_id INTEGER PRIMARY KEY,
+	seq INTEGER NOT NULL,
+	frame_index INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_comments (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	marker_key TEXT NOT NULL,
+	claimed_at INTEGER NOT NULL,
+	PRIMARY KEY (task_id, marker_key)
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	marker_key TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	pr_number INTEGER NOT NULL DEFAULT 0,
+	head_sha TEXT NOT NULL DEFAULT '',
+	round INTEGER NOT NULL DEFAULT 0,
+	decision TEXT NOT NULL DEFAULT '',
+	evidence_json TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE (task_id, marker_key)
+);
+`
+
+// migrateV9 converges the pre-9 lineages inside the caller's transaction:
+// ensure the upstream pieces and the audit tables, add the design-streak
+// column only when a probe finds it missing (#224-lineage databases reached
+// version 7/8 without it; origin/v2 databases already have it and a second
+// ALTER would fail), migrate legacy pending rows to metadata-only refs, and
+// close with one version bump.
+func migrateV9(tx *Tx) error {
+	if _, err := tx.Exec(migrationV9); err != nil {
+		return err
+	}
+	var columns int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks')
+		WHERE name='consecutive_design_trips'`).Scan(&columns); err != nil {
+		return err
+	}
+	if columns == 0 {
+		if _, err := tx.Exec(`ALTER TABLE tasks ADD COLUMN
+			consecutive_design_trips INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if err := migrateLegacyAuditPending(tx); err != nil {
+		return err
+	}
+	_, err := tx.Exec("PRAGMA user_version = 9")
+	return err
+}
+
+// legacyAuditKinds maps the removed #224 dispatcher's milestone kinds onto
+// the current vocabulary. "merged" was the pre-reset name of the merge
+// milestone; anything else has no trusted identity and is never migrated.
+var legacyAuditKinds = map[string]string{
+	"review":    AuditReview,
+	"merged":    AuditMerge,
+	"reconcile": AuditReconcile,
+}
+
+// migrateLegacyAuditPending converts pre-reset audit_pending rows into
+// metadata-only outbox refs. The frozen invariant: a legacy persisted body
+// was rendered by an untrusted path and carries no provenance, so it never
+// transfers — not into the outbox, not into evidence. Each surviving row
+// contributes only its bounded identity (task, marker key, mapped kind,
+// safe numeric fields derived from the marker) and version 0, which the
+// renderer must treat as static-only. The audit_pending table itself stays
+// untouched as a local archive; nothing reads it for delivery. Rows whose
+// identity was already attempted in the shared journal are skipped
+// entirely: migration must never enqueue a stale attempted key.
+func migrateLegacyAuditPending(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master
+		WHERE type='table' AND name='audit_pending')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	rows, err := tx.Query(`SELECT task_id, marker_key, kind, created_at FROM audit_pending`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type legacyRow struct {
+		taskID, markerKey, kind string
+		createdAt               int64
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var row legacyRow
+		if err := rows.Scan(&row.taskID, &row.markerKey, &row.kind, &row.createdAt); err != nil {
+			return err
+		}
+		legacy = append(legacy, row)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, row := range legacy {
+		kind, ok := legacyAuditKinds[row.kind]
+		if !ok {
+			continue
+		}
+		markerKind, round, pr, head, ok := parseAuditMarker(row.markerKey)
+		if !ok || markerKind != kind {
+			continue
+		}
+		attempted, err := tx.AuditAttempted(row.taskID, row.markerKey)
+		if err != nil {
+			return err
+		}
+		if attempted {
+			continue
+		}
+		var tasks int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM tasks WHERE id=?`, row.taskID).Scan(&tasks); err != nil {
+			return err
+		}
+		if tasks == 0 {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO audit_events
+			(task_id,marker_key,kind,pr_number,head_sha,round,decision,evidence_json,version,created_at)
+			VALUES (?,?,?,?,?,?,'', '',0,?)`,
+			row.taskID, row.markerKey, kind, pr, head, round, row.createdAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -365,8 +535,12 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 7:
-			_, err := tx.Exec(migrationV8)
-			return err
+			if _, err := tx.Exec(migrationV8); err != nil {
+				return err
+			}
+			fallthrough
+		case 8:
+			return migrateV9(tx)
 		case schemaVersion:
 			return nil
 		default:
