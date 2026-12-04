@@ -324,7 +324,8 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	}
 
 	var adoptedLead, adoptedWorker atomic.Pointer[shim.Meta]
-	var leadDriver = newMockDetached()
+	leadDriver := newMockDetached()
+	workerDriver := newMockDetached()
 	engine := &Engine{Store: db, LogRoot: logs, GitHub: nil,
 		Worktrees:   &fakeWorktrees{t: t},
 		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
@@ -338,7 +339,7 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 					t.Fatalf("unexpected attach config %+v anchor %q", cfg, anchor)
 				}
 				adoptedWorker.Store(&meta)
-				return newMockDetached(), nil
+				return workerDriver, nil
 			},
 		}}
 	var calls atomic.Int32
@@ -366,10 +367,12 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	// A hot detach then hands the still-running controller to the next
 	// daemon: the resume error surfaces, no engine state is rewritten, and
 	// the checkpoint stays in place for the next ResumeActors.
-	prompt := nextValue(t, ctx, leadDriver.initial)
-	_ = prompt
+	nextValue(t, ctx, leadDriver.initial)
 	cancel(ErrHotDetach)
-	err = <-exit
+	readCtx := context.WithoutCancel(ctx)
+	exitCtx, stopWait := context.WithTimeout(readCtx, 5*time.Second)
+	defer stopWait()
+	err = nextValue(t, exitCtx, exit)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("hot detach resume error %v, want context canceled", err)
 	}
@@ -378,9 +381,8 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 		t.Fatalf("fresh lead endpoint was not re-registered: %+v", m)
 	}
 	// The same checkpointed workspace was reused, no remote issue read or
-	// worktree preparation happened, and the hot detach leaves the task and
-	// the checkpoint untouched for the next daemon.
-	readCtx := context.WithoutCancel(ctx)
+	// worktree preparation happened, and the hot detach preserves the task
+	// and checkpoint for the next daemon.
 	stored, err := db.Task(readCtx, task.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -395,8 +397,16 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	if _, detached, closed := leadDriver.snapshot(); !detached || closed {
 		t.Fatalf("hot detach must detach (not close) the lead driver: detached=%v closed=%v", detached, closed)
 	}
-	if _, err := os.Stat(ckPath); err != nil {
-		t.Fatalf("checkpoint must survive a hot detach: %v", err)
+	if _, detached, closed := workerDriver.snapshot(); !detached || closed {
+		t.Fatalf("hot detach must detach (not close) the adopted worker: detached=%v closed=%v", detached, closed)
+	}
+	active, err := db.ActiveActorTurn(readCtx, task.ID, turn.ActorID)
+	if err != nil || active.ID != turn.ID {
+		t.Fatalf("active worker turn after hot detach = %+v (%v), want turn %d", active, err, turn.ID)
+	}
+	checkpoint, path, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil || path != ckPath || checkpoint.Workspace != ws || checkpoint.Before != head || checkpoint.CleanDetach {
+		t.Fatalf("checkpoint after unquiesced hot detach = %+v (%s, %v), want unclean checkpoint for %+v", checkpoint, path, err, ws)
 	}
 }
 
