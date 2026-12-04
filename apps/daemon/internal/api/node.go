@@ -68,9 +68,10 @@ func (s *server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 		"healthy":  true,
 		"slots":    map[string]int{"used": used, "capacity": capacity},
 		"draining": settings.Draining, "drain_mode": settings.DrainMode,
-		"active_runners": active,
-		"repos":          repos,
-		"backends":       backends,
+		"active_runners":     active,
+		"unattached_runners": s.store.UnattachedRunners(),
+		"repos":              repos,
+		"backends":           backends,
 	})
 }
 

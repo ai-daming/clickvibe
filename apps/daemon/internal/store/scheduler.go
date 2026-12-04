@@ -36,7 +36,12 @@ func (tx *Tx) HasRunningWorkers(id string) (bool, error) {
 func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive).Scan(&count)
-	return count + int(s.unattachedRunners.Load()), err
+	return count + s.UnattachedRunners(), err
+}
+
+// UnattachedRunners reports the current number of executions pending handoff.
+func (s *Store) UnattachedRunners() int {
+	return int(s.unattachedRunners.Load())
 }
 
 // SetUnattachedRunners counts old executions whose handoff or exit could not
