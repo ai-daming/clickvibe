@@ -47,6 +47,12 @@ const (
 	DefaultListen   = "127.0.0.1:7857"
 	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
 
+	// DefaultLeadSessionResetTokens is the context-size threshold (input
+	// tokens of the last model call in the prior completed Lead turn) above
+	// which a new Lead control round starts a fresh session instead of
+	// resuming the previous one. Zero disables token-based rotation.
+	DefaultLeadSessionResetTokens = 200000
+
 	SandboxWorkspaceWrite   = "workspace-write"
 	SandboxDangerFullAccess = "danger-full-access"
 	SandboxReadOnly         = "read-only"
@@ -95,6 +101,7 @@ type Repo struct {
 	WorktreeSetupCmd          string   `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           int      `json:"max_review_rounds"`
 	MaxConsecutiveDesignTrips int      `json:"max_consecutive_design_trips"`
+	LeadSessionResetTokens    int      `json:"lead_session_reset_tokens"`
 	RequiredLabel             string   `json:"required_label,omitempty"`
 	GitHubCommentFeedback     bool     `json:"github_comment_feedback"`
 	AuthorizedResponders      []string `json:"authorized_responders"`
@@ -139,6 +146,7 @@ type defaultsDoc struct {
 	WorktreeSetupCmd          *string  `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           *int     `json:"max_review_rounds,omitempty"`
 	MaxConsecutiveDesignTrips *int     `json:"max_consecutive_design_trips,omitempty"`
+	LeadSessionResetTokens    *int     `json:"lead_session_reset_tokens,omitempty"`
 	RequiredLabel             *string  `json:"required_label,omitempty"`
 	GitHubCommentFeedback     *bool    `json:"github_comment_feedback,omitempty"`
 	AuthorizedResponders      []string `json:"authorized_responders,omitempty"`
@@ -266,6 +274,9 @@ func Parse(data []byte) (Config, error) {
 	if def.MaxConsecutiveDesignTrips < 0 {
 		return Config{}, fmt.Errorf("config: defaults.max_consecutive_design_trips must be >= 0")
 	}
+	if def.LeadSessionResetTokens < 0 {
+		return Config{}, fmt.Errorf("config: defaults.lead_session_reset_tokens must be >= 0")
+	}
 
 	for i, r := range raw.Repos {
 		repo, err := buildRepo(def, r)
@@ -310,6 +321,7 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		WorkerTurnTimeoutMinutes:  20,
 		MaxReviewRounds:           3,
 		MaxConsecutiveDesignTrips: 2,
+		LeadSessionResetTokens:    DefaultLeadSessionResetTokens,
 		AuthorizedResponders:      []string{},
 		Roles: Roles{
 			Lead:     Role{Backend: BackendCodex, Model: "default"},
@@ -354,6 +366,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.MaxConsecutiveDesignTrips != nil {
 		dst.MaxConsecutiveDesignTrips = *ov.MaxConsecutiveDesignTrips
+	}
+	if ov.LeadSessionResetTokens != nil {
+		dst.LeadSessionResetTokens = *ov.LeadSessionResetTokens
 	}
 	if ov.RequiredLabel != nil {
 		dst.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
@@ -505,6 +520,11 @@ func validateRepo(r Repo) error {
 	// Zero is a valid opt-out: it disables the design-trip early escalation.
 	if r.MaxConsecutiveDesignTrips < 0 {
 		return fmt.Errorf("max_consecutive_design_trips must be >= 0")
+	}
+	// Zero is a valid opt-out: it disables token-based Lead session rotation;
+	// DESIGN_TRIPPED session resets are unaffected.
+	if r.LeadSessionResetTokens < 0 {
+		return fmt.Errorf("lead_session_reset_tokens must be >= 0")
 	}
 	for _, entry := range []struct {
 		name string
