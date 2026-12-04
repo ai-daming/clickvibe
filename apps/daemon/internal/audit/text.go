@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // Output bounds. Every untrusted string is rune-truncated before it is
@@ -64,7 +65,11 @@ type redaction struct {
 // newRedactor builds the verbatim patterns for a reply text and its steering
 // entries. Whole texts and their individual lines are matched whitespace-
 // flexibly, so a quoted line survives tab/multiple-space reformatting and
-// spans of a multiline entry are caught as a block too.
+// spans of a multiline entry are caught as a block too. Flexibility mirrors
+// exactly the separator set strings.Fields folds during normalization: any
+// run of Unicode whitespace (NBSP, U+2028/2029, ideographic space, ...) —
+// not just ASCII \s — plus erased controls, so a reply quoted back in its
+// exact original formatting cannot slip past its own pattern.
 func newRedactor(reply string, steering []string) *redactor {
 	seen := map[string]bool{}
 	r := &redactor{}
@@ -85,8 +90,31 @@ func newRedactor(reply string, steering []string) *redactor {
 	return r
 }
 
+// redactionSep replaces the single spaces that normalization produced: on
+// re-quoting, such a boundary may be any run of the Unicode whitespace
+// strings.Fields folds (the class is exactly unicode.IsSpace — ASCII \s
+// misses NBSP, Zs, Zl/Zp) or nothing at all, because stripControls deletes
+// some of those runes (\v, \f, NEL) from the text patterns must match.
+const redactionSep = `(?:[\t\n\v\f\r \p{Z}\x{0085}])*`
+
+// stripInertControls drops control characters that stripControls deletes
+// from rendered text, so a verbatim pattern never carries a rune its target
+// text can no longer contain. Whitespace runes are kept: strings.Fields
+// folds them into the single spaces that redactionSep re-generalizes.
+func stripInertControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return r
+		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
+			return -1
+		}
+		return r
+	}, text)
+}
+
 func (r *redactor) addText(text string, seen map[string]bool) {
-	normalized := strings.Join(strings.Fields(text), " ")
+	normalized := strings.Join(strings.Fields(stripInertControls(text)), " ")
 	if normalized == "" || seen[normalized] {
 		return
 	}
@@ -98,7 +126,7 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 		return
 	}
 	seen[normalized] = true
-	quoted := strings.ReplaceAll(regexp.QuoteMeta(normalized), " ", `\s+`)
+	quoted := strings.ReplaceAll(regexp.QuoteMeta(normalized), " ", redactionSep)
 	if len([]rune(normalized)) < minVerbatimRunes {
 		// Short private values stay redacted, but anchored on token
 		// boundaries: an embedded run inside a longer word never matches.
