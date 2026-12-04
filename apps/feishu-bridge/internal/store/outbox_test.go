@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,41 +15,32 @@ const (
 	executionTestCardMsg   = "om_anchor_card"
 )
 
-// seedExecutionCardUpdate enqueues one pending execution-card update row the
-// way the bridge's execution progress producer does; payload overrides the
-// default snapshot for legacy-format rows.
-func seedExecutionCardUpdate(t *testing.T, db *Store, key string, payload []byte) {
+// seedOutboxRow enqueues one pending row, defaulting to an execution-card
+// update payload for executionTestUpdateKey's anchor.
+func seedOutboxRow(t *testing.T, db *Store, key string, payload []byte) {
 	t.Helper()
 	if payload == nil {
-		encoded, err := json.Marshal(OutboundPayload{
-			ReplyTo: "om_topic_root",
-			IntakeCard: &IntakeCard{
-				Anchor: executionTestAnchor, Phase: "running",
-				Timeline:       []string{"已派发 Worker #7"},
-				ExecutionSteps: []ExecutionStep{{Text: "运行测试", At: time.UnixMilli(1700000000000).UTC(), Count: 2}},
-				Workers:        []ExecutionWorker{{RunID: 7, Title: "Worker #7", Status: "running", Activity: "运行测试"}},
-			},
-		})
+		var err error
+		payload, err = json.Marshal(OutboundPayload{ReplyTo: "om_topic_root", IntakeCard: &IntakeCard{
+			Anchor: executionTestAnchor, Phase: "running", Timeline: []string{"已派发 Worker #7"},
+			ExecutionSteps: []ExecutionStep{{Text: "运行测试", At: time.UnixMilli(1700000000000).UTC(), Count: 2}},
+			Workers:        []ExecutionWorker{{RunID: 7, Title: "Worker #7", Status: "running"}},
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		payload = encoded
 	}
 	queued, err := db.EnqueueOutbox(context.Background(), Outbox{
 		Key: key, IssueKey: "1b-coach/mr-1b#23", Bot: "main-bot", ChatID: "oc_group",
 		RootMessageID: "om_topic_root", Payload: payload,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !queued {
-		t.Fatalf("update row %s must insert", key)
+	if err != nil || !queued {
+		t.Fatalf("seed %s: queued=%v err=%v", key, queued, err)
 	}
 }
 
-// claimedTarget reads one row back and returns it with the journaled patch
-// marker from its payload.
-func claimedTarget(t *testing.T, db *Store, key string) (Outbox, string) {
+// claimedMarker reads a row's journaled patch marker back.
+func claimedMarker(t *testing.T, db *Store, key string) string {
 	t.Helper()
 	item, err := db.OutboxItem(context.Background(), key)
 	if err != nil {
@@ -60,7 +50,7 @@ func claimedTarget(t *testing.T, db *Store, key string) (Outbox, string) {
 	if err := json.Unmarshal(item.Payload, &p); err != nil {
 		t.Fatal(err)
 	}
-	return item, p.ExecutionCardPatchMessageID
+	return p.ExecutionCardPatchMessageID
 }
 
 func TestBeginExecutionCardPatchClaimDurabilityAndReceipts(t *testing.T) {
@@ -70,130 +60,106 @@ func TestBeginExecutionCardPatchClaimDurabilityAndReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedExecutionCardUpdate(t, db, executionTestUpdateKey, nil)
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
 
-	claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg)
-	if err != nil || !claimed {
-		t.Fatalf("first claim must win: claimed=%v err=%v", claimed, err)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("first claim: claimed=%v err=%v", claimed, err)
 	}
-	item, marker := claimedTarget(t, db, executionTestUpdateKey)
-	if marker != executionTestCardMsg {
-		t.Fatalf("claim marker: %q", marker)
-	}
-	// The claim is a payload-only journal: no status or receipt change, so
-	// the ordinary polling path still owns the row.
-	if item.Status != OutboxPending || item.MessageID != "" {
-		t.Fatalf("claim must not touch status or message_id: %+v", item)
-	}
-	// A repeated claim of the same target verifies read-only.
-	if claimed, err = db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || claimed {
-		t.Fatalf("duplicate claim must be false: claimed=%v err=%v", claimed, err)
-	}
-	// The committed claim survives a restart and re-verifies read-only
-	// through the same method.
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err = Open(path)
+	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if claimed, err = db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || claimed {
-		t.Fatalf("restarted claim must verify false: claimed=%v err=%v", claimed, err)
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
 	}
-	// Receipt semantics stay intact: only a confirmed PATCH completes the
-	// row and sets its message id.
+	// Payload-only checkpoint: status and receipt fields stay untouched.
+	if p.ExecutionCardPatchMessageID != executionTestCardMsg || item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("claimed row: %s %+v", p.ExecutionCardPatchMessageID, item)
+	}
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || claimed {
+		t.Fatalf("duplicate claim: claimed=%v err=%v", claimed, err)
+	}
+	// The committed claim survives a restart and re-verifies read-only.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || claimed {
+		t.Fatalf("restarted claim: claimed=%v err=%v", claimed, err)
+	}
+	// Only a confirmed PATCH completes the row and sets its message id.
 	if err := db.CompleteOutbox(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrConflict) {
-		t.Fatalf("claim past completion must conflict: %v", err)
+		t.Fatalf("claim past completion: %v", err)
 	}
-	item, _ = claimedTarget(t, db, executionTestUpdateKey)
+	if item, err = db.OutboxItem(ctx, executionTestUpdateKey); err != nil {
+		t.Fatal(err)
+	}
 	if item.Status != OutboxSent || item.MessageID != executionTestCardMsg {
 		t.Fatalf("confirmed receipt: %+v", item)
 	}
 }
 
-func TestBeginExecutionCardPatchMismatchedTarget(t *testing.T) {
+func TestBeginExecutionCardPatchRefusals(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)
-	seedExecutionCardUpdate(t, db, executionTestUpdateKey, nil)
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
 
 	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, "om_card_a"); err != nil || !claimed {
 		t.Fatalf("first claim: claimed=%v err=%v", claimed, err)
 	}
-	// A stale caller with another target must be refused before it can
-	// patch or read the wrong card.
+	// A stale caller with a different target is refused without mutation.
 	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, "om_card_b"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("mismatched target must conflict: %v", err)
+		t.Fatalf("mismatched target: %v", err)
 	}
-	item, marker := claimedTarget(t, db, executionTestUpdateKey)
-	if marker != "om_card_a" || item.Status != OutboxPending {
-		t.Fatalf("refused claim must not mutate the row: %s %+v", marker, item)
+	if marker := claimedMarker(t, db, executionTestUpdateKey); marker != "om_card_a" {
+		t.Fatalf("refusal mutated the row: %s", marker)
 	}
-	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, "om_card_a"); err != nil || claimed {
-		t.Fatalf("original target still verifies: claimed=%v err=%v", claimed, err)
-	}
-}
 
-func TestBeginExecutionCardPatchRejectsInvalidRows(t *testing.T) {
-	ctx := context.Background()
-	db := openTestStore(t)
-
-	if _, err := db.BeginExecutionCardPatch(ctx, "execution-card:missing/update/1", "om_x"); !errors.Is(err, ErrNotFound) {
+	// Non-update, non-execution and broken rows never claim.
+	seedOutboxRow(t, db, executionTestAnchor, nil)
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor, "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("anchor card: %v", err)
+	}
+	seedOutboxRow(t, db, "hint:1b-coach/mr-1b#23:stale:om_9/update/1",
+		[]byte(`{"intake_card":{"anchor":"hint:1b-coach/mr-1b#23:stale:om_9"}}`))
+	if _, err := db.BeginExecutionCardPatch(ctx, "hint:1b-coach/mr-1b#23:stale:om_9/update/1", "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("non-execution anchor: %v", err)
+	}
+	seedOutboxRow(t, db, executionTestAnchor+"/resume/2",
+		[]byte(`{"intake_card":{"anchor":"`+executionTestAnchor+`"}}`))
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor+"/resume/2", "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("non-update key: %v", err)
+	}
+	seedOutboxRow(t, db, "reply:text", []byte(`{"text":"hi","reply_to":"om_topic_root"}`))
+	if _, err := db.BeginExecutionCardPatch(ctx, "reply:text", "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("text-only row: %v", err)
+	}
+	seedOutboxRow(t, db, "broken", []byte("not json"))
+	if _, err := db.BeginExecutionCardPatch(ctx, "broken", "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("undecodable payload: %v", err)
+	}
+	if _, err := db.BeginExecutionCardPatch(ctx, "missing/update/1", "om_x"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing row: %v", err)
 	}
 	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, ""); err == nil {
 		t.Fatal("empty target message id must fail")
-	}
-
-	// A first execution card is sent, never patched: its row key equals the
-	// card anchor, so it is not an update row.
-	seedExecutionCardUpdate(t, db, executionTestAnchor, nil)
-	if _, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor, "om_x"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("anchor card row: %v", err)
-	}
-
-	// Plain text replies and undecodable payloads are not card rows.
-	if _, err := db.EnqueueOutbox(ctx, Outbox{
-		Key: "reply:text", Bot: "main-bot", ChatID: "oc_group",
-		Payload: []byte(`{"text":"hi","reply_to":"om_topic_root"}`),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.BeginExecutionCardPatch(ctx, "reply:text", "om_x"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("text-only row: %v", err)
-	}
-	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: "broken", Payload: []byte("not json")}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.BeginExecutionCardPatch(ctx, "broken", "om_x"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("undecodable payload: %v", err)
-	}
-
-	// A card row without an anchor cannot identify its patch target.
-	raw, err := json.Marshal(OutboundPayload{IntakeCard: &IntakeCard{Phase: "running"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: "card:no-anchor", Payload: raw}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.BeginExecutionCardPatch(ctx, "card:no-anchor", "om_x"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("anchorless card row: %v", err)
 	}
 }
 
 func TestBeginExecutionCardPatchConcurrentClaims(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)
-	seedExecutionCardUpdate(t, db, executionTestUpdateKey, nil)
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
 
 	const claimers = 8
-	wins := make(chan bool, claimers)
-	failures := make(chan error, claimers)
+	wins, failures := make(chan bool, claimers), make(chan error, claimers)
 	for i := 0; i < claimers; i++ {
 		go func() {
 			claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg)
@@ -221,12 +187,10 @@ func TestBeginExecutionCardPatchConcurrentClaims(t *testing.T) {
 func TestBeginExecutionCardPatchPreservesUnknownPayloadKeys(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)
-	// A payload produced by an older binary: no marker field, plus unknown
-	// keys the current struct does not model.
-	legacy := []byte(`{"text":"","reply_to":"om_topic_root","intake_card":{"anchor":"` +
-		executionTestAnchor + `","phase":"running","timeline":["已派发 Worker #7"]},` +
-		`"legacy_hint":{"n":42,"s":"keep"},"legacy_steps":[{"t":"a","v":7}]}`)
-	seedExecutionCardUpdate(t, db, executionTestUpdateKey, legacy)
+	// A pre-marker payload from an older binary, with unknown keys/numbers.
+	seedOutboxRow(t, db, executionTestUpdateKey, []byte(`{"text":"","reply_to":"om_topic_root",`+
+		`"intake_card":{"anchor":"`+executionTestAnchor+`","phase":"running"},`+
+		`"legacy_hint":{"n":42,"s":"keep"},"legacy_steps":[{"t":"a","v":7}]}`))
 
 	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
 		t.Fatalf("claim on legacy payload: claimed=%v err=%v", claimed, err)
@@ -235,27 +199,16 @@ func TestBeginExecutionCardPatchPreservesUnknownPayloadKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(item.Payload))
-	dec.UseNumber()
-	var fields map[string]any
-	if err := dec.Decode(&fields); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(item.Payload, &fields); err != nil {
 		t.Fatal(err)
 	}
-	if fields[executionCardPatchMarker] != executionTestCardMsg {
-		t.Fatalf("marker: %v", fields[executionCardPatchMarker])
+	if string(fields[executionCardPatchMarker]) != `"`+executionTestCardMsg+`"` {
+		t.Fatalf("marker: %s", fields[executionCardPatchMarker])
 	}
-	if hint, ok := fields["legacy_hint"].(map[string]any); !ok ||
-		hint["n"] != json.Number("42") || hint["s"] != "keep" {
-		t.Fatalf("unknown top-level key must survive: %v", fields["legacy_hint"])
+	if string(fields["legacy_hint"]) != `{"n":42,"s":"keep"}` || string(fields["legacy_steps"]) != `[{"t":"a","v":7}]` {
+		t.Fatalf("unknown keys must survive byte-exact: %s %s", fields["legacy_hint"], fields["legacy_steps"])
 	}
-	if steps, ok := fields["legacy_steps"].([]any); !ok || len(steps) != 1 ||
-		steps[0].(map[string]any)["v"] != json.Number("7") {
-		t.Fatalf("unknown array key must survive: %v", fields["legacy_steps"])
-	}
-	if card, ok := fields["intake_card"].(map[string]any); !ok || card["anchor"] != executionTestAnchor {
-		t.Fatalf("card anchor must survive: %v", fields["intake_card"])
-	}
-	// The stamped payload still decodes into the current struct.
 	var p OutboundPayload
 	if err := json.Unmarshal(item.Payload, &p); err != nil {
 		t.Fatal(err)
