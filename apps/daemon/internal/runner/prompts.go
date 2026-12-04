@@ -74,6 +74,8 @@ worktree before closing the worker. For dependent work, integrate the prerequisi
 close its worker, and spawn a new worker from the resulting Lead HEAD.
 
 Review the complete candidate against base SHA %s and run the relevant local checks.
+For UI acceptance, run "$CLICKVIBE_BROWSER_QA" browser-qa --help, then use a local
+scenario and record the revision, assertions, JSON report and screenshot path.
 For any change touching external I/O, CLI/API error handling, retries, or user-facing
 notifications: keep scheduling-only remote lookups out of execution hot paths, preserve
 redacted/truncated error details instead of bare exit codes, retry only idempotent reads
@@ -131,6 +133,8 @@ The daemon fetched the attached GitHub snapshot, including the PR title and body
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
 You are in an independent writable temporary worktree at the exact HEAD. Run the
 repository's build, typecheck, and tests directly. Temporary outputs are allowed.
+For UI acceptance, "$CLICKVIBE_BROWSER_QA" browser-qa --help describes how to reproduce
+the local scenario in this worktree and record the evidence against the candidate HEAD.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
