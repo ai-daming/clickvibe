@@ -18,6 +18,59 @@ type IntakeCardContent struct {
 	Summary, Timeline         []string
 	Result, IssueURL          string
 	Finished, WaitingForInput bool
+	// Phase selects the card header from the closed set below. Empty or
+	// unknown values keep the legacy defaults, so a title/template pair can
+	// never be customized freely by callers.
+	Phase string
+}
+
+// Card lifecycle phases. Each known phase fixes both the header title and
+// the Feishu card template color together; there is no free-form override.
+const (
+	CardPhaseIntake       = "intake"
+	CardPhaseRunning      = "running"
+	CardPhaseReviewing    = "reviewing"
+	CardPhaseMerging      = "merging"
+	CardPhaseNeedsInput   = "needs_input"
+	CardPhaseReadyToMerge = "ready_to_merge"
+	CardPhaseReconcile    = "reconcile"
+	CardPhaseMerged       = "merged"
+	CardPhaseCancelled    = "cancelled"
+)
+
+// intakeCardHeader resolves the header title and template for a card. Known
+// phases map to their fixed title/template pair; empty or unknown phases fall
+// back to the legacy defaults, where a finished card turns grey and a legacy
+// WaitingForInput card keeps the 等待补充信息 title under the grey template.
+func intakeCardHeader(card IntakeCardContent) (title, template string) {
+	switch card.Phase {
+	case CardPhaseIntake:
+		return "点点正在分析需求", "blue"
+	case CardPhaseRunning:
+		return "点点正在开发中", "blue"
+	case CardPhaseReviewing:
+		return "点点正在审查代码", "indigo"
+	case CardPhaseMerging:
+		return "点点正在合并 PR", "wathet"
+	case CardPhaseNeedsInput:
+		return "等待补充信息", "orange"
+	case CardPhaseReadyToMerge:
+		return "等待合并审批", "orange"
+	case CardPhaseReconcile:
+		return "需要人工核对", "red"
+	case CardPhaseMerged:
+		return "已完成并合并", "green"
+	case CardPhaseCancelled:
+		return "本轮处理结束", "grey"
+	default:
+		if card.Finished {
+			if card.WaitingForInput {
+				return "等待补充信息", "grey"
+			}
+			return "本轮处理结束", "grey"
+		}
+		return "点点正在处理", "blue"
+	}
 }
 
 func intakeCardJSON(card IntakeCardContent) string {
@@ -32,17 +85,13 @@ func intakeCardJSON(card IntakeCardContent) string {
 			"tag": "div", "text": plain(strings.Join(card.Timeline, "\n")),
 		}},
 	}
-	title, color := "点点正在处理", "blue"
+	title, color := intakeCardHeader(card)
 	elements := make([]any, 0, 4)
 	if len(card.Summary) > 0 {
 		elements = append(elements, map[string]any{"tag": "div", "text": plain(strings.Join(card.Summary, "\n"))})
 	}
 	elements = append(elements, progress)
 	if card.Finished {
-		title, color = "本轮处理结束", "grey"
-		if card.WaitingForInput {
-			title = "等待补充信息"
-		}
 		result := card.Result
 		if card.IssueURL != "" {
 			result = strings.Trim(strings.ReplaceAll(result, card.IssueURL, ""), " ：:\n")
