@@ -585,6 +585,109 @@ func (c *TaskController) workerTurnTimeout() time.Duration {
 
 const defaultWorkerIdleTimeout = 10 * time.Minute
 
+// drainStage reports whether the node is currently draining in stage mode,
+// refreshing the cached mode from the optional callback.
+func (c *TaskController) drainStage(ctx context.Context) bool {
+	if c.drain == nil {
+		return false
+	}
+	mode, err := c.drain(ctx)
+	if err != nil || mode == "" {
+		return false
+	}
+	c.drainMode = mode
+	return mode == "stage"
+}
+
+// observeDrain runs on the drain ticker (only installed when a DrainMode
+// callback is configured) so idle controllers observe a drain without any
+// other traffic. Once everything is quiet (no running turns, no in-flight
+// operations), idle sessions are suspended. In either drain mode a task
+// waiting at NeedsInput parks: its sessions are closed and the controller
+// returns while the waiting state, pending mailboxes and Worker worktrees
+// stay intact, so the scheduler slot is released for the rest of the drain.
+// In task mode the controller otherwise stays alive until the task reaches
+// a terminal state; in stage mode a still-running task parks back to the
+// scheduler queue after its sessions were suspended.
+func (c *TaskController) observeDrain() error {
+	mode, err := c.drain(c.ctx)
+	if err != nil {
+		return fmt.Errorf("node drain mode: %w", err)
+	}
+	c.drainMode = mode
+	if mode == "" || !c.quiet() {
+		return nil
+	}
+	if c.task.State == store.NeedsInput {
+		// Either drain mode releases a waiting task: the controller closes
+		// its sessions and parks while the NeedsInput state, pending mail
+		// and worktrees are preserved for the next driver. Keeping the
+		// controller alive would hold a scheduler slot for a task only a
+		// human can advance.
+		if err := c.suspend(c.ctx, ""); err != nil {
+			return err
+		}
+		c.result = &ControllerResult{Parked: true}
+		return nil
+	}
+	if mode == "task" {
+		return nil
+	}
+	if err := c.reloadTask(); err != nil {
+		return err
+	}
+	if c.task.PendingEffect != "" {
+		return nil
+	}
+	if err := c.suspend(c.ctx, ""); err != nil {
+		return err
+	}
+	return c.parkQueued(c.ctx)
+}
+
+// quiet reports whether no actor currently has a running turn, an in-flight
+// operation or a pending stop; existing turns are always allowed to finish
+// naturally before a drain boundary is taken.
+func (c *TaskController) quiet() bool {
+	for _, rt := range c.actors {
+		if rt.turn != nil || rt.operation != nil || rt.stop != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// parkQueued persists the drained task back to the scheduler queue after
+// every session was closed, so no new claim can overlap the old driver. The
+// transactional re-read skips tasks that reached a waiting/terminal state or
+// still owe a remote write; the task's actual resume state is preserved.
+func (c *TaskController) parkQueued(ctx context.Context) error {
+	var parked bool
+	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		task, err := tx.Task(c.task.ID)
+		if err != nil {
+			return err
+		}
+		if !store.IsActive(task.State) || task.PendingEffect != "" {
+			return nil
+		}
+		if task.ResumeState == "" {
+			task.ResumeState = task.State
+		}
+		task.State = store.Queued
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		c.task = task
+		parked = true
+		return nil
+	})
+	if err == nil && parked {
+		c.result = &ControllerResult{Parked: true}
+	}
+	return err
+}
+
 func (c *TaskController) workerIdleTimeout() time.Duration {
 	if c.workerIdleLimit > 0 {
 		return c.workerIdleLimit

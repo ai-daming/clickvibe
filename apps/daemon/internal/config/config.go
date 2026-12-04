@@ -165,6 +165,33 @@ type rawDoc struct {
 	Repos              []json.RawMessage `json:"repos"`
 }
 
+// ReloadCapacity reads only the SIGHUP hot-reloadable node field
+// (max_concurrent_tasks) from the config file at path. When the key is
+// omitted from a valid JSON object, the startup default (3) applies; any
+// invalid input returns an error so the active configuration is preserved.
+// Returned errors are self-contained (path, size or JSON syntax cause) and
+// never include file contents or resolved credentials, so they are safe to
+// log verbatim.
+func ReloadCapacity(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	var doc struct {
+		MaxConcurrentTasks *int `json:"max_concurrent_tasks"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return 0, fmt.Errorf("config: parse json (%d bytes): %w", len(data), err)
+	}
+	if doc.MaxConcurrentTasks == nil {
+		return 3, nil
+	}
+	if *doc.MaxConcurrentTasks <= 0 {
+		return 0, fmt.Errorf("config: max_concurrent_tasks must be > 0")
+	}
+	return *doc.MaxConcurrentTasks, nil
+}
+
 // Load reads the config file at path and parses it.
 func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path)

@@ -11,9 +11,25 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// Dispatch is the legacy entry point: admission wakes only on its internal
+// ticker and task-completion signal.
 func Dispatch(ctx context.Context, db *store.Store, capacity int,
 	enabledRepos func(context.Context) ([]string, error),
 	execute func(context.Context, store.Task) error,
+) {
+	DispatchWithWake(ctx, db, capacity, enabledRepos, execute, nil)
+}
+
+// DispatchWithWake additionally accepts an optional buffered wake channel.
+// A value on wake triggers an immediate admission pass (after successful
+// control-API mutations or config reloads). Wake channels are buffered with
+// capacity one and producers never block; a pending wake already guarantees
+// the next pass observes current state, so wakes are never replayed or
+// coalesced beyond the buffer.
+func DispatchWithWake(ctx context.Context, db *store.Store, capacity int,
+	enabledRepos func(context.Context) ([]string, error),
+	execute func(context.Context, store.Task) error,
+	wake <-chan struct{},
 ) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -65,6 +81,7 @@ func Dispatch(ctx context.Context, db *store.Store, capacity int,
 		select {
 		case <-ticker.C:
 		case <-finished:
+		case <-wake:
 		case <-ctx.Done():
 			return
 		}

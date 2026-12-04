@@ -117,6 +117,10 @@ func (c *TaskController) handleWorkerCall(call workerCall) {
 		answerWorker(call.reply, workerResponse{err: errors.New("task is not accepting Worker requests")})
 		return
 	}
+	if (call.action == "spawn" || call.action == "send") && c.drainStage(c.ctx) {
+		answerWorker(call.reply, workerResponse{err: errors.New("task is draining; new Worker spawn and send requests are paused")})
+		return
+	}
 	switch call.action {
 	case "list":
 		actors, err := c.config.Store.Actors(c.ctx, c.task.ID)
@@ -228,6 +232,9 @@ func (c *TaskController) spawnWorker(spec WorkerSpec) (*controllerActor, error) 
 			defer cancel()
 			err = errors.Join(err, c.config.RemoveWorker(cleanup, rt.actor))
 		}
+		if errors.Is(err, errStageDrain) {
+			return nil, errors.New("task is draining; new Worker spawn is paused")
+		}
 		return nil, err
 	}
 	c.actors[id] = rt
@@ -264,6 +271,13 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 	}
 	wasIdle := rt.turn == nil
 	if err := c.deliver(rt, pending, false, call.reply); err != nil {
+		if errors.Is(err, errStageDrain) {
+			// The steer message is already persisted; report it as queued and
+			// keep the mailbox dirty so dispatch retries after undrain.
+			rt.mailDirty = true
+			answerWorker(call.reply, workerResponse{status: rt.status("queued")})
+			return nil
+		}
 		return err
 	}
 	if wasIdle {

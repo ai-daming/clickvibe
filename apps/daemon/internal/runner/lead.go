@@ -28,6 +28,13 @@ type leadResult struct {
 	Options  []string `json:"options"`
 }
 
+// errTaskParked signals that the controller parked the task for a drain at
+// its final boundary: sessions are closed, nothing was delivered, and the
+// task was already reclaimed back to the queue by a concurrent undrain.
+// Engine.Run recognizes the sentinel before any failure write and returns
+// cleanly so the scheduler's reclaimed branch requeues the task.
+var errTaskParked = errors.New("runner: task parked for drain at the controller boundary")
+
 // lead keeps the task controller alive across Lead and Worker turns, then
 // hands the verified Lead worktree to the existing delivery phase.
 func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) error {
@@ -61,6 +68,7 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	}
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
+		DrainMode:      e.DrainMode,
 		LogRoot:        e.LogRoot,
 		LeadSessionDir: filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
 		LeadPrompt:     leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport),
@@ -109,6 +117,12 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 	}
 	if err != nil || readErr != nil {
 		return errors.Join(err, readErr)
+	}
+	if outcome.Parked {
+		// Sessions were closed and the task was concurrently reclaimed for
+		// the queue; rereading task state above may already show the parked
+		// row. Never fall through to delivery with a zero verdict.
+		return errTaskParked
 	}
 	if outcome.Cancelled {
 		if w, ok := e.Worktrees.(*Worktrees); ok {

@@ -13,6 +13,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// errDrainYield marks a stage-drain yield taken at a safe CI polling
+// iteration boundary: no durable state was written, so the caller parks the
+// task with its review state preserved.
+var errDrainYield = errors.New("stage drain: yielding at CI iteration boundary")
+
 func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo) error {
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -48,10 +53,14 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	}
 	// The reviewer protocol requires live green gates at the frozen baseline.
 	// Wait for CI here so its pending status does not trigger Lead rework.
-	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen)
+	// Stage drain may yield only here: the verdict is not yet recorded.
+	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
 	if err != nil {
-		if errors.Is(err, baseDriftHandled) {
+		switch {
+		case errors.Is(err, baseDriftHandled):
 			return nil
+		case errors.Is(err, errDrainYield):
+			return e.parkAndStop(ctx, task)
 		}
 		return err
 	}
@@ -118,7 +127,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if verdict.Decision == review.Approve {
 		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
 		// so CI pending/failure observed after the reviewer turn is honored.
-		checked, err := e.waitForChecks(ctx, task, repo, ws, latest, head, frozen)
+		// The verdict is not durable yet, so this wait never yields to a
+		// stage drain; finishing it records the verdict or fails loudly.
+		checked, err := e.waitForChecks(ctx, task, repo, ws, latest, head, frozen, false)
 		if err != nil {
 			if errors.Is(err, baseDriftHandled) {
 				return nil
@@ -296,9 +307,14 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return err
 	}
-	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA); err != nil {
-		if errors.Is(err, baseDriftHandled) {
+	// The approved verdict is durable (ReviewedSHA/ReviewReport), so a stage
+	// drain may yield here without re-running the reviewer.
+	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
+		switch {
+		case errors.Is(err, baseDriftHandled):
 			return nil
+		case errors.Is(err, errDrainYield):
+			return e.parkAndStop(ctx, task)
 		}
 		return err
 	}
@@ -306,7 +322,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 }
 
 func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
-	pr merge.PullRequest, head, base string) (merge.PullRequest, error) {
+	pr merge.PullRequest, head, base string, yieldOnDrain bool) (merge.PullRequest, error) {
 	interval, limit := e.CIPollInterval, e.CIWaitLimit
 	if interval <= 0 {
 		interval = 15 * time.Second
@@ -348,6 +364,12 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 		}
 		if !pr.ChecksPending {
 			return merge.PullRequest{}, merge.ErrChecksFailed
+		}
+		// Only an opt-in boundary may yield to a stage drain; the caller
+		// enables it where the review state is durable, preserving it so the
+		// next dispatch continues from the same frozen baseline.
+		if yieldOnDrain && e.drainStage(ctx) {
+			return merge.PullRequest{}, errDrainYield
 		}
 		timer := time.NewTimer(interval)
 		select {

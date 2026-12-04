@@ -90,7 +90,7 @@ func run(args []string) error {
 	if *resolve != "" {
 		return offlineAction(db, *resolve, "resolve_unmerged")
 	}
-	return serve(cfg, db)
+	return serve(cfg, *configPath, db)
 }
 
 func printStatus(cfg config.Config) error {
@@ -154,11 +154,17 @@ func offlineAction(db *store.Store, taskID, action string) error {
 	return json.NewEncoder(os.Stdout).Encode(task)
 }
 
-func serve(cfg config.Config, db *store.Store) error {
+func serve(cfg config.Config, configPath string, db *store.Store) error {
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithCancel(signalCtx)
 	defer cancel()
+	// SIGHUP reloads hot node settings without disturbing normal work; the
+	// handler runs on its own bounded lifecycle channel.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	reloadDone := make(chan struct{})
 	if err := recovery.Startup(ctx, db); err != nil {
 		return err
 	}
@@ -190,11 +196,16 @@ func serve(cfg config.Config, db *store.Store) error {
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
 	runtime.Maintain = (service.Maintenance{Repos: repos, Worktrees: worktrees}).Run
+	engine.DrainMode = runtime.DrainMode
 
 	server, listening, err := controlServer(ctx, cfg, repos, runtime)
 	if err != nil {
 		return err
 	}
+	go func() {
+		defer close(reloadDone)
+		reloadOnSignal(ctx, hup, configPath, db, runtime.RequestWake)
+	}()
 	done := runtime.Start(ctx)
 	var serveErr error
 	select {
@@ -210,7 +221,43 @@ func serve(cfg config.Config, db *store.Store) error {
 	case <-stopCtx.Done():
 		stopErr = errors.Join(stopErr, errors.New("daemon workers did not stop before the shutdown deadline"))
 	}
+	// Join the reload goroutine before returning: the caller releases the DB
+	// and flock after serve returns, so no reload write may still be in flight.
+	<-reloadDone
 	return errors.Join(serveErr, stopErr)
+}
+
+// reloadOnSignal applies SIGHUP config reloads: only the hot node field
+// max_concurrent_tasks is read and validated; a valid file durably replaces
+// the API capacity override under a store transaction and wakes the scheduler,
+// an invalid one keeps the active configuration and logs a concise sanitized
+// cause (path, size or JSON syntax only — never file contents or credentials).
+// It returns when the serve context is cancelled; each reload is bounded by a
+// timeout derived from that context so no write outlives serving.
+func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, db *store.Store, wake func()) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			capacity, err := config.ReloadCapacity(path)
+			if err != nil {
+				log.Printf("config reload skipped, keeping active config: %v", err)
+				continue
+			}
+			persistCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err = db.Change(persistCtx, func(tx *store.Tx) error { return tx.SetNodeCapacity(capacity) })
+			cancel()
+			if err != nil {
+				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %v", err)
+				continue
+			}
+			log.Printf("config reload applied: max_concurrent_tasks=%d", capacity)
+			if wake != nil {
+				wake()
+			}
+		}
+	}
 }
 
 func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime) (*http.Server, <-chan error, error) {
@@ -221,6 +268,7 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	handler := api.New(api.Options{
 		Store: repos.Store, Token: cfg.ControlToken, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
+		Wake: runtime.RequestWake, ActiveRunners: runtime.ActiveRunners,
 		Repos: repos.All, Repo: repos.Get, RequestScan: runtime.RequestScan,
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)

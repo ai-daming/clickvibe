@@ -212,11 +212,14 @@ func TestDispatchReadmitsParkedLeadAfterWorkerSlotIsReleased(t *testing.T) {
 	}
 }
 
-// Regression: a queued merge hand-off must be executed by the dispatch loop
-// even when an actual dispatch session already holds the sole coding slot,
-// while other coding tasks stay parked. Dispatch production code is unchanged:
-// it always calls Claim, and Claim now re-admits queued merge hand-offs ahead
-// of the capacity check.
+// Regression: approve_merge parks a real merge hand-off, but under the
+// current slot accounting an executing merge holds a slot just like coding
+// work. With the sole slot held by a running coding session the parked merge
+// must wait; once the coding session releases its slot the merge is admitted
+// and in turn holds the slot, so the remaining coding task stays parked until
+// the merge completes. Dispatch production code is unchanged: it always calls
+// Claim, and Claim re-admits queued merge hand-offs with priority while
+// respecting the global limit.
 func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -378,25 +381,35 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 		t.Fatalf("approve_merge did not queue the merge hand-off: %+v err=%v", approved, err)
 	}
 
-	// The dispatch loop re-admits the parked merge although the capacity is
-	// fully consumed by the running coding session.
-	awaitStart(mergeStarted, 3)
+	// The parked merge must wait: the running coding session holds the sole
+	// slot, so the dispatch loop cannot admit the merge hand-off yet.
+	select {
+	case task := <-mergeStarted:
+		t.Fatalf("merge started while coding held the sole slot: %+v", task)
+	case <-time.After(200 * time.Millisecond):
+	}
 	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
-		t.Fatalf("executing merge must not consume a slot: count=%d err=%v", active, err)
+		t.Fatalf("coding session must hold the only slot: count=%d err=%v", active, err)
 	}
 
-	// Completing the merge frees nothing; the sole slot stays held by #1, so
-	// no dispatch pass can admit #2 while it runs (enforced by the execute #2
-	// guard, which fails the session if admission happens any earlier).
+	// Releasing the coding session frees the slot; the parked merge is then
+	// admitted with priority over the queued coding task #2.
+	close(releaseCoding)
+	awaitStart(mergeStarted, 3)
+
+	// The executing merge now holds the slot, so #2 must keep waiting (the
+	// execute #2 guard fails the session if admission happens any earlier).
+	if active, err := db.ActiveCount(ctx); err != nil || active != 1 {
+		t.Fatalf("executing merge must hold the slot: count=%d err=%v", active, err)
+	}
+
+	// Completing the merge frees the slot and #2 is finally admitted.
 	close(releaseMerge)
 	select {
 	case <-mergeDone:
 	case <-ctx.Done():
 		t.Fatalf("merge execution did not complete: %v", ctx.Err())
 	}
-
-	// Releasing the coding session frees the slot and #2 is finally admitted.
-	close(releaseCoding)
 	awaitStart(codingStarted, 2)
 	cancel()
 	<-dispatched

@@ -59,6 +59,12 @@ type Engine struct {
 	LogRoot         string
 	NewDriver       func(config.Role) (SessionDriver, error)
 	TaskEnvironment func(context.Context, store.Task, Workspace, *TaskController) (map[string]string, func() error, error)
+
+	// DrainMode optionally reports the node drain mode: "" when the node
+	// is not draining, otherwise "stage" or "task". It is consulted only at
+	// phase boundaries (and at CI polling iteration boundaries), never
+	// inside a phase, so pending remote writes always finish first.
+	DrainMode func(context.Context) (string, error)
 }
 
 func (e *Engine) Run(ctx context.Context, task store.Task) error {
@@ -67,12 +73,95 @@ func (e *Engine) Run(ctx context.Context, task store.Task) error {
 		if err != nil {
 			return e.fail(ctx, task, err)
 		}
-		err = e.runPhase(ctx, &task, repo)
-		if err != nil {
+		// Stage drain is checked before every phase, including the first one
+		// after Claim. A pending effect is never skipped: it reconciles first
+		// and drains only on the following boundary.
+		if task.PendingEffect == "" {
+			parked, err := e.drainPark(ctx, &task)
+			if err != nil {
+				return e.fail(ctx, task, err)
+			}
+			if parked {
+				return nil
+			}
+		}
+		if err := e.runPhase(ctx, &task, repo); err != nil {
+			if errors.Is(err, errTaskParked) {
+				// The controller parked the task and it was reclaimed to the
+				// queue; the scheduler requeues it. No failure write starts
+				// while the task is Parked.
+				return nil
+			}
 			return e.fail(ctx, task, err)
 		}
 	}
 	return ctx.Err()
+}
+
+// drainPark parks the task when the node is draining in stage mode; task
+// mode keeps driving the task to a waiting or terminal state. It returns
+// true only when the task was actually persisted back to the queue; a task
+// that reached a waiting/terminal state or still owes a remote write is
+// reported as not parked by the transactional re-read.
+func (e *Engine) drainPark(ctx context.Context, task *store.Task) (bool, error) {
+	if e.DrainMode == nil {
+		return false, nil
+	}
+	mode, err := e.DrainMode(ctx)
+	if err != nil {
+		return false, fmt.Errorf("node drain mode: %w", err)
+	}
+	if mode != "stage" {
+		return false, nil
+	}
+	return e.parkQueued(ctx, task)
+}
+
+// drainStage reports whether the node is currently draining in stage mode.
+func (e *Engine) drainStage(ctx context.Context) bool {
+	if e.DrainMode == nil {
+		return false
+	}
+	mode, err := e.DrainMode(ctx)
+	return err == nil && mode == "stage"
+}
+
+// parkQueued moves a still-active task back to the scheduler queue at a
+// safe phase boundary, preserving its actual resume state (including any
+// durable review evidence). The transactional re-read keeps the update off
+// tasks that reached a waiting/terminal state or still owe a remote write.
+// It reports whether the park was applied.
+func (e *Engine) parkQueued(ctx context.Context, task *store.Task) (bool, error) {
+	var parked store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if !store.IsActive(current.State) || current.PendingEffect != "" {
+			return nil
+		}
+		if current.ResumeState == "" {
+			current.ResumeState = current.State
+		}
+		current.State = store.Queued
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		parked = current
+		return nil
+	})
+	if err == nil && parked.ID != "" {
+		*task = parked
+	}
+	return parked.ID != "" && err == nil, err
+}
+
+// parkAndStop parks the task after a drain-yield taken at a safe CI polling
+// boundary; the review state was preserved, so the caller stops the phase.
+func (e *Engine) parkAndStop(ctx context.Context, task *store.Task) error {
+	_, err := e.parkQueued(ctx, task)
+	return err
 }
 
 func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Repo) error {

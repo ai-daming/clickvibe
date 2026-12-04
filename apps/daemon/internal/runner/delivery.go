@@ -294,9 +294,8 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if errors.Is(err, merge.ErrStaleReview) && task.PendingEffect == "" {
 				if updateErr := e.update(ctx, task, func(t *store.Task) {
 					t.ApprovedSHA, t.ReviewedSHA = "", ""
-					// Merge callers guarantee state=merging (no coding slot):
-					// requeue the heavy re-review for capacity-gated admission
-					// instead of parking directly as reviewing.
+					// Return the re-review to the coding queue so it takes
+					// its turn under the current node capacity and repo order.
 					t.State, t.ResumeState = store.Queued, store.Reviewing
 				}); updateErr != nil {
 					return errors.Join(err, updateErr)

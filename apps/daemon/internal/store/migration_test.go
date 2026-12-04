@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("fresh schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("fresh schema version = %d, want %d", version, schemaVersion)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -315,8 +315,8 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, schemaVersion)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -360,8 +360,8 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 		t.Fatalf("reopen after migration: %v", err)
 	}
 	defer reopened.Close()
-	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
-		t.Fatalf("reopened version = %d, %v; want 6", version, err)
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
 	}
 	got, err = reopened.Task(ctx, "t-old")
 	if err != nil || got.ConsecutiveDesignTrips != 2 {
@@ -397,7 +397,7 @@ func seedV5(t *testing.T, path string) {
 }
 
 // seedV4 replays the v1..v4 migrations on a raw database and inserts legacy
-// rows, bypassing migrate() so Open performs the v5 migration on real data.
+// rows, bypassing migrate() so Open performs the current migration on real data.
 func seedV4(t *testing.T, path string) {
 	t.Helper()
 	s, err := open(path, false)

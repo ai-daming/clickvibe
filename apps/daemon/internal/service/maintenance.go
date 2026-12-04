@@ -66,7 +66,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		return err
 	}
 	for _, run := range runs {
-		if task.State == store.Merged || recovery.IsLive(ctx, run) {
+		if task.State == store.Merged || recovery.ProcessMayBeLive(ctx, run.PID, run.ProcessStartTime) {
 			return nil
 		}
 	}
@@ -75,7 +75,7 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 		return err
 	}
 	for _, actor := range actors {
-		if actor.State == store.ActorRunning || runner.ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
+		if actor.State == store.ActorRunning || recovery.ProcessMayBeLive(ctx, actor.PID, actor.ProcessStartTime) {
 			return nil
 		}
 	}

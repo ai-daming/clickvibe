@@ -13,14 +13,15 @@ func IsActive(state string) bool {
 	return state == Running || state == Reviewing || state == Merging
 }
 
-// Slot accounting is separate from engine activity: only coding work
-// (running, reviewing) and needs_input tasks with a running Worker hold a
-// global max_concurrent_tasks slot. An executing merge and a queued merge
-// hand-off (resume_state='merging') hold none.
+// Slot accounting for the claim path is broader than the engine's coding
+// activity: the effective max_concurrent_tasks limit (hot-upgrade.md §8.1)
+// applies to every executing task — coding work (running, reviewing), an
+// executing merge, and needs_input tasks with a running Worker.
 const taskCodingActive = "state IN ('running','reviewing')"
 const taskRunningWorkers = `EXISTS (SELECT 1 FROM task_actors
 	WHERE task_id=tasks.id AND role='worker' AND state='running')`
 const taskSlotHeld = "(" + taskCodingActive + " OR (state='needs_input' AND " + taskRunningWorkers + "))"
+const taskSlotActive = "(state IN ('running','reviewing','" + Merging + "') OR (state='needs_input' AND " + taskRunningWorkers + "))"
 
 // queuedMergeHandoff matches a queued task parked for the daemon-owned merge
 // phase by approve_merge.
@@ -34,19 +35,42 @@ func (tx *Tx) HasRunningWorkers(id string) (bool, error) {
 
 func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotHeld).Scan(&count)
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive).Scan(&count)
 	return count, err
 }
 
-// Claim admits one queued task from the enabled repos. Queued merge hand-offs
-// (resume_state='merging') are admitted first inside the same serialized
-// transaction and bypass the global coding capacity, because their merge phase
-// holds no slot. All other queued work — fresh, parked for running or parked
-// for reviewing — consumes one slot under the capacity limit, keeping the
-// existing repo slot-fairness and in-repo FIFO ordering.
+// Claim admits one queued task from the enabled repos under the effective
+// node capacity: the persisted max_concurrent_tasks override when set, the
+// caller's fallback otherwise. While the node is draining (hot-upgrade.md
+// §8.2) nothing is admitted — not even queued merge hand-offs. The count
+// against the limit covers every executing task, including executing merges
+// and needs_input tasks with a running Worker. Queued merge hand-offs
+// (resume_state='merging') keep priority: they are admitted first inside the
+// same serialized transaction whenever any capacity remains. All other queued
+// work — fresh, parked for running or parked for reviewing — consumes one
+// slot under the limit, keeping the existing repo slot-fairness and in-repo
+// FIFO ordering.
 func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) (Task, bool, error) {
 	var selected Task
 	err := s.Change(ctx, func(tx *Tx) error {
+		settings, err := tx.NodeOverride()
+		if err != nil {
+			return err
+		}
+		if settings.Draining {
+			return nil
+		}
+		limit := capacity
+		if settings.Capacity > 0 {
+			limit = settings.Capacity
+		}
+		var total int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE " + taskSlotActive).Scan(&total); err != nil {
+			return err
+		}
+		if total >= limit {
+			return nil
+		}
 		// The merge pass scans every enabled repo, so gate it on one global
 		// existence probe: ordinary claims with no parked hand-off anywhere
 		// skip the scan entirely.
@@ -63,13 +87,6 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 				selected = task
 				return nil
 			}
-		}
-		var total int
-		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE " + taskSlotHeld).Scan(&total); err != nil {
-			return err
-		}
-		if total >= capacity {
-			return nil
 		}
 		task, err := admitQueued(tx, enabledRepos, false)
 		if err != nil {
@@ -138,8 +155,8 @@ func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool) (Task, error) {
 	}
 	if !mergeOnly {
 		// last_dispatched_at tracks coding dispatches only: a merge hand-off is
-		// slot-free priority work and must not reorder coding fairness between
-		// equally loaded repos.
+		// priority work that obeys the same global limit and must not reorder
+		// coding fairness between equally loaded repos.
 		if _, err := tx.Exec("UPDATE discovery_cursors SET last_dispatched_at=? WHERE repo=?",
 			ns(time.Now().UTC()), chosenRepo); err != nil {
 			return Task{}, err

@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 6
+const schemaVersion = 7
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -288,6 +288,20 @@ ALTER TABLE tasks ADD COLUMN consecutive_design_trips INTEGER NOT NULL DEFAULT 0
 PRAGMA user_version = 6;
 `
 
+// migrationV7 adds the node-level hot configuration table (hot-upgrade.md §8):
+// persisted max_concurrent_tasks override and drain mode. It is additive and
+// isomorphic to repo_overrides; a single row keyed by 'local' holds the node
+// settings document.
+const migrationV7 = `
+CREATE TABLE IF NOT EXISTS node_overrides (
+	node TEXT PRIMARY KEY,
+	config_json TEXT NOT NULL,
+	etag TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+PRAGMA user_version = 7;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -332,7 +346,12 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 5:
-			_, err := tx.Exec(migrationV6)
+			if _, err := tx.Exec(migrationV6); err != nil {
+				return err
+			}
+			fallthrough
+		case 6:
+			_, err := tx.Exec(migrationV7)
 			return err
 		case schemaVersion:
 			return nil

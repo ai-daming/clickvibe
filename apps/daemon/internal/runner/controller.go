@@ -22,6 +22,12 @@ const (
 	leadWaiting         = "lead_waiting"
 )
 
+// errStageDrain is the private sentinel returned by beginTurn when the
+// persisted node override demands a stage drain. It is raised inside the
+// Store.Change transaction before any actor, turn or log write so no partial
+// execution evidence is committed.
+var errStageDrain = errors.New("node is draining; new turns are paused")
+
 type ControllerConfig struct {
 	Store          *store.Store
 	Task           store.Task
@@ -36,12 +42,19 @@ type ControllerConfig struct {
 	RemoveWorker   func(context.Context, store.Actor) error
 	WorkerChanges  func(context.Context, store.Actor, bool) ([]string, error)
 	NeedsInput     func(*store.Tx, leadResult) error
+	// DrainMode optionally reports the node drain mode: "" when not
+	// draining, otherwise "stage" or "task".
+	DrainMode func(context.Context) (string, error)
 }
 
 type ControllerResult struct {
 	Verdict    leadResult
 	LeadTurnID int64
 	Cancelled  bool
+	// Parked reports a drain park: every session was closed and the task
+	// was left in a safe persisted state (queued with its resume state, or
+	// still waiting at NeedsInput) with mailboxes and worktrees retained.
+	Parked bool
 }
 
 // TaskController serializes state transitions and mailbox delivery for a task.
@@ -61,6 +74,8 @@ type TaskController struct {
 	noProgress       int
 	workerIdleLimit  time.Duration
 	idleReclaimLimit time.Duration
+	drain            func(context.Context) (string, error)
+	drainMode        string
 }
 
 type controllerActor struct {
@@ -95,6 +110,7 @@ func (c *TaskController) SetLeadEnv(env map[string]string) {
 
 func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr error) {
 	c.ctx = ctx
+	c.drain = c.config.DrainMode
 	defer close(c.done)
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), actorCommandTimeout)
@@ -102,6 +118,9 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 		switch {
 		case ctx.Err() != nil:
 			runErr = errors.Join(runErr, c.suspend(cleanupCtx, ""))
+		case c.result != nil && c.result.Parked:
+			// Sessions were already closed by the drain path; pending mailboxes
+			// and Worker worktrees stay intact for the next driver.
 		case c.result != nil:
 			runErr = errors.Join(runErr, c.finishResources(cleanupCtx, c.result.Cancelled))
 		default:
@@ -119,6 +138,12 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
+	var drainTick <-chan time.Time
+	if c.drain != nil {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		drainTick = ticker.C
+	}
 	for {
 		if c.task.State == store.Cancelled {
 			c.result = &ControllerResult{Cancelled: true}
@@ -165,6 +190,10 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 			c.handleWorkerCall(call)
 		case now := <-alarm:
 			if err := c.onDeadline(now); err != nil {
+				return ControllerResult{}, err
+			}
+		case <-drainTick:
+			if err := c.observeDrain(); err != nil {
 				return ControllerResult{}, err
 			}
 		}
@@ -245,6 +274,11 @@ func (c *TaskController) initialize() error {
 }
 
 func (c *TaskController) dispatch() error {
+	if c.drainStage(c.ctx) {
+		// Stage drain: stop sending any new turns or steering; pending
+		// mailbox input is preserved for the next driver.
+		return nil
+	}
 	ids := make([]string, 0, len(c.actors))
 	for id := range c.actors {
 		ids = append(ids, id)
@@ -273,6 +307,12 @@ func (c *TaskController) dispatch() error {
 			}
 		}
 		if err := c.deliver(rt, pending, initial, nil); err != nil {
+			if errors.Is(err, errStageDrain) {
+				// A committed stage drain is a safe paused condition: restore
+				// the mailbox flag so the input is retried after undrain.
+				rt.mailDirty = true
+				return nil
+			}
 			return err
 		}
 	}
@@ -305,6 +345,15 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 		}
 		if rt.actor.Role == roleLead && task.State != store.Running {
 			return store.ErrConflict
+		}
+		// The persisted stage-drain check shares this transaction so no
+		// actor, turn or log row is written once the drain is committed.
+		settings, err := tx.NodeOverride()
+		if err != nil {
+			return err
+		}
+		if settings.Draining && settings.DrainMode == store.DrainStage {
+			return errStageDrain
 		}
 		if create {
 			if err := tx.CreateActor(&rt.actor); err != nil {
