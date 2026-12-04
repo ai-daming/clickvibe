@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	agentTempRoot = "agent-tmp"
-	taskTempName  = "task"
+	agentTempRoot    = "agent-tmp"
+	taskTempName     = "task"
+	agentCacheRoot   = "cache"
+	goBuildCacheName = "go-build"
 )
 
 var (
@@ -42,6 +44,18 @@ func managedRepoKey(repo config.Repo) (string, error) {
 		return "", errors.New("invalid repository identity for managed agent paths")
 	}
 	return repoKey(owner, name), nil
+}
+
+func managedRepoFromKey(key string) (config.Repo, bool) {
+	owner, name, _ := strings.Cut(key, "__")
+	repo := config.Repo{Repo: owner + "/" + name}
+	canonical, err := managedRepoKey(repo)
+	return repo, err == nil && canonical == key
+}
+
+func managedIssueNumber(number string) (int, bool) {
+	n, err := strconv.Atoi(number)
+	return n, err == nil && n > 0 && strconv.Itoa(n) == number
 }
 
 // The persisted Lead, Worker and Reviewer paths all come from Worktrees.
@@ -70,9 +84,8 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 	if len(parts) < 4 || len(parts) > 5 || parts[0] != "worktrees" || parts[2] != "worktrees" {
 		return managedCheckout{}, "", invalid
 	}
-	owner, repo, _ := strings.Cut(parts[1], "__")
-	key, err := managedRepoKey(config.Repo{Repo: owner + "/" + repo})
-	if err != nil || key != parts[1] {
+	key := parts[1]
+	if _, ok := managedRepoFromKey(key); !ok {
 		return managedCheckout{}, "", invalid
 	}
 	var number string
@@ -96,8 +109,7 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 	default:
 		return managedCheckout{}, "", invalid
 	}
-	n, err := strconv.Atoi(number)
-	if err != nil || n <= 0 || strconv.Itoa(n) != number {
+	if _, ok := managedIssueNumber(number); !ok {
 		return managedCheckout{}, "", invalid
 	}
 	return managedCheckout{repoKey: key, issue: "issue-" + number, temp: temp}, abs, nil
@@ -225,12 +237,12 @@ func (cli CLI) prepareManagedPaths(ctx context.Context, workDir string) (managed
 		defer child.Close()
 		parent = child
 	}
-	cache, err := openManagedDir(state, "cache", true, cli.Proxy)
+	cache, err := openManagedDir(state, agentCacheRoot, true, cli.Proxy)
 	if err != nil {
 		return managedPaths{}, "", err
 	}
 	defer cache.Close()
-	goBuild, err := openManagedDir(cache, "go-build", true, cli.Proxy)
+	goBuild, err := openManagedDir(cache, goBuildCacheName, true, cli.Proxy)
 	if err != nil {
 		return managedPaths{}, "", err
 	}
@@ -261,6 +273,10 @@ func (cli CLI) prepareManagedPaths(ctx context.Context, workDir string) (managed
 }
 
 func (w *Worktrees) removeManagedTemp(ctx context.Context, state *os.Root, key, issueName, review string, eligible func(os.FileInfo) (bool, error)) (bool, error) {
+	return w.removeManagedTempWith(ctx, state, key, issueName, review, eligible, (*os.Root).RemoveAll)
+}
+
+func (w *Worktrees) removeManagedTempWith(ctx context.Context, state *os.Root, key, issueName, review string, eligible func(os.FileInfo) (bool, error), remove func(*os.Root, string) error) (bool, error) {
 	repo, lock, err := openManagedTempRepo(ctx, state, key, false, w.Proxy)
 	if err != nil || repo == nil {
 		return false, err
@@ -290,13 +306,23 @@ func (w *Worktrees) removeManagedTemp(ctx context.Context, state *os.Root, key, 
 		if err != nil || !remove {
 			return false, err
 		}
+		current, err := parent.Lstat(leaf)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, managedPathError(w.Proxy, "recheck managed agent temp", target, err)
+		}
+		if !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
+			return false, nil
+		}
 	} else if !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
 		return false, managedPathError(w.Proxy, "inspect managed agent temp", target, syscall.ENOTDIR)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := parent.RemoveAll(leaf); err != nil {
+	if err := remove(parent, leaf); err != nil {
 		return false, managedPathError(w.Proxy, "remove managed agent temp", target, err)
 	}
 	return true, nil
@@ -325,10 +351,15 @@ func (w *Worktrees) CleanupStaleIssueTemp(ctx context.Context, repo config.Repo,
 		return false, err
 	}
 	defer state.Close()
-	return w.removeManagedTemp(ctx, state, key, fmt.Sprintf("issue-%d", number), "", func(info os.FileInfo) (bool, error) {
+	return w.cleanupStaleIssueTemp(ctx, state, key, number, cutoff, inactive, (*os.Root).RemoveAll)
+}
+
+func (w *Worktrees) cleanupStaleIssueTemp(ctx context.Context, state *os.Root, key string, number int, cutoff time.Time, inactive func(context.Context) (bool, error), remove func(*os.Root, string) error) (bool, error) {
+	issue := fmt.Sprintf("issue-%d", number)
+	return w.removeManagedTempWith(ctx, state, key, issue, "", func(info os.FileInfo) (bool, error) {
 		if !info.IsDir() || !info.ModTime().Before(cutoff) {
 			return false, nil
 		}
 		return inactive(ctx)
-	})
+	}, remove)
 }

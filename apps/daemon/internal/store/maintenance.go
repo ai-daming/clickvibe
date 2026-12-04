@@ -85,3 +85,43 @@ func (s *Store) ExpiredLogFiles(ctx context.Context, before time.Time) ([]string
 	}
 	return paths, rows.Err()
 }
+
+// AgentTempOwner describes a persisted reason an issue may still be using its
+// temporary directory. Pending also covers tasks that can resume and launches
+// whose process identity is not yet committed.
+type AgentTempOwner struct {
+	Pending          bool
+	PID              int
+	ProcessStartTime string
+}
+
+// AgentTempOwners reads one snapshot. Callers inspect process identities only
+// after this returns and SQLite has released the statement.
+func (s *Store) AgentTempOwners(ctx context.Context, repo string, number int) ([]AgentTempOwner, error) {
+	rows, err := s.db.QueryContext(ctx, `WITH scope AS (
+		SELECT id, state, pending_effect FROM tasks WHERE repo=? AND issue_number=?
+	)
+	SELECT 1, 0, '' FROM scope WHERE state NOT IN ('merged','cancelled') OR pending_effect<>''
+	UNION ALL
+	SELECT r.status IN ('pending','starting') OR
+		(r.status='running' AND (r.pid<=0 OR scope.state='merged')), r.pid, r.process_start_time
+	FROM scope JOIN run_history r ON r.task_id=scope.id
+	WHERE r.status IN ('pending','starting','running') OR r.pid>0
+	UNION ALL
+	SELECT a.state='running', a.pid, a.process_start_time
+	FROM scope JOIN task_actors a ON a.task_id=scope.id
+	WHERE a.state='running' OR a.pid>0`, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var owners []AgentTempOwner
+	for rows.Next() {
+		var owner AgentTempOwner
+		if err := rows.Scan(&owner.Pending, &owner.PID, &owner.ProcessStartTime); err != nil {
+			return nil, err
+		}
+		owners = append(owners, owner)
+	}
+	return owners, rows.Err()
+}
