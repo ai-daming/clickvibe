@@ -1,13 +1,22 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
+	"time"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
@@ -60,6 +69,11 @@ var openIDRe = regexp.MustCompile(`^ou_[0-9a-zA-Z]{32}$`)
 // Obviously invalid message ids never reach the reply/reaction API.
 var messageIDRe = regexp.MustCompile(`^om_[0-9a-zA-Z_-]{1,64}$`)
 
+// maxReactionSegmentLen bounds id path segments in reaction URLs. It is
+// generous relative to documented Feishu id shapes while still bounding the
+// request line.
+const maxReactionSegmentLen = 256
+
 // idempotencyUUID derives a stable, non-revealable request dedup UUID from the
 // caller-supplied idempotency key: SHA-256 hex, truncated to 50 characters.
 func idempotencyUUID(key string) string {
@@ -85,6 +99,333 @@ func validOpenID(s string) bool { return openIDRe.MatchString(s) }
 
 // validMessageID reports whether s is a plausible Feishu im message id.
 func validMessageID(s string) bool { return messageIDRe.MatchString(s) }
+
+// validReactionSegment reports whether s is safe to interpolate into the
+// delete-reaction URL path. It deliberately imposes no alphabet or
+// documented-format rule: any non-empty id up to a generous length bound is
+// accepted as long as it cannot alter URL structure — it must stay a single
+// path segment (no '/', '?' or '#'), must never be a dot segment ('.' or
+// '..' traversal), and must contain no whitespace or control characters.
+// The value is additionally escaped with url.PathEscape before use, so even
+// accepted odd characters cannot break out of the segment. Raw percent
+// signs are refused too, so a double-decoding proxy can never re-form
+// traversal or delimiter sequences from an accepted id.
+func validReactionSegment(s string) bool {
+	if s == "" || len(s) > maxReactionSegmentLen {
+		return false
+	}
+	if s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '%' {
+			return false
+		}
+	}
+	return !strings.ContainsAny(s, "/?#")
+}
+
+// transportError wraps a dynamic-reaction or token request failure so
+// callers can still inspect the underlying cause via errors.Is/errors.As
+// (context cancellation, syscall.Errno, net.DNSError, net.Error timeouts),
+// while the rendered message stays bounded, single-line and secret-redacted:
+// net/http error text embeds full request URLs, dial details and sometimes
+// raw response bodies, so it is never echoed into our error strings. status
+// carries the HTTP status when a response arrived and only its body read
+// failed, so the known status survives alongside the cause; it stays 0 when
+// no response was ever received.
+type transportError struct {
+	op     string
+	reason string
+	status int
+	err    error
+}
+
+func (e *transportError) Error() string {
+	if e.status != 0 {
+		return fmt.Sprintf("%s: %s (status=%d)", e.op, e.reason, e.status)
+	}
+	return e.op + ": " + e.reason
+}
+func (e *transportError) Unwrap() error { return e.err }
+
+// reactionTransportCause classifies a dynamic-reaction request/read failure
+// into a fixed, single-line, secret-redacted cause. Trustworthy typed
+// details map to specific causes (cancellation, refused, reset, EOF/closed,
+// DNS, TLS, and one shared timeout category for client and context
+// deadlines); anything else stays a bare "transport failure". The raw error
+// text is never echoed — only the classification.
+func reactionTransportCause(err error) string {
+	switch {
+	case err == nil:
+		return "transport failure"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection reset"
+	case errors.Is(err, syscall.EPIPE), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection closed"
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return "dns failure"
+	}
+	var tlsCert *tls.CertificateVerificationError
+	if errors.As(err, &tlsCert) {
+		return "tls failure"
+	}
+	// crypto/tls returns RecordHeaderError as a value, so both the value
+	// and pointer forms must classify: errors.As only matches the exact
+	// dynamic type, so a pointer-only target misses value-typed errors.
+	var tlsRecVal tls.RecordHeaderError
+	if errors.As(err, &tlsRecVal) {
+		return "tls failure"
+	}
+	var tlsRec *tls.RecordHeaderError
+	if errors.As(err, &tlsRec) {
+		return "tls failure"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	return "transport failure"
+}
+
+// Dynamic reaction requests bypass the SDK write path entirely: the SDK's
+// doRequest loop re-sends once on semantic token rejection, and Go's default
+// redirect policy would re-POST bodies on 307/308 — both unacceptable for
+// dynamic writes. The exchange below issues exactly one HTTP request,
+// follows no redirects, honors the caller context under a finite timeout,
+// and reuses the configured domain, token cache and (a clone of) the
+// configured HTTP client.
+const (
+	// reactionReqTimeout bounds each dynamic reaction HTTP request even when
+	// the caller context or the injected client carries no deadline.
+	reactionReqTimeout = 30 * time.Second
+	// maxReactionAckBytes bounds how much of a reaction response body is
+	// ever read for parsing.
+	maxReactionAckBytes = 64 << 10
+)
+
+// reactionEnvelope is the Feishu JSON envelope returned by reaction
+// endpoints; code is a pointer so an absent field stays distinguishable.
+type reactionEnvelope struct {
+	Code *int `json:"code"`
+	Data *struct {
+		ReactionID *string `json:"reaction_id"`
+	} `json:"data"`
+}
+
+// reactionHTTPResult is one completed reaction HTTP exchange.
+type reactionHTTPResult struct {
+	status    int
+	body      []byte
+	truncated bool // body exceeded maxReactionAckBytes
+}
+
+// decodeReactionAck strictly decodes one reaction endpoint response into the
+// Feishu envelope. A valid acknowledgement must be well-formed JSON carrying
+// an explicit semantic "code" — the Feishu contract returns {"code":N,...}
+// for both create and delete — so anything else, including bodies cut off by
+// the bounded read, decodes as not-ok. Raw body bytes are never surfaced.
+func decodeReactionAck(body []byte) (reactionEnvelope, bool) {
+	var env reactionEnvelope
+	if json.Unmarshal(body, &env) != nil || env.Code == nil {
+		return reactionEnvelope{}, false
+	}
+	return env, true
+}
+
+// probeSemanticCode decodes only the Feishu semantic "code" field from a
+// bounded response body, independently of the strict typed envelope decode,
+// so a wrong-typed unrelated field (a string "data", a numeric "msg", …)
+// cannot mask a plainly decodable numeric code. Shared by the token
+// (download) and dynamic-reaction acknowledgement paths. ok is false for
+// oversized or invalid JSON bodies — no code is ever inferred from a body
+// that did not plainly parse (truncated, wrong-typed "code", garbage);
+// code is nil when the body parses but carries no integer code.
+func probeSemanticCode(body []byte, oversized bool) (code *int, ok bool) {
+	var probe struct {
+		Code *int `json:"code"`
+	}
+	if oversized || json.Unmarshal(body, &probe) != nil {
+		return nil, false
+	}
+	return probe.Code, true
+}
+
+// dynamicReactionClient derives a dedicated single-write HTTP client for
+// dynamic reaction writes; the configured client and the shared/default
+// transports are never mutated.
+//
+// The derived transport is HTTP/1.1-only via http.Protocols: the stock HTTPS
+// transport negotiates HTTP/2 via ALPN and its bundled h2 transport silently
+// replays requests whose stream was refused before processing
+// (REFUSED_STREAM), masking an unacknowledged write as success. A non-nil
+// Protocols set makes the transport ignore TLSNextProto and
+// ForceAttemptHTTP2; inherited h2 configuration is cleared explicitly and
+// any "h2" ALPN entry is stripped from the cloned TLS config, so ALPN can
+// never negotiate h2. DisableKeepAlives forces a fresh connection per
+// write. Redirects stay refused (http.ErrUseLastResponse) and no
+// idempotency header is set.
+//
+// Only *http.Transport configurations without custom TLS dialers are
+// supported: a custom RoundTripper or TLS dialer does its own protocol
+// handling/handshake with its own ALPN policy, which cannot be proven to
+// never replay a write, so those policies fail closed here — callers derive
+// this client before any network call, so nothing is issued.
+func dynamicReactionClient(base *http.Client) (*http.Client, error) {
+	if base == nil {
+		base = &http.Client{}
+	}
+	var tr *http.Transport
+	if base.Transport == nil {
+		dt, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("unsupported default transport policy for dynamic writes")
+		}
+		tr = dt
+	} else {
+		t, ok := base.Transport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("unsupported custom transport policy for dynamic writes")
+		}
+		tr = t
+	}
+	// Custom TLS dialers perform their own handshake with their own ALPN
+	// policy and bypass the cloned TLSClientConfig entirely, so h2
+	// negotiation cannot be ruled out: fail closed.
+	if tr.DialTLSContext != nil || tr.DialTLS != nil {
+		return nil, errors.New("unsupported custom TLS dialer policy for dynamic writes")
+	}
+	dyn := *base // shallow clone: the shared client is never mutated
+	dyn.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	tclone := tr.Clone() // deep clone: TLS trust, dial, proxy and timeouts preserved
+	// Protocols makes protocol selection explicit; clear the inherited h2
+	// knobs too so no x/net or stub h2 handler and no opt-in flag survive.
+	tclone.TLSNextProto = nil
+	tclone.ForceAttemptHTTP2 = false
+	protocols := &http.Protocols{}
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(false)
+	protocols.SetUnencryptedHTTP2(false)
+	tclone.Protocols = protocols
+	// The TLS config clone shares the NextProtos backing slice with the
+	// original, so stripping "h2" must build a fresh slice: a user-configured
+	// ALPN list must not let the server negotiate a protocol this transport
+	// refuses to speak, and the original config must stay untouched.
+	if cfg := tclone.TLSClientConfig; cfg != nil && len(cfg.NextProtos) > 0 {
+		kept := make([]string, 0, len(cfg.NextProtos))
+		for _, p := range cfg.NextProtos {
+			if p != "h2" {
+				kept = append(kept, p)
+			}
+		}
+		cfg.NextProtos = kept
+	}
+	tclone.DisableKeepAlives = true // fresh connection per write, no reuse replay
+	dyn.Transport = tclone
+	return &dyn, nil
+}
+
+// reactionExchange performs exactly one HTTP request for a dynamic reaction
+// against the configured domain. It reuses the tenant token cache and a
+// dedicated HTTP/1.1-only, no-keep-alive client derived by
+// dynamicReactionClient: exactly one request is ever written, no redirect is
+// followed, and neither the shared client nor any request is mutated. Only
+// Authorization and (for bodies) Content-Type headers are set — no
+// idempotency header. The single response read is bounded; failures surface
+// as transportError values with typed causes, the known HTTP status is
+// preserved when only the body read failed, and body bytes are never echoed.
+func (c *Client) reactionExchange(ctx context.Context, op, method, path string, body []byte) (reactionHTTPResult, error) {
+	// Derive and validate the dedicated client before any network call, so
+	// an unsupported transport policy fails closed with zero requests.
+	noRedirect, err := dynamicReactionClient(c.httpClient)
+	if err != nil {
+		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+	}
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		// tokenCache errors are already bounded, single-line and redacted;
+		// %w is safe here and keeps typed causes errors.Is-inspectable.
+		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, reactionReqTimeout)
+	defer cancel()
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.domain, "/")+path, reader)
+	if err != nil {
+		return reactionHTTPResult{}, fmt.Errorf("%s: bad request", op)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	}
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return reactionHTTPResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
+	}
+	defer resp.Body.Close()
+	res := reactionHTTPResult{status: resp.StatusCode}
+	res.body, err = io.ReadAll(io.LimitReader(resp.Body, maxReactionAckBytes+1))
+	if err != nil {
+		// A response arrived, so the known status must survive the read
+		// failure instead of being discarded with it.
+		return reactionHTTPResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
+	}
+	res.truncated = len(res.body) > maxReactionAckBytes
+	return res, nil
+}
+
+// reactionAckCheck consolidates the shared acknowledgement rules for the
+// dynamic reaction endpoints: at HTTP 200 a well-formed envelope with an
+// explicit semantic code is required (missing, malformed, oversized or
+// truncated bodies are malformed acknowledgements, and a nonzero explicit
+// code is a rejection); any non-200 status is a rejection that keeps the
+// HTTP status and the numeric Feishu code when the bounded prefix plainly
+// parses with an explicit code — a missing or malformed code stays
+// "unknown" so it can never be mistaken for the explicit semantic code=0.
+// The code is recovered via the shared semantic probe (probeSemanticCode),
+// independent of the strict typed decode, so a wrong-typed unrelated field
+// never hides a known code on an error path; at HTTP 200 a plainly parsed
+// nonzero code is still a rejection, while known code=0 plus a wrong-typed
+// remainder stays a malformed acknowledgement — never success. Raw body
+// text is never echoed.
+func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, error) {
+	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
+	env, ok := decodeReactionAck(res.body)
+	if res.status != http.StatusOK {
+		if probeOK && probeCode != nil {
+			return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *probeCode)
+		}
+		return env, fmt.Errorf("%s: rejected status=%d code=unknown", op, res.status)
+	}
+	if res.truncated || !ok {
+		// Malformed, absent-code or oversized acknowledgements never
+		// validate as success. A plainly parsed nonzero semantic code is
+		// still a trustworthy rejection; known code=0 or unknown stays a
+		// malformed acknowledgement.
+		if probeOK && probeCode != nil {
+			if *probeCode != 0 {
+				return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *probeCode)
+			}
+			return env, fmt.Errorf("%s: malformed reaction acknowledgement status=%d code=%d", op, res.status, *probeCode)
+		}
+		return env, fmt.Errorf("%s: malformed reaction acknowledgement status=%d code=unknown", op, res.status)
+	}
+	if *env.Code != 0 {
+		return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
+	}
+	return env, nil
+}
 
 // dedupeMentions keeps only well-formed, order-preserved unique open_ids.
 func dedupeMentions(ids []string) []string {
@@ -197,7 +538,9 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 
 // React adds an emoji reaction to a message. The same bot adding the same
 // emoji to the same message is already idempotent on the Feishu side; no
-// non-documented "already applied" code is special-cased here.
+// non-documented "already applied" code is special-cased here. Kept
+// compatible with callers/test fakes whose successful response carries no
+// reaction_id: only code==0 plus HTTP 200 are required (static OK).
 func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 	const op = "feishu react"
 	if messageID == "" {
@@ -223,4 +566,84 @@ func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 		return fmt.Errorf("%s: semantic code=%d", op, resp.Code)
 	}
 	return nil
+}
+
+// CreateReaction adds an emoji reaction to a message with exactly one HTTP
+// request (no SDK retry loop, no redirect following) and returns the
+// server-assigned reaction_id, validated so DeleteReaction can always use
+// it. A valid acknowledgement must be well-formed JSON carrying an explicit
+// semantic code of 0 plus a non-empty, delete-safe reaction_id; malformed,
+// oversized or missing acknowledgements are failures. Semantic rejections
+// carry the HTTP status and numeric Feishu code (plain-parse only);
+// transport failures carry a bounded single-line typed cause that remains
+// errors.Is-inspectable. Neither the request nor its errors ever echo raw
+// bodies, URLs or credentials.
+func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (string, error) {
+	const op = "feishu create reaction"
+	if messageID == "" {
+		return "", fmt.Errorf("%s: empty message id", op)
+	}
+	if !validMessageID(messageID) {
+		return "", fmt.Errorf("%s: invalid message id", op)
+	}
+	if emoji == "" {
+		return "", fmt.Errorf("%s: empty emoji", op)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"reaction_type": map[string]string{"emoji_type": emoji},
+	})
+	if err != nil {
+		return "", fmt.Errorf("%s: encode reaction", op)
+	}
+	// messageID is format-validated above; the escape is belt-and-braces so
+	// the segment can never change URL structure.
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"
+	res, err := c.reactionExchange(ctx, op, http.MethodPost, path, payload)
+	if err != nil {
+		return "", err
+	}
+	env, err := reactionAckCheck(op, res)
+	if err != nil {
+		return "", err
+	}
+	if env.Data == nil || env.Data.ReactionID == nil || *env.Data.ReactionID == "" {
+		return "", fmt.Errorf("%s: missing reaction id in reply status=%d code=%d", op, res.status, *env.Code)
+	}
+	id := *env.Data.ReactionID
+	if !validReactionSegment(id) {
+		// Only ids DeleteReaction could safely replay are acknowledged.
+		return "", fmt.Errorf("%s: unusable reaction id in reply status=%d code=%d", op, res.status, *env.Code)
+	}
+	return id, nil
+}
+
+// DeleteReaction removes one reaction by its bot-owned reaction_id (as
+// returned by CreateReaction or listed for this bot); Feishu only permits a
+// bot to delete reactions it added itself. It sends exactly one HTTP
+// request with redirect following disabled; ids that cannot form a safe
+// single path segment are refused before any request. Error handling
+// follows CreateReaction, and like create, delete requires a well-formed
+// JSON envelope with an explicit code==0 at HTTP 200 — the Feishu contract
+// always returns one.
+func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID string) error {
+	const op = "feishu delete reaction"
+	if messageID == "" {
+		return fmt.Errorf("%s: empty message id", op)
+	}
+	if !validMessageID(messageID) {
+		return fmt.Errorf("%s: invalid message id", op)
+	}
+	if reactionID == "" {
+		return fmt.Errorf("%s: empty reaction id", op)
+	}
+	if !validReactionSegment(reactionID) {
+		return fmt.Errorf("%s: invalid reaction id", op)
+	}
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions/" + url.PathEscape(reactionID)
+	res, err := c.reactionExchange(ctx, op, http.MethodDelete, path, nil)
+	if err != nil {
+		return err
+	}
+	_, err = reactionAckCheck(op, res)
+	return err
 }

@@ -1,8 +1,9 @@
 // Package app assembles and supervises the clickvibe-feishu runtime:
 // Feishu WebSocket listeners (durable admission callback), the durable
-// inbound inbox loop, the outbox delivery loop, the intake pipeline and one
-// bridge consumer per daemon node. Everything shuts down gracefully on
-// context cancellation (SIGINT/SIGTERM).
+// inbound inbox loop, the outbox delivery loop, the dynamic root reaction
+// delivery loop, the intake pipeline and one bridge consumer per daemon
+// node. Everything shuts down gracefully on context cancellation
+// (SIGINT/SIGTERM).
 package app
 
 import (
@@ -31,6 +32,14 @@ const (
 	scanTimeout       = 15 * time.Second
 	discoverTimeout   = 20 * time.Second
 	shutdownGrace     = 15 * time.Second
+
+	// Dynamic root reaction delivery runs on its own supervised loop with
+	// the same polling/batch conventions as the outbox; reactionPersistGrace
+	// bounds the detached persistence window used to record a landed write's
+	// outcome (completion or uncertainty) at shutdown.
+	reactionPollEvery    = 1 * time.Second
+	reactionBatchLimit   = 32
+	reactionPersistGrace = 5 * time.Second
 )
 
 // App owns every runtime dependency of one bridge process.
@@ -233,6 +242,7 @@ func (a *App) run(ctx context.Context) error {
 	}
 	spawn("inbox", a.runInbox)
 	spawn("outbox", a.runOutbox)
+	spawn("reactions", a.runRootReactions)
 	spawn("intake", a.Intake.Run)
 	for _, d := range a.Config.Daemons {
 		node := d

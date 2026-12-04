@@ -102,6 +102,35 @@ CREATE TABLE IF NOT EXISTS deferred_tasks (
 	PRIMARY KEY (node_id, task_id)
 );
 
+-- Root-topic reaction state per bound issue, keyed by the reaction target
+-- (bot, root_message_id): the desired emoji, the applied emoji with its
+-- feishu reaction id, and the claim state idle | sending | uncertain.
+-- issue_key is unique: one binding root tracks one issue.
+CREATE TABLE IF NOT EXISTS root_reactions (
+	bot TEXT NOT NULL,
+	root_message_id TEXT NOT NULL,
+	issue_key TEXT NOT NULL,
+	desired_emoji TEXT NOT NULL DEFAULT '',
+	applied_emoji TEXT NOT NULL DEFAULT '',
+	reaction_id TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL DEFAULT 'idle',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (bot, root_message_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS root_reaction_issue
+	ON root_reactions (issue_key);
+
+-- Desired root reactions staged by issue key while the Daemon-linked
+-- binding has no confirmed root_message_id yet; ClaimRootReaction
+-- materializes them onto root_reactions through thread_bindings.
+CREATE TABLE IF NOT EXISTS root_reaction_staging (
+	issue_key TEXT PRIMARY KEY,
+	desired_emoji TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS outbox (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	key TEXT NOT NULL UNIQUE,
@@ -147,6 +176,16 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // back the pre-create / issue-create dispatch markers. Existing rows migrate
 // with an empty phase and empty snapshot: an empty phase means the promotion
 // journal is unavailable for that (older) attempt and is never invented.
+//
+// The root reaction tables (root_reactions, root_reaction_staging) back the
+// durable desired/applied emoji state for issue topics. They are created
+// idempotently by baseSchema, so pre-#228 databases gain them during this
+// transaction without any change to existing rows; read-only opens never
+// run this migration at all. A root reaction left in the sending state by a
+// crashed process means the remote Feishu write may or may not have
+// happened, so writable startup converts residual sending states to
+// uncertain right here: the applied data is kept and the record is never
+// claimed again automatically.
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		if _, err := tx.Exec(baseSchema); err != nil {
@@ -195,6 +234,11 @@ func (s *Store) migrate() error {
 		// several intake topics in one chat may legitimately reference the
 		// same prior issue, so the historical unique partial index is dropped.
 		if _, err := tx.Exec("DROP INDEX IF EXISTS intake_dup_issue"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			"UPDATE root_reactions SET state=?, updated_at=? WHERE state=?",
+			RootReactionUncertain, ms(s.now()), RootReactionSending); err != nil {
 			return err
 		}
 		return nil

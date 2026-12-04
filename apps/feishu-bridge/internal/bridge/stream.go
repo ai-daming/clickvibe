@@ -393,6 +393,11 @@ func (s *Service) processTask(ctx context.Context, st *nodeState, task *daemoncl
 	} else if binding.TaskID != task.ID {
 		return nil // stale event for a superseded task
 	}
+	// The root-topic reaction is a projection of ordered task observations:
+	// every revision-checked task.updated frame refreshes it after the
+	// eligibility/ownership checks, independent of the notification
+	// baselines applied by notifyIndexedTask below.
+	s.syncRootReaction(ctx, task)
 	return s.notifyIndexedTask(ctx, st, *route, binding, *task)
 }
 
@@ -557,6 +562,9 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 	} else if binding.TaskID != task.ID {
 		return nil
 	}
+	// Same ordered-observation projection as processTask: the reservation
+	// path already validated identity and ownership.
+	s.syncRootReaction(ctx, task)
 	return s.notifyIndexedTask(ctx, st, route, binding, *task)
 }
 
