@@ -122,6 +122,23 @@ func (c *Client) GetIssue(ctx context.Context, repo config.Repo, key string) (di
 	return p.toIssue(repo.Repo), nil
 }
 
+// CloseIssue sends a single request to close the issue as completed.
+// The caller owns reconciliation and read-back.
+func (c *Client) CloseIssue(ctx context.Context, repo config.Repo, number int) error {
+	if !validRepo(repo.Repo) {
+		return fmt.Errorf("close issue: invalid GitHub repository identity")
+	}
+	if number <= 0 {
+		return fmt.Errorf("close issue requires a positive issue number")
+	}
+	_, err := c.api(ctx, repo, issueEndpoint(repo, number), "--method", "PATCH",
+		"-f", "state=closed", "-f", "state_reason=completed")
+	if err != nil {
+		return fmt.Errorf("close issue %s#%d: %w", repo.Repo, number, err)
+	}
+	return nil
+}
+
 // GetIssueWithDependencies additionally resolves the GitHub-native
 // blocked_by dependencies of an open, non-PR issue, reusing the resolved
 // cross-repo repository config (and its credentials) for the dependency

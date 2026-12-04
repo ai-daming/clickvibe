@@ -122,6 +122,75 @@ esac
 	}
 }
 
+func TestCloseIssueSendsSinglePatchToSourceRepo(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `
+[ "$#" -eq 10 ] &&
+[ "$*" = 'api --hostname github.com repos/Source/Project/issues/113 --method PATCH -f state=closed -f state_reason=completed' ] &&
+[ "$GH_CONFIG_DIR" = /cfg/source ] || { echo 'unexpected GitHub CLI invocation' >&2; exit 31; }
+printf '%s\n' '{"number":113,"state":"closed","state_reason":"completed"}'
+`)
+	repo := config.Repo{Repo: "Source/Project", GHConfigDir: "/cfg/source"}
+	if err := New(nil).CloseIssue(t.Context(), repo, 113); err != nil {
+		t.Fatal(err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("close issue called gh %d times, want 1", calls)
+	}
+}
+
+func TestCloseIssueRejectsInvalidTargets(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, "exit 0\n")
+	client := New(nil)
+	for _, tc := range []struct {
+		name   string
+		repo   string
+		number int
+	}{
+		{"invalid repository", "testorg/..", 113},
+		{"zero issue number", "testorg/project", 0},
+		{"negative issue number", "testorg/project", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := client.CloseIssue(t.Context(), config.Repo{Repo: tc.repo}, tc.number); err == nil {
+				t.Fatal("invalid issue target accepted")
+			}
+		})
+	}
+	if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid targets should never invoke gh, stat error = %v", err)
+	}
+}
+
+func TestCloseIssueNeverRetriesTransientFailure(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: server unavailable (HTTP 503)\nAuthorization: Bearer ghs_CLOSEISSUESECRET\n%0300d\n' 0 >&2
+exit 1
+`)
+	client := New(nil)
+	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	err := client.CloseIssue(t.Context(), config.Repo{Repo: "testorg/project"}, 113)
+	var cliErr *commandError
+	if !errors.As(err, &cliErr) || !cliErr.retryable() {
+		t.Fatalf("want a wrapped transient GitHub CLI error, got %v", err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("close issue called gh %d times after transient failure, want 1", calls)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "close issue testorg/project#113") ||
+		!strings.Contains(msg, "server unavailable (HTTP 503) Authorization: Bearer [REDACTED]") {
+		t.Fatalf("error lost issue context or safe diagnostic: %q", msg)
+	}
+	if strings.Contains(msg, "CLOSEISSUESECRET") || strings.ContainsAny(msg, "\r\n\t") {
+		t.Fatalf("error exposed a secret or retained raw whitespace")
+	}
+	if len([]rune(cliErr.detail)) != stderrSummaryLimit+len("...") || !strings.HasSuffix(msg, "...") {
+		t.Fatalf("error diagnostic was not truncated at the summary limit: %q", msg)
+	}
+}
+
 func TestGetIssueWithDependenciesGetsNativeCrossRepoDependencies(t *testing.T) {
 	fakeGH(t, `case "$4" in
   repos/testorg/project/issues/113)
