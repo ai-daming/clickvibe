@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -785,6 +786,48 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 					credentialProbes("x-api-key", "ak-test-5150c0debabebeef1234", 12, 10)...,
 				)...,
 			),
+		},
+		// PR #257 review findings F1/F2 boundary fixtures: Go http.Header map
+		// prints and unquoted punctuation-bearing header values must be fully
+		// redacted (F1), while plain diagnostics such as "access token
+		// expired" keep their cause and explicit Token credentials stay
+		// masked (F2).
+		{
+			name:    "header printed as Go map",
+			partial: "Checking the upstream region endpoints before the request failed.",
+			errText: "401 upstream: " + fmt.Sprintf("%v", http.Header{
+				"X-Api-Key": {"ak-map-f00dc0de9f4c1e77", "ak-map-d15ea5ec0ffee123"},
+			}),
+			markers: []string{"401", "upstream"},
+			secrets: append(
+				credentialProbes("first bracketed api key", "ak-map-f00dc0de9f4c1e77", 12, 10),
+				credentialProbes("second bracketed api key", "ak-map-d15ea5ec0ffee123", 12, 10)...,
+			),
+		},
+		{
+			name:    "unquoted api key with punctuation suffix",
+			partial: "Retrying the signed request against the staging provider.",
+			errText: "upstream rejected the region list: 401\n" +
+				"X-Api-Key: ak-live-4f2e9c1b8a7d6e5f&sig=7c1e9a5b3d8f2064",
+			markers: []string{"upstream rejected the region list", "401"},
+			secrets: append(
+				credentialProbes("api key head", "ak-live-4f2e9c1b8a7d6e5f", 12, 10),
+				credentialProbes("signature suffix", "7c1e9a5b3d8f2064", 10, 10)...,
+			),
+		},
+		{
+			name:    "expired token diagnostic",
+			partial: "Refreshing the cached provider credentials before retrying.",
+			errText: "401 Unauthorized: access token expired",
+			markers: []string{"401 Unauthorized", "access token expired"},
+		},
+		{
+			name:    "authorization token scheme",
+			partial: "Reviewing the deployment pipeline configuration.",
+			errText: "deployment backend refused the request: 401 upstream\n" +
+				"Authorization: Token sk-live-beadfeedcafe0123",
+			markers: []string{"deployment backend refused the request", "401 upstream"},
+			secrets: credentialProbes("token credential", "sk-live-beadfeedcafe0123", 13, 10),
 		},
 		{
 			name:    "oversized diagnostic",
