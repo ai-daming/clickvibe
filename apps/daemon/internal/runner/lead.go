@@ -631,8 +631,7 @@ func (e *Engine) pauseForNoChanges(ctx context.Context, task *store.Task, cause 
 // delivery failure: it names both diagnostics (the no-change cause, which may
 // already carry a failed PR recheck summary) and offers only the choices
 // valid for needs_input — concrete remaining changes or the explicit
-// no-change closure. It never advertises slash recovery commands, which are
-// reserved for the reconcile state and a pending merge effect.
+// no-change closure. Slash recovery commands belong to the reconcile state.
 func noChangesPrompt(cause error) string {
 	return fmt.Sprintf("工作区相对基线没有任何待交付改动（%v）。请回复仍需完成的具体改动；如果确认无需继续改动并结单，请单独回复「无需继续改动，结单」或「暂不修复」。", cause)
 }

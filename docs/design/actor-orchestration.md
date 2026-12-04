@@ -187,7 +187,7 @@ sequenceDiagram
     participant W1 as Worker 1
     participant W2 as Worker 2
 
-    D->>D: Lead 启动预检 (仅 task.PRNumber>0 · 单次只读 GetPR)
+    D->>D: Lead 启动预检 (仅 task.PRNumber>0 · 单次只读 GetPRLifecycle)
     Note over D: PR 已合入目标基线 → 直接收敛 merged, 不启动 Lead 会话
     D->>L: Start + Initial Issue Prompt
     L->>D: cv-worker spawn (W1)
@@ -235,7 +235,7 @@ sequenceDiagram
      - 若无 `running` Worker → 先统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，再执行 **Done Gate 严格基线核对**（`git fetch origin <base_branch>`，校验主 worktree 分支已包含最新 `origin/<base_branch>`）：
        - 若主 worktree 落后于 `origin/<base_branch>` → **拦截不进入 Review**，向 Lead Mailbox 投递 `base_branch_stale` 事件（含最新 `origin/<base_branch>` SHA 与变更摘要），要求 Lead 在主 worktree 同步最新基线并复测后再输出 `done`（不消耗 `max_review_rounds`，由 `base_drift_rounds` 单独防活锁计数）；
        - 若基线一致 → Daemon 冻结候选 `reviewed_base_sha`，保存 Lead 提供的 `pr_body`（省略时使用 `summary`），Task 流转到 PR 交付和独立审查阶段。后续在 Review 结束或合并锁内若再次检测到 `origin/<base_branch>` 推进，Daemon 同样以 `base_branch_stale` 唤醒 Lead 同步并重审（详见 [daemon.md](./daemon.md) §6.3–§6.4）；
-       - 交付阶段提交候选时若返回 `ErrNoChanges`（Lead worktree 相对 base 无改动，例如改动已在已合并 PR 中）→ 不进入通用 `reconcile` 盲重试：Daemon 以一次只读 `GetPR` 重查已知 PR——已合入目标基线 → 按 `merged` 收敛并清理过期 reconcile/pending 元数据；查询成功且无已合并 PR → 暂停 `needs_input` 要求人工给出具体修改请求或显式结单；查询失败 → 无改动诊断与脱敏根因两个诊断都保留，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）（详见 [daemon.md](./daemon.md) §6.6）。
+       - 交付阶段提交候选时若返回 `ErrNoChanges`（Lead worktree 相对 base 无改动，例如改动已在已合并 PR 中）→ 不进入通用 `reconcile` 盲重试：Daemon 以一次只读 `GetPRLifecycle` 重查已知 PR——已合入目标基线 → 按 `merged` 收敛并清理过期 reconcile/pending 元数据；查询成功且无已合并 PR → 暂停 `needs_input` 要求人工给出具体修改请求或显式结单；查询失败 → 无改动诊断与脱敏根因两个诊断都保留，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）（详见 [daemon.md](./daemon.md) §6.6）。
    - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
      - Task 进入 `needs_input` 并创建 `attention` 通知管理员；
      - **不中止**后台正在 `running` 的 Worker；
@@ -356,6 +356,6 @@ Usage: cv-worker <command> [arguments]
 7. **Task 取消与资源回收**。任务取消后，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。
 8. **真实驱动冒烟**：分别在 `pi --mode rpc` 与 `codex app-server` 上验证 `Start → Send(prompt) → Send(steer) → Abort → idle → Close → Resume` 全链路。
 9. **严格基线门禁（`base_branch_stale`）**：分别在 Lead 宣告 `done` 前、Review 输出 `APPROVE` 后、以及合并锁内模拟 `origin/<base_branch>` 推进，验证均被拦截并向 Lead 投递 `base_branch_stale` 触发同步重审，且不消耗 `max_review_rounds`（连续漂移超限时转 `needs_input`）。
-10. **已合并 PR 启动预检**：`task.PRNumber > 0` 且 PR 已合入 `repo.BaseBranch`（GitHub Issue 仍 `open`，覆盖首次领单、从 `needs_input` / `reconcile` / 重启恢复的新鲜启动路径；热分离接管为阶段延续，不重复预检）→ 不启动 Lead 会话直接转 `merged`，清空过期 `reconcile_reason` / `reconcile_action` / `pending_effect`；`task.PRNumber == 0` 时 `GetPR` 调用次数为 0；PR `closed` 未合并不误判 `merged`；`GetPR` 失败保留单行脱敏原因且不误标终态（沿用既有 reconcile 暂停）。
-11. **`ErrNoChanges` 分流收口**：Lead 正常 `done` 后交付阶段无改动 → 重查已知 PR：已合入转 `merged`；查询成功且无已合并 PR → 暂停 `needs_input`，提示不含当前状态非法的恢复指令（无 `merge:` `pending_effect` 时不出现 `/resolve-unmerged`）；查询失败 → 保留无改动诊断与脱敏根因，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）。
+10. **已合并 PR 启动预检**：`task.PRNumber > 0` 且 PR 已合入 `repo.BaseBranch`（GitHub Issue 仍 `open`，覆盖首次领单、从 `needs_input` / `reconcile` / 重启恢复的新鲜启动路径；热分离接管为阶段延续，不重复预检）→ 不启动 Lead 会话直接转 `merged`，清空过期 `reconcile_reason` / `reconcile_action` / `pending_effect`；`task.PRNumber == 0` 时 `GetPRLifecycle` 调用次数为 0；PR `closed` 未合并不误判 `merged`；`GetPRLifecycle` 失败保留单行脱敏原因且不误标终态（沿用既有 reconcile 暂停）。
+11. **`ErrNoChanges` 分流收口**：Lead 正常 `done` 后交付阶段无改动 → 重查已知 PR：已合入转 `merged`；查询成功且无已合并 PR → 暂停 `needs_input`，提示不含当前状态非法的恢复指令（无待确认操作时不出现 `/resolve-unmerged`）；查询失败 → 保留无改动诊断与脱敏根因，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）。
 12. **`no_changes` 显式结单**：人工明确授权后 Lead 输出 `no_changes` → 既有 PR 已合入转 `merged`、否则转 `cancelled`，全程无 PR 交付；存在活跃 Worker 或未消费 Mailbox 消息时控制器经 `system_nudge` 拒绝收单；主 worktree 出现新增改动或 HEAD 前移由 Daemon 只读护栏拒绝（保持状态、走既有失败处理，不是 `system_nudge`）；未知 `status` 仍被严格 JSON 协议拒绝。
