@@ -199,24 +199,35 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
-		body += "\n管理员可回复 " + reconcileCommands(detail.PendingEffect)
+		body += "\n管理员可回复以下命令：\n" + reconcileCommands(detail.PendingEffect)
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
 }
 
-func supportsResolveUnmerged(pendingEffect string) bool {
-	return strings.HasPrefix(pendingEffect, "merge:") ||
-		strings.HasPrefix(pendingEffect, "create_pr:") ||
-		strings.HasPrefix(pendingEffect, "update_pr_body:")
-}
-
 func reconcileCommands(pendingEffect string) string {
-	if supportsResolveUnmerged(pendingEffect) {
-		return "/resume、/resolve-unmerged 或 /cancel。"
+	kind, _, hasSeparator := strings.Cut(pendingEffect, ":")
+	if !hasSeparator {
+		kind = ""
 	}
-	return "/resume 或 /cancel。"
+	const cancel = "\n/cancel：结束任务。"
+	switch kind {
+	case "push":
+		return "请先回复 /resume，核对记录中的 GitHub 推送是否完成，确认已完成后继续任务。\n" +
+			"若确认推送未完成且需要重试，再回复 /resolve-unmerged，授权守护进程在满足条件时尝试推送。" + cancel
+	case "merge":
+		return "/resume：核对记录中的 GitHub 合并是否完成，确认已完成后继续任务。\n" +
+			"/resolve-unmerged：若合并未完成，授权守护进程在满足条件时尝试合并。" + cancel
+	case "create_pr":
+		return "/resume：核对 GitHub 上是否已创建记录中的 PR 且正文符合预期，确认后继续任务。\n" +
+			"/resolve-unmerged：授权守护进程在满足条件时创建缺失的 PR，或按需同步现有 PR 的正文。" + cancel
+	case "update_pr_body":
+		return "/resume：核对 GitHub 上记录中的 PR 正文是否已更新，确认已更新后继续任务。\n" +
+			"/resolve-unmerged：若正文尚未更新，授权守护进程在满足条件时更新 PR 正文。" + cancel
+	default:
+		return "/resume：继续任务。" + cancel
+	}
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

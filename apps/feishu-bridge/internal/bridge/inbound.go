@@ -246,11 +246,11 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 	}
 	if command == "" {
 		return s.enqueueHint(ctx, binding, msg,
-			"任务正在人工核对中，管理员可回复 "+reconcileCommands(detail.PendingEffect), "reconcile-hint")
+			"任务正在人工核对中，管理员可回复以下命令：\n"+reconcileCommands(detail.PendingEffect), "reconcile-hint")
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员：请由管理员回复 "+reconcileCommands(detail.PendingEffect), "not-approver")
+			"对账操作仅限项目管理员，请由管理员回复以下命令：\n"+reconcileCommands(detail.PendingEffect), "not-approver")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)

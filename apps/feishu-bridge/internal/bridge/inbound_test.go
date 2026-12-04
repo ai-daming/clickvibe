@@ -336,7 +336,7 @@ func TestHandleMessageReconcileHintsUsePendingEffect(t *testing.T) {
 				attention: testAttention(kindReconcile, 11, 8), sender: testApprover,
 				text: "现在怎么样了", wantMutations: 0,
 				wantHintKey:  "hint:" + testIssue + ":reconcile-hint:",
-				wantHintText: "任务正在人工核对中，管理员可回复 " + tc.wantCommands,
+				wantHintText: "任务正在人工核对中，管理员可回复以下命令：\n" + tc.wantCommands,
 			})
 		})
 		t.Run(tc.name+"/non_approver_command", func(t *testing.T) {
@@ -345,7 +345,7 @@ func TestHandleMessageReconcileHintsUsePendingEffect(t *testing.T) {
 				attention: testAttention(kindReconcile, 11, 8), sender: testOther,
 				text: "/resume", wantMutations: 0,
 				wantHintKey:  "hint:" + testIssue + ":not-approver:",
-				wantHintText: "对账操作仅限项目管理员：请由管理员回复 " + tc.wantCommands,
+				wantHintText: "对账操作仅限项目管理员，请由管理员回复以下命令：\n" + tc.wantCommands,
 			})
 		})
 	}

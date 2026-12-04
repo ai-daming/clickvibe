@@ -31,8 +31,8 @@ func TestReconcileAlertMentionsOnlyTheRequester(t *testing.T) {
 }
 
 const (
-	wantReconcileBasicCommands    = "/resume 或 /cancel。"
-	wantReconcileUnmergedCommands = "/resume、/resolve-unmerged 或 /cancel。"
+	wantReconcileCancel        = "\n/cancel：结束任务。"
+	wantReconcileBasicCommands = "/resume：继续任务。" + wantReconcileCancel
 )
 
 var reconcilePromptCases = []struct {
@@ -41,10 +41,18 @@ var reconcilePromptCases = []struct {
 	wantCommands  string
 }{
 	{"empty", "", wantReconcileBasicCommands},
-	{"merge", "merge:abc123", wantReconcileUnmergedCommands},
-	{"create_pr", "create_pr:abc123", wantReconcileUnmergedCommands},
-	{"update_pr_body", "update_pr_body:abc123", wantReconcileUnmergedCommands},
-	{"push", "push:def456", wantReconcileBasicCommands},
+	{"merge", "merge:abc123",
+		"/resume：核对记录中的 GitHub 合并是否完成，确认已完成后继续任务。\n" +
+			"/resolve-unmerged：若合并未完成，授权守护进程在满足条件时尝试合并。" + wantReconcileCancel},
+	{"create_pr", "create_pr:abc123",
+		"/resume：核对 GitHub 上是否已创建记录中的 PR 且正文符合预期，确认后继续任务。\n" +
+			"/resolve-unmerged：授权守护进程在满足条件时创建缺失的 PR，或按需同步现有 PR 的正文。" + wantReconcileCancel},
+	{"update_pr_body", "update_pr_body:abc123",
+		"/resume：核对 GitHub 上记录中的 PR 正文是否已更新，确认已更新后继续任务。\n" +
+			"/resolve-unmerged：若正文尚未更新，授权守护进程在满足条件时更新 PR 正文。" + wantReconcileCancel},
+	{"push", "push:def456",
+		"请先回复 /resume，核对记录中的 GitHub 推送是否完成，确认已完成后继续任务。\n" +
+			"若确认推送未完成且需要重试，再回复 /resolve-unmerged，授权守护进程在满足条件时尝试推送。" + wantReconcileCancel},
 	{"unknown", "other:def456", wantReconcileBasicCommands},
 }
 
@@ -69,7 +77,7 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			want := "⚠️ 任务执行异常，需要人工核对：外部操作结果待核对\n管理员可回复 " + tc.wantCommands + "\n" + issueURL(liveTask)
+			want := "⚠️ 任务执行异常，需要人工核对：外部操作结果待核对\n管理员可回复以下命令：\n" + tc.wantCommands + "\n" + issueURL(liveTask)
 			if payload.Text != want {
 				t.Fatalf("reconcile alert = %q, want %q", payload.Text, want)
 			}
