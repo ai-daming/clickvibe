@@ -151,6 +151,9 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 		return ok
 	}, "start notification")
 	waitFor(t, st, func() bool { return reaction(reactionInFlight) }, "running reaction")
+	// The cursor ack proves the frame was fully handled before the live
+	// detail is mutated for the next frame.
+	waitForCursor(t, st, "101")
 
 	// needs_input switches to the wait emoji OneSecond.
 	daemon.setTask(revTask(5, stateNeedsInput), testAttention("needs_input", 11, 2))
@@ -162,6 +165,7 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 		_, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:11")
 		return ok
 	}, "needs_input notification")
+	waitForCursor(t, st, "102")
 
 	// An unknown state leaves the desired reaction alone.
 	daemon.setTask(revTask(6, "transit"), nil)
@@ -181,12 +185,28 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, st, func() bool { return reaction(reactionError) }, "reconcile sets ERROR")
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":reconcile_required:21")
+		return ok
+	}, "reconcile notification")
+	// The reaction is recorded before the attention state reads the live
+	// task detail: only the cursor ack proves the reconcile GET already ran
+	// with a matching detail, so the live state may move on only now.
+	waitForCursor(t, st, "104")
 	ready := revTask(8, stateReadyMerge)
 	daemon.setTask(ready, testAttention("ready_to_merge", 12, 4))
 	if err := daemon.sendEvent("105", "task.updated", ready); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, st, func() bool { return reaction(reactionWait) }, "ready_to_merge sets OneSecond")
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":ready_to_merge:12")
+		return ok
+	}, "ready_to_merge notification")
+	// Same ordering rule: the cursor acks the ready_to_merge attention
+	// handling before the live detail advances to merged, which the stale
+	// attention-state guard must never observe mid-frame.
+	waitForCursor(t, st, "105")
 
 	// merged lands DONE...
 	daemon.setTask(revTask(9, stateMerged), nil)
@@ -194,6 +214,11 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, st, func() bool { return reaction(reactionDone) }, "merged sets DONE")
+	waitFor(t, st, func() bool {
+		_, ok := notificationItem(t, st, "notify:"+testIssue+":merged")
+		return ok
+	}, "merged notification")
+	waitForCursor(t, st, "106")
 
 	// ...and cancelled empties the desired reaction (remove our own), while
 	// the record row itself stays for reconciliation bookkeeping.
@@ -202,6 +227,9 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, st, func() bool { return reaction("") }, "cancelled clears the desired reaction")
+	// Ack the final frame before counting, so every handler (including the
+	// cancelled baseline record) has fully completed.
+	waitForCursor(t, st, "107")
 
 	// The reaction updates never duplicated the notification matrix.
 	if got, want := countKeys(t, st, "notify:"), 5; got != want {
