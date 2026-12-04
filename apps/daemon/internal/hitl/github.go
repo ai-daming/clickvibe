@@ -219,16 +219,17 @@ func commandFor(kind, text string) string {
 	}
 }
 
-// reconcileInstructions renders only the actions valid for the task's
-// current reconcile state: `/resolve-unmerged` is valid exclusively while a
-// durable merge effect is pending; every other pending effect resumes the
-// recorded stage with `/resume`, so the notification never advertises a
-// command the channel would reject for that state.
 func reconcileInstructions(task store.Task) string {
-	if strings.HasPrefix(task.PendingEffect, "merge:") {
-		return "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+	stage := reconcileStageLabel(task)
+	kind, identity, _ := strings.Cut(task.PendingEffect, ":")
+	if strings.TrimSpace(identity) != "" {
+		switch kind {
+		case "push", "create_pr", "update_pr_body", "merge":
+			return "Reply with `/resume` to read back the recorded result before continuing the paused " + stage + " stage. " +
+				"After verifying the operation did not complete, reply with `/resolve-unmerged` to explicitly authorize recovery of the pending operation."
+		}
 	}
-	return "After checking the result, reply with `/resume` to continue the paused " + reconcileStageLabel(task) + " stage."
+	return "After checking the result, reply with `/resume` to continue the paused " + stage + " stage."
 }
 
 // reconcileStageLabel names the stage a `/resume` will replay, so the

@@ -198,16 +198,25 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
-		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
-		} else {
-			body += "\n管理员可回复 /resume 或 /cancel。"
+		body = "⚠️ 任务执行异常，需要人工核对\n" + reconcileReplyInstructions(detail.PendingEffect)
+		if reason := strings.TrimSpace(detail.ReconcileReason); reason != "" {
+			body += "\n原因：" + reason
 		}
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+func reconcileReplyInstructions(pendingEffect string) string {
+	kind, identity, _ := strings.Cut(pendingEffect, ":")
+	if strings.TrimSpace(identity) != "" {
+		switch kind {
+		case "push", "create_pr", "update_pr_body", "merge":
+			return "管理员可回复 /resume 回查已记录操作的结果。核实操作未完成后，可回复 /resolve-unmerged 明确授权恢复该操作。也可回复 /cancel 取消任务。"
+		}
+	}
+	return "管理员核对后可回复 /resume 继续暂停的阶段，或回复 /cancel 取消任务。"
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

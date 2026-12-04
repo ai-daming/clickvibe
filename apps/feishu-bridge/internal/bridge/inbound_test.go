@@ -328,6 +328,44 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	}
 }
 
+func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
+	for _, tc := range []struct {
+		name, pendingEffect string
+		wantUnmerged        bool
+	}{
+		{"no pending effect", "", false},
+		{"unknown effect", "future:abc123", false},
+		{"missing identity", "create_pr:", false},
+		{"push", "push:abc123", true},
+		{"create PR", "create_pr:abc123", true},
+		{"update PR body", "update_pr_body:abc123", true},
+		{"merge", "merge:abc123", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testRoute("compact")
+			svc, st := newTestService(t, route)
+			binding := seedBinding(t, st, testIssue, testRequester, stateReconcile)
+			task := testTask(stateReconcile)
+			task.PendingEffect = tc.pendingEffect
+			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 8)}
+			for _, reply := range []struct{ tag, sender, text string }{
+				{"reconcile-hint", testApprover, "现在怎么样了"},
+				{"not-approver", testOther, "/resume"},
+			} {
+				msg := Message{MessageID: reply.tag, SenderOpenID: reply.sender, Text: reply.text}
+				if err := svc.handleReconcileReply(t.Context(), binding, route, msg, nil, detail); err != nil {
+					t.Fatal(err)
+				}
+				item, ok := notificationItem(t, st, "hint:"+testIssue+":"+reply.tag+":")
+				if !ok {
+					t.Fatalf("missing %s hint: %v", reply.tag, pendingKeys(t, st))
+				}
+				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantUnmerged)
+			}
+		})
+	}
+}
+
 // TestHandleMessageMissingTaskConsumedWithHint: a permanently missing task
 // (404 on the detail read) is consumed with a clear hint, never retried.
 func TestHandleMessageMissingTaskConsumedWithHint(t *testing.T) {

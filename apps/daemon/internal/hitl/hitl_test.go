@@ -79,52 +79,69 @@ func repoResolver(commentFeedback bool) func(context.Context, string) (config.Re
 	}
 }
 
-// TestReconcileNotificationMatchesPendingEffect keeps the GitHub reconcile
-// notification honest about the current state: /resolve-unmerged is only
-// advertised while a merge effect is pending; every other pending effect
-// offers /resume with a phase-appropriate hint and never the merge-only
-// command.
 func TestReconcileNotificationMatchesPendingEffect(t *testing.T) {
-	seed := func(t *testing.T, effect string) (context.Context, *store.Store, *fakeGitHub) {
-		t.Helper()
-		ctx, db, task := fixture(t, store.Reconcile)
-		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
-			task.PendingEffect = effect
-			return nil
+	const explicitCommand = "/resolve-unmerged"
+	for _, tc := range []struct {
+		name, effect, stage string
+		explicitRecovery    bool
+	}{
+		{"no pending effect", "", "development", false},
+		{"unknown effect", "future:abc123", "development", false},
+		{"missing identity", "push:", "development", false},
+		{"blank identity", "merge: ", "merge", false},
+		{"push", "push:abc123", "development", true},
+		{"create PR", "create_pr:abc123", "development", true},
+		{"update PR body", "update_pr_body:abc123", "development", true},
+		{"merge", "merge:abc123", "merge", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			phase := store.Running
+			if tc.stage == "merge" {
+				phase = store.Merging
+			}
+			ctx, db, task := fixture(t, phase)
+			task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+				task.PendingEffect = tc.effect
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "执行阶段暂停，需要核对：interrupted"}, task); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeGitHub{}
+			poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+			if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+				t.Fatalf("reconcile notify: %v posts=%d", err, fake.posts)
+			}
+			body := fake.comments[0].Body
+			if !strings.Contains(body, "/resume") || !strings.Contains(body, tc.stage) {
+				t.Fatalf("notification lost resume or stage: %q", body)
+			}
+			if got := strings.Contains(body, explicitCommand); got != tc.explicitRecovery {
+				t.Fatalf("%s present = %t, want %t: %q", explicitCommand, got, tc.explicitRecovery, body)
+			}
+			if !tc.explicitRecovery {
+				return
+			}
+			for _, text := range []string{"read back the recorded result", "After verifying the operation did not complete", "explicitly authorize recovery"} {
+				if !strings.Contains(body, text) {
+					t.Fatalf("notification missing %q: %q", text, body)
+				}
+			}
+			fake.comments = append(fake.comments, github.Comment{
+				ID: 11, Author: "maintainer", Body: explicitCommand, CreatedAt: time.Unix(2, 0).UTC(),
+			})
+			if err := poller.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Queued || got.ResumeState != phase ||
+				got.PendingEffect != tc.effect || got.ReconcileAction != "resolve_unmerged" {
+				t.Fatalf("advertised command did not persist recovery authorization: %+v err=%v", got, err)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "执行阶段暂停，需要核对：interrupted"}, task); err != nil {
-			t.Fatal(err)
-		}
-		return ctx, db, &fakeGitHub{}
-	}
-
-	// A pending merge keeps both recovery actions.
-	ctx, db, fake := seed(t, "merge:expected-head")
-	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
-	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
-		t.Fatalf("merge-effect notify: %v posts=%d", err, fake.posts)
-	}
-	body := fake.comments[0].Body
-	if !strings.Contains(body, "/resume") || !strings.Contains(body, "/resolve-unmerged") {
-		t.Fatalf("merge-effect notification %q misses a valid command", body)
-	}
-
-	// A pending push effect resumes only: /resolve-unmerged must stay absent,
-	// and the hint names the development stage the resume replays.
-	ctx, db, fake = seed(t, "push:deadbeefcafe")
-	poller = &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
-	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
-		t.Fatalf("push-effect notify: %v posts=%d", err, fake.posts)
-	}
-	body = fake.comments[0].Body
-	if !strings.Contains(body, "/resume") || strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resolve_unmerged") {
-		t.Fatalf("push-effect notification must offer /resume only: %s", body)
-	}
-	if !strings.Contains(body, "development") {
-		t.Fatalf("push-effect notification lost the phase-appropriate hint: %s", body)
 	}
 }
 
@@ -144,6 +161,12 @@ func TestGitHubFeedbackRecoversUnknownCommentAndConsumesWhitelistedReply(t *test
 	attention, err := db.OpenAttention(ctx, task.ID)
 	if err != nil || attention.ExternalRefs[commentRef] != "attempted" {
 		t.Fatalf("pending comment not recorded: %+v, err = %v", attention, err)
+	}
+
+	for _, command := range []string{"/resume", "/resolve-unmerged"} {
+		if strings.Contains(fake.comments[0].Body, command) {
+			t.Fatalf("needs_input advertised %s: %q", command, fake.comments[0].Body)
+		}
 	}
 
 	sameSecond := fake.comments[0].CreatedAt
