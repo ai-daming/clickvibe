@@ -49,6 +49,7 @@ var staleMsgAt = time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
 type inboundCase struct {
 	name           string
 	taskState      string
+	pendingEffect  string
 	attention      *daemonclient.Attention
 	sender         string
 	text           string
@@ -64,6 +65,7 @@ type inboundCase struct {
 	wantPath      string   // mutation path substring
 	wantBodySub   []string // substrings expected in the JSON body
 	wantHintKey   string   // outbox hint/react/notify key prefix
+	wantHintText  string   // rendered hint text, if asserted
 	wantErr       bool     // transient error must propagate
 }
 
@@ -81,7 +83,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			t.Fatalf("link task: %v", err)
 		}
 	}
-	daemon.setTask(testTask(tc.taskState), tc.attention)
+	task := testTask(tc.taskState)
+	task.PendingEffect = tc.pendingEffect
+	daemon.setTask(task, tc.attention)
 	if tc.failStatus != 0 {
 		daemon.setFailure("/t1/", tc.failStatus)
 	}
@@ -114,7 +118,7 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 	if !handled {
 		t.Fatalf("bound message reported unhandled")
 	}
-	if got := daemon.countMutations("/t1/"); got != tc.wantMutations {
+	if got := len(daemon.recorded()); got != tc.wantMutations {
 		t.Fatalf("mutations = %d, want %d (recorded: %+v)", got, tc.wantMutations, daemon.recorded())
 	}
 	if tc.wantPath != "" {
@@ -132,8 +136,14 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 		}
 	}
 	if tc.wantHintKey != "" {
-		if countKeys(t, st, tc.wantHintKey) == 0 {
+		item, ok := notificationItem(t, st, tc.wantHintKey)
+		if !ok {
 			t.Fatalf("expected outbox key prefix %q, got %v", tc.wantHintKey, pendingKeys(t, st))
+		}
+		if tc.wantHintText != "" {
+			if got := decodePayload(t, item).Text; got != tc.wantHintText {
+				t.Fatalf("hint text = %q, want %q", got, tc.wantHintText)
+			}
 		}
 	}
 }
@@ -272,16 +282,6 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "reconcile commands denied for non-approver", taskState: "reconcile",
-			attention: testAttention("reconcile_required", 11, 8), sender: testOther,
-			text: "/resume", wantMutations: 0, wantHintKey: "hint:",
-		},
-		{
-			name: "reconcile free text gets guidance", taskState: "reconcile",
-			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
-			text: "现在怎么样了", wantMutations: 0, wantHintKey: "hint:",
-		},
-		{
 			name: "queued cancel by requester sends bare command", taskState: "queued",
 			sender: testRequester, text: "/cancel",
 			wantMutations: 1, wantPath: "/actions/cancel",
@@ -325,6 +325,29 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runInboundCase(t, tc) })
+	}
+}
+
+func TestHandleMessageReconcileHintsUsePendingEffect(t *testing.T) {
+	for _, tc := range reconcilePromptCases {
+		t.Run(tc.name+"/plain_text", func(t *testing.T) {
+			runInboundCase(t, inboundCase{
+				taskState: stateReconcile, pendingEffect: tc.pendingEffect,
+				attention: testAttention(kindReconcile, 11, 8), sender: testApprover,
+				text: "现在怎么样了", wantMutations: 0,
+				wantHintKey:  "hint:" + testIssue + ":reconcile-hint:",
+				wantHintText: "任务正在人工核对中，管理员可回复 " + tc.wantCommands,
+			})
+		})
+		t.Run(tc.name+"/non_approver_command", func(t *testing.T) {
+			runInboundCase(t, inboundCase{
+				taskState: stateReconcile, pendingEffect: tc.pendingEffect,
+				attention: testAttention(kindReconcile, 11, 8), sender: testOther,
+				text: "/resume", wantMutations: 0,
+				wantHintKey:  "hint:" + testIssue + ":not-approver:",
+				wantHintText: "对账操作仅限项目管理员：请由管理员回复 " + tc.wantCommands,
+			})
+		})
 	}
 }
 

@@ -30,16 +30,26 @@ func TestReconcileAlertMentionsOnlyTheRequester(t *testing.T) {
 	}
 }
 
+const (
+	wantReconcileBasicCommands    = "/resume 或 /cancel。"
+	wantReconcileUnmergedCommands = "/resume、/resolve-unmerged 或 /cancel。"
+)
+
+var reconcilePromptCases = []struct {
+	name          string
+	pendingEffect string
+	wantCommands  string
+}{
+	{"empty", "", wantReconcileBasicCommands},
+	{"merge", "merge:abc123", wantReconcileUnmergedCommands},
+	{"create_pr", "create_pr:abc123", wantReconcileUnmergedCommands},
+	{"update_pr_body", "update_pr_body:abc123", wantReconcileUnmergedCommands},
+	{"push", "push:def456", wantReconcileBasicCommands},
+	{"unknown", "other:def456", wantReconcileBasicCommands},
+}
+
 func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		pendingEffect string
-		wantUnmerged  bool
-	}{
-		{"no pending effect", "", false},
-		{"merge pending effect", "merge:abc123", true},
-		{"non-merge pending effect", "push:def456", false},
-	} {
+	for _, tc := range reconcilePromptCases {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
 			daemon := newMockDaemon()
@@ -48,6 +58,7 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			eventTask := testTask(stateReconcile)
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
+			liveTask.ReconcileReason = "外部操作结果待核对"
 			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
 			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
 			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, daemon.client()); err != nil {
@@ -58,11 +69,9 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			if !strings.Contains(payload.Text, "/resume") || !strings.Contains(payload.Text, "/cancel") {
-				t.Fatalf("reconcile prompt lost /resume or /cancel: %q", payload.Text)
-			}
-			if got := strings.Contains(payload.Text, "/resolve-unmerged"); got != tc.wantUnmerged {
-				t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, tc.wantUnmerged, payload.Text)
+			want := "⚠️ 任务执行异常，需要人工核对：外部操作结果待核对\n管理员可回复 " + tc.wantCommands + "\n" + issueURL(liveTask)
+			if payload.Text != want {
+				t.Fatalf("reconcile alert = %q, want %q", payload.Text, want)
 			}
 		})
 	}
