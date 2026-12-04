@@ -441,13 +441,13 @@ func TestVerifyPreflightEvidenceScoped(t *testing.T) {
 // consisting of a plain go-ahead formula is refused; a genuine excerpt that
 // merely contains such words is business content and passes.
 func TestGenericAuthorizationExcerptBoundaries(t *testing.T) {
-	for _, generic := range []string{"开始吧", "好的", "OK", "  开始吧  "} {
+	for _, generic := range []string{"开始吧", "好的", "OK", "  开始吧  ", "开始吧！", "「可以了」", "！"} {
 		if !isGenericAuthorizationExcerpt(generic) {
 			t.Errorf("generic authorization %q not detected", generic)
 		}
 	}
-	// Matching is narrow: only whole go-ahead formulas (whitespace runs
-	// collapsed) are refused; anything with extra tokens or content passes.
+	// Surrounding punctuation does not turn a go-ahead formula into a
+	// business difference. Business content in the same excerpt still passes.
 	for _, business := range []string{"要支持 GBK 编码", "开始吧，但要 GBK 编码", "同意，但仅限导出场景", "开始 吧"} {
 		if isGenericAuthorizationExcerpt(business) {
 			t.Errorf("business difference %q wrongly flagged as generic authorization", business)

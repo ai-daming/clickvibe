@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Intent values produced by the agent's structured result. IntentAlreadySatisfied
@@ -340,25 +341,18 @@ func locatePreflightCitation(res Result, req Request) (Turn, error) {
 	return req.Turns[cited], nil
 }
 
-// genericAuthorizationExcerpts are plain go-ahead formulas that carry no
-// business difference. Matching is deliberately narrow — exact equality
-// after collapsing whitespace and ASCII case-folding, no broad NLP — so a
-// genuine excerpt is never refused for merely containing one of them.
-var genericAuthorizationExcerpts = []string{
-	"开始", "开始吧", "好的", "可以", "同意", "继续", "继续吧",
-	"新建吧", "按差异新建", "开始吧，按差异新建", "同意新建", "开工", "ok", "go",
-}
-
 // isGenericAuthorizationExcerpt reports whether the trimmed difference is
 // exactly a plain authorization formula without any business content.
 func isGenericAuthorizationExcerpt(diff string) bool {
-	norm := strings.Join(strings.Fields(diff), " ")
-	for _, p := range genericAuthorizationExcerpts {
-		if strings.EqualFold(norm, p) {
-			return true
-		}
+	phrase := strings.TrimFunc(diff, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	})
+	switch strings.ToLower(phrase) {
+	case "开始", "开始吧", "好的", "好", "可以", "可以了", "说完了", "同意", "继续", "继续吧",
+		"新建", "新建吧", "按差异新建", "开始吧，按差异新建", "同意新建", "开工", "ok", "go":
+		return true
 	}
-	return false
+	return phrase == ""
 }
 
 // preflightAfterTurn reports whether a turn with the given id and sender

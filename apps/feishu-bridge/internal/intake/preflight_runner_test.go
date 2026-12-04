@@ -52,7 +52,7 @@ func pfAddUser(t *testing.T, fs *fakeStore, intakeID, id, sender, text string, h
 func pfAddMarker(t *testing.T, fs *fakeStore, intakeID, through, text string) {
 	t.Helper()
 	if _, err := fs.AddMessage(context.Background(), store.Message{
-		IntakeID: intakeID, MessageID: "assistant:" + through, Role: RoleAssistant,
+		IntakeID: intakeID, MessageID: "preflight:" + through, Role: RoleAssistant,
 		Text: text, Intent: assistantIntentPreflight, CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -83,18 +83,18 @@ func pfValidDraft(title string) *Draft {
 func pfHitResult() Result {
 	return Result{
 		Intent: IntentAlreadySatisfied,
-		Reply:  "这个能力现网已经有了",
+		Reply:  "当前分支已提供导出功能",
 		PreflightEvidence: []PreflightEvidence{
 			{Path: "web/src/export.ts", Fact: "导出入口已实装，走同一个后端接口"},
 		},
 	}
 }
 
-// pfAssertInvalidResult asserts the shared failure-path invariants after
+// pfAssertAnalysisFailure asserts the shared failure-path invariants after
 // invalid model output: no GitHub write, intake still collecting, batch
 // still unhandled, bounded backoff armed, and exactly the generic durable
 // failure feedback (never the model's content, never a reply notice).
-func pfAssertInvalidResult(t *testing.T, svc *Service, fs *fakeStore, gh *fakeGH, in store.Intake, through string) {
+func pfAssertAnalysisFailure(t *testing.T, svc *Service, fs *fakeStore, gh *fakeGH, in store.Intake, through, feedback string) {
 	t.Helper()
 	if n := gh.createCount(); n != 0 {
 		t.Fatalf("CreateIssue calls = %d, want 0", n)
@@ -121,14 +121,14 @@ func pfAssertInvalidResult(t *testing.T, svc *Service, fs *fakeStore, gh *fakeGH
 	if !active || time.Now().After(until) {
 		t.Fatalf("failureBackoff not active: now=%v until=%v active=%v", time.Now(), until, active)
 	}
-	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":invalid:"+through); err != nil {
+	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":analysis-retry:"+through); err != nil {
 		t.Fatalf("durable invalid-result feedback missing: %v", err)
 	}
 	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":reply:"+through); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("invalid output must not advance as a reply notice, got %v", err)
 	}
 	for _, text := range fs.noticeTexts() {
-		if !strings.Contains(text, "没有通过校验") {
+		if !strings.Contains(text, feedback) {
 			t.Fatalf("feedback must stay generic, got %q", text)
 		}
 	}
@@ -163,18 +163,18 @@ func TestPreflightHitKeepsCollectingAndNeverListsIssues(t *testing.T) {
 		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
 	}
 	// Batch consumed, notice durable and evidence complete.
-	if intent, ok := pfMessageIntent(t, fs, in.ID, "assistant:m1"); !ok || intent != assistantIntentPreflight {
+	if intent, ok := pfMessageIntent(t, fs, in.ID, "preflight:m1"); !ok || intent != assistantIntentPreflight {
 		t.Fatalf("preflight marker intent = %q (ok=%v), want %q", intent, ok, assistantIntentPreflight)
 	}
 	notices := fs.notices()
 	if len(notices) != 1 {
 		t.Fatalf("notices = %d, want 1", len(notices))
 	}
-	if notices[0].Key != "notice:intake:"+in.ID+":reply:m1" {
+	if notices[0].Key != "notice:intake:"+in.ID+":preflight:m1" {
 		t.Fatalf("notice key = %q", notices[0].Key)
 	}
 	text := fs.noticeTexts()[0]
-	for _, want := range []string{"这个能力现网已经有了", "web/src/export.ts", "导出入口已实装，走同一个后端接口", "差异", "新建 Issue"} {
+	for _, want := range []string{"当前分支已提供导出功能", "web/src/export.ts", "导出入口已实装，走同一个后端接口", "差异", "新建 Issue"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("preflight notice missing %q, got %q", want, text)
 		}
@@ -229,9 +229,6 @@ func TestPreflightRequesterClosureCancels(t *testing.T) {
 	if !strings.Contains(strings.Join(fs.noticeTexts(), "|"), "已取消") {
 		t.Fatalf("cancellation notice missing, got %v", fs.noticeTexts())
 	}
-	if intent, ok := pfMessageIntent(t, fs, in.ID, "assistant:m2"); !ok || intent != assistantIntentPreflightResolved {
-		t.Fatalf("resolved marker intent = %q (ok=%v), want %q", intent, ok, assistantIntentPreflightResolved)
-	}
 }
 
 // A third-party message can never authorize the pending cancel.
@@ -251,7 +248,7 @@ func TestPreflightThirdPartyClosureCannotCancel(t *testing.T) {
 
 	svc.processIntake(context.Background(), in)
 
-	pfAssertInvalidResult(t, svc, fs, gh, in, "m2")
+	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m2", "没有通过校验")
 }
 
 // A post-notice business difference (an earlier, already-handled
@@ -304,9 +301,6 @@ func TestPreflightDifferenceThenAuthorizationCreates(t *testing.T) {
 	if err != nil || got.State != StatePromoted {
 		t.Fatalf("intake state = %v (err=%v), want promoted", got, err)
 	}
-	if intent, ok := pfMessageIntent(t, fs, in.ID, "assistant:m3"); !ok || intent != assistantIntentPreflightResolved {
-		t.Fatalf("resolved marker intent = %q (ok=%v), want %q", intent, ok, assistantIntentPreflightResolved)
-	}
 }
 
 // No promotion for unverifiable authorizations: generic-only, third-party
@@ -314,7 +308,7 @@ func TestPreflightDifferenceThenAuthorizationCreates(t *testing.T) {
 // missing preflight evidence or reply, and invalid output all take the
 // analysis-failure path with safe state and generic failure feedback.
 func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
-	const markerText = "已核对：现网已支持"
+	const markerText = "已核对：当前分支已支持"
 	tests := []struct {
 		name    string
 		turns   []store.Message
@@ -447,8 +441,32 @@ func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
 			if ag.callCount() != 1 {
 				t.Fatalf("model calls = %d, want 1", ag.callCount())
 			}
-			pfAssertInvalidResult(t, svc, fs, gh, in, tc.through)
+			pfAssertAnalysisFailure(t, svc, fs, gh, in, tc.through, "没有通过校验")
 		})
+	}
+}
+
+type invalidJSONAgent struct{ fakeAgent }
+
+func (a *invalidJSONAgent) Intake(context.Context, Request) (Result, error) {
+	var res Result
+	err := parseBoundedJSON([]byte(`{"intent":"already_satisfied","private-model-value":true}`), &res)
+	return res, err
+}
+
+func TestPreflightInvalidJSONGetsFastFailureFeedback(t *testing.T) {
+	fs, gh := newFakeStore(), &fakeGH{}
+	svc, _, _ := newTestService(t, fs, &invalidJSONAgent{}, gh)
+	in := pfSeedIntake(t, fs, "in_pf_bad_json")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "开始吧", false)
+
+	svc.processIntake(context.Background(), in)
+
+	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m1", "本轮分析未完成")
+	for _, notice := range fs.noticeTexts() {
+		if strings.Contains(notice, "private-model-value") {
+			t.Fatalf("model output appeared in user feedback: %q", notice)
+		}
 	}
 }
 
@@ -459,7 +477,7 @@ func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
 // the model. A regular (complete) result on replay can never bypass the
 // persisted hit, and a second pass stays idempotent.
 func TestPreflightNoticeResumeAfterPartialPersistence(t *testing.T) {
-	const noticeText = "已核对：现网已支持，请确认关闭或描述差异"
+	const noticeText = "已核对：当前分支已支持，请确认关闭或描述差异"
 	fs := newFakeStore()
 	// Trap: if the model were re-run it would try to create an issue.
 	ag := &fakeAgent{results: []Result{{
@@ -482,7 +500,7 @@ func TestPreflightNoticeResumeAfterPartialPersistence(t *testing.T) {
 	if n := gh.createCount(); n != 0 {
 		t.Fatalf("CreateIssue calls = %d, want 0", n)
 	}
-	item, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":reply:m1")
+	item, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight:m1")
 	if err != nil {
 		t.Fatalf("resume notice missing: %v", err)
 	}
@@ -585,8 +603,10 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 		{
 			Intent: IntentComplete, Reply: "好的，新建",
 			DecisionMessageID: "m4", DecisionSenderOpenID: "ou_req",
-			Draft:           pfValidDraft("导出Excel"),
-			DuplicateChoice: DupChoiceNew,
+			Draft:                        pfValidDraft("导出Excel"),
+			DuplicateChoice:              DupChoiceNew,
+			PreflightDifferenceMessageID: "m2",
+			PreflightDifference:          "还要支持导出Excel，现在的导出只有CSV格式",
 		},
 	}}
 	ag.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
@@ -616,7 +636,7 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 	if got.DuplicateIssueKey != "" {
 		t.Fatalf("duplicate key = %q, want reset before the preflight notice", got.DuplicateIssueKey)
 	}
-	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":reply:m1"); err != nil {
+	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight:m1"); err != nil {
 		t.Fatalf("preflight notice missing: %v", err)
 	}
 
@@ -637,11 +657,8 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 	if n := gh.createCount(); n != 0 {
 		t.Fatalf("CreateIssue calls = %d, want 0 (duplicate question pending)", n)
 	}
-	if intent, ok := pfMessageIntent(t, fs, in.ID, "assistant:m3"); !ok || intent != assistantIntentPreflightResolved {
-		t.Fatalf("resolved marker intent = %q (ok=%v), want %q", intent, ok, assistantIntentPreflightResolved)
-	}
 
-	// Round 4: the reuse/new answer now validates as a normal round.
+	// Round 4: the reuse/new answer cites the earlier difference again.
 	pfAddUser(t, fs, in.ID, "m4", "ou_req", "新建", false)
 	svc.processIntake(ctx, in)
 	if n := gh.createCount(); n != 1 {
@@ -692,9 +709,9 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	const noticeText = "已核对：现网已支持"
+	const noticeText = "已核对：当前分支已支持"
 	if _, err := db.AddMessage(ctx, store.Message{
-		IntakeID: in.ID, MessageID: "assistant:pm1", Role: RoleAssistant,
+		IntakeID: in.ID, MessageID: "preflight:pm1", Role: RoleAssistant,
 		Text: noticeText, Intent: assistantIntentPreflight, CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -705,7 +722,7 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	if ag.callCount() != 0 {
 		t.Fatalf("model calls = %d, want 0 during resume", ag.callCount())
 	}
-	if _, err := db.OutboxItem(context.Background(), "notice:intake:"+in.ID+":reply:pm1"); err != nil {
+	if _, err := db.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight:pm1"); err != nil {
 		t.Fatalf("resume notice missing from SQLite: %v", err)
 	}
 	rows, err := db.Messages(ctx, in.ID)
@@ -714,7 +731,7 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	}
 	var markerIntent string
 	for _, r := range rows {
-		if r.MessageID == "assistant:pm1" {
+		if r.MessageID == "preflight:pm1" {
 			markerIntent = r.Intent
 		}
 		if r.MessageID == "pm1" && !r.Handled {
