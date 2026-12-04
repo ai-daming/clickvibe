@@ -573,14 +573,63 @@ func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review
 }
 
 func (r *detachedCIRoute) applied(task *store.Task) bool {
-	if r == nil || r.Summary == "" || task.ReviewedSHA != "" ||
-		task.ApprovedSHA != "" || task.ReviewedBaseSHA != "" ||
-		task.ReviewRounds != r.ReviewRounds || task.CIRepairRounds != r.CIRepairRounds ||
-		task.BaseDriftRounds != r.BaseDriftRounds || task.State != r.State {
+	if !r.matches(task) || task.BaseDriftRounds != r.BaseDriftRounds || task.State != r.State {
 		return false
 	}
 	return task.State == store.Running && task.ResumeState == "" ||
 		task.State == store.NeedsInput && task.ResumeState == store.Running
+}
+
+func (r *detachedCIRoute) matches(task *store.Task) bool {
+	return r != nil && r.Summary != "" && task.ReviewedSHA == "" &&
+		task.ApprovedSHA == "" && task.ReviewedBaseSHA == "" &&
+		task.ReviewRounds == r.ReviewRounds && task.CIRepairRounds == r.CIRepairRounds
+}
+
+func (r *detachedCIRoute) replyCandidate(task *store.Task, run store.Run) bool {
+	return r.matches(task) && r.State == store.NeedsInput &&
+		task.ReviewRounds == run.Attempt-1 && task.PendingEffect == "" && task.ReplyText != "" &&
+		task.BaseDriftRounds == 0 && task.ConsecutiveDesignTrips == 0 &&
+		(task.State == store.Queued && task.ResumeState == store.Running ||
+			task.State == store.Running && task.ResumeState == "")
+}
+
+// repliedToCIRoute proves the HITL transition using the attention created by
+// the CI route. The reply resolves that attention and saves its immediate
+// successor revision in the same transaction. The stored route summary
+// supplies the PR, HEAD and failure text even for existing continuations.
+func (e *Engine) repliedToCIRoute(ctx context.Context, task store.Task, run store.Run, b reviewContinuation) (bool, error) {
+	route := b.CIRoute
+	if !route.replyCandidate(&task, run) {
+		return false, nil
+	}
+	failure := ciFailure{prNumber: b.PRNumber, head: b.CandidateHEAD}
+	summary, ok := strings.CutPrefix(route.Summary, failure.Error())
+	if !ok || summary == "" {
+		return false, nil
+	}
+	promptPrefix := fmt.Sprintf("代码审查阶段的 GitHub CI 未通过。PR #%d，HEAD %s。%s。", b.PRNumber, b.CandidateHEAD, summary)
+	var replied bool
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.Revision != task.Revision || !route.replyCandidate(&current, run) {
+			return nil
+		}
+		return tx.QueryRow(`SELECT EXISTS (
+			SELECT 1 FROM attentions
+			WHERE task_id=? AND revision=? AND kind=? AND status='resolved'
+				AND resolved_by_channel<>'' AND response_text=? AND instr(prompt_text, ?)=1
+				AND created_at>=? AND resolved_at>=created_at AND resolved_at<=?
+		)`, current.ID, current.Revision-1, store.NeedsInput, current.ReplyText, promptPrefix,
+			run.StartedAt.UnixNano(), current.UpdatedAt.UnixNano()).Scan(&replied)
+	})
+	if err != nil {
+		return false, fmt.Errorf("verify reply to detached Reviewer CI attention: %w", err)
+	}
+	return replied, nil
 }
 
 // resumeReviewerRole keeps the full reviewer role (including Sandbox) for a
@@ -673,6 +722,12 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	// CI routing clears the candidate freeze and approval. A matching
 	// historical report can remain, even when this turn never applied.
 	ciRouted := perr == nil && parsed.Decision == review.Approve && binding.CIRoute.applied(&task)
+	if !ciRouted && perr == nil && parsed.Decision == review.Approve {
+		ciRouted, err = e.repliedToCIRoute(ctx, task, run, binding)
+		if err != nil {
+			return err
+		}
+	}
 	if !applied && !ciRouted && task.State != store.Reviewing {
 		return fmt.Errorf("runner: shim %s does not belong to the reviewing task %s", meta.ShimID, task.ID)
 	}
@@ -939,6 +994,25 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 	}
 	if err := os.Remove(continuationPath(run)); err != nil && !os.IsNotExist(err) {
 		slog.Warn("runner: reviewer continuation removal failed", "error", safeAttentionReport(err.Error()))
+	}
+	if cause != nil && binding.CIRoute.State == store.NeedsInput && task.State != store.Queued {
+		// The reply can arrive after startup read NeedsInput. If running
+		// workers kept the slot, the adopted execution must continue at Lead
+		// after Reviewer cleanup. A queued task goes back to the scheduler.
+		current, err := e.Store.Task(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != store.Running {
+			return nil
+		}
+		if task.State == store.NeedsInput {
+			replied, err := e.repliedToCIRoute(ctx, current, run, binding)
+			if err != nil || !replied {
+				return err
+			}
+		}
+		task = current
 	}
 	if store.IsActive(task.State) {
 		return e.Run(ctx, task)

@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -445,20 +447,54 @@ func TestResumeReviewerReusesAppliedOutcome(t *testing.T) {
 }
 
 func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
-	for _, limit := range []int{0, 2} {
-		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		limit        int
+		worker       bool
+		stalePlan    bool
+		wrongPrompt  bool
+	}{
+		{name: "attention"},
+		{name: "automatic", limit: 2},
+		{name: "queued_reply", action: "reply", limit: 2},
+		{name: "running_reply", action: "reply", limit: 2, worker: true},
+		{name: "running_reply_after_plan", action: "reply", limit: 2, worker: true, stalePlan: true},
+		{name: "reply_to_mismatched_attention", action: "reply", limit: 2, wrongPrompt: true},
+		{name: "cancel", action: "cancel", limit: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 			ctx := t.Context()
-			repo.MaxCIRepairRounds = limit
+			repo.MaxCIRepairRounds = tc.limit
 			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
 			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
 				// The new turn can produce byte-identical output at the same HEAD.
 				current.ReviewReport, current.ReviewRounds = approveVerdictText(), 1
 				current.ReviewedBaseSHA = reviewFrozenBase
+				if tc.action != "" {
+					current.CIRepairRounds = tc.limit
+					current.BaseDriftRounds = 2
+					current.ConsecutiveDesignTrips = 3
+				}
 				return nil
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.action != "" {
+				if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+					lead := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead"}
+					if err := tx.CreateActor(&lead); err != nil || !tc.worker {
+						return err
+					}
+					worker := store.Actor{ID: task.ID + ":worker", TaskID: task.ID, Role: "worker"}
+					if err := tx.CreateActor(&worker); err != nil {
+						return err
+					}
+					return tx.StartActorTurn(&store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "test"}, nil)
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			initial := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
 			run := seedHotDetachedReview(t, engine, &task, repo, wsDir, initial)
@@ -490,7 +526,9 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			}
 			routed, err := engine.Store.Task(ctx, task.ID)
 			wantState, wantRounds := store.NeedsInput, 0
-			if limit > 0 {
+			if tc.action != "" {
+				wantRounds = tc.limit
+			} else if tc.limit > 0 {
 				wantState, wantRounds = store.Running, 1
 			}
 			if err != nil || routed.State != wantState || routed.CIRepairRounds != wantRounds ||
@@ -501,28 +539,112 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			if active, err := engine.Store.Run(ctx, task.ID, run.ID); err != nil || active.Status != "running" {
 				t.Fatalf("reviewer run should still be active: %+v (%v)", active, err)
 			}
+			planned := routed
+			if tc.action != "" {
+				routed = applyReviewerCIHumanAction(t, engine.Store, routed, tc.action, tc.wrongPrompt)
+				wantState = store.Queued
+				wantResume, wantReply := store.Running, "retry after billing was restored"
+				wantDrift, wantTrips := 0, 0
+				if tc.worker {
+					wantState, wantResume = store.Running, ""
+				}
+				if tc.action == "cancel" {
+					wantState, wantReply, wantRounds = store.Cancelled, "", 0
+					wantDrift, wantTrips = 2, 3
+				}
+				if routed.State != wantState || routed.ResumeState != wantResume || routed.ReplyText != wantReply ||
+					routed.BaseDriftRounds != wantDrift || routed.ConsecutiveDesignTrips != wantTrips ||
+					routed.CIRepairRounds != wantRounds || routed.ReviewRounds != 1 {
+					t.Fatalf("unexpected HITL successor: %+v, reply=%q", routed, routed.ReplyText)
+				}
+			}
+			leadID := store.LeadActorID(task.ID)
+			beforeMailbox, err := engine.Store.PendingActorMessages(ctx, task.ID, leadID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			// The resumed reviewer must finalize the same failed run without
 			// re-reading CI, applying the verdict, or routing CI a second time.
-			engine.GitHub = &ciSequenceGitHub{GitHub: host}
-			engine.DrainMode = func(context.Context) (string, error) { return "stage", nil }
+			engine.GitHub = &noReviewerRecoveryPRRead{t: t}
+			leadBoundaries := 0
+			engine.DrainMode = func(context.Context) (string, error) {
+				if tc.worker {
+					leadBoundaries++
+					if worktrees.cleanups != 1 {
+						t.Fatal("Lead started before Reviewer cleanup")
+					}
+					// Stop before Lead consumes the durable reply. A Running
+					// successor still owns the slot in the startup scheduler.
+					return "", ErrHotDetach
+				}
+				if tc.action != "" {
+					t.Fatal("non-running HITL successor entered a new phase")
+				}
+				return "stage", nil
+			}
 			attached := &fakeDetachable{events: make(chan SessionEvent), sessionID: "sess-1"}
+			attaches := 0
 			engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+				attaches++
 				return attached, nil
 			}
 			meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
 				RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
 			probe := resumeProbe{}
-			if err := engine.ResumeReviewer(ctx, routed, meta, probe.ready); err != nil {
+			if !tc.stalePlan {
+				planned = routed
+			}
+			err = engine.ResumeReviewer(ctx, planned, meta, probe.ready)
+			if tc.wrongPrompt || tc.action == "cancel" {
+				active, runErr := engine.Store.Run(ctx, task.ID, run.ID)
+				if err == nil || !strings.Contains(err.Error(), "does not belong to the reviewing task") ||
+					probe.calls != 1 || probe.err != err || attaches != 0 || worktrees.cleanups != 0 ||
+					runErr != nil || active.Status != "running" || runHasTerminalResult(t, run.LogPath) {
+					t.Fatalf("unsafe successor was adopted: err=%v, ready=%+v, attaches=%d, cleanups=%d, run=%+v (%v)",
+						err, probe, attaches, worktrees.cleanups, active, runErr)
+				}
+			} else if tc.worker {
+				if !errors.Is(err, ErrHotDetach) || leadBoundaries != 1 {
+					t.Fatalf("retained slot did not reach Lead after cleanup: err=%v, phase boundaries=%d", err, leadBoundaries)
+				}
+			} else if err != nil {
 				t.Fatal(err)
+			}
+			if tc.action != "" {
+				final, err := engine.Store.Task(ctx, task.ID)
+				if err != nil || !reflect.DeepEqual(final, routed) {
+					t.Fatalf("reviewer changed the HITL successor: %+v (%v), reply=%q", final, err, final.ReplyText)
+				}
+				if _, err := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("reviewer should leave attention resolved: %v", err)
+				}
+				afterMailbox, err := engine.Store.PendingActorMessages(ctx, task.ID, leadID)
+				if err != nil || !reflect.DeepEqual(beforeMailbox, afterMailbox) ||
+					tc.action == "reply" && (len(afterMailbox) != 1 || afterMailbox[0].Kind != "human_reply") {
+					t.Fatalf("unexpected mailbox: before=%+v after=%+v (%v)", beforeMailbox, afterMailbox, err)
+				}
+				if tc.wrongPrompt || tc.action == "cancel" {
+					return
+				}
 			}
 			finished, err := engine.Store.Run(ctx, task.ID, run.ID)
 			if err != nil || finished.Status != "failed" || !strings.Contains(finished.Summary, "compile (FAILURE)") ||
-				probe.calls != 1 || probe.err != nil || attached.closes != 1 || worktrees.cleanups != 1 {
+				probe.calls != 1 || probe.err != nil || attaches != 1 || attached.closes != 1 || worktrees.cleanups != 1 {
 				t.Fatalf("interrupted reviewer did not finalize: %+v (%v), ready=%+v, closes=%d, cleanups=%d",
 					finished, err, probe, attached.closes, worktrees.cleanups)
 			}
+			if tc.action == "reply" {
+				again := resumeProbe{}
+				if err := engine.ResumeReviewer(ctx, routed, meta, again.ready); err == nil ||
+					again.calls != 1 || again.err != err || attaches != 1 ||
+					attached.closes != 1 || worktrees.cleanups != 1 || !runHasTerminalResult(t, run.LogPath) {
+					t.Fatalf("old reviewer was not finalized exactly once: err=%v, ready=%+v, attaches=%d, closes=%d, cleanups=%d",
+						err, again, attaches, attached.closes, worktrees.cleanups)
+				}
+				return
+			}
 			final, err := engine.Store.Task(ctx, task.ID)
-			if limit > 0 {
+			if tc.limit > 0 {
 				wantState = store.Queued
 			}
 			if err != nil || final.State != wantState || final.ResumeState != store.Running ||
@@ -536,6 +658,47 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+type noReviewerRecoveryPRRead struct {
+	GitHub
+	t *testing.T
+}
+
+func (h *noReviewerRecoveryPRRead) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	h.t.Fatal("resumed Reviewer queried GitHub CI")
+	return merge.PullRequest{}, nil
+}
+
+func applyReviewerCIHumanAction(t *testing.T, db *store.Store, task store.Task, action string, wrongPrompt bool) store.Task {
+	t.Helper()
+	ctx := t.Context()
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := ""
+	if action == "reply" {
+		reply = "retry after billing was restored"
+	}
+	payload := fmt.Appendf(nil, `{"text":%q,"attention_id":%d,"revision":%d}`, reply, attention.ID, attention.Revision)
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if wrongPrompt {
+			if _, err := tx.Exec("UPDATE attentions SET prompt_text=? WHERE id=?", "unrelated question", attention.ID); err != nil {
+				return err
+			}
+		}
+		_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, payload)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Compare persisted representations, including fields initialized by SQLite.
+	successor, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return successor
 }
 
 func TestCompleteReviewManualGateRejectsMovedBase(t *testing.T) {
