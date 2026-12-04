@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -46,7 +47,8 @@ func (a *App) pollRootReactions(ctx context.Context) {
 		}
 		if err != nil {
 			if ctx.Err() == nil {
-				a.logger().Warn("root reaction claim failed; pass ends, resumed on next tick")
+				a.logger().Warn("root reaction claim failed; pass ends, resumed on next tick",
+					"cause", reactionPersistCause(err))
 			}
 			return
 		}
@@ -132,8 +134,9 @@ func (a *App) parkRootReaction(item store.RootReaction, cause error, phase strin
 // fixed, bounded, single-line cause for the persist-failure logs. Typed
 // database/sql sentinels and the modernc driver's sqlite result codes map to
 // actionable categories (closed handle, lock contention, constraint
-// violation, cancellation/interruption, disk-level failures); the raw error
-// text is never echoed, because driver messages can embed SQL fragments,
+// violation, cancellation/interruption, disk-level failures); an unclassified
+// typed code keeps a concise numeric suffix for triage. The raw error text is
+// never echoed, because driver messages can embed SQL fragments,
 // table/column names and file paths — and the line must stay
 // secret-redacted by construction.
 func reactionPersistCause(err error) string {
@@ -157,7 +160,8 @@ func reactionPersistCause(err error) string {
 	if errors.As(err, &sqlErr) {
 		// Primary result code: extended codes carry their reason in the
 		// higher bits, so mask before matching.
-		switch sqlErr.Code() & 0xff {
+		code := sqlErr.Code() & 0xff
+		switch code {
 		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
 			return "database locked or busy"
 		case sqlite3.SQLITE_CONSTRAINT:
@@ -175,7 +179,7 @@ func reactionPersistCause(err error) string {
 		case sqlite3.SQLITE_CORRUPT:
 			return "database corruption detected"
 		}
-		return "sqlite failure"
+		return fmt.Sprintf("sqlite failure code=%d", code)
 	}
 	return "unknown persistence failure"
 }

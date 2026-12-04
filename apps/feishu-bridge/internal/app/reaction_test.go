@@ -662,7 +662,51 @@ func TestReactionPersistCauseClassification(t *testing.T) {
 		} else {
 			requireBoundedCause(t, got)
 		}
+
+		// A typed but unclassified driver code keeps a concise numeric
+		// suffix: SQLITE_ERROR(1) here, with the raw message ("SQL logic
+		// error: no such table: ...") still never echoed.
+		raw2, err := sql.Open("sqlite", "file:"+h.dbPath)
+		if err != nil {
+			t.Fatalf("reopen raw sqlite handle: %v", err)
+		}
+		defer raw2.Close()
+		if _, err := raw2.Exec("SELECT * FROM no_such_table"); err == nil {
+			t.Fatal("expected an unclassified sqlite failure")
+		} else if got := reactionPersistCause(err); got != "sqlite failure code=1" {
+			t.Fatalf("unclassified sqlite error classified as %q, want %q (raw: %v)", got, "sqlite failure code=1", err)
+		} else {
+			requireBoundedCause(t, got)
+		}
 	})
+}
+
+func TestRootReactionClaimFailureLogCarriesSQLiteCause(t *testing.T) {
+	h := newReactionHarness(t, nil, true)
+	ctx := context.Background()
+
+	// Take the store away before polling: the claim fails locally and the
+	// warning must carry the typed SQLite cause alongside the existing
+	// transient-pass wording — never the raw driver text.
+	if err := h.db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	h.app.pollRootReactions(ctx)
+
+	logs := h.logs.String()
+	for _, want := range []string{
+		"root reaction claim failed", "pass ends, resumed on next tick",
+		`cause="database handle closed"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("claim-failure log %q missing %q", logs, want)
+		}
+	}
+	for _, leak := range []string{"127.0.0.1", "http://", "test-token", "Bearer", "sql:"} {
+		if strings.Contains(logs, leak) {
+			t.Fatalf("claim-failure log leaks %q: %q", leak, logs)
+		}
+	}
 }
 
 func TestRootReactionMarkFailureLogKeepsRemoteCause(t *testing.T) {
