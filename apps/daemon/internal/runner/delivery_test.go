@@ -878,12 +878,13 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 		name, effect, target            string
 		wantCreate, wantEdit, wantReads int
 		wantCause                       string
+		rejournal                       bool
 	}{
-		{"create missing", "create_pr", "", 1, 0, 0, "no PR for the recorded branch"},
-		{"create already present with changed body", "create_pr", "open", 0, 0, 0, "did not confirm the delivered PR body"},
-		{"update open", "update_pr_body", "open", 0, 1, 2, "did not confirm the delivered PR body"},
-		{"update closed", "update_pr_body", "closed", 0, 0, 2, "Reopen the same PR"},
-		{"update moved", "update_pr_body", "moved", 0, 0, 2, "identity does not match"},
+		{"create missing", "create_pr", "", 1, 0, 0, "no PR for the recorded branch", false},
+		{"create already present with changed body", "create_pr", "open", 0, 1, 2, "did not confirm the delivered PR body", true},
+		{"update open", "update_pr_body", "open", 0, 1, 2, "did not confirm the delivered PR body", false},
+		{"update closed", "update_pr_body", "closed", 0, 0, 2, "Reopen the same PR", false},
+		{"update moved", "update_pr_body", "moved", 0, 0, 2, "identity does not match", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -912,7 +913,7 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 			if err := recovery.Startup(ctx, db); err != nil {
 				t.Fatal(err)
 			}
-			run := func(action string) store.Task {
+			claim := func(action string) store.Task {
 				t.Helper()
 				if err := db.Change(ctx, func(tx *store.Tx) error {
 					_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, nil)
@@ -924,6 +925,11 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 				if err != nil || !ok {
 					t.Fatalf("claim: ok=%t err=%v", ok, err)
 				}
+				return claimed
+			}
+			run := func(action string) store.Task {
+				t.Helper()
+				claimed := claim(action)
 				// Stop after this phase. Real review sessions are unrelated.
 				if err := engine.runPhase(ctx, &claimed, repo); err != nil {
 					if err := engine.fail(ctx, claimed, err); err != nil {
@@ -935,6 +941,30 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 					t.Fatal(err)
 				}
 				return got
+			}
+			if tc.rejournal {
+				// Exercise attention creation under explicit create authorization.
+				claimed := claim("resolve_unmerged")
+				if err := engine.Run(ctx, claimed); err != nil {
+					t.Fatalf("engine run: %v", err)
+				}
+				paused, err := db.Task(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				effect = "update_pr_body:" + head
+				if paused.State != store.Reconcile || paused.PendingEffect != effect ||
+					paused.PRNumber != host.pr.Number || paused.PRURL != host.pr.URL ||
+					paused.PRBody != "Intended body" || paused.ReconcileAction != "" ||
+					!strings.Contains(paused.ReconcileReason, "开发执行") || !strings.Contains(paused.ReconcileReason, tc.wantCause) ||
+					host.published != 0 || host.bodyEdits != 0 || host.lifecycleReads != 0 {
+					t.Fatalf("the explicit create request did not re-journal safely: %+v", paused)
+				}
+				attention, err := db.OpenAttention(ctx, task.ID)
+				if err != nil || attention.Kind != hitl.KindReconcileRequired ||
+					!strings.Contains(attention.Prompt, tc.wantCause) {
+					t.Fatalf("reconcile attention was not created: %+v (%v)", attention, err)
+				}
 			}
 			got := run("resume")
 			if got.State != store.Reconcile || got.PendingEffect != effect ||

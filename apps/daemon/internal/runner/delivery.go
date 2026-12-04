@@ -165,8 +165,19 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			if pr.State == "closed" && matchesTaskPRBranches(task, repo, pr) {
 				return closedRecoveryPR(pr.Number)
 			}
-			// A found PR is evidence about creation. The create recovery
-			// authorization does not authorize rewriting its body.
+			// Record the confirmed creation and clear its authorization before
+			// Engine.Run pauses for a separate PR body update.
+			if pr.State == "open" && matchesTaskPR(task, repo, pr, head) &&
+				task.PRBody != "" && pr.Body != buildPRBody(task) {
+				if err := e.update(ctx, task, func(t *store.Task) {
+					t.PRNumber, t.PRURL = pr.Number, pr.URL
+					t.PendingEffect = "update_pr_body:" + head
+					t.ReconcileAction = ""
+				}); err != nil {
+					return err
+				}
+				return fmt.Errorf("GitHub did not confirm the delivered PR body")
+			}
 			return e.confirmPR(ctx, task, repo, pr, head)
 		}
 		if !explicit {
