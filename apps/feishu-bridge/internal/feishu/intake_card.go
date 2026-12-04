@@ -172,7 +172,8 @@ func executionCardPatchCheck(op string, res exchangeResult) error {
 	return notConfirmed(res.status)
 }
 
-// PatchExecutionCard updates the execution-progress card with exactly one
+// PatchExecutionCard updates an execution-progress card, and (as the one
+// common strict card-update path) any other card content, with exactly one
 // HTTP PATCH (no replay, no redirects); see executionCardPatchCheck for the
 // acknowledgement contract. beforeDispatch is the caller's write gate: it
 // runs after transport, tenant auth and request preparation, immediately
@@ -181,9 +182,17 @@ func executionCardPatchCheck(op string, res exchangeResult) error {
 // write is ever retried. The PATCH shares the ReplyIntakeCard tenant
 // credential, so a normal cold-start create → PATCH sequence of one client
 // authenticates exactly once. Ordinary text sends and SDK reactions keep
-// using the SDK-backed service and the SDK's own token cache.
+// using the same cache-disabled SDK service and the shared credential.
 func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card IntakeCardContent, beforeDispatch func(context.Context) error) error {
 	const op = "feishu patch execution card"
+	return c.patchCard(ctx, op, messageID, card, beforeDispatch)
+}
+
+// patchCard is the single strict card-update path shared by every card
+// update: exactly one HTTP PATCH through the exchange machinery (no SDK
+// retry loop, no redirect following), classified by executionCardPatchCheck.
+// There is deliberately no SDK PATCH path for card updates.
+func (c *Client) patchCard(ctx context.Context, op, messageID string, card IntakeCardContent, beforeDispatch func(context.Context) error) error {
 	if !validMessageID(messageID) {
 		return fmt.Errorf("%s: invalid card message id", op)
 	}
@@ -212,14 +221,15 @@ func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card 
 }
 
 // ReplyIntakeCard creates one shared card inside the original topic. Like
-// every card write it acquires the shared strict-write tenant credential
+// every Feishu IM call it acquires the shared per-Client tenant credential
 // first (a failed predispatch auth fetch keeps the bounded, redacted token
 // cause and sends nothing) and passes it explicitly via
-// larkcore.WithTenantAccessToken on the token-cache-disabled card service,
+// larkcore.WithTenantAccessToken on the token-cache-disabled SDK service,
 // so a create → update/PATCH sequence of one client authenticates exactly
 // once and the SDK can never auto-replay a card write on a token-invalid
 // semantic code. Such a reply drops the cached credential only if it is
-// still the one refused; the failed create is never retried.
+// still the one refused; the failed create is never retried. Transport
+// failures keep the typed bounded cause of the shared SDK error surface.
 func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card IntakeCardContent) (SentMessage, error) {
 	const op = "feishu reply intake card"
 	if !validMessageID(root) || key == "" {
@@ -234,9 +244,9 @@ func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card Int
 		// tokenCache errors are already bounded, single-line and redacted.
 		return SentMessage{}, fmt.Errorf("%s: %w", op, err)
 	}
-	resp, err := c.cardAPI.Message.Reply(ctx, req, larkcore.WithTenantAccessToken(token))
+	resp, err := c.api.Message.Reply(ctx, req, larkcore.WithTenantAccessToken(token))
 	if err != nil || resp == nil || resp.ApiResp == nil {
-		return SentMessage{}, fmt.Errorf("%s: transport error", op)
+		return SentMessage{}, sdkSendError(op, err)
 	}
 	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
 		c.tokens.invalidateIf(token)
@@ -251,31 +261,13 @@ func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card Int
 }
 
 // UpdateIntakeCard replaces the content of that same message. A finished
-// state folds the timeline and puts the answer or Issue link outside it. It
-// shares the ReplyIntakeCard/PatchExecutionCard credential and card service,
-// so an ordinary intake create → update sequence also authenticates exactly
-// once; invalid-token handling matches ReplyIntakeCard.
+// state folds the timeline and puts the answer or Issue link outside it.
+// Convenience wrapper for the ordinary (non-execution) card update: it
+// delegates to the one strict predispatch-gated PATCH path with no gate —
+// there is deliberately no SDK PATCH path for card updates. Callers that
+// hold a durable dispatch marker (the app layer) call PatchExecutionCard
+// directly and supply the gate.
 func (c *Client) UpdateIntakeCard(ctx context.Context, messageID string, card IntakeCardContent) error {
 	const op = "feishu update intake card"
-	if !validMessageID(messageID) {
-		return fmt.Errorf("%s: invalid card message id", op)
-	}
-	req := larkim.NewPatchMessageReqBuilder().MessageId(messageID).
-		Body(larkim.NewPatchMessageReqBodyBuilder().Content(intakeCardJSON(card)).Build()).Build()
-	token, err := c.tokens.get(ctx)
-	if err != nil {
-		// tokenCache errors are already bounded, single-line and redacted.
-		return fmt.Errorf("%s: %w", op, err)
-	}
-	resp, err := c.cardAPI.Message.Patch(ctx, req, larkcore.WithTenantAccessToken(token))
-	if err != nil || resp == nil || resp.ApiResp == nil {
-		return fmt.Errorf("%s: transport error", op)
-	}
-	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
-		c.tokens.invalidateIf(token)
-	}
-	if !resp.Success() || resp.ApiResp.StatusCode != 200 {
-		return intakeCardAPIError(op, resp.ApiResp.StatusCode, resp.Code)
-	}
-	return nil
+	return c.patchCard(ctx, op, messageID, card, nil)
 }

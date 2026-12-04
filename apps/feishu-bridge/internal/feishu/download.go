@@ -96,14 +96,16 @@ func newDownloadHTTPClient(injected *http.Client, domain string) *http.Client {
 	}
 }
 
-// tokenCache is a small tenant_access_token cache shared by the raw HTTP
-// download path, the strict single-write exchange paths (dynamic reactions,
-// execution-card PATCH) and, via an explicit larkcore.WithTenantAccessToken,
-// all SDK card writes (ReplyIntakeCard, UpdateIntakeCard) — one credential
-// source per client, so a cold-start card sequence authenticates exactly
-// once. It mirrors the SDK's internal token endpoint contract and reuses the
-// injected HTTPClient (with a finite timeout fallback) so tests can mock the
-// token endpoint.
+// tokenCache is the small tenant_access_token cache — the single credential
+// source per client. It serves the raw HTTP download path, the strict
+// single-write exchange paths (dynamic reactions, all card PATCHes) and,
+// via an explicit larkcore.WithTenantAccessToken, every SDK-backed IM call
+// (text sends, SDK reactions, card reply) on the token-cache-disabled SDK
+// service — one credential source per client, so a cold-start sequence of
+// any mix of those calls authenticates exactly once and no SDK operation
+// can create a second cache or auth request. It mirrors the SDK's internal
+// token endpoint contract and reuses the injected HTTPClient (with a finite
+// timeout fallback) so tests can mock the token endpoint.
 type tokenCache struct {
 	appID      string
 	appSecret  string

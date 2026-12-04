@@ -453,7 +453,8 @@ func TestPatchExecutionCardDispatchGate(t *testing.T) {
 
 // --- Issue #237 F5: all card writes (ReplyIntakeCard create, UpdateIntakeCard
 // update, strict execution-card PATCH) share one tenant credential cache per
-// client; non-card API behavior (text, reactions, downloads) is untouched.
+// client. (Since F7 that same per-Client cache is the single credential
+// source for every Feishu IM call — text sends and SDK reactions included.)
 
 // cardWrite is one recorded card/token write seen by credentialRoutes.
 type cardWrite struct{ method, path, auth string }
@@ -501,8 +502,23 @@ func newCredentialRoutes(t *testing.T) (*Client, *credentialRoutes) {
 		n := cr.auths.Add(1)
 		respondJSON(w, http.StatusOK, `{"code":0,"msg":"ok","tenant_access_token":"t-shared-`+strconv.FormatInt(n, 10)+`","expire":7200}`)
 	})
-	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		// Root text create (receive_id_type=chat_id): always a text receipt.
 		cr.record("POST", r.URL.Path, r.Header.Get("Authorization"))
+		respondJSON(w, http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_textnew","root_id":"","thread_id":""}}`)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		// The topic reply serves both text replies and the card create;
+		// they are distinguished by msg_type on the wire.
+		var body struct {
+			MsgType string `json:"msg_type"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		cr.record("POST", r.URL.Path, r.Header.Get("Authorization"))
+		if body.MsgType == "text" {
+			respondJSON(w, http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_reply","root_id":"om_root1","thread_id":"om_thr1"}}`)
+			return
+		}
 		status, payload := http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_card1"}}`
 		if cr.reply != nil {
 			status, payload = cr.reply()
@@ -572,10 +588,150 @@ func TestCardCreateUpdateAndPatchShareOneCredential(t *testing.T) {
 	if got := cachedCredential(c); got != "t-shared-1" {
 		t.Fatalf("cached credential = %q, want t-shared-1", got)
 	}
-	// The scoped card service must stay distinct from the ordinary SDK
-	// service (text sends and SDK reactions keep the SDK's own cache).
-	if c.api == nil || c.cardAPI == nil || c.api == c.cardAPI {
-		t.Fatalf("api=%p cardAPI=%p: card service must be a distinct scoped instance", c.api, c.cardAPI)
+}
+
+// --- Issue #237 F7: one shared tenant credential across text sends (root
+// create, topic reply), the card create and the strict gated PATCH — a
+// preceding or following SDK IM operation can create neither a second cache
+// nor an extra auth request.
+
+// TestTextAndCardSequenceSharesOneCredential is the compact F7 test for the
+// closed single cache: one client performs a root text create, a text topic
+// reply, the card create (interactive reply) and the strict gated PATCH.
+// The SDK token cache is disabled, so every operation draws its credential
+// from the one per-Client cache: exactly one auth request for the whole
+// mixed sequence, the same credential on every wire write, stable text
+// receipts, and one gate run immediately before the single PATCH.
+func TestTextAndCardSequenceSharesOneCredential(t *testing.T) {
+	c, cr := newCredentialRoutes(t)
+	card := executionSampleCard()
+
+	root, err := c.SendText(context.Background(), "oc_g1", "", "需求已收到", "seq:root")
+	if err != nil {
+		t.Fatalf("root text: %v", err)
+	}
+	if root.MessageID != "om_textnew" {
+		t.Fatalf("root text receipt: %+v", root)
+	}
+	reply, err := c.SendText(context.Background(), "oc_g1", "om_root1", "已记下", "seq:reply")
+	if err != nil {
+		t.Fatalf("text reply: %v", err)
+	}
+	if reply.MessageID != "om_reply" || reply.RootID != "om_root1" {
+		t.Fatalf("text reply receipt: %+v", reply)
+	}
+	sent, err := c.ReplyIntakeCard(context.Background(), "om_root1", "seq:card", card)
+	if err != nil {
+		t.Fatalf("card create: %v", err)
+	}
+	if sent.MessageID != "om_card1" {
+		t.Fatalf("card receipt: %+v", sent)
+	}
+	gate := func(context.Context) error { cr.gates.Add(1); return nil }
+	if err := c.PatchExecutionCard(context.Background(), "om_card1", card, gate); err != nil {
+		t.Fatalf("gated patch: %v", err)
+	}
+
+	if got := cr.auths.Load(); got != 1 {
+		t.Fatalf("auth fetches for root→reply→card→PATCH = %d, want exactly 1 (no second SDK cache)", got)
+	}
+	if got := cr.numWrites(); got != 4 {
+		t.Fatalf("writes = %d, want 4", got)
+	}
+	for i := 0; i < 4; i++ {
+		w := cr.write(i)
+		if w.auth != "Bearer t-shared-1" {
+			t.Fatalf("write %d (%s %s) credential: %q, want the one shared token", i, w.method, w.path, w.auth)
+		}
+	}
+	if cr.gates.Load() != 1 {
+		t.Fatalf("gates = %d, want a single gated PATCH", cr.gates.Load())
+	}
+	if got := cachedCredential(c); got != "t-shared-1" {
+		t.Fatalf("cached credential = %q, want t-shared-1", got)
+	}
+}
+
+// TestTextReplyAuthInvalidSingleWrite pins single-write-on-denial for the
+// changed SDK text reply: an explicit auth-invalid reply is written exactly
+// once (the token-cache-disabled service can never auto-replay), reported
+// with the HTTP status and semantic code, and drops the cached credential
+// without a new token fetch; the next independent reply refreshes and
+// succeeds with the new credential on the wire.
+func TestTextReplyAuthInvalidSingleWrite(t *testing.T) {
+	var auths, writes atomic.Int64
+	var stale atomic.Bool
+	stale.Store(true)
+	mux := http.NewServeMux()
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		n := auths.Add(1)
+		respondJSON(w, http.StatusOK, `{"code":0,"msg":"ok","tenant_access_token":"t-seq-`+strconv.FormatInt(n, 10)+`","expire":7200}`)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		writes.Add(1)
+		if stale.Load() {
+			respondJSON(w, http.StatusOK, `{"code":99991663,"msg":"invalid tenant access token"}`)
+			return
+		}
+		respondJSON(w, http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_reply","root_id":"om_root1","thread_id":"om_thr1"}}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := newTestClient(srv.URL, srv.Client())
+
+	_, err := c.SendText(context.Background(), "oc_g1", "om_root1", "已记下", "seq:reply")
+	assertSafeFailure(t, err)
+	for _, want := range []string{"status=200", "code=99991663"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q missing %q", err.Error(), want)
+		}
+	}
+	if got := writes.Load(); got != 1 {
+		t.Fatalf("reply writes = %d, want exactly one (no SDK auto replay)", got)
+	}
+	if got := auths.Load(); got != 1 {
+		t.Fatalf("auth fetches = %d, want 1 (invalidation issues no requests)", got)
+	}
+	if got := cachedCredential(c); got != "" {
+		t.Fatalf("auth-invalid reply must drop the cached credential, got %q", got)
+	}
+
+	// The next independent reply refreshes: a new credential is fetched and
+	// used, and the write succeeds.
+	stale.Store(false)
+	if _, err := c.SendText(context.Background(), "oc_g1", "om_root1", "已记下", "seq:reply2"); err != nil {
+		t.Fatalf("refreshed reply: %v", err)
+	}
+	if got := auths.Load(); got != 2 {
+		t.Fatalf("auth fetches after refresh = %d, want 2", got)
+	}
+	if got := writes.Load(); got != 2 {
+		t.Fatalf("reply writes after refresh = %d, want 2", got)
+	}
+}
+
+// TestSDKSendNoRedirectReplay pins that a changed SDK send is never
+// internally replayed by following a redirect: a 307 answer yields exactly
+// one request, zero hits at the redirect target, and a bounded error that
+// neither echoes the redirect location nor retries.
+func TestSDKSendNoRedirectReplay(t *testing.T) {
+	const targetPath = "/open-apis/im/v1/redirected-send-target"
+	var attempts, target atomic.Int64
+	m := newMockFeishu(t)
+	mux := m.srv.Config.Handler.(*http.ServeMux)
+	mux.HandleFunc(targetPath, func(w http.ResponseWriter, r *http.Request) { target.Add(1) })
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		respondRedirect(w, http.StatusTemporaryRedirect, targetPath)
+	})
+	c := newTestClient(m.srv.URL, m.srv.Client())
+	_, err := c.SendText(context.Background(), "oc_g1", "om_root1", "已记下", "seq:redirect")
+	assertSafeFailure(t, err)
+	if err.Error() != "feishu send text: non-json reply" {
+		t.Fatalf("redirect classification: %q", err.Error())
+	}
+	if attempts.Load() != 1 || target.Load() != 0 {
+		t.Fatalf("attempts=%d target=%d, want one attempt, no follow", attempts.Load(), target.Load())
 	}
 }
 

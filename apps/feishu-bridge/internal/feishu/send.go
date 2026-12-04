@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
@@ -455,6 +456,89 @@ func reactionAckCheck(op string, res exchangeResult) (exchangeEnvelope, error) {
 	return env, nil
 }
 
+// sdkTransportCause classifies one SDK transport-layer failure into a
+// fixed, single-line, secret-redacted cause, mirroring reactionTransportCause
+// for the SDK's own typed error surface: the SDK's error text embeds full
+// request URLs and dial details, so it is classified, never echoed.
+// DialFailedError, ClientTimeoutError and the HTTP-504 ServerTimeoutError
+// map to dedicated causes; everything else keeps the shared typed
+// classification (cancellation, refused, reset, closed, DNS, TLS, timeout).
+func sdkTransportCause(err error) string {
+	var dial *larkcore.DialFailedError
+	if errors.As(err, &dial) {
+		return "dial failure"
+	}
+	var ctimeout *larkcore.ClientTimeoutError
+	if errors.As(err, &ctimeout) {
+		return "timeout"
+	}
+	var stimeout *larkcore.ServerTimeoutError
+	if errors.As(err, &stimeout) {
+		return "timeout"
+	}
+	return reactionTransportCause(err)
+}
+
+// sdkNonJSONReply reports whether err is the SDK's non-JSON content-type
+// unmarshal failure. That error's own text embeds the full raw response
+// (status, headers, body), so it is recognized by its stable prefix and
+// never propagated into our error strings.
+func sdkNonJSONReply(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "response content-type not json")
+}
+
+// sdkSendError renders one failed SDK IM operation through the bounded,
+// single-line, secret-redacted error surface shared by every transport op:
+// transport failures keep a typed, errors.Is-inspectable cause; non-JSON
+// replies and opaque SDK failures stay bounded without echoing SDK text
+// (full URLs, response bodies). A malformed empty response also lands here
+// as a plain "transport failure".
+func sdkSendError(op string, err error) error {
+	if sdkNonJSONReply(err) {
+		return fmt.Errorf("%s: non-json reply", op)
+	}
+	return &transportError{op: op, reason: sdkTransportCause(err), err: err}
+}
+
+// textAck applies the shared acknowledgement rules to one SDK text-send
+// response (create and reply share the same response shape): the cached
+// credential is dropped only when this exact sent token was explicitly
+// refused (confirmed auth-invalid code at HTTP 200) and the write is never
+// resent within the call; success is exactly HTTP 200 with explicit
+// code==0; errors are bounded and carry the HTTP status and semantic code —
+// never remote descriptions, bodies or credentials. Receipt pointers are
+// extracted nil-safely by the caller.
+func textAck(c *Client, op, token string, resp *larkcore.ApiResp, code int, messageID, rootID, threadID *string) (SentMessage, error) {
+	if resp.StatusCode == http.StatusOK && authInvalidCode(code) {
+		c.tokens.invalidateIf(token)
+	}
+	if resp.StatusCode != http.StatusOK || code != 0 {
+		return SentMessage{}, fmt.Errorf("%s: rejected status=%d code=%d", op, resp.StatusCode, code)
+	}
+	if messageID == nil || *messageID == "" {
+		return SentMessage{}, fmt.Errorf("%s: missing message id in reply", op)
+	}
+	return SentMessage{MessageID: *messageID, RootID: ptrStr(rootID), ThreadID: ptrStr(threadID)}, nil
+}
+
+// textAckData extracts the receipt pointers nil-safely from either text-send
+// response payload (create and reply carry the same field shapes) and
+// validates the acknowledgement via textAck.
+func textAckData(c *Client, op, token string, resp *larkcore.ApiResp, code int, data any) (SentMessage, error) {
+	var messageID, rootID, threadID *string
+	switch d := data.(type) {
+	case *larkim.CreateMessageRespData:
+		if d != nil {
+			messageID, rootID, threadID = d.MessageId, d.RootId, d.ThreadId
+		}
+	case *larkim.ReplyMessageRespData:
+		if d != nil {
+			messageID, rootID, threadID = d.MessageId, d.RootId, d.ThreadId
+		}
+	}
+	return textAck(c, op, token, resp, code, messageID, rootID, threadID)
+}
+
 // dedupeMentions keeps only well-formed, order-preserved unique open_ids.
 func dedupeMentions(ids []string) []string {
 	seen := map[string]bool{}
@@ -511,6 +595,16 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 	}
 	uuid := idempotencyUUID(key)
 
+	// Every SDK IM call shares the per-Client credential: acquired first
+	// (a failed predispatch auth fetch stays bounded, redacted and sends
+	// nothing), passed explicitly to the cache-disabled service, and
+	// invalidated only when Feishu explicitly refused exactly this token.
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		// tokenCache errors are already bounded, single-line and redacted.
+		return SentMessage{}, fmt.Errorf("%s: %w", op, err)
+	}
+
 	if rootMessageID == "" {
 		req := larkim.NewCreateMessageReqBuilder().
 			ReceiveIdType("chat_id").
@@ -521,21 +615,11 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 				Uuid(uuid).
 				Build()).
 			Build()
-		resp, err := c.api.Message.Create(ctx, req)
-		if err != nil {
-			return SentMessage{}, fmt.Errorf("%s: transport error", op)
+		resp, err := c.api.Message.Create(ctx, req, larkcore.WithTenantAccessToken(token))
+		if err != nil || resp == nil || resp.ApiResp == nil {
+			return SentMessage{}, sdkSendError(op, err)
 		}
-		if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
-			return SentMessage{}, fmt.Errorf("%s: semantic code=%d", op, resp.Code)
-		}
-		if resp.Data == nil || ptrStr(resp.Data.MessageId) == "" {
-			return SentMessage{}, fmt.Errorf("%s: missing message id in reply", op)
-		}
-		return SentMessage{
-			MessageID: ptrStr(resp.Data.MessageId),
-			RootID:    ptrStr(resp.Data.RootId),
-			ThreadID:  ptrStr(resp.Data.ThreadId),
-		}, nil
+		return textAckData(c, op, token, resp.ApiResp, resp.Code, resp.Data)
 	}
 
 	req := larkim.NewReplyMessageReqBuilder().
@@ -547,28 +631,22 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 			Uuid(uuid).
 			Build()).
 		Build()
-	resp, err := c.api.Message.Reply(ctx, req)
-	if err != nil {
-		return SentMessage{}, fmt.Errorf("%s: transport error", op)
+	resp, err := c.api.Message.Reply(ctx, req, larkcore.WithTenantAccessToken(token))
+	if err != nil || resp == nil || resp.ApiResp == nil {
+		return SentMessage{}, sdkSendError(op, err)
 	}
-	if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
-		return SentMessage{}, fmt.Errorf("%s: semantic code=%d", op, resp.Code)
-	}
-	if resp.Data == nil || ptrStr(resp.Data.MessageId) == "" {
-		return SentMessage{}, fmt.Errorf("%s: missing message id in reply", op)
-	}
-	return SentMessage{
-		MessageID: ptrStr(resp.Data.MessageId),
-		RootID:    ptrStr(resp.Data.RootId),
-		ThreadID:  ptrStr(resp.Data.ThreadId),
-	}, nil
+	return textAckData(c, op, token, resp.ApiResp, resp.Code, resp.Data)
 }
 
-// React adds an emoji reaction to a message. The same bot adding the same
-// emoji to the same message is already idempotent on the Feishu side; no
-// non-documented "already applied" code is special-cased here. Kept
-// compatible with callers/test fakes whose successful response carries no
-// reaction_id: only code==0 plus HTTP 200 are required (static OK).
+// React adds an emoji reaction to a message over the SDK service. The same
+// bot adding the same emoji to the same message is already idempotent on the
+// Feishu side; no non-documented "already applied" code is special-cased
+// here. Kept compatible with callers/test fakes whose successful response
+// carries no reaction_id: only code==0 plus HTTP 200 are required (static
+// OK). Like every SDK IM call it uses the shared tenant credential passed
+// explicitly, so no separate cache or auth request is created; a confirmed
+// auth-invalid refusal drops the cached credential (never resent within the
+// call), and failures keep the bounded status/code error surface.
 func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 	const op = "feishu react"
 	if messageID == "" {
@@ -586,12 +664,20 @@ func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 			ReactionType(larkim.NewEmojiBuilder().EmojiType(emoji).Build()).
 			Build()).
 		Build()
-	resp, err := c.api.MessageReaction.Create(ctx, req)
+	token, err := c.tokens.get(ctx)
 	if err != nil {
-		return fmt.Errorf("%s: transport error", op)
+		// tokenCache errors are already bounded, single-line and redacted.
+		return fmt.Errorf("%s: %w", op, err)
 	}
-	if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
-		return fmt.Errorf("%s: semantic code=%d", op, resp.Code)
+	resp, err := c.api.MessageReaction.Create(ctx, req, larkcore.WithTenantAccessToken(token))
+	if err != nil || resp == nil || resp.ApiResp == nil {
+		return sdkSendError(op, err)
+	}
+	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
+		c.tokens.invalidateIf(token)
+	}
+	if resp.ApiResp.StatusCode != http.StatusOK || !resp.Success() {
+		return fmt.Errorf("%s: rejected status=%d code=%d", op, resp.ApiResp.StatusCode, resp.Code)
 	}
 	return nil
 }
