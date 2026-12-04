@@ -53,9 +53,7 @@ func TestScanQueuesNewAndWaitingTasksAfterLocalMerge(t *testing.T) {
 	}
 
 	now = now.Add(time.Minute)
-	// Production merge transition (as in runner.confirmMerge): the same
-	// persisted task moves queued -> merged inside one store transaction
-	// while its GitHub Issue stays open.
+	// Record the merge on the existing task while its GitHub Issue stays open.
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(upstream[0].ID)
 		if err != nil {
