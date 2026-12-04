@@ -78,9 +78,8 @@ const (
 
 // Attention/ref vocabulary shared with the HITL channels. The reconcile
 // claim validates the exact open attention kind, and the delivery paths
-// coordinate through one external-ref key so the HITL receiver and the audit
-// dispatcher can never double-post the same prompt: whoever delivers first
-// marks the attention attempted, the other path stands down.
+// coordinate through the journal and honor legacy external refs. The HITL
+// receiver also records its attempt on the attention to recover a reply anchor.
 const (
 	// AttentionCommentRef is the attentions.external_refs key recording the
 	// GitHub comment that carries a prompt ("attempted" before the outcome
@@ -215,9 +214,7 @@ func readAuditEvent(row rowScanner) (AuditEvent, error) {
 }
 
 // AuditAttempted reports whether the (task, marker) identity was already
-// claimed in the shared once-only journal. Existing attempted refs are
-// honored everywhere: enqueue, migration, claim, and any caller composing
-// its own attempted-ref transaction.
+// claimed in the shared once-only journal.
 func (t *Tx) AuditAttempted(taskID, markerKey string) (bool, error) {
 	var attempted int
 	err := t.QueryRow(`SELECT COUNT(*) FROM audit_comments WHERE task_id=? AND marker_key=?`,
@@ -255,75 +252,25 @@ func (t *Tx) EnqueueAuditEvent(e AuditEvent) error {
 	return err
 }
 
-// ClaimAuditEvent atomically claims the FIFO head and retires it inside the
-// caller's transaction: the marker identity is journaled in audit_comments
-// and the row is deleted by one commit. No outcome — including an uncertain
-// commit after a crash — can leave a claimed row pending again, so callers
-// must POST only after this transaction commits and must never retry a
-// claimed milestone, whatever the POST outcome.
-//
-// Stale heads (rows whose identity was attempted before their row was
-// written, possible only as a legacy anomaly) are retired, never delivered.
-// ok is false when nothing claimable remains. Composable: callers that
-// claim inside a broader attempted-ref transaction (e.g. HITL) call this on
-// their own *Tx alongside their writes.
+// ClaimAuditEvent is the compatibility entry point for the gated FIFO claim.
 func (t *Tx) ClaimAuditEvent() (AuditEvent, bool, error) {
-	for {
-		event, err := readAuditEvent(t.QueryRow(`SELECT ` + auditEventFields +
-			` FROM audit_events ORDER BY id LIMIT 1`))
-		if errors.Is(err, ErrNotFound) {
-			return AuditEvent{}, false, nil
-		}
-		if err != nil {
-			return AuditEvent{}, false, err
-		}
-		attempted, err := t.AuditAttempted(event.TaskID, event.Key)
-		if err != nil {
-			return AuditEvent{}, false, err
-		}
-		if attempted {
-			if _, err := t.Exec(`DELETE FROM audit_events WHERE id=?`, event.ID); err != nil {
-				return AuditEvent{}, false, err
-			}
-			continue
-		}
-		if err := t.journalMarker(event); err != nil {
-			return AuditEvent{}, false, err
-		}
-		if _, err := t.Exec(`DELETE FROM audit_events WHERE id=?`, event.ID); err != nil {
-			return AuditEvent{}, false, err
-		}
-		return event, true, nil
+	return t.ClaimAuditMarker()
+}
+
+// journalMarker reserves one identity before a caller can attempt a POST.
+func (t *Tx) journalMarker(taskID, key string) (bool, error) {
+	result, err := t.Exec(`INSERT INTO audit_comments(task_id,marker_key,claimed_at) VALUES (?,?,?)
+		ON CONFLICT(task_id,marker_key) DO NOTHING`, taskID, key, ns(time.Now().UTC()))
+	if err != nil {
+		return false, err
 	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
-// journalMarker records one marker identity in the shared once-only journal.
-func (t *Tx) journalMarker(event AuditEvent) error {
-	_, err := t.Exec(`INSERT INTO audit_comments(task_id,marker_key,claimed_at) VALUES (?,?,?)`,
-		event.TaskID, event.Key, ns(time.Now().UTC()))
-	return err
-}
-
-// ClaimAuditMarker claims the FIFO head under the shared marker contract and
-// retires it in the caller's transaction — the plain ClaimAuditEvent contract
-// (journal identity, retire row, never replay) plus the reconcile attention
-// gate:
-//
-//   - a reconcile milestone is deliverable only while the task holds an OPEN
-//     attention of the exact reconcile kind and revision (marker rev);
-//   - a reconcile milestone whose attention is missing, resolved, of another
-//     kind, or at another revision is stale: it is retired without delivery
-//     and without journaling (no attempt was made), so it never blocks the
-//     queue head;
-//   - a reconcile milestone whose attention already carries a
-//     AttentionCommentRef honors that previous attempt (the HITL receiver
-//     delivered the prompt): the identity is journaled so it can never be
-//     claimed again, but nothing is returned for delivery.
-//
-// The method is composable: the HITL worker calls it in the same transaction
-// that writes the attention attempted ref (AttentionCommentRef =
-// AttentionRefAttempted), making claim, journal, retire and ref one atomic
-// commit. No remote lookup happens here — attention state is local only.
+// ClaimAuditMarker claims and retires the FIFO head in the caller's
+// transaction. Stale heads are retired without sending. A caller may POST
+// only after the transaction commits and must never retry a claimed event.
 func (t *Tx) ClaimAuditMarker() (AuditEvent, bool, error) {
 	for {
 		event, err := readAuditEvent(t.QueryRow(`SELECT ` + auditEventFields +
@@ -334,64 +281,54 @@ func (t *Tx) ClaimAuditMarker() (AuditEvent, bool, error) {
 		if err != nil {
 			return AuditEvent{}, false, err
 		}
-		attempted, err := t.AuditAttempted(event.TaskID, event.Key)
-		if err != nil {
-			return AuditEvent{}, false, err
-		}
-		if !attempted && event.Kind == AuditReconcile {
-			deliver, attemptedByRef, err := t.reconcileState(event)
-			if err != nil {
-				return AuditEvent{}, false, err
-			}
-			if !deliver {
-				if attemptedByRef {
-					// A previous attempt is preserved: journal the identity so
-					// no second claim is ever possible.
-					if err := t.journalMarker(event); err != nil {
-						return AuditEvent{}, false, err
-					}
-				}
-				if _, err := t.Exec(`DELETE FROM audit_events WHERE id=?`, event.ID); err != nil {
-					return AuditEvent{}, false, err
-				}
-				continue
-			}
-		}
-		if attempted {
-			if _, err := t.Exec(`DELETE FROM audit_events WHERE id=?`, event.ID); err != nil {
-				return AuditEvent{}, false, err
-			}
-			continue
-		}
-		if err := t.journalMarker(event); err != nil {
-			return AuditEvent{}, false, err
-		}
 		if _, err := t.Exec(`DELETE FROM audit_events WHERE id=?`, event.ID); err != nil {
 			return AuditEvent{}, false, err
 		}
-		return event, true, nil
+		var claimed bool
+		if event.Kind == AuditReconcile {
+			claimed, err = t.ClaimReconcileAuditMarker(event.TaskID, event.Round)
+		} else {
+			claimed, err = t.journalMarker(event.TaskID, event.Key)
+		}
+		if err != nil {
+			return AuditEvent{}, false, err
+		}
+		if claimed {
+			return event, true, nil
+		}
 	}
 }
 
-// reconcileState validates one reconcile milestone against the task's open
-// attention: deliver when kind and revision match exactly and no comment ref
-// exists; attemptedByRef reports a previous attempt (legacy comment ref)
-// that must be honored without a second delivery.
-func (t *Tx) reconcileState(event AuditEvent) (deliver, attemptedByRef bool, err error) {
-	attention, err := t.OpenAttention(event.TaskID)
+// ClaimReconcileAuditMarker reserves the exact open reconcile revision in
+// the shared journal. A queued event belongs to the FIFO dispatcher, which
+// retires its row and claims the same identity in one transaction. Direct
+// callers must set their attempted ref in the same transaction as the claim.
+func (t *Tx) ClaimReconcileAuditMarker(taskID string, revision int64) (bool, error) {
+	if revision <= 0 {
+		return false, nil
+	}
+	attention, err := t.OpenAttention(taskID)
 	if errors.Is(err, ErrNotFound) {
-		return false, false, nil
+		return false, nil
 	}
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
-	if attention.Kind != AttentionReconcile || attention.Revision != event.Round {
-		return false, false, nil
+	if attention.Kind != AttentionReconcile || attention.Revision != revision {
+		return false, nil
 	}
+	key := "reconcile/rev=" + strconv.FormatInt(revision, 10)
 	if attention.ExternalRefs[AttentionCommentRef] != "" {
-		return false, true, nil
+		// Carry legacy refs into the journal without attempting another POST.
+		_, err := t.journalMarker(taskID, key)
+		return false, err
 	}
-	return true, false, nil
+	var pending bool
+	if err := t.QueryRow(`SELECT EXISTS(SELECT 1 FROM audit_events WHERE task_id=? AND marker_key=?)`,
+		taskID, key).Scan(&pending); err != nil || pending {
+		return false, err
+	}
+	return t.journalMarker(taskID, key)
 }
 
 // AuditEvent returns one outbox row by id.
