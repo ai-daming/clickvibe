@@ -796,23 +796,33 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 			name:    "header printed as Go map",
 			partial: "Checking the upstream region endpoints before the request failed.",
 			errText: "401 upstream: " + fmt.Sprintf("%v", http.Header{
-				"X-Api-Key": {"ak-map-f00dc0de9f4c1e77", "ak-map-d15ea5ec0ffee123"},
+				"Authorization": {"Bearer sk-map-c0ffee0123456789abcdef", "sk-map-deadbeef998877665544"},
+				"X-Api-Key":     {"ak-map-f00dc0de9f4c1e77", "ak-map-d15ea5ec0ffee123"},
 			}),
 			markers: []string{"401", "upstream"},
 			secrets: append(
-				credentialProbes("first bracketed api key", "ak-map-f00dc0de9f4c1e77", 12, 10),
-				credentialProbes("second bracketed api key", "ak-map-d15ea5ec0ffee123", 12, 10)...,
+				credentialProbes("bearer map value", "sk-map-c0ffee0123456789abcdef", 12, 10),
+				append(
+					credentialProbes("opaque map value", "sk-map-deadbeef998877665544", 12, 10),
+					append(
+						credentialProbes("first bracketed api key", "ak-map-f00dc0de9f4c1e77", 12, 10),
+						credentialProbes("second bracketed api key", "ak-map-d15ea5ec0ffee123", 12, 10)...,
+					)...,
+				)...,
 			),
 		},
 		{
 			name:    "unquoted api key with punctuation suffix",
 			partial: "Retrying the signed request against the staging provider.",
 			errText: "upstream rejected the region list: 401\n" +
-				"X-Api-Key: ak-live-4f2e9c1b8a7d6e5f&sig=7c1e9a5b3d8f2064",
+				"X-Api-Key: ghs_ExampleTokens4f2e9c1b8a7d6e5f&sig=7c1e9a5b3d8f2064,view=feedface9c1b8a7d",
 			markers: []string{"upstream rejected the region list", "401"},
 			secrets: append(
-				credentialProbes("api key head", "ak-live-4f2e9c1b8a7d6e5f", 12, 10),
-				credentialProbes("signature suffix", "7c1e9a5b3d8f2064", 10, 10)...,
+				credentialProbes("ghs api key head", "ghs_ExampleTokens4f2e9c1b8a7d6e5f", 12, 10),
+				append(
+					credentialProbes("signature suffix", "7c1e9a5b3d8f2064", 10, 10),
+					credentialProbes("comma-separated tail", "view=feedface9c1b8a7d", 5, 10)...,
+				)...,
 			),
 		},
 		{
@@ -825,9 +835,16 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 			name:    "authorization token scheme",
 			partial: "Reviewing the deployment pipeline configuration.",
 			errText: "deployment backend refused the request: 401 upstream\n" +
-				"Authorization: Token sk-live-beadfeedcafe0123",
+				"Authorization: Token beadfeedcafeexample",
 			markers: []string{"deployment backend refused the request", "401 upstream"},
-			secrets: credentialProbes("token credential", "sk-live-beadfeedcafe0123", 13, 10),
+			secrets: credentialProbes("token credential", "beadfeedcafeexample", 9, 10),
+		},
+		{
+			name:    "standalone alphabetic bearer",
+			partial: "Rotating the provider credential after the quota rejection.",
+			errText: "429: upstream quota exhausted for Bearer deadbeefcafequotaface; retry shortly",
+			markers: []string{"429", "upstream quota exhausted"},
+			secrets: credentialProbes("bearer credential", "deadbeefcafequotaface", 8, 10),
 		},
 		{
 			name:    "oversized diagnostic",

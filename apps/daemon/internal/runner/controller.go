@@ -728,12 +728,15 @@ const failureSummaryLimit = 240
 // recognized as a scheme inside such a field, so plain prose such as
 // "401 Unauthorized: access token expired" survives while credentials with
 // purely alphabetic values stay covered. Named credential keys are also
-// redacted in common header, JSON, Go-map and assignment forms; the value
-// spans a quoted string (with escape handling), a bracketed Go header list,
-// or an unquoted run that may contain opaque punctuation such as %, :,&,
-// ? or #, so a value suffix can never leak past an allowlisted prefix.
-// Assignment values still end at '&', '?' and '#', keeping adjacent query
-// parameters and prose visible.
+// redacted in common header, JSON, Go-map and assignment forms, before the
+// standalone-Bearer, gh-token and URL-userinfo fallback passes: those insert
+// "[REDACTED]" brackets, which would otherwise end the named value match
+// early and leave a value suffix behind. The value spans a quoted string
+// (with escape handling), a bracketed Go header list, or an unquoted run
+// that may contain opaque punctuation such as %, :,&, ?, # or ,, so a value
+// suffix can never leak past an allowlisted prefix. Assignment values still
+// end at '&', '?' and '#', keeping adjacent query parameters and prose
+// visible.
 var (
 	// Authorization/Proxy-Authorization fields: everything after the scheme
 	// is credential material (digest values can contain spaces and commas,
@@ -751,14 +754,16 @@ const failureNamedKeys = `(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refr
 
 var (
 	// Go renders header maps as "map[Name:[v1 v2]]". This list form is
-	// matched and redacted before any pass can insert its own "[REDACTED]"
-	// brackets, which would close this matcher early and let later list
-	// values escape.
+	// matched first among the named-key passes (before plain header and
+	// assignment forms, and before the fallback passes that insert their own
+	// "[REDACTED]" brackets, which would close this matcher early and let
+	// later list values escape.
 	failureHeaderListPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(\[[^\]]*\])`)
 	// Header form "Name: value": raw values may contain opaque punctuation
 	// such as '&', '?', '#' or ',', so they span until whitespace, quotes or
-	// structural delimiters.
-	failureNamedHeaderPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',)\]}\[{]+))`)
+	// structural delimiters (a comma joins opaque runs rather than ending
+	// them).
+	failureNamedHeaderPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"')\]}\[{]+))`)
 	// Assignment form "key=value": '&', '?' and '#' separate adjacent query
 	// or body parameters, so they stay value boundaries.
 	failureNamedAssignPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*=\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
@@ -803,11 +808,15 @@ func failureSummary(text string) string {
 	// Bracketed Go header lists go first: later passes insert their own
 	// "[REDACTED]" brackets, which would close the list matcher early.
 	line = failureHeaderListPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureHeaderListPattern))
+	// Named header/assignment passes precede the token/URL fallbacks: the
+	// fallbacks insert "[REDACTED]" brackets, and the named value classes
+	// exclude brackets, so running the fallbacks first would leave suffixes
+	// such as "&sig=..." outside the inserted marker unrecovered.
+	line = failureNamedHeaderPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedHeaderPattern))
+	line = failureNamedAssignPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedAssignPattern))
 	line = failureAuthHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
 	line = failureGHTokenPattern.ReplaceAllString(line, "[REDACTED]")
 	line = failureURLUserinfoPattern.ReplaceAllString(line, "${1}[REDACTED]@")
-	line = failureNamedHeaderPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedHeaderPattern))
-	line = failureNamedAssignPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedAssignPattern))
 	runes := []rune(line)
 	if len(runes) > failureSummaryLimit {
 		return string(runes[:failureSummaryLimit]) + "..."
