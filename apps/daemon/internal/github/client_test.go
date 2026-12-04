@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -634,4 +635,113 @@ func TestSanitizeCLIErrorRedactsUnicodeBearerBeforeTruncation(t *testing.T) {
 			t.Fatalf("truncated summary leaked a partial credential: %q", got)
 		}
 	})
+}
+
+// TestCLIDiagnosticEvidenceContract pins the F13 producer contract: the
+// typed CLI failure privately retains the complete, unredacted, folded
+// stderr behind a closure, hands it only through ComposeCLIDiagnostic, keeps
+// the local Error() masked view, and never exposes the raw bytes to value
+// formatting (%#v / %+v). Single-chain wraps stay attributable; joined
+// composites and plain errors do not.
+func TestCLIDiagnosticEvidenceContract(t *testing.T) {
+	fakeGH(t, `printf 'gh: rejected rotate bearer synthEvBearerValue extra detail\n' >&2
+exit 1
+`)
+	_, err := New(nil).Actor(context.Background(), config.Repo{Repo: "testorg/project"})
+	if err == nil {
+		t.Fatal("CLI failure must surface as an error")
+	}
+	if strings.Contains(err.Error(), "synthEvBearerValue") {
+		t.Fatalf("local error leaked the credential: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("local error lost the source mask: %q", err.Error())
+	}
+	var exit *commandError
+	if !errors.As(err, &exit) {
+		t.Fatalf("expected a typed commandError, got %T", err)
+	}
+	for name, formatted := range map[string]string{
+		"typed %#v": fmt.Sprintf("%#v", exit),
+		"typed %+v": fmt.Sprintf("%+v", exit),
+		"wrap %#v":  fmt.Sprintf("%#v", err),
+	} {
+		if strings.Contains(formatted, "synthEvBearerValue") {
+			t.Fatalf("%s formatting exposed retained evidence: %q", name, formatted)
+		}
+	}
+	wrapped := fmt.Errorf("read PR #7: %w", err)
+	composed, ok := ComposeCLIDiagnostic(wrapped, func(ev CLIDiagnostic) string {
+		if !ev.Complete || !strings.Contains(ev.Original, "synthEvBearerValue") {
+			t.Fatalf("compose callback lost the complete unredacted evidence: %+v", ev)
+		}
+		if want := "GitHub CLI exited with status 1: "; ev.Source() != want {
+			t.Fatalf("Source() = %q, want %q", ev.Source(), want)
+		}
+		return ev.Source() + "composed"
+	})
+	if !ok || composed != "GitHub CLI exited with status 1: composed" {
+		t.Fatalf("wrapped typed failure not composed: ok=%v out=%q", ok, composed)
+	}
+	if _, ok := ComposeCLIDiagnostic(errors.Join(err, errors.New("secondary")), func(CLIDiagnostic) string {
+		return "x"
+	}); ok {
+		t.Fatal("joined composite must not attribute to the typed failure")
+	}
+	if _, ok := ComposeCLIDiagnostic(errors.New("plain failure"), func(CLIDiagnostic) string { return "x" }); ok {
+		t.Fatal("plain error must not attribute to a typed CLI failure")
+	}
+}
+
+// TestCLIInterruptedEvidenceContract pins the interrupted half of the
+// producer contract: the interrupt cause is fixed daemon metadata, evidence
+// is only handed to the callback, and an interrupted error without retained
+// evidence (empty or clipped stderr) declines the typed path.
+func TestCLIInterruptedEvidenceContract(t *testing.T) {
+	err := newInterruptedCLIError(context.DeadlineExceeded,
+		"GitHub CLI interrupted: context deadline exceeded: gh: detail", "raw evidence kept private")
+	if formatted := fmt.Sprintf("%#v", err); strings.Contains(formatted, "raw evidence kept private") {
+		t.Fatalf("%%#v formatting exposed retained evidence: %q", formatted)
+	}
+	out, ok := ComposeCLIDiagnostic(err, func(ev CLIDiagnostic) string {
+		if ev.InterruptCause != "context deadline exceeded" || ev.Original != "raw evidence kept private" || !ev.Complete {
+			t.Fatalf("unexpected interrupted diagnostic: %+v", ev)
+		}
+		if want := cliInterruptedShape + "context deadline exceeded: "; ev.Source() != want {
+			t.Fatalf("Source() = %q, want %q", ev.Source(), want)
+		}
+		return ev.Source() + "composed"
+	})
+	if !ok || out != cliInterruptedShape+"context deadline exceeded: composed" {
+		t.Fatalf("interrupted evidence not composed: ok=%v out=%q", ok, out)
+	}
+	if _, ok := ComposeCLIDiagnostic(interruptedCLIError(context.Canceled, "detail"), func(CLIDiagnostic) string {
+		return ""
+	}); ok {
+		t.Fatal("interrupted error without retained evidence must decline the typed path")
+	}
+	if _, ok := ComposeCLIDiagnostic(context.DeadlineExceeded, func(CLIDiagnostic) string { return "x" }); ok {
+		t.Fatal("bare context error must not attribute to a typed CLI failure")
+	}
+}
+
+// TestCLIEvidenceCompletenessRule pins the retention bound: evidence is kept
+// only when the folded stderr fits the summary limit, so a truncated
+// remainder is never stored unredacted.
+func TestCLIEvidenceCompletenessRule(t *testing.T) {
+	if got := cliEvidence(strings.Repeat("x", stderrSummaryLimit+1)); got != "" {
+		t.Fatalf("over-bound stderr retained %d runes", len(got))
+	}
+	if got := cliEvidence("  spaced \n\t folded  "); got != "spaced folded" {
+		t.Fatalf("cliEvidence fold = %q", got)
+	}
+	if folded := strings.Repeat("x", stderrSummaryLimit); cliEvidence(folded) != folded {
+		t.Fatal("at-bound stderr must be retained complete")
+	}
+	if evidenceHolder("") != nil {
+		t.Fatal("empty evidence must hold nil")
+	}
+	if evidenceHolder("kept")() != "kept" {
+		t.Fatal("evidence holder lost its payload")
+	}
 }
