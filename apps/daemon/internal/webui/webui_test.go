@@ -34,10 +34,20 @@ func TestEmbeddedIndex(t *testing.T) {
 }
 
 func TestStaticAssets(t *testing.T) {
+	const immutable = "public, max-age=31536000, immutable"
+	const bundle = "export const probe = true;"
+	const stylesheet = "body { color: black; }"
+	const logo = `<svg xmlns="http://www.w3.org/2000/svg"/>`
 	ui := handler{dist: fstest.MapFS{
-		"index.html":              {Data: []byte("<h1>Console</h1>")},
-		"assets/app.12ab34cd.css": {Data: []byte("body { color: black; }")},
-		"assets/logo.svg":         {Data: []byte("<svg xmlns=\"http://www.w3.org/2000/svg\"/>")},
+		"index.html":                   {Data: []byte("<h1>Console</h1>")},
+		"assets/app.12ab34cd.css":      {Data: []byte(stylesheet)},
+		"assets/app-12ab34cd5678.css":  {Data: []byte(stylesheet)},
+		"assets/probe-9jYW8iu_.js":     {Data: []byte(bundle)},
+		"probe-abcd-gh_.js":            {Data: []byte(bundle)},
+		"assets/app-ghijklmn.css":      {Data: []byte(stylesheet)},
+		"assets/logo.svg":              {Data: []byte(logo)},
+		"assets/logo-illustration.svg": {Data: []byte(logo)},
+		"assets/logo.standard.svg":     {Data: []byte(logo)},
 	}}
 	for _, test := range []struct {
 		target, method string
@@ -45,9 +55,17 @@ func TestStaticAssets(t *testing.T) {
 		mime, cache    string
 		body           string
 	}{
-		{"/assets/app.12ab34cd.css", "GET", 200, "text/css", "public, max-age=31536000, immutable", "body { color: black; }"},
-		{"/assets/app.12ab34cd.css", "HEAD", 200, "text/css", "public, max-age=31536000, immutable", ""},
-		{"/assets/logo.svg", "GET", 200, "image/svg+xml", "", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"},
+		{"/assets/app.12ab34cd.css", "GET", 200, "text/css", immutable, stylesheet},
+		{"/assets/app.12ab34cd.css", "HEAD", 200, "text/css", immutable, ""},
+		{"/assets/app-12ab34cd5678.css", "GET", 200, "text/css", immutable, stylesheet},
+		{"/assets/probe-9jYW8iu_.js", "GET", 200, "text/javascript", immutable, bundle},
+		{"/assets/probe-9jYW8iu_.js", "HEAD", 200, "text/javascript", immutable, ""},
+		{"/probe-abcd-gh_.js", "GET", 200, "text/javascript", immutable, bundle},
+		{"/assets/app-ghijklmn.css", "GET", 200, "text/css", immutable, stylesheet},
+		{"/assets/logo.svg", "GET", 200, "image/svg+xml", "", logo},
+		{"/assets/logo.svg", "HEAD", 200, "image/svg+xml", "", ""},
+		{"/assets/logo-illustration.svg", "GET", 200, "image/svg+xml", "", logo},
+		{"/assets/logo.standard.svg", "HEAD", 200, "image/svg+xml", "", ""},
 		{"/assets/missing.css", "GET", 404, "text/plain", "", "404 page not found\n"},
 		{"/assets/missing", "GET", 404, "text/plain", "", "404 page not found\n"},
 		{"/favicon.ico", "GET", 404, "text/plain", "", "404 page not found\n"},

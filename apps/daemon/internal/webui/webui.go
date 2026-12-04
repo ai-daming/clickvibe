@@ -18,7 +18,9 @@ var distribution embed.FS
 
 const index = "index.html"
 
-var hashedAsset = regexp.MustCompile(`[.-][0-9a-fA-F]{8,}\.[^.]+$`)
+// Rolldown defaults to a dash followed by an eight-character URL-safe base64
+// hash. Also accept the existing dot- or dash-delimited hexadecimal hashes.
+var hashedAsset = regexp.MustCompile(`(?:[.-][0-9a-fA-F]{8,}|^.+-[A-Za-z0-9_-]{8})\.[^.]+$`)
 
 // New returns a handler for the embedded Web Console.
 func New() http.Handler {
