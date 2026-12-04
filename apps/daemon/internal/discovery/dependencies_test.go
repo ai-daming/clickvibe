@@ -26,10 +26,15 @@ func TestScanQueuesNewAndWaitingTasksAfterLocalMerge(t *testing.T) {
 	crossRepo := issueKey("other/service", 12)
 	remoteOnly := issueKey("external/service", 13)
 	const refs = "Depends-on: #11, Other/Service#12, external/service#13"
+	// The upstream issue is listed itself, so discovery persists it as a
+	// live queued task before it ever merges.
 	src := &fakeSource{
-		listed: []Issue{{Number: 20, State: "open", Body: refs, CreatedAt: now}},
+		listed: []Issue{
+			{Number: 11, Title: "upstream", State: "open", CreatedAt: now},
+			{Number: 20, State: "open", Body: refs, CreatedAt: now},
+		},
 		issues: map[string]Issue{
-			sameRepo:   {Repo: repo.Repo, Number: 11, State: "open"},
+			sameRepo:   {Repo: repo.Repo, Number: 11, Title: "upstream", State: "open"},
 			crossRepo:  {Repo: "other/service", Number: 12, State: "open"},
 			remoteOnly: {Repo: "external/service", Number: 13, State: "open"},
 		},
@@ -42,18 +47,35 @@ func TestScanQueuesNewAndWaitingTasksAfterLocalMerge(t *testing.T) {
 	if err != nil || len(waiting) != 1 {
 		t.Fatalf("waiting tasks = %v, %v", waiting, err)
 	}
+	upstream, _, err := db.Tasks(ctx, store.Filter{Repo: repo.Repo, State: store.Queued})
+	if err != nil || len(upstream) != 1 || upstream[0].IssueKey != sameRepo || upstream[0].State != store.Queued {
+		t.Fatalf("discovery must persist the open upstream issue as a queued task; tasks=%v err=%v", upstream, err)
+	}
 
 	now = now.Add(time.Minute)
-	for _, task := range []store.Task{
-		{IssueKey: sameRepo, Repo: repo.Repo, IssueNumber: 11, State: store.Merged, CreatedAt: now},
+	// Production merge transition (as in runner.confirmMerge): the same
+	// persisted task moves queued -> merged inside one store transaction
+	// while its GitHub Issue stays open.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(upstream[0].ID)
+		if err != nil {
+			return err
+		}
+		if current.State != store.Queued {
+			return store.ErrConflict
+		}
+		current.State = store.Merged
+		return tx.SaveTask(&current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetOrStartCursor(ctx, "other/service", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, "other/service", now, []store.Task{
 		{IssueKey: crossRepo, Repo: "other/service", IssueNumber: 12, State: store.Merged, CreatedAt: now},
-	} {
-		if _, err := db.GetOrStartCursor(ctx, task.Repo, now); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.CommitDiscovery(ctx, task.Repo, now, []store.Task{task}, nil); err != nil {
-			t.Fatal(err)
-		}
+	}, nil); err != nil {
+		t.Fatal(err)
 	}
 	src.baseCalls = nil
 	if err := scanner.Scan(ctx, repo); err != nil {
@@ -61,8 +83,8 @@ func TestScanQueuesNewAndWaitingTasksAfterLocalMerge(t *testing.T) {
 	}
 	stillWaiting, err := db.WaitingTasks(ctx, repo.Repo)
 	if err != nil || len(stillWaiting) != 1 || stillWaiting[0].ID != waiting[0].ID ||
-		!slices.Equal(src.baseCalls, []string{remoteOnly}) {
-		t.Fatalf("open third dependency must keep the original task waiting; waiting=%v calls=%v err=%v", stillWaiting, src.baseCalls, err)
+		!slices.Equal(src.baseCalls, []string{remoteOnly}) || len(src.depsCalls) != 0 {
+		t.Fatalf("merged upstream must short-circuit GitHub and keep the task waiting on the open remote-only dependency; waiting=%v calls=%v native=%v err=%v", stillWaiting, src.baseCalls, src.depsCalls, err)
 	}
 
 	now = now.Add(time.Minute)
@@ -79,12 +101,20 @@ func TestScanQueuesNewAndWaitingTasksAfterLocalMerge(t *testing.T) {
 	if err != nil || len(tasks) != 2 {
 		t.Fatalf("queued tasks = %v, %v", tasks, err)
 	}
+	// Exactly the original downstream task and the newly discovered issue
+	// must be queued; the merged upstream record must not be resurrected.
+	var original, fresh bool
 	for _, task := range tasks {
-		if task.IssueNumber == 20 && task.ID == waiting[0].ID {
-			return
+		switch {
+		case task.ID == waiting[0].ID && task.IssueNumber == 20:
+			original = true
+		case task.IssueKey == issueKey(repo.Repo, 21):
+			fresh = true
 		}
 	}
-	t.Fatalf("original waiting task %s was not queued", waiting[0].ID)
+	if !original || !fresh {
+		t.Fatalf("want original task %s and new issue %s queued; tasks=%v", waiting[0].ID, issueKey(repo.Repo, 21), tasks)
+	}
 }
 
 func TestScanLeavesOpenUnmergedDependenciesWaiting(t *testing.T) {
