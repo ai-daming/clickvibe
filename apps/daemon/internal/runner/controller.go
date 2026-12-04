@@ -723,17 +723,34 @@ const failureSummaryLimit = 240
 
 // Failure summaries reuse the GitHub CLI stderr sanitizing patterns:
 // "Bearer <token>" / "token <token>" authorization material, gh token
-// families, and proxy-style URL userinfo. Named credential keys are also
-// redacted in common header, JSON and assignment forms; the value spans a
-// quoted string (with escape handling) or an unquoted run that may contain
-// punctuation such as %, : or @, so a value suffix can never leak past an
-// allowlisted prefix.
+// families, and proxy-style URL userinfo. The bearer/token value must
+// contain a digit or punctuation, so credential material is removed while
+// plain prose such as "401 Unauthorized: access token expired" survives.
+// Named credential keys are also redacted in common header, JSON, Go-map
+// and assignment forms; the value spans a quoted string (with escape
+// handling), a bracketed Go header list, or an unquoted run that may
+// contain punctuation such as %, : or &, so a value suffix can never leak
+// past an allowlisted prefix. Assignment values still end at '&', keeping
+// adjacent query parameters and prose visible.
 var (
-	failureAuthHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=%:-]+`)
+	failureAuthHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=%:-]*[0-9._~+/=%:-][A-Za-z0-9._~+/=%:-]*`)
 	failureOtherAuthPattern   = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:basic|digest|negotiate)[ \t]+[^\r\n\x{0085}\x{2028}\x{2029}]+`)
 	failureGHTokenPattern     = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
 	failureURLUserinfoPattern = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
-	failureNamedKeyPattern    = regexp.MustCompile(`(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|authorization|passwords?|passwds?|credentials?|secrets?|tokens?)(["']??\s*[:=]\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
+)
+
+// failureNamedKeys is the credential key alternation shared by the
+// colon-delimited and equals-delimited named-key patterns.
+const failureNamedKeys = `(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|authorization|passwords?|passwds?|credentials?|secrets?|tokens?)`
+
+var (
+	// Header form "Name: value", including Go's http.Header map rendering
+	// "map[Name:[v1 v2]]": raw values may contain punctuation such as '&',
+	// so they span until whitespace, quotes or structural delimiters.
+	failureNamedHeaderPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|(\[[^\]]*\])|([^\s"',;)\]}\[{<>?#]+))`)
+	// Assignment form "key=value": '&' separates adjacent query or body
+	// parameters, so it stays a value boundary.
+	failureNamedAssignPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*=\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
 )
 
 // Bearer and token credentials are already redacted when matching named keys.
@@ -745,33 +762,35 @@ const failureRedactedMarker = "[REDACTED]"
 // field, keeping its label, delimiters and surrounding quotes intact. The
 // scheme-label exemption applies only to Authorization headers; for every
 // other credential name even a bare "bearer"/"token" value is redacted.
-func failureNamedKeyRedact(match string) string {
-	parts := failureNamedKeyPattern.FindStringSubmatchIndex(match)
-	if parts == nil {
-		return match
-	}
-	start, end := -1, -1
-	for group := 3; 2*group+1 < len(parts); group++ {
-		if start = parts[2*group]; start >= 0 {
-			end = parts[2*group+1]
-			break
+func failureNamedKeyRedact(pattern *regexp.Regexp) func(string) string {
+	return func(match string) string {
+		parts := pattern.FindStringSubmatchIndex(match)
+		if parts == nil {
+			return match
 		}
-	}
-	if end < 0 {
-		return match
-	}
-	if strings.EqualFold(match[parts[2]:parts[3]], "authorization") {
-		value := match[start:end]
-		for _, scheme := range failureAuthSchemes {
-			// Keep the bare scheme label, and the already-redacted quoted
-			// "scheme [REDACTED]" form; any other value (including scheme
-			// labels with a non-redacted tail) is credential material.
-			if strings.EqualFold(value, scheme) || strings.EqualFold(value, scheme+" "+failureRedactedMarker) {
-				return match
+		start, end := -1, -1
+		for group := 3; 2*group+1 < len(parts); group++ {
+			if start = parts[2*group]; start >= 0 {
+				end = parts[2*group+1]
+				break
 			}
 		}
+		if end < 0 {
+			return match
+		}
+		if strings.EqualFold(match[parts[2]:parts[3]], "authorization") {
+			value := match[start:end]
+			for _, scheme := range failureAuthSchemes {
+				// Keep the bare scheme label, and the already-redacted quoted
+				// "scheme [REDACTED]" form; any other value (including scheme
+				// labels with a non-redacted tail) is credential material.
+				if strings.EqualFold(value, scheme) || strings.EqualFold(value, scheme+" "+failureRedactedMarker) {
+					return match
+				}
+			}
+		}
+		return match[:start] + failureRedactedMarker + match[end:]
 	}
-	return match[:start] + failureRedactedMarker + match[end:]
 }
 
 // failureSummary renders an error cause as a safe failure summary: control
@@ -787,7 +806,8 @@ func failureSummary(text string) string {
 	line = failureAuthHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
 	line = failureGHTokenPattern.ReplaceAllString(line, "[REDACTED]")
 	line = failureURLUserinfoPattern.ReplaceAllString(line, "${1}[REDACTED]@")
-	line = failureNamedKeyPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact)
+	line = failureNamedHeaderPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedHeaderPattern))
+	line = failureNamedAssignPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedAssignPattern))
 	runes := []rune(line)
 	if len(runes) > failureSummaryLimit {
 		return string(runes[:failureSummaryLimit]) + "..."
