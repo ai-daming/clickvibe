@@ -251,6 +251,28 @@ CREATE TABLE IF NOT EXISTS audit_comments (
 PRAGMA user_version = 6;
 `
 
+// migrationV7 adds the durable pending-delivery queue for review and merged
+// audit milestones: rows persist (before any POST) the minimal routing
+// identity plus the final sanitized comment body, so accepted milestones
+// survive dispatcher queue saturation and daemon restarts. The attempt
+// journal stays the once-only gate: delivery claims the journal and retires
+// the row in one atomic transaction. Internal like the journal — API and
+// scheduling paths never read it.
+const migrationV7 = `
+CREATE TABLE IF NOT EXISTS audit_pending (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	repo TEXT NOT NULL COLLATE NOCASE,
+	issue_number INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	marker_key TEXT NOT NULL,
+	body TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	UNIQUE (task_id, marker_key)
+);
+PRAGMA user_version = 7;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -295,9 +317,14 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 5:
-			_, err := tx.Exec(migrationV6)
-			return err
+			if _, err := tx.Exec(migrationV6); err != nil {
+				return err
+			}
+			fallthrough
 		case 6:
+			_, err := tx.Exec(migrationV7)
+			return err
+		case 7:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)

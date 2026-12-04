@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != 7 {
+		t.Fatalf("schema version = %d, want 7", version)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("fresh schema version = %d, want 6", version)
+	if version != 7 {
+		t.Fatalf("fresh schema version = %d, want 7", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != 7 {
+		t.Fatalf("schema version = %d, want 7", version)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -389,6 +389,173 @@ func TestAuditJournalClaimsOnceAcrossReopen(t *testing.T) {
 		if claimed, err := second.ClaimAuditMarker(ctx, taskID, key); err != nil || claimed {
 			t.Fatalf("claim %s survived reopen: claimed=%v err=%v", key, claimed, err)
 		}
+	}
+}
+
+// TestAuditPendingDeliveryEnqueueDedupesAndClaimsAtomically covers the
+// durable pending-delivery queue: enqueue dedupes against both the attempt
+// journal and earlier pending rows before any POST, the FIFO scan never
+// claims, the claim transition retires the row in the same transaction, a
+// lost claim still retires the stale row, and an unknown task fails the
+// foreign key instead of being swallowed.
+func TestAuditPendingDeliveryEnqueueDedupesAndClaimsAtomically(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "audit-pending.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	seedTasks(t, db, "example/repo", Queued)
+	tasks, _, err := db.Tasks(ctx, Filter{})
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("seed: %v, %v", tasks, err)
+	}
+	task := tasks[0]
+
+	delivery := AuditDelivery{TaskID: task.ID, Repo: task.Repo, IssueNumber: task.IssueNumber,
+		Kind: "review", MarkerKey: "review/run=5", Body: "final sanitized body"}
+	id, inserted, err := db.EnqueueAuditDelivery(ctx, delivery)
+	if err != nil || !inserted || id == 0 {
+		t.Fatalf("first enqueue: id=%d inserted=%v err=%v", id, inserted, err)
+	}
+	// Same milestone key: pending dedupe must skip, never enqueue twice.
+	if _, inserted, err = db.EnqueueAuditDelivery(ctx, delivery); err != nil || inserted {
+		t.Fatalf("duplicate pending enqueue must skip: inserted=%v err=%v", inserted, err)
+	}
+	// A milestone already attempted (journal claim) never enqueues again.
+	if claimed, err := db.ClaimAuditMarker(ctx, task.ID, "review/run=6"); err != nil || !claimed {
+		t.Fatalf("journal claim: %v %v", claimed, err)
+	}
+	attempted := delivery
+	attempted.MarkerKey = "review/run=6"
+	if _, inserted, err = db.EnqueueAuditDelivery(ctx, attempted); err != nil || inserted {
+		t.Fatalf("attempted milestone must not enqueue: inserted=%v err=%v", inserted, err)
+	}
+	// Unknown task identity fails the foreign key instead of being skipped.
+	if _, _, err = db.EnqueueAuditDelivery(ctx, AuditDelivery{TaskID: "t-unknown",
+		Repo: "example/repo", IssueNumber: 1, Kind: "review", MarkerKey: "review/run=9", Body: "x"}); err == nil {
+		t.Fatal("enqueue on unknown task must fail the foreign key")
+	}
+
+	// FIFO scan returns rows in insertion order without claiming them.
+	second := delivery
+	second.MarkerKey = "review/run=7"
+	if _, inserted, err = db.EnqueueAuditDelivery(ctx, second); err != nil || !inserted {
+		t.Fatalf("second enqueue: %v %v", inserted, err)
+	}
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending scan: %d rows, %v", len(pending), err)
+	}
+	if pending[0].MarkerKey != "review/run=5" || pending[1].MarkerKey != "review/run=7" {
+		t.Fatalf("pending scan is not FIFO: %q, %q", pending[0].MarkerKey, pending[1].MarkerKey)
+	}
+	if pending[0].ID != id || pending[0].Body != "final sanitized body" || pending[0].TaskID != task.ID {
+		t.Fatalf("pending row lost routing evidence or body: %+v", pending[0])
+	}
+
+	// Claim transitions pending→claimed atomically: row retired, journal
+	// claimed, milestone returned for the one POST.
+	claimedDelivery, claimed, err := db.ClaimAuditDelivery(ctx, id)
+	if err != nil || !claimed || claimedDelivery.MarkerKey != "review/run=5" {
+		t.Fatalf("claim: claimed=%v delivery=%+v err=%v", claimed, claimedDelivery, err)
+	}
+	if claimedJournal, err := db.AuditMarkerClaimed(ctx, task.ID, "review/run=5"); err != nil || !claimedJournal {
+		t.Fatalf("claim did not record the shared journal row: %v %v", claimedJournal, err)
+	}
+	// The claim is once-only: a second claim of the same id finds no row, and
+	// the journal keeps the milestone from ever being re-claimed.
+	if _, claimedAgain, err := db.ClaimAuditDelivery(ctx, id); err != nil || claimedAgain {
+		t.Fatalf("second claim must find no row: claimed=%v err=%v", claimedAgain, err)
+	}
+	if claimed, err = db.ClaimAuditMarker(ctx, task.ID, "review/run=5"); err != nil || claimed {
+		t.Fatalf("journal claim must stay: claimed=%v err=%v", claimed, err)
+	}
+
+	// A stale pending row whose journal claim already exists (an uncertain
+	// earlier attempt) retires without re-claiming or POSTing.
+	stale := AuditDelivery{TaskID: task.ID, Repo: task.Repo, IssueNumber: task.IssueNumber,
+		Kind: "review", MarkerKey: "review/run=6", Body: "stale"}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`INSERT INTO audit_pending(task_id, repo, issue_number, kind, marker_key, body, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, stale.TaskID, stale.Repo, stale.IssueNumber, stale.Kind,
+			stale.MarkerKey, stale.Body, ns(time.Now().UTC()))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stalePending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(stalePending) != 2 || stalePending[1].MarkerKey != "review/run=6" {
+		t.Fatalf("stale seed: %+v, %v", stalePending, err)
+	}
+	if _, claimed, err = db.ClaimAuditDelivery(ctx, stalePending[1].ID); err != nil || claimed {
+		t.Fatalf("stale row must retire with a lost claim: claimed=%v err=%v", claimed, err)
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 1 {
+		t.Fatalf("stale row was not retired: %d rows, %v", len(remaining), err)
+	}
+
+	// Retire removes an unroutable row without recording any attempt.
+	last, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(last) != 1 {
+		t.Fatalf("last row: %d, %v", len(last), err)
+	}
+	if retired, err := db.RetireAuditDelivery(ctx, last[0].ID); err != nil || !retired {
+		t.Fatalf("retire: %v %v", retired, err)
+	}
+	if claimedJournal, err := db.AuditMarkerClaimed(ctx, task.ID, "review/run=7"); err != nil || claimedJournal {
+		t.Fatalf("retire must not claim the journal: %v %v", claimedJournal, err)
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("drained queue: %d rows, %v", len(remaining), err)
+	}
+}
+
+// TestAuditPendingDeliverySurvivesReopen pins the recovery contract: pending
+// rows are durable across a daemon restart, keep their FIFO order, and are
+// delivered (claimed and retired) exactly once by the restarted process.
+func TestAuditPendingDeliverySurvivesReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "audit-reopen.db")
+	first, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedTasks(t, first, "example/repo", Queued)
+	tasks, _, err := first.Tasks(ctx, Filter{})
+	if err != nil || len(tasks) != 2 {
+		first.Close()
+		t.Fatalf("seed: %v, %v", tasks, err)
+	}
+	task := tasks[0]
+	for _, key := range []string{"review/run=1", "merge/pr=2:head=a"} {
+		if _, inserted, err := first.EnqueueAuditDelivery(ctx, AuditDelivery{TaskID: task.ID,
+			Repo: task.Repo, IssueNumber: task.IssueNumber, Kind: "review",
+			MarkerKey: key, Body: "body " + key}); err != nil || !inserted {
+			first.Close()
+			t.Fatalf("enqueue %s: inserted=%v err=%v", key, inserted, err)
+		}
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Open(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	pending, err := second.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 2 || pending[0].MarkerKey != "review/run=1" {
+		t.Fatalf("pending rows did not survive reopen in order: %+v, %v", pending, err)
+	}
+	delivered, claimed, err := second.ClaimAuditDelivery(ctx, pending[0].ID)
+	if err != nil || !claimed || delivered.Body != "body review/run=1" {
+		t.Fatalf("restarted claim: claimed=%v delivery=%+v err=%v", claimed, delivered, err)
+	}
+	remaining, err := second.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(remaining) != 1 || remaining[0].MarkerKey != "merge/pr=2:head=a" {
+		t.Fatalf("remaining pending after restart delivery: %+v, %v", remaining, err)
 	}
 }
 

@@ -58,6 +58,12 @@ type Publisher struct {
 	Store  *store.Store
 	GitHub GitHub
 
+	// Resolve, when set, maps a pending row's stored repo slug back to the
+	// live repo configuration at send time — a local SQLite configuration
+	// read, never a remote call or a scheduling-only lookup. When nil the
+	// POST falls back to the minimal routing identity (the repo slug alone).
+	Resolve func(ctx context.Context, repo string) (config.Repo, error)
+
 	// timeout overrides publishTimeout in tests; zero keeps the default.
 	timeout time.Duration
 	// logf receives one-line redacted warnings; production defaults to the
@@ -199,6 +205,73 @@ func ReconcileMarkerKey(revision int64) string {
 // second POST.
 func ReconcileMarkerLine(taskID string, revision int64) string {
 	return markerLine(taskID, kindReconcile, ReconcileMarkerKey(revision))
+}
+
+// DeliverPending claims one durably pending review or merged milestone and
+// issues its single POST outside any SQLite transaction. The claim shares
+// the live milestones' attempt journal, so pending→claimed is one atomic
+// SQLite transition (the pending row retires with the claim) and an
+// uncertain POST outcome keeps the claim: neither this process nor a
+// restarted daemon ever re-posts. Routing resolves at send time from the
+// stored repo slug — a local configuration read, never a remote call; an
+// unroutable row retires with one redacted warning instead of re-entering
+// the drain forever. A claim error leaves the row pending (nothing was
+// attempted, so recovery stays possible) and is returned so the dispatcher
+// can back off instead of refetching in a hot loop.
+func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDelivery) error {
+	if p == nil || p.Store == nil || p.GitHub == nil {
+		return nil
+	}
+	if delivery.ID == 0 || delivery.TaskID == "" || delivery.IssueNumber <= 0 || strings.TrimSpace(delivery.Repo) == "" {
+		p.retirePending(ctx, delivery, "incomplete pending milestone identity")
+		return nil
+	}
+	repo := config.Repo{Repo: delivery.Repo}
+	if p.Resolve != nil {
+		resolved, err := p.Resolve(ctx, delivery.Repo)
+		if err != nil {
+			p.retirePending(ctx, delivery,
+				"repo configuration unavailable: "+sanitizeCause(newRedactor("", nil), err))
+			return nil
+		}
+		repo = resolved
+	}
+	timeout := p.timeout
+	if timeout <= 0 {
+		timeout = publishTimeout
+	}
+	side, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	// The redactor is empty here by construction: pending rows deliberately
+	// store no private reply or steering text, so failure lines only get
+	// secret redaction, single-line folding, and bounding.
+	redactor := newRedactor("", nil)
+	taskField, keyField := logField(delivery.TaskID), logField(delivery.MarkerKey)
+	_, claimed, err := p.Store.ClaimAuditDelivery(side, delivery.ID)
+	if err != nil {
+		p.warnf("task %s %s claim failed, pending row kept: %s", taskField, keyField,
+			sanitizeCause(redactor, err))
+		return err
+	}
+	if !claimed {
+		return nil // already attempted elsewhere: never a second POST
+	}
+	if _, err := p.GitHub.PostComment(side, repo, delivery.IssueNumber, delivery.Body); err != nil {
+		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField,
+			sanitizeCause(redactor, err))
+	}
+	return nil
+}
+
+// retirePending drops one unroutable pending row and says so with one
+// redacted line. Nothing was claimed or posted, and without the retire the
+// row would re-enter every future drain.
+func (p *Publisher) retirePending(ctx context.Context, delivery store.AuditDelivery, cause string) {
+	if _, err := p.Store.RetireAuditDelivery(ctx, delivery.ID); err != nil {
+		cause += " (retire failed: " + sanitizeCause(newRedactor("", nil), err) + ")"
+	}
+	p.warnf("task %s %s pending milestone retired unroutable: %s",
+		logField(delivery.TaskID), delivery.Kind, singleLine(cause))
 }
 
 func (p *Publisher) warnf(format string, args ...any) {

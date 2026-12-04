@@ -832,3 +832,60 @@ func TestAsyncAuditReconcilePauseDoesNotStallFail(t *testing.T) {
 		t.Fatalf("dispatcher did not drain cleanly: %v", err)
 	}
 }
+
+// TestReviewProbeMilestonesSurviveDefaultQueueBackpressure reproduces the F6
+// reviewer probe: with one review POST held open on GitHub and the closure
+// queue conceptually saturated by 64 synthetic fillers, the actual accepted
+// review and confirmed merge milestones still persist durably (nothing sheds
+// them and the lifecycle never waits on the stalled POST), and once the
+// service recovers every milestone attempts exactly once — all 67, in
+// insertion order: the 65 synthetic fillers first, then the actual review,
+// then the merge.
+func TestReviewProbeMilestonesSurviveDefaultQueueBackpressure(t *testing.T) {
+	f := newAuditFlow(t, nil)
+	f.decide = func(int) string { return review.Approve }
+	held := newGatedAudit()
+	held.entered = make(chan struct{}, 128)
+	dispatcher := audit.NewDispatcher(f.ctx, &audit.Publisher{Store: f.db, GitHub: held}, 0)
+	t.Cleanup(func() { _ = dispatcher.Close() })
+	f.engine.Audit = dispatcher
+
+	task, found, err := f.db.Claim(f.ctx, 1, []string{f.repo.Repo})
+	if err != nil || !found {
+		t.Fatalf("claim: found=%v err=%v", found, err)
+	}
+	const fillerRunID = 1000
+	pr := merge.PullRequest{Number: 17, HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	verdict := &review.Verdict{Decision: review.Approve, Summary: "synthetic queue filler"}
+	dispatcher.Review(f.ctx, f.repo, task, 1, fillerRunID, pr, verdict)
+	waitForAuditSignal(t, held.entered, "first audit POST")
+	for i := 1; i <= 64; i++ {
+		dispatcher.Review(f.ctx, f.repo, task, 1, fillerRunID+int64(i), pr, verdict)
+	}
+
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.db.Task(f.ctx, task.ID)
+	if err != nil || stored.State != store.Merged {
+		t.Fatalf("pipeline must commit merged while the queue is stalled: state=%s err=%v", stored.State, err)
+	}
+	held.openGate()
+	if err := dispatcher.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var fillers, actualReviews, merges int
+	for _, body := range held.posts() {
+		switch {
+		case strings.Contains(body, "synthetic queue filler"):
+			fillers++
+		case strings.Contains(body, "kind=review"):
+			actualReviews++
+		case strings.Contains(body, "kind=merged"):
+			merges++
+		}
+	}
+	if fillers != 65 || actualReviews != 1 || merges != 1 {
+		t.Fatalf("after service recovered and the dispatcher drained: fillers=%d actual reviews=%d actual merges=%d, want 65/1/1", fillers, actualReviews, merges)
+	}
+}

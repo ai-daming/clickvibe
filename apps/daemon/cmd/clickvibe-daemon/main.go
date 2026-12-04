@@ -178,14 +178,20 @@ func serve(cfg config.Config, db *store.Store) error {
 	defer manager.Close()
 	// Milestone audit comments are dispatched asynchronously off the task
 	// lifecycle: a stalled GitHub POST must never delay a review→merge
-	// transition, confirmMerge's return, or a reconcile pause. The dispatcher
-	// runs on daemon lifetime (detached from per-turn contexts) and is
-	// drained with a bounded wait before serve returns, so the store below is
-	// not raced by an in-flight audit claim on shutdown.
-	dispatcher := audit.NewDispatcher(ctx, &audit.Publisher{Store: db, GitHub: client}, 0)
+	// transition, confirmMerge's return, or a reconcile pause. Review and
+	// merged milestones queue durably in SQLite (surviving saturation and
+	// restarts), reconcile pauses use the bounded closure queue with the
+	// observer as its retry path. The dispatcher runs on daemon lifetime
+	// (detached from per-turn contexts) and is drained with a bounded wait
+	// before serve returns, so the store below is not raced by an in-flight
+	// audit claim on shutdown; durable rows the bound does not reach stay
+	// pending for the next daemon. The repo resolver rehydrates a pending
+	// row's stored slug into the live repo configuration at send time — a
+	// local config read, never a remote call.
+	dispatcher := audit.NewDispatcher(ctx, &audit.Publisher{Store: db, GitHub: client, Resolve: repos.Resolve}, 0)
 	defer func() {
 		if err := dispatcher.Close(); err != nil {
-			log.Printf("clickvibe audit dispatch: bounded shutdown expired, queued milestones dropped: %v", err)
+			log.Printf("clickvibe audit dispatch: bounded shutdown expired, unattempted milestones stay pending in the store for restart recovery: %v", err)
 		}
 	}()
 	engine := &runner.Engine{

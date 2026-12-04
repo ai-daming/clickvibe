@@ -1,10 +1,11 @@
 package audit
 
 // Tests for the daemon-owned asynchronous dispatcher: a milestone POST held
-// open on GitHub must never block the caller, queue order must survive the
-// stall (review before merged), overflow must shed with an explicit safe
-// loss line, shutdown must drain with a bound, and the durable
-// claim-before-POST with no retries must hold on timeout paths.
+// open on GitHub must never block the caller, review/merged milestones queue
+// durably in SQLite (strict FIFO, nothing sheds them, restart recovery), the
+// closure queue sheds overflow with an explicit safe loss line, shutdown
+// drains with a bound, and the durable claim-before-POST with no retries
+// must hold on timeout paths.
 
 import (
 	"context"
@@ -155,10 +156,11 @@ func TestDispatcherPostsAsynchronouslyInEnqueueOrder(t *testing.T) {
 	}
 }
 
-// TestDispatcherShedsOverflowWithSafeLoss fills the bounded queue behind a
-// held POST: the overflowing milestone is shed before any claim exists, the
-// loss is one single-line warning carrying only the task identity and kind,
-// and the admitted milestones still post without duplication.
+// TestDispatcherShedsOverflowWithSafeLoss exercises the closure queue behind
+// a held POST: the overflowing reconcile closure is shed before any claim
+// exists, the loss is one single-line warning carrying only the task identity
+// and kind, and the durable milestones still post without duplication —
+// review/merged never occupy (or shed from) the bounded closure queue.
 func TestDispatcherShedsOverflowWithSafeLoss(t *testing.T) {
 	ctx, db, task := fixture(t, nil)
 	gated := newGatedHost()
@@ -167,23 +169,29 @@ func TestDispatcherShedsOverflowWithSafeLoss(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 	repo := testRepoConfig(false)
 
-	// The worker occupies itself with a held review POST; the next milestone
-	// fills the single queue slot.
+	// The worker occupies itself with a held review POST. The merged
+	// milestone is durable — it waits in SQLite, never in the bounded
+	// closure queue — and the first reconcile closure fills that queue's
+	// single slot.
 	d.Review(ctx, repo, task, 1, 81, testPR(17, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), testVerdict())
 	waitForDispatchSignal(t, gated.entered, "the review POST entering GitHub")
 	d.Merged(ctx, repo, task, testPR(17, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+	d.enqueue(task, kindReconcile, func(context.Context) {})
 	if admitted := d.enqueue(task, kindReconcile, func(context.Context) {}); admitted {
 		t.Fatal("overflow was admitted past the bounded queue")
 	}
 	gated.openTheGate()
-	posts := waitForDispatchPosts(t, gated, 2, "the two admitted milestones")
+	posts := waitForDispatchPosts(t, gated, 2, "the two durable milestones")
 	if n := gated.attempts(); n != 2 {
-		t.Fatalf("attempts = %d, want exactly the two admitted milestones", n)
+		t.Fatalf("attempts = %d, want exactly the two durable milestones", n)
 	}
 	for _, body := range posts {
 		if kind, _ := markerKind(body); kind == "reconcile" {
 			t.Fatalf("the shed milestone was attempted anyway: %.200s", body)
 		}
+	}
+	if kind, key := markerKind(posts[0]); kind != "review" || key != "review/run=81" {
+		t.Fatalf("first post = %s/%s, want the held review before the durable merged", kind, key)
 	}
 	logged := lines()
 	if len(logged) != 1 {
@@ -297,12 +305,14 @@ func TestDispatcherPostTimeoutKeepsClaimWithoutRetry(t *testing.T) {
 	}
 }
 
-// TestDispatcherCloseIsBoundedWhenPostStalled covers the shutdown bound: a
-// POST still held open past the drain window makes Close return the deadline
-// error in bounded time, cancels the dispatch context immediately, and the
-// worker then sheds the queued milestone (never claiming or POSTing it) and
-// exits. The cancelled in-flight POST keeps its durable claim and is never
-// retried, even after GitHub would have let it through.
+// TestDispatcherCloseIsBoundedWhenPostStalled covers the shutdown bound with
+// durable rows: a POST still held open past the drain window makes Close
+// return the deadline error in bounded time and cancels the dispatch context
+// immediately; the cancelled in-flight POST keeps its durable claim and is
+// never retried (even after GitHub would have let it through), while the
+// never-attempted merged milestone is not dropped — it stays durably pending
+// and a restarted dispatcher delivers it exactly once, in FIFO order, when
+// the service recovers.
 func TestDispatcherCloseIsBoundedWhenPostStalled(t *testing.T) {
 	ctx, db, task := fixture(t, nil)
 	gated := newGatedHost()
@@ -315,7 +325,6 @@ func TestDispatcherCloseIsBoundedWhenPostStalled(t *testing.T) {
 		pubWarnings = append(pubWarnings, fmt.Sprintf(format, args...))
 	}
 	d := NewDispatcher(ctx, publisher, 1)
-	lines := captureDispatchLines(d)
 	d.closeLimit = 50 * time.Millisecond
 	repo := testRepoConfig(false)
 
@@ -347,17 +356,43 @@ func TestDispatcherCloseIsBoundedWhenPostStalled(t *testing.T) {
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "post failed, claim kept") {
 		t.Fatalf("cancelled POST warnings = %q, want one 'post failed, claim kept' line", warnings)
 	}
-	logged := lines()
-	if len(logged) != 1 || !strings.Contains(logged[0], task.ID) ||
-		!strings.Contains(logged[0], "merged") || !strings.Contains(logged[0], "dropped") {
-		t.Fatalf("queued milestone loss was not logged safely: %q", logged)
-	}
 	// Even if GitHub later lets the held POST through, nothing retries.
 	gated.openTheGate()
 	time.Sleep(20 * time.Millisecond)
 	if gated.attempts() != 1 || len(gated.posts()) != 0 {
 		t.Fatalf("work was retried after the shutdown expiry: attempts=%d bodies=%d",
 			gated.attempts(), len(gated.posts()))
+	}
+
+	// The merged milestone was never dropped: it stays durably pending —
+	// minimal routing identity plus the final sanitized body, nothing else —
+	// and the next daemon delivers it exactly once, after the cancelled
+	// review attempt's kept claim has already retired that milestone key.
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending rows after bounded shutdown: %d, %v", len(pending), err)
+	}
+	if pending[0].Kind != "merged" || pending[0].MarkerKey != "merge/pr=17:head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" ||
+		pending[0].TaskID != task.ID || pending[0].IssueNumber != task.IssueNumber {
+		t.Fatalf("pending row lost routing evidence: %+v", pending[0])
+	}
+	if !strings.Contains(pending[0].Body, MarkerPrefix) || strings.Contains(pending[0].Body, "synthetic") {
+		t.Fatalf("pending body is not the final bounded comment: %.200s", pending[0].Body)
+	}
+	recovered := NewDispatcher(ctx, publisher, 0)
+	if err := recovered.Close(); err != nil {
+		t.Fatalf("restarted dispatcher did not drain: %v", err)
+	}
+	if gated.attempts() != 2 || len(gated.posts()) != 1 {
+		t.Fatalf("restart recovery: attempts=%d bodies=%d, want exactly one delivery for the pending merged milestone",
+			gated.attempts(), len(gated.posts()))
+	}
+	if kind, key := markerKind(gated.posts()[0]); kind != "merged" ||
+		key != "merge/pr=17:head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" {
+		t.Fatalf("recovered post = %s/%s, want the pending merged milestone", kind, key)
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("delivered row was not retired: %d rows, %v", len(remaining), err)
 	}
 }
 
@@ -375,6 +410,122 @@ func TestDispatcherWithNilPublisherIsSafe(t *testing.T) {
 	}
 	if logged := lines(); len(logged) != 0 {
 		t.Fatalf("nil publisher logged: %q", logged)
+	}
+}
+
+// TestDispatcherDurableQueueDeliversInInsertionOrderUnderSaturation is the
+// dispatcher-level F6 core: with the first POST held open on GitHub, 65 more
+// milestones and the merged milestone all persist durably (nothing sheds, no
+// closure-queue involvement), each stored row carries only the final
+// sanitized body and routing identity — never the raw verdict or the task's
+// private reply and steering text — and on release every milestone posts
+// exactly once in insertion order (all reviews, then the merged).
+func TestDispatcherDurableQueueDeliversInInsertionOrderUnderSaturation(t *testing.T) {
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = "private human reply text"
+		task.Steering = []string{"secret steering note"}
+		return nil
+	})
+	gated := newGatedHost()
+	// The drain must never block on the test double's signal buffer, so it
+	// holds every milestone's entry signal (same as the runner-level probe).
+	gated.entered = make(chan struct{}, 128)
+	d := NewDispatcher(ctx, &Publisher{Store: db, GitHub: gated}, 0)
+	lines := captureDispatchLines(d)
+	t.Cleanup(func() { _ = d.Close() })
+	repo := testRepoConfig(false)
+	pr := testPR(17, "dddddddddddddddddddddddddddddddddddddddd")
+	verdict := &review.Verdict{Decision: review.Approve,
+		Summary: "approved after reading secret steering note"}
+
+	d.Review(ctx, repo, task, 1, 900, pr, verdict)
+	waitForDispatchSignal(t, gated.entered, "the first review POST entering GitHub")
+	for runID := int64(901); runID <= 964; runID++ {
+		d.Review(ctx, repo, task, 1, runID, pr, verdict)
+	}
+	d.Merged(ctx, repo, task, pr)
+	if logged := lines(); len(logged) != 0 {
+		t.Fatalf("saturation must not shed durable milestones: %q", logged)
+	}
+	// 65 milestones wait durably (reviews 901-964 plus the merged one; the
+	// held review's row is already claimed and retired). Each stored row
+	// carries only the final sanitized comment and routing identity — the
+	// private reply and the quoted steering note are redacted out of the
+	// rendered body and never stored as raw fields.
+	pending, err := db.PendingAuditDeliveries(ctx, 100)
+	if err != nil || len(pending) != 65 {
+		t.Fatalf("pending rows during the stall: %d, %v", len(pending), err)
+	}
+	for _, row := range pending {
+		if strings.Contains(row.Body, "private human reply text") ||
+			strings.Contains(row.Body, "secret steering note") {
+			t.Fatalf("stored row leaks private text: %.200s", row.Body)
+		}
+		if row.Repo != repo.Repo || row.IssueNumber != task.IssueNumber || row.TaskID != task.ID {
+			t.Fatalf("stored row lost routing identity: %+v", row)
+		}
+	}
+	gated.openTheGate()
+	posts := waitForDispatchPosts(t, gated, 66, "every durable milestone in order")
+	for i, body := range posts[:65] {
+		if kind, key := markerKind(body); kind != "review" || key != fmt.Sprintf("review/run=%d", 900+i) {
+			t.Fatalf("post %d = %s/%s, want strict review FIFO", i, kind, key)
+		}
+	}
+	if kind, _ := markerKind(posts[65]); kind != "merged" {
+		t.Fatalf("last post = %s, want the merged milestone after every review", kind)
+	}
+	if !strings.Contains(posts[0], "[REDACTED]") {
+		t.Fatalf("the quoted steering note was not redacted in the rendered body: %.200s", posts[0])
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close after drain: %v", err)
+	}
+}
+
+// TestDispatcherDeliversPendingRowsLeftByAPreviousDaemon pins startup
+// recovery: rows a previous daemon persisted but never attempted are picked
+// up by the next dispatcher's first pass, posted verbatim in FIFO order,
+// retired on delivery, and an already delivered key can never enqueue again.
+func TestDispatcherDeliversPendingRowsLeftByAPreviousDaemon(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	repo := testRepoConfig(false)
+	gated := &recordingGitHub{}
+	seed := []struct{ kind, key string }{
+		{kindReview, "review/run=71"},
+		{kindMerged, "merge/pr=17:head=cccccccccccccccccccccccccccccccccccccccc"},
+	}
+	for _, milestone := range seed {
+		_, inserted, err := db.EnqueueAuditDelivery(ctx, store.AuditDelivery{TaskID: task.ID,
+			Repo: repo.Repo, IssueNumber: task.IssueNumber, Kind: milestone.kind,
+			MarkerKey: milestone.key, Body: "final body for " + milestone.key})
+		if err != nil || !inserted {
+			t.Fatalf("seed %s: inserted=%v err=%v", milestone.key, inserted, err)
+		}
+	}
+
+	d := NewDispatcher(ctx, &Publisher{Store: db, GitHub: gated}, 0)
+	if err := d.Close(); err != nil {
+		t.Fatalf("startup drain: %v", err)
+	}
+	if gated.tries() != 2 || gated.posts() != 2 {
+		t.Fatalf("startup drain attempts=%d posts=%d, want both pending rows once", gated.tries(), gated.posts())
+	}
+	if !strings.Contains(gated.bodies[0], "final body for review/run=71") ||
+		!strings.Contains(gated.bodies[1], "final body for merge/pr=17") {
+		t.Fatalf("pending bodies were not posted verbatim in FIFO order: %q", gated.bodies)
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("delivered rows were not retired: %d rows, %v", len(remaining), err)
+	}
+	// The delivered key can never enqueue (or post) again.
+	if _, inserted, err := db.EnqueueAuditDelivery(ctx, store.AuditDelivery{TaskID: task.ID,
+		Repo: repo.Repo, IssueNumber: task.IssueNumber, Kind: kindReview,
+		MarkerKey: "review/run=71", Body: "duplicate"}); err != nil || inserted {
+		t.Fatalf("delivered key enqueued again: inserted=%v err=%v", inserted, err)
+	}
+	if gated.tries() != 2 {
+		t.Fatalf("delivered milestone was attempted again: %d", gated.tries())
 	}
 }
 
