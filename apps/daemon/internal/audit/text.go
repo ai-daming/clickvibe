@@ -262,17 +262,45 @@ func stripControls(text string) string {
 	}, text)
 }
 
-// quote prepares one untrusted string for the comment body. When the
-// redactor cannot cover every private transcript it fails closed to a
+// clipSafe collapses every embedded clipped GitHub CLI diagnostic to its
+// safe source/status diagnosis and reports whether nothing clipped remains.
+// Spans are replaced surgically so joined or wrapped composites keep their
+// public segments. When a clip signal survives outside any recognizable
+// span — an ellipsis or indicator that cannot be attributed to a bounded
+// diagnostic — the caller must fail closed to the whole-text diagnosis: the
+// stranded fragment may quote private task text.
+func clipSafe(text string) (string, bool) {
+	if !clippedCLIDiagnostic(text) {
+		return text, true
+	}
+	replaced := cliClipSpanPattern.ReplaceAllStringFunc(text, func(span string) string {
+		return safeCLIDiagnosis(foldLine(span))
+	})
+	if clippedCLIDiagnostic(replaced) {
+		return text, false
+	}
+	return replaced, true
+}
+
+// quote prepares one untrusted string for the comment body. A copied clipped
+// GitHub CLI diagnostic is collapsed to its safe diagnosis first — the
+// stranded prefix cannot be proven covered by the verbatim patterns — and an
+// unattributable clip signal fails closed to the whole-text diagnosis. When
+// the redactor cannot cover every private transcript it fails closed to a
 // constant; otherwise control characters are dropped, verbatim private
 // transcripts are removed first (on the full text, before any truncation),
 // credential forms are redacted, hostile markup and mentions are escaped,
-// and the result is rune-bounded.
+// and the result is rune-bounded. Normal short diagnostics — clipped or not
+// — keep their useful text.
 func quote(r *redactor, text string, limit int) string {
+	clipped, safe := clipSafe(text)
+	if !safe {
+		return bound(safeCLIDiagnosis(foldLine(text)), limit)
+	}
 	if !r.coversAll() {
 		return bound(withheldText, limit)
 	}
-	return bound(escapeMarkdown(redactSecrets(r.redact(stripControls(text)))), limit)
+	return bound(escapeMarkdown(redactSecrets(r.redact(stripControls(clipped)))), limit)
 }
 
 // SanitizePrompt prepares one untrusted attention prompt for a public HITL
@@ -281,29 +309,28 @@ func quote(r *redactor, text string, limit int) string {
 // the same task's reply and steering texts, credential-shaped material and
 // local paths are redacted, hostile markup and mentions are escaped, and the
 // result is rune-bounded. The meaningful reason stays readable; only what
-// the audit side channel itself would never post is removed. When the
-// private transcripts cannot be covered by a bounded pattern set it fails
-// closed to the standard withheld constant, and a clipped GitHub CLI
-// diagnostic collapses to its safe source/status diagnosis, so a
-// user-facing prompt can never leak more than an audit comment would.
+// the audit side channel itself would never post is removed. Clipped GitHub
+// CLI diagnostics — however embedded — collapse to the safe diagnosis, and
+// when the private transcripts cannot be covered by a bounded pattern set it
+// fails closed to the standard withheld constant, so a user-facing prompt
+// can never leak more than an audit comment would.
 func SanitizePrompt(text, reply string, steering []string) string {
-	if clippedCLIDiagnostic(text) {
-		return bound(safeCLIDiagnosis(foldLine(text)), causeLimit)
-	}
 	return quote(newRedactor(reply, steering), text, causeLimit)
 }
 
 // GitHub CLI diagnostic shapes, kept in sync with internal/github's
-// commandError / cliInterruptedError formatting. A clipped stderr keeps the
-// bounded prefix and ends in the truncation ellipsis, so this shape — plain
-// text embedded in the error string itself — is the clip signal that
-// survives fmt wrapping, whitespace folding, and persistence through
-// attention prompts and reconcile reasons, including legacy diagnostics
-// stored before this boundary existed.
+// commandError / cliInterruptedError formatting. New CLI errors embed the
+// explicit cliClipIndicator at the clip point; legacy diagnostics only carry
+// the truncation ellipsis. Both signals are plain text embedded in the error
+// string itself, so detection stays position-independent: it survives fmt
+// wrapping, errors.Join, whitespace folding, and persistence through
+// attention prompts and reconcile reasons, including diagnostics stored
+// before this boundary existed.
 const (
 	cliExitShape        = "GitHub CLI exited with status "
 	cliInterruptedShape = "GitHub CLI interrupted: "
 	cliClipSuffix       = "..."
+	cliClipIndicator    = "[clipped]"
 )
 
 // withholdMarker is the explicit withhold signal embedded in the safe
@@ -317,6 +344,14 @@ var (
 	// exceeded" / "context canceled"), so it is allowlisted verbatim and can
 	// safely survive the withhold.
 	cliInterruptCausePattern = regexp.MustCompile(regexp.QuoteMeta(cliInterruptedShape) + `(context (?:deadline exceeded|canceled))`)
+	// cliClipSpanPattern matches one embedded clipped GitHub CLI diagnostic,
+	// from its recognizable shape through its clip signal — the explicit
+	// indicator new errors embed, or the legacy truncation ellipsis. The
+	// shape anchors the match and the lazy detail run ends at the first clip
+	// signal, so only the diagnostic itself is replaced and surrounding
+	// public text stays intact. Line-bounded: multi-line copies fail closed
+	// through the whole-text fallback below.
+	cliClipSpanPattern = regexp.MustCompile(`(?:` + regexp.QuoteMeta(cliExitShape) + `\d+:|` + regexp.QuoteMeta(cliInterruptedShape) + `context (?:deadline exceeded|canceled):)[^\n]*?(?:\.\.\. ` + regexp.QuoteMeta(cliClipIndicator) + `|\.\.\.)`)
 )
 
 // foldLine strips control characters and folds whitespace so clip detection
@@ -325,19 +360,21 @@ func foldLine(text string) string {
 	return singleLine(stripControls(text))
 }
 
-// clippedCLIDiagnostic reports whether text wraps a GitHub CLI summary whose
-// stderr was truncated: a recognizable CLI shape whose folded text ends in
-// the truncation ellipsis. Truncation strands a cut-off prefix that verbatim
-// redaction cannot prove coverage for, so public renderers must fail closed
-// before any fragment escapes. Natural trailing ellipses in non-CLI text do
-// not match; a genuine CLI summary that merely ends in "..." is withheld
-// conservatively.
+// clippedCLIDiagnostic reports whether text embeds a GitHub CLI summary
+// whose stderr was truncated: a recognizable CLI shape carrying either the
+// explicit truncation indicator new errors embed at the clip point, or the
+// legacy ellipsis. Both signals are searched anywhere in the folded text, so
+// errors.Join, suffix wrappers, and persisted prompts are covered — a CLI
+// diagnostic clipped into a longer composite must not leak its stranded
+// prefix. Position-independence is deliberately conservative: a genuine CLI
+// summary that merely carries an ellipsis-looking span is withheld too,
+// rather than risk attributing the ellipsis to the wrong segment.
 func clippedCLIDiagnostic(text string) bool {
 	folded := foldLine(text)
 	if !strings.Contains(folded, cliExitShape) && !strings.Contains(folded, cliInterruptedShape) {
 		return false
 	}
-	return strings.HasSuffix(folded, cliClipSuffix)
+	return strings.Contains(folded, cliClipIndicator) || strings.Contains(folded, cliClipSuffix)
 }
 
 // safeCLIDiagnosis renders the actionable stand-in for a clipped GitHub CLI
@@ -358,22 +395,24 @@ func safeCLIDiagnosis(folded string) string {
 // safe for both the warning log and the GitHub body. Private transcripts are
 // removed before the length bound — truncating first would strand cut-off
 // excerpts no pattern can match — and when redaction coverage is incomplete
-// it fails closed to a constant. A clipped GitHub CLI diagnostic fails
-// closed first: its truncated remainder cannot be proven covered by the
-// verbatim patterns, so only the safe source/status diagnosis survives. It
+// it fails closed to a constant. A clipped GitHub CLI diagnostic collapses
+// to its safe source/status diagnosis, surgically when the clip signal is
+// attributable to a bounded span and to the whole text otherwise; joined
+// composites keep their non-CLI segments, redacted like everything else. It
 // never returns a bare exit code without an actionable diagnosis.
 func sanitizeCause(r *redactor, err error) string {
 	if err == nil {
 		return ""
 	}
 	text := logField(err.Error())
-	if clippedCLIDiagnostic(text) {
-		return bound(safeCLIDiagnosis(foldLine(text)), causeLimit)
-	}
 	if !r.coversAll() {
 		return bound(withheldText, causeLimit)
 	}
-	return bound(redactSecrets(r.redact(text)), causeLimit)
+	clipped, safe := clipSafe(text)
+	if !safe {
+		return bound(safeCLIDiagnosis(foldLine(text)), causeLimit)
+	}
+	return bound(redactSecrets(r.redact(clipped)), causeLimit)
 }
 
 // logField renders text for one warning line: control-free and collapsed to

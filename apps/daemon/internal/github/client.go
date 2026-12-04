@@ -89,6 +89,15 @@ func interruptedCLIError(cause error, detail string) error {
 
 const stderrSummaryLimit = 240
 
+// cliClipIndicator is the explicit truncation signal appended to a clipped
+// stderr summary. Unlike a trailing ellipsis, it stays recognizable when the
+// error string is joined with other errors (errors.Join), wrapped with a
+// suffix, or persisted and re-folded, so public renderers can withhold the
+// clipped — potentially private — remainder wherever the diagnostic ends up.
+// The ellipsis is kept ahead of it for the local diagnostic contract and
+// legacy-shape compatibility. Keep in sync with internal/audit detection.
+const cliClipIndicator = "[clipped]"
+
 var (
 	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
 	// PATs, including suffixes that contain underscores.
@@ -114,17 +123,16 @@ func isTransientCLIError(stderr string) bool {
 // in errors and notifications: whitespace is collapsed (Unicode-aware via
 // strings.Fields, so NBSP-style separators normalize before credential
 // matching), credential-looking strings are redacted in full before any
-// truncation, and long output is rune-truncated with an ellipsis. The
-// ellipsis is appended only on truncation — together with the commandError /
-// cliInterruptedError shapes it is the stable clip signal the audit boundary
-// fails closed on.
+// truncation, and long output is rune-truncated with an ellipsis plus the
+// explicit cliClipIndicator — the position-independent clip signal the audit
+// boundary fails closed on.
 func sanitizeCLIError(stderr string) string {
 	line := strings.Join(strings.Fields(stderr), " ")
 	line = authHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
 	line = ghTokenPattern.ReplaceAllString(line, "[REDACTED]")
 	runes := []rune(line)
 	if len(runes) > stderrSummaryLimit {
-		return string(runes[:stderrSummaryLimit]) + "..."
+		return string(runes[:stderrSummaryLimit]) + "... " + cliClipIndicator
 	}
 	return line
 }

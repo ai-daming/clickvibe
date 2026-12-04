@@ -297,7 +297,7 @@ printf 'octocat\n'
 		t.Fatalf("permanent HTTP 401 replayed %d times, want exactly 1", calls)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "Bad credentials") || !strings.Contains(msg, "[REDACTED]") || !strings.HasSuffix(msg, "...") {
+	if !strings.Contains(msg, "Bad credentials") || !strings.Contains(msg, "[REDACTED]") || !strings.Contains(msg, "... "+cliClipIndicator) {
 		t.Fatalf("error lost sanitized stderr: %q", msg)
 	}
 	if strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
@@ -486,11 +486,12 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 	t.Run("truncates long unicode by runes", func(t *testing.T) {
 		in := strings.Repeat("中文🎯", 500)
 		got := sanitizeCLIError(in)
+		tail := "... " + cliClipIndicator
 		runes := []rune(got)
-		if len(runes) != stderrSummaryLimit+3 {
-			t.Fatalf("truncated summary has %d runes, want %d", len(runes), stderrSummaryLimit+3)
+		if len(runes) != stderrSummaryLimit+len([]rune(tail)) {
+			t.Fatalf("truncated summary has %d runes, want %d", len(runes), stderrSummaryLimit+len([]rune(tail)))
 		}
-		if want := strings.Repeat("中文🎯", stderrSummaryLimit/3) + "..."; got != want {
+		if want := strings.Repeat("中文🎯", stderrSummaryLimit/3) + tail; got != want {
 			t.Fatalf("truncated summary content mismatch: %d runes", len(runes))
 		}
 	})
@@ -557,6 +558,34 @@ exec sleep 30
 	}
 }
 
+// TestCommandTimeoutClippedStderrCarriesIndicator pins the producer half of
+// the F4 contract for timeouts: when the stderr a timed-out gh already wrote
+// exceeds the summary bound, the interrupted error carries the ellipsis plus
+// the explicit clip indicator, so downstream boundaries can recognize the
+// clipped diagnostic wherever it is joined, wrapped, or persisted.
+func TestCommandTimeoutClippedStderrCarriesIndicator(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: %s\n' "$LONG_STDERR" >&2
+exec sleep 30
+`)
+	t.Setenv("LONG_STDERR", strings.Repeat("slow response ", 40))
+	c := New(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded via errors.Is, got %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "GitHub CLI interrupted: context deadline exceeded:") ||
+		!strings.Contains(msg, "... "+cliClipIndicator) {
+		t.Fatalf("clipped timeout error lost the shape or clip indicator: %q", msg)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("cancelled read produced %d calls, want exactly 1", calls)
+	}
+}
+
 // TestClippedExitErrorKeepsBoundedLocalShape pins the F4 local contract: the
 // commandError string keeps its meaningful class ("invalid input"), its
 // stable clipped shape ("GitHub CLI exited with status N: <prefix>..."), and
@@ -571,13 +600,14 @@ func TestClippedExitErrorKeepsBoundedLocalShape(t *testing.T) {
 	}
 	msg := err.Error()
 	const shape = "GitHub CLI exited with status 1: "
-	if !strings.Contains(msg, shape) || !strings.Contains(msg, "invalid input") || !strings.HasSuffix(msg, "...") {
-		t.Fatalf("clipped local error lost its bounded shape or class: %q", msg)
+	clipTail := "... " + cliClipIndicator
+	if !strings.Contains(msg, shape) || !strings.Contains(msg, "invalid input") || !strings.HasSuffix(msg, clipTail) {
+		t.Fatalf("clipped local error lost its bounded shape, class, or clip indicator: %q", msg)
 	}
 	// Unwrap the caller's wrapping: the commandError itself carries the
-	// stderr bound — shape + stderrSummaryLimit runes + ellipsis.
+	// stderr bound — shape + stderrSummaryLimit runes + clip tail.
 	core := errors.Unwrap(err)
-	if runes := len([]rune(core.Error())); runes > len(shape)+stderrSummaryLimit+3 {
+	if runes := len([]rune(core.Error())); runes > len(shape)+stderrSummaryLimit+len([]rune(clipTail)) {
 		t.Fatalf("local error exceeded the stderr bound: %d runes", runes)
 	}
 }
@@ -597,8 +627,8 @@ func TestSanitizeCLIErrorRedactsUnicodeBearerBeforeTruncation(t *testing.T) {
 		// strand a partial credential no pattern can match.
 		in := "x " + strings.Repeat("a", 228) + " Bearer supersecrettruncatedvalue tail"
 		got := sanitizeCLIError(in)
-		if !strings.HasSuffix(got, "...") {
-			t.Fatalf("expected a clipped summary: %q", got)
+		if !strings.HasSuffix(got, "... "+cliClipIndicator) {
+			t.Fatalf("expected a clipped summary with the clip indicator: %q", got)
 		}
 		if strings.Contains(got, "supersecret") {
 			t.Fatalf("truncated summary leaked a partial credential: %q", got)

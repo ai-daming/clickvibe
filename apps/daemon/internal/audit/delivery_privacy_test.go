@@ -115,6 +115,88 @@ func TestPublicSurfacesWithholdLegacyClippedCLIDiagnostics(t *testing.T) {
 	}
 }
 
+// TestJoinedAndWrappedClippedCLIDiagnosticsFailClosed pins the
+// position-independent clip signal: a clipped CLI diagnostic survives
+// errors.Join, suffix wrappers, and newline tails, so the stranded prefix —
+// new-style explicit indicator or legacy ellipsis — must still be withheld
+// wherever the composite lands.
+func TestJoinedAndWrappedClippedCLIDiagnosticsFailClosed(t *testing.T) {
+	const reply = "private joined context never published anywhere public"
+	const fragment = "private joined context"
+	modernDetail := "GitHub CLI exited with status 1: gh: invalid input: " +
+		strings.Repeat(fragment+" ", 14) + "... " + cliClipIndicator
+	legacyDetail := "GitHub CLI exited with status 1: gh: invalid input: " +
+		strings.Repeat(fragment+" ", 14) + "..."
+
+	cases := map[string]error{
+		"modern joined": errors.Join(errors.New(modernDetail), errors.New("secondary cleanup also failed")),
+		"modern suffix-wrapped": fmt.Errorf("merge delivery failed after 2 attempts: %w (stage merge-push)",
+			errors.New(modernDetail)),
+		"legacy joined":       errors.Join(errors.New(legacyDetail), errors.New("secondary cleanup also failed")),
+		"legacy newline tail": fmt.Errorf("%w\n\nconsider replying /resume", errors.New(legacyDetail)),
+		// Conservative withhold: the ellipsis belongs to the other segment,
+		// but folded attribution is impossible, so the composite fails closed.
+		"ellipsis before unclipped shape": errors.Join(
+			errors.New("waiting for checks..."),
+			errors.New("GitHub CLI exited with status 1: gh: Not Found (HTTP 404)")),
+	}
+	for name, err := range cases {
+		if !clippedCLIDiagnostic(err.Error()) {
+			t.Fatalf("%s not detected as clipped: %q", name, err.Error())
+		}
+		got := sanitizeCause(newRedactor(reply, nil), err)
+		if strings.Contains(got, fragment) {
+			t.Fatalf("%s warning leaked a clipped fragment: %q", name, got)
+		}
+		if !strings.Contains(got, "GitHub CLI exited with status 1:") || !strings.Contains(got, withholdMarker) {
+			t.Fatalf("%s warning lost the safe diagnosis: %q", name, got)
+		}
+		prompt := SanitizePrompt(err.Error(), reply, nil)
+		if strings.Contains(prompt, fragment) {
+			t.Fatalf("%s HITL prompt leaked a clipped fragment: %q", name, prompt)
+		}
+	}
+}
+
+// TestReviewEvidenceWithholdsCopiedClippedDiagnostics routes the clip-safe
+// behavior through the outbound quote boundaries: a reviewer verdict that
+// copies a clipped CLI diagnostic into its summary or findings must publish
+// only the safe diagnosis in the headline and the details fold, while normal
+// short CLI diagnostics keep their useful text.
+func TestReviewEvidenceWithholdsCopiedClippedDiagnostics(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	const fragment = "copied clipped fragment must not publish"
+	clipped := "GitHub CLI exited with status 1: gh: invalid input: " +
+		strings.Repeat(fragment+" ", 10) + "... " + cliClipIndicator
+	normal := "normal short diagnostic: GitHub CLI exited with status 1: gh: Not Found (HTTP 404)"
+	host := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: host}
+
+	p.Review(ctx, testRepoConfig(false), task, 1, 913,
+		merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
+		&review.Verdict{
+			Decision: review.Wait,
+			Summary:  "tool echo: " + clipped, // headline + details fold path
+			Findings: []string{"log quote: " + clipped, normal},
+		})
+	if host.posts() != 1 {
+		t.Fatalf("posts = %d, want 1", host.posts())
+	}
+	body := host.bodies[0]
+	if strings.Contains(body, fragment) {
+		t.Fatalf("public review body leaked a copied clipped fragment:\n%s", body)
+	}
+	for _, want := range []string{
+		"tool echo: GitHub CLI exited with status 1: " + withholdMarker,
+		"log quote: GitHub CLI exited with status 1: " + withholdMarker,
+		normal,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body missing %q:\n%s", want, body)
+		}
+	}
+}
+
 // TestClipDetectionKeepsUsefulNonClippedReasons pins the conservative
 // boundary's other side: CLI reasons that were never clipped keep their
 // actionable text, and natural ellipses in non-CLI text are not withheld.
