@@ -360,6 +360,97 @@ func TestManualCancelClearsReconcileBookkeepingAndKeepsGuards(t *testing.T) {
 	}
 }
 
+// A human reply that sends a needs_input task back to Running (directly or
+// through the queued/resume mechanism) starts the consecutive design-trip
+// streak over, while the review report and round budget stay untouched.
+func TestNeedsInputReplyRunningClearsConsecutiveDesignTrips(t *testing.T) {
+	apply := func(t *testing.T, db *store.Store, ctx context.Context, id, action, raw string) store.Task {
+		t.Helper()
+		var got store.Task
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			var err error
+			got, err = Apply(ctx, tx, id, action, ChannelControlAPI, []byte(raw))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	seedTrip := func(t *testing.T, db *store.Store, ctx context.Context, task store.Task) store.Task {
+		t.Helper()
+		updated, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.ConsecutiveDesignTrips = 2
+			task.ReviewRounds = 2
+			task.ReviewReport = "second design trip"
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return updated
+	}
+
+	// Reply with an empty resume state resumes via queued -> running: the
+	// design-trip streak clears, the review evidence and budget survive.
+	ctx, db, task := fixture(t, store.NeedsInput)
+	task = seedTrip(t, db, ctx, task)
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Design reset required."}, task); err != nil {
+		t.Fatal(err)
+	}
+	got := apply(t, db, ctx, task.ID, "reply", `{"text":"redesign the module boundary"}`)
+	if got.ConsecutiveDesignTrips != 0 || got.State != store.Queued || got.ResumeState != store.Running {
+		t.Fatalf("needs_input reply running did not clear the design-trip streak: %+v", got)
+	}
+	if got.ReviewRounds != 2 || got.ReviewReport != "second design trip" {
+		t.Fatalf("needs_input reply lost review report or rounds: %+v", got)
+	}
+
+	// Defensive coverage: the runner zeroes the streak when it records a
+	// review WAIT pause, so a live NeedsInput/Reviewing record would carry a
+	// zero streak. This deliberately seeds a nonzero streak to verify that a
+	// reply resuming into Reviewing itself never clears it.
+	ctx, db, task = fixture(t, store.NeedsInput)
+	task = seedTrip(t, db, ctx, task)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.ResumeState = store.Reviewing
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "External blocker on review."}, task); err != nil {
+		t.Fatal(err)
+	}
+	got = apply(t, db, ctx, task.ID, "reply", `{"text":"credentials rotated"}`)
+	if got.ConsecutiveDesignTrips != 2 || got.State != store.Queued || got.ResumeState != store.Reviewing {
+		t.Fatalf("review resume must not clear the design-trip streak: %+v", got)
+	}
+
+	// approve_merge is not human recovery: the streak is untouched.
+	ctx, db, task = fixture(t, store.ReadyToMerge)
+	task = seedTrip(t, db, ctx, task)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PRNumber, task.ReviewedSHA = 6, "approved-head"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReadyToMerge, Prompt: "Approve merge?"}, task); err != nil {
+		t.Fatal(err)
+	}
+	got = apply(t, db, ctx, task.ID, "approve_merge", "")
+	if got.ConsecutiveDesignTrips != 2 || got.ResumeState != store.Merging {
+		t.Fatalf("approve_merge must not clear the design-trip streak: %+v", got)
+	}
+
+	// steer does not touch the streak either.
+	ctx, db, task = fixture(t, store.Running)
+	task = seedTrip(t, db, ctx, task)
+	got = apply(t, db, ctx, task.ID, "steer", `{"text":"prefer the smaller diff"}`)
+	if got.ConsecutiveDesignTrips != 2 || got.State != store.Running {
+		t.Fatalf("steer must not clear the design-trip streak: %+v", got)
+	}
+}
+
 func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 	var got store.Task
 	apply := func(t *testing.T, db *store.Store, ctx context.Context, id, action, raw string) store.Task {

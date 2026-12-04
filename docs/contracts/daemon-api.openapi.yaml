@@ -530,6 +530,7 @@ components:
         github_comment_feedback: { type: boolean, description: 是否在 GitHub Issue 启用评论反馈 }
         max_workers_per_task: { type: integer, minimum: 1 }
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
+        max_consecutive_design_trips: { type: integer, minimum: 0, description: 连续设计熔断提前暂停阈值，0 表示禁用提前暂停 }
         enabled: { type: boolean }
 
     RoleBinding:
@@ -567,6 +568,7 @@ components:
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }
+        max_consecutive_design_trips: { type: integer, minimum: 0, default: 2 }
         authorized_responders:
           type: array
           items: { type: string }
@@ -589,6 +591,7 @@ components:
         steering: { type: array, items: { type: string } }
         review_rounds: { type: integer }
         base_drift_rounds: { type: integer, minimum: 0 }
+        consecutive_design_trips: { type: integer, minimum: 0 }
         revision: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }

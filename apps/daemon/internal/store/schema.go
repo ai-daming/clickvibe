@@ -237,6 +237,14 @@ ALTER TABLE tasks ADD COLUMN base_drift_rounds INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 5;
 `
 
+// migrationV6 adds the consecutive design-trip counter behind the
+// max_consecutive_design_trips early-escalation budget. It is additive:
+// legacy tasks start with a zero streak.
+const migrationV6 = `
+ALTER TABLE tasks ADD COLUMN consecutive_design_trips INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 6;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -276,9 +284,14 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 4:
-			_, err := tx.Exec(migrationV5)
-			return err
+			if _, err := tx.Exec(migrationV5); err != nil {
+				return err
+			}
+			fallthrough
 		case 5:
+			_, err := tx.Exec(migrationV6)
+			return err
+		case 6:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)

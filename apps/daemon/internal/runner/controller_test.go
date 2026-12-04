@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -122,6 +123,10 @@ type controllerExit struct {
 }
 
 func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Duration) *controllerHarness {
+	return newControllerHarnessWithReview(t, idle, "", 0, reclaim...)
+}
+
+func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewReport string, maxWorkers int, reclaim ...time.Duration) *controllerHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	root := t.TempDir()
@@ -141,7 +146,7 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Dura
 		}
 	})
 	repo := config.Repo{
-		Repo:  "test/actors",
+		Repo: "test/actors", MaxWorkersPerTask: maxWorkers,
 		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}},
 	}
 	now := time.Now().UTC()
@@ -157,9 +162,23 @@ func newControllerHarness(t *testing.T, idle time.Duration, reclaim ...time.Dura
 	if err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
+	if reviewReport != "" {
+		task, err = db.UpdateTask(ctx, task.ID, task.State, func(current *store.Task) error {
+			current.ReviewReport = reviewReport
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	h.task = task
+	prompt := "Handle fixture issue"
+	if reviewReport != "" {
+		issue := discovery.Issue{Repo: repo.Repo, Number: 1, Title: "Fixture", Body: "Fix it.", State: "open"}
+		prompt = leadPrompt(repo, issue, "lead-base", task.Steering, task.ReplyText, reviewReport)
+	}
 	h.c = NewTaskController(ControllerConfig{
-		Task: task, Store: db, Repo: repo, LeadPrompt: "Handle fixture issue",
+		Task: task, Store: db, Repo: repo, LeadPrompt: prompt,
 		LeadSessionDir: filepath.Join(root, "lead-sessions"), Workspace: Workspace{Dir: root, BaseSHA: "lead-base"},
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error { return leadNeedsInput(tx, task.ID, verdict) },
 		NewDriver: func(role config.Role) (SessionDriver, error) {

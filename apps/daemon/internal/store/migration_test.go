@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("fresh schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("fresh schema version = %d, want 6", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -299,6 +299,100 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	got, err := final.Task(ctx, "t-old")
 	if err != nil || got.BaseDriftRounds != 2 || got.Revision != legacy.Revision+1 {
 		t.Fatalf("base_drift_rounds update: %+v, %v", got, err)
+	}
+}
+
+func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v5.db")
+	seedV5(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate v5: %v", err)
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
+	}
+	legacy, err := db.Task(ctx, "t-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-migration tasks start with a zero design-trip streak while every
+	// other task column survives the additive migration untouched.
+	if legacy.ConsecutiveDesignTrips != 0 {
+		t.Fatalf("legacy consecutive_design_trips = %d, want 0", legacy.ConsecutiveDesignTrips)
+	}
+	if legacy.ReviewRounds != 1 || legacy.ReviewedBaseSHA != "frozen-base" || legacy.PRBody != "old body" || legacy.BaseDriftRounds != 0 {
+		t.Fatalf("legacy task columns lost: %+v", legacy)
+	}
+
+	// The migrated counter round-trips through SaveTask and the task JSON wire name.
+	updated, err := db.UpdateTask(ctx, "t-old", legacy.State, func(task *Task) error {
+		task.ConsecutiveDesignTrips = 2
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), `"consecutive_design_trips":2`) {
+		t.Fatalf("task JSON is missing consecutive_design_trips: %s", wire)
+	}
+	got, err := db.Task(ctx, "t-old")
+	if err != nil || got.ConsecutiveDesignTrips != 2 || got.Revision != legacy.Revision+1 {
+		t.Fatalf("consecutive_design_trips update: %+v, %v", got, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening reruns migrate() harmlessly and the persisted streak survives.
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen after migration: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
+		t.Fatalf("reopened version = %d, %v; want 6", version, err)
+	}
+	got, err = reopened.Task(ctx, "t-old")
+	if err != nil || got.ConsecutiveDesignTrips != 2 {
+		t.Fatalf("streak did not persist across reopen: %+v, %v", got, err)
+	}
+}
+
+// seedV5 replays the v1..v5 migrations on a raw database and inserts legacy
+// rows, bypassing migrate() so Open performs the v6 migration on real data.
+func seedV5(t *testing.T, path string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(baseSchema); err != nil {
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply migration: %v", err)
+		}
+	}
+	now := ns(time.Now().UTC())
+	stmt := `INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at,
+		review_rounds,reviewed_base_sha,pr_body) VALUES
+		('t-old','legacy/repo#7','legacy/repo',7,'design trip survivor','reviewing',` +
+		strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body')`
+	if _, err := s.db.Exec(stmt); err != nil {
+		t.Fatalf("seed: %v\n%s", err, stmt)
 	}
 }
 
