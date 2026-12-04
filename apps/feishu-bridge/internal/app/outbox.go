@@ -219,6 +219,9 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			content.Timeline = cardTimeline(card)
 		}
 	}
+	if execution {
+		return a.deliverExecutionCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete)
+	}
 	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, content)
 	if err == nil {
 		complete(anchor.MessageID)
@@ -234,6 +237,69 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		}
 		complete("")
 	}
+	return true
+}
+
+// deliverExecutionCardPatch delivers one execution-card update row through
+// the durable single-write PATCH contract and reports whether the item is
+// handled (true) or the ordinary final text send should proceed (false).
+// BeginExecutionCardPatch journals the target message id before any network
+// call: only the first claim PATCHes, exactly once. An acknowledged PATCH
+// completes with the anchor receipt; a definite Feishu refusal (wrapped
+// ErrIntakeCardRejected) keeps the prior finished-text fallback rules; every
+// uncertain outcome (transport drop, timeout after dispatch, 5xx) stays
+// pending — the write may have landed, so it is never replayed and never
+// replaced by fallback text. A repeated claim reconciles through one
+// read-only ExecutionCardMatches GET per poll: only a positive match
+// completes with the anchor receipt, while a mismatch or an
+// unavailable/inconclusive read stays pending for later read-only checks
+// until the ordinary outbox expiry parks the row.
+func (a *App) deliverExecutionCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string)) bool {
+	claimed, err := a.Store.BeginExecutionCardPatch(ctx, item.Key, messageID)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.logger().Error("begin execution card patch failed", "key", item.Key, "phase", card.Phase, "error", err)
+		}
+		return true
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
+	if claimed {
+		err = client.PatchExecutionCard(sendCtx, messageID, content)
+		if err == nil {
+			complete(messageID)
+			return true
+		}
+	} else {
+		// An earlier attempt already dispatched this PATCH (its receipt was
+		// lost or never confirmed): reconcile read-only, never re-PATCH.
+		var matches bool
+		matches, err = client.ExecutionCardMatches(sendCtx, messageID, content)
+		if err == nil && matches {
+			complete(messageID)
+			return true
+		}
+		if err == nil {
+			a.logger().Warn("execution card readback mismatch; kept pending",
+				"key", item.Key, "phase", card.Phase)
+			return true
+		}
+	}
+	if errors.Is(err, feishu.ErrIntakeCardRejected) {
+		// Feishu definitively processed and refused the write, so no
+		// uncertainty remains and the prior fallback rules apply unchanged.
+		if card.Finished && !card.CardOnly && p.Text != "" {
+			return false
+		}
+		complete("")
+		return true
+	}
+	// Uncertain outcome: the write may have landed. Cancellation after
+	// dispatch also obscures the receipt, so the bounded client cause is
+	// logged even then; it is a fixed classification carrying no raw URLs,
+	// card bodies or credentials.
+	a.logger().Warn("execution card update failed; kept pending",
+		"key", item.Key, "phase", card.Phase, "error", err)
 	return true
 }
 
