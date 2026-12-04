@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -38,7 +39,18 @@ type OutboundPayload struct {
 	IntakeCard     *IntakeCard `json:"intake_card,omitempty"`
 	// ScanRepo marks a discovery-scan operation item for the named repo.
 	ScanRepo string `json:"scan_repo,omitempty"`
+	// ExecutionCardPatchMessageID journals the Feishu message id an
+	// execution-card update row claimed to PATCH. It is written only by
+	// BeginExecutionCardPatch, inside the transaction that commits the
+	// claim, and must never be set by producers: a restarted sender reads
+	// it back through the same method to verify an interrupted PATCH
+	// against the same target before any further Feishu call.
+	ExecutionCardPatchMessageID string `json:"execution_card_patch_message_id,omitempty"`
 }
+
+// executionCardPatchMarker is the OutboundPayload JSON key of
+// ExecutionCardPatchMessageID; keep it in sync with the struct tag.
+const executionCardPatchMarker = "execution_card_patch_message_id"
 
 // IntakeCard references the first message for a single batch of chat turns.
 // Progress updates carry a small cumulative timeline. Final replies reuse
@@ -287,6 +299,86 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 		return nil
 	})
 	return eligible, err
+}
+
+// stampPayloadMarker adds marker as executionCardPatchMarker to the
+// payload's top-level JSON object while preserving unknown keys and exact
+// number literals, so payloads written by older producers survive the claim
+// unchanged apart from the marker itself.
+func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	var fields map[string]any
+	if err := dec.Decode(&fields); err != nil {
+		return nil, err
+	}
+	fields[executionCardPatchMarker] = marker
+	return json.Marshal(fields)
+}
+
+// BeginExecutionCardPatch durably claims the right to PATCH the Feishu card
+// message for one pending execution-card update row: it CASes the row's
+// payload, stamping ExecutionCardPatchMessageID with the target messageID in
+// the same transaction that commits the claim. Only the first claim for a
+// row returns true; a pending row already stamped with the same message id
+// returns false without writing, so a restarted sender re-verifies its
+// earlier claim read-only through this same call, while a row stamped for
+// another target — or any missing, undecodable, non-card, non-update or
+// non-pending row — returns an error so a stale caller can neither send to
+// nor read a wrong target. The claim changes no schema, status or receipt
+// field: the row stays pending for the ordinary polling/parking path and
+// its message_id is only set later by CompleteOutbox, once the PATCH is
+// confirmed. Callers must not touch Feishu before this commit succeeded.
+func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string) (bool, error) {
+	if strings.TrimSpace(messageID) == "" {
+		return false, errors.New("execution card patch requires the target feishu message id")
+	}
+	first := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		first = false
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution card patch %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		var p OutboundPayload
+		if err := json.Unmarshal(item.Payload, &p); err != nil {
+			return fmt.Errorf("%w: execution card patch %s refused: undecodable payload", ErrConflict, key)
+		}
+		if p.IntakeCard == nil || p.IntakeCard.Anchor == "" {
+			return fmt.Errorf("%w: execution card patch %s refused: payload is not an intake card", ErrConflict, key)
+		}
+		if p.IntakeCard.Anchor == item.Key {
+			return fmt.Errorf("%w: execution card patch %s refused: the anchor card is sent, never patched", ErrConflict, key)
+		}
+		switch p.ExecutionCardPatchMessageID {
+		case "":
+			// First claim: journal the target on the durable snapshot that
+			// will be patched, without touching status or receipt fields.
+			encoded, err := stampPayloadMarker(item.Payload, messageID)
+			if err != nil {
+				return fmt.Errorf("%w: execution card patch %s refused: %v", ErrConflict, key, err)
+			}
+			if _, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
+				encoded, key, OutboxPending); err != nil {
+				return err
+			}
+			first = true
+		case messageID:
+			// Already claimed and committed, possibly by a process that has
+			// since restarted: verify without writing.
+		default:
+			return fmt.Errorf("%w: execution card patch %s claimed for %s, not %s",
+				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return first, nil
 }
 
 // ListParkedOutbox returns items parked past the retry deadline, for status
