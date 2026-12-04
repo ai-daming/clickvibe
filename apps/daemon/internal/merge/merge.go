@@ -20,11 +20,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
+
+// commitOIDPattern matches a full GitHub 40-character lowercase hex OID.
+var commitOIDPattern = regexp.MustCompile(`\A[0-9a-f]{40}\z`)
+
+// ValidCommitOID reports whether s is a full 40-hex Git commit OID. It gates
+// every exact commit GET: malformed identifiers never reach the transport.
+func ValidCommitOID(s string) bool { return commitOIDPattern.MatchString(s) }
 
 // Sentinel errors returned by Guard.Merge.
 var (
@@ -84,6 +92,12 @@ type PullRequest struct {
 	BaseBranch string
 	HeadBranch string
 
+	// MergeCommitOID is the merge commit GitHub reports for a merged PR
+	// (`gh pr view mergeCommit.oid`). The guard itself never consumes it;
+	// the delivery finalization uses it as the authoritative anchor for the
+	// repo-scoped merge-commit proof.
+	MergeCommitOID string
+
 	Conflicting   bool
 	ChecksGreen   bool
 	ChecksPending bool
@@ -100,6 +114,14 @@ type CheckEvidence struct {
 	Status     string `json:"status"`
 	State      string `json:"state"`
 	Conclusion string `json:"conclusion"`
+}
+
+// Commit is the projection of a Git commit used as merge evidence. Parents
+// keeps Git's own order: index 0 is the first parent (the base the merge
+// landed on), index 1 the second (the merged head).
+type Commit struct {
+	SHA     string
+	Parents []string
 }
 
 // Remote abstracts the PR host (e.g. GitHub via gh). Implementations must
@@ -200,6 +222,11 @@ func (g *Guard) acquire(ctx context.Context, key lockKey) (func(), error) {
 // After an acknowledged PUT, Merge returns the fresh PR snapshot once it
 // confirms the merge. If confirmation fails, Merge returns ErrUnknownOutcome
 // for reconciliation and wraps the underlying read error when available.
+//
+// The merged-PR snapshot this guard returns is a state readback only. It is
+// not the delivery proof: finalization separately verifies the reported
+// merge commit's identity and ordered parents against the frozen pair
+// before any source-issue side effect.
 func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewedSHA, reviewedBaseSHA string, fetchBase func(context.Context) (string, error), begin func() error) (PullRequest, error) {
 	// Validate configuration and intent before any remote interaction.
 	base := strings.TrimSpace(repo.BaseBranch)

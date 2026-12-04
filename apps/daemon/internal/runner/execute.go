@@ -17,6 +17,11 @@ type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
 	CloseIssue(context.Context, config.Repo, int) error
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
+	// GetCommit reads one exact, already-observed commit OID repo-scoped
+	// (repos/{repo}/git/commits/{oid}) with its ordered parents. The merge
+	// finalization proof gate is its only caller, so scheduling-only readers
+	// never pay for it.
+	GetCommit(context.Context, config.Repo, string) (merge.Commit, error)
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
 	UpdatePRBody(context.Context, config.Repo, int, string) error
@@ -251,6 +256,12 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 			return err
 		}
 		if current.State != task.State {
+			return store.ErrConflict
+		}
+		// A same-state merging task whose operation identity changed (re-based
+		// or re-admitted elsewhere) belongs to another admission: this stale
+		// instance must not create a reconcile attention over it.
+		if current.State == store.Merging && !sameMergeOperation(&current, task) {
 			return store.ErrConflict
 		}
 		current.State = state

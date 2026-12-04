@@ -19,6 +19,8 @@ import (
 
 func TestIssueClosureTimeoutPersistsReconciliationReason(t *testing.T) {
 	const head = "cafebabecafebabecafebabecafebabecafebabe"
+	const frozenBase = "beefbac0beefbac0beefbac0beefbac0beefbac0"
+	const mergeOID = "d1ce5edcd1ce5edcd1ce5edcd1ce5edcd1ce5edc"
 	ctx := t.Context()
 	dir := t.TempDir()
 	callsPath := filepath.Join(dir, "calls")
@@ -54,6 +56,7 @@ exec sleep 30
 	}
 	task, err := db.UpdateTask(ctx, seeded[0].ID, store.Merging, func(task *store.Task) error {
 		task.Branch, task.PRNumber, task.ReviewedSHA = "cv/issue-9", 17, head
+		task.ReviewedBaseSHA = frozenBase
 		task.PendingEffect, task.ReconcileAction = "merge:"+head, "resume"
 		return nil
 	})
@@ -65,8 +68,14 @@ exec sleep 30
 	issueReads := 0
 	host := finalizationHost{
 		getPR: func(context.Context, config.Repo, int) (merge.PullRequest, error) {
-			return merge.PullRequest{Number: task.PRNumber, URL: "https://example.test/pull/17",
+			return merge.PullRequest{Number: task.PRNumber, URL: "https://example.test/pull/17", MergeCommitOID: mergeOID,
 				State: "merged", HeadSHA: head, HeadBranch: task.Branch, BaseBranch: repo.BaseBranch}, nil
+		},
+		getCommit: func(_ context.Context, gotRepo config.Repo, oid string) (merge.Commit, error) {
+			if gotRepo.Repo != repo.Repo || oid != mergeOID {
+				t.Fatalf("read wrong merged commit %s %s", gotRepo.Repo, oid)
+			}
+			return merge.Commit{SHA: mergeOID, Parents: []string{frozenBase, head}}, nil
 		},
 		getIssue: func(context.Context, config.Repo, string) (discovery.Issue, error) {
 			issueReads++

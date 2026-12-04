@@ -68,6 +68,24 @@ type strictPRHost struct {
 	// that is unavailable exactly when the guard verifies the acknowledged
 	// merge. It never affects reads of an open PR.
 	readErrAfterMerge error
+	// dropMergeOID makes GetPR omit the merged commit OID, modelling a host
+	// that does not report mergeCommit for a merged PR.
+	dropMergeOID bool
+	// commitErr makes GetCommit fail outright (unavailable proof evidence).
+	commitErr error
+	// commitOverride, when set, can reshape the served commit evidence
+	// (identity, parent order, parent count) before it reaches the engine.
+	commitOverride func(*merge.Commit)
+	// commitReads counts the exact merged-commit GETs the engine performed.
+	commitReads int
+	// driftBeforeMaterialize, when set, advances origin main inside MergePR
+	// just before the merge parents are recorded, so the real merge commit
+	// lands on a drifted base although the guard verified the frozen one.
+	driftBeforeMaterialize bool
+	// loseMergePutResponse, when set, is returned by MergePR after the merge
+	// was materialized and acknowledged internally: an indeterminate write
+	// outcome the daemon can only resolve by reconciliation.
+	loseMergePutResponse error
 }
 
 func (h *strictPRHost) branchHead(branch string) string {
@@ -99,10 +117,33 @@ func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.Pul
 	if h.frozenBase != "" {
 		pr.BaseSHA = h.frozenBase
 	}
+	if h.dropMergeOID {
+		pr.MergeCommitOID = ""
+	}
 	if h.readErrAfterMerge != nil && pr.State == "merged" {
 		return merge.PullRequest{}, h.readErrAfterMerge
 	}
 	return pr, nil
+}
+
+// GetCommit reads the exact commit OID from the real local origin with
+// git rev-list --parents -n 1: the commit's own identity and its ordered
+// parent list in Git's order, never a ref or a show-format projection.
+// Injection points model unavailable evidence and a lying post-merge shape.
+func (h *strictPRHost) GetCommit(_ context.Context, _ config.Repo, oid string) (merge.Commit, error) {
+	h.commitReads++
+	if h.commitErr != nil {
+		return merge.Commit{}, h.commitErr
+	}
+	if !merge.ValidCommitOID(oid) {
+		return merge.Commit{}, fmt.Errorf("invalid merged commit identifier")
+	}
+	fields := strings.Fields(h.git(h.origin, "rev-list", "--parents", "-n", "1", oid))
+	commit := merge.Commit{SHA: fields[0], Parents: fields[1:]}
+	if h.commitOverride != nil {
+		h.commitOverride(&commit)
+	}
+	return commit, nil
 }
 
 func (h *strictPRHost) FindPR(_ context.Context, _ config.Repo, _ string) (merge.PullRequest, bool, error) {
@@ -137,16 +178,42 @@ func (h *strictPRHost) GetBranchSHA(_ context.Context, _ config.Repo, branch str
 
 func (h *strictPRHost) MergePR(_ context.Context, repo config.Repo, n int, sha string) error {
 	h.mergeCalls++
+	if h.driftBeforeMaterialize {
+		h.advanceOriginDirect("proof-drift")
+	}
 	current, err := h.GetPR(context.Background(), repo, n)
 	if err != nil || current.HeadSHA != sha || current.State != "open" {
 		return fmt.Errorf("merge started without the reviewed open PR")
 	}
-	h.pr.State = "merged"
+	// GitHub models the merge result as a real two-parent commit appended to
+	// the base branch: first parent the pre-merge origin base, second parent
+	// the merged PR head. The commit-tree CAS update keeps the origin base
+	// consistent with what the guard verified under its lock.
+	base := current.BaseSHA
+	tree := h.git(h.origin, "rev-parse", "refs/heads/"+current.BaseBranch+"^{tree}")
+	oid := h.git(h.origin, "commit-tree", tree, "-p", base, "-p", sha,
+		"-m", fmt.Sprintf("Merge PR #%d", n))
+	h.git(h.origin, "update-ref", "refs/heads/"+current.BaseBranch, oid, base)
+	h.pr.MergeCommitOID, h.pr.State = oid, "merged"
 	h.merged++
 	if h.onMerge != nil {
 		h.onMerge()
 	}
+	if h.loseMergePutResponse != nil {
+		return h.loseMergePutResponse
+	}
 	return nil
+}
+
+// advanceOriginDirect appends a base commit to origin main through the bare
+// repository, without any worktree clone: a maintainer push that never
+// touches the daemon's clones.
+func (h *strictPRHost) advanceOriginDirect(label string) {
+	h.t.Helper()
+	tree := h.git(h.origin, "rev-parse", "refs/heads/main^{tree}")
+	parent := h.branchHead("main")
+	oid := h.git(h.origin, "commit-tree", tree, "-p", parent, "-m", "base advance "+label)
+	h.git(h.origin, "update-ref", "refs/heads/main", oid, parent)
 }
 
 type strictObs struct {
@@ -209,6 +276,10 @@ type strictFixture struct {
 
 func (f *strictFixture) advanceOrigin(label string) {
 	f.t.Helper()
+	// A completed merge advanced origin main through the bare repo without
+	// the editor clone knowing; sync before appending the next base commit.
+	f.git(f.editor, "fetch", "origin", "main")
+	f.git(f.editor, "reset", "--hard", "FETCH_HEAD")
 	file := filepath.Join(f.editor, fmt.Sprintf("base-%s.txt", label))
 	if err := os.WriteFile(file, []byte(label+"\n"), 0600); err != nil {
 		f.t.Fatal(err)
@@ -219,6 +290,23 @@ func (f *strictFixture) advanceOrigin(label string) {
 }
 
 func (f *strictFixture) originBase() string { return f.host.branchHead("main") }
+
+// mergedParents returns the real ordered parents of the recorded two-parent
+// merge commit — git rev-list --parents on the exact OID, never a ref: index
+// 0 the pre-merge origin base, index 1 the merged PR head. Assertions read
+// the merge commit by its exact OID (as the proof gate does), not by origin
+// main's position, since a later base advance can build on top of it.
+func (f *strictFixture) mergedParents() (string, string) {
+	oid := f.host.pr.MergeCommitOID
+	if oid == "" {
+		f.t.Fatalf("fixture recorded no merged commit oid")
+	}
+	fields := strings.Fields(f.git(f.origin, "rev-list", "--parents", "-n", "1", oid))
+	if len(fields) != 3 {
+		f.t.Fatalf("recorded merge commit %s does not have two parents: %v", oid, fields)
+	}
+	return fields[1], fields[2]
+}
 
 // syncBase mirrors what a real Lead must do when told the base is stale:
 // merge the newest origin base into its main worktree task branch.
@@ -514,21 +602,27 @@ func TestStrictBaseGateDoneGate(t *testing.T) {
 	t.Run("normal-path", func(t *testing.T) {
 		f := newStrictFixture(t, "auto-if-green")
 		f.driftOnLead = func(int) bool { return false }
+		frozenBase := f.originBase()
 		final := f.dispatch()
 		if final.State != store.Merged || f.host.published != 1 || f.host.merged != 1 ||
 			f.leadCalls != 1 || f.reviews != 1 || final.ReviewRounds != 1 {
 			t.Fatalf("normal path broken: state=%s published=%d merged=%d lead=%d reviews=%d rounds=%d",
 				final.State, f.host.published, f.host.merged, f.leadCalls, f.reviews, final.ReviewRounds)
 		}
-		if final.ReviewedBaseSHA != f.originBase() {
-			t.Fatalf("frozen base %q does not match the real origin base %q", final.ReviewedBaseSHA, f.originBase())
+		if final.ReviewedBaseSHA != frozenBase {
+			t.Fatalf("frozen base %q does not match the real origin base %q", final.ReviewedBaseSHA, frozenBase)
+		}
+		if f.host.commitReads != 1 {
+			t.Fatalf("finalization proof fetched the merged commit %d times, want exactly 1", f.host.commitReads)
 		}
 	})
 	t.Run("base-advanced-during-lead-turn", func(t *testing.T) {
 		f := newStrictFixture(t, "auto-if-green")
 		f.driftOnLead = func(call int) bool { return call == 1 }
 		final := f.dispatch()
-		staleBase := f.originBase()
+		// The merge itself advanced origin main; the drifted base the gates
+		// guarded is its real first parent.
+		staleBase, mergedHead := f.mergedParents()
 		// The first done must not have delivered any PR: no create/update call.
 		if f.host.published != 1 || f.host.merged != 1 {
 			t.Fatalf("strict Done Gate did not withhold the stale candidate and then deliver after sync: published=%d merged=%d",
@@ -557,6 +651,9 @@ func TestStrictBaseGateDoneGate(t *testing.T) {
 			t.Fatalf("synced delivery did not complete a proper review/merge: state=%s rounds=%d reviews=%d",
 				final.State, final.ReviewRounds, f.reviews)
 		}
+		if mergedHead != final.ReviewedSHA {
+			t.Fatalf("the real merge commit does not carry the reviewed head as second parent: %s vs %s", mergedHead, final.ReviewedSHA)
+		}
 	})
 }
 
@@ -573,7 +670,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		f.driftOnLead = func(int) bool { return false }
 		f.driftOnReview = func(call int) bool { return call == 1 }
 		final := f.dispatch()
-		staleBase := f.originBase()
+		// The merge itself advanced origin main; the drifted base the gates
+		// guarded is its real first parent.
+		staleBase, _ := f.mergedParents()
 		if f.host.merged != 1 || f.host.mergeCalls != 1 || final.State != store.Merged {
 			t.Fatalf("stale approval did not trigger strict rejection + recovery: state=%s merged=%d merge calls=%d task=%+v",
 				final.State, f.host.merged, f.host.mergeCalls, final)
@@ -611,7 +710,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		f.freezeOnReview = func(call int) bool { return call == 1 }
 		f.driftOnReview = func(call int) bool { return call == 1 }
 		final := f.dispatch()
-		staleBase := f.originBase()
+		// The merge itself advanced origin main; the drifted base the gates
+		// guarded is its real first parent.
+		staleBase, _ := f.mergedParents()
 		if f.obs[0].originBase == staleBase {
 			t.Fatalf("fixture did not actually advance origin during the first review: %q", f.obs[0].originBase)
 		}

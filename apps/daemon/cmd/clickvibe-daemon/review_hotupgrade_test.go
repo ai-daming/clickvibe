@@ -442,11 +442,30 @@ case "$# $args" in
   done
   sha=$(printf '%s' "$args" | sed -n 's/.*-f sha=\([0-9a-f]*\).*/\1/p')
   : > "$CV_TEST_MERGED_FLAG"
+  # Mint the deterministic merge commit GitHub would report: derived from
+  # the frozen base and the merged head so the exact commit GET below can
+  # serve its real ordered parents.
+  oid=$(printf '%s %s' "$CV_TEST_BASE" "$sha" | git hash-object --stdin)
+  printf '%s' "$oid" > "$CV_TEST_MERGED_FLAG.merge-oid"
   printf '{"sha":"%s","merged":true}' "$sha"
   ;;
+*"git/commits/"*)
+  if [ ! -f "$CV_TEST_MERGED_FLAG.merge-oid" ]; then
+    echo "fixture has no merged commit before the acknowledged merge" >&2
+    exit 1
+  fi
+  oid=$(cat "$CV_TEST_MERGED_FLAG.merge-oid")
+  printf '{"sha":"%s","parents":[{"sha":"%s"},{"sha":"%s"}]}' "$oid" "$CV_TEST_BASE" "$CV_TEST_CANDIDATE"
+  ;;
 *"pr view 17"*)
-  if [ -f "$CV_TEST_MERGED_FLAG" ]; then state=merged; else state=open; fi
-  printf '{"number":17,"url":"https://example.test/pull/17","title":"Fixture PR","body":"Fixture body","state":"%s","headRefName":"clickvibe/issue-1","headRefOid":"%s","baseRefName":"main","baseRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"statusCheckRollup":[]}' "$state" "$CV_TEST_CANDIDATE" "$CV_TEST_BASE"
+  if [ -f "$CV_TEST_MERGED_FLAG" ]; then
+    state=merged
+    mergeCommit=",\"mergeCommit\":{\"oid\":\"$(cat "$CV_TEST_MERGED_FLAG.merge-oid")\"}"
+  else
+    state=open
+    mergeCommit=",\"mergeCommit\":null"
+  fi
+  printf '{"number":17,"url":"https://example.test/pull/17","title":"Fixture PR","body":"Fixture body","state":"%s","headRefName":"clickvibe/issue-1","headRefOid":"%s","baseRefName":"main","baseRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false%s,"statusCheckRollup":[]}' "$state" "$CV_TEST_CANDIDATE" "$CV_TEST_BASE" "$mergeCommit"
   ;;
 *"pr checks 17"*)
   printf '[]'
@@ -984,9 +1003,16 @@ func TestReviewHotUpgradeMergeCriticalSection(t *testing.T) {
 	}
 	var issueCalls []string
 	mergeEntered := false
+	commitReads := 0
 	for _, call := range strings.Split(string(calls), "\n") {
 		if strings.Contains(call, "pulls/17/merge") {
 			mergeEntered = true
+		}
+		if mergeEntered && strings.Contains(call, "git/commits/") {
+			commitReads++
+			if !strings.Contains(call, "--method GET") {
+				t.Fatalf("the merged commit proof must be a repo-scoped GET: %s", call)
+			}
 		}
 		if mergeEntered && strings.HasPrefix(call, "api --hostname github.com repos/fixture/dynamic/issues/1 --method ") {
 			issueCalls = append(issueCalls, call)
@@ -996,6 +1022,9 @@ func TestReviewHotUpgradeMergeCriticalSection(t *testing.T) {
 	want := []string{issueAPI + "GET", issueAPI + "PATCH -f state=closed -f state_reason=completed", issueAPI + "GET"}
 	if !slices.Equal(issueCalls, want) {
 		t.Fatalf("source issue calls after merge = %q, want %q", issueCalls, want)
+	}
+	if commitReads != 1 {
+		t.Fatalf("the finalization proof fetched the merged commit %d times before any issue I/O, want exactly 1", commitReads)
 	}
 }
 

@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -203,6 +204,10 @@ func TestCLIDeadlinePreservesStderr(t *testing.T) {
 			_, err := c.Actor(ctx, repo)
 			return err
 		}},
+		{"read merged commit", "GET", "read merged commit", func(c *Client, ctx context.Context, repo config.Repo) error {
+			_, err := c.GetCommit(ctx, repo, mergedOID)
+			return err
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			counter := filepath.Join(t.TempDir(), "calls")
@@ -287,6 +292,134 @@ esac
 	issue, err := New(resolve).GetIssueWithDependencies(context.Background(), config.Repo{Repo: "testorg/project"}, "other/service#17")
 	if err != nil || issue.Repo != "other/service" || strings.Join(issue.Dependencies, ",") != "other/service#5" {
 		t.Fatalf("unexpected cross-repo issue: issue=%+v err=%v", issue, err)
+	}
+}
+
+const mergedOID = "d1ce5edcd1ce5edcd1ce5edcd1ce5edcd1ce5edc"
+
+func TestGetPRReportsMergedCommitOID(t *testing.T) {
+	repo := config.Repo{Repo: "testorg/project"}
+	mergedSnapshot := fmt.Sprintf(`{"number":17,"url":"https://example.test/pull/17","state":"MERGED","title":"Candidate title","body":"","headRefName":"candidate","headRefOid":"head-sha","baseRefName":"main","baseRefOid":"base-sha","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"mergeCommit":{"oid":"%s"},"statusCheckRollup":[]}`, mergedOID)
+	fakeGH(t, `case "$1 $2" in
+  "pr view")
+    case "$*" in *mergeCommit*) ;; *) exit 32;; esac
+    printf '%s\n' "$MERGED_SNAPSHOT";;
+  "pr checks") printf '%s\n' '[{"bucket":"pass"}]';;
+  *) exit 31;;
+esac
+`)
+	t.Setenv("MERGED_SNAPSHOT", mergedSnapshot)
+	pr, err := New(nil).GetPR(context.Background(), repo, 17)
+	if err != nil || pr.State != "merged" || pr.MergeCommitOID != mergedOID {
+		t.Fatalf("merged PR snapshot = %+v, error = %v", pr, err)
+	}
+	// Open PRs report a null mergeCommit; the OID stays empty.
+	openSnapshot := strings.Replace(mergedSnapshot, `"state":"MERGED"`, `"state":"OPEN"`, 1)
+	openSnapshot = strings.Replace(openSnapshot, `"mergeCommit":{"oid":"`+mergedOID+`"}`, `"mergeCommit":null`, 1)
+	t.Setenv("MERGED_SNAPSHOT", openSnapshot)
+	pr, err = New(nil).GetPR(context.Background(), repo, 17)
+	if err != nil || pr.State != "open" || pr.MergeCommitOID != "" {
+		t.Fatalf("open PR snapshot = %+v, error = %v", pr, err)
+	}
+}
+
+func TestGetCommitReadsExactCommitIdentityAndOrderedParents(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	const baseSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	countingGH(t, counter, `case "$4" in
+  repos/testorg/project/git/commits/$COMMIT_OID)
+    [ "$5 $6" = "--method GET" ] || { echo 'commit read must be a GET' >&2; exit 32; }
+    printf '{"sha":"%s","parents":[{"sha":"%s"},{"sha":"%s"}]}' "$COMMIT_OID" "$COMMIT_BASE" "$COMMIT_HEAD";;
+  *) exit 31;;
+esac
+`)
+	t.Setenv("COMMIT_OID", mergedOID)
+	t.Setenv("COMMIT_BASE", baseSHA)
+	t.Setenv("COMMIT_HEAD", headSHA)
+	commit, err := New(nil).GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, mergedOID)
+	if err != nil || commit.SHA != mergedOID || strings.Join(commit.Parents, ",") != baseSHA+","+headSHA {
+		t.Fatalf("merged commit evidence = %+v, error = %v", commit, err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("exact commit GET invoked gh %d times, want 1", calls)
+	}
+}
+
+func TestGetCommitRejectsInvalidTargetsAndIdentity(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	const otherOID = "0000000000000000000000000000000000000000"
+	const parentlessOID = "0123456789abcdef0123456789abcdef01234567"
+	const secretOID = "fedcba9876543210fedcba9876543210fedcba98"
+	const secretResponse = "ghp_SECRETcredentialzz"
+	countingGH(t, counter, `case "$*" in
+  *git/commits/$MISMATCH_OID*)
+    printf '{"sha":"%s","parents":[]}' "$OTHER_OID";;
+  *git/commits/$PARENTLESS_OID*)
+    printf '{"sha":"%s","parents":[{"sha":""}]}' "$PARENTLESS_OID";;
+  *git/commits/$SECRET_OID*)
+    printf '{"sha":"%s","parents":[]}' "$SECRET_RESPONSE";;
+  *) exit 31;;
+esac
+`)
+	t.Setenv("MISMATCH_OID", mergedOID)
+	t.Setenv("OTHER_OID", otherOID)
+	t.Setenv("PARENTLESS_OID", parentlessOID)
+	t.Setenv("SECRET_OID", secretOID)
+	t.Setenv("SECRET_RESPONSE", secretResponse)
+	client := New(nil)
+	// Malformed identifiers are refused before any transport call.
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, ""); err == nil ||
+		!strings.Contains(err.Error(), "not a full Git OID") {
+		t.Fatalf("empty merged commit oid accepted: %v", err)
+	}
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, "short"); err == nil ||
+		!strings.Contains(err.Error(), "not a full Git OID") {
+		t.Fatalf("malformed merged commit oid accepted: %v", err)
+	}
+	if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("malformed oids should never invoke gh, stat error = %v", err)
+	}
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, mergedOID); err == nil ||
+		!strings.Contains(err.Error(), "other than the requested merged commit") {
+		t.Fatalf("different commit identity accepted: %v", err)
+	}
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, parentlessOID); err == nil ||
+		!strings.Contains(err.Error(), "malformed parent identifier") {
+		t.Fatalf("empty parent SHA accepted: %v", err)
+	}
+	// A credential-shaped response field must never be echoed back: the wire
+	// integrity failure carries only the safe mismatch context.
+	_, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, secretOID)
+	if err == nil || !strings.Contains(err.Error(), "other than the requested merged commit") {
+		t.Fatalf("secret-shaped response mishandled: %v", err)
+	}
+	if strings.Contains(err.Error(), secretResponse) {
+		t.Fatal("error echoed an untrusted response credential")
+	}
+}
+
+func TestGetCommitRetriesTransientReadButNeverReplaysPermanent404(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$n" -eq 1 ]; then printf 'gh: server error (HTTP 502)\n' >&2; exit 1; fi
+printf 'gh: Not Found (HTTP 404)\n' >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	// A well-formed but nonexistent OID exercises the read path itself.
+	_, err := c.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, "0123456789abcdef0123456789abcdef01234567")
+	if err == nil {
+		t.Fatal("missing merged-commit evidence must surface as an error, never as an empty result")
+	}
+	if !strings.Contains(err.Error(), "read merged commit") || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("error lost the operation context or safe diagnostic: %q", err)
+	}
+	// The first attempt fails transiently and is retried; the retry's 404 is
+	// permanent, stops the read-only budget, and still surfaces as an error —
+	// a missing commit never degrades into a success-shaped answer.
+	if calls := callCount(t, counter); calls != 2 {
+		t.Fatalf("commit GET attempts = %d, want 2", calls)
 	}
 }
 
