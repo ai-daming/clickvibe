@@ -209,11 +209,11 @@ func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewRepo
 			return Workspace{Dir: dir, BaseSHA: "frozen-base"}, os.Mkdir(dir, 0700)
 		},
 		RemoveWorker: func(_ context.Context, actor store.Actor) error { return os.Remove(actor.WorktreePath) },
-		WorkerChanges: func(_ context.Context, actor store.Actor, success bool) ([]string, error) {
+		WorkerChanges: func(_ context.Context, actor store.Actor, success bool, _ []PeerScope) ([]string, []string, error) {
 			if success {
-				return actor.TargetFiles, nil
+				return actor.TargetFiles, nil, nil
 			}
-			return nil, nil
+			return nil, nil, nil
 		},
 	})
 	h.c.workerIdleLimit = idle
