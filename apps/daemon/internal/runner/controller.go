@@ -722,21 +722,27 @@ func shortActorSummary(text string) string {
 const failureSummaryLimit = 240
 
 // Failure summaries reuse the GitHub CLI stderr sanitizing patterns:
-// "Bearer <token>" / "token <token>" authorization material, gh token
-// families, and proxy-style URL userinfo. The bearer/token value must
-// contain a digit or punctuation, so credential material is removed while
-// plain prose such as "401 Unauthorized: access token expired" survives.
-// Named credential keys are also redacted in common header, JSON, Go-map
-// and assignment forms; the value spans a quoted string (with escape
-// handling), a bracketed Go header list, or an unquoted run that may
-// contain punctuation such as %, : or &, so a value suffix can never leak
-// past an allowlisted prefix. Assignment values still end at '&', keeping
-// adjacent query parameters and prose visible.
+// authorization material in real Authorization/Proxy-Authorization fields
+// (scheme plus value, spanning to end of line), standalone "Bearer <token>"
+// values, gh token families, and proxy-style URL userinfo. "Token" is only
+// recognized as a scheme inside such a field, so plain prose such as
+// "401 Unauthorized: access token expired" survives while credentials with
+// purely alphabetic values stay covered. Named credential keys are also
+// redacted in common header, JSON, Go-map and assignment forms; the value
+// spans a quoted string (with escape handling), a bracketed Go header list,
+// or an unquoted run that may contain opaque punctuation such as %, :,&,
+// ? or #, so a value suffix can never leak past an allowlisted prefix.
+// Assignment values still end at '&', '?' and '#', keeping adjacent query
+// parameters and prose visible.
 var (
-	failureAuthHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=%:-]*[0-9._~+/=%:-][A-Za-z0-9._~+/=%:-]*`)
-	failureOtherAuthPattern   = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:basic|digest|negotiate)[ \t]+[^\r\n\x{0085}\x{2028}\x{2029}]+`)
+	// Authorization/Proxy-Authorization fields: everything after the scheme
+	// is credential material (digest values can contain spaces and commas,
+	// so keep only the field name).
+	failureOtherAuthPattern   = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:basic|digest|negotiate|bearer|token)[ \t]+[^\r\n\x{0085}\x{2028}\x{2029}]+`)
 	failureGHTokenPattern     = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
 	failureURLUserinfoPattern = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
+	// Standalone Bearer values, regardless of alphabet.
+	failureAuthHeaderPattern = regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._~+/=%:-]+`)
 )
 
 // failureNamedKeys is the credential key alternation shared by the
@@ -744,24 +750,26 @@ var (
 const failureNamedKeys = `(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|authorization|passwords?|passwds?|credentials?|secrets?|tokens?)`
 
 var (
-	// Header form "Name: value", including Go's http.Header map rendering
-	// "map[Name:[v1 v2]]": raw values may contain punctuation such as '&',
-	// so they span until whitespace, quotes or structural delimiters.
-	failureNamedHeaderPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|(\[[^\]]*\])|([^\s"',;)\]}\[{<>?#]+))`)
-	// Assignment form "key=value": '&' separates adjacent query or body
-	// parameters, so it stays a value boundary.
+	// Go renders header maps as "map[Name:[v1 v2]]". This list form is
+	// matched and redacted before any pass can insert its own "[REDACTED]"
+	// brackets, which would close this matcher early and let later list
+	// values escape.
+	failureHeaderListPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(\[[^\]]*\])`)
+	// Header form "Name: value": raw values may contain opaque punctuation
+	// such as '&', '?', '#' or ',', so they span until whitespace, quotes or
+	// structural delimiters.
+	failureNamedHeaderPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',)\]}\[{]+))`)
+	// Assignment form "key=value": '&', '?' and '#' separate adjacent query
+	// or body parameters, so they stay value boundaries.
 	failureNamedAssignPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*=\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
 )
-
-// Bearer and token credentials are already redacted when matching named keys.
-var failureAuthSchemes = []string{"bearer", "token"}
 
 const failureRedactedMarker = "[REDACTED]"
 
 // failureNamedKeyRedact redacts the value span of one matched credential
-// field, keeping its label, delimiters and surrounding quotes intact. The
-// scheme-label exemption applies only to Authorization headers; for every
-// other credential name even a bare "bearer"/"token" value is redacted.
+// field, keeping its label, delimiters and surrounding quotes intact. For
+// authorization fields the whole quoted value (scheme plus credential) is
+// redacted, so no scheme exemption can leave a credential tail behind.
 func failureNamedKeyRedact(pattern *regexp.Regexp) func(string) string {
 	return func(match string) string {
 		parts := pattern.FindStringSubmatchIndex(match)
@@ -778,17 +786,6 @@ func failureNamedKeyRedact(pattern *regexp.Regexp) func(string) string {
 		if end < 0 {
 			return match
 		}
-		if strings.EqualFold(match[parts[2]:parts[3]], "authorization") {
-			value := match[start:end]
-			for _, scheme := range failureAuthSchemes {
-				// Keep the bare scheme label, and the already-redacted quoted
-				// "scheme [REDACTED]" form; any other value (including scheme
-				// labels with a non-redacted tail) is credential material.
-				if strings.EqualFold(value, scheme) || strings.EqualFold(value, scheme+" "+failureRedactedMarker) {
-					return match
-				}
-			}
-		}
 		return match[:start] + failureRedactedMarker + match[end:]
 	}
 }
@@ -799,10 +796,13 @@ func failureNamedKeyRedact(pattern *regexp.Regexp) func(string) string {
 // ellipsis (consistent with the GitHub CLI stderr sanitizing). It is for
 // failed turns only; successful prose keeps shortActorSummary.
 func failureSummary(text string) string {
-	// Redact these header values before folding newlines. Digest values can
-	// contain spaces and commas, so keep only the header name.
+	// Redact authorization field values before folding newlines: scheme
+	// values can contain spaces and commas, so keep only the field name.
 	text = failureOtherAuthPattern.ReplaceAllString(text, "${1}"+failureRedactedMarker)
 	line := strings.Join(strings.Fields(safeAttentionReport(text)), " ")
+	// Bracketed Go header lists go first: later passes insert their own
+	// "[REDACTED]" brackets, which would close the list matcher early.
+	line = failureHeaderListPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureHeaderListPattern))
 	line = failureAuthHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
 	line = failureGHTokenPattern.ReplaceAllString(line, "[REDACTED]")
 	line = failureURLUserinfoPattern.ReplaceAllString(line, "${1}[REDACTED]@")
