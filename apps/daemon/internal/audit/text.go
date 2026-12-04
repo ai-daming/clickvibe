@@ -29,13 +29,16 @@ const (
 	maxVerbatimTexts = 200
 	maxVerbatimChars = 2000
 
-	// maxRedactPasses bounds the redaction fixpoint loop. A short-value
-	// pattern consumes its right-hand boundary, so a single pass can miss a
-	// directly repeated adjacent copy; re-applying until the text stabilizes
-	// removes those, and the cap keeps pathological inputs bounded. A text
-	// that still changes when the cap is hit fails closed: leftover adjacent
-	// copies cannot be proven covered.
+	// maxRedactPasses bounds the redaction fixpoint loop. The cap keeps
+	// pathological inputs bounded; a text that still changes when the cap is
+	// hit fails closed: leftover copies cannot be proven covered.
 	maxRedactPasses = 16
+
+	// maxRedactSpans bounds the match ranges collected in one redaction pass
+	// (patterns may self-overlap, so the count is not bounded by the input
+	// length alone). Past the budget the pass stops and marks the redactor
+	// incomplete: coverage cannot be proven, so dynamic text fails closed.
+	maxRedactSpans = 1000
 
 	markerTaskLimit = 64
 	markerKeyLimit  = 120
@@ -63,9 +66,10 @@ type redactor struct {
 }
 
 // redaction pairs a compiled pattern with its shape. Boundary-style
-// patterns carry two capture groups holding the token-boundary characters
-// that surround a short private value and must be re-emitted around the
-// placeholder; plain patterns replace their whole match.
+// patterns match the short private value alone; whole-token boundedness is
+// checked in code against the runes adjacent to the match, so overlapping
+// self-matches and delimiters shared with other matches are handled on the
+// original text instead of by consuming boundary characters.
 type redaction struct {
 	pattern  *regexp.Regexp
 	boundary bool
@@ -139,7 +143,8 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 	if len([]rune(normalized)) < minVerbatimRunes {
 		// Short private values stay redacted, but anchored on token
 		// boundaries: an embedded run inside a longer word never matches.
-		pattern, err := regexp.Compile(`(^|[^A-Za-z0-9_])(?:` + quoted + `)($|[^A-Za-z0-9_])`)
+		// The boundary itself stays in the text; tokenBounded checks it.
+		pattern, err := regexp.Compile(`(?:` + quoted + `)`)
 		if err != nil {
 			r.uncovered = true
 			return
@@ -155,6 +160,19 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 	r.patterns = append(r.patterns, redaction{pattern: pattern})
 }
 
+// tokenBounded reports whether the match [s,e) sits on whole-token
+// boundaries in text: the runes immediately before and after must be absent
+// or outside [A-Za-z0-9_] (an ASCII check on bytes is exact — multibyte
+// UTF-8 continuation bytes never fall in that class). An embedded run
+// inside a longer word must not match.
+func tokenBounded(text string, s, e int) bool {
+	return !(s > 0 && isWordByte(text[s-1])) && !(e < len(text) && isWordByte(text[e]))
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 // coversAll reports whether every private transcript input produced a
 // matching pattern; when false, dynamic text must be withheld.
 func (r *redactor) coversAll() bool {
@@ -162,23 +180,25 @@ func (r *redactor) coversAll() bool {
 }
 
 // redact applies the patterns until the text stabilizes and reports whether
-// coverage is proven: r.incomplete is set when the bounded pass cap ran out
-// with replacements still pending, or a pattern matched with an identity
-// replacement (a transcript that literally is the placeholder), so the
-// caller must fail closed instead of publishing the result.
+// coverage is proven: r.incomplete is set when the bounded pass cap or span
+// budget ran out with matches still pending, or a pattern matched with an
+// identity replacement (a transcript that literally is the placeholder), so
+// the caller must fail closed instead of publishing the result.
 //
 // Each pass first collects the matches of every pattern as index ranges on
-// the pass's input text, merges overlapping ranges, and emits one
-// replacement per merged range. Sequential whole-text rewriting is never
-// used: a shorter match — a reply quoted inside a longer steering entry —
-// would rewrite the text a later, longer match needs, stranding the
-// remainder. A short-value pattern consumes its right-hand boundary, so
-// adjacent copies that lost their shared delimiter still need further
-// passes; the cap bounds them and unproven coverage fails closed.
+// the pass's input text — overlapping self-matches included, by advancing
+// one byte past each match start — merges overlapping ranges, and emits one
+// replacement per merged range. Spans record only the sensitive text, so
+// delimiters between matches survive and a shorter match — a reply quoted
+// inside a longer steering entry — can never rewrite the text a later
+// match needs. A text still changing at the cap fails closed.
 func (r *redactor) redact(text string) string {
 	r.incomplete = false
 	for pass := 0; pass < maxRedactPasses; pass++ {
 		next, matched := r.redactPass(text)
+		if r.incomplete {
+			return text
+		}
 		if !matched {
 			return text
 		}
@@ -193,32 +213,54 @@ func (r *redactor) redact(text string) string {
 }
 
 // redactPass renders one merged-replacement pass and reports whether any
-// pattern matched. Boundary-style matches re-emit their captured boundary
-// characters; a merged range keeps the outermost ones, so no character
-// outside a private range is lost and adjacent repeats sharing one
-// delimiter collapse into a single placeholder.
+// pattern matched. Overlapping ranges collapse into a single placeholder;
+// ranges that merely touch keep their separating characters, so adjacent
+// repeats and shared delimiters render as distinct placeholders without a
+// further pass.
 func (r *redactor) redactPass(text string) (string, bool) {
-	type span struct {
-		start, end     int
-		prefix, suffix string
-	}
+	type span struct{ start, end int }
 	var spans []span
 	matched := false
+	overflow := false
 	for _, red := range r.patterns {
-		for _, loc := range red.pattern.FindAllStringSubmatchIndex(text, -1) {
-			matched = true
-			s := span{start: loc[0], end: loc[1]}
-			if red.boundary {
-				s.prefix, s.suffix = text[loc[2]:loc[3]], text[loc[4]:loc[5]]
+		// Advance one byte past each match start so a self-overlapping copy
+		// ("red blue red" inside "red blue red blue red") is collected too;
+		// each iteration yields exactly one match, so the scan stays linear
+		// in the number of matches.
+		for pos := 0; pos <= len(text); {
+			loc := red.pattern.FindStringIndex(text[pos:])
+			if loc == nil {
+				break
 			}
-			spans = append(spans, s)
+			s, e := pos+loc[0], pos+loc[1]
+			if e <= s {
+				pos = s + 1
+				continue
+			}
+			pos = s + 1
+			if red.boundary && !tokenBounded(text, s, e) {
+				continue
+			}
+			matched = true
+			if len(spans) >= maxRedactSpans {
+				overflow = true
+				break
+			}
+			spans = append(spans, span{s, e})
 		}
+		if overflow {
+			break
+		}
+	}
+	if overflow {
+		r.incomplete = true
+		return text, true
 	}
 	if !matched {
 		return text, false
 	}
 	// Leftmost first, and longest first among equals, so a merged range
-	// keeps the earliest prefix and the widest suffix.
+	// covers the widest union.
 	sort.Slice(spans, func(i, j int) bool {
 		if spans[i].start != spans[j].start {
 			return spans[i].start < spans[j].start
@@ -230,9 +272,7 @@ func (r *redactor) redactPass(text string) (string, bool) {
 	cur := spans[0]
 	emit := func(s span) {
 		b.WriteString(text[cursor:s.start])
-		b.WriteString(s.prefix)
 		b.WriteString("[REDACTED]")
-		b.WriteString(s.suffix)
 		cursor = s.end
 	}
 	for _, next := range spans[1:] {
@@ -240,7 +280,7 @@ func (r *redactor) redactPass(text string) (string, bool) {
 			// Overlapping private coverage: replace the union once so an
 			// earlier match cannot destroy a later one.
 			if next.end > cur.end {
-				cur.end, cur.suffix = next.end, next.suffix
+				cur.end = next.end
 			}
 			continue
 		}
@@ -310,20 +350,42 @@ func redactSecrets(text string) string {
 	return text
 }
 
-// redactKVSecrets applies the key/value credential rule. A match whose
-// value is already the placeholder — or the placeholder's class-consumable
-// prefix, since the unquoted-value rule cannot consume the marker's closing
-// bracket — is left untouched: rendering pipelines may run the secret rules
-// twice (a sanitized cause is re-quoted downstream), and the rule must never
-// re-consume the placeholder itself, which would shred the marker instead of
-// redacting a secret.
+// redactKVSecrets applies the key/value credential rule. A value that is
+// exactly the placeholder — the unquoted class cannot consume its closing
+// bracket, so the group reads "[REDACTED" and the bracket must follow — is
+// left untouched, so rendering pipelines may run the secret rules twice (a
+// sanitized cause is re-quoted downstream) without shredding the marker.
+// Any other value beginning with the marker's text, such as a crafted
+// "token=[REDACTEDsecretSuffix", is a live credential shape and is redacted
+// like every other value. Complete quoted values are consumed by the same
+// pass, so earlier rules (auth material) can only stop at the quote and
+// never truncate a quoted secret before this rule sees it.
 func redactKVSecrets(text string) string {
-	return auditKVSecretPattern.ReplaceAllStringFunc(text, func(match string) string {
-		if sub := auditKVSecretPattern.FindStringSubmatch(match); len(sub) > 3 && strings.HasPrefix(sub[4], "[REDACTED") {
-			return match
+	const redacted = "[REDACTED"
+	var b strings.Builder
+	cursor := 0
+	for pos := 0; pos <= len(text); {
+		loc := auditKVSecretPattern.FindStringSubmatchIndex(text[pos:])
+		if loc == nil {
+			break
 		}
-		return auditKVSecretPattern.ReplaceAllString(match, "$1$2$3[REDACTED]")
-	})
+		s, e := pos+loc[0], pos+loc[1]
+		b.WriteString(text[cursor:s])
+		vs, ve := pos+loc[8], pos+loc[9]
+		if text[vs:ve] == redacted && ve < len(text) && text[ve] == ']' {
+			// Exact placeholder: the unquoted class cannot consume its closing
+			// bracket, so the group reads "[REDACTED" and the bracket follows in
+			// the text itself. Keep it verbatim so re-quoted causes stay intact.
+			b.WriteString(text[s:e])
+		} else {
+			b.WriteString(text[s:vs])
+			b.WriteString("[REDACTED]")
+		}
+		cursor = e
+		pos = e
+	}
+	b.WriteString(text[cursor:])
+	return b.String()
 }
 
 // kvSecretResidue reports whether, after redaction, a sensitive key still

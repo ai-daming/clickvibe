@@ -82,6 +82,27 @@ func TestRedactionBoundaryQueueBodyPrivacy(t *testing.T) {
 			want:    []string{"https://[REDACTED]&#64;host.example/x.git"},
 		},
 		{
+			name: "self-overlapping copies of one transcript",
+			mutate: func(task *store.Task) error {
+				task.Steering = []string{"red blue red"}
+				return nil
+			},
+			payload: "red blue red blue red",
+			banned:  []string{"blue", "red blue"},
+			want:    []string{"[REDACTED]"},
+		},
+		{
+			name:    "crafted marker-prefixed credential value",
+			payload: "leak probe token=[REDACTEDsecretSuffix end",
+			banned:  []string{"secretSuffix", "[REDACTEDsecretSuffix"},
+			want:    []string{"token=[REDACTED] end"},
+		},
+		{
+			name:    "exact placeholder value is idempotent",
+			payload: "retry after token=[REDACTED] rotation",
+			want:    []string{"retry after token=[REDACTED] rotation"},
+		},
+		{
 			name:    "unicode separator between key and value",
 			payload: "password\u2003:\u2003synthUnicodeValue88 end",
 			banned:  []string{"synthUnicodeValue88"},
@@ -168,6 +189,14 @@ func TestRedactionBoundarySiblingOutlets(t *testing.T) {
 	// Ambiguous sensitive fragment (unterminated quoted value) fails closed.
 	if got := SanitizePrompt(`{"password":"unterminated value`, reply, steering); got != withheldText {
 		t.Fatalf("ambiguous credential fragment must fail closed: %q", got)
+	}
+	// Double sanitization over an already-redacted cause is idempotent: the
+	// exact placeholder survives, a marker-prefixed live value does not.
+	if got := SanitizePrompt(`cause: {"password":[REDACTED]} ok`, reply, steering); got != `cause: {"password":[REDACTED]} ok` {
+		t.Fatalf("double sanitization must leave the exact placeholder intact: %q", got)
+	}
+	if got := SanitizePrompt(`cause: token=[REDACTEDsuffix ok`, reply, steering); strings.Contains(got, "suffix") {
+		t.Fatalf("marker-prefixed value was skipped instead of redacted: %q", got)
 	}
 
 	// Reconcile cause and publisher failure warning share one fixture task
