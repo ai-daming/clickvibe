@@ -240,7 +240,8 @@ stateDiagram-v2
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **连续设计熔断**由 `max_consecutive_design_trips`（默认 `2`）限制。可通过 `defaults`、仓库配置或 Repo 配置 API 的热覆写设置。设为 `0` 时关闭提前暂停，Design Reset 继续生效。配置负值会报错。已有任务迁移后从零开始计连续轮次。
-- **Lead 会话轮换**由 `lead_session_reset_tokens`（默认 `200000`）护栏，仅在**新一轮 Lead 控制轮启动边界**评估（详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)）。`DESIGN_TRIPPED` Design Reset 无条件换新会话；存在既有 Lead 会话的其余新轮次（普通返工、`needs_input` 后人工回复恢复、基线同步重入）在上一已完成 Lead turn 的既有 NDJSON 日志含可信上下文数据、且其中最后一个 Codex 原生 token 事件（`thread/tokenUsage/updated`）的 `last.inputTokens`（最近一次模型调用的上下文输入，绝不使用累计值或单轮成本）达到阈值时换新会话。新会话由完整任务提示词（Issue 原文、最新审查报告、人类回复）播种，新 `session_id` 持久化成功后才覆盖旧值。同一轮内的 Worker 事件 / Watchdog / 人工回复唤醒与热升级 detached shim 接管继续复用当前活跃会话。日志缺失、不可读或无有效 token 事件时安全回退为复用旧会话；判定只读取已落盘日志，不新增 GitHub / CLI 外部 I/O。字段经 `defaults` 或仓库配置设置，显式 `0` 关闭按 token 轮换（Design Reset 重置不受影响），负值在配置加载时明确报错，不做 Repo 配置 API 热覆写；既有 `daemon.json` 省略该字段时行为不变（内置默认值生效），不修改 SQLite Schema（复用既有 `tasks.lead_session_id` 与 Lead actor `session_id`）。
+- **Lead 会话轮换**在新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮读取上一成功完成的 Lead turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。日志缺失、不可读或缺少有效记录时沿用旧会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒，以及热升级 detached shim 接管，继续复用当前会话。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
+- **轮换配置** `lead_session_reset_tokens` 可在 `defaults` 或仓库配置中设置。既有 `daemon.json` 可直接加载，省略字段时使用默认值 `200000`。显式 `0` 关闭按 token 轮换，Design Reset 仍会换用新会话。负值会使配置加载失败。该字段在启动时加载，复用现有 SQLite 会话字段。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
