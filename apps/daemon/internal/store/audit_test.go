@@ -311,12 +311,16 @@ func TestAuditClaimSkipsStaleHead(t *testing.T) {
 	}
 }
 
-func TestAuditEnqueueOvercap(t *testing.T) {
+// Backlog beyond the removed global cap persists: the outbox has no global
+// pending cap (bounded per-event evidence and bounded claim batches instead),
+// so a sustained backlog never discards valid accepted milestones.
+func TestAuditEnqueueBeyond256Persists(t *testing.T) {
 	ctx := t.Context()
 	db := openTestStore(t, 25)
 	seedAuditTask(t, db, "t-audit")
+	const backlog = 300 // > the removed 256 cap
 	if err := db.Change(ctx, func(tx *Tx) error {
-		for round := 1; round <= maxAuditPending; round++ {
+		for round := 1; round <= backlog; round++ {
 			if err := tx.EnqueueAuditEvent(AuditEvent{TaskID: "t-audit",
 				Key: "review/run=" + itoa(round), Kind: AuditReview, Round: int64(round)}); err != nil {
 				return err
@@ -324,19 +328,25 @@ func TestAuditEnqueueOvercap(t *testing.T) {
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("fill to cap: %v", err)
+		t.Fatalf("fill backlog: %v", err)
 	}
-	over := AuditEvent{TaskID: "t-audit", Key: "review/run=" + itoa(maxAuditPending+1), Kind: AuditReview,
-		Round: int64(maxAuditPending + 1)}
-	if err := db.EnqueueAuditEvent(ctx, over); !errors.Is(err, ErrAuditOvercap) {
-		t.Fatalf("overcap err = %v, want ErrAuditOvercap", err)
+	// The bounded read serves bounded batches of the whole backlog FIFO.
+	batch, err := db.AuditEvents(ctx, 50)
+	if err != nil || len(batch) != 50 || batch[0].Key != "review/run=1" || batch[49].Key != "review/run=50" {
+		t.Fatalf("bounded batch = %d rows, %v", len(batch), err)
 	}
-	// Freeing one slot (claim) makes room again; the cap counts pending rows.
-	if _, ok, err := db.ClaimAuditEvent(ctx); err != nil || !ok {
-		t.Fatalf("claim under cap: ok=%v, %v", ok, err)
+	// Every accepted milestone stays claimable, FIFO, exactly once.
+	for round := 1; round <= backlog; round++ {
+		claimed, ok, err := db.ClaimAuditEvent(ctx)
+		if err != nil || !ok {
+			t.Fatalf("claim %d: ok=%v, %v", round, ok, err)
+		}
+		if claimed.Key != "review/run="+itoa(round) {
+			t.Fatalf("claim %d = %s, want review/run=%d", round, claimed.Key, round)
+		}
 	}
-	if err := db.EnqueueAuditEvent(ctx, over); err != nil {
-		t.Fatalf("enqueue after claim: %v", err)
+	if _, ok, err := db.ClaimAuditEvent(ctx); ok || err != nil {
+		t.Fatalf("drained backlog: ok=%v, %v", ok, err)
 	}
 }
 
@@ -393,7 +403,9 @@ func TestAuditLookup(t *testing.T) {
 	}
 }
 
-func TestAuditConcurrentClaims(t *testing.T) {
+// TestAuditClaimMarkerConcurrentSharesJournal pins that the marker claim and
+// the plain claim drain the same journal-gated queue without double delivery.
+func TestAuditClaimMarkerConcurrentSharesJournal(t *testing.T) {
 	ctx := t.Context()
 	db := openTestStore(t, 25)
 	seedAuditTask(t, db, "t-audit")
@@ -415,10 +427,17 @@ func TestAuditConcurrentClaims(t *testing.T) {
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
-		go func() {
+		go func(marker bool) {
 			defer wg.Done()
 			for {
-				event, ok, err := db.ClaimAuditEvent(ctx)
+				var event AuditEvent
+				var ok bool
+				var err error
+				if marker {
+					event, ok, err = db.ClaimAuditMarker(ctx)
+				} else {
+					event, ok, err = db.ClaimAuditEvent(ctx)
+				}
 				if err != nil {
 					t.Errorf("concurrent claim: %v", err)
 					return
@@ -433,10 +452,182 @@ func TestAuditConcurrentClaims(t *testing.T) {
 				claimed[event.Key] = true
 				mu.Unlock()
 			}
-		}()
+		}(worker%2 == 0)
 	}
 	wg.Wait()
 	if len(claimed) != total {
 		t.Fatalf("concurrent claims = %d distinct events, want %d", len(claimed), total)
 	}
+}
+
+// TestAuditClaimMarkerReconcile pins the shared reconcile claim contract:
+// exact open-attention revision/kind validation, legacy comment-ref honor,
+// stale retirement without head-of-line blocking, and composition with the
+// attention attempted ref in one transaction.
+func TestAuditClaimMarkerReconcile(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 25)
+	seedAuditTask(t, db, "t-audit")
+
+	// Put the task into an open reconcile attention at revision 7.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec(`UPDATE tasks SET revision=7 WHERE id='t-audit'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAttention(ctx, "t-audit", "reviewing", Reconcile, AttentionReconcile, "merge stalled"); err != nil {
+		t.Fatalf("open reconcile attention: %v", err)
+	}
+	attention := mustOpenAttention(t, ctx, db)
+	enqueue := func(events ...AuditEvent) {
+		t.Helper()
+		for _, event := range events {
+			if err := db.EnqueueAuditEvent(ctx, event); err != nil {
+				t.Fatalf("enqueue %s: %v", event.Key, err)
+			}
+		}
+	}
+	review := AuditEvent{TaskID: "t-audit", Key: "review/run=1", Kind: AuditReview, Round: 1}
+	merge := AuditEvent{TaskID: "t-audit", Key: "merge/pr=3:head=" + auditFixtureSHA, Kind: AuditMerge,
+		PRNumber: 3, HeadSHA: auditFixtureSHA}
+	match := AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=" + itoa(int(attention.Revision)),
+		Kind: AuditReconcile, Round: attention.Revision}
+	stale := AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=5", Kind: AuditReconcile, Round: 5}
+	enqueue(stale, review, match, merge)
+
+	// FIFO head first: the stale reconcile (revision mismatch) is retired
+	// without delivery and without journaling, and the queue head moves on.
+	claimed, ok, err := db.ClaimAuditMarker(ctx)
+	if err != nil || !ok || claimed.Key != review.Key {
+		t.Fatalf("claim past stale reconcile = %+v ok=%v, %v", claimed, ok, err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-audit", stale.Key)
+		if err != nil {
+			return err
+		}
+		if attempted {
+			t.Fatal("stale reconcile must not be journaled: no attempt was made")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The matching reconcile claim composes with the attention attempted ref
+	// in ONE transaction; rolling the caller's work back rolls the claim back.
+	rolledBack := errors.New("caller failure")
+	if err := db.Change(ctx, func(tx *Tx) error {
+		claimed, ok, err := tx.ClaimAuditMarker()
+		if err != nil || !ok || claimed.Key != match.Key {
+			t.Fatalf("marker claim = %+v ok=%v, %v", claimed, ok, err)
+		}
+		attention, err := tx.OpenAttention("t-audit")
+		if err != nil {
+			return err
+		}
+		if attention.ExternalRefs == nil {
+			attention.ExternalRefs = map[string]string{}
+		}
+		attention.ExternalRefs[AttentionCommentRef] = AttentionRefAttempted
+		refs, err := encode(attention.ExternalRefs)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE attentions SET external_refs_json=? WHERE id=? AND status='open'`,
+			refs, attention.ID); err != nil {
+			return err
+		}
+		return rolledBack
+	}); !errors.Is(err, rolledBack) {
+		t.Fatalf("composed rollback err = %v", err)
+	}
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 2 || events[0].Key != match.Key {
+		t.Fatalf("rollback must restore the claim: %+v, %v", events, err)
+	}
+
+	// Committed composition claims the reconcile milestone atomically with
+	// the attempted ref; the following merge head is then served untouched.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		claimed, ok, err := tx.ClaimAuditMarker()
+		if err != nil || !ok || claimed.Key != match.Key {
+			t.Fatalf("marker claim = %+v ok=%v, %v", claimed, ok, err)
+		}
+		attention, err := tx.OpenAttention("t-audit")
+		if err != nil {
+			return err
+		}
+		if attention.ExternalRefs == nil {
+			attention.ExternalRefs = map[string]string{}
+		}
+		attention.ExternalRefs[AttentionCommentRef] = AttentionRefAttempted
+		refs, err := encode(attention.ExternalRefs)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE attentions SET external_refs_json=? WHERE id=? AND status='open'`,
+			refs, attention.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, ok, err = db.ClaimAuditMarker(ctx); err != nil || !ok || claimed.Key != merge.Key {
+		t.Fatalf("claim after reconcile = %+v ok=%v, %v", claimed, ok, err)
+	}
+	if _, ok, err := db.ClaimAuditMarker(ctx); ok || err != nil {
+		t.Fatalf("drained: ok=%v, %v", ok, err)
+	}
+
+	// A reconcile identity whose attention already carries a comment ref
+	// (the HITL receiver won the race, legacy shape included) is honored:
+	// journaled without a second delivery.
+	second := AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=" + itoa(int(attention.Revision)),
+		Kind: AuditReconcile, Round: attention.Revision}
+	enqueue(second)
+	if claimed, ok, err = db.ClaimAuditMarker(ctx); err != nil || ok {
+		t.Fatalf("attempted reconcile delivered again: %+v ok=%v, %v", claimed, ok, err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-audit", second.Key)
+		if err != nil {
+			return err
+		}
+		if !attempted {
+			t.Fatal("ref-honored reconcile identity must be journaled: no second claim")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A reconcile milestone for a task with a non-reconcile open attention
+	// (wrong kind) is stale too: retired, never delivered.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.ResolveAttention(mustOpenAttention(t, ctx, db), "control", "/resume")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAttention(ctx, "t-audit", "reviewing", NeedsInput, "needs_input", "question"); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=1", Kind: AuditReconcile, Round: 1},
+		AuditEvent{TaskID: "t-audit", Key: "review/run=2", Kind: AuditReview, Round: 2})
+	if claimed, ok, err = db.ClaimAuditMarker(ctx); err != nil || !ok || claimed.Key != "review/run=2" {
+		t.Fatalf("wrong-kind reconcile not skipped: %+v ok=%v, %v", claimed, ok, err)
+	}
+}
+
+func mustOpenAttention(t *testing.T, ctx context.Context, db *Store) Attention {
+	t.Helper()
+	var attention Attention
+	if err := db.Change(ctx, func(tx *Tx) error {
+		var err error
+		attention, err = tx.OpenAttention("t-audit")
+		return err
+	}); err != nil {
+		t.Fatalf("open attention: %v", err)
+	}
+	return attention
 }
