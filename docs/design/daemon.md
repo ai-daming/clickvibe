@@ -163,7 +163,9 @@ stateDiagram-v2
 
   queued --> running: 领单 (占 1 槽位 · Lead Agent 接管)
   queued --> merging: 有空闲槽位时优先恢复合并交割
+  running --> merged: 已知 PR 核对确认已合入 (启动预检 / ErrNoChanges 重查 / no_changes 结单核对 · 仅 PRNumber>0 · 严格 PR 身份核对 · 清理过期 reconcile/pending 元数据)
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
+  running --> needs_input: done 后 ErrNoChanges 重查确认无已合并 PR (查询成功 · 人工给具体修改请求或显式结单 · 不盲重试 reconcile)
   needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
   running --> reviewing: Done Gate 严格基线核对通过且确认 PR 分支和正文
@@ -186,6 +188,7 @@ stateDiagram-v2
   queued --> cancelled: 人工 cancel
   waiting_deps --> cancelled: 人工 cancel
   needs_input --> cancelled: 人工 cancel
+  running --> cancelled: no_changes 显式结单且核对既有 PR 未合入 (人工明确授权 · 无新增改动 / 活跃 Worker / 未消费消息)
   ready_to_merge --> cancelled: 人工 cancel
   cancelled --> [*]
 ```
@@ -212,7 +215,7 @@ stateDiagram-v2
 
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
-| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR。 |
+| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
 | **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
@@ -222,7 +225,7 @@ stateDiagram-v2
 
 ### 6.3 PR 交付、严格基线核对与独立 Review
 
-- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
+- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
 - Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
 - **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
   - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
@@ -243,6 +246,18 @@ stateDiagram-v2
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。
+
+### 6.6 已合并 PR 启动预检与无改动收口
+
+> **背景**：GitHub 只在 PR 合入**默认分支**时自动关闭 `Closes #<issue>` 对应的 Issue；PR 合入非默认 `base_branch`（如 `dev` / `v2`）后 Issue 仍为 `open`，已合并任务可能被再次领单，陷入「复用旧分支跑 Lead → `ErrNoChanges` → `reconcile` 提示 `/resume` → 重启后再领单」的空转死循环。本节约束**仅在 `task.PRNumber > 0` 的执行路径生效**，与 discovery 准入、依赖调度完全解耦。
+
+- **启动预检（仅核对已有 PR 引用）**：任务进入 Lead 阶段时（含从 `needs_input` / `reconcile` 恢复、daemon 重启恢复后的再次领单），若 `task.PRNumber > 0`，Daemon 在启动 Lead 会话前执行**一次只读 `GetPR`** 并做严格 PR 身份核对：远端 PR 号 == `task.PRNumber`、PR head 分支 == `task.Branch`、PR base 分支 == `repo.BaseBranch`。三项全部匹配且远端 PR 已合并（`merged`）时，**不启动 Lead 会话、不创建新 PR**，直接按既有 `merged` 收敛路径收口（存在 Lead Actor 时关闭并清理其 Mailbox，沿用既有 CAS 乐观锁落库），并**清空过期的 `reconcile_reason` / `reconcile_action` / `pending_effect`**；任务随既有规则释放槽位并回收 worktree。此时 Issue 仍为 `open` 属预期：发现层按 `issue_key` 幂等去重，不会为终态任务重新建单。`task.PRNumber == 0` 的任务不新增任何远端 PR 查询（生命周期与读路径隔离，不向 discovery 准入热路径扩散）。
+- **失败不得误判（Failure Paths）**：
+  - **PR 已关闭但未合并**（`closed` 且 `merged == false`）：不得标记为 `merged`，按明确失败/人工核对路径暂停，提示仅含当前状态合法的操作；
+  - **`GetPR` 查询失败**（网络 / 权限 / 5xx）：不得改动任务状态、不得误标 `merged` 或 `cancelled`；保留单行、长度受限、已脱敏的底层错误原因，沿用既有失败处理（`reconcile_required` 暂停）；只读查询可按既有只读短退避重试（尊重 `ctx.Done()`），**不新增任何远端写操作，也不盲目重试**。
+- **`ErrNoChanges` 分流收口**：Lead 正常输出 `done` 后，交付阶段提交发现主 worktree 相对 base 无改动（`ErrNoChanges`）时，**不再落入通用 `reconcile` 盲重试**（该路径从未推分支或写 PR，不属于「外部副作用不明」的 reconcile 场景）：Daemon 以同一只读 `GetPR` 重查该任务已知 PR——已知 PR 已合入目标基线 → 按 `merged` 收敛（同上清理过期元数据）；查询成功且**无**已合并 PR → 暂停在 `needs_input`，向人工提出**具体修改请求或显式结单确认**，答复后恢复 Lead；提示中只出现当前状态合法的动作，**不展示仅在 `merge:` `pending_effect` 下合法的 `/resolve-unmerged`**；查询失败 → 保留脱敏根因并沿用既有失败处理。
+- **`no_changes` 显式结单协议**：人工经任一 HITL 通路在 `needs_input` 答复中明确授权「无需代码改动 / 暂不修复」后，Lead 可输出 `{"status":"no_changes","summary":"..."}` 显式结单。Daemon 仅在同时满足以下条件时接受：本轮携带上述人工授权、Lead 结束后主 worktree **无新增改动**、**无活跃（`running`）Worker**、Lead Mailbox **无未消费消息**；任一不满足即按违反终态协议处理（拒绝收单并投递 `system_nudge`），不静默放行。接受后**不做任何 PR 交付**（不推分支、不创建/更新 PR）：收单时若 `task.PRNumber > 0`，先用只读 `GetPR` 核对既有 PR——已合入目标基线 → `merged`；未合入或无 PR → `cancelled`（记录人工授权与结单摘要作为终态依据）。未知 `status` 或缺少必填字段仍按严格 JSON 协议拒绝。
+- **兼容性**：既有 `done` / `needs_input` 结论语义、HTTP Control API、SQLite Schema、配置文件均不变；不修改 GitHub Issue 关闭策略（仍依赖 `Closes #<issue>` 随默认分支合并自动关闭），也不修改 discovery 的无 PR 新任务准入逻辑。
 
 ---
 
