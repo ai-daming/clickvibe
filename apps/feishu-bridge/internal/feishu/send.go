@@ -125,19 +125,28 @@ func validReactionSegment(s string) bool {
 	return !strings.ContainsAny(s, "/?#")
 }
 
-// transportError wraps a dynamic-reaction request failure so callers can
-// still inspect the underlying cause via errors.Is/errors.As (context
-// cancellation, syscall.Errno, net.DNSError, net.Error timeouts), while the
-// rendered message stays bounded, single-line and secret-redacted:
+// transportError wraps a dynamic-reaction or token request failure so
+// callers can still inspect the underlying cause via errors.Is/errors.As
+// (context cancellation, syscall.Errno, net.DNSError, net.Error timeouts),
+// while the rendered message stays bounded, single-line and secret-redacted:
 // net/http error text embeds full request URLs, dial details and sometimes
-// raw response bodies, so it is never echoed into our error strings.
+// raw response bodies, so it is never echoed into our error strings. status
+// carries the HTTP status when a response arrived and only its body read
+// failed, so the known status survives alongside the cause; it stays 0 when
+// no response was ever received.
 type transportError struct {
 	op     string
 	reason string
+	status int
 	err    error
 }
 
-func (e *transportError) Error() string { return e.op + ": " + e.reason }
+func (e *transportError) Error() string {
+	if e.status != 0 {
+		return fmt.Sprintf("%s: %s (status=%d)", e.op, e.reason, e.status)
+	}
+	return e.op + ": " + e.reason
+}
 func (e *transportError) Unwrap() error { return e.err }
 
 // reactionTransportCause classifies a dynamic-reaction request/read failure
@@ -223,28 +232,103 @@ func decodeReactionAck(body []byte) (reactionEnvelope, bool) {
 	return env, true
 }
 
-// reactionExchange performs exactly one HTTP request for a dynamic reaction
-// against the configured domain. It reuses the tenant token cache and a
-// per-call clone of the configured HTTP client with redirect following
-// disabled (http.ErrUseLastResponse), so neither the shared client nor any
-// request is mutated and no write is ever re-sent to a redirect target.
-// Only Authorization and (for bodies) Content-Type headers are set — no
-// idempotency header. The single response read is bounded; failures surface
-// as transportError values with typed causes, and body bytes are never
-// echoed.
-func (c *Client) reactionExchange(ctx context.Context, op, method, path string, body []byte) (reactionHTTPResult, error) {
-	token, err := c.tokens.get(ctx)
-	if err != nil {
-		// tokenCache errors are already bounded, single-line and redacted.
-		return reactionHTTPResult{}, fmt.Errorf("%s: %s", op, err.Error())
-	}
-	base := c.httpClient
+// dynamicReactionClient derives a dedicated single-write HTTP client for
+// dynamic reaction writes; the configured client and the shared/default
+// transports are never mutated.
+//
+// The derived transport is HTTP/1.1-only via http.Protocols: the stock HTTPS
+// transport negotiates HTTP/2 via ALPN and its bundled h2 transport silently
+// replays requests whose stream was refused before processing
+// (REFUSED_STREAM), masking an unacknowledged write as success. A non-nil
+// Protocols set makes the transport ignore TLSNextProto and
+// ForceAttemptHTTP2; inherited h2 configuration is cleared explicitly and
+// any "h2" ALPN entry is stripped from the cloned TLS config, so ALPN can
+// never negotiate h2. DisableKeepAlives forces a fresh connection per
+// write. Redirects stay refused (http.ErrUseLastResponse) and no
+// idempotency header is set.
+//
+// Only *http.Transport configurations without custom TLS dialers are
+// supported: a custom RoundTripper or TLS dialer does its own protocol
+// handling/handshake with its own ALPN policy, which cannot be proven to
+// never replay a write, so those policies fail closed here — callers derive
+// this client before any network call, so nothing is issued.
+func dynamicReactionClient(base *http.Client) (*http.Client, error) {
 	if base == nil {
 		base = &http.Client{}
 	}
-	noRedirect := *base // clone: the shared client is never mutated
-	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+	var tr *http.Transport
+	if base.Transport == nil {
+		dt, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("unsupported default transport policy for dynamic writes")
+		}
+		tr = dt
+	} else {
+		t, ok := base.Transport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("unsupported custom transport policy for dynamic writes")
+		}
+		tr = t
+	}
+	// Custom TLS dialers perform their own handshake with their own ALPN
+	// policy and bypass the cloned TLSClientConfig entirely, so h2
+	// negotiation cannot be ruled out: fail closed.
+	if tr.DialTLSContext != nil || tr.DialTLS != nil {
+		return nil, errors.New("unsupported custom TLS dialer policy for dynamic writes")
+	}
+	dyn := *base // shallow clone: the shared client is never mutated
+	dyn.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
+	}
+	tclone := tr.Clone() // deep clone: TLS trust, dial, proxy and timeouts preserved
+	// Protocols makes protocol selection explicit; clear the inherited h2
+	// knobs too so no x/net or stub h2 handler and no opt-in flag survive.
+	tclone.TLSNextProto = nil
+	tclone.ForceAttemptHTTP2 = false
+	protocols := &http.Protocols{}
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(false)
+	protocols.SetUnencryptedHTTP2(false)
+	tclone.Protocols = protocols
+	// The TLS config clone shares the NextProtos backing slice with the
+	// original, so stripping "h2" must build a fresh slice: a user-configured
+	// ALPN list must not let the server negotiate a protocol this transport
+	// refuses to speak, and the original config must stay untouched.
+	if cfg := tclone.TLSClientConfig; cfg != nil && len(cfg.NextProtos) > 0 {
+		kept := make([]string, 0, len(cfg.NextProtos))
+		for _, p := range cfg.NextProtos {
+			if p != "h2" {
+				kept = append(kept, p)
+			}
+		}
+		cfg.NextProtos = kept
+	}
+	tclone.DisableKeepAlives = true // fresh connection per write, no reuse replay
+	dyn.Transport = tclone
+	return &dyn, nil
+}
+
+// reactionExchange performs exactly one HTTP request for a dynamic reaction
+// against the configured domain. It reuses the tenant token cache and a
+// dedicated HTTP/1.1-only, no-keep-alive client derived by
+// dynamicReactionClient: exactly one request is ever written, no redirect is
+// followed, and neither the shared client nor any request is mutated. Only
+// Authorization and (for bodies) Content-Type headers are set — no
+// idempotency header. The single response read is bounded; failures surface
+// as transportError values with typed causes, the known HTTP status is
+// preserved when only the body read failed, and body bytes are never echoed.
+func (c *Client) reactionExchange(ctx context.Context, op, method, path string, body []byte) (reactionHTTPResult, error) {
+	// Derive and validate the dedicated client before any network call, so
+	// an unsupported transport policy fails closed with zero requests.
+	noRedirect, err := dynamicReactionClient(c.httpClient)
+	if err != nil {
+		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+	}
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		// tokenCache errors are already bounded, single-line and redacted;
+		// %w is safe here and keeps typed causes errors.Is-inspectable.
+		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, reactionReqTimeout)
 	defer cancel()
@@ -268,10 +352,38 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 	res := reactionHTTPResult{status: resp.StatusCode}
 	res.body, err = io.ReadAll(io.LimitReader(resp.Body, maxReactionAckBytes+1))
 	if err != nil {
-		return reactionHTTPResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
+		// A response arrived, so the known status must survive the read
+		// failure instead of being discarded with it.
+		return reactionHTTPResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
 	}
 	res.truncated = len(res.body) > maxReactionAckBytes
 	return res, nil
+}
+
+// reactionAckCheck consolidates the shared acknowledgement rules for the
+// dynamic reaction endpoints: at HTTP 200 a well-formed envelope with an
+// explicit semantic code is required (missing, malformed, oversized or
+// truncated bodies are malformed acknowledgements, and a nonzero explicit
+// code is a rejection); any non-200 status is a rejection that keeps the
+// HTTP status and the numeric Feishu code when the bounded prefix plainly
+// parses with an explicit code — a missing or malformed code stays
+// "unknown" so it can never be mistaken for the explicit semantic code=0.
+// Raw body text is never echoed.
+func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, error) {
+	env, ok := decodeReactionAck(res.body)
+	if res.status != http.StatusOK {
+		if ok {
+			return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
+		}
+		return env, fmt.Errorf("%s: rejected status=%d code=unknown", op, res.status)
+	}
+	if res.truncated || !ok {
+		return env, fmt.Errorf("%s: malformed reaction acknowledgement", op)
+	}
+	if *env.Code != 0 {
+		return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
+	}
+	return env, nil
 }
 
 // dedupeMentions keeps only well-formed, order-preserved unique open_ids.
@@ -449,22 +561,9 @@ func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (s
 	if err != nil {
 		return "", err
 	}
-	// One bounded read (inside the exchange) and one strict decode serve
-	// both methods. Non-200 bodies keep their HTTP status, plus the numeric
-	// code when the bounded prefix plainly parses with an explicit code.
-	env, ok := decodeReactionAck(res.body)
-	if res.status != http.StatusOK {
-		code := 0
-		if ok {
-			code = *env.Code
-		}
-		return "", fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, code)
-	}
-	if res.truncated || !ok {
-		return "", fmt.Errorf("%s: malformed reaction acknowledgement", op)
-	}
-	if *env.Code != 0 {
-		return "", fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
+	env, err := reactionAckCheck(op, res)
+	if err != nil {
+		return "", err
 	}
 	if env.Data == nil || env.Data.ReactionID == nil || *env.Data.ReactionID == "" {
 		return "", fmt.Errorf("%s: missing reaction id in reply", op)
@@ -504,19 +603,6 @@ func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID strin
 	if err != nil {
 		return err
 	}
-	env, ok := decodeReactionAck(res.body)
-	if res.status != http.StatusOK {
-		code := 0
-		if ok {
-			code = *env.Code
-		}
-		return fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, code)
-	}
-	if res.truncated || !ok {
-		return fmt.Errorf("%s: malformed reaction acknowledgement", op)
-	}
-	if *env.Code != 0 {
-		return fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
-	}
-	return nil
+	_, err = reactionAckCheck(op, res)
+	return err
 }

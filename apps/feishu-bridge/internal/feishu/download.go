@@ -122,7 +122,11 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("feishu token: transport error")
+		// Typed, bounded, single-line cause (refused/reset/timeout/dns/tls),
+		// wrapped so the root cause stays errors.Is-inspectable; the raw
+		// net/http error text (URLs, dial details, credentials) is never
+		// echoed.
+		return "", &transportError{op: "feishu token", reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -1,12 +1,20 @@
 package feishu
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -208,6 +216,10 @@ func TestReactionSemanticRejections(t *testing.T) {
 		{"http-500-code", 500, "application/json", `{"code":230099,"msg":"internal"}`, []string{"status=500", "code=230099"}},
 		{"malformed-html-502", 502, "text/html", "<html>bad gateway</html>", []string{"status=502"}},
 		{"truncated-json-503", 503, "application/json", `{"code":230002,"msg":`, []string{"status=503"}},
+		// A missing or malformed Feishu code on a non-200 body stays
+		// "unknown": it must never be mistaken for the explicit code=0.
+		{"missing-code-502", 502, "application/json", `{"msg":"boom"}`, []string{"status=502", "code=unknown"}},
+		{"missing-code-html-403", 403, "text/html", "<html>forbidden</html>", []string{"status=403", "code=unknown"}},
 	}
 	for _, method := range []string{"create", "delete"} {
 		for _, tc := range cases {
@@ -553,8 +565,9 @@ func TestReactionTransportCauses(t *testing.T) {
 		}
 	}
 
-	// token-fetch failure: the safe diagnostics already produced by the
-	// token cache are retained verbatim, and no reaction request is issued.
+	// cold token-fetch failure: the bounded typed cause from the token
+	// exchange is retained (connection refused), stays errors.Is-inspectable
+	// through both wrapper layers, and no reaction request is issued.
 	{
 		m6, hits := newReactionRoutes(t, nil, nil)
 		c6 := newTestClient(m6.srv.URL, m6.srv.Client())
@@ -565,11 +578,61 @@ func TestReactionTransportCauses(t *testing.T) {
 			err = err2
 		}
 		assertSafeFailure(t, err)
-		if got := err.Error(); got != "feishu create reaction: feishu token: transport error" {
+		if got := err.Error(); got != "feishu create reaction: feishu token: connection refused" {
 			t.Fatalf("token failure diagnostics lost: %q", got)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("token refused cause not inspectable: %v", err)
 		}
 		if hits.count() != 0 {
 			t.Fatalf("no reaction request may be issued when token fetch fails, got %d", hits.count())
+		}
+		_, _, errD := dynamicReaction("delete", c6)
+		assertSafeFailure(t, errD)
+		if got := errD.Error(); got != "feishu delete reaction: feishu token: connection refused" {
+			t.Fatalf("delete token failure diagnostics lost: %q", got)
+		}
+		if hits.count() != 0 {
+			t.Fatalf("no reaction request may be issued when token fetch fails, got %d", hits.count())
+		}
+	}
+
+	// cold token-fetch timeout: the shared concise "timeout" category is
+	// produced by the token exchange too, and no reaction request is issued.
+	{
+		rel := make(chan struct{})
+		var reactionHits atomic.Int64
+		mux := http.NewServeMux()
+		mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-rel:
+			case <-r.Context().Done():
+			}
+		})
+		mux.HandleFunc("POST /open-apis/im/v1/messages/om_1/reactions", func(w http.ResponseWriter, r *http.Request) {
+			reactionHits.Add(1)
+			respondJSON(w, http.StatusOK, okCreateBody)
+		})
+		mux.HandleFunc("DELETE /open-apis/im/v1/messages/om_1/reactions/{reaction_id}", func(w http.ResponseWriter, r *http.Request) {
+			reactionHits.Add(1)
+			respondJSON(w, http.StatusOK, okDeleteBody)
+		})
+		stall := httptest.NewServer(mux)
+		t.Cleanup(stall.Close)
+		t.Cleanup(func() { close(rel) }) // LIFO: releases handlers BEFORE Close waits on them
+		c7 := newTestClient(stall.URL, &http.Client{Timeout: 120 * time.Millisecond})
+		_, errC, _ := dynamicReaction("create", c7)
+		assertSafeFailure(t, errC)
+		if got := errC.Error(); got != "feishu create reaction: feishu token: timeout" {
+			t.Fatalf("token timeout diagnostics lost: %q", got)
+		}
+		_, _, errD := dynamicReaction("delete", c7)
+		assertSafeFailure(t, errD)
+		if got := errD.Error(); got != "feishu delete reaction: feishu token: timeout" {
+			t.Fatalf("delete token timeout diagnostics lost: %q", got)
+		}
+		if got := reactionHits.Load(); got != 0 {
+			t.Fatalf("no reaction request may be issued when token fetch stalls, got %d", got)
 		}
 	}
 }
@@ -624,5 +687,506 @@ func TestReactStaticCompatibilityUnchanged(t *testing.T) {
 	}
 	if hits.Load() != 2 {
 		t.Fatalf("expected two endpoint requests, got %d", hits.Load())
+	}
+}
+
+// --- F1 regression: dedicated HTTP/1.1-only, no-replay dynamic transport ---
+
+// h2H1Fixture is a TLS test peer advertising both HTTP/2 and HTTP/1.1 via
+// ALPN, hand-serving the reaction endpoints under both protocols:
+//
+//   - "h2": the first complete stream on each connection is answered with
+//     RST_STREAM(REFUSED_STREAM) — by protocol meaning "not processed"; any
+//     LATER complete stream receives a valid success envelope, so only a
+//     replaying client ever observes success.
+//   - "http/1.1" (or a client offering no ALPN): the first completed request
+//     is answered by closing the connection without any response bytes; a
+//     hypothetical second request (only reachable via a replay or
+//     keep-alive reuse) would receive a valid success envelope.
+//
+// The counters record exactly what was written, so tests can prove both
+// HTTP/1.1-only negotiation and that no second write ever happened.
+type h2H1Fixture struct {
+	ln      net.Listener
+	addr    string
+	rootCAs *x509.CertPool
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
+	wg      sync.WaitGroup
+
+	h2Conns  atomic.Int32 // TLS connections negotiated as h2
+	h2Writes atomic.Int32 // complete HTTP/2 requests (END_STREAM) received
+	h1Writes atomic.Int32 // complete HTTP/1.1 requests received
+}
+
+func startH2H1Fixture(t *testing.T) *h2H1Fixture {
+	t.Helper()
+	// Borrow the shared httptest self-signed chain for client-side trust.
+	certSrc := httptest.NewTLSServer(nil)
+	cert := certSrc.TLS.Certificates[0]
+	rootCAs := certSrc.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	certSrc.Close()
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &h2H1Fixture{ln: ln, addr: ln.Addr().String(), rootCAs: rootCAs, conns: map[net.Conn]struct{}{}}
+	f.wg.Add(1)
+	go func() {
+		defer f.wg.Done()
+		for {
+			conn, err := f.ln.Accept()
+			if err != nil {
+				return
+			}
+			f.track(conn)
+			f.wg.Add(1)
+			go func() {
+				defer f.wg.Done()
+				f.serve(conn)
+			}()
+		}
+	}()
+	t.Cleanup(f.close)
+	return f
+}
+
+func (f *h2H1Fixture) track(conn net.Conn) {
+	f.connsMu.Lock()
+	defer f.connsMu.Unlock()
+	f.conns[conn] = struct{}{}
+}
+
+func (f *h2H1Fixture) close() {
+	_ = f.ln.Close()
+	f.connsMu.Lock()
+	for conn := range f.conns {
+		_ = conn.Close()
+	}
+	f.connsMu.Unlock()
+	f.wg.Wait()
+}
+
+func (f *h2H1Fixture) serve(conn net.Conn) {
+	defer func() {
+		f.connsMu.Lock()
+		delete(f.conns, conn)
+		f.connsMu.Unlock()
+		_ = conn.Close()
+	}()
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return
+	}
+	if err := tlsConn.Handshake(); err != nil {
+		return
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	switch tlsConn.ConnectionState().NegotiatedProtocol {
+	case "h2":
+		f.h2Conns.Add(1)
+		f.serveH2(conn)
+	default: // "http/1.1" or no ALPN at all: HTTP/1.1 semantics
+		f.serveH1(conn)
+	}
+}
+
+// serveH1 answers HTTP/1.1 reaction requests: the first completed request is
+// answered by closing the connection without any response bytes; a
+// hypothetical second request would receive a valid success envelope (so a
+// replaying client would flip its failure into success).
+func (f *h2H1Fixture) serveH1(conn net.Conn) {
+	br := bufio.NewReader(conn)
+	for {
+		if err := readHTTP1Request(br); err != nil {
+			return
+		}
+		if f.h1Writes.Add(1) == 1 {
+			return // first completed write: vanish without a response
+		}
+		body := `{"code":0,"msg":"success","data":{"reaction_id":"replayed"}}`
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+		return
+	}
+}
+
+// readHTTP1Request reads exactly one request (head plus a Content-Length
+// framed body, if any) from br.
+func readHTTP1Request(br *bufio.Reader) error {
+	contentLen := 0
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		if v, ok := strings.CutPrefix(strings.ToLower(line), "content-length:"); ok {
+			contentLen, _ = strconv.Atoi(strings.TrimSpace(v))
+		}
+	}
+	if contentLen > 0 {
+		if _, err := io.CopyN(io.Discard, br, int64(contentLen)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// serveH2 is a minimal HTTP/2 server peer: the first complete stream gets
+// RST_STREAM(REFUSED_STREAM); any later complete stream on the same
+// connection gets a 200 success envelope.
+func (f *h2H1Fixture) serveH2(conn net.Conn) {
+	var preface [24]byte
+	if _, err := io.ReadFull(conn, preface[:]); err != nil {
+		return
+	}
+	writeFrame := func(kind, flags byte, stream uint32, payload []byte) bool {
+		n := len(payload)
+		header := []byte{byte(n >> 16), byte(n >> 8), byte(n), kind, flags, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(header[5:], stream)
+		_, err := conn.Write(append(header, payload...))
+		return err == nil
+	}
+	if !writeFrame(4, 0, 0, nil) { // SETTINGS
+		return
+	}
+	for {
+		var frame [9]byte
+		if _, err := io.ReadFull(conn, frame[:]); err != nil {
+			return
+		}
+		n := int(frame[0])<<16 | int(frame[1])<<8 | int(frame[2])
+		if _, err := io.CopyN(io.Discard, conn, int64(n)); err != nil {
+			return
+		}
+		kind, flags := frame[3], frame[4]
+		stream := binary.BigEndian.Uint32(frame[5:])
+		if kind == 4 && flags == 0 && !writeFrame(4, 1, 0, nil) { // ACK SETTINGS
+			return
+		}
+		if stream == 0 || flags&1 == 0 || (kind != 0 && kind != 1) {
+			continue
+		}
+		// A complete request (HEADERS or DATA with END_STREAM) was written.
+		if f.h2Writes.Add(1) > 1 {
+			// Only a replaying client gets here: answer success.
+			writeFrame(1, 4, stream, []byte{0x88}) // HEADERS: indexed :status 200
+			writeFrame(0, 1, stream, []byte(`{"code":0,"msg":"success","data":{"reaction_id":"replayed"}}`))
+			return
+		}
+		// First complete write: REFUSED_STREAM — semantically "not
+		// processed"; a strict client must surface the failure.
+		if !writeFrame(3, 0, stream, []byte{0, 0, 0, 7}) {
+			return
+		}
+	}
+}
+
+func TestReactionDynamicTransportHTTP1OnlyNoReplay(t *testing.T) {
+	// Fixture realism guard: a stock HTTP/2-capable transport negotiates h2
+	// via ALPN with this TLS peer, and Go's bundled h2 transport silently
+	// replays the REFUSED_STREAM'd first write, receiving success on the
+	// replayed attempt. This pins both the fixture's h2 realism and the
+	// masked-refusal hazard the dedicated dynamic transport removes.
+	{
+		f := startH2H1Fixture(t)
+		stock := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: f.rootCAs}, ForceAttemptHTTP2: true}
+		hc := &http.Client{Transport: stock, Timeout: 10 * time.Second}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+			"https://"+f.addr+"/open-apis/im/v1/messages/om_1/reactions",
+			strings.NewReader(`{"reaction_type":{"emoji_type":"DONE"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatalf("stock transport must negotiate h2 and replay to success: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("replayed response status: %d", resp.StatusCode)
+		}
+		if f.h2Conns.Load() < 1 || f.h2Writes.Load() != 2 || f.h1Writes.Load() != 0 {
+			t.Fatalf("fixture must have served one refused + one replayed h2 write, got conns=%d writes=%d h1=%d",
+				f.h2Conns.Load(), f.h2Writes.Load(), f.h1Writes.Load())
+		}
+	}
+
+	// Production dynamic write path over the same h2-advertising TLS peer:
+	// exactly one HTTP/1.1 write, the torn-connection failure surfaced, and
+	// no second write — a replaying client would have observed success.
+	for _, method := range []string{"create", "delete"} {
+		t.Run(method, func(t *testing.T) {
+			f := startH2H1Fixture(t)
+			stock := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: f.rootCAs}, ForceAttemptHTTP2: true}
+			m := newMockFeishu(t) // plain-HTTP mock: only primes the token cache
+			c := newTestClient(m.srv.URL, &http.Client{Transport: stock})
+			if _, err := c.tokens.get(context.Background()); err != nil {
+				t.Fatalf("prime token cache: %v", err)
+			}
+			c.domain = "https://" + f.addr
+			_, err1, err2 := dynamicReaction(method, c)
+			err := err1
+			if err == nil {
+				err = err2
+			}
+			assertSafeFailure(t, err)
+			cause := strings.TrimPrefix(err.Error(), "feishu "+method+" reaction: ")
+			if cause != "connection closed" && cause != "connection reset" {
+				t.Fatalf("%s: unexpected cause %q", method, cause)
+			}
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, syscall.ECONNRESET) {
+				t.Fatalf("%s: cause not errors.Is-inspectable: %v", method, err)
+			}
+			if got := f.h2Writes.Load(); got != 0 {
+				t.Fatalf("%s: dynamic write must never use HTTP/2, got %d h2 writes", method, got)
+			}
+			if got := f.h1Writes.Load(); got != 1 {
+				t.Fatalf("%s: exactly one HTTP/1.1 write expected, got %d (a second write would have been served success)", method, got)
+			}
+		})
+	}
+}
+
+// countingRoundTripper stands in for an arbitrary custom RoundTripper whose
+// replay behavior cannot be verified.
+type countingRoundTripper struct{}
+
+func (countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	panic("must never be reached: dynamic writes fail closed before transport use")
+}
+
+func TestReactionDynamicTransportPolicy(t *testing.T) {
+	// nil transport: derived from http.DefaultTransport; the shared default
+	// is never mutated and the derived transport is HTTP/1.1-only with fresh
+	// connections.
+	c := newTestClient("http://127.0.0.1:1", &http.Client{Timeout: 5 * time.Second})
+	dyn, err := dynamicReactionClient(c.httpClient)
+	if err != nil {
+		t.Fatalf("derive: %v", err)
+	}
+	dtr := dyn.Transport.(*http.Transport)
+	if !dtr.Protocols.HTTP1() || dtr.Protocols.HTTP2() || dtr.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("dynamic transport must be HTTP/1.1-only, got %v", dtr.Protocols)
+	}
+	if !dtr.DisableKeepAlives {
+		t.Fatal("dynamic transport must not keep connections alive (reuse replay)")
+	}
+	if dtr.Protocols == nil || dtr.TLSNextProto != nil || dtr.ForceAttemptHTTP2 {
+		t.Fatalf("inherited h2 knobs must be cleared: protocols=%v nextproto=%v force=%v",
+			dtr.Protocols, dtr.TLSNextProto, dtr.ForceAttemptHTTP2)
+	}
+	if dyn.Timeout != 5*time.Second || dyn.CheckRedirect == nil {
+		t.Fatalf("client timeout / redirect refusal not preserved: %+v", dyn)
+	}
+	if def, ok := http.DefaultTransport.(*http.Transport); !ok || def.Protocols != nil || def.DisableKeepAlives {
+		t.Fatalf("shared default transport mutated: ok=%v protocols=%v keepalive=%v",
+			ok, def.Protocols, def.DisableKeepAlives)
+	}
+
+	// injected stock transport: TLS trust, proxy and timeout settings are
+	// preserved on the clone; h2 capabilities (ForceAttemptHTTP2, inherited
+	// "h2" ALPN) are stripped; the injected transport itself stays untouched.
+	injected := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    x509.NewCertPool(),
+			NextProtos: []string{"h2", "http/1.1"},
+			ServerName: "feishu.test",
+		},
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 3 * time.Second,
+		Proxy:               func(*http.Request) (*url.URL, error) { return url.Parse("http://proxy.invalid:3128") },
+	}
+	base := &http.Client{Transport: injected, Timeout: 9 * time.Second}
+	dyn2, err := dynamicReactionClient(base)
+	if err != nil {
+		t.Fatalf("derive injected: %v", err)
+	}
+	dtr2 := dyn2.Transport.(*http.Transport)
+	if dtr2.TLSClientConfig == injected.TLSClientConfig {
+		t.Fatal("TLS config must be cloned, not shared")
+	}
+	if dtr2.TLSClientConfig.RootCAs != injected.TLSClientConfig.RootCAs || dtr2.TLSClientConfig.ServerName != "feishu.test" {
+		t.Fatal("TLS trust settings not preserved")
+	}
+	if got := dtr2.TLSClientConfig.NextProtos; len(got) != 1 || got[0] != "http/1.1" {
+		t.Fatalf("inherited h2 ALPN must be stripped, got %v", got)
+	}
+	if !dtr2.Protocols.HTTP1() || dtr2.Protocols.HTTP2() {
+		t.Fatalf("ForceAttemptHTTP2 must be overridden to HTTP/1.1-only, got %v", dtr2.Protocols)
+	}
+	if dtr2.TLSNextProto != nil || dtr2.ForceAttemptHTTP2 {
+		t.Fatalf("injected h2 knobs must be cleared on the clone: nextproto=%v force=%v",
+			dtr2.TLSNextProto, dtr2.ForceAttemptHTTP2)
+	}
+	if dtr2.Proxy == nil || dtr2.TLSHandshakeTimeout != 3*time.Second || !dtr2.DisableKeepAlives {
+		t.Fatalf("dial/handshake-timeout/no-keep-alive not preserved: proxy-nil=%v handshake-timeout=%v keepalive=%v",
+			dtr2.Proxy == nil, dtr2.TLSHandshakeTimeout, dtr2.DisableKeepAlives)
+	}
+	if injected.Protocols != nil || injected.DisableKeepAlives || len(injected.TLSClientConfig.NextProtos) != 2 {
+		t.Fatalf("injected transport mutated: protocols=%v keepalive=%v nextprotos=%v",
+			injected.Protocols, injected.DisableKeepAlives, injected.TLSClientConfig.NextProtos)
+	}
+	if base.Transport != injected {
+		t.Fatal("base client transport was swapped")
+	}
+
+	// custom RoundTripper: single-write semantics cannot be proven — fail
+	// closed before any request is issued, with a bounded single-line error.
+	base3 := &http.Client{Transport: countingRoundTripper{}}
+	policyErr := func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("custom RoundTripper must fail closed, not be used: %v", r)
+			}
+		}()
+		_, err = dynamicReactionClient(base3)
+		return err
+	}()
+	if policyErr == nil || !strings.Contains(policyErr.Error(), "unsupported custom transport policy") {
+		t.Fatalf("custom RoundTripper must fail closed, got %v", policyErr)
+	}
+	if strings.ContainsAny(policyErr.Error(), "\n\r") || len(policyErr.Error()) > 200 {
+		t.Fatalf("policy error must stay bounded and single-line: %q", policyErr.Error())
+	}
+
+	// custom TLS dialer: its own handshake bypasses the cloned TLSClientConfig
+	// and its ALPN policy, so h2 negotiation cannot be ruled out — fail closed.
+	base4 := &http.Client{Transport: &http.Transport{
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return tls.Dial(network, addr, &tls.Config{RootCAs: x509.NewCertPool(), NextProtos: []string{"h2"}})
+		},
+	}}
+	policyErr4 := func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("custom TLS dialer must fail closed, not be used: %v", r)
+			}
+		}()
+		_, err = dynamicReactionClient(base4)
+		return err
+	}()
+	if policyErr4 == nil || !strings.Contains(policyErr4.Error(), "unsupported custom TLS dialer policy") {
+		t.Fatalf("custom TLS dialer must fail closed, got %v", policyErr4)
+	}
+	if strings.ContainsAny(policyErr4.Error(), "\n\r") || len(policyErr4.Error()) > 200 {
+		t.Fatalf("policy error must stay bounded and single-line: %q", policyErr4.Error())
+	}
+}
+
+// --- F3 regression: body-read failures keep the known HTTP status ---
+
+func TestReactionAckBodyReadFailureCarriesStatus(t *testing.T) {
+	// The response head (status line and headers) is delivered, then the
+	// chunked body dies mid-chunk: the body read fails while the known HTTP
+	// status must survive alongside the typed cause. Both methods.
+	truncated := func(status string) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijacker", http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			fmt.Fprintf(conn, "HTTP/1.1 %s\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n", status)
+			// Announce a 64-byte chunk, deliver nothing, then FIN: the client
+			// read fails with an unexpected EOF (or RST on some stacks).
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.CloseWrite()
+			}
+		}
+	}
+	for _, method := range []string{"create", "delete"} {
+		t.Run(method, func(t *testing.T) {
+			m, hits := newReactionRoutes(t, truncated("200 OK"), truncated("502 Bad Gateway"))
+			c := newTestClient(m.srv.URL, m.srv.Client())
+			_, err1, err2 := dynamicReaction(method, c)
+			err := err1
+			if err == nil {
+				err = err2
+			}
+			assertSafeFailure(t, err)
+			wantStatus := "status=200"
+			if method == "delete" {
+				wantStatus = "status=502"
+			}
+			for _, want := range []string{"read failed", wantStatus, "connection closed"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q missing %q", err.Error(), want)
+				}
+			}
+			var te *transportError
+			if !errors.As(err, &te) || te.status == 0 {
+				t.Fatalf("known status not preserved on typed error: %v", err)
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+				t.Fatalf("read failure cause not inspectable: %v", err)
+			}
+			if got := hits.count(); got != 1 {
+				t.Fatalf("expected exactly one request, got %d", got)
+			}
+		})
+	}
+}
+
+// --- F3 regression: typed, redacted causes for the shared classifier ---
+
+type staticTimeoutError struct{}
+
+func (e *staticTimeoutError) Error() string {
+	return "leaky i/o timeout detail https://secret.invalid/endpoint"
+}
+func (e *staticTimeoutError) Timeout() bool   { return true }
+func (e *staticTimeoutError) Temporary() bool { return true }
+
+func TestReactionTransportCauseClassification(t *testing.T) {
+	// Typed, offline-derivable causes keep their concise category while the
+	// underlying error text (URLs, hosts, credentials) is never echoed.
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"dns", &url.Error{Op: "Post", URL: "https://secret.invalid/open-apis/token", Err: &net.DNSError{Err: "no such host", Name: "secret.invalid"}}, "dns failure"},
+		{"tls-cert", &tls.CertificateVerificationError{Err: errors.New("x509: certificate signed by unknown authority")}, "tls failure"},
+		{"tls-record", &tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, "tls failure"},
+		{"timeout", &staticTimeoutError{}, "timeout"},
+		{"reset", fmt.Errorf("read tcp 10.0.0.1:1: %w", syscall.ECONNRESET), "connection reset"},
+		{"refused", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), "connection refused"},
+		{"cancelled", fmt.Errorf("request: %w", context.Canceled), "cancelled"},
+		{"generic", errors.New("something odd happened https://secret.invalid"), "transport failure"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			te := &transportError{op: "feishu probe", reason: reactionTransportCause(tc.err), err: tc.err}
+			if got := te.Error(); got != "feishu probe: "+tc.want {
+				t.Fatalf("cause = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(te.Error(), "secret.invalid") || strings.ContainsAny(te.Error(), "\n\r") {
+				t.Fatalf("cause must stay redacted and single-line: %q", te.Error())
+			}
+			if !errors.Is(te, tc.err) {
+				t.Fatalf("underlying cause not inspectable: %v", te)
+			}
+		})
+	}
+	// Unknown status stays 0 on request-phase failures; the status only
+	// appears once a response was received and its body read failed.
+	if (&transportError{op: "op", reason: "timeout"}).Error() != "op: timeout" {
+		t.Fatal("request-phase failure must not carry a status")
 	}
 }

@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // tinyPNG is a valid 1x1 PNG so image downloads exercise real content
@@ -221,6 +223,94 @@ func TestDownloadInvalidArgs(t *testing.T) {
 	}
 	if _, err := c.Download(context.Background(), "om", Resource{Key: "k", Kind: "image"}, dir, 0); err == nil {
 		t.Fatal("non-positive maxBytes must error")
+	}
+}
+
+// boundedSingleLine asserts the failure-path UX invariant shared by all
+// token diagnostics: bounded, single-line, and free of URLs/hosts/tokens.
+func boundedSingleLine(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if strings.ContainsAny(msg, "\n\r") {
+		t.Fatalf("error must be single-line: %q", msg)
+	}
+	if len(msg) > 200 {
+		t.Fatalf("error must stay bounded, got %d chars: %q", len(msg), msg)
+	}
+	for _, leak := range []string{"127.0.0.1", "http://", "app_secret", "t-mock-token", "tenant_access_token", "/open-apis"} {
+		if strings.Contains(msg, leak) {
+			t.Fatalf("error leaks %q: %q", leak, msg)
+		}
+	}
+}
+
+func TestTokenFetchTypedCauses(t *testing.T) {
+	// Cold token fetch over a dead server: typed "connection refused" cause
+	// that stays errors.Is-inspectable through the redacted wrapper.
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"tenant_access_token":"t-typed","expire":7200}`)
+	}))
+	c := newTestClient(ok.URL, nil)
+	ok.Close()
+	_, err := c.tokens.get(context.Background())
+	boundedSingleLine(t, err)
+	if err == nil || err.Error() != "feishu token: connection refused" {
+		t.Fatalf("refused wording: %v", err)
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("refused cause not inspectable: %v", err)
+	}
+
+	// Download passes the same typed, redacted token cause through.
+	if _, dlErr := c.Download(context.Background(), "om_msg1", Resource{Key: "img_k1", Kind: "image"}, t.TempDir(), 1024); dlErr == nil || dlErr.Error() != "feishu token: connection refused" {
+		t.Fatalf("download must surface the token cause unchanged, got %v", dlErr)
+	}
+
+	// Cold token fetch against a stalled endpoint with a client-level
+	// timeout: shared concise "timeout" category, no raw dial detail.
+	rel := make(chan struct{})
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-rel:
+		case <-r.Context().Done():
+		}
+	}))
+	c2 := newTestClient(stall.URL, &http.Client{Timeout: 100 * time.Millisecond})
+	t.Cleanup(stall.Close)
+	t.Cleanup(func() { close(rel) }) // LIFO: releases the handler BEFORE Close waits
+	_, err = c2.tokens.get(context.Background())
+	boundedSingleLine(t, err)
+	if err == nil || err.Error() != "feishu token: timeout" {
+		t.Fatalf("timeout wording: %v", err)
+	}
+
+	// Non-2xx token responses keep the explicit status wording (unchanged).
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer bad.Close()
+	c3 := newTestClient(bad.URL, nil)
+	_, err = c3.tokens.get(context.Background())
+	boundedSingleLine(t, err)
+	if err == nil || err.Error() != "feishu token: http status 500" {
+		t.Fatalf("status wording: %v", err)
+	}
+
+	// Explicit nonzero semantic code keeps its numeric wording (unchanged).
+	coded := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":230001,"msg":"bad app_id"}`)
+	}))
+	defer coded.Close()
+	c4 := newTestClient(coded.URL, nil)
+	_, err = c4.tokens.get(context.Background())
+	boundedSingleLine(t, err)
+	if err == nil || err.Error() != "feishu token: code=230001" {
+		t.Fatalf("code wording: %v", err)
 	}
 }
 
