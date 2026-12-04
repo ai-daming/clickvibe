@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -49,8 +51,12 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
 			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
-			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
-			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, daemon.client()); err != nil {
+			seedTaskBinding(t, st)
+			binding, err := st.BindingByIssue(t.Context(), testIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.notifyAttentionState(t.Context(), testRoute("compact"), binding, eventTask, daemon.roundTripperClient()); err != nil {
 				t.Fatalf("notifyAttentionState: %v", err)
 			}
 			item, ok := notificationItem(t, st, fmt.Sprintf("notify:%s:%s:%d", testIssue, kindReconcile, attentionID))
@@ -1056,5 +1062,147 @@ func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
 	}
 	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9"); got != 1 {
 		t.Fatalf("exactly one notification expected, got %d (%v)", got, pendingKeys(t, st))
+	}
+}
+
+func TestRecoveryBroadcastScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, mismatch string
+		wantNotice, wantRole   bool
+	}{
+		{"task event", "task", "", true, true},
+		{"resync snapshot", "snapshot", "", true, true},
+		{"detached resync root", "root", "", true, true},
+		{"attention event", "attention", "", true, true},
+		{"attention already replaced", "attention", "attention", false, false},
+		{"attention revision changed", "attention", "revision", false, false},
+		{"snapshot detail wrong repo", "snapshot", "repo", false, false},
+		{"detached detail wrong issue", "root", "issue", false, false},
+		{"bound node mismatch", "task", "node", false, false},
+		{"broadcast without configured role", "task", "role", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testRoute("compact")
+			if tc.mismatch == "role" {
+				route.MergeApprovers = nil
+			}
+			svc, st := newTestService(t, route)
+			const daemonSecret, botSecret = "synthetic-configured-daemon", "synthetic-configured-bot"
+			svc.Config.Daemons = []config.Daemon{{NodeID: testNode, Token: daemonSecret}}
+			svc.Config.Bots = map[string]config.Bot{testBot: {AppSecret: botSecret}}
+			daemon := newMockDaemon()
+			client := daemon.roundTripperClient()
+			svc.Owners[testRepo] = client
+			node := &nodeState{client: client, revs: map[string]int64{}, taskIndex: map[string]taskRef{}}
+			if tc.source != "root" {
+				binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+				if tc.mismatch == "node" {
+					// The placeholder already names testNode, so use a
+					// different stream owner to simulate the mismatch.
+					node.client = daemonclient.New("another-node", "http://in-memory", "unused", &http.Client{Transport: daemon.transport(nil)})
+					svc.Owners[testRepo] = node.client
+				}
+				if err := st.UpdateBindingTask(t.Context(), binding.IssueKey, testNode, "t1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			eventTask := testTask(stateReconcile)
+			eventAttention := testAttention(kindReconcile, 10, 2)
+			liveTask, liveAttention := eventTask, *eventAttention
+			liveTask.PendingEffect = "merge:pr/12"
+			liveTask.ReconcileReason = "review request failed\npassword=\"synthetic pass phrase\" token=secret-token\r\n" +
+				"Authorization: Bearer synthetic-bearer " + daemonSecret + " " + botSecret + " " + strings.Repeat("长", 3200) + " BUDGET-END"
+			switch tc.mismatch {
+			case "attention":
+				liveAttention.ID++
+			case "revision":
+				liveAttention.Revision++
+			case "repo":
+				liveTask.Repo = "another/repo"
+			case "issue":
+				liveTask.IssueKey, liveTask.IssueNumber = "1b-coach/mr-1b#8", 8
+			}
+			daemon.setTask(liveTask, &liveAttention)
+			daemon.setRuns(liveTask.ID, []daemonclient.TaskRun{{Status: "future-unknown-status"}}, true)
+			var err error
+			switch tc.source {
+			case "root", "snapshot":
+				err = svc.processSnapshotTask(t.Context(), node, &eventTask)
+			case "attention":
+				err = svc.handleAttentionEvent(t.Context(), node, eventAttention)
+			default:
+				err = svc.processTask(t.Context(), node, &eventTask)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := notifyKey(testIssue, kindReconcile, "10")
+			item, ok := notificationItem(t, st, key)
+			if ok != tc.wantNotice {
+				t.Fatalf("notification presence = %t, want %t (%v)", ok, tc.wantNotice, pendingKeys(t, st))
+			}
+			if !ok {
+				if countKeys(t, st, "notify:") != 0 {
+					t.Fatalf("wrong-scope notification: %v", pendingKeys(t, st))
+				}
+				return
+			}
+			if tc.source == "root" && !item.Root {
+				t.Fatal("detached reconcile notice did not become the root")
+			}
+			body := decodePayload(t, item).Text
+			cause, _, _ := strings.Cut(body, "\n")
+			if !strings.Contains(cause, "人工核对") || !strings.Contains(cause, "review request failed") ||
+				strings.ContainsRune(cause, '\r') || !strings.HasSuffix(body, "\n"+issueLink) {
+				t.Fatalf("unexpected diagnostic or issue link: %.200q", body)
+			}
+			for _, secret := range []string{"synthetic pass phrase", "secret-token", "synthetic-bearer", daemonSecret, botSecret, "BUDGET-END"} {
+				if strings.Contains(body, secret) {
+					t.Fatalf("notification retained %q", secret)
+				}
+			}
+			if strings.Contains(body, "项目管理员可回复") != tc.wantRole ||
+				strings.Contains(body, "/resume") != tc.wantRole ||
+				strings.Contains(body, "/resolve-unmerged") != tc.wantRole || strings.Contains(body, "/cancel") {
+				_, guidance, _ := strings.Cut(body, "\n")
+				t.Fatalf("unexpected recovery guidance: %q", guidance)
+			}
+		})
+	}
+}
+
+func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
+	svc, st, _ := frontDeskHarness(t, stateRunning, nil)
+	binding, err := st.BindingByIssue(t.Context(), testIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := testTask(stateRunning)
+	node := &nodeState{taskIndex: map[string]taskRef{
+		task.ID: boundTaskRef(testRoute("compact"), binding, &task),
+	}}
+	data, err := json.Marshal(daemonclient.RunLifecycle{
+		TaskID: task.ID, RunID: 7, Role: "worker", Status: "failed",
+		Summary: "worker disconnected\npassword='synthetic run secret'\rtoken=synthetic-run-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.handleEvent(t.Context(), node, daemonclient.Event{ID: "40", Type: "run.finished", Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.LatestExecutionCardProgress(t.Context(), executionCardKey(testIssue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decodePayload(t, item).IntakeCard
+	if card == nil || len(card.Workers) != 1 || len(card.ExecutionSteps) != 1 {
+		t.Fatalf("unexpected execution card: %+v", card)
+	}
+	for _, text := range []string{card.ExecutionSteps[0].Text, card.Workers[0].Activity} {
+		if !strings.Contains(text, "worker disconnected") || strings.ContainsAny(text, "\r\n") ||
+			strings.Contains(text, "synthetic") {
+			t.Fatalf("unsafe diagnostic: %q", text)
+		}
 	}
 }

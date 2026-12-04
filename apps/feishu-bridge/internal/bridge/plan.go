@@ -12,9 +12,10 @@ import (
 
 // actionPlan is the durable, exact record of one Daemon mutation. It is
 // persisted under the canonical store.ActionKey over (bot, message) before
-// dispatch. An unattempted plan retains the same endpoint, body and key
-// on replay, even if the task has since changed state.
+// dispatch. Only plans saved under the attempt journal protocol can be
+// proven unsent by an absent attempt marker.
 type actionPlan struct {
+	JournalVersion  json.RawMessage      `json:"journal_version,omitempty"`
 	NodeID          string               `json:"node"`
 	TaskID          string               `json:"task"`
 	Kind            string               `json:"kind"`
@@ -28,7 +29,10 @@ type actionPlan struct {
 	ReplyKind string `json:"reply_kind,omitempty"`
 }
 
-// reply kinds for actReply plans (see actionPlan.ReplyKind).
+// actionJournalVersion is the encoded version of the pre-POST attempt journal.
+const actionJournalVersion = "1"
+
+// Reply kinds for actReply plans.
 const (
 	replyAnswer = "answer"
 	replyRework = "rework"
@@ -52,6 +56,7 @@ func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Bi
 		return nil, err
 	}
 	plan := &actionPlan{
+		JournalVersion:  json.RawMessage(actionJournalVersion),
 		NodeID:          binding.DaemonNodeID,
 		TaskID:          binding.TaskID,
 		Kind:            action,

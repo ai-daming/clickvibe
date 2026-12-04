@@ -503,6 +503,7 @@ func TestHandleMessageCrashReplayPreservesPlan(t *testing.T) {
 	// never happened and no outcome was recorded.
 	key := store.ActionKey(testBot, testMsgID)
 	plan := actionPlan{
+		JournalVersion:  json.RawMessage(actionJournalVersion),
 		NodeID:          testNode,
 		TaskID:          "t1",
 		Kind:            actReply,
@@ -912,6 +913,9 @@ func TestHandleMessageCancelPlanRecovery(t *testing.T) {
 			key := store.ActionKey(testBot, testMsgID)
 			plan := actionPlan{NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
 				Command: daemonclient.Command{Revision: tc.revision}, SourceMessageID: testMsgID}
+			if tc.revision > 0 {
+				plan.JournalVersion = json.RawMessage(actionJournalVersion)
+			}
 			raw, err := json.Marshal(plan)
 			if err != nil {
 				t.Fatal(err)

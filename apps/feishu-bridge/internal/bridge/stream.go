@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -323,7 +324,8 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		status, at := "running", run.StartedAt
 		var result string
 		if ev.Type == "run.finished" {
-			status, at, result = run.Status, run.FinishedAt, oneLine(run.Summary, 120)
+			run.Summary = s.recoveryDiagnostic(run.Summary, 120)
+			status, at, result = run.Status, run.FinishedAt, run.Summary
 		}
 		worker := executionWorker(run.Role, run.RunID, run.Label, status, result, at)
 		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, executionRunLine(ev.Type, run), "", at, worker)
@@ -460,17 +462,6 @@ func (s *Service) processSnapshotTask(ctx context.Context, st *nodeState, task *
 		if !s.ownedByThisNode(st, task) || !requiresAttention(task.State) {
 			return nil // old unbound running/queued history stays silent
 		}
-		// Only an actual current open attention justifies a topic.
-		detail, err := st.client.Task(ctx, task.ID)
-		if err != nil {
-			if isMissingTask(err) {
-				return nil
-			}
-			return err
-		}
-		if !sameTask(&detail.Task, task) || !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
-			return nil // attention already resolved or superseded
-		}
 		return s.processExternalTask(ctx, st, task)
 	}
 	if err != nil {
@@ -544,6 +535,9 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 		return nil
 	}
 	root, ok, err := s.externalRootOutbox(ctx, route, task, st.client)
+	if isMissingTask(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -552,6 +546,7 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 	}
 	binding, err := s.Store.ReserveExternalBinding(ctx, store.Binding{
 		IssueKey:     task.IssueKey,
+		TaskID:       task.ID,
 		DaemonNodeID: st.client.ID(),
 		Bot:          route.Bot,
 		ChatID:       route.ChatID,
@@ -599,7 +594,10 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 	if !startCandidatesFor(route.NotifyMode, task.State) {
 		return store.Outbox{}, false, nil
 	}
-	placeholder := store.Binding{IssueKey: task.IssueKey, Bot: route.Bot, ChatID: route.ChatID}
+	placeholder := store.Binding{
+		IssueKey: task.IssueKey, Bot: route.Bot, ChatID: route.ChatID,
+		TaskID: task.ID, DaemonNodeID: client.ID(),
+	}
 	switch {
 	case task.State == stateMerged:
 		return s.mergedOutbox(&placeholder, *task), true, nil
@@ -610,7 +608,8 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 		if err != nil {
 			return store.Outbox{}, false, err
 		}
-		if !sameTask(&detail.Task, task) || detail.State != task.State ||
+		if !taskMatchesBinding(&detail.Task, &placeholder, route, client.ID()) ||
+			detail.State != task.State || detail.Revision < task.Revision ||
 			!validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
 			return store.Outbox{}, false, nil // attention already resolved
 		}
@@ -635,7 +634,8 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 		}
 		return err
 	}
-	if !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) || detail.Attention.ID != attention.ID {
+	if detail.ID != attention.TaskID || attention.Kind != attentionKindFor(detail.State) ||
+		!sameOpenAttention(detail.Attention, attention) {
 		return nil // stale event; the current attention (if any) will notify
 	}
 	if !s.ownedByThisNode(st, &detail.Task) {
@@ -648,14 +648,27 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 	if err != nil {
 		return err
 	}
-	if binding.DaemonNodeID != st.client.ID() || (binding.TaskID != "" && binding.TaskID != detail.ID) {
-		return nil
-	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
-	if !ok {
+	if !ok || !taskMatchesBinding(&detail.Task, binding, route, st.client.ID()) {
 		return nil
 	}
-	return s.notifyIndexedTask(ctx, st, route, binding, detail.Task)
+	// Use this exact event-matched open attention for both the progress
+	// projection and the notice. A second Task read could select its replacement.
+	var final string
+	switch detail.State {
+	case stateNeedsInput:
+		final = executionWaitingText
+	case stateReadyMerge:
+		final = "验证结束 · 等待合并审批"
+	case stateReconcile:
+		final = "本轮执行暂停 · 等待人工核对"
+	}
+	ref := boundTaskRef(route, binding, &detail.Task)
+	if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final, detail.UpdatedAt, nil); err != nil {
+		return err
+	}
+	s.indexTask(st, route, binding, &detail.Task)
+	return s.recordAttentionNotification(ctx, binding, detail)
 }
 
 // indexTask records the bound task reference and prunes terminal state.

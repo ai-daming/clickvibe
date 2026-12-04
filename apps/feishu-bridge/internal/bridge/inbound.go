@@ -107,9 +107,7 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 		return err // transient HTTP errors propagate for retry
 	}
 	// Validate the returned task against the binding and route before acting.
-	if detail.ID != binding.TaskID ||
-		!sameIssueKey(detail.IssueKey, binding.IssueKey) ||
-		!strings.EqualFold(strings.TrimSpace(detail.Repo), strings.TrimSpace(route.Repo)) {
+	if !taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
 		s.logger().Warn("task detail does not match thread binding",
 			"task_id", binding.TaskID, "issue_key", binding.IssueKey, "detail_issue", detail.IssueKey)
 		return s.enqueueHint(ctx, binding, msg,
@@ -129,7 +127,7 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 		return s.handleQueuedReply(ctx, binding, route, msg, client, detail)
 	default:
 		return s.enqueueHint(ctx, binding, msg,
-			"任务当前状态（"+stateLabel(detail.State)+"）不接受新的指令，请等待下一步进展通知。", "state")
+			"任务当前状态（"+s.recoveryDiagnostic(stateLabel(detail.State), 40)+"）不接受新的指令，请等待下一步进展通知。", "state")
 	}
 }
 
@@ -141,8 +139,8 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
-		return s.enqueueHint(ctx, binding, msg,
-			"任务正在执行中，暂不能取消；如需调整方向，请直接发送修改意见。", "cancel-running")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+			"任务正在执行中，暂不能取消。", "cancel-running")
 	}
 	if payload, ok := slashPayload(msg.Text, "/steer"); ok {
 		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: payload}, "")
@@ -152,11 +150,10 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 		// Misplaced or malformed slash attempt: deterministic guidance,
 		// never a model call and never a write.
 		if cmd == "/cancel" {
-			return s.enqueueHint(ctx, binding, msg,
-				"任务正在执行中，暂不能取消；如需调整方向，请直接发送修改意见。", "cancel-running")
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+				"任务正在执行中，暂不能取消。", "cancel-running")
 		}
-		return s.enqueueHint(ctx, binding, msg,
-			slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
@@ -172,8 +169,8 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
-		return s.enqueueHint(ctx, binding, msg,
-			"当前状态不接受取消：/cancel 仅支持排队中的任务；如需修改方向，请直接回复问题内容。", "cancel-needsinput")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+			"当前阶段不接受取消。", "cancel-needsinput")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindNeedsInput) {
 		s.logger().Info("needs_input answer without matching open attention; consuming with stale prompt",
@@ -186,11 +183,10 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 	}
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
 		if cmd == "/cancel" {
-			return s.enqueueHint(ctx, binding, msg,
-				"当前状态不接受取消：/cancel 仅支持排队中的任务；如需修改方向，请直接回复问题内容。", "cancel-needsinput")
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+				"当前阶段不接受取消。", "cancel-needsinput")
 		}
-		return s.enqueueHint(ctx, binding, msg,
-			slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
@@ -225,11 +221,10 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, payload)
 		return err
 	}
-	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
+	if _, _, attempt := slashAttempt(msg.Text); attempt {
 		// Including "/approve some text" and disqualified approval words:
 		// deterministic guidance pointing at the exact confirmation form.
-		return s.enqueueHint(ctx, binding, msg,
-			slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
 		s.logger().Info("ready_to_merge feedback without matching open attention; consuming with stale prompt",
@@ -258,8 +253,7 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 	if approvalStale(msg, detail.Attention) {
 		s.logger().Info("approval word with stale or missing timestamp; prompting instead of approving",
 			"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", detail.Attention.CreatedAt)
-		return s.enqueueHint(ctx, binding, msg,
-			"这条确认可能不是针对当前合并请求的（时间戳较旧或缺失）。为防止误合并，本次未执行审批；请重新发送确认。", "stale-approval")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, staleApprovalNotice, "stale-approval")
 	}
 	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actApproveMerge, msg.Text)
 	return err
@@ -290,8 +284,7 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 				// Unknown payload form, misplaced or effect-incompatible
 				// command (including question-marked tokens such as
 				// "/resume?"): deterministic guidance, never a model write.
-				return s.enqueueHint(ctx, binding, msg,
-					slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
+				return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 			}
 			if !isApprover(route, msg.SenderOpenID) {
 				return s.enqueueHint(ctx, binding, msg,
@@ -303,8 +296,7 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 			_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command, msg.Text)
 			return err
 		}
-		return s.enqueueHint(ctx, binding, msg,
-			slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
@@ -314,13 +306,12 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) && !hasGuardDisqualifier(msg) {
-		return s.cancelQueued(ctx, binding, route, msg, client, detail)
+		return s.cancelQueued(ctx, binding, route, msg, client, detail, false)
 	}
-	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
+	if _, _, attempt := slashAttempt(msg.Text); attempt {
 		// "/cancel <extra>" and disqualified cancel attempts included:
 		// deterministic guidance with the exact cancellation form.
-		return s.enqueueHint(ctx, binding, msg,
-			slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
@@ -328,14 +319,6 @@ func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding,
 func canCancel(binding *store.Binding, route config.Route, msg Message) bool {
 	return isApprover(route, msg.SenderOpenID) ||
 		(binding.RequesterOpenID != "" && msg.SenderOpenID == binding.RequesterOpenID)
-}
-
-// pendingEffectHint consumes a cancel attempt on a task with an unresolved
-// pending effect: the Daemon would refuse it, so the bridge answers with
-// phase-honest guidance and no lawful-command advertising (none applies).
-func (s *Service) pendingEffectHint(ctx context.Context, binding *store.Binding, msg Message) error {
-	return s.enqueueHint(ctx, binding, msg,
-		"任务存在未完成的挂起效果，暂不能取消；请等待系统完成收尾或对账提示后再操作。", "cancel-pending-effect")
 }
 
 func (s *Service) cancelDenied(ctx context.Context, binding *store.Binding, msg Message) error {
@@ -384,21 +367,20 @@ func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
 // writes, no action plan.
 func (s *Service) naturalTriage(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	lawful := lawfulCommands(route, binding, detail, msg)
 	if s.Responder == nil {
 		s.logger().Warn("no responder configured; consuming natural message conservatively",
 			"issue_key", binding.IssueKey, "state", detail.State)
-		return s.enqueueHint(ctx, binding, msg,
-			conservativeHint("自动理解服务未配置", lawful), "triage-unavailable")
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+			triageFailure("自动理解服务未配置"), "triage-unavailable")
 	}
 	res, err := s.Responder.Respond(ctx, s.responderRequest(ctx, binding, msg, client, detail))
 	if err != nil {
-		cause := responder.SafeText(err.Error())
-		s.logger().Warn("natural message triage failed; consumed with lawful-command hint",
+		cause := s.recoveryDiagnostic(err.Error(), recoveryCauseBudget)
+		s.logger().Warn("natural message triage failed",
 			"issue_key", binding.IssueKey, "state", detail.State, "cause", cause)
-		return s.enqueueHint(ctx, binding, msg, conservativeHint(cause, lawful), "triage-failed")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, triageFailure(cause), "triage-failed")
 	}
-	return s.applyIntent(ctx, binding, route, msg, client, detail, lawful, res.Intent, res.Reply)
+	return s.applyIntent(ctx, binding, route, msg, client, detail, res.Intent, res.Reply)
 }
 
 // responderRequest builds the bounded, read-only triage input from the
@@ -434,9 +416,13 @@ func attentionContext(a *daemonclient.Attention) string {
 // authorization/CAS gates before reaching the Daemon.
 func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail,
-	lawful, intent, reply string) error {
+	intent, reply string) error {
 	switch intent {
 	case responder.IntentChat, responder.IntentClarify, responder.IntentReply:
+		if strings.TrimSpace(reply) == "" {
+			return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+				triageFailure("模型返回了空回复"), "triage-invalid")
+		}
 		// Informational: a deterministic outbox key, never an action plan,
 		// never steering, and never subject to phase-action filtering.
 		// Untrusted model text is sanitized before render.
@@ -446,8 +432,8 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 	if !slices.Contains(phaseAllowedActions(detail), intent) {
 		// The responder downgrades ineligible actions already; this guard
 		// keeps the bridge honest even against a misbehaving classifier.
-		return s.enqueueHint(ctx, binding, msg,
-			conservativeHint("模型返回了不可用意图 "+responder.SafeText(intent), lawful), "triage-invalid")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			triageFailure("模型返回了不可用意图"), "triage-invalid")
 	}
 	if isQuestionForm(msg.Text) {
 		// Ordinary question-mark forms stay read-only under ANY returned
@@ -455,8 +441,8 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 		// task. Explicit slash commands remain the deterministic path.
 		s.logger().Info("question-form message classified as action; staying read-only",
 			"issue_key", binding.IssueKey, "state", detail.State, "intent", responder.SafeText(intent))
-		return s.enqueueHint(ctx, binding, msg,
-			"你想了解这个操作，还是确认要执行它？"+slashLawfulSuffix(lawful), "triage-question")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			"你想了解这个操作，还是确认要执行它？", "triage-question")
 	}
 	switch intent {
 	case responder.IntentAnswer:
@@ -477,8 +463,8 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 	case responder.IntentCancel:
 		return s.applyCancelIntent(ctx, binding, route, msg, client, detail)
 	default:
-		return s.enqueueHint(ctx, binding, msg,
-			conservativeHint("模型返回了未知意图 "+responder.SafeText(intent), lawful), "triage-invalid")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			triageFailure("模型返回了未知意图"), "triage-invalid")
 	}
 }
 
@@ -493,8 +479,8 @@ func (s *Service) applyNaturalApproval(ctx context.Context, binding *store.Bindi
 		// with the explicit confirmation affordance instead.
 		s.logger().Info("natural approval with disqualifiers; consuming without approving",
 			"issue_key", binding.IssueKey)
-		return s.enqueueHint(ctx, binding, msg,
-			"为防止误合并，@他人或带附件、或问句形式的确认不会被执行；请单独发送「批准」或 /approve 进行确认。", "approval-ambiguous")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			"为防止误合并，带有 @他人、附件或问号的确认未执行。", "approval-ambiguous")
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg, "已收到，最终合并需由项目管理员确认。", "not-approver")
@@ -507,8 +493,7 @@ func (s *Service) applyNaturalApproval(ctx context.Context, binding *store.Bindi
 	if approvalStale(msg, detail.Attention) {
 		s.logger().Info("natural approval with stale or missing timestamp; prompting instead of approving",
 			"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", detail.Attention.CreatedAt)
-		return s.enqueueHint(ctx, binding, msg,
-			"这条确认可能不是针对当前合并请求的（时间戳较旧或缺失）。为防止误合并，本次未执行审批；请重新发送确认。", "stale-approval")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, staleApprovalNotice, "stale-approval")
 	}
 	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actApproveMerge, msg.Text)
 	return err
@@ -523,12 +508,11 @@ func (s *Service) applyNaturalApproval(ctx context.Context, binding *store.Bindi
 // fire on disqualified (mention/attachment) or question-shaped messages.
 func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	lawful := lawfulCommands(route, binding, detail, msg)
 	if hasGuardDisqualifier(msg) || isQuestionForm(msg.Text) {
 		s.logger().Info("natural cancel with disqualifiers; consuming without acting",
 			"issue_key", binding.IssueKey)
-		return s.enqueueHint(ctx, binding, msg,
-			"为防止误操作，@他人、带附件或问句形式的取消不会被执行。"+slashLawfulSuffix(lawful), "cancel-ambiguous")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			"为防止误操作，带有 @他人、附件或问号的取消请求未执行。", "cancel-ambiguous")
 	}
 	if detail.State == stateReconcile {
 		if !isApprover(route, msg.SenderOpenID) {
@@ -541,20 +525,26 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actCancel, "")
 		return err
 	}
-	return s.cancelQueued(ctx, binding, route, msg, client, detail)
+	return s.cancelQueued(ctx, binding, route, msg, client, detail, true)
 }
 
 func (s *Service) cancelQueued(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
+	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail, afterModel bool) error {
 	if !canCancel(binding, route, msg) {
 		return s.cancelDenied(ctx, binding, msg)
 	}
-	if detail.PendingEffect != "" {
-		return s.pendingEffectHint(ctx, binding, msg)
+	var reason, tag string
+	switch {
+	case detail.PendingEffect != "":
+		reason, tag = "原请求对应的任务存在未完成的挂起效果，当时暂不能取消。", "cancel-pending-effect"
+	case detail.Revision <= 0:
+		reason, tag = "无法核对排队任务的版本，本次未取消任务。", "cancel-missing-revision"
 	}
-	if detail.Revision <= 0 {
-		return s.enqueueHint(ctx, binding, msg,
-			"无法核对排队任务的版本，本次未取消任务。请查看话题内最新进展。", "cancel-missing-revision")
+	if tag != "" {
+		if afterModel {
+			return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, reason, tag)
+		}
+		return s.enqueueRecovery(ctx, binding, route, msg, &detail, reason, tag)
 	}
 	_, err := s.dispatchAction(ctx, binding, msg, client, actCancel, daemonclient.Command{Revision: detail.Revision}, "")
 	return err
@@ -569,16 +559,16 @@ func (s *Service) applyReconcileIntent(ctx context.Context, binding *store.Bindi
 	if hasGuardDisqualifier(msg) {
 		s.logger().Info("natural reconcile action with disqualifiers; consuming without acting",
 			"issue_key", binding.IssueKey)
-		return s.enqueueHint(ctx, binding, msg,
-			"为防止误操作，@他人或带附件的消息不会执行对账动作；请管理员单独发送对应指令。"+slashLawfulSuffix(lawfulCommands(route, binding, detail, msg)), "reconcile-ambiguous")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			"为防止误操作，带有 @他人或附件的对账请求未执行。", "reconcile-ambiguous")
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
 			"对账操作仅限项目管理员。", "not-approver")
 	}
 	if intent == responder.IntentResolveUnmerged && !strings.HasPrefix(detail.PendingEffect, "merge:") {
-		return s.enqueueHint(ctx, binding, msg,
-			"/resolve-unmerged 仅适用于合并挂起需要收尾的情况。"+lawfulCommands(route, binding, detail, msg), "reconcile-invalid")
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
+			"原请求缺少合并挂起收尾条件。", "reconcile-invalid")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -598,96 +588,7 @@ func approvalStale(msg Message, attention *daemonclient.Attention) bool {
 	return msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt)
 }
 
-// conservativeHint renders the read-side failure notice: one redacted
-// single-line cause plus only the slash actions lawful right now.
-func conservativeHint(cause, lawful string) string {
-	text := "暂时无法处理这条消息"
-	if cause != "" {
-		text += "（" + cause + "）"
-	}
-	text += "。"
-	if lawful != "" {
-		text += lawful + "。"
-	}
-	return text
-}
-
-// slashMisplacedHint tells the sender why a slash attempt did not run and
-// which commands are lawful instead. Never offers inapplicable commands.
-func slashMisplacedHint(cmd, lawful string) string {
-	text := "指令 " + responder.SafeText(cmd) + " 在当前阶段不可用或格式有误。"
-	if lawful != "" {
-		text += lawful + "。"
-	}
-	return text
-}
-
-// slashLawfulSuffix appends the lawful-command clause when one exists.
-func slashLawfulSuffix(lawful string) string {
-	if lawful == "" {
-		return ""
-	}
-	return lawful + "。"
-}
-
-// lawfulCommands renders the slash actions valid for the current state,
-// open attention, pending effect, sender and message context, so failure
-// hints only ever offer applicable commands: privileged entries appear only
-// for senders authorized to use them with a clean (unqualified) message, and
-// attention-bound entries only while the matching open attention exists.
-func lawfulCommands(route config.Route, binding *store.Binding, detail daemonclient.TaskDetail, msg Message) string {
-	var cmds []string
-	switch detail.State {
-	case stateRunning, stateReviewing:
-		cmds = append(cmds, "/steer <修改意见>")
-	case stateNeedsInput:
-		if validAttention(detail.Attention, detail.ID, kindNeedsInput) {
-			cmds = append(cmds, "/reply <答复内容>")
-		}
-	case stateReadyMerge:
-		if validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
-			cmds = append(cmds, "/reply <返工意见>")
-			if isApprover(route, msg.SenderOpenID) && !hasGuardDisqualifier(msg) &&
-				!isQuestionForm(msg.Text) && !approvalStale(msg, detail.Attention) {
-				cmds = append(cmds, "「批准」或 /approve")
-			}
-		}
-	case stateReconcile:
-		if isApprover(route, msg.SenderOpenID) && !hasGuardDisqualifier(msg) &&
-			validAttention(detail.Attention, detail.ID, kindReconcile) {
-			cmds = append(cmds, "/resume")
-			if strings.HasPrefix(detail.PendingEffect, "merge:") {
-				cmds = append(cmds, "/resolve-unmerged")
-			}
-			if reconcileCancelAvailable(detail) {
-				cmds = append(cmds, "/cancel")
-			}
-		}
-	case stateQueued, stateWaitingDeps:
-		if detail.PendingEffect == "" && detail.Revision > 0 && canCancel(binding, route, msg) {
-			cmds = append(cmds, "/cancel")
-		}
-	}
-	if len(cmds) == 0 {
-		return ""
-	}
-	return "当前可用指令：" + strings.Join(cmds, "、")
-}
-
-// reconcileCancelAvailable mirrors the daemon's ActiveRuns filter. A missing
-// run list or status cannot establish that all runs have settled.
-func reconcileCancelAvailable(detail daemonclient.TaskDetail) bool {
-	if detail.Runs == nil {
-		return false
-	}
-	for _, run := range detail.Runs {
-		switch run.Status {
-		case "", "starting", "running":
-			return false
-		}
-	}
-	return true
-}
+const staleApprovalNotice = "这条确认的时间戳较旧或缺失，本次未执行审批。"
 
 // hasGuardDisqualifier reports whether the message context disqualifies
 // approval words and authoritative slash commands: @mentioning others in
@@ -807,6 +708,10 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 	if err != nil && !isNotFound(err) {
 		return false, err
 	}
+	if string(plan.JournalVersion) != actionJournalVersion {
+		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan,
+			"无法核对原指令的发送记录")
+	}
 	if plan.Kind == actCancel && plan.Command.Revision <= 0 {
 		return false, s.recordActionOutcome(ctx, binding, msg, plan,
 			"无法核对原取消指令的版本，执行结果未确认。请以话题内最新进展为准。")
@@ -823,7 +728,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		if err != nil || recorded {
 			return false, err
 		}
-		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan)
+		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan, "已记录发送尝试，但缺少可核对的响应")
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -854,7 +759,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		// The committed attempt is recovered by the next live inbound pass.
 		return false, ctx.Err()
 	}
-	cause := responder.SafeText(client.ErrorSummary(err))
+	cause := s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget)
 	var apiErr *daemonclient.Error
 	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
 		s.logger().Warn("action refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
@@ -874,15 +779,20 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 // The current phase can orient the sender, but it cannot attribute a task
 // transition to this request. A read failure still leaves an uncertain result.
 func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, plan *actionPlan) error {
-	text := uncertainActionHint(plan.Kind, "已记录发送尝试，但缺少可核对的响应")
-	detail, err := client.Task(ctx, plan.TaskID)
+	client *daemonclient.Client, plan *actionPlan, cause string) error {
+	readCtx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
+	defer cancel()
+	detail, err := client.Task(readCtx, plan.TaskID)
 	if err != nil {
-		s.logger().Warn("cannot read task while reconciling an attempted action",
-			"task_id", plan.TaskID, "key", plan.Key, "cause", responder.SafeText(client.ErrorSummary(err)))
-	} else if detail.ID == plan.TaskID && sameIssueKey(detail.IssueKey, binding.IssueKey) &&
-		strings.EqualFold(strings.TrimSpace(detail.Repo), repoOfIssueKey(binding.IssueKey)) {
-		text += "当前任务阶段为" + responder.SafeText(stateLabel(detail.State)) + "。"
+		summary := s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget)
+		s.logger().Warn("cannot read task while reconciling an uncertain action",
+			"task_id", plan.TaskID, "key", plan.Key, "cause", summary)
+		cause = s.recoveryDiagnostic(cause+"，任务核对失败："+summary, recoveryCauseBudget)
+	}
+	text := uncertainActionHint(plan.Kind, cause)
+	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+	if err == nil && ok && taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
+		text += "当前任务阶段为" + s.recoveryDiagnostic(stateLabel(detail.State), 40) + "。"
 	}
 	return s.recordActionOutcome(ctx, binding, msg, plan, text)
 }

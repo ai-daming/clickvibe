@@ -111,7 +111,7 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 			empty = true
 		}
 	case requiresAttention(task.State):
-		return s.notifyAttentionState(ctx, binding, task, client)
+		return s.notifyAttentionState(ctx, route, binding, task, client)
 	case task.State == stateMerged:
 		// Deliverable confirmation in every mode (design §4).
 		item = s.mergedOutbox(binding, task)
@@ -131,13 +131,14 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 // notifyAttentionState reads the task detail for the *current* open
 // attention and notifies per matrix. Stale attention payloads never attach
 // a wrong prompt: only a kind-matching open attention is used.
-func (s *Service) notifyAttentionState(ctx context.Context, binding *store.Binding,
+func (s *Service) notifyAttentionState(ctx context.Context, route config.Route, binding *store.Binding,
 	task daemonclient.Task, client *daemonclient.Client) error {
 	detail, err := client.Task(ctx, task.ID)
 	if err != nil {
 		return err
 	}
-	if detail.ID != task.ID || detail.IssueKey != task.IssueKey {
+	if !taskMatchesBinding(&detail.Task, binding, route, client.ID()) ||
+		!sameTask(&detail.Task, &task) || detail.Revision < task.Revision {
 		// Task moved on in between; the next event will re-evaluate.
 		return nil
 	}
@@ -148,6 +149,10 @@ func (s *Service) notifyAttentionState(ctx context.Context, binding *store.Bindi
 			"issue_key", binding.IssueKey, "event_state", task.State, "live_state", detail.State)
 		return nil
 	}
+	return s.recordAttentionNotification(ctx, binding, detail)
+}
+
+func (s *Service) recordAttentionNotification(ctx context.Context, binding *store.Binding, detail daemonclient.TaskDetail) error {
 	if !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
 		// Attention already resolved (raced event): record baseline only.
 		return s.Store.RecordNotification(ctx, binding.IssueKey, detail.State, 0, store.Outbox{})
@@ -180,12 +185,6 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
 }
 
-// reconcileCauseBudget bounds the flattened reconcile cause so the phase
-// header, the pending-effect command guidance and the issue link always fit
-// inside one Feishu message; composeOutbound still enforces the hard bound
-// and truncation suffix.
-const reconcileCauseBudget = 3000
-
 // attentionOutbox renders needs_input / ready_to_merge / reconcile prompts.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
@@ -204,20 +203,14 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		// The failure cause stays a redacted single line (the Daemon supplies
-		// already-summarized text; flattening here keeps defense in depth)
-		// under an explicit reconcile-phase header, and the advertised admin
-		// commands stay phase-legal: /resolve-unmerged only while a merge
-		// effect is pending, and /cancel only with settled run history.
-		body = "⚠️ 任务执行异常，进入人工核对阶段：" + oneLine(detail.ReconcileReason, reconcileCauseBudget)
-		commands := []string{"/resume"}
-		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			commands = append(commands, "/resolve-unmerged")
+		body = "⚠️ 任务执行异常，进入人工核对阶段：" + s.recoveryDiagnostic(detail.ReconcileReason, reconcileCauseBudget)
+		if s.Config != nil {
+			route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+			if ok && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID) &&
+				sameOpenAttention(detail.Attention, &attention) {
+				body = recoveryNotice(body, route, binding, &detail, nil)
+			}
 		}
-		if reconcileCancelAvailable(detail) {
-			commands = append(commands, "/cancel")
-		}
-		body += "\n管理员可回复 " + strings.Join(commands, "、") + "。"
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),

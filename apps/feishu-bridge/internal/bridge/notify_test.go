@@ -26,10 +26,12 @@ import (
 // suffix, and the advertised admin commands stay phase-legal — /resolve-
 // unmerged only with a pending merge, /cancel only with settled runs.
 func TestReconcileOutboxPhaseGuidance(t *testing.T) {
-	svc := &Service{}
+	svc, _ := newTestService(t, testRoute("compact"))
 	binding := &store.Binding{
 		Bot:             testBot,
-		ChatID:          "oc_chat",
+		ChatID:          testChat,
+		TaskID:          "t1",
+		DaemonNodeID:    testNode,
 		ThreadID:        "omt_thread",
 		RootMessageID:   "om_root",
 		RequesterOpenID: testRequester,
@@ -76,11 +78,12 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile), Runs: tc.runs}
+			detail := daemonclient.TaskDetail{
+				Task: testTask(stateReconcile), Runs: tc.runs, Attention: testAttention(kindReconcile, 7, 2),
+			}
 			detail.ReconcileReason = cause
 			detail.PendingEffect = tc.pending
-			payload := decodePayload(t, svc.attentionOutbox(binding, detail,
-				daemonclient.Attention{ID: 7, Kind: kindReconcile}))
+			payload := decodePayload(t, svc.attentionOutbox(binding, detail, *detail.Attention))
 			if !strings.Contains(payload.Text, "人工核对") {
 				t.Fatalf("notification must indicate the reconcile phase: %q", payload.Text)
 			}
@@ -91,7 +94,7 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 			if !ok {
 				t.Fatalf("unreachable")
 			}
-			line, cmds, ok := strings.Cut(body, "\n管理员可回复 ")
+			line, cmds, ok := strings.Cut(body, "\n项目管理员可回复 ")
 			if !ok {
 				t.Fatalf("admin command guidance missing: %q", payload.Text)
 			}
