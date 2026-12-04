@@ -12,6 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func openTestStore(t *testing.T, retention int) *Store {
@@ -138,6 +141,66 @@ func TestChangeErrorPreservesDeadlineIdentity(t *testing.T) {
 	if err := changeError(ctx, sql.ErrTxDone); err != context.DeadlineExceeded {
 		t.Fatalf("changeError() = %v, want context.DeadlineExceeded", err)
 	}
+}
+
+func TestChangeInterrupted(t *testing.T) {
+	db := openTestStore(t, 25)
+	var interrupted *sqlite.Error
+	err := db.Change(t.Context(), func(tx *Tx) error {
+		// Keep a read statement active on the same connection so SQLite's
+		// interrupt remains pending after the canceled statement returns.
+		rows, err := tx.Query("SELECT 1 UNION ALL SELECT 2")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatalf("expected first row: %v", rows.Err())
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err = tx.ExecContext(ctx, `WITH RECURSIVE count(n) AS (
+			SELECT 1 UNION ALL SELECT n+1 FROM count WHERE n < 1000000000
+		) SELECT sum(n) FROM count`)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("long statement = %v, want context.DeadlineExceeded", err)
+		}
+		if rows.Next() {
+			t.Fatal("interrupted query returned a row")
+		}
+		return rows.Err()
+	})
+	if !errors.As(err, &interrupted) || interrupted.Code() != sqlite3.SQLITE_INTERRUPT {
+		t.Fatalf("Change() with a live context = %v, want SQLite interrupt", err)
+	}
+	if err != interrupted {
+		t.Fatalf("Change() with a live context returned %v, want original error %v", err, interrupted)
+	}
+	queryErr := fmt.Errorf("read interrupted: %w", interrupted)
+
+	t.Run("canceled callback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := db.Change(ctx, func(*Tx) error {
+			cancel()
+			return queryErr
+		})
+		var diagnostic *sqlite.Error
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, queryErr) ||
+			!errors.As(err, &diagnostic) || diagnostic != interrupted {
+			t.Fatalf("Change() = %v, want context.Canceled and the original SQLite interrupt", err)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		err := changeError(ctx, queryErr)
+		var diagnostic *sqlite.Error
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, queryErr) ||
+			!errors.As(err, &diagnostic) || diagnostic != interrupted {
+			t.Fatalf("changeError() = %v, want context.DeadlineExceeded and the original SQLite interrupt", err)
+		}
+	})
 }
 
 func TestIsTaskMergedUsesCanonicalIssueKey(t *testing.T) {
