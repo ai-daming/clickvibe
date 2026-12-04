@@ -288,6 +288,9 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		var leave func()
 		effectCtx := ctx
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
+			if err := waitCtx.Err(); err != nil {
+				return err
+			}
 			// Carry the same admission into issue closure, which may continue
 			// after the merge guard releases its lock and its CI deadline.
 			admitted, endEffect, err := e.beginEffect(ctx)
@@ -312,7 +315,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		if writer != nil {
 			record := writer.Run
 			record.Summary = fmt.Sprintf("Merged PR #%d at %s", pr.Number, task.ReviewedSHA)
-			if err := finishRun(waitCtx, writer, record, err); err != nil {
+			if err := finishRun(effectCtx, writer, record, err); err != nil {
 				return err
 			}
 		}
@@ -361,26 +364,20 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 	}
 	defer leave()
 
-	intent := "close_issue:" + task.ReviewedSHA
-	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(t *store.Task) error {
-		if t.PendingEffect != task.PendingEffect || t.ReconcileAction != task.ReconcileAction ||
-			t.ReviewedSHA != task.ReviewedSHA || t.PRNumber != task.PRNumber || t.Branch != task.Branch ||
-			t.Repo != task.Repo || t.IssueNumber != task.IssueNumber {
-			return store.ErrConflict
-		}
-		t.PendingEffect, t.ReconcileAction = intent, ""
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("record source issue closure intent: %w", err)
-	}
-	*task = updated
 	state, err := e.sourceIssueState(ctx, task, repo)
 	if err != nil {
-		return fmt.Errorf("inspect source issue before closure: %w", err)
+		inspectErr := fmt.Errorf("inspect source issue before closure: %w", err)
+		// The PR is already merged. Record the recovery phase even though
+		// inspection failed before any PATCH could be attempted.
+		if recordErr := e.recordIssueClosure(ctx, task); recordErr != nil {
+			return fmt.Errorf("%w (record source issue closure phase: %w)", inspectErr, recordErr)
+		}
+		return inspectErr
 	}
-	switch state {
-	case "open":
+	if state == "open" {
+		if err := e.recordIssueClosure(ctx, task); err != nil {
+			return fmt.Errorf("record source issue closure intent: %w", err)
+		}
 		if err := e.GitHub.CloseIssue(ctx, repo, task.IssueNumber); err != nil {
 			return fmt.Errorf("close source issue after PR merge: %w", err)
 		}
@@ -391,14 +388,32 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 		if state != "closed" {
 			return fmt.Errorf("read back source issue after closure: GitHub did not confirm it closed")
 		}
-	case "closed":
-	default:
-		return fmt.Errorf("inspect source issue before closure: GitHub returned an unknown issue state")
 	}
 	if err := e.confirmMerge(ctx, task, pr); err != nil {
 		return fmt.Errorf("record merge and source issue closure: %w", err)
 	}
 	return nil
+}
+
+func sameMergeOperation(current, expected *store.Task) bool {
+	return current.State == store.Merging && current.PendingEffect == expected.PendingEffect &&
+		current.ReconcileAction == expected.ReconcileAction && current.ReviewedSHA == expected.ReviewedSHA &&
+		current.PRNumber == expected.PRNumber && current.Branch == expected.Branch &&
+		current.Repo == expected.Repo && current.IssueNumber == expected.IssueNumber
+}
+
+func (e *Engine) recordIssueClosure(ctx context.Context, task *store.Task) error {
+	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(current *store.Task) error {
+		if !sameMergeOperation(current, task) {
+			return store.ErrConflict
+		}
+		current.PendingEffect, current.ReconcileAction = "close_issue:"+task.ReviewedSHA, ""
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
 }
 
 func (e *Engine) sourceIssueState(ctx context.Context, task *store.Task, repo config.Repo) (string, error) {
@@ -412,6 +427,9 @@ func (e *Engine) sourceIssueState(ctx context.Context, task *store.Task, repo co
 	if issue.Number != task.IssueNumber || !strings.EqualFold(issue.Repo, task.Repo) || issue.IsPullRequest {
 		return "", fmt.Errorf("GitHub returned a different source issue or a pull request")
 	}
+	if issue.State != "open" && issue.State != "closed" {
+		return "", fmt.Errorf("GitHub returned an unknown issue state")
+	}
 	return issue.State, nil
 }
 
@@ -422,7 +440,7 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 		if err != nil {
 			return err
 		}
-		if current.State != store.Merging || current.PendingEffect != "close_issue:"+task.ReviewedSHA {
+		if !sameMergeOperation(&current, task) {
 			return store.ErrConflict
 		}
 		lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))

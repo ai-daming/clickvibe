@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -412,14 +413,23 @@ func reviewFakeGHScript() string {
 	return `#!/bin/sh
 args="$*"
 printf '%s\n' "$args" >> "$CV_TEST_GH_LOG"
-case "$args" in
-*"repos/fixture/dynamic/issues/1/dependencies"*)
+case "$# $args" in
+*" api --hostname github.com repos/fixture/dynamic/issues/1/dependencies/blocked_by --method GET "*)
   printf '[[]]'
   ;;
-*"repos/fixture/dynamic/issues/1"*)
-  printf '{"number":1,"title":"Fixture issue","body":"","state":"open","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}'
+"10 api --hostname github.com repos/fixture/dynamic/issues/1 --method PATCH -f state=closed -f state_reason=completed")
+  if [ ! -f "$CV_TEST_MERGED_FLAG" ] || [ -f "$CV_TEST_MERGED_FLAG.issue-closed" ]; then
+    echo "fixture issue closure requires a confirmed merge and an open issue" >&2
+    exit 1
+  fi
+  : > "$CV_TEST_MERGED_FLAG.issue-closed"
+  printf '{"number":1,"state":"closed","state_reason":"completed"}'
   ;;
-*"repos/fixture/dynamic/issues"*)
+"6 api --hostname github.com repos/fixture/dynamic/issues/1 --method GET")
+  if [ -f "$CV_TEST_MERGED_FLAG.issue-closed" ]; then state=closed; else state=open; fi
+  printf '{"number":1,"title":"Fixture issue","body":"","state":"%s","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}' "$state"
+  ;;
+*" api --hostname github.com repos/fixture/dynamic/issues --method GET "*)
   printf '[]'
   ;;
 *"pulls/17/merge"*)
@@ -967,6 +977,25 @@ func TestReviewHotUpgradeMergeCriticalSection(t *testing.T) {
 	}
 	if _, err := os.Stat(fx.mergedFlag); err != nil {
 		t.Fatalf("mock remote merge never confirmed: %v", err)
+	}
+	calls, err := os.ReadFile(fx.ghLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issueCalls []string
+	mergeEntered := false
+	for _, call := range strings.Split(string(calls), "\n") {
+		if strings.Contains(call, "pulls/17/merge") {
+			mergeEntered = true
+		}
+		if mergeEntered && strings.HasPrefix(call, "api --hostname github.com repos/fixture/dynamic/issues/1 --method ") {
+			issueCalls = append(issueCalls, call)
+		}
+	}
+	const issueAPI = "api --hostname github.com repos/fixture/dynamic/issues/1 --method "
+	want := []string{issueAPI + "GET", issueAPI + "PATCH -f state=closed -f state_reason=completed", issueAPI + "GET"}
+	if !slices.Equal(issueCalls, want) {
+		t.Fatalf("source issue calls after merge = %q, want %q", issueCalls, want)
 	}
 }
 
