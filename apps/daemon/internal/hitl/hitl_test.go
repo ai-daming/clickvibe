@@ -3,6 +3,7 @@ package hitl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -547,5 +548,63 @@ func TestHumanRecoveryResetsBaseDriftRounds(t *testing.T) {
 			got.ReconcileAction != action || got.ResumeState != store.Merging {
 			t.Fatalf("%s did not clear the drift streak: %+v", action, got)
 		}
+	}
+}
+
+func TestCancelWithoutAttentionUsesTaskRevisionAndQueuePhase(t *testing.T) {
+	for _, state := range []string{store.Queued, store.WaitingDeps, store.Running, store.NeedsInput, store.ReadyToMerge, store.Reconcile} {
+		t.Run(state, func(t *testing.T) {
+			ctx, db, task := fixture(t, state)
+			kind := map[string]string{
+				store.NeedsInput: KindNeedsInput, store.ReadyToMerge: KindReadyToMerge, store.Reconcile: KindReconcileRequired,
+			}[state]
+			revision := task.Revision
+			if kind != "" {
+				if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: kind}, task); err != nil {
+					t.Fatal(err)
+				}
+				attention, err := db.OpenAttention(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// A coincident attention revision must never authorize task CAS.
+				revision = attention.Revision
+			}
+			apply := func(body string) error {
+				return db.Change(ctx, func(tx *store.Tx) error {
+					_, err := Apply(ctx, tx, task.ID, "cancel", ChannelControlAPI, []byte(body))
+					return err
+				})
+			}
+			if err := apply(`{"revision":0}`); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("zero revision: %v", err)
+			}
+			if err := apply(fmt.Sprintf(`{"revision":%d}`, revision+1)); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("different revision: %v", err)
+			}
+			err := apply(fmt.Sprintf(`{"revision":%d}`, revision))
+			if state == store.Queued || state == store.WaitingDeps {
+				if err != nil {
+					t.Fatalf("queued task with matching revision: %v", err)
+				}
+				current, err := db.Task(ctx, task.ID)
+				if err != nil || current.State != store.Cancelled {
+					t.Fatalf("expected cancelled task: %+v, %v", current, err)
+				}
+				return
+			}
+			if !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("guarded cancel outside queue: %v", err)
+			}
+			if kind != "" {
+				attention, err := db.OpenAttention(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := apply(fmt.Sprintf(`{"attention_id":%d,"revision":%d}`, attention.ID, attention.Revision)); err != nil {
+					t.Fatalf("attention CAS must remain valid: %v", err)
+				}
+			}
+		})
 	}
 }

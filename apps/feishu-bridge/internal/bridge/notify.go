@@ -208,13 +208,16 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		// already-summarized text; flattening here keeps defense in depth)
 		// under an explicit reconcile-phase header, and the advertised admin
 		// commands stay phase-legal: /resolve-unmerged only while a merge
-		// effect is pending, /resume and /cancel always.
+		// effect is pending, and /cancel only with settled run history.
 		body = "⚠️ 任务执行异常，进入人工核对阶段：" + oneLine(detail.ReconcileReason, reconcileCauseBudget)
+		commands := []string{"/resume"}
 		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
-		} else {
-			body += "\n管理员可回复 /resume 或 /cancel。"
+			commands = append(commands, "/resolve-unmerged")
 		}
+		if reconcileCancelAvailable(detail) {
+			commands = append(commands, "/cancel")
+		}
+		body += "\n管理员可回复 " + strings.Join(commands, "、") + "。"
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),

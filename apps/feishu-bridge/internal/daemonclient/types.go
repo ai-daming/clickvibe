@@ -70,10 +70,18 @@ type Attention struct {
 }
 
 // TaskDetail mirrors GET /api/v1/tasks/{id}: the Task fields inlined (the
-// contract uses allOf) plus the open attention, or nil when none is pending.
+// contract uses allOf) plus the run history and open attention.
 type TaskDetail struct {
 	Task
 	Attention *Attention `json:"attention"`
+	// An empty array confirms there are no runs. An omitted or null field
+	// leaves the run history unknown.
+	Runs []TaskRun `json:"runs"`
+}
+
+// TaskRun is the status of one entry in the task's run history.
+type TaskRun struct {
+	Status string `json:"status"`
 }
 
 // Progress is the typed payload of run.progress events.
@@ -106,7 +114,10 @@ type RunLifecycle struct {
 
 // Command is the request body for reply / steer / action mutations, matching
 // the contract's ReplyInput and ActionInput schemas (text takes precedence;
-// attention_id selects the exact Attention; revision performs CAS).
+// attention_id selects the exact Attention; revision compares the attention
+// revision for attention actions. For cancel without attention_id, revision
+// instead guards the task revision and restricts cancellation to queued or
+// waiting_deps).
 type Command struct {
 	Text        string `json:"text,omitempty"`
 	AttentionID int64  `json:"attention_id,omitempty"`

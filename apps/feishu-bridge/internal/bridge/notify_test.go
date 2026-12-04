@@ -24,7 +24,7 @@ import (
 // the daemon-supplied cause renders as a single flattened line under an
 // explicit reconcile-phase header, the issue link stays the preserved
 // suffix, and the advertised admin commands stay phase-legal — /resolve-
-// unmerged only while a merge effect is pending, /resume and /cancel always.
+// unmerged only with a pending merge, /cancel only with settled runs.
 func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 	svc := &Service{}
 	binding := &store.Binding{
@@ -39,28 +39,44 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		pending      string
+		runs         []daemonclient.TaskRun
 		wantCommands []string
 		absent       []string
 	}{
 		{
 			name:         "merge pending advertises resolve-unmerged",
 			pending:      "merge:pr/12",
+			runs:         []daemonclient.TaskRun{},
 			wantCommands: []string{"/resume", "/resolve-unmerged", "/cancel"},
 		},
 		{
 			name:         "no pending effect hides resolve-unmerged",
+			runs:         []daemonclient.TaskRun{{Status: "finished"}},
 			wantCommands: []string{"/resume", "/cancel"},
 			absent:       []string{"/resolve-unmerged"},
 		},
 		{
 			name:         "non-merge pending effect hides resolve-unmerged",
 			pending:      "push:refs/heads/preview",
+			runs:         []daemonclient.TaskRun{},
 			wantCommands: []string{"/resume", "/cancel"},
 			absent:       []string{"/resolve-unmerged"},
 		},
+		{
+			name:         "starting run hides cancel",
+			pending:      "merge:pr/12",
+			runs:         []daemonclient.TaskRun{{Status: "starting"}},
+			wantCommands: []string{"/resume", "/resolve-unmerged"},
+			absent:       []string{"/cancel"},
+		},
+		{
+			name:         "missing run history hides cancel",
+			wantCommands: []string{"/resume"},
+			absent:       []string{"/cancel", "/resolve-unmerged"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile), Runs: tc.runs}
 			detail.ReconcileReason = cause
 			detail.PendingEffect = tc.pending
 			payload := decodePayload(t, svc.attentionOutbox(binding, detail,

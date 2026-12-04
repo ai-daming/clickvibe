@@ -116,6 +116,11 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("daemonclient: daemon status %d (%s): %s", e.Status, e.Code, e.Message)
 }
 
+// IsIdempotencyConflict distinguishes an occupied key from a state conflict.
+func (e *Error) IsIdempotencyConflict() bool {
+	return e.Status == http.StatusConflict && e.Code == "idempotency_key_conflict"
+}
+
 // Client talks to a single daemon node.
 type Client struct {
 	nodeID  string
@@ -228,6 +233,12 @@ func originRedirect(req *http.Request) string {
 
 // ID returns the node id this client was configured with.
 func (c *Client) ID() string { return c.nodeID }
+
+// ErrorSummary bounds and redacts an error before rendering it outside the
+// client. This also covers transport errors without a daemon Error envelope.
+func (c *Client) ErrorSummary(err error) string {
+	return sanitizeErrorText(c.token, err.Error(), maxErrorMessage+maxErrorCode+64)
+}
 
 // newRequest builds an authenticated request for an endpoint path appended to
 // the configured base URL.

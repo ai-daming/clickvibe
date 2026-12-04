@@ -1130,19 +1130,27 @@ func TestTaskMethodsTolerateEmptySuccessResponses(t *testing.T) {
 	}
 }
 
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // Failures stay typed single-POST failures: exactly one request, no retry,
 // no follow-up GET; client-side validation never hits the wire.
 func TestTaskMethodsFailWithSingleRequest(t *testing.T) {
 	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		fmt.Fprint(w, `{"error":{"code":"conflict","message":"state changed"}}`)
-	}))
-	defer srv.Close()
-
-	c := newNodeClient(t, srv)
+	c := New("node-a", "http://node.test", testToken, &http.Client{
+		Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+			hits++
+			if r.Method != http.MethodPost {
+				t.Fatalf("unexpected method %q", r.Method)
+			}
+			_ = r.Body.Close()
+			return &http.Response{
+				StatusCode: http.StatusConflict,
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"conflict","message":"state changed"}}`)),
+			}, nil
+		}),
+	})
 	_, err := c.ReplyTask(context.Background(), "t-1", "k", Command{Text: "x"})
 	var apiErr *Error
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
@@ -1157,17 +1165,14 @@ func TestTaskMethodsFailWithSingleRequest(t *testing.T) {
 	}
 
 	// Client-side rejections: no request at all.
-	noWire := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
-	defer noWire.Close()
-	n := newNodeClient(t, noWire)
 	before := hits
-	if _, err := n.ActionTask(context.Background(), "t-1", "restart", "k", Command{}); !errors.Is(err, ErrUnsupportedAction) {
+	if _, err := c.ActionTask(context.Background(), "t-1", "restart", "k", Command{}); !errors.Is(err, ErrUnsupportedAction) {
 		t.Errorf("ActionTask bad action err = %v, want ErrUnsupportedAction", err)
 	}
-	if _, err := n.ReplyTask(context.Background(), "", "k", Command{}); !errors.Is(err, ErrInvalidArgument) {
+	if _, err := c.ReplyTask(context.Background(), "", "k", Command{}); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("ReplyTask empty id err = %v, want ErrInvalidArgument", err)
 	}
-	if _, err := n.SteerTask(context.Background(), "t-1", "", Command{}); !errors.Is(err, ErrMissingKey) {
+	if _, err := c.SteerTask(context.Background(), "t-1", "", Command{}); !errors.Is(err, ErrMissingKey) {
 		t.Errorf("SteerTask empty key err = %v, want ErrMissingKey", err)
 	}
 	if hits != before {
@@ -1414,5 +1419,29 @@ func TestValidCursorForms(t *testing.T) {
 		if validCursor(s) {
 			t.Errorf("validCursor(%q) = true, want false", s)
 		}
+	}
+}
+
+func TestActionConflictSummaryRedactsAndDistinguishesKeyReuse(t *testing.T) {
+	client := New("node-a", "http://node.test", testToken, nil)
+	for _, code := range []string{"conflict", "idempotency_key_conflict"} {
+		t.Run(code, func(t *testing.T) {
+			reason := "state mismatch\n" + testToken + " " + strings.Repeat("x", 800)
+			body := []byte(fmt.Sprintf(`{"error":{"code":%q,"message":%q}}`, code, reason))
+			err := client.decodeErrorResponse(http.StatusConflict, body)
+			var apiErr *Error
+			if !errors.As(err, &apiErr) || apiErr.IsIdempotencyConflict() != (code == "idempotency_key_conflict") {
+				t.Fatalf("unexpected conflict classification: %v", err)
+			}
+			summary := client.ErrorSummary(err)
+			if apiErr.Code != code || !strings.Contains(summary, "state mismatch [REDACTED]") ||
+				strings.ContainsAny(summary, "\n\r") || strings.Contains(summary, testToken) ||
+				len([]rune(apiErr.Message)) != maxErrorMessage || !strings.HasSuffix(apiErr.Message, "…") {
+				t.Fatalf("unexpected redacted conflict summary: %q", summary)
+			}
+		})
+	}
+	if summary := client.ErrorSummary(errors.New("transport lost response\n" + testToken)); summary != "transport lost response [REDACTED]" {
+		t.Fatalf("transport error summary = %q", summary)
 	}
 }

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -426,8 +427,7 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 	})
 }
 
-// Queued cancellation sends a bare command only when the daemon has no
-// pending side effect.
+// A queued cancellation requires the pending effect to be empty.
 func TestQueuedCancelRequiresNoPendingEffect(t *testing.T) {
 	svc, st, daemon := frontDeskHarness(t, "queued", nil)
 	task := testTask("queued")
@@ -486,5 +486,72 @@ func TestNaturalApprovalFreshnessGuard(t *testing.T) {
 	}
 	if countKeys(t, st, "hint:") == 0 {
 		t.Fatalf("expected the re-send-confirmation prompt")
+	}
+}
+
+func TestQueuedCancelRequiresObservedTaskRevision(t *testing.T) {
+	for _, state := range []string{stateQueued, stateWaitingDeps} {
+		for _, text := range []string{"/cancel", "取消这个任务"} {
+			for _, revision := range []int64{0, 37} {
+				t.Run(fmt.Sprintf("%s/%s/%d", state, text, revision), func(t *testing.T) {
+					svc, st, daemon := frontDeskHarness(t, state, nil)
+					task := testTask(state)
+					task.Revision = revision
+					daemon.setTask(task, nil)
+					svc.Responder = stubIntent(responder.IntentCancel, "")
+					deliver(t, svc, testRequester, text)
+					calls := daemon.recorded()
+					if revision == 0 {
+						if len(calls) != 0 {
+							t.Fatalf("missing revision must prevent cancellation: %+v", calls)
+						}
+						hint := outboxText(t, st, "hint:"+testIssue+":cancel-missing-revision:"+testMsgID)
+						if !strings.Contains(hint, "无法核对排队任务的版本") {
+							t.Fatalf("missing revision hint = %q", hint)
+						}
+						return
+					}
+					if len(calls) != 1 || !strings.HasSuffix(calls[0].Path, "/actions/cancel") ||
+						calls[0].Body != `{"revision":37}` {
+						t.Fatalf("cancel must send only the observed task revision: %+v", calls)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestReconcileTriageFailureOnlyOffersCancelWithSettledRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		pending                          string
+		runs                             []daemonclient.TaskRun
+		present, wantCancel, wantResolve bool
+	}{
+		{name: "omitted runs", pending: "merge:pr/12", wantResolve: true},
+		{name: "null runs", present: true},
+		{name: "running", pending: "merge:pr/12", runs: []daemonclient.TaskRun{{Status: "running"}}, present: true, wantResolve: true},
+		{name: "starting", runs: []daemonclient.TaskRun{{Status: "starting"}}, present: true},
+		{name: "empty runs", runs: []daemonclient.TaskRun{}, present: true, wantCancel: true},
+		{name: "settled historical runs", pending: "push:branch", runs: []daemonclient.TaskRun{{Status: "failed"}}, present: true, wantCancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attention := testAttention(kindReconcile, 11, 8)
+			svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
+			task := testTask(stateReconcile)
+			task.PendingEffect = tc.pending
+			daemon.setTask(task, attention)
+			daemon.setRuns(task.ID, tc.runs, tc.present)
+			svc.Responder = stubErr(errors.New("unavailable"))
+			deliver(t, svc, testApprover, "现在怎么处理")
+			hint := outboxText(t, st, "hint:"+testIssue+":triage-failed:"+testMsgID)
+			if !strings.Contains(hint, "/resume") || strings.Contains(hint, "/cancel") != tc.wantCancel ||
+				strings.Contains(hint, "/resolve-unmerged") != tc.wantResolve {
+				t.Fatalf("unexpected reconcile commands: %q", hint)
+			}
+			if got := daemon.recorded(); len(got) != 0 {
+				t.Fatalf("triage failure made writes: %+v", got)
+			}
+		})
 	}
 }

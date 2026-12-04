@@ -203,7 +203,7 @@ apps/feishu-bridge/
 
 ## 7. 话题内全生命周期交互路由与审批防误伤
 
-绑定话题内的每条消息按任务当前状态路由。显式斜杠指令绕过模型直达 Daemon（动作先持久化为不可变计划再执行，重投递按原幂等键原样重放，绝不按已变化的任务状态重推导）；其余自然语言先经**只读前台分诊**（`AllowedActions` 严格限定在当前阶段）：提问直接回答，只有分类明确且通过 Go 侧阶段、授权与时序校验的动作才会落到 Daemon。动作被 Daemon 接受后在话题内给出确认（恢复/批准/返工重新排队时按已完成的跃迁措辞，队列快照读取失败不影响基础确认）。
+绑定话题内的每条消息按任务当前状态路由。显式斜杠指令绕过模型直达 Daemon（动作先持久化为不可变计划，记录发送尝试后才发出 POST。重投递时，仅尚无尝试记录的合规计划按原端点、指令及幂等键执行。若已有尝试且缺少结果，桥读取可用的任务现状并持久化未确认提示，任务现状不能证明该指令是否生效）；其余自然语言先经**只读前台分诊**（`AllowedActions` 严格限定在当前阶段）：提问直接回答，只有分类明确且通过 Go 侧阶段、授权与时序校验的动作才会落到 Daemon。动作被 Daemon 接受后在话题内给出确认（恢复/批准/返工重新排队时按已完成的跃迁措辞，队列快照读取失败不影响基础确认）。
 
 | 任务当前状态 | 用户在话题回复的内容 | Bridge 动作 |
 |---|---|---|
@@ -216,8 +216,8 @@ apps/feishu-bridge/
 | `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 只读分诊：提问直接回答；明确返工意见才调 `reply` 打回 `running`；自然语言的批准意图须再过同一组审批防误伤校验（授权、无 @他人/附件、非问句、open attention、时间戳新鲜）才调 `approve_merge` |
 | `reconcile` | `/resume`（仅 `merge_approvers` + 匹配的 open 对账 attention） | 调 `/actions/resume` |
 | `reconcile` | `/resolve-unmerged`（仅 `merge_approvers` + 有效对账 attention + 挂起效果为 `merge:`） | 调 `/actions/resolve_unmerged` |
-| `reconcile` | `/cancel`（仅 `merge_approvers` + 有效对账 attention；由 Daemon 核对未收尾的执行进程，桥不额外排除挂起效果） | 调 `/actions/cancel` |
-| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`，且挂起效果为空——Daemon 同样强制） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
+| `reconcile` | `/cancel`（仅 `merge_approvers` + 有效对账 attention；由 Daemon 在事务内核对未收尾的执行进程；仅在任务详情明确无 starting 或 running 的执行记录时提示可用 /cancel） | 调 `/actions/cancel` |
+| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`，且挂起效果为空，任务版本为正） | 调 `POST /api/v1/tasks/{id}/actions/cancel`，仅传任务 `revision`；Daemon 在同一事务内校验阶段、挂起效果与版本 |
 
 消息确认路由后，桥接在原用户消息上加 `OK` 表情，表示已收到。进度、答复和操作结果仍按其正常消息通道发送。
 

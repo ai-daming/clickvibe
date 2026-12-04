@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,7 +56,7 @@ const testMsgID = "om_msg_1"
 // testActKey is the SINGLE durable action-outcome key for testMsgID: the
 // applied-action ack, the stale-race notice, the refused notice and the
 // uncertain-outcome notice all land under it, first write wins.
-var testActKey = actionOutcomeKey(testIssue, testMsgID)
+var testActKey = actionOutcomeKey(testBot, testMsgID)
 
 // seedTaskBinding seeds the bound thread for testIssue and links task t1.
 func seedTaskBinding(t *testing.T, st *store.Store) {
@@ -386,10 +387,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 
 		// --- queued / waiting_deps ---
 		{
-			name: "queued cancel by requester sends bare command", taskState: "queued",
+			name: "queued cancel by requester sends task revision", taskState: "queued",
 			sender: testRequester, text: "/cancel",
 			wantMutations: 1, wantPath: "/actions/cancel",
-			wantBodySub: []string{"{}"}, // no attention id / revision for queued
+			wantBodySub: []string{`{"revision":2}`},
 			wantHintKey: testActKey,
 		},
 		{
@@ -486,7 +487,15 @@ func TestHandleMessageCrashReplayPreservesPlan(t *testing.T) {
 	svc, st := newTestService(t, testRoute("compact"))
 	daemon := newMockDaemon()
 	defer daemon.close()
-	svc.Owners[testRepo] = daemon.roundTripperClient()
+	var reads int
+	svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet {
+				reads++
+			}
+			return daemon.transport(nil)(r)
+		}),
+	})
 
 	seedTaskBinding(t, st)
 
@@ -526,6 +535,9 @@ func TestHandleMessageCrashReplayPreservesPlan(t *testing.T) {
 	calls := daemon.recorded()
 	if len(calls) != 1 || !strings.Contains(calls[0].Path, "/reply") {
 		t.Fatalf("replay must resend the saved reply exactly once: %+v", calls)
+	}
+	if reads != 0 {
+		t.Fatalf("unsent plan must dispatch before any GET, got %d reads", reads)
 	}
 	if calls[0].Key != key {
 		t.Fatalf("replay key %q, want seeded %q", calls[0].Key, key)
@@ -647,7 +659,7 @@ func TestHandleMessageUncertainOutcomeConsumedWithoutSecondPost(t *testing.T) {
 				t.Fatalf("first delivery POSTs = %d, want %d", got, boolToInt(tc.firstPOST))
 			}
 			text := outboxText(t, st, testActKey)
-			if !strings.Contains(text, "已提交，但未能确认执行结果") || !strings.Contains(text, tc.causeSub) {
+			if !strings.Contains(text, "执行结果未能确认") || !strings.Contains(text, tc.causeSub) {
 				t.Fatalf("uncertain notice missing cause/guidance: %q", text)
 			}
 			if strings.ContainsAny(text, "\n\r") {
@@ -691,7 +703,7 @@ func TestHandleMessageMalformedSuccessConsumedWithoutSecondPost(t *testing.T) {
 		t.Fatalf("mutations = %d, want 1", got)
 	}
 	text := outboxText(t, st, testActKey)
-	if !strings.Contains(text, "已提交，但未能确认执行结果") {
+	if !strings.Contains(text, "执行结果未能确认") {
 		t.Fatalf("expected uncertain guidance, got %q", text)
 	}
 	if strings.Contains(text, "RAW-LEAK-ATTEMPT") || strings.ContainsAny(text, "\n\r") {
@@ -809,4 +821,149 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func TestHandleMessageAttemptRecoveryNeverPostsAgain(t *testing.T) {
+	for _, failure := range []string{"caller cancelled after POST", "outbox insert failed"} {
+		t.Run(failure, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			changeOutbox := func(ctx context.Context, sql string) error {
+				return st.Change(ctx, func(tx *store.Tx) error {
+					_, err := tx.Exec(sql)
+					return err
+				})
+			}
+			if failure == "outbox insert failed" {
+				err := changeOutbox(ctx, `CREATE TRIGGER fail_action_outcome BEFORE INSERT ON outbox
+					WHEN NEW.key LIKE 'hint:act:%' BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END`)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			key := store.ActionKey(testBot, testMsgID)
+			var reads int
+			svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodGet {
+						reads++
+						return daemon.transport(nil)(r)
+					}
+					acquired, err := st.BeginActionAttempt(r.Context(), key)
+					if err != nil || acquired {
+						t.Fatalf("attempt must already be durable at POST: acquired=%v, err=%v", acquired, err)
+					}
+					resp, err := daemon.transport(nil)(r)
+					daemon.setTask(testTask(stateCancelled), nil)
+					if failure == "caller cancelled after POST" {
+						_ = resp.Body.Close()
+						cancel()
+						return nil, errors.New("lost response")
+					}
+					return resp, err
+				}),
+			})
+			msg := Message{Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+				MessageID: testMsgID, SenderOpenID: testRequester, Text: "/cancel"}
+			_, err := svc.HandleMessage(ctx, msg)
+			if failure == "caller cancelled after POST" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("first delivery error = %v, want cancelled context", err)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), "outbox unavailable") {
+					t.Fatalf("first delivery error = %v, want outbox failure", err)
+				}
+				if err := changeOutbox(context.Background(), "DROP TRIGGER fail_action_outcome"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if recorded, err := st.ActionOutcomeRecorded(context.Background(), key); err != nil || recorded {
+				t.Fatalf("outcome should be absent: recorded=%v err=%v", recorded, err)
+			}
+			for range 2 {
+				if handled, err := svc.HandleMessage(context.Background(), msg); err != nil || !handled {
+					t.Fatalf("recovery: handled=%v err=%v", handled, err)
+				}
+			}
+			if calls := daemon.recorded(); len(calls) != 1 || reads != 2 {
+				t.Fatalf("expected one POST and two reads (initial, recovery): %+v reads=%d", calls, reads)
+			}
+			notice := outboxText(t, st, testActKey)
+			if !strings.Contains(notice, "执行结果未能确认") || !strings.Contains(notice, "当前任务阶段为") ||
+				strings.Contains(notice, "已接受取消指令") {
+				t.Fatalf("ambiguous state was not handled conservatively: %q", notice)
+			}
+		})
+	}
+}
+
+func TestHandleMessageCancelPlanRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		revision int64
+	}{
+		{name: "legacy bare cancel"},
+		{name: "task CAS cancel", revision: 27},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
+			key := store.ActionKey(testBot, testMsgID)
+			plan := actionPlan{NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
+				Command: daemonclient.Command{Revision: tc.revision}, SourceMessageID: testMsgID}
+			raw, err := json.Marshal(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveAction(context.Background(), key, raw); err != nil {
+				t.Fatal(err)
+			}
+			if tc.revision > 0 {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				binding := &store.Binding{Bot: testBot, IssueKey: testIssue, DaemonNodeID: testNode, TaskID: "t1"}
+				msg := Message{Bot: testBot, MessageID: testMsgID}
+				if _, err := svc.runPlan(ctx, binding, msg, daemon.roundTripperClient(), &plan); !errors.Is(err, context.Canceled) {
+					t.Fatalf("run with a cancelled context: %v", err)
+				}
+				if calls := daemon.recorded(); len(calls) != 0 {
+					t.Fatalf("cancelled context dispatched a plan: %+v", calls)
+				}
+			}
+			deliver(t, svc, testRequester, "/cancel")
+			calls := daemon.recorded()
+			if tc.revision == 0 {
+				if len(calls) != 0 || !strings.Contains(outboxText(t, st, testActKey), "无法核对") {
+					t.Fatalf("legacy unguarded cancellation must be consumed without POST: %+v", calls)
+				}
+				return
+			}
+			if len(calls) != 1 || calls[0].Path != "/api/v1/tasks/t1/actions/cancel" ||
+				calls[0].Key != key || calls[0].Body != `{"revision":27}` {
+				t.Fatalf("guarded plan must preserve endpoint, key and revision: %+v", calls)
+			}
+		})
+	}
+}
+
+func TestHandleMessageConflictPreservesRedactedCodeAndCause(t *testing.T) {
+	for _, code := range []string{"conflict", "idempotency_key_conflict"} {
+		t.Run(code, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+			daemon.setFailureBody("/actions/cancel", http.StatusConflict,
+				`{"error":{"code":"`+code+`","message":"prior runs have not been reconciled\ncredential test-token `+
+					strings.Repeat("长", 900)+`END"}}`)
+			deliver(t, svc, testApprover, "/cancel")
+			text := outboxText(t, st, testActKey)
+			if !strings.Contains(text, "("+code+")") || !strings.Contains(text, "prior runs have not been reconciled") ||
+				strings.Contains(text, "test-token") || strings.Contains(text, "END") || strings.Contains(text, "\n") ||
+				strings.Contains(text, "/cancel") || strings.Contains(text, "再试") {
+				t.Fatalf("unexpected conflict guidance: %q", text)
+			}
+			if got := daemon.countMutations("/actions/cancel"); got != 1 {
+				t.Fatalf("cancellation attempts = %d", got)
+			}
+		})
+	}
 }

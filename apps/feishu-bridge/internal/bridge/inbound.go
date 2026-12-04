@@ -33,7 +33,7 @@ const (
 //  1. route / message-format checks;
 //  2. route.Repo must match the binding issue-key repo (case-insensitive);
 //  3. unassigned bindings get the 等待领单 hint BEFORE any owner dereference;
-//  4. an immutable saved action plan is replayed verbatim BEFORE the current
+//  4. a saved action is recovered BEFORE the current
 //     Task read, so a redelivered message never re-derives its mutation from
 //     changed task state;
 //  5. the current task detail is validated against the binding (exact task
@@ -88,10 +88,7 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 			"话题与任务状态暂时不一致，请稍后再试或联系管理员核对。", "node-mismatch")
 	}
 
-	// Immutable replay: a saved action plan for this exact message is resent
-	// with the exact saved endpoint, body and idempotency key BEFORE the
-	// current Task read, so changed task state can never switch an old reply
-	// into a new steer/approval.
+	// Recover a saved action before reading the task or classifying again.
 	replayed, err := s.replaySavedPlan(ctx, binding, msg, client)
 	if err != nil || replayed {
 		return err
@@ -148,7 +145,7 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 			"任务正在执行中，暂不能取消；如需调整方向，请直接发送修改意见。", "cancel-running")
 	}
 	if payload, ok := slashPayload(msg.Text, "/steer"); ok {
-		_, err := s.dispatchAction(ctx, binding, msg, client, &detail, actSteer, daemonclient.Command{Text: payload}, "")
+		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: payload}, "")
 		return err
 	}
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
@@ -312,25 +309,12 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
 
-// handleQueuedReply supports /cancel from the requester or approvers while
-// the task is queued/waiting_deps; the Daemon explicitly rejects attention
-// id / revision for these states, so the command is sent bare, and it only
-// accepts a cancel while the pending effect is empty — the bridge mirrors
-// that gate. A /cancel that mentions others or carries attachments is not
-// authoritative. Any other text is triaged read-only: questions are
-// answered from the live queue snapshot and only a clear cancel intent from
-// an authorized sender reaches the Daemon.
+// handleQueuedReply supports a task-revision guarded cancellation from the
+// requester or an approver. Natural requests use the same guard after triage.
 func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) && !hasGuardDisqualifier(msg) {
-		if !canCancel(binding, route, msg) {
-			return s.cancelDenied(ctx, binding, msg)
-		}
-		if detail.PendingEffect != "" {
-			return s.pendingEffectHint(ctx, binding, msg)
-		}
-		_, err := s.dispatchAction(ctx, binding, msg, client, &detail, actCancel, daemonclient.Command{}, "")
-		return err
+		return s.cancelQueued(ctx, binding, route, msg, client, detail)
 	}
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
 		// "/cancel <extra>" and disqualified cancel attempts included:
@@ -482,7 +466,7 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, msg.Text)
 		return err
 	case responder.IntentSteer:
-		_, err := s.dispatchAction(ctx, binding, msg, client, &detail, actSteer, daemonclient.Command{Text: msg.Text}, "")
+		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: msg.Text}, "")
 		return err
 	case responder.IntentApproveMerge:
 		return s.applyNaturalApproval(ctx, binding, route, msg, client, detail)
@@ -544,7 +528,7 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 		s.logger().Info("natural cancel with disqualifiers; consuming without acting",
 			"issue_key", binding.IssueKey)
 		return s.enqueueHint(ctx, binding, msg,
-			"为防止误操作，@他人、带附件或问句形式的取消不会被执行；如需取消请单独发送 /cancel。"+slashLawfulSuffix(lawful), "cancel-ambiguous")
+			"为防止误操作，@他人、带附件或问句形式的取消不会被执行。"+slashLawfulSuffix(lawful), "cancel-ambiguous")
 	}
 	if detail.State == stateReconcile {
 		if !isApprover(route, msg.SenderOpenID) {
@@ -557,15 +541,22 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actCancel, "")
 		return err
 	}
-	// queued / waiting_deps: requester or approver, and an empty pending
-	// effect (the Daemon rejects the cancel otherwise).
+	return s.cancelQueued(ctx, binding, route, msg, client, detail)
+}
+
+func (s *Service) cancelQueued(ctx context.Context, binding *store.Binding, route config.Route,
+	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if !canCancel(binding, route, msg) {
 		return s.cancelDenied(ctx, binding, msg)
 	}
 	if detail.PendingEffect != "" {
 		return s.pendingEffectHint(ctx, binding, msg)
 	}
-	_, err := s.dispatchAction(ctx, binding, msg, client, &detail, actCancel, daemonclient.Command{}, "")
+	if detail.Revision <= 0 {
+		return s.enqueueHint(ctx, binding, msg,
+			"无法核对排队任务的版本，本次未取消任务。请查看话题内最新进展。", "cancel-missing-revision")
+	}
+	_, err := s.dispatchAction(ctx, binding, msg, client, actCancel, daemonclient.Command{Revision: detail.Revision}, "")
 	return err
 }
 
@@ -668,10 +659,12 @@ func lawfulCommands(route config.Route, binding *store.Binding, detail daemoncli
 			if strings.HasPrefix(detail.PendingEffect, "merge:") {
 				cmds = append(cmds, "/resolve-unmerged")
 			}
-			cmds = append(cmds, "/cancel")
+			if reconcileCancelAvailable(detail) {
+				cmds = append(cmds, "/cancel")
+			}
 		}
 	case stateQueued, stateWaitingDeps:
-		if detail.PendingEffect == "" && canCancel(binding, route, msg) {
+		if detail.PendingEffect == "" && detail.Revision > 0 && canCancel(binding, route, msg) {
 			cmds = append(cmds, "/cancel")
 		}
 	}
@@ -679,6 +672,21 @@ func lawfulCommands(route config.Route, binding *store.Binding, detail daemoncli
 		return ""
 	}
 	return "当前可用指令：" + strings.Join(cmds, "、")
+}
+
+// reconcileCancelAvailable mirrors the daemon's ActiveRuns filter. A missing
+// run list or status cannot establish that all runs have settled.
+func reconcileCancelAvailable(detail daemonclient.TaskDetail) bool {
+	if detail.Runs == nil {
+		return false
+	}
+	for _, run := range detail.Runs {
+		switch run.Status {
+		case "", "starting", "running":
+			return false
+		}
+	}
+	return true
 }
 
 // hasGuardDisqualifier reports whether the message context disqualifies
@@ -706,15 +714,8 @@ func sameIssueKey(a, b string) bool {
 	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
 }
 
-// replaySavedPlan loads the immutable saved action for this message and, if
-// present, validates it against the current binding (node, task, source
-// scope, canonical key) and replays it verbatim. It never re-derives the
-// mutation from the current task state: a saved reply is never switched to a
-// steer or approval. The replay runs BEFORE the current Task read (so the
-// caller has no fresh detail) and reuses the exact stored idempotency key.
-// Returns (true, nil) when the message is consumed by the replay path
-// (including validated-but-dropped plans, which are consumed with a warning
-// to keep the plan immutable).
+// replaySavedPlan validates the saved scope before recovering an action. An
+// unattempted plan uses its saved endpoint, body and key before any Task read.
 func (s *Service) replaySavedPlan(ctx context.Context, binding *store.Binding, msg Message,
 	client *daemonclient.Client) (bool, error) {
 	key := store.ActionKey(msg.Bot, msg.MessageID)
@@ -735,7 +736,7 @@ func (s *Service) replaySavedPlan(ctx context.Context, binding *store.Binding, m
 			"key", key, "plan_task", plan.TaskID, "binding_task", binding.TaskID, "issue_key", binding.IssueKey)
 		return true, nil
 	}
-	_, err = s.runPlan(ctx, binding, msg, client, &plan, nil)
+	_, err = s.runPlan(ctx, binding, msg, client, &plan)
 	return true, err
 }
 
@@ -767,73 +768,67 @@ func (s *Service) dispatchAttentionAction(ctx context.Context, binding *store.Bi
 			replyKind = replyRework
 		}
 	}
-	return s.dispatchAction(ctx, binding, msg, client, &detail, action, cmd, replyKind)
+	return s.dispatchAction(ctx, binding, msg, client, action, cmd, replyKind)
 }
 
-// dispatchAction persists a durable action plan first and then executes it.
-// On duplicate inbound retries the exact saved plan is resent with the same
-// idempotency key, never recomputed from changed task state. Returns whether
-// the Daemon accepted the mutation (false on acknowledged 409 races).
+// dispatchAction persists the action plan before reserving its dispatch.
 func (s *Service) dispatchAction(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, detail *daemonclient.TaskDetail, action string,
-	cmd daemonclient.Command, replyKind string) (bool, error) {
+	client *daemonclient.Client, action string, cmd daemonclient.Command, replyKind string) (bool, error) {
 	plan, err := s.planAction(ctx, msg, binding, action, cmd, replyKind)
 	if err != nil {
 		return false, err
 	}
-	return s.runPlan(ctx, binding, msg, client, plan, detail)
+	return s.runPlan(ctx, binding, msg, client, plan)
 }
 
-// actionOutcomeKey is the SINGLE durable outcome key per bound message:
-// the applied-action acknowledgement, the stale-race notice, the refused
-// notice and the uncertain-outcome notice all land under it, first write
-// wins. A redelivered message whose outcome is already recorded is consumed
-// without another POST; plans lacking an outcome still replay before the
-// task read and classification.
-func actionOutcomeKey(issueKey, messageID string) string {
-	return outboxKey("hint", issueKey, "act", messageID)
+// actionOutcomeKey derives the outbox scope from the canonical bot/message key.
+func actionOutcomeKey(bot, messageID string) string {
+	return outboxKey("hint", store.ActionKey(bot, messageID))
 }
 
-// runPlan validates the plan against the current binding and performs one
-// mutation through the Task-returning client variants, so applied work can
-// be acknowledged from the response without a follow-up read. Exactly one
-// POST goes out on the plan's immutable idempotency key — never a retry:
-//
-//   - an already-recorded durable outcome (ack / stale / refused /
-//     uncertain, all under the single outcome key) consumes the replay
-//     without re-POSTing;
-//   - 409 conflicts (concurrent CAS) are acknowledged with stale-state
-//     guidance and never rebased;
-//   - daemon-rejected mutations (other 4xx: refused before mutating) are
-//     consumed with the redacted cause;
-//   - transport failures, timeouts, 5xx and undecodable success envelopes
-//     are UNCERTAIN outcomes: the write may or may not have landed, so the
-//     message is consumed with phase-specific "could not confirm" guidance
-//     and the error never propagates to automatic inbox retry (the durable
-//     plan remains for explicit replay with the exact key);
-//   - only read-side (GET) errors propagate for safe retry.
-//
-// Returns whether the Daemon accepted the mutation.
+// runPlan dispatches only after committing an attempt marker. Recovery with
+// that marker may read the current task, but cannot dispatch the plan again.
 func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, plan *actionPlan, detail *daemonclient.TaskDetail) (bool, error) {
+	client *daemonclient.Client, plan *actionPlan) (bool, error) {
 	if plan.NodeID != binding.DaemonNodeID || plan.TaskID != binding.TaskID || plan.NodeID != client.ID() {
 		s.logger().Warn("saved action plan does not match current binding; dropping",
 			"plan_task", plan.TaskID, "binding_task", binding.TaskID, "issue_key", binding.IssueKey)
 		return false, nil
 	}
-	outcomeKey := actionOutcomeKey(binding.IssueKey, msg.MessageID)
-	if _, err := s.Store.OutboxItem(ctx, outcomeKey); err == nil {
-		// The outcome of this exact message was already recorded durably:
-		// never issue another POST for it (the plan stays for audit until
-		// inbound completion).
-		s.logger().Info("action outcome already recorded; consuming replay without re-POST",
-			"task_id", plan.TaskID, "key", plan.Key)
+	recorded, err := s.Store.ActionOutcomeRecorded(ctx, plan.Key)
+	if err != nil || recorded {
+		return false, err
+	}
+	// Older versions recorded the outcome only in the outbox.
+	legacy, err := s.Store.OutboxItem(ctx, outboxKey("hint", binding.IssueKey, "act", msg.MessageID))
+	if err == nil && legacy.Bot == msg.Bot {
 		return false, nil
-	} else if !isNotFound(err) {
-		return false, err // read-only lookup failure: safe to retry
+	}
+	if err != nil && !isNotFound(err) {
+		return false, err
+	}
+	if plan.Kind == actCancel && plan.Command.Revision <= 0 {
+		return false, s.recordActionOutcome(ctx, binding, msg, plan,
+			"无法核对原取消指令的版本，执行结果未确认。请以话题内最新进展为准。")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	acquired, err := s.Store.BeginActionAttempt(ctx, plan.Key)
+	if err != nil {
+		return false, err
+	}
+	if !acquired {
+		recorded, err := s.Store.ActionOutcomeRecorded(ctx, plan.Key)
+		if err != nil || recorded {
+			return false, err
+		}
+		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	var task daemonclient.Task
-	var err error
 	switch plan.Kind {
 	case actReply:
 		task, err = client.ReplyTask(ctx, plan.TaskID, plan.Key, plan.Command)
@@ -852,41 +847,57 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 			// an acknowledgement from it — the outcome stays uncertain.
 			err = errors.New("bridge: mutation response does not match bound task")
 		} else {
-			return true, s.acknowledge(ctx, binding, msg, client, plan, task, outcomeKey)
+			return true, s.acknowledge(ctx, binding, msg, client, plan, task)
 		}
 	}
 	if ctx.Err() != nil {
-		// Drain in progress: keep the durable plan for exact-key replay on
-		// the next admission instead of consuming mid-shutdown.
-		return false, err
+		// The committed attempt is recovered by the next live inbound pass.
+		return false, ctx.Err()
 	}
+	cause := responder.SafeText(client.ErrorSummary(err))
 	var apiErr *daemonclient.Error
-	if errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict {
-		s.logger().Info("action lost a concurrent CAS race; acknowledging without rebase",
-			"task_id", plan.TaskID, "key", plan.Key)
-		return false, s.enqueueOutbound(ctx, binding,
-			store.OutboundPayload{Text: "这条指令没能生效：任务状态刚被其他人或系统更新，请查看最新进展后再试。"},
-			outcomeKey)
-	}
-	cause := responder.SafeText(err.Error())
 	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
-		// Definitive pre-mutation refusal by the Daemon: nothing was
-		// applied, so an honest failure notice is safe.
-		s.logger().Warn("action refused by daemon; consumed with cause",
-			"task_id", plan.TaskID, "key", plan.Key, "status", apiErr.Status, "cause", cause)
-		return false, s.enqueueOutbound(ctx, binding, store.OutboundPayload{
-			Text:           "指令未被执行（" + cause + "）。请查看话题内最新进展后再试。",
-			MentionOpenIDs: mentionList(msg.SenderOpenID),
-		}, outcomeKey)
+		s.logger().Warn("action refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
+		text := "指令未被执行（" + cause + "）。请查看话题内最新进展后再试。"
+		switch {
+		case apiErr.IsIdempotencyConflict():
+			text = "指令未被执行，操作键已被占用（" + cause + "）。请联系管理员核对。"
+		case apiErr.Status == http.StatusConflict:
+			text = "这条指令没能生效（" + cause + "）。请查看话题内最新进展。"
+		}
+		return false, s.recordActionOutcome(ctx, binding, msg, plan, text)
 	}
-	// Uncertain write outcome (timeout / transport / 5xx / invalid success
-	// envelope): never propagate to automatic inbox retry and never ask the
-	// user to blindly repeat the work.
-	s.logger().Warn("action outcome uncertain; consumed with inspect-state guidance",
-		"task_id", plan.TaskID, "key", plan.Key, "cause", cause)
-	return false, s.enqueueOutbound(ctx, binding, store.OutboundPayload{
-		Text: uncertainActionHint(plan.Kind, cause), MentionOpenIDs: mentionList(msg.SenderOpenID),
-	}, outcomeKey)
+	s.logger().Warn("action outcome uncertain", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
+	return false, s.recordActionOutcome(ctx, binding, msg, plan, uncertainActionHint(plan.Kind, cause))
+}
+
+// The current phase can orient the sender, but it cannot attribute a task
+// transition to this request. A read failure still leaves an uncertain result.
+func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Binding, msg Message,
+	client *daemonclient.Client, plan *actionPlan) error {
+	text := uncertainActionHint(plan.Kind, "已记录发送尝试，但缺少可核对的响应")
+	detail, err := client.Task(ctx, plan.TaskID)
+	if err != nil {
+		s.logger().Warn("cannot read task while reconciling an attempted action",
+			"task_id", plan.TaskID, "key", plan.Key, "cause", responder.SafeText(client.ErrorSummary(err)))
+	} else if detail.ID == plan.TaskID && sameIssueKey(detail.IssueKey, binding.IssueKey) &&
+		strings.EqualFold(strings.TrimSpace(detail.Repo), repoOfIssueKey(binding.IssueKey)) {
+		text += "当前任务阶段为" + responder.SafeText(stateLabel(detail.State)) + "。"
+	}
+	return s.recordActionOutcome(ctx, binding, msg, plan, text)
+}
+
+func (s *Service) recordActionOutcome(ctx context.Context, binding *store.Binding, msg Message,
+	plan *actionPlan, text string) error {
+	encoded, err := encodePayload(store.OutboundPayload{Text: text, MentionOpenIDs: mentionList(msg.SenderOpenID)})
+	if err != nil {
+		return err
+	}
+	return s.Store.RecordActionOutcome(ctx, plan.Key, store.Outbox{
+		Key: actionOutcomeKey(msg.Bot, msg.MessageID), Bot: binding.Bot, ChatID: binding.ChatID,
+		ThreadID: binding.ThreadID, RootMessageID: binding.RootMessageID, IssueKey: binding.IssueKey,
+		Payload: encoded,
+	})
 }
 
 // acknowledge queues the applied-action acknowledgement under the message's
@@ -900,7 +911,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 // own wording distinct from resume, and steering as forwarded to the Lead
 // (never "started").
 func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, plan *actionPlan, task daemonclient.Task, outcomeKey string) error {
+	client *daemonclient.Client, plan *actionPlan, task daemonclient.Task) error {
 	var text string
 	queuedResult := task.State == stateQueued || task.State == stateWaitingDeps
 	switch plan.Kind {
@@ -952,9 +963,7 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 			text += "\n" + summary
 		}
 	}
-	return s.enqueueOutbound(ctx, binding, store.OutboundPayload{
-		Text: text, MentionOpenIDs: mentionList(msg.SenderOpenID),
-	}, outcomeKey)
+	return s.recordActionOutcome(ctx, binding, msg, plan, text)
 }
 
 // uncertainActionHint renders the phase-specific uncertain-write notice:
@@ -972,7 +981,7 @@ func uncertainActionHint(kind, cause string) string {
 	if subject == "" {
 		subject = "指令"
 	}
-	return subject + "已提交，但未能确认执行结果（" + cause + "）。请以话题内最新进展为准，暂勿重复发送。"
+	return subject + "的执行结果未能确认（" + cause + "）。请以话题内最新进展为准，暂勿重复发送。"
 }
 
 // enqueueStaleAttentionHint tells the group that the prompt they answered has

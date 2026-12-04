@@ -295,3 +295,54 @@ func TestManualApprovalReplaysWithoutAnotherTransition(t *testing.T) {
 		t.Fatalf("approved task was not claimed for merging: %+v ok=%v error=%v", claimed, ok, err)
 	}
 }
+
+func TestQueuedCancelRejectsSchedulerClaimThroughHTTP(t *testing.T) {
+	db := openStore(t, 20)
+	ctx := context.Background()
+	task := insertTask(t, db)
+	task, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+		task.State = store.Queued
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Store: db, Token: "test-token",
+		ApplyAction: func(ctx context.Context, tx *store.Tx, id, action string, raw []byte) (store.Task, error) {
+			return hitl.Apply(ctx, tx, id, action, hitl.ChannelControlAPI, raw)
+		},
+	})
+	path := "/api/v1/tasks/" + task.ID
+	headers := map[string]string{"Authorization": "Bearer test-token", "Idempotency-Key": "queued-cancel"}
+	detail := request(h, "GET", path, "", headers)
+	requireCode(t, detail, http.StatusOK)
+	var observed taskDetail
+	if err := json.Unmarshal(detail.Body.Bytes(), &observed); err != nil {
+		t.Fatal(err)
+	}
+	if observed.Revision <= 0 || observed.State != store.Queued || observed.Runs == nil || len(observed.Runs) != 0 {
+		t.Fatalf("expected queued read with positive revision and empty runs: %+v", observed)
+	}
+	claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+	if err != nil || !ok || claimed.ID != task.ID || claimed.State != store.Running {
+		t.Fatalf("scheduler claim = %+v, %v, %v", claimed, ok, err)
+	}
+	body, err := json.Marshal(map[string]int64{"revision": observed.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := request(h, "POST", path+"/actions/cancel", string(body), headers)
+	requireCode(t, resp, http.StatusConflict)
+	if !strings.Contains(resp.Body.String(), `"code":"conflict"`) {
+		t.Fatalf("expected state conflict: %s", resp.Body)
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Running || current.Revision != claimed.Revision {
+		t.Fatalf("guarded cancel changed claimed task: %+v, %v", current, err)
+	}
+	requireCode(t, request(h, "POST", path+"/actions/cancel", "{}", headersWithoutKey(headers)), http.StatusOK)
+	current, err = db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Cancelled {
+		t.Fatalf("bare cancel did not cancel running task: %+v, %v", current, err)
+	}
+}

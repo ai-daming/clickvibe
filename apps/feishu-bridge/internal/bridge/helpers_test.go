@@ -65,6 +65,7 @@ type mockDaemon struct {
 	mu         sync.Mutex
 	tasks      map[string]daemonclient.Task
 	attention  map[string]*daemonclient.Attention
+	runs       map[string][]daemonclient.TaskRun
 	snapshot   []daemonclient.Task
 	cur        string
 	mutations  []mutation
@@ -94,6 +95,7 @@ func newMockDaemon() *mockDaemon {
 	m := &mockDaemon{
 		tasks:          make(map[string]daemonclient.Task),
 		attention:      make(map[string]*daemonclient.Attention),
+		runs:           make(map[string][]daemonclient.TaskRun),
 		failStatus:     make(map[string]int),
 		failBody:       make(map[string]string),
 		mutationResult: map[string]any{},
@@ -231,6 +233,17 @@ func (m *mockDaemon) setTask(task daemonclient.Task, attention *daemonclient.Att
 	defer m.mu.Unlock()
 	m.tasks[task.ID] = task
 	m.attention[task.ID] = attention
+	m.runs[task.ID] = []daemonclient.TaskRun{}
+}
+
+func (m *mockDaemon) setRuns(taskID string, runs []daemonclient.TaskRun, present bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if present {
+		m.runs[taskID] = runs
+	} else {
+		delete(m.runs, taskID)
+	}
 }
 
 func (m *mockDaemon) setSnapshot(tasks []daemonclient.Task, cursor string) {
@@ -336,6 +349,7 @@ func (m *mockDaemon) handleTask(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	task, ok := m.tasks[taskID]
 	attention := m.attention[taskID]
+	runs, runsPresent := m.runs[taskID]
 	m.mu.Unlock()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, errBody("not_found", "unknown task"))
@@ -343,6 +357,9 @@ func (m *mockDaemon) handleTask(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{}
 	encodeInto(body, task)
+	if runsPresent {
+		body["runs"] = runs
+	}
 	if attention != nil {
 		body["attention"] = attention
 	} else {

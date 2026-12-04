@@ -118,6 +118,11 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		// (§6.3); the task replays its stage with the drift streak cleared.
 		task.BaseDriftRounds = 0
 	case "cancel":
+		taskCAS := input.Revision != nil && input.AttentionID == nil
+		if taskCAS && ((task.State != store.Queued && task.State != store.WaitingDeps) ||
+			*input.Revision <= 0 || *input.Revision != task.Revision) {
+			return store.Task{}, store.ErrConflict
+		}
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput
@@ -133,7 +138,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			}
 			attentionKind = KindReconcileRequired
 		case store.Running, store.Queued, store.WaitingDeps:
-			if task.PendingEffect != "" || input.AttentionID != nil || input.Revision != nil {
+			if task.PendingEffect != "" || input.AttentionID != nil {
 				return store.Task{}, store.ErrConflict
 			}
 		default:

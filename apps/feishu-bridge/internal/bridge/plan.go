@@ -11,10 +11,9 @@ import (
 )
 
 // actionPlan is the durable, exact record of one Daemon mutation. It is
-// persisted under the canonical store.ActionKey over (bot, message) BEFORE the call so
-// that a crashed or redelivered message replays the identical endpoint and
-// body with the identical Idempotency-Key — a needs_input answer must never
-// turn into a steer after a crash.
+// persisted under the canonical store.ActionKey over (bot, message) before
+// dispatch. An unattempted plan retains the same endpoint, body and key
+// on replay, even if the task has since changed state.
 type actionPlan struct {
 	NodeID          string               `json:"node"`
 	TaskID          string               `json:"task"`

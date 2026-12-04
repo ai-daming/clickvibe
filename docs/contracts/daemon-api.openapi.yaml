@@ -425,6 +425,7 @@ paths:
       description: |
         手动批准（approve_merge）将排队 Merging 工作以等待下一个可用槽位。
         对账中的任务可以在旧进程全部退出后取消（cancel）。
+        cancel 仅传 revision 时，事务内仅接受 revision 匹配且无挂起效果的 queued 或 waiting_deps 任务。
         带键重放成功时返回存储响应并附 Idempotent-Replay:true 头。
       operationId: postTaskAction
       parameters:
@@ -852,7 +853,10 @@ components:
       type: object
       properties:
         attention_id: { type: integer, format: int64, description: 可选，选择确切 Attention }
-        revision: { type: integer, format: int64, description: 可选，CAS 校验 }
+        revision:
+          type: integer
+          format: int64
+          description: 可选。cancel 未带 attention_id 时校验任务版本及排队状态；其他 Attention 动作校验 Attention 版本。
         text: { type: string }
 
     TaskEnvelope:
