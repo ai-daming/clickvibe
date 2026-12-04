@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
@@ -177,8 +178,10 @@ func executionCardPatchCheck(op string, res exchangeResult) error {
 // runs after transport, tenant auth and request preparation, immediately
 // before the write is sent (the app acquires its durable dispatch marker
 // there); a gate failure returns without sending any PATCH, and no failed
-// write is ever retried. Ordinary intake creation/updates keep using the
-// SDK-backed ReplyIntakeCard/UpdateIntakeCard paths.
+// write is ever retried. The PATCH shares the ReplyIntakeCard tenant
+// credential, so a normal cold-start create → PATCH sequence of one client
+// authenticates exactly once. Ordinary text sends and SDK reactions keep
+// using the SDK-backed service and the SDK's own token cache.
 func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card IntakeCardContent, beforeDispatch func(context.Context) error) error {
 	const op = "feishu patch execution card"
 	if !validMessageID(messageID) {
@@ -195,10 +198,28 @@ func (c *Client) PatchExecutionCard(ctx context.Context, messageID string, card 
 	if err != nil {
 		return err
 	}
+	// An explicit auth-invalid code at HTTP 200 means Feishu refused exactly
+	// the credential this PATCH sent without processing the write: drop the
+	// cache entry only if it is still that credential, so the next
+	// independent call refreshes. 5xx (and any ambiguous body) never
+	// invalidates, and the write is never retried here.
+	if res.status == http.StatusOK {
+		if code, ok := probeSemanticCode(res.body, res.truncated); ok && code != nil && authInvalidCode(*code) {
+			c.tokens.invalidateIf(res.usedToken)
+		}
+	}
 	return executionCardPatchCheck(op, res)
 }
 
-// ReplyIntakeCard creates one shared card inside the original topic.
+// ReplyIntakeCard creates one shared card inside the original topic. Like
+// every card write it acquires the shared strict-write tenant credential
+// first (a failed predispatch auth fetch keeps the bounded, redacted token
+// cause and sends nothing) and passes it explicitly via
+// larkcore.WithTenantAccessToken on the token-cache-disabled card service,
+// so a create → update/PATCH sequence of one client authenticates exactly
+// once and the SDK can never auto-replay a card write on a token-invalid
+// semantic code. Such a reply drops the cached credential only if it is
+// still the one refused; the failed create is never retried.
 func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card IntakeCardContent) (SentMessage, error) {
 	const op = "feishu reply intake card"
 	if !validMessageID(root) || key == "" {
@@ -208,9 +229,17 @@ func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card Int
 		Body(larkim.NewReplyMessageReqBodyBuilder().MsgType("interactive").
 			Content(intakeCardJSON(card)).ReplyInThread(true).
 			Uuid(idempotencyUUID(key)).Build()).Build()
-	resp, err := c.api.Message.Reply(ctx, req)
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		// tokenCache errors are already bounded, single-line and redacted.
+		return SentMessage{}, fmt.Errorf("%s: %w", op, err)
+	}
+	resp, err := c.cardAPI.Message.Reply(ctx, req, larkcore.WithTenantAccessToken(token))
 	if err != nil || resp == nil || resp.ApiResp == nil {
 		return SentMessage{}, fmt.Errorf("%s: transport error", op)
+	}
+	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
+		c.tokens.invalidateIf(token)
 	}
 	if !resp.Success() || resp.ApiResp.StatusCode != 200 {
 		return SentMessage{}, intakeCardAPIError(op, resp.ApiResp.StatusCode, resp.Code)
@@ -222,7 +251,10 @@ func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card Int
 }
 
 // UpdateIntakeCard replaces the content of that same message. A finished
-// state folds the timeline and puts the answer or Issue link outside it.
+// state folds the timeline and puts the answer or Issue link outside it. It
+// shares the ReplyIntakeCard/PatchExecutionCard credential and card service,
+// so an ordinary intake create → update sequence also authenticates exactly
+// once; invalid-token handling matches ReplyIntakeCard.
 func (c *Client) UpdateIntakeCard(ctx context.Context, messageID string, card IntakeCardContent) error {
 	const op = "feishu update intake card"
 	if !validMessageID(messageID) {
@@ -230,9 +262,17 @@ func (c *Client) UpdateIntakeCard(ctx context.Context, messageID string, card In
 	}
 	req := larkim.NewPatchMessageReqBuilder().MessageId(messageID).
 		Body(larkim.NewPatchMessageReqBodyBuilder().Content(intakeCardJSON(card)).Build()).Build()
-	resp, err := c.api.Message.Patch(ctx, req)
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		// tokenCache errors are already bounded, single-line and redacted.
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	resp, err := c.cardAPI.Message.Patch(ctx, req, larkcore.WithTenantAccessToken(token))
 	if err != nil || resp == nil || resp.ApiResp == nil {
 		return fmt.Errorf("%s: transport error", op)
+	}
+	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
+		c.tokens.invalidateIf(token)
 	}
 	if !resp.Success() || resp.ApiResp.StatusCode != 200 {
 		return intakeCardAPIError(op, resp.ApiResp.StatusCode, resp.Code)

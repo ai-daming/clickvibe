@@ -84,9 +84,15 @@ type Client struct {
 	domain     string
 	openID     string
 	httpClient *http.Client
-	api        *larkim.V1 // im/v1 service built directly on SDK core config
-	tokens     *tokenCache
-	dlClient   *http.Client // download client: bounded timeout + redirect policy
+	api        *larkim.V1 // im/v1 service for text sends and SDK reactions (SDK's own token cache)
+	// cardAPI is a scoped im/v1 service for all card writes (create, update,
+	// strict execution PATCH): built from a clone of cfg with the SDK token
+	// cache disabled, so card calls receive the shared strict-write credential
+	// explicitly (see ReplyIntakeCard) and the SDK's doRequest loop can never
+	// auto-replay a card write on a token-invalid semantic code.
+	cardAPI  *larkim.V1
+	tokens   *tokenCache
+	dlClient *http.Client // download client: bounded timeout + redirect policy
 }
 
 // New builds a Client from Options. Only the generated im/v1 service set is
@@ -115,6 +121,15 @@ func New(opts Options) *Client {
 	larkcore.NewSerialization(cfg)
 	larkcore.NewHttpClient(cfg)
 
+	// Scoped card service: a shallow clone of the fully initialized config
+	// (logger/cache/serialization/http client pointers are shared) with the
+	// SDK token cache disabled. Its calls must be given a credential via
+	// larkcore.WithTenantAccessToken and stay off the SDK's global token
+	// cache — one credential source (tokens) for every card write, and no
+	// SDK auto replay of a card write when Feishu answers token-invalid.
+	cardCfg := *cfg
+	cardCfg.EnableTokenCache = false
+
 	return &Client{
 		appID:      opts.AppID,
 		appSecret:  opts.AppSecret,
@@ -122,6 +137,7 @@ func New(opts Options) *Client {
 		openID:     opts.OpenID,
 		httpClient: opts.HTTPClient,
 		api:        larkim.New(cfg),
+		cardAPI:    larkim.New(&cardCfg),
 		tokens:     newTokenCache(opts.AppID, opts.AppSecret, domain, opts.HTTPClient),
 		dlClient:   newDownloadHTTPClient(opts.HTTPClient, domain),
 	}

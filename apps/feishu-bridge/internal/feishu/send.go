@@ -220,11 +220,14 @@ type exchangeEnvelope struct {
 	} `json:"data"`
 }
 
-// exchangeResult is one completed strict HTTP exchange.
+// exchangeResult is one completed strict HTTP exchange. usedToken is the
+// tenant credential that was sent; card callers use it to invalidate the
+// cache only when this exact credential was explicitly refused.
 type exchangeResult struct {
 	status    int
 	body      []byte
-	truncated bool // body exceeded maxReactionAckBytes
+	truncated bool   // body exceeded maxReactionAckBytes
+	usedToken string // credential on this exchange's Authorization header
 }
 
 // decodeExchangeAck strictly decodes one endpoint response into the Feishu
@@ -406,6 +409,7 @@ func (c *Client) exchange(ctx context.Context, op, method, path string, body []b
 		return exchangeResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
 	}
 	res.truncated = len(res.body) > maxReactionAckBytes
+	res.usedToken = token
 	return res, nil
 }
 

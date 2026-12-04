@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -447,5 +448,287 @@ func TestPatchExecutionCardDispatchGate(t *testing.T) {
 	}
 	if got := hits2.count(); got != 0 {
 		t.Fatalf("cancelled context must send zero PATCH, got %d", got)
+	}
+}
+
+// --- Issue #237 F5: all card writes (ReplyIntakeCard create, UpdateIntakeCard
+// update, strict execution-card PATCH) share one tenant credential cache per
+// client; non-card API behavior (text, reactions, downloads) is untouched.
+
+// cardWrite is one recorded card/token write seen by credentialRoutes.
+type cardWrite struct{ method, path, auth string }
+
+// credentialRoutes serves the token endpoint (issuing a distinct credential
+// per fetch), one reply route (om_root1/reply) and one PATCH route (om_card1,
+// shared by the intake update and the execution PATCH), recording each
+// request's method, path and Authorization header. reply/patch, when set,
+// override the per-request (status, payload) of the respective route.
+type credentialRoutes struct {
+	auths  atomic.Int64 // token endpoint fetches
+	gates  atomic.Int64 // beforeDispatch invocations
+	mu     sync.Mutex
+	writes []cardWrite
+	reply  func() (int, string)
+	patch  func() (int, string)
+}
+
+func (cr *credentialRoutes) record(method, path, auth string) {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	cr.writes = append(cr.writes, cardWrite{method, path, auth})
+}
+
+func (cr *credentialRoutes) numWrites() int {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	return len(cr.writes)
+}
+
+func (cr *credentialRoutes) write(i int) cardWrite {
+	cr.mu.Lock()
+	defer cr.mu.Unlock()
+	if i < 0 || i >= len(cr.writes) {
+		return cardWrite{}
+	}
+	return cr.writes[i]
+}
+
+func newCredentialRoutes(t *testing.T) (*Client, *credentialRoutes) {
+	t.Helper()
+	cr := &credentialRoutes{}
+	mux := http.NewServeMux()
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		n := cr.auths.Add(1)
+		respondJSON(w, http.StatusOK, `{"code":0,"msg":"ok","tenant_access_token":"t-shared-`+strconv.FormatInt(n, 10)+`","expire":7200}`)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		cr.record("POST", r.URL.Path, r.Header.Get("Authorization"))
+		status, payload := http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_card1"}}`
+		if cr.reply != nil {
+			status, payload = cr.reply()
+		}
+		respondJSON(w, status, payload)
+	})
+	mux.HandleFunc("PATCH /open-apis/im/v1/messages/om_card1", func(w http.ResponseWriter, r *http.Request) {
+		cr.record("PATCH", r.URL.Path, r.Header.Get("Authorization"))
+		status, payload := http.StatusOK, okPatchAck
+		if cr.patch != nil {
+			status, payload = cr.patch()
+		}
+		respondJSON(w, status, payload)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return newTestClient(srv.URL, srv.Client()), cr
+}
+
+// cachedCredential reads the shared token cache for assertions (test-only).
+func cachedCredential(c *Client) string {
+	c.tokens.mu.Lock()
+	defer c.tokens.mu.Unlock()
+	return c.tokens.token
+}
+
+// TestCardCreateUpdateAndPatchShareOneCredential is the focused local HTTP
+// test for a single client: a cold-start progress-card create fetches the
+// tenant credential exactly once; the follow-up ordinary intake update and
+// the execution-card PATCH both reuse the same valid credential (auth count
+// stays 1), the PATCH runs its single gate only after auth, and all writes
+// are acknowledged with receipts (create message id, code=0 updates).
+func TestCardCreateUpdateAndPatchShareOneCredential(t *testing.T) {
+	c, cr := newCredentialRoutes(t)
+	card := executionSampleCard()
+
+	sent, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:1", card)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if sent.MessageID != "om_card1" {
+		t.Fatalf("create receipt: %+v", sent)
+	}
+	if err := c.UpdateIntakeCard(context.Background(), "om_card1", card); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	gate := func(context.Context) error { cr.gates.Add(1); return nil }
+	if err := c.PatchExecutionCard(context.Background(), "om_card1", card, gate); err != nil {
+		t.Fatalf("patch: %v", err)
+	}
+
+	if got := cr.auths.Load(); got != 1 {
+		t.Fatalf("auth fetches for create→update→PATCH = %d, want exactly 1", got)
+	}
+	if got := cr.numWrites(); got != 3 {
+		t.Fatalf("card writes = %d, want 3", got)
+	}
+	for i := 0; i < 3; i++ {
+		w := cr.write(i)
+		if w.auth != "Bearer t-shared-1" {
+			t.Fatalf("write %d (%s %s) credential: %q, want the shared token", i, w.method, w.path, w.auth)
+		}
+	}
+	if cr.gates.Load() != 1 {
+		t.Fatalf("gates = %d, want a single gated PATCH", cr.gates.Load())
+	}
+	if got := cachedCredential(c); got != "t-shared-1" {
+		t.Fatalf("cached credential = %q, want t-shared-1", got)
+	}
+	// The scoped card service must stay distinct from the ordinary SDK
+	// service (text sends and SDK reactions keep the SDK's own cache).
+	if c.api == nil || c.cardAPI == nil || c.api == c.cardAPI {
+		t.Fatalf("api=%p cardAPI=%p: card service must be a distinct scoped instance", c.api, c.cardAPI)
+	}
+}
+
+// TestCardCreatePredispatchAuthFailure pins the retained bounded/redacted
+// predispatch auth failure on the create path: a failing token fetch sends
+// no card write, caches nothing, and surfaces the typed token cause.
+func TestCardCreatePredispatchAuthFailure(t *testing.T) {
+	var replies atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		replies.Add(1)
+		respondJSON(w, http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_card1"}}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := newTestClient(srv.URL, srv.Client())
+
+	_, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:1", executionSampleCard())
+	assertSafeFailure(t, err)
+	if want := "feishu reply intake card: feishu token: rejected status=503 code=unknown"; err.Error() != want {
+		t.Fatalf("create auth failure: %q, want %q", err.Error(), want)
+	}
+	if replies.Load() != 0 {
+		t.Fatalf("failed predispatch auth must send no reply, got %d", replies.Load())
+	}
+	if got := cachedCredential(c); got != "" {
+		t.Fatalf("failed auth must cache nothing, got %q", got)
+	}
+}
+
+// TestCardCreateAuthInvalidRefresh pins the invalid-token behavior of the
+// shared credential on the SDK create path: an explicit auth-invalid reply
+// gets exactly ONE card write (the token-cache-disabled card service can
+// never auto-replay), a bounded non-rejection error, and a conditional local
+// cache drop with no extra token fetch; the next create refreshes and
+// succeeds with the new credential on the wire.
+func TestCardCreateAuthInvalidRefresh(t *testing.T) {
+	c, cr := newCredentialRoutes(t)
+	var stale atomic.Bool
+	stale.Store(true)
+	cr.reply = func() (int, string) {
+		if stale.Load() {
+			return http.StatusOK, `{"code":99991663,"msg":"invalid tenant access token"}`
+		}
+		return http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_card1"}}`
+	}
+
+	_, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:1", executionSampleCard())
+	assertSafeFailure(t, err)
+	if errors.Is(err, ErrIntakeCardRejected) {
+		t.Fatalf("auth-invalid create must stay a plain bounded failure, not a rejection: %v", err)
+	}
+	for _, want := range []string{"status=200", "code=99991663"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q missing %q", err.Error(), want)
+		}
+	}
+	if got := cr.numWrites(); got != 1 {
+		t.Fatalf("reply writes = %d, want exactly one (no SDK auto replay)", got)
+	}
+	if got := cr.auths.Load(); got != 1 {
+		t.Fatalf("auth fetches = %d, want 1 (invalidation issues no requests)", got)
+	}
+	if got := cachedCredential(c); got != "" {
+		t.Fatalf("auth-invalid reply must drop the cached credential, got %q", got)
+	}
+
+	// The next create refreshes: a new credential is fetched and used, and
+	// the write succeeds.
+	stale.Store(false)
+	if _, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:2", executionSampleCard()); err != nil {
+		t.Fatalf("refreshed create: %v", err)
+	}
+	if got := cr.auths.Load(); got != 2 {
+		t.Fatalf("auth fetches after refresh = %d, want 2", got)
+	}
+	if got := cr.write(1).auth; got != "Bearer t-shared-2" {
+		t.Fatalf("refreshed credential on wire: %q, want t-shared-2", got)
+	}
+	if got := cr.numWrites(); got != 2 {
+		t.Fatalf("reply writes after refresh = %d, want 2", got)
+	}
+}
+
+// TestExecutionPatchAuthInvalidRefresh pins the invalid-token behavior on
+// the strict PATCH path: an explicit auth-invalid PATCH at HTTP 200 stays
+// ambiguous ("patch not confirmed", never a rejection), is sent exactly
+// once, and drops the cached credential without a new token fetch; the next
+// independent PATCH refreshes and succeeds. A 5xx body carrying the same
+// code is ambiguous and must never invalidate.
+func TestExecutionPatchAuthInvalidRefresh(t *testing.T) {
+	c, cr := newCredentialRoutes(t)
+	var stage atomic.Int64 // 1: auth-invalid 200; 2: healthy; 3: 5xx auth-code body
+	stage.Store(1)
+	cr.patch = func() (int, string) {
+		switch stage.Load() {
+		case 1:
+			return http.StatusOK, `{"code":99991663,"msg":"invalid tenant access token"}`
+		case 3:
+			return http.StatusServiceUnavailable, `{"code":99991663,"msg":"invalid tenant access token"}`
+		}
+		return http.StatusOK, okPatchAck
+	}
+
+	// Stage 1: explicit auth-invalid at HTTP 200 — one write, ambiguous
+	// classification, credential dropped, no extra auth fetch.
+	err := c.PatchExecutionCard(context.Background(), "om_card1", executionSampleCard(), nil)
+	assertSafeFailure(t, err)
+	if errors.Is(err, ErrIntakeCardRejected) {
+		t.Fatalf("auth-invalid PATCH must stay ambiguous, not a rejection: %v", err)
+	}
+	for _, want := range []string{"not confirmed", "status=200", "code=99991663"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q missing %q", err.Error(), want)
+		}
+	}
+	if got := cr.numWrites(); got != 1 {
+		t.Fatalf("patch writes = %d, want exactly one (never retried)", got)
+	}
+	if got := cr.auths.Load(); got != 1 {
+		t.Fatalf("auth fetches = %d, want 1 (invalidation issues no requests)", got)
+	}
+	if got := cachedCredential(c); got != "" {
+		t.Fatalf("auth-invalid PATCH must drop the cached credential, got %q", got)
+	}
+
+	// Stage 2: the next independent PATCH refreshes and succeeds.
+	stage.Store(2)
+	if err := c.PatchExecutionCard(context.Background(), "om_card1", executionSampleCard(), nil); err != nil {
+		t.Fatalf("refreshed patch: %v", err)
+	}
+	if got := cr.auths.Load(); got != 2 {
+		t.Fatalf("auth fetches after refresh = %d, want 2", got)
+	}
+	if got := cr.write(1).auth; got != "Bearer t-shared-2" {
+		t.Fatalf("refreshed credential on wire: %q, want t-shared-2", got)
+	}
+
+	// Stage 3: a 5xx body carrying the same code is ambiguous — the cached
+	// credential must survive it untouched.
+	stage.Store(3)
+	err = c.PatchExecutionCard(context.Background(), "om_card1", executionSampleCard(), nil)
+	assertSafeFailure(t, err)
+	if !strings.Contains(err.Error(), "not confirmed status=503") {
+		t.Fatalf("5xx auth-code body classification: %v", err)
+	}
+	if got := cachedCredential(c); got != "t-shared-2" {
+		t.Fatalf("5xx body must never invalidate, cached credential = %q", got)
+	}
+	if got := cr.auths.Load(); got != 2 || cr.numWrites() != 3 {
+		t.Fatalf("5xx stage auths=%d writes=%d, want 2/3 (no refresh, no retry)", cr.auths.Load(), cr.numWrites())
 	}
 }
