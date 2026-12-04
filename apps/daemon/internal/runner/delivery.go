@@ -359,7 +359,7 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, repo config
 		// The merge transaction committed: publish the merged milestone with
 		// the exact verified snapshot and the repo config already resolved by
 		// the merge/recovery caller, outside any SQLite transaction.
-		e.Audit.Merged(ctx, repo, *task, pr)
+		e.auditSink().Merged(ctx, repo, *task, pr)
 	}
 	return err
 }

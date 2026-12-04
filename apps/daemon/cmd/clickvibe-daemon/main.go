@@ -176,10 +176,22 @@ func serve(cfg config.Config, db *store.Store) error {
 		return fmt.Errorf("worker control: %w", err)
 	}
 	defer manager.Close()
+	// Milestone audit comments are dispatched asynchronously off the task
+	// lifecycle: a stalled GitHub POST must never delay a review→merge
+	// transition, confirmMerge's return, or a reconcile pause. The dispatcher
+	// runs on daemon lifetime (detached from per-turn contexts) and is
+	// drained with a bounded wait before serve returns, so the store below is
+	// not raced by an in-flight audit claim on shutdown.
+	dispatcher := audit.NewDispatcher(ctx, &audit.Publisher{Store: db, GitHub: client}, 0)
+	defer func() {
+		if err := dispatcher.Close(); err != nil {
+			log.Printf("clickvibe audit dispatch: bounded shutdown expired, queued milestones dropped: %v", err)
+		}
+	}()
 	engine := &runner.Engine{
 		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
-		Audit:           &audit.Publisher{Store: db, GitHub: client},
+		Audit:           dispatcher,
 		TaskEnvironment: manager.TaskEnvironment,
 		NewDriver: func(config.Role) (runner.SessionDriver, error) {
 			return runner.NewSessionDriverWithCLI(*agent), nil

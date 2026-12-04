@@ -10,6 +10,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -57,14 +58,38 @@ type Engine struct {
 	CIWaitLimit    time.Duration
 
 	// Audit is the non-blocking GitHub milestone side channel (nil-safe: the
-	// zero value and nil are no-ops). It is invoked only after the
-	// corresponding main-state persistence has committed.
-	Audit *audit.Publisher
+	// nil interface and the zero value are no-ops). It is invoked only after
+	// the corresponding main-state persistence has committed, never inside a
+	// store transaction. Production wires audit.NewDispatcher so a stalled
+	// milestone POST cannot delay lifecycle transitions; tests keep the
+	// synchronous *audit.Publisher for deterministic ordering.
+	Audit audit.Sink
 
 	// LogRoot is the base directory for run telemetry (runlog) and sessions.
 	LogRoot         string
 	NewDriver       func(config.Role) (SessionDriver, error)
 	TaskEnvironment func(context.Context, store.Task, Workspace, *TaskController) (map[string]string, func() error, error)
+}
+
+// nopAudit is the no-op side channel for an unwired Engine.Audit.
+type nopAudit struct{}
+
+func (nopAudit) Review(context.Context, config.Repo, store.Task, int, int64, merge.PullRequest, *review.Verdict) {
+}
+
+func (nopAudit) Merged(context.Context, config.Repo, store.Task, merge.PullRequest) {
+}
+
+func (nopAudit) Reconcile(context.Context, config.Repo, store.Task, int64, string, error) {
+}
+
+// auditSink returns the milestone side channel, degrading an unwired engine
+// to a no-op instead of panicking on the nil interface.
+func (e *Engine) auditSink() audit.Sink {
+	if e.Audit == nil {
+		return nopAudit{}
+	}
+	return e.Audit
 }
 
 func (e *Engine) Run(ctx context.Context, task store.Task) error {
@@ -153,7 +178,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, repo config.Repo, ca
 	// unresolved repo (Run's initial ResolveRepo) stays silent — the POST
 	// needs the same resolved credentials, never guessed values.
 	if repo.Repo != "" {
-		e.Audit.Reconcile(ctx, repo, task, task.Revision, phase, cause)
+		e.auditSink().Reconcile(ctx, repo, task, task.Revision, phase, cause)
 	}
 	return nil
 }

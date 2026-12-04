@@ -155,7 +155,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	// it fires before afterReview because a failed pre-merge check never
 	// withdraws an already persisted verdict.
 	auditVerdict := func() {
-		e.Audit.Review(ctx, repo, *task, round, reviewerRunID, snapshot, verdict)
+		e.auditSink().Review(ctx, repo, *task, round, reviewerRunID, snapshot, verdict)
 	}
 	switch verdict.Decision {
 	case review.Wait:

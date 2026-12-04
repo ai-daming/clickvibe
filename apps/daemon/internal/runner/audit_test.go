@@ -583,3 +583,252 @@ func TestEngineFailReconcileAudit(t *testing.T) {
 		})
 	}
 }
+
+// ---------------------------------------------------------------------------
+// F2: the daemon-owned asynchronous dispatcher. A milestone POST deliberately
+// held open by GitHub must not stall the review→merge transition, the
+// confirmMerge return, or a reconcile pause; the persisted state must never
+// roll back; and nothing may be attempted twice.
+// ---------------------------------------------------------------------------
+
+// gatedAudit is the audit.GitHub double for asynchronous dispatch tests:
+// every POST signals it entered, then holds until released (or its POST
+// context is cancelled), and records completed bodies in posting order.
+type gatedAudit struct {
+	mu      sync.Mutex
+	tries   int
+	bodies  []string
+	entered chan struct{}
+	release chan struct{}
+	letGo   sync.Once
+}
+
+func newGatedAudit() *gatedAudit {
+	return &gatedAudit{entered: make(chan struct{}, 16), release: make(chan struct{})}
+}
+
+func (a *gatedAudit) PostComment(ctx context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	a.mu.Lock()
+	a.tries++
+	a.mu.Unlock()
+	a.entered <- struct{}{}
+	select {
+	case <-a.release:
+	case <-ctx.Done():
+		return github.Comment{}, ctx.Err()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.bodies = append(a.bodies, body)
+	return github.Comment{ID: int64(len(a.bodies)), Body: body}, nil
+}
+
+func (a *gatedAudit) openGate() { a.letGo.Do(func() { close(a.release) }) }
+
+func (a *gatedAudit) attempts() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tries
+}
+
+func (a *gatedAudit) posts() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.bodies...)
+}
+
+func waitForAuditSignal(t *testing.T, ch chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// waitForAuditPosts waits until exactly n POSTs have been attempted and
+// completed — any duplicate attempt fails the wait.
+func waitForAuditPosts(t *testing.T, held *gatedAudit, n int, what string) []string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if held.attempts() == n && len(held.posts()) == n {
+			return held.posts()
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s: attempts=%d bodies=%d", what, held.attempts(), len(held.posts()))
+	return nil
+}
+
+// TestAsyncAuditStalledPostDoesNotStallReviewMerge reproduces the F2 repro
+// with the production dispatcher wired into the Engine: the review verdict
+// POST is held open on GitHub while the lifecycle keeps going. The
+// review→merge transition, the guarded merge, and confirmMerge all complete
+// and persist while the POST is unresolved, with no rollback and no
+// duplicate attempt; on release, the milestones post exactly once in
+// review-before-merge order.
+func TestAsyncAuditStalledPostDoesNotStallReviewMerge(t *testing.T) {
+	f := newAuditFlow(t, nil)
+	f.decide = func(int) string { return review.Approve }
+	held := newGatedAudit()
+	dispatcher := audit.NewDispatcher(f.ctx, &audit.Publisher{Store: f.db, GitHub: held}, 0)
+	t.Cleanup(func() { _ = dispatcher.Close() })
+	f.engine.Audit = dispatcher
+
+	final := f.dispatch()
+	if final.State != store.Merged || final.PendingEffect != "" || f.host.merged != 1 {
+		f.t.Fatalf("the lifecycle stalled on the held audit POST: state=%s effect=%q merges=%d",
+			final.State, final.PendingEffect, f.host.merged)
+	}
+	// The review POST is still unresolved: it entered GitHub and is held,
+	// the merged milestone is queued behind it, and exactly one attempt
+	// exists — the merge progressed without waiting or re-posting.
+	waitForAuditSignal(t, held.entered, "the review POST entering GitHub")
+	if got := held.attempts(); got != 1 || len(held.posts()) != 0 {
+		t.Fatalf("while the review POST is held: attempts=%d bodies=%d, want one open attempt and none completed",
+			got, len(held.posts()))
+	}
+	if f.audit.attempts() != 0 {
+		t.Fatalf("the replaced synchronous publisher still ran: %d attempts", f.audit.attempts())
+	}
+	// The persisted row already shows the completed merge: no rollback.
+	stored, err := f.db.Task(f.ctx, final.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Merged || stored.ReviewedSHA != f.reviewSHAs[0] {
+		t.Fatalf("the merged row was disturbed while the POST stayed open: %+v", stored)
+	}
+
+	held.openGate()
+	bodies := waitForAuditPosts(t, held, 2, "the review and merged milestones in order")
+	ids := f.reviewRunIDs()
+	if len(ids) != 1 {
+		t.Fatalf("reviewer runs = %v, want one", ids)
+	}
+	requireReviewPost(t, bodies[0], "APPROVE", 1, ids[0], f.reviewSHAs[0])
+	requireMergedPost(t, bodies[1], f.reviewSHAs[0])
+	if err := dispatcher.Close(); err != nil {
+		t.Fatalf("dispatcher did not drain cleanly: %v", err)
+	}
+}
+
+// TestAsyncAuditMergeRecoveryHeldPostDoesNotBlockConfirmMerge drives the
+// recoverEffect merge path — a journaled merge:<sha> effect whose PR GitHub
+// already reports merged. confirmMerge must commit and return while the
+// merged milestone POST is still held open, the journaled effect stays
+// cleared (no rollback, no duplicate merge write), and the released POST is
+// the milestone's only attempt.
+func TestAsyncAuditMergeRecoveryHeldPostDoesNotBlockConfirmMerge(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	held := newGatedAudit()
+	dispatcher := audit.NewDispatcher(f.ctx, &audit.Publisher{Store: f.db, GitHub: held}, 0)
+	t.Cleanup(func() { _ = dispatcher.Close() })
+	f.engine.Audit = dispatcher
+
+	head := f.commitCandidate("candidate")
+	frozen := f.originBase()
+	f.seedPR17()
+	f.seedMergingAdmission(func(t *store.Task) {
+		t.Branch = strictIssueBranch
+		t.PRNumber = 17
+		t.ReviewedSHA, t.ReviewedBaseSHA = head, frozen
+		t.ResumeState = store.Merging
+		t.PendingEffect = "merge:" + head
+		t.ReconcileAction = "resume"
+		t.ReconcileReason = "interrupted merge"
+	})
+	f.host.pr.State = "merged" // GitHub already confirmed the journaled merge
+	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+		t.Fatalf("recovery run: %v", err)
+	}
+	// confirmMerge returned and persisted while the milestone POST is held.
+	waitForAuditSignal(t, held.entered, "the merged POST entering GitHub")
+	if got := held.attempts(); got != 1 || len(held.posts()) != 0 {
+		t.Fatalf("while the merged POST is held: attempts=%d bodies=%d, want one open attempt and none completed",
+			got, len(held.posts()))
+	}
+	stored, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Merged || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+		stored.BaseDriftRounds != 0 || stored.ReviewedSHA != head {
+		t.Fatalf("merge recovery did not settle durably while the POST stayed open: %+v", stored)
+	}
+	if f.host.merged != 0 {
+		t.Fatalf("recovery re-merged an already-merged PR: %d merge writes", f.host.merged)
+	}
+
+	held.openGate()
+	bodies := waitForAuditPosts(t, held, 1, "the merged milestone")
+	if kind, key := auditMarker(bodies[0]); kind != "merged" || key != fmt.Sprintf("merge/pr=17:head=%s", head) {
+		t.Fatalf("merged marker = %q/%q, want merge/pr=17:head=%s", kind, key, head)
+	}
+	requireMergedPost(t, bodies[0], head)
+	if err := dispatcher.Close(); err != nil {
+		t.Fatalf("dispatcher did not drain cleanly: %v", err)
+	}
+}
+
+// TestAsyncAuditReconcilePauseDoesNotStallFail drives Engine.fail with the
+// production dispatcher: the reconcile_required pause must commit and the
+// run must return while the reconcile POST is held open, and the released
+// POST is the milestone's only attempt with the persisted revision.
+func TestAsyncAuditReconcilePauseDoesNotStallFail(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	const repoName = "testorg/project"
+	if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{IssueKey: repoName + "#7",
+		Repo: repoName, IssueNumber: 7, Title: "async reconcile audit", State: store.Merging,
+		CreatedAt: now}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	seeded, _, err := db.Tasks(ctx, store.Filter{Repo: repoName, State: store.Merging})
+	if err != nil || len(seeded) != 1 {
+		t.Fatalf("seeded merging task: %v (%d)", err, len(seeded))
+	}
+	held := newGatedAudit()
+	dispatcher := audit.NewDispatcher(ctx, &audit.Publisher{Store: db, GitHub: held}, 0)
+	t.Cleanup(func() { _ = dispatcher.Close() })
+	engine := &Engine{Store: db, Audit: dispatcher, ResolveRepo: func(context.Context, string) (config.Repo, error) {
+		return config.Repo{Repo: repoName, BaseBranch: "main"}, nil
+	}}
+	// Merging without a reviewed HEAD fails fast, before any remote access,
+	// so Run parks the task as reconcile_required.
+	if err := engine.Run(ctx, seeded[0]); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	stored, _, attention, err := db.TaskDetails(ctx, seeded[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Reconcile || stored.ResumeState != store.Merging {
+		t.Fatalf("the pause did not commit while the POST was held: %+v", stored)
+	}
+	waitForAuditSignal(t, held.entered, "the reconcile POST entering GitHub")
+	if got := held.attempts(); got != 1 || len(held.posts()) != 0 {
+		t.Fatalf("while the reconcile POST is held: attempts=%d bodies=%d, want one open attempt",
+			got, len(held.posts()))
+	}
+	held.openGate()
+	bodies := waitForAuditPosts(t, held, 1, "the reconcile milestone")
+	kind, key := auditMarker(bodies[0])
+	if kind != "reconcile" || key != fmt.Sprintf("reconcile/rev=%d", attention.Revision) {
+		t.Fatalf("reconcile marker = %q/%q, want reconcile/rev=%d", kind, key, attention.Revision)
+	}
+	requireContains(t, bodies[0], "Phase: merge delivery")
+	if err := dispatcher.Close(); err != nil {
+		t.Fatalf("dispatcher did not drain cleanly: %v", err)
+	}
+}
