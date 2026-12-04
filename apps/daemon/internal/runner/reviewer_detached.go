@@ -403,8 +403,10 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 			return ErrHotDetach
 		}
-		if ferr := e.fail(ctx, *task, err); ferr != nil {
-			return errors.Join(err, ferr)
+		if routeErr := e.routeReviewCIError(ctx, task, repo, err); routeErr != nil {
+			if ferr := e.fail(ctx, *task, routeErr); ferr != nil {
+				return errors.Join(err, ferr)
+			}
 		}
 		current, ferr := e.Store.Task(ctx, task.ID)
 		if ferr != nil {
@@ -872,7 +874,7 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 		if err != nil {
 			return err
 		}
-		if err := e.afterReview(ctx, &task, repo, ws); err != nil {
+		if err := e.routeReviewCIError(ctx, &task, repo, e.afterReview(ctx, &task, repo, ws)); err != nil {
 			if hotDetach(ctx, err) {
 				return ErrHotDetach
 			}

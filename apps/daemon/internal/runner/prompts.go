@@ -44,6 +44,15 @@ candidate. This round allows one active worker: keep at most one worker
 active, and spawn the next worker only after the previous one finishes or is
 closed.`
 
+const ciRepairBrief = `For a ci_checks_failed mailbox event, use its PR number, candidate HEAD,
+failed-check summary, and repair round and limit. First inspect the real logs with
+gh pr checks <PR> --repo <owner/repo> and gh run view <run-id> --log-failed --repo <owner/repo>.
+Fix code, test, type, lint, or build failures in the worktree and run the relevant local checks
+before reporting done. For an external service, billing, permission, missing secret, or
+infrastructure blocker, immediately return {"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
+Name the check and the human action needed. Omit credential values and private log content.
+The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
+
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
 func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
@@ -101,8 +110,10 @@ rebasing. Sync rounds do not consume review rounds; after %d consecutive drifts 
 pauses for a human decision.
 
 %s
+
+%s
 %s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, repo.BaseBranch, repo.BaseBranch,
-		maxBaseDriftRounds, review, requirements(issue, steering, reply))
+		maxBaseDriftRounds, ciRepairBrief, review, requirements(issue, steering, reply))
 }
 
 func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {

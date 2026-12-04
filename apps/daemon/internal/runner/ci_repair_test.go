@@ -1,0 +1,240 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func TestCIFailureSummary(t *testing.T) {
+	pr := merge.PullRequest{MergeStatus: "UNSTABLE", Checks: []merge.CheckEvidence{
+		{Name: "success", Conclusion: "SUCCESS"},
+		{Name: "waiting", Status: "IN_PROGRESS"},
+		{Name: "neutral", Conclusion: "NEUTRAL"},
+		{Context: "expected", State: "EXPECTED"},
+		{Name: "build\nwindows\x00ghp_shortFixture", Conclusion: "FAILURE"},
+		{Context: "deploy Authorization: Basic opaqueCredential", State: "error"},
+		{Name: "test https://user:password@example.test/path", Conclusion: "TIMED_OUT"},
+		{Name: strings.Repeat("界", 229) + " github_pat_" + strings.Repeat("z", 400) + " trailing text", Conclusion: "CANCELLED"},
+		{Name: "overflow", Conclusion: "FAILURE"},
+	}}
+	summary := failingCheckSummary(pr)
+	for _, want := range []string{
+		"build windows [REDACTED] (FAILURE)", "deploy Authorization: Basic [REDACTED] (ERROR)",
+		"test https://[REDACTED]@example.test/path (TIMED_OUT)", "[REDACTED]... (CANCELLED)",
+		"additional failed checks omitted",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary omitted %q: %q", want, summary)
+		}
+	}
+	for _, forbidden := range []string{"ghp_", "github_pat_", "opaqueCredential", "user:password", "overflow", "success", "waiting", "neutral", "expected"} {
+		if strings.Contains(summary, forbidden) {
+			t.Errorf("summary contains %q", forbidden)
+		}
+	}
+	if strings.ContainsAny(summary, "\r\n\t\x00") || !utf8.ValidString(summary) || utf8.RuneCountInString(summary) > 1100 {
+		t.Fatalf("invalid or unbounded CI summary: %q", summary)
+	}
+	pr.Checks = pr.Checks[:4]
+	if fallback := failingCheckSummary(pr); !strings.Contains(fallback, "merge status: UNSTABLE") {
+		t.Fatalf("missing gate fallback: %q", fallback)
+	}
+	pr.MergeStatus = ""
+	if fallback := failingCheckSummary(pr); fallback != "required checks failed the GitHub merge gate" {
+		t.Fatalf("missing unnamed gate failure: %q", fallback)
+	}
+}
+
+func TestCIRepairRejectsPendingEffectAddedAfterSnapshot(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	repo.MaxCIRepairRounds = 2
+	ctx := t.Context()
+	pr := engine.GitHub.(*fakeReviewGitHub).pr
+	pr.ChecksGreen = false
+	_, gateErr := engine.waitForChecks(ctx, &task, repo, Workspace{Dir: wsDir}, pr,
+		reviewCandidateHEAD, reviewFrozenBase, true)
+	if !errors.Is(gateErr, merge.ErrChecksFailed) {
+		t.Fatalf("CI failure lost merge sentinel: %v", gateErr)
+	}
+	detaching, cancel := context.WithCancelCause(ctx)
+	cancel(ErrHotDetach)
+	if err := engine.routeReviewCIError(detaching, &task, repo, gateErr); !errors.Is(err, ErrHotDetach) {
+		t.Fatalf("CI route ignored hot detach: %v", err)
+	}
+	effect := "push:" + reviewCandidateHEAD
+	if _, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+		current.PendingEffect = effect
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.routeReviewCIError(ctx, &task, repo, gateErr); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("CI route accepted a stale attempt with pending effect: %v", err)
+	}
+	current, err := engine.Store.Task(ctx, task.ID)
+	if err != nil || current.State != store.Reviewing || current.PendingEffect != effect || current.CIRepairRounds != 0 {
+		t.Fatalf("CI route modified pending effect: %+v (%v)", current, err)
+	}
+}
+
+type ciSequenceGitHub struct {
+	GitHub
+	prs []merge.PullRequest
+}
+
+func (h *ciSequenceGitHub) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	if len(h.prs) == 0 {
+		return merge.PullRequest{}, errors.New("unexpected PR read")
+	}
+	pr := h.prs[0]
+	h.prs = h.prs[1:]
+	return pr, nil
+}
+
+func TestCIRepairDurableApprovalPendingDrainAndGreen(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	pr, err := f.host.GetPR(f.ctx, f.repo, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := pr
+	pending.ChecksGreen, pending.ChecksPending = false, true
+	host := &ciSequenceGitHub{GitHub: f.host, prs: []merge.PullRequest{pending, pending}}
+	f.engine.GitHub = host
+	f.engine.CIPollInterval = time.Millisecond
+	f.engine.DrainMode = func(context.Context) (string, error) {
+		if len(host.prs) == 0 {
+			return "stage", nil
+		}
+		return "", nil
+	}
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.Branch, task.PRNumber, task.PRURL = strictIssueBranch, 17, pr.URL
+		task.ResumeState, task.ReviewedSHA, task.ReviewedBaseSHA = store.Reviewing, head, pr.BaseSHA
+		task.ReviewReport, task.ReviewRounds, task.CIRepairRounds = "durable approval", 1, 2
+	})
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatal(err)
+	}
+	parked, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || parked.State != store.Queued || parked.ResumeState != store.Reviewing ||
+		parked.CIRepairRounds != 2 || parked.ReviewedSHA != head || parked.ReviewRounds != 1 {
+		t.Fatalf("pending CI lost the streak or approval at drain: %+v (%v)", parked, err)
+	}
+	if _, err := f.db.OpenAttention(f.ctx, parked.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("pending CI opened attention: %v", err)
+	}
+	f.engine.DrainMode = nil
+	host.prs = []merge.PullRequest{pending, pr}
+	if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+		t.Fatal(err)
+	}
+	final, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || len(host.prs) != 0 || final.State != store.ReadyToMerge || final.CIRepairRounds != 0 ||
+		final.ReviewRounds != 1 || f.reviews != 0 || f.leadCalls != 0 {
+		t.Fatalf("green durable approval did not reset CI rounds: %+v (%v)", final, err)
+	}
+}
+
+func TestCIRepairDoesNotHandlePendingEffectOrMergeGate(t *testing.T) {
+	for _, stage := range []string{store.Reviewing, store.Merging} {
+		t.Run(stage, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			f.repo.MaxCIRepairRounds = 2
+			head := f.commitCandidate("candidate")
+			f.seedPR17()
+			f.host.pr.ChecksGreen = false
+			pendingEffect := ""
+			if stage == store.Reviewing {
+				pendingEffect = "push:" + head
+			}
+			base := f.originBase()
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedSHA, task.ReviewedBaseSHA = head, base
+				task.ResumeState, task.PendingEffect = stage, pendingEffect
+				task.CIRepairRounds = 1
+			})
+			if err := f.engine.Run(f.ctx, f.claimQueued()); err != nil {
+				t.Fatal(err)
+			}
+			final, err := f.db.Task(f.ctx, f.taskID)
+			if err != nil || final.State != store.Reconcile || final.ResumeState != stage ||
+				final.CIRepairRounds != 1 || final.PendingEffect != pendingEffect ||
+				f.host.merged != 0 || f.leadCalls != 0 {
+				t.Fatalf("CI repair crossed the pending effect or merge gate: %+v (%v)", final, err)
+			}
+		})
+	}
+}
+
+func TestCIRepairRoutesDetachedReviewerOutcome(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verdict_applied_%t", applied), func(t *testing.T) {
+			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+			repo.MergePolicy, repo.MaxCIRepairRounds = "auto-if-green", 2
+			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+			ctx := t.Context()
+			session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+			run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+			binding, err := loadReviewContinuation(run, &task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding.Result = &reviewerTurnResult{Text: approveVerdictText(), SessionID: "sess-1"}
+			if err := saveReviewContinuation(run, binding); err != nil {
+				t.Fatal(err)
+			}
+			task, err = engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(task *store.Task) error {
+				task.ReviewedBaseSHA = reviewFrozenBase
+				if applied {
+					task.ReviewedSHA, task.ReviewReport = reviewCandidateHEAD, approveVerdictText()
+					task.ApprovedSHA, task.ReviewRounds = reviewCandidateHEAD, 1
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := engine.GitHub.(*fakeReviewGitHub)
+			host.pr.ChecksGreen = false
+			host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+			engine.DrainMode = func(context.Context) (string, error) { return "stage", nil }
+			attached := &fakeDetachable{events: make(chan SessionEvent), sessionID: "sess-1"}
+			engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+				return attached, nil
+			}
+			probe := resumeProbe{}
+			meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+				RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+			if err := engine.ResumeReviewer(ctx, task, meta, probe.ready); err != nil {
+				t.Fatal(err)
+			}
+			final, err := engine.Store.Task(ctx, task.ID)
+			if err != nil || final.State != store.Queued || final.ResumeState != store.Running ||
+				final.CIRepairRounds != 1 || final.ReviewRounds != task.ReviewRounds ||
+				final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewReport != "" ||
+				worktrees.cleanups != 1 || probe.calls != 1 || probe.err != nil {
+				t.Fatalf("detached CI outcome did not safely requeue Lead: %+v (err=%v, cleanup=%d)", final, err, worktrees.cleanups)
+			}
+			if messages, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID)); err != nil {
+				t.Fatal(err)
+			} else if len(messages) != 1 || messages[0].Kind != store.MailboxCIChecksFailed ||
+				!strings.Contains(string(messages[0].Payload), "compile (FAILURE)") {
+				t.Fatalf("unexpected durable CI mailbox: %+v", messages)
+			}
+		})
+	}
+}

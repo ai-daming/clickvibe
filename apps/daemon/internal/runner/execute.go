@@ -180,7 +180,7 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 	case store.Running:
 		return e.lead(ctx, task, repo)
 	case store.Reviewing:
-		return e.review(ctx, task, repo)
+		return e.routeReviewCIError(ctx, task, repo, e.review(ctx, task, repo))
 	case store.Merging:
 		return e.merge(ctx, task, repo)
 	}
@@ -220,14 +220,6 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
-	}
-	if task.State == store.Reviewing && errors.Is(cause, merge.ErrChecksFailed) {
-		prompt := "GitHub CI 未通过。请回复需要 Lead 处理的检查或修复意见，也可以取消任务。"
-		return e.setAttention(ctx, &task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			t.ResumeState = store.Running
-			t.ReviewedSHA, t.ApprovedSHA = "", ""
-			t.ReconcileReason, t.ReconcileAction = "", ""
-		})
 	}
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {

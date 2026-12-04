@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -297,7 +298,7 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	if err := tx.SaveTask(&task); err != nil {
 		return err
 	}
-	return tx.NewAttention(task, "needs_input", safeAttentionReport(question))
+	return tx.NewAttention(task, "needs_input", safeAttentionReport(github.RedactDiagnostic(question)))
 }
 
 func (w *Worktrees) LeadChangedFiles(ctx context.Context, ws Workspace, before, after string) ([]string, error) {

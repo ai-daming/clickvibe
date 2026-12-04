@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
@@ -53,8 +54,10 @@ var (
 	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
 	// PATs, including suffixes that contain underscores.
 	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	// "Bearer <token>" / "token <token>" authorization material, short values included.
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=-]+`)
+	// Authorization material, including short credentials.
+	authHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer\s+|authorization["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+|token\s+)?)[A-Za-z0-9._~+/=-]+`)
+	tokenSchemePattern = regexp.MustCompile(`(?i)\b(token)\s+[A-Za-z0-9._~+/=-]+`)
+	urlUserinfoPattern = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
 )
 
 // Transient faults gh reports for backend hiccups (HTTP 5xx) and flaky
@@ -74,9 +77,29 @@ func isTransientCLIError(stderr string) bool {
 // in errors and notifications: whitespace is collapsed, credential-looking
 // strings are redacted, and long output is rune-truncated with an ellipsis.
 func sanitizeCLIError(stderr string) string {
-	line := strings.Join(strings.Fields(stderr), " ")
-	line = authHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
-	line = ghTokenPattern.ReplaceAllString(line, "[REDACTED]")
+	return SummarizeDiagnostic(stderr)
+}
+
+// RedactDiagnostic removes credentials from GitHub evidence before it is logged or displayed.
+func RedactDiagnostic(detail string) string {
+	detail = urlUserinfoPattern.ReplaceAllString(detail, "${1}[REDACTED]@")
+	detail = authHeaderPattern.ReplaceAllStringFunc(detail, func(header string) string {
+		prefix := authHeaderPattern.FindStringSubmatch(header)[1]
+		return strings.TrimSpace(prefix) + " [REDACTED]"
+	})
+	return ghTokenPattern.ReplaceAllString(detail, "[REDACTED]")
+}
+
+// SummarizeDiagnostic renders GitHub evidence as a redacted, bounded single line.
+func SummarizeDiagnostic(detail string) string {
+	line := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
+	line = RedactDiagnostic(strings.Join(strings.Fields(line), " "))
+	line = tokenSchemePattern.ReplaceAllString(line, "$1 [REDACTED]")
 	runes := []rune(line)
 	if len(runes) > stderrSummaryLimit {
 		return string(runes[:stderrSummaryLimit]) + "..."
@@ -108,7 +131,7 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
 				notFound:  strings.Contains(message, "(HTTP 404)"),
-				detail:    sanitizeCLIError(c.Proxy.RedactURLCredentials(message)),
+				detail:    sanitizeCLIError(message),
 				transient: isTransientCLIError(message),
 			}
 		}

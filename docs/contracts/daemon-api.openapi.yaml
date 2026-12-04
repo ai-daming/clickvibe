@@ -701,7 +701,7 @@ components:
 
     Task:
       type: object
-      required: [id, issue_key, repo, title, issue_number, state, depends_on, steering, review_rounds, revision, created_at, updated_at]
+      required: [id, issue_key, repo, title, issue_number, state, depends_on, steering, review_rounds, ci_repair_rounds, revision, created_at, updated_at]
       properties:
         id: { type: string }
         issue_key: { type: string }
@@ -712,6 +712,7 @@ components:
         depends_on: { type: array, items: { type: string } }
         steering: { type: array, items: { type: string } }
         review_rounds: { type: integer }
+        ci_repair_rounds: { type: integer, minimum: 0 }
         base_drift_rounds: { type: integer, minimum: 0 }
         consecutive_design_trips: { type: integer, minimum: 0 }
         revision: { type: integer, format: int64 }
