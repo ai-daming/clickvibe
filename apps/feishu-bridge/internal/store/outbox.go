@@ -39,9 +39,11 @@ type OutboundPayload struct {
 	// ScanRepo marks a discovery-scan operation item for the named repo.
 	ScanRepo string `json:"scan_repo,omitempty"`
 	// ExecutionCardPatchMessageID is the dispatch checkpoint written only by
-	// BeginExecutionCardPatch: the Feishu message id an execution-card
-	// update row claimed to PATCH before any network call. Producers never
-	// set it; a restarted sender re-verifies it through the same method.
+	// BeginExecutionCardPatch: the Feishu message id a progress-card update
+	// row (execution-card or Intake) claimed to PATCH before any network
+	// call. Producers never set it; a restarted sender re-verifies it through
+	// the same method. The JSON key stays fixed for journaled rows and
+	// archived repros.
 	ExecutionCardPatchMessageID string `json:"execution_card_patch_message_id,omitempty"`
 }
 
@@ -54,6 +56,10 @@ const (
 	// executionCardPatchMarker is the OutboundPayload JSON key of
 	// ExecutionCardPatchMessageID; keep it in sync with the struct tag.
 	executionCardPatchMarker = "execution_card_patch_message_id"
+
+	// intakeCardMarker is the OutboundPayload JSON key of IntakeCard; keep
+	// it in sync with the struct tag.
+	intakeCardMarker = "intake_card"
 )
 
 // IntakeCard references the first message for a single batch of chat turns.
@@ -321,28 +327,81 @@ func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-// decodeExecutionCardUpdate decodes the row's payload and verifies it is an
-// execution-card update (<anchor>/update/ key, execution-card: anchor).
-// Undecodable, non-card or non-update rows are ErrConflict; callers check
-// the status and the journaled ExecutionCardPatchMessageID themselves.
-func decodeExecutionCardUpdate(item Outbox, key string) (OutboundPayload, error) {
+// removePayloadKeys removes the named top-level keys from the payload's
+// JSON object. Nested values stay json.RawMessage, so unknown keys and
+// number literals from older producers survive byte-exact.
+func removePayloadKeys(payload []byte, keys ...string) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		delete(fields, k)
+	}
+	return json.Marshal(fields)
+}
+
+// recognizedIntakeAnchor reports whether anchor matches the production
+// Intake anchor shape notice:intake:<id>:card:<through> written by
+// intakeCardKey in internal/intake/runner.go, with non-empty components.
+func recognizedIntakeAnchor(anchor string) bool {
+	rest, ok := strings.CutPrefix(anchor, "notice:intake:")
+	if !ok {
+		return false
+	}
+	id, through, ok := strings.Cut(rest, ":card:")
+	return ok && id != "" && through != ""
+}
+
+// decodeCardPatchUpdate decodes the row's payload and verifies it is a
+// progress-card update row a sender may PATCH. Two shapes qualify:
+//
+//   - execution-card updates: an execution-card: anchor whose row key is
+//     exactly <anchor>/update/<event id> (strict guard, unchanged);
+//   - Intake progress rows: a recognized Intake anchor
+//     (notice:intake:<id>:card:<through>) on any non-anchor row — a suffix
+//     of the anchor (<anchor>/update/<n>, <anchor>/<suffix> final rows), a
+//     reply key (notice:intake:<id>:reply:<through>) or a promote receipt
+//     (notify:<issue>:promoted[n]); see internal/intake/runner.go.
+//
+// Undecodable, non-card, anchor-keyed or otherwise unrecognized rows are
+// ErrConflict; callers check the status and the journaled
+// ExecutionCardPatchMessageID themselves.
+func decodeCardPatchUpdate(item Outbox, key string) (OutboundPayload, error) {
 	var p OutboundPayload
 	if err := json.Unmarshal(item.Payload, &p); err != nil {
 		return p, fmt.Errorf("%w: execution card patch %s refused: undecodable payload", ErrConflict, key)
 	}
-	if p.IntakeCard == nil || !strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) ||
-		!strings.HasPrefix(item.Key, p.IntakeCard.Anchor+executionCardUpdateInfix) {
-		return p, fmt.Errorf("%w: execution card patch %s refused: not an update row of an execution card",
+	card := p.IntakeCard
+	if card == nil {
+		return p, fmt.Errorf("%w: execution card patch %s refused: not a progress card row", ErrConflict, key)
+	}
+	anchor := card.Anchor
+	switch {
+	case strings.HasPrefix(anchor, executionCardAnchorPrefix):
+		if !strings.HasPrefix(item.Key, anchor+executionCardUpdateInfix) {
+			return p, fmt.Errorf("%w: execution card patch %s refused: not an update row of an execution card",
+				ErrConflict, key)
+		}
+	case recognizedIntakeAnchor(anchor):
+		if item.Key == anchor {
+			return p, fmt.Errorf("%w: execution card patch %s refused: an intake anchor row is sent, not patched",
+				ErrConflict, key)
+		}
+	default:
+		return p, fmt.Errorf("%w: execution card patch %s refused: not a progress card update row",
 			ErrConflict, key)
 	}
 	return p, nil
 }
 
-// BeginExecutionCardPatch is the durable dispatch checkpoint before an
-// execution-card PATCH: in one transaction it verifies the row is a pending
-// execution-card update (<anchor>/update/ key, execution-card: anchor) and
-// CASes its payload, stamping ExecutionCardPatchMessageID with the target
-// messageID. Only the first claim returns true; the same target verifies
+// BeginExecutionCardPatch is the durable dispatch checkpoint before a
+// progress-card PATCH: in one transaction it verifies the row is a pending
+// progress-card update — an execution-card <anchor>/update/ row (strict
+// guard preserved) or any non-anchor row of a recognized Intake anchor,
+// ordinary Intake final rows included — and CASes its payload, stamping
+// ExecutionCardPatchMessageID with the target messageID. Only the first
+// claim returns true; the same target verifies
 // read-only false, so a restarted sender re-checks through this call, while
 // a mismatched target or any missing, undecodable, non-card or non-pending
 // row errors out — a stale caller can neither send to nor read a wrong
@@ -365,7 +424,7 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 		if item.Status != OutboxPending {
 			return fmt.Errorf("%w: execution card patch %s refused: status %s", ErrConflict, key, item.Status)
 		}
-		p, err := decodeExecutionCardUpdate(item, key)
+		p, err := decodeCardPatchUpdate(item, key)
 		if err != nil {
 			return err
 		}
@@ -403,10 +462,11 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 	return first, nil
 }
 
-// ParkExecutionCardPatch parks a claimed execution-card update row for local
+// ParkExecutionCardPatch parks a claimed progress-card update row for local
 // human reconciliation, with zero Feishu I/O. In one transaction it verifies
-// the row is an execution-card update whose durable marker equals messageID
-// exactly (the target BeginExecutionCardPatch journaled) and then transitions
+// the row is a progress-card update (decodeCardPatchUpdate shapes) whose
+// durable marker equals messageID exactly (the target
+// BeginExecutionCardPatch journaled) and then transitions
 // the status pending -> parked. Parking the same already-parked row with the
 // same target is idempotent. A missing row is ErrNotFound; a sent, unclaimed
 // or different-target row — and any undecodable, non-card or non-update row —
@@ -414,6 +474,9 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 // parks a row against a stale target. The payload keeps the journaled target
 // and the receipt field stays empty, leaving the exact dispatch checkpoint
 // visible for the human follow-up.
+//
+// The same shapes and guards apply to ordinary Intake update and final
+// rows as to execution-card updates.
 func (s *Store) ParkExecutionCardPatch(ctx context.Context, key, messageID string) error {
 	if strings.TrimSpace(messageID) == "" {
 		return errors.New("execution card patch parking requires the target feishu message id")
@@ -423,7 +486,7 @@ func (s *Store) ParkExecutionCardPatch(ctx context.Context, key, messageID strin
 		if err != nil {
 			return err
 		}
-		p, err := decodeExecutionCardUpdate(item, key)
+		p, err := decodeCardPatchUpdate(item, key)
 		if err != nil {
 			return err
 		}
@@ -453,6 +516,68 @@ func (s *Store) ParkExecutionCardPatch(ctx context.Context, key, messageID strin
 			return fmt.Errorf("%w: execution card patch %s claimed for %s, not %s",
 				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
 		}
+	})
+}
+
+// PrepareCardPatchTextFallback durably converts a claimed progress-card
+// update row into an ordinary text row before the app sends fallback text,
+// for a card write Feishu DEFINITELY processed and refused (wrapped
+// ErrIntakeCardRejected — no uncertainty remains). In one transaction it
+// verifies the row is a progress-card update (decodeCardPatchUpdate shapes)
+// that is still pending, whose durable ExecutionCardPatchMessageID equals
+// messageID exactly (the same target BeginExecutionCardPatch journaled),
+// and whose card is finished, not CardOnly and carries nonempty text — the
+// app's exact fallback precondition — then removes ONLY the intake_card and
+// execution_card_patch_message_id keys from the payload. Text, routing,
+// reaction and unknown fields survive byte-exact and the row key (the
+// Feishu client UUID) is untouched, so the next poll delivers an ordinary
+// retryable text send with the existing outbox semantics: no second card
+// PATCH can be attempted and the durable final text cannot be lost. Status
+// transitions and receipts are never touched. A missing row is ErrNotFound;
+// any other row — unfinished, CardOnly, text-less, unclaimed,
+// different-target, non-update, anchor-keyed, already parked or sent — is
+// ErrConflict and is left untouched.
+func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string) error {
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("card patch text fallback requires the claimed feishu message id")
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		p, err := decodeCardPatchUpdate(item, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: card patch text fallback %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		card := p.IntakeCard
+		switch {
+		case p.ExecutionCardPatchMessageID == "":
+			return fmt.Errorf("%w: card patch text fallback %s refused: no claimed target", ErrConflict, key)
+		case p.ExecutionCardPatchMessageID != messageID:
+			return fmt.Errorf("%w: card patch text fallback %s claimed for %s, not %s",
+				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
+		case !card.Finished || card.CardOnly || p.Text == "":
+			return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
+		}
+		encoded, err := removePayloadKeys(item.Payload, intakeCardMarker, executionCardPatchMarker)
+		if err != nil {
+			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, key, err)
+		}
+		result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
+			encoded, key, OutboxPending)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: card patch text fallback %s changed concurrently", ErrConflict, key)
+		}
+		return nil
 	})
 }
 
