@@ -971,10 +971,9 @@ func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 		return h.feishu.countOps("create") == 1
 	})
 
-	// Cancel the runtime context while the dispatched write is still in
-	// flight: the outcome is uncertain — the write may still have landed.
+	// Let fixture cleanup release the stalled response so a successful
+	// acknowledgement cannot race the client's cancellation.
 	cancel()
-	h.feishu.unblock()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
