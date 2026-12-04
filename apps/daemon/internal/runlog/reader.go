@@ -68,6 +68,70 @@ func Prompt(root string, run store.Run) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+// codexUsageMethod is the Codex app-server notification that reports token
+// usage for the active thread; the driver persists each raw frame verbatim
+// as Entry.Detail of a turn entry.
+const codexUsageMethod = "thread/tokenUsage/updated"
+
+var codexUsageFrame = []byte(codexUsageMethod)
+
+// LastCodexInputTokens returns the input tokens of the most recent single
+// model call, read from the newest Codex thread/tokenUsage/updated frame in
+// the persisted turn's raw log (params.tokenUsage.last.inputTokens).
+// Deliberately not total.inputTokens or the top-level tokens_in: both
+// accumulate across many model calls and would overstate the current
+// context evidence. The log is streamed once and only the extracted reading
+// is retained. It returns 0 when the log is absent, unreadable, malformed,
+// contains no usage frame, or the newest frame's reading is missing or not
+// positive — context evidence is gathered best-effort, so a missing reading
+// must never block a launch or fall back to stale evidence.
+func LastCodexInputTokens(root string, turn store.ActorTurn) int {
+	latest := 0
+	if err := scan(root, turn.LogPath, func(line []byte) bool {
+		// Cheap pre-filter keeps unrelated (possibly large) details
+		// unmarshalled: only lines that mention the frame are parsed.
+		if !bytes.Contains(line, codexUsageFrame) {
+			return true
+		}
+		var probe struct {
+			Detail struct {
+				Method string `json:"method"`
+				Params struct {
+					TokenUsage struct {
+						Last struct {
+							InputTokens int `json:"inputTokens"`
+						} `json:"last"`
+					} `json:"tokenUsage"`
+				} `json:"params"`
+			} `json:"detail"`
+		}
+		parseErr := json.Unmarshal(line, &probe)
+		// A frame is identified by its native method field; a line that merely
+		// quotes the frame name inside unrelated detail is not a frame, so a
+		// preceding complete usage frame keeps counting.
+		if probe.Detail.Method != codexUsageMethod {
+			return true
+		}
+		// The newest frame decides: a missing, malformed, or non-positive
+		// reading yields zero instead of stale evidence from an earlier one.
+		reading := probe.Detail.Params.TokenUsage.Last.InputTokens
+		if parseErr != nil || reading <= 0 {
+			latest = 0
+			return true
+		}
+		latest = reading
+		return true
+	}); err != nil {
+		// A corrupt or otherwise unreadable log destroys ordering guarantees,
+		// so no reading rather than possibly stale evidence.
+		return 0
+	}
+	if latest <= 0 {
+		return 0
+	}
+	return latest
+}
+
 func scan(root, path string, read func([]byte) bool) error {
 	f, err := openWithin(root, path)
 	if err != nil {
