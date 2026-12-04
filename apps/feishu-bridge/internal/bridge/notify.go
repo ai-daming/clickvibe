@@ -217,30 +217,31 @@ func reconcileGuidance(pendingEffect string) string {
 	if mergePending(pendingEffect) {
 		return "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
 	}
-	return "管理员可回复 /resume 或 /cancel。"
+	return "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
 }
 
 var (
-	reconcileSentenceEnd = regexp.MustCompile(`[.!?][ \t]+|[。！？\r\n]+`)
-	reconcileCommandText = regexp.MustCompile(`(?i)/resume\b|/cancel\b|\b(?:retry-merge|resolve[-_]unmerged|use[ \t]+resume)\b`)
+	legacyReconcileInstruction = regexp.MustCompile(`(?:^|\s+)(?:If the merge did not land, use resolve_unmerged\.|If the remote write did not happen, use resume\.)$`)
+	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN_./-]+`)
 )
 
-// The daemon historically stores its whole prompt in ReconcileReason.
-// Keep diagnostic sentences and render commands from the current effect.
+// The daemon historically appends recovery instructions to ReconcileReason.
+// Strip those suffixes and neutralize standalone commands embedded in other
+// diagnostics. Match path-like tokens whole so URLs and refs stay intact.
 func reconcileDiagnostic(reason string) string {
-	var diagnostic strings.Builder
-	start := 0
-	for _, end := range reconcileSentenceEnd.FindAllStringIndex(reason, -1) {
-		sentence := reason[start:end[1]]
-		if !reconcileCommandText.MatchString(sentence) {
-			diagnostic.WriteString(sentence)
+	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
+	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
+		switch strings.ToLower(strings.TrimRight(token, ".")) {
+		case "/resume", "/cancel", "/retry-merge", "/resolve-unmerged", "/resolve_unmerged":
+			return "／" + token[1:]
+		case "retry-merge", "resolve-unmerged":
+			return strings.Replace(token, "-", "‑", 1)
+		case "resolve_unmerged":
+			return strings.Replace(token, "_", "＿", 1)
+		default:
+			return token
 		}
-		start = end[1]
-	}
-	if sentence := reason[start:]; !reconcileCommandText.MatchString(sentence) {
-		diagnostic.WriteString(sentence)
-	}
-	return strings.TrimSpace(diagnostic.String())
+	})
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

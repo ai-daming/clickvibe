@@ -33,7 +33,7 @@ const (
 
 const (
 	mergeReconcileGuidance   = "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
-	defaultReconcileGuidance = "管理员可回复 /resume 或 /cancel。"
+	defaultReconcileGuidance = "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
 )
 
 var reconcileCases = []struct {
@@ -48,18 +48,21 @@ var reconcileCases = []struct {
 }
 
 func TestReconcileOutboxGuidance(t *testing.T) {
-	const cause = "The daemon stopped during delivery. HTTP 499 from https://api.github.com/graphql."
+	const cause = "Push failed with HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling /retry-merge and resolve_unmerged."
+	const wantCause = "Push failed with HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling ／retry-merge and resolve＿unmerged."
 	for _, tc := range reconcileCases {
 		t.Run(tc.name, func(t *testing.T) {
 			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
 			detail.PendingEffect = tc.pendingEffect
-			detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged.\n" +
-				"Reply with /resolve-unmerged or /retry-merge。If the remote write did not happen, use resume."
+			detail.ReconcileReason = cause + " If the remote write did not happen, use resume."
+			if tc.name == "merge" {
+				detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged."
+			}
 			attention := *testAttention(kindReconcile, 12, 3)
 			attention.PromptText = "Reply /retry-merge immediately."
 			binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 			got := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention)).Text
-			want := "⚠️ 任务执行异常，需要人工核对。\n" + tc.wantGuidance + "\n原因：" + cause + "\n" + issueLink
+			want := "⚠️ 任务执行异常，需要人工核对。\n" + tc.wantGuidance + "\n原因：" + wantCause + "\n" + issueLink
 			if got != want {
 				t.Fatalf("reconcile notification = %q, want %q", got, want)
 			}
