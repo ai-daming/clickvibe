@@ -100,9 +100,5 @@ func interrupted(run store.Run) store.Run {
 }
 
 func IsLive(ctx context.Context, run store.Run) bool {
-	if run.PID <= 0 || run.ProcessStartTime == "" {
-		return false
-	}
-	marker, err := runner.ProcessMarker(ctx, run.PID)
-	return err == nil && marker == run.ProcessStartTime
+	return run.PID > 0 && run.ProcessStartTime != "" && runner.ProcessAlive(ctx, run.PID, run.ProcessStartTime)
 }

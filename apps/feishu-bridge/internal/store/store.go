@@ -20,8 +20,17 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/sqlitebackup"
 	_ "modernc.org/sqlite"
 )
+
+// schemaVersion is the authoritative schema version this binary migrates to.
+// Databases written before version stamping existed (user_version 0) cover
+// both brand-new files and every historical bridge database; migrate()
+// stamps schemaVersion after its idempotent DDL commits, and Open rejects
+// databases stamped by a newer binary. Bump it together with a new additive
+// migration step.
+const schemaVersion = 1
 
 // Intake lifecycle states. Transitions are explicit and restricted; see
 // TransitionIntake and CompletePromotion.
@@ -119,13 +128,20 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db, lock: lock, now: func() time.Time { return time.Now().UTC() }}
+	needMigrate, err := prepareMigration(context.Background(), db, path)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	if err := os.Chmod(path, 0600); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
-	if err := s.migrate(); err != nil {
-		_ = s.Close()
-		return nil, err
+	if needMigrate {
+		if err := s.migrate(); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 	}
 	var mode string
 	if err := s.db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
@@ -136,11 +152,71 @@ func Open(path string) (*Store, error) {
 		_ = s.Close()
 		return nil, fmt.Errorf("sqlite did not enter WAL mode: %s", mode)
 	}
+	if err := s.recoverRootReactionSends(context.Background()); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
 func openDB(path string) (*sql.DB, error) {
 	return openDBDSN(path, "rwc")
+}
+
+// prepareMigration snapshots a database before an ascending migration
+// (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
+// and before the source database is chmodded or any DDL runs. It reports
+// whether migrate() must run. A brand-new empty database (user_version 0,
+// no schema) migrates fresh without a snapshot; user_version 0 with the
+// expected legacy intakes table is every database written before version
+// stamping existed: it is snapshotted, then migrated. Anything else — an
+// unknown nonempty schema or a version beyond this binary — is rejected
+// outright before anything is written or backed up.
+func prepareMigration(ctx context.Context, db *sql.DB, path string) (bool, error) {
+	version, err := sqlitebackup.UserVersion(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	if version < 0 {
+		return false, fmt.Errorf("invalid database schema version %d", version)
+	}
+	if version > schemaVersion {
+		return false, fmt.Errorf("database schema version %d is newer than this bridge supports (%d); run a newer bridge before opening it", version, schemaVersion)
+	}
+	hasIntakes, err := hasLegacyIntakes(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	if version == schemaVersion {
+		if !hasIntakes {
+			return false, fmt.Errorf("database claims the current schema version %d but lacks the expected tables; configure a separate Go bridge database file", schemaVersion)
+		}
+		return false, nil // current database: no migration, no snapshot
+	}
+	empty, err := sqlitebackup.IsEmpty(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	if empty {
+		return true, nil // brand-new database: migrate fresh, nothing to back up
+	}
+	if !hasIntakes {
+		return false, fmt.Errorf("database contains another application's schema; configure a separate Go bridge database file")
+	}
+	if _, err := sqlitebackup.Backup(ctx, db, path); err != nil {
+		return false, fmt.Errorf("pre-migration snapshot: %w", err)
+	}
+	return true, nil
+}
+
+// hasLegacyIntakes reports whether the intakes table — present in every
+// historical bridge schema and in the current one — exists.
+func hasLegacyIntakes(ctx context.Context, db *sql.DB) (bool, error) {
+	var present bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='intakes')`).Scan(&present); err != nil {
+		return false, fmt.Errorf("sqlitebackup: inspect intakes table: %w", err)
+	}
+	return present, nil
 }
 
 // OpenReadOnly opens an existing database through a mode=ro URI without

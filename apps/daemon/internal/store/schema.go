@@ -3,8 +3,51 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
+
+	"github.com/ai-daming/clickvibe/apps/internal/sqlitebackup"
 )
+
+// schemaVersion is the schema version this binary migrates to. It is the
+// single authority for the migration boundary: prepareMigration uses it to
+// reject databases from a newer binary and to skip the pre-migration
+// snapshot for databases already at the current version.
+const schemaVersion = 6
+
+// prepareMigration snapshots the database before an ascending migration
+// (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
+// and no write transaction begun. Fresh and current databases skip the
+// snapshot, and unsupported versions are rejected before migration.
+func prepareMigration(ctx context.Context, db *sql.DB, path string) error {
+	version, err := sqlitebackup.UserVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+	if version < 0 {
+		return fmt.Errorf("invalid database schema version %d", version)
+	}
+	if version > schemaVersion {
+		return fmt.Errorf("database schema version %d is newer than this daemon supports (%d); run a newer daemon before opening it", version, schemaVersion)
+	}
+	if version == schemaVersion {
+		return nil
+	}
+	if version == 0 {
+		empty, err := sqlitebackup.IsEmpty(ctx, db)
+		if err != nil {
+			return err
+		}
+		if empty {
+			return nil // brand-new database: nothing to migrate or back up
+		}
+		return fmt.Errorf("database contains another application's schema; configure a separate Go daemon state file")
+	}
+	if _, err := sqlitebackup.Backup(ctx, db, path); err != nil {
+		return fmt.Errorf("pre-migration snapshot: %w", err)
+	}
+	return nil
+}
 
 // baseSchema is the immutable version-1 schema. Fresh databases create it
 // verbatim and then run migrations; v1 databases run migrations directly.
@@ -291,7 +334,7 @@ func (s *Store) migrate() error {
 		case 5:
 			_, err := tx.Exec(migrationV6)
 			return err
-		case 6:
+		case schemaVersion:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)

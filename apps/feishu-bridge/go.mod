@@ -3,6 +3,7 @@ module github.com/ai-daming/clickvibe/apps/feishu-bridge
 go 1.27.4
 
 require (
+	github.com/ai-daming/clickvibe/apps/internal/sqlitebackup v0.0.0
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	modernc.org/sqlite v1.37.1
 	mvdan.cc/sh/v3 v3.12.0
@@ -22,3 +23,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+replace github.com/ai-daming/clickvibe/apps/internal/sqlitebackup => ../internal/sqlitebackup

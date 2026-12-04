@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 type execSpec struct {
@@ -32,7 +34,7 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 	cmd := exec.Command(spec.Path, spec.Args...)
 	cmd.Dir, cmd.Env = spec.Dir, spec.Env
 	cmd.Stdin = strings.NewReader(spec.Input)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	sysproc.SetProcessGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -49,17 +51,26 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 	}
 	pid := cmd.Process.Pid
 	if hooks.Started != nil {
-		identity, err := processIdentity(ctx, pid)
-		if err == nil && !identity.zombie {
-			err = hooks.Started(pid, identity.marker)
-		}
-		if err != nil {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		marker, markerErr := sysproc.ProcessMarker(ctx, pid)
+		switch {
+		case markerErr == nil:
+			if err := hooks.Started(pid, marker); err != nil {
+				_ = sysproc.SignalGroup(pid, syscall.SIGKILL)
+				_ = cmd.Wait()
+				return fmt.Errorf("record agent launch: %w", err)
+			}
+		case errors.Is(markerErr, sysproc.ErrProcessAbsent):
+			// Definitively absent or an already completed (zombie) child:
+			// nothing to register, but the output and exit code still
+			// matter, so keep consuming the stream.
+		default:
+			// Ambiguous identity inspection: fail closed, matching the
+			// launch failure path, instead of registering a possibly
+			// reused pid.
+			_ = sysproc.SignalGroup(pid, syscall.SIGKILL)
 			_ = cmd.Wait()
-			return fmt.Errorf("record agent launch: %w", err)
+			return fmt.Errorf("record agent identity for pid %d: %w", pid, markerErr)
 		}
-		// A confirmed zombie has already completed. Its output and exit code
-		// still matter, but there is no running PID to register.
 	}
 
 	// Process groups are signaled before waiting reaps the child, so a child
@@ -73,13 +84,13 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 			return
 		case <-ctx.Done():
 		}
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		_ = sysproc.SignalGroup(pid, syscall.SIGTERM)
 		timer := time.NewTimer(killGrace)
 		defer timer.Stop()
 		select {
 		case <-stopWatching:
 		case <-timer.C:
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = sysproc.SignalGroup(pid, syscall.SIGKILL)
 			_ = stdout.Close()
 			_ = stderr.Close()
 		}
@@ -130,7 +141,7 @@ func runProcess(ctx context.Context, spec execSpec, hooks Hooks, onLine, onStder
 	for range 2 {
 		if err := <-readers; err != nil && readErr == nil {
 			readErr = err
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = sysproc.SignalGroup(pid, syscall.SIGKILL)
 			_ = stdout.Close()
 			_ = stderr.Close()
 		}

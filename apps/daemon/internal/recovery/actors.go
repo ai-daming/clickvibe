@@ -8,8 +8,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 const restartReason = "daemon restarted"
@@ -67,30 +67,51 @@ func restoreActors(ctx context.Context, db *store.Store) error {
 }
 
 func killOrphan(ctx context.Context, actor store.Actor) error {
-	if !runner.ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
+	live, err := sysproc.ProcessMatches(ctx, actor.PID, actor.ProcessStartTime)
+	if err != nil {
+		return fmt.Errorf("inspect previous actor %s: %w", actor.ID, err)
+	}
+	if !live {
 		return nil
 	}
 	pid := actor.PID
-	group, err := syscall.Getpgid(pid)
-	if errors.Is(err, syscall.ESRCH) {
+	group, err := sysproc.ProcessGroup(pid)
+	if errors.Is(err, sysproc.ErrProcessAbsent) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("inspect previous actor %s: %w", actor.ID, err)
 	}
-	if group == pid {
-		pid = -pid
+	// Revalidate the identity immediately before signalling so a pid that
+	// was reused between the first inspection and now is never killed.
+	live, err = sysproc.ProcessMatches(ctx, pid, actor.ProcessStartTime)
+	if err != nil {
+		return fmt.Errorf("inspect previous actor %s: %w", actor.ID, err)
 	}
-	if runner.ProcessAlive(ctx, actor.PID, actor.ProcessStartTime) {
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return fmt.Errorf("stop previous actor %s: %w", actor.ID, err)
-		}
+	if !live {
+		return nil
+	}
+	var signalErr error
+	if group == pid {
+		signalErr = sysproc.SignalGroup(pid, syscall.SIGKILL)
+	} else {
+		signalErr = sysproc.Signal(pid, syscall.SIGKILL)
+	}
+	if signalErr != nil && !errors.Is(signalErr, sysproc.ErrProcessAbsent) {
+		return fmt.Errorf("stop previous actor %s: %w", actor.ID, signalErr)
 	}
 	wait, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
-	for runner.ProcessAlive(wait, actor.PID, actor.ProcessStartTime) {
+	for {
+		live, err := sysproc.ProcessMatches(wait, pid, actor.ProcessStartTime)
+		if err != nil {
+			return fmt.Errorf("inspect previous actor %s: %w", actor.ID, err)
+		}
+		if !live {
+			break
+		}
 		select {
 		case <-wait.Done():
 			return fmt.Errorf("previous actor %s did not exit: %w", actor.ID, wait.Err())
@@ -100,7 +121,9 @@ func killOrphan(ctx context.Context, actor store.Actor) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if runner.ProcessAlive(context.WithoutCancel(ctx), actor.PID, actor.ProcessStartTime) {
+	if live, err := sysproc.ProcessMatches(context.WithoutCancel(ctx), pid, actor.ProcessStartTime); err != nil {
+		return fmt.Errorf("inspect previous actor %s: %w", actor.ID, err)
+	} else if live {
 		return fmt.Errorf("previous actor %s did not exit", actor.ID)
 	}
 	return nil

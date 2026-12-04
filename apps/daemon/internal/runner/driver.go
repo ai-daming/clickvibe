@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 type SendMode string
@@ -152,7 +153,7 @@ func (d *stdioDriver) Start(ctx context.Context, cfg SessionConfig) error {
 	}
 	cmd := exec.Command(executable(cfg.Role.Backend), spec...)
 	cmd.Dir, cmd.Env = cfg.WorkDir, env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	sysproc.SetProcessGroup(cmd)
 	return d.launch(ctx, cmd)
 }
 
@@ -198,18 +199,20 @@ func (d *stdioDriver) launch(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	d.cmd, d.input, d.output, d.stderr = cmd, input, output, stderr
 	d.pid = cmd.Process.Pid
-	identity, identityErr := processIdentity(ctx, d.pid)
-	if identityErr == nil && !identity.zombie {
-		d.marker = identity.marker
+	marker, identityErr := sysproc.ProcessMarker(ctx, d.pid)
+	d.marker = marker
+	if identityErr != nil && !errors.Is(identityErr, sysproc.ErrProcessAbsent) {
+		// Only an ambiguous identity inspection preempts startup. A known
+		// zombie or absent child still delivers its stderr and EOF through
+		// the normal protocol path, which produces the usual diagnostics.
+		d.lifecycleMu.Unlock()
+		_ = d.Close()
+		return fmt.Errorf("identify %s session: %w", d.config.Role.Backend, identityErr)
 	}
 	d.emit(SessionEvent{Kind: SessionProcessStarted})
 	go d.deliverEvents()
 	go d.readProcess()
 	d.lifecycleMu.Unlock()
-	if identityErr != nil {
-		_ = d.Close()
-		return fmt.Errorf("identify %s session: %w", d.config.Role.Backend, identityErr)
-	}
 	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
 	defer cancel()
 	if err := d.proto.init(ctx, d); err != nil {
@@ -502,13 +505,13 @@ func (d *stdioDriver) Close() error {
 			return
 		default:
 		}
-		_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+		_ = sysproc.SignalGroup(d.pid, syscall.SIGTERM)
 		timer := time.NewTimer(driverCloseGrace)
 		defer timer.Stop()
 		select {
 		case <-d.done:
 		case <-timer.C:
-			_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+			_ = sysproc.SignalGroup(d.pid, syscall.SIGKILL)
 			_ = d.output.Close()
 			_ = d.stderr.Close()
 			<-d.done
@@ -530,12 +533,12 @@ func (d *stdioDriver) readProcess() {
 			remaining--
 			if err != nil && readErr == nil {
 				readErr = err
-				_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+				_ = sysproc.SignalGroup(d.pid, syscall.SIGKILL)
 			}
 		case exitErr = <-wait:
 			wait = nil
 			// A tool that outlives the agent can still own an inherited pipe.
-			_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+			_ = sysproc.SignalGroup(d.pid, syscall.SIGTERM)
 			_ = d.output.SetReadDeadline(time.Now().Add(driverCloseGrace))
 			_ = d.stderr.SetReadDeadline(time.Now().Add(driverCloseGrace))
 		}
@@ -543,7 +546,7 @@ func (d *stdioDriver) readProcess() {
 	if wait != nil {
 		exitErr = <-wait
 	}
-	_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+	_ = sysproc.SignalGroup(d.pid, syscall.SIGKILL)
 	for _, file := range []*os.File{d.input, d.output, d.stderr} {
 		_ = file.Close()
 	}

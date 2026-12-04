@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 	"github.com/google/uuid"
 )
 
@@ -257,7 +257,7 @@ func readRegular(root *os.Root, name string, limit int64) ([]byte, error) {
 	if !before.Mode().IsRegular() {
 		return nil, errors.New("worker mailbox entry is not a private regular file")
 	}
-	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := sysproc.OpenReadNoFollow(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -266,8 +266,7 @@ func readRegular(root *os.Root, name string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	stat, _ := info.Sys().(*syscall.Stat_t)
-	if !os.SameFile(before, info) || !info.Mode().IsRegular() || stat == nil || stat.Nlink != 1 {
+	if !os.SameFile(before, info) || !info.Mode().IsRegular() || !sysproc.HasSingleLink(info) {
 		return nil, errors.New("worker mailbox entry is not a private regular file")
 	}
 	if info.Size() > limit {

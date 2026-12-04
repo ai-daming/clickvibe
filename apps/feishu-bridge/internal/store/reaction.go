@@ -378,3 +378,15 @@ func (s *Store) MarkRootReactionUncertain(ctx context.Context, item RootReaction
 		return err
 	})
 }
+
+// recoverRootReactionSends parks interrupted writes on every writable open.
+// A previous process may have changed Feishu before it recorded the result.
+func (s *Store) recoverRootReactionSends(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE root_reactions SET state=?, updated_at=? WHERE state=?",
+		RootReactionUncertain, ms(s.now()), RootReactionSending)
+	if err != nil {
+		return fmt.Errorf("recover pending root reaction sends: %w", err)
+	}
+	return nil
+}
