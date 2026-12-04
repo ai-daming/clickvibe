@@ -27,9 +27,23 @@ func (f *ciFailure) Error() string {
 func (f *ciFailure) Unwrap() error { return merge.ErrChecksFailed }
 
 func failingCheckSummary(pr merge.PullRequest) string {
+	if summary := summarizeFailedChecks(pr.RequiredFailedChecks, true); summary != "" {
+		return summary
+	}
+	if summary := summarizeFailedChecks(pr.Checks, false); summary != "" {
+		return summary
+	}
+	status := github.SummarizeDiagnostic(pr.MergeStatus)
+	if status == "" {
+		return "required checks failed the GitHub merge gate"
+	}
+	return fmt.Sprintf("required checks failed the GitHub merge gate (merge status: %s)", status)
+}
+
+func summarizeFailedChecks(evidence []merge.CheckEvidence, required bool) string {
 	const maxChecks = 4
 	var checks []string
-	for _, check := range pr.Checks {
+	for _, check := range evidence {
 		name, result := check.Name, check.Conclusion
 		if name == "" {
 			name, result = check.Context, check.State
@@ -38,7 +52,10 @@ func failingCheckSummary(pr merge.PullRequest) string {
 		switch result {
 		case "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE":
 		default:
-			continue
+			if !required {
+				continue
+			}
+			result = "FAILURE"
 		}
 		name = github.SummarizeDiagnostic(name)
 		if name == "" {
@@ -50,14 +67,7 @@ func failingCheckSummary(pr merge.PullRequest) string {
 		}
 		checks = append(checks, fmt.Sprintf("%s (%s)", name, result))
 	}
-	if len(checks) != 0 {
-		return strings.Join(checks, "; ")
-	}
-	status := github.SummarizeDiagnostic(pr.MergeStatus)
-	if status == "" {
-		return "required checks failed the GitHub merge gate"
-	}
-	return fmt.Sprintf("required checks failed the GitHub merge gate (merge status: %s)", status)
+	return strings.Join(checks, "; ")
 }
 
 type ciRepairEvent struct {

@@ -2,14 +2,18 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -45,6 +49,19 @@ func TestCIFailureSummary(t *testing.T) {
 	if strings.ContainsAny(summary, "\r\n\t\x00") || !utf8.ValidString(summary) || utf8.RuneCountInString(summary) > 1100 {
 		t.Fatalf("invalid or unbounded CI summary: %q", summary)
 	}
+	pr.RequiredFailedChecks = pr.Checks[4:]
+	if got := failingCheckSummary(pr); got != summary {
+		t.Fatalf("required summary changed redaction or bounds: %q", got)
+	}
+	pr.RequiredFailedChecks = []merge.CheckEvidence{{Name: "\x00", Conclusion: "FAILURE"}}
+	if got := failingCheckSummary(pr); got != summary {
+		t.Fatalf("unusable required name prevented the rollup fallback: %q", got)
+	}
+	pr.RequiredFailedChecks = []merge.CheckEvidence{{Name: "required-compile"}}
+	if got := failingCheckSummary(pr); got != "required-compile (FAILURE)" {
+		t.Fatalf("missing required state obscured the failure: %q", got)
+	}
+	pr.RequiredFailedChecks = nil
 	pr.Checks = pr.Checks[:4]
 	if fallback := failingCheckSummary(pr); !strings.Contains(fallback, "merge status: UNSTABLE") {
 		t.Fatalf("missing gate fallback: %q", fallback)
@@ -52,6 +69,78 @@ func TestCIFailureSummary(t *testing.T) {
 	pr.MergeStatus = ""
 	if fallback := failingCheckSummary(pr); fallback != "required checks failed the GitHub merge gate" {
 		t.Fatalf("missing unnamed gate failure: %q", fallback)
+	}
+}
+
+func TestCIRepairReportsRequiredFailureAheadOfRollup(t *testing.T) {
+	const want = "required-compile (FAILURE)"
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1 $2" in
+  "pr view") printf '%%s\n' '{"number":21,"url":"https://github.com/testorg/project/pull/21","state":"OPEN",
+    "headRefName":"ck/task-7","headRefOid":"%s","baseRefName":"main","baseRefOid":"%s",
+    "mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","statusCheckRollup":[
+      {"name":"optional-1","conclusion":"FAILURE"},{"name":"optional-2","conclusion":"FAILURE"},
+      {"name":"optional-3","conclusion":"FAILURE"},{"name":"optional-4","conclusion":"FAILURE"},
+      {"name":"optional-5","conclusion":"FAILURE"},{"name":"required-compile","conclusion":"FAILURE"}
+    ]}';;
+  "pr checks") printf '%%s\n' '[{"name":"required-compile","bucket":"fail","state":"FAILURE"}]';;
+  *) printf 'unexpected gh invocation: %%s\n' "$*" >&2; exit 99 ;;
+esac
+`, reviewCandidateHEAD, reviewFrozenBase)
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{name: "Lead mailbox", limit: 2},
+		{name: "human attention", limit: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, _, wsDir := newReviewerFixture(t)
+			repo.MaxCIRepairRounds = tc.limit
+			ctx := t.Context()
+			pr, err := github.New(nil).GetPR(ctx, repo, task.PRNumber)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, gateErr := engine.waitForChecks(ctx, &task, repo, Workspace{Dir: wsDir}, pr,
+				reviewCandidateHEAD, reviewFrozenBase, true)
+			if !errors.Is(gateErr, merge.ErrChecksFailed) {
+				t.Fatalf("expected required check failure, got %v", gateErr)
+			}
+			if err := engine.routeReviewCIError(ctx, &task, repo, gateErr); err != nil {
+				t.Fatal(err)
+			}
+			if tc.limit > 0 {
+				messages, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(messages) != 1 || messages[0].Kind != store.MailboxCIChecksFailed {
+					t.Fatalf("unexpected Lead mailbox: %+v", messages)
+				}
+				var event ciRepairEvent
+				if err := json.Unmarshal(messages[0].Payload, &event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Summary != want {
+					t.Fatalf("Lead mailbox summary = %q, want %q", event.Summary, want)
+				}
+			} else {
+				attention, err := engine.Store.OpenAttention(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(attention.Prompt, want) || strings.Contains(attention.Prompt, "optional-") {
+					t.Fatalf("unexpected human attention: %q", attention.Prompt)
+				}
+			}
+		})
 	}
 }
 

@@ -89,6 +89,8 @@ type PullRequest struct {
 	MergeStatus   string
 	IsDraft       bool
 	Checks        []CheckEvidence
+
+	RequiredFailedChecks []CheckEvidence // Failures from the required-check snapshot for this PR identity.
 }
 
 // CheckEvidence is the GitHub snapshot supplied to the independent reviewer.
