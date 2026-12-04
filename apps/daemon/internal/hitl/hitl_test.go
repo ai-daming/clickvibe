@@ -3,6 +3,8 @@ package hitl
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -42,9 +44,10 @@ func fixture(t *testing.T, state string) (context.Context, *store.Store, store.T
 }
 
 type fakeGitHub struct {
-	posts     int
-	comments  []github.Comment
-	postError error
+	posts          int
+	commentFetches int
+	comments       []github.Comment
+	postError      error
 }
 
 func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
@@ -52,6 +55,7 @@ func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
 }
 
 func (f *fakeGitHub) Comments(_ context.Context, _ config.Repo, issue int) ([]github.Comment, error) {
+	f.commentFetches++
 	if issue != 6 {
 		return nil, errors.New("comments requested against the wrong issue")
 	}
@@ -166,6 +170,106 @@ func TestGitHubReconcileCommandsStillParse(t *testing.T) {
 			t.Fatalf("/resume did not parse: %+v err=%v", got, err)
 		}
 	})
+}
+
+// Startup recovery and scheduler fallback open reconcile attentions through
+// the ControlAPI (openReconcileAttention below), so the poller is their only
+// GitHub audit surface when comment feedback is disabled.
+func TestGitHubObserverPublishesReconcileAuditWhenFeedbackDisabled(t *testing.T) {
+	ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+	poller.Resolve = repoResolver(false)
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("reconcile audit note not posted: err=%v posts=%d", err, fake.posts)
+	}
+	if fake.commentFetches != 0 {
+		t.Fatalf("disabled feedback must not poll comments: fetches=%d", fake.commentFetches)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fake.comments[0].Body
+	if !generatedAuditComment(body) {
+		t.Fatalf("audit note must end with the shared audit marker line: %q", body)
+	}
+	for _, want := range []string{
+		"paused for reconciliation",
+		"Phase: merge delivery",
+		"Cause: Check the remote result before resuming.",
+		fmt.Sprintf("key=reconcile/rev=%d", attention.Revision),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("audit note missing %q:\n%s", want, body)
+		}
+	}
+	for _, banned := range []string{"/resume", "/resolve-unmerged", markerPrefix} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("audit note leaked recovery commands or an attention marker %q:\n%s", banned, body)
+		}
+	}
+	// The observer pass mutates no task or attention state.
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Reconcile || got.ResumeState != store.Merging ||
+		got.ReconcileAction != "" || got.PendingEffect != "merge:abc123" {
+		t.Fatalf("audit pass advanced the task: %+v err=%v", got, err)
+	}
+	if attention.ExternalRefs[commentRef] != "" {
+		t.Fatalf("audit pass bound a HITL comment ref: %+v", attention.ExternalRefs)
+	}
+	// Repeated observer passes dedupe on the attention-revision key.
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("second tick must not repost: err=%v posts=%d", err, fake.posts)
+	}
+}
+
+func TestGitHubReconcileAuditFailureDegradesAndKeepsClaim(t *testing.T) {
+	ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+	poller.Resolve = repoResolver(false)
+	var logs strings.Builder
+	old := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	fake.postError = errors.New("gh: comment post refused")
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("audit failure must not fail the poll: err=%v posts=%d", err, fake.posts)
+	}
+	if !strings.Contains(logs.String(), "post failed, claim kept") {
+		t.Fatalf("expected one redacted warning line: %q", logs.String())
+	}
+	if _, err := db.OpenAttention(ctx, task.ID); err != nil {
+		t.Fatalf("attention must stay open behind the failed audit note: %v", err)
+	}
+	// The claim is kept on purpose: neither this nor a later tick retries
+	// the uncertain write.
+	fake.postError = nil
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("failed POST must keep the claim: err=%v posts=%d", err, fake.posts)
+	}
+}
+
+func TestGitHubReconcileFeedbackEnabledKeepsHITLPromptAsOnlyComment(t *testing.T) {
+	ctx, db, task, fake, poller := openReconcileAttention(t, "merge:abc123")
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("HITL prompt not posted: err=%v posts=%d", err, fake.posts)
+	}
+	body := fake.comments[0].Body
+	if generatedAuditComment(body) || strings.Contains(body, auditMarkerPrefix) {
+		t.Fatalf("feedback-enabled reconcile must post the HITL prompt, not an audit note: %q", body)
+	}
+	if !strings.Contains(body, "`/resume`") {
+		t.Fatalf("HITL prompt missing /resume: %q", body)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.ExternalRefs[commentRef] == "" {
+		t.Fatalf("HITL prompt not bound to the attention: %+v err=%v", attention, err)
+	}
+	// The bound comment suppresses both the HITL repost and the audit note
+	// when a later tick observes the config switched to disabled feedback.
+	poller.Resolve = repoResolver(false)
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("bound comment must suppress further comments across the config switch: err=%v posts=%d", err, fake.posts)
+	}
 }
 
 func TestGitHubFirstResponseIgnoresGeneratedAuditComments(t *testing.T) {

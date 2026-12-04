@@ -9,15 +9,20 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
 const (
-	commentRef        = "github_comment"
-	markerPrefix      = "<!-- clickvibe:attention "
-	auditMarkerPrefix = "<!-- clickvibe:audit "
+	commentRef   = "github_comment"
+	markerPrefix = "<!-- clickvibe:attention "
+	// auditMarkerPrefix identifies machine-generated audit comments by their
+	// standalone trailing line. It is the shared audit package constant so
+	// this poller and the audit publisher can never drift apart on the wire
+	// format used to tell audit trails apart from human responses.
+	auditMarkerPrefix = audit.MarkerPrefix
 	markerSuffix      = "-->"
 )
 
@@ -71,6 +76,21 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	}
 	existingRef := attention.ExternalRefs[commentRef]
 	shouldNotify := repo.Enabled && repo.GitHubCommentFeedback
+	// Startup recovery and scheduler fallback open reconcile attentions through
+	// the ControlAPI, so this observer pass is their only audit surface when
+	// the repo runs with GitHub comment feedback disabled. Publish the paused
+	// audit note at most once: the durable claim is keyed by the attention
+	// revision — the same key Engine claims — so repeated ticks, including
+	// after an uncertain POST outcome, never repost. The publisher is a
+	// non-blocking bypass: it performs no GitHub GETs, mutates no task or
+	// attention state, and feedback-enabled repos keep the HITL prompt below
+	// as the only blocking comment.
+	if attention.Kind == KindReconcileRequired && task.State == store.Reconcile &&
+		existingRef == "" && !repo.GitHubCommentFeedback {
+		publisher := audit.Publisher{Store: p.Store, GitHub: p.GitHub}
+		publisher.Reconcile(ctx, repo, task, attention.Revision, task.ResumeState,
+			errors.New(attention.Prompt))
+	}
 	if p.GitHub == nil || (!shouldNotify && existingRef == "") {
 		return nil, nil
 	}
