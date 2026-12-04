@@ -268,12 +268,65 @@ func TestExecutionLegacyRowsEnrichWithoutDuplicating(t *testing.T) {
 	}
 }
 
+func TestExecutionTerminalLegacyRunEnrichesWithoutRestarting(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hasOlderActor bool
+		event         string
+	}{
+		{"duplicate with late start", true, "run.started"},
+		{"duplicate with late progress", true, "run.progress"},
+		{"exact legacy row with late progress", false, "run.progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st := newTestService(t)
+			ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+			node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+				progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+			anchor := executionCardKey(testIssue)
+			if tc.hasOlderActor {
+				sendRunFrame(t, svc, node, "11", "run.started", daemonclient.RunLifecycle{
+					TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1, Label: "组件接入"})
+			}
+
+			finishedAt := time.Date(2026, 12, 2, 15, 1, 0, 0, time.UTC)
+			sendRunFrame(t, svc, node, "12", "run.finished", daemonclient.RunLifecycle{
+				TaskID: "t1", Role: "worker", RunID: 9, Status: "failed", Label: "组件接入",
+				Summary: "验证失败", FinishedAt: finishedAt})
+			_, before := latestExecutionCard(t, st, anchor)
+			if tc.hasOlderActor && (len(before.IntakeCard.Workers) != 2 || before.IntakeCard.Workers[1].ActorID != "") {
+				t.Fatalf("legacy finish inferred actor identity: %+v", before.IntakeCard.Workers)
+			}
+
+			if tc.event == "run.started" {
+				sendRunFrame(t, svc, node, "13", tc.event, daemonclient.RunLifecycle{
+					TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2})
+			} else {
+				sendRunFrame(t, svc, node, "13", tc.event, daemonclient.Progress{
+					TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2,
+					Type: "thinking", TS: finishedAt.Add(time.Minute)})
+			}
+
+			item, after := latestExecutionCard(t, st, anchor)
+			want := store.ExecutionWorker{RunID: 9, ActorID: "w-1", Turn: 2, Label: "组件接入",
+				Title: "🛠️ 组件接入（第 2 轮）", Status: "failed", Activity: "验证失败", UpdatedAt: finishedAt}
+			if item.Key != anchor+"/update/13" || !slices.Equal(after.IntakeCard.Workers, []store.ExecutionWorker{want}) {
+				t.Fatalf("reconciled snapshot = %s, %+v, want %+v", item.Key, after.IntakeCard.Workers, want)
+			}
+			if !slices.Equal(after.IntakeCard.ExecutionSteps, before.IntakeCard.ExecutionSteps) {
+				t.Fatalf("stale frame changed timeline: %+v", after.IntakeCard.ExecutionSteps)
+			}
+		})
+	}
+}
+
 func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	token := "ghp_" + strings.Repeat("x", 36)
 	cases := []struct{ in, want string }{
 		{"缺少模型凭据", "缺少模型凭据"},
 		{"exit 1: token " + token + " rejected", "exit 1: token [REDACTED] rejected"},
 		{"auth failed: bearer " + strings.Repeat("k", 20) + " expired", "auth failed: bearer [REDACTED] expired"},
+		{"auth failed:\r\n bearer\t" + strings.Repeat("k", 20) + "\n expired", "auth failed: bearer [REDACTED] expired"},
 		{"clone https://user:secret123@github.com/o/r failed", "clone [REDACTED]github.com/o/r failed"},
 	}
 	for _, tc := range cases {
@@ -286,6 +339,12 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	got := SanitizeSummary("deployment failed with exit status 1: "+token+" tail", 20)
 	if strings.Contains(got, "ghp_") || len([]rune(got)) > 21 || !strings.HasSuffix(got, "…") {
 		t.Errorf("bounded sanitize = %q", got)
+	}
+
+	// The old 480-rune pre-truncation left a short fragment of the second
+	// token that was visible after the long first token was redacted.
+	if got := executionSummary("ghp_" + strings.Repeat("y", 464) + "\n" + token); got != "[REDACTED] [REDACTED]" {
+		t.Errorf("run summary at credential boundary = %q", got)
 	}
 }
 
