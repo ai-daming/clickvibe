@@ -1,0 +1,220 @@
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+const (
+	maxCIMetadata = 256 << 10
+	maxCILog      = 8 << 10
+	maxCIRuns     = 3
+)
+
+var (
+	candidateSHA           = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	ciCredentialAssignment = regexp.MustCompile(`(?i)\b([\w.-]*(?:password|passwd|token|secret|api[_-]?key)["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,]+)`)
+)
+
+func ValidCandidateSHA(head string) bool { return candidateSHA.MatchString(head) }
+
+type diagnosticRun struct {
+	ID         int64  `json:"databaseId"`
+	Head       string `json:"headSha"`
+	Branch     string `json:"headBranch"`
+	Conclusion string `json:"conclusion"`
+	Name       string `json:"workflowName"`
+}
+
+// CIDiagnostics reads evidence only after binding the current PR to the task's
+// candidate. The check rollup comes from the same GitHub snapshot as the PR
+// identity. Subsequent Actions reads are pinned to the validated commit.
+func (c *Client) CIDiagnostics(ctx context.Context, repository string, number int, branch, head string) (string, error) {
+	if !validRepo(repository) || number <= 0 || branch == "" || !ValidCandidateSHA(head) {
+		return "", errors.New("invalid CI candidate identity")
+	}
+	if c.resolve == nil {
+		return "", errors.New("CI repository resolver is unavailable")
+	}
+	repo, err := c.resolve(ctx, repository)
+	if err != nil {
+		return "", fmt.Errorf("resolve CI repository: %s", SummarizeDiagnostic(err.Error()))
+	}
+	if !strings.EqualFold(repo.Repo, repository) || repo.BaseBranch == "" {
+		return "", errors.New("CI repository configuration does not match the task")
+	}
+	repoArg := "github.com/" + repo.Repo
+	env := c.Environment(repo)
+	out, _, err := readCIEvidence(ctx, env, maxCIMetadata, "pr", "view", strconv.Itoa(number), "--repo", repoArg,
+		"--json", "number,url,state,headRefName,headRefOid,baseRefName,isCrossRepository,statusCheckRollup")
+	if err != nil {
+		return "", fmt.Errorf("read PR #%d checks: %w", number, err)
+	}
+	var pr struct {
+		prPayload
+		CrossRepository *bool `json:"isCrossRepository"`
+	}
+	if err := json.Unmarshal(out, &pr); err != nil {
+		return "", fmt.Errorf("decode PR checks: %s", SummarizeDiagnostic(err.Error()))
+	}
+	expectedURL := "https://" + repoArg + "/pull/" + strconv.Itoa(number)
+	if pr.Number != number || !strings.EqualFold(pr.URL, expectedURL) || pr.State != "OPEN" ||
+		pr.CrossRepository == nil || *pr.CrossRepository || pr.HeadRefName != branch ||
+		!strings.EqualFold(pr.HeadRefOid, head) || pr.BaseRefName != repo.BaseBranch {
+		return "", errors.New("GitHub PR repository, state, head or base does not match the CI candidate")
+	}
+
+	var result strings.Builder
+	fmt.Fprintf(&result, "PR #%d, candidate %s\nPR check rollup:\n", number, head)
+	for i, check := range pr.Checks {
+		if i == 20 {
+			result.WriteString("Additional PR checks omitted.\n")
+			break
+		}
+		name, state := check.Name, check.Conclusion
+		if name == "" {
+			name, state = check.Context, check.State
+		}
+		if state == "" {
+			state = check.Status
+		}
+		fmt.Fprintf(&result, "- %s (%s)\n", SummarizeDiagnostic(redactCIEvidence(name, env)), SummarizeDiagnostic(redactCIEvidence(state, env)))
+	}
+	if len(pr.Checks) == 0 {
+		result.WriteString("GitHub returned no PR checks.\n")
+	}
+	out, _, err = readCIEvidence(ctx, env, maxCIMetadata, "run", "list", "--repo", repoArg,
+		"--commit", head, "--branch="+branch, "--limit", "20", "--json", "databaseId,headSha,headBranch,conclusion,workflowName")
+	if err != nil {
+		fmt.Fprintf(&result, "GitHub Actions runs unavailable: %s\n", err)
+		return result.String(), nil
+	}
+	var runs []diagnosticRun
+	if err := json.Unmarshal(out, &runs); err != nil {
+		return "", fmt.Errorf("decode candidate Actions runs: %s", SummarizeDiagnostic(err.Error()))
+	}
+	seen := make(map[int64]bool)
+	var failures []diagnosticRun
+	for _, run := range runs {
+		if run.ID <= 0 || seen[run.ID] || !strings.EqualFold(run.Head, head) || run.Branch != branch {
+			return "", errors.New("GitHub Actions returned a run outside the candidate or an invalid run ID")
+		}
+		seen[run.ID] = true
+		switch run.Conclusion {
+		case "failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale":
+			failures = append(failures, run)
+		}
+	}
+	if len(failures) == 0 {
+		result.WriteString("GitHub returned no failed Actions runs for this candidate.\n")
+		return result.String(), nil
+	}
+	if len(failures) > maxCIRuns {
+		result.WriteString("Failed-step logs limited to the first three failed runs.\n")
+		failures = failures[:maxCIRuns]
+	}
+
+	// Read the independent logs concurrently within the same request deadline.
+	logs := make([]string, len(failures))
+	var wg sync.WaitGroup
+	for i, run := range failures {
+		wg.Go(func() {
+			out, truncated, err := readCIEvidence(ctx, env, maxCILog, "run", "view",
+				strconv.FormatInt(run.ID, 10), "--repo", repoArg, "--log-failed")
+			switch {
+			case err != nil:
+				logs[i] = "Failed-step log unavailable: " + err.Error()
+			case len(bytes.TrimSpace(out)) == 0:
+				logs[i] = "GitHub returned no failed-step log content."
+			default:
+				if truncated {
+					// Drop the last partial line before redaction.
+					out = out[:bytes.LastIndexByte(out, '\n')+1]
+				}
+				logs[i] = strings.TrimSpace(redactCIEvidence(string(out), env))
+				if truncated {
+					logs[i] += "\nFailed-step log truncated."
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for i, run := range failures {
+		fmt.Fprintf(&result, "\nActions run %d %s (%s)\n%s\n", run.ID, SummarizeDiagnostic(redactCIEvidence(run.Name, env)), run.Conclusion, logs[i])
+	}
+	return result.String(), nil
+}
+
+// readCIEvidence uses the daemon identity, caps captured output while gh is
+// running, and shares the caller's deadline. Interactive commands and direct
+// worker-selected arguments never enter this path.
+func readCIEvidence(ctx context.Context, env []string, limit int, args ...string) ([]byte, bool, error) {
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.Env = env
+	cmd.WaitDelay = 100 * time.Millisecond
+	stdout := ciOutput{limit: limit}
+	stderr := ciOutput{limit: maxCILog}
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		cause := err
+		if ctx.Err() != nil {
+			cause = ctx.Err()
+		}
+		detail := stderr.buf.String()
+		if stderr.truncated {
+			detail = detail[:strings.LastIndexByte(detail, '\n')+1]
+		}
+		if detail := SummarizeDiagnostic(redactCIEvidence(detail, env)); detail != "" {
+			return nil, false, fmt.Errorf("GitHub CLI: %s (%w)", detail, cause)
+		}
+		return nil, false, fmt.Errorf("GitHub CLI returned no error detail: %w", cause)
+	}
+	if stdout.truncated && limit == maxCIMetadata {
+		return nil, false, errors.New("GitHub CI metadata exceeded the output limit")
+	}
+	return stdout.buf.Bytes(), stdout.truncated, nil
+}
+
+type ciOutput struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (w *ciOutput) Write(p []byte) (int, error) {
+	size := min(len(p), w.limit-w.buf.Len())
+	w.truncated = w.truncated || size < len(p)
+	w.buf.Write(p[:size])
+	return len(p), nil
+}
+
+func redactCIEvidence(detail string, env []string) string {
+	for _, kv := range env {
+		name, value, _ := strings.Cut(kv, "=")
+		switch name {
+		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+			if value != "" {
+				detail = strings.ReplaceAll(detail, value, "[REDACTED]")
+			}
+		}
+	}
+	detail = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return ' '
+		}
+		return r
+	}, detail)
+	detail = RedactDiagnostic(detail)
+	detail = ciCredentialAssignment.ReplaceAllString(detail, "${1}[REDACTED]")
+	return tokenSchemePattern.ReplaceAllString(detail, "$1 [REDACTED]")
+}

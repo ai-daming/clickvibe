@@ -45,11 +45,12 @@ active, and spawn the next worker only after the previous one finishes or is
 closed.`
 
 const ciRepairBrief = `For a ci_checks_failed mailbox event, use its PR number, candidate HEAD,
-failed-check summary, and repair round and limit. First inspect the real logs with
-gh pr checks <PR> --repo <owner/repo> and gh run view <run-id> --log-failed --repo <owner/repo>.
+failed-check summary, and repair round and limit. Run cv-worker ci-diagnose --head <candidate-HEAD>
+to read the candidate's PR checks and available failed-step logs through the daemon.
+If optional log details are unavailable, use the check summary and local reproduction.
 Fix code, test, type, lint, or build failures in the worktree and run the relevant local checks
-before reporting done. For an external service, billing, permission, missing secret, or
-infrastructure blocker, immediately return {"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
+before reporting done. For a confirmed external service, billing, permission, missing secret,
+or infrastructure blocker, immediately return {"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
 Name the check and the human action needed. Omit credential values and private log content.
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 

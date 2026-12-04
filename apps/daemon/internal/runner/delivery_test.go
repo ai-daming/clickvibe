@@ -260,6 +260,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 						if leadCalls == 1 && (req.Resume || req.SessionID != "") {
 							return Result{}, errors.New("a new Lead incorrectly inherited a session")
 						}
+						if leadCalls == 1 && !strings.Contains(req.Prompt, "cv-worker ci-diagnose --head <candidate-HEAD>") {
+							return Result{}, errors.New("new Lead prompt omitted the task-local CI diagnostics command")
+						}
 						if leadCalls > 1 && (!req.Resume || req.SessionID != leadSession) {
 							return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)
 						}
@@ -300,7 +303,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 								return Result{}, fmt.Errorf("automatic CI wake opened attention: %v", err)
 							}
 							for _, evidence := range []string{
-								"ci_checks_failed", "gh pr checks", "gh run view", "--log-failed", "needs_input",
+								"ci_checks_failed", "cv-worker ci-diagnose --head <candidate-HEAD>", "optional log details are unavailable", "needs_input",
 								"build and typecheck (FAILURE)", "deployment (ERROR)", "packaging Authorization: Bearer [REDACTED] (FAILURE)", `"pr_number":17`,
 								fmt.Sprintf(`"round":%d`, leadCalls-1), `"limit":2`, remote.branchHead(remote.pr.HeadBranch),
 							} {

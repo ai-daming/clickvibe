@@ -20,9 +20,10 @@ import (
 )
 
 type Options struct {
-	Store      *store.Store
-	LogRoot    string
-	Executable string
+	Store         *store.Store
+	LogRoot       string
+	Executable    string
+	CIDiagnostics func(ctx context.Context, repo string, pr int, branch, head string) (string, error)
 	// StateDir enables the stable hot-upgrade runtime: a fixed cv-worker
 	// alias, per-task persisted tokens, control sockets, durable mailboxes
 	// and a durable at-most-once journal that survive daemon restarts.
@@ -476,6 +477,8 @@ func (m *Manager) dispatch(ctx context.Context, taskID, id, token string, contro
 		return Response{}, errors.New("worker: request id must be a UUID")
 	}
 	switch req.Op {
+	case ciDiagnoseOp:
+		return m.ciDiagnose(ctx, taskID, token, req)
 	case "list", "status", "logs":
 		// Pure reads are safe to re-run directly; never journal them.
 		return m.execute(ctx, taskID, controller, req)

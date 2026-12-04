@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/browserqa"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/google/uuid"
 )
 
@@ -36,6 +37,7 @@ const helpText = `Usage: cv-worker <command> [arguments]
   status WORKER_ID
   logs WORKER_ID [--tail N] [--type TYPE[,TYPE...]]
   logs WORKER_ID --raw [--offset BYTES]
+  ci-diagnose --head SHA
   browser-qa --scenario PATH [--timeout 1m]
 `
 
@@ -68,6 +70,13 @@ func CLI(ctx context.Context, args []string, stdout io.Writer) error {
 	if resp.Error != "" {
 		return fmt.Errorf("worker: %s", resp.Error)
 	}
+	if req.Op == ciDiagnoseOp {
+		if resp.CIDiagnostics == "" {
+			return errors.New("worker: daemon returned no CI diagnostics")
+		}
+		_, err := io.WriteString(stdout, resp.CIDiagnostics)
+		return err
+	}
 	if req.Op == "logs" {
 		if req.Raw {
 			if _, err := io.WriteString(stdout, resp.RawLog); err != nil {
@@ -98,6 +107,14 @@ func cliRequest(op string, args []string) (Request, error) {
 	flags := flag.NewFlagSet(op, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	switch op {
+	case ciDiagnoseOp:
+		flags.StringVar(&req.Head, "head", "", "full candidate HEAD SHA")
+		if err := flags.Parse(args); err != nil {
+			return req, err
+		}
+		if flags.NArg() != 0 || !github.ValidCandidateSHA(req.Head) {
+			return req, errors.New("worker: ci-diagnose requires --head with a full candidate HEAD SHA")
+		}
 	case "spawn":
 		taskFile := flags.String("task-file", "", "worker instructions file")
 		files := flags.String("files", "", "comma-separated target files")
