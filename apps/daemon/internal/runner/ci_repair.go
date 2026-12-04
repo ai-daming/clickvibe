@@ -155,7 +155,7 @@ func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo 
 			if limit == 0 {
 				reason = "此仓库已禁用自动修复"
 			}
-			prompt := fmt.Sprintf("代码审查阶段的 GitHub CI 未通过。PR #%d，HEAD %s。%s。%s。请处理外部阻断或回复修复指示，Lead 将继续开发。也可以取消任务。",
+			prompt := fmt.Sprintf("代码审查阶段的 GitHub CI 未通过。PR #%d，HEAD %s。%s。%s。请处理外部阻断或回复修复指示，Lead 将继续开发。",
 				failure.prNumber, failure.head, failure.summary, reason)
 			if err := tx.NewAttention(current, store.NeedsInput, prompt); err != nil {
 				return err

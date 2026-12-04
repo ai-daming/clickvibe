@@ -215,16 +215,28 @@ esac
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, tc := range []struct {
-		name  string
-		limit int
+		name          string
+		limit, rounds int
+		pauseReason   string
 	}{
 		{name: "Lead mailbox", limit: 2},
-		{name: "human attention", limit: 0},
+		{name: "opt out", pauseReason: "此仓库已禁用自动修复"},
+		{name: "cap reached", limit: 2, rounds: 2, pauseReason: "已用完 2 轮自动修复额度"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, task, repo, _, wsDir := newReviewerFixture(t)
 			repo.MaxCIRepairRounds = tc.limit
 			ctx := t.Context()
+			if tc.rounds > 0 {
+				var err error
+				task, err = engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+					current.CIRepairRounds = tc.rounds
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			pr, err := github.New(nil).GetPR(ctx, repo, task.PRNumber)
 			if err != nil {
 				t.Fatal(err)
@@ -237,7 +249,7 @@ esac
 			if err := engine.routeReviewCIError(ctx, &task, repo, gateErr); err != nil {
 				t.Fatal(err)
 			}
-			if tc.limit > 0 {
+			if tc.pauseReason == "" {
 				messages, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID))
 				if err != nil {
 					t.Fatal(err)
@@ -257,8 +269,10 @@ esac
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !strings.Contains(attention.Prompt, want) || strings.Contains(attention.Prompt, "optional-") {
-					t.Fatalf("unexpected human attention: %q", attention.Prompt)
+				wantPrompt := fmt.Sprintf("代码审查阶段的 GitHub CI 未通过。PR #21，HEAD %s。%s。%s。请处理外部阻断或回复修复指示，Lead 将继续开发。",
+					reviewCandidateHEAD, want, tc.pauseReason)
+				if attention.Kind != store.NeedsInput || attention.Prompt != wantPrompt {
+					t.Fatalf("attention kind = %q, prompt = %q, want %q with prompt %q", attention.Kind, attention.Prompt, store.NeedsInput, wantPrompt)
 				}
 			}
 		})
