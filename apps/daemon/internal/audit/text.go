@@ -349,8 +349,17 @@ var (
 	// "Bearer<NBSP><value>" slip through unredacted. The class is exactly the
 	// whitespace set strings.Fields folds (see redactionSep).
 	auditAuthPattern = regexp.MustCompile(`(?i)\b(bearer|basic|token)[\s\p{Z}\x{0085}]+[A-Za-z0-9._~+/=-]+`)
-	// URL-embedded credentials (https://user:pass@host).
-	auditURLCredentialPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git)://)[^\s:@/]+:[^\s@/]+@`)
+	// URL-embedded credentials (https://user:pass@host). The scheme set and
+	// userinfo shapes mirror the producer's source-masking contract: typed CLI
+	// evidence reaches this sweep as the UNMODIFIED retained stderr (the
+	// producer's config.Proxy.RedactURLCredentials runs only on its string
+	// path), so this rule must cover every userinfo form internal/config's
+	// proxy rule masks — http/https/socks5/socks5h — plus the egress-only
+	// ssh/git schemes, and credential-only userinfo (socks5://token@host)
+	// alongside user:password. A path, query, or fragment between the scheme
+	// and the @ never matches (the userinfo classes exclude /?#"<>), so safe
+	// URL suffixes, query strings, and repo refs stay intact.
+	auditURLCredentialPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git|socks5h?)://)(?:[^\s:@/]+:[^\s@/]+|[^\s:?#"<>/]+)@`)
 	// key=value / key: value secret assignments, quoted values included; the
 	// assignment separator is Unicode-aware for the same reason as above. The
 	// key may carry a closing quote — embedded JSON diagnostics write
@@ -573,7 +582,9 @@ func secretEdits(text string, budget int) ([]redactionEdit, bool) {
 		}
 		edits = append(edits, redactionEdit{loc[3], loc[1], " [REDACTED]", false})
 	}
-	// URL userinfo: the scheme and the trailing @ stay in the text.
+	// URL userinfo (user:password or credential-only): the scheme and the
+	// trailing @ stay in the text. Group 1 is still the scheme and the match
+	// still ends at the @, so the edit replaces exactly the userinfo run.
 	for _, loc := range auditURLCredentialPattern.FindAllStringSubmatchIndex(text, -1) {
 		if full() {
 			return nil, false
