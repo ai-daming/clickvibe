@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -382,6 +383,61 @@ func TestCompactSuppressesProgress(t *testing.T) {
 				t.Fatalf("%s must not report progress, got %d items", mode, got)
 			}
 		})
+	}
+}
+
+func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
+	svc, st := newTestService(t)
+	anchor := executionCardKey(testIssue)
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	legacyStep := store.ExecutionStep{Text: "Worker #8（组件接入） · 正在分析", At: at}
+	previous, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+		Anchor: anchor, CardOnly: true, LastExecutionEvent: 100,
+		ExecutionSteps: []store.ExecutionStep{legacyStep},
+		Workers: []store.ExecutionWorker{{RunID: 8, Title: "Worker #8（组件接入）",
+			Status: "running", Activity: "正在分析", UpdatedAt: at}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: previous}); err != nil {
+		t.Fatal(err)
+	}
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+	heartbeat := daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1,
+		Type: "thinking", TS: at.Add(time.Second),
+	}
+	sendRunFrame(t, svc, node, "101", "run.progress", heartbeat)
+	sendRunFrame(t, svc, node, "102", "run.progress", heartbeat)
+	item, payload := latestExecutionCard(t, st, anchor)
+	want := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 1,
+		Label: "组件接入", Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
+	if item.Key != anchor+"/update/101" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) ||
+		!slices.Equal(payload.IntakeCard.ExecutionSteps, []store.ExecutionStep{legacyStep}) {
+		t.Fatalf("heartbeat must persist actor metadata only: %s %+v", item.Key, payload.IntakeCard)
+	}
+
+	round2 := daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2}
+	sendRunFrame(t, svc, node, "103", "run.started", round2)
+	round2.Status, round2.Summary, round2.FinishedAt = "completed", "交付完成", at.Add(2*time.Second)
+	sendRunFrame(t, svc, node, "104", "run.finished", round2)
+	sendRunFrame(t, svc, node, "105", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1,
+		Status: "failed", Summary: "迟到的原因", FinishedAt: at.Add(3 * time.Second),
+	})
+	item, payload = latestExecutionCard(t, st, anchor)
+	want.RunID, want.Turn, want.Title = 9, 2, "🛠️ 组件接入（第 2 轮）"
+	want.Status, want.Activity, want.UpdatedAt = "completed", round2.Summary, round2.FinishedAt
+	if item.Key != anchor+"/update/104" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) {
+		t.Fatalf("want one completed row and zero running: %s %+v", item.Key, payload.IntakeCard.Workers)
+	}
+	if got := timelineTexts(payload.IntakeCard); !slices.Equal(got, []string{
+		legacyStep.Text, "已派发 🛠️ 组件接入（第 2 轮）", "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成",
+	}) {
+		t.Fatalf("unexpected round timeline: %q", got)
 	}
 }
 

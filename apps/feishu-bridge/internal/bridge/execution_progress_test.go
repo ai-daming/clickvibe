@@ -327,11 +327,16 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 		{"exit 1: token " + token + " rejected", "exit 1: token [REDACTED] rejected"},
 		{"auth failed: bearer " + strings.Repeat("k", 20) + " expired", "auth failed: bearer [REDACTED] expired"},
 		{"auth failed:\r\n bearer\t" + strings.Repeat("k", 20) + "\n expired", "auth failed: bearer [REDACTED] expired"},
+		{"HTTP 401 Authorization: Bearer a", "HTTP 401 Authorization: Bearer [REDACTED]"},
+		{"HTTP 401 Authorization: Bearer zQ7nP4", "HTTP 401 Authorization: Bearer [REDACTED]"},
 		{"clone https://user:secret123@github.com/o/r failed", "clone [REDACTED]github.com/o/r failed"},
 	}
 	for _, tc := range cases {
 		if got := SanitizeSummary(tc.in, 120); got != tc.want {
 			t.Errorf("SanitizeSummary(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := SanitizeSummary(tc.want, 120); got != tc.want {
+			t.Errorf("redacting an already sanitized summary = %q, want %q", got, tc.want)
 		}
 	}
 	// Bounding happens after redaction so no fragment of the secret can
@@ -345,6 +350,66 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	// token that was visible after the long first token was redacted.
 	if got := executionSummary("ghp_" + strings.Repeat("y", 464) + "\n" + token); got != "[REDACTED] [REDACTED]" {
 		t.Errorf("run summary at credential boundary = %q", got)
+	}
+}
+
+func TestExecutionFailureRedactsShortBearer(t *testing.T) {
+	svc, st := newTestService(t)
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref}}
+	anchor := executionCardKey(testIssue)
+	const secret = "zQ7nP4"
+	const reason = "HTTP 401 Authorization: Bearer [REDACTED]"
+	for i, status := range []string{"aborted", "failed"} {
+		sendRunFrame(t, svc, node, fmt.Sprint(i+1), "run.finished", daemonclient.RunLifecycle{
+			TaskID: "t1", Role: "worker", RunID: int64(i + 8), Status: status,
+			Summary: "HTTP 401 Authorization: Bearer " + secret,
+		})
+		item, payload := latestExecutionCard(t, st, anchor)
+		if strings.Contains(string(item.Payload), secret) {
+			t.Fatal("execution outbox payload contains the cleartext Bearer value")
+		}
+		if card := payload.IntakeCard; card.Workers[i].Activity != reason ||
+			!strings.Contains(card.ExecutionSteps[i].Text, reason) {
+			t.Fatalf("missing redacted diagnosis for %s: %+v", status, card)
+		}
+	}
+}
+
+func TestExecutionAnalyzingHeartbeatEnrichesAttemptAndReconcilesDuplicate(t *testing.T) {
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	actor := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Label: "Worker", Title: "🛠️ Worker",
+		Status: "running", Activity: "正在分析", UpdatedAt: at}
+	update := actor
+	update.Turn, update.UpdatedAt = 1, at.Add(time.Second)
+	for _, tc := range []struct{ name, duplicateStatus string }{
+		{"missing attempt", ""},
+		{"running duplicate", "running"},
+		{"terminal duplicate", "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			duplicate := actor
+			duplicate.ActorID, duplicate.Status = "", tc.duplicateStatus
+			want := actor
+			want.Turn = 1
+			if tc.duplicateStatus == "failed" {
+				duplicate.Activity = "HTTP 401"
+				want.Status, want.Activity = duplicate.Status, duplicate.Activity
+			}
+			card := store.IntakeCard{Workers: []store.ExecutionWorker{actor}}
+			if tc.duplicateStatus != "" {
+				withAttempt := actor
+				withAttempt.Turn = 1
+				card.Workers = []store.ExecutionWorker{duplicate, withAttempt}
+			}
+			if title, ok := updateExecutionWorker(&card, update); !ok || title != "" ||
+				!slices.Equal(card.Workers, []store.ExecutionWorker{want}) {
+				t.Fatalf("heartbeat must reconcile metadata and retain the outcome: %q %t %+v", title, ok, card.Workers)
+			}
+			if title, ok := updateExecutionWorker(&card, update); ok || title != "" {
+				t.Fatalf("ordinary heartbeat changed the card: %q %t", title, ok)
+			}
+		})
 	}
 }
 

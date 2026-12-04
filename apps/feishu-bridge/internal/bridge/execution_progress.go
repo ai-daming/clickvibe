@@ -88,21 +88,24 @@ func DisplayWorkerTitle(title string) string {
 	return "🛠️ " + title
 }
 
-// secretFragments matches credential-shaped fragments that legacy or raw
-// failure summaries may still carry. Upstream daemon redaction is the first
-// line of defense; this narrow bridge-side pass is the second, applied only
-// to failure/result summaries and worker activities. Matched keywords and
-// the bearer prefix are preserved so the cause stays readable.
+// secretFragments matches credentials that execution card text may still
+// carry. Explicit Bearer values need no minimum length.
 var secretFragments = regexp.MustCompile(
 	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
-		`(bearer[ ]+|(?:authorization|api[_-]?key|access[_-]?token|token|secret|password)["':= ]{1,3})[^\s"']{8,}|` +
+		`(\bbearer\s+)[^\s"']+|` +
+		`((?:authorization|api[_-]?key|access[_-]?token|token|secret|password)["':= ]{1,3})[^\s"']{8,}|` +
 		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
+
+// RedactCredentials masks credentials while preserving the text's formatting.
+func RedactCredentials(text string) string {
+	return secretFragments.ReplaceAllString(text, "${1}${2}[REDACTED]")
+}
 
 // SanitizeSummary flattens and redacts a summary before bounding it to max
 // runes. The app renderer also calls it for legacy persisted worker summaries.
 func SanitizeSummary(line string, max int) string {
 	flat := strings.Join(strings.Fields(line), " ")
-	return truncateRunes(secretFragments.ReplaceAllString(flat, "${1}[REDACTED]"), max)
+	return truncateRunes(RedactCredentials(flat), max)
 }
 
 // executionSummary folds a run result summary into one bounded redacted
@@ -386,15 +389,16 @@ func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker)
 		}
 	}
 	keepOutcome := sameRun.RunID == update.RunID && workerTurnTerminal(sameRun.Status) && update.Status == "running"
-	if keepOutcome && duplicate == -1 && (previous.ActorID != "" || update.ActorID == "") {
+	enrichActor := previous.ActorID == "" && update.ActorID != ""
+	heartbeat := !newTurn && update.Status == "running" && previous.Status == "running" &&
+		update.Activity == "正在分析" && previous.Activity == "正在分析"
+	// An unchanged activity still needs a snapshot when it enriches or
+	// reconciles the worker row.
+	if (keepOutcome || heartbeat) && duplicate == -1 && !enrichActor && update.Turn <= previous.Turn {
 		return "", false
 	}
-	if !keepOutcome && !newTurn && update.Status == "running" && previous.Status == "running" &&
-		update.Activity == "正在分析" && previous.Activity == "正在分析" {
-		return "", false // unchanged analyzing heartbeat
-	}
 	applied := previous
-	if previous.ActorID == "" && update.ActorID != "" {
+	if enrichActor {
 		applied.ActorID = update.ActorID // enrich, never duplicate
 	}
 	if update.Turn > applied.Turn {
@@ -413,7 +417,7 @@ func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker)
 	applied.RunID = update.RunID
 	if keepOutcome {
 		applied.Status, applied.Activity, applied.UpdatedAt = sameRun.Status, sameRun.Activity, sameRun.UpdatedAt
-	} else {
+	} else if !heartbeat {
 		applied.Status, applied.Activity = update.Status, update.Activity
 		if !update.UpdatedAt.IsZero() {
 			applied.UpdatedAt = update.UpdatedAt
@@ -423,7 +427,7 @@ func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker)
 	if duplicate != -1 {
 		card.Workers = slices.Delete(card.Workers, duplicate, duplicate+1)
 	}
-	if keepOutcome {
+	if keepOutcome || heartbeat {
 		return "", true
 	}
 	return applied.Title, true

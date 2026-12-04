@@ -274,9 +274,10 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		lines = append(lines, fmt.Sprintf("另外 %d 个 Worker 已在本轮派发", start))
 	}
 	for _, worker := range card.Workers[start:] {
-		status := worker.Activity
+		var status string
 		switch worker.Status {
 		case "running":
+			status = bridge.RedactCredentials(worker.Activity)
 			if status == "" {
 				status = "已派发"
 			}
@@ -336,7 +337,7 @@ func cardTimeline(card *store.IntakeCard) []string {
 	}
 	lines := make([]string, 0, len(card.Timeline)+len(card.ExecutionSteps))
 	for _, line := range card.Timeline {
-		lines = append(lines, withExecutionRoleIcon(line))
+		lines = append(lines, bridge.RedactCredentials(withExecutionRoleIcon(line)))
 	}
 	for _, step := range card.ExecutionSteps {
 		prefix := ""
@@ -350,7 +351,7 @@ func cardTimeline(card *store.IntakeCard) []string {
 			}
 			prefix += " · "
 		}
-		line := prefix + withExecutionRoleIcon(step.Text)
+		line := prefix + bridge.RedactCredentials(withExecutionRoleIcon(step.Text))
 		if step.Count > 1 {
 			line += fmt.Sprintf(" ×%d", step.Count)
 		}
