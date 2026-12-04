@@ -109,10 +109,20 @@ func taskMailboxLimit(rawQuery string) (int, error) {
 	return limit, nil
 }
 
+const displayCredentialKey = `(?:[a-z][a-z0-9]*[_-])*(?:api[_ -]?key|token|password|secret|secret[_ -]?access[_ -]?key)`
+
 var (
 	// Display text can include tool errors or user-provided labels.
-	displayURL          = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	displayCredential   = regexp.MustCompile(`(?i)\b(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|(?:[a-z][a-z0-9]*[_-])*(?:api[_ -]?key|token|password|secret|secret[_ -]?access[_ -]?key)["']?\s*[:=]\s*["']?)[^\s,"';]+|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+`)
+	displayURL = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	// A backslash escapes the next character. Without a closing quote, redact
+	// through the end of the field, including a possible trailing backslash.
+	displayQuotedCredential = regexp.MustCompile(`(?i)(?:` +
+		`["']?\b(?:authorization|cookie)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?|` +
+		`\bbearer\s+|` +
+		`(?:--|["']?\b)` + displayCredentialKey + `["']?\s*[:=]\s*|` +
+		`--` + displayCredentialKey + `\s+` +
+		`)(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?\z))`)
+	displayCredential   = regexp.MustCompile(`(?i)\b(?:(?:authorization|cookie)["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?|bearer\s+|` + displayCredentialKey + `["']?\s*[:=]\s*["']?)[^\s,"';]+|\b(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+`)
 	displayAbsolutePath = regexp.MustCompile(`(^|[\s"'=<(:,\x60])(?:[A-Za-z]:[/\\]|/|\\\\)[^\s"'<>\x60]+`)
 	windowsVolume       = regexp.MustCompile(`^[A-Za-z]:`)
 )
@@ -127,6 +137,8 @@ func newActorResponse(actor store.Actor, token string) actorResponse {
 	}
 	redact := strings.NewReplacer(replacements...)
 	display := func(value string) string {
+		// URL redaction can remove backslashes that determine quote boundaries.
+		value = displayQuotedCredential.ReplaceAllString(value, "[REDACTED]")
 		value = displayURL.ReplaceAllString(value, "[URL]")
 		value = displayCredential.ReplaceAllString(value, "[REDACTED]")
 		value = displayAbsolutePath.ReplaceAllString(value, "${1}[PATH]")

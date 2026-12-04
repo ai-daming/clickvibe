@@ -141,6 +141,52 @@ func TestTaskActorsAuthorization(t *testing.T) {
 	}
 }
 
+func TestTaskActorsQuotedCredentials(t *testing.T) {
+	db := openStore(t, 100)
+	task := insertTask(t, db)
+	lead := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead"}
+	if err := db.Change(t.Context(), func(tx *store.Tx) error { return tx.CreateActor(&lead) }); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Store: db, Token: "test-token"})
+	path := "/api/v1/tasks/" + task.ID + "/actors"
+	for _, tc := range []struct{ name, summary, want string }{
+		{"json key", `Tool output: {"password":"synthetic json-tail", "status":"done"}`,
+			`Tool output: {[REDACTED], "status":"done"}`},
+		{"escaped double quote", `before OPENAI_API_KEY="synthetic \"double-tail"; after`,
+			`before [REDACTED]; after`},
+		{"escaped single quote", `before --password 'synthetic \'single-tail'; after`,
+			`before [REDACTED]; after`},
+		{"cli equals and escaped backslash", `before --api-key="synthetic cli-tail\\"; after`,
+			`before [REDACTED]; after`},
+		{"authorization scheme and URL", `before Authorization: Bearer "https://example.test/\" auth-tail"; after`,
+			`before [REDACTED]; after`},
+		{"adjacent credentials", `before cookie='synthetic cookie-tail',Bearer "synthetic bearer-tail"; after`,
+			`before [REDACTED],[REDACTED]; after`},
+		{"unfinished double quote", "before password=\"synthetic\ndouble-tail\\", `before [REDACTED]`},
+		{"unfinished single quote", `before token='synthetic \'unfinished-tail`, `before [REDACTED]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lead.LastSummary = tc.summary
+			if err := db.Change(t.Context(), func(tx *store.Tx) error { return tx.SaveActor(&lead) }); err != nil {
+				t.Fatal(err)
+			}
+			rec := nodeRequest(h, http.MethodGet, path, "", nil)
+			requireCode(t, rec, http.StatusOK)
+			var response taskActorsResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if len(response.Actors) != 1 {
+				t.Fatalf("actor count = %d, want 1", len(response.Actors))
+			}
+			if got := response.Actors[0].LastSummary; got != tc.want {
+				t.Errorf("summary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTaskActorsMissingAndEmptyTask(t *testing.T) {
 	db := openStore(t, 100)
 	task := insertTask(t, db)
