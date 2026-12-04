@@ -605,11 +605,15 @@ func TestAuditClaimMarkerReconcile(t *testing.T) {
 	// A reconcile milestone for a task with a non-reconcile open attention
 	// (wrong kind) is stale too: retired, never delivered.
 	if err := db.Change(ctx, func(tx *Tx) error {
-		return tx.ResolveAttention(mustOpenAttention(t, ctx, db), "control", "/resume")
+		attention, err := tx.OpenAttention("t-audit")
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "control", "/resume")
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetAttention(ctx, "t-audit", "reviewing", NeedsInput, "needs_input", "question"); err != nil {
+	if err := db.SetAttention(ctx, "t-audit", Reconcile, NeedsInput, "needs_input", "question"); err != nil {
 		t.Fatal(err)
 	}
 	enqueue(AuditEvent{TaskID: "t-audit", Key: "reconcile/rev=1", Kind: AuditReconcile, Round: 1},
