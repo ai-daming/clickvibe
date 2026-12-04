@@ -6,16 +6,25 @@ package intake
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
-// Intent values produced by the agent's structured result.
+// Intent values produced by the agent's structured result. IntentAlreadySatisfied
+// reports a preflight hit: the read-only technical checkup verified the
+// request is already supported or the problem already fixed. It never
+// authorizes issue creation; the runner replies with the structured evidence
+// and waits for the requester to confirm closure or specify the uncovered
+// difference.
 const (
-	IntentComplete   = "complete"
-	IntentCancel     = "cancel"
-	IntentHold       = "hold"
-	IntentSupplement = "supplement"
-	IntentUnclear    = "unclear"
+	IntentComplete         = "complete"
+	IntentCancel           = "cancel"
+	IntentHold             = "hold"
+	IntentSupplement       = "supplement"
+	IntentUnclear          = "unclear"
+	IntentAlreadySatisfied = "already_satisfied"
 )
 
 // DuplicateChoice values on Result.
@@ -45,6 +54,12 @@ type Turn struct {
 	// Handled marks turns already acknowledged in a previous agent round.
 	// Only unhandled turns of the current batch may justify decisions.
 	Handled bool
+	// AfterPreflight is the authoritative runner annotation marking
+	// requester/user turns chronologically after the latest persisted
+	// preflight assistant notice. Go-only context: the model can never set
+	// it, and validation treats it as ground truth for pending-preflight
+	// citations.
+	AfterPreflight bool
 }
 
 // AttachmentRef points at a local, already-downloaded file.
@@ -70,7 +85,11 @@ type Request struct {
 	// PendingQuestion is the previously asked duplicate question text, if
 	// the last batch ended with a "reuse or create new?" prompt.
 	PendingQuestion string
-	reportProgress  func(agentProgress)
+	// PendingPreflight is Go-only context: true while a persisted preflight
+	// (already_satisfied) notice is awaiting the requester's closure or the
+	// uncovered difference. It gates the stricter pending validation rules.
+	PendingPreflight bool
+	reportProgress   func(agentProgress)
 }
 
 type agentProgress string
@@ -92,6 +111,20 @@ type Draft struct {
 	AcceptanceCriteria string   `json:"acceptance_criteria"`
 	Dependencies       []string `json:"dependencies,omitempty"`
 	ArchitectureImpact string   `json:"architecture_impact,omitempty"`
+	// DesignModuleAnchors / TechnicalConstraints carry read-only checkup
+	// findings: verified module/doc anchors and verified technical
+	// constraints. Both optional; rendered inside the Architecture &
+	// Technical Constraints section, absent for legacy drafts.
+	DesignModuleAnchors  []string `json:"design_module_anchors,omitempty"`
+	TechnicalConstraints []string `json:"technical_constraints,omitempty"`
+}
+
+// PreflightEvidence is one observed fact backing an already_satisfied
+// preflight conclusion: a repo-relative path plus the specific fact
+// verified against the read-only snapshot.
+type PreflightEvidence struct {
+	Path string `json:"path"`
+	Fact string `json:"fact"`
 }
 
 // Result is the strictly typed JSON the agent must emit on stdout.
@@ -108,6 +141,15 @@ type Result struct {
 	// "reuse" (with DuplicateIssue) or "new".
 	DuplicateChoice string `json:"duplicate_choice,omitempty"`
 	DuplicateIssue  int    `json:"duplicate_issue,omitempty"`
+	// PreflightEvidence backs an already_satisfied preflight conclusion;
+	// forbidden for every other intent.
+	PreflightEvidence []PreflightEvidence `json:"preflight_evidence,omitempty"`
+	// PreflightDifferenceMessageID / PreflightDifference carry the business
+	// difference left uncovered by the prior preflight evidence, cited by a
+	// requester turn the runner annotated AfterPreflight. Required for a
+	// pending complete; forbidden everywhere else.
+	PreflightDifferenceMessageID string `json:"preflight_difference_message_id,omitempty"`
+	PreflightDifference          string `json:"preflight_difference,omitempty"`
 }
 
 // DedupeRequest asks the agent to match a draft against known open issues.
@@ -131,8 +173,156 @@ type Agent interface {
 
 func validIntent(s string) bool {
 	switch s {
-	case IntentComplete, IntentCancel, IntentHold, IntentSupplement, IntentUnclear:
+	case IntentComplete, IntentCancel, IntentHold, IntentSupplement, IntentUnclear, IntentAlreadySatisfied:
 		return true
+	}
+	return false
+}
+
+// validatePreflightResult enforces the shared preflight contract on top of a
+// parsed Result. Both the Pi intake validation and the runner guard call it.
+// Errors are static: raw model-supplied values are never echoed.
+//
+// Contract:
+//   - already_satisfied requires a nonblank reply and at least one evidence
+//     entry pairing a meaningful repo-relative path with a nonblank observed
+//     fact (trim whitespace; control characters, absolute paths and root
+//     escape are rejected); it must not carry conflicting draft, decision or
+//     duplicate instructions.
+//   - Every other intent must not carry preflight evidence.
+//   - While a preflight notice is pending, complete requires a nonblank
+//     business difference cited by a requester turn annotated AfterPreflight
+//     positioned at or before the decision turn; the citation may be an
+//     earlier handled clarification. Cancel's decision turn must itself be
+//     AfterPreflight, on top of the existing decision authorization, which
+//     still applies unchanged.
+//   - Citation fields are only allowed for a pending complete.
+func validatePreflightResult(res Result, req Request) error {
+	if res.Intent == IntentAlreadySatisfied {
+		if strings.TrimSpace(res.Reply) == "" {
+			return errors.New("already_satisfied requires a nonblank reply")
+		}
+		if len(res.PreflightEvidence) == 0 {
+			return errors.New("already_satisfied requires at least one preflight evidence entry")
+		}
+		for _, ev := range res.PreflightEvidence {
+			if !validPreflightPath(ev.Path) {
+				return errors.New("already_satisfied evidence path is not a meaningful repo-relative path")
+			}
+			if strings.TrimSpace(ev.Fact) == "" {
+				return errors.New("already_satisfied evidence fact is blank")
+			}
+		}
+		if res.Draft != nil {
+			return errors.New("already_satisfied must not carry an issue draft")
+		}
+		if res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" {
+			return errors.New("already_satisfied must not carry decision evidence")
+		}
+		if res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
+			return errors.New("already_satisfied must not carry a duplicate answer")
+		}
+	} else if len(res.PreflightEvidence) > 0 {
+		return errors.New("preflight evidence is only allowed with intent already_satisfied")
+	}
+	pendingComplete := req.PendingPreflight && res.Intent == IntentComplete
+	if !pendingComplete && (res.PreflightDifference != "" || res.PreflightDifferenceMessageID != "") {
+		return errors.New("preflight difference citation is only allowed for a pending complete")
+	}
+	if pendingComplete {
+		if strings.TrimSpace(res.PreflightDifference) == "" {
+			return errors.New("pending complete requires a nonblank preflight difference")
+		}
+		if err := preflightCitation(res, req); err != nil {
+			return err
+		}
+	}
+	if req.PendingPreflight && res.Intent == IntentCancel &&
+		!preflightAfterTurn(req.Turns, res.DecisionMessageID, res.DecisionSenderOpenID, req.RequesterOpenID) {
+		return errors.New("pending cancel must cite a requester turn sent after the preflight notice")
+	}
+	return nil
+}
+
+// validPreflightPath reports whether p is a meaningful repo-relative path:
+// nonblank after trimming, free of control characters, not absolute (POSIX
+// or Windows drive form), and unable to escape the repository root.
+func validPreflightPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if filepath.IsAbs(p) || isWindowsDrivePath(p) {
+		return false
+	}
+	// Repo-relative evidence paths are POSIX snapshot paths; any backslash
+	// (Windows separators, UNC prefixes) is rejected outright.
+	if strings.ContainsRune(p, '\\') {
+		return false
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "." || cleaned == ".." || cleaned == ".."+string(filepath.Separator) ||
+		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+// isWindowsDrivePath rejects drive-prefixed paths ("C:/x"), which are
+// absolute on their native platform even though POSIX reports them relative.
+func isWindowsDrivePath(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// preflightCitation verifies the pending-complete difference citation: it
+// must point at a requester turn annotated AfterPreflight positioned at or
+// before the decision turn; the cited turn may be an earlier handled
+// clarification.
+func preflightCitation(res Result, req Request) error {
+	cited := -1
+	for i, t := range req.Turns {
+		if t.MessageID == res.PreflightDifferenceMessageID &&
+			isRequesterTurn(t, req.RequesterOpenID) && t.AfterPreflight {
+			cited = i
+			break
+		}
+	}
+	if cited < 0 {
+		return errors.New("pending complete difference citation does not match a requester turn sent after the preflight notice")
+	}
+	decision := -1
+	for i, t := range req.Turns {
+		if t.MessageID == res.DecisionMessageID && t.SenderOpenID == res.DecisionSenderOpenID {
+			decision = i
+			break
+		}
+	}
+	if decision < 0 {
+		return errors.New("pending complete decision evidence does not match a batch turn")
+	}
+	if cited > decision {
+		return errors.New("pending complete difference citation must not be later than the decision turn")
+	}
+	return nil
+}
+
+// preflightAfterTurn reports whether a turn with the given id and sender
+// exists, is authored by the requester, and is annotated AfterPreflight.
+func preflightAfterTurn(turns []Turn, messageID, senderOpenID, requesterOpenID string) bool {
+	for _, t := range turns {
+		if t.MessageID != messageID || t.SenderOpenID != senderOpenID {
+			continue
+		}
+		return isRequesterTurn(t, requesterOpenID) && t.AfterPreflight
 	}
 	return false
 }

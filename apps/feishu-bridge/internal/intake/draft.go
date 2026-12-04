@@ -143,6 +143,20 @@ func buildIssueBody(in *store.Intake, d *Draft) string {
 	fmt.Fprintf(&b, "## Problem & Evidence\n\n%s\n\n## Goal\n\n%s\n\n## Non-goals\n\n%s\n",
 		draftProse(orUnknown(problem)), draftProse(strings.TrimSpace(d.Goal)), draftProse(orUnknown(d.NonGoals)))
 	fmt.Fprintf(&b, "\n## Architecture & Technical Constraints\n\n- **Architecture impact**: %s\n", draftProse(orUnknown(d.ArchitectureImpact)))
+	// Verified checkup findings render with the contract's section labels,
+	// one single-line bullet per item; absent for legacy drafts.
+	if items := draftListItems(d.DesignModuleAnchors); len(items) > 0 {
+		b.WriteString("- **Design / Module Anchors**:\n")
+		for _, item := range items {
+			fmt.Fprintf(&b, "  - %s\n", item)
+		}
+	}
+	if items := draftListItems(d.TechnicalConstraints); len(items) > 0 {
+		b.WriteString("- **Invariants**:\n")
+		for _, item := range items {
+			fmt.Fprintf(&b, "  - %s\n", item)
+		}
+	}
 	b.WriteString("\n## Acceptance Criteria\n\n")
 	for _, item := range acceptanceItems(d.AcceptanceCriteria) {
 		fmt.Fprintf(&b, "- [ ] %s\n", draftProse(item))
@@ -168,6 +182,29 @@ func buildIssueBody(in *store.Intake, d *Draft) string {
 func draftProse(text string) string {
 	text = dependencyDirective.ReplaceAllString(text, `${1}\:`)
 	return strings.ReplaceAll(text, "<!-- clickvibe:ignore -->", "&lt;!-- clickvibe:ignore --&gt;")
+}
+
+// draftListItems renders structured checkup items (anchors/constraints) as
+// safely formatted single-line bullets: blank entries are dropped, control
+// characters (including newlines) collapse to spaces so an item can never
+// break out of its bullet, and the existing prose safety keeps quoted
+// scheduling directives inert.
+func draftListItems(items []string) []string {
+	var out []string
+	for _, item := range items {
+		var b strings.Builder
+		for _, r := range strings.TrimSpace(item) {
+			if r < 0x20 || r == 0x7f {
+				b.WriteByte(' ')
+				continue
+			}
+			b.WriteRune(r)
+		}
+		if safe := strings.TrimSpace(draftProse(b.String())); safe != "" {
+			out = append(out, safe)
+		}
+	}
+	return out
 }
 
 func orUnknown(s string) string {
