@@ -39,6 +39,14 @@ type Poller struct {
 	GitHub        GHClient
 	Resolve       func(context.Context, string) (config.Repo, error)
 	BeforeResolve func(context.Context, *store.Tx, string) error
+
+	// Audit is the milestone sink for the startup/scheduler recovery
+	// reconcile note (see publishReconcileAudit). Production wires the same
+	// daemon-owned audit.Dispatcher the engine holds, so a stalled audit
+	// POST enqueues without blocking this observer tick or another eligible
+	// attention behind it. A nil sink — fixtures and deterministic tests —
+	// falls back to the synchronous publisher with unchanged behavior.
+	Audit audit.Sink
 }
 
 func (p *Poller) Name() string { return ChannelGitHubComment }
@@ -87,9 +95,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	// as the only blocking comment.
 	if attention.Kind == KindReconcileRequired && task.State == store.Reconcile &&
 		existingRef == "" && !repo.GitHubCommentFeedback {
-		publisher := audit.Publisher{Store: p.Store, GitHub: p.GitHub}
-		publisher.Reconcile(ctx, repo, task, attention.Revision, task.ResumeState,
-			errors.New(attention.Prompt))
+		p.publishReconcileAudit(ctx, repo, task, attention)
 	}
 	if p.GitHub == nil || (!shouldNotify && existingRef == "") {
 		return nil, nil
@@ -144,6 +150,35 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 
 func attentionMarker(attention store.Attention) string {
 	return fmt.Sprintf("%sid=%d rev=%d kind=%s -->", markerPrefix, attention.ID, attention.Revision, attention.Kind)
+}
+
+// publishReconcileAudit hands the paused audit note for one open reconcile
+// attention to the configured milestone sink. The injected sink enqueues
+// without blocking on external I/O, so a held GitHub POST can never delay
+// the rest of this observer tick — another eligible attention behind this
+// one still settles in the same pass.
+//
+// A cheap local journal read first skips the sink call once the pause's
+// shared claim exists — held either by the audit note or by the HITL
+// prompt — because no later call could ever post then and repeated observer
+// ticks would otherwise enqueue a doomed job every pass. The check is a
+// SQLite read, never a GitHub GET, so feedback-disabled repos keep polling
+// with zero comment fetches. A failed read is not fatal and mutates
+// nothing: the sink's durable claim still guards the POST, and a claim
+// failure there is surfaced by the publisher's own redacted warning line.
+func (p *Poller) publishReconcileAudit(ctx context.Context, repo config.Repo, task store.Task, attention store.Attention) {
+	claimed, err := p.Store.AuditMarkerClaimed(ctx, task.ID, audit.ReconcileMarkerKey(attention.Revision))
+	if err == nil && claimed {
+		return
+	}
+	if p.Audit != nil {
+		p.Audit.Reconcile(ctx, repo, task, attention.Revision, task.ResumeState,
+			errors.New(attention.Prompt))
+		return
+	}
+	publisher := audit.Publisher{Store: p.Store, GitHub: p.GitHub}
+	publisher.Reconcile(ctx, repo, task, attention.Revision, task.ResumeState,
+		errors.New(attention.Prompt))
 }
 
 func (p *Poller) Notify(ctx context.Context, attention store.Attention, task store.Task) error {
@@ -228,6 +263,15 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		}
 	}
 	body := attention.Prompt
+	if attention.Kind == KindReconcileRequired {
+		// The reconcile prompt is the comment channel's substitute for the
+		// audit note, so it inherits the audit side channel's privacy bar:
+		// the cause is escaped and redacted against this same task's private
+		// transcripts and secrets before it reaches a public thread, while
+		// the meaningful reason and the recovery instructions appended below
+		// stay intact. Other attention kinds keep their prompts verbatim.
+		body = audit.SanitizePrompt(attention.Prompt, task.ReplyText, task.Steering)
+	}
 	if task.PRURL != "" {
 		body += "\n\n" + task.PRURL
 	}

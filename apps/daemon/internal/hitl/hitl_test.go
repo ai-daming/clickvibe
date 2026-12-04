@@ -53,6 +53,16 @@ type fakeGitHub struct {
 	// dropOnError models an uncertain POST that GitHub never accepted: the
 	// call fails and no comment shows up in the issue thread.
 	dropOnError bool
+	// issues lists the issue numbers served; nil defaults to {6}, the
+	// single-task fixtures. Multi-task fixtures register their issues here.
+	issues map[int]bool
+}
+
+func (f *fakeGitHub) serves(issue int) bool {
+	if f.issues == nil {
+		return issue == 6
+	}
+	return f.issues[issue]
 }
 
 func (f *fakeGitHub) Actor(context.Context, config.Repo) (string, error) {
@@ -63,7 +73,7 @@ func (f *fakeGitHub) Comments(_ context.Context, _ config.Repo, issue int) ([]gi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.commentFetches++
-	if issue != 6 {
+	if !f.serves(issue) {
 		return nil, errors.New("comments requested against the wrong issue")
 	}
 	return append([]github.Comment(nil), f.comments...), nil
@@ -72,7 +82,7 @@ func (f *fakeGitHub) Comments(_ context.Context, _ config.Repo, issue int) ([]gi
 func (f *fakeGitHub) PostComment(_ context.Context, _ config.Repo, issue int, body string) (github.Comment, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if issue != 6 {
+	if !f.serves(issue) {
 		return github.Comment{}, errors.New("comment posted against the wrong issue")
 	}
 	f.posts++
@@ -99,8 +109,46 @@ func repoResolver(commentFeedback bool) func(context.Context, string) (config.Re
 
 func openReconcileAttention(t *testing.T, pendingEffect string) (context.Context, *store.Store, store.Task, *fakeGitHub, *Poller) {
 	t.Helper()
-	ctx, db, task := fixture(t, store.Merging)
-	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+	ctx, db, task := reconcileTaskFixture(t, testRepo, 6, pendingEffect, "Check the remote result before resuming.")
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	return ctx, db, task, fake, poller
+}
+
+// reconcileTaskFixture opens a store seeded with one merging task in the
+// given repo and issue, carrying the pending effect and an open reconcile
+// attention with the given prompt — the production ControlAPI pause path.
+func reconcileTaskFixture(t *testing.T, repoName string, issue int, pendingEffect, prompt string) (context.Context, *store.Store, store.Task) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	task := seedReconcileTask(t, ctx, db, repoName, issue, pendingEffect, prompt)
+	return ctx, db, task
+}
+
+// seedReconcileTask adds one merging task with an open reconcile attention
+// to an existing store, so multi-task fixtures can share one poller.
+func seedReconcileTask(t *testing.T, ctx context.Context, db *store.Store, repoName string, issue int, pendingEffect, prompt string) store.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repoName, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{
+		IssueKey: fmt.Sprintf("%s#%d", repoName, issue), Repo: repoName, IssueNumber: issue,
+		Title: "test task", State: store.Merging, CreatedAt: now,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{Repo: repoName})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("fixture: %v, %v", tasks, err)
+	}
+	task, err := db.UpdateTask(ctx, tasks[0].ID, tasks[0].State, func(task *store.Task) error {
 		task.PendingEffect = pendingEffect
 		task.ReviewedSHA = "abc123"
 		return nil
@@ -108,12 +156,50 @@ func openReconcileAttention(t *testing.T, pendingEffect string) (context.Context
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Check the remote result before resuming."}, task); err != nil {
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeGitHub{}
-	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
-	return ctx, db, task, fake, poller
+	return task
+}
+
+// gatedAuditGitHub is the audit.GitHub double behind a dispatcher: it parks
+// every POST on GitHub until release, so a test can hold an audit write
+// open and prove the lifecycle moved on without waiting for it.
+type gatedAuditGitHub struct {
+	entered chan struct{} // receives once per POST that entered GitHub
+	done    chan struct{} // closed after the held POST completes
+	release chan struct{}
+
+	mu       sync.Mutex
+	attempts int
+}
+
+func newGatedAuditGitHub() *gatedAuditGitHub {
+	return &gatedAuditGitHub{
+		entered: make(chan struct{}, 8),
+		done:    make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (g *gatedAuditGitHub) PostComment(ctx context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	g.mu.Lock()
+	g.attempts++
+	g.mu.Unlock()
+	g.entered <- struct{}{}
+	defer close(g.done)
+	select {
+	case <-g.release:
+		return github.Comment{ID: 99, Author: "daemon-bot", Body: body}, nil
+	case <-ctx.Done():
+		return github.Comment{}, ctx.Err()
+	}
+}
+
+func (g *gatedAuditGitHub) tries() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.attempts
 }
 
 func TestGitHubReconcilePromptOffersResolveUnmergedOnlyForPendingMerge(t *testing.T) {
@@ -526,6 +612,136 @@ func TestGitHubAuditAndHITLClaimsRaceToOnePost(t *testing.T) {
 		if open.ExternalRefs[commentRef] == "" {
 			t.Fatalf("round %d: no notification evidence on the attention: %+v", round, open.ExternalRefs)
 		}
+	}
+}
+
+// With the production dispatcher wired as the poller's audit sink (main.go
+// hands it the same daemon-owned dispatcher as the engine), a held reconcile
+// audit POST must not hold back the observer tick: the tick returns while
+// the POST is parked on GitHub and the other eligible attention — the
+// feedback-enabled repo's HITL prompt — still settles in the same pass.
+// Repeated ticks skip the enqueue through the cheap local journal read, and
+// the disabled-feedback repo never gains a comment GET.
+func TestGitHubHeldAuditPostDoesNotHoldBackTickAndOtherAttentions(t *testing.T) {
+	ctx, db, _ := reconcileTaskFixture(t, testRepo, 6, "merge:abc123", "Check the remote result before resuming.")
+	seedReconcileTask(t, ctx, db, "example/other", 7, "merge:def456", "Check the remote result before resuming.")
+	fake := &fakeGitHub{issues: map[int]bool{6: true, 7: true}}
+	gated := newGatedAuditGitHub()
+	dispatcher := audit.NewDispatcher(ctx, &audit.Publisher{Store: db, GitHub: gated}, 0)
+	t.Cleanup(func() { _ = dispatcher.Close() })
+	poller := &Poller{
+		Store: db, GitHub: fake, Audit: dispatcher,
+		Resolve: func(_ context.Context, ref string) (config.Repo, error) {
+			return config.Repo{
+				Repo: ref, Enabled: true,
+				GitHubCommentFeedback: ref == "example/other",
+				AuthorizedResponders:  []string{"maintainer", "daemon-bot"},
+			}, nil
+		},
+	}
+
+	tickDone := make(chan error, 1)
+	go func() { tickDone <- poller.Tick(ctx) }()
+	select {
+	case <-gated.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reconcile audit POST never entered GitHub")
+	}
+	// While the audit POST is parked on GitHub, the tick still finishes and
+	// the other eligible attention posts its HITL prompt in the same pass.
+	select {
+	case err := <-tickDone:
+		if err != nil {
+			t.Fatalf("observer tick failed behind a held audit POST: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the observer tick was held back by the parked audit POST")
+	}
+	if fake.posts != 1 {
+		t.Fatalf("the other eligible attention did not settle: posts=%d", fake.posts)
+	}
+	if !strings.Contains(fake.comments[0].Body, "`/resume`") {
+		t.Fatalf("expected the HITL prompt for the feedback-enabled repo: %q", fake.comments[0].Body)
+	}
+	if fake.commentFetches != 1 {
+		t.Fatalf("disabled feedback must not gain comment GETs: fetches=%d, want exactly the enabled repo's one poll", fake.commentFetches)
+	}
+
+	// The held note lands exactly once after release.
+	close(gated.release)
+	select {
+	case <-gated.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held audit POST never completed after release")
+	}
+	if err := dispatcher.Close(); err != nil {
+		t.Fatalf("dispatcher did not drain cleanly: %v", err)
+	}
+	if got := gated.tries(); got != 1 {
+		t.Fatalf("the released audit note attempted %d POSTs, want exactly one", got)
+	}
+
+	// Repeated observer ticks skip the enqueue through the cheap local
+	// journal read: no repost, no extra attempt, and no extra comment GET
+	// beyond the feedback-enabled repo's own response poll.
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 || gated.tries() != 1 {
+		t.Fatalf("repeated tick enqueued the audit again: err=%v posts=%d attempts=%d", err, fake.posts, gated.tries())
+	}
+	if fake.commentFetches != 2 {
+		t.Fatalf("second tick comment GETs = %d, want exactly the enabled repo's response poll", fake.commentFetches)
+	}
+}
+
+// The comment channel's reconcile prompt substitutes for the audit note when
+// feedback is enabled, so it must pass through the same publisher sanitizer
+// before POST: a synthetic Unicode private transcript, a credential, and a
+// local path are each redacted, hostile markup is escaped, and the
+// meaningful reason plus the valid recovery commands survive.
+func TestGitHubReconcilePromptSanitizesPrivateTranscriptCredentialAndPath(t *testing.T) {
+	ctx, db, task := fixture(t, store.Merging)
+	private := "synthetic private\u00a0reply from chat"
+	cause := fmt.Sprintf("Merge failed after the human said %q; escalate to <b>on-call</b> or @someone; retry token ghp_SYNtheticSecretToken123 in /home/daming/.clickvibe", private)
+	task, err := db.UpdateTask(ctx, task.ID, store.Merging, func(task *store.Task) error {
+		task.PendingEffect = "merge:abc123"
+		task.ReviewedSHA = "abc123"
+		task.ReplyText = private
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: cause}, task); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+	if err := poller.Tick(ctx); err != nil || fake.posts != 1 {
+		t.Fatalf("reconcile prompt not posted: err=%v posts=%d", err, fake.posts)
+	}
+	body := fake.comments[0].Body
+	for _, banned := range []string{
+		private, "private\u00a0reply", "ghp_SYNtheticSecretToken123",
+		"/home/daming/.clickvibe", "<b>", "@someone",
+	} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("reconcile prompt leaked %q:\n%s", banned, body)
+		}
+	}
+	for _, want := range []string{
+		"Merge failed after the human said", // the meaningful reason survives
+		"[REDACTED]",
+		"After checking the result, reply with `/resume` or `/resolve-unmerged`.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("reconcile prompt lost %q:\n%s", want, body)
+		}
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasMarkerLine(body, attentionMarker(attention)) {
+		t.Fatalf("sanitized prompt lost the attention anchor marker:\n%s", body)
 	}
 }
 

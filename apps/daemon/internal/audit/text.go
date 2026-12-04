@@ -270,6 +270,20 @@ func quote(r *redactor, text string, limit int) string {
 	return bound(escapeMarkdown(redactSecrets(r.redact(stripControls(text)))), limit)
 }
 
+// SanitizePrompt prepares one untrusted attention prompt for a public HITL
+// comment body through exactly the publisher's quoting pipeline: control
+// characters are dropped, verbatim private transcripts are removed against
+// the same task's reply and steering texts, credential-shaped material and
+// local paths are redacted, hostile markup and mentions are escaped, and the
+// result is rune-bounded. The meaningful reason stays readable; only what
+// the audit side channel itself would never post is removed. When the
+// private transcripts cannot be covered by a bounded pattern set it fails
+// closed to the standard withheld constant, so a user-facing prompt can
+// never leak more than an audit comment would.
+func SanitizePrompt(text, reply string, steering []string) string {
+	return quote(newRedactor(reply, steering), text, causeLimit)
+}
+
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
 // safe for both the warning log and the GitHub body. Private transcripts are
 // removed before the length bound — truncating first would strand cut-off

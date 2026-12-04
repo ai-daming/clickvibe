@@ -200,6 +200,11 @@ func serve(cfg config.Config, db *store.Store) error {
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve,
 		BeforeResolve: recovery.CheckTask,
+		// Same daemon-owned dispatcher as the engine: the startup/scheduler
+		// recovery note enqueues on the one bounded audit queue, so a held
+		// GitHub POST never holds back this observer tick or another
+		// eligible attention behind it (see hitl.Poller.Audit).
+		Audit: dispatcher,
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
