@@ -37,6 +37,7 @@ type leadResetHarness struct {
 	idleReclaim  time.Duration
 	failLeadSend string
 	gateLeadSend bool
+	resumeLead   string
 	detached     *DetachedSessions
 	adopted      map[string]shim.Meta
 }
@@ -65,6 +66,15 @@ type failedLaunchSession struct {
 }
 
 func (d *failedLaunchSession) SessionID() string { return "" }
+
+// resumedLeadSession models a driver that resumed the persisted session and
+// reports that same identity, like real backends do.
+type resumedLeadSession struct {
+	*mockSession
+	sessionID string
+}
+
+func (d *resumedLeadSession) SessionID() string { return d.sessionID }
 
 func newLeadResetHarness(t *testing.T, reviewReport string, resetTokens int) *leadResetHarness {
 	t.Helper()
@@ -109,6 +119,10 @@ func (h *leadResetHarness) start(t *testing.T) {
 			g := &gatedLeadSession{mockSession: d, release: make(chan struct{})}
 			h.leadGated <- g
 			return g, nil
+		}
+		if h.resumeLead != "" {
+			h.lead <- d
+			return &resumedLeadSession{mockSession: d, sessionID: h.resumeLead}, nil
 		}
 		h.lead <- d
 		return d, nil
@@ -396,6 +410,8 @@ func TestLeadSessionResetAtExactTokenThreshold(t *testing.T) {
 
 func TestLeadSessionReusedBelowThresholdDespiteLargeCumulativeUsage(t *testing.T) {
 	h := newLeadResetHarness(t, normalReviewReport, config.DefaultLeadSessionResetTokens)
+	// The resumed driver reports the identity it resumed, like real backends.
+	h.resumeLead = "lead-old-session"
 	h.seedPriorLeadRound(t, "lead-old-session",
 		codexUsageLine(1500000, config.DefaultLeadSessionResetTokens-1))
 	h.start(t)
