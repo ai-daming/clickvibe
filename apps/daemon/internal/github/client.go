@@ -34,6 +34,26 @@ type commandError struct {
 	notFound  bool
 	detail    string
 	transient bool
+	// evidence privately retains the complete, unredacted, whitespace-folded
+	// stderr for the audit boundary's composed sanitization (see diagnostic.go
+	// for the producer/consumer contract). It is set only when the whole
+	// stderr fits stderrSummaryLimit — a truncated remainder is never kept —
+	// and never appears in Error(): it is never logged, persisted, or
+	// embedded in any string that leaves the process. The bytes live behind
+	// a closure on purpose: reflection-based formatting of the error value
+	// (%#v, %+v dumpers, panics) can print only an opaque func reference,
+	// never the unredacted diagnostic; read it solely through
+	// retainedEvidence for the consumer callback.
+	evidence func() string
+}
+
+// retainedEvidence hands the privately retained original stderr to the
+// composition callback; empty when no complete evidence was kept.
+func (e *commandError) retainedEvidence() string {
+	if e.evidence == nil {
+		return ""
+	}
+	return e.evidence()
 }
 
 // The commandError and cliInterruptedError shapes are public-infra text: the
@@ -41,11 +61,16 @@ type commandError struct {
 // so internal/audit recognizes clipped GitHub CLI diagnostics by their
 // stable shape ("GitHub CLI exited with status N: …" / "GitHub CLI
 // interrupted: …" ending in the truncation ellipsis). Keep the two in sync.
+const (
+	cliExitShape        = "GitHub CLI exited with status "
+	cliInterruptedShape = "GitHub CLI interrupted: "
+)
+
 func (e *commandError) Error() string {
 	if e.detail != "" {
-		return fmt.Sprintf("GitHub CLI exited with status %d: %s", e.code, e.detail)
+		return fmt.Sprintf(cliExitShape+"%d: %s", e.code, e.detail)
 	}
-	return fmt.Sprintf("GitHub CLI exited with status %d", e.code)
+	return fmt.Sprintf(cliExitShape+"%d", e.code)
 }
 
 func (e *commandError) retryable() bool {
@@ -66,13 +91,27 @@ func (e *commandError) retryable() bool {
 type cliInterruptedError struct {
 	cause  error
 	detail string
+	// evidence mirrors commandError.evidence: the complete, unredacted stderr
+	// the child wrote before the daemon's context ended it, retained only
+	// when complete and only for the audit boundary's composition callback —
+	// held behind a closure so value formatting can never print it.
+	evidence func() string
+}
+
+// retainedEvidence hands the privately retained original stderr to the
+// composition callback; empty when no complete evidence was kept.
+func (e *cliInterruptedError) retainedEvidence() string {
+	if e.evidence == nil {
+		return ""
+	}
+	return e.evidence()
 }
 
 func (e *cliInterruptedError) Error() string {
 	if e.detail != "" {
-		return fmt.Sprintf("GitHub CLI interrupted: %s: %s", e.cause.Error(), e.detail)
+		return fmt.Sprintf(cliInterruptedShape+"%s: %s", e.cause.Error(), e.detail)
 	}
-	return fmt.Sprintf("GitHub CLI interrupted: %s", e.cause.Error())
+	return fmt.Sprintf(cliInterruptedShape+"%s", e.cause.Error())
 }
 
 func (e *cliInterruptedError) Unwrap() error { return e.cause }
@@ -81,10 +120,38 @@ func (e *cliInterruptedError) Unwrap() error { return e.cause }
 // stderr is pre-sanitized (single-line, redacted, rune-bounded): detail should
 // come from sanitizeCLIError or an existing commandError.detail.
 func interruptedCLIError(cause error, detail string) error {
+	return newInterruptedCLIError(cause, detail, "")
+}
+
+// newInterruptedCLIError is interruptedCLIError with the original evidence
+// the producer retains for the audit boundary's composed sanitization.
+func newInterruptedCLIError(cause error, detail, evidence string) error {
 	if detail == "" {
 		return cause
 	}
-	return &cliInterruptedError{cause: cause, detail: detail}
+	return &cliInterruptedError{cause: cause, detail: detail, evidence: evidenceHolder(evidence)}
+}
+
+// evidenceHolder wraps the folded original stderr in the closure that hides
+// it from value formatting; nil when nothing was retained.
+func evidenceHolder(folded string) func() string {
+	if folded == "" {
+		return nil
+	}
+	return func() string { return folded }
+}
+
+// cliEvidence folds the raw child stderr into the single-line form every
+// consumer renders and retains it as private evidence only when complete:
+// the folded stderr must fit the same stderrSummaryLimit the sanitized view
+// truncates at, so the retained copy always covers the entire diagnostic and
+// a truncated (never provable) remainder is never stored unredacted.
+func cliEvidence(rawStderr string) string {
+	folded := strings.Join(strings.Fields(rawStderr), " ")
+	if len([]rune(folded)) > stderrSummaryLimit {
+		return ""
+	}
+	return folded
 }
 
 const stderrSummaryLimit = 240
@@ -155,9 +222,11 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 			// The context ended the call. Keep the stderr the child managed to
 			// write (redacted, single-line, bounded) next to the context cause
 			// instead of discarding the only diagnostic of the stall; a bare
-			// context error survives when the child said nothing useful.
-			return nil, interruptedCLIError(ctx.Err(),
-				sanitizeCLIError(c.Proxy.RedactURLCredentials(message)))
+			// context error survives when the child said nothing useful. The
+			// unredacted original is retained privately on the typed error for
+			// the audit boundary's composition callback (diagnostic.go).
+			return nil, newInterruptedCLIError(ctx.Err(),
+				sanitizeCLIError(c.Proxy.RedactURLCredentials(message)), cliEvidence(message))
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
 			return stdout.Bytes(), &commandError{
@@ -168,6 +237,7 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 				notFound:  strings.Contains(message, "(HTTP 404)"),
 				detail:    sanitizeCLIError(c.Proxy.RedactURLCredentials(message)),
 				transient: isTransientCLIError(message),
+				evidence:  evidenceHolder(cliEvidence(message)),
 			}
 		}
 		return nil, fmt.Errorf("start GitHub CLI: %w", err)
@@ -237,7 +307,9 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 			default:
 				var exit *commandError
 				if errors.As(err, &exit) && exit.detail != "" {
-					return out, interruptedCLIError(ctxErr, exit.detail)
+					// The child exited right at the deadline: keep its sanitized
+					// diagnostic and its private original evidence.
+					return out, newInterruptedCLIError(ctxErr, exit.detail, exit.retainedEvidence())
 				}
 				return out, ctxErr
 			}

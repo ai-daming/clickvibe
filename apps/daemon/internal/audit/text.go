@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 )
 
 // Output bounds. Every untrusted string is rune-truncated before it is
@@ -767,14 +769,21 @@ func (r *redactor) clipSpanEdits(text string) (clips []redactionEdit, attributed
 // discovery, transcript and credential coverage — runs as redactionEdits on
 // the one normalized text and is applied as a single merged sweep, so no
 // transform can destroy another's match evidence (a transcript straddling a
-// clip span boundary stays provable). An unattributable clip signal fails
-// closed to the whole-text diagnosis, an uncoverable transcript set or an
-// unproven sweep fails closed to a constant, and a clipped diagnostic keeps
-// its safe source/status diagnosis while harmless surrounding text survives.
-// Hostile markup and mentions are escaped and the result is rune-bounded.
-// Normal short diagnostics — clipped or not — keep their useful text.
+// clip span boundary stays provable). A copied or persisted CLI diagnostic
+// that the producer source-redacted (the masking placeholder inside a
+// recognizable shape) fails closed to the source/status/context diagnosis —
+// its masked region may hide the middle of a private transcript — and an
+// unattributable clip signal fails closed to the whole-text diagnosis, an
+// uncoverable transcript set or an unproven sweep fails closed to a
+// constant, and a clipped diagnostic keeps its safe source/status diagnosis
+// while harmless surrounding text survives. Hostile markup and mentions are
+// escaped and the result is rune-bounded. Normal short diagnostics — clipped
+// or not — keep their useful text.
 func quote(r *redactor, text string, limit int) string {
 	normalized := stripControls(text)
+	if cliSourceRedactionSuspect(normalized) {
+		return bound(r.suspectDiagnosis(normalized), limit)
+	}
 	clips, attributed := r.clipSpanEdits(normalized)
 	if !attributed {
 		return bound(r.clipDiagnosis(normalized), limit)
@@ -789,25 +798,37 @@ func quote(r *redactor, text string, limit int) string {
 	return bound(escapeMarkdown(redacted), limit)
 }
 
-// clipDiagnosis renders the fail-closed stand-in for an unattributable
-// clipped GitHub CLI composite: the whole text collapses to the safe
-// source/status diagnosis. That diagnosis keeps the recognizable shape and
-// status from the original text, so it is still composed against the
-// transcript and credential patterns — an overlap there is exactly the
-// ambiguous interaction clip collapsing cannot attribute, and a surviving
-// prefix must never become the only unredacted copy of a private range. When
-// the envelope cannot prove coverage or the composition fails, the diagnosis
-// degrades to the generic constant, which carries no text derived from the
-// original at all.
-func (r *redactor) clipDiagnosis(text string) string {
-	diagnosis := safeCLIDiagnosis(foldLine(text))
+// metadataDiagnosis collapses whole text to the fixed source/status/context
+// stand-in rendered by diagnosis(folded), composed against the transcript and
+// credential patterns: an overlap there is exactly the ambiguous interaction
+// collapsing cannot attribute, and a surviving prefix must never become the
+// only unredacted copy of a private range. When the envelope cannot prove
+// coverage or the composition fails, the diagnosis degrades to diagnosis("")
+// — the generic constant, carrying no text derived from the original at all.
+func (r *redactor) metadataDiagnosis(text string, diagnosis func(folded string) string) string {
+	folded := foldLine(text)
 	if !r.coversAll() {
-		return safeCLIDiagnosis("")
+		return diagnosis("")
 	}
-	if redacted := r.compose(diagnosis, nil); !r.incomplete {
+	if redacted := r.compose(diagnosis(folded), nil); !r.incomplete {
 		return redacted
 	}
-	return safeCLIDiagnosis("")
+	return diagnosis("")
+}
+
+// clipDiagnosis renders the fail-closed stand-in for an unattributable
+// clipped GitHub CLI composite: the whole text collapses to the safe
+// source/status diagnosis.
+func (r *redactor) clipDiagnosis(text string) string {
+	return r.metadataDiagnosis(text, safeCLIDiagnosis)
+}
+
+// suspectDiagnosis renders the fail-closed stand-in for a source-redacted
+// CLI diagnostic whose original evidence is unavailable: the whole text
+// collapses to the fixed source/status/context diagnosis plus the
+// source-redaction withhold marker.
+func (r *redactor) suspectDiagnosis(text string) string {
+	return r.metadataDiagnosis(text, safeSuspectDiagnosis)
 }
 
 // SanitizePrompt prepares one untrusted attention prompt for a public HITL
@@ -845,6 +866,12 @@ const (
 // private task text, so nothing verbatim survives the boundary.
 const withholdMarker = "[withheld: clipped GitHub CLI output may quote private context]"
 
+// sourceWithholdMarker is the explicit withhold signal for a source-redacted
+// CLI diagnostic rendered without its original evidence: the producer masked
+// credential material irreversibly, so the masked remainder may hide the
+// middle of a private transcript that can no longer be matched.
+const sourceWithholdMarker = "[withheld: source-redacted GitHub CLI output may quote private context]"
+
 var (
 	cliExitStatusPattern = regexp.MustCompile(regexp.QuoteMeta(cliExitShape) + `(\d+)`)
 	// The interrupted cause is daemon-generated ("context deadline
@@ -865,6 +892,39 @@ var (
 // sees text exactly the way log lines and single-line causes render it.
 func foldLine(text string) string {
 	return singleLine(stripControls(text))
+}
+
+// cliSourceRedactionSuspect reports whether text embeds a GitHub CLI
+// diagnostic that the producer already irreversibly masked: a recognizable
+// CLI shape carrying the masking placeholder the adapter's credential rules
+// emit ([REDACTED], kept in sync with internal/github's sanitizeCLIError —
+// every source masking path, legacy or current, substitutes it). The masked
+// region can sit in the middle of a private transcript, whose remainder no
+// pattern can then match; without the typed failure's original evidence the
+// field's coverage is unprovable, so consumers fail closed to the
+// source/status/context diagnosis. String-only copies — persisted prompts,
+// joined composites, legacy stored diagnostics — all arrive here; the typed
+// evidence path restores the unmodified field before this check can fire.
+func cliSourceRedactionSuspect(text string) bool {
+	folded := foldLine(text)
+	if !strings.Contains(folded, cliExitShape) && !strings.Contains(folded, cliInterruptedShape) {
+		return false
+	}
+	return strings.Contains(folded, redactedPlaceholder)
+}
+
+// safeSuspectDiagnosis mirrors safeCLIDiagnosis for source-redacted CLI
+// diagnostics: the recognizable source, exit status or context cause, and an
+// explicit withhold marker — never the masked remainder. folded must already
+// be whitespace-folded.
+func safeSuspectDiagnosis(folded string) string {
+	if status := cliExitStatusPattern.FindStringSubmatch(folded); status != nil {
+		return cliExitShape + status[1] + ": " + sourceWithholdMarker
+	}
+	if cause := cliInterruptCausePattern.FindStringSubmatch(folded); cause != nil {
+		return cliInterruptedShape + cause[1] + ": " + sourceWithholdMarker
+	}
+	return "GitHub CLI diagnostic source-redacted: " + sourceWithholdMarker
 }
 
 // clippedCLIDiagnostic reports whether text embeds a GitHub CLI summary
@@ -898,25 +958,64 @@ func safeCLIDiagnosis(folded string) string {
 	return "GitHub CLI diagnostic clipped: " + withholdMarker
 }
 
+// composeTypedCLICause renders one typed GitHub CLI failure at the output
+// boundary through the producer contract (internal/github/diagnostic.go):
+// the fixed source/status/context metadata stays verbatim while the
+// transcript and credential composition runs over the privately retained
+// UNMODIFIED original evidence — the masking the producer applied to its
+// Error() string never reaches this sweep, so a private transcript quoted in
+// the child's stderr matches again and is redacted whole. Unproven coverage
+// (an exhausted budget, an unattributable nested clip) fails closed to the
+// source/status/context diagnosis. Incomplete evidence — the producer stores
+// none for a truncated stderr — declines the typed path, leaving the string
+// boundary's own clip and suspect rules in charge.
+func composeTypedCLICause(r *redactor, err error) (string, bool) {
+	return github.ComposeCLIDiagnostic(err, func(ev github.CLIDiagnostic) string {
+		if !ev.Complete {
+			return ""
+		}
+		normalized := stripControls(ev.Original)
+		clips, attributed := r.clipSpanEdits(normalized)
+		if !attributed {
+			return safeSuspectDiagnosis(foldLine(err.Error()))
+		}
+		redacted := r.compose(normalized, clips)
+		if r.incomplete || kvSecretResidue(redacted) {
+			return safeSuspectDiagnosis(foldLine(err.Error()))
+		}
+		return ev.Source() + redacted
+	})
+}
+
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
-// safe for both the warning log and the GitHub body. Transcript, credential,
-// and clip span coverage is discovered on the normalized text and applied as
+// safe for both the warning log and the GitHub body. A typed GitHub CLI
+// failure with complete original evidence composes over that evidence via
+// the producer contract (composeTypedCLICause), so source-side masking never
+// destroys transcript coverage. Otherwise transcript, credential, and clip
+// span coverage is discovered on the normalized error text and applied as
 // one merged sweep before the length bound — truncating first would strand
 // cut-off excerpts no pattern can match — and when redaction coverage cannot
 // be proven (an uncoverable transcript, an exhausted span budget, or an
 // ambiguous credential fragment) it fails closed to a constant. A clipped
 // GitHub CLI diagnostic collapses to its safe source/status diagnosis,
 // surgically when the clip signal is attributable to a bounded span and to
-// the whole text otherwise; joined composites keep their non-CLI segments,
-// redacted like everything else. It never returns a bare exit code without
-// an actionable diagnosis.
+// the whole text otherwise; a source-redacted CLI diagnostic without typed
+// evidence collapses to the source/status/context diagnosis; joined
+// composites keep their non-CLI segments, redacted like everything else. It
+// never returns a bare exit code without an actionable diagnosis.
 func sanitizeCause(r *redactor, err error) string {
 	if err == nil {
 		return ""
 	}
-	text := logField(err.Error())
 	if !r.coversAll() {
 		return bound(withheldText, causeLimit)
+	}
+	if text, ok := composeTypedCLICause(r, err); ok {
+		return bound(text, causeLimit)
+	}
+	text := logField(err.Error())
+	if cliSourceRedactionSuspect(text) {
+		return bound(r.suspectDiagnosis(text), causeLimit)
 	}
 	clips, attributed := r.clipSpanEdits(text)
 	if !attributed {
