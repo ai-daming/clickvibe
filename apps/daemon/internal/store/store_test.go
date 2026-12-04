@@ -43,6 +43,29 @@ func seedTasks(t *testing.T, db *Store, repo, firstState string) {
 	}
 }
 
+func TestIsTaskMergedUsesCanonicalIssueKey(t *testing.T) {
+	db := openTestStore(t, 25)
+	seedTasks(t, db, "test/project", Merged)
+	for _, tc := range []struct {
+		key  string
+		want bool
+	}{
+		{" Test/Project#1 ", true},
+		{"test/project#2", false},
+		{"test/project#3", false},
+		{"other/project#1", false},
+	} {
+		if got, err := db.IsTaskMerged(t.Context(), tc.key); err != nil || got != tc.want {
+			t.Errorf("IsTaskMerged(%q) = %t, %v; want %t", tc.key, got, err, tc.want)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := db.IsTaskMerged(ctx, "test/project#1"); got || !errors.Is(err, context.Canceled) {
+		t.Fatalf("failed SQLite lookup = %t, %v", got, err)
+	}
+}
+
 func TestInstanceLockAcrossProcesses(t *testing.T) {
 	const pathEnv = "CLICKVIBE_TEST_LOCK_PATH"
 	if path := os.Getenv(pathEnv); path != "" {
