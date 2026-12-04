@@ -826,6 +826,31 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 			),
 		},
 		{
+			name:    "raw header with opaque bracket",
+			partial: "Checking request headers.",
+			errText: "401 upstream\nX-Api-Key: fixture-head]fixture-tail\r\nseparate cause",
+			markers: []string{"401 upstream", "separate cause"},
+			secrets: []secretProbe{{"header head", "fixture-head"}, {"header tail", "fixture-tail"}},
+		},
+		{
+			name:    "Go header map with bracket inside first value",
+			partial: "Checking request headers.",
+			errText: fmt.Sprintf("401 upstream: %v\nseparate cause", http.Header{
+				"X-Api-Key": {"fixture-head]fixture-tail", "fixture-second"},
+			}),
+			markers: []string{"401 upstream", "separate cause"},
+			secrets: []secretProbe{
+				{"first value head", "fixture-head"}, {"first value tail", "fixture-tail"},
+				{"second value", "fixture-second"},
+			},
+		},
+		{
+			name:    "empty header before separate diagnostic",
+			partial: "Checking the response status.",
+			errText: "upstream failure\nX-Api-Key:\n429 Too Many Requests",
+			markers: []string{"upstream failure", "429 Too Many Requests"},
+		},
+		{
 			name:    "expired token diagnostic",
 			partial: "Refreshing the cached provider credentials before retrying.",
 			errText: "401 Unauthorized: access token expired",

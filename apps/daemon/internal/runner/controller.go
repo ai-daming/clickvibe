@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -716,112 +715,6 @@ func (c *TaskController) workerSessionDir(id string) string {
 
 func shortActorSummary(text string) string {
 	return safeAttentionReport(strings.TrimSpace(text))
-}
-
-// failureSummaryLimit matches the GitHub CLI stderr summary rune limit.
-const failureSummaryLimit = 240
-
-// Failure summaries reuse the GitHub CLI stderr sanitizing patterns:
-// authorization material in real Authorization/Proxy-Authorization fields
-// (scheme plus value, spanning to end of line), standalone "Bearer <token>"
-// values, gh token families, and proxy-style URL userinfo. "Token" is only
-// recognized as a scheme inside such a field, so plain prose such as
-// "401 Unauthorized: access token expired" survives while credentials with
-// purely alphabetic values stay covered. Named credential keys are also
-// redacted in common header, JSON, Go-map and assignment forms, before the
-// standalone-Bearer, gh-token and URL-userinfo fallback passes: those insert
-// "[REDACTED]" brackets, which would otherwise end the named value match
-// early and leave a value suffix behind. The value spans a quoted string
-// (with escape handling), a bracketed Go header list, or an unquoted run
-// that may contain opaque punctuation such as %, :,&, ?, # or ,, so a value
-// suffix can never leak past an allowlisted prefix. Assignment values still
-// end at '&', '?' and '#', keeping adjacent query parameters and prose
-// visible.
-var (
-	// Authorization/Proxy-Authorization fields: everything after the scheme
-	// is credential material (digest values can contain spaces and commas,
-	// so keep only the field name).
-	failureOtherAuthPattern   = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)(?:basic|digest|negotiate|bearer|token)[ \t]+[^\r\n\x{0085}\x{2028}\x{2029}]+`)
-	failureGHTokenPattern     = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	failureURLUserinfoPattern = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
-	// Standalone Bearer values, regardless of alphabet.
-	failureAuthHeaderPattern = regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._~+/=%:-]+`)
-)
-
-// failureNamedKeys is the credential key alternation shared by the
-// colon-delimited and equals-delimited named-key patterns.
-const failureNamedKeys = `(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|authorization|passwords?|passwds?|credentials?|secrets?|tokens?)`
-
-var (
-	// Go renders header maps as "map[Name:[v1 v2]]". This list form is
-	// matched first among the named-key passes (before plain header and
-	// assignment forms, and before the fallback passes that insert their own
-	// "[REDACTED]" brackets, which would close this matcher early and let
-	// later list values escape.
-	failureHeaderListPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(\[[^\]]*\])`)
-	// Header form "Name: value": raw values may contain opaque punctuation
-	// such as '&', '?', '#' or ',', so they span until whitespace, quotes or
-	// structural delimiters (a comma joins opaque runs rather than ending
-	// them).
-	failureNamedHeaderPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*:\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"')\]}\[{]+))`)
-	// Assignment form "key=value": '&', '?' and '#' separate adjacent query
-	// or body parameters, so they stay value boundaries.
-	failureNamedAssignPattern = regexp.MustCompile(failureNamedKeys + `(["']??\s*=\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
-)
-
-const failureRedactedMarker = "[REDACTED]"
-
-// failureNamedKeyRedact redacts the value span of one matched credential
-// field, keeping its label, delimiters and surrounding quotes intact. For
-// authorization fields the whole quoted value (scheme plus credential) is
-// redacted, so no scheme exemption can leave a credential tail behind.
-func failureNamedKeyRedact(pattern *regexp.Regexp) func(string) string {
-	return func(match string) string {
-		parts := pattern.FindStringSubmatchIndex(match)
-		if parts == nil {
-			return match
-		}
-		start, end := -1, -1
-		for group := 3; 2*group+1 < len(parts); group++ {
-			if start = parts[2*group]; start >= 0 {
-				end = parts[2*group+1]
-				break
-			}
-		}
-		if end < 0 {
-			return match
-		}
-		return match[:start] + failureRedactedMarker + match[end:]
-	}
-}
-
-// failureSummary renders an error cause as a safe failure summary: control
-// characters and whitespace fold to one line, credential-looking material is
-// redacted before truncation, and long output is rune-truncated with an
-// ellipsis (consistent with the GitHub CLI stderr sanitizing). It is for
-// failed turns only; successful prose keeps shortActorSummary.
-func failureSummary(text string) string {
-	// Redact authorization field values before folding newlines: scheme
-	// values can contain spaces and commas, so keep only the field name.
-	text = failureOtherAuthPattern.ReplaceAllString(text, "${1}"+failureRedactedMarker)
-	line := strings.Join(strings.Fields(safeAttentionReport(text)), " ")
-	// Bracketed Go header lists go first: later passes insert their own
-	// "[REDACTED]" brackets, which would close the list matcher early.
-	line = failureHeaderListPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureHeaderListPattern))
-	// Named header/assignment passes precede the token/URL fallbacks: the
-	// fallbacks insert "[REDACTED]" brackets, and the named value classes
-	// exclude brackets, so running the fallbacks first would leave suffixes
-	// such as "&sig=..." outside the inserted marker unrecovered.
-	line = failureNamedHeaderPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedHeaderPattern))
-	line = failureNamedAssignPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact(failureNamedAssignPattern))
-	line = failureAuthHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
-	line = failureGHTokenPattern.ReplaceAllString(line, "[REDACTED]")
-	line = failureURLUserinfoPattern.ReplaceAllString(line, "${1}[REDACTED]@")
-	runes := []rune(line)
-	if len(runes) > failureSummaryLimit {
-		return string(runes[:failureSummaryLimit]) + "..."
-	}
-	return line
 }
 
 // actorTurnSummary selects the shared summary for a terminal session event:
