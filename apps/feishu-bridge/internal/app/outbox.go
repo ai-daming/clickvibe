@@ -166,7 +166,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	defer cancel()
 	content := feishu.IntakeCardContent{
 		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
-		Finished: card.Finished, WaitingForInput: card.WaitingForInput,
+		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
 	}
 	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
 		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
