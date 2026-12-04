@@ -373,20 +373,22 @@ func TestRootReactionWireOrderCreateDeleteCreate(t *testing.T) {
 	firstID := acks[0]
 	h.mustNotClaim(t) // converged after the create
 
-	// 2. Emoji switch: delete by the persisted id first, then the
-	// replacement create with the latest desired emoji, in that order.
-	h.setDesired(t, issue, "DONE")
+	// 2. Emoji switch (OK -> the literal documented wait wire key
+	// OneSecond): delete by the persisted id first, then the replacement
+	// create, in that order; the emoji_type is forwarded to the wire
+	// verbatim.
+	h.setDesired(t, issue, "OneSecond")
 	h.pollReactions(t, ctx)
 	ops, acks = h.feishu.opsSnapshot(), h.feishu.ackSnapshot()
 	if len(ops) != 3 || ops[1].kind != "delete" || ops[1].target != "om_wire1" ||
 		ops[1].detail != firstID || ops[2].kind != "create" ||
-		ops[2].target != "om_wire1" || ops[2].detail != "DONE" {
+		ops[2].target != "om_wire1" || ops[2].detail != "OneSecond" {
 		t.Fatalf("switch must delete by persisted id %s then recreate: ops=%v", firstID, ops)
 	}
 	if len(acks) != 2 || acks[1] == firstID {
 		t.Fatalf("replacement create must carry a fresh ack id: %v", acks)
 	}
-	h.mustNotClaim(t) // converged on DONE
+	h.mustNotClaim(t) // converged on OneSecond
 
 	// 3. A settled state never issues further requests.
 	h.pollReactions(t, ctx)

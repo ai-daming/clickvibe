@@ -6,13 +6,15 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 )
 
-// Root-topic reaction emoji keys (Feishu im/v1 emoji_type wire values). The
-// desired emoji is only recorded durably per bound issue; claiming and the
-// remote Feishu write happen outside the SSE flow, so this feature never
-// issues a Feishu write nor adds a remote read from the event path.
+// Root-topic reaction emoji keys (Feishu im/v1 emoji_type wire values from
+// the official emoji catalog; the wait states use OneSecond to communicate
+// waiting). The desired emoji is only recorded durably per bound issue;
+// claiming and the remote Feishu write happen outside the SSE flow, so this
+// feature never issues a Feishu write nor adds a remote read from the event
+// path.
 const (
 	reactionInFlight = "StatusInFlight"
-	reactionEyes     = "EYES"
+	reactionWait     = "OneSecond"
 	reactionError    = "ERROR"
 	reactionDone     = "DONE"
 )
@@ -26,7 +28,7 @@ func desiredRootReaction(state string) (emoji string, ok bool) {
 	case stateWaitingDeps, stateQueued, stateRunning, stateReviewing, stateMerging:
 		return reactionInFlight, true
 	case stateNeedsInput, stateReadyMerge:
-		return reactionEyes, true
+		return reactionWait, true
 	case stateReconcile:
 		return reactionError, true
 	case stateMerged:

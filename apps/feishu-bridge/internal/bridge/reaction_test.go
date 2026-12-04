@@ -75,25 +75,27 @@ func revTask(rev int64, state string) daemonclient.Task {
 	return task
 }
 
-// TestDesiredRootReactionMapping pins the exact state -> emoji matrix:
-// in-flight states carry StatusInFlight, human-input states EYES, reconcile
-// ERROR, merged DONE; cancelled removes the bot's own reaction (empty
-// desired) and unknown states leave the desired reaction alone.
+// TestDesiredRootReactionMapping pins the exact state -> emoji matrix with
+// the literal documented Feishu wire keys (deliberately not the production
+// constants): in-flight states carry StatusInFlight, wait states
+// (needs_input / ready_to_merge) OneSecond, reconcile ERROR, merged DONE;
+// cancelled removes the bot's own reaction (empty desired) and unknown
+// states leave the desired reaction alone.
 func TestDesiredRootReactionMapping(t *testing.T) {
 	cases := []struct {
 		state string
 		emoji string
 		ok    bool
 	}{
-		{stateWaitingDeps, reactionInFlight, true},
-		{stateQueued, reactionInFlight, true},
-		{stateRunning, reactionInFlight, true},
-		{stateReviewing, reactionInFlight, true},
-		{stateMerging, reactionInFlight, true},
-		{stateNeedsInput, reactionEyes, true},
-		{stateReadyMerge, reactionEyes, true},
-		{stateReconcile, reactionError, true},
-		{stateMerged, reactionDone, true},
+		{stateWaitingDeps, "StatusInFlight", true},
+		{stateQueued, "StatusInFlight", true},
+		{stateRunning, "StatusInFlight", true},
+		{stateReviewing, "StatusInFlight", true},
+		{stateMerging, "StatusInFlight", true},
+		{stateNeedsInput, "OneSecond", true},
+		{stateReadyMerge, "OneSecond", true},
+		{stateReconcile, "ERROR", true},
+		{stateMerged, "DONE", true},
 		{stateCancelled, "", true},
 		{"", "", false},
 		{"on_hold", "", false},
@@ -150,12 +152,12 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 	}, "start notification")
 	waitFor(t, st, func() bool { return reaction(reactionInFlight) }, "running reaction")
 
-	// needs_input switches to EYES.
+	// needs_input switches to the wait emoji OneSecond.
 	daemon.setTask(revTask(5, stateNeedsInput), testAttention("needs_input", 11, 2))
 	if err := daemon.sendEvent("102", "task.updated", revTask(5, stateNeedsInput)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "needs_input sets EYES")
+	waitFor(t, st, func() bool { return reaction(reactionWait) }, "needs_input sets OneSecond")
 	waitFor(t, st, func() bool {
 		_, ok := notificationItem(t, st, "notify:"+testIssue+":needs_input:11")
 		return ok
@@ -169,11 +171,11 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 	// The cursor advance acknowledges the fully handled frame; the reaction
 	// projection was already applied (or skipped) before it.
 	waitForCursor(t, st, "103")
-	if !reaction(reactionEyes) {
+	if !reaction(reactionWait) {
 		t.Fatalf("unknown state must leave the desired reaction alone")
 	}
 
-	// reconcile switches to ERROR, ready_to_merge back to EYES.
+	// reconcile switches to ERROR, ready_to_merge back to OneSecond.
 	daemon.setTask(revTask(7, stateReconcile), testAttention(kindReconcile, 21, 3))
 	if err := daemon.sendEvent("104", "task.updated", revTask(7, stateReconcile)); err != nil {
 		t.Fatal(err)
@@ -184,7 +186,7 @@ func TestLiveTaskUpdatedTracksRootReaction(t *testing.T) {
 	if err := daemon.sendEvent("105", "task.updated", ready); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "ready_to_merge sets EYES")
+	waitFor(t, st, func() bool { return reaction(reactionWait) }, "ready_to_merge sets OneSecond")
 
 	// merged lands DONE...
 	daemon.setTask(revTask(9, stateMerged), nil)
@@ -304,7 +306,7 @@ func TestUnconfirmedExternalRootStagesReaction(t *testing.T) {
 		state string
 		emoji string
 	}{
-		{"needs_input stages EYES", stateNeedsInput, reactionEyes},
+		{"needs_input stages OneSecond", stateNeedsInput, reactionWait},
 		{"merged stages DONE", stateMerged, reactionDone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -400,11 +402,11 @@ func TestStaleObservationsCannotRevertReaction(t *testing.T) {
 		t.Fatalf("stale attention dispatch must not revert the desired reaction")
 	}
 
-	// The genuinely fresh needs_input observation does update to EYES.
+	// The genuinely fresh needs_input observation does update to OneSecond.
 	if err := daemon.sendEvent("5", "task.updated", revTask(6, stateNeedsInput)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "fresh needs_input sets EYES")
+	waitFor(t, st, func() bool { return reaction(reactionWait) }, "fresh needs_input sets OneSecond")
 }
 
 // TestAttentionAheadOfTaskUpdatedDoesNotAdvanceReaction: an attention.changed
@@ -467,7 +469,7 @@ func TestAttentionAheadOfTaskUpdatedDoesNotAdvanceReaction(t *testing.T) {
 	if err := daemon.sendEvent("5", "task.updated", revTask(8, stateNeedsInput)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, st, func() bool { return reaction(reactionEyes) }, "fresh task.updated sets EYES")
+	waitFor(t, st, func() bool { return reaction(reactionWait) }, "fresh task.updated sets OneSecond")
 }
 
 // TestReactionStoreFailureContinuesNotificationFlow: a failing local
@@ -563,8 +565,8 @@ func TestDeferredRetryTracksReaction(t *testing.T) {
 		t.Fatalf("retryDeferredTasks: %v", err)
 	}
 	got, ok := desiredReaction(t, st, testBot, "omroot_7")
-	if !ok || got != reactionEyes {
-		t.Fatalf("deferred retry reaction = (%q,%t), want (%q,true)", got, ok, reactionEyes)
+	if !ok || got != reactionWait {
+		t.Fatalf("deferred retry reaction = (%q,%t), want (%q,true)", got, ok, reactionWait)
 	}
 	remaining, err := st.DeferredTasks(context.Background(), testNode)
 	if err != nil {
