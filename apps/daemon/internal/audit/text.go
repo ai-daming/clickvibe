@@ -19,23 +19,38 @@ const (
 
 	// Verbatim-transcript redaction bounds. Values shorter than
 	// minVerbatimRunes are still redacted, but only at token boundaries so
-	// generic short words cannot cause false-positive matches; the per-value
-	// length and pattern count are capped to bound CPU on hostile inputs.
+	// generic short words cannot cause false-positive matches. Per-value
+	// length and pattern count are capped to bound CPU on hostile inputs;
+	// anything past a cap marks the redactor incomplete, and dynamic text
+	// then fails closed instead of risking an uncovered excerpt.
 	minVerbatimRunes = 12
 	maxVerbatimTexts = 200
 	maxVerbatimChars = 2000
+
+	// maxRedactPasses bounds the redaction fixpoint loop. A short-value
+	// pattern consumes its right-hand boundary, so a single pass can miss a
+	// directly repeated adjacent copy; re-applying until the text stabilizes
+	// removes those, and the cap keeps pathological inputs bounded.
+	maxRedactPasses = 16
 
 	markerTaskLimit = 64
 	markerKeyLimit  = 120
 )
 
+// withheldText replaces dynamic text whenever the redactor cannot prove
+// coverage of every private transcript: the text might quote an uncovered
+// line, so rendering fails closed to this constant.
+const withheldText = "[withheld: private transcript redaction coverage exceeded]"
+
 // redactor removes verbatim occurrences of human replies and steering entries
 // from audit text. Those transcripts are private to the Feishu/HITL channel
 // and must never reach GitHub, even when a reviewer quotes them. Patterns
 // always run on the full untruncated text: a length bound taken first would
-// leave cut-off excerpts that no longer match.
+// leave cut-off excerpts that no longer match. Inputs that cannot be covered
+// by a pattern set the uncovered flag so dynamic text fails closed.
 type redactor struct {
-	patterns []redaction
+	patterns  []redaction
+	uncovered bool
 }
 
 // redaction pairs a compiled pattern with its replacement; short private
@@ -72,8 +87,14 @@ func newRedactor(reply string, steering []string) *redactor {
 
 func (r *redactor) addText(text string, seen map[string]bool) {
 	normalized := strings.Join(strings.Fields(text), " ")
-	if normalized == "" || len(normalized) > maxVerbatimChars ||
-		len(r.patterns) >= maxVerbatimTexts || seen[normalized] {
+	if normalized == "" || seen[normalized] {
+		return
+	}
+	if len(normalized) > maxVerbatimChars || len(r.patterns) >= maxVerbatimTexts {
+		// The text cannot be covered by a pattern, so it could surface
+		// verbatim in rendered output: mark the redactor incomplete so
+		// dynamic text fails closed instead of leaking an excerpt.
+		r.uncovered = true
 		return
 	}
 	seen[normalized] = true
@@ -83,6 +104,7 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 		// boundaries: an embedded run inside a longer word never matches.
 		pattern, err := regexp.Compile(`(^|[^A-Za-z0-9_])(?:` + quoted + `)($|[^A-Za-z0-9_])`)
 		if err != nil {
+			r.uncovered = true
 			return
 		}
 		r.patterns = append(r.patterns, redaction{pattern: pattern, replace: "$1[REDACTED]$2"})
@@ -90,14 +112,31 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 	}
 	pattern, err := regexp.Compile(quoted)
 	if err != nil {
+		r.uncovered = true
 		return
 	}
 	r.patterns = append(r.patterns, redaction{pattern: pattern, replace: "[REDACTED]"})
 }
 
+// coversAll reports whether every private transcript input produced a
+// matching pattern; when false, dynamic text must be withheld.
+func (r *redactor) coversAll() bool {
+	return !r.uncovered
+}
+
+// redact applies every pattern repeatedly until the text stabilizes (or the
+// pass cap is hit): a short-value pattern consumes its right-hand boundary,
+// so a single pass would miss a directly repeated adjacent copy.
 func (r *redactor) redact(text string) string {
-	for _, red := range r.patterns {
-		text = red.pattern.ReplaceAllString(text, red.replace)
+	for pass := 0; pass < maxRedactPasses; pass++ {
+		next := text
+		for _, red := range r.patterns {
+			next = red.pattern.ReplaceAllString(next, red.replace)
+		}
+		if next == text {
+			return next
+		}
+		text = next
 	}
 	return text
 }
@@ -112,23 +151,31 @@ var (
 	auditURLCredentialPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git)://)[^\s:@/]+:[^\s@/]+@`)
 	// key=value / key: value secret assignments, quoted values included.
 	auditKVSecretPattern = regexp.MustCompile(`(?i)\b(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;'")\]]+)`)
-	// Sensitive local absolute paths; repo-relative references are preserved.
-	auditAbsPathPattern = regexp.MustCompile(`(?i)/(?:home|users|root|tmp|var|private|mnt|media|srv|opt|etc|data)/[^\s"'<>()\[\]{};,]+`)
-	// Windows user-profile and temp paths.
-	auditWinPathPattern = regexp.MustCompile(`(?i)[a-z]:\\(?:users|windows|temp)[^\s"'<>()\[\]{};,]*`)
+	// Sensitive local absolute paths: homes, temp, system, container and
+	// workspace roots; repo-relative references are preserved.
+	auditAbsPathPattern = regexp.MustCompile(`(?i)/(?:home|users|user|root|tmp|temp|var|private|mnt|media|srv|opt|etc|data|usr|library|logs|config|run|app|apps|workspace|workspaces|builds?|deploys?|services?|downloads?)/[^\s"'<>()\[\]{};,]+`)
+	// Nonstandard absolute POSIX paths (two or more segments) anchored on a
+	// token boundary, so URLs, dates, emails and repo-relative references
+	// stay intact.
+	auditAnyAbsPathPattern = regexp.MustCompile(`(^|[^\w/@~.-])((?:/[A-Za-z0-9._-]*[A-Za-z0-9_-]){2,})`)
+	// Windows absolute paths under any drive letter.
+	auditWinPathPattern = regexp.MustCompile(`(?i)[a-z]:\\[^\s"'<>()\[\]{};,]+`)
 	// Home-relative paths.
 	auditTildePathPattern = regexp.MustCompile(`~/[^\s"'<>()\[\]{};,]+`)
 )
 
 // redactSecrets strips credential-shaped material: GitHub tokens, bearer and
-// basic auth values, URL userinfo, key/value secret assignments, and sensitive
-// local absolute paths. Repo-relative file references are left intact.
+// basic auth values, URL userinfo, key/value secret assignments, and local
+// absolute paths — known sensitive roots plus any nonstandard multi-segment
+// absolute path at a token boundary. Repo-relative file references are left
+// intact.
 func redactSecrets(text string) string {
 	text = auditTokenPattern.ReplaceAllString(text, "[REDACTED]")
 	text = auditAuthPattern.ReplaceAllString(text, "$1 [REDACTED]")
 	text = auditURLCredentialPattern.ReplaceAllString(text, "$1[REDACTED]@")
 	text = auditKVSecretPattern.ReplaceAllString(text, "$1$2[REDACTED]")
 	text = auditAbsPathPattern.ReplaceAllStringFunc(text, redactPath)
+	text = auditAnyAbsPathPattern.ReplaceAllString(text, "$1[REDACTED]")
 	text = auditWinPathPattern.ReplaceAllStringFunc(text, redactPath)
 	text = auditTildePathPattern.ReplaceAllStringFunc(text, redactPath)
 	return text
@@ -162,13 +209,17 @@ func escapeMarkdown(text string) string {
 	return auditFencePattern.ReplaceAllString(auditEscaper.Replace(text), "''")
 }
 
-// stripControls removes control characters (C0 except newline and tab, DEL,
-// and the C1 range) so no terminal escape or invisible control can ride into
-// a comment body or a log line; newline and tab survive for downstream
-// folding.
+// stripControls removes control characters (DEL, the C1 range, and C0
+// except the whitespace controls) so no terminal escape or invisible control
+// can ride into a comment body or a log line. Carriage returns fold to
+// newlines like other whitespace — CRLF collapses to a single newline — so
+// redaction patterns still match across folded line breaks.
 func stripControls(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
 		switch {
+		case r == '\r':
+			return '\n'
 		case r == '\n' || r == '\t':
 			return r
 		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
@@ -178,22 +229,31 @@ func stripControls(text string) string {
 	}, text)
 }
 
-// quote prepares one untrusted string for the comment body: control
-// characters are dropped, verbatim private transcripts are removed first (on
-// the full text, before any truncation), credential forms are redacted,
-// hostile markup and mentions are escaped, and the result is rune-bounded.
+// quote prepares one untrusted string for the comment body. When the
+// redactor cannot cover every private transcript it fails closed to a
+// constant; otherwise control characters are dropped, verbatim private
+// transcripts are removed first (on the full text, before any truncation),
+// credential forms are redacted, hostile markup and mentions are escaped,
+// and the result is rune-bounded.
 func quote(r *redactor, text string, limit int) string {
+	if !r.coversAll() {
+		return bound(withheldText, limit)
+	}
 	return bound(escapeMarkdown(redactSecrets(r.redact(stripControls(text)))), limit)
 }
 
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
 // safe for both the warning log and the GitHub body. Private transcripts are
 // removed before the length bound — truncating first would strand cut-off
-// excerpts no pattern can match — and it never returns a bare exit code
-// without the underlying diagnostic text.
+// excerpts no pattern can match — and when redaction coverage is incomplete
+// it fails closed to a constant. It never returns a bare exit code without
+// the underlying diagnostic text.
 func sanitizeCause(r *redactor, err error) string {
 	if err == nil {
 		return ""
+	}
+	if !r.coversAll() {
+		return bound(withheldText, causeLimit)
 	}
 	return bound(redactSecrets(r.redact(logField(err.Error()))), causeLimit)
 }

@@ -676,6 +676,18 @@ func TestVerbatimRedactionWhitespaceVariants(t *testing.T) {
 	if got := shortMulti.redact("lead: hi  there tail"); strings.Contains(got, "hi") || strings.Contains(got, "there") {
 		t.Fatalf("short multiline reply not whitespace-flexibly redacted: %q", got)
 	}
+	// Carriage returns fold to newlines before matching, so CRLF- and
+	// CR-separated transcripts still redact and never reach a body.
+	crlf := newRedactor("first\r\nsecond line", nil)
+	got := quote(crlf, "see first\r\nsecond line now", 200)
+	if strings.ContainsAny(got, "\r") || strings.Contains(got, "first") ||
+		strings.Contains(got, "second line") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("quote(crlf) = %q, want folded redaction without CR", got)
+	}
+	bareCR := newRedactor("alpha beta", nil)
+	if got, want := quote(bareCR, "x alpha\rbeta y", 200), "x [REDACTED] y"; got != want {
+		t.Fatalf("quote(bareCR) = %q, want %q", got, want)
+	}
 }
 
 func TestBoundTruncatesOnRuneBoundary(t *testing.T) {
@@ -802,5 +814,157 @@ func TestClaimAuditMarkerOnlySkipsDuplicates(t *testing.T) {
 	// INSERT OR IGNORE would.
 	if claimed, err := db.ClaimAuditMarker(ctx, "t-unknown", "review/run=82"); err == nil || claimed {
 		t.Fatalf("unknown task must fail the foreign key: claimed=%v err=%v", claimed, err)
+	}
+}
+
+func TestReviewFailsClosedWhenTranscriptUncoverable(t *testing.T) {
+	big := strings.Repeat("confidential plan ", 400) // exceeds maxVerbatimChars
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = big
+		return nil
+	})
+	gh := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: gh}
+
+	p.Review(ctx, testRepoConfig(false), task, 1, 91, merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
+		&review.Verdict{Decision: review.ChangesRequired, Summary: "reviewer echoed: " + big[:200]})
+	p.Reconcile(ctx, testRepoConfig(false), task, 7, "review", errors.New("apply failed quoting: "+big[:100]))
+
+	if gh.posts() != 2 {
+		t.Fatalf("posts = %d, want 2", gh.posts())
+	}
+	for _, body := range gh.bodies {
+		if strings.Contains(body, "confidential") {
+			t.Fatalf("uncoverable transcript leaked:\n%s", body)
+		}
+		if !strings.Contains(body, withheldText) {
+			t.Fatalf("uncoverable transcript must fail closed:\n%s", body)
+		}
+	}
+	// Static, non-transcript structure still renders and the marker survives.
+	body := gh.bodies[0]
+	for _, want := range []string{
+		"Decision: REQUEST_CHANGES (round 1)",
+		"PR: https://github.com/example/project/pull/7",
+		"<details>",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body missing %q:\n%s", want, body)
+		}
+	}
+	if !strings.HasPrefix(lastLine(body), MarkerPrefix) {
+		t.Fatalf("marker must stay the last line: %q", lastLine(body))
+	}
+	if !strings.Contains(gh.bodies[1], "Phase: "+withheldText) ||
+		!strings.Contains(gh.bodies[1], "Cause: "+withheldText) {
+		t.Fatalf("reconcile phase and cause must fail closed too:\n%s", gh.bodies[1])
+	}
+}
+
+func TestReviewFailsClosedWhenPatternCapExceeded(t *testing.T) {
+	var steering []string
+	for i := 0; i < 220; i++ { // one pattern each: 220 > maxVerbatimTexts
+		steering = append(steering, fmt.Sprintf("hidden steering directive number %d must stay private", i))
+	}
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.Steering = steering
+		return nil
+	})
+	gh := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: gh}
+
+	p.Review(ctx, testRepoConfig(false), task, 1, 92, merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
+		&review.Verdict{Decision: review.Wait, Summary: "echoing hidden steering directive number 210 must stay private"})
+	if gh.posts() != 1 {
+		t.Fatalf("posts = %d, want 1", gh.posts())
+	}
+	body := gh.bodies[0]
+	if strings.Contains(body, "directive number 210") {
+		t.Fatalf("transcript past the pattern cap leaked:\n%s", body)
+	}
+	if !strings.Contains(body, withheldText) {
+		t.Fatalf("pattern-cap overrun must fail closed:\n%s", body)
+	}
+}
+
+func TestReviewRedactsAdjacentShortTokens(t *testing.T) {
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = "denied"
+		return nil
+	})
+	gh := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: gh}
+
+	// Adjacent copies share one delimiter; a single redaction pass consumes
+	// it, so the fixpoint loop must remove every copy from the published
+	// body.
+	p.Review(ctx, testRepoConfig(false), task, 1, 93, merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
+		&review.Verdict{Decision: review.ChangesRequired,
+			Summary: "gate outcome: denied denied denied denied by private call"})
+	if gh.posts() != 1 {
+		t.Fatalf("posts = %d, want 1", gh.posts())
+	}
+	body := gh.bodies[0]
+	if strings.Contains(body, "denied") {
+		t.Fatalf("adjacent short token copy leaked:\n%s", body)
+	}
+	if got := strings.Count(body, "[REDACTED]"); got < 4 {
+		t.Fatalf("body = %d redaction placeholders, want >= 4:\n%s", got, body)
+	}
+}
+
+func TestCRLFTranscriptFoldsLikeWhitespace(t *testing.T) {
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = "hidden crlf reply line"
+		return nil
+	})
+	gh := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: gh}
+
+	p.Review(ctx, testRepoConfig(false), task, 1, 94, merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
+		&review.Verdict{Decision: review.Wait, Summary: "echo hidden\r\ncrlf reply line verbatim"})
+	if gh.posts() != 1 {
+		t.Fatalf("posts = %d, want 1", gh.posts())
+	}
+	body := gh.bodies[0]
+	if strings.ContainsAny(body, "\r") {
+		t.Fatalf("carriage return reached the published body:\n%q", body)
+	}
+	if strings.Contains(body, "crlf reply line") {
+		t.Fatalf("CRLF-folded transcript leaked:\n%s", body)
+	}
+	if !strings.Contains(body, "[REDACTED]") {
+		t.Fatalf("folded transcript must be redacted:\n%s", body)
+	}
+}
+
+func TestSensitivePathRedactionForms(t *testing.T) {
+	cases := []struct{ in, banned string }{
+		{"build log at /workspace/ci/secrets.env done", "/workspace/ci"},
+		{"container config /app/etc/settings.yaml loaded", "/app/etc"},
+		{"tool at /usr/local/bin/gh-helper ready", "/usr/local"},
+		{"mounted at /mnt/data/export.csv", "/mnt/data"},
+		{"nonstandard /random/local/path here", "/random/local"},
+		{"windows work D:\\work\\secrets.txt", "D:\\work"},
+	}
+	for _, tc := range cases {
+		got := redactSecrets(tc.in)
+		if strings.Contains(got, tc.banned) {
+			t.Fatalf("redactSecrets(%q) = %q, leaked %q", tc.in, got, tc.banned)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("redactSecrets(%q) = %q, want placeholder", tc.in, got)
+		}
+	}
+	for _, keep := range []string{
+		"https://github.com/example/project/pull/7",
+		"apps/daemon/internal/store/schema.go",
+		"slash command /resume stays",
+		"date 2024/12/31 stays",
+		"and/or wording stays",
+	} {
+		if got := redactSecrets(keep); got != keep {
+			t.Fatalf("redactSecrets(%q) = %q, want unchanged", keep, got)
+		}
 	}
 }

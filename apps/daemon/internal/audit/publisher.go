@@ -138,19 +138,22 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 
 	// Warning lines live on the task's privacy envelope too: the cause is
 	// redacted against private replies and steering before any truncation,
-	// and identifiers stay single-line and control-free.
-	r := newRedactor(task.ReplyText, task.Steering)
+	// and identifiers stay single-line and control-free. The redactor is
+	// built only on failure — the success path runs on every reconcile poll
+	// and must not pay for pattern compilation.
 	taskField, keyField := logField(task.ID), logField(key)
 	claimed, err := p.Store.ClaimAuditMarker(side, task.ID, key)
 	if err != nil {
-		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField, sanitizeCause(r, err))
+		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField,
+			sanitizeCause(newRedactor(task.ReplyText, task.Steering), err))
 		return
 	}
 	if !claimed {
 		return
 	}
 	if _, err := p.GitHub.PostComment(side, repo, task.IssueNumber, p.finalBody(task, kind, key, body)); err != nil {
-		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField, sanitizeCause(r, err))
+		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField,
+			sanitizeCause(newRedactor(task.ReplyText, task.Steering), err))
 	}
 }
 
