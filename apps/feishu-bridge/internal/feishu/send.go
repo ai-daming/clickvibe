@@ -239,6 +239,24 @@ func decodeReactionAck(body []byte) (reactionEnvelope, bool) {
 	return env, true
 }
 
+// probeSemanticCode decodes only the Feishu semantic "code" field from a
+// bounded response body, independently of the strict typed envelope decode,
+// so a wrong-typed unrelated field (a string "data", a numeric "msg", …)
+// cannot mask a plainly decodable numeric code. Shared by the token
+// (download) and dynamic-reaction acknowledgement paths. ok is false for
+// oversized or invalid JSON bodies — no code is ever inferred from a body
+// that did not plainly parse (truncated, wrong-typed "code", garbage);
+// code is nil when the body parses but carries no integer code.
+func probeSemanticCode(body []byte, oversized bool) (code *int, ok bool) {
+	var probe struct {
+		Code *int `json:"code"`
+	}
+	if oversized || json.Unmarshal(body, &probe) != nil {
+		return nil, false
+	}
+	return probe.Code, true
+}
+
 // dynamicReactionClient derives a dedicated single-write HTTP client for
 // dynamic reaction writes; the configured client and the shared/default
 // transports are never mutated.
@@ -375,18 +393,32 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 // HTTP status and the numeric Feishu code when the bounded prefix plainly
 // parses with an explicit code — a missing or malformed code stays
 // "unknown" so it can never be mistaken for the explicit semantic code=0.
-// Raw body text is never echoed.
+// The code is recovered via the shared semantic probe (probeSemanticCode),
+// independent of the strict typed decode, so a wrong-typed unrelated field
+// never hides a known code on an error path; at HTTP 200 a plainly parsed
+// nonzero code is still a rejection, while known code=0 plus a wrong-typed
+// remainder stays a malformed acknowledgement — never success. Raw body
+// text is never echoed.
 func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, error) {
+	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
 	env, ok := decodeReactionAck(res.body)
 	if res.status != http.StatusOK {
-		if ok {
-			return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
+		if probeOK && probeCode != nil {
+			return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *probeCode)
 		}
 		return env, fmt.Errorf("%s: rejected status=%d code=unknown", op, res.status)
 	}
 	if res.truncated || !ok {
-		// Malformed, absent-code or oversized acknowledgements never carry a
-		// trustworthy code, so they stay "unknown".
+		// Malformed, absent-code or oversized acknowledgements never
+		// validate as success. A plainly parsed nonzero semantic code is
+		// still a trustworthy rejection; known code=0 or unknown stays a
+		// malformed acknowledgement.
+		if probeOK && probeCode != nil {
+			if *probeCode != 0 {
+				return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *probeCode)
+			}
+			return env, fmt.Errorf("%s: malformed reaction acknowledgement status=%d code=%d", op, res.status, *probeCode)
+		}
 		return env, fmt.Errorf("%s: malformed reaction acknowledgement status=%d code=unknown", op, res.status)
 	}
 	if *env.Code != 0 {

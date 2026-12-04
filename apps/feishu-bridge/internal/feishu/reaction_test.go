@@ -325,6 +325,60 @@ func TestReactionDeleteAcknowledgementContract(t *testing.T) {
 	}
 }
 
+func TestReactionWrongTypedDataKeepsSemanticCode(t *testing.T) {
+	// F3 edge: a syntactically valid envelope whose unrelated "data" field
+	// has the wrong type (string, number, array instead of object) must not
+	// hide a plainly decodable Feishu semantic code. Rejections keep status
+	// plus the known code at any HTTP status; success code=0 plus wrong-typed
+	// data stays a malformed acknowledgement (never success); invalid,
+	// truncated or oversized JSON still never yields an inferred code.
+	// Shared semantic probe with the token path; exactly one request per
+	// call, bounded redacted single-line errors.
+	cases := []struct {
+		name    string
+		method  string
+		status  int
+		payload string
+		want    string
+	}{
+		{"create-rejected-wrong-typed-data", "create", 200, `{"code":99991668,"data":"unexpected"}`, "rejected status=200 code=99991668"},
+		{"create-rejected-non-200-wrong-typed-data", "create", 503, `{"code":230099,"data":"unexpected"}`, "rejected status=503 code=230099"},
+		{"create-zero-code-wrong-typed-data-malformed", "create", 200, `{"code":0,"data":"unexpected"}`, "malformed reaction acknowledgement status=200 code=0"},
+		{"create-no-code-from-truncated-json", "create", 200, `{"code":99991668,"data":`, "malformed reaction acknowledgement status=200 code=unknown"},
+		{"delete-rejected-wrong-typed-data", "delete", 200, `{"code":230002,"data":42}`, "rejected status=200 code=230002"},
+		{"delete-zero-code-wrong-typed-data-malformed", "delete", 200, `{"code":0,"msg":"success","data":[]}`, "malformed reaction acknowledgement status=200 code=0"},
+		{"delete-no-code-from-truncated-json", "delete", 200, `{"code":230002,"data":`, "malformed reaction acknowledgement status=200 code=unknown"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				respondJSON(w, tc.status, tc.payload)
+			}
+			var m *mockFeishu
+			var hits *reactionHits
+			if tc.method == "create" {
+				m, hits = newReactionRoutes(t, handler, nil)
+			} else {
+				m, hits = newReactionRoutes(t, nil, handler)
+			}
+			c := newTestClient(m.srv.URL, m.srv.Client())
+			_, err1, err2 := dynamicReaction(tc.method, c)
+			err := err1
+			if err == nil {
+				err = err2
+			}
+			assertSafeFailure(t, err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q missing %q", err.Error(), tc.want)
+			}
+			if got := hits.count(); got != 1 {
+				t.Fatalf("expected exactly one request, got %d", got)
+			}
+		})
+	}
+}
+
 func TestReactionSegmentSafety(t *testing.T) {
 	// Structural validation only: no alphabet/format rule that could reject
 	// documented SDK id shapes, but traversal/injection shapes refused.

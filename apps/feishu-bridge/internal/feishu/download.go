@@ -155,28 +155,26 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 	rejected := status < 200 || status >= 300
 	oversized := len(body) > maxTokenAckBytes
 	// The semantic code is decoded independently of the rest of the bounded
-	// envelope, so a wrong-typed unrelated field (expire, token, …) cannot
-	// mask a known numeric code; truncated, oversized or unparseable bodies
-	// never yield a guessed code. Success still requires the full envelope
-	// to decode strictly.
-	var probe struct {
-		Code *int `json:"code"`
-	}
-	envelopeOK := !oversized && json.Unmarshal(body, &probe) == nil
+	// envelope via the shared semantic probe (probeSemanticCode), so a
+	// wrong-typed unrelated field (expire, token, …) cannot mask a known
+	// numeric code; truncated, oversized or unparseable bodies never yield a
+	// guessed code. Success still requires the full envelope to decode
+	// strictly.
+	probeCode, probeOK := probeSemanticCode(body, oversized)
 	code := "unknown"
-	if envelopeOK && probe.Code != nil {
-		code = strconv.Itoa(*probe.Code)
+	if probeCode != nil {
+		code = strconv.Itoa(*probeCode)
 	}
 	switch {
 	case rejected:
 		return "", fmt.Errorf("feishu token: rejected status=%d code=%s", status, code)
 	case oversized:
 		return "", fmt.Errorf("feishu token: oversize status=%d code=unknown", status)
-	case !envelopeOK || probe.Code == nil:
+	case !probeOK || probeCode == nil:
 		// An absent or malformed semantic code stays "unknown": it must
 		// never be mistaken for the explicit success code=0.
 		return "", fmt.Errorf("feishu token: malformed status=%d code=%s", status, code)
-	case *probe.Code != 0:
+	case *probeCode != 0:
 		return "", fmt.Errorf("feishu token: rejected status=%d code=%s", status, code)
 	}
 	var data tokenEnvelope
