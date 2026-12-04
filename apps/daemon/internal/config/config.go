@@ -94,6 +94,7 @@ type Repo struct {
 	WorkerTurnTimeoutMinutes  int      `json:"worker_turn_timeout_minutes"`
 	WorktreeSetupCmd          string   `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           int      `json:"max_review_rounds"`
+	MaxCIRepairRounds         int      `json:"max_ci_repair_rounds"`
 	MaxConsecutiveDesignTrips int      `json:"max_consecutive_design_trips"`
 	RequiredLabel             string   `json:"required_label,omitempty"`
 	GitHubCommentFeedback     bool     `json:"github_comment_feedback"`
@@ -138,6 +139,7 @@ type defaultsDoc struct {
 	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
 	WorktreeSetupCmd          *string  `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           *int     `json:"max_review_rounds,omitempty"`
+	MaxCIRepairRounds         *int     `json:"max_ci_repair_rounds,omitempty"`
 	MaxConsecutiveDesignTrips *int     `json:"max_consecutive_design_trips,omitempty"`
 	RequiredLabel             *string  `json:"required_label,omitempty"`
 	GitHubCommentFeedback     *bool    `json:"github_comment_feedback,omitempty"`
@@ -262,9 +264,12 @@ func Parse(data []byte) (Config, error) {
 
 	def := resolveDefaults(raw.Defaults)
 
-	// Validate the default even if every repo supplies its own threshold.
+	// Validate defaults even if every repo supplies its own thresholds.
 	if def.MaxConsecutiveDesignTrips < 0 {
 		return Config{}, fmt.Errorf("config: defaults.max_consecutive_design_trips must be >= 0")
+	}
+	if def.MaxCIRepairRounds < 0 {
+		return Config{}, fmt.Errorf("config: defaults.max_ci_repair_rounds must be >= 0")
 	}
 
 	for i, r := range raw.Repos {
@@ -309,6 +314,7 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		MaxWorkersPerTask:         3,
 		WorkerTurnTimeoutMinutes:  20,
 		MaxReviewRounds:           3,
+		MaxCIRepairRounds:         3,
 		MaxConsecutiveDesignTrips: 2,
 		AuthorizedResponders:      []string{},
 		Roles: Roles{
@@ -351,6 +357,9 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	}
 	if ov.MaxReviewRounds != nil {
 		dst.MaxReviewRounds = *ov.MaxReviewRounds
+	}
+	if ov.MaxCIRepairRounds != nil {
+		dst.MaxCIRepairRounds = *ov.MaxCIRepairRounds
 	}
 	if ov.MaxConsecutiveDesignTrips != nil {
 		dst.MaxConsecutiveDesignTrips = *ov.MaxConsecutiveDesignTrips
@@ -501,6 +510,9 @@ func validateRepo(r Repo) error {
 	}
 	if r.MaxReviewRounds <= 0 {
 		return fmt.Errorf("max_review_rounds must be > 0")
+	}
+	if r.MaxCIRepairRounds < 0 {
+		return fmt.Errorf("max_ci_repair_rounds must be >= 0")
 	}
 	// Zero is a valid opt-out: it disables the design-trip early escalation.
 	if r.MaxConsecutiveDesignTrips < 0 {

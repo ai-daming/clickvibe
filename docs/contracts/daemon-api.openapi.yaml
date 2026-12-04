@@ -671,7 +671,7 @@ components:
     RepoConfig:
       type: object
       description: 生效配置（含覆盖与基础字段），仅列出可见配置。
-      required: [repo, base_branch, merge_policy, roles, github_comment_feedback, max_workers_per_task, worker_turn_timeout_minutes, enabled, max_review_rounds, authorized_responders]
+      required: [repo, base_branch, merge_policy, roles, github_comment_feedback, max_workers_per_task, worker_turn_timeout_minutes, enabled, max_review_rounds, max_ci_repair_rounds, authorized_responders]
       properties:
         repo: { type: string }
         base_branch: { type: string }
@@ -689,6 +689,7 @@ components:
         worker_turn_timeout_minutes: { type: integer, minimum: 1 }
         enabled: { type: boolean }
         max_review_rounds: { type: integer }
+        max_ci_repair_rounds: { type: integer, minimum: 0, default: 3, description: CI 自动修复轮数上限，0 表示禁用自动修复 }
         max_consecutive_design_trips: { type: integer, minimum: 0, default: 2 }
         authorized_responders:
           type: array
