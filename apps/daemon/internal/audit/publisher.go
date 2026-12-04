@@ -299,18 +299,19 @@ func SanitizeReconcilePrompt(ctx context.Context, db *store.Store, task store.Ta
 }
 
 // ReconcilePhase resolves the trusted phase input for one task paused for
-// reconciliation: the stored original phase the pause paths persist in
-// task.ResumeState (SetAttention and the engine's fail path both record
-// it), falling back to the caller-passed phase and then to no phase at all.
-// Both reconciliation outlets — the audit note and the HITL substitute
-// prompt — resolve the phase through this one helper, never from the pause
-// cause or prompt text, so recovery rendering cannot invent or downgrade a
-// known phase and stays independent of cause redaction.
+// reconciliation: the caller-passed phase — both audit-note callers pass the
+// stored original stage (the engine's pre-pause state and the poller's
+// task.ResumeState) — falling back to task.ResumeState for the HITL
+// substitute prompt, where no explicit phase is passed. Both reconciliation
+// outlets then render the result through the one shared state-to-phase
+// mapping, never from the pause cause or prompt text, so recovery rendering
+// cannot invent or downgrade a known phase and stays independent of cause
+// redaction.
 func ReconcilePhase(task store.Task, phase string) string {
-	if stored := strings.TrimSpace(task.ResumeState); stored != "" {
-		return stored
+	if passed := strings.TrimSpace(phase); passed != "" {
+		return passed
 	}
-	return strings.TrimSpace(phase)
+	return strings.TrimSpace(task.ResumeState)
 }
 
 // markerLine composes the canonical hidden audit marker line shared by the
