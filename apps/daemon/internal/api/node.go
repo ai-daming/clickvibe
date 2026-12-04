@@ -27,7 +27,7 @@ func (s *server) wakeScheduler() {
 func (s *server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	used, err := s.store.ActiveCount(ctx)
+	used, unattached, err := s.store.ActiveCountAndUnattachedRunners(ctx)
 	if err != nil {
 		s.mapError(w, err)
 		return
@@ -69,7 +69,7 @@ func (s *server) handleNodeInfo(w http.ResponseWriter, r *http.Request) {
 		"slots":    map[string]int{"used": used, "capacity": capacity},
 		"draining": settings.Draining, "drain_mode": settings.DrainMode,
 		"active_runners":     active,
-		"unattached_runners": s.store.UnattachedRunners(),
+		"unattached_runners": unattached,
 		"repos":              repos,
 		"backends":           backends,
 	})

@@ -202,9 +202,10 @@ func runnerAvailable(ctx context.Context, meta shim.Meta) (bool, error) {
 type unattachedRunners map[string][]shim.Meta
 
 func (runners unattachedRunners) refresh(ctx context.Context, db *store.Store) {
+	count := 0
 	for taskID, records := range runners {
-		active := false
-		for i, meta := range records {
+		active := records[:0]
+		for _, meta := range records {
 			if exit, err := shim.ReadExit(meta.Dir); err == nil && !exit.FinishedAt.IsZero() {
 				continue
 			}
@@ -214,22 +215,24 @@ func (runners unattachedRunners) refresh(ctx context.Context, db *store.Store) {
 					continue
 				}
 				if err != nil || latest.ShimID != meta.ShimID || latest.TaskID != taskID {
-					active = true
-					break
+					active = append(active, meta)
+					continue
 				}
-				meta, records[i] = latest, latest
+				meta = latest
 			}
 			if recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) ||
 				recovery.ProcessMayBeLive(ctx, meta.ShimPID, meta.ShimStartTime) {
-				active = true
-				break
+				active = append(active, meta)
 			}
 		}
-		if !active {
+		if len(active) == 0 {
 			delete(runners, taskID)
+		} else {
+			runners[taskID] = active
+			count += len(active)
 		}
 	}
-	db.SetUnattachedRunners(len(runners))
+	db.SetUnattachedRunnerCounts(count, len(runners))
 }
 
 func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runner.Engine, root string) ([]scheduler.Adopted, unattachedRunners, error) {

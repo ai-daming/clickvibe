@@ -34,20 +34,45 @@ func (tx *Tx) HasRunningWorkers(id string) (bool, error) {
 }
 
 func (s *Store) ActiveCount(ctx context.Context) (int, error) {
+	used, _, err := s.ActiveCountAndUnattachedRunners(ctx)
+	return used, err
+}
+
+// ActiveCountAndUnattachedRunners returns slot usage and the runner count
+// using the same snapshot of runners pending handoff.
+func (s *Store) ActiveCountAndUnattachedRunners(ctx context.Context) (int, int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive).Scan(&count)
-	return count + s.UnattachedRunners(), err
+	unattached := s.loadUnattachedRunnerCounts()
+	return count + unattached.tasks, unattached.runners, err
 }
 
-// UnattachedRunners reports the current number of executions pending handoff.
+type unattachedRunnerCounts struct {
+	runners int
+	tasks   int
+}
+
+func (s *Store) loadUnattachedRunnerCounts() unattachedRunnerCounts {
+	if counts := s.unattachedRunners.Load(); counts != nil {
+		return *counts
+	}
+	return unattachedRunnerCounts{}
+}
+
+// UnattachedRunners reports the current number of runner records pending handoff.
 func (s *Store) UnattachedRunners() int {
-	return int(s.unattachedRunners.Load())
+	return s.loadUnattachedRunnerCounts().runners
 }
 
-// SetUnattachedRunners counts old executions whose handoff or exit could not
-// be confirmed. Claim stays paused while any remain.
+// SetUnattachedRunners sets counts when each runner belongs to a different task.
 func (s *Store) SetUnattachedRunners(count int) {
-	s.unattachedRunners.Store(int64(count))
+	s.SetUnattachedRunnerCounts(count, count)
+}
+
+// SetUnattachedRunnerCounts publishes runner and distinct task counts together.
+// Claim stays paused while any unattached runners remain.
+func (s *Store) SetUnattachedRunnerCounts(runners, tasks int) {
+	s.unattachedRunners.Store(&unattachedRunnerCounts{runners: runners, tasks: tasks})
 }
 
 // Claim admits one queued task from the enabled repos under the effective
@@ -68,7 +93,7 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 		if err != nil {
 			return err
 		}
-		if settings.Draining || s.unattachedRunners.Load() > 0 {
+		if settings.Draining || s.UnattachedRunners() > 0 {
 			return nil
 		}
 		limit := capacity
