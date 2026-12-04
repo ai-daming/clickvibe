@@ -199,15 +199,18 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
-		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
-		} else {
-			body += "\n管理员可回复 /resume 或 /cancel。"
-		}
+		body += "\n管理员可回复 " + reconcileCommands(detail.PendingEffect) + "。"
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+func reconcileCommands(pendingEffect string) string {
+	if strings.HasPrefix(pendingEffect, "merge:") {
+		return "/resume、/resolve-unmerged 或 /cancel"
+	}
+	return "/resume 或 /cancel"
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

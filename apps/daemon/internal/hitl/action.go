@@ -110,6 +110,9 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		if task.State != store.Reconcile {
 			return store.Task{}, store.ErrConflict
 		}
+		if action == "resolve_unmerged" && strings.HasPrefix(task.PendingEffect, "close_issue:") {
+			return store.Task{}, fmt.Errorf("%w: the PR has already merged; use /resume to recover issue closure", ErrInvalid)
+		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
 		// Delivery still needs ReconcileAction to resolve any pending effect.
@@ -187,7 +190,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 
 func recoveryStage(task store.Task) string {
 	switch {
-	case strings.HasPrefix(task.PendingEffect, "merge:"):
+	case strings.HasPrefix(task.PendingEffect, "merge:"), strings.HasPrefix(task.PendingEffect, "close_issue:"):
 		return store.Merging
 	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"),
 		strings.HasPrefix(task.PendingEffect, "update_pr_body:"):

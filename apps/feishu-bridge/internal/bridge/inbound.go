@@ -246,11 +246,15 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 	}
 	if command == "" {
 		return s.enqueueHint(ctx, binding, msg,
-			"任务正在人工核对中，管理员可回复 /resume、/resolve-unmerged 或 /cancel。", "reconcile-hint")
+			"任务正在人工核对中，管理员可回复 "+reconcileCommands(detail.PendingEffect)+"。", "reconcile-hint")
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员：请由管理员回复 /resume、/resolve-unmerged 或 /cancel。", "not-approver")
+			"对账操作仅限项目管理员：请由管理员回复 "+reconcileCommands(detail.PendingEffect)+"。", "not-approver")
+	}
+	if command == actResolveUnmerged && strings.HasPrefix(detail.PendingEffect, "close_issue:") {
+		return s.enqueueHint(ctx, binding, msg,
+			"PR 已合并，正在核对 Issue 是否关闭。管理员可回复 "+reconcileCommands(detail.PendingEffect)+"。", "reconcile-hint")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)

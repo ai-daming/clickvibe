@@ -49,6 +49,7 @@ var staleMsgAt = time.Date(2025, 6, 1, 10, 0, 0, 0, time.UTC)
 type inboundCase struct {
 	name           string
 	taskState      string
+	pendingEffect  string
 	attention      *daemonclient.Attention
 	sender         string
 	text           string
@@ -81,7 +82,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 			t.Fatalf("link task: %v", err)
 		}
 	}
-	daemon.setTask(testTask(tc.taskState), tc.attention)
+	task := testTask(tc.taskState)
+	task.PendingEffect = tc.pendingEffect
+	daemon.setTask(task, tc.attention)
 	if tc.failStatus != 0 {
 		daemon.setFailure("/t1/", tc.failStatus)
 	}
@@ -251,14 +254,20 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "批准", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "reconcile resume by approver", taskState: "reconcile",
+			name: "reconcile issue closure resume by approver", taskState: "reconcile", pendingEffect: "close_issue:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			wantBodySub: []string{`"attention_id":11`, `"revision":8`},
 		},
 		{
-			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile",
+			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile", pendingEffect: "merge:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+		},
+		{
+			name: "explicit legacy resolve-unmerged still dispatches", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged",
 		},
 		{
 			name: "reconcile cancel by approver", taskState: "reconcile",
@@ -325,6 +334,61 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runInboundCase(t, tc) })
+	}
+}
+
+func TestHandleReconcileRecoveryGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name, effect, sender, text, hintTag, hintText string
+	}{
+		{"close issue rejects hyphenated action", "close_issue:abc123", testApprover, "/resolve-unmerged", "reconcile-hint",
+			"PR 已合并，正在核对 Issue 是否关闭。管理员可回复 /resume 或 /cancel。"},
+		{"close issue rejects underscored action", "close_issue:abc123", testApprover, "/resolve_unmerged", "reconcile-hint",
+			"PR 已合并，正在核对 Issue 是否关闭。管理员可回复 /resume 或 /cancel。"},
+		{"close issue fallback", "close_issue:abc123", testApprover, "现在怎么样了", "reconcile-hint",
+			"任务正在人工核对中，管理员可回复 /resume 或 /cancel。"},
+		{"close issue authorization", "close_issue:abc123", testOther, "/resume", "not-approver",
+			"对账操作仅限项目管理员：请由管理员回复 /resume 或 /cancel。"},
+		{"merge fallback", "merge:abc123", testApprover, "现在怎么样了", "reconcile-hint",
+			"任务正在人工核对中，管理员可回复 /resume、/resolve-unmerged 或 /cancel。"},
+		{"merge authorization", "merge:abc123", testOther, "/resolve-unmerged", "not-approver",
+			"对账操作仅限项目管理员：请由管理员回复 /resume、/resolve-unmerged 或 /cancel。"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testRoute("compact")
+			svc, st := newTestService(t, route)
+			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+			task := testTask(stateReconcile)
+			task.PendingEffect = tc.effect
+			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 8)}
+			msg := Message{MessageID: "om_msg_1", SenderOpenID: tc.sender, Text: tc.text, CreatedAt: testMsgAt}
+			// These replies only enqueue a hint, so no daemon client is needed.
+			if err := svc.handleReconcileReply(t.Context(), binding, route, msg, nil, detail); err != nil {
+				t.Fatal(err)
+			}
+			item, err := st.OutboxItem(t.Context(), outboxKey("hint", testIssue, tc.hintTag, msg.MessageID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := decodePayload(t, item).Text; got != tc.hintText {
+				t.Fatalf("hint = %q, want %q", got, tc.hintText)
+			}
+		})
+	}
+}
+
+func TestCloseIssueRecoveryOffersResumeAndCancel(t *testing.T) {
+	const reason = "Issue closure failed: connection reset"
+	svc, st := newTestService(t, testRoute("compact"))
+	task := testTask(stateReconcile)
+	task.PendingEffect, task.ReconcileReason = "close_issue:abc123", reason
+	attention := testAttention(kindReconcile, 11, 8)
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	item := svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention)
+	body := decodePayload(t, item).Text
+	if !strings.Contains(body, reason) || !strings.Contains(body, "/resume 或 /cancel") ||
+		strings.Contains(body, "/resolve-unmerged") {
+		t.Fatalf("unexpected issue closure notification: %q", body)
 	}
 }
 

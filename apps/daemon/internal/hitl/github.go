@@ -96,7 +96,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, repo, bot, marker, comments[i+1:]), nil
+		return firstResponse(attention, task.PendingEffect, repo, bot, marker, comments[i+1:]), nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
@@ -154,7 +154,10 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
-		instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		instructions = "After checking the result, reply with `/resume`."
+		if strings.HasPrefix(task.PendingEffect, "merge:") {
+			instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		}
 	}
 	body := attention.Prompt
 	if task.PRURL != "" {
@@ -170,7 +173,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	return p.Store.AttentionRef(ctx, attention.ID, commentRef, strconv.FormatInt(comment.ID, 10))
 }
 
-func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
+func firstResponse(attention store.Attention, pendingEffect string, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
@@ -180,6 +183,9 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 			continue
 		}
 		action := commandFor(attention.Kind, text)
+		if action == "resolve_unmerged" && strings.HasPrefix(pendingEffect, "close_issue:") {
+			continue
+		}
 		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text}
