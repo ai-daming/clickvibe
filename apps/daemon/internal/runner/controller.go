@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -715,4 +716,94 @@ func (c *TaskController) workerSessionDir(id string) string {
 
 func shortActorSummary(text string) string {
 	return safeAttentionReport(strings.TrimSpace(text))
+}
+
+// failureSummaryLimit matches the GitHub CLI stderr summary bound so failed
+// turn summaries stay single-line, bounded diagnostic bites.
+const failureSummaryLimit = 240
+
+// Failure summaries reuse the GitHub CLI stderr sanitizing patterns:
+// "Bearer <token>" / "token <token>" authorization material, gh token
+// families, and proxy-style URL userinfo. Named credential keys are also
+// redacted in common header, JSON and assignment forms; the value spans a
+// quoted string (with escape handling) or an unquoted run that may contain
+// punctuation such as %, : or @, so a value suffix can never leak past an
+// allowlisted prefix.
+var (
+	failureAuthHeaderPattern  = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=%:-]+`)
+	failureGHTokenPattern     = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
+	failureURLUserinfoPattern = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
+	failureNamedKeyPattern    = regexp.MustCompile(`(?i)\b((?:x[-_])?api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|authorization|passwords?|passwds?|credentials?|secrets?|tokens?)(["']??\s*[:=]\s*)(?:"((?:[^"\\]|\\.)*)"?|'((?:[^'\\]|\\.)*)'?|([^\s"',;)\]}\[{<>?&#]+))`)
+)
+
+// failureAuthSchemes are Authorization scheme labels that are not secrets on
+// their own; the credential material following them is redacted by
+// failureAuthHeaderPattern instead.
+var failureAuthSchemes = []string{"bearer", "token", "basic", "digest", "negotiate"}
+
+const failureRedactedMarker = "[REDACTED]"
+
+// failureNamedKeyRedact redacts the value span of one matched credential
+// field, keeping its label, delimiters and surrounding quotes intact. The
+// scheme-label exemption applies only to Authorization headers; for every
+// other credential name even a bare "bearer"/"token" value is redacted.
+func failureNamedKeyRedact(match string) string {
+	parts := failureNamedKeyPattern.FindStringSubmatchIndex(match)
+	if parts == nil {
+		return match
+	}
+	start, end := -1, -1
+	for group := 3; 2*group+1 < len(parts); group++ {
+		if start = parts[2*group]; start >= 0 {
+			end = parts[2*group+1]
+			break
+		}
+	}
+	if end < 0 {
+		return match
+	}
+	if strings.EqualFold(match[parts[2]:parts[3]], "authorization") {
+		value := match[start:end]
+		for _, scheme := range failureAuthSchemes {
+			// Keep the bare scheme label, and the already-redacted quoted
+			// "scheme [REDACTED]" form; any other value (including scheme
+			// labels with a non-redacted tail) is credential material.
+			if strings.EqualFold(value, scheme) || strings.EqualFold(value, scheme+" "+failureRedactedMarker) {
+				return match
+			}
+		}
+	}
+	return match[:start] + failureRedactedMarker + match[end:]
+}
+
+// failureSummary renders an error cause as a safe failure summary: control
+// characters and whitespace fold to one line, credential-looking material is
+// redacted before truncation, and long output is rune-truncated with an
+// ellipsis (consistent with the GitHub CLI stderr sanitizing). It is for
+// failed turns only; successful prose keeps shortActorSummary.
+func failureSummary(text string) string {
+	line := strings.Join(strings.Fields(safeAttentionReport(text)), " ")
+	line = failureAuthHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
+	line = failureGHTokenPattern.ReplaceAllString(line, "[REDACTED]")
+	line = failureURLUserinfoPattern.ReplaceAllString(line, "${1}[REDACTED]@")
+	line = failureNamedKeyPattern.ReplaceAllStringFunc(line, failureNamedKeyRedact)
+	runes := []rune(line)
+	if len(runes) > failureSummaryLimit {
+		return string(runes[:failureSummaryLimit]) + "..."
+	}
+	return line
+}
+
+// actorTurnSummary selects the shared summary for a terminal session event:
+// a nonnil Err (diagnostic even when the event is marked aborted) renders as
+// the single-line, redacted, length-bounded failure summary, so the root
+// cause is never overwritten by midway model text; successful and nil-error
+// aborted turns keep their existing event text summary. The persisted actor
+// turn, the actor LastSummary, the derived run.finished event and the worker
+// mailbox payload all render it.
+func actorTurnSummary(event SessionEvent) string {
+	if event.Err != nil {
+		return failureSummary(event.Err.Error())
+	}
+	return shortActorSummary(event.Text)
 }

@@ -379,7 +379,6 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 		rt.actor.ChangedFiles = changed
 		if ok && err != nil {
 			event.Err = err
-			event.Text = err.Error()
 			ok = false
 		}
 	}
@@ -395,13 +394,10 @@ func (c *TaskController) workerFinished(ctx context.Context, rt *controllerActor
 	if action == "" {
 		action = kind
 	}
-	if event.Text == "" && event.Err != nil {
-		event.Text = event.Err.Error()
-	}
 	turn := *rt.turn
 	payload := workerEventPayload{
 		WorkerID: rt.actor.ID, Label: rt.actor.Label, State: state, WorktreePath: rt.actor.WorktreePath,
-		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), Summary: shortActorSummary(event.Text),
+		ChangedFiles: append([]string{}, rt.actor.ChangedFiles...), Summary: actorTurnSummary(event),
 		LogPath: turn.LogPath, TokensIn: max(turn.TokensIn, event.Usage.In), TokensOut: max(turn.TokensOut, event.Usage.Out),
 		DurationMS: time.Since(turn.StartedAt).Milliseconds(),
 	}
