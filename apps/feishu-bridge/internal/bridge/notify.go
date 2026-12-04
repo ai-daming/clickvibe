@@ -180,6 +180,12 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
 }
 
+// reconcileCauseBudget bounds the flattened reconcile cause so the phase
+// header, the pending-effect command guidance and the issue link always fit
+// inside one Feishu message; composeOutbound still enforces the hard bound
+// and truncation suffix.
+const reconcileCauseBudget = 3000
+
 // attentionOutbox renders needs_input / ready_to_merge / reconcile prompts.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
@@ -198,7 +204,12 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
+		// The failure cause stays a redacted single line (the Daemon supplies
+		// already-summarized text; flattening here keeps defense in depth)
+		// under an explicit reconcile-phase header, and the advertised admin
+		// commands stay phase-legal: /resolve-unmerged only while a merge
+		// effect is pending, /resume and /cancel always.
+		body = "⚠️ 任务执行异常，进入人工核对阶段：" + oneLine(detail.ReconcileReason, reconcileCauseBudget)
 		if strings.HasPrefix(detail.PendingEffect, "merge:") {
 			body += "\n管理员可回复 /resume、/resolve-unmerged 或 /cancel。"
 		} else {

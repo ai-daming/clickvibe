@@ -268,10 +268,12 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 	return err
 }
 
-// handleReconcileReply restricts reconcile commands to approvers, offers
-// /resolve-unmerged only for a pending merge effect, and triages every
-// other message read-only. Slash commands cease to be authoritative when
-// the message mentions others or carries attachments.
+// handleReconcileReply restricts reconcile commands to approvers with a
+// valid open reconcile attention, offers /resolve-unmerged only for a
+// pending merge effect, and triages every other message read-only.
+// /cancel is lawful for a pending effect too: the Daemon (not the bridge)
+// checks for unresolved active runs. Slash commands cease to be
+// authoritative when the message mentions others or carries attachments.
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if !hasGuardDisqualifier(msg) {
@@ -285,19 +287,18 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 					command = actResolveUnmerged
 				}
 			case "/cancel":
-				if detail.PendingEffect == "" {
-					command = actCancel
-				}
+				command = actCancel
 			}
 			if command == "" || payload != "" {
 				// Unknown payload form, misplaced or effect-incompatible
-				// command: deterministic guidance, never a model write.
+				// command (including question-marked tokens such as
+				// "/resume?"): deterministic guidance, never a model write.
 				return s.enqueueHint(ctx, binding, msg,
 					slashMisplacedHint(cmd, lawfulCommands(route, binding, detail, msg)), "slash-invalid")
 			}
 			if !isApprover(route, msg.SenderOpenID) {
 				return s.enqueueHint(ctx, binding, msg,
-					"对账操作仅限项目管理员："+lawfulCommands(route, binding, detail, msg), "not-approver")
+					"对账操作仅限项目管理员。", "not-approver")
 			}
 			if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 				return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -311,16 +312,20 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 
 // handleQueuedReply supports /cancel from the requester or approvers while
 // the task is queued/waiting_deps; the Daemon explicitly rejects attention
-// id / revision for these states, so the command is sent bare. A /cancel
-// that mentions others or carries attachments is not authoritative. Any
-// other text is triaged read-only: questions are answered from the live
-// queue snapshot and only a clear cancel intent from an authorized sender
-// reaches the Daemon.
+// id / revision for these states, so the command is sent bare, and it only
+// accepts a cancel while the pending effect is empty — the bridge mirrors
+// that gate. A /cancel that mentions others or carries attachments is not
+// authoritative. Any other text is triaged read-only: questions are
+// answered from the live queue snapshot and only a clear cancel intent from
+// an authorized sender reaches the Daemon.
 func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) && !hasGuardDisqualifier(msg) {
 		if !canCancel(binding, route, msg) {
 			return s.cancelDenied(ctx, binding, msg)
+		}
+		if detail.PendingEffect != "" {
+			return s.pendingEffectHint(ctx, binding, msg)
 		}
 		_, err := s.dispatchAction(ctx, binding, msg, client, &detail, actCancel, daemonclient.Command{}, "")
 		return err
@@ -337,6 +342,14 @@ func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding,
 func canCancel(binding *store.Binding, route config.Route, msg Message) bool {
 	return isApprover(route, msg.SenderOpenID) ||
 		(binding.RequesterOpenID != "" && msg.SenderOpenID == binding.RequesterOpenID)
+}
+
+// pendingEffectHint consumes a cancel attempt on a task with an unresolved
+// pending effect: the Daemon would refuse it, so the bridge answers with
+// phase-honest guidance and no lawful-command advertising (none applies).
+func (s *Service) pendingEffectHint(ctx context.Context, binding *store.Binding, msg Message) error {
+	return s.enqueueHint(ctx, binding, msg,
+		"任务存在未完成的挂起效果，暂不能取消；请等待系统完成收尾或对账提示后再操作。", "cancel-pending-effect")
 }
 
 func (s *Service) cancelDenied(ctx context.Context, binding *store.Binding, msg Message) error {
@@ -450,6 +463,15 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 		return s.enqueueHint(ctx, binding, msg,
 			conservativeHint("模型返回了不可用意图 "+responder.SafeText(intent), lawful), "triage-invalid")
 	}
+	if isQuestionForm(msg.Text) {
+		// Ordinary question-mark forms stay read-only under ANY returned
+		// action intent: a misclassified question must never mutate the
+		// task. Explicit slash commands remain the deterministic path.
+		s.logger().Info("question-form message classified as action; staying read-only",
+			"issue_key", binding.IssueKey, "state", detail.State, "intent", responder.SafeText(intent))
+		return s.enqueueHint(ctx, binding, msg,
+			"为防止误操作，问句形式的消息不会被执行为指令；如需下达指令请去掉问号后重新发送。"+slashLawfulSuffix(lawful), "triage-question")
+	}
 	switch intent {
 	case responder.IntentAnswer:
 		// needs_input decision or ready_to_merge rework: the exact user
@@ -507,11 +529,12 @@ func (s *Service) applyNaturalApproval(ctx context.Context, binding *store.Bindi
 }
 
 // applyCancelIntent applies a model-classified cancel after Go-side gates:
-// in reconcile it is approver-only, requires an EMPTY pending effect (a
-// pending merge must be resolved via /resolve-unmerged instead) and the
-// open attention CAS; in queued/waiting_deps the requester-or-approver rule
-// applies. Dangerous destructive actions never fire on disqualified
-// (mention/attachment) or question-shaped messages.
+// in reconcile it is approver-only with the open attention CAS (the Daemon
+// itself checks for unresolved active runs — the bridge adds no
+// pending-effect exclusion); in queued/waiting_deps the
+// requester-or-approver rule applies and the pending effect must be empty,
+// mirroring what the Daemon enforces. Dangerous destructive actions never
+// fire on disqualified (mention/attachment) or question-shaped messages.
 func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	lawful := lawfulCommands(route, binding, detail, msg)
@@ -524,11 +547,7 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 	if detail.State == stateReconcile {
 		if !isApprover(route, msg.SenderOpenID) {
 			return s.enqueueHint(ctx, binding, msg,
-				"对账操作仅限项目管理员："+lawful, "not-approver")
-		}
-		if detail.PendingEffect != "" {
-			return s.enqueueHint(ctx, binding, msg,
-				"存在未完成的挂起效果，不能直接取消："+lawful, "reconcile-invalid")
+				"对账操作仅限项目管理员。", "not-approver")
 		}
 		if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 			return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -536,22 +555,33 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actCancel, "")
 		return err
 	}
-	// queued / waiting_deps: requester or approver.
+	// queued / waiting_deps: requester or approver, and an empty pending
+	// effect (the Daemon rejects the cancel otherwise).
 	if !canCancel(binding, route, msg) {
 		return s.cancelDenied(ctx, binding, msg)
+	}
+	if detail.PendingEffect != "" {
+		return s.pendingEffectHint(ctx, binding, msg)
 	}
 	_, err := s.dispatchAction(ctx, binding, msg, client, &detail, actCancel, daemonclient.Command{}, "")
 	return err
 }
 
 // applyReconcileIntent applies model-classified reconcile actions after
-// Go-side authorization: approvers only, and resolve_unmerged only for a
-// pending merge effect.
+// Go-side authorization: approvers only, mention/attachment disqualifiers
+// refuse the privileged intent, and resolve_unmerged only for a pending
+// merge effect.
 func (s *Service) applyReconcileIntent(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail, intent string) error {
+	if hasGuardDisqualifier(msg) {
+		s.logger().Info("natural reconcile action with disqualifiers; consuming without acting",
+			"issue_key", binding.IssueKey)
+		return s.enqueueHint(ctx, binding, msg,
+			"为防止误操作，@他人或带附件的消息不会执行对账动作；请管理员单独发送对应指令。"+slashLawfulSuffix(lawfulCommands(route, binding, detail, msg)), "reconcile-ambiguous")
+	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员："+lawfulCommands(route, binding, detail, msg), "not-approver")
+			"对账操作仅限项目管理员。", "not-approver")
 	}
 	if intent == responder.IntentResolveUnmerged && !strings.HasPrefix(detail.PendingEffect, "merge:") {
 		return s.enqueueHint(ctx, binding, msg,
@@ -609,7 +639,9 @@ func slashLawfulSuffix(lawful string) string {
 
 // lawfulCommands renders the slash actions valid for the current state,
 // open attention, pending effect, sender and message context, so failure
-// hints only ever offer applicable commands.
+// hints only ever offer applicable commands: privileged entries appear only
+// for senders authorized to use them with a clean (unqualified) message, and
+// attention-bound entries only while the matching open attention exists.
 func lawfulCommands(route config.Route, binding *store.Binding, detail daemonclient.TaskDetail, msg Message) string {
 	var cmds []string
 	switch detail.State {
@@ -628,17 +660,16 @@ func lawfulCommands(route config.Route, binding *store.Binding, detail daemoncli
 			}
 		}
 	case stateReconcile:
-		if isApprover(route, msg.SenderOpenID) {
+		if isApprover(route, msg.SenderOpenID) && !hasGuardDisqualifier(msg) &&
+			validAttention(detail.Attention, detail.ID, kindReconcile) {
 			cmds = append(cmds, "/resume")
 			if strings.HasPrefix(detail.PendingEffect, "merge:") {
 				cmds = append(cmds, "/resolve-unmerged")
 			}
-			if detail.PendingEffect == "" {
-				cmds = append(cmds, "/cancel")
-			}
+			cmds = append(cmds, "/cancel")
 		}
 	case stateQueued, stateWaitingDeps:
-		if canCancel(binding, route, msg) {
+		if detail.PendingEffect == "" && canCancel(binding, route, msg) {
 			cmds = append(cmds, "/cancel")
 		}
 	}
@@ -810,7 +841,15 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		task, err = client.ActionTask(ctx, plan.TaskID, plan.Kind, plan.Key, plan.Command)
 	}
 	if err == nil {
-		return true, s.acknowledge(ctx, binding, msg, client, plan, task, outcomeKey)
+		if task.ID != plan.TaskID ||
+			repoOfIssueKey(binding.IssueKey) != strings.ToLower(strings.TrimSpace(task.Repo)) {
+			// A mutation response naming a different task or repo is not
+			// evidence that the write landed on the bound task: never shape
+			// an acknowledgement from it — the outcome stays uncertain.
+			err = fmt.Errorf("bridge: mutation response does not match bound task (id %q repo %q)", task.ID, task.Repo)
+		} else {
+			return true, s.acknowledge(ctx, binding, msg, client, plan, task, outcomeKey)
+		}
 	}
 	if ctx.Err() != nil {
 		// Drain in progress: keep the durable plan for exact-key replay on
@@ -851,19 +890,34 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 // and collapse onto the same already-recorded outcome. For queued results a
 // bounded, optional live queue snapshot is appended AFTER the action was
 // accepted; the basic ack survives a missing body or a failed snapshot
-// read. The wording states what the Daemon accepted: a re-queued rework is
-// phrased as a completed transition ("重新排队"), a re-queued needs_input
-// answer as continued work, and steering as forwarded to the Lead (never
-// "started").
+// read. The wording states what the Daemon accepted: a re-queued resume,
+// approval or rework is phrased as a completed transition ("重新排队"), a
+// re-queued needs_input answer as continued work, resolve-unmerged keeps its
+// own wording distinct from resume, and steering as forwarded to the Lead
+// (never "started").
 func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg Message,
 	client *daemonclient.Client, plan *actionPlan, task daemonclient.Task, outcomeKey string) error {
 	var text string
 	queuedResult := task.State == stateQueued || task.State == stateWaitingDeps
 	switch plan.Kind {
-	case actResume, actResolveUnmerged:
-		text = "已接受恢复指令，任务会继续执行。"
+	case actResume:
+		if queuedResult {
+			text = "已接受恢复指令，任务已重新排队，即将继续执行。"
+		} else {
+			text = "已接受恢复指令，任务会继续执行。"
+		}
+	case actResolveUnmerged:
+		if queuedResult {
+			text = "已接受未合并收尾指令，任务已重新排队按未合并收尾。"
+		} else {
+			text = "已接受未合并收尾指令，任务将按未合并收尾。"
+		}
 	case actApproveMerge:
-		text = "已接受合并确认，任务进入合并流程。"
+		if queuedResult {
+			text = "已接受合并确认，任务已重新排队进入合并流程。"
+		} else {
+			text = "已接受合并确认，任务进入合并流程。"
+		}
 	case actCancel:
 		text = "已接受取消指令，任务已取消。"
 	case actSteer:

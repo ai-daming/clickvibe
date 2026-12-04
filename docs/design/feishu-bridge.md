@@ -203,19 +203,32 @@ apps/feishu-bridge/
 
 ## 7. 话题内全生命周期交互路由与审批防误伤
 
+绑定话题内的每条消息按任务当前状态路由。显式斜杠指令绕过模型直达 Daemon（动作先持久化为不可变计划再执行，重投递按原幂等键原样重放，绝不按已变化的任务状态重推导）；其余自然语言先经**只读前台分诊**（`AllowedActions` 严格限定在当前阶段）：提问直接回答，只有分类明确且通过 Go 侧阶段、授权与时序校验的动作才会落到 Daemon。动作被 Daemon 接受后在话题内给出确认（恢复/批准/返工重新排队时按已完成的跃迁措辞，队列快照读取失败不影响基础确认）。
+
 | 任务当前状态 | 用户在话题回复的内容 | Bridge 动作 |
 |---|---|---|
-| `running` / `reviewing` | 任意文字（非取消指令） | 调 `POST /api/v1/tasks/{id}/steer` |
-| `needs_input` | 任意文字（群内成员均可答复） | 调 `POST /api/v1/tasks/{id}/reply`（带 `Idempotency-Key`），推动任务继续 |
-| `ready_to_merge` | **精确匹配短审批词**且发信人 ∈ `merge_approvers` | 调 `POST /api/v1/tasks/{id}/actions/approve_merge` |
+| `running` / `reviewing` | `/steer <修改意见>` | 调 `POST /api/v1/tasks/{id}/steer` |
+| `running` / `reviewing` | 其他自然语言 | 只读分诊：提问直接回答；明确的修改意见才调 `steer`；`/cancel` 不被接受并确定性提示 |
+| `needs_input` | `/reply <答复>` | 调 `POST /api/v1/tasks/{id}/reply`（带 `Idempotency-Key`），推动任务继续 |
+| `needs_input` | 其他自然语言 | 只读分诊：提问直接回答；明确答复才调 `reply`（需匹配的 open attention，否则消耗并提示已过期） |
+| `ready_to_merge` | **精确匹配短审批词**且发信人 ∈ `merge_approvers`（无 @他人/附件、非问句、消息时间不早于当前 open attention） | 调 `POST /api/v1/tasks/{id}/actions/approve_merge` |
 | `ready_to_merge` | 精确匹配短审批词但发信人 ∉ `merge_approvers` | 温和提示「已收到，最终合并需由项目管理员确认」 |
-| `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 调 `POST /api/v1/tasks/{id}/reply`，打回 `running` 在原分支返工 |
-| `reconcile` | `/resume`、`/resolve-unmerged`、`/cancel`（仅 `merge_approvers`） | 调对应 `/actions/{action}` |
+| `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 只读分诊：提问直接回答；明确返工意见才调 `reply` 打回 `running`；自然语言的批准意图须再过同一组审批防误伤校验（授权、无 @他人/附件、非问句、open attention、时间戳新鲜）才调 `approve_merge` |
+| `reconcile` | `/resume`（仅 `merge_approvers` + 匹配的 open 对账 attention） | 调 `/actions/resume` |
+| `reconcile` | `/resolve-unmerged`（仅 `merge_approvers` + 有效对账 attention + 挂起效果为 `merge:`） | 调 `/actions/resolve_unmerged` |
+| `reconcile` | `/cancel`（仅 `merge_approvers` + 有效对账 attention；由 Daemon 核对未收尾的执行进程，桥不额外排除挂起效果） | 调 `/actions/cancel` |
+| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`，且挂起效果为空——Daemon 同样强制） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
 
 消息确认路由后，桥接在原用户消息上加 `OK` 表情，表示已收到。进度、答复和操作结果仍按其正常消息通道发送。
-| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
 
-> **短审批词精确匹配规则（防误伤）**：将消息去掉 `@Bot`、首尾空白与中英文标点并转小写后，**整句完全等于**以下集合之一才算批准合并：`{"/approve", "/merge", "approve", "merge", "lgtm", "ok", "批准", "合并", "同意合并", "可以合并", "通过"}`。凡带有额外描述或修改要求的句子，一律按修改意见走返工，绝不误合并。
+**阶段门禁（显式指令与自然语言一致，防误伤细则）**：
+- 已知指令的畸形或误置形式——问号形式（`/resume?`、`/cancel?` 等）、带多余参数、`@他人` 或带附件的指令——一律确定性提示当前阶段真正可用的指令，绝不调用模型、绝不改写为动作；
+- 问句形式的自然语言（如「能恢复吗？」「合并？」）在任何返回的动作意图下都保持只读，绝不下写；
+- `@他人` 或带附件的消息永远不触发特权动作（批准/恢复/未合并收尾/取消）；
+- 拒绝与失败提示只列当前阶段、有效 attention 与发信人身份下真正可用的指令；对账失败通知（`reconcile_required`）使用单行脱敏原因、明示人工核对阶段，且 `/resolve-unmerged` 仅在挂起效果为 `merge:` 时提示；
+- 修改类动作响应的任务 ID / 仓库与绑定不一致时视为不可信结果：不据此发确认，按未能确认处理。
+
+> **短审批词精确匹配规则（防误伤）**：将消息去掉 `@Bot`、首尾空白与中英文标点并转小写后，**整句完全等于**以下集合之一才算批准合并：`{"/approve", "/merge", "approve", "merge", "lgtm", "ok", "批准", "合并", "同意合并", "可以合并", "通过"}`。问句形式（如「合并？」「approve?」）是提问，只走只读分诊，绝不作为审批词；凡带有额外描述或修改要求的句子，一律按修改意见走返工，绝不误合并。
 
 ---
 

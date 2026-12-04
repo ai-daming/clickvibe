@@ -20,6 +20,88 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
+// TestReconcileOutboxPhaseGuidance pins the reconcile failure notification:
+// the daemon-supplied cause renders as a single flattened line under an
+// explicit reconcile-phase header, the issue link stays the preserved
+// suffix, and the advertised admin commands stay phase-legal — /resolve-
+// unmerged only while a merge effect is pending, /resume and /cancel always.
+func TestReconcileOutboxPhaseGuidance(t *testing.T) {
+	svc := &Service{}
+	binding := &store.Binding{
+		Bot:             testBot,
+		ChatID:          "oc_chat",
+		ThreadID:        "omt_thread",
+		RootMessageID:   "om_root",
+		RequesterOpenID: testRequester,
+		IssueKey:        testIssue,
+	}
+	cause := "running阶段暂停，需要核对：\n执行进程失去响应\ngh: 凭据已省略 https://ci.example.com/job/9"
+	for _, tc := range []struct {
+		name         string
+		pending      string
+		wantCommands []string
+		absent       []string
+	}{
+		{
+			name:         "merge pending advertises resolve-unmerged",
+			pending:      "merge:pr/12",
+			wantCommands: []string{"/resume", "/resolve-unmerged", "/cancel"},
+		},
+		{
+			name:         "no pending effect hides resolve-unmerged",
+			wantCommands: []string{"/resume", "/cancel"},
+			absent:       []string{"/resolve-unmerged"},
+		},
+		{
+			name:         "non-merge pending effect hides resolve-unmerged",
+			pending:      "push:refs/heads/preview",
+			wantCommands: []string{"/resume", "/cancel"},
+			absent:       []string{"/resolve-unmerged"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+			detail.ReconcileReason = cause
+			detail.PendingEffect = tc.pending
+			payload := decodePayload(t, svc.attentionOutbox(binding, detail,
+				daemonclient.Attention{ID: 7, Kind: kindReconcile}))
+			if !strings.Contains(payload.Text, "人工核对") {
+				t.Fatalf("notification must indicate the reconcile phase: %q", payload.Text)
+			}
+			if !strings.HasPrefix(payload.Text, "⚠️ 任务执行异常，进入人工核对阶段：") {
+				t.Fatalf("phase header missing: %q", payload.Text)
+			}
+			body, ok := strings.CutPrefix(payload.Text, "⚠️ 任务执行异常，进入人工核对阶段：")
+			if !ok {
+				t.Fatalf("unreachable")
+			}
+			line, cmds, ok := strings.Cut(body, "\n管理员可回复 ")
+			if !ok {
+				t.Fatalf("admin command guidance missing: %q", payload.Text)
+			}
+			if strings.Contains(line, "\n") {
+				t.Fatalf("failure cause must render as one line: %q", line)
+			}
+			if !strings.Contains(line, "执行进程失去响应") || !strings.Contains(line, "https://ci.example.com/job/9") {
+				t.Fatalf("flattened cause must keep daemon-supplied content: %q", line)
+			}
+			if !strings.HasSuffix(payload.Text, "\n"+issueLink) {
+				t.Fatalf("issue link must be the preserved suffix: %q", payload.Text)
+			}
+			for _, cmd := range tc.wantCommands {
+				if !strings.Contains(cmds, cmd) {
+					t.Fatalf("guidance must advertise %s for pending %q: %q", cmd, tc.pending, cmds)
+				}
+			}
+			for _, cmd := range tc.absent {
+				if strings.Contains(cmds, cmd) {
+					t.Fatalf("guidance must not advertise %s for pending %q: %q", cmd, tc.pending, cmds)
+				}
+			}
+		})
+	}
+}
+
 const (
 	prLink    = "https://github.com/1b-coach/mr-1b/pull/12"
 	issueLink = "https://github.com/1b-coach/mr-1b/issues/7"

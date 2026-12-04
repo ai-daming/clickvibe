@@ -112,9 +112,13 @@ var knownSlashCommands = map[string]bool{
 
 // slashAttempt reports whether the message opens with a KNOWN command word
 // (first whitespace-delimited token, case-insensitive), returning the
-// command word and the exact remaining payload. Unknown leading tokens
-// (pasted paths, "/usr/bin") are not attempts: they stay natural text for
-// read-only triage.
+// command word and the exact remaining payload. A known command carrying
+// trailing question marks ("/resume?", "/cancel?") is still an attempt at
+// that command: a malformed form reported under its raw token so exact
+// command dispatches never fire and callers answer with deterministic
+// guidance instead of a model call that could reclassify it into a
+// mutation. Unknown leading tokens are not attempts: they stay natural
+// text for read-only triage.
 func slashAttempt(text string) (cmd, payload string, attempt bool) {
 	t := strings.TrimSpace(text)
 	if t == "" || t[0] != '/' {
@@ -126,7 +130,7 @@ func slashAttempt(text string) (cmd, payload string, attempt bool) {
 	}
 	cmd = strings.ToLower(head)
 	if !knownSlashCommands[cmd] {
-		return "", "", false
+		return cmd, rest, knownSlashCommands[strings.TrimRight(cmd, "?？")]
 	}
 	return cmd, rest, true
 }
