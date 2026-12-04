@@ -408,6 +408,91 @@ func TestLeadSessionResetAtExactTokenThreshold(t *testing.T) {
 	}
 }
 
+func TestLeadSessionResetRetainsReplacementAfterFailedFirstTurn(t *testing.T) {
+	const (
+		retiredSession     = "lead-old-session"
+		replacementSession = "mock-thread"
+	)
+	h := newLeadResetHarness(t, normalReviewReport, config.DefaultLeadSessionResetTokens)
+	h.gateLeadSend = true
+	done := h.seedPriorLeadRound(t, retiredSession, codexUsageLine(500000, 420000))
+	if done.SessionID != retiredSession {
+		t.Fatalf("finished turn readback has session %q, want %q", done.SessionID, retiredSession)
+	}
+	h.start(t)
+
+	replacement := nextValue(t, h.ctx, h.leadGated)
+	if cfg := nextValue(t, h.ctx, replacement.starts); cfg.Resume || cfg.SessionID != "" {
+		t.Fatalf("high usage must start a fresh session, got %+v", cfg)
+	}
+	close(replacement.release)
+	nextValue(t, h.ctx, replacement.initial)
+	h.awaitActorSession(t, replacementSession)
+	h.awaitTaskLeadSession(t, replacementSession)
+
+	firstTurnErr := errors.New("replacement session first turn failed")
+	replacement.events <- SessionEvent{Kind: SessionTurnFinished, Err: firstTurnErr}
+	out := nextValue(t, h.ctx, h.exit)
+	if !errors.Is(out.err, firstTurnErr) {
+		t.Fatalf("controller exit error = %v, want %v", out.err, firstTurnErr)
+	}
+	h.task = h.awaitTaskLeadSession(t, replacementSession)
+	turns := h.leadTurns(t)
+	if len(turns) != 2 ||
+		turns[0].Status != store.TurnDone || turns[0].SessionID != retiredSession ||
+		turns[1].Status != store.TurnFailed || turns[1].SessionID != replacementSession {
+		t.Fatalf("expected a successful retired turn and a failed replacement turn, got %+v", turns)
+	}
+
+	engine := &Engine{Store: h.db}
+	if err := engine.fail(h.ctx, h.task, out.err); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(h.ctx, tx, h.task.ID, "resume", hitl.ChannelControlAPI, json.RawMessage("{}"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := h.db.Claim(h.ctx, 1, []string{h.repo.Repo})
+	if err != nil || !ok || claimed.State != store.Running || claimed.LeadSessionID != replacementSession {
+		t.Fatalf("claim after resume = (%+v, %v, %v), want running task with replacement session", claimed, ok, err)
+	}
+	h.task = claimed
+	h.gateLeadSend = false
+	h.resumeLead = replacementSession
+	h.start(t)
+
+	retry := nextValue(t, h.ctx, h.lead)
+	cfg := nextValue(t, h.ctx, retry.starts)
+	nextValue(t, h.ctx, retry.initial)
+	retry.finish(t, doneVerdict())
+	if out := nextValue(t, h.ctx, h.exit); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if !cfg.Resume || cfg.SessionID != replacementSession {
+		t.Fatalf("retry used Resume=%v SessionID=%q, want Resume=true SessionID=%q", cfg.Resume, cfg.SessionID, replacementSession)
+	}
+}
+
+func TestLeadSessionResetDisabledKeepsHighUsageSession(t *testing.T) {
+	h := newLeadResetHarness(t, normalReviewReport, 0)
+	h.resumeLead = "lead-old-session"
+	h.seedPriorLeadRound(t, h.resumeLead, codexUsageLine(500000, 420000))
+	h.start(t)
+
+	driver := nextValue(t, h.ctx, h.lead)
+	cfg := nextValue(t, h.ctx, driver.starts)
+	nextValue(t, h.ctx, driver.initial)
+	driver.finish(t, doneVerdict())
+	if out := nextValue(t, h.ctx, h.exit); out.err != nil {
+		t.Fatal(out.err)
+	}
+	if !cfg.Resume || cfg.SessionID != h.resumeLead {
+		t.Fatalf("disabled reset used Resume=%v SessionID=%q, want Resume=true SessionID=%q", cfg.Resume, cfg.SessionID, h.resumeLead)
+	}
+}
+
 func TestLeadSessionReusedBelowThresholdDespiteLargeCumulativeUsage(t *testing.T) {
 	h := newLeadResetHarness(t, normalReviewReport, config.DefaultLeadSessionResetTokens)
 	// The resumed driver reports the identity it resumed, like real backends.
@@ -438,6 +523,27 @@ func TestLeadSessionReusedBelowThresholdDespiteLargeCumulativeUsage(t *testing.T
 }
 
 func TestLeadSessionResetNeedsTrustworthyEvidence(t *testing.T) {
+	t.Run("missing turn session ID reuses", func(t *testing.T) {
+		h := newLeadResetHarness(t, normalReviewReport, config.DefaultLeadSessionResetTokens)
+		h.resumeLead = "lead-old-session"
+		done := h.seedPriorLeadRound(t, h.resumeLead, codexUsageLine(500000, 420000))
+		if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec("UPDATE actor_turns SET session_id='' WHERE id=?", done.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.start(t)
+		driver := nextValue(t, h.ctx, h.lead)
+		if cfg := nextValue(t, h.ctx, driver.starts); cfg.SessionID != h.resumeLead || !cfg.Resume {
+			t.Fatalf("missing turn session ID must reuse, got %+v", cfg)
+		}
+		nextValue(t, h.ctx, driver.initial)
+		driver.finish(t, doneVerdict())
+		if out := nextValue(t, h.ctx, h.exit); out.err != nil {
+			t.Fatalf("controller exit: %+v", out)
+		}
+	})
 	t.Run("malformed review and frameless log reuse", func(t *testing.T) {
 		h := newLeadResetHarness(t, "prose only, no verdict", config.DefaultLeadSessionResetTokens)
 		h.seedPriorLeadRound(t, "lead-old-session", leadNoiseLine(t, "no usage frames here"))

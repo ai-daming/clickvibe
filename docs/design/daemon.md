@@ -240,7 +240,7 @@ stateDiagram-v2
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **连续设计熔断**由 `max_consecutive_design_trips`（默认 `2`）限制。可通过 `defaults`、仓库配置或 Repo 配置 API 的热覆写设置。设为 `0` 时关闭提前暂停，Design Reset 继续生效。配置负值会报错。已有任务迁移后从零开始计连续轮次。
-- **Lead 会话轮换**在具备完整 Issue 的新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮读取上一成功完成的 Lead turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。日志缺失、不可读或缺少有效记录时沿用旧会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒继续复用当前会话。热升级接管不读取远程 Issue，仅接管 Worker shim 时也会恢复既有 Lead 会话，并将两种轮换延后到常规 Lead 入口取得完整 Issue 时。恢复提示使用任务保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，同时保留最新审查、人工回复和邮箱消息。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
+- **Lead 会话轮换**在具备完整 Issue 的新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮仅在最近一次成功完成的 Lead turn 的持久化会话 ID 与 Lead actor 将恢复的会话一致时读取该 turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。会话 ID 缺失或不匹配，或日志缺失、不可读或缺少有效记录时沿用当前会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒继续复用当前会话。热升级接管不读取远程 Issue，仅接管 Worker shim 时也会恢复既有 Lead 会话，并将两种轮换延后到常规 Lead 入口取得完整 Issue 时。恢复提示使用任务保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，同时保留最新审查、人工回复和邮箱消息。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
 - **轮换配置** `lead_session_reset_tokens` 可在 `defaults` 或仓库配置中设置。既有 `daemon.json` 可直接加载，省略字段时使用默认值 `200000`。显式 `0` 关闭按 token 轮换，Design Reset 仍会换用新会话。负值会使配置加载失败。该字段在启动时加载，复用现有 SQLite 会话字段。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：

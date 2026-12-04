@@ -231,7 +231,8 @@ func (c *TaskController) drainExited(rt *controllerActor, driver SessionDriver) 
 // the whole context, so dropping the session loses nothing durable. A hot
 // takeover without the Issue snapshot defers rotation to ordinary Lead entry.
 // With the snapshot, rotation fires unconditionally for DESIGN_TRIPPED rework, and
-// otherwise when the last completed successful Lead turn carries a
+// otherwise when the last completed successful Lead turn belongs to the
+// actor session that sessionConfig will resume and carries a
 // trustworthy Codex native reading (thread/tokenUsage/updated
 // last.inputTokens — never the cumulative total) at or above
 // Repo.LeadSessionResetTokens. Missing, unreadable or invalid evidence and a
@@ -256,7 +257,7 @@ func (c *TaskController) leadSessionResetDue(rt *controllerActor) bool {
 	// not rotate by threshold.
 	if threshold := c.config.Repo.LeadSessionResetTokens; threshold > 0 && rt.actor.Backend == config.BackendCodex {
 		done := rt.lastDone
-		if done == nil {
+		if done == nil || done.SessionID == "" || done.SessionID != rt.actor.SessionID {
 			return false
 		}
 		return runlog.LastCodexInputTokens(c.config.LogRoot, *done) >= threshold
