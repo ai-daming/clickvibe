@@ -30,19 +30,21 @@ const (
 var errStageDrain = errors.New("node is draining; new turns are paused")
 
 type ControllerConfig struct {
-	Store          *store.Store
-	Task           store.Task
-	Repo           config.Repo
-	Workspace      Workspace
-	LeadPrompt     string
-	LeadSessionDir string
-	LeadEnv        map[string]string
-	LogRoot        string
-	NewDriver      func(config.Role) (SessionDriver, error)
-	CreateWorker   func(context.Context, string) (Workspace, error)
-	RemoveWorker   func(context.Context, store.Actor) error
-	WorkerChanges  func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
-	NeedsInput     func(*store.Tx, leadResult) error
+	Store      *store.Store
+	Task       store.Task
+	Repo       config.Repo
+	Workspace  Workspace
+	LeadPrompt string
+	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
+	LeadIssueUnavailable bool
+	LeadSessionDir       string
+	LeadEnv              map[string]string
+	LogRoot              string
+	NewDriver            func(config.Role) (SessionDriver, error)
+	CreateWorker         func(context.Context, string) (Workspace, error)
+	RemoveWorker         func(context.Context, store.Actor) error
+	WorkerChanges        func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
+	NeedsInput           func(*store.Tx, leadResult) error
 	// DrainMode optionally reports the node drain mode: "" when not
 	// draining, otherwise "stage" or "task".
 	DrainMode func(context.Context) (string, error)
@@ -101,9 +103,14 @@ type TaskController struct {
 }
 
 type controllerActor struct {
-	actor        store.Actor
-	turn         *store.ActorTurn
-	latest       *store.ActorTurn
+	actor  store.Actor
+	turn   *store.ActorTurn
+	latest *store.ActorTurn
+	// lastDone is the most recent completed and successful turn observed
+	// for this actor; it is captured during the initialize history scan and
+	// refreshed on completion, so the Lead seed boundary never needs a
+	// second turn-history read.
+	lastDone     *store.ActorTurn
 	log          *runlog.ActorLog
 	driver       SessionDriver
 	stopEvents   context.CancelFunc
@@ -115,6 +122,10 @@ type controllerActor struct {
 	mailDirty    bool
 	blocked      bool
 	stop         *actorStop
+	// resetSession is armed by deliver at the seeded Lead control-round
+	// boundary and consumed by the next beginTurn, which then drops the
+	// durable session identity inside the turn-start transaction.
+	resetSession bool
 }
 
 func NewTaskController(cfg ControllerConfig) *TaskController {
@@ -345,6 +356,13 @@ func (c *TaskController) initialize() error {
 		rt.blocked = actor.State == store.ActorFailed && (actor.LastAction == "worker_aborted" || actor.LastAction == "worker_stalled")
 		if len(turns) > 0 {
 			rt.latest = &turns[len(turns)-1]
+			for i := len(turns) - 1; i >= 0; i-- {
+				if turns[i].Status == store.TurnDone {
+					done := turns[i]
+					rt.lastDone = &done
+					break
+				}
+			}
 		}
 		if actor.State == store.ActorRunning {
 			if _, adopted := c.config.Adopted[actor.ID]; adopted && c.config.Detached != nil && c.task.State != store.Cancelled {
@@ -483,6 +501,9 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 			turn.ParentRunID = &id
 		}
 	}
+	resetSession := rt.resetSession
+	rt.resetSession = false
+	var clearedTask *store.Task
 	var log *runlog.ActorLog
 	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
 		task, err := tx.Task(c.task.ID)
@@ -510,6 +531,23 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 				return err
 			}
 		}
+		if resetSession {
+			// Fresh Lead control round: drop the previous backend session
+			// atomically with the new turn row, before any driver can start
+			// against the old identity. Turn history is preserved; the new
+			// session ID is persisted by the existing saveDriverIdentity flow
+			// once the backend reports it.
+			if err := tx.ResetActorSession(task.ID, rt.actor.ID); err != nil {
+				return err
+			}
+			if task.LeadSessionID != "" {
+				task.LeadSessionID = ""
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				clearedTask = &task
+			}
+		}
 		return tx.StartActorTurn(&turn, func(turn *store.ActorTurn) error {
 			log, err = runlog.PrepareActorLog(c.config.LogRoot, task, rt.actor, turn, prompt)
 			return err
@@ -518,8 +556,18 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 	if err != nil {
 		return errors.Join(err, log.Close())
 	}
+	if clearedTask != nil {
+		// Only the committed cleared task version updates the controller's
+		// view; a failed transaction leaves the previous state untouched.
+		c.task = *clearedTask
+	}
 	rt.turn, rt.latest, rt.log = &turn, &turn, log
 	rt.actor.State, rt.deferSteer, rt.lastActivity = store.ActorRunning, false, time.Now()
+	if resetSession {
+		// The in-memory identity must reflect the committed fresh state
+		// until saveDriverIdentity persists the new backend session.
+		rt.actor.SessionID, rt.actor.PID, rt.actor.ProcessStartTime = "", 0, ""
+	}
 	return nil
 }
 
