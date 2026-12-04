@@ -48,10 +48,11 @@ type strictPRHost struct {
 	// caches a stale base). Cleared on Lead resync.
 	frozenBase string
 
-	published  int
-	bodyEdits  int
-	mergeCalls int // MergePR invocations, including refused ones
-	merged     int
+	published   int
+	bodyEdits   int
+	mergeCalls  int // MergePR invocations, including refused ones
+	merged      int
+	issueClosed bool
 }
 
 func (h *strictPRHost) branchHead(branch string) string {
@@ -59,7 +60,19 @@ func (h *strictPRHost) branchHead(branch string) string {
 }
 
 func (h *strictPRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
-	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: "open"}, nil
+	state := "open"
+	if h.issueClosed {
+		state = "closed"
+	}
+	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: state}, nil
+}
+
+func (h *strictPRHost) CloseIssue(_ context.Context, _ config.Repo, number int) error {
+	if number != 1 || h.merged != 1 || h.issueClosed {
+		return fmt.Errorf("unexpected source issue closure")
+	}
+	h.issueClosed = true
+	return nil
 }
 
 func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {

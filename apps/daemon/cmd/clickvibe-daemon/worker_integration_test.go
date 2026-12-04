@@ -37,10 +37,23 @@ type deliveryHost struct {
 	checksPendingPoll int
 	created           int
 	merged            int
+	issueClosed       bool
 }
 
 func (h *deliveryHost) GetIssue(_ context.Context, repo config.Repo, _ string) (discovery.Issue, error) {
-	return discovery.Issue{Repo: repo.Repo, Number: 1, Title: "Update two files", State: "open"}, nil
+	state := "open"
+	if h.issueClosed {
+		state = "closed"
+	}
+	return discovery.Issue{Repo: repo.Repo, Number: 1, Title: "Update two files", State: state}, nil
+}
+
+func (h *deliveryHost) CloseIssue(_ context.Context, repo config.Repo, number int) error {
+	if repo.Repo != fixtureRepo || number != 1 || h.merged != 1 || h.issueClosed {
+		return errors.New("unexpected source issue closure")
+	}
+	h.issueClosed = true
+	return nil
 }
 
 func (h *deliveryHost) GetPR(ctx context.Context, repo config.Repo, _ int) (merge.PullRequest, error) {
@@ -465,7 +478,7 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	request("POST", route+"/actions/approve_merge", "{}")
 	final := dispatch()
-	if final.State != store.Merged || host.created != 1 || host.merged != 1 || git(origin, "show", fixtureBranch+":a.txt") != "refined a" ||
+	if final.State != store.Merged || host.created != 1 || host.merged != 1 || !host.issueClosed || git(origin, "show", fixtureBranch+":a.txt") != "refined a" ||
 		git(origin, "show", fixtureBranch+":b.txt") != "repaired b" {
 		t.Fatalf("wrong delivery outcome: %+v, created=%d, merged=%d", final, host.created, host.merged)
 	}

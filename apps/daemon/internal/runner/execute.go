@@ -15,6 +15,7 @@ import (
 
 type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
+	CloseIssue(context.Context, config.Repo, int) error
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
