@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -55,6 +56,8 @@ type Repository interface {
 	CommitDiscovery(ctx context.Context, repo string, cursor time.Time, tasks []store.Task, deferred []string) error
 	// WaitingTasks returns tasks currently in waiting_deps for a repo.
 	WaitingTasks(ctx context.Context, repo string) ([]store.Task, error)
+	// IsTaskMerged checks the local task record for a canonical dependency key.
+	IsTaskMerged(ctx context.Context, issueKey string) (bool, error)
 	// Unblock promotes a single waiting_deps task (by task ID) to queued. It
 	// reports whether the task was promoted.
 	Unblock(ctx context.Context, id string) (bool, error)
@@ -205,30 +208,46 @@ func fetchIssue(ctx context.Context, repo config.Repo, key string, get func(cont
 	return is, nil
 }
 
-// depsAllClosed fails closed when an upstream Issue is unknown or still open.
-func (s *Scanner) depsAllClosed(ctx context.Context, repo config.Repo, key string, deps []string, cache map[string]bool) (bool, error) {
+// dependencyChecks shares results across new and waiting tasks in one scan.
+type dependencyChecks struct {
+	satisfied map[string]bool
+	failures  []error
+}
+
+func (s *Scanner) depsSatisfied(ctx context.Context, repo config.Repo, key string, deps []string, checks *dependencyChecks) bool {
 	for _, dep := range deps {
-		if dep == key {
-			return false, nil
+		if dep == key || ctx.Err() != nil {
+			return false
 		}
-		closed, known := cache[dep]
+		satisfied, known := checks.satisfied[dep]
 		if !known {
-			issue, err := fetchIssue(ctx, repo, dep, s.Source.GetIssue)
-			if err := ctx.Err(); err != nil {
-				return false, err
+			merged, localErr := s.Store.IsTaskMerged(ctx, dep)
+			if ctx.Err() != nil {
+				return false
 			}
-			closed = err == nil && !issue.IsPullRequest && strings.EqualFold(issue.State, "closed")
-			cache[dep] = closed
+			satisfied = localErr == nil && merged
+			if !satisfied {
+				issue, remoteErr := fetchIssue(ctx, repo, dep, s.Source.GetIssue)
+				satisfied = remoteErr == nil && !issue.IsPullRequest && strings.EqualFold(issue.State, "closed")
+				if localErr != nil {
+					diagnostic := fmt.Errorf("discovery: read local task state for dependency %s: %w", dep, localErr)
+					if remoteErr != nil {
+						diagnostic = fmt.Errorf("%w; check GitHub closure: %w", diagnostic, remoteErr)
+					}
+					checks.failures = append(checks.failures, diagnostic)
+				}
+			}
+			checks.satisfied[dep] = satisfied
 		}
-		if !closed {
-			return false, nil
+		if !satisfied {
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
 // Scan discovers new issues, rechecks earlier opt-outs, and promotes waiting
-// tasks whose recorded dependencies are now closed.
+// tasks whose dependencies have merged locally or closed on GitHub.
 func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 	now := s.now()
 
@@ -323,16 +342,12 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		}
 		return fmt.Errorf("discovery: waiting tasks for %s: %w", repo.Repo, err)
 	}
-	cache := make(map[string]bool)
+	checks := dependencyChecks{satisfied: make(map[string]bool)}
 	tasks := make([]store.Task, 0, len(admitted))
 	for key, is := range admitted {
 		deps := ParseDependencies(repoKey, is.Body, is.Dependencies)
-		closed, err := s.depsAllClosed(ctx, repo, key, deps, cache)
-		if err != nil {
-			return err
-		}
 		state := StateWaitingDeps
-		if closed {
+		if s.depsSatisfied(ctx, repo, key, deps, &checks) {
 			state = StateQueued
 		}
 		tasks = append(tasks, store.Task{
@@ -348,11 +363,7 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 
 	var unblockIDs []string
 	for _, wt := range waiting {
-		closed, err := s.depsAllClosed(ctx, repo, wt.IssueKey, wt.DependsOn, cache)
-		if err != nil {
-			return err
-		}
-		if closed {
+		if s.depsSatisfied(ctx, repo, wt.IssueKey, wt.DependsOn, &checks) {
 			unblockIDs = append(unblockIDs, wt.ID)
 		}
 	}
@@ -365,11 +376,14 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Report local read errors without discarding decisions supported by
+	// other evidence or preventing unrelated issues from being discovered.
+	diagnostics := errors.Join(checks.failures...)
 	if err := s.Store.CommitDiscovery(ctx, repo.Repo, now, tasks, deferredList); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		return fmt.Errorf("discovery: commit for %s: %w", repo.Repo, err)
+		return errors.Join(diagnostics, fmt.Errorf("discovery: commit for %s: %w", repo.Repo, err))
 	}
 
 	// Unblock only after CommitDiscovery, once per individually verified
@@ -379,8 +393,8 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("discovery: unblock task %s for %s: %w", id, repo.Repo, err)
+			return errors.Join(diagnostics, fmt.Errorf("discovery: unblock task %s for %s: %w", id, repo.Repo, err))
 		}
 	}
-	return nil
+	return diagnostics
 }

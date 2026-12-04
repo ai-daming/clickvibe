@@ -65,6 +65,14 @@ type fakeStore struct {
 	lastDefer  []string
 	lastCursor time.Time
 	unblocked  []string
+	mergedRead func(string) (bool, error)
+}
+
+func (f *fakeStore) IsTaskMerged(_ context.Context, key string) (bool, error) {
+	if f.mergedRead != nil {
+		return f.mergedRead(key)
+	}
+	return false, nil
 }
 
 func (f *fakeStore) GetOrStartCursor(_ context.Context, repo string, now time.Time) (store.Cursor, error) {
