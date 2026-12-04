@@ -99,14 +99,14 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return e.reviewDetached(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
 			record, reviewerPrompt(skill, issue, pr, execution, *task, diff))
 	}
-	verdict, reviewText, err := e.runReviewer(ctx, task, repo, ws, head, record,
+	verdict, reviewText, runID, err := e.runReviewer(ctx, task, repo, ws, head, record,
 		reviewerPrompt(skill, issue, pr, execution, *task, diff))
 	if err != nil || task.State != store.Reviewing {
 		return err
 	}
 	// The PR title/body digest binds the verdict to the exact snapshot the
 	// reviewer saw, so a resume validates against the same frozen text.
-	return e.completeReview(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body), verdict, reviewText)
+	return e.completeReview(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body), verdict, reviewText, runID)
 }
 
 // completeReview is the shared post-review path for fresh direct turns and
@@ -116,7 +116,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 // any verdict or ReadyToMerge state is written, so a detached resume applies
 // the same gates as a fresh direct turn.
 func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
-	head, frozen, digest string, verdict *review.Verdict, reviewText string,
+	head, frozen, digest string, verdict *review.Verdict, reviewText string, runID ...int64,
 ) error {
 	latest, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -179,44 +179,60 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 			t.ConsecutiveDesignTrips = 0
 		}
 	}
-	switch verdict.Decision {
-	case review.Wait:
+	round := task.ReviewRounds + 1
+	switch {
+	case verdict.Decision == review.Wait:
 		brief := strings.TrimSpace(verdict.DecisionBrief)
 		if brief == "" {
 			brief = verdict.Summary
 		}
 		prompt := "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n" + safeAttentionReport(brief)
-		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+		err = e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
 			applyVerdict(t)
 			t.ResumeState = store.Reviewing
 		})
-	case review.Approve:
-		if repo.MergePolicy == "manual" {
-			return e.readyForApproval(ctx, task, applyVerdict)
-		}
-		if err := e.update(ctx, task, applyVerdict); err != nil {
-			return err
-		}
+	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
+		err = e.readyForApproval(ctx, task, applyVerdict)
+	case verdict.Decision == review.Approve:
+		err = e.update(ctx, task, applyVerdict)
+	case round >= repo.MaxReviewRounds:
+		prompt := "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n" + safeAttentionReport(verdict.Summary)
+		err = e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+			applyVerdict(t)
+			t.ResumeState = store.Running
+		})
+	// A zero limit disables early escalation.
+	case repo.MaxConsecutiveDesignTrips > 0 && designTrip &&
+		task.ConsecutiveDesignTrips+1 >= repo.MaxConsecutiveDesignTrips:
+		prompt := designTripPrompt(task.ConsecutiveDesignTrips+1, verdict, task)
+		err = e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
+			applyVerdict(t)
+			t.ResumeState = store.Running
+		})
+	default:
+		err = e.update(ctx, task, func(t *store.Task) {
+			applyVerdict(t)
+			t.State = store.Running
+		})
+	}
+	if err != nil {
+		return err
+	}
+	if len(runID) != 0 {
+		e.enqueueReview(ctx, *task, runID[0], round, head, *verdict)
+	}
+	if verdict.Decision == review.Approve && repo.MergePolicy != "manual" {
 		return e.afterReview(ctx, task, repo, ws)
 	}
-	if task.ReviewRounds+1 >= repo.MaxReviewRounds {
-		prompt := "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n" + safeAttentionReport(verdict.Summary)
-		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			applyVerdict(t)
-			t.ResumeState = store.Running
-		})
+	return nil
+}
+
+func (e *Engine) enqueueReview(ctx context.Context, task store.Task, runID int64, round int, head string, verdict review.Verdict) {
+	if e.Publisher == nil {
+		return
 	}
-	// A zero limit disables early escalation.
-	if limit := repo.MaxConsecutiveDesignTrips; limit > 0 && designTrip && task.ConsecutiveDesignTrips+1 >= limit {
-		prompt := designTripPrompt(task.ConsecutiveDesignTrips+1, verdict, task)
-		return e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			applyVerdict(t)
-			t.ResumeState = store.Running
-		})
-	}
-	return e.update(ctx, task, func(t *store.Task) {
-		applyVerdict(t)
-		t.State = store.Running
+	e.enqueueAudit(ctx, task, "review", func(ctx context.Context) error {
+		return e.Publisher.EnqueueReview(ctx, task, runID, round, task.PRNumber, head, verdict)
 	})
 }
 
@@ -285,10 +301,10 @@ func designTripPrompt(trips int, verdict *review.Verdict, task *store.Task) stri
 }
 
 func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace,
-	head string, record store.Run, prompt string) (verdict *review.Verdict, raw string, err error) {
+	head string, record store.Run, prompt string) (verdict *review.Verdict, raw string, runID int64, err error) {
 	scratch, err := e.Worktrees.PrepareReview(ctx, ws, head)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -296,7 +312,7 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 		err = errors.Join(err, e.Worktrees.CleanupReview(cleanupCtx, ws, scratch))
 	}()
 	if err := e.setupWorktree(ctx, task, repo, scratch); err != nil || task.State != store.Reviewing {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	err = e.runAgent(ctx, task, record, AgentRequest{
 		Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, ReadOnly: false, Prompt: prompt,
@@ -313,10 +329,11 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 			return fmt.Errorf("review verdict does not match the frozen candidate HEAD")
 		}
 		verdict, raw = parsed, result.Text
+		runID = run.ID
 		run.Summary = safeAttentionReport(parsed.Summary)
 		return nil
 	})
-	return verdict, raw, err
+	return verdict, raw, runID, err
 }
 
 func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {

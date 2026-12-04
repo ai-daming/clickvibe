@@ -376,6 +376,11 @@ func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.Pu
 	})
 	if err == nil {
 		*task = merged
+		if e.Publisher != nil {
+			e.enqueueAudit(ctx, merged, "merge", func(ctx context.Context) error {
+				return e.Publisher.EnqueueMerge(ctx, merged, pr.Number, pr.HeadSHA)
+			})
+		}
 	}
 	return err
 }

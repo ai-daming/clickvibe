@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -46,6 +48,7 @@ type WorktreeManager interface {
 // merge) and gates them behind durable pending-effect records.
 type Engine struct {
 	Store          *store.Store
+	Publisher      *audit.Publisher
 	GitHub         GitHub
 	Worktrees      WorktreeManager
 	Agent          AgentRunner
@@ -238,7 +241,31 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if err != nil {
 		return errors.Join(cause, err)
 	}
+	if e.Publisher != nil && e.ResolveRepo != nil && audit.ReconcilePhase(task) != "" {
+		e.enqueueAudit(ctx, task, "reconcile", func(ctx context.Context) error {
+			repo, err := e.ResolveRepo(ctx, task.Repo)
+			if err != nil {
+				return err
+			}
+			if !repo.Enabled || repo.GitHubCommentFeedback {
+				return nil
+			}
+			// setAttention creates the open attention with the saved task revision.
+			return e.Publisher.EnqueueReconcile(ctx, task, task.Revision, cause)
+		})
+	}
 	return nil
+}
+
+// enqueueAudit bounds the local outbox work after a committed state change.
+// Shutdown can interrupt the producer without discarding its committed milestone.
+func (e *Engine) enqueueAudit(ctx context.Context, task store.Task, milestone string, enqueue func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := enqueue(ctx); err != nil {
+		cause := audit.ReconcileCause(ctx, e.Store, task, err)
+		slog.Warn("audit enqueue failed", "milestone", milestone, "cause", cause.String(), "withheld", cause.Reason())
+	}
 }
 
 func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind, text string,
