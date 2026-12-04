@@ -1,17 +1,26 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/scheduler"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -195,7 +204,7 @@ func TestReviewerCIHandoffTeardownStopsOnUnconfirmedClose(t *testing.T) {
 					t.Fatalf("ready called %d times, want once", probe.calls)
 				}
 			}
-			if err == nil || !errors.Is(err, errDeferredReviewerCleanup) ||
+			if err == nil || !errors.Is(err, store.ErrDeferredReviewerCleanup) ||
 				!errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("unconfirmed close must stop the committed settle path: %v", err)
 			}
@@ -331,7 +340,7 @@ func TestReviewerCIHandoffCommittedFinishFailureDefersCleanup(t *testing.T) {
 	scratch := Workspace{Dir: binding.ScratchWorkspace, BaseSHA: reviewFrozenBase}
 	err = engine.applyDetachedOutcome(ctx, &task, repo, &run, &binding, ws, scratch,
 		&reviewerSession{DetachableSession: session}, writer, verdict, result, func() {})
-	if err == nil || !errors.Is(err, errDeferredReviewerCleanup) ||
+	if err == nil || !errors.Is(err, store.ErrDeferredReviewerCleanup) ||
 		!strings.Contains(err.Error(), "writer closed") {
 		t.Fatalf("committed finish failure must defer the cleanup: %v", err)
 	}
@@ -397,5 +406,487 @@ func TestReviewerCIHandoffCommittedFinishFailureDefersCleanup(t *testing.T) {
 	if terr != nil || final.State != store.Running || final.ResumeState != "" ||
 		final.CIRepairRounds != 1 {
 		t.Fatalf("settled task changed: %+v (%v)", final, terr)
+	}
+}
+
+// seedReviewerQueueTask inserts one ordinary queued task so the dispatch has
+// unrelated FIFO work besides the committed Reviewer CI handoff.
+func seedReviewerQueueTask(t *testing.T, db *store.Store, repoKey string, number int,
+	position time.Time) store.Task {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := db.GetOrStartCursor(ctx, repoKey, position); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repoKey, position, []store.Task{{
+		IssueKey: fmt.Sprintf("%s#%d", repoKey, number), Repo: repoKey, IssueNumber: number,
+		Title: "unrelated queued work", State: store.Queued, CreatedAt: position,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The dispatcher may claim the task between the insert and this read, so
+	// match the seeded identity without a state filter.
+	seeded, _, err := db.Tasks(ctx, store.Filter{Repo: repoKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range seeded {
+		if task.IssueNumber == number {
+			return task
+		}
+	}
+	t.Fatalf("queued task #%d was not seeded", number)
+	return store.Task{}
+}
+
+func awaitReviewerCondition(t *testing.T, timeout time.Duration, what string, cond func() (bool, error)) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ok, err := cond()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func awaitExecutedTask(t *testing.T, executions <-chan store.Task, timeout time.Duration,
+	issueNumber int) {
+	t.Helper()
+	select {
+	case claimed := <-executions:
+		if claimed.IssueNumber != issueNumber {
+			t.Fatalf("task #%d admitted, want #%d", claimed.IssueNumber, issueNumber)
+		}
+	case <-time.After(timeout):
+		t.Fatalf("task #%d was never admitted", issueNumber)
+	}
+}
+
+// lockedBuffer collects the daemon log from the dispatch finalization
+// goroutine without racing the test's reads.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// reviewRunWorktrees drives the ordinary Engine.Run review phase over the
+// reviewer fixture: the candidate worktree, a static diff and a frozen
+// baseline that never drifts.
+type reviewRunWorktrees struct {
+	*fakeReviewWorktrees
+	wsDir  string
+	branch string
+}
+
+func (f *reviewRunWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+	return Workspace{Dir: f.wsDir, BaseSHA: reviewFrozenBase, Branch: f.branch}, nil
+}
+
+func (f *reviewRunWorktrees) Diff(context.Context, Workspace) (string, error) {
+	return "fixture candidate diff", nil
+}
+
+func (f *reviewRunWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {
+	return true, nil
+}
+
+// reviewRunGitHub serves the candidate issue for the reviewer prompt.
+type reviewRunGitHub struct {
+	*fakeReviewGitHub
+}
+
+func (f *reviewRunGitHub) GetIssue(_ context.Context, repo config.Repo, _ string) (discovery.Issue, error) {
+	return discovery.Issue{Repo: repo.Repo, Number: 21, Title: "fixture title", Body: "fixture body"}, nil
+}
+
+// gatedReviewerClose proves the CI handoff committed — Close only runs on the
+// committed settle path — and blocks the teardown while the test races HITL
+// replies and claims against the tracked execution. The released close fails
+// with a multiline, credential-bearing synthetic cause so the deferred log
+// must fold it into one bounded redacted line.
+type gatedReviewerClose struct {
+	*fakeDetachable
+	entered  chan struct{}
+	release  chan struct{}
+	canceled <-chan struct{}
+}
+
+func (s *gatedReviewerClose) Close() error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-s.release:
+		return fmt.Errorf("shim close refused: ghp_FIXTURESECRETTOKEN0123456789\nsecond close line")
+	case <-s.canceled:
+		return errors.New("fixture: close canceled")
+	}
+}
+
+// TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun is the real SQLite
+// DispatchOwned regression for a committed detached Reviewer CI handoff
+// whose verified teardown failed: a parked reviewing task is claimed and run
+// through runner Engine.Run, the live CI failure commits the correlated
+// handoff (auto-repair Running successor, or the needs_input successor plus
+// attention), and the gated close keeps the old execution blocked while a
+// real HITL reply queues the correlated successor. The queued reply stays
+// out of admission while the old execution is tracked, the deferred marker
+// recorded from the wrapped shared sentinel persists for a reply queued
+// after the result and frees the sole slot for the active successor, the
+// row is preserved untouched with the redacted bounded cause and the restart
+// recovery action logged, ordinary errors still reconcile through HITL, and
+// the exact committed proof settles the same run once through ResumeReviewer
+// before any Lead progression.
+func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		repair    int    // repo.MaxCIRepairRounds: 1 leaves a Running successor, 0 a needs_input successor
+		replyWhen string // "before" or "after": the real HITL reply relative to the deferred result
+	}{
+		{name: "active", repair: 1},
+		{name: "queued-reply-before-result", repair: 0, replyWhen: "before"},
+		{name: "queued-reply-after-result", repair: 0, replyWhen: "after"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+			ctx := t.Context()
+			repo.MaxCIRepairRounds = tc.repair
+			repo.MergePolicy = "auto-if-green"
+			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+			engine.Worktrees = &reviewRunWorktrees{fakeReviewWorktrees: worktrees, wsDir: wsDir,
+				branch: task.Branch}
+			host := &reviewRunGitHub{fakeReviewGitHub: engine.GitHub.(*fakeReviewGitHub)}
+			engine.GitHub = host
+			session := &gatedReviewerClose{
+				fakeDetachable: &fakeDetachable{events: make(chan SessionEvent, 4), pid: 42,
+					marker: "start-42", sessionID: "sess-1"},
+				entered: make(chan struct{}, 1),
+				release: make(chan struct{}),
+			}
+			// The first live prompt turns the initially green gates into the
+			// CI failure that commits the handoff at the post-review gate.
+			session.onSend = func() {
+				host.pr.ChecksGreen = false
+				host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+			}
+			session.events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
+				SessionID: "sess-1", Usage: Usage{In: 10, Out: 5}, SourceSeq: 8, SourceIndex: 2}
+			engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return session }}
+			// Park the reviewing task for the ordinary claim: the dispatch
+			// admits it and Engine.Run drives the whole review phase.
+			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				current.State, current.ResumeState = store.Queued, store.Reviewing
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			executions := make(chan store.Task, 8)
+			runErrs := make(chan error, 1)
+			wake := make(chan struct{}, 1)
+			var logs lockedBuffer
+			previousLog := log.Writer()
+			log.SetOutput(&logs)
+			dispatchCtx, stopDispatch := context.WithCancel(ctx)
+			session.canceled = dispatchCtx.Done()
+			dispatchDone := make(chan struct{})
+			cleanup := func() {
+				stopDispatch()
+				<-dispatchDone
+				log.SetOutput(previousLog)
+			}
+			t.Cleanup(cleanup)
+			go func() {
+				defer close(dispatchDone)
+				scheduler.DispatchOwned(dispatchCtx, ctx, engine.Store, 1,
+					func(context.Context) ([]string, error) { return []string{repo.Repo}, nil },
+					func(runCtx context.Context, claimed store.Task) error {
+						executions <- claimed
+						if claimed.ID != task.ID {
+							return errors.New("fixture: ordinary execution failure")
+						}
+						if claimed.State != store.Reviewing {
+							return fmt.Errorf("fixture: unexpected successor admission in %s", claimed.State)
+						}
+						err := engine.Run(runCtx, claimed)
+						select {
+						case runErrs <- err:
+						default:
+						}
+						return err
+					},
+					wake, nil)
+			}()
+			// The claim admits the parked review through Engine.Run. The
+			// active successor holds the sole slot, so the unrelated task
+			// waits here; the queued routes leave the slot free.
+			var unrelated store.Task
+			if tc.replyWhen == "" {
+				unrelated = seedReviewerQueueTask(t, engine.Store, repo.Repo, 8, time.Now().Add(time.Second))
+			}
+			awaitExecutedTask(t, executions, 3*time.Second, 7)
+			// Close only runs on the committed settle path, so entering it
+			// proves the CI handoff is durable while the old execution is
+			// still tracked and blocked.
+			select {
+			case <-session.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the committed teardown never reached the gated close")
+			}
+			run, rerr := engine.latestRun(ctx, task.ID, roleReview)
+			if rerr != nil || run == nil {
+				t.Fatalf("the detached reviewer run: %v (%v)", run, rerr)
+			}
+			meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+				RunID: strconv.FormatInt(run.ID, 10), Dir: t.TempDir(),
+				ChildPID: 42, ChildStartTime: "start-42"}
+			committed, terr := engine.Store.Task(ctx, task.ID)
+			if terr != nil {
+				t.Fatal(terr)
+			}
+			if tc.repair == 1 {
+				if committed.State != store.Running || committed.ResumeState != "" || committed.CIRepairRounds != 1 {
+					t.Fatalf("the auto-repair successor was not committed durably: %+v", committed)
+				}
+			} else {
+				if committed.State != store.NeedsInput || committed.ResumeState != store.Running {
+					t.Fatalf("the needs_input successor was not committed durably: %+v", committed)
+				}
+				if _, aerr := engine.Store.OpenAttention(ctx, task.ID); aerr != nil {
+					t.Fatalf("the correlated attention is missing: %v", aerr)
+				}
+			}
+			human := hitl.ControlAPI{Store: engine.Store}
+			replyBody, _ := json.Marshal(map[string]string{"text": "please continue with the fix"})
+			reply := func() {
+				t.Helper()
+				if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, task.ID, "reply", human.Name(), replyBody)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			awaitDeferredLog := func() {
+				t.Helper()
+				awaitReviewerCondition(t, 5*time.Second, "the deferred finalization log", func() (bool, error) {
+					for _, line := range strings.Split(logs.String(), "\n") {
+						if !strings.Contains(line, "restart the daemon to settle the deferred teardown") {
+							continue
+						}
+						if !strings.Contains(line, task.ID) ||
+							!strings.Contains(line, store.ErrDeferredReviewerCleanup.Error()) ||
+							!strings.Contains(line, "shim close refused") ||
+							!strings.Contains(line, "[REDACTED]") ||
+							strings.Contains(line, "ghp_FIXTURESECRETTOKEN0123456789") {
+							t.Fatalf("the deferred log must carry the task, the actual redacted bounded cause: %q", line)
+						}
+						return true, nil
+					}
+					return false, nil
+				})
+			}
+			if tc.replyWhen == "before" {
+				// A real HITL reply queues the correlated successor while the
+				// old execution is still blocked in its gated close.
+				reply()
+				current, cerr := engine.Store.Task(ctx, task.ID)
+				if cerr != nil || current.State != store.Queued || current.ResumeState != store.Running ||
+					current.ReplyText != "please continue with the fix" {
+					t.Fatalf("the reply did not queue the correlated successor: %+v (%v)", current, cerr)
+				}
+				unrelated = seedReviewerQueueTask(t, engine.Store, repo.Repo, 8, time.Now().Add(time.Second))
+				// The successor row must stay queued while the unrelated FIFO
+				// work is admitted: the tracked execution owns the reply.
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+				awaitExecutedTask(t, executions, 3*time.Second, 8)
+				current, cerr = engine.Store.Task(ctx, task.ID)
+				if cerr != nil || current.State != store.Queued {
+					t.Fatalf("the queued CI reply was consumed while tracked: %+v (%v)", current, cerr)
+				}
+			}
+			// Freeze the row right before the failing close (post-reply for
+			// the before variant) so the post-finalization comparison proves
+			// the deferred outcome wrote nothing.
+			frozen, ferr := engine.Store.Task(ctx, task.ID)
+			if ferr != nil {
+				t.Fatal(ferr)
+			}
+			close(session.release)
+			// The first Engine.Run return belongs to the successor: its real
+			// committed teardown failure flows to the scheduler unchanged.
+			var deferredErr error
+			select {
+			case deferredErr = <-runErrs:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Engine.Run did not return the deferred close error")
+			}
+			if !errors.Is(deferredErr, store.ErrDeferredReviewerCleanup) ||
+				errors.Is(deferredErr, ErrHotDetach) ||
+				!strings.Contains(deferredErr.Error(), "shim close refused") {
+				t.Fatalf("Engine.Run must return the actual gated teardown failure: %v", deferredErr)
+			}
+			awaitDeferredLog()
+			// The deferred outcome wrote no persistent state: the committed
+			// row and its mailbox slot or reply evidence are preserved for
+			// the restart settle path, revision included.
+			routed, terr := engine.Store.Task(ctx, task.ID)
+			if terr != nil || routed.Revision != frozen.Revision {
+				t.Fatalf("the deferred successor row was mutated: %+v (%v, want revision %d)", routed, terr, frozen.Revision)
+			}
+			if tc.repair == 1 {
+				if routed.State != store.Running || routed.ResumeState != "" ||
+					routed.CIRepairRounds != 1 || routed.ReconcileReason != "" {
+					t.Fatalf("the deferred successor row was mutated: %+v", routed)
+				}
+			} else if tc.replyWhen == "after" {
+				if routed.State != store.NeedsInput || routed.ResumeState != store.Running {
+					t.Fatalf("the deferred needs_input successor row was mutated: %+v", routed)
+				}
+			} else {
+				if routed.State != store.Queued || routed.ResumeState != store.Running ||
+					routed.ReplyText != "please continue with the fix" || routed.ReconcileReason != "" {
+					t.Fatalf("the deferred queued successor row was mutated: %+v", routed)
+				}
+			}
+			if tc.repair == 1 || tc.replyWhen == "before" {
+				if _, aerr := engine.Store.OpenAttention(ctx, task.ID); !errors.Is(aerr, store.ErrNotFound) {
+					t.Fatalf("the deferred outcome must not open attention over the committed route: %v", aerr)
+				}
+			} else {
+				// The pre-reply needs_input route keeps exactly its correlated
+				// attention; no reconcile attention was added.
+				attentions, aerr := engine.Store.OpenAttentions(ctx)
+				if aerr != nil || len(attentions) != 1 || attentions[0].TaskID != task.ID ||
+					attentions[0].Kind != store.NeedsInput || !attentions[0].HasReviewerCIHandoff() {
+					t.Fatalf("the deferred outcome changed the open attention: %+v (%v)", attentions, aerr)
+				}
+			}
+			if worktrees.cleanups != 0 {
+				t.Fatalf("scratch cleaned %d times despite the failed close", worktrees.cleanups)
+			}
+			if tc.replyWhen == "after" {
+				// A reply queued AFTER the result stays unadmitted: the local
+				// deferred exclusion persists for the dispatch lifetime.
+				reply()
+				unrelated = seedReviewerQueueTask(t, engine.Store, repo.Repo, 8, time.Now().Add(time.Second))
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+				awaitExecutedTask(t, executions, 3*time.Second, 8)
+			} else if tc.replyWhen == "" {
+				// The durable active successor must not strand the sole slot:
+				// once the deferred marker is recorded, its committed Running
+				// row no longer counts against the only slot.
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+				awaitExecutedTask(t, executions, 3*time.Second, 8)
+			}
+			// The unrelated execution error still reconciles through the
+			// scheduler's HITL path before the dispatch stops.
+			awaitReviewerCondition(t, 5*time.Second, "the ordinary reconcile", func() (bool, error) {
+				ordinary, oerr := engine.Store.Task(ctx, unrelated.ID)
+				return oerr == nil && ordinary.State == store.Reconcile, nil
+			})
+			cleanup()
+			select {
+			case claimed := <-executions:
+				t.Fatalf("unexpected extra admission: task #%d in %s", claimed.IssueNumber, claimed.State)
+			default:
+			}
+			routed, err = engine.Store.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The exact committed proof selects the same run for the restart.
+			if proved, cerr := CommittedReviewerCIHandoff(ctx, engine.Store, task.ID, meta); cerr != nil || !proved {
+				t.Fatalf("committed handoff proof lost: %v (%v)", proved, cerr)
+			}
+			finished, ferr := engine.Store.Run(ctx, task.ID, run.ID)
+			if ferr != nil || finished.Status != "failed" || finished.FinishedAt == nil ||
+				!strings.Contains(finished.Summary, "compile (FAILURE)") {
+				t.Fatalf("the reviewer run was not settled exactly once: %+v (%v)", finished, ferr)
+			}
+			settledRun := *run
+			// The restart settles the same committed fixture with a definite
+			// fake close: cleanup completes exactly once before any Lead
+			// progression, and the active successor then runs through
+			// Engine.Run up to its first Lead drain boundary while the queued
+			// reply successor keeps waiting in the queue.
+			engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+				return &fakeDetachable{events: make(chan SessionEvent), sessionID: "sess-1"}, nil
+			}
+			drainCalls := 0
+			engine.DrainMode = func(context.Context) (string, error) {
+				drainCalls++
+				if worktrees.cleanups != 1 {
+					t.Fatalf("Lead started before Reviewer cleanup: %d cleanups", worktrees.cleanups)
+				}
+				return "", ErrHotDetach
+			}
+			restartProbe := resumeProbe{}
+			settleErr := engine.ResumeReviewer(ctx, routed, meta, restartProbe.ready)
+			if tc.repair == 1 {
+				if !errors.Is(settleErr, ErrHotDetach) {
+					t.Fatalf("restart settle: err = %v, want ErrHotDetach from the Lead drain boundary", settleErr)
+				}
+				if restartProbe.calls != 1 || restartProbe.err != nil {
+					t.Fatalf("ready called %d times with %v, want once with nil", restartProbe.calls, restartProbe.err)
+				}
+				if drainCalls != 1 || worktrees.cleanups != 1 {
+					t.Fatalf("restart settle boundaries: drains=%d cleanups=%d, want one each",
+						drainCalls, worktrees.cleanups)
+				}
+				final, ferr := engine.Store.Task(ctx, task.ID)
+				if ferr != nil || final.State != store.Running || final.CIRepairRounds != 1 {
+					t.Fatalf("the settled successor changed: %+v (%v)", final, ferr)
+				}
+			} else {
+				if settleErr != nil {
+					t.Fatalf("restart settle: err = %v, want nil", settleErr)
+				}
+				if restartProbe.calls != 1 || restartProbe.err != nil {
+					t.Fatalf("ready called %d times with %v, want once with nil", restartProbe.calls, restartProbe.err)
+				}
+				if drainCalls != 0 || worktrees.cleanups != 1 {
+					t.Fatalf("restart settle boundaries: drains=%d cleanups=%d, want zero drains and one cleanup",
+						drainCalls, worktrees.cleanups)
+				}
+				final, ferr := engine.Store.Task(ctx, task.ID)
+				if ferr != nil || final.State != store.Queued || final.ResumeState != store.Running ||
+					final.ReplyText != "please continue with the fix" {
+					t.Fatalf("the settled queued successor changed: %+v (%v)", final, ferr)
+				}
+			}
+			if _, lerr := loadReviewContinuation(settledRun, &task); !errors.Is(lerr, os.ErrNotExist) {
+				t.Fatalf("settled sidecar should be removed: %v", lerr)
+			}
+		})
 	}
 }

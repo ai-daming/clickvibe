@@ -213,7 +213,7 @@ func stageLabel(state string) string {
 }
 
 func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
-	if errors.Is(cause, errDeferredReviewerCleanup) {
+	if errors.Is(cause, store.ErrDeferredReviewerCleanup) {
 		// A committed Reviewer CI handoff deferred its verified teardown:
 		// the durable route is already committed, so pass the actual error
 		// to the scheduler without a failure write — a produced cleanup

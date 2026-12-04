@@ -2,9 +2,58 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
+
+// ErrDeferredReviewerCleanup marks a committed Reviewer CI handoff whose
+// teardown must be settled by startup recovery. The task retains its successor.
+var ErrDeferredReviewerCleanup = errors.New("committed detached Reviewer CI handoff cleanup deferred")
+
+// ClaimExclusion names tasks the current dispatch lifetime keeps out of
+// admission. Deferred tasks belong to committed detached Reviewer CI handoffs
+// whose verified teardown failed locally: their durable rows await the
+// restart settle path, so they neither re-enter admission (including the
+// queued merge priority) nor hold a claim or fairness slot. Tracked tasks
+// map to the task revision observed when the dispatch began tracking the
+// live execution: a queued correlated Reviewer CI successor whose reply
+// attention was created after that revision is still owned by the live
+// settle path and must stay out of admission until it returns.
+type ClaimExclusion struct {
+	Deferred map[string]bool
+	Tracked  map[string]int64
+}
+
+func (x ClaimExclusion) deferredPredicate() (string, []any) {
+	if len(x.Deferred) == 0 {
+		return "", nil
+	}
+	encoded, _ := json.Marshal(x.Deferred)
+	return " AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key=tasks.id AND value)", []any{string(encoded)}
+}
+
+// trackedReplyPredicate filters the exact queued correlated Reviewer CI
+// reply successor of a tracked task: state queued with resume_state running,
+// and the task's latest attention a resolved correlated CI handoff attention
+// whose revision is newer than the tracked initial task revision (bound as
+// one JSON object keyed by task id) and whose response equals the queued
+// reply text. Attentions older than the tracked revision predate the live
+// execution, so ordinary parked-Lead reclaims stay admittable.
+func (x ClaimExclusion) trackedReplyPredicate() (string, []any) {
+	if len(x.Tracked) == 0 {
+		return "", nil
+	}
+	encoded, _ := json.Marshal(x.Tracked)
+	return " AND NOT (tasks.resume_state='" + Running + "' AND EXISTS (SELECT 1 FROM json_each(?) j" +
+			" WHERE j.key=tasks.id AND EXISTS (SELECT 1 FROM attentions a WHERE a.task_id=tasks.id" +
+			" AND a.kind='" + NeedsInput + "' AND a.status='resolved' AND a.resolved_by_channel<>''" +
+			" AND json_extract(a.external_refs_json,'$." + reviewerHandoffRef + "')<>''" +
+			" AND a.response_text<>'' AND a.response_text=tasks.reply_text" +
+			" AND a.revision > j.value" +
+			" AND a.id=(SELECT MAX(b.id) FROM attentions b WHERE b.task_id=tasks.id))))",
+		[]any{string(encoded)}
+}
 
 // IsActive reports whether the engine must keep driving the task. Merging
 // stays active so Engine.Run still executes the daemon-owned merge phase;
@@ -57,6 +106,17 @@ func (s *Store) SetUnattachedRunners(count int) {
 // slot under the limit, keeping the existing repo slot-fairness and in-repo
 // FIFO ordering.
 func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) (Task, bool, error) {
+	return s.ClaimExcluding(ctx, capacity, enabledRepos, ClaimExclusion{})
+}
+
+// ClaimExcluding admits one queued task like Claim while keeping the
+// exclusion's tasks out of the same serialized transaction: deferred IDs
+// are absent from the candidate, merge-priority, slot-total and per-repo
+// fairness selections, and a tracked task's queued correlated CI reply is
+// not admitted while the old execution is still tracked. An empty exclusion
+// behaves exactly like Claim.
+func (s *Store) ClaimExcluding(ctx context.Context, capacity int, enabledRepos []string,
+	exclude ClaimExclusion) (Task, bool, error) {
 	var selected Task
 	err := s.Change(ctx, func(tx *Tx) error {
 		settings, err := tx.NodeOverride()
@@ -70,22 +130,27 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 		if settings.Capacity > 0 {
 			limit = settings.Capacity
 		}
+		deferredCond, deferredArgs := exclude.deferredPredicate()
 		var total int
-		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE " + taskSlotActive).Scan(&total); err != nil {
+		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE "+taskSlotActive+deferredCond,
+			deferredArgs...).Scan(&total); err != nil {
 			return err
 		}
 		if total >= limit {
 			return nil
 		}
+		trackedCond, trackedArgs := exclude.trackedReplyPredicate()
+		candidatesCond := deferredCond + trackedCond
+		candidatesArgs := append(deferredArgs, trackedArgs...)
 		// The merge pass scans every enabled repo, so gate it on one global
 		// existence probe: ordinary claims with no parked hand-off anywhere
 		// skip the scan entirely.
-		pending, err := tx.hasQueuedMergeHandoff()
+		pending, err := tx.hasQueuedMergeHandoff(deferredCond, deferredArgs...)
 		if err != nil {
 			return err
 		}
 		if pending {
-			task, err := admitQueued(tx, enabledRepos, true)
+			task, err := admitQueued(tx, enabledRepos, true, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
 			if err != nil {
 				return err
 			}
@@ -94,7 +159,7 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 				return nil
 			}
 		}
-		task, err := admitQueued(tx, enabledRepos, false)
+		task, err := admitQueued(tx, enabledRepos, false, candidatesCond, candidatesArgs, deferredCond, deferredArgs)
 		if err != nil {
 			return err
 		}
@@ -104,25 +169,30 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 	return selected, err == nil && selected.ID != "", err
 }
 
-func (tx *Tx) hasQueuedMergeHandoff() (bool, error) {
+func (tx *Tx) hasQueuedMergeHandoff(deferredCond string, args ...any) (bool, error) {
 	var pending bool
 	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM discovery_cursors c
-		WHERE EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND ` + queuedMergeHandoff + `))`).Scan(&pending)
+		WHERE EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+queuedMergeHandoff+deferredCond+`))`,
+		args...).Scan(&pending)
 	return pending, err
 }
 
 // admitQueued selects one queued candidate across the enabled repos and
 // transitions it out of the queue within the caller's transaction. With
 // mergeOnly it considers only parked merge hand-offs (resume_state='merging');
-// otherwise every queued task is a candidate. Repo choice reuses the
-// slot-fairness and dispatch-cursor ordering so merge claims stay deterministic
-// and coding-claim fairness is untouched; tasks within a repo are taken FIFO
+// otherwise every queued task is a candidate. candidatesCond plus
+// candidatesArgs keep the exclusion's tasks out of both the repo choice and
+// the FIFO pick; deferredCond plus deferredArgs keep them out of the
+// per-repo fairness counts. Repo choice reuses the slot-fairness and
+// dispatch-cursor ordering so merge claims stay deterministic and
+// coding-claim fairness is untouched; tasks within a repo are taken FIFO
 // by (created_at, issue_number). Only coding claims advance the repo's
 // last_dispatched_at cursor, which therefore tracks coding dispatches.
-func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool) (Task, error) {
-	candidates := "state='queued'"
+func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool,
+	candidatesCond string, candidatesArgs []any, deferredCond string, deferredArgs []any) (Task, error) {
+	candidates := "state='queued'" + candidatesCond
 	if mergeOnly {
-		candidates = queuedMergeHandoff
+		candidates = queuedMergeHandoff + candidatesCond
 	}
 	var chosenRepo string
 	var chosenActive int
@@ -130,9 +200,11 @@ func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool) (Task, error) {
 	for _, repo := range enabledRepos {
 		var active int
 		var dispatched int64
-		err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM tasks WHERE repo=c.repo AND `+taskSlotHeld+`),
+		args := append(append([]any{}, deferredArgs...), repo)
+		args = append(args, candidatesArgs...)
+		err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM tasks WHERE repo=c.repo AND `+taskSlotHeld+deferredCond+`),
 			last_dispatched_at FROM discovery_cursors c WHERE c.repo=?
-			AND EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+candidates+`)`, repo).
+			AND EXISTS (SELECT 1 FROM tasks WHERE repo=c.repo AND `+candidates+`)`, args...).
 			Scan(&active, &dispatched)
 		if errors.Is(ifMissing(err), ErrNotFound) {
 			continue
@@ -148,7 +220,8 @@ func admitQueued(tx *Tx, enabledRepos []string, mergeOnly bool) (Task, error) {
 		return Task{}, nil
 	}
 	selected, err := readTask(tx.QueryRow("SELECT "+taskFields+
-		" FROM tasks WHERE repo=? AND "+candidates+" ORDER BY created_at,issue_number LIMIT 1", chosenRepo))
+		" FROM tasks WHERE repo=? AND "+candidates+" ORDER BY created_at,issue_number LIMIT 1",
+		append([]any{chosenRepo}, candidatesArgs...)...))
 	if err != nil {
 		return Task{}, err
 	}

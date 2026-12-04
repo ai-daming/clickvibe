@@ -274,19 +274,17 @@ func verifyClosedReviewer(ctx context.Context, meta shim.Meta) error {
 	}
 }
 
-// errDeferredReviewerCleanup marks a committed Reviewer CI handoff whose
-// verified teardown was deferred: the route, sidecar, scratch and recovery
-// run are already committed, so Engine.fail passes the actual error to the
-// scheduler without a failure write; only the restart settle path recovers.
-var errDeferredReviewerCleanup = errors.New("runner: committed Reviewer CI handoff cleanup deferred")
-
-// deferCommittedCleanup tags a committed-route settle failure while keeping
-// its cause; only an actual ErrHotDetach passes through unchanged.
+// deferCommittedCleanup tags a committed-route settle failure with the
+// shared store.ErrDeferredReviewerCleanup sentinel — the route, sidecar,
+// scratch and recovery run are already committed, so Engine.fail passes the
+// actual error to the scheduler without a failure write and only the restart
+// settle path recovers — while keeping its cause. Only an actual ErrHotDetach
+// passes through unchanged.
 func deferCommittedCleanup(err error) error {
 	if errors.Is(err, ErrHotDetach) {
 		return ErrHotDetach
 	}
-	return fmt.Errorf("%w: %w", errDeferredReviewerCleanup, err)
+	return fmt.Errorf("%w: %w", store.ErrDeferredReviewerCleanup, err)
 }
 
 // closeAndCleanupReviewerCIHandoff is the exact committed-CI teardown shared
