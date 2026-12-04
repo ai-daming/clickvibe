@@ -215,6 +215,5 @@ func redactCIEvidence(detail string, env []string) string {
 		return r
 	}, detail)
 	detail = RedactDiagnostic(detail)
-	detail = ciCredentialAssignment.ReplaceAllString(detail, "${1}[REDACTED]")
-	return tokenSchemePattern.ReplaceAllString(detail, "$1 [REDACTED]")
+	return ciCredentialAssignment.ReplaceAllString(detail, "${1}[REDACTED]")
 }

@@ -55,7 +55,7 @@ case "$1 $2 $3 $4 $5" in
   "run view 41 --repo github.com/org/repo")
     [ "$6" = "--log-failed" ] || exit 2
     if [ -n "$CI_LOG_FAILURE" ]; then printf '%s\n' "$CI_LOG_FAILURE" >&2; exit 1; fi
-    printf 'compile error\nAuthorization: Bearer ghp_secret\nDEPLOY_PASSWORD=fixture-password\n%s\n' "$GITHUB_TOKEN" ;;
+    printf 'compile error\nThe registry token expired.\nLog reported token opaque-fixture-secret.\nAuthorization: Bearer ghp_secret\nDEPLOY_PASSWORD=fixture-password\n%s\n' "$GITHUB_TOKEN" ;;
   *) exit 2 ;;
 esac
 `
@@ -74,6 +74,10 @@ esac
 				evidence = err.Error()
 			} else if !strings.Contains(report, "build (FAILURE)") {
 				t.Fatalf("missing checks in %q", report)
+			}
+			if tc.name == "available" && (!strings.Contains(report, "The registry token expired.") ||
+				!strings.Contains(report, "Log reported token [REDACTED].")) {
+				t.Fatalf("log lost the safe diagnosis or retained authentication material: %q", report)
 			}
 			if !strings.Contains(evidence, tc.want) || strings.Contains(evidence, "ghp_secret") ||
 				strings.Contains(evidence, "opaque-fixture-credential") || strings.Contains(evidence, "fixture-password") {
