@@ -22,18 +22,37 @@ type Client struct {
 	// delays so the retry path is exercised without slowing the suite.
 	// Nil (the zero value) keeps the production defaults.
 	retryDelays *[2]time.Duration
+	// OnDiagnostic, when non-nil, receives one typed diagnostic per surfaced
+	// gh failure or cancellation — the egress hand-off of the source
+	// diagnostic chain. It runs synchronously on the calling goroutine; the
+	// raw pre-redaction stderr rides only Diagnostic.Stderr and only when
+	// provably complete, so Error(), ordinary formatting and persistence stay
+	// bounded and redacted without it.
+	OnDiagnostic func(ctx context.Context, d Diagnostic)
 }
 
 func New(resolve func(context.Context, string) (config.Repo, error)) *Client {
 	return &Client{resolve: resolve}
 }
 
+// report hands one diagnostic to the egress consumer, if any.
+func (c *Client) report(ctx context.Context, d Diagnostic) {
+	if c.OnDiagnostic != nil {
+		c.OnDiagnostic(ctx, d)
+	}
+}
+
 type commandError struct {
+	tool      string
+	mode      string
+	attempt   int
 	code      int
 	noChecks  bool
 	notFound  bool
 	detail    string
 	transient bool
+	state     string // stderr source integrity label (Source* constants)
+	source    string // raw bounded stderr; nonempty only when state == SourceComplete
 }
 
 func (e *commandError) Error() string {
@@ -84,7 +103,17 @@ func sanitizeCLIError(stderr string) string {
 	return line
 }
 
+// Command runs one executable invocation, single-shot. Cancellation (parent
+// context or the command's own 60s budget) and exit failures surface as typed
+// Diagnostic values (see diagnostic.go) that keep the context/exit identity
+// and the latest bounded redacted stderr; the raw source never rides the
+// error text. Spawn failures stay untyped local errors without an egress
+// diagnostic: no gh process ran, so there is no CLI evidence to hand off.
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
+	return c.command(ctx, repo, ModeSingle, 1, executable, args...)
+}
+
+func (c *Client) command(ctx context.Context, repo config.Repo, mode string, attempt int, executable string, args ...string) ([]byte, error) {
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("invalid GitHub repository identity")
 	}
@@ -97,12 +126,25 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Cancelled in flight (F18): keep the context identity and the
+			// captured stderr — redacted and bounded in Error(), raw only via
+			// Diagnostic.Stderr. A killed process cannot prove it finished
+			// writing, so the capture is never marked complete.
+			raw := stderr.String()
+			failure := &cliFailure{
+				tool: executable, mode: mode, attempt: attempt, cancel: ctxErr,
+				summary: sanitizeCLIError(c.Proxy.RedactURLCredentials(raw)),
+				state:   partialCaptureState(raw),
+			}
+			c.report(ctx, failure)
+			return nil, failure
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
 			message := strings.TrimSpace(stderr.String())
-			return stdout.Bytes(), &commandError{
+			state, source := c.sourceIntegrity(stderr.String())
+			failure := &commandError{
+				tool: executable, mode: mode, attempt: attempt,
 				code: exit.ExitCode(),
 				noChecks: strings.HasSuffix(message, "' branch") &&
 					(strings.HasPrefix(message, "no checks reported on the '") ||
@@ -110,7 +152,11 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 				notFound:  strings.Contains(message, "(HTTP 404)"),
 				detail:    sanitizeCLIError(c.Proxy.RedactURLCredentials(message)),
 				transient: isTransientCLIError(message),
+				state:     state,
+				source:    source,
 			}
+			c.report(ctx, failure)
+			return stdout.Bytes(), failure
 		}
 		return nil, fmt.Errorf("start GitHub CLI: %w", err)
 	}
@@ -139,7 +185,7 @@ func (c *Client) Environment(repo config.Repo) []string {
 }
 
 func (c *Client) run(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
-	return c.Command(ctx, repo, "gh", args...)
+	return c.command(ctx, repo, ModeSingle, 1, "gh", args...)
 }
 
 func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
@@ -163,9 +209,24 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		out, err := c.run(ctx, repo, args...)
+		out, err := c.command(ctx, repo, ModeRead, attempt+1, "gh", args...)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return out, ctxErr
+			var surfaced Diagnostic
+			if errors.As(err, &surfaced) {
+				// command() already reported its own typed diagnostic for this
+				// cancellation; pass it through without re-reporting.
+				return out, err
+			}
+			// The context died around a completion command() typed nothing for
+			// (success race or spawn failure): still surface the abort with its
+			// context identity, without CLI evidence.
+			abort := &cliFailure{tool: "gh", mode: ModeRead, attempt: attempt + 1,
+				cancel: ctxErr, state: SourceUnavailable}
+			if err != nil {
+				abort.summary = sanitizeCLIError(c.Proxy.RedactURLCredentials(err.Error()))
+			}
+			c.report(ctx, abort)
+			return out, abort
 		}
 		var exit *commandError
 		if attempt >= len(delays) || !errors.As(err, &exit) || !exit.retryable() {
@@ -175,7 +236,16 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return out, ctx.Err()
+			// Cancelled during the read-only backoff (F18): keep the context
+			// identity and the latest attempt's exit, redacted bounded stderr
+			// and — when its capture was intact — its pre-redaction source.
+			abort := &cliFailure{
+				tool: exit.tool, mode: ModeRead, attempt: attempt + 1, cancel: ctx.Err(),
+				exit: exit.code, exited: true,
+				state: exit.state, source: exit.source, summary: exit.detail,
+			}
+			c.report(ctx, abort)
+			return out, abort
 		case <-timer.C:
 		}
 	}

@@ -1,0 +1,225 @@
+package github
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// Typed gh CLI failure diagnostics — the source-diagnostic link of the #224
+// failure chain: source diagnostic → task context → central bounded
+// redaction → versioned safe event or typed live rendering → claim →
+// transport → sanitized failure.
+//
+// One explicit contract, never inferred from textual prefixes:
+//   - Error() is useful, bounded and secret-redacted, and ordinary
+//     formatting (%v, %+v, %q) can only ever render that same text.
+//   - The raw pre-redaction stderr stays in memory solely for egress
+//     consumers, is exposed only via Diagnostic.Stderr, and only when the
+//     capture is bounded AND complete (StderrState() == SourceComplete).
+//     Truncated or proxy-mutated captures are labelled clearly and never
+//     handed off.
+//   - PersistLabel() is the only string intended for durable records; it is
+//     a deterministic fixed-vocabulary classification with no dynamic
+//     stderr material and needs no further redaction.
+
+// Invocation modes.
+const (
+	// ModeRead marks idempotent commands that runReadOnly may replay within
+	// its bounded retry budget.
+	ModeRead = "read"
+	// ModeSingle marks single-shot commands: every write, and any command
+	// whose replay could duplicate irreversible remote side effects.
+	ModeSingle = "single-shot"
+)
+
+// Stderr source integrity labels reported by Diagnostic.StderrState.
+const (
+	// SourceComplete: the capture is bounded and holds the full stderr;
+	// Stderr() hands the intact pre-redaction source to the consumer.
+	SourceComplete = "stderr-complete"
+	// SourceTruncated: the capture was cut short (oversized output or an
+	// in-flight kill); no source is handed off.
+	SourceTruncated = "stderr-truncated"
+	// SourceMutated: proxy credential redaction already altered the capture,
+	// so the intact pre-redaction source no longer exists.
+	SourceMutated = "stderr-mutated"
+	// SourceUnavailable: no stderr was captured at all.
+	SourceUnavailable = "stderr-unavailable"
+)
+
+// stderrSourceLimit bounds the raw pre-redaction stderr handed to egress
+// consumers via Diagnostic.Stderr. Larger captures keep their redacted
+// Error() summary but are marked SourceTruncated and never handed off.
+const stderrSourceLimit = 8 * 1024
+
+// Diagnostic is the typed, egress-safe view of one gh invocation failure or
+// cancellation. Both concrete failure kinds of the package implement it, so
+// consumers can errors.As it out of any returned error chain.
+type Diagnostic interface {
+	error
+	// Tool names the executable that produced the failure ("gh" today).
+	Tool() string
+	// Mode reports the invocation mode (ModeRead or ModeSingle).
+	Mode() string
+	// Attempt reports the 1-based invocation attempt the failure belongs to.
+	Attempt() int
+	// ExitCode reports the gh process exit status; exited is false when the
+	// process did not exit on its own (spawn failure or cancellation kill).
+	ExitCode() (code int, exited bool)
+	// Cancelled reports the governing context cause (context.Canceled or
+	// context.DeadlineExceeded); nil when the process itself failed.
+	Cancelled() error
+	// StderrState labels the integrity of the captured stderr source.
+	StderrState() string
+	// Stderr hands off the bounded, COMPLETE, pre-redaction stderr source.
+	// complete is true only for SourceComplete captures; the consumer owns
+	// central bounded redaction from there. The source never appears in
+	// Error(), ordinary formatting or persistence.
+	Stderr() (source string, complete bool)
+	// PersistLabel returns the deterministic fixed-vocabulary classification
+	// of the failure — the single persistence contract. It contains no
+	// dynamic stderr material and needs no further redaction.
+	PersistLabel() string
+}
+
+// cliFailure reports a gh invocation aborted by its context (F18): while the
+// process ran, or while a read-only backoff was waiting between attempts. It
+// keeps the context identity (Unwrap), the last known exit status, and the
+// latest bounded redacted stderr as local detail.
+type cliFailure struct {
+	tool    string
+	mode    string
+	attempt int
+	cancel  error // context.Canceled or context.DeadlineExceeded
+	exit    int   // last attempt's exit status when exited
+	exited  bool
+	state   string // capture integrity (Source* constants)
+	source  string // raw bounded stderr; nonempty only when state == SourceComplete
+	summary string // bounded redacted stderr of the last attempt or capture
+}
+
+func (e *cliFailure) Error() string {
+	text := fmt.Sprintf("gh %s attempt %d interrupted: %v", e.mode, e.attempt, e.cancel)
+	if e.exited {
+		text += fmt.Sprintf(" (last attempt exited with status %d", e.exit)
+		if e.summary != "" {
+			text += ": " + e.summary
+		}
+		text += ")"
+	} else if e.summary != "" {
+		text += " (captured stderr: " + e.summary + ")"
+	}
+	return text
+}
+
+// Unwrap preserves the context identity for errors.Is.
+func (e *cliFailure) Unwrap() error { return e.cancel }
+
+// Format pins every verb to the bounded redacted Error text so the raw
+// stderr source can never ride ordinary formatting or persistence.
+func (e *cliFailure) Format(s fmt.State, verb rune) {
+	fmt.Fprintf(s, fmt.FormatString(s, verb), e.Error())
+}
+
+func (e *cliFailure) Tool() string          { return e.tool }
+func (e *cliFailure) Mode() string          { return e.mode }
+func (e *cliFailure) Attempt() int          { return e.attempt }
+func (e *cliFailure) StderrState() string   { return e.state }
+func (e *cliFailure) ExitCode() (int, bool) { return e.exit, e.exited }
+func (e *cliFailure) Cancelled() error      { return e.cancel }
+
+func (e *cliFailure) Stderr() (string, bool) {
+	if e.state == SourceComplete {
+		return e.source, true
+	}
+	return "", false
+}
+
+func (e *cliFailure) PersistLabel() string {
+	exit := "none"
+	if e.exited {
+		exit = strconv.Itoa(e.exit)
+	}
+	return fmt.Sprintf("%s mode=%s attempt=%d cancel=%s exit=%s stderr=%s",
+		e.tool, e.mode, e.attempt, cancelKind(e.cancel), exit, e.state)
+}
+
+// cancelKind folds a context cause into the fixed persistence vocabulary.
+func cancelKind(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "unknown"
+	}
+}
+
+// Diagnostic implementation for exit failures. commandError stays the
+// upstream type; its local Error() formatting is unchanged.
+
+func (e *commandError) Tool() string          { return e.tool }
+func (e *commandError) Mode() string          { return e.mode }
+func (e *commandError) Attempt() int          { return e.attempt }
+func (e *commandError) StderrState() string   { return e.state }
+func (e *commandError) ExitCode() (int, bool) { return e.code, true }
+func (e *commandError) Cancelled() error      { return nil }
+
+func (e *commandError) Stderr() (string, bool) {
+	if e.state == SourceComplete {
+		return e.source, true
+	}
+	return "", false
+}
+
+func (e *commandError) PersistLabel() string {
+	class := "permanent"
+	if e.retryable() {
+		class = "transient"
+	}
+	return fmt.Sprintf("%s mode=%s attempt=%d exit=%d stderr=%s class=%s",
+		e.tool, e.mode, e.attempt, e.code, e.state, class)
+}
+
+// Format pins every verb to the bounded redacted Error text; see cliFailure.
+func (e *commandError) Format(s fmt.State, verb rune) {
+	fmt.Fprintf(s, fmt.FormatString(s, verb), e.Error())
+}
+
+var (
+	_ Diagnostic    = (*commandError)(nil)
+	_ Diagnostic    = (*cliFailure)(nil)
+	_ fmt.Formatter = (*commandError)(nil)
+	_ fmt.Formatter = (*cliFailure)(nil)
+)
+
+// sourceIntegrity classifies a finished invocation's raw stderr capture and
+// returns the hand-off source when it is bounded AND intact. Proxy credential
+// redaction counts as mutation: the intact pre-redaction source no longer
+// exists and must not be approximated.
+func (c *Client) sourceIntegrity(raw string) (state, source string) {
+	if strings.TrimSpace(raw) == "" {
+		return SourceUnavailable, ""
+	}
+	if c.Proxy.RedactURLCredentials(raw) != raw {
+		return SourceMutated, ""
+	}
+	if len(raw) > stderrSourceLimit {
+		return SourceTruncated, ""
+	}
+	return SourceComplete, raw
+}
+
+// partialCaptureState labels an in-flight capture: a killed process cannot
+// prove it finished writing, so captured output is truncated and absent
+// output unavailable. Only sourceIntegrity may award SourceComplete.
+func partialCaptureState(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return SourceUnavailable
+	}
+	return SourceTruncated
+}
