@@ -277,6 +277,10 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post f
 	if p.resolve != nil {
 		repo, err = p.resolve(ctx, task.Repo)
 		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				p.logger.Warn("audit delivery skipped: repository is not configured", "event", event.ID)
+				return nil, true
+			}
 			p.warn("resolve repository", event.ID, privacy, err)
 			return nil, false
 		}

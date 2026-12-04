@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -451,6 +452,56 @@ func TestPublisherPreservesUnpreparedEventAfterStaleHead(t *testing.T) {
 				t.Fatalf("successful dispatch did not drain the stale and prepared rows: %+v", pending)
 			}
 		})
+	}
+}
+
+func TestPublisherSkipsRemovedRepositoryAndDrainsNext(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	valid := seedPublisherTask(t, db)
+	ctx := t.Context()
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`INSERT INTO tasks
+			(id,issue_key,repo,issue_number,title,state,created_at,updated_at,reply_text)
+			VALUES ('removed-task','org/removed#9','org/removed',9,'removed repo','reviewing',0,0,?)`, publisherReply)
+		return err
+	}))
+	removed, err := db.Task(ctx, "removed-task")
+	requirePublisherOK(t, err)
+
+	cfg := config.Config{Repos: []config.Repo{{Repo: valid.Repo}}}
+	var warnings bytes.Buffer
+	posts := 0
+	p := NewPublisher(db, commentFunc(func(_ context.Context, repo config.Repo, issue int, body string) (github.Comment, error) {
+		posts++
+		if repo.Repo != valid.Repo || issue != valid.IssueNumber ||
+			!strings.Contains(body, "task="+valid.ID+" kind=merged") {
+			t.Errorf("unexpected POST to %s#%d: %q", repo.Repo, issue, body)
+		}
+		return github.Comment{}, nil
+	}), func(_ context.Context, slug string) (config.Repo, error) {
+		repo, ok := cfg.FindRepo(slug)
+		if !ok {
+			return config.Repo{}, fmt.Errorf("%s: %w", publisherReply, store.ErrNotFound)
+		}
+		return repo, nil
+	}, slog.New(slog.NewTextHandler(&warnings, nil)))
+	requirePublisherOK(t, p.EnqueueMerge(ctx, removed, 7, publisherHead))
+	requirePublisherOK(t, p.EnqueueMerge(ctx, valid, 8, publisherHead))
+
+	if !p.dispatchNext(ctx) || posts != 0 {
+		t.Fatalf("expected the removed repo to be retired without a POST, got %d POSTs", posts)
+	}
+	if !p.dispatchNext(ctx) || p.dispatchNext(ctx) || posts != 1 {
+		t.Fatalf("expected the next repo to drain with exactly one POST, got %d", posts)
+	}
+	pending, err := db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 0 {
+		t.Fatalf("expected an empty queue, got %+v", pending)
+	}
+	if logs := warnings.String(); !strings.Contains(logs, "repository is not configured") ||
+		strings.Contains(logs, publisherReply) {
+		t.Fatalf("unsafe or incomplete removal warning: %q", logs)
 	}
 }
 
