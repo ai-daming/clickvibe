@@ -46,6 +46,9 @@ func clampFrontDeskTimeout(timeout time.Duration) time.Duration {
 // carrying the caller's deadline) and the clamped timeout jointly form the
 // wall-clock bound, and lingering process I/O cannot extend it (runPi sets
 // WaitDelay). The returned bytes are the bounded final assistant text.
+// Unlike intake/dedupe, failures preserve a redacted, bounded, single-line
+// stderr reason (opt-in via withStderrReason); context cancellation and
+// timeout errors stay matchable via errors.Is.
 func (p *PiAgent) RunFrontDesk(ctx context.Context, prompt string, timeout time.Duration) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -60,7 +63,52 @@ func (p *PiAgent) RunFrontDesk(ctx context.Context, prompt string, timeout time.
 	_ = os.Chmod(tmp, 0o700)
 	cctx, cancel := context.WithTimeout(ctx, clampFrontDeskTimeout(timeout))
 	defer cancel()
-	return p.runPi(cctx, tmp, piFrontDeskArgs(p.model), prompt, nil, nil, nil)
+	return p.runPi(cctx, tmp, piFrontDeskArgs(p.model), prompt, nil, nil, nil, withStderrReason())
+}
+
+// frontDeskStderrReason renders the last non-empty stderr line of a failed
+// front-desk Pi process as the safe diagnostic reason. Values of forwarded
+// provider credential variables are redacted first (a crashing process or
+// provider SDK may echo its environment), then the intake single-line
+// sanitizer redacts, strips ANSI and bounds the rest. Empty when stderr was
+// truncated at the capture boundary (a secret could be split there) or
+// carried no complete line — the caller then keeps the generic reason.
+func frontDeskStderrReason(stderr *limitedBuffer, passEnv []string) string {
+	if stderr == nil || stderr.limitExceeded || len(stderr.b) == 0 {
+		return ""
+	}
+	detail := string(stderr.b)
+	for _, name := range passEnv {
+		if v := forwardedCredentialValue(name); v != "" {
+			detail = strings.ReplaceAll(detail, v, "[REDACTED]")
+		}
+	}
+	var line string
+	for _, ln := range strings.Split(detail, "\n") {
+		if strings.TrimSpace(ln) != "" {
+			line = ln
+		}
+	}
+	return SanitizeDiagnostic(line)
+}
+
+// forwardedCredentialValue returns the current value of a forwarded env
+// variable when it is credential-shaped (the name suggests key/token/
+// secret/password/credential) and long enough for exact-match redaction
+// without mangling informative text. Non-credential allowlist entries
+// (like the agent auth dir) are kept verbatim.
+func forwardedCredentialValue(name string) string {
+	upper := strings.ToUpper(name)
+	if !strings.Contains(upper, "KEY") && !strings.Contains(upper, "TOKEN") &&
+		!strings.Contains(upper, "SECRET") && !strings.Contains(upper, "PASSWORD") &&
+		!strings.Contains(upper, "CREDENTIAL") {
+		return ""
+	}
+	v := os.Getenv(name)
+	if len(v) < 8 || strings.ContainsAny(v, "\x00\r\n") {
+		return ""
+	}
+	return v
 }
 
 // ParseBoundedJSON decodes exactly one complete, strict JSON object
@@ -89,12 +137,21 @@ func SanitizeDiagnostic(detail string) string {
 // logs); for user-facing single-line diagnostics use SanitizeDiagnostic.
 // The same compiled patterns as the intake sanitizer are reused.
 func SanitizeSecrets(detail string) string {
+	return diagnosticURL.ReplaceAllString(SanitizeSecretsKeepLinks(detail), "[URL]")
+}
+
+// SanitizeSecretsKeepLinks is the credential stage of SanitizeSecrets that
+// PRESERVES ordinary URLs: safe links (issue/PR references) survive into
+// consumers that need them (e.g. model prompts), while credential-bearing
+// query values still lose their secret to the token/assignment patterns.
+// Like SanitizeSecrets it is formatting-preserving; for user-facing
+// single-line diagnostics use SanitizeDiagnostic.
+func SanitizeSecretsKeepLinks(detail string) string {
 	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
 		if secret := os.Getenv(key); secret != "" {
 			detail = strings.ReplaceAll(detail, secret, "[REDACTED]")
 		}
 	}
-	detail = diagnosticURL.ReplaceAllString(detail, "[URL]")
 	detail = diagnosticToken.ReplaceAllString(detail, "[REDACTED]")
 	detail = diagnosticAssignment.ReplaceAllString(detail, "[REDACTED]")
 	return detail

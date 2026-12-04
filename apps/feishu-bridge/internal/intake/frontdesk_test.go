@@ -170,6 +170,82 @@ func TestRunFrontDeskHonorsParentContextCancel(t *testing.T) {
 	}
 }
 
+// ---------- failure diagnostics: redacted bounded stderr reason ----------
+
+func TestRunFrontDeskFailurePreservesRedactedStderrReason(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fakepi")
+	// The provider echoes the forwarded credential and an actionable fix
+	// hint on stderr, then exits non-zero.
+	script := "#!/bin/sh\necho 'model request failed: invalid api key \"sk-frontdesk-secret\"; auth dir /home/me/.pi intact; set ZAI_API_KEY correctly' >&2\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPiAgent(PiOptions{PassEnv: append([]string(nil), FrontDeskPassEnv...)})
+	p.bin = bin
+	t.Setenv("ZAI_API_KEY", "sk-frontdesk-secret")
+	t.Setenv("PI_CODING_AGENT_DIR", "/home/me/.pi")
+
+	_, err := p.RunFrontDesk(context.Background(), "p", time.Second)
+	if err == nil {
+		t.Fatal("failure expected")
+	}
+	if strings.ContainsAny(err.Error(), "\n\r") {
+		t.Fatalf("failure reason must stay single-line: %v", err)
+	}
+	if strings.Contains(err.Error(), "sk-frontdesk-secret") {
+		t.Fatalf("forwarded provider credential value must be redacted from the reason: %v", err)
+	}
+	if !strings.Contains(err.Error(), "invalid api key") {
+		t.Fatalf("actionable stderr message must be preserved: %v", err)
+	}
+	if !strings.Contains(err.Error(), "auth dir /home/me/.pi intact") {
+		t.Fatalf("non-credential forwarded env value must be kept verbatim: %v", err)
+	}
+	if strings.HasSuffix(err.Error(), "(exit 1)") {
+		t.Fatalf("a bare status must never be the whole reason when stderr is available: %v", err)
+	}
+
+	// The opt-in is front-desk only: the intake/dedupe runPi path keeps its
+	// bounded generic reason and never surfaces stderr content.
+	_, err = p.runPi(context.Background(), t.TempDir(), piDedupeArgs(p.model), "p", nil, nil, nil)
+	if err == nil {
+		t.Fatal("failure expected")
+	}
+	if !strings.HasSuffix(err.Error(), "(exit 1)") || strings.Contains(err.Error(), "invalid api key") {
+		t.Fatalf("intake/dedupe must keep the generic stderr-free reason, got %v", err)
+	}
+}
+
+func TestRunFrontDeskMidRunCancelStillMatchableDespiteStderr(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fakepi")
+	script := "#!/bin/sh\nsleep 5\necho 'boom invalid api key sk-frontdesk-secret' >sleep 5\necho 'boom invalid api key sk-frontdesk-secret'\nexit 12\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPiAgent(PiOptions{PassEnv: append([]string(nil), FrontDeskPassEnv...)})
+	p.bin = bin
+	t.Setenv("ZAI_API_KEY", "sk-frontdesk-secret")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := p.RunFrontDesk(ctx, "p", FrontDeskTimeout)
+	cancel()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-run cancellation must stay matchable via errors.Is, got %v", err)
+	}
+	if strings.Contains(err.Error(), "sk-frontdesk-secret") {
+		t.Fatalf("cancellation path must not leak stderr content, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("cancellation must take effect promptly, took %v", elapsed)
+	}
+}
+
 // ---------- bounded output and lingering I/O ----------
 
 func TestRunFrontDeskBoundedOutput(t *testing.T) {

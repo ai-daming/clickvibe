@@ -524,13 +524,37 @@ func piDedupeArgs(model string) []string {
 	}
 }
 
+// piRunConfig carries per-invocation runPi tweaks; the zero value keeps the
+// intake/dedupe behavior byte-identical.
+type piRunConfig struct {
+	// stderrReason opts the invocation into surfacing a redacted, bounded,
+	// single-line stderr reason on failure. Front-desk only: intake and
+	// dedupe keep the bounded generic reason and never surface subprocess
+	// output (which may contain model-echoed credentials or arbitrary data).
+	stderrReason bool
+}
+
+// piRunOption tweaks one runPi invocation without changing the positional
+// contract shared by every caller.
+type piRunOption func(*piRunConfig)
+
+// withStderrReason opts a runPi invocation into preserving a redacted,
+// bounded stderr reason on failure. Intake/dedupe never pass it.
+func withStderrReason() piRunOption {
+	return func(c *piRunConfig) { c.stderrReason = true }
+}
+
 // runPi executes one bounded Pi invocation. Input order is exactly the CLI
 // contract: options, then `--`, then the @file inputs as the final argv
 // elements. The prompt itself is delivered via stdin (Pi's initial-message
 // handling combines stdin with @file inputs), so arbitrarily long intake
 // history can never hit the per-argv size limit and chat content can never
 // parse as option flags. Stdout/stderr are bounded.
-func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prompt string, fileArgs []string, extraEnv [][2]string, report func(agentProgress)) ([]byte, error) {
+func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prompt string, fileArgs []string, extraEnv [][2]string, report func(agentProgress), opts ...piRunOption) ([]byte, error) {
+	var cfg piRunConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	bin := p.bin
 	if bin == "" {
 		bin = "pi"
@@ -605,7 +629,15 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 			return nil, errors.New("pi: output exceeded bound")
 		}
 		// Never surface raw subprocess output (may contain model-echoed
-		// credentials or arbitrary data); report a bounded generic reason.
+		// credentials or arbitrary data). Intake/dedupe report a bounded
+		// generic reason; the front desk opts into a redacted stderr reason
+		// so actionable provider failures stay diagnosable — a bare exit
+		// status is never returned while sanitized stderr is available.
+		if cfg.stderrReason {
+			if reason := frontDeskStderrReason(&stderr, p.passEnv); reason != "" {
+				return nil, fmt.Errorf("pi: invocation failed (%s): %s", errKind(runErr), reason)
+			}
+		}
 		_ = stderr
 		return nil, fmt.Errorf("pi: invocation failed (%s)", errKind(runErr))
 	}

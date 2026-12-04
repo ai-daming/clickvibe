@@ -3,8 +3,11 @@ package responder
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // setupReportDir creates a whitelisted report directory with the given
@@ -133,6 +136,78 @@ func TestReadReportFileContainmentAndSymlinkEscape(t *testing.T) {
 	}
 	if _, ok := readReportFile(nil, filepath.Join(dir, "ok.md"), maxReportFileBytes); ok {
 		t.Fatal("empty whitelist must disable reading entirely")
+	}
+}
+
+// ---------- FIFO / symlink-to-FIFO safety ----------
+
+func TestReadReportFileRejectsFIFOAndSymlinkToFIFOWithoutBlocking(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "plan9", "js", "wasip1":
+		t.Skip("named-FIFO test needs a Unix deployment OS")
+	}
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe.md")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink INSIDE the whitelist pointing at the FIFO must not open a
+	// blocking path either: os.Root follows it to the same non-regular file.
+	if err := os.Symlink(fifo, filepath.Join(dir, "linked.md")); err != nil {
+		t.Fatal(err)
+	}
+	// A named pipe is never a regular file: the read must fail fast instead
+	// of blocking forever inside the open (with no writer attached) before
+	// any Stat could reveal the mode.
+	read := func(ref string) <-chan bool {
+		done := make(chan bool, 1)
+		go func() {
+			_, ok := readReportFile([]string{dir}, ref, maxReportFileBytes)
+			done <- ok
+		}()
+		return done
+	}
+	for _, ref := range []string{fifo, filepath.Join(dir, "linked.md")} {
+		select {
+		case ok := <-read(ref):
+			if ok {
+				t.Fatalf("FIFO content must never be forwarded (%s)", filepath.Base(ref))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("readReportFile blocked on %s: the root open must be nonblocking before Stat", filepath.Base(ref))
+		}
+	}
+}
+
+// ---------- bounded extraction and bounded excerpts ----------
+
+func TestExtractReportRefsTruncatesInputBeforeRegex(t *testing.T) {
+	// A reference hidden beyond the extraction bound must not be found:
+	// the scoped input is truncated before the regex runs, so an
+	// adversarially large report can never make extraction expensive.
+	report := strings.Repeat("x", maxExtractionRunes*2) + "\n尾部的 /var/reports/late.md 超出提取上限"
+	if refs := extractReportRefs(report, ""); len(refs) != 0 {
+		t.Fatalf("refs beyond the extraction bound must be dropped, got %v", refs)
+	}
+	// Normal refs within the bound still extract.
+	refs := extractReportRefs("见 /var/reports/ok.md", "")
+	if len(refs) != 1 || refs[0] != "/var/reports/ok.md" {
+		t.Fatalf("bounded extraction must keep normal refs, got %v", refs)
+	}
+}
+
+func TestCollectReportsBoundsExcerptRunes(t *testing.T) {
+	dir := setupReportDir(t, map[string]string{
+		"big.md": strings.Repeat("长", maxExcerptRunes+500),
+	})
+	r := New("m", []string{dir})
+	excerpts, unreadable := r.collectReports("详见 " + filepath.Join(dir, "big.md"))
+	if len(unreadable) != 0 || len(excerpts) != 1 {
+		t.Fatalf("unexpected collection result: %+v unreadable %v", excerpts, unreadable)
+	}
+	got := []rune(strings.TrimSuffix(excerpts[0].Text, "…"))
+	if len(got) > maxExcerptRunes || !strings.HasSuffix(excerpts[0].Text, "…") {
+		t.Fatalf("excerpt sent to the model must be bounded to %d runes, got %d", maxExcerptRunes, len(got))
 	}
 }
 

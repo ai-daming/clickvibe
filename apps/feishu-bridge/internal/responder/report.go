@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -17,6 +18,13 @@ const (
 	// maxReportFileBytes bounds the bytes read from ONE referenced report
 	// file; anything larger retains the inline summary instead.
 	maxReportFileBytes = 64 << 10
+	// maxExcerptRunes bounds ONE report excerpt embedded into the model
+	// prompt, so even a maximal whitelist read cannot blow the prompt size.
+	maxExcerptRunes = maxReportRunes
+	// maxExtractionRunes truncates the scoped extraction input BEFORE the
+	// report-reference regex runs, so an adversarially large ReviewReport
+	// can never turn extraction into an expensive scan.
+	maxExtractionRunes = 8192
 )
 
 // reportRefRe extracts path-like report references (absolute or home
@@ -45,10 +53,12 @@ func expandHome(p, home string) string {
 
 // extractReportRefs extracts distinct, home-expanded report file
 // references from the trusted ReviewReport text, capped at maxReportFiles.
+// The input is truncated to maxExtractionRunes before the regex runs.
 func extractReportRefs(report, home string) []string {
 	if strings.TrimSpace(report) == "" {
 		return nil
 	}
+	report = boundRunes(report, maxExtractionRunes)
 	seen := map[string]bool{}
 	var refs []string
 	for _, m := range reportRefRe.FindAllString(report, -1) {
@@ -98,11 +108,21 @@ func readReportFile(dirs []string, ref string, maxBytes int64) (string, bool) {
 	return "", false
 }
 
-// readRootFile opens rel inside root and applies the regular-file, size
-// and text-shape gates. os.Root makes the path resolution race-safe
-// against concurrent symlink/traversal swaps.
+// readRootFile opens rel inside root NONBLOCKING and applies the regular-
+// file, size and text-shape gates. Opening with O_NONBLOCK first is the
+// race-safe equivalent of open-then-fstat on the SAME file descriptor: a
+// FIFO (or symlink to one) would otherwise block forever inside root.Open
+// before Stat could ever reveal its mode, while a path swapped between
+// Stat and Open could pass a stale check. O_NONBLOCK makes the open of a
+// FIFO return immediately on the deployment OS (linux/darwin, the same
+// unix targets as the rest of the bridge), fstat then rejects the opened
+// non-regular object, and os.Root containment applies to the open itself.
+// Only regular, bounded, valid-UTF-8, text-shaped files are accepted. On
+// any failure (outside the whitelist, unreadable, oversized, binary) it
+// returns false and the caller retains the inline summary; no content is
+// forwarded.
 func readRootFile(root *os.Root, rel string, maxBytes int64) (string, bool) {
-	f, err := root.Open(rel)
+	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", false
 	}
@@ -130,7 +150,9 @@ func (r *Responder) collectReports(reviewReport string) ([]reportExcerpt, []stri
 	var unreadable []string
 	for _, ref := range extractReportRefs(reviewReport, r.home) {
 		if text, ok := readReportFile(r.reportDirs, ref, maxReportFileBytes); ok {
-			excerpts = append(excerpts, reportExcerpt{Ref: ref, Text: text})
+			// Bound what actually reaches the model: the read bound is a
+			// filesystem budget, the excerpt bound is the prompt budget.
+			excerpts = append(excerpts, reportExcerpt{Ref: ref, Text: boundRunes(text, maxExcerptRunes)})
 		} else {
 			unreadable = append(unreadable, ref)
 		}
