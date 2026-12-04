@@ -78,6 +78,16 @@ func (tx *Tx) ActorTurns(taskID, actorID string) ([]ActorTurn, error) {
 	return collectActorTurns(rows)
 }
 
+// RecentActorTurns returns up to two turns, newest first.
+func (tx *Tx) RecentActorTurns(taskID, actorID string) ([]ActorTurn, error) {
+	rows, err := tx.Query("SELECT "+turnFields+
+		" FROM actor_turns WHERE task_id=? AND actor_id=? ORDER BY turn_index DESC LIMIT 2", taskID, actorID)
+	if err != nil {
+		return nil, err
+	}
+	return collectActorTurns(rows)
+}
+
 func turnListQuery(taskID, actorID string) (string, []any) {
 	query := "SELECT " + turnFields + " FROM actor_turns WHERE task_id=?"
 	args := []any{taskID}

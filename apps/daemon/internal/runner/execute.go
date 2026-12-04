@@ -16,6 +16,7 @@ import (
 type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
+	GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error)
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
 	UpdatePRBody(context.Context, config.Repo, int, string) error
@@ -255,18 +256,10 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 			t.ReconcileReason, t.ReconcileAction = "", ""
 		})
 	}
-	// A real ErrNoChanges delivery failure on a Running task without a
-	// pending effect never enters the generic reconcile slash-command flow:
-	// the path never wrote a branch or PR, so it is not an indeterminate
-	// external effect. When the PR recheck inside pauseNoChanges already
-	// failed, cause carries both diagnostics (errors.Is still matches); the
-	// pause asks for concrete remaining changes or the explicit no-change
-	// closure — never /resume or /resolve-unmerged hints.
+	// An ErrNoChanges that reaches the generic handler still asks what
+	// changes are needed or whether the human wants to close the task.
 	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
-		return e.setAttention(ctx, &task, store.NeedsInput, "needs_input", noChangesPrompt(cause), func(t *store.Task) {
-			t.ResumeState = store.Running
-			t.ReconcileReason, t.ReconcileAction = "", ""
-		})
+		return e.pauseForNoChanges(ctx, &task, cause)
 	}
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {

@@ -28,8 +28,8 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
 	for _, want := range []string{
 		`{"status":"no_changes","summary":`,
-		"explicitly states that no further code changes are wanted",
-		"authorized human answer to a previous needs_input",
+		"「无需继续改动，结单」 or 「暂不修复」",
+		"current turn received a fresh human needs_input reply",
 		"no new commits",
 		"staged, unstaged or untracked edits",
 		"no worker is running",

@@ -215,6 +215,17 @@ esac
 	}
 }
 
+func TestPRLifecycleRejectsCrossRepositoryHead(t *testing.T) {
+	fakeGH(t, `[ "$1 $2" = "pr view" ] || exit 31
+printf '%s\n' '{"number":17,"url":"https://example.test/pull/17","state":"MERGED","headRefName":"candidate","headRefOid":"head","baseRefName":"main","baseRefOid":"base","isCrossRepository":true}'
+`)
+	c := New(nil)
+	if _, err := c.GetPRLifecycle(t.Context(), config.Repo{Repo: "testorg/project"}, 17); err == nil ||
+		!strings.Contains(err.Error(), "PR #17 head belongs to a different repository") {
+		t.Fatalf("cross-repository PR identity was not rejected: %v", err)
+	}
+}
+
 // countingGH installs a fake gh that records every invocation in the file
 // given by $RETRY_COUNTER_FILE. body runs after the counter is bumped.
 func countingGH(t *testing.T, counter string, body string) {

@@ -337,6 +337,10 @@ func (h *ciPollHost) drain(context.Context) (string, error) {
 	return "", nil
 }
 
+func (h *ciPollHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
+}
+
 func (h *ciPollHost) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
 	h.polls.Add(1)
 	return h.pr, nil

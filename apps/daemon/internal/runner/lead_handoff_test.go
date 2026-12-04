@@ -462,3 +462,88 @@ func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	}
 	removeLeadCheckpoint(path)
 }
+
+func TestResumeActorsPausesWhenNoChangesPRReadFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	worktrees := &reconWorktrees{Worktrees: newWorktrees(t, newOriginRepo(t))}
+	ws := mustPrepare(t, worktrees.Worktrees, 63)
+	task := newReconTask(t, db, ws.Branch, func(task *store.Task) { task.PRNumber = 63 })
+	checkpoint, err := writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+			log, err := runlog.PrepareActorLog(logs, task, actor, active, "already sent")
+			if err != nil {
+				return err
+			}
+			return log.Close()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host := &reconHost{t: t, failIssue: true, getPRErr: errors.New("HTTP 403: PR state unavailable")}
+	lead := newMockDetached()
+	engine := &Engine{
+		Store: db, LogRoot: logs, Worktrees: worktrees, GitHub: host,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{
+			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+				if anchor != turnAnchor(&turn) || meta.ActorID != actor.ID || cfg.WorkDir != ws.Dir {
+					return nil, errors.New("unexpected Lead adoption identity")
+				}
+				return lead, nil
+			},
+		},
+	}
+	ready, done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		done <- engine.ResumeActors(ctx, task,
+			[]shim.Meta{{TaskID: task.ID, ActorID: actor.ID, Role: "lead", ShimPID: 4242}},
+			func(err error) { ready <- err })
+	}()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatalf("could not adopt Lead: %v", err)
+	}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
+	if err := nextValue(t, ctx, done); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	stored, err := db.Task(ctx, task.ID)
+	if err != nil || stored.State != store.NeedsInput || stored.ResumeState != store.Running {
+		t.Fatalf("adopted Lead did not persist the pause: %+v (%v)", stored, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != "needs_input" {
+		t.Fatalf("failed recheck attention: %+v (%v)", attention, err)
+	}
+	for _, want := range []string{ErrNoChanges.Error(), "recheck recorded PR #63", "HTTP 403: PR state unavailable", "无需继续改动，结单", "暂不修复"} {
+		if !strings.Contains(attention.Prompt, want) {
+			t.Errorf("failed recheck prompt misses %q: %s", want, attention.Prompt)
+		}
+	}
+	if strings.Contains(attention.Prompt, "/resume") || strings.Contains(attention.Prompt, "/resolve-unmerged") {
+		t.Errorf("failed recheck prompt advertises reconcile commands: %s", attention.Prompt)
+	}
+	if host.getPRs != 1 || host.getIssues != 0 || worktrees.prepares != 0 || worktrees.commits != 1 || worktrees.pushes != 0 {
+		t.Fatalf("adoption repeated preflight or attempted delivery: reads=%d issue reads=%d prepares=%d commits=%d pushes=%d",
+			host.getPRs, host.getIssues, worktrees.prepares, worktrees.commits, worktrees.pushes)
+	}
+	if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
+		t.Fatalf("paused Lead kept a resumable checkpoint: %v", err)
+	}
+}

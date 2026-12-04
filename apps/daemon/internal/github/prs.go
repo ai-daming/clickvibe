@@ -34,10 +34,14 @@ type prPayload struct {
 	Checks []merge.CheckEvidence `json:"statusCheckRollup"`
 }
 
+const prLifecycleFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository"
 const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
 
-func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPayload, error) {
-	out, err := c.runReadOnly(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
+func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int, fields string) (prPayload, error) {
+	if number <= 0 {
+		return prPayload{}, fmt.Errorf("read PR: a positive PR number is required")
+	}
+	out, err := c.runReadOnly(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", fields)
 	if err != nil {
 		return prPayload{}, fmt.Errorf("read PR #%d: %w", number, err)
 	}
@@ -45,15 +49,33 @@ func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPa
 	if err := json.Unmarshal(out, &result); err != nil {
 		return prPayload{}, fmt.Errorf("invalid PR evidence: %w", err)
 	}
-	if number <= 0 || result.Number != number || result.URL == "" || result.HeadRefOid == "" ||
+	if result.Number != number || result.URL == "" || result.HeadRefOid == "" ||
 		result.HeadRefName == "" || result.BaseRefOid == "" || result.BaseRefName == "" {
 		return prPayload{}, fmt.Errorf("incomplete evidence for PR #%d", number)
 	}
 	return result, nil
 }
 
+// GetPRLifecycle reads the identity and state used at Lead lifecycle boundaries.
+func (c *Client) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	p, err := c.viewPR(ctx, repo, number, prLifecycleFields)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	if p.IsCrossRepository {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+	}
+	pr := p.toPR()
+	switch pr.State {
+	case "open", "closed", "merged":
+		return pr, nil
+	default:
+		return merge.PullRequest{}, fmt.Errorf("PR #%d has invalid lifecycle state", number)
+	}
+}
+
 func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
-	p, err := c.viewPR(ctx, repo, number)
+	p, err := c.viewPR(ctx, repo, number, prFields)
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
@@ -80,7 +102,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 	if err != nil && !noChecks {
 		return merge.PullRequest{}, fmt.Errorf("read required checks of PR #%d: %w", number, err)
 	}
-	latest, err := c.viewPR(ctx, repo, number)
+	latest, err := c.viewPR(ctx, repo, number, prFields)
 	if err != nil {
 		return merge.PullRequest{}, err
 	}

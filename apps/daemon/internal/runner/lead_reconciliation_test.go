@@ -18,9 +18,11 @@ package runner
 //     only when the PR merge is proven, never bypassing journal recovery.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,9 +51,17 @@ type reconHost struct {
 	branchSHA func(string) (string, bool, error)
 	// failIssue makes GetIssue fail: the preflight must decide before any
 	// issue read.
-	failIssue bool
-	getPRs    int
-	getIssues int
+	failIssue       bool
+	getPRs          int
+	getIssues       int
+	onLifecycleRead func()
+}
+
+func (h *reconHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	if h.onLifecycleRead != nil {
+		h.onLifecycleRead()
+	}
+	return h.GetPR(ctx, repo, number)
 }
 
 func (h *reconHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
@@ -415,6 +425,41 @@ func TestProvenMergedPRSkipsReadWithoutPR(t *testing.T) {
 	}
 }
 
+func TestLeadLifecycleReadSkipsRequiredChecks(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	log := filepath.Join(dir, "calls")
+	writeScript(t, dir, "gh", fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1 $2" in
+  "pr view")
+    printf '%%s\n' '{"number":61,"url":"https://example.test/pull/61","state":"OPEN","headRefName":"clickvibe/issue-61","headRefOid":"1111","baseRefName":"main","baseRefOid":"2222","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}'
+    ;;
+  "pr checks")
+    printf 'HTTP 403: checks permission denied\n' >&2
+    exit 1
+    ;;
+  *) exit 98 ;;
+esac
+`, log))
+	client := github.New(nil)
+	engine := &Engine{GitHub: client}
+	task := &store.Task{PRNumber: 61, Branch: "clickvibe/issue-61"}
+	repo := config.Repo{Repo: "testorg/project", BaseBranch: "main"}
+	pr, merged, err := engine.provenMergedPR(t.Context(), task, repo)
+	calls, readErr := os.ReadFile(log)
+	if err != nil || readErr != nil || merged || pr.State != "open" {
+		t.Fatalf("lifecycle read: PR=%+v merged=%t err=%v calls=%q (%v)", pr, merged, err, calls, readErr)
+	}
+	want := "pr view 61 --repo testorg/project --json number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository\n"
+	if string(calls) != want {
+		t.Fatalf("unexpected lifecycle CLI calls: %q", calls)
+	}
+	if _, err := client.GetPR(t.Context(), repo, 61); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("review/merge PR read lost its required-check gate: %v", err)
+	}
+}
+
 func TestRunPhaseProvenMergeClearsStalePendingEffect(t *testing.T) {
 	ctx := t.Context()
 	root, logs := checkpointDir(t)
@@ -506,9 +551,7 @@ func TestRunPhaseKeepsJournalRecoveryWhenPRUnmerged(t *testing.T) {
 }
 
 // concludeFixture prepares a real local Lead worktree with one pre-turn
-// commit, its checkpoint, a seeded (running) Lead actor with one pending
-// mailbox message and a claimed running task; the returned counters prove the
-// closure never touches delivery.
+// commit, its checkpoint and a claimed running task.
 func concludeFixture(t *testing.T, number int) (*Engine, *reconHost, *reconWorktrees, Workspace, string, string, *store.Store, store.Task, config.Repo) {
 	t.Helper()
 	root, logs := checkpointDir(t)
@@ -524,9 +567,7 @@ func concludeFixture(t *testing.T, number int) (*Engine, *reconHost, *reconWorkt
 	task := newReconTask(t, db, ws.Branch, func(latest *store.Task) {
 		latest.IssueNumber = number
 		latest.PRNumber = number
-		latest.ReplyText = "无需继续改动，结单"
 	})
-	seededLeadActor(t, db, repo, ws, task.ID)
 	// A pre-turn commit is allowed to remain: freeze the checkpoint after it.
 	if err := os.WriteFile(filepath.Join(ws.Dir, "earlier.txt"), []byte("earlier\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -548,13 +589,57 @@ func concludeFixture(t *testing.T, number int) (*Engine, *reconHost, *reconWorkt
 	return engine, host, rw, ws, before, ckPath, db, task, repo
 }
 
+func claimAfterNoChangesReply(t *testing.T, db *store.Store, task store.Task, reply string) store.Task {
+	t.Helper()
+	ctx := t.Context()
+	if err := db.SetAttention(ctx, task.ID, store.Running, store.NeedsInput, "needs_input", "What should Lead do?"); err != nil {
+		t.Fatal(err)
+	}
+	replyToNeedsInput(t, ctx, db, task.ID, reply)
+	claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+	if err != nil || !ok {
+		t.Fatalf("claim after human reply: ok=%t err=%v", ok, err)
+	}
+	return claimed
+}
+
+func completeNoChangesTurn(t *testing.T, db *store.Store, task store.Task, repo config.Repo, ws Workspace) int64 {
+	t.Helper()
+	var turn store.ActorTurn
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		actor := newLeadActor(task.ID, repo, filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions"), ws)
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		turn = store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		actor.State, actor.LastAction = store.ActorIdle, leadDone
+		turn.Status = store.TurnDone
+		return tx.FinishActorTurn(&turn, actor)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return turn.ID
+}
+
 func TestConcludeNoChangesCancelsWithoutDelivery(t *testing.T) {
 	ctx := t.Context()
 	engine, host, rw, ws, before, ckPath, db, task, repo := concludeFixture(t, 31)
+	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+	turnID := completeNoChangesTurn(t, db, task, repo, ws)
 	host.failIssue = true
 	// A no-PR task closes without any remote read at all.
-	task.PRNumber = 0
-	if err := engine.concludeNoChanges(ctx, &task, repo, ws, before, ckPath); err != nil {
+	var err error
+	task, err = db.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {
+		current.PRNumber = 0
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.concludeNoChanges(ctx, &task, repo, ws, before, ckPath, turnID); err != nil {
 		t.Fatalf("concludeNoChanges: %v", err)
 	}
 	if task.State != store.Cancelled || task.ResumeState != "" || task.ReconcileReason != "" ||
@@ -598,8 +683,10 @@ func TestConcludeNoChangesCancelsWithoutDelivery(t *testing.T) {
 func TestConcludeNoChangesMergesProvenPR(t *testing.T) {
 	ctx := t.Context()
 	engine, host, rw, ws, before, ckPath, db, task, repo := concludeFixture(t, 32)
+	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+	turnID := completeNoChangesTurn(t, db, task, repo, ws)
 	host.pr = mergedPR(32, ws.Branch, repo.BaseBranch)
-	if err := engine.concludeNoChanges(ctx, &task, repo, ws, before, ckPath); err != nil {
+	if err := engine.concludeNoChanges(ctx, &task, repo, ws, before, ckPath, turnID); err != nil {
 		t.Fatalf("concludeNoChanges: %v", err)
 	}
 	if task.State != store.Merged || task.PendingEffect != "" {
@@ -632,6 +719,8 @@ func TestConcludeNoChangesWorkspaceGuard(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, host, rw, ws, before, ckPath, db, task, repo := concludeFixture(t, 34)
+			task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+			turnID := completeNoChangesTurn(t, db, task, repo, ws)
 			if tc.dirty {
 				if err := os.WriteFile(filepath.Join(ws.Dir, "stray.txt"), []byte("dirty\n"), 0o644); err != nil {
 					t.Fatal(err)
@@ -645,7 +734,7 @@ func TestConcludeNoChangesWorkspaceGuard(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ckPath)
+			err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ckPath, turnID)
 			if err == nil || !strings.Contains(err.Error(), tc.wantPart) {
 				t.Fatalf("workspace guard missed %s: %v", tc.name, err)
 			}
@@ -670,11 +759,13 @@ func TestConcludeNoChangesWorkspaceGuard(t *testing.T) {
 }
 
 func TestConcludeNoChangesClosedUnmergedCancels(t *testing.T) {
-	engine, host, rw, ws, before, ckPath, _, task, repo := concludeFixture(t, 36)
+	engine, host, rw, ws, before, ckPath, db, task, repo := concludeFixture(t, 36)
+	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+	turnID := completeNoChangesTurn(t, db, task, repo, ws)
 	host.pr = merge.PullRequest{Number: 36, URL: "https://example.test/pull/36",
 		State: "closed", HeadBranch: ws.Branch, BaseBranch: repo.BaseBranch,
 		HeadSHA: "abcdef1234567890", BaseSHA: "base9999shaft"}
-	if err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ckPath); err != nil {
+	if err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ckPath, turnID); err != nil {
 		t.Fatalf("concludeNoChanges: %v", err)
 	}
 	if task.State != store.Cancelled {
@@ -696,10 +787,12 @@ func TestConcludeNoChangesClosedUnmergedCancels(t *testing.T) {
 
 func TestConcludeNoChangesRejectsUnmergedIdentityMismatch(t *testing.T) {
 	engine, host, rw, ws, before, ckPath, db, task, repo := concludeFixture(t, 37)
+	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+	turnID := completeNoChangesTurn(t, db, task, repo, ws)
 	host.pr = merge.PullRequest{Number: 37, URL: "https://example.test/pull/37",
 		State: "open", HeadBranch: "clickvibe/other-branch", BaseBranch: repo.BaseBranch,
 		HeadSHA: "abcdef1234567890", BaseSHA: "base9999shaft"}
-	err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ckPath)
+	err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ckPath, turnID)
 	if err == nil || !strings.Contains(err.Error(), "identity does not match") {
 		t.Fatalf("unmerged identity mismatch was not verified before cancelling: %v", err)
 	}
@@ -718,7 +811,9 @@ func TestConcludeNoChangesRejectsUnmergedIdentityMismatch(t *testing.T) {
 	}
 }
 func TestConcludeNoChangesRequiresPersistedReply(t *testing.T) {
-	engine, _, rw, ws, before, _, db, task, repo := concludeFixture(t, 35)
+	engine, host, rw, ws, before, _, db, task, repo := concludeFixture(t, 35)
+	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+	turnID := completeNoChangesTurn(t, db, task, repo, ws)
 	// Clear the persisted human reply behind the closure's back to prove it
 	// refuses the explicit no-change closure without one.
 	if _, err := db.UpdateTask(t.Context(), task.ID, store.Running, func(latest *store.Task) error {
@@ -732,8 +827,8 @@ func TestConcludeNoChangesRequiresPersistedReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	task = current
-	if err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, ""); err == nil ||
-		!strings.Contains(err.Error(), "persisted human reply") {
+	host.pr = mergedPR(35, ws.Branch, repo.BaseBranch)
+	if err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, "", turnID); !errors.Is(err, errUnauthorizedNoChanges) {
 		t.Fatalf("no_changes closure accepted without a persisted human reply: %v", err)
 	}
 	if task.State != store.Running {
@@ -741,6 +836,152 @@ func TestConcludeNoChangesRequiresPersistedReply(t *testing.T) {
 	}
 	if rw.commits != 0 || rw.pushes != 0 {
 		t.Fatal("rejected closure ran delivery mutations")
+	}
+}
+
+func TestLeadNoChangesRequiresCurrentHumanConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply         string
+		old, prior, allowed bool
+	}{
+		{name: "explicit closure", reply: "无需继续改动，结单", allowed: true},
+		{name: "defer fix via the mailbox", reply: "暂不修复", prior: true, allowed: true},
+		{name: "continue fixing", reply: "继续修复"},
+		{name: "embedded confirmation", reply: "请不要回复「无需继续改动，结单」"},
+		{name: "confirmation from a previous turn", reply: "无需继续改动，结单", old: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, host, rw, ws, _, _, db, task, repo := concludeFixture(t, 61)
+			host.pr = mergedPR(61, ws.Branch, repo.BaseBranch)
+			host.pr.State = "closed"
+			if tc.prior {
+				completeNoChangesTurn(t, db, task, repo, ws)
+			}
+			if err := engine.pauseClosedPR(t.Context(), &task, host.pr, ""); err != nil {
+				t.Fatal(err)
+			}
+			replyToNeedsInput(t, t.Context(), db, task.ID, tc.reply)
+			claimed, ok, err := db.Claim(t.Context(), 1, []string{task.Repo})
+			if err != nil || !ok {
+				t.Fatalf("claim after human reply: ok=%t err=%v", ok, err)
+			}
+			if tc.old {
+				completeNoChangesTurn(t, db, claimed, repo, ws)
+			}
+			engine.NewDriver = func(config.Role) (SessionDriver, error) {
+				return &reconDriver{events: make(chan SessionEvent, 4),
+					result: `{"status":"no_changes","summary":"The human authorized closure"}`}, nil
+			}
+			runErr := engine.lead(t.Context(), &claimed, repo)
+			stored, err := db.Task(t.Context(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.allowed {
+				if runErr != nil || stored.State != store.Cancelled || host.getPRs != 2 {
+					t.Fatalf("current confirmation was not settled: state=%s reads=%d err=%v", stored.State, host.getPRs, runErr)
+				}
+			} else if runErr == nil || !strings.Contains(runErr.Error(), "unauthorized no_changes") ||
+				stored.State != store.Running || host.getPRs != 1 {
+				t.Fatalf("invalid confirmation was not rejected: state=%s reads=%d err=%v", stored.State, host.getPRs, runErr)
+			}
+			if stored.PRBody != "" || rw.commits != 0 || rw.pushes != 0 {
+				t.Fatalf("closure attempted delivery: PR body=%q commits=%d pushes=%d", stored.PRBody, rw.commits, rw.pushes)
+			}
+		})
+	}
+}
+
+func TestConcludeNoChangesRechecksGuardsAfterPRRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*store.Tx, store.Task) error
+		want   error
+	}{
+		{
+			name: "unread Lead mailbox input",
+			change: func(tx *store.Tx, task store.Task) error {
+				_, err := tx.EnqueueActorMessage(store.ActorMessage{
+					TaskID: task.ID, ToActorID: store.LeadActorID(task.ID), Kind: "steer",
+					Payload: []byte(`{"message":"New work arrived while checking the PR."}`),
+				})
+				return err
+			},
+			want: errUndeliveredLeadInput,
+		},
+		{
+			name: "newer attention",
+			change: func(tx *store.Tx, task store.Task) error {
+				return tx.NewAttention(task, "needs_input", "A new decision is required.")
+			},
+			want: errUnauthorizedNoChanges,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, host, _, ws, before, checkpoint, db, task, repo := concludeFixture(t, 62)
+			task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+			turnID := completeNoChangesTurn(t, db, task, repo, ws)
+			host.pr = mergedPR(62, ws.Branch, repo.BaseBranch)
+			host.onLifecycleRead = func() {
+				if err := db.Change(t.Context(), func(tx *store.Tx) error { return tc.change(tx, task) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := engine.concludeNoChanges(t.Context(), &task, repo, ws, before, checkpoint, turnID); !errors.Is(err, tc.want) {
+				t.Fatalf("terminal CAS returned %v, want %v", err, tc.want)
+			}
+			stored, err := db.Task(t.Context(), task.ID)
+			if err != nil || stored.State != store.Running {
+				t.Fatalf("PR read race settled the task: %+v (%v)", stored, err)
+			}
+		})
+	}
+}
+
+type failingCancelledCleanup struct{ *reconWorktrees }
+
+func (failingCancelledCleanup) Cleanup(context.Context, config.Repo, int) error {
+	return errors.New("git worktree remove: fixture permission denied\nghp_supersecrettokenvalue " + strings.Repeat("extra ", 500))
+}
+
+func TestEngineRunKeepsCancellationWhenCleanupFails(t *testing.T) {
+	engine, host, rw, ws, _, checkpoint, db, task, repo := concludeFixture(t, 64)
+	host.pr = mergedPR(64, ws.Branch, repo.BaseBranch)
+	host.pr.State = "closed"
+	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
+	engine.Worktrees = failingCancelledCleanup{rw}
+	engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+	lead := newMockDetached()
+	engine.Detached = &DetachedSessions{New: func(ShimIdentity) DetachableSession { return lead }}
+	var logs bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- engine.Run(ctx, task) }()
+	nextValue(t, ctx, lead.initial)
+	lead.finish(t, `{"status":"no_changes","summary":"The human authorized closure"}`)
+	if err := nextValue(t, ctx, done); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	stored, err := db.Task(t.Context(), task.ID)
+	if err != nil || stored.State != store.Cancelled || stored.ResumeState != "" || stored.ReconcileReason != "" {
+		t.Fatalf("cleanup failure reopened cancellation: %+v (%v)", stored, err)
+	}
+	actor, err := db.Actor(t.Context(), task.ID, store.LeadActorID(task.ID))
+	if err != nil || actor.State != store.ActorClosed {
+		t.Fatalf("cancellation left the Lead actor open: %+v (%v)", actor, err)
+	}
+	if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
+		t.Fatalf("cancellation left a resumable checkpoint: %v", err)
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, "cancelled task worktree cleanup failed") ||
+		!strings.Contains(logText, "fixture permission denied") ||
+		strings.Contains(logText, "supersecrettokenvalue") || len(logText) > 1000 {
+		t.Fatalf("cleanup log is missing a bounded, redacted cause: %q", logText)
 	}
 }
 
@@ -812,78 +1053,6 @@ func TestPauseNoChangesConvergesProvenMerge(t *testing.T) {
 	}
 	if _, err := os.Stat(ckPath); !os.IsNotExist(err) {
 		t.Fatalf("converged task kept the lead checkpoint: %v", err)
-	}
-}
-
-// TestEngineFailNoChangesRecheckFailureNotifiesNeedsInput proves the end of
-// the failed-recheck flow: pauseNoChanges returns the wrapped two-diagnostic
-// error for its caller, and Engine.fail — seeing ErrNoChanges on a Running
-// task with no pending effect — turns it into a needs_input notification with
-// the useful choices instead of the generic reconcile slash-command prompt.
-func TestEngineFailNoChangesRecheckFailureNotifiesNeedsInput(t *testing.T) {
-	ctx := t.Context()
-	root, _ := checkpointDir(t)
-	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	task := newReconTask(t, db, "clickvibe/issue-47", func(latest *store.Task) { latest.PRNumber = 47 })
-	engine := &Engine{Store: db, Worktrees: &reconWorktrees{Worktrees: newWorktrees(t, newOriginRepo(t))}}
-	// Exactly what pauseNoChanges returns when the PR recheck fails: both
-	// diagnostics wrapped, still matching ErrNoChanges for errors.Is.
-	cause := fmt.Errorf("%w (recheck recorded PR #47: GitHub CLI exited with status 1: snapshot lost)", ErrNoChanges)
-	if err := engine.fail(ctx, task, cause); err != nil {
-		t.Fatalf("fail: %v", err)
-	}
-	stored, err := db.Task(ctx, task.ID)
-	if err != nil || stored.State != store.NeedsInput || stored.ResumeState != store.Running {
-		t.Fatalf("failed recheck did not pause for input: %+v (%v)", stored, err)
-	}
-	attention, err := db.OpenAttention(ctx, task.ID)
-	if err != nil || attention.Kind != "needs_input" {
-		t.Fatalf("failed recheck notification is not needs_input: %+v (%v)", attention, err)
-	}
-	for _, want := range []string{"no changes relative to base", "无需继续改动", "snapshot lost", "具体改动"} {
-		if !strings.Contains(attention.Prompt, want) {
-			t.Fatalf("failed recheck notification %q misses %q", attention.Prompt, want)
-		}
-	}
-	for _, forbidden := range []string{"/resume", "/resolve-unmerged", "/resolve_unmerged"} {
-		if strings.Contains(attention.Prompt, forbidden) {
-			t.Fatalf("failed recheck notification advertises slash recovery %q: %s", forbidden, attention.Prompt)
-		}
-	}
-}
-
-func TestPauseNoChangesPRFailureJoinsDiagnostics(t *testing.T) {
-	ctx := t.Context()
-	root, logs := checkpointDir(t)
-	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	w := newWorktrees(t, newOriginRepo(t))
-	repo := testRepo("unused")
-	host := &reconHost{t: t, getPRErr: errors.New("read PR #43: GitHub CLI exited with status 1: snapshot lost")}
-	task := newReconTask(t, db, "clickvibe/issue-43", func(latest *store.Task) { latest.PRNumber = 43 })
-	ckPath, err := writeLeadCheckpoint(logs, task.ID, Workspace{Dir: "d", Branch: task.Branch}, "before", 0, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	engine := &Engine{Store: db, GitHub: host, Worktrees: &reconWorktrees{Worktrees: w}, LogRoot: logs}
-	err = engine.pauseNoChanges(ctx, &task, repo, ErrNoChanges, ckPath)
-	if err == nil || !errors.Is(err, ErrNoChanges) ||
-		!strings.Contains(err.Error(), "recheck recorded PR #43") ||
-		!strings.Contains(err.Error(), "snapshot lost") {
-		t.Fatalf("failed recheck lost one of the two diagnostics: %v", err)
-	}
-	if task.State != store.Running {
-		t.Fatalf("failed recheck claimed a terminal state: %+v", task)
-	}
-	if _, err := os.Stat(ckPath); err != nil {
-		t.Fatalf("failed recheck served the lead checkpoint: %v", err)
 	}
 }
 

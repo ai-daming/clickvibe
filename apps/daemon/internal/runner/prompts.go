@@ -93,8 +93,9 @@ input; you will receive their queued events together with the reply.
 
 Only done enters daemon delivery and review. Return
 {"status":"no_changes","summary":"<why no code changes were made>"} only when the
-authorized human answer to a previous needs_input explicitly states that no further
-code changes are wanted, and after checking that the Lead worktree has no new commits
+current turn received a fresh human needs_input reply consisting exactly of
+「无需继续改动，结单」 or 「暂不修复」. Present those exact standalone replies if
+asking for confirmation. After confirming the reply, check that the Lead worktree has no new commits
 and no staged, unstaged or untracked edits, and that no worker is running. A worker
 result, a review finding or your own judgement is never that authorization. Keep
 private human replies and steering out of the summary. no_changes ends the task

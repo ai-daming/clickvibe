@@ -242,8 +242,8 @@ sequenceDiagram
      - 在 `needs_input` 期间，后台 Worker 陆续完成产生的 `worker_finished`/`worker_failed` 事件正常写入 Lead Mailbox（`status='pending'`），但**暂不唤醒 Lead**；
      - 待人工回复到达，Daemon 将 `human_reply` 也写入 Lead Mailbox，Task 切回 `running`，一次性唤醒 Lead 并把“人工回复 + 期间排队的 Worker 事件”一起交付。
    - **分支 C：Lead 输出 `{"status":"no_changes","summary":"..."}`（显式无改动结单）**
-     - 仅当本轮携带人工经 `needs_input` 答复明确授权的「无需代码改动 / 暂不修复」确认时才合法；控制器同时校验：无 `running` Worker、Lead Mailbox 无未消费消息，任一不满足即按违反终态协议处理（拒绝收单并向 Lead Mailbox 投递 `system_nudge`），不静默放行；
-     - 接受后 Daemon 先以只读护栏复核主 worktree 无新增改动且 HEAD 未前移；该护栏失败不是投递给 Lead 的 `system_nudge`，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）；随后**不做任何 PR 交付**（不推分支、不建/改 PR）：`task.PRNumber > 0` 时先用只读 `GetPR` 核对既有 PR，已合入目标基线 → `merged`，未合入或无 PR → `cancelled`（两者均在同一事务内关闭并清理 Lead Actor 与 Mailbox，记录人工授权与结单摘要）；
+     - 仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认时才合法；控制器检查最新 attention 的已解决答复及其与 Lead 回合的时间关系，已有上一轮时还要求本轮由人工输入触发，同时校验无 `running` Worker、Lead Mailbox 无未消费消息，任一不满足即按违反终态协议处理（拒绝收单并向 Lead Mailbox 投递 `system_nudge`），不静默放行；
+     - 接受后 Daemon 先以只读护栏复核主 worktree 无新增改动且 HEAD 未前移；该护栏失败不是投递给 Lead 的 `system_nudge`，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）；随后**不做任何 PR 交付**（不推分支、不建/改 PR）：`task.PRNumber > 0` 时先用只读取状态和身份的 `GetPRLifecycle` 核对既有 PR，已合入目标基线 → `merged`，未合入或无 PR → `cancelled`（两者均在同一事务内关闭并清理 Lead Actor 与 Mailbox，记录人工授权与结单摘要）。终态事务重新验证回合、授权、Worker 和 Mailbox。取消后的 worktree 清理失败只记录脱敏原因，状态保持 `cancelled`；
      - 未知 `status` 或缺少必填字段仍被严格 JSON 协议拒绝；既有 `done` / `needs_input` 语义不变。
    - **分支 D：Lead 未输出终态 JSON，且存在 `running` Worker**
      - **这是正常且推荐的“派完活去休眠”路径**：Lead 进入 `idle`（0 token 消耗），等待下一个任意 Worker 事件或人工输入唤醒。
@@ -302,7 +302,7 @@ Usage: cv-worker <command> [arguments]
 1. **无 `wait` 声明**：明确告知 Lead 调度是事件驱动的；用 `cv-worker spawn` 派完活后，**不要轮询、不要 sleep、不要尝试等待，直接简短说明当前安排并结束本轮输出**，系统会在**任意一个** Worker 结束时自动唤醒你。
 2. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对其他运行中 Worker 实时纠偏、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
 3. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
-4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。仅当本轮携带人工经 `needs_input` 答复明确授权的「无需代码改动 / 暂不修复」确认、且自己未对主 worktree 产生新增改动、无活跃 Worker、Mailbox 无未消费消息时，才输出 `{"status":"no_changes","summary":"..."}` 显式结单（由 Daemon 核对既有 PR 后转 `merged` 或 `cancelled`，不做 PR 交付）；其余场景一律使用 `done` 或 `needs_input`。
+4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认、且自己未对主 worktree 产生新增改动、无活跃 Worker、Mailbox 无未消费消息时，才输出 `{"status":"no_changes","summary":"..."}` 显式结单（由 Daemon 核对既有 PR 后转 `merged` 或 `cancelled`，不做 PR 交付）；其余场景一律使用 `done` 或 `needs_input`。
 5. **严格基线同步响应**：当收到 Daemon 投递的 `base_branch_stale` 事件时，确认当前无 `running` Worker 后，在主 worktree 拉取并同步最新 `origin/<base_branch>`（rebase 或 merge）、解决冲突并重新运行验证；若改动量较大需再次派发 Worker，同步完成后再 `spawn` 基于最新 `HEAD` 的新 Worker，全部验证通过后重新输出 `done`。
 
 ---

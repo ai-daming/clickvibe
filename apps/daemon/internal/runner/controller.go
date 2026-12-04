@@ -722,13 +722,8 @@ func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent,
 	return nil
 }
 
-// acceptLeadNoChanges settles an authorized explicit no-code closure. It
-// applies the same race guards as done (no running workers, no undelivered
-// Lead mailbox input) plus one extra authorization gate: the persisted task
-// must carry a nonblank ReplyText from a human. Unlike done it never
-// persists a PR body; the verdict is handed back to the Lead engine, which
-// re-confirms the worktree and any open PR read-only before moving the task
-// to its terminal state.
+// acceptLeadNoChanges checks that the completed turn received a fresh
+// confirmation. The engine repeats the check when committing the terminal state.
 func (c *TaskController) acceptLeadNoChanges(rt *controllerActor, event SessionEvent, verdict leadResult) error {
 	id := rt.turn.ID
 	event.Text = verdict.Summary
@@ -748,10 +743,7 @@ func (c *TaskController) acceptLeadNoChanges(rt *controllerActor, event SessionE
 		if len(pending) > 0 {
 			return errUndeliveredLeadInput
 		}
-		if strings.TrimSpace(task.ReplyText) == "" {
-			return errUnauthorizedNoChanges
-		}
-		return nil
+		return authorizeNoChanges(tx, task, id)
 	})
 	if errors.Is(err, errUndeliveredLeadInput) {
 		// The remaining Worker results or human input can race the Lead's
@@ -774,7 +766,7 @@ func (c *TaskController) acceptLeadNoChanges(rt *controllerActor, event SessionE
 				return nil
 			}
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
-				"message": "The no_changes verdict was rejected: this task has no authorized human answer. Continue the work and report done, or report needs_input if a human decision is required.",
+				"message": "The no_changes verdict was rejected: this turn needs a fresh needs_input reply of exactly 无需继续改动，结单 or 暂不修复. Continue the work and report done, or report needs_input if a human decision is required.",
 			})
 		})
 		if err == nil && exhausted {

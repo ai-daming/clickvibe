@@ -42,6 +42,10 @@ func (h *fakePRHost) GetIssue(_ context.Context, r config.Repo, _ string) (disco
 		IsPullRequest: h.issueIsPR}, nil
 }
 
+func (h *fakePRHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
+}
+
 func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
 	actual := h.pr
 	actual.HeadSHA = h.branchHead(actual.HeadBranch)

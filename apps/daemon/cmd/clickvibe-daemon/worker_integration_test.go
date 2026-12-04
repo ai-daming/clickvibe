@@ -43,6 +43,10 @@ func (h *deliveryHost) GetIssue(_ context.Context, repo config.Repo, _ string) (
 	return discovery.Issue{Repo: repo.Repo, Number: 1, Title: "Update two files", State: "open"}, nil
 }
 
+func (h *deliveryHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
+}
+
 func (h *deliveryHost) GetPR(ctx context.Context, repo config.Repo, _ int) (merge.PullRequest, error) {
 	sha, exists, err := h.GetBranchSHA(ctx, repo, fixtureBranch)
 	if err != nil || !exists {
