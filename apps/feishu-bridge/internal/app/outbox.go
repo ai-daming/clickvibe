@@ -128,7 +128,8 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	}
 
 	if err := a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID); err != nil {
-		a.logger().Error("complete outbox failed", "key", item.Key)
+		a.logger().Error("complete outbox failed", "key", item.Key,
+			"cause", store.RootReactionPersistenceCause(err))
 		return
 	}
 
@@ -170,7 +171,8 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	}
 	complete := func(messageID string) {
 		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
-			a.logger().Error("complete intake card outbox failed", "key", item.Key)
+			a.logger().Error("complete intake card outbox failed", "key", item.Key,
+				"phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
 		}
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
@@ -272,7 +274,10 @@ var errExecutionCardClaimBlocked = errors.New("execution card patch already clai
 // replaced by fallback text, never given a fabricated receipt. A
 // pre-dispatch failure (auth, cancellation before the gate, claim store
 // error) sends nothing and leaves the row unclaimed and pending so a later
-// poll can attempt its first PATCH.
+// poll can attempt its first PATCH. The claim store error is converted to
+// the shared typed bounded persistence category before the transport wraps
+// it, so no raw driver SQL, trigger text, path or injected content can
+// reach a log line through the wrapped cause.
 func (a *App) deliverExecutionCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string)) bool {
 	claimed := false
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
@@ -280,7 +285,12 @@ func (a *App) deliverExecutionCardPatch(ctx context.Context, item store.Outbox, 
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
 		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID)
 		if err != nil {
-			return err
+			// The raw store error can embed driver SQL, trigger messages,
+			// table or file names and arbitrary injected content: convert
+			// it to the typed bounded category here, before the transport
+			// wraps the cause and every later logger renders it verbatim.
+			return fmt.Errorf("execution card patch claim failed: %s",
+				store.RootReactionPersistenceCause(err))
 		}
 		if !first {
 			return errExecutionCardClaimBlocked
@@ -329,7 +339,9 @@ func (a *App) deliverExecutionCardPatch(ctx context.Context, item store.Outbox, 
 // an app shutdown cannot lose the park. ParkExecutionCardPatch re-verifies
 // the stored target in the parking transaction itself. If the park cannot
 // persist, the marker still blocks every future PATCH and the next poll or
-// restart parks the row locally before any Feishu call.
+// restart parks the row locally before any Feishu call. A failed park keeps
+// the remote failure cause alongside the typed bounded persist category;
+// neither ever echoes raw driver or trigger text.
 func (a *App) parkExecutionCardPatch(item store.Outbox, target, phase, cause string) {
 	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
 		return a.Store.ParkExecutionCardPatch(ctx, item.Key, target)
@@ -338,7 +350,7 @@ func (a *App) parkExecutionCardPatch(item store.Outbox, target, phase, cause str
 	if err != nil {
 		log.Warn("execution card park failed; claimed row stays pending for a local park",
 			"key", item.Key, "phase", phase, "message", target, "cause", cause,
-			"persist_cause", err.Error())
+			"persist_cause", store.RootReactionPersistenceCause(err))
 		return
 	}
 	log.Warn("execution card parked for human verification",
@@ -487,7 +499,8 @@ func (a *App) deliverReaction(ctx context.Context, item store.Outbox, client *fe
 		return
 	}
 	if err := a.Store.CompleteOutbox(ctx, item.Key, ""); err != nil {
-		a.logger().Error("complete reaction outbox failed", "key", item.Key)
+		a.logger().Error("complete reaction outbox failed",
+			"key", item.Key, "cause", store.RootReactionPersistenceCause(err))
 	}
 }
 
@@ -513,6 +526,7 @@ func (a *App) deliverScan(ctx context.Context, item store.Outbox, p store.Outbou
 		return
 	}
 	if err := a.Store.CompleteOutbox(ctx, item.Key, ""); err != nil {
-		a.logger().Error("complete scan outbox failed", "key", item.Key)
+		a.logger().Error("complete scan outbox failed",
+			"key", item.Key, "cause", store.RootReactionPersistenceCause(err))
 	}
 }

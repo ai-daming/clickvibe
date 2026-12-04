@@ -16,6 +16,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -159,12 +160,43 @@ func execCardRowState(t *testing.T, ctx context.Context, h *harness, key string)
 	return item.Status, item.MessageID, marker
 }
 
+// execCardFaultMarker is the RAISE(ABORT) message of the injected trigger.
+// It models exactly the private driver/trigger content a raw SQLite error
+// can carry: no log line may ever echo it.
+const execCardFaultMarker = "exec-card-trigger-private-marker"
+
+// execCardStoreFault installs a real SQLite failure: a BEFORE UPDATE
+// trigger on the outbox table that aborts any UPDATE matching when with
+// RAISE(ABORT, execCardFaultMarker) inside the store transaction. The
+// returned func drops the trigger so a later poll can recover; the raw
+// connection is closed by t.Cleanup.
+func execCardStoreFault(t *testing.T, h *harness, when string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", h.app.Config.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	stmt := "CREATE TRIGGER exec_card_store_fault BEFORE UPDATE ON outbox WHEN " + when +
+		" BEGIN SELECT RAISE(ABORT, '" + execCardFaultMarker + "'); END;"
+	if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := db.ExecContext(t.Context(), "DROP TRIGGER exec_card_store_fault"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // execCardDecisions are the mutually exclusive log decisions of the
 // execution-card PATCH path.
 var execCardDecisions = []string{
 	"parked for human verification",
 	"execution card patch rejected",
 	"blocked before dispatch",
+	"execution card park failed",
+	"complete intake card outbox failed",
 }
 
 // requireSafeExecCardLog asserts the app log carries the wanted fragments,
@@ -424,6 +456,103 @@ func TestExecutionCardPatchOutboxOutcomes(t *testing.T) {
 			} else if fx.logs.Len() != 0 {
 				t.Fatalf("success path logged %q, want silence", fx.logs.String())
 			}
+		})
+	}
+}
+
+// TestReview244ExecutionCardPersistenceFailures drives three real SQLite
+// failures through the execution-card PATCH persistence exits via a
+// RAISE(ABORT) trigger on the outbox table: the durable target claim
+// (BeginExecutionCardPatch), the park (ParkExecutionCardPatch) and the
+// receipt write (CompleteOutbox after the acknowledged PATCH). Every log
+// line must carry only the shared typed bounded persistence category —
+// never the trigger's private text — and the park failure must keep the
+// remote cause beside the store cause. After the fault clears, the durable
+// state and the single-PATCH/zero-GET boundary must survive: the claim
+// failure retries its first PATCH to a clean send, while the park and
+// receipt failures resume from the journaled checkpoint with a local park
+// (the ambiguous row is never re-PATCHed).
+func TestReview244ExecutionCardPersistenceFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		when    string // trigger WHEN clause on the outbox UPDATE
+		ackLoss bool   // apply the PATCH, then tear the connection (park case)
+	}{
+		{"claim", "NEW.payload <> OLD.payload", false},
+		{"park", "NEW.status = 'parked'", true},
+		{"ack_completion", "NEW.status = 'sent'", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{dropFirst: tc.ackLoss}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+			dropFault := execCardStoreFault(t, h, tc.when)
+
+			h.pollOutbox(t, ctx)
+
+			status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+			wantPatch := int32(1)
+			wantMarker := execCardMessage
+			decision := "execution card park failed"
+			want := []string{
+				"constraint violation",
+				`persist_cause="constraint violation"`,
+			}
+			switch tc.name {
+			case "claim":
+				wantPatch, wantMarker = 0, ""
+				decision = "blocked before dispatch"
+				want = []string{
+					"constraint violation",
+					"execution card patch claim failed: constraint violation",
+				}
+			case "ack_completion":
+				// The receipt write has no remote cause to keep: the PATCH
+				// was already acknowledged, so only the store category logs.
+				decision = "complete intake card outbox failed"
+				want = []string{"constraint violation"}
+			}
+			if status != store.OutboxPending || messageID != "" || marker != wantMarker {
+				t.Fatalf("after fault: status=%q messageID=%q marker=%q, want pending without receipt, marker %q",
+					status, messageID, marker, wantMarker)
+			}
+			if got := fx.patches.Load(); got != wantPatch {
+				t.Fatalf("PATCHes=%d, want %d", got, wantPatch)
+			}
+			if got := fx.reads.Load(); got != 0 {
+				t.Fatalf("GETs=%d, want 0", got)
+			}
+			requireSafeExecCardLog(t, fx, append(want, execCardUpdateKey, "phase=reviewing"), decision)
+			if strings.Contains(fx.logs.String(), execCardFaultMarker) {
+				t.Error("log exposed raw SQLite trigger text")
+			}
+			if tc.name == "park" && !strings.Contains(fx.logs.String(),
+				`cause="feishu patch execution card: connection`) {
+				t.Error("park failure lost the remote cause next to the store cause")
+			}
+
+			dropFault()
+			h.pollOutbox(t, ctx)
+
+			wantStatus, wantMessage := store.OutboxParked, ""
+			recovered := []string{"parked for human verification", decision}
+			if tc.name == "claim" {
+				wantStatus, wantMessage = store.OutboxSent, execCardMessage
+				recovered = []string{decision}
+			}
+			status, messageID, marker = execCardRowState(t, ctx, h, execCardUpdateKey)
+			if status != wantStatus || messageID != wantMessage || marker != execCardMessage {
+				t.Fatalf("after recovery: status=%q messageID=%q marker=%q, want %q/%q with checkpoint %q",
+					status, messageID, marker, wantStatus, wantMessage, execCardMessage)
+			}
+			if got := fx.patches.Load(); got != 1 {
+				t.Fatalf("total PATCHes=%d after recovery, want exactly 1", got)
+			}
+			if got := fx.reads.Load(); got != 0 {
+				t.Fatalf("total GETs=%d after recovery, want 0", got)
+			}
+			requireSafeExecCardLog(t, fx, nil, recovered...)
 		})
 	}
 }
