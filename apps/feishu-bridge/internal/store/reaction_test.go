@@ -59,17 +59,17 @@ func storedRootReaction(t *testing.T, db *Store, bot, root string) rootReactionR
 	return row
 }
 
-func storedStaging(t *testing.T, db *Store, key string) (emoji string, seq int64, found bool) {
+func storedStaging(t *testing.T, db *Store, key string) (emoji string, found bool) {
 	t.Helper()
 	err := db.db.QueryRow(
-		"SELECT desired_emoji, seq FROM root_reaction_staging WHERE issue_key=?", key).Scan(&emoji, &seq)
+		"SELECT desired_emoji FROM root_reaction_staging WHERE issue_key=?", key).Scan(&emoji)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, false
+		return "", false
 	}
 	if err != nil {
 		t.Fatalf("staged root reaction %s: %v", key, err)
 	}
-	return emoji, seq, true
+	return emoji, true
 }
 
 func TestSetRootReactionDesiredValidation(t *testing.T) {
@@ -192,7 +192,7 @@ func TestRootReactionDesiredChangesDuringFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := storedRootReaction(t, db, "main-bot", "om_root13")
-	if row.State != RootReactionSending || row.Operation != RootReactionOpCreate || row.DesiredEmoji != "DONE" {
+	if row.State != RootReactionSending || row.DesiredEmoji != "DONE" {
 		t.Fatalf("desired change during create: %+v", row)
 	}
 	if err := db.CompleteRootReaction(ctx, create, "om_react_13a"); err != nil {
@@ -315,7 +315,7 @@ func TestRootReactionStagingUntilRootConfirmed(t *testing.T) {
 	if _, err := db.ClaimRootReaction(ctx); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("an unconfirmed root must never claim: %v", err)
 	}
-	if emoji, _, found := storedStaging(t, db, key); !found || emoji != "OK" {
+	if emoji, found := storedStaging(t, db, key); !found || emoji != "OK" {
 		t.Fatalf("desired must stage until the root is confirmed: %q found=%v", emoji, found)
 	}
 
@@ -332,7 +332,7 @@ func TestRootReactionStagingUntilRootConfirmed(t *testing.T) {
 		item.AppliedEmoji != "" || item.ReactionID != "" {
 		t.Fatalf("materialized claim must resolve the binding root: %+v", item)
 	}
-	if _, _, found := storedStaging(t, db, key); found {
+	if _, found := storedStaging(t, db, key); found {
 		t.Fatal("staging must be consumed by materialization")
 	}
 	if err := db.CompleteRootReaction(ctx, item, "om_react_21"); err != nil {
@@ -341,6 +341,15 @@ func TestRootReactionStagingUntilRootConfirmed(t *testing.T) {
 	row := storedRootReaction(t, db, "main-bot", "om_root21")
 	if row.AppliedEmoji != "OK" || row.IssueKey != key {
 		t.Fatalf("applied row: %+v", row)
+	}
+	// Materialization must never duplicate the per-issue record.
+	var records int
+	if err := db.db.QueryRow(
+		"SELECT COUNT(*) FROM root_reactions WHERE issue_key=?", key).Scan(&records); err != nil {
+		t.Fatal(err)
+	}
+	if records != 1 {
+		t.Fatalf("one record per issue: %d", records)
 	}
 
 	// A staged removal materializes into an idle record with nothing to do.
@@ -361,7 +370,7 @@ func TestRootReactionStagingUntilRootConfirmed(t *testing.T) {
 	if row2.State != RootReactionIdle || row2.DesiredEmoji != "" || row2.AppliedEmoji != "" {
 		t.Fatalf("materialized removal row: %+v", row2)
 	}
-	if _, _, found := storedStaging(t, db, key2); found {
+	if _, found := storedStaging(t, db, key2); found {
 		t.Fatal("a no-op staging record must still be consumed")
 	}
 }
@@ -372,7 +381,8 @@ func TestRootReactionStagingRacingRootArrival(t *testing.T) {
 	key, rootKey := seedExternalBinding(t, db, 31)
 
 	// Desired staged while the root was unknown; the root arrives; the
-	// newer direct desired state must win over the staged emoji.
+	// newer direct desired state must win over the staged emoji because
+	// the direct write removes the staging row in the same transaction.
 	if err := db.SetRootReactionDesired(ctx, key, "OK"); err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +392,7 @@ func TestRootReactionStagingRacingRootArrival(t *testing.T) {
 	if err := db.SetRootReactionDesired(ctx, key, "DONE"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, found := storedStaging(t, db, key); found {
+	if _, found := storedStaging(t, db, key); found {
 		t.Fatal("the direct desired write must retire the staging record")
 	}
 	item, err := db.ClaimRootReaction(ctx)
@@ -398,23 +408,9 @@ func TestRootReactionStagingRacingRootArrival(t *testing.T) {
 	if _, err := db.ClaimRootReaction(ctx); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("converged state must not claim: %v", err)
 	}
-
-	// A stale staging record that survived a hypothetical interleaving is
-	// dropped instead of overriding the more recent desired state.
-	if _, err := db.db.Exec(
-		"INSERT INTO root_reaction_staging (issue_key,desired_emoji,seq,created_at,updated_at)"+
-			" VALUES (?,'OK',1,0,0)", key); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ClaimRootReaction(ctx); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("stale staging must not produce an operation: %v", err)
-	}
-	if _, _, found := storedStaging(t, db, key); found {
-		t.Fatal("stale staging must be dropped")
-	}
 	row := storedRootReaction(t, db, "main-bot", "om_root31")
-	if row.AppliedEmoji != "DONE" || row.ReactionID != "om_react_31" || row.Seq != 2 {
-		t.Fatalf("stale staging must not touch the converged record: %+v", row)
+	if row.AppliedEmoji != "DONE" || row.ReactionID != "om_react_31" {
+		t.Fatalf("converged record: %+v", row)
 	}
 }
 
@@ -434,7 +430,7 @@ func TestRootReactionUncertainParking(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := storedRootReaction(t, db, "main-bot", "om_root16")
-	if row.State != RootReactionUncertain || row.Operation != RootReactionOpCreate {
+	if row.State != RootReactionUncertain {
 		t.Fatalf("parked record: %+v", row)
 	}
 	if _, err := db.ClaimRootReaction(ctx); !errors.Is(err, ErrNotFound) {
@@ -508,7 +504,7 @@ func TestRootReactionSendingConvertedOnRestart(t *testing.T) {
 		t.Fatalf("reopen must convert residual sending: %v", err)
 	}
 	row := storedRootReaction(t, reopened, "main-bot", "om_root18")
-	if row.State != RootReactionUncertain || row.Operation != RootReactionOpCreate || row.DesiredEmoji != "OK" {
+	if row.State != RootReactionUncertain || row.DesiredEmoji != "OK" {
 		t.Fatalf("residual sending must convert to uncertain: %+v", row)
 	}
 	if _, err := reopened.ClaimRootReaction(ctx); !errors.Is(err, ErrNotFound) {
@@ -552,15 +548,15 @@ func TestRootReactionCompleteFailSafely(t *testing.T) {
 		t.Fatal("completion without locators must fail")
 	}
 
-	// An item whose claimed operation contradicts the sending row is
-	// rejected without mutating it.
+	// A claimed item whose reaction id does not match the sending record
+	// is rejected without mutating it.
 	tampered := item
 	tampered.ReactionID = "om_preexisting"
 	if err := db.CompleteRootReaction(ctx, tampered, "om_react_19"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("cross-operation completion: %v", err)
 	}
 	row := storedRootReaction(t, db, "main-bot", "om_root19")
-	if row.State != RootReactionSending || row.Operation != RootReactionOpCreate {
+	if row.State != RootReactionSending || row.ReactionID != "" || row.AppliedEmoji != "" {
 		t.Fatalf("a rejected completion must leave the sending row alone: %+v", row)
 	}
 

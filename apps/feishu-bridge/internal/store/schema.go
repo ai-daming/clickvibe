@@ -103,10 +103,9 @@ CREATE TABLE IF NOT EXISTS deferred_tasks (
 );
 
 -- Root-topic reaction state per bound issue, keyed by the reaction target
--- (bot, root_message_id). state is idle | sending | uncertain and operation
--- is empty | create | delete while an operation is in flight. seq is the
--- monotonic desired-state sequence ordering claims and rejecting stale
--- staging writes. issue_key is unique: one binding root tracks one issue.
+-- (bot, root_message_id): the desired emoji, the applied emoji with its
+-- feishu reaction id, and the claim state idle | sending | uncertain.
+-- issue_key is unique: one binding root tracks one issue.
 CREATE TABLE IF NOT EXISTS root_reactions (
 	bot TEXT NOT NULL,
 	root_message_id TEXT NOT NULL,
@@ -115,8 +114,6 @@ CREATE TABLE IF NOT EXISTS root_reactions (
 	applied_emoji TEXT NOT NULL DEFAULT '',
 	reaction_id TEXT NOT NULL DEFAULT '',
 	state TEXT NOT NULL DEFAULT 'idle',
-	operation TEXT NOT NULL DEFAULT '',
-	seq INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (bot, root_message_id)
@@ -130,7 +127,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS root_reaction_issue
 CREATE TABLE IF NOT EXISTS root_reaction_staging (
 	issue_key TEXT PRIMARY KEY,
 	desired_emoji TEXT NOT NULL DEFAULT '',
-	seq INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
