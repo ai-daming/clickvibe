@@ -3,6 +3,7 @@ package audit
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -31,7 +32,9 @@ const (
 	// maxRedactPasses bounds the redaction fixpoint loop. A short-value
 	// pattern consumes its right-hand boundary, so a single pass can miss a
 	// directly repeated adjacent copy; re-applying until the text stabilizes
-	// removes those, and the cap keeps pathological inputs bounded.
+	// removes those, and the cap keeps pathological inputs bounded. A text
+	// that still changes when the cap is hit fails closed: leftover adjacent
+	// copies cannot be proven covered.
 	maxRedactPasses = 16
 
 	markerTaskLimit = 64
@@ -52,14 +55,20 @@ const withheldText = "[withheld: private transcript redaction coverage exceeded]
 type redactor struct {
 	patterns  []redaction
 	uncovered bool
+	// incomplete records whether the most recent redact call could not prove
+	// full coverage: the bounded pass cap ran out with replacements still
+	// pending, or a pattern matched with an identity replacement. Callers
+	// then fail closed instead of publishing the result.
+	incomplete bool
 }
 
-// redaction pairs a compiled pattern with its replacement; short private
-// values keep their surrounding token boundaries in $1/$2 so only whole
-// tokens are replaced.
+// redaction pairs a compiled pattern with its shape. Boundary-style
+// patterns carry two capture groups holding the token-boundary characters
+// that surround a short private value and must be re-emitted around the
+// placeholder; plain patterns replace their whole match.
 type redaction struct {
-	pattern *regexp.Regexp
-	replace string
+	pattern  *regexp.Regexp
+	boundary bool
 }
 
 // newRedactor builds the verbatim patterns for a reply text and its steering
@@ -135,7 +144,7 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 			r.uncovered = true
 			return
 		}
-		r.patterns = append(r.patterns, redaction{pattern: pattern, replace: "$1[REDACTED]$2"})
+		r.patterns = append(r.patterns, redaction{pattern: pattern, boundary: true})
 		return
 	}
 	pattern, err := regexp.Compile(quoted)
@@ -143,7 +152,7 @@ func (r *redactor) addText(text string, seen map[string]bool) {
 		r.uncovered = true
 		return
 	}
-	r.patterns = append(r.patterns, redaction{pattern: pattern, replace: "[REDACTED]"})
+	r.patterns = append(r.patterns, redaction{pattern: pattern})
 }
 
 // coversAll reports whether every private transcript input produced a
@@ -152,21 +161,95 @@ func (r *redactor) coversAll() bool {
 	return !r.uncovered
 }
 
-// redact applies every pattern repeatedly until the text stabilizes (or the
-// pass cap is hit): a short-value pattern consumes its right-hand boundary,
-// so a single pass would miss a directly repeated adjacent copy.
+// redact applies the patterns until the text stabilizes and reports whether
+// coverage is proven: r.incomplete is set when the bounded pass cap ran out
+// with replacements still pending, or a pattern matched with an identity
+// replacement (a transcript that literally is the placeholder), so the
+// caller must fail closed instead of publishing the result.
+//
+// Each pass first collects the matches of every pattern as index ranges on
+// the pass's input text, merges overlapping ranges, and emits one
+// replacement per merged range. Sequential whole-text rewriting is never
+// used: a shorter match — a reply quoted inside a longer steering entry —
+// would rewrite the text a later, longer match needs, stranding the
+// remainder. A short-value pattern consumes its right-hand boundary, so
+// adjacent copies that lost their shared delimiter still need further
+// passes; the cap bounds them and unproven coverage fails closed.
 func (r *redactor) redact(text string) string {
+	r.incomplete = false
 	for pass := 0; pass < maxRedactPasses; pass++ {
-		next := text
-		for _, red := range r.patterns {
-			next = red.pattern.ReplaceAllString(next, red.replace)
+		next, matched := r.redactPass(text)
+		if !matched {
+			return text
 		}
 		if next == text {
-			return next
+			r.incomplete = true
+			return text
 		}
 		text = next
 	}
+	r.incomplete = true
 	return text
+}
+
+// redactPass renders one merged-replacement pass and reports whether any
+// pattern matched. Boundary-style matches re-emit their captured boundary
+// characters; a merged range keeps the outermost ones, so no character
+// outside a private range is lost and adjacent repeats sharing one
+// delimiter collapse into a single placeholder.
+func (r *redactor) redactPass(text string) (string, bool) {
+	type span struct {
+		start, end     int
+		prefix, suffix string
+	}
+	var spans []span
+	matched := false
+	for _, red := range r.patterns {
+		for _, loc := range red.pattern.FindAllStringSubmatchIndex(text, -1) {
+			matched = true
+			s := span{start: loc[0], end: loc[1]}
+			if red.boundary {
+				s.prefix, s.suffix = text[loc[2]:loc[3]], text[loc[4]:loc[5]]
+			}
+			spans = append(spans, s)
+		}
+	}
+	if !matched {
+		return text, false
+	}
+	// Leftmost first, and longest first among equals, so a merged range
+	// keeps the earliest prefix and the widest suffix.
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	var b strings.Builder
+	cursor := 0
+	cur := spans[0]
+	emit := func(s span) {
+		b.WriteString(text[cursor:s.start])
+		b.WriteString(s.prefix)
+		b.WriteString("[REDACTED]")
+		b.WriteString(s.suffix)
+		cursor = s.end
+	}
+	for _, next := range spans[1:] {
+		if next.start < cur.end {
+			// Overlapping private coverage: replace the union once so an
+			// earlier match cannot destroy a later one.
+			if next.end > cur.end {
+				cur.end, cur.suffix = next.end, next.suffix
+			}
+			continue
+		}
+		emit(cur)
+		cur = next
+	}
+	emit(cur)
+	b.WriteString(text[cursor:])
+	return b.String(), true
 }
 
 var (
@@ -182,8 +265,18 @@ var (
 	// URL-embedded credentials (https://user:pass@host).
 	auditURLCredentialPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git)://)[^\s:@/]+:[^\s@/]+@`)
 	// key=value / key: value secret assignments, quoted values included; the
-	// assignment separator is Unicode-aware for the same reason as above.
-	auditKVSecretPattern = regexp.MustCompile(`(?i)\b(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b((?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*))("[^"]*"|'[^']*'|[^\s,;'")\]]+)`)
+	// assignment separator is Unicode-aware for the same reason as above. The
+	// key may carry a closing quote — embedded JSON diagnostics write
+	// "password": — and a double-quoted value may contain JSON-style escapes
+	// (\" and \\), so the whole value is consumed to its true closing quote
+	// instead of stranding fragments at the first escaped quote.
+	auditKVSecretPattern = regexp.MustCompile(`(?i)\b(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b("?)((?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*))("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;'")\]]+)`)
+	// A sensitive key still introducing a quoted value after redaction: the
+	// secret pattern consumes complete quoted values or none of them, so a
+	// surviving key+separator+quote shape means an ambiguous value whose
+	// extent could not be proven (an unterminated string, an exotic escape)
+	// and the text must fail closed rather than risk leftover fragments.
+	auditKVResiduePattern = regexp.MustCompile(`(?i)\b(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b"?(?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*)['"]`)
 	// Sensitive local absolute paths: homes, temp, system, container and
 	// workspace roots; repo-relative references are preserved.
 	auditAbsPathPattern = regexp.MustCompile(`(?i)/(?:home|users|user|root|tmp|temp|var|private|mnt|media|srv|opt|etc|data|usr|library|logs|config|run|app|apps|workspace|workspaces|builds?|deploys?|services?|downloads?)/[^\s"'<>()\[\]{};,]+`)
@@ -201,17 +294,44 @@ var (
 // basic auth values, URL userinfo, key/value secret assignments, and local
 // absolute paths — known sensitive roots plus any nonstandard multi-segment
 // absolute path at a token boundary. Repo-relative file references are left
-// intact.
+// intact. The order matters: the auth rule runs first so a quoted value
+// embedding "token <material>" keeps its quote structure for the key/value
+// rule's complete-value consumption, and the key/value rule runs before the
+// path rules so a secret value that is itself a path disappears whole.
 func redactSecrets(text string) string {
 	text = auditTokenPattern.ReplaceAllString(text, "[REDACTED]")
 	text = auditAuthPattern.ReplaceAllString(text, "$1 [REDACTED]")
 	text = auditURLCredentialPattern.ReplaceAllString(text, "$1[REDACTED]@")
-	text = auditKVSecretPattern.ReplaceAllString(text, "$1$2[REDACTED]")
+	text = redactKVSecrets(text)
 	text = auditAbsPathPattern.ReplaceAllStringFunc(text, redactPath)
 	text = auditAnyAbsPathPattern.ReplaceAllString(text, "$1[REDACTED]")
 	text = auditWinPathPattern.ReplaceAllStringFunc(text, redactPath)
 	text = auditTildePathPattern.ReplaceAllStringFunc(text, redactPath)
 	return text
+}
+
+// redactKVSecrets applies the key/value credential rule. A match whose
+// value is already the placeholder — or the placeholder's class-consumable
+// prefix, since the unquoted-value rule cannot consume the marker's closing
+// bracket — is left untouched: rendering pipelines may run the secret rules
+// twice (a sanitized cause is re-quoted downstream), and the rule must never
+// re-consume the placeholder itself, which would shred the marker instead of
+// redacting a secret.
+func redactKVSecrets(text string) string {
+	return auditKVSecretPattern.ReplaceAllStringFunc(text, func(match string) string {
+		if sub := auditKVSecretPattern.FindStringSubmatch(match); len(sub) > 3 && strings.HasPrefix(sub[4], "[REDACTED") {
+			return match
+		}
+		return auditKVSecretPattern.ReplaceAllString(match, "$1$2$3[REDACTED]")
+	})
+}
+
+// kvSecretResidue reports whether, after redaction, a sensitive key still
+// introduces a quoted value. Only redaction failure can leave that shape (a
+// proven-complete consumption removes the quote), so it marks ambiguous
+// secret fragments and the caller must fail closed.
+func kvSecretResidue(text string) bool {
+	return auditKVResiduePattern.MatchString(text)
 }
 
 // redactPath replaces a sensitive local path, keeping sentence punctuation
@@ -300,7 +420,11 @@ func quote(r *redactor, text string, limit int) string {
 	if !r.coversAll() {
 		return bound(withheldText, limit)
 	}
-	return bound(escapeMarkdown(redactSecrets(r.redact(stripControls(clipped)))), limit)
+	redacted := redactSecrets(r.redact(stripControls(clipped)))
+	if r.incomplete || kvSecretResidue(redacted) {
+		return bound(withheldText, limit)
+	}
+	return bound(escapeMarkdown(redacted), limit)
 }
 
 // SanitizePrompt prepares one untrusted attention prompt for a public HITL
@@ -394,12 +518,14 @@ func safeCLIDiagnosis(folded string) string {
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
 // safe for both the warning log and the GitHub body. Private transcripts are
 // removed before the length bound — truncating first would strand cut-off
-// excerpts no pattern can match — and when redaction coverage is incomplete
-// it fails closed to a constant. A clipped GitHub CLI diagnostic collapses
-// to its safe source/status diagnosis, surgically when the clip signal is
-// attributable to a bounded span and to the whole text otherwise; joined
-// composites keep their non-CLI segments, redacted like everything else. It
-// never returns a bare exit code without an actionable diagnosis.
+// excerpts no pattern can match — and when redaction coverage cannot be
+// proven (an uncoverable transcript, an exhausted pass cap, or an ambiguous
+// credential fragment) it fails closed to a constant. A clipped GitHub CLI
+// diagnostic collapses to its safe source/status diagnosis, surgically when
+// the clip signal is attributable to a bounded span and to the whole text
+// otherwise; joined composites keep their non-CLI segments, redacted like
+// everything else. It never returns a bare exit code without an actionable
+// diagnosis.
 func sanitizeCause(r *redactor, err error) string {
 	if err == nil {
 		return ""
@@ -412,7 +538,11 @@ func sanitizeCause(r *redactor, err error) string {
 	if !safe {
 		return bound(safeCLIDiagnosis(foldLine(text)), causeLimit)
 	}
-	return bound(redactSecrets(r.redact(clipped)), causeLimit)
+	redacted := redactSecrets(r.redact(clipped))
+	if r.incomplete || kvSecretResidue(redacted) {
+		return bound(withheldText, causeLimit)
+	}
+	return bound(redacted, causeLimit)
 }
 
 // logField renders text for one warning line: control-free and collapsed to
