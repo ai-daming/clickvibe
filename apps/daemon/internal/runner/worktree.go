@@ -262,7 +262,7 @@ var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
 	`|\btls handshake\b` +
 	`|\bgnutls[ _]handshake\b|\bgnutls recv error\b` +
 	`|\bopenssl ssl[_ ]connect\b` +
-	`|\bconnection reset\b` +
+	`|\bconnection( was)? reset\b` +
 	`|\btimed? ?out\b` +
 	`|\beof\b` +
 	`|\btemporary failure\b` +
