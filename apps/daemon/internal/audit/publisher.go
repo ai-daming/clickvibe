@@ -91,7 +91,7 @@ func (p *Publisher) Merged(ctx context.Context, repo config.Repo, task store.Tas
 	if !p.ready(task, repo) {
 		return
 	}
-	body, key := renderMerged(repo, task, pr)
+	body, key := renderMerged(repo, pr)
 	p.publish(ctx, repo, task, kindMerged, key, body)
 }
 
@@ -136,16 +136,21 @@ func (p *Publisher) publish(ctx context.Context, repo config.Repo, task store.Ta
 	side, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Warning lines live on the task's privacy envelope too: the cause is
+	// redacted against private replies and steering before any truncation,
+	// and identifiers stay single-line and control-free.
+	r := newRedactor(task.ReplyText, task.Steering)
+	taskField, keyField := logField(task.ID), logField(key)
 	claimed, err := p.Store.ClaimAuditMarker(side, task.ID, key)
 	if err != nil {
-		p.warnf("task %s %s claim failed, comment skipped: %s", task.ID, key, sanitizeCause(err))
+		p.warnf("task %s %s claim failed, comment skipped: %s", taskField, keyField, sanitizeCause(r, err))
 		return
 	}
 	if !claimed {
 		return
 	}
 	if _, err := p.GitHub.PostComment(side, repo, task.IssueNumber, p.finalBody(task, kind, key, body)); err != nil {
-		p.warnf("task %s %s post failed, claim kept: %s", task.ID, key, sanitizeCause(err))
+		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField, sanitizeCause(r, err))
 	}
 }
 
@@ -179,7 +184,7 @@ func renderReview(repo config.Repo, task store.Task, round int, runID int64,
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — independent review\n\n")
 	fmt.Fprintf(&b, "Decision: %s (round %d)\n", externalDecision(verdict.Decision), round)
-	fmt.Fprintf(&b, "PR: %s\n", prLink(repo.Repo, pr.Number, pr.URL))
+	fmt.Fprintf(&b, "PR: %s\n", prLink(repo.Repo, pr.Number))
 	fmt.Fprintf(&b, "Reviewed HEAD: %s\n", canonicalSHA(pr.HeadSHA))
 	fmt.Fprintf(&b, "Reviewer run: %d\n", runID)
 	if gates := gateLine(r, verdict); gates != "" {
@@ -197,7 +202,18 @@ func renderReview(repo config.Repo, task store.Task, round int, runID int64,
 		}
 	}
 	if details := detailSection(r, verdict); details != "" {
-		b.WriteString("\n<details>\n<summary>Review evidence</summary>\n\n" + details + "\n</details>\n")
+		// Fold the evidence in only up to the body budget remaining after the
+		// headline, so whole-body bounding in finalBody can never cut between
+		// the opening and closing tags.
+		const (
+			foldOpen  = "\n<details>\n<summary>Review evidence</summary>\n\n"
+			foldClose = "\n</details>\n"
+		)
+		budget := maxBodyRunes - len([]rune(b.String())) -
+			len([]rune(foldOpen)) - len([]rune(foldClose)) - len("...")
+		if budget > 0 {
+			b.WriteString(foldOpen + bound(details, budget) + foldClose)
+		}
 	}
 	return b.String(), key
 }
@@ -236,7 +252,8 @@ func gateLine(r *redactor, verdict *review.Verdict) string {
 }
 
 // keyFindings picks the headline findings: blocking and high-severity
-// structured findings first, falling back to text findings for refusals.
+// structured findings first, falling back to text findings — approvals
+// included — when nothing structured is headline-worthy.
 func keyFindings(verdict *review.Verdict) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -264,7 +281,7 @@ func keyFindings(verdict *review.Verdict) []string {
 			add(tag, finding.Summary)
 		}
 	}
-	if len(out) == 0 && externalDecision(verdict.Decision) != "APPROVE" {
+	if len(out) == 0 {
 		for _, finding := range verdict.Findings {
 			add("", finding)
 		}
@@ -314,14 +331,15 @@ func detailSection(r *redactor, verdict *review.Verdict) string {
 	return strings.Join(parts, "\n\n")
 }
 
-// renderMerged composes the merged audit body.
-func renderMerged(repo config.Repo, task store.Task, pr merge.PullRequest) (string, string) {
+// renderMerged composes the merged audit body. It carries no untrusted
+// text, so it needs no redactor.
+func renderMerged(repo config.Repo, pr merge.PullRequest) (string, string) {
 	head := canonicalSHA(pr.HeadSHA)
 	key := fmt.Sprintf("merge/pr=%d:head=%s", pr.Number, head)
 
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — merged, awaiting acceptance\n\n")
-	fmt.Fprintf(&b, "PR: %s\n", prLink(repo.Repo, pr.Number, pr.URL))
+	fmt.Fprintf(&b, "PR: %s\n", prLink(repo.Repo, pr.Number))
 	fmt.Fprintf(&b, "Merged HEAD: %s\n", head)
 	b.WriteString("\nThe pull request has been merged by the automation. " +
 		"Please verify the change actually resolves this issue before closing it.\n")
@@ -337,7 +355,7 @@ func renderReconcile(task store.Task, revision int64, phase string, cause error)
 	var b strings.Builder
 	b.WriteString("🤖 ClickVibe — paused for reconciliation\n\n")
 	fmt.Fprintf(&b, "Phase: %s\n", quote(r, humanPhase(phase), headlineLimit))
-	if causeText := sanitizeCause(cause); causeText != "" {
+	if causeText := sanitizeCause(r, cause); causeText != "" {
 		fmt.Fprintf(&b, "Cause: %s\n", quote(r, causeText, causeLimit))
 	}
 	b.WriteString("\nThis is an automated audit note; no reply is needed in this thread. " +

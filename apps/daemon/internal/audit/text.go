@@ -17,9 +17,10 @@ const (
 	gateLimit     = 40   // scope-audit / breaker enum values
 	maxBodyRunes  = 6000 // whole comment body, marker excluded
 
-	// Verbatim-transcript redaction limits: lines shorter than
-	// minVerbatimRunes are too generic to match safely, and the pattern
-	// count is capped to bound CPU on hostile inputs.
+	// Verbatim-transcript redaction bounds. Values shorter than
+	// minVerbatimRunes are still redacted, but only at token boundaries so
+	// generic short words cannot cause false-positive matches; the per-value
+	// length and pattern count are capped to bound CPU on hostile inputs.
 	minVerbatimRunes = 12
 	maxVerbatimTexts = 200
 	maxVerbatimChars = 2000
@@ -30,9 +31,19 @@ const (
 
 // redactor removes verbatim occurrences of human replies and steering entries
 // from audit text. Those transcripts are private to the Feishu/HITL channel
-// and must never reach GitHub, even when a reviewer quotes them.
+// and must never reach GitHub, even when a reviewer quotes them. Patterns
+// always run on the full untruncated text: a length bound taken first would
+// leave cut-off excerpts that no longer match.
 type redactor struct {
-	patterns []*regexp.Regexp
+	patterns []redaction
+}
+
+// redaction pairs a compiled pattern with its replacement; short private
+// values keep their surrounding token boundaries in $1/$2 so only whole
+// tokens are replaced.
+type redaction struct {
+	pattern *regexp.Regexp
+	replace string
 }
 
 // newRedactor builds the verbatim patterns for a reply text and its steering
@@ -61,22 +72,32 @@ func newRedactor(reply string, steering []string) *redactor {
 
 func (r *redactor) addText(text string, seen map[string]bool) {
 	normalized := strings.Join(strings.Fields(text), " ")
-	if len([]rune(normalized)) < minVerbatimRunes || len(normalized) > maxVerbatimChars ||
+	if normalized == "" || len(normalized) > maxVerbatimChars ||
 		len(r.patterns) >= maxVerbatimTexts || seen[normalized] {
 		return
 	}
 	seen[normalized] = true
-	quoted := regexp.QuoteMeta(normalized)
-	pattern, err := regexp.Compile(strings.ReplaceAll(quoted, " ", `\s+`))
+	quoted := strings.ReplaceAll(regexp.QuoteMeta(normalized), " ", `\s+`)
+	if len([]rune(normalized)) < minVerbatimRunes {
+		// Short private values stay redacted, but anchored on token
+		// boundaries: an embedded run inside a longer word never matches.
+		pattern, err := regexp.Compile(`(^|[^A-Za-z0-9_])(?:` + quoted + `)($|[^A-Za-z0-9_])`)
+		if err != nil {
+			return
+		}
+		r.patterns = append(r.patterns, redaction{pattern: pattern, replace: "$1[REDACTED]$2"})
+		return
+	}
+	pattern, err := regexp.Compile(quoted)
 	if err != nil {
 		return
 	}
-	r.patterns = append(r.patterns, pattern)
+	r.patterns = append(r.patterns, redaction{pattern: pattern, replace: "[REDACTED]"})
 }
 
 func (r *redactor) redact(text string) string {
-	for _, pattern := range r.patterns {
-		text = pattern.ReplaceAllString(text, "[REDACTED]")
+	for _, red := range r.patterns {
+		text = red.pattern.ReplaceAllString(text, red.replace)
 	}
 	return text
 }
@@ -141,21 +162,46 @@ func escapeMarkdown(text string) string {
 	return auditFencePattern.ReplaceAllString(auditEscaper.Replace(text), "''")
 }
 
-// quote prepares one untrusted string for the comment body: verbatim private
-// transcripts are removed, credential forms are redacted, hostile markup and
-// mentions are escaped, and the result is rune-bounded.
+// stripControls removes control characters (C0 except newline and tab, DEL,
+// and the C1 range) so no terminal escape or invisible control can ride into
+// a comment body or a log line; newline and tab survive for downstream
+// folding.
+func stripControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\t':
+			return r
+		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
+			return -1
+		}
+		return r
+	}, text)
+}
+
+// quote prepares one untrusted string for the comment body: control
+// characters are dropped, verbatim private transcripts are removed first (on
+// the full text, before any truncation), credential forms are redacted,
+// hostile markup and mentions are escaped, and the result is rune-bounded.
 func quote(r *redactor, text string, limit int) string {
-	return bound(escapeMarkdown(redactSecrets(r.redact(text))), limit)
+	return bound(escapeMarkdown(redactSecrets(r.redact(stripControls(text)))), limit)
 }
 
 // sanitizeCause folds an error into a single-line, redacted, bounded summary
-// safe for both the warning log and the GitHub body. It never returns a bare
-// exit code without the underlying diagnostic text.
-func sanitizeCause(err error) string {
+// safe for both the warning log and the GitHub body. Private transcripts are
+// removed before the length bound — truncating first would strand cut-off
+// excerpts no pattern can match — and it never returns a bare exit code
+// without the underlying diagnostic text.
+func sanitizeCause(r *redactor, err error) string {
 	if err == nil {
 		return ""
 	}
-	return bound(singleLine(redactSecrets(err.Error())), causeLimit)
+	return bound(redactSecrets(r.redact(logField(err.Error()))), causeLimit)
+}
+
+// logField renders text for one warning line: control-free and collapsed to
+// a single line.
+func logField(text string) string {
+	return singleLine(stripControls(text))
 }
 
 // singleLine collapses all whitespace runs so log lines stay one line.
@@ -206,19 +252,13 @@ func canonicalSHA(sha string) string {
 	return sha
 }
 
-// prLink returns the canonical https://github.com pull URL. A snapshot URL is
-// trusted only when it exactly matches the canonical form for this repo and
-// PR number; anything else (API URLs, renames, tampered snapshots) falls back
-// to constructing the link from the repo identity. It returns "" when the
-// repo or PR identity is unusable.
-func prLink(repoOwnerName string, prNumber int, prURL string) string {
+// prLink composes the canonical https://github.com pull URL from the
+// validated repo handle and PR number only; snapshot URLs are never blended
+// in. It returns "" when the repo or PR identity is unusable.
+func prLink(repoOwnerName string, prNumber int) string {
 	owner, name, ok := strings.Cut(strings.TrimSpace(repoOwnerName), "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") || prNumber <= 0 {
 		return ""
 	}
-	canonical := fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, name, prNumber)
-	if strings.EqualFold(strings.TrimSpace(prURL), canonical) {
-		return canonical
-	}
-	return canonical
+	return fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, name, prNumber)
 }

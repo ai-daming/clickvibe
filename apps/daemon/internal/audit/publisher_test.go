@@ -229,6 +229,7 @@ func TestReviewPrivacyAndMarkupEscaping(t *testing.T) {
 			"api_key=supersecretvalue42 login at https://user:pass@github.example/x",
 			"build log at /home/alice/secrets/clickvibe/state.db done",
 			"ping @ghost and <script>alert(1)</script> plus ``` fenced ```",
+			"bell\x07 and escape\x1b[31m codes here",
 		}, " | "),
 		Findings: []string{"relative refs like apps/daemon/internal/audit stay intact"},
 	}
@@ -240,7 +241,7 @@ func TestReviewPrivacyAndMarkupEscaping(t *testing.T) {
 	for _, banned := range []string{
 		"second line with odd spacing", "first line of secret reply", "must stay hidden",
 		"ghp_ABCDEF123456789abcdef", "Bearer sk123value", "supersecretvalue42",
-		"user:pass@", "/home/alice", "@ghost", "<script>", "```",
+		"user:pass@", "/home/alice", "@ghost", "<script>", "```", "\x07", "\x1b",
 	} {
 		if strings.Contains(body, banned) {
 			t.Fatalf("body leaked %q:\n%s", banned, body)
@@ -258,7 +259,7 @@ func TestReviewPrivacyAndMarkupEscaping(t *testing.T) {
 	}
 }
 
-func TestReviewKeyFindingsFallbackAndApproveSilence(t *testing.T) {
+func TestReviewKeyFindingsIncludeApprovals(t *testing.T) {
 	ctx, db, task := fixture(t, nil)
 	gh := &recordingGitHub{}
 	p := &Publisher{Store: db, GitHub: gh}
@@ -277,8 +278,8 @@ func TestReviewKeyFindingsFallbackAndApproveSilence(t *testing.T) {
 	if !strings.Contains(gh.bodies[0], "- plain text finding one") {
 		t.Fatalf("refusal headline must carry text findings:\n%s", gh.bodies[0])
 	}
-	if strings.Contains(gh.bodies[1], "Key findings") {
-		t.Fatalf("approval must not headline non-blocking notes:\n%s", gh.bodies[1])
+	if !strings.Contains(gh.bodies[1], "Key findings:\n- minor text note") {
+		t.Fatalf("approval must still surface its findings:\n%s", gh.bodies[1])
 	}
 	if !strings.Contains(gh.bodies[1], "Decision: APPROVE (round 2)") {
 		t.Fatalf("approval decision line wrong:\n%s", gh.bodies[1])
@@ -603,26 +604,19 @@ func TestCanonicalMarkerFieldsAndSHAs(t *testing.T) {
 
 func TestCanonicalPRLinks(t *testing.T) {
 	cases := []struct {
-		name  string
-		repo  string
-		prURL string
-		want  string
+		name string
+		repo string
+		pr   int
+		want string
 	}{
-		{"snapshot canonical", "example/project", "https://github.com/example/project/pull/7",
-			"https://github.com/example/project/pull/7"},
-		{"case-insensitive snapshot", "example/project", "https://github.com/Example/Project/pull/7",
-			"https://github.com/example/project/pull/7"},
-		{"api url rejected", "example/project", "https://api.github.com/repos/example/project/pulls/7",
-			"https://github.com/example/project/pull/7"},
-		{"wrong number rejected", "example/project", "https://github.com/example/project/pull/8",
-			"https://github.com/example/project/pull/7"},
-		{"empty url constructed", "example/project", "",
-			"https://github.com/example/project/pull/7"},
-		{"bad repo identity", "example", "https://github.com/example/pull/7", ""},
-		{"subpath repo rejected", "example/project/extra", "", ""},
+		{"canonical handle", "example/project", 7, "https://github.com/example/project/pull/7"},
+		{"zero pr rejected", "example/project", 0, ""},
+		{"bad repo identity", "example", 7, ""},
+		{"subpath repo rejected", "example/project/extra", 7, ""},
+		{"empty repo rejected", "", 7, ""},
 	}
 	for _, tc := range cases {
-		if got := prLink(tc.repo, 7, tc.prURL); got != tc.want {
+		if got := prLink(tc.repo, tc.pr); got != tc.want {
 			t.Fatalf("%s: prLink = %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -639,6 +633,7 @@ func TestSecretRedactionForms(t *testing.T) {
 		{"log at /home/alice/.local/clickvibe/state.db.", "/home/alice", "[REDACTED]"},
 		{"windows profile C:\\Users\\alice\\secrets.txt", "C:\\Users\\alice", "[REDACTED]"},
 		{"tilde path ~/work/secrets.txt", "~/work", "[REDACTED]"},
+		{"ssh clone ssh://deploy:hem@host.example/x.git", "deploy:hem@", "ssh://[REDACTED]@"},
 	}
 	for _, tc := range cases {
 		got := redactSecrets(tc.in)
@@ -668,10 +663,18 @@ func TestVerbatimRedactionWhitespaceVariants(t *testing.T) {
 			t.Fatalf("redact(%q) = %q, leaked %q", tc.in, got, tc.banned)
 		}
 	}
-	// Short generic lines must not become redaction patterns.
+	// Short replies are redacted only as whole tokens: an embedded run
+	// inside a longer word never matches.
 	short := newRedactor("ok go", nil)
-	if got := short.redact("ok go and ship it"); got != "ok go and ship it" {
-		t.Fatalf("short line redacted: %q", got)
+	if got := short.redact("ok go and ship it"); got != "[REDACTED] and ship it" {
+		t.Fatalf("short reply not redacted at token boundary: %q", got)
+	}
+	if got := short.redact("look goes on"); got != "look goes on" {
+		t.Fatalf("short pattern matched inside a word: %q", got)
+	}
+	shortMulti := newRedactor("hi\nthere", nil)
+	if got := shortMulti.redact("lead: hi  there tail"); strings.Contains(got, "hi") || strings.Contains(got, "there") {
+		t.Fatalf("short multiline reply not whitespace-flexibly redacted: %q", got)
 	}
 }
 
@@ -685,5 +688,119 @@ func TestBoundTruncatesOnRuneBoundary(t *testing.T) {
 	multibyte := strings.Repeat("é", 10)
 	if got := bound(multibyte, 4); got != strings.Repeat("é", 4)+"..." {
 		t.Fatalf("bound runes = %q", got)
+	}
+}
+
+func TestReconcileCauseRedactsBeforeTruncation(t *testing.T) {
+	longReply := strings.Repeat("privateplan ", 30)
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = longReply
+		task.Steering = []string{"denied"}
+		return nil
+	})
+	gh := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: gh}
+
+	// The long reply sits deep enough in the cause that truncate-first
+	// ordering would cut it mid-text and leak the excerpt near the cutoff.
+	long := errors.New("gh reconcile failed while replaying the replied guidance: " + longReply + "end of transcript")
+	p.Reconcile(ctx, testRepoConfig(false), task, 4, "review", long)
+	// A short steering entry is redacted as a whole token, not skipped.
+	short := errors.New("worker denied the merge after applying the guidance")
+	p.Reconcile(ctx, testRepoConfig(false), task, 5, "review", short)
+
+	if gh.posts() != 2 {
+		t.Fatalf("posts = %d, want 2", gh.posts())
+	}
+	for i, banned := range []string{"privateplan", "denied"} {
+		if strings.Contains(gh.bodies[i], banned) {
+			t.Fatalf("reconcile cause leaked private material %q:\n%s", banned, gh.bodies[i])
+		}
+	}
+	if !strings.Contains(gh.bodies[0], "[REDACTED]") ||
+		!strings.Contains(gh.bodies[0], "gh reconcile failed") {
+		t.Fatalf("long cause must keep its redacted diagnostic:\n%s", gh.bodies[0])
+	}
+	if !strings.Contains(gh.bodies[1], "worker [REDACTED] the merge after applying the guidance") {
+		t.Fatalf("short steering token not redacted in place:\n%s", gh.bodies[1])
+	}
+}
+
+func TestPostFailureWarningRedactsTaskPrivacy(t *testing.T) {
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = "whisper the fuchsia-badger credentials nowhere"
+		return nil
+	})
+	gh := &recordingGitHub{err: errors.New("post rejected: whisper the fuchsia-badger credentials nowhere\x1b[31m\nsecond line\tmore")}
+	warnings, hookLogger := captureWarnings(t)
+	p := &Publisher{Store: db, GitHub: gh}
+	hookLogger(p)
+
+	p.Review(ctx, testRepoConfig(false), task, 1, 61, merge.PullRequest{Number: 7, HeadSHA: "abc1234"},
+		&review.Verdict{Decision: review.Wait})
+	lines := warnings()
+	if len(lines) != 1 {
+		t.Fatalf("warnings = %v, want one line", lines)
+	}
+	line := lines[0]
+	if strings.ContainsAny(line, "\n\t\r\x07\x1b") {
+		t.Fatalf("warning must stay one control-free line: %q", line)
+	}
+	for _, banned := range []string{"fuchsia-badger", "whisper the"} {
+		if strings.Contains(line, banned) {
+			t.Fatalf("warning leaked private reply %q: %q", banned, line)
+		}
+	}
+	if !strings.Contains(line, "[REDACTED]") || !strings.Contains(line, "post rejected") {
+		t.Fatalf("warning must keep the redacted underlying cause: %q", line)
+	}
+}
+
+func TestReviewEvidenceFoldStaysClosed(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	gh := &recordingGitHub{}
+	p := &Publisher{Store: db, GitHub: gh}
+
+	verdict := &review.Verdict{Decision: review.ChangesRequired,
+		Summary: strings.Repeat("evidence block ", 700)}
+	for i := 0; i < 7; i++ {
+		verdict.StructuredFindings = append(verdict.StructuredFindings,
+			structuredFinding("HIGH", strings.Repeat("finding ", 200), false))
+	}
+	p.Review(ctx, testRepoConfig(false), task, 1, 71, merge.PullRequest{Number: 7, HeadSHA: "abc1234"}, verdict)
+	if gh.posts() != 1 {
+		t.Fatalf("posts = %d, want 1", gh.posts())
+	}
+	body := gh.bodies[0]
+	for _, want := range []string{"<details>", "<summary>Review evidence</summary>", "</details>"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("details fold broken, missing %q; body tail: %q", want, body[len(body)-200:])
+		}
+	}
+	if runes := len([]rune(body)); runes > maxBodyRunes+150 { // marker line allowance, mirroring TestBodyIsBounded
+		t.Fatalf("body = %d runes, exceeds the budget plus marker", runes)
+	}
+	if !strings.Contains(body, "...") {
+		t.Fatalf("bounded evidence must carry an ellipsis:\n%s", body)
+	}
+	if !strings.HasPrefix(lastLine(body), MarkerPrefix) {
+		t.Fatalf("marker must stay the last line: %q", lastLine(body))
+	}
+}
+
+func TestClaimAuditMarkerOnlySkipsDuplicates(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	if claimed, err := db.ClaimAuditMarker(ctx, task.ID, "review/run=81"); err != nil || !claimed {
+		t.Fatalf("first claim: claimed=%v err=%v", claimed, err)
+	}
+	if claimed, err := db.ClaimAuditMarker(ctx, task.ID, "review/run=81"); err != nil || claimed {
+		t.Fatalf("duplicate conflict must be skipped silently: claimed=%v err=%v", claimed, err)
+	}
+	// Only the duplicate (task, key) conflict is skipped: any other
+	// constraint violation — here the foreign key on task_id — must
+	// surface as an error instead of being silently swallowed like
+	// INSERT OR IGNORE would.
+	if claimed, err := db.ClaimAuditMarker(ctx, "t-unknown", "review/run=82"); err == nil || claimed {
+		t.Fatalf("unknown task must fail the foreign key: claimed=%v err=%v", claimed, err)
 	}
 }
