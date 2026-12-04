@@ -179,6 +179,16 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if len(batch) == 0 {
 		return
 	}
+	// Crash recovery for a partially persisted preflight notice: when the
+	// latest preflight marker's original batch is still unhandled, finish
+	// exactly that original batch (re-enqueue under the same dedupe key and
+	// advance the watermark) without taking newer messages and without
+	// re-running the model — a regular result on replay must never bypass a
+	// persisted preflight hit.
+	if marker, through, ok := unhandledPreflightResume(all); ok {
+		s.resumePreflightNotice(ctx, &in, marker, through)
+		return
+	}
 	last := batch[len(batch)-1]
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
 		return
@@ -190,16 +200,22 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 	// Full ordered history including prior user turns and assistant replies
 	// so multi-turn pre-research sees the whole conversation; each turn
-	// carries its role and handled flag.
+	// carries its role and handled flag. The latest persisted preflight
+	// marker also yields the pending state and the authoritative
+	// AfterPreflight cut: requester/user turns that arrived after the notice
+	// are annotated, turns already sitting in the queue when the preflight
+	// batch was evaluated are never annotated.
 	turns := make([]Turn, 0, len(all))
-	for _, r := range all {
+	markerIdx, pendingPreflight := preflightStateFromHistory(all)
+	for i, r := range all {
 		turn := Turn{
-			MessageID:    r.MessageID,
-			SenderOpenID: r.SenderOpenID,
-			Text:         r.Text,
-			CreatedAt:    r.CreatedAt,
-			Role:         r.Role,
-			Handled:      r.Handled,
+			MessageID:      r.MessageID,
+			SenderOpenID:   r.SenderOpenID,
+			Text:           r.Text,
+			CreatedAt:      r.CreatedAt,
+			Role:           r.Role,
+			Handled:        r.Handled,
+			AfterPreflight: markerIdx >= 0 && r.Role == RoleUser && i > markerIdx,
 		}
 		for _, a := range atts {
 			if a.MessageID == r.MessageID {
@@ -215,22 +231,44 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if in.DuplicateIssueKey != "" {
 		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
 	}
-	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, Request{
-		Repo:            in.Repo,
-		BaseBranch:      s.baseBranchFor(in),
-		Turns:           turns,
-		PendingQuestion: pendingQ,
-		GHConfigDir:     s.ghConfigDirFor(in),
-		RequesterOpenID: in.RequesterOpenID,
-	})
+	req := Request{
+		Repo:             in.Repo,
+		BaseBranch:       s.baseBranchFor(in),
+		Turns:            turns,
+		PendingQuestion:  pendingQ,
+		GHConfigDir:      s.ghConfigDirFor(in),
+		RequesterOpenID:  in.RequesterOpenID,
+		PendingPreflight: pendingPreflight,
+	}
+	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
 	if aerr != nil {
 		// Keep the batch pending for retry and finish a card if one was shown.
 		s.finishIntakeCard(ctx, &in, last.MessageID, "retry", "本轮分析未完成，点点会重试。")
 		s.deferFailure(in.ID)
 		return
 	}
+	// Runner-side guard: the shared preflight contract is re-enforced here
+	// on top of the agent's own validation, so any preflight-invalid or
+	// unknown model output (bad evidence, misplaced citations, missing
+	// difference) takes the existing analysis-failure path: the intake
+	// stays collecting, the batch stays unhandled and no create/close ever
+	// happens. Legacy intent normalization below is untouched.
+	if err := validatePreflightResult(res, req); err != nil {
+		s.invalidResultFeedback(ctx, &in, last.MessageID)
+		return
+	}
 	if !validIntent(res.Intent) {
 		res.Intent = IntentUnclear
+	}
+	// A pending complete is only authorized by a grounded difference: the
+	// cited turn must be a requester turn sent after the preflight notice,
+	// the difference must be a literal excerpt of that turn's text, and a
+	// bare generic confirmation is never a difference. Generic
+	// confirmations, third-party messages and stale (pre-notice) evidence
+	// can never authorize the pending complete.
+	if res.Intent == IntentComplete && pendingPreflight && !preflightCitationGrounded(res, req) {
+		s.invalidResultFeedback(ctx, &in, last.MessageID)
+		return
 	}
 
 	// Decision evidence: only the LATEST unhandled user turn authored by
@@ -255,6 +293,14 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 
 	through := last.MessageID
+	// A pending preflight is durably resolved when this batch advances with
+	// a valid cancel or an authorized complete; supplement, hold and every
+	// re-ask keep it pending so a later confirmation still needs the
+	// uncovered difference or an explicit requester closure.
+	resolve := ""
+	if pendingPreflight && (res.Intent == IntentComplete || res.Intent == IntentCancel) {
+		resolve = assistantIntentPreflightResolved
+	}
 	switch res.Intent {
 	case IntentHold:
 		// Respect the wait and fold any progress already shown.
@@ -268,14 +314,18 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.deferFailure(in.ID)
 			return
 		}
-		s.noticeAndAdvance(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through)
+		s.noticeAndAdvanceAs(ctx, &in, "好的，这个需求已取消，不再创建 Issue。", through, resolve)
 	case IntentComplete:
 		if !validDraft(res.Draft) {
 			// complete without a usable draft: ask for the missing bits.
-			s.noticeAndAdvance(ctx, &in, defaultAsk(res), through)
+			s.noticeAndAdvanceAs(ctx, &in, defaultAsk(res), through, resolve)
 			return
 		}
-		s.handleComplete(ctx, &in, res, batch, through)
+		s.handleComplete(ctx, &in, res, batch, through, resolve)
+	case IntentAlreadySatisfied:
+		// Validated preflight hit: stop before dedupe/promotion, keep the
+		// intake collecting and hand the decision to the requester.
+		s.recordPreflightNotice(ctx, &in, res, through)
 	default: // supplement / unclear
 		if res.Reply == "" {
 			// Fold any progress already shown for a silent result.
@@ -406,12 +456,15 @@ func defaultAsk(res Result) string {
 }
 
 // handleComplete drives dedupe and the idempotent issue creation flow.
-func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, batch []store.Message, through string) {
+// resolve is the assistant history intent written on every advancing row:
+// it durably ends a pending preflight once the requester's valid difference
+// and current authorization have resumed the normal flow.
+func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, batch []store.Message, through, resolve string) {
 	issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
 	if err != nil {
 		// Duplicate candidate list unavailable: do not publish, keep state
 		// and batch unhandled so the requester can simply repeat.
-		s.noticeAndAdvance(ctx, in, "暂时核对不了仓库里已有的 Issue，请稍后再说一次「可以了」，我再帮你建单。", through)
+		s.noticeAndAdvanceAs(ctx, in, "暂时核对不了仓库里已有的 Issue，请稍后再说一次「可以了」，我再帮你建单。", through, resolve)
 		return
 	}
 
@@ -454,14 +507,14 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 					return
 				}
 				// Normal success: enqueue the duplicate question and stop;
-				// the batch is advanced by noticeAndAdvance.
-				s.noticeAndAdvance(ctx, in, fmt.Sprintf(
+				// the batch is advanced by noticeAndAdvanceAs.
+				s.noticeAndAdvanceAs(ctx, in, fmt.Sprintf(
 					"发现一个很相似的已有 Issue #%d（%s），是要沿用这个 Issue，还是要新建一个？（请需求提出人回复「沿用」或「新建」）",
-					ref.Number, ref.Title), through)
+					ref.Number, ref.Title), through, resolve)
 				return
 			}
 		}
-		s.createIssue(ctx, in, res, through)
+		s.createIssue(ctx, in, res, through, resolve)
 		return
 	}
 
@@ -478,14 +531,14 @@ func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Resu
 		ref, gerr := s.opts.GitHub.GetIssue(ctx, s.ghConfigDirFor(*in), in.Repo, num)
 		if gerr != nil || ref.Number != num {
 			// Existing issue data unavailable: keep waiting, re-ask.
-			s.noticeAndAdvance(ctx, in, "暂时核对不了那个已有 Issue，稍后再告诉我「沿用」或「新建」。", through)
+			s.noticeAndAdvanceAs(ctx, in, "暂时核对不了那个已有 Issue，稍后再告诉我「沿用」或「新建」。", through, resolve)
 			return
 		}
-		s.promoteExistingIssue(ctx, in, ref, through)
+		s.promoteExistingIssue(ctx, in, ref, through, resolve)
 	case DupChoiceNew:
-		s.createIssue(ctx, in, res, through)
+		s.createIssue(ctx, in, res, through, resolve)
 	default:
-		s.noticeAndAdvance(ctx, in, fmt.Sprintf("请明确：是沿用已有 Issue（%s），还是新建一个？", in.DuplicateIssueKey), through)
+		s.noticeAndAdvanceAs(ctx, in, fmt.Sprintf("请明确：是沿用已有 Issue（%s），还是新建一个？", in.DuplicateIssueKey), through, resolve)
 	}
 }
 
@@ -544,10 +597,23 @@ func (s *Service) markIssueCreateStarted(ctx context.Context, in *store.Intake, 
 // promotion_unknown ONCE and never retries automatically. A process death
 // in the marker→dispatch gap is conservatively treated as a possible
 // create: the create is never replayed.
-func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string) {
+//
+// resolve optionally carries the assistant history intent written on this
+// flow's advancing rows to durably resolve a pending preflight. It is
+// variadic only so legacy four-argument callers keep compiling; the runner
+// passes exactly one value (or none when the outcome must not resolve a
+// pending preflight).
+func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result, through string, resolve ...string) {
+	intent := ""
+	for _, r := range resolve {
+		if r != "" {
+			intent = r
+			break
+		}
+	}
 	base := buildIssueBody(in, res.Draft)
 	if len(base) > maxIssueBodyBytes {
-		s.noticeAndAdvance(ctx, in, "Issue 草稿超过正文长度上限。请精简背景或附件转述后，再确认建单。", through)
+		s.noticeAndAdvanceAs(ctx, in, "Issue 草稿超过正文长度上限。请精简背景或附件转述后，再确认建单。", through, intent)
 		return
 	}
 	// Preflight BEFORE the claim: the only GitHub call here is the lazy
@@ -556,7 +622,7 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 	// bounded redacted notice inviting a fresh confirmation.
 	plan, err := s.planAttachmentUploads(ctx, in, through, len(base))
 	if err != nil {
-		s.noticeAndAdvance(ctx, in, attachmentPreflightNotice(err), through)
+		s.noticeAndAdvanceAs(ctx, in, attachmentPreflightNotice(err), through, intent)
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
@@ -603,18 +669,18 @@ func (s *Service) createIssue(ctx context.Context, in *store.Intake, res Result,
 		return
 	}
 	// Normal success: no duplicate notice; just record history and advance.
-	s.recordAssistantAndAdvance(ctx, in, "已建 Issue：#"+fmt.Sprint(ref.Number), through)
+	s.recordAssistantAndAdvanceAs(ctx, in, "已建 Issue：#"+fmt.Sprint(ref.Number), through, intent)
 }
 
 // promoteExistingIssue binds this thread to an existing issue without
 // mutating it (reuse path), after validating the issue is still live.
-func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, ref IssueRef, through string) {
+func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, ref IssueRef, through, resolve string) {
 	key := issueKey(in.Repo, ref.Number)
 	// If the issue is bound to a DIFFERENT topic, remain collecting and
 	// explain that a new issue can be created explicitly.
 	if b, err := s.be.BindingByIssue(ctx, key); err == nil && b != nil &&
 		!(b.Bot == in.Bot && b.ChatID == in.ChatID && b.RootMessageID == in.RootMessageID) {
-		s.noticeAndAdvance(ctx, in, "这个 Issue 已关联到其他话题，不能重复沿用；如需为本次需求单独建一个新 Issue，请回复「新建」。", through)
+		s.noticeAndAdvanceAs(ctx, in, "这个 Issue 已关联到其他话题，不能重复沿用；如需为本次需求单独建一个新 Issue，请回复「新建」。", through, resolve)
 		return
 	}
 	if !s.claimPromotion(ctx, in, through) {
@@ -624,7 +690,7 @@ func (s *Service) promoteExistingIssue(ctx context.Context, in *store.Intake, re
 	if !s.completePromotion(ctx, in, ref, through, []string{fmt.Sprintf("好的，沿用已有 Issue：%s", ref.URL)}) {
 		return
 	}
-	s.recordAssistantAndAdvance(ctx, in, "沿用已有 Issue：#"+fmt.Sprint(ref.Number), through)
+	s.recordAssistantAndAdvanceAs(ctx, in, "沿用已有 Issue：#"+fmt.Sprint(ref.Number), through, resolve)
 }
 
 // completePromotion atomically commits the binding plus the durable outbox
@@ -715,24 +781,38 @@ func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake, cau
 // row, and advances the handled watermark only when the notice is durably
 // enqueued.
 func (s *Service) noticeAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
-	key := "notice:intake:" + in.ID + ":reply:" + through
-	if err := s.enqueueIntakeCard(ctx, in, key, text, store.IntakeCard{
+	return s.noticeAndAdvanceAs(ctx, in, text, through, "")
+}
+
+// noticeAndAdvanceAs is noticeAndAdvance with an explicit assistant history
+// intent. A nonempty intent durably annotates the row inside the existing
+// message schema (e.g. resolving a pending preflight) with no schema
+// change.
+func (s *Service) noticeAndAdvanceAs(ctx context.Context, in *store.Intake, text, through, historyIntent string) bool {
+	if err := s.enqueueIntakeCard(ctx, in, replyNoticeKey(in.ID, through), text, store.IntakeCard{
 		Anchor: intakeCardKey(in.ID, through), Finished: true,
 	}); err != nil {
 		s.deferFailure(in.ID)
 		return false
 	}
-	return s.recordAssistantAndAdvance(ctx, in, text, through)
+	return s.recordAssistantAndAdvanceAs(ctx, in, text, through, historyIntent)
 }
 
 // recordAssistantAndAdvance appends the assistant history record under a
 // stable id and advances the handled watermark; text may be empty.
 func (s *Service) recordAssistantAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
+	return s.recordAssistantAndAdvanceAs(ctx, in, text, through, "")
+}
+
+// recordAssistantAndAdvanceAs is recordAssistantAndAdvance with an explicit
+// assistant history intent (empty keeps the legacy blank intent).
+func (s *Service) recordAssistantAndAdvanceAs(ctx context.Context, in *store.Intake, text, through, historyIntent string) bool {
 	if _, err := s.be.AddMessage(ctx, store.Message{
 		IntakeID:  in.ID,
 		MessageID: "assistant:" + through,
 		Role:      RoleAssistant,
 		Text:      text,
+		Intent:    historyIntent,
 		CreatedAt: time.Now(),
 	}); err != nil {
 		s.deferFailure(in.ID)
@@ -798,4 +878,242 @@ func issueNumberFromKey(key string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+// Assistant history intents recorded in the existing message schema
+// (store.Message.Intent, no schema change). Legacy rows keep the blank
+// intent and are unaffected.
+const (
+	// assistantIntentPreflight marks the durable preflight notice marker:
+	// a validated already_satisfied outcome whose rendered notice text is
+	// persisted BEFORE the notice is enqueued, so a crash between the two
+	// resumes the exact original batch instead of re-running the model.
+	assistantIntentPreflight = "preflight_satisfied"
+	// assistantIntentPreflightResolved marks an assistant row written when a
+	// pending preflight was durably resolved: a valid requester cancellation
+	// or an authorized complete with a grounded difference resumed the
+	// normal collection/complete/dedupe flow. Supplement, hold and re-ask
+	// rounds keep the blank intent so the preflight stays pending.
+	assistantIntentPreflightResolved = "preflight_resolved"
+)
+
+// replyNoticeKey is the stable per-batch reply notice key shared by the
+// normal advance path and the preflight notice/resume paths, so the outbox
+// dedupe makes every redelivery idempotent.
+func replyNoticeKey(intakeID, through string) string {
+	return "notice:intake:" + intakeID + ":reply:" + through
+}
+
+// preflightStateFromHistory derives, from the ordered message rows, the
+// index of the latest preflight assistant marker and whether a preflight
+// notice is still pending: no assistant row annotated as resolving the
+// preflight exists after it. Legacy sessions without any intent rows stay
+// non-pending, and a later preflight marker re-arms the pending state.
+func preflightStateFromHistory(rows []store.Message) (markerIdx int, pending bool) {
+	markerIdx = -1
+	for i, r := range rows {
+		if r.Role != RoleAssistant {
+			continue
+		}
+		switch r.Intent {
+		case assistantIntentPreflight:
+			markerIdx, pending = i, true
+		case assistantIntentPreflightResolved:
+			if i > markerIdx {
+				pending = false
+			}
+		}
+	}
+	return markerIdx, pending
+}
+
+// unhandledPreflightResume reports the latest preflight marker together
+// with its original batch's through message when that batch is still
+// unhandled (a crash between the marker persist and the notice enqueue or
+// watermark advance). The marker must carry the stable batch-linked
+// assistant:<through> id and the through row must be an unhandled user
+// row; anything else is treated as already settled.
+func unhandledPreflightResume(rows []store.Message) (marker store.Message, through string, ok bool) {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Role == RoleAssistant && rows[i].Intent == assistantIntentPreflight {
+			marker = rows[i]
+			break
+		}
+	}
+	if marker.Role != RoleAssistant {
+		return store.Message{}, "", false
+	}
+	id := marker.MessageID
+	through = strings.TrimPrefix(id, "assistant:")
+	if through == "" || through == id {
+		return store.Message{}, "", false
+	}
+	for _, r := range rows {
+		if r.Role == RoleUser && r.MessageID == through {
+			return marker, through, !r.Handled
+		}
+	}
+	return store.Message{}, "", false
+}
+
+// resumePreflightNotice finishes a partially persisted preflight notice
+// after a restart: it re-enqueues the exact persisted notice text under the
+// existing dedupe key and advances the watermark for the ORIGINAL through
+// message only. Newer messages stay untouched for the next batch (where
+// they are annotated AfterPreflight) and the model is never re-run.
+func (s *Service) resumePreflightNotice(ctx context.Context, in *store.Intake, marker store.Message, through string) {
+	if err := s.enqueueIntakeCard(ctx, in, replyNoticeKey(in.ID, through), marker.Text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true,
+	}); err != nil {
+		s.deferFailure(in.ID)
+		return
+	}
+	if err := s.be.MarkMessagesHandled(ctx, in.ID, through); err != nil {
+		s.deferFailure(in.ID)
+		return
+	}
+	s.clearFailure(in.ID)
+}
+
+// recordPreflightNotice handles a validated already_satisfied result: it
+// stops before dedupe/promotion, keeps the intake collecting, and hands the
+// decision to the requester. A prior pending duplicate selection from
+// before the preflight is reset so the changed scope is deduped normally
+// once work resumes. The rendered notice (validated reply, paths and facts
+// only — nothing invented) is persisted FIRST as an assistant row in the
+// existing message schema with the stable batch-linked assistant:<through>
+// id, then enqueued under the shared dedupe key; a crash between the two
+// never re-runs the model because unhandledPreflightResume finishes the
+// exact original batch instead.
+func (s *Service) recordPreflightNotice(ctx context.Context, in *store.Intake, res Result, through string) {
+	if in.DuplicateIssueKey != "" {
+		if err := s.be.SetDuplicate(ctx, in.ID, ""); err != nil {
+			s.deferFailure(in.ID)
+			return
+		}
+	}
+	text := preflightNoticeText(res)
+	if _, err := s.be.AddMessage(ctx, store.Message{
+		IntakeID:  in.ID,
+		MessageID: "assistant:" + through,
+		Role:      RoleAssistant,
+		Text:      text,
+		Intent:    assistantIntentPreflight,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		s.deferFailure(in.ID)
+		return
+	}
+	if err := s.enqueueIntakeCard(ctx, in, replyNoticeKey(in.ID, through), text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true,
+	}); err != nil {
+		s.deferFailure(in.ID)
+		return
+	}
+	if err := s.be.MarkMessagesHandled(ctx, in.ID, through); err != nil {
+		s.deferFailure(in.ID)
+		return
+	}
+	s.clearFailure(in.ID)
+}
+
+// preflightNoticeText renders the concise plain-language preflight notice:
+// the validated conclusion, one line per validated evidence entry
+// (repo-relative path + observed fact), and the single question the
+// requester must answer — close the topic, or describe the uncovered
+// difference and explicitly ask for new work.
+func preflightNoticeText(res Result) string {
+	var b strings.Builder
+	b.WriteString("点点只读核对后，认为这个诉求现网已经支持或问题已经修复：\n")
+	if reply := strings.TrimSpace(res.Reply); reply != "" {
+		b.WriteString(reply + "\n")
+	}
+	b.WriteString("\n核对到的依据：\n")
+	for _, ev := range res.PreflightEvidence {
+		fmt.Fprintf(&b, "- %s：%s\n", strings.TrimSpace(ev.Path), strings.TrimSpace(ev.Fact))
+	}
+	b.WriteString("\n如果不需要再建 Issue，请回复确认关闭（如「不用建了」）；如果还有没覆盖到的差异，请描述具体差异，并明确要求新建 Issue。")
+	return b.String()
+}
+
+// preflightCitationGrounded re-verifies, runner-side and independently of
+// the model-facing validation, that a pending complete's difference
+// citation is grounded: the cited turn is a requester turn annotated
+// AfterPreflight, the difference is a literal excerpt of that turn's text,
+// and the excerpt is not a bare generic confirmation. Paraphrases,
+// generic-only confirmations and stale or third-party citations can never
+// authorize the pending complete.
+func preflightCitationGrounded(res Result, req Request) bool {
+	diff := strings.TrimSpace(res.PreflightDifference)
+	if diff == "" || res.PreflightDifferenceMessageID == "" {
+		return false
+	}
+	for _, t := range req.Turns {
+		if t.MessageID != res.PreflightDifferenceMessageID || !isRequesterTurn(t, req.RequesterOpenID) {
+			continue
+		}
+		if !t.AfterPreflight || !strings.Contains(t.Text, diff) {
+			return false
+		}
+		return !isGenericConfirmation(diff)
+	}
+	return false
+}
+
+// genericConfirmationTrim is the punctuation stripped around a candidate
+// difference excerpt before the generic-confirmation check.
+const genericConfirmationTrim = " \t\n\r\v\f。．.,，、;；:：!！?？~～·\"'`「」『』“”‘’()（）[]【】<>《》"
+
+// genericConfirmations are bare acknowledgements that carry no business
+// content on their own; quoted alone as the "difference" they can never
+// authorize a pending complete.
+var genericConfirmations = map[string]bool{
+	"好": true, "好的": true, "好嘞": true, "好滴": true, "好呀": true, "好啊": true, "好吧": true,
+	"可以": true, "可以了": true, "可以呀": true, "行": true, "行吧": true, "嗯": true, "嗯嗯": true,
+	"嗯呢": true, "哦": true, "噢": true, "奥": true, "对": true, "是的": true, "是的呢": true,
+	"收到": true, "明白": true, "了解": true, "没问题": true, "就这样": true, "先这样": true,
+	"开始": true, "开始吧": true, "建吧": true, "新建吧": true, "建单吧": true, "去吧": true,
+	"ok": true, "okay": true, "yes": true, "y": true, "no problem": true,
+}
+
+// isGenericConfirmation reports whether text, after trimming surrounding
+// punctuation, is a bare generic acknowledgement with no business content.
+func isGenericConfirmation(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	t = strings.Trim(t, genericConfirmationTrim)
+	if t == "" {
+		return true
+	}
+	return genericConfirmations[t]
+}
+
+// invalidResultFeedback reports a batch whose model output failed the
+// runner-side validation without ever advancing it: the intake stays
+// collecting, the batch stays unhandled for the bounded retry, and the
+// bounded backoff applies exactly like an agent failure. When a progress
+// card was already published it is folded with the failure text; on a fast
+// failure (no card row yet, where finishIntakeCard would silently no-op)
+// one durable plain notice under a stable key is enqueued instead, so the
+// eventual success notice keeps its own key. The text is generic and
+// phase-appropriate: no model content is invented and no raw error or
+// model value is leaked. Diagnostics are redacted before logging.
+func (s *Service) invalidResultFeedback(ctx context.Context, in *store.Intake, through string) {
+	const text = "这轮分析结果没有通过校验，点点会重试。"
+	anchor := intakeCardKey(in.ID, through)
+	_, err := s.be.OutboxItem(ctx, anchor)
+	switch {
+	case err == nil:
+		s.finishIntakeCard(ctx, in, through, "invalid", text)
+	case errors.Is(err, store.ErrNotFound):
+		if err := s.enqueueIntakeCard(ctx, in, "notice:intake:"+in.ID+":invalid:"+through, text, store.IntakeCard{
+			Anchor: anchor, Finished: true,
+		}); err != nil && ctx.Err() == nil {
+			slog.Warn("could not enqueue invalid-result feedback", "intake", in.ID, "error", ghDiagnostic(err.Error()))
+		}
+	default:
+		if ctx.Err() == nil {
+			slog.Warn("could not look up intake progress card", "intake", in.ID, "error", ghDiagnostic(err.Error()))
+		}
+	}
+	s.deferFailure(in.ID)
 }
