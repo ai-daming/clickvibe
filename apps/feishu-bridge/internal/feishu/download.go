@@ -37,7 +37,20 @@ const (
 
 	downloadTimeout = 60 * time.Second
 	sniffLen        = 512
+
+	// maxTokenAckBytes bounds how much of a token response body is ever
+	// read for parsing.
+	maxTokenAckBytes = 1 << 20
 )
+
+// tokenEnvelope is the bounded Feishu token endpoint envelope; Code is a
+// pointer so an absent or malformed semantic code stays distinguishable
+// from an explicit code=0.
+type tokenEnvelope struct {
+	Code              *int   `json:"code"`
+	TenantAccessToken string `json:"tenant_access_token"`
+	Expire            int64  `json:"expire"`
+}
 
 // resourceKeyRe restricts resource/message-id path segments to strictly safe
 // characters, so traversal or injection into the resource URL is impossible.
@@ -129,19 +142,39 @@ func (t *tokenCache) get(ctx context.Context) (string, error) {
 		return "", &transportError{op: "feishu token", reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
+	// Bounded read: a body I/O failure is typed (known HTTP status kept
+	// alongside the errors.Is-inspectable cause, no body bytes echoed);
+	// invalid JSON and oversized bodies are a separate safe category.
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTokenAckBytes+1))
+	if readErr != nil {
+		return "", &transportError{op: "feishu token", reason: "read failed: " + reactionTransportCause(readErr), status: resp.StatusCode, err: readErr}
+	}
+	var data tokenEnvelope
+	parsed := len(body) <= maxTokenAckBytes && json.Unmarshal(body, &data) == nil
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// The known status survives even when the code cannot be recovered;
+		// a plainly parsed explicit code rides along as the semantic reason.
+		if parsed && data.Code != nil {
+			return "", fmt.Errorf("feishu token: rejected status=%d code=%d", resp.StatusCode, *data.Code)
+		}
 		return "", fmt.Errorf("feishu token: http status %d", resp.StatusCode)
 	}
-	var data struct {
-		Code              int    `json:"code"`
-		TenantAccessToken string `json:"tenant_access_token"`
-		Expire            int64  `json:"expire"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
+	if !parsed {
 		return "", fmt.Errorf("feishu token: bad response")
 	}
-	if data.Code != 0 || data.TenantAccessToken == "" {
-		return "", fmt.Errorf("feishu token: code=%d", data.Code)
+	// An absent or malformed semantic code stays "unknown": it must never
+	// be mistaken for the explicit success code=0.
+	if data.Code == nil {
+		return "", fmt.Errorf("feishu token: code=unknown")
+	}
+	if *data.Code != 0 {
+		return "", fmt.Errorf("feishu token: code=%d", *data.Code)
+	}
+	if data.TenantAccessToken == "" {
+		// Explicit success code but no usable token: distinct safe
+		// diagnostic so the failure shapes stay tellable apart. Nothing is
+		// cached on any failure path.
+		return "", fmt.Errorf("feishu token: code=0 missing access token")
 	}
 	ttl := time.Duration(data.Expire) * time.Second
 	if ttl <= 0 {

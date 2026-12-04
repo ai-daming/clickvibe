@@ -176,6 +176,13 @@ func reactionTransportCause(err error) string {
 	if errors.As(err, &tlsCert) {
 		return "tls failure"
 	}
+	// crypto/tls returns RecordHeaderError as a value, so both the value
+	// and pointer forms must classify: errors.As only matches the exact
+	// dynamic type, so a pointer-only target misses value-typed errors.
+	var tlsRecVal tls.RecordHeaderError
+	if errors.As(err, &tlsRecVal) {
+		return "tls failure"
+	}
 	var tlsRec *tls.RecordHeaderError
 	if errors.As(err, &tlsRec) {
 		return "tls failure"

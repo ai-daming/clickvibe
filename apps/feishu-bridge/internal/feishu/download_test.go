@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -312,6 +313,131 @@ func TestTokenFetchTypedCauses(t *testing.T) {
 	if err == nil || err.Error() != "feishu token: code=230001" {
 		t.Fatalf("code wording: %v", err)
 	}
+}
+
+// newTokenMock serves only the token endpoint with a caller-controlled
+// response; hits counts token endpoint requests so tests can prove failed
+// exchanges are never cached.
+func newTokenMock(t *testing.T, write func(w http.ResponseWriter), hits *atomic.Int64) *Client {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		write(w)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return newTestClient(srv.URL, nil)
+}
+
+func TestTokenEnvelopeDiagnostics(t *testing.T) {
+	// The token endpoint envelope drives precise, redacted diagnostics: a
+	// known non-2xx status keeps both the status and the explicit semantic
+	// code; a truncated body is a typed read failure that keeps the status;
+	// an absent code stays "unknown" and is never mistaken for code=0; an
+	// explicit code=0 with a missing token is its own distinct failure; and
+	// no failed exchange ever caches a token.
+	t.Run("non-2xx keeps status and explicit code", func(t *testing.T) {
+		c := newTokenMock(t, func(w http.ResponseWriter) {
+			respondJSON(w, 403, `{"code":10003,"msg":"invalid app credentials"}`)
+		}, nil)
+		_, err := c.tokens.get(context.Background())
+		boundedSingleLine(t, err)
+		for _, want := range []string{"status=403", "code=10003"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "invalid app credentials") {
+			t.Fatalf("vendor description leaked: %q", err.Error())
+		}
+		// Download surfaces the same redacted token diagnostics unchanged.
+		if _, dlErr := c.Download(context.Background(), "om_msg1", Resource{Key: "k1", Kind: "image"}, t.TempDir(), 1024); dlErr == nil || !strings.Contains(dlErr.Error(), "code=10003") {
+			t.Fatalf("download must surface token diagnostics unchanged, got %v", dlErr)
+		}
+	})
+
+	t.Run("truncated-200-body is a typed read failure", func(t *testing.T) {
+		var hits atomic.Int64
+		c := newTokenMock(t, func(w http.ResponseWriter) {
+			// Declare more body bytes than delivered: the client body read
+			// fails while the known HTTP status survives.
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"code":`)
+		}, &hits)
+		_, err := c.tokens.get(context.Background())
+		boundedSingleLine(t, err)
+		for _, want := range []string{"read failed", "status=200", "connection closed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+		var te *transportError
+		if !errors.As(err, &te) || te.status != http.StatusOK {
+			t.Fatalf("typed status lost on read failure: %v", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("read failure cause not inspectable: %v", err)
+		}
+		// A failed exchange must not cache anything: the retry refetches.
+		if _, err2 := c.tokens.get(context.Background()); err2 == nil {
+			t.Fatal("second get must fail too")
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("failed token must not be cached, endpoint hits=%d", hits.Load())
+		}
+	})
+
+	t.Run("absent code is unknown", func(t *testing.T) {
+		c := newTokenMock(t, func(w http.ResponseWriter) {
+			respondJSON(w, 200, `{"msg":"missing application result"}`)
+		}, nil)
+		_, err := c.tokens.get(context.Background())
+		boundedSingleLine(t, err)
+		if !strings.Contains(err.Error(), "code=unknown") || strings.Contains(err.Error(), "code=0") {
+			t.Fatalf("absent code must stay unknown, not code=0: %q", err.Error())
+		}
+	})
+
+	t.Run("explicit code=0 without token is distinct", func(t *testing.T) {
+		var hits atomic.Int64
+		c := newTokenMock(t, func(w http.ResponseWriter) {
+			respondJSON(w, 200, `{"code":0,"msg":"ok","expire":7200}`)
+		}, &hits)
+		_, err := c.tokens.get(context.Background())
+		boundedSingleLine(t, err)
+		if err == nil || !strings.Contains(err.Error(), "code=0 missing access token") {
+			t.Fatalf("missing token under code=0 needs its own diagnostic: %q", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("nothing may be cached from a failed exchange, hits=%d", hits.Load())
+		}
+	})
+
+	t.Run("malformed and oversized 200 bodies are bad responses", func(t *testing.T) {
+		for _, tc := range []struct{ name, body string }{
+			{"garbage", "<html>not json</html>"},
+			{"wrong-code-type", `{"code":"zero"}`},
+			{"oversized", `{"code":0,"tenant_access_token":"t","msg":"` + strings.Repeat("a", maxTokenAckBytes) + `"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newTokenMock(t, func(w http.ResponseWriter) {
+					respondJSON(w, 200, tc.body)
+				}, nil)
+				_, err := c.tokens.get(context.Background())
+				boundedSingleLine(t, err)
+				if err == nil || !strings.Contains(err.Error(), "bad response") {
+					t.Fatalf("want bad response, got %v", err)
+				}
+				if strings.Contains(err.Error(), strings.Repeat("a", 32)) {
+					t.Fatalf("body bytes leaked: %q", err.Error())
+				}
+			})
+		}
+	})
 }
 
 func TestTokenCacheReuse(t *testing.T) {

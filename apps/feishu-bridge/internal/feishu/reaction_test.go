@@ -637,6 +637,41 @@ func TestReactionTransportCauses(t *testing.T) {
 	}
 }
 
+func TestReactionNoDispatchOnTokenAuthFailure(t *testing.T) {
+	// A rejected token exchange (HTTP 403 carrying an explicit Feishu code)
+	// must fail closed before any dynamic reaction write: no reaction
+	// request is issued, nothing is cached, both the HTTP status and the
+	// semantic code are reported, and the vendor description is never
+	// echoed. Both methods.
+	var hits atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+		respondJSON(w, http.StatusForbidden, `{"code":10003,"msg":"invalid app credentials"}`)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_1/reactions", func(w http.ResponseWriter, r *http.Request) { hits.Add(1) })
+	mux.HandleFunc("DELETE /open-apis/im/v1/messages/om_1/reactions/{reaction_id}", func(w http.ResponseWriter, r *http.Request) { hits.Add(1) })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := newTestClient(srv.URL, nil)
+
+	_, errC := c.CreateReaction(context.Background(), "om_1", "THUMBSUP")
+	errD := c.DeleteReaction(context.Background(), "om_1", docStyleReactionID)
+	for _, err := range []error{errC, errD} {
+		assertSafeFailure(t, err)
+		for _, want := range []string{"status=403", "code=10003"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "invalid app credentials") {
+			t.Fatalf("vendor description leaked: %q", err.Error())
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("no reaction request may be issued when auth fails, got %d", hits.Load())
+	}
+}
+
 func TestReactStaticCompatibilityUnchanged(t *testing.T) {
 	staticOK := `{"code":0,"msg":"success","data":{}}`
 	m := newMockFeishu(t)
@@ -1163,6 +1198,9 @@ func TestReactionTransportCauseClassification(t *testing.T) {
 		{"dns", &url.Error{Op: "Post", URL: "https://secret.invalid/open-apis/token", Err: &net.DNSError{Err: "no such host", Name: "secret.invalid"}}, "dns failure"},
 		{"tls-cert", &tls.CertificateVerificationError{Err: errors.New("x509: certificate signed by unknown authority")}, "tls failure"},
 		{"tls-record", &tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, "tls failure"},
+		// crypto/tls surfaces RecordHeaderError as a value, so the value form
+		// must classify as TLS too (errors.As misses it via pointer targets).
+		{"tls-record-value", tls.RecordHeaderError{Msg: "invalid TLS record header"}, "tls failure"},
 		{"timeout", &staticTimeoutError{}, "timeout"},
 		{"reset", fmt.Errorf("read tcp 10.0.0.1:1: %w", syscall.ECONNRESET), "connection reset"},
 		{"refused", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), "connection refused"},
