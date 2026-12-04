@@ -20,8 +20,9 @@ import (
 const logRetention = 30 * 24 * time.Hour
 
 type Maintenance struct {
-	Repos     Repos
-	Worktrees *runner.Worktrees
+	Repos         Repos
+	Worktrees     *runner.Worktrees
+	CleanupWorker func(context.Context, store.Task) error
 }
 
 func (m Maintenance) Run(ctx context.Context) {
@@ -87,6 +88,11 @@ func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
 	}
 	if err := m.Worktrees.Cleanup(ctx, repo, task.IssueNumber); err != nil {
 		return err
+	}
+	if m.CleanupWorker != nil {
+		if err := m.CleanupWorker(ctx, task); err != nil {
+			return err
+		}
 	}
 	if task.State == store.Merged {
 		runs, err := m.Repos.Store.Runs(ctx, task.ID, false)

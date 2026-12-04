@@ -175,7 +175,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment, Proxy: cfg.Proxy}
 	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy}
 	manager, err := worker.Listen(ctx, worker.Options{
-		Store: db, LogRoot: cfg.LogRoot,
+		Store: db, LogRoot: cfg.LogRoot, StateDir: cfg.StateDir,
 	})
 	if err != nil {
 		return fmt.Errorf("worker control: %w", err)
@@ -195,7 +195,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
-	runtime.Maintain = (service.Maintenance{Repos: repos, Worktrees: worktrees}).Run
+	runtime.Maintain = (service.Maintenance{Repos: repos, Worktrees: worktrees, CleanupWorker: manager.CleanupTask}).Run
 	engine.DrainMode = runtime.DrainMode
 
 	server, listening, err := controlServer(ctx, cfg, repos, runtime)
