@@ -144,6 +144,7 @@ apps/feishu-bridge/
 - `verbose` 模式严禁逐条转发 `run.progress` SSE，必须按单任务 ≥ 45 秒聚合合并；
 - 所有发送走 `outbox` 表按语义幂等键（如 `notify:<issue_key>:<state>:<attention_id>`）去重；
 - 收到 Daemon SSE `resync` 时，拉取 `GET /api/v1/tasks` 快照并比对 `thread_bindings.last_notified_state`，**只对状态发生新跃迁的任务补发通知**，严禁重连时重刷历史旧任务。
+- 每个绑定话题的根消息由 Bot 维护一枚状态表情：执行中为 `StatusInFlight`，等待人工输入（`needs_input` / `ready_to_merge`）为 `OneSecond`（等待），异常核对为 `ERROR`，已合并为 `DONE`，取消则移除 Bot 自有表情；`emoji_type` 取值以[官方表情列表](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce)为准。表情期望值仅本地落库，由独立的动态 reaction 投递循环幂等送达，与文本/进度卡的 `outbox` 发送互不阻塞；需求路由确认所用的静态 `OK` 表情不受影响。
 
 ---
 
