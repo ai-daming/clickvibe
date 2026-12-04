@@ -43,22 +43,24 @@ func (r Repos) All(ctx context.Context) ([]config.Repo, error) {
 }
 
 type hotConfig struct {
-	MergePolicy              string       `json:"merge_policy"`
-	Roles                    config.Roles `json:"roles"`
-	RequiredLabel            string       `json:"required_label"`
-	GitHubCommentFeedback    bool         `json:"github_comment_feedback"`
-	MaxWorkersPerTask        int          `json:"max_workers_per_task"`
-	WorkerTurnTimeoutMinutes int          `json:"worker_turn_timeout_minutes"`
-	Enabled                  bool         `json:"enabled"`
+	MergePolicy               string       `json:"merge_policy"`
+	Roles                     config.Roles `json:"roles"`
+	RequiredLabel             string       `json:"required_label"`
+	GitHubCommentFeedback     bool         `json:"github_comment_feedback"`
+	MaxWorkersPerTask         int          `json:"max_workers_per_task"`
+	WorkerTurnTimeoutMinutes  int          `json:"worker_turn_timeout_minutes"`
+	MaxConsecutiveDesignTrips int          `json:"max_consecutive_design_trips"`
+	Enabled                   bool         `json:"enabled"`
 }
 
 func persistedConfig(repo config.Repo) ([]byte, error) {
 	return json.Marshal(hotConfig{
 		MergePolicy: repo.MergePolicy, Roles: repo.Roles, RequiredLabel: repo.RequiredLabel,
-		GitHubCommentFeedback:    repo.GitHubCommentFeedback,
-		MaxWorkersPerTask:        repo.MaxWorkersPerTask,
-		WorkerTurnTimeoutMinutes: repo.WorkerTurnTimeoutMinutes,
-		Enabled:                  repo.Enabled,
+		GitHubCommentFeedback:     repo.GitHubCommentFeedback,
+		MaxWorkersPerTask:         repo.MaxWorkersPerTask,
+		WorkerTurnTimeoutMinutes:  repo.WorkerTurnTimeoutMinutes,
+		MaxConsecutiveDesignTrips: repo.MaxConsecutiveDesignTrips,
+		Enabled:                   repo.Enabled,
 	})
 }
 

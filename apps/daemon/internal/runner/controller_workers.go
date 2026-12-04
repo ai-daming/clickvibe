@@ -274,12 +274,16 @@ func (c *TaskController) sendWorker(rt *controllerActor, call workerCall) error 
 }
 
 func (c *TaskController) canRunWorker(candidate string, files []string) error {
+	designReset := isDesignTripReport(c.task.ReviewReport)
 	running := 0
 	for id, rt := range c.actors {
 		if id == candidate || rt.actor.Role != "worker" || rt.turn == nil {
 			continue
 		}
 		running++
+		if designReset {
+			return fmt.Errorf("DESIGN_TRIPPED design reset rework allows one active worker (running %d, limit 1); finish or close the active worker before starting another", running)
+		}
 		if targetsOverlap(files, rt.actor.TargetFiles) {
 			return errors.New("target files overlap a running worker; choose disjoint files or handle that worker first")
 		}

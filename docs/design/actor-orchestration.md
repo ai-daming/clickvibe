@@ -303,7 +303,9 @@ Usage: cv-worker <command> [arguments]
 ## 7. 配置与执行护栏
 
 - `max_workers_per_task`（默认 `3`）限制同时 `running` 的 Worker 数量。
+- **Design Reset**。最近一次有效审查为 `CHANGES_REQUIRED` 且带有 `DESIGN_TRIPPED` 时，Lead 根据审查报告梳理根不变量及冻结范围内的各执行点，交给一个 Worker 处理共同根因，覆盖原复现和同范围的相邻路径。Daemon 将此任务的活跃 Worker 上限设为 `1`，包括启动或恢复 Worker。已结束轮次的 Worker 释放并发槽位。其他结论、空报告和无法解析的旧报告沿用普通 Worker 调度。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
+- `max_consecutive_design_trips`（默认 `2`）可让仍处于设计熔断的任务提前暂停。回复架构方向后，Lead 在原分支继续返工并开始新一段连续计数，总审查轮次保留。
 - Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
 
 ---

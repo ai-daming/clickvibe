@@ -94,8 +94,8 @@ func TestMigrateFromV1PreservesAndNormalizes(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("schema version = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
 	}
 
 	ctx := context.Background()
@@ -158,8 +158,8 @@ func TestMigrateFreshV0(t *testing.T) {
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("fresh schema version = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("fresh schema version = %d, want 8", version)
 	}
 	// Fresh v0 path creates the v1 schema first, then migrates; verify the
 	// tasks table gained lead_session_id without any destructive step.
@@ -226,8 +226,8 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("schema version = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
 	}
 	legacy, err := db.Task(ctx, "t-old")
 	if err != nil {
@@ -299,6 +299,338 @@ func TestMigrateV4PreservesTasksAndMailboxAcrossReopen(t *testing.T) {
 	got, err := final.Task(ctx, "t-old")
 	if err != nil || got.BaseDriftRounds != 2 || got.Revision != legacy.Revision+1 {
 		t.Fatalf("base_drift_rounds update: %+v, %v", got, err)
+	}
+}
+
+func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v5.db")
+	seedV5(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate v5: %v", err)
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
+	}
+	legacy, err := db.Task(ctx, "t-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-migration tasks start with a zero design-trip streak while every
+	// other task column survives the additive migration untouched.
+	if legacy.ConsecutiveDesignTrips != 0 {
+		t.Fatalf("legacy consecutive_design_trips = %d, want 0", legacy.ConsecutiveDesignTrips)
+	}
+	if legacy.ReviewRounds != 1 || legacy.ReviewedBaseSHA != "frozen-base" || legacy.PRBody != "old body" || legacy.BaseDriftRounds != 0 {
+		t.Fatalf("legacy task columns lost: %+v", legacy)
+	}
+
+	// The migrated counter round-trips through SaveTask and the task JSON wire name.
+	updated, err := db.UpdateTask(ctx, "t-old", legacy.State, func(task *Task) error {
+		task.ConsecutiveDesignTrips = 2
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), `"consecutive_design_trips":2`) {
+		t.Fatalf("task JSON is missing consecutive_design_trips: %s", wire)
+	}
+	got, err := db.Task(ctx, "t-old")
+	if err != nil || got.ConsecutiveDesignTrips != 2 || got.Revision != legacy.Revision+1 {
+		t.Fatalf("consecutive_design_trips update: %+v, %v", got, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening reruns migrate() harmlessly and the persisted streak survives.
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen after migration: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 8 {
+		t.Fatalf("reopened version = %d, %v; want 8", version, err)
+	}
+	got, err = reopened.Task(ctx, "t-old")
+	if err != nil || got.ConsecutiveDesignTrips != 2 {
+		t.Fatalf("streak did not persist across reopen: %+v, %v", got, err)
+	}
+}
+
+// seedV5 replays the v1..v5 migrations on a raw database and inserts legacy
+// rows, bypassing migrate() so Open performs the v8 convergence on real data.
+func seedV5(t *testing.T, path string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(baseSchema); err != nil {
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply migration: %v", err)
+		}
+	}
+	now := ns(time.Now().UTC())
+	stmt := `INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at,
+		review_rounds,reviewed_base_sha,pr_body) VALUES
+		('t-old','legacy/repo#7','legacy/repo',7,'design trip survivor','reviewing',` +
+		strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body')`
+	if _, err := s.db.Exec(stmt); err != nil {
+		t.Fatalf("seed: %v\n%s", err, stmt)
+	}
+}
+
+// insertLegacyReviewedTask seeds the reviewed legacy task shared by the
+// pre-8 upgrade fixtures; a non-zero streak seeds a persisted design streak
+// for the lineage whose schema already carries the column.
+func insertLegacyReviewedTask(t *testing.T, db *Store, streak int) {
+	t.Helper()
+	now := ns(time.Now().UTC())
+	column, value := "", ""
+	if streak > 0 {
+		column, value = ",consecutive_design_trips", ","+strconv.Itoa(streak)
+	}
+	stmt := `INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at,
+		review_rounds,reviewed_base_sha,pr_body` + column + `) VALUES
+		('t-old','legacy/repo#7','legacy/repo',7,'pre-8 upgrade survivor','reviewing',` +
+		strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body'` + value + `)`
+	if _, err := db.db.Exec(stmt); err != nil {
+		t.Fatalf("seed task: %v\n%s", err, stmt)
+	}
+}
+
+// seedStreakLineageV6 builds the origin/v2 v6 shape: the v1..v5 chain, then
+// the design-streak column arrives at version 6 while neither audit table
+// exists. The seeded non-zero streak proves the v8 convergence never resets
+// stored streaks.
+func seedStreakLineageV6(t *testing.T, path string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(baseSchema); err != nil {
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply migration: %v", err)
+		}
+	}
+	if _, err := s.db.Exec(`ALTER TABLE tasks ADD COLUMN
+		consecutive_design_trips INTEGER NOT NULL DEFAULT 0`); err != nil {
+		t.Fatalf("origin/v2 v6 streak column: %v", err)
+	}
+	insertLegacyReviewedTask(t, s, 3)
+	if _, err := s.db.Exec("PRAGMA user_version = 6"); err != nil {
+		t.Fatalf("set version: %v", err)
+	}
+}
+
+// seedAuditLineageV6 builds the #224 v6 shape: the audit-comment journal
+// exists with one durable claim, while the pending queue and the
+// design-streak column do not exist yet.
+func seedAuditLineageV6(t *testing.T, path string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(baseSchema); err != nil {
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5, migrationV6} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply migration: %v", err)
+		}
+	}
+	insertLegacyReviewedTask(t, s, 0)
+	if _, err := s.db.Exec(`INSERT INTO audit_comments(task_id, marker_key, claimed_at)
+		VALUES ('t-old', 'review/run=1', ` + strconv.FormatInt(ns(time.Now().UTC()), 10) + `)`); err != nil {
+		t.Fatalf("seed claim: %v", err)
+	}
+	if _, err := s.db.Exec("PRAGMA user_version = 6"); err != nil {
+		t.Fatalf("set version: %v", err)
+	}
+}
+
+// seedAuditLineageV7 builds the former #224 v7 shape: both audit tables
+// exist — one claimed journal row, one queued pending delivery — and the
+// design-streak column is still missing.
+func seedAuditLineageV7(t *testing.T, path string) {
+	t.Helper()
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(baseSchema); err != nil {
+		t.Fatalf("create v1 schema: %v", err)
+	}
+	for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5, migrationV6, migrationV7} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply migration: %v", err)
+		}
+	}
+	insertLegacyReviewedTask(t, s, 0)
+	if _, err := s.db.Exec(`INSERT INTO audit_comments(task_id, marker_key, claimed_at)
+		VALUES ('t-old', 'review/run=1', ` + strconv.FormatInt(ns(time.Now().UTC()), 10) + `)`); err != nil {
+		t.Fatalf("seed claim: %v", err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO audit_pending(task_id, repo, issue_number, kind, marker_key, body, created_at)
+		VALUES ('t-old', 'legacy/repo', 7, 'merge', 'merge/pr=2:head=a', 'merged audit body', ` +
+		strconv.FormatInt(ns(time.Now().UTC()), 10) + `)`); err != nil {
+		t.Fatalf("seed pending: %v", err)
+	}
+	if _, err := s.db.Exec("PRAGMA user_version = 7"); err != nil {
+		t.Fatalf("set version: %v", err)
+	}
+}
+
+// TestMigrateStreakLineageV6ConvergesToV8 upgrades an origin/v2 v6 database:
+// the design-streak column already exists with a persisted streak, neither
+// audit table does. The convergence must keep the stored streak untouched
+// and leave usable audit journal and pending tables behind.
+func TestMigrateStreakLineageV6ConvergesToV8(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "streak-lineage-v6.db")
+	seedStreakLineageV6(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate origin/v2 v6: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
+	}
+	// A second ALTER or a default backfill would fail or reset the streak;
+	// the persisted value must survive untouched.
+	legacy, err := db.Task(ctx, "t-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.ConsecutiveDesignTrips != 3 {
+		t.Fatalf("persisted consecutive_design_trips = %d, want 3", legacy.ConsecutiveDesignTrips)
+	}
+	if legacy.ReviewRounds != 1 || legacy.ReviewedBaseSHA != "frozen-base" || legacy.PRBody != "old body" {
+		t.Fatalf("legacy task columns lost: %+v", legacy)
+	}
+	// Both audit tables become live: the journal claims once-only and the
+	// pending queue accepts durable rows.
+	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || !claimed {
+		t.Fatalf("journal claim after convergence: claimed=%v err=%v", claimed, err)
+	}
+	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || claimed {
+		t.Fatalf("duplicate claim must lose: claimed=%v err=%v", claimed, err)
+	}
+	id, inserted, err := db.EnqueueAuditDelivery(ctx, AuditDelivery{TaskID: "t-old",
+		Repo: "legacy/repo", IssueNumber: 7, Kind: "review", MarkerKey: "review/run=2", Body: "body"})
+	if err != nil || !inserted || id == 0 {
+		t.Fatalf("pending enqueue after convergence: id=%d inserted=%v err=%v", id, inserted, err)
+	}
+}
+
+// TestMigrateAuditLineageV6ConvergesToV8 upgrades a #224 v6 database: the
+// audit journal exists with a durable claim, the pending queue and the
+// design-streak column do not. The claim must stay claimed and the streak
+// must arrive with the zero default without touching existing rows.
+func TestMigrateAuditLineageV6ConvergesToV8(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "audit-lineage-v6.db")
+	seedAuditLineageV6(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate #224 v6: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
+	}
+	// The journal claim survives the convergence: the milestone is never
+	// re-attempted by the upgraded daemon.
+	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || claimed {
+		t.Fatalf("claim did not survive convergence: claimed=%v err=%v", claimed, err)
+	}
+	// The streak column arrives with the zero default for pre-existing rows
+	// and round-trips through UpdateTask like any native v8 column.
+	legacy, err := db.Task(ctx, "t-old")
+	if err != nil || legacy.ConsecutiveDesignTrips != 0 {
+		t.Fatalf("legacy task after convergence: %+v, %v", legacy, err)
+	}
+	if _, err := db.UpdateTask(ctx, "t-old", legacy.State, func(task *Task) error {
+		task.ConsecutiveDesignTrips = 1
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Task(ctx, "t-old")
+	if err != nil || got.ConsecutiveDesignTrips != 1 {
+		t.Fatalf("streak update after convergence: %+v, %v", got, err)
+	}
+}
+
+// TestMigrateAuditLineageV7ConvergesToV8 upgrades the former #224 v7
+// database: both audit tables exist with a claimed journal row and a queued
+// pending delivery. Convergence must keep the claim, keep the pending row
+// deliverable with its body, and add the missing streak column.
+func TestMigrateAuditLineageV7ConvergesToV8(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "audit-lineage-v7.db")
+	seedAuditLineageV7(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate #224 v7: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
+	}
+	if claimed, err := db.ClaimAuditMarker(ctx, "t-old", "review/run=1"); err != nil || claimed {
+		t.Fatalf("claim did not survive convergence: claimed=%v err=%v", claimed, err)
+	}
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 || pending[0].MarkerKey != "merge/pr=2:head=a" {
+		t.Fatalf("pending rows lost in convergence: %+v, %v", pending, err)
+	}
+	if pending[0].Body != "merged audit body" || pending[0].TaskID != "t-old" {
+		t.Fatalf("pending row lost body or routing: %+v", pending[0])
+	}
+	legacy, err := db.Task(ctx, "t-old")
+	if err != nil || legacy.ConsecutiveDesignTrips != 0 {
+		t.Fatalf("legacy task after convergence: %+v, %v", legacy, err)
 	}
 }
 

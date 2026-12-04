@@ -64,6 +64,8 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			// pause cleared here starts a fresh consecutive-drift count.
 			task.BaseDriftRounds = 0
 			if task.ResumeState == store.Running {
+				// Start a new streak while retaining the review and its round count.
+				task.ConsecutiveDesignTrips = 0
 				actorKind = "human_reply"
 				retainSlot, err = tx.HasRunningWorkers(id)
 				if err != nil {

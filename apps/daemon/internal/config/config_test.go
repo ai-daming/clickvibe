@@ -471,6 +471,70 @@ func TestWithOverrideEmpty(t *testing.T) {
 	}
 }
 
+func TestMaxConsecutiveDesignTripsDefaultsAndOverrides(t *testing.T) {
+	// Omitted everywhere: the early-escalation default is 2.
+	omitted := `{
+      "node_id":"n","state_dir":"/state","skills_dir":"/s",
+      "repos":[{"repo":"a/b"}]
+    }`
+	cfg, err := Parse([]byte(omitted))
+	if err != nil {
+		t.Fatalf("Parse omitted: %v", err)
+	}
+	r, _ := cfg.FindRepo("a/b")
+	if r.MaxConsecutiveDesignTrips != 2 {
+		t.Fatalf("default max_consecutive_design_trips = %d, want 2", r.MaxConsecutiveDesignTrips)
+	}
+
+	// Defaults block and per-repo overrides both apply; explicit 0 is valid and
+	// disables early escalation.
+	explicit := `{
+      "node_id":"n","state_dir":"/state","skills_dir":"/s",
+      "defaults":{"max_consecutive_design_trips":5},
+      "repos":[{"repo":"a/b","max_consecutive_design_trips":0},{"repo":"c/d"}]
+    }`
+	cfg, err = Parse([]byte(explicit))
+	if err != nil {
+		t.Fatalf("Parse explicit: %v", err)
+	}
+	if r, _ = cfg.FindRepo("a/b"); r.MaxConsecutiveDesignTrips != 0 {
+		t.Fatalf("per-repo max_consecutive_design_trips = %d, want 0", r.MaxConsecutiveDesignTrips)
+	}
+	if r, _ = cfg.FindRepo("c/d"); r.MaxConsecutiveDesignTrips != 5 {
+		t.Fatalf("defaulted max_consecutive_design_trips = %d, want 5", r.MaxConsecutiveDesignTrips)
+	}
+
+	// Negative values are rejected in every lookup path, including a negative
+	// default that no resolved repo ever inherits (all repos override it, or
+	// there are no repositories at all).
+	for _, doc := range []string{
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":{"max_consecutive_design_trips":-1},"repos":[{"repo":"a/b"}]}`,
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","repos":[{"repo":"a/b","max_consecutive_design_trips":-3}]}`,
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":{"max_consecutive_design_trips":-1},"repos":[{"repo":"a/b","max_consecutive_design_trips":1}]}`,
+		`{"node_id":"n","state_dir":"/state","skills_dir":"/s","defaults":{"max_consecutive_design_trips":-1}}`,
+	} {
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("negative max_consecutive_design_trips accepted: %s", doc)
+		}
+	}
+
+	// Runtime (hot) overrides apply sparsely and validate like startup config.
+	overlay, err := r.WithOverride([]byte(`{"max_consecutive_design_trips":1}`))
+	if err != nil {
+		t.Fatalf("WithOverride: %v", err)
+	}
+	if overlay.MaxConsecutiveDesignTrips != 1 || overlay.BaseBranch != r.BaseBranch {
+		t.Fatalf("hot override not applied sparsely: %+v", overlay)
+	}
+	disabled, err := r.WithOverride([]byte(`{"max_consecutive_design_trips":0}`))
+	if err != nil || disabled.MaxConsecutiveDesignTrips != 0 {
+		t.Fatalf("explicit zero hot override: %+v, %v", disabled, err)
+	}
+	if _, err := r.WithOverride([]byte(`{"max_consecutive_design_trips":-1}`)); err == nil {
+		t.Fatal("negative max_consecutive_design_trips hot override accepted")
+	}
+}
+
 func TestLoadAndValidateSkills(t *testing.T) {
 	dir := t.TempDir()
 	skills := filepath.Join(dir, "skills")

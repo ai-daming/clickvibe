@@ -237,10 +237,21 @@ ALTER TABLE tasks ADD COLUMN base_drift_rounds INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 5;
 `
 
-// migrationV6 adds the internal audit-comment journal: one durable claim per
-// (task, milestone key) so GitHub audit comments are attempted exactly once,
-// even when a POST outcome is uncertain or the daemon restarts afterwards.
-// It stays internal: API and scheduling paths never read it.
+// Issue #224 and origin/v2 diverged between v5 and v8: #224 added the
+// audit-comment journal at v6 and the durable audit pending queue at v7,
+// while origin/v2 added the consecutive design-trip counter behind the
+// max_consecutive_design_trips early-escalation budget at its own v6. No
+// pre-merge shape has all three, so migration v8 converges every lineage
+// additively (migrateV8 below). The v6/v7 constants keep the historical
+// #224 table definitions: migrateV8 re-runs them as IF NOT EXISTS ensures,
+// and migration_test.go replays them verbatim to build upgrade fixtures
+// for the pre-merge shapes.
+
+// migrationV6 (#224 lineage v6) adds the internal audit-comment journal: one
+// durable claim per (task, milestone key) so GitHub audit comments are
+// attempted exactly once, even when a POST outcome is uncertain or the
+// daemon restarts afterwards. It stays internal: API and scheduling paths
+// never read it.
 const migrationV6 = `
 CREATE TABLE IF NOT EXISTS audit_comments (
 	task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -248,16 +259,15 @@ CREATE TABLE IF NOT EXISTS audit_comments (
 	claimed_at INTEGER NOT NULL,
 	PRIMARY KEY (task_id, marker_key)
 );
-PRAGMA user_version = 6;
 `
 
-// migrationV7 adds the durable pending-delivery queue for review and merged
-// audit milestones: rows persist (before any POST) the minimal routing
-// identity plus the final sanitized comment body, so accepted milestones
-// survive dispatcher queue saturation and daemon restarts. The attempt
-// journal stays the once-only gate: delivery claims the journal and retires
-// the row in one atomic transaction. Internal like the journal — API and
-// scheduling paths never read it.
+// migrationV7 (#224 lineage v7) adds the durable pending-delivery queue for
+// review and merged audit milestones: rows persist (before any POST) the
+// minimal routing identity plus the final sanitized comment body, so
+// accepted milestones survive dispatcher queue saturation and daemon
+// restarts. The attempt journal stays the once-only gate: delivery claims
+// the journal and retires the row in one atomic transaction. Internal like
+// the journal — API and scheduling paths never read it.
 const migrationV7 = `
 CREATE TABLE IF NOT EXISTS audit_pending (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -270,7 +280,6 @@ CREATE TABLE IF NOT EXISTS audit_pending (
 	created_at INTEGER NOT NULL,
 	UNIQUE (task_id, marker_key)
 );
-PRAGMA user_version = 7;
 `
 
 func (s *Store) migrate() error {
@@ -316,20 +325,51 @@ func (s *Store) migrate() error {
 				return err
 			}
 			fallthrough
-		case 5:
-			if _, err := tx.Exec(migrationV6); err != nil {
-				return err
-			}
-			fallthrough
-		case 6:
-			_, err := tx.Exec(migrationV7)
-			return err
-		case 7:
+		case 5, 6, 7:
+			// The #224 and origin/v2 lineages reached intermediate versions 6
+			// and 7 with disjoint shapes, so every pre-8 database — fresh,
+			// v5/legacy, either v6 variant, or #224 v7 — converges through
+			// the same additive step below.
+			return migrateV8(tx)
+		case 8:
 			return nil
 		default:
 			return fmt.Errorf("unsupported database schema version %d", version)
 		}
 	})
+}
+
+// migrateV8 converges the two pre-merge lineages inside the caller's
+// transaction. Every step is additive and idempotent so any pre-8 shape —
+// fresh, v5/legacy, either v6 variant, or #224 v7 — upgrades without
+// resetting stored streaks or dropping audit claims and pending rows:
+//
+//   - both audit tables re-create with IF NOT EXISTS: #224 v6/v7 databases
+//     already carry one or both, origin/v2 v6 databases carry neither;
+//   - the design-streak column is added only when a pragma_table_info probe
+//     finds it missing, because origin/v2 v6 databases already have it and
+//     a second ALTER would fail;
+//   - one version bump closes the migration.
+func migrateV8(tx *Tx) error {
+	if _, err := tx.Exec(migrationV6); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(migrationV7); err != nil {
+		return err
+	}
+	var columns int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks')
+		WHERE name='consecutive_design_trips'`).Scan(&columns); err != nil {
+		return err
+	}
+	if columns == 0 {
+		if _, err := tx.Exec(`ALTER TABLE tasks ADD COLUMN
+			consecutive_design_trips INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 8")
+	return err
 }
 
 func migrateV3(tx *Tx) error {
