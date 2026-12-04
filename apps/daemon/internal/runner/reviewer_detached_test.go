@@ -28,6 +28,10 @@ const (
 	reviewMovedBase     = "5555555555555555555555555555555555555555"
 )
 
+// staleHistoricalReview stands in for the prior round's report so the
+// auto-approval case proves the fresh verdict text persisted over it.
+const staleHistoricalReview = "prior round approval at the same HEAD"
+
 var reviewPRDigest = prDigest("fixture title", "fixture body")
 
 type fakeReviewWorktrees struct {
@@ -36,6 +40,13 @@ type fakeReviewWorktrees struct {
 	head     map[string]string
 	fetchSHA string
 	cleanups int
+	pushes   int
+}
+
+// PushSHA trips the interrupted-CI resume flow: nothing there may ever push.
+func (f *fakeReviewWorktrees) PushSHA(context.Context, config.Repo, Workspace, string) error {
+	f.pushes++
+	return errors.New("fixture: detached review flow must not push")
 }
 
 func (f *fakeReviewWorktrees) PrepareReview(_ context.Context, ws Workspace, _ string) (Workspace, error) {
@@ -453,10 +464,16 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 		worker       bool
 		stalePlan    bool
 		wrongPrompt  bool
+		autoApproval bool
 	}{
 		{name: "attention"},
 		{name: "automatic", limit: 2},
 		{name: "queued_reply", action: "reply", limit: 2},
+		// The auto-approval case proves the second legitimate reply window:
+		// completeReview applies the verdict (rounds 1→2, CI green at the
+		// approval check) before the fresh CI failure pauses the route. The
+		// zero repair limit keeps that pause on a human attention.
+		{name: "queued_reply_after_auto_approval", action: "reply", autoApproval: true},
 		{name: "running_reply", action: "reply", limit: 2, worker: true},
 		{name: "running_reply_after_plan", action: "reply", limit: 2, worker: true, stalePlan: true},
 		{name: "reply_to_mismatched_attention", action: "reply", limit: 2, wrongPrompt: true},
@@ -466,11 +483,21 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 			ctx := t.Context()
 			repo.MaxCIRepairRounds = tc.limit
+			if tc.autoApproval {
+				// The fresh CI failure must hit the afterReview auto gate after
+				// the verdict persists, not the manual readyForApproval shortcut.
+				repo.MergePolicy = "auto-if-green"
+			}
 			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
 			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
 				// The new turn can produce byte-identical output at the same HEAD.
-				current.ReviewReport, current.ReviewRounds = approveVerdictText(), 1
-				current.ReviewedBaseSHA = reviewFrozenBase
+				current.ReviewReport = approveVerdictText()
+				if tc.autoApproval {
+					// A distinct historical report proves the fresh verdict
+					// persisted over it below.
+					current.ReviewReport = staleHistoricalReview
+				}
+				current.ReviewRounds, current.ReviewedBaseSHA = 1, reviewFrozenBase
 				if tc.action != "" {
 					current.CIRepairRounds = tc.limit
 					current.BaseDriftRounds = 2
@@ -498,6 +525,12 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			}
 			initial := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
 			run := seedHotDetachedReview(t, engine, &task, repo, wsDir, initial)
+			// Older cases die before the verdict persists (Attempt-1); the
+			// auto-approval case dies after completeReview persisted it.
+			wantReviewRounds := run.Attempt - 1
+			if tc.autoApproval {
+				wantReviewRounds = run.Attempt
+			}
 			binding, err := loadReviewContinuation(run, &task)
 			if err != nil {
 				t.Fatal(err)
@@ -508,8 +541,17 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				t.Fatal(err)
 			}
 			host := engine.GitHub.(*fakeReviewGitHub)
-			host.pr.ChecksGreen = false
-			host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+			if tc.autoApproval {
+				// CI is green at the approval check inside completeReview and
+				// fails only at the subsequent auto gate after the verdict.
+				failed := host.pr
+				failed.ChecksGreen = false
+				failed.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+				engine.GitHub = &ciSequenceGitHub{GitHub: host, prs: []merge.PullRequest{host.pr, failed}}
+			} else {
+				host.pr.ChecksGreen = false
+				host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+			}
 			writer, err := runlog.Reopen(ctx, engine.Store, engine.LogRoot, run)
 			if err != nil {
 				t.Fatal(err)
@@ -524,6 +566,9 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "writer closed") || worktrees.cleanups != 0 {
 				t.Fatalf("expected interruption after CI routing and before cleanup, got %v (%d cleanups)", err, worktrees.cleanups)
 			}
+			if tc.autoApproval && (binding.CIRoute == nil || binding.CIRoute.ReviewRounds != wantReviewRounds) {
+				t.Fatalf("journaled CI route lost the post-approval round marker: %+v", binding.CIRoute)
+			}
 			routed, err := engine.Store.Task(ctx, task.ID)
 			wantState, wantRounds := store.NeedsInput, 0
 			if tc.action != "" {
@@ -532,7 +577,7 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				wantState, wantRounds = store.Running, 1
 			}
 			if err != nil || routed.State != wantState || routed.CIRepairRounds != wantRounds ||
-				routed.ReviewRounds != 1 || routed.ReviewReport != approveVerdictText() ||
+				routed.ReviewRounds != wantReviewRounds || routed.ReviewReport != approveVerdictText() ||
 				routed.ReviewedSHA != "" || routed.ApprovedSHA != "" || routed.ReviewedBaseSHA != "" {
 				t.Fatalf("CI transition was not durable: %+v (%v)", routed, err)
 			}
@@ -554,7 +599,7 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				}
 				if routed.State != wantState || routed.ResumeState != wantResume || routed.ReplyText != wantReply ||
 					routed.BaseDriftRounds != wantDrift || routed.ConsecutiveDesignTrips != wantTrips ||
-					routed.CIRepairRounds != wantRounds || routed.ReviewRounds != 1 {
+					routed.CIRepairRounds != wantRounds || routed.ReviewRounds != wantReviewRounds {
 					t.Fatalf("unexpected HITL successor: %+v, reply=%q", routed, routed.ReplyText)
 				}
 			}
@@ -629,9 +674,10 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 			}
 			finished, err := engine.Store.Run(ctx, task.ID, run.ID)
 			if err != nil || finished.Status != "failed" || !strings.Contains(finished.Summary, "compile (FAILURE)") ||
-				probe.calls != 1 || probe.err != nil || attaches != 1 || attached.closes != 1 || worktrees.cleanups != 1 {
-				t.Fatalf("interrupted reviewer did not finalize: %+v (%v), ready=%+v, closes=%d, cleanups=%d",
-					finished, err, probe, attached.closes, worktrees.cleanups)
+				probe.calls != 1 || probe.err != nil || attaches != 1 || attached.closes != 1 ||
+				worktrees.cleanups != 1 || worktrees.pushes != 0 {
+				t.Fatalf("interrupted reviewer did not finalize: %+v (%v), ready=%+v, closes=%d, cleanups=%d, pushes=%d",
+					finished, err, probe, attached.closes, worktrees.cleanups, worktrees.pushes)
 			}
 			if tc.action == "reply" {
 				again := resumeProbe{}
@@ -648,7 +694,7 @@ func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
 				wantState = store.Queued
 			}
 			if err != nil || final.State != wantState || final.ResumeState != store.Running ||
-				final.ReviewRounds != 1 || final.CIRepairRounds != wantRounds || final.ReviewReport != routed.ReviewReport ||
+				final.ReviewRounds != wantReviewRounds || final.CIRepairRounds != wantRounds || final.ReviewReport != routed.ReviewReport ||
 				final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewedBaseSHA != "" {
 				t.Fatalf("resuming re-applied the review outcome or CI route: %+v (%v)", final, err)
 			}

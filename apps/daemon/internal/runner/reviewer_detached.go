@@ -586,9 +586,12 @@ func (r *detachedCIRoute) matches(task *store.Task) bool {
 		task.ReviewRounds == r.ReviewRounds && task.CIRepairRounds == r.CIRepairRounds
 }
 
+// replyCandidate recognizes the HITL successor whether the fresh CI failure
+// paused the route before the verdict persisted or after it (Attempt-1 vs Attempt).
 func (r *detachedCIRoute) replyCandidate(task *store.Task, run store.Run) bool {
 	return r.matches(task) && r.State == store.NeedsInput &&
-		task.ReviewRounds == run.Attempt-1 && task.PendingEffect == "" && task.ReplyText != "" &&
+		(task.ReviewRounds == run.Attempt-1 || task.ReviewRounds == run.Attempt) &&
+		task.PendingEffect == "" && task.ReplyText != "" &&
 		task.BaseDriftRounds == 0 && task.ConsecutiveDesignTrips == 0 &&
 		(task.State == store.Queued && task.ResumeState == store.Running ||
 			task.State == store.Running && task.ResumeState == "")
