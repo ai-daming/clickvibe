@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
@@ -97,14 +99,25 @@ func (d *mockSession) SessionID() string           { return "mock-thread" }
 func (d *mockSession) ProcessInfo() (int, string)  { return 0, "" }
 
 func (d *mockSession) finish(t *testing.T, text string) {
+	d.settle(t, SessionEvent{Text: text, Usage: Usage{In: 12, Out: 3}})
+}
+
+// fail settles the active turn with streamed partial text and a terminal
+// error, mirroring stdioDriver.finish which reports both for failed turns.
+func (d *mockSession) fail(t *testing.T, text string, err error) {
+	d.settle(t, SessionEvent{Text: text, Err: err, Usage: Usage{In: 12, Out: 3}})
+}
+
+func (d *mockSession) settle(t *testing.T, event SessionEvent) {
 	t.Helper()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.running || d.closed {
-		t.Fatalf("cannot finish a session without an active turn")
+		t.Fatalf("cannot settle a session without an active turn")
 	}
 	d.running = false
-	d.events <- SessionEvent{Kind: SessionTurnFinished, Text: text, Usage: Usage{In: 12, Out: 3}}
+	event.Kind = SessionTurnFinished
+	d.events <- event
 }
 
 type controllerHarness struct {
@@ -262,6 +275,58 @@ func (h *controllerHarness) awaitLeadMailboxEmpty(t *testing.T) {
 		}
 		nextValue(t, h.ctx, ticker.C)
 	}
+}
+
+func (h *controllerHarness) lastTurn(t *testing.T, actorID string) store.ActorTurn {
+	t.Helper()
+	turns, err := h.db.ActorTurns(h.ctx, h.task.ID, actorID)
+	if err != nil || len(turns) == 0 {
+		t.Fatalf("actor turns for %s: %+v (%v)", actorID, turns, err)
+	}
+	return turns[len(turns)-1]
+}
+
+// runFinishedSummary returns the result_summary and status of the run.finished
+// event persisted for the given run ID.
+func (h *controllerHarness) runFinishedSummary(t *testing.T, runID int64) (string, string) {
+	t.Helper()
+	events, _, _, err := h.db.Events(h.ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type != "run.finished" || event.RunID == nil || *event.RunID != runID {
+			continue
+		}
+		var payload struct {
+			Status        string `json:"status"`
+			ResultSummary string `json:"result_summary"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("decode run.finished payload for run %d: %v", runID, err)
+		}
+		return payload.ResultSummary, payload.Status
+	}
+	t.Fatalf("no run.finished event for run %d among %d events", runID, len(events))
+	return "", ""
+}
+
+// pendingLeadPayload returns the mailbox payload of the Lead's pending message
+// of the given kind. Callers must keep the Lead from consuming its mailbox
+// (blockSteer) so the message is still pending when this runs.
+func (h *controllerHarness) pendingLeadPayload(t *testing.T, kind string) json.RawMessage {
+	t.Helper()
+	pending, err := h.db.PendingActorMessages(h.ctx, h.task.ID, store.LeadActorID(h.task.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range pending {
+		if message.Kind == kind {
+			return message.Payload
+		}
+	}
+	t.Fatalf("no pending %s message for the Lead: %+v", kind, pending)
+	return nil
 }
 
 func (h *controllerHarness) apply(t *testing.T, action, text string) {
@@ -586,4 +651,342 @@ func TestTaskControllerReleasesSlotAfterLastWorkerWhileWaitingForHuman(t *testin
 	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || exit.outcome.Verdict.Status != "done" {
 		t.Fatalf("completion: %+v", exit)
 	}
+}
+
+// diagnosticSummaryLimit accepts the repo's documented 240-rune diagnostic
+// bound plus the trailing ellipsis of a truncated summary.
+const diagnosticSummaryLimit = 243
+
+// secretProbe is one credential fragment that no summary surface may leak.
+type secretProbe struct {
+	label    string // names the fragment in failure output, which withholds values
+	fragment string
+}
+
+// credentialProbes builds value, prefix and suffix probes for one credential
+// so partially leaked or partially masked values are caught too.
+func credentialProbes(label, value string, prefix, suffix int) []secretProbe {
+	return []secretProbe{
+		{label + " value", value},
+		{label + " prefix", value[:prefix]},
+		{label + " suffix", value[len(value)-suffix:]},
+	}
+}
+
+// failureFixture describes a terminal turn error reported alongside streamed
+// partial text: markers must survive into every persisted surface, credential
+// fragments must not leak, and the partial text must be omitted.
+type failureFixture struct {
+	name    string
+	partial string
+	errText string
+	markers []string
+	secrets []secretProbe
+}
+
+// summarySurface is one persisted summary location compared against the others.
+type summarySurface struct {
+	name, summary string
+}
+
+// clampSummary keeps assertion output readable when a buggy summary echoes
+// oversized streamed text or error output.
+func clampSummary(summary string) string {
+	const printed = 300
+	if runes := utf8.RuneCountInString(summary); runes > printed {
+		return string([]rune(summary)[:printed]) + fmt.Sprintf("…(%d more runes)", runes-printed)
+	}
+	return summary
+}
+
+// scrubSummary masks fixture credential fragments and clamps the result, so
+// assertion output never echoes credential values.
+func scrubSummary(summary string, fixture failureFixture) string {
+	pairs := make([]string, 0, 2*len(fixture.secrets))
+	for _, probe := range fixture.secrets {
+		pairs = append(pairs, probe.fragment, "[REDACTED]")
+	}
+	return clampSummary(strings.NewReplacer(pairs...).Replace(summary))
+}
+
+// agreeSummary requires every surface to carry the identical summary, then
+// checks the shared diagnostic content once.
+func agreeSummary(t *testing.T, surfaces []summarySurface, fixture failureFixture) {
+	t.Helper()
+	for _, surface := range surfaces[1:] {
+		if surface.summary != surfaces[0].summary {
+			t.Fatalf("%s %q disagrees with %s %q", surface.name, scrubSummary(surface.summary, fixture),
+				surfaces[0].name, scrubSummary(surfaces[0].summary, fixture))
+		}
+	}
+	assertFailureSummary(t, surfaces[0].name, surfaces[0].summary, fixture)
+}
+
+// assertFailureSummary enforces the issue #251 diagnostic contract: no
+// credential fragment leaks, no line separator survives, the length is
+// bounded, the cause is surfaced and the streamed partial text is omitted.
+func assertFailureSummary(t *testing.T, surface, summary string, fixture failureFixture) {
+	t.Helper()
+	if summary == "" {
+		t.Fatalf("%s: empty failure summary", surface)
+	}
+	for _, probe := range fixture.secrets {
+		if strings.Contains(summary, probe.fragment) {
+			// Name the fragment but never echo it (or the summary) into the log.
+			t.Fatalf("%s: leaked the %s; scrubbed summary: %q", surface, probe.label, scrubSummary(summary, fixture))
+		}
+	}
+	for _, sep := range []struct{ label, text string }{
+		{"LF", "\n"}, {"CR", "\r"}, {"U+2028 line separator", "\u2028"}, {"U+2029 paragraph separator", "\u2029"},
+	} {
+		if strings.Contains(summary, sep.text) {
+			t.Fatalf("%s: failure summary must be single-line, found %s: %q", surface, sep.label, scrubSummary(summary, fixture))
+		}
+	}
+	if runes := utf8.RuneCountInString(summary); runes > diagnosticSummaryLimit {
+		t.Fatalf("%s: failure summary exceeded the %d-rune bound with %d runes: %q", surface, diagnosticSummaryLimit, runes, scrubSummary(summary, fixture))
+	}
+	for _, marker := range fixture.markers {
+		if !strings.Contains(summary, marker) {
+			t.Fatalf("%s: failure summary lost the cause %q: %q", surface, marker, scrubSummary(summary, fixture))
+		}
+	}
+	if strings.Contains(summary, fixture.partial) {
+		t.Fatalf("%s: failure summary kept the streamed partial text: %q", surface, scrubSummary(summary, fixture))
+	}
+}
+
+// TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause is the issue
+// #251 regression: when a Worker turn fails with event.Err after streaming
+// partial text, the persisted turn summary, the run.finished event summary and
+// the worker_failed mailbox payload must agree on one redacted, single-line,
+// bounded diagnostic carrying the error cause, never the partial text.
+func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) {
+	for _, fixture := range []failureFixture{
+		{
+			name:    "rate limit json",
+			partial: "Let me look at existing form tests and how the form is tested, plus check ProviderDetail usage:",
+			errText: `429: {"code":"1302","message":"Rate limit reached for requests"}`,
+			markers: []string{"429", "Rate limit reached for requests"},
+		},
+		{
+			name:    "multiline credentials",
+			partial: "Investigating the failing pipeline before retrying the upstream call.",
+			errText: "upstream request failed after 3 retries: 429 Too Many Requests\r" +
+				"Authorization: Bearer sk-live-9f4c1e77a0b2d4c8e6f1a3b5c7d9e2f4\n" +
+				`{"error":"rate limited","api_key":"sk-quoted-\"punct;{}:,9f2e4c1b8a7d6e5f\""}` + "\u2028" +
+				"x-api-key: ak-test-5150c0debabebeef1234\n" +
+				"    at provider.call (provider.go:214)",
+			markers: []string{"upstream request failed after 3 retries", "429 Too Many Requests"},
+			secrets: append(
+				credentialProbes("bearer", "sk-live-9f4c1e77a0b2d4c8e6f1a3b5c7d9e2f4", 13, 10),
+				append(
+					credentialProbes("quoted JSON api key", `sk-quoted-\"punct;{}:,9f2e4c1b8a7d6e5f`, 13, 16),
+					credentialProbes("x-api-key", "ak-test-5150c0debabebeef1234", 12, 10)...,
+				)...,
+			),
+		},
+		{
+			name:    "oversized diagnostic",
+			partial: strings.Repeat("Working through the implementation plan. ", 500),
+			errText: "429: rate limited by upstream provider for Bearer sk-live-deadbeefcafe0123456789 quota: " +
+				strings.Repeat("request quota exhausted; retry after the backoff window. ", 1000) +
+				"Bearer sk-live-longfeedface1234567890abcdef",
+			markers: []string{"429", "rate limited by upstream provider"},
+			secrets: append(
+				credentialProbes("head bearer", "sk-live-deadbeefcafe0123456789", 13, 12),
+				credentialProbes("tail bearer", "sk-live-longfeedface1234567890abcdef", 13, 12)...,
+			),
+		},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			h := newControllerHarness(t, 0)
+			lead := nextValue(t, h.ctx, h.lead)
+			nextValue(t, h.ctx, lead.initial)
+			lead.mu.Lock()
+			lead.blockSteer = true // keep the failure mailbox payload pending for inspection
+			lead.mu.Unlock()
+			worker, driver := h.startWorker(t, "provider-regions-review", "a")
+			driver.fail(t, fixture.partial, errors.New(fixture.errText))
+			h.awaitActor(t, worker.WorkerID, store.ActorFailed)
+
+			turn := h.lastTurn(t, worker.WorkerID)
+			if turn.Status != store.TurnFailed {
+				t.Fatalf("worker turn status: %s", turn.Status)
+			}
+			actor, err := h.db.Actor(h.ctx, h.task.ID, worker.WorkerID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if actor.State != store.ActorFailed || actor.LastAction != "worker_failed" {
+				t.Fatalf("failed worker actor: state=%s action=%s", actor.State, actor.LastAction)
+			}
+			eventSummary, eventStatus := h.runFinishedSummary(t, turn.ID)
+			if eventStatus != store.TurnFailed {
+				t.Fatalf("run.finished status: %s", eventStatus)
+			}
+			var payload workerEventPayload
+			if err := json.Unmarshal(h.pendingLeadPayload(t, "worker_failed"), &payload); err != nil {
+				t.Fatalf("decode worker_failed payload: %v", err)
+			}
+			if payload.WorkerID != worker.WorkerID || payload.State != store.ActorFailed {
+				t.Fatalf("worker_failed payload identity: worker=%s state=%s", payload.WorkerID, payload.State)
+			}
+			agreeSummary(t, []summarySurface{
+				{"actor_turns.summary", turn.Summary},
+				{"actor.LastSummary", actor.LastSummary},
+				{"run.finished summary", eventSummary},
+				{"worker_failed mailbox summary", payload.Summary},
+			}, fixture)
+
+			h.apply(t, "cancel", "")
+			if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || !exit.outcome.Cancelled {
+				t.Fatalf("cancel: %+v", exit)
+			}
+			h.awaitActor(t, worker.WorkerID, store.ActorClosed)
+		})
+	}
+}
+
+// TestTaskControllerLeadFailureSummariesSurfaceRedactedCause is the issue #251
+// regression for the Lead path: when the Lead fails with event.Err after
+// streaming partial text, the persisted turn summary and actor.LastSummary must
+// carry the redacted error cause instead of the partial text.
+func TestTaskControllerLeadFailureSummariesSurfaceRedactedCause(t *testing.T) {
+	fixture := failureFixture{
+		partial: "Drafting the integration plan for the worker changes.",
+		errText: "Lead backend stream broke mid-turn: 500 upstream crash\n" +
+			"Authorization: Bearer sk-lead-c0ffee0123456789abcdef\n" +
+			"x-api-key: ak-lead-beadfeed998877665544",
+		markers: []string{"Lead backend stream broke mid-turn", "500 upstream crash"},
+		secrets: append(
+			credentialProbes("bearer", "sk-lead-c0ffee0123456789abcdef", 13, 12),
+			credentialProbes("x-api-key", "ak-lead-beadfeed998877665544", 12, 12)...,
+		),
+	}
+	h := newControllerHarness(t, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	lead.fail(t, fixture.partial, errors.New(fixture.errText))
+	h.awaitActor(t, store.LeadActorID(h.task.ID), store.ActorFailed)
+
+	turn := h.lastTurn(t, store.LeadActorID(h.task.ID))
+	if turn.Status != store.TurnFailed || turn.TriggerKind != "initial" {
+		t.Fatalf("lead turn: status=%s trigger=%s", turn.Status, turn.TriggerKind)
+	}
+	actor, err := h.db.Actor(h.ctx, h.task.ID, store.LeadActorID(h.task.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actor.State != store.ActorFailed || actor.LastAction != "lead_failed" {
+		t.Fatalf("failed lead actor: state=%s action=%s", actor.State, actor.LastAction)
+	}
+	eventSummary, eventStatus := h.runFinishedSummary(t, turn.ID)
+	if eventStatus != store.TurnFailed {
+		t.Fatalf("run.finished status: %s", eventStatus)
+	}
+	agreeSummary(t, []summarySurface{
+		{"actor_turns.summary", turn.Summary},
+		{"actor.LastSummary", actor.LastSummary},
+		{"run.finished summary", eventSummary},
+	}, fixture)
+}
+
+// TestTaskControllerWorkerSuccessSummaryKeepsStreamedText pins the unchanged
+// success path: an ordinary turn keeps the streamed text as its summary across
+// the persisted turn, the run.finished event and the worker_finished payload.
+func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
+	h := newControllerHarness(t, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	lead.mu.Lock()
+	lead.blockSteer = true // keep the result mailbox payload pending for inspection
+	lead.mu.Unlock()
+	worker, driver := h.startWorker(t, "steady", "a")
+	text := "Implemented the fix in a.txt\nAdded regression coverage for the failure path."
+	driver.finish(t, text)
+	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
+
+	turn := h.lastTurn(t, worker.WorkerID)
+	if turn.Status != store.TurnDone {
+		t.Fatalf("worker turn status: %s", turn.Status)
+	}
+	actor, err := h.db.Actor(h.ctx, h.task.ID, worker.WorkerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actor.State != store.ActorIdle || actor.LastAction != "worker_finished" {
+		t.Fatalf("successful worker actor: state=%s action=%s", actor.State, actor.LastAction)
+	}
+	eventSummary, eventStatus := h.runFinishedSummary(t, turn.ID)
+	if eventStatus != store.TurnDone {
+		t.Fatalf("run.finished status: %s", eventStatus)
+	}
+	var payload workerEventPayload
+	if err := json.Unmarshal(h.pendingLeadPayload(t, "worker_finished"), &payload); err != nil {
+		t.Fatalf("decode worker_finished payload: %v", err)
+	}
+	if payload.WorkerID != worker.WorkerID || payload.State != store.ActorIdle {
+		t.Fatalf("worker_finished payload identity: worker=%s state=%s", payload.WorkerID, payload.State)
+	}
+	for _, surface := range []summarySurface{
+		{"actor_turns.summary", turn.Summary},
+		{"actor.LastSummary", actor.LastSummary},
+		{"run.finished summary", eventSummary},
+		{"worker_finished mailbox summary", payload.Summary},
+	} {
+		if surface.summary != text {
+			t.Fatalf("%s: %q, want the streamed text unchanged", surface.name, clampSummary(surface.summary))
+		}
+	}
+
+	h.apply(t, "cancel", "")
+	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || !exit.outcome.Cancelled {
+		t.Fatalf("cancel: %+v", exit)
+	}
+	h.awaitActor(t, worker.WorkerID, store.ActorClosed)
+}
+
+// TestTaskControllerExplicitStopPreservesExplicitReason pins the explicit stop
+// paths: an aborted turn keeps "worker turn aborted" as its summary and a
+// closed worker keeps "worker closed" and releases its worktree.
+func TestTaskControllerExplicitStopPreservesExplicitReason(t *testing.T) {
+	h := newControllerHarness(t, 0)
+	lead := nextValue(t, h.ctx, h.lead)
+	nextValue(t, h.ctx, lead.initial)
+	aborted, _ := h.startWorker(t, "abort-me", "a")
+	status, err := h.c.Abort(h.ctx, aborted.WorkerID)
+	if err != nil || status.State != store.ActorFailed || status.Summary != "worker turn aborted" {
+		t.Fatalf("abort status: %+v (%v)", status, err)
+	}
+	turn := h.lastTurn(t, aborted.WorkerID)
+	if turn.Status != store.TurnAborted || turn.Summary != "worker turn aborted" {
+		t.Fatalf("aborted turn: status=%s summary=%q", turn.Status, turn.Summary)
+	}
+	actor, err := h.db.Actor(h.ctx, h.task.ID, aborted.WorkerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actor.State != store.ActorFailed || actor.LastAction != "worker_aborted" || actor.LastSummary != "worker turn aborted" {
+		t.Fatalf("aborted actor: state=%s action=%s summary=%q", actor.State, actor.LastAction, actor.LastSummary)
+	}
+
+	closed, _ := h.startWorker(t, "close-me", "b")
+	status, err = h.c.Close(h.ctx, closed.WorkerID)
+	if err != nil || status.State != store.ActorClosed || status.Summary != "worker closed" {
+		t.Fatalf("close status: %+v (%v)", status, err)
+	}
+	turn = h.lastTurn(t, closed.WorkerID)
+	if turn.Status != store.TurnAborted || turn.Summary != "worker closed" {
+		t.Fatalf("closed turn: status=%s summary=%q", turn.Status, turn.Summary)
+	}
+	if _, err := os.Stat(closed.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("closed worker worktree retained: %s: %v", closed.WorktreePath, err)
+	}
+
+	h.apply(t, "cancel", "")
+	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || !exit.outcome.Cancelled {
+		t.Fatalf("cancel: %+v", exit)
+	}
+	h.awaitActor(t, aborted.WorkerID, store.ActorClosed)
 }
