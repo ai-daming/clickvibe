@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -79,6 +80,17 @@ func (s *Store) WaitingTasks(ctx context.Context, repo string) ([]Task, error) {
 		return nil, err
 	}
 	return collectTasks(rows)
+}
+
+// IsTaskMerged reports whether this Daemon has delivered the dependency.
+func (s *Store) IsTaskMerged(ctx context.Context, issueKey string) (bool, error) {
+	var merged bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM tasks WHERE issue_key=? AND state=?
+	)`, strings.ToLower(strings.TrimSpace(issueKey)), Merged).Scan(&merged); err != nil {
+		return false, err
+	}
+	return merged, nil
 }
 
 func (s *Store) Unblock(ctx context.Context, id string) (bool, error) {
