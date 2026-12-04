@@ -12,6 +12,7 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -212,29 +213,64 @@ func ReconcileMarkerLine(taskID string, revision int64) string {
 // the live milestones' attempt journal, so pending→claimed is one atomic
 // SQLite transition (the pending row retires with the claim) and an
 // uncertain POST outcome keeps the claim: neither this process nor a
-// restarted daemon ever re-posts. Routing resolves at send time from the
-// stored repo slug — a local configuration read, never a remote call; an
-// unroutable row retires with one redacted warning instead of re-entering
-// the drain forever. A claim error leaves the row pending (nothing was
-// attempted, so recovery stays possible) and is returned so the dispatcher
-// can back off instead of refetching in a hot loop.
+// restarted daemon ever re-posts.
+//
+// Routing resolves at send time from the stored repo slug — a local
+// configuration read, never a remote call. Only a definitively unroutable
+// row (unknown repo, malformed identity) retires with one redacted warning;
+// a resolve that fails for any other reason — a local store hiccup or a
+// shutdown cancellation — retains the never-attempted row and reports the
+// error so the dispatcher backs off and recovers, including across a
+// restart.
+//
+// Failure lines redact against the same task privacy envelope as the
+// synchronous milestones. The envelope lives on the task row — never in the
+// outbox — so it is loaded locally only when a warning is actually emitted;
+// if it cannot be loaded, suspect details are withheld rather than printed
+// unredacted. A claim error leaves the row pending (nothing was attempted,
+// so recovery stays possible) and is returned so the dispatcher can back
+// off instead of refetching in a hot loop.
 func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDelivery) error {
 	if p == nil || p.Store == nil || p.GitHub == nil {
 		return nil
 	}
+	taskField, keyField := logField(delivery.TaskID), logField(delivery.MarkerKey)
+	// cause builds one privacy-safe failure detail for the warning lines and
+	// never compiles the redactor on the success path. The withheld fallback
+	// keeps suspect details (GitHub stderr, local store errors) out of the
+	// log when the task envelope cannot be loaded to redact them.
+	cause := func(failure error) string {
+		if task, taskErr := p.Store.Task(ctx, delivery.TaskID); taskErr == nil {
+			return sanitizeCause(newRedactor(task.ReplyText, task.Steering), failure)
+		}
+		return "details withheld: task privacy envelope unavailable"
+	}
 	if delivery.ID == 0 || delivery.TaskID == "" || delivery.IssueNumber <= 0 || strings.TrimSpace(delivery.Repo) == "" {
-		p.retirePending(ctx, delivery, "incomplete pending milestone identity")
+		if err := p.retirePending(ctx, delivery, "incomplete pending milestone identity"); err != nil {
+			return err // the row survived the retire: back off instead of hot-spinning
+		}
 		return nil
 	}
 	repo := config.Repo{Repo: delivery.Repo}
 	if p.Resolve != nil {
 		resolved, err := p.Resolve(ctx, delivery.Repo)
-		if err != nil {
-			p.retirePending(ctx, delivery,
-				"repo configuration unavailable: "+sanitizeCause(newRedactor("", nil), err))
+		switch {
+		case err == nil:
+			repo = resolved
+		case errors.Is(err, store.ErrNotFound):
+			// Definitively unroutable: the repo no longer exists in the
+			// configuration, so no future attempt could ever succeed.
+			if retireErr := p.retirePending(ctx, delivery,
+				"repo no longer configured: "+sanitizeCause(newRedactor("", nil), err)); retireErr != nil {
+				return retireErr
+			}
 			return nil
+		default:
+			// Transient — a local store hiccup or a shutdown cancellation:
+			// retain the never-attempted row for this drain and later restarts.
+			p.warnf("task %s %s resolve failed, pending row kept: %s", taskField, keyField, cause(err))
+			return err
 		}
-		repo = resolved
 	}
 	timeout := p.timeout
 	if timeout <= 0 {
@@ -242,36 +278,34 @@ func (p *Publisher) DeliverPending(ctx context.Context, delivery store.AuditDeli
 	}
 	side, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// The redactor is empty here by construction: pending rows deliberately
-	// store no private reply or steering text, so failure lines only get
-	// secret redaction, single-line folding, and bounding.
-	redactor := newRedactor("", nil)
-	taskField, keyField := logField(delivery.TaskID), logField(delivery.MarkerKey)
 	_, claimed, err := p.Store.ClaimAuditDelivery(side, delivery.ID)
 	if err != nil {
-		p.warnf("task %s %s claim failed, pending row kept: %s", taskField, keyField,
-			sanitizeCause(redactor, err))
+		p.warnf("task %s %s claim failed, pending row kept: %s", taskField, keyField, cause(err))
 		return err
 	}
 	if !claimed {
 		return nil // already attempted elsewhere: never a second POST
 	}
 	if _, err := p.GitHub.PostComment(side, repo, delivery.IssueNumber, delivery.Body); err != nil {
-		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField,
-			sanitizeCause(redactor, err))
+		p.warnf("task %s %s post failed, claim kept: %s", taskField, keyField, cause(err))
 	}
 	return nil
 }
 
-// retirePending drops one unroutable pending row and says so with one
-// redacted line. Nothing was claimed or posted, and without the retire the
-// row would re-enter every future drain.
-func (p *Publisher) retirePending(ctx context.Context, delivery store.AuditDelivery, cause string) {
+// retirePending drops one definitively unroutable pending row and says so
+// with one redacted line. Nothing was claimed or posted, and without the
+// retire the row would re-enter every future drain. The delete error is
+// returned so the caller can back off: a failed retire leaves the row in
+// place, and immediately re-delivering it would only hot-spin.
+func (p *Publisher) retirePending(ctx context.Context, delivery store.AuditDelivery, cause string) error {
+	var retireErr error
 	if _, err := p.Store.RetireAuditDelivery(ctx, delivery.ID); err != nil {
+		retireErr = err
 		cause += " (retire failed: " + sanitizeCause(newRedactor("", nil), err) + ")"
 	}
 	p.warnf("task %s %s pending milestone retired unroutable: %s",
 		logField(delivery.TaskID), delivery.Kind, singleLine(cause))
+	return retireErr
 }
 
 func (p *Publisher) warnf(format string, args ...any) {

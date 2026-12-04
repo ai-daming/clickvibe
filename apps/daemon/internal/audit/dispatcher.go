@@ -157,6 +157,9 @@ func NewDispatcher(parent context.Context, publisher *Publisher, capacity int) *
 
 // loop serves durable rows first (strict FIFO by insertion id), then closure
 // jobs, waking to re-check the durable queue whenever a new row is persisted.
+// After an actual local scan error it arms one cancel-aware rescan so a
+// stranded queue recovers even when no further milestone ever arrives —
+// never a steady-state poll, and re-armed only while the error persists.
 // Exiting (queue closed and drained, or cancelled by a bounded shutdown
 // expiry) releases the daemon context and marks shutdown complete. Once the
 // context is cancelled no new claim or POST may start: queued closure
@@ -166,9 +169,18 @@ func NewDispatcher(parent context.Context, publisher *Publisher, capacity int) *
 func (d *Dispatcher) loop() {
 	defer close(d.done)
 	defer d.cancel()
+	var rescan <-chan time.Time
 	for {
-		if d.deliverOldestPending() {
+		delivered, failed := d.deliverOldestPending()
+		if delivered {
+			rescan = nil // steady state: wake-driven only
 			continue
+		}
+		if failed {
+			timer := time.NewTimer(storeHiccupPause)
+			rescan = timer.C
+		} else {
+			rescan = nil
 		}
 		select {
 		case job, ok := <-d.jobs:
@@ -176,7 +188,10 @@ func (d *Dispatcher) loop() {
 				// Queue closed by Shutdown: finish the durable rows still
 				// pending, then exit. Rows the deadline does not reach stay
 				// in the store, recoverable by the next daemon.
-				for d.ctx.Err() == nil && d.deliverOldestPending() {
+				for d.ctx.Err() == nil {
+					if more, _ := d.deliverOldestPending(); !more {
+						break
+					}
 				}
 				return
 			}
@@ -187,6 +202,9 @@ func (d *Dispatcher) loop() {
 			d.perform(job)
 		case <-d.wake:
 			// New durable row(s): the loop head re-checks the oldest one.
+		case <-rescan:
+			// Loop head re-checks the pending queue after the local-error
+			// backoff; re-armed only while the error persists.
 		}
 	}
 }
@@ -197,11 +215,13 @@ func (d *Dispatcher) loop() {
 // end to end). The scan never claims; the claim stays atomic with the POST
 // in Publisher.DeliverPending, so a crash between scan and claim leaves the
 // row recoverable. A local scan hiccup retries with a bounded, context-aware
-// backoff before giving up until the next wake. It reports whether a row was
-// delivered (the caller should immediately re-check for the next one).
-func (d *Dispatcher) deliverOldestPending() bool {
+// backoff; the failed result reports an error that exhausted those retries,
+// so the loop arms one cancel-aware rescan instead of parking until a next
+// wake that may never come. The delivered result asks the caller to
+// immediately re-check for the next row.
+func (d *Dispatcher) deliverOldestPending() (delivered, failed bool) {
 	if d.ctx.Err() != nil || d.pub == nil || d.pub.Store == nil {
-		return false
+		return false, false
 	}
 	var rows []store.AuditDelivery
 	var err error
@@ -212,17 +232,17 @@ func (d *Dispatcher) deliverOldestPending() bool {
 		}
 		if d.ctx.Err() != nil || attempt >= scanRetryLimit {
 			d.warnf("pending milestone scan failed: %s", logField(sanitizeCause(newRedactor("", nil), err)))
-			return false
+			return false, true
 		}
 		if !d.pause(storeHiccupPause) {
-			return false
+			return false, false
 		}
 	}
 	if len(rows) == 0 {
-		return false
+		return false, false
 	}
 	d.perform(dispatchJob{task: store.Task{ID: rows[0].TaskID}, kind: rows[0].Kind, delivery: rows[0]})
-	return true
+	return true, false
 }
 
 // perform attempts one milestone exactly once. Closure milestones run as

@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -526,6 +527,267 @@ func TestDispatcherDeliversPendingRowsLeftByAPreviousDaemon(t *testing.T) {
 	}
 	if gated.tries() != 2 {
 		t.Fatalf("delivered milestone was attempted again: %d", gated.tries())
+	}
+}
+
+// TestDeliverPendingRetriesTransientResolveAndRecovers pins the retention
+// rule: a resolve failure that is not definitively unroutable (a local store
+// hiccup, a shutdown cancellation) keeps the never-attempted row pending,
+// never fires a blind POST, and the drain recovers on the backoff retry —
+// exactly one POST, row retired.
+func TestDeliverPendingRetriesTransientResolveAndRecovers(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	repo := testRepoConfig(false)
+	gated := &recordingGitHub{}
+	resolveCalls := 0
+	firstResolveFailed := make(chan struct{}, 1)
+	publisher := &Publisher{Store: db, GitHub: gated, Resolve: func(context.Context, string) (config.Repo, error) {
+		resolveCalls++
+		if resolveCalls == 1 {
+			select {
+			case firstResolveFailed <- struct{}{}:
+			default:
+			}
+			return config.Repo{}, errors.New("resolve temporarily unavailable")
+		}
+		return repo, nil
+	}}
+	warnings, setWarnings := captureWarnings(t)
+	setWarnings(publisher)
+	d := NewDispatcher(ctx, publisher, 0)
+	t.Cleanup(func() { _ = d.Close() })
+
+	d.Merged(ctx, repo, task, testPR(17, "8888888888888888888888888888888888888888"))
+	waitForDispatchSignal(t, firstResolveFailed, "the transient resolve failure")
+	// The never-attempted row is retained for recovery; nothing was posted.
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("transient resolve failure lost the pending row: %d, %v", len(pending), err)
+	}
+	if gated.tries() != 0 {
+		t.Fatalf("a failed resolve must never reach a POST: %d attempts", gated.tries())
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("drain after resolve recovery: %v", err)
+	}
+	if resolveCalls < 2 {
+		t.Fatalf("resolve was not retried: %d calls", resolveCalls)
+	}
+	if gated.tries() != 1 || gated.posts() != 1 {
+		t.Fatalf("recovery attempts=%d posts=%d, want exactly one delivery", gated.tries(), gated.posts())
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("delivered row was not retired: %d rows, %v", len(remaining), err)
+	}
+	logged := warnings()
+	if len(logged) != 1 || !strings.Contains(logged[0], "resolve failed, pending row kept") {
+		t.Fatalf("transient resolve warnings = %q, want exactly one retention line", logged)
+	}
+}
+
+// TestDeliverPendingRetiresOnlyDefinitivelyUnroutableRows splits the resolve
+// outcomes: an unknown repo (ErrNotFound from the production resolver) is
+// definitive and retires the row without any POST or journal claim; a
+// shutdown cancellation is transient and retains the row; and a retire whose
+// DELETE fails returns the error so the caller backs off instead of
+// hot-spinning on the same unroutable row.
+func TestDeliverPendingRetiresOnlyDefinitivelyUnroutableRows(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	const key = "merge/pr=9:head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	publisher := &Publisher{Store: db, GitHub: &recordingGitHub{},
+		Resolve: func(context.Context, string) (config.Repo, error) {
+			return config.Repo{}, store.ErrNotFound
+		}}
+	warnings, setWarnings := captureWarnings(t)
+	setWarnings(publisher)
+
+	_, inserted, err := db.EnqueueAuditDelivery(ctx, store.AuditDelivery{TaskID: task.ID,
+		Repo: "gone/repo", IssueNumber: task.IssueNumber, Kind: kindMerged,
+		MarkerKey: key, Body: "body for the unknown repo"})
+	if err != nil || !inserted {
+		t.Fatalf("seed: inserted=%v err=%v", inserted, err)
+	}
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("seed scan: %d rows, %v", len(pending), err)
+	}
+	if err := publisher.DeliverPending(ctx, pending[0]); err != nil {
+		t.Fatalf("definitive retire: %v", err)
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 0 {
+		t.Fatalf("unroutable row was not retired: %d rows, %v", len(remaining), err)
+	}
+	if claimed, err := db.AuditMarkerClaimed(ctx, task.ID, key); err != nil || claimed {
+		t.Fatalf("a retired row must never claim the journal: claimed=%v err=%v", claimed, err)
+	}
+	logged := warnings()
+	if len(logged) != 1 || !strings.Contains(logged[0], "retired unroutable") ||
+		!strings.Contains(logged[0], "repo no longer configured") {
+		t.Fatalf("unroutable warnings = %q", logged)
+	}
+
+	// A shutdown cancellation is transient: the row is retained and the
+	// error surfaces, so a later attempt (this drain or the next daemon)
+	// can still deliver it.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, inserted, err = db.EnqueueAuditDelivery(ctx, store.AuditDelivery{TaskID: task.ID,
+		Repo: "gone/repo", IssueNumber: task.IssueNumber, Kind: kindMerged,
+		MarkerKey: key, Body: "body for the unknown repo"})
+	if err != nil || !inserted {
+		t.Fatalf("reseed: inserted=%v err=%v", inserted, err)
+	}
+	pending, err = db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("reseed scan: %d rows, %v", len(pending), err)
+	}
+	if err := publisher.DeliverPending(cancelled, pending[0]); err == nil {
+		t.Fatal("a cancelled resolve must report the retained row")
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 1 {
+		t.Fatalf("cancelled resolve dropped the pending row: %d rows, %v", len(remaining), err)
+	}
+
+	// A failed retire DELETE returns the error: the unroutable row stays and
+	// immediate re-delivery would only hot-spin.
+	malformed := store.AuditDelivery{ID: pending[0].ID, Kind: kindReview, MarkerKey: key}
+	if err := publisher.DeliverPending(cancelled, malformed); err == nil {
+		t.Fatal("a failed retire must surface its error")
+	}
+	if remaining, err := db.PendingAuditDeliveries(ctx, 10); err != nil || len(remaining) != 1 {
+		t.Fatalf("failed retire dropped the pending row: %d rows, %v", len(remaining), err)
+	}
+}
+
+// TestDeliverPendingRedactsPostFailureAgainstTaskEnvelope pins the durable
+// failure-line privacy contract: a POST failure whose stderr echoes the
+// task's private reply and steering text is redacted against the same
+// envelope as the synchronous publisher (loaded from the task row at log
+// time, never stored in the outbox), the claim is kept with no retry, and
+// the once-only rule survives re-delivery attempts of the same row.
+func TestDeliverPendingRedactsPostFailureAgainstTaskEnvelope(t *testing.T) {
+	ctx, db, task := fixture(t, func(task *store.Task) error {
+		task.ReplyText = "private human reply text"
+		task.Steering = []string{"secret steering note"}
+		return nil
+	})
+	host := &recordingGitHub{err: errors.New(`gh: post failed on testorg/project#6; remote echoed "secret steering note" and "private human reply text"`)}
+	publisher := &Publisher{Store: db, GitHub: host}
+	warnings, setWarnings := captureWarnings(t)
+	setWarnings(publisher)
+
+	const key = "review/run=44"
+	_, inserted, err := db.EnqueueAuditDelivery(ctx, store.AuditDelivery{TaskID: task.ID,
+		Repo: task.Repo, IssueNumber: task.IssueNumber, Kind: kindReview,
+		MarkerKey: key, Body: "sanitized body"})
+	if err != nil || !inserted {
+		t.Fatalf("seed: inserted=%v err=%v", inserted, err)
+	}
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("seed scan: %d rows, %v", len(pending), err)
+	}
+	if err := publisher.DeliverPending(ctx, pending[0]); err != nil {
+		t.Fatalf("post failure must not surface as an error: %v", err)
+	}
+	logged := warnings()
+	if len(logged) != 1 || !strings.Contains(logged[0], "post failed, claim kept") {
+		t.Fatalf("post failure warnings = %q", logged)
+	}
+	if !strings.Contains(logged[0], "[REDACTED]") {
+		t.Fatalf("durable post failure was not redacted: %q", logged[0])
+	}
+	if strings.Contains(logged[0], "secret steering note") || strings.Contains(logged[0], "private human reply text") {
+		t.Fatalf("durable post failure leaked private text: %q", logged[0])
+	}
+	if host.tries() != 1 {
+		t.Fatalf("post attempts = %d, want the single failed attempt", host.tries())
+	}
+	if claimed, err := db.AuditMarkerClaimed(ctx, task.ID, key); err != nil || !claimed {
+		t.Fatalf("the uncertain outcome must keep the claim: claimed=%v err=%v", claimed, err)
+	}
+	// Re-delivering the same row is a silent no-op: the journal owns the
+	// milestone now, and nothing re-POSTs.
+	if err := publisher.DeliverPending(ctx, pending[0]); err != nil {
+		t.Fatalf("redelivery of an attempted row: %v", err)
+	}
+	if host.tries() != 1 || len(warnings()) != 1 {
+		t.Fatalf("an attempted milestone was retried: attempts=%d warnings=%d", host.tries(), len(warnings()))
+	}
+}
+
+// TestDeliverPendingWithholdsDetailsWhenEnvelopeUnavailable covers the safe
+// fallback: when the task privacy envelope cannot be loaded locally, warning
+// lines withhold the suspect cause entirely instead of printing unredacted
+// detail, and the pending row is kept for recovery.
+func TestDeliverPendingWithholdsDetailsWhenEnvelopeUnavailable(t *testing.T) {
+	ctx, db, task := fixture(t, nil)
+	_, inserted, err := db.EnqueueAuditDelivery(ctx, store.AuditDelivery{TaskID: task.ID,
+		Repo: task.Repo, IssueNumber: task.IssueNumber, Kind: kindReview,
+		MarkerKey: "review/run=45", Body: "body"})
+	if err != nil || !inserted {
+		t.Fatalf("seed row: inserted=%v err=%v", inserted, err)
+	}
+	pending, err := db.PendingAuditDeliveries(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("seed scan: %d rows, %v", len(pending), err)
+	}
+	row := pending[0]
+	// The envelope becomes unavailable exactly like a store teardown between
+	// enqueue and delivery: the row survives on disk, the live handle is gone.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	host := &recordingGitHub{}
+	publisher := &Publisher{Store: db, GitHub: host}
+	warnings, setWarnings := captureWarnings(t)
+	setWarnings(publisher)
+
+	if err := publisher.DeliverPending(context.Background(), row); err == nil {
+		t.Fatal("a failed claim must surface its error so the drain backs off")
+	}
+	logged := warnings()
+	if len(logged) != 1 || !strings.Contains(logged[0], "claim failed, pending row kept") {
+		t.Fatalf("claim failure warnings = %q", logged)
+	}
+	if !strings.Contains(logged[0], "details withheld") {
+		t.Fatalf("unavailable envelope must withhold suspect details: %q", logged[0])
+	}
+	if strings.Contains(logged[0], "database is closed") {
+		t.Fatalf("the raw store error leaked despite the unavailable envelope: %q", logged[0])
+	}
+	if host.tries() != 0 {
+		t.Fatalf("a failed claim reached a POST: %d attempts", host.tries())
+	}
+}
+
+// TestDispatcherRescansAfterLocalScanFailure proves the cancel-aware
+// periodic rescan: while the local store keeps failing, the dispatcher keeps
+// retrying the scan on its own backoff timer — no new milestone or wake
+// required — and shutdown still stays bounded and clean.
+func TestDispatcherRescansAfterLocalScanFailure(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "rescan.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d := NewDispatcher(context.Background(), &Publisher{Store: db, GitHub: &recordingGitHub{}}, 0)
+	lines := captureDispatchLines(d)
+	time.Sleep(1200 * time.Millisecond)
+	if err := d.Close(); err != nil {
+		t.Fatalf("bounded shutdown over a persistently failing store: %v", err)
+	}
+	logged := lines()
+	scanFailures := 0
+	for _, line := range logged {
+		if strings.Contains(line, "pending milestone scan failed") {
+			scanFailures++
+		}
+	}
+	if scanFailures < 2 {
+		t.Fatalf("the dispatcher did not rescan after local failures: %d scan-failure lines in %q", scanFailures, logged)
 	}
 }
 
