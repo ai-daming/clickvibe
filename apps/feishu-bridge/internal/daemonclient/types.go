@@ -5,12 +5,26 @@ import (
 	"time"
 )
 
+// NodeSlots is the optional slot accounting of GET /api/v1/node/info
+// (contract: {used, capacity}). Fields are pointers so callers can reserve
+// unknown (absent field, older daemon) from zero: a present 0 is a real
+// observation (e.g. capacity 0 while draining), an absent field is not.
+type NodeSlots struct {
+	Used     *int `json:"used"`
+	Capacity *int `json:"capacity"`
+}
+
 // NodeInfo mirrors GET /api/v1/node/info (minimum typed subset of the
-// contract schema needed for discovery).
+// contract schema needed for discovery). Slots and Draining are optional:
+// the contract marks them required, but the client tolerates older daemons
+// that omit them, leaving the pointer nil (unknown) instead of conflating
+// unknown with a zero/false observation.
 type NodeInfo struct {
-	NodeID  string   `json:"node_id"`
-	Healthy bool     `json:"healthy"`
-	Repos   []string `json:"repos"` // owner/repo form
+	NodeID   string     `json:"node_id"`
+	Healthy  bool       `json:"healthy"`
+	Repos    []string   `json:"repos"` // owner/repo form
+	Slots    *NodeSlots `json:"slots,omitempty"`
+	Draining *bool      `json:"draining,omitempty"`
 }
 
 // Snapshot mirrors GET /api/v1/tasks. Cursor is the wire stream_cursor

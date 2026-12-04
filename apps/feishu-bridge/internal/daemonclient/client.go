@@ -24,6 +24,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,6 +62,10 @@ const (
 	maxErrorBody = 64 << 10
 	// maxErrorSnippet bounds non-JSON error bodies embedded in messages.
 	maxErrorSnippet = 256
+	// maxErrorMessage bounds daemon-provided JSON error messages kept in
+	// *Error. Both bounds count runes of the sanitized (single-line,
+	// redacted) text.
+	maxErrorMessage = 512
 	// maxRedirects bounds same-origin redirect chains.
 	maxRedirects = 5
 )
@@ -248,7 +253,7 @@ func (c *Client) doJSONKey(ctx context.Context, method, path string, payload []b
 		return fmt.Errorf("daemonclient: %s %s: response exceeds %d bytes", method, path, maxJSONResponse)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return decodeErrorResponse(resp.StatusCode, body)
+		return c.decodeErrorResponse(resp.StatusCode, body)
 	}
 	if out == nil || len(bytes.TrimSpace(body)) == 0 {
 		return nil
@@ -280,12 +285,15 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 
 // decodeErrorResponse converts a non-2xx response into *Error following the
 // contract's Error schema {"error":{"code","message"}}; non-JSON bodies fall
-// back to a bounded snippet so nothing unbounded is retained.
-func decodeErrorResponse(status int, body []byte) error {
+// back to a bounded snippet so nothing unbounded is retained. Whatever text
+// is surfaced (daemon message or raw snippet) is sanitized: the configured
+// daemon token and common credential formats are redacted, the result is
+// flattened onto a single line and bounded in length.
+func (c *Client) decodeErrorResponse(status int, body []byte) error {
 	apiErr := &Error{
 		Status:  status,
 		Code:    "http_error",
-		Message: strings.TrimSpace(strconv.Itoa(status) + " " + http.StatusText(status)),
+		Message: strconv.Itoa(status) + " " + http.StatusText(status),
 	}
 	var wire struct {
 		Error struct {
@@ -296,17 +304,60 @@ func decodeErrorResponse(status int, body []byte) error {
 	if err := json.Unmarshal(body, &wire); err == nil && wire.Error.Code != "" {
 		apiErr.Code = wire.Error.Code
 		if wire.Error.Message != "" {
-			apiErr.Message = wire.Error.Message
+			apiErr.Message = sanitizeErrorText(c.token, wire.Error.Message, maxErrorMessage)
 		}
 		return apiErr
 	}
 	if snippet := strings.TrimSpace(string(body)); snippet != "" {
-		if len(snippet) > maxErrorSnippet {
-			snippet = snippet[:maxErrorSnippet]
-		}
-		apiErr.Message = snippet
+		apiErr.Message = sanitizeErrorText(c.token, snippet, maxErrorSnippet)
 	}
 	return apiErr
+}
+
+// redactedPlaceholder replaces every detected secret.
+const redactedPlaceholder = "[REDACTED]"
+
+// secretPattern pairs one common credential shape with its fixed redaction.
+type secretPattern struct {
+	re   *regexp.Regexp
+	repl string
+}
+
+// secretPatterns covers the credential shapes most likely to appear in a
+// misbehaving daemon's error output: bearer headers, GitHub PATs, AWS access
+// keys, Slack, OpenAI-style and Google API keys, plus key=value / JSON
+// "key":"value" pairs whose name looks credential-bearing. This is a best
+// effort net under the no-token-logging invariant, not a parser.
+var secretPatterns = []secretPattern{
+	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`), "Bearer " + redactedPlaceholder},
+	{regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{16,}\b`), redactedPlaceholder},
+	{regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{16,}\b`), redactedPlaceholder},
+	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), redactedPlaceholder},
+	{regexp.MustCompile(`\bxox[a-z]-[A-Za-z0-9-]{8,}\b`), redactedPlaceholder},
+	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`), redactedPlaceholder},
+	{regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{30,}\b`), redactedPlaceholder},
+	{regexp.MustCompile(`(?i)\b(token|secret|password|passwd|api_?key|access_?key|access_?token|authorization)["']?\s*[:=]\s*("[^"]*"|[^\s,;&}]+)`), `$1=` + redactedPlaceholder},
+}
+
+// sanitizeErrorText redacts the configured daemon token (exact match first,
+// when non-empty) and the common credential shapes, flattens the text onto a
+// single line and bounds it to max runes (the final rune becomes an
+// ellipsis when truncated). It is the single gate for credential-bearing
+// daemon error text reaching callers.
+func sanitizeErrorText(token, s string, max int) string {
+	if token != "" {
+		s = strings.ReplaceAll(s, token, redactedPlaceholder)
+	}
+	for _, sp := range secretPatterns {
+		s = sp.re.ReplaceAllString(s, sp.repl)
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > max {
+		runes = append(runes[:max-1], '…')
+		s = string(runes)
+	}
+	return s
 }
 
 // NodeInfo serves GET /api/v1/node/info.
@@ -366,9 +417,26 @@ func (c *Client) Reply(ctx context.Context, id, key string, command Command) err
 	return c.taskMutation(ctx, id, replyPath, key, command)
 }
 
+// ReplyTask is Reply with the daemon's {task: ...} success envelope decoded,
+// so callers can acknowledge from the response without a follow-up read.
+// Exactly one POST is sent: the mutation is transactional and its
+// idempotency journal row commits atomically server-side, so this client
+// never retries and never back-fills the result with an extra GET (a caller
+// that needs more freshness may do a bounded read itself). An empty 2xx
+// body (or a missing/null task field) yields the zero Task and nil error.
+func (c *Client) ReplyTask(ctx context.Context, id, key string, command Command) (Task, error) {
+	return c.taskMutationTask(ctx, id, replyPath, key, command)
+}
+
 // Steer serves POST /api/v1/tasks/{id}/steer.
 func (c *Client) Steer(ctx context.Context, id, key string, command Command) error {
 	return c.taskMutation(ctx, id, steerPath, key, command)
+}
+
+// SteerTask is Steer with envelope decoding; see ReplyTask for the exact
+// single-POST / no-retry / empty-body semantics.
+func (c *Client) SteerTask(ctx context.Context, id, key string, command Command) (Task, error) {
+	return c.taskMutationTask(ctx, id, steerPath, key, command)
 }
 
 // Action serves POST /api/v1/tasks/{id}/actions/{action}; only the contract
@@ -378,6 +446,15 @@ func (c *Client) Action(ctx context.Context, id, action, key string, command Com
 		return fmt.Errorf("%w: %q", ErrUnsupportedAction, action)
 	}
 	return c.taskMutation(ctx, id, actionsPath+action, key, command)
+}
+
+// ActionTask is Action with envelope decoding; see ReplyTask for the exact
+// single-POST / no-retry / empty-body semantics.
+func (c *Client) ActionTask(ctx context.Context, id, action, key string, command Command) (Task, error) {
+	if !allowedActions[action] {
+		return Task{}, fmt.Errorf("%w: %q", ErrUnsupportedAction, action)
+	}
+	return c.taskMutationTask(ctx, id, actionsPath+action, key, command)
 }
 
 // taskMutation posts a Command to a task endpoint with the idempotency key.
@@ -390,6 +467,28 @@ func (c *Client) taskMutation(ctx context.Context, id, suffix, key string, comma
 		return fmt.Errorf("daemonclient: encode command: %w", err)
 	}
 	return c.mutate(ctx, http.MethodPost, taskPath+url.PathEscape(id)+suffix, key, payload)
+}
+
+// taskMutationTask is taskMutation with the success envelope decoded into a
+// Task (see ReplyTask). The client-side validation order matches taskMutation.
+func (c *Client) taskMutationTask(ctx context.Context, id, suffix, key string, command Command) (Task, error) {
+	if id == "" {
+		return Task{}, fmt.Errorf("%w: empty task id", ErrInvalidArgument)
+	}
+	payload, err := json.Marshal(command)
+	if err != nil {
+		return Task{}, fmt.Errorf("daemonclient: encode command: %w", err)
+	}
+	if key == "" {
+		return Task{}, ErrMissingKey
+	}
+	var envelope struct {
+		Task Task `json:"task"`
+	}
+	if err := c.doJSONKey(ctx, http.MethodPost, taskPath+url.PathEscape(id)+suffix, payload, &envelope, key); err != nil {
+		return Task{}, err
+	}
+	return envelope.Task, nil
 }
 
 // mutate performs exactly one mutation request, carrying the caller's stable
