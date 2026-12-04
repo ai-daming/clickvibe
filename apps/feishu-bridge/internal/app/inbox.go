@@ -42,7 +42,7 @@ func (a *App) processInboxItem(ctx context.Context, row inboxItem, handled bool)
 	if !handled {
 		if row.decodeErr != nil {
 			a.logger().Error("undecodable inbound payload dropped", "bot", row.id.bot)
-		} else if _, err := a.handleInbound(ctx, row.id.bot, row.msg); err != nil {
+		} else if _, err := a.handleInbound(ctx, row.id.bot, row.msg, row.reserved); err != nil {
 			a.logger().Error("inbound handling failed; kept pending", "bot", row.id.bot)
 			return result
 		}
@@ -80,7 +80,7 @@ func inboxTopicKeys(bot string, msg feishu.Message) (rootKey, threadKey string) 
 
 // handleInbound applies the routing priority: binding > active intake >
 // explicit @Bot + allow_intake. It returns whether the message was consumed.
-func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message) (bool, error) {
+func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message, requireBinding bool) (bool, error) {
 	root, thread := msg.RootID, msg.ThreadID
 	if root == "" && thread == "" {
 		// Threaded-lookup fallback for unthreaded messages: the message id
@@ -92,8 +92,8 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return false, fmt.Errorf("binding lookup: %w", err)
 	}
-	if binding != nil {
-		return a.Bridge.HandleMessage(ctx, bridge.Message{
+	if binding != nil || requireBinding {
+		consumed, err := a.Bridge.HandleMessage(ctx, bridge.Message{
 			Bot:            bot,
 			ChatID:         msg.ChatID,
 			RootID:         root,
@@ -106,6 +106,12 @@ func (a *App) handleInbound(ctx context.Context, bot string, msg feishu.Message)
 			HasAttachments: len(msg.Resources) > 0,
 			CreatedAt:      msg.CreatedAt,
 		})
+		if requireBinding && !consumed && err == nil {
+			// Leave the row pending if its binding changed after admission.
+			// Intake can run when a fresh scan admits it in a general slot.
+			return false, fmt.Errorf("reserved inbox command binding: %w", store.ErrNotFound)
+		}
+		return consumed, err
 	}
 
 	route, ok := a.Config.Route(bot, msg.ChatID)

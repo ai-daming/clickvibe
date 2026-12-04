@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
@@ -184,6 +185,188 @@ func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {
 	pending = h.pendingInbound(t, ctx)
 	if pending[slow.MessageID] || !pending[sameTopic.MessageID] || calls.Load() != 1 {
 		t.Fatalf("drain must ack the admitted row and leave its successor pending, calls=%d pending=%v", calls.Load(), pending)
+	}
+}
+
+func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
+	const otherBot, otherChat = "other-bot", "oc_other"
+	const firstSlow, queued, fast, scopedBot, scopedChat, overflow = 20, 28, 29, 30, 31, 32
+	posted := make(chan int, 16)
+	releaseSlash := make(chan struct{})
+	h := newInboxHarness(t, inboxDaemonTransport(func(r *http.Request) (*http.Response, error) {
+		var issue int
+		if _, err := fmt.Sscanf(r.URL.Path, "/api/v1/tasks/t%d", &issue); err != nil {
+			return nil, fmt.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
+		}
+		body := fmt.Sprintf(`{"id":"t%d","issue_key":"%s#%d","repo":"%s","issue_number":%d,"state":"running","revision":2}`, issue, testRepo, issue, testRepo, issue)
+		if r.Method == http.MethodPost {
+			if !strings.HasSuffix(r.URL.Path, "/steer") {
+				return nil, fmt.Errorf("unexpected daemon write %s", r.URL.Path)
+			}
+			posted <- issue
+			if issue == scopedChat {
+				select {
+				case <-releaseSlash:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			}
+			body = "{}"
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+	h.app.Config.Routes = append(h.app.Config.Routes,
+		config.Route{Bot: otherBot, ChatID: testChatID, Repo: testRepo},
+		config.Route{Bot: testBotName, ChatID: otherChat, Repo: testRepo},
+	)
+	ctx := t.Context()
+	bind := func(issue int, bot, chat string, alias int) {
+		t.Helper()
+		binding := store.Binding{
+			Bot: bot, ChatID: chat, DaemonNodeID: testNodeID,
+			IssueKey: fmt.Sprintf("%s#%d", testRepo, issue), TaskID: fmt.Sprintf("t%d", issue),
+			RootMessageID: fmt.Sprintf("om_root%d", alias), ThreadID: fmt.Sprintf("omt_thread%d", alias),
+		}
+		if _, err := h.db.ReserveExternalBinding(ctx, binding, store.Outbox{Key: binding.IssueKey}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admit := func(bot, chat string, msg feishu.Message) {
+		t.Helper()
+		msg.ChatID = chat
+		if bot == testBotName && chat == testChatID {
+			h.admit(t, ctx, msg)
+			return
+		}
+		ok, err := h.db.AdmitInbound(ctx, store.Inbound{
+			Bot: bot, EventID: msg.EventID, MessageID: msg.MessageID, Payload: mustJSONMsg(t, msg),
+		})
+		if err != nil || !ok {
+			t.Fatalf("admit %s: %v (inserted=%v)", msg.EventID, err, ok)
+		}
+	}
+	message := func(id, text string) feishu.Message {
+		msg := baseMessage(id, "om_"+id, testRequester, time.Now())
+		msg.Text = text
+		return msg
+	}
+	enterModel := make(chan string, 16)
+	releaseModels := make(chan struct{})
+	h.app.Bridge.Responder = inboxResponderFunc(func(op context.Context, req responder.Request) (responder.Result, error) {
+		enterModel <- req.Text
+		select {
+		case <-releaseModels:
+			return responder.Result{Intent: responder.IntentChat, Reply: "你好"}, nil
+		case <-op.Done():
+			return responder.Result{}, op.Err()
+		}
+	})
+	var slowIDs []string
+	for i := range inboxConcurrency {
+		issue := firstSlow + i
+		bind(issue, testBotName, testChatID, issue)
+		msg := message(fmt.Sprintf("slow-%d", issue), "进展如何")
+		msg.RootID = fmt.Sprintf("om_root%d", issue)
+		admit(testBotName, testChatID, msg)
+		slowIDs = append(slowIDs, msg.MessageID)
+	}
+	for _, issue := range []int{queued, fast, overflow} {
+		bind(issue, testBotName, testChatID, issue)
+	}
+	bind(scopedBot, otherBot, testChatID, firstSlow)
+	bind(scopedChat, testBotName, otherChat, firstSlow)
+	stop, done := runTestInbox(t, h.app)
+	for range inboxConcurrency {
+		select {
+		case <-enterModel:
+		case <-time.After(5 * time.Second):
+			t.Fatal("failed to fill the general slots with responders")
+		}
+	}
+
+	older := message("older-attached", "/steered 缩短标题")
+	older.RootID = fmt.Sprintf("om_root%d", queued)
+	older.Resources = []feishu.Resource{{Kind: "image", Key: "img_test"}}
+	admit(testBotName, testChatID, older)
+	successor := message("alias-successor", "/steer 必须等待前一条")
+	successor.ThreadID = fmt.Sprintf("omt_thread%d", queued)
+	admit(testBotName, testChatID, successor)
+	unbound := message("unbound-command", "/steer 未绑定")
+	admit(testBotName, testChatID, unbound)
+
+	expectPost := func(issue int) {
+		t.Helper()
+		select {
+		case got := <-posted:
+			if got != issue {
+				t.Fatalf("steer task = %d, want %d", got, issue)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("steer task %d did not dispatch with all responders blocked", issue)
+		}
+	}
+	explicit := message("fast", "/steer 缩短标题")
+	explicit.RootID = fmt.Sprintf("om_root%d", fast)
+	admit(testBotName, testChatID, explicit)
+	expectPost(fast)
+	botCommand := message("bot-command", "/steer 另一个机器人")
+	botCommand.ThreadID = fmt.Sprintf("omt_thread%d", firstSlow)
+	admit(otherBot, testChatID, botCommand)
+	expectPost(scopedBot)
+	chatCommand := message("chat-command", "/steer 另一个群")
+	chatCommand.ThreadID = botCommand.ThreadID
+	admit(testBotName, otherChat, chatCommand)
+	expectPost(scopedChat)
+
+	extra := message("overflow", "/steer 等待预留名额")
+	extra.RootID = fmt.Sprintf("om_root%d", overflow)
+	admit(testBotName, testChatID, extra)
+	select {
+	case issue := <-posted:
+		t.Fatalf("task %d wrote while every slot was occupied", issue)
+	case text := <-enterModel:
+		t.Fatalf("extra model call while general slots were occupied: %q", text)
+	case <-time.After(2 * inboxPollInterval):
+	}
+	pending := h.pendingInbound(t, ctx)
+	for _, msg := range []feishu.Message{older, successor, unbound, chatCommand, extra} {
+		if !pending[msg.MessageID] {
+			t.Fatalf("%s unexpectedly acknowledged during saturation", msg.MessageID)
+		}
+	}
+
+	stop()
+	close(releaseModels)
+	waitFor(t, "general slots to finish during drain", func() bool {
+		pending := h.pendingInbound(t, ctx)
+		for _, id := range slowIDs {
+			if pending[id] {
+				return false
+			}
+		}
+		return true
+	})
+	select {
+	case <-done:
+		t.Fatal("inbox exited with an admitted reserved command still running")
+	default:
+	}
+	close(releaseSlash)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("inbox did not drain the reserved command")
+	}
+	pending = h.pendingInbound(t, ctx)
+	for _, msg := range []feishu.Message{older, successor, unbound, extra} {
+		if !pending[msg.MessageID] {
+			t.Fatalf("%s should remain unadmitted after drain, pending=%v", msg.MessageID, pending)
+		}
+	}
+	for _, msg := range []feishu.Message{explicit, botCommand, chatCommand} {
+		if pending[msg.MessageID] {
+			t.Fatalf("%s did not finish its ack, pending=%v", msg.MessageID, pending)
+		}
 	}
 }
 

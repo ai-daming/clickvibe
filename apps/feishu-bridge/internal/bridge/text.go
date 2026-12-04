@@ -135,6 +135,13 @@ func slashAttempt(text string) (cmd, payload string, attempt bool) {
 	return cmd, rest, true
 }
 
+// IsDeterministicSlash reports whether bound-thread routing handles text as
+// a slash command or deterministic command guidance in every task state.
+func IsDeterministicSlash(text string) bool {
+	_, _, attempt := slashAttempt(text)
+	return attempt
+}
+
 // isCancelCommand matches a standalone "/cancel".
 func isCancelCommand(text string) bool {
 	return normalizeCommand(text) == "/cancel"

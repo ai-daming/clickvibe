@@ -10,6 +10,26 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
+func TestIsDeterministicSlash(t *testing.T) {
+	for _, text := range []string{
+		" /StEeR\u3000缩短标题 ", "/reply 蓝色", "/cancel", "/resume",
+		"/resolve-unmerged", "/resolve_unmerged", "/approve", "/merge",
+		"/steer", "/reply?", "/resume？", "/cancel extra",
+	} {
+		if !IsDeterministicSlash(text) {
+			t.Errorf("%q should use deterministic slash routing", text)
+		}
+	}
+	for _, text := range []string{
+		"", "merge", "approve?", "/unknown", "/steered 缩短标题",
+		"/steer: 缩短标题", "/resume！", "请执行 /resume", "(/merge)",
+	} {
+		if IsDeterministicSlash(text) {
+			t.Errorf("%q may reach natural triage", text)
+		}
+	}
+}
+
 // TestComposeOutboundTruncation: long bodies keep the GitHub link as a
 // preserved suffix and stay under the 3500 rune budget with mention
 // reserves.

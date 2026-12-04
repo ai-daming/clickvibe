@@ -8,11 +8,15 @@ import (
 	"math"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-const inboxConcurrency = 8
+const (
+	inboxConcurrency      = 8
+	inboxSlashConcurrency = 1
+)
 
 type inboxID struct {
 	bot   string
@@ -24,6 +28,8 @@ type inboxItem struct {
 	msg       feishu.Message
 	decodeErr error
 	keys      [4]string
+	slash     bool
+	reserved  bool
 }
 
 // inboxTopics groups aliases before selecting any work. A later row carrying
@@ -86,7 +92,7 @@ func (a *App) readInbox(ctx context.Context, limit int) ([]inboxItem, error) {
 				root, thread = thread, ""
 			}
 			row.keys[0], row.keys[1] = root, thread
-			knownRoot, knownThread, err := a.storedInboxAliases(ctx, item.Bot, row.msg)
+			knownRoot, knownThread, taskBound, err := a.storedInboxAliases(ctx, item.Bot, row.msg)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, nil
@@ -94,6 +100,7 @@ func (a *App) readInbox(ctx context.Context, limit int) ([]inboxItem, error) {
 				return nil, err
 			}
 			row.keys[2], row.keys[3] = knownRoot, knownThread
+			row.slash = taskBound && !row.msg.Unsupported && bridge.IsDeterministicSlash(row.msg.Text)
 		}
 		if row.keys[0] == "" {
 			row.keys[0] = "\x00" + item.Bot + "\x00" + item.EventID
@@ -106,34 +113,36 @@ func (a *App) readInbox(ctx context.Context, limit int) ([]inboxItem, error) {
 // A binding or active intake can already relate the two aliases even when
 // no pending payload carries both. These are local scheduling reads only;
 // routing is rechecked when the item is handled.
-func (a *App) storedInboxAliases(ctx context.Context, bot string, msg feishu.Message) (string, string, error) {
+func (a *App) storedInboxAliases(ctx context.Context, bot string, msg feishu.Message) (string, string, bool, error) {
 	root, thread := msg.RootID, msg.ThreadID
 	if root == "" && thread == "" {
 		root = msg.MessageID
 	}
 	binding, err := a.Store.BindingByThread(ctx, bot, msg.ChatID, root, thread)
+	taskBound := false
 	switch {
 	case err == nil:
 		root, thread = binding.RootMessageID, binding.ThreadID
+		taskBound = binding.TaskID != ""
 	case errors.Is(err, store.ErrNotFound):
 		in, err := a.Store.IntakeByThread(ctx, bot, msg.ChatID, root, thread)
 		switch {
 		case err == nil:
 			root, thread = in.RootMessageID, in.ThreadID
 		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrConflict):
-			return "", "", nil
+			return "", "", false, nil
 		default:
-			return "", "", fmt.Errorf("inbox intake aliases: %w", err)
+			return "", "", false, fmt.Errorf("inbox intake aliases: %w", err)
 		}
 	case errors.Is(err, store.ErrConflict):
 		// Handling retains the conflicting row and blocks its payload aliases.
-		return "", "", nil
+		return "", "", false, nil
 	default:
-		return "", "", fmt.Errorf("inbox binding aliases: %w", err)
+		return "", "", false, fmt.Errorf("inbox binding aliases: %w", err)
 	}
 	keys := feishu.Message{ChatID: msg.ChatID, RootID: root, ThreadID: thread}
 	rootKey, threadKey := inboxTopicKeys(bot, keys)
-	return rootKey, threadKey, nil
+	return rootKey, threadKey, taskBound, nil
 }
 
 type inboxResult struct {
@@ -150,7 +159,7 @@ func (a *App) runInboxCtx(drain, op context.Context, fail func(error)) error {
 	active := make(map[inboxID]inboxItem)
 	failed := make(map[inboxID]bool)
 	ackOnly := make(map[inboxID]bool)
-	results := make(chan inboxResult, inboxConcurrency)
+	results := make(chan inboxResult, inboxConcurrency+inboxSlashConcurrency)
 	defer func() {
 		// Admission has stopped. Leave handlers and acks on op, which the
 		// app cancels only after the shared grace deadline.
@@ -177,7 +186,7 @@ func (a *App) runInboxCtx(drain, op context.Context, fail func(error)) error {
 		for len(results) > 0 {
 			finish(<-results)
 		}
-		if len(active) < inboxConcurrency {
+		if len(active) < cap(results) {
 			// The store only exposes a prefix read. Include the whole pending
 			// queue so a busy prefix cannot hide an independent topic or an
 			// alias that connects two rows in the prefix.
@@ -211,18 +220,34 @@ func (a *App) admitInbox(drain, op context.Context, rows []inboxItem, topics inb
 	}
 	occupied := make(map[string]bool)
 	live := make(map[string]bool)
+	general, reserved := 0, 0
 	for _, row := range active {
 		topic := topics.find(row.keys[0])
 		occupied[topic], live[topic] = true, true
+		if row.reserved {
+			reserved++
+		} else {
+			general++
+		}
 	}
 	for _, row := range rows {
 		topic := topics.find(row.keys[0])
 		live[topic] = true
-		if occupied[topic] || len(active) == inboxConcurrency || drain.Err() != nil {
+		if occupied[topic] || drain.Err() != nil {
 			continue
 		}
+		// An earlier pending row owns its topic even if it cannot start
+		// on this scan. A reserved command cannot overtake it.
 		occupied[topic] = true
 		if failed[row.id] {
+			continue
+		}
+		if general < inboxConcurrency {
+			general++
+		} else if row.slash && reserved < inboxSlashConcurrency {
+			reserved++
+			row.reserved = true
+		} else {
 			continue
 		}
 		active[row.id] = row
