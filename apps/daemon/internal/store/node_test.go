@@ -109,6 +109,23 @@ func TestNodeDrainBlocksEveryClaim(t *testing.T) {
 	}
 }
 
+func TestClaimWaitsForUnattachedRunnersEvenWithFreeSlots(t *testing.T) {
+	db := openTestStore(t, 25)
+	ctx := t.Context()
+	const repo = "test/unattached"
+	seedTasks(t, db, repo, Queued)
+	parkResume(t, db, repo+"#1", Merging)
+	db.SetUnattachedRunners(1)
+	if _, ok, err := db.Claim(ctx, 4, []string{repo}); err != nil || ok {
+		t.Fatalf("claim before runner resolved: claimed=%t err=%v", ok, err)
+	}
+	db.SetUnattachedRunners(0)
+	task, ok, err := db.Claim(ctx, 4, []string{repo})
+	if err != nil || !ok || task.State != Merging {
+		t.Fatalf("claim after runner resolved: task=%+v claimed=%t err=%v", task, ok, err)
+	}
+}
+
 func TestNodeDrainPersistsAcrossRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "daemon.sqlite")
 	db := openStorePath(t, path)

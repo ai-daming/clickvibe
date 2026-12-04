@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -212,20 +213,14 @@ func (runners unattachedRunners) refresh(ctx context.Context, db *store.Store) {
 				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				if err != nil || latest.ChildPID <= 0 || latest.ShimID != meta.ShimID || latest.TaskID != taskID {
+				if err != nil || latest.ShimID != meta.ShimID || latest.TaskID != taskID {
 					active = true
 					break
 				}
 				meta, records[i] = latest, latest
 			}
-			if meta.ChildStartTime == "" {
-				if _, err := sysproc.ProcessMarker(ctx, meta.ChildPID); !errors.Is(err, sysproc.ErrProcessAbsent) {
-					active = true
-					break
-				}
-				continue
-			}
-			if live, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime); err != nil || live {
+			if recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) ||
+				recovery.ProcessMayBeLive(ctx, meta.ShimPID, meta.ShimStartTime) {
 				active = true
 				break
 			}
@@ -243,14 +238,13 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 	if err != nil {
 		return nil, nil, err
 	}
-	grouped := make(map[string][]shim.Meta)
+	unattached := make(unattachedRunners)
 	for _, meta := range records {
-		grouped[meta.TaskID] = append(grouped[meta.TaskID], meta)
+		unattached[meta.TaskID] = append(unattached[meta.TaskID], meta)
 	}
 	var plans []taskAdoption
-	unattached := make(unattachedRunners)
 	skip := make(map[string]bool)
-	for taskID, metas := range grouped {
+	for taskID, metas := range unattached {
 		task, err := db.Task(ctx, taskID)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
@@ -258,15 +252,11 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 		if err != nil {
 			return nil, nil, err
 		}
-		if task.State == store.Reconcile || task.PendingEffect != "" {
-			unattached[taskID] = metas
-		}
 		plan, err := eligibleRunners(ctx, db, task, metas)
 		if err != nil {
 			if err := markAttachFailure(ctx, db, task, err); err != nil {
 				return nil, nil, err
 			}
-			unattached[taskID] = metas
 			skip[taskID] = true
 			continue
 		}
@@ -281,11 +271,14 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 	type pending struct {
 		execution scheduler.Adopted
 		ready     <-chan error
+		plan      taskAdoption
 	}
 	pendingPlans := make([]pending, 0, len(plans))
 	for _, plan := range plans {
 		ready, done := make(chan error, 1), make(chan error, 1)
-		pendingPlans = append(pendingPlans, pending{scheduler.Adopted{Task: plan.task, Done: done}, ready})
+		pendingPlans = append(pendingPlans, pending{
+			execution: scheduler.Adopted{Task: plan.task, Done: done}, ready: ready, plan: plan,
+		})
 		go func() {
 			defer close(done)
 			var once sync.Once
@@ -307,18 +300,29 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 	for _, plan := range pendingPlans {
 		select {
 		case err := <-plan.ready:
+			taskID := plan.execution.Task.ID
 			if err == nil {
+				unattached[taskID] = slices.DeleteFunc(unattached[taskID], func(meta shim.Meta) bool {
+					if plan.plan.reviewer != nil && meta.ShimID == plan.plan.reviewer.ShimID {
+						return true
+					}
+					return slices.ContainsFunc(plan.plan.actors, func(actor shim.Meta) bool {
+						return meta.ShimID == actor.ShimID
+					})
+				})
 				continue
 			}
 			if err := markAttachFailure(ctx, db, plan.execution.Task, err); err != nil {
 				return executions, unattached, err
 			}
-			unattached[plan.execution.Task.ID] = grouped[plan.execution.Task.ID]
 		case <-ctx.Done():
 			return executions, unattached, ctx.Err()
 		}
 	}
 	unattached.refresh(ctx, db)
+	if len(unattached) != 0 {
+		log.Printf("scheduler claims paused: %d task(s) still have an unattached runner; inspect runner state or use explicit hard shutdown", len(unattached))
+	}
 	return executions, unattached, nil
 }
 

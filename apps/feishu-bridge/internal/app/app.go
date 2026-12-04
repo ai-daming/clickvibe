@@ -31,7 +31,10 @@ const (
 	sendTimeout       = 30 * time.Second
 	scanTimeout       = 15 * time.Second
 	discoverTimeout   = 20 * time.Second
-	shutdownGrace     = 15 * time.Second
+	// Allow admitted operations to settle for 29s, then reserve 1s for
+	// cancellation within the systemd unit's 30s stop budget.
+	shutdownGrace  = 29 * time.Second
+	postCancelWait = 1 * time.Second
 
 	// Dynamic root reaction delivery runs on its own supervised loop with
 	// the same polling/batch conventions as the outbox; reactionPersistGrace
@@ -58,6 +61,11 @@ type App struct {
 	// repo-keyed bridge.Service.Owners routing table.
 	Routing map[string]*daemonclient.Client
 	Logger  *slog.Logger
+
+	// grace, when positive, overrides shutdownGrace. It is an unexported
+	// injection point (no mutable global) so tests can exercise the drain
+	// deadline with a tiny budget.
+	grace time.Duration
 }
 
 func (a *App) logger() *slog.Logger {
@@ -67,8 +75,16 @@ func (a *App) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// Run boots the whole service and blocks until ctx is cancelled or a worker
-// fails. All workers are cancelled and joined before Run returns.
+// graceBudget returns the effective cooperative drain deadline.
+func (a *App) graceBudget() time.Duration {
+	if a.grace > 0 {
+		return a.grace
+	}
+	return shutdownGrace
+}
+
+// Run boots the service and drains admitted work when ctx is cancelled or a
+// worker fails. Workers have a bounded period to exit.
 func Run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
@@ -193,11 +209,20 @@ func newIntake(cfg config.Config, db *store.Store, bots map[string]*feishu.Clien
 	})
 }
 
-// run starts all workers and waits for shutdown. The first worker error is
-// returned after every worker has finished.
+// run starts all workers and waits for shutdown. Two context scopes are
+// used: the admission context is parent-derived and cancels immediately on
+// SIGTERM or the first worker failure (stop accepting new Feishu events and
+// new SSE frames); the operation context is detached from the parent via
+// context.WithoutCancel and is cancelled only when the grace budget expires
+// or after every worker has finished, so already-admitted durable work
+// (inbox/outbox items, intake promotion, SSE event + cursor writes) can
+// settle, including its durable SQL acks. The first worker failure is
+// preserved and returned after shutdown completes.
 func (a *App) run(ctx context.Context) error {
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	admission, cancelAdmission := context.WithCancel(ctx)
+	defer cancelAdmission()
+	operation, cancelOperation := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelOperation()
 
 	var (
 		wg      sync.WaitGroup
@@ -205,7 +230,7 @@ func (a *App) run(ctx context.Context) error {
 		firstOp error
 	)
 	fail := func(what string, err error) {
-		if err == nil || runCtx.Err() != nil {
+		if err == nil || admission.Err() != nil {
 			return
 		}
 		mu.Lock()
@@ -213,45 +238,49 @@ func (a *App) run(ctx context.Context) error {
 			firstOp = fmt.Errorf("%s: %w", what, err)
 		}
 		mu.Unlock()
-		cancel()
+		a.logger().Error("worker failed", "worker", what, "error", err)
+		cancelAdmission()
 	}
-	spawn := func(what string, fn func(context.Context) error) {
+	spawn := func(what string, fn func(drain, op context.Context) error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := fn(runCtx)
-			if err == nil && runCtx.Err() == nil {
+			err := fn(admission, operation)
+			if err == nil && admission.Err() == nil {
 				// A worker exiting cleanly while the service is still running
 				// is unexpected; treat it as a failure so supervision restarts
 				// the process instead of silently losing a pipeline stage.
 				err = fmt.Errorf("worker exited unexpectedly while service is running")
 			}
-			if err != nil && runCtx.Err() == nil {
-				a.logger().Error("worker failed", "worker", what, "error", err)
+			if err != nil && admission.Err() == nil {
 				fail(what, err)
 			}
 		}()
 	}
 
-	// Feishu listeners: durable admission only, no external calls.
+	// Feishu listeners: durable admission only, no external calls. Listen
+	// runs on the admission context so the WebSocket subscription stops
+	// accepting events immediately on drain; the SDK cancels the dispatch
+	// context it hands the callback, and onMessage rejects any in-flight
+	// configured event without success-acking it.
 	for name := range a.Config.Bots {
 		botName := name
-		spawn("feishu-listener:"+botName, func(ctx context.Context) error {
-			return a.listenBot(ctx, botName)
+		spawn("feishu-listener:"+botName, func(drain, _ context.Context) error {
+			return a.listenBot(drain, botName)
 		})
 	}
-	spawn("inbox", a.runInbox)
-	spawn("outbox", a.runOutbox)
+	spawn("inbox", a.runInboxCtx)
+	spawn("outbox", a.runOutboxCtx)
 	spawn("reactions", a.runRootReactions)
-	spawn("intake", a.Intake.Run)
+	spawn("intake", a.Intake.RunDrain)
 	for _, d := range a.Config.Daemons {
 		node := d
-		spawn("bridge-node:"+node.NodeID, func(ctx context.Context) error {
-			return a.Bridge.RunNode(ctx, a.Nodes[node.NodeID])
+		spawn("bridge-node:"+node.NodeID, func(drain, op context.Context) error {
+			return a.Bridge.RunDrain(drain, op, a.Nodes[node.NodeID])
 		})
 	}
 
-	<-runCtx.Done()
+	<-admission.Done()
 	a.logger().Info("shutting down")
 	done := make(chan struct{})
 	go func() {
@@ -260,8 +289,17 @@ func (a *App) run(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
-	case <-time.After(shutdownGrace):
-		a.logger().Warn("graceful shutdown timed out")
+	case <-time.After(a.graceBudget()):
+		a.logger().Warn("graceful drain deadline exceeded; cancelling in-flight operations",
+			"grace", a.graceBudget())
+		// Synchronously signal operation cancellation on the deadline; never
+		// wait unboundedly for a worker to notice.
+		cancelOperation()
+		select {
+		case <-done:
+		case <-time.After(postCancelWait):
+			a.logger().Error("workers did not stop after operation cancellation")
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()

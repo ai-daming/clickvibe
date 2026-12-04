@@ -285,6 +285,7 @@ stateDiagram-v2
 | **节点状态** | `GET /api/v1/node/info` | 节点 ID、版本、健康度、槽位 `used/capacity`、Drain 状态、活跃执行数、托管 Repo、可用后端探测 |
 | **节点容量** | `PUT /api/v1/node/config` | 设置运行中的 `max_concurrent_tasks` 并持久化。调低容量后，已开始的任务继续执行 |
 | **节点排空** | `POST /api/v1/node/drain`、`POST /api/v1/node/undrain` | 开始或结束排空。默认 `stage`，也可用 `{"mode":"task"}` |
+| **彻底停机** | `POST /api/v1/node/shutdown?kill_runners=true` | 等待正在进行的远端写入收尾，关闭执行进程和 Daemon |
 | | `GET / PUT /api/v1/repos/{owner}/{repo}/config` | Repo 级配置热读写（ETag 乐观锁） |
 | **发现** | `POST /api/v1/discovery/scan` | 立即触发一轮发现扫描（仍走正常 FIFO） |
 | **任务与可观测性** | `GET /api/v1/tasks` | 任务列表（支持 `repo`、`state`、`needs_attention` 过滤） |
@@ -301,10 +302,30 @@ stateDiagram-v2
 ## 9. 构建、部署与运维（`daming-ubuntu`）
 
 - **交叉编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/clickvibe-daemon-linux-amd64 ./cmd/clickvibe-daemon`
-- **部署清单**：含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`（同时建软链 `/opt/clickvibe/bin/cv-worker`）、配置 `/etc/clickvibe/config.json`（`0600`）、密钥 `EnvironmentFile=/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。
+- **部署清单**。含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`、配置 `/etc/clickvibe/config.json`（`0600`）、凭据文件 `/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。Daemon 在 `state_dir/runtime/bin/` 维护 Lead 使用的 `cv-worker` 入口。
 - **维护协议**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
 - **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
-- **离线运维**：`--status` 只读查看全局状态与 Run Tree 摘要；`--resume <task-id>`、`--resolve-unmerged <task-id>` 离线恢复；`SIGTERM` 优雅停机（停领新单、关 SSE、终止子进程组、`TimeoutStopSec=60`）。
+- **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。
+
+### 9.1 热升级与排空
+
+`SIGTERM` 停止领单和轮询。Daemon 等当前远端写入及其确认落库后解除执行进程连接，随后释放 SQLite 实例锁。新进程先接管仍在运行的 Shim、处理已有退出记录和恢复槽位，再启动调度。首次从旧版启用 Shim 时，先等已有执行结束，再切换二进制和服务模板。
+
+启动日志出现 `scheduler claims paused` 时，仍有未接管的旧执行，节点保留控制 API 并暂停领单。旧执行确认退出后自动恢复领单。运维需要结束残留执行时可使用下文的彻底停机接口。
+
+Linux 使用 [systemd 单元模板](../../apps/daemon/deploy/clickvibe-daemon.service)。更新单元后运行 `systemctl daemon-reload`。使用同目录的临时文件原子替换二进制，再重启服务。
+
+```sh
+install -m 0755 apps/daemon/dist/clickvibe-daemon-linux-amd64 /opt/clickvibe/bin/clickvibe-daemon.new
+mv -f /opt/clickvibe/bin/clickvibe-daemon.new /opt/clickvibe/bin/clickvibe-daemon
+systemctl restart clickvibe-daemon
+```
+
+`systemctl reload clickvibe-daemon` 应用配置文件中的节点并发值。远端写入超过服务停止时限时，旧进程继续持锁，直到写入结算。查看服务日志即可确认当前等待状态。
+
+macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plist.example)。把服务用户、工作目录、配置和可用 CLI 路径替换为本机值，凭据文件须使用该服务用户可读的 shell 变量定义。原子替换后发送 `launchctl kill SIGTERM system/com.clickvibe.daemon`。确认旧 Daemon 退出，再执行 `launchctl kickstart system/com.clickvibe.daemon`。修改并发配置后发送 `launchctl kill SIGHUP system/com.clickvibe.daemon`。
+
+宿主机维护前用 `POST /api/v1/node/drain` 排空，轮询 `GET /api/v1/node/info` 直到 `active_runners=0`。排空跨重启保留，恢复服务后调用 `POST /api/v1/node/undrain`。需要终止执行进程时，使用经过 Bearer 鉴权的 `POST /api/v1/node/shutdown?kill_runners=true`。
 
 使用用户级 systemd 的节点可以把本机代理变量放在 `~/.config/clickvibe/proxy.env`，通过服务 drop-in 加载。文件中的变量用 `KEY=value` 格式。
 

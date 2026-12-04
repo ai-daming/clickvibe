@@ -628,8 +628,8 @@ exit 0
 func TestGHUploadAttachmentTimeoutOneAttempt(t *testing.T) {
 	dir := writeFakeGH(t, `#!/bin/sh
 `+attachmentFakeProbe+`
-sleep 5
-exit 0
+req_upload
+exec sleep 30
 `)
 	log := filepath.Join(dir, "args.log")
 	t.Setenv("GHIT_LOG", log)
@@ -637,7 +637,7 @@ exit 0
 	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 150 * time.Millisecond}
+	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 2 * time.Second}
 	_, err := g.UploadAttachment(context.Background(), dir, 42, "a.bin", "image/png", src)
 	if err == nil || !strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("want timeout error, got %v", err)
@@ -770,8 +770,8 @@ func TestGHUploadAttachmentParentCancelKeepsReasonAndStderr(t *testing.T) {
 `+attachmentFakeProbe+`
 req_upload
 echo 'gh: parent went away while streaming secret=TOPSECRET' >&2
-sleep 5
-exit 0
+: > "${0%/*}/stderr-written"
+exec sleep 30
 `)
 	log := filepath.Join(dir, "args.log")
 	t.Setenv("GHIT_LOG", log)
@@ -779,14 +779,17 @@ exit 0
 	if err := os.WriteFile(src, []byte("b"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 2 * time.Second}
-	ctx, cancel := context.WithCancel(context.Background())
+	g := &GH{Bin: filepath.Join(dir, "gh"), Timeout: 10 * time.Second}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
 	go func() {
-		time.Sleep(100 * time.Millisecond)
-		cancel()
+		_, err := g.UploadAttachment(ctx, dir, 42, "a.bin", "image/png", src)
+		result <- err
 	}()
-	_, err := g.UploadAttachment(ctx, dir, 42, "a.bin", "image/png", src)
+	awaitFakeGHStderr(t, dir)
 	cancel()
+	err := <-result
 	if err == nil {
 		t.Fatal("want error")
 	}

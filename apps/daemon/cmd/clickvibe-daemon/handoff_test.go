@@ -72,6 +72,12 @@ func TestUnattachedActorsReserveOneSlotUntilTheyExit(t *testing.T) {
 	if used, err := db.ActiveCount(ctx); err != nil || used != 1 {
 		t.Fatalf("held slots = %d, err = %v", used, err)
 	}
+	runners["task"] = []shim.Meta{{Dir: root, ShimPID: os.Getpid(), ShimStartTime: identity,
+		ChildPID: os.Getpid(), ChildStartTime: "previous"}}
+	runners.refresh(ctx, db)
+	if used, err := db.ActiveCount(ctx); err != nil || used != 1 {
+		t.Fatalf("held slots while the Shim is still live = %d, err = %v", used, err)
+	}
 	exit, err := json.Marshal(shim.Exit{FinishedAt: time.Now()})
 	if err != nil {
 		t.Fatal(err)

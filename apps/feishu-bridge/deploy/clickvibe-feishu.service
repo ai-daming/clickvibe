@@ -21,6 +21,8 @@ ExecStart=/usr/local/bin/clickvibe-feishu --config /etc/clickvibe/feishu-bridge.
 EnvironmentFile=-/etc/clickvibe/feishu-bridge.env
 Restart=on-failure
 RestartSec=5s
+# SIGTERM stops admission. Allow the app's 29s drain and 1s cancellation join.
+TimeoutStopSec=30
 # Hardened defaults; widen only as needed.
 NoNewPrivileges=true
 ProtectSystem=strict

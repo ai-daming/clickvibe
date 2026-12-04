@@ -39,9 +39,8 @@ func (s *Store) ActiveCount(ctx context.Context) (int, error) {
 	return count + int(s.unattachedRunners.Load()), err
 }
 
-// SetUnattachedRunners accounts for old executions that startup isolated for
-// reconciliation but could not prove had exited. A task consumes one
-// reservation even if several of its retained actors are still running.
+// SetUnattachedRunners counts old executions whose handoff or exit could not
+// be confirmed. Claim stays paused while any remain.
 func (s *Store) SetUnattachedRunners(count int) {
 	s.unattachedRunners.Store(int64(count))
 }
@@ -64,7 +63,7 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 		if err != nil {
 			return err
 		}
-		if settings.Draining {
+		if settings.Draining || s.unattachedRunners.Load() > 0 {
 			return nil
 		}
 		limit := capacity
@@ -75,7 +74,7 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 		if err := tx.QueryRow("SELECT COUNT(*) FROM tasks WHERE " + taskSlotActive).Scan(&total); err != nil {
 			return err
 		}
-		if total+int(s.unattachedRunners.Load()) >= limit {
+		if total >= limit {
 			return nil
 		}
 		// The merge pass scans every enabled repo, so gate it on one global

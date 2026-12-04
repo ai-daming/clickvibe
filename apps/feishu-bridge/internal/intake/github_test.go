@@ -365,17 +365,7 @@ exec sleep 30
 		_, err := g.GetIssue(ctx, dir, "o/r", 7)
 		result <- err
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		_, err := os.Stat(filepath.Join(dir, "stderr-written"))
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
-			t.Fatalf("fake gh did not write its diagnostic: %v", err)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	awaitFakeGHStderr(t, dir)
 	cancel()
 	err := <-result
 	if err == nil {
@@ -390,6 +380,21 @@ exec sleep 30
 	}
 	if strings.Contains(msg, "TOPSECRET") || strings.Contains(msg, "\n") {
 		t.Fatalf("diagnostic leaked or multi-line: %s", msg)
+	}
+}
+
+func awaitFakeGHStderr(t *testing.T, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := os.Stat(filepath.Join(dir, "stderr-written"))
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			t.Fatalf("fake gh did not write its diagnostic: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
