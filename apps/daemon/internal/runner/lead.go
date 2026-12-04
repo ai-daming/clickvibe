@@ -256,9 +256,9 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		}
 		return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
 	}
-	if task.PRNumber > 0 && storedReviewBaseline(task.ReviewReport) == head {
-		// Same-HEAD bypass: no normal push follows, so persist the latest
-		// base separately before handing off.
+	if task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head {
+		// Same-HEAD bypass requires a prior freeze. CI routing clears the
+		// freeze, so a historical report alone follows normal delivery.
 		if task.ReviewedBaseSHA != latest {
 			if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
 				return err

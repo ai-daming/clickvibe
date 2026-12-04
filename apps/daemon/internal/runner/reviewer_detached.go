@@ -36,6 +36,16 @@ type reviewerTurnResult struct {
 	TokensOut int    `json:"tokens_out,omitempty"`
 }
 
+// detachedCIRoute records the intended CI handoff before routing it. Resume
+// still requires the durable task to show that the handoff took effect.
+type detachedCIRoute struct {
+	Summary         string `json:"summary"`
+	State           string `json:"state"`
+	ReviewRounds    int    `json:"review_rounds"`
+	CIRepairRounds  int    `json:"ci_repair_rounds"`
+	BaseDriftRounds int    `json:"base_drift_rounds"`
+}
+
 // reviewContinuation is the frozen binding persisted beside the verified
 // run log before a detached reviewer launches. It lets a new daemon resume
 // the exact review turn without re-sending the prompt, and fails closed when
@@ -54,6 +64,7 @@ type reviewContinuation struct {
 	Model            string              `json:"model"`
 	PRDigest         string              `json:"pr_digest"`
 	Result           *reviewerTurnResult `json:"result,omitempty"`
+	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
 }
 
 // prDigest binds the review outcome to the exact PR title/body snapshot that
@@ -403,6 +414,22 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 			return ErrHotDetach
 		}
+		var failure *ciFailure
+		if errors.As(err, &failure) && task.State == store.Reviewing && task.PendingEffect == "" {
+			route := &detachedCIRoute{
+				Summary: safeAttentionReport(err.Error()), State: store.NeedsInput,
+				ReviewRounds: task.ReviewRounds, CIRepairRounds: task.CIRepairRounds,
+				BaseDriftRounds: task.BaseDriftRounds,
+			}
+			if task.CIRepairRounds < repo.MaxCIRepairRounds {
+				route.State = store.Running
+				route.CIRepairRounds++
+			}
+			binding.CIRoute = route
+			if ferr := saveReviewContinuation(*run, *binding); ferr != nil {
+				return fmt.Errorf("persist detached CI handoff: %w", ferr)
+			}
+		}
 		if routeErr := e.routeReviewCIError(ctx, task, repo, err); routeErr != nil {
 			if ferr := e.fail(ctx, *task, routeErr); ferr != nil {
 				return errors.Join(err, ferr)
@@ -545,6 +572,17 @@ func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review
 	}
 }
 
+func (r *detachedCIRoute) applied(task *store.Task) bool {
+	if r == nil || r.Summary == "" || task.ReviewedSHA != "" ||
+		task.ApprovedSHA != "" || task.ReviewedBaseSHA != "" ||
+		task.ReviewRounds != r.ReviewRounds || task.CIRepairRounds != r.CIRepairRounds ||
+		task.BaseDriftRounds != r.BaseDriftRounds || task.State != r.State {
+		return false
+	}
+	return task.State == store.Running && task.ResumeState == "" ||
+		task.State == store.NeedsInput && task.ResumeState == store.Running
+}
+
 // resumeReviewerRole keeps the full reviewer role (including Sandbox) for a
 // resumed session, falling back to the persisted backend/model when the repo
 // configuration changed between restarts.
@@ -632,8 +670,16 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	// never a new review turn and never a second round increment. It is
 	// gated behind the local worktree proof and a verified Attach below.
 	applied := perr == nil && outcomeApplied(&task, binding, parsed) && appliedRoundsMatch(&task, run, binding, parsed)
-	if !applied && task.State != store.Reviewing {
+	// CI routing clears the candidate freeze and approval. A matching
+	// historical report can remain, even when this turn never applied.
+	ciRouted := perr == nil && parsed.Decision == review.Approve && binding.CIRoute.applied(&task)
+	if !applied && !ciRouted && task.State != store.Reviewing {
 		return fmt.Errorf("runner: shim %s does not belong to the reviewing task %s", meta.ShimID, task.ID)
+	}
+	if ciRouted {
+		if err := matchStoredSessionID(run, binding.Result); err != nil {
+			return err
+		}
 	}
 	repo, err := e.ResolveRepo(ctx, task.Repo)
 	if err != nil {
@@ -674,8 +720,12 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	} else if binding.Result == nil {
 		return fmt.Errorf("runner: reviewer run %d finished without a durable result", run.ID)
 	}
-	if applied {
-		return e.resumeAppliedReviewer(ctx, task, run, binding, ws, scratch, session, writer, notify)
+	if applied || ciRouted {
+		var cause error
+		if ciRouted {
+			cause = errors.New(binding.CIRoute.Summary)
+		}
+		return e.resumeAppliedReviewer(ctx, task, run, binding, ws, scratch, session, writer, notify, cause)
 	}
 	if !offline {
 		// Live attach: local validation and reopen are done, so the new
@@ -844,7 +894,7 @@ func (e *Engine) finishResumedReviewer(ctx context.Context, task store.Task, rep
 // through the standard pipeline when active.
 func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run store.Run,
 	binding reviewContinuation, ws, scratch Workspace, session *reviewerSession,
-	writer *runlog.Writer, notify func(),
+	writer *runlog.Writer, notify func(), cause error,
 ) error {
 	if run.Status == "starting" || run.Status == "running" {
 		if hotDetach(ctx, nil) {
@@ -859,7 +909,7 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 			defer func() { _ = writer.Close() }()
 		}
 		run.TokensIn, run.TokensOut = binding.Result.TokensIn, binding.Result.TokensOut
-		if err := finishReviewerRun(ctx, writer, run, nil); err != nil {
+		if err := finishReviewerRun(ctx, writer, run, cause); err != nil {
 			return err
 		}
 	}

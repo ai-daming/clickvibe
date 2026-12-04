@@ -444,6 +444,100 @@ func TestResumeReviewerReusesAppliedOutcome(t *testing.T) {
 	}
 }
 
+func TestResumeReviewerFinalizesInterruptedCIRoute(t *testing.T) {
+	for _, limit := range []int{0, 2} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+			ctx := t.Context()
+			repo.MaxCIRepairRounds = limit
+			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				// The new turn can produce byte-identical output at the same HEAD.
+				current.ReviewReport, current.ReviewRounds = approveVerdictText(), 1
+				current.ReviewedBaseSHA = reviewFrozenBase
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+			run := seedHotDetachedReview(t, engine, &task, repo, wsDir, initial)
+			binding, err := loadReviewContinuation(run, &task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := &reviewerTurnResult{Text: approveVerdictText(), SessionID: "sess-1"}
+			verdict, err := review.Parse(result.Text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host := engine.GitHub.(*fakeReviewGitHub)
+			host.pr.ChecksGreen = false
+			host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+			writer, err := runlog.Reopen(ctx, engine.Store, engine.LogRoot, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ws := Workspace{Dir: wsDir, BaseSHA: reviewFrozenBase, Branch: task.Branch}
+			scratch := Workspace{Dir: binding.ScratchWorkspace, BaseSHA: reviewFrozenBase}
+			err = engine.applyDetachedOutcome(ctx, &task, repo, &run, &binding, ws, scratch,
+				&reviewerSession{DetachableSession: initial}, writer, verdict, result, func() {})
+			if err == nil || !strings.Contains(err.Error(), "writer closed") || worktrees.cleanups != 0 {
+				t.Fatalf("expected interruption after CI routing and before cleanup, got %v (%d cleanups)", err, worktrees.cleanups)
+			}
+			routed, err := engine.Store.Task(ctx, task.ID)
+			wantState, wantRounds := store.NeedsInput, 0
+			if limit > 0 {
+				wantState, wantRounds = store.Running, 1
+			}
+			if err != nil || routed.State != wantState || routed.CIRepairRounds != wantRounds ||
+				routed.ReviewRounds != 1 || routed.ReviewReport != approveVerdictText() ||
+				routed.ReviewedSHA != "" || routed.ApprovedSHA != "" || routed.ReviewedBaseSHA != "" {
+				t.Fatalf("CI transition was not durable: %+v (%v)", routed, err)
+			}
+			if active, err := engine.Store.Run(ctx, task.ID, run.ID); err != nil || active.Status != "running" {
+				t.Fatalf("reviewer run should still be active: %+v (%v)", active, err)
+			}
+			// The resumed reviewer must finalize the same failed run without
+			// re-reading CI, applying the verdict, or routing CI a second time.
+			engine.GitHub = &ciSequenceGitHub{GitHub: host}
+			engine.DrainMode = func(context.Context) (string, error) { return "stage", nil }
+			attached := &fakeDetachable{events: make(chan SessionEvent), sessionID: "sess-1"}
+			engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+				return attached, nil
+			}
+			meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+				RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+			probe := resumeProbe{}
+			if err := engine.ResumeReviewer(ctx, routed, meta, probe.ready); err != nil {
+				t.Fatal(err)
+			}
+			finished, err := engine.Store.Run(ctx, task.ID, run.ID)
+			if err != nil || finished.Status != "failed" || !strings.Contains(finished.Summary, "compile (FAILURE)") ||
+				probe.calls != 1 || probe.err != nil || attached.closes != 1 || worktrees.cleanups != 1 {
+				t.Fatalf("interrupted reviewer did not finalize: %+v (%v), ready=%+v, closes=%d, cleanups=%d",
+					finished, err, probe, attached.closes, worktrees.cleanups)
+			}
+			final, err := engine.Store.Task(ctx, task.ID)
+			if limit > 0 {
+				wantState = store.Queued
+			}
+			if err != nil || final.State != wantState || final.ResumeState != store.Running ||
+				final.ReviewRounds != 1 || final.CIRepairRounds != wantRounds || final.ReviewReport != routed.ReviewReport ||
+				final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewedBaseSHA != "" {
+				t.Fatalf("resuming re-applied the review outcome or CI route: %+v (%v)", final, err)
+			}
+			if messages, err := engine.Store.PendingActorMessages(ctx, task.ID, store.LeadActorID(task.ID)); err != nil ||
+				len(messages) != wantRounds {
+				t.Fatalf("unexpected CI messages after resume: %+v (%v)", messages, err)
+			}
+		})
+	}
+}
+
 func TestCompleteReviewManualGateRejectsMovedBase(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 	// The true latest Git base advanced past the frozen baseline: the manual

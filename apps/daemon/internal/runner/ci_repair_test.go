@@ -13,11 +13,132 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+const priorDesignReport = `{"decision":"CHANGES_REQUIRED","baseline":"1111111111111111111111111111111111111111","summary":"previous blocking finding","breakerState":"DESIGN_TRIPPED","scopeAudit":"INCOMPLETE"}`
+
+func TestCIRepairKeepsReviewHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, state              string
+		limit, rounds, nextRound int
+	}{
+		{"automatic", store.Running, 3, 1, 2},
+		{"opt out", store.NeedsInput, 0, 0, 0},
+		{"exhausted", store.NeedsInput, 3, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, _, wsDir := newReviewerFixture(t)
+			ctx := t.Context()
+			repo.MaxCIRepairRounds = tc.limit
+			task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+				current.ReviewReport = priorDesignReport
+				current.ReviewRounds, current.ConsecutiveDesignTrips = 2, 1
+				current.CIRepairRounds = tc.rounds
+				current.ReviewedSHA, current.ApprovedSHA = reviewCandidateHEAD, reviewCandidateHEAD
+				current.ReviewedBaseSHA = reviewFrozenBase
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr := engine.GitHub.(*fakeReviewGitHub).pr
+			pr.ChecksGreen = false
+			_, gateErr := engine.waitForChecks(ctx, &task, repo, Workspace{Dir: wsDir}, pr,
+				reviewCandidateHEAD, reviewFrozenBase, true)
+			if !errors.Is(gateErr, merge.ErrChecksFailed) {
+				t.Fatalf("expected failed checks, got %v", gateErr)
+			}
+			if err := engine.routeReviewCIError(ctx, &task, repo, gateErr); err != nil {
+				t.Fatal(err)
+			}
+			current, err := engine.Store.Task(ctx, task.ID)
+			if err != nil || current.State != tc.state || current.CIRepairRounds != tc.nextRound ||
+				current.ReviewRounds != 2 || current.ConsecutiveDesignTrips != 1 ||
+				current.ReviewedSHA != "" || current.ApprovedSHA != "" || current.ReviewedBaseSHA != "" ||
+				current.ReviewReport != priorDesignReport {
+				t.Fatalf("CI route lost history or retained current approval: %+v (%v)", current, err)
+			}
+			controller := NewTaskController(ControllerConfig{Task: current, Repo: repo})
+			controller.actors["first"] = &controllerActor{
+				actor: store.Actor{Role: "worker", TargetFiles: []string{"first.go"}},
+				turn:  &store.ActorTurn{},
+			}
+			if err := controller.canRunWorker("second", []string{"second.go"}); err == nil ||
+				!strings.Contains(err.Error(), "DESIGN_TRIPPED") {
+				t.Fatalf("Design Reset failed to reject a second Worker: %v", err)
+			}
+			if prompt := reviewerPrompt("skill", discovery.Issue{}, pr, nil, current, "diff"); !strings.Contains(prompt, priorDesignReport) {
+				t.Fatal("independent Reviewer lost prior findings")
+			}
+		})
+	}
+}
+
+func TestCIRepairSameHeadLeadDoneRequiresFreshReview(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	f.repo.MaxCIRepairRounds = 2
+	head := f.commitCandidate("candidate")
+	f.seedPR17()
+	base := f.originBase()
+	report := fmt.Sprintf(`{"decision":"APPROVE","baseline":%q,"summary":"historical approval"}`, head)
+	f.seedMergingAdmission(func(task *store.Task) {
+		task.ResumeState, task.Branch, task.PRNumber = store.Reviewing, strictIssueBranch, 17
+		task.ReviewReport, task.ReviewRounds = report, 1
+		task.ReviewedSHA, task.ApprovedSHA, task.ReviewedBaseSHA = head, head, base
+	})
+	task := f.claimQueued()
+	ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, task.IssueNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.engine.routeReviewCIError(f.ctx, &task, f.repo, &ciFailure{
+		workspace: ws, prNumber: 17, head: head, summary: "compile (FAILURE)",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var leadSawHistory bool
+	worktrees := &ciLeadWorktrees{WorktreeManager: f.engine.Worktrees}
+	f.engine.Worktrees = worktrees
+	f.engine.NewDriver = func(config.Role) (SessionDriver, error) {
+		return &fixtureLeadDriver{
+			sessionID: "ci-repair-lead", events: make(chan SessionEvent, 4),
+			fake: func(_ context.Context, req AgentRequest, _ Hooks) (Result, error) {
+				leadSawHistory = strings.Contains(req.Prompt, report)
+				return Result{Text: `{"status":"done","summary":"External CI issue resolved"}`}, nil
+			},
+		}, nil
+	}
+	if err := f.engine.lead(f.ctx, &task, f.repo); err != nil {
+		t.Fatal(err)
+	}
+	if !leadSawHistory || task.State != store.Reviewing || task.ReviewedBaseSHA != base ||
+		task.ReviewedSHA != "" || task.ApprovedSHA != "" || task.ReviewRounds != 1 ||
+		task.ReviewReport != report || f.host.branchHead(strictIssueBranch) != head || worktrees.pushes != 1 {
+		t.Fatalf("same-HEAD Lead done did not hand off to fresh review: %+v (Lead saw history: %t)", task, leadSawHistory)
+	}
+	if err := f.engine.review(f.ctx, &task, f.repo); err != nil {
+		t.Fatal(err)
+	}
+	if f.reviews != 1 || task.State != store.ReadyToMerge || task.ReviewRounds != 2 ||
+		task.ReviewReport == report || task.ReviewedSHA != head {
+		t.Fatalf("fresh approval was not recorded exactly once: %+v (reviews: %d)", task, f.reviews)
+	}
+}
+
+type ciLeadWorktrees struct {
+	WorktreeManager
+	pushes int
+}
+
+func (w *ciLeadWorktrees) PushSHA(ctx context.Context, repo config.Repo, ws Workspace, sha string) error {
+	w.pushes++
+	return w.WorktreeManager.PushSHA(ctx, repo, ws, sha)
+}
 
 func TestCIFailureSummary(t *testing.T) {
 	pr := merge.PullRequest{MergeStatus: "UNSTABLE", Checks: []merge.CheckEvidence{
@@ -314,7 +435,8 @@ func TestCIRepairRoutesDetachedReviewerOutcome(t *testing.T) {
 			final, err := engine.Store.Task(ctx, task.ID)
 			if err != nil || final.State != store.Queued || final.ResumeState != store.Running ||
 				final.CIRepairRounds != 1 || final.ReviewRounds != task.ReviewRounds ||
-				final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewReport != "" ||
+				final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewedBaseSHA != "" ||
+				final.ReviewReport != task.ReviewReport ||
 				worktrees.cleanups != 1 || probe.calls != 1 || probe.err != nil {
 				t.Fatalf("detached CI outcome did not safely requeue Lead: %+v (err=%v, cleanup=%d)", final, err, worktrees.cleanups)
 			}

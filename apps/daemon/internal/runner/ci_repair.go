@@ -126,7 +126,8 @@ func (e *Engine) routeReviewCIError(ctx context.Context, task *store.Task, repo 
 		if !sameCIReview(&current, task) || current.PRNumber != failure.prNumber {
 			return store.ErrConflict
 		}
-		current.ReviewedSHA, current.ApprovedSHA, current.ReviewedBaseSHA, current.ReviewReport = "", "", "", ""
+		// Keep the last report for Lead, Reviewer, and the Design Reset guard.
+		current.ReviewedSHA, current.ApprovedSHA, current.ReviewedBaseSHA = "", "", ""
 		current.ReconcileReason, current.ReconcileAction = "", ""
 		limit := repo.MaxCIRepairRounds
 		automatic := current.CIRepairRounds < limit
