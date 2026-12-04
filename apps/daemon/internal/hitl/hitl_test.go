@@ -556,9 +556,14 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 		pendingEffect, reply, action string
 	}{
 		{"", "/resume", "resume"},
+		{"", "/retry-merge", ""},
 		{"push:abc", "/cancel", "cancel"},
+		{"push:abc", "/retry-merge", ""},
+		{"push:abc", "/resolve-unmerged", "resolve_unmerged"},
 		{"create_pr:abc", "/resume", "resume"},
+		{"create_pr:abc", "/retry-merge", ""},
 		{"update_pr_body:abc", "/resume", "resume"},
+		{"update_pr_body:abc", "/retry-merge", ""},
 		{"merge:abc", "/retry-merge", "resolve_unmerged"},
 		{"merge:abc", "/resolve-unmerged", "resolve_unmerged"},
 	} {
@@ -571,7 +576,12 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			attention := store.Attention{Kind: KindReconcileRequired, Prompt: "Recovery required."}
+			const diagnosis = "Recovery required. A log mentioned resolve_unmerged before the connection reset."
+			legacy := " If the remote write did not happen, use resume."
+			if strings.HasPrefix(tc.pendingEffect, "merge:") {
+				legacy = " If the merge did not land, use resolve_unmerged."
+			}
+			attention := store.Attention{Kind: KindReconcileRequired, Prompt: diagnosis + legacy}
 			if err := (ControlAPI{Store: db}).Notify(ctx, attention, task); err != nil {
 				t.Fatal(err)
 			}
@@ -583,7 +593,8 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 			comment := fake.comments[0]
 			merge := strings.HasPrefix(tc.pendingEffect, "merge:")
 			if !strings.Contains(comment.Body, "/resume") || !strings.Contains(comment.Body, "/cancel") ||
-				strings.Contains(comment.Body, "/retry-merge") != merge || strings.Contains(comment.Body, "/resolve-unmerged") {
+				strings.Contains(comment.Body, "/retry-merge") != merge || strings.Contains(comment.Body, "/resolve-unmerged") ||
+				!strings.HasPrefix(comment.Body, diagnosis+"\n\n") || strings.Contains(comment.Body, legacy) {
 				t.Fatalf("invalid guidance for %q: %s", tc.pendingEffect, comment.Body)
 			}
 			fake.comments = append(fake.comments, github.Comment{
@@ -596,7 +607,15 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.action == "cancel" {
+			if tc.action == "" {
+				if got.State != store.Reconcile || got.ReconcileAction != "" || got.PendingEffect != tc.pendingEffect ||
+					got.ReconcileReason != attention.Prompt {
+					t.Fatalf("unsupported reply changed the task or its stored diagnosis: %+v", got)
+				}
+				if _, err := db.OpenAttention(ctx, got.ID); err != nil {
+					t.Fatalf("unsupported reply resolved attention: %v", err)
+				}
+			} else if tc.action == "cancel" {
 				if got.State != store.Cancelled || got.PendingEffect != tc.pendingEffect || got.ReconcileAction != "" {
 					t.Fatalf("cancel did not stop the task with its recorded effect: %+v", got)
 				}
@@ -604,5 +623,13 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 				t.Fatalf("reply %q did not persist %q: %+v", tc.reply, tc.action, got)
 			}
 		})
+	}
+}
+
+func TestRetryMergeCommentDoesNotBecomeFeedback(t *testing.T) {
+	for _, kind := range []string{KindNeedsInput, KindReadyToMerge} {
+		if action := commandFor(kind, "", "/retry-merge"); action != "" {
+			t.Errorf("%s converted /retry-merge to %q", kind, action)
+		}
 	}
 }

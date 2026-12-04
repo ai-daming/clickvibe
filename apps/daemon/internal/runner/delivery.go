@@ -16,21 +16,17 @@ import (
 )
 
 func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
-	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
+	if task.PRNumber == 0 {
+		return e.createPR(ctx, task, repo, head)
+	}
+	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
+		return err
+	}
+	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
 		return err
 	}
-	if !exists || actual != head {
-		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
-	}
-	if task.PRNumber > 0 {
-		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
-		if err != nil {
-			return err
-		}
-		return e.syncPRBody(ctx, task, repo, pr, head)
-	}
-	return e.createPR(ctx, task, repo, head)
+	return e.syncPRBody(ctx, task, repo, pr, head)
 }
 
 func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
@@ -40,7 +36,16 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 	if task.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(task)) {
 		return e.confirmPR(ctx, task, repo, pr, head)
 	}
-	if err := e.checkDeliveryReplayBase(ctx, task, repo, head); err != nil {
+	if task.ReconcileAction != "" && task.PRNumber == 0 {
+		// FindPR recovered the create outcome. Keep that identity if the
+		// pending delivery has to go back to the Lead for a base sync.
+		if err := e.update(ctx, task, func(t *store.Task) {
+			t.PRNumber, t.PRURL = pr.Number, pr.URL
+		}); err != nil {
+			return err
+		}
+	}
+	if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
 		return err
 	}
 	ctx, leave, err := e.beginEffect(ctx)
@@ -119,16 +124,18 @@ func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Rep
 	if task.PRNumber != 0 {
 		return fmt.Errorf("GitHub did not find the recorded PR for the branch")
 	}
-	if err := e.checkDeliveryReplayBase(ctx, task, repo, head); err != nil {
-		return err
+	if task.ReconcileAction != "" {
+		// A missing PR alone does not justify retiring the stale intent if
+		// the task branch moved. Verify its identity before any drift handoff.
+		if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
+			return err
+		}
+		if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
+			return err
+		}
 	}
-	// Confirm the branch after the PR lookup and before journaling the create.
-	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
-	if err != nil {
+	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 		return err
-	}
-	if !exists || actual != head {
-		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
 	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
@@ -143,6 +150,17 @@ func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Rep
 		return err
 	}
 	return e.confirmPR(ctx, task, repo, pr, head)
+}
+
+func (e *Engine) confirmPushedBranch(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
+	if err != nil {
+		return err
+	}
+	if !exists || actual != head {
+		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
+	}
+	return nil
 }
 
 func deliveredBodyMatches(actual, expected string) bool {
@@ -246,7 +264,7 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	if err != nil {
 		return err
 	}
-	if err := e.checkDeliveryBase(ctx, task, repo, ws, head); err != nil {
+	if proceed, err := e.checkDeliveryBase(ctx, task, repo, ws, head); !proceed {
 		return err
 	}
 	ctx, leave, err := e.beginEffect(ctx)
@@ -262,40 +280,50 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 
 // A landed effect can be confirmed from GitHub alone. Before a resumed
 // delivery performs a new write, apply the Done gate to the journaled HEAD.
-func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+// A false result without an error means the Lead owns the next step.
+func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, repo config.Repo, head string) (bool, error) {
 	if task.ReconcileAction == "" {
-		return nil
+		return true, nil
 	}
 	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
 	if err != nil {
-		return err
+		return false, err
 	}
 	return e.checkDeliveryBase(ctx, task, repo, ws, head)
 }
 
-func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head string) error {
+func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head string) (bool, error) {
 	if ws.Branch != task.Branch {
-		return fmt.Errorf("local branch differs from the recorded operation")
+		return false, fmt.Errorf("local branch differs from the recorded operation")
 	}
 	current, err := e.Worktrees.Head(ctx, ws)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if current != head {
-		return fmt.Errorf("local HEAD differs from the recorded operation")
+		return false, fmt.Errorf("local HEAD differs from the recorded operation")
 	}
 	base, err := e.Worktrees.FetchBase(ctx, repo, ws)
 	if err != nil {
-		return err
+		return false, err
 	}
 	contains, err := e.Worktrees.ContainsBase(ctx, ws, base)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !contains {
-		return fmt.Errorf("the recorded candidate does not contain the current base branch %s", repo.BaseBranch)
+		// The caller confirmed that the write is still needed. Atomically
+		// retire its obsolete intent and send the verified drift to the Lead.
+		frozen := task.ReviewedBaseSHA
+		if frozen == "" {
+			frozen = ws.BaseSHA
+		}
+		if err := e.handleBaseDrift(ctx, task, repo, ws, frozen, base); err != nil {
+			return false, fmt.Errorf("could not return the stale candidate to the Lead: %w", err)
+		}
+		return false, nil
 	}
-	return nil
+	return true, nil
 }
 
 func storedReviewBaseline(report string) string {

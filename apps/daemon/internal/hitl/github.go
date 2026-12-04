@@ -96,7 +96,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, repo, bot, marker, comments[i+1:]), nil
+		return firstResponse(attention, task.PendingEffect, repo, bot, marker, comments[i+1:]), nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
@@ -147,6 +147,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		return err
 	}
 
+	body := attention.Prompt
 	var instructions string
 	switch attention.Kind {
 	case KindNeedsInput:
@@ -154,12 +155,15 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
+		// Persisted startup attentions may carry guidance from older daemons.
+		// Remove only their known trailing instructions before adding current ones.
+		body = strings.TrimSuffix(body, " If the merge did not land, use resolve_unmerged.")
+		body = strings.TrimSuffix(body, " If the remote write did not happen, use resume.")
 		instructions = "Reply with `/resume` to continue recovery or `/cancel` to cancel the task."
 		if strings.HasPrefix(task.PendingEffect, "merge:") {
 			instructions = "Reply with `/resume` to check whether the PR merged, `/retry-merge` after verifying it is still open, or `/cancel` to cancel the task."
 		}
 	}
-	body := attention.Prompt
 	if task.PRURL != "" {
 		body += "\n\n" + task.PRURL
 	}
@@ -173,7 +177,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	return p.Store.AttentionRef(ctx, attention.ID, commentRef, strconv.FormatInt(comment.ID, 10))
 }
 
-func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
+func firstResponse(attention store.Attention, pendingEffect string, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
@@ -182,7 +186,7 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 		if text == "" || strings.Contains(text, markerPrefix) {
 			continue
 		}
-		action := commandFor(attention.Kind, text)
+		action := commandFor(attention.Kind, pendingEffect, text)
 		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text}
@@ -203,10 +207,15 @@ func authorized(author, bot string, responders []string) bool {
 	return false
 }
 
-func commandFor(kind, text string) string {
+func commandFor(kind, pendingEffect, text string) string {
 	switch {
 	case text == "/cancel":
 		return "cancel"
+	case text == "/retry-merge":
+		if kind == KindReconcileRequired && strings.HasPrefix(pendingEffect, "merge:") {
+			return "resolve_unmerged"
+		}
+		return ""
 	case kind == KindNeedsInput:
 		return "reply"
 	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):
@@ -215,7 +224,7 @@ func commandFor(kind, text string) string {
 		return "reply"
 	case kind == KindReconcileRequired && text == "/resume":
 		return "resume"
-	case kind == KindReconcileRequired && (text == "/retry-merge" || text == "/resolve-unmerged"):
+	case kind == KindReconcileRequired && text == "/resolve-unmerged":
 		return "resolve_unmerged"
 	default:
 		return ""

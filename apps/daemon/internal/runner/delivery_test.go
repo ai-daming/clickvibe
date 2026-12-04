@@ -868,6 +868,16 @@ func TestStrictMergingDeliveryFailuresRequeueForReview(t *testing.T) {
 	})
 }
 
+func TestInitialDeliveryChecksBranchOnce(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	final := f.dispatch()
+	if final.State != store.ReadyToMerge || f.host.published != 1 ||
+		f.host.findsAtCreate != 1 || f.host.branchReads != 1 {
+		t.Fatalf("initial delivery read counts: state=%s creates=%d lookups before create=%d branch reads=%d",
+			final.State, f.host.published, f.host.findsAtCreate, f.host.branchReads)
+	}
+}
+
 func TestResumeDeliveryEffects(t *testing.T) {
 	for _, tc := range []struct {
 		name, effect, action, wantReason        string
@@ -879,15 +889,17 @@ func TestResumeDeliveryEffects(t *testing.T) {
 		{name: "push landed", effect: "push", remoteBranch: true, wantCreates: 1},
 		{name: "push externally occupied", effect: "push", occupied: true, wantReason: "different commit now occupies"},
 		{name: "push local HEAD moved", effect: "push", movedHead: true, wantReason: "local HEAD differs"},
-		{name: "push stale base", effect: "push", staleBase: true, wantReason: "does not contain the current base"},
+		{name: "push stale base", effect: "push", staleBase: true},
 		{name: "create absent", effect: "create_pr", remoteBranch: true, wantCreates: 1},
-		{name: "create branch absent", effect: "create_pr", wantReason: "did not confirm the pushed branch"},
-		{name: "create stale base", effect: "create_pr", remoteBranch: true, staleBase: true, wantReason: "does not contain the current base"},
+		{name: "create branch absent with stale base", effect: "create_pr", staleBase: true, wantReason: "did not confirm the pushed branch"},
+		{name: "create stale base", effect: "create_pr", remoteBranch: true, staleBase: true},
+		{name: "create landed but body missing after base advances", effect: "create_pr", remoteBranch: true, existingPR: true, staleBase: true},
+		{name: "create landed and normalized after base advances", effect: "create_pr", remoteBranch: true, existingPR: true, staleBase: true, bodyLanded: true},
 		{name: "create landed and normalized", effect: "create_pr", remoteBranch: true, existingPR: true, bodyLanded: true},
 		{name: "create landed with wrong identity", effect: "create_pr", remoteBranch: true, existingPR: true, movedPR: true, wantReason: "PR identity"},
 		{name: "body missing", effect: "update_pr_body", remoteBranch: true, existingPR: true, wantEdits: 1},
 		{name: "body missing with historical action", effect: "update_pr_body", action: "resolve_unmerged", remoteBranch: true, existingPR: true, wantEdits: 1},
-		{name: "body missing after base advances", effect: "update_pr_body", remoteBranch: true, existingPR: true, staleBase: true, wantReason: "does not contain the current base"},
+		{name: "body missing after base advances", effect: "update_pr_body", remoteBranch: true, existingPR: true, staleBase: true},
 		{name: "body landed and normalized", effect: "update_pr_body", remoteBranch: true, existingPR: true, bodyLanded: true},
 		{name: "body PR retargeted", effect: "update_pr_body", remoteBranch: true, existingPR: true, movedPR: true, wantReason: "PR identity"},
 	} {
@@ -925,7 +937,7 @@ func TestResumeDeliveryEffects(t *testing.T) {
 				task.Branch, task.PendingEffect = strictIssueBranch, intent
 				task.PRBody, task.ReviewedBaseSHA = "## Changes\n\nReconciled body", frozen
 				if tc.effect == "update_pr_body" {
-					task.PRNumber = 17
+					task.PRNumber, task.PRURL = 17, f.host.pr.URL
 				}
 				if tc.bodyLanded {
 					f.host.pr.Body = " \r\n" + strings.ReplaceAll(buildPRBody(task), "\n", "\r\n") + "\r\n "
@@ -945,12 +957,41 @@ func TestResumeDeliveryEffects(t *testing.T) {
 			if f.host.published != tc.wantCreates || f.host.bodyEdits != tc.wantEdits {
 				t.Fatalf("writes: creates=%d edits=%d, want %d and %d", f.host.published, f.host.bodyEdits, tc.wantCreates, tc.wantEdits)
 			}
-			if f.host.published > 0 && f.host.finds == 0 {
+			if f.host.published > 0 && f.host.findsAtCreate == 0 {
 				t.Fatal("created a PR without looking up its branch")
 			}
 			stored, storeErr := f.db.Task(f.ctx, task.ID)
-			if storeErr != nil || stored.ReviewedBaseSHA != frozen {
-				t.Fatalf("frozen baseline changed: %+v, %v", stored, storeErr)
+			if storeErr != nil {
+				t.Fatal(storeErr)
+			}
+			if tc.staleBase && tc.wantReason == "" && !tc.bodyLanded {
+				wantPR, wantURL := 0, ""
+				if tc.existingPR {
+					wantPR, wantURL = 17, f.host.pr.URL
+				}
+				if err != nil || stored.State != store.Running || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+					stored.BaseDriftRounds != 1 || stored.ReviewRounds != 0 || stored.ReviewedBaseSHA != "" ||
+					stored.Branch != strictIssueBranch || stored.PRNumber != wantPR || stored.PRURL != wantURL {
+					t.Fatalf("stale delivery did not hand off to Lead and preserve PR identity: %+v, %v", stored, err)
+				}
+				remote, exists, err := f.host.GetBranchSHA(f.ctx, f.repo, strictIssueBranch)
+				if err != nil || exists != tc.remoteBranch || (exists && remote != head) {
+					t.Fatalf("stale handoff changed the branch: %q present=%t err=%v", remote, exists, err)
+				}
+				f.syncOnLead = true
+				if err := f.engine.Run(f.ctx, stored); err != nil {
+					t.Fatal(err)
+				}
+				final, err := f.db.Task(f.ctx, task.ID)
+				if err != nil || final.State != store.ReadyToMerge || final.ReviewedSHA == head || final.ReviewedBaseSHA != f.originBase() ||
+					final.PRNumber != 17 || (tc.existingPR && f.host.published != 0) || len(f.prompts) != 1 ||
+					!strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], f.originBase()) {
+					t.Fatalf("Lead did not resync and deliver a fresh candidate: %+v, %v", final, err)
+				}
+				return
+			}
+			if stored.ReviewedBaseSHA != frozen {
+				t.Fatalf("frozen baseline changed: %+v", stored)
 			}
 			if tc.wantReason != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantReason) || stored.PendingEffect != intent {

@@ -48,11 +48,13 @@ type strictPRHost struct {
 	// caches a stale base). Cleared on Lead resync.
 	frozenBase string
 
-	published  int
-	finds      int
-	bodyEdits  int
-	mergeCalls int // MergePR invocations, including refused ones
-	merged     int
+	published     int
+	finds         int
+	findsAtCreate int
+	branchReads   int
+	bodyEdits     int
+	mergeCalls    int // MergePR invocations, including refused ones
+	merged        int
 }
 
 func (h *strictPRHost) branchHead(branch string) string {
@@ -84,6 +86,7 @@ func (h *strictPRHost) FindPR(_ context.Context, _ config.Repo, _ string) (merge
 
 func (h *strictPRHost) CreatePR(_ context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
 	h.published++
+	h.findsAtCreate = h.finds
 	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = 17, head, repo.BaseBranch
 	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", true
 	h.pr.Title, h.pr.Body = title, body
@@ -100,6 +103,7 @@ func (h *strictPRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int
 }
 
 func (h *strictPRHost) GetBranchSHA(ctx context.Context, _ config.Repo, branch string) (string, bool, error) {
+	h.branchReads++
 	cmd := exec.CommandContext(ctx, "git", "-C", h.origin, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
