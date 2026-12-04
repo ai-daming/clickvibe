@@ -1,0 +1,416 @@
+package audit
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+const (
+	MarkerPrefix = "<!-- clickvibe:audit "
+	pollInterval = time.Second
+	postTimeout  = 5 * time.Second
+	maxFindings  = 5
+	// Even with six-character JSON escapes these fields fit the store limit.
+	maxSummary  = 350
+	maxFinding  = 180
+	maxEvidence = 8192
+)
+
+var (
+	taskIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,64}$`)
+	repoPattern   = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[a-zA-Z0-9_.-]+$`)
+	headPattern   = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	mergeKey      = regexp.MustCompile(`^merge/pr=[1-9][0-9]*:head=([0-9a-f]{40}|unknown)$`)
+)
+
+// GitHub is the issue comment write surface used by Publisher.
+type GitHub interface {
+	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
+}
+
+// Publisher writes safe milestones to SQLite and dispatches them from one
+// caller-owned Run loop. Resolve, if supplied, must only read local configuration.
+type Publisher struct {
+	store   *store.Store
+	github  GitHub
+	resolve func(context.Context, string) (config.Repo, error)
+	logger  *slog.Logger
+	wake    chan struct{}
+}
+
+func NewPublisher(db *store.Store, gh GitHub, resolve func(context.Context, string) (config.Repo, error), logger *slog.Logger) *Publisher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Publisher{store: db, github: gh, resolve: resolve, logger: logger, wake: make(chan struct{}, 1)}
+}
+
+// reviewEvidence is the v1 presentation schema. Round is the displayed
+// logical round, while AuditEvent.Round holds the actual run ID.
+type reviewEvidence struct {
+	Round    int      `json:"round"`
+	PR       int      `json:"pr"`
+	Head     string   `json:"head"`
+	Summary  string   `json:"summary,omitempty"`
+	Findings []string `json:"findings,omitempty"`
+}
+
+type reconcileEvidence struct {
+	Phase string `json:"phase"`
+	Cause string `json:"cause,omitempty"`
+}
+
+func validRepo(slug string) bool {
+	_, name, _ := strings.Cut(slug, "/")
+	return len(slug) <= 140 && repoPattern.MatchString(slug) && name != "." && name != ".."
+}
+
+func validateTarget(task store.Task) error {
+	if !taskIDPattern.MatchString(task.ID) || task.IssueNumber <= 0 || !validRepo(task.Repo) {
+		return errors.New("invalid audit task or GitHub issue identity")
+	}
+	return nil
+}
+
+// EnqueueReview saves a milestone identified by the actual reviewer run.
+func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID int64, round, pr int, head string, verdict review.Verdict) error {
+	if err := validateTarget(task); err != nil {
+		return err
+	}
+	if runID <= 0 || round <= 0 || pr <= 0 || !headPattern.MatchString(head) || decisionLabel(verdict.Decision) == "" {
+		return errors.New("invalid audit review metadata")
+	}
+	privacy, _ := LoadPrivacy(ctx, p.store, task)
+	summary := verdict.DecisionBrief
+	if strings.TrimSpace(summary) == "" {
+		summary = verdict.Summary
+	}
+	evidence := reviewEvidence{Round: round, PR: pr, Head: strings.ToLower(head), Summary: bound(privacy.Text(summary).String(), maxSummary)}
+	addFinding := func(text string) {
+		if safe := bound(privacy.Text(text).String(), maxFinding); safe != "" {
+			evidence.Findings = append(evidence.Findings, safe)
+		}
+	}
+	for _, finding := range verdict.StructuredFindings {
+		if len(evidence.Findings) == maxFindings {
+			break
+		}
+		addFinding(finding.Summary)
+	}
+	for _, finding := range verdict.Findings {
+		if len(evidence.Findings) == maxFindings {
+			break
+		}
+		addFinding(finding)
+	}
+	return p.enqueue(ctx, store.AuditEvent{
+		TaskID: task.ID, Kind: store.AuditReview, Key: fmt.Sprintf("review/run=%d", runID),
+		Round: runID, Decision: verdict.Decision,
+	}, evidence)
+}
+
+// EnqueueMerge saves a milestone identified by the PR and its merged head.
+func (p *Publisher) EnqueueMerge(ctx context.Context, task store.Task, pr int, head string) error {
+	if err := validateTarget(task); err != nil {
+		return err
+	}
+	if pr <= 0 || !headPattern.MatchString(head) {
+		return errors.New("invalid audit merge metadata")
+	}
+	head = strings.ToLower(head)
+	return p.enqueue(ctx, store.AuditEvent{
+		TaskID: task.ID, Kind: store.AuditMerge, Key: fmt.Sprintf("merge/pr=%d:head=%s", pr, head),
+		PRNumber: pr, HeadSHA: head,
+	}, struct{}{})
+}
+
+// EnqueueReconcile saves a pause milestone for the exact attention revision.
+// Wrap a legacy persisted string with errors.New to preserve its provenance.
+func (p *Publisher) EnqueueReconcile(ctx context.Context, task store.Task, revision int64, cause error) error {
+	if err := validateTarget(task); err != nil {
+		return err
+	}
+	phase := ReconcilePhase(task)
+	if revision <= 0 || phase == "" {
+		return errors.New("invalid audit reconciliation metadata")
+	}
+	safe := ReconcileCause(ctx, p.store, task, cause)
+	return p.enqueue(ctx, store.AuditEvent{
+		TaskID: task.ID, Kind: store.AuditReconcile, Key: ReconcileMarkerKey(revision), Round: revision,
+	}, reconcileEvidence{Phase: phase, Cause: safe.String()})
+}
+
+func (p *Publisher) enqueue(ctx context.Context, event store.AuditEvent, evidence any) error {
+	// Leave Markdown escaping to presentation and avoid JSON HTML expansion.
+	var encoded strings.Builder
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(evidence); err != nil {
+		return err
+	}
+	event.Version = store.AuditEventVersion
+	event.Evidence = strings.TrimSuffix(encoded.String(), "\n")
+	if err := p.store.EnqueueAuditEvent(ctx, event); err != nil {
+		return err
+	}
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Run drains the SQLite FIFO until ctx is cancelled. The fallback timer
+// also picks up rows written without an in-process wake.
+func (p *Publisher) Run(ctx context.Context) {
+	if p == nil || p.store == nil || p.github == nil {
+		return
+	}
+	timer := time.NewTimer(pollInterval)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		event, ok, err := p.store.ClaimAuditMarker(ctx)
+		if err == nil && ok {
+			p.deliver(ctx, event)
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			p.warn("claim", 0, &Privacy{suspect: reasonUnreadable}, err)
+		}
+		timer.Reset(pollInterval)
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.wake:
+		case <-timer.C:
+		}
+	}
+}
+
+func (p *Publisher) deliver(ctx context.Context, event store.AuditEvent) {
+	task, err := p.store.Task(ctx, event.TaskID)
+	if err != nil {
+		p.warn("read task", event.ID, &Privacy{suspect: reasonUnreadable}, err)
+		return
+	}
+	privacy, _ := LoadPrivacy(ctx, p.store, task)
+	if err := validateTarget(task); err != nil {
+		p.logger.Warn("audit delivery skipped: invalid task or issue identity", "event", event.ID)
+		return
+	}
+
+	repo := config.Repo{Repo: task.Repo}
+	if p.resolve != nil {
+		repo, err = p.resolve(ctx, task.Repo)
+		if err != nil {
+			p.warn("resolve repository", event.ID, privacy, err)
+			return
+		}
+	}
+	if !validRepo(repo.Repo) || !strings.EqualFold(repo.Repo, task.Repo) {
+		p.logger.Warn("audit delivery skipped: invalid repository routing", "event", event.ID)
+		return
+	}
+	body := renderEvent(event, task, repo.Repo)
+	if body == "" || ctx.Err() != nil {
+		return
+	}
+	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
+	defer cancel()
+	if _, err := p.github.PostComment(postCtx, repo, task.IssueNumber, body); err != nil {
+		p.warn("post comment", event.ID, privacy, err)
+	}
+}
+
+func (p *Publisher) warn(phase string, id int64, privacy *Privacy, err error) {
+	cause := privacy.Diagnostic(err)
+	p.logger.Warn("audit delivery failed", "phase", phase, "event", id, "cause", cause.String(), "withheld", cause.Reason())
+}
+
+func decisionLabel(decision string) string {
+	switch decision {
+	case store.AuditApprove:
+		return "APPROVE"
+	case store.AuditChangesRequired:
+		return "REQUEST_CHANGES"
+	case store.AuditWait:
+		return "WAIT"
+	default:
+		return ""
+	}
+}
+
+// MarkerLine returns the canonical trailing marker for a valid event identity.
+// The merge journal kind and the historical comment spelling are distinct.
+func MarkerLine(taskID, kind, key string) string {
+	if !taskIDPattern.MatchString(taskID) {
+		return ""
+	}
+	switch kind {
+	case store.AuditReview, store.AuditReconcile:
+		// These keys are checked against their numeric row identity by renderEvent.
+		prefix := "review/run="
+		if kind == store.AuditReconcile {
+			prefix = "reconcile/rev="
+		}
+		if !strings.HasPrefix(key, prefix) || !positiveMarkerNumber(strings.TrimPrefix(key, prefix)) {
+			return ""
+		}
+	case store.AuditMerge, "merged":
+		if !mergeKey.MatchString(key) {
+			return ""
+		}
+		kind = "merged"
+	default:
+		return ""
+	}
+	return fmt.Sprintf("%stask=%s kind=%s key=%s -->", MarkerPrefix, taskID, kind, key)
+}
+
+func positiveMarkerNumber(value string) bool {
+	number, err := strconv.ParseInt(value, 10, 64)
+	return err == nil && number > 0 && strconv.FormatInt(number, 10) == value
+}
+
+func ReconcileMarkerKey(revision int64) string {
+	return fmt.Sprintf("reconcile/rev=%d", revision)
+}
+
+func ReconcileMarkerLine(taskID string, revision int64) string {
+	return MarkerLine(taskID, store.AuditReconcile, ReconcileMarkerKey(revision))
+}
+
+// ReconcilePhase returns the known execution phase from task state.
+func ReconcilePhase(task store.Task) string {
+	phase := task.State
+	if phase == store.Reconcile {
+		phase = task.ResumeState
+	}
+	if phaseLabel(phase) == "" {
+		return ""
+	}
+	return phase
+}
+
+func phaseLabel(phase string) string {
+	switch phase {
+	case store.Queued:
+		return "Queued"
+	case store.Running:
+		return "Development"
+	case store.Reviewing:
+		return "Code review"
+	case store.Merging:
+		return "Merge"
+	default:
+		return ""
+	}
+}
+
+// ReconcileCause judges a fresh diagnostic or a provenance-less legacy error.
+func ReconcileCause(ctx context.Context, db ReplySource, task store.Task, cause error) Safe {
+	privacy, _ := LoadPrivacy(ctx, db, task)
+	return privacy.Diagnostic(cause)
+}
+
+// RenderReconcile renders the shared phase and already-safe cause for HITL.
+func RenderReconcile(phase string, cause Safe) string {
+	label := phaseLabel(phase)
+	if label == "" {
+		label = "Unknown"
+	}
+	body := "🤖 ClickVibe — paused for reconciliation\n\nPhase: " + label + "\n"
+	if cause.String() != "" {
+		body += "Cause: " + cause.Markdown() + "\n"
+	}
+	return body
+}
+
+func decodeEvidence(event store.AuditEvent, dst any) bool {
+	if event.Version != store.AuditEventVersion || utf8.RuneCountInString(event.Evidence) > maxEvidence ||
+		!strings.HasPrefix(strings.TrimSpace(event.Evidence), "{") || !json.Valid([]byte(event.Evidence)) {
+		return false
+	}
+	decoder := json.NewDecoder(strings.NewReader(event.Evidence))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(dst) == nil
+}
+
+func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
+	marker := MarkerLine(event.TaskID, event.Kind, event.Key)
+	if marker == "" {
+		return ""
+	}
+	var body strings.Builder
+	switch event.Kind {
+	case store.AuditReview:
+		if event.Round <= 0 || event.Key != fmt.Sprintf("review/run=%d", event.Round) {
+			return ""
+		}
+		body.WriteString("🤖 ClickVibe — independent review\n\n")
+		var evidence reviewEvidence
+		decision := decisionLabel(event.Decision)
+		if decision != "" && decodeEvidence(event, &evidence) && evidence.Round > 0 && evidence.PR > 0 &&
+			headPattern.MatchString(evidence.Head) && len(evidence.Findings) <= maxFindings {
+			fmt.Fprintf(&body, "Decision: %s (round %d)\nPR: https://github.com/%s/pull/%d\nReviewed HEAD: %s\n",
+				decision, evidence.Round, repo, evidence.PR, evidence.Head)
+			fmt.Fprintf(&body, "Reviewer run: %d\n", event.Round)
+			if evidence.Summary != "" {
+				fmt.Fprintf(&body, "\n%s\n", escapeMarkdown(evidence.Summary))
+			}
+			if len(evidence.Findings) != 0 {
+				body.WriteString("\nFindings:\n")
+				for _, finding := range evidence.Findings {
+					fmt.Fprintf(&body, "- %s\n", escapeMarkdown(foldLine(finding)))
+				}
+			}
+		} else {
+			if decision != "" {
+				fmt.Fprintf(&body, "Decision: %s\n", decision)
+			}
+			fmt.Fprintf(&body, "Reviewer run: %d\n", event.Round)
+		}
+	case store.AuditMerge:
+		head := event.HeadSHA
+		if head == "" {
+			head = "unknown"
+		}
+		if event.PRNumber <= 0 || event.Key != fmt.Sprintf("merge/pr=%d:head=%s", event.PRNumber, head) {
+			return ""
+		}
+		fmt.Fprintf(&body, "🤖 ClickVibe — merged, awaiting acceptance\n\nPR: https://github.com/%s/pull/%d\n", repo, event.PRNumber)
+		if head != "unknown" {
+			fmt.Fprintf(&body, "Merged HEAD: %s\n", head)
+		}
+		body.WriteString("\nPlease verify the change resolves this issue before closing it.\n")
+	case store.AuditReconcile:
+		if event.Round <= 0 || event.Key != ReconcileMarkerKey(event.Round) {
+			return ""
+		}
+		phase := ReconcilePhase(task)
+		var cause Safe
+		var evidence reconcileEvidence
+		if decodeEvidence(event, &evidence) && phaseLabel(evidence.Phase) != "" {
+			phase, cause = evidence.Phase, Safe{text: evidence.Cause}
+		}
+		body.WriteString(RenderReconcile(phase, cause))
+		body.WriteString("\nCheck the pending operation before resuming the task.\n")
+	}
+	return body.String() + "\n" + marker + "\n"
+}
