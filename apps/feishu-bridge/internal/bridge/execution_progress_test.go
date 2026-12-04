@@ -55,6 +55,45 @@ func TestExecutionCardResumesFromLegacyWaitingSnapshot(t *testing.T) {
 	}
 }
 
+// TestExecutionCardPhasePersistsFinalStates: the open running card carries
+// the running phase; a cancelled final snapshot persists the cancelled phase
+// and stays idempotent on replay.
+func TestExecutionCardPhasePersistsFinalStates(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := t.Context()
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	if err := svc.recordExecutionLine(ctx, ref, "7", "Lead 已开始", "", time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	anchor := executionCardKey(testIssue)
+	open, err := st.LatestExecutionCardProgress(ctx, anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if card := decodePayload(t, open).IntakeCard; card == nil || card.Finished || card.Phase != stateRunning {
+		t.Fatalf("open running card = %+v", card)
+	}
+	cancelled := ref
+	cancelled.state = stateCancelled
+	event := "state/cancelled/3"
+	for i := range 2 {
+		if err := svc.recordExecutionLine(ctx, cancelled, event, "", "任务已取消", time.Now(), nil); err != nil {
+			t.Fatal(err)
+		}
+		final, err := st.LatestExecutionCardProgress(ctx, anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card := decodePayload(t, final).IntakeCard
+		if !card.Finished || card.Phase != stateCancelled || final.Key != anchor+"/update/"+event {
+			t.Fatalf("cancelled card (round %d) = %+v, key = %s", i, card, final.Key)
+		}
+		if n := countKeys(t, st, anchor+"/update/"); n != 1 {
+			t.Fatalf("cancelled replay must stay idempotent, update items = %d (%v)", n, pendingKeys(t, st))
+		}
+	}
+}
+
 func TestExecutionTimelineRetainsMoreStepsAndGroupsRepeats(t *testing.T) {
 	var card store.IntakeCard
 	at := time.Date(2026, 12, 2, 15, 49, 55, 0, time.UTC)

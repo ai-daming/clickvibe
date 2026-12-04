@@ -44,7 +44,12 @@ type OutboundPayload struct {
 // Progress updates carry a small cumulative timeline. Final replies reuse
 // their existing outbox keys, and can still fall back to a text reply.
 type IntakeCard struct {
-	Anchor             string            `json:"anchor"`
+	Anchor string `json:"anchor"`
+	// Phase carries the producer's lifecycle stage inside the payload:
+	// "intake" for Intake progress snapshots, or the Daemon task state for
+	// execution snapshots (final snapshots included). Intake completion
+	// cards leave it empty.
+	Phase              string            `json:"phase,omitempty"`
 	Timeline           []string          `json:"timeline,omitempty"`
 	Workers            []ExecutionWorker `json:"workers,omitempty"`
 	ExecutionSteps     []ExecutionStep   `json:"execution_steps,omitempty"`

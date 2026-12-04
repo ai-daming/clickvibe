@@ -23,6 +23,78 @@ func (a *progressTestAgent) Intake(_ context.Context, req Request) (Result, erro
 	return Result{Intent: IntentSupplement, Reply: "最终回复"}, nil
 }
 
+// TestIntakeProgressCarriesPhaseUntilCompletion: every publish snapshot —
+// the final fold included — renders an unfinished card carrying the "intake"
+// phase; only the separate Finished completion card stays phase-free.
+func TestIntakeProgressCarriesPhaseUntilCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stages := make(chan agentProgress)
+		defer func() {
+			if stages != nil {
+				close(stages)
+			}
+		}()
+		fs := newFakeStore()
+		s := New(Options{backend: fs, Agent: &progressTestAgent{stages: stages}})
+		in := &store.Intake{ID: "phase", Bot: "bot", ChatID: "oc_chat", ThreadID: "thread", RootMessageID: "om_root"}
+		done := make(chan Result, 1)
+		go func() {
+			result, _ := s.intakeWithProgress(t.Context(), in, "om_latest", Request{})
+			done <- result
+		}()
+		stages <- progressAnalyzing
+		time.Sleep(19 * time.Second)
+		synctest.Wait()
+		if notices := fs.notices(); len(notices) != 0 {
+			t.Fatalf("progress sent before the delay: %v", notices)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		notices := fs.notices()
+		var first store.OutboundPayload
+		if len(notices) != 1 || unmarshalPayload(notices[0].Payload, &first) != nil || first.IntakeCard == nil ||
+			first.IntakeCard.Phase != "intake" {
+			t.Fatalf("first progress card = %+v", first)
+		}
+		stages <- toolProgress("read", "web/src/App.tsx", false, false)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		notices = fs.notices()
+		var second store.OutboundPayload
+		if len(notices) != 2 || unmarshalPayload(notices[1].Payload, &second) != nil || second.IntakeCard == nil ||
+			second.IntakeCard.Phase != "intake" || second.IntakeCard.Finished {
+			t.Fatalf("second progress card = %+v", second)
+		}
+		// Completion: the final snapshot folds the pending progress without
+		// the active phase, and the finished card keeps existing semantics.
+		stages <- toolProgress("write", "web/src/App.tsx", false, false)
+		close(stages)
+		stages = nil
+		if got := <-done; got.Reply != "最终回复" {
+			t.Fatalf("final reply = %+v", got)
+		}
+		notices = fs.notices()
+		if len(notices) != 3 {
+			t.Fatalf("final snapshot must fold pending progress: %v", notices)
+		}
+		var final store.OutboundPayload
+		if unmarshalPayload(notices[2].Payload, &final) != nil || final.IntakeCard == nil ||
+			final.IntakeCard.Phase != "intake" || final.IntakeCard.Finished {
+			t.Fatalf("final snapshot = %+v", final)
+		}
+		s.finishIntakeCard(context.Background(), in, "om_latest", "hold", "已暂停这轮讨论。")
+		completed, err := fs.OutboxItem(context.Background(), "notice:intake:phase:card:om_latest/hold")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var finished store.OutboundPayload
+		if unmarshalPayload(completed.Payload, &finished) != nil || finished.IntakeCard == nil ||
+			!finished.IntakeCard.Finished || finished.IntakeCard.Phase != "" {
+			t.Fatalf("completion card = %+v", finished)
+		}
+	})
+}
+
 func TestIntakeReportsSlowProgressInOriginalTopic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		stages := make(chan agentProgress)
