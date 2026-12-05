@@ -1,10 +1,14 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -904,9 +908,14 @@ func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
 	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
 	merged := testTask("merged")
 	merged.Revision = running.Revision + 1
+	merged.CreatedAt = time.Date(2025, 6, 1, 9, 0, 0, 0, time.UTC)
+	merged.UpdatedAt = merged.CreatedAt.Add(5 * time.Minute)
 	// A long multi-line title must persist as one bounded line (issue #240).
 	merged.Title = "首页优化，含标点！\t\n第二行 " + strings.Repeat("字", 130)
 	daemon.setTask(merged, nil)
+	daemon.setRuns(merged.ID, []daemonclient.TaskRun{
+		{Role: "worker", Status: "done", Model: "test-model", DurationMS: 60_000, TokensIn: 1200, TokensOut: 50},
+	}, true)
 	send("13", "task.updated", merged)
 
 	item, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
@@ -921,12 +930,90 @@ func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
 		len(card.ExecutionSteps) != 0 || len(card.Groups) != 2 || len(card.Workers) != 1 {
 		t.Fatalf("merged snapshot = key %s card %+v", item.Key, card)
 	}
+	if card.MergedTiming != "⏱️ 总耗时 5m（实际执行 1m） · 🛠️ 1 Worker / 1 轮（1m）" ||
+		card.MergedTokens != "🪙 Token：Worker(test-model) 入 1.2K/出 50" {
+		t.Fatalf("merged statistics = %q / %q", card.MergedTiming, card.MergedTokens)
+	}
+	notice, err := st.OutboxItem(ctx, notifyKey(testIssue, "merged", ""))
+	if err != nil || notice.ID <= item.ID {
+		t.Fatalf("merged card item %d must precede delivery notice %d: %v", item.ID, notice.ID, err)
+	}
 
 	// Same-state replay: no new update row, metadata unchanged.
 	send("14", "task.updated", merged)
 	if item, _ := latestExecutionCard(t, st, anchor); item.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) ||
 		countKeys(t, st, anchor+"/update/state/merged/") != 1 {
 		t.Fatalf("merged replay must stay idempotent: key=%s keys=%v", item.Key, pendingKeys(t, st))
+	}
+}
+
+func TestMergedStatsUnavailableKeepsCardAndNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name, cause string
+	}{
+		{"http error", "daemon unavailable"},
+		{"deadline", "context deadline exceeded"},
+		{"empty history", "empty run history"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := testTask(stateMerged)
+			task.CreatedAt = time.Date(2025, 6, 1, 9, 0, 0, 0, time.UTC)
+			task.UpdatedAt = task.CreatedAt.Add(5 * time.Minute)
+			const secret = "test-private-daemon-token"
+			calls := 0
+			transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/"+task.ID {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				deadline, ok := r.Context().Deadline()
+				if !ok || time.Until(deadline) > mergedStatsTimeout {
+					t.Error("merged stats GET lacks its short deadline")
+				}
+				w := httptest.NewRecorder()
+				switch tc.name {
+				case "deadline":
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				case "http error":
+					writeJSON(w, http.StatusServiceUnavailable,
+						errBody("unavailable", "daemon unavailable\n"+secret+"\n"+strings.Repeat("x", 1024)))
+				default:
+					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{Task: task, Runs: []daemonclient.TaskRun{}})
+				}
+				return w.Result(), nil
+			})
+			client := daemonclient.New(testNode, "http://daemon", secret, &http.Client{Transport: transport})
+			route := testRoute("compact")
+			svc, st := newTestService(t, route)
+			var logs bytes.Buffer
+			svc.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			ctx := t.Context()
+			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+			ref := boundTaskRef(route, binding, &daemonclient.Task{IssueKey: testIssue, State: stateRunning})
+			if err := svc.recordExecutionLine(ctx, ref, "1", "started", "", task.CreatedAt, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.notifyIndexedTask(ctx, &nodeState{client: client}, route, binding, task); err != nil {
+				t.Fatal(err)
+			}
+			_, payload := latestExecutionCard(t, st, executionCardKey(testIssue))
+			card := payload.IntakeCard
+			if calls != 1 || card == nil || card.MergedTiming != "⏱️ 总耗时 5m" || card.MergedTokens != "" {
+				t.Fatalf("GET calls = %d, fallback card = %+v", calls, card)
+			}
+			if _, err := st.OutboxItem(ctx, notifyKey(testIssue, "merged", "")); err != nil {
+				t.Fatal(err)
+			}
+			var log struct{ Cause string }
+			if err := json.Unmarshal(logs.Bytes(), &log); err != nil {
+				t.Fatalf("expected one JSON log: %v", err)
+			}
+			if strings.ContainsAny(log.Cause, "\r\n") || !strings.Contains(log.Cause, tc.cause) ||
+				strings.Contains(log.Cause, secret) || len([]rune(log.Cause)) > recoveryCauseBudget+1 {
+				t.Fatalf("invalid merged stats cause %q", log.Cause)
+			}
+		})
 	}
 }
 

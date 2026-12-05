@@ -839,8 +839,9 @@ func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, even
 		}
 	}
 	// Issue #288: the notice text is the actor's next rolling detail; the
-	// throttle and terminal gates above are untouched.
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice)
+	// throttle and terminal gates above are untouched. No merged statistics
+	// source: transport notices never trigger a lookup.
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice, nil)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)

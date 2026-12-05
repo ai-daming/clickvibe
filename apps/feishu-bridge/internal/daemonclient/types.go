@@ -79,9 +79,19 @@ type TaskDetail struct {
 	Runs []TaskRun `json:"runs"`
 }
 
-// TaskRun is the status of one entry in the task's run history.
+// TaskRun contains status and execution statistics from a task's run history.
+// Missing fields in legacy records decode as zero values.
 type TaskRun struct {
-	Status string `json:"status"`
+	Role       string    `json:"role,omitempty"`
+	ActorID    string    `json:"actor_id,omitempty"`
+	Backend    string    `json:"backend,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	Status     string    `json:"status"`
+	DurationMS int64     `json:"duration_ms"`
+	TokensIn   int64     `json:"tokens_in"`
+	TokensOut  int64     `json:"tokens_out"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
 }
 
 // Progress is the typed payload of run.progress events. ActorID/Attempt

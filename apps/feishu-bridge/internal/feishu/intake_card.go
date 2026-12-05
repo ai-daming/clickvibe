@@ -37,6 +37,9 @@ type IntakeCardContent struct {
 	// fallback). Missing pieces degrade to readable text; they are ignored
 	// outside the merged phase.
 	MergedIssue, MergedTitle, MergedLink string
+	// The merged layout renders each nonempty statistic as plain text.
+	MergedTiming string `json:"merged_timing,omitempty"`
+	MergedTokens string `json:"merged_tokens,omitempty"`
 }
 
 // IntakeCardGroup is one actor's rendered section: the title line followed
@@ -461,10 +464,35 @@ func mergedDetailPanel(card IntakeCardContent) map[string]any {
 
 func mergedCardElements(card IntakeCardContent) []any {
 	elements := []any{mergedSummaryRow(card)}
+	if line := mergedStatLine(card.MergedTiming, 400); line != "" {
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(line)})
+	}
+	if line := mergedStatLine(card.MergedTokens, 1000); line != "" {
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(line)})
+	}
 	if panel := mergedDetailPanel(card); panel != nil {
 		elements = append(elements, panel)
 	}
 	return elements
+}
+
+// mergedStatLine bounds stored text and preserves the joiner in emoji.
+func mergedStatLine(raw string, limit int) string {
+	text := strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsControl(r):
+			return ' '
+		case unicode.Is(unicode.Cf, r) && r != '\u200d':
+			return -1
+		default:
+			return r
+		}
+	}, raw)
+	runes := []rune(strings.Join(strings.Fields(text), " "))
+	if len(runes) > limit {
+		return string(runes[:limit-1]) + "…"
+	}
+	return string(runes)
 }
 
 // intakeCardRejectedStatus reports the HTTP statuses under which Feishu has

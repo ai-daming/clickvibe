@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -1170,12 +1171,47 @@ func runningExecutionGroups(groups []store.ExecutionGroup, workers []store.Execu
 // merged compact snapshot (same budget as the standalone start message).
 const executionMergedTitleMax = 120
 
+const mergedStatsTimeout = 500 * time.Millisecond
+
+type mergedStats struct {
+	task   daemonclient.Task
+	client *daemonclient.Client
+}
+
+// resolveMergedStats falls back to the notification's wall time if the
+// run history is unavailable.
+func (s *Service) resolveMergedStats(ctx context.Context, source mergedStats) (string, string) {
+	lookupCtx, cancel := context.WithTimeout(ctx, mergedStatsTimeout)
+	detail, err := source.client.Task(lookupCtx, source.task.ID)
+	cancel()
+	if err == nil {
+		switch {
+		case len(detail.Runs) == 0:
+			err = errors.New("empty run history")
+		case !sameTask(&detail.Task, &source.task):
+			err = errors.New("merged task detail identity mismatch")
+		}
+	}
+	if err != nil {
+		s.logger().Warn("merged stats unavailable; using notification timestamps",
+			"cause", s.recoveryDiagnostic(source.client.ErrorSummary(err), recoveryCauseBudget),
+			"issue_key", s.recoveryDiagnostic(source.task.IssueKey, 120))
+		return s.summarizeMergedStats(source.task, nil)
+	}
+	// Prefer the notification's timestamp pair, which marks the merge.
+	task := source.task
+	if mergedWallMS(task) == 0 {
+		task.CreatedAt, task.UpdatedAt = detail.CreatedAt, detail.UpdatedAt
+	}
+	return s.summarizeMergedStats(task, detail.Runs)
+}
+
 // recordExecutionLine persists one execution-progress snapshot and enqueues
 // its card write; the latest outbox snapshot is the card's durable timeline
 // and worker activities keep filling it while the Lead awaits an answer. A
 // non-nil detail feeds the actor's grouped rolling window (issue #288).
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail) error {
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{})
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{}, nil)
 	return err
 }
 
@@ -1183,7 +1219,7 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 // identity marks a transport notice, so consecutive identical notices share
 // one durable timeline group. Ordinary detail events flow into their
 // actor's grouped rolling window instead of the shared timeline.
-func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice) (bool, error) {
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, stats *mergedStats) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return false, nil
 	}
@@ -1321,6 +1357,15 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 	if waiting && final == "" {
 		final = executionWaitingText
 	}
+	if stats != nil {
+		// A merged update can already exist behind a newer snapshot.
+		if _, err := s.Store.OutboxItem(ctx, key); err == nil {
+			return false, nil
+		} else if !isNotFound(err) {
+			return false, err
+		}
+		card.MergedTiming, card.MergedTokens = s.resolveMergedStats(ctx, *stats)
+	}
 	encoded, err := encodePayload(store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card})
 	if err != nil {
 		return false, err
@@ -1350,7 +1395,11 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	// so same-active replays stay suppressed.
 	if final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
 		ref := boundTaskRef(route, binding, &task)
-		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil, nil); err != nil {
+		var stats *mergedStats
+		if task.State == stateMerged && st.client != nil {
+			stats = &mergedStats{task: task, client: st.client}
+		}
+		if _, err := s.enqueueExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil, nil, store.ExecutionNotice{}, stats); err != nil {
 			return err
 		}
 	}
