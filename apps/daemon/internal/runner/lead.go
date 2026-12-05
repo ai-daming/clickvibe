@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -270,9 +271,9 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		}
 		return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
 	}
-	if task.PRNumber > 0 && storedReviewBaseline(task.ReviewReport) == head {
-		// Same-HEAD bypass: no normal push follows, so persist the latest
-		// base separately before handing off.
+	if task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head {
+		// Same-HEAD bypass requires a prior freeze. CI routing clears the
+		// freeze, so a historical report alone follows normal delivery.
 		if task.ReviewedBaseSHA != latest {
 			if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
 				return err
@@ -304,9 +305,9 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	if task.State != store.Running {
 		return store.ErrConflict
 	}
-	question := verdict.Question
+	question := github.RedactDiagnostic(verdict.Question)
 	for _, option := range verdict.Options {
-		question += "\n- " + option
+		question += "\n- " + github.RedactDiagnostic(option)
 	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
 	if err := tx.SaveTask(&task); err != nil {

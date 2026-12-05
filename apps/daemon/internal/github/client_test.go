@@ -534,7 +534,7 @@ printf '{"ref":"refs/heads/main","object":{"sha":"abc123","type":"commit"}}\n'
 func TestPermanentHTTPStatusStopsRetryDespiteTransientKeyword(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	countingGH(t, counter, `if [ "$n" -eq 1 ]; then
-  printf 'gh: Bad credentials\ntoken ghs_SECRETVALUE0123456789\ncould not resolve host api.github.com\n%0250d\n(HTTP 401)\n' 0 >&2
+  printf 'gh: Bad credentials. The token expired.\ntoken opaqueFixtureValue01\naccess_token=qZ\ncould not resolve host api.github.com\n%0250d\n(HTTP 401)\n' 0 >&2
   exit 1
 fi
 printf 'octocat\n'
@@ -549,10 +549,11 @@ printf 'octocat\n'
 		t.Fatalf("permanent HTTP 401 replayed %d times, want exactly 1", calls)
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "Bad credentials") || !strings.Contains(msg, "[REDACTED]") || !strings.HasSuffix(msg, "...") {
+	if !strings.Contains(msg, "Bad credentials. The token expired. token [REDACTED] access_token=[REDACTED]") ||
+		strings.ContainsAny(msg, "\r\n") || !strings.HasSuffix(msg, "...") {
 		t.Fatalf("error lost sanitized stderr: %q", msg)
 	}
-	if strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
+	if strings.Contains(msg, "opaqueFixtureValue01") || strings.Contains(msg, "qZ") {
 		t.Fatalf("error leaked the credential: %q", msg)
 	}
 }
@@ -687,6 +688,26 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 				t.Fatalf("isTransientCLIError(%q) = %v, want %v", tc.stderr, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRedactDiagnosticPreservesMultilineWording(t *testing.T) {
+	input := "The registry token expired. Rotate the token before retrying.\n" +
+		"Log reported token opaqueFixtureValue01.\n" +
+		"\tAlternate token xY, token 'expired', TOKEN = expired, and \"access_token\": \"a2\".\n" +
+		"Authorization: Bearer fixture-value\nAuthorization: token a\n" +
+		"Mirror https://fixture:credential@example.test/path"
+	want := "The registry token expired. Rotate the token before retrying.\n" +
+		"Log reported token [REDACTED].\n" +
+		"\tAlternate token [REDACTED], token '[REDACTED]', TOKEN = [REDACTED], and \"access_token\": \"[REDACTED]\".\n" +
+		"Authorization: Bearer [REDACTED]\nAuthorization: token [REDACTED]\n" +
+		"Mirror https://[REDACTED]@example.test/path"
+	got := RedactDiagnostic(input)
+	if got != want {
+		t.Fatalf("redaction = %q, want %q", got, want)
+	}
+	if again := RedactDiagnostic(got); again != want {
+		t.Fatalf("repeated redaction = %q, want %q", again, want)
 	}
 }
 
