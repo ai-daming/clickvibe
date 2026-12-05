@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,8 @@ type fakeLabelClient struct {
 	issueLabels map[string][]string      // lower "repo#num" -> present label names
 	calls       []string                 // attempted call ids in order
 	ensureDefs  map[string]labelDef      // lower name -> exact requested definition
-	errs        map[string]error         // call id -> injected failure
+	errs        map[string]error         // call id -> injected pre-mutation failure
+	lost        map[string]error         // call id -> lost-response failure after the mutation persisted
 	blocks      map[string]time.Duration // call id -> simulated remote latency
 	holds       map[string]chan struct{} // call id -> held until closed
 	starts      chan string              // non-blocking notification of started calls
@@ -38,6 +40,7 @@ func newFakeLabelClient() *fakeLabelClient {
 		issueLabels: map[string][]string{},
 		ensureDefs:  map[string]labelDef{},
 		errs:        map[string]error{},
+		lost:        map[string]error{},
 		blocks:      map[string]time.Duration{},
 		holds:       map[string]chan struct{}{},
 		starts:      make(chan string, 256),
@@ -140,10 +143,11 @@ func (f *fakeLabelClient) ListRepositoryLabels(ctx context.Context, repo config.
 }
 
 func (f *fakeLabelClient) EnsureLabel(ctx context.Context, repo config.Repo, name, color, description string) error {
+	id := labelCallID("ensure", repo.Repo, name)
 	f.mu.Lock()
 	f.ensureDefs[strings.ToLower(name)] = labelDef{name: name, color: color, description: description}
 	f.mu.Unlock()
-	if err := f.before(ctx, labelCallID("ensure", repo.Repo, name)); err != nil {
+	if err := f.before(ctx, id); err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -151,11 +155,11 @@ func (f *fakeLabelClient) EnsureLabel(ctx context.Context, repo config.Repo, nam
 	key := strings.ToLower(repo.Repo)
 	for _, existing := range f.repoLabels[key] {
 		if strings.EqualFold(existing, name) {
-			return nil
+			return f.lost[id]
 		}
 	}
 	f.repoLabels[key] = append(f.repoLabels[key], name)
-	return nil
+	return f.lost[id]
 }
 
 func (f *fakeLabelClient) ListIssueLabels(ctx context.Context, repo config.Repo, number int) ([]string, error) {
@@ -168,18 +172,20 @@ func (f *fakeLabelClient) ListIssueLabels(ctx context.Context, repo config.Repo,
 }
 
 func (f *fakeLabelClient) AddIssueLabel(ctx context.Context, repo config.Repo, number int, label string) error {
-	if err := f.before(ctx, labelCallID("add", repo.Repo, strconv.Itoa(number), label)); err != nil {
+	id := labelCallID("add", repo.Repo, strconv.Itoa(number), label)
+	if err := f.before(ctx, id); err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := strings.ToLower(repo.Repo) + "#" + strconv.Itoa(number)
 	f.issueLabels[key] = append(f.issueLabels[key], label)
-	return nil
+	return f.lost[id]
 }
 
 func (f *fakeLabelClient) RemoveIssueLabel(ctx context.Context, repo config.Repo, number int, label string) error {
-	if err := f.before(ctx, labelCallID("remove", repo.Repo, strconv.Itoa(number), label)); err != nil {
+	id := labelCallID("remove", repo.Repo, strconv.Itoa(number), label)
+	if err := f.before(ctx, id); err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -192,7 +198,7 @@ func (f *fakeLabelClient) RemoveIssueLabel(ctx context.Context, repo config.Repo
 		}
 	}
 	f.issueLabels[key] = kept
-	return nil
+	return f.lost[id]
 }
 
 // ---- fixtures ----
@@ -478,6 +484,8 @@ func TestBootstrapDefinitionFailureGatesReplacementButNotAvailableTargets(t *tes
 				config.Repo{Repo: healthy, Enabled: true},
 			)
 			ctx := context.Background()
+			clock := time.Unix(1000000, 0)
+			projector.Now = func() time.Time { return clock }
 			client.setIssueLabels(broken, 1, "clickvibe:queued", "Bug")
 			client.setIssueLabels(broken, 2, "clickvibe:queued", "Bug")
 			failed := labelCallID("ensure", broken, "clickvibe:blocked")
@@ -507,16 +515,16 @@ func TestBootstrapDefinitionFailureGatesReplacementButNotAvailableTargets(t *tes
 				t.Errorf("healthy repo labels = %v, want [clickvibe:blocked]", got)
 			}
 
-			// Later passes neither replay the uncertain create nor re-list the
-			// already-bootstrapped episode, and issue 2 stays gated.
-			lists, ensures := client.exactCount(labelCallID("list-repo", broken)), client.exactCount(failed)
+			// Hints and full passes inside the interval leave the issue gated.
+			list := labelCallID("list-repo", broken)
+			lists, ensures := client.exactCount(list), client.exactCount(failed)
 			projector.fallback(ctx)
 			projector.pass(ctx)
 			if got := client.exactCount(failed); got != ensures {
 				t.Errorf("uncertain create was replayed (%d -> %d)", ensures, got)
 			}
-			if got := client.exactCount(labelCallID("list-repo", broken)); got != lists {
-				t.Errorf("bootstrapped episode was re-listed (%d -> %d)", lists, got)
+			if got := client.exactCount(list); got != lists {
+				t.Errorf("repository was re-listed inside the recovery interval (%d -> %d)", lists, got)
 			}
 			if got := client.callCount("remove:" + broken + ":2:"); got != 0 {
 				t.Errorf("gated transition ran %d removals on later passes", got)
@@ -525,26 +533,28 @@ func TestBootstrapDefinitionFailureGatesReplacementButNotAvailableTargets(t *tes
 				t.Errorf("gated issue was re-read (%d total reads)", got)
 			}
 
-			// Re-enable resets the episode: a fresh list lands the definition
-			// and the fallback projects the pending replacement.
-			if mode == "5xx" {
-				delete(client.errs, failed)
-			} else {
-				delete(client.blocks, failed)
-			}
-			setRepoEnabled(t, db, broken, false)
-			projector.resolvePolicy(ctx)
-			setRepoEnabled(t, db, broken, true)
+			delete(client.errs, failed)
+			delete(client.blocks, failed)
+			client.errs[list] = errors.New("gh: HTTP 503 during readback")
+			start := len(client.recordedCalls())
+			clock = clock.Add(projector.interval())
 			projector.fallback(ctx)
-			if got := client.exactCount(labelCallID("list-repo", broken)); got != lists+1 {
-				t.Errorf("re-enable did not list freshly (%d -> %d)", lists, got)
+			if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{list}) {
+				t.Fatalf("failed readback calls = %v, want only a repository GET", got)
 			}
-			if got := client.exactCount(failed); got != ensures+1 {
-				t.Errorf("definition was not reconciled after re-enable (%d -> %d)", ensures, got)
+			delete(client.errs, list)
+			start++
+			clock = clock.Add(projector.interval())
+			projector.fallback(ctx)
+			want := []string{list, failed, labelCallID("list-issue", broken, "2"),
+				labelCallID("remove", broken, "2", "clickvibe:queued"),
+				labelCallID("add", broken, "2", "clickvibe:blocked")}
+			if got := client.recordedCalls()[start:]; !slices.Equal(got, want) {
+				t.Fatalf("recovery calls = %v, want %v", got, want)
 			}
 			if got := client.currentIssueLabels(broken, 2); len(got) != 2 ||
 				!hasLabelFold(got, "clickvibe:blocked") || !hasLabelFold(got, "Bug") {
-				t.Errorf("issue 2 labels after re-enable = %v, want replacement to blocked with Bug kept", got)
+				t.Errorf("issue 2 labels after recovery = %v, want replacement to blocked with Bug kept", got)
 			}
 		})
 	}
@@ -595,18 +605,23 @@ func TestFullPassProjectsCurrentStatesAndCleansCancelled(t *testing.T) {
 	if got := client.callCount("list-issue:fixture/labels:11"); got != 0 {
 		t.Errorf("unknown state issue got %d remote calls, want skip", got)
 	}
+	projector.fallback(t.Context())
+	if got := client.exactCount(labelCallID("list-issue", "fixture/labels", "10")); got != 1 {
+		t.Errorf("cancelled cleanup was evaluated %d times, want 1", got)
+	}
 }
 
 func TestSameTargetDedupSkipsRepeatEvaluations(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
-	commitTask(t, db, "fixture/labels", 1, store.Queued)
+	task := commitTask(t, db, "fixture/labels", 1, store.WaitingDeps)
 	projector.fallback(context.Background())
 	first := len(client.recordedCalls())
 	if first == 0 {
 		t.Fatal("first evaluation made no remote calls")
 	}
 	projector.fallback(context.Background())
-	projector.pass(context.Background()) // idle hint tick: no snapshot, no calls
+	transitionTask(t, db, task, store.WaitingDeps, store.Queued)
+	projector.pass(context.Background())
 	projector.fallback(context.Background())
 	if got := len(client.recordedCalls()); got != first {
 		t.Errorf("repeat evaluations made %d extra remote calls", got-first)
@@ -645,13 +660,19 @@ func TestTargetAlreadyPresentSkipsAdd(t *testing.T) {
 	commitTask(t, db, "fixture/labels", 1, store.Running)
 	client.setIssueLabels("fixture/labels", 1, "CLICKVIBE:IN-PROGRESS")
 	projector.fallback(context.Background())
+	projector.fallback(context.Background())
 	if got := client.callCount("add:fixture/labels:1:"); got != 0 {
 		t.Errorf("target already present (case-insensitive) but %d add calls ran", got)
 	}
+	if got := client.exactCount(labelCallID("list-issue", "fixture/labels", "1")); got != 1 {
+		t.Errorf("existing target was evaluated %d times, want 1", got)
+	}
 }
 
-func TestFailedOrUncertainRemovalPreventsAddAndOnlyTargetChangeRetries(t *testing.T) {
+func TestFailedOrUncertainRemovalStopsWritesUntilReadback(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
+	clock := time.Unix(1000000, 0)
+	projector.Now = func() time.Time { return clock }
 	projector.CallTimeout = 50 * time.Millisecond
 	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
 	commitTask(t, db, "fixture/labels", 2, store.Queued)
@@ -665,8 +686,7 @@ func TestFailedOrUncertainRemovalPreventsAddAndOnlyTargetChangeRetries(t *testin
 	if got := client.callCount("add:fixture/labels:"); got != 0 {
 		t.Errorf("add ran despite failed or uncertain removals (%d calls)", got)
 	}
-	// Failed and uncertain attempts are never replayed by later full
-	// evaluations or hint passes.
+	// Full evaluations and hints inside the interval do not replay writes.
 	projector.fallback(context.Background())
 	projector.pass(context.Background())
 	if got := client.exactCount(labelCallID("remove", "fixture/labels", "1", "clickvibe:merged")); got != 1 {
@@ -685,9 +705,26 @@ func TestFailedOrUncertainRemovalPreventsAddAndOnlyTargetChangeRetries(t *testin
 	if got := client.callCount("add:fixture/labels:"); got != 0 {
 		t.Errorf("add ran despite failing removals (%d calls)", got)
 	}
+
+	remove1 := labelCallID("remove", "fixture/labels", "1", "clickvibe:merged")
+	remove2 := labelCallID("remove", "fixture/labels", "2", "clickvibe:merged")
+	delete(client.errs, remove1)
+	delete(client.blocks, remove2)
+	start := len(client.recordedCalls())
+	clock = clock.Add(projector.interval())
+	projector.fallback(context.Background())
+	want := []string{
+		labelCallID("list-issue", "fixture/labels", "1"), remove1,
+		labelCallID("add", "fixture/labels", "1", "clickvibe:in-progress"),
+		labelCallID("list-issue", "fixture/labels", "2"), remove2,
+		labelCallID("add", "fixture/labels", "2", "clickvibe:queued"),
+	}
+	if got := client.recordedCalls()[start:]; !slices.Equal(got, want) {
+		t.Fatalf("recovery calls = %v, want %v", got, want)
+	}
 }
 
-func TestUncertainEnsureReconcilesOnTargetChangeWithFreshRead(t *testing.T) {
+func TestUncertainAddReconcilesOnTargetChangeWithFreshRead(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
 	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
 	projector.CallTimeout = 80 * time.Millisecond
@@ -700,7 +737,7 @@ func TestUncertainEnsureReconcilesOnTargetChangeWithFreshRead(t *testing.T) {
 	projector.fallback(context.Background())
 	projector.pass(context.Background())
 	if got := client.exactCount(labelCallID("add", "fixture/labels", "1", "clickvibe:queued")); got != 1 {
-		t.Errorf("uncertain ensure was blindly replayed (%d attempts)", got)
+		t.Errorf("uncertain add was blindly replayed (%d attempts)", got)
 	}
 
 	// Target change: independently triggered operation reconciles with a
@@ -1081,5 +1118,183 @@ func TestProjectorLogsBoundedRedactedSingleLineCause(t *testing.T) {
 	}
 	if len([]rune(line)) > 400 {
 		t.Errorf("cause log exceeded the bounded length (%d runes)", len([]rune(line)))
+	}
+}
+
+func TestIssueLabelReadRecoversOnFallback(t *testing.T) {
+	const repo = "fixture/labels"
+	const prior, target = "clickvibe:in-progress", "clickvibe:ready-to-merge"
+	db, client, projector := newLabelFixture(t, config.Repo{Repo: repo, Enabled: true})
+	clock := time.Unix(1000000, 0)
+	projector.Now = func() time.Time { return clock }
+	task := commitTask(t, db, repo, 1, store.Reviewing)
+	client.setIssueLabels(repo, 1, prior, "Bug")
+	ctx := t.Context()
+	projector.fallback(ctx)
+	start := len(client.recordedCalls())
+
+	task = transitionTask(t, db, task, store.Reviewing, store.ReadyToMerge)
+	read := labelCallID("list-issue", repo, "1")
+	client.errs[read] = errors.New("gh: HTTP 503")
+	projector.pass(ctx)
+	delete(client.errs, read)
+	transitionTask(t, db, task, store.ReadyToMerge, store.ReadyToMerge)
+	projector.pass(ctx)
+	projector.fallback(ctx)
+	if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{read}) {
+		t.Fatalf("calls before the recovery interval = %v, want only the initial failed issue GET", got)
+	}
+
+	clock = clock.Add(projector.interval())
+	projector.fallback(ctx)
+	projector.fallback(ctx)
+	want := []string{read, labelCallID("remove", repo, "1", prior), labelCallID("add", repo, "1", target)}
+	if got := client.recordedCalls()[start+1:]; !slices.Equal(got, want) {
+		t.Fatalf("recovery calls = %v, want %v", got, want)
+	}
+	if got := client.currentIssueLabels(repo, 1); !slices.Equal(got, []string{"Bug", target}) {
+		t.Fatalf("labels = %v, want manual label and target", got)
+	}
+}
+
+func TestRepositoryLabelLostCreateResponseRecoversOnFallback(t *testing.T) {
+	const repo = "fixture/labels"
+	const prior, target = "clickvibe:in-progress", "clickvibe:ready-to-merge"
+	db, client, projector := newLabelFixture(t, config.Repo{Repo: repo, Enabled: true})
+	clock := time.Unix(1000000, 0)
+	projector.Now = func() time.Time { return clock }
+	commitTask(t, db, repo, 1, store.ReadyToMerge)
+	for _, def := range bootstrapDefs {
+		if def.name != target {
+			client.repoLabels[repo] = append(client.repoLabels[repo], def.name)
+		}
+	}
+	client.setIssueLabels(repo, 1, prior, "Bug")
+	listRepo := labelCallID("list-repo", repo)
+	create := labelCallID("ensure", repo, target)
+	read := labelCallID("list-issue", repo, "1")
+	remove := labelCallID("remove", repo, "1", prior)
+	add := labelCallID("add", repo, "1", target)
+	client.lost[create] = context.DeadlineExceeded
+
+	ctx := t.Context()
+	projector.fallback(ctx)
+	if got := client.recordedCalls(); !slices.Equal(got, []string{listRepo, create, read}) {
+		t.Fatalf("initial calls = %v, want repository GET, create, and issue GET", got)
+	}
+	if !hasLabelFold(client.repoLabels[repo], target) {
+		t.Fatal("definition did not persist before timeout")
+	}
+	if got := client.currentIssueLabels(repo, 1); !slices.Equal(got, []string{prior, "Bug"}) {
+		t.Fatalf("labels = %v, want prior and manual labels preserved before readback", got)
+	}
+
+	projector.fallback(ctx)
+	projector.pass(ctx)
+	if got := client.recordedCalls()[3:]; len(got) != 0 {
+		t.Fatalf("calls before the recovery interval = %v", got)
+	}
+	clock = clock.Add(projector.interval())
+	projector.fallback(ctx)
+	projector.fallback(ctx)
+	if got := client.recordedCalls()[3:]; !slices.Equal(got, []string{listRepo, read, remove, add}) {
+		t.Fatalf("recovery calls = %v, want repository GET, issue GET, remove, add", got)
+	}
+	if got := client.currentIssueLabels(repo, 1); !slices.Equal(got, []string{"Bug", target}) {
+		t.Fatalf("labels = %v, want manual label and confirmed target", got)
+	}
+}
+
+func TestIssueLabelLostDeleteResponseReconcilesFromFreshRead(t *testing.T) {
+	const repo = "fixture/labels"
+	const prior, target = "clickvibe:in-progress", "clickvibe:ready-to-merge"
+	for _, reversal := range []bool{false, true} {
+		name := "fallback"
+		if reversal {
+			name = "target reversal"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, client, projector := newLabelFixture(t, config.Repo{Repo: repo, Enabled: true})
+			clock := time.Unix(1000000, 0)
+			projector.Now = func() time.Time { return clock }
+			task := commitTask(t, db, repo, 1, store.Reviewing)
+			client.setIssueLabels(repo, 1, prior, "Bug")
+			ctx := t.Context()
+			projector.fallback(ctx)
+			start := len(client.recordedCalls())
+
+			task = transitionTask(t, db, task, store.Reviewing, store.ReadyToMerge)
+			read := labelCallID("list-issue", repo, "1")
+			remove := labelCallID("remove", repo, "1", prior)
+			client.lost[remove] = context.DeadlineExceeded
+			projector.pass(ctx)
+			projector.fallback(ctx)
+			if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{read, remove}) {
+				t.Fatalf("calls after lost delete response = %v, want issue GET and one delete", got)
+			}
+			if got := client.currentIssueLabels(repo, 1); !slices.Equal(got, []string{"Bug"}) {
+				t.Fatalf("labels after lost delete response = %v, want manual label only", got)
+			}
+
+			start += 2
+			want := target
+			if reversal {
+				transitionTask(t, db, task, store.ReadyToMerge, store.Reviewing)
+				projector.pass(ctx)
+				want = prior
+			} else {
+				clock = clock.Add(projector.interval())
+				projector.fallback(ctx)
+			}
+			projector.fallback(ctx)
+			add := labelCallID("add", repo, "1", want)
+			if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{read, add}) {
+				t.Fatalf("recovery calls = %v, want issue GET then add %s", got, want)
+			}
+			if got := client.currentIssueLabels(repo, 1); !slices.Equal(got, []string{"Bug", want}) {
+				t.Fatalf("labels = %v, want manual label and %s", got, want)
+			}
+		})
+	}
+}
+
+func TestIssueLabelLostAddResponseWaitsForSuccessfulReadback(t *testing.T) {
+	const repo, target = "fixture/labels", "clickvibe:queued"
+	db, client, projector := newLabelFixture(t, config.Repo{Repo: repo, Enabled: true})
+	clock := time.Unix(1000000, 0)
+	projector.Now = func() time.Time { return clock }
+	task := commitTask(t, db, repo, 1, store.WaitingDeps)
+	client.setIssueLabels(repo, 1, "Bug")
+	read := labelCallID("list-issue", repo, "1")
+	add := labelCallID("add", repo, "1", target)
+	client.lost[add] = context.DeadlineExceeded
+	ctx := t.Context()
+	projector.resolvePolicy(ctx)
+	start := len(client.recordedCalls())
+	projector.pass(ctx)
+	if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{read, add}) {
+		t.Fatalf("initial calls = %v, want issue GET then one add", got)
+	}
+	if got := client.currentIssueLabels(repo, 1); !slices.Equal(got, []string{"Bug", target}) {
+		t.Fatalf("labels after lost response = %v, want persisted add and manual label", got)
+	}
+
+	start += 2
+	client.errs[read] = errors.New("gh: HTTP 503")
+	clock = clock.Add(projector.interval())
+	projector.fallback(ctx)
+	transitionTask(t, db, task, store.WaitingDeps, store.Queued)
+	projector.pass(ctx)
+	projector.fallback(ctx)
+	if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{read}) {
+		t.Fatalf("calls after failed readback = %v, want only the failed issue GET", got)
+	}
+
+	delete(client.errs, read)
+	clock = clock.Add(projector.interval())
+	projector.fallback(ctx)
+	projector.fallback(ctx)
+	if got := client.recordedCalls()[start:]; !slices.Equal(got, []string{read, read}) {
+		t.Fatalf("recovery calls = %v, want failed then successful GET", got)
 	}
 }

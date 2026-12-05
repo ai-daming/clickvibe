@@ -108,7 +108,9 @@ func obsoleteManaged(present []string, target string) []string {
 
 type labelAttempt struct {
 	target               string
+	confirmed            bool
 	waitingForDefinition bool
+	retryAfter           time.Time
 }
 
 // LabelProjector projects committed task states onto mutually exclusive
@@ -126,8 +128,8 @@ type LabelProjector struct {
 	Now func() time.Time
 
 	cursor        int64
-	attempts      map[string]labelAttempt    // task id -> last attempted target
-	nextBootstrap map[string]time.Time       // repo -> earliest next bootstrap attempt after a failed list
+	attempts      map[string]labelAttempt    // task id -> last projection attempt state
+	nextBootstrap map[string]time.Time       // repo -> earliest refresh for unresolved definitions
 	enabled       map[string]config.Repo     // repo key -> last resolved policy (fallback cadence)
 	defs          map[string]map[string]bool // repo -> confirmed labels for the current enable episode
 }
@@ -176,6 +178,11 @@ func (p *LabelProjector) bounded(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, p.callTimeout())
 }
 
+// deferIssueRetry paces reconciliation of the same target after a failure.
+func (p *LabelProjector) deferIssueRetry(taskID, target string) {
+	p.attempts[taskID] = labelAttempt{target: target, retryAfter: p.now().Add(p.interval())}
+}
+
 // logCause surfaces one failure as a bounded single-line redacted cause;
 // run-context cancellation is expected shutdown and stays silent.
 func logCause(ctx context.Context, format string, args ...any) {
@@ -211,12 +218,11 @@ func (p *LabelProjector) fallback(ctx context.Context) {
 	p.fullPass(ctx)
 }
 
-// resolvePolicy refreshes routing and bootstraps enabled repositories that
-// have yet to be listed during their current enable period.
+// resolvePolicy refreshes routing and reconciles unresolved definitions for
+// each enabled repository, including repositories with no tasks.
 func (p *LabelProjector) resolvePolicy(ctx context.Context) {
 	p.init()
 	enabled := make(map[string]config.Repo, len(p.Repos.Config.Repos))
-	now := p.now()
 	for _, base := range p.Repos.Config.Repos {
 		if ctx.Err() != nil {
 			break
@@ -235,23 +241,23 @@ func (p *LabelProjector) resolvePolicy(ctx context.Context) {
 			continue
 		}
 		enabled[key] = repo
-		if p.defs[key] != nil {
+		if len(p.defs[key]) == len(bootstrapDefs) {
 			continue
 		}
-		if at, ok := p.nextBootstrap[key]; ok && now.Before(at) {
+		if at, ok := p.nextBootstrap[key]; ok && p.now().Before(at) {
 			continue
 		}
 		if p.bootstrapRepo(ctx, repo) {
 			delete(p.nextBootstrap, key)
 		} else {
-			p.nextBootstrap[key] = now.Add(p.interval())
+			p.nextBootstrap[key] = p.now().Add(p.interval())
 		}
 	}
 	p.enabled = enabled
 }
 
-// bootstrapRepo records definitions from a successful list or create.
-// Each missing definition gets one create attempt per enable period.
+// bootstrapRepo retains confirmed definitions and creates unresolved ones
+// that a fresh repository list shows to be absent.
 func (p *LabelProjector) bootstrapRepo(ctx context.Context, repo config.Repo) bool {
 	if ctx.Err() != nil {
 		return false
@@ -263,24 +269,30 @@ func (p *LabelProjector) bootstrapRepo(ctx context.Context, repo config.Repo) bo
 		logCause(ctx, "list repository labels %s: %s", repo.Repo, github.SummarizeDiagnostic(err.Error()))
 		return false
 	}
-	availability := make(map[string]bool, len(bootstrapDefs))
+	key := strings.ToLower(repo.Repo)
+	confirmed := p.defs[key]
+	if confirmed == nil {
+		confirmed = make(map[string]bool, len(bootstrapDefs))
+		p.defs[key] = confirmed
+	}
 	for _, def := range bootstrapDefs {
 		if ctx.Err() != nil {
 			break
 		}
-		if !hasLabelFold(names, def.name) {
-			callCtx, cancel := p.bounded(ctx)
-			err := p.Client.EnsureLabel(callCtx, repo, def.name, def.color, def.description)
-			cancel()
-			if err != nil {
-				logCause(ctx, "ensure label %s on %s: %s", def.name, repo.Repo, github.SummarizeDiagnostic(err.Error()))
-				continue
-			}
+		if confirmed[def.name] || hasLabelFold(names, def.name) {
+			confirmed[def.name] = true
+			continue
 		}
-		availability[def.name] = true
+		callCtx, cancel := p.bounded(ctx)
+		err := p.Client.EnsureLabel(callCtx, repo, def.name, def.color, def.description)
+		cancel()
+		if err != nil {
+			logCause(ctx, "ensure label %s on %s: %s", def.name, repo.Repo, github.SummarizeDiagnostic(err.Error()))
+			continue
+		}
+		confirmed[def.name] = true
 	}
-	p.defs[strings.ToLower(repo.Repo)] = availability
-	return true
+	return len(confirmed) == len(bootstrapDefs)
 }
 
 // pass collects task hints through the first page's watermark before
@@ -385,65 +397,80 @@ func (p *LabelProjector) projectTask(ctx context.Context, task store.Task) {
 		return
 	}
 	available := p.defs[strings.ToLower(repo.Repo)][target]
-	if last, seen := p.attempts[task.ID]; seen && last.target == target && (!last.waitingForDefinition || !available) {
-		return
+	if last, seen := p.attempts[task.ID]; seen && last.target == target {
+		if last.confirmed || (last.waitingForDefinition && !available) ||
+			(!last.retryAfter.IsZero() && p.now().Before(last.retryAfter)) {
+			return
+		}
+	} else if seen {
+		// A reversal must reconcile even if this new target was once confirmed.
+		delete(p.attempts, task.ID)
 	}
-	p.attempts[task.ID] = labelAttempt{target: target}
-	p.projectIssueLabels(ctx, repo, task, target, available)
+	if p.projectIssueLabels(ctx, repo, task, target, available) {
+		p.attempts[task.ID] = labelAttempt{target: target, confirmed: true}
+	}
 }
 
-func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Repo, task store.Task, target string, available bool) {
+// projectIssueLabels plans from a fresh issue read and reports whether the
+// target was confirmed.
+func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Repo, task store.Task, target string, available bool) bool {
 	number := task.IssueNumber
 	identity := fmt.Sprintf("%s#%d", repo.Repo, number)
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	callCtx, cancel := p.bounded(ctx)
 	current, err := p.Client.ListIssueLabels(callCtx, repo, number)
 	cancel()
 	if err != nil {
 		logCause(ctx, "read labels %s: %s", identity, github.SummarizeDiagnostic(err.Error()))
-		return
+		p.deferIssueRetry(task.ID, target)
+		return false
 	}
 	obsolete := obsoleteManaged(current, target)
 	add := target != "" && !hasLabelFold(current, target)
 	if len(obsolete) == 0 && !add {
-		return
+		return true
 	}
 	if add && !available {
 		// Keep the current labels until bootstrap confirms the replacement.
 		p.attempts[task.ID] = labelAttempt{target: target, waitingForDefinition: true}
-		return
+		return false
 	}
 	if !p.writeAllowed(ctx, task.ID, repo, target, identity) {
-		return
+		return false
 	}
 	for _, name := range obsolete {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		callCtx, cancel := p.bounded(ctx)
 		err := p.Client.RemoveIssueLabel(callCtx, repo, number, name)
 		cancel()
 		if err != nil {
-			// Failed or uncertain removal: never layer the add on top; the
-			// attempt stands until an independent trigger reconciles.
 			logCause(ctx, "remove label %s on %s: %s", name, identity, github.SummarizeDiagnostic(err.Error()))
-			return
+			p.deferIssueRetry(task.ID, target)
+			return false
 		}
 	}
-	if !add || (len(obsolete) > 0 && !p.writeAllowed(ctx, task.ID, repo, target, identity)) {
-		return
+	if !add {
+		return true
+	}
+	if len(obsolete) > 0 && !p.writeAllowed(ctx, task.ID, repo, target, identity) {
+		return false
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	callCtx, cancel = p.bounded(ctx)
 	err = p.Client.AddIssueLabel(callCtx, repo, number, target)
 	cancel()
 	if err != nil {
 		logCause(ctx, "add label %s on %s: %s", target, identity, github.SummarizeDiagnostic(err.Error()))
+		p.deferIssueRetry(task.ID, target)
+		return false
 	}
+	return true
 }
 
 // Check live policy and task state after the remote read and before writes.
@@ -454,6 +481,7 @@ func (p *LabelProjector) writeAllowed(ctx context.Context, taskID string, repo c
 	cancel()
 	if err != nil {
 		logCause(ctx, "resolve repository %s: %s", repo.Repo, github.SummarizeDiagnostic(err.Error()))
+		p.deferIssueRetry(taskID, target)
 		return false
 	}
 	if !resolved.Enabled {
@@ -469,6 +497,7 @@ func (p *LabelProjector) writeAllowed(ctx context.Context, taskID string, repo c
 	cancel()
 	if err != nil {
 		logCause(ctx, "verify task state for %s: %s", identity, github.SummarizeDiagnostic(err.Error()))
+		p.deferIssueRetry(taskID, target)
 		return false
 	}
 	current, known := lifecycleTarget(task.State)
