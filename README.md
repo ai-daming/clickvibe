@@ -1,3 +1,11 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/clickvibe-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/clickvibe-logo-light.svg" />
+    <img src="docs/assets/clickvibe-logo-light.svg" alt="ClickVibe" height="48" />
+  </picture>
+</p>
+
 # ClickVibe 2.0
 
 > **Wish-to-Delivery（从许愿到交付）**：让业务专家专注定义问题，把「写代码与交付」沉到水面以下变成无人值守的异构多 Agent 闭环。

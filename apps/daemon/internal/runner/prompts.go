@@ -140,11 +140,14 @@ func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
 
 Local Pi sub-execution protocol:
 - Act as the supervising subagent in this detached worktree.
-- Delegate substantive code edits and initial targeted test runs to the Pi CLI in this worktree:
+- Keep each Pi invocation small and focused on code edits plus minimal fast verification (targeted compile or single-test run):
   pi --provider %s --model %s -p -- "<focused task brief>"
-- After Pi finishes, inspect git status and git diff and run targeted checks yourself.
+- Do NOT put full-suite regressions, long -race loops, or Browser QA / Playwright runs inside a Pi invocation; run those heavy checks yourself after Pi exits.
+- For multi-file or multi-step assignments, split the work into 2-3 short, scoped Pi calls instead of one oversized brief so a single call does not sit idle or hit command timeouts.
+- After each Pi call exits, inspect git status and git diff and run targeted checks yourself.
 - If gaps or test failures remain, drive short, surgical follow-ups with:
   pi --continue --provider %s --model %s -p -- "<focused follow-up>"
+- If a Pi call times out or is interrupted (for example exit 130 or 124), inspect git status and git diff first to see what is already on disk, then send a smaller incremental pi --continue for the remaining gap instead of restarting the full brief from scratch.
 - Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
 	}
 	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication. For UI acceptance, run \"$CLICKVIBE_BROWSER_QA\" browser-qa --help, then report the tested revision, assertions, JSON report and screenshot path."
