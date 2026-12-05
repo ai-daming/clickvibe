@@ -21,6 +21,9 @@
  *   roving-tabindex tabs are preserved.
  * - Reads are session-guarded; failures (including a failed task GET) are
  *   panel-local with manual retry in the initial view.
+ * - The selected run's active status (starting/running) is passed to the log
+ *   panel so an active run follows new entries by default; a status-only
+ *   update never remounts or resets the panel.
  * - Writes are single-attempt idempotent actions; after any failure the task
  *   and actor queries refresh, and controls stay unavailable until a fresh
  *   snapshot succeeds.
@@ -51,6 +54,7 @@ import {
   matchTaskEvent,
   planTaskActions,
   resolveAttempt,
+  runIsActive,
   selectRunId,
   stripLegacyDiagnostic,
   type TaskActionId,
@@ -65,7 +69,7 @@ import { actionIntent, useTaskActions } from './use-task-actions'
 
 export interface TaskDetailPageProps {
   taskId: string
-  LogPanel: ComponentType<{ taskId: string; runId: number; backend?: string }>
+  LogPanel: ComponentType<{ taskId: string; runId: number; backend?: string; active?: boolean }>
   Markdown: ComponentType<{ children: string }>
   /** Optional live event source; without it the page renders the snapshot only. */
   subscribeToEvents?: (listener: (message: SSEMessage) => void, onResync?: () => void) => () => void
@@ -205,6 +209,9 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   const runs: TaskRun[] = detail?.runs ?? []
   const runId = selectRunId(runs, selectedRun)
   const selected = runs.find((run) => run.id === runId) ?? null
+  // Default-follow: runs in the starting/running states keep the log panel on
+  // the live tail; the predicate is the model's own active-run evidence.
+  const selectedActive = selected !== null && runIsActive(selected)
   const actors = actorsQuery.data?.actors ?? []
   // Lead → Worker/Reviewer actor forest from flat parent_run_id evidence:
   // turns grouped/sorted per actor, unanimous cross-actor parents nested,
@@ -423,7 +430,12 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
           </div>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="log-panel-container">
             {runId !== null ? (
-              <LogPanel taskId={taskId} runId={runId} {...(selected !== null ? { backend: selected.backend } : {})} />
+              <LogPanel
+                taskId={taskId}
+                runId={runId}
+                {...(selected !== null ? { backend: selected.backend } : {})}
+                active={selectedActive}
+              />
             ) : (
               <p className="p-3 text-xs text-muted-foreground" data-testid="logs-empty">
                 No runs have been recorded for this task yet.

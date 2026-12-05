@@ -77,6 +77,15 @@
     },
     {
       "action": "click",
+      "selector": "#btn-active-follow"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-active-follow",
+      "text": "active follow ok"
+    },
+    {
+      "action": "click",
       "selector": "#btn-stream-resume"
     },
     {

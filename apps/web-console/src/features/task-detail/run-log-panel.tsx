@@ -14,6 +14,8 @@ interface RunLogPanelProps {
   taskId: string
   runId: number
   backend?: string | undefined
+  /** Seed: starting/running runs publish their first log page as live. */
+  active?: boolean | undefined
 }
 
 export function RunLogPanel(props: RunLogPanelProps) {
@@ -29,7 +31,7 @@ function downloadLine(raw: string, line: number) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
-function RunLogView({ taskId, runId, backend }: RunLogPanelProps) {
+function RunLogView({ taskId, runId, backend, active = false }: RunLogPanelProps) {
   const [view, setView] = useState<View>('Trace')
   const scroll = useRef<HTMLDivElement>(null)
   const positioned = useRef<{ view: View; navigation: number; liveEnd?: number | undefined } | undefined>(undefined)
@@ -40,6 +42,7 @@ function RunLogView({ taskId, runId, backend }: RunLogPanelProps) {
     taskId,
     runId,
     showPrompt,
+    active,
   )
   const count = window.lines.length
   const end = windowEnd(window)

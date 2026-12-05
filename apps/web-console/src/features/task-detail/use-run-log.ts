@@ -55,6 +55,8 @@ interface RunLogIdentity {
   token: string
   taskId: string
   runId: number
+  /** Seed: runs with starting/running status publish their first page live. */
+  active: boolean
 }
 
 function canRefetch(failure: ApiFailure) {
@@ -63,7 +65,7 @@ function canRefetch(failure: ApiFailure) {
   )
 }
 
-export function createRunLogResource({ sessionId, token, taskId, runId }: RunLogIdentity) {
+export function createRunLogResource({ sessionId, token, taskId, runId, active }: RunLogIdentity) {
   const listeners = new Set<() => void>()
   let snapshot = emptySnapshot
   let logRequest: { operation: Operation; controller: AbortController } | undefined
@@ -117,6 +119,12 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
     const end = windowEnd(visible)
     const olderEnd = operation === 'older' ? visible.start : undefined
     const scanning = operation === 'live' || operation === 'follow'
+    // Default-follow seeds once per identity at open: the bounded initial
+    // read still fetches exactly one page, but publishes it as live even with
+    // more pages left, so scroll parking works from the first page onward.
+    // A matching event that races it schedules the separate follow below
+    // instead of upgrading this read into the long scan.
+    const followByDefault = operation === 'initial' && active
     let offset = end
     if (operation === 'initial') offset = 0
     if (olderEnd !== undefined) offset = Math.max(0, olderEnd - RUN_LOG_PAGE_SIZE)
@@ -130,6 +138,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
       log: { loading: true },
       scanOffset: operation === 'live' ? offset : undefined,
     })
+    let succeeded = false
     try {
       let hasMore = false
       do {
@@ -147,8 +156,8 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
             throw { kind: 'malformed', status: 200, message: 'The run log ended before the requested history window.' }
           }
         } while ((scanning && hasMore) || (olderEnd !== undefined && offset < olderEnd))
-      } while ((scanning || (operation === 'initial' && !hasMore)) && queued)
-      const mode = scanning || (operation === 'initial' && !hasMore) ? 'live' : 'history'
+      } while (!followByDefault && (scanning || (operation === 'initial' && !hasMore)) && queued)
+      const mode = scanning || followByDefault || (operation === 'initial' && !hasMore) ? 'live' : 'history'
       update({
         // A read at a history window's end can return no new entries.
         window: window.lines.length > 0 || operation === 'initial' ? window : visible,
@@ -159,6 +168,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
         log: { loading: false },
         scanOffset: undefined,
       })
+      succeeded = true
     } catch (cause) {
       if (!current()) return
       const diagnostic = failure(cause)
@@ -169,7 +179,13 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
     } finally {
       if (logRequest?.controller === controller) {
         logRequest = undefined
+        // A matching event raced the bounded initial read: schedule the
+        // existing follow from the published window end and fresh queued
+        // state, now that the request slot is free. Events arriving after the
+        // publish trigger their own follow directly.
+        const scheduleFollow = succeeded && followByDefault && queued
         queued = false
+        if (scheduleFollow) void load('follow')
       }
     }
   }
@@ -261,20 +277,26 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
       update({ log: { loading: false }, scanOffset: undefined })
     },
     retry() {
-      if (logFailure) return load(logFailure.operation)
+      if (!logFailure) return
+      // A parked reader retrying a failed follow replays the same cursor as a
+      // history page instead of returning to live.
+      if (snapshot.mode === 'history' && logFailure.operation === 'follow') return load('newer')
+      return load(logFailure.operation)
     },
     loadPrompt,
   }
 }
 
-export function useRunLog(taskId: string, runId: number, showPrompt: boolean) {
+export function useRunLog(taskId: string, runId: number, showPrompt: boolean, active: boolean) {
   const sessionId = useSessionStore((state) => state.sessionId)
   const token = useSessionStore((state) => state.token)
   const resource = useMemo(
     () =>
       token && Number.isSafeInteger(runId) && runId > 0
-        ? createRunLogResource({ sessionId, token, runId, taskId })
+        ? createRunLogResource({ sessionId, token, runId, taskId, active })
         : undefined,
+    // Default-follow is seeded once per identity (session/task/run): a
+    // status-only prop change must retain the resource, window and intent.
     [sessionId, token, runId, taskId],
   )
   const snapshot = useSyncExternalStore(

@@ -24,8 +24,8 @@ function event(event = 'run.progress', taskId = identity.taskId, runId: unknown 
   return { id: '1', event, data: JSON.stringify({ task_id: taskId, run_id: runId }) }
 }
 
-function mount(runId = identity.runId) {
-  const log = createRunLogResource({ ...identity, runId })
+function mount(runId = identity.runId, active = false) {
+  const log = createRunLogResource({ ...identity, runId, active })
   const unsubscribe = log.subscribe(() => {})
   mounted.add(unsubscribe)
   return {
@@ -40,6 +40,26 @@ function mount(runId = identity.runId) {
 async function waitIdle(log: ReturnType<typeof mount>) {
   await vi.waitFor(() => expect(log.getSnapshot().log.loading).toBe(false))
 }
+
+/** Deterministic NDJSON paging responder over a mutable total line count. */
+function pagingResponder(getTotal: () => number) {
+  return async (input: RequestInfo | URL) => {
+    const { searchParams } = new URL(String(input), 'http://localhost')
+    const offset = Number(searchParams.get('offset'))
+    const limit = Number(searchParams.get('limit'))
+    const total = getTotal()
+    const end = Math.min(total, offset + limit)
+    const body = Array.from({ length: Math.max(0, end - offset) }, (_, index) => ` {"n":${offset + index}} \n`).join('')
+    return page(body, Math.max(offset, end), end < total)
+  }
+}
+
+function pagingMock(getTotal: () => number) {
+  return vi.fn<typeof fetch>(pagingResponder(getTotal))
+}
+
+const requestedOffsets = (mock: ReturnType<typeof pagingMock>) =>
+  mock.mock.calls.map(([url]) => new URL(String(url), 'http://localhost').searchParams.get('offset'))
 
 it('matches progress and finish only for the exact task and numeric run ID', () => {
   expect(matchesRunLogEvent(event('run.finished'), 'task', 13)).toBe(true)
@@ -267,4 +287,268 @@ it('aborts both reads and rejects stale results when the session changes', async
   expect(log.getSnapshot().window.lines).toEqual([])
   dispatchStreamEvent(11, event())
   expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+it('follows an active multi-page run by default: one bounded initial GET published live, then cursor catch-up', async () => {
+  let total = 900
+  const fetchMock = pagingMock(() => total)
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  // Opening stays bounded: exactly one initial page, published as live even
+  // with more pages left so scroll parking works from the first page.
+  expect(requestedOffsets(fetchMock)).toEqual(['0'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', hasMore: true, window: { start: 0 } })
+  expect(log.getSnapshot().behind).toBe(false)
+  // A matched event alone walks the server cursors through to the tail.
+  dispatchStreamEvent(11, event())
+  await waitIdle(log)
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '400', '600', '800'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', hasMore: false, window: { start: 700 } })
+  expect(windowEnd(log.getSnapshot().window)).toBe(900)
+  // New entries keep following on the cursor after the catch-up.
+  total = 901
+  dispatchStreamEvent(11, event('run.finished'))
+  await waitIdle(log)
+  expect(requestedOffsets(fetchMock).at(-1)).toBe('900')
+  expect(windowEnd(log.getSnapshot().window)).toBe(901)
+  expect(log.getSnapshot().mode).toBe('live')
+})
+
+it('schedules one follow for events racing the bounded initial read, without a tail probe', async () => {
+  let total = 600
+  let releaseInitial!: () => void
+  const initialGate = new Promise<void>((resolve) => {
+    releaseInitial = resolve
+  })
+  const respond = pagingResponder(() => total)
+  const fetchMock = vi.fn<typeof fetch>(respond)
+  fetchMock.mockImplementationOnce(async (input) => {
+    await initialGate
+    return respond(input)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  // Two matched events race the in-flight bounded initial read.
+  dispatchStreamEvent(11, event())
+  dispatchStreamEvent(11, event('run.finished'))
+  releaseInitial()
+  await waitIdle(log)
+  // No duplicate initial GET: after the single-page publish the raced events
+  // schedule exactly one follow from the published window end.
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '400'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', behind: false, window: { start: 400 } })
+  expect(windowEnd(log.getSnapshot().window)).toBe(600)
+})
+
+it('parks via scroll before the first matching event and stays parked until Go to live', async () => {
+  let total = 401
+  const fetchMock = pagingMock(() => total)
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', window: { start: 0 } })
+  log.park()
+  expect(log.getSnapshot()).toMatchObject({ mode: 'history', behind: false })
+  const parkedWindow = log.getSnapshot().window
+  // A matched append while parked only raises the banner: no read, no movement.
+  total = 402
+  dispatchStreamEvent(11, event())
+  expect(log.getSnapshot().behind).toBe(true)
+  expect(log.getSnapshot().window).toBe(parkedWindow)
+  expect(requestedOffsets(fetchMock)).toEqual(['0'])
+  // An explicit Go to live catches up on the server cursors from the parked end.
+  await log.live()
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', behind: false })
+  total = 403
+  dispatchStreamEvent(11, event())
+  await waitIdle(log)
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '400', '402'])
+  expect(windowEnd(log.getSnapshot().window)).toBe(403)
+})
+
+it('aborts the first follow in flight when the reader parks', async () => {
+  let total = 401
+  let calls = 0
+  let releaseFollow!: (response: Response) => void
+  const followGate = new Promise<Response>((resolve) => {
+    releaseFollow = resolve
+  })
+  const respond = pagingResponder(() => total)
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    calls += 1
+    if (calls === 2) return followGate
+    return respond(input)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  const firstPageWindow = log.getSnapshot().window
+  dispatchStreamEvent(11, event())
+  await vi.waitFor(() => expect(log.getSnapshot().log.loading).toBe(true))
+  log.park()
+  expect(fetchMock.mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+  expect(log.getSnapshot()).toMatchObject({ mode: 'history', behind: true })
+  releaseFollow(page('{"late":1}\n', 2))
+  await waitIdle(log)
+  // The stale follow result is discarded; the published first page is kept.
+  expect(log.getSnapshot().window).toBe(firstPageWindow)
+  expect(log.getSnapshot()).toMatchObject({ mode: 'history' })
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200'])
+})
+
+it('catches up with the final entries when a finish races the bounded initial read', async () => {
+  let total = 450
+  let releaseInitial!: () => void
+  const initialGate = new Promise<void>((resolve) => {
+    releaseInitial = resolve
+  })
+  const respond = pagingResponder(() => total)
+  const fetchMock = vi.fn<typeof fetch>(respond)
+  fetchMock.mockImplementationOnce(async (input) => {
+    await initialGate
+    return respond(input)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  // The fixture appends the final line before broadcasting run.finished.
+  dispatchStreamEvent(11, event('run.finished'))
+  total = 451
+  releaseInitial()
+  await waitIdle(log)
+  // The publish keeps exactly one bounded GET; the scheduled follow walks the
+  // cursors once and includes the raced final entry.
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '400'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', behind: false, window: { start: 251 } })
+  expect(windowEnd(log.getSnapshot().window)).toBe(451)
+  expect(log.getSnapshot().window.lines.at(-1)?.raw).toContain('"n":450')
+})
+
+it('does not yank active-run history navigation; events park behind until an explicit scan', async () => {
+  let total = 800
+  const fetchMock = pagingMock(() => total)
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  await log.newer()
+  expect(log.getSnapshot()).toMatchObject({ mode: 'history', window: { start: 200 } })
+  const historyWindow = log.getSnapshot().window
+  total = 801
+  dispatchStreamEvent(11, event())
+  expect(log.getSnapshot().behind).toBe(true)
+  expect(log.getSnapshot().window).toBe(historyWindow)
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200'])
+  await log.live()
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '400', '600', '800'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', window: { start: 601 } })
+  expect(windowEnd(log.getSnapshot().window)).toBe(801)
+})
+
+it('retains follow intent and shows final entries when an active run finishes', async () => {
+  let total = 250
+  const fetchMock = pagingMock(() => total)
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', navigation: 1 })
+  dispatchStreamEvent(11, event())
+  await waitIdle(log)
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', window: { start: 50 } })
+  // The finish only appends: one cursor read, follow intent and navigation
+  // position kept (follows never reset the virtualizer view).
+  total = 251
+  dispatchStreamEvent(11, event('run.finished'))
+  await waitIdle(log)
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '250'])
+  expect(windowEnd(log.getSnapshot().window)).toBe(251)
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live', navigation: 1 })
+})
+
+it('keeps redacted diagnostics when an active-run follow fails and resumes via retry and matched events', async () => {
+  let total = 400
+  const lines = (start: number, end: number) =>
+    Array.from({ length: end - start }, (_, index) => `{"n":${start + index}}`).join('\n') + '\n'
+  // The first attempt at each non-initial cursor offset fails once: a
+  // redactable 503 during the first catch-up and a network loss on a later
+  // append. Retries at the same cursor succeed.
+  const failedOnce = new Set<number>()
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    const { searchParams } = new URL(String(input), 'http://localhost')
+    const offset = Number(searchParams.get('offset'))
+    if (offset !== 0 && !failedOnce.has(offset)) {
+      failedOnce.add(offset)
+      if (failedOnce.size === 1) {
+        return new Response('{"error":{"code":"read_error","message":"tail read failed password=active-secret"}}', {
+          status: 503,
+        })
+      }
+      throw new TypeError('Failed to fetch')
+    }
+    const end = Math.min(total, offset + 200)
+    return page(lines(offset, end), Math.max(offset, end), end < total)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  dispatchStreamEvent(11, event())
+  await waitIdle(log)
+  // The failed catch-up keeps the published first page and the redacted cause.
+  expect(log.getSnapshot().log.error).toContain('tail read failed password=***')
+  expect(log.getSnapshot().log.error).not.toContain('active-secret')
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live' })
+  expect(windowEnd(log.getSnapshot().window)).toBe(200)
+  // Manual retry replays the same cursor and finishes the catch-up.
+  await log.retry()
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '200'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'live' })
+  expect(windowEnd(log.getSnapshot().window)).toBe(400)
+  // A transient failure on a later append keeps the window; the next matched
+  // event retries the retryable read automatically.
+  total = 401
+  dispatchStreamEvent(11, event())
+  await waitIdle(log)
+  expect(windowEnd(log.getSnapshot().window)).toBe(400)
+  expect(log.getSnapshot().log.error).toContain('Failed to fetch')
+  dispatchStreamEvent(11, event('run.finished'))
+  await waitIdle(log)
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '200', '400', '400'])
+  expect(windowEnd(log.getSnapshot().window)).toBe(401)
+})
+
+it('retries a parked failed follow on the same cursor without returning to live', async () => {
+  let total = 400
+  const lines = (start: number, end: number) =>
+    Array.from({ length: end - start }, (_, index) => `{"n":${start + index}}`).join('\n') + '\n'
+  const failedOnce = new Set<number>()
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    const { searchParams } = new URL(String(input), 'http://localhost')
+    const offset = Number(searchParams.get('offset'))
+    if (offset !== 0 && !failedOnce.has(offset)) {
+      failedOnce.add(offset)
+      return new Response('{"error":{"code":"read_error","message":"tail read failed password=active-secret"}}', {
+        status: 503,
+      })
+    }
+    const end = Math.min(total, offset + 200)
+    return page(lines(offset, end), Math.max(offset, end), end < total)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const log = mount(identity.runId, true)
+  await waitIdle(log)
+  dispatchStreamEvent(11, event())
+  await waitIdle(log)
+  expect(log.getSnapshot().log.error).toContain('tail read failed password=***')
+  const firstPageWindow = log.getSnapshot().window
+  expect(windowEnd(firstPageWindow)).toBe(200)
+  // Parking keeps the failed follow's diagnostic and the published window.
+  log.park()
+  expect(log.getSnapshot()).toMatchObject({ mode: 'history' })
+  expect(log.getSnapshot().log.error).toContain('tail read failed password=***')
+  expect(log.getSnapshot().window).toBe(firstPageWindow)
+  // Manual Retry replays the cursor as a history page — never back to live.
+  await log.retry()
+  expect(requestedOffsets(fetchMock)).toEqual(['0', '200', '200'])
+  expect(log.getSnapshot()).toMatchObject({ mode: 'history', hasMore: false })
+  expect(log.getSnapshot().log.error).toBeUndefined()
+  expect(windowEnd(log.getSnapshot().window)).toBe(400)
 })

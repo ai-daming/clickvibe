@@ -35,6 +35,13 @@ export const TOKEN_KEY = 'clickvibe.console.token'
  */
 export const SOAK_RUN_LINES = 10_000
 
+/** RFC3339 second timestamps, one per line, strictly monotonic per run. */
+const runTimestampFrom = (startHour) => (index) => {
+  const total = startHour * 3600 + index
+  const pad = (value) => String(value).padStart(2, '0')
+  return `2026-02-10T${pad(Math.floor(total / 3600))}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}Z`
+}
+
 /**
  * Shared QA constants for the byte-budget soak run (run 16): a handful of
  * multi-megabyte UTF-8 rows. Reading more than one full page always crosses
@@ -44,6 +51,28 @@ export const SOAK_RUN_LINES = 10_000
  */
 export const HEAVY_RUN_ID = 16
 export const HEAVY_RUN_LINE_COUNT = 5
+
+/**
+ * Shared QA constants for the ACTIVE soak run (run 17): a status-running run
+ * whose log spans more than one page (three pages: two full 200-line pages
+ * plus a tail page). It is the default-follow browser evidence: opening it
+ * still issues exactly ONE bounded initial GET; the next real matching
+ * run.progress/run.finished main-SSE frames then walk the server cursors
+ * (200 → 400 → tail, including the raced append) without any click on
+ * Go to live. The ID stays below run 20 so the default selection (and the
+ * shared LATEST_RUN_ID evidence) is unchanged.
+ */
+export const ACTIVE_RUN_ID = 17
+export const ACTIVE_RUN_LINES = 450
+const ACTIVE_START_HOUR = 4
+const activeTimestamp = runTimestampFrom(ACTIVE_START_HOUR)
+const ACTIVE_RUN_LINES_DATA = Array.from({ length: ACTIVE_RUN_LINES }, (_, index) => ({
+  ts: activeTimestamp(index),
+  type: 'message',
+  detail: `Active soak output line ${index + 1} of ${ACTIVE_RUN_LINES}.`,
+  tokens_in: 14 + (index % 3),
+  tokens_out: index % 4,
+}))
 // One filler unit is 'é' (2 UTF-8 bytes) + '🚀' (4 UTF-8 bytes) = 6 bytes.
 const HEAVY_FILLER_UNIT = 'é🚀'
 const HEAVY_FILLER_UNIT_BYTES = 6
@@ -53,11 +82,7 @@ const HEAVY_FILLER_UNIT_BYTES = 6
 const HEAVY_ROW_TARGET_BYTES = 1_250_000
 const HEAVY_FILLER = HEAVY_FILLER_UNIT.repeat(Math.ceil(HEAVY_ROW_TARGET_BYTES / HEAVY_FILLER_UNIT_BYTES))
 const HEAVY_START_HOUR = 5
-const heavyTimestamp = (index) => {
-  const total = HEAVY_START_HOUR * 3600 + index
-  const pad = (value) => String(value).padStart(2, '0')
-  return `2026-02-10T${pad(Math.floor(total / 3600))}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}Z`
-}
+const heavyTimestamp = runTimestampFrom(HEAVY_START_HOUR)
 /**
  * Shared wire serialization for fixture NDJSON lines and the harness's
  * expected raw text: deliberately NONCANONICAL but valid JSON whitespace
@@ -107,11 +132,7 @@ const ZERO_TIME = '0001-01-01T00:00:00Z'
 // Timestamps stay valid RFC3339 and strictly monotonic: one second per line
 // from 06:00:00Z (06:00:00 + 9999s → 08:46:39Z, still the same day).
 const SOAK_START_HOUR = 6
-const soakTimestamp = (index) => {
-  const total = SOAK_START_HOUR * 3600 + index
-  const pad = (value) => String(value).padStart(2, '0')
-  return `2026-02-10T${pad(Math.floor(total / 3600))}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}Z`
-}
+const soakTimestamp = runTimestampFrom(SOAK_START_HOUR)
 const SOAK_RUN_LINES_DATA = Array.from({ length: SOAK_RUN_LINES }, (_, index) => ({
   ts: soakTimestamp(index),
   type: 'message',
@@ -122,6 +143,7 @@ const SOAK_RUN_LINES_DATA = Array.from({ length: SOAK_RUN_LINES }, (_, index) =>
 
 const LOG_LINES = {
   18: SOAK_RUN_LINES_DATA,
+  17: ACTIVE_RUN_LINES_DATA,
   16: HEAVY_RUN_LINES_DATA,
   3: [
     { ts: '2026-02-10T08:01:05Z', type: 'turn', detail: { status: 'started' }, tokens_in: 0, tokens_out: 0 },
@@ -223,9 +245,34 @@ const PROMPTS = {
   3: '# Prompt for run 3\n\nPlan the task detail route.\n\n- Read the issue contract.\n- Split the feature behind a lazy chunk.\n',
   9: '# Prompt for run 9\n\nImplement the page skeleton for the task detail route.\n',
   15: '# Prompt for run 15\n\nWire `/tasks/:id` to the lazy detail feature and keep the tabs keyboard-reachable.\n\n```bash\npnpm vitest run src/features/task-detail\n```\n',
+  17: '# Prompt for run 17\n\nSoak the default-follow path while the run is still active.\n',
   18: '# Prompt for run 18\n\nSoak the virtualized run log with many NDJSON pages.\n',
   16: '# Prompt for run 16\n\nSoak the byte-bounded run log with multi-megabyte UTF-8 rows.\n',
   20: '# Prompt for run 20\n\nReview the diff against `docs/issue-contract.md`.\n\n1. Check the mobile tabs.\n2. Check the desktop column order.\n3. Record the verdict.\n',
+}
+
+const ACTIVE_RUN = {
+  // ACTIVE soak run: status running keeps the console on the live tail by
+  // default (default-follow evidence). Actorless and undelegated like the
+  // other soak runs, so it stays reachable from the flat list/selector only.
+  id: ACTIVE_RUN_ID,
+  task_id: TASK_ID,
+  status: 'running',
+  backend: 'codex',
+  model: 'gpt-5',
+  session_id: 'qa-session-17',
+  pid: 107,
+  attempt: 1,
+  target_files: [],
+  changed_files: [],
+  tokens_in: 30_000,
+  tokens_out: 5_000,
+  duration_ms: 0,
+  started_at: '2026-02-10T04:00:00Z',
+  actor_id: '',
+  trigger_kind: 'task',
+  role: 'worker',
+  stage: 'soak-active',
 }
 
 const RUNS = [
@@ -441,7 +488,10 @@ const MAILBOX = [
   },
 ]
 
-/** The default selected run: the shared namespace's highest ID (run 20). */
+/**
+ * The default selected run: the shared namespace's highest ID (run 20). The
+ * ACTIVE run's ID deliberately stays below it.
+ */
 export const LATEST_RUN_ID = Math.max(...RUNS.map((run) => run.id))
 
 /**
@@ -449,7 +499,9 @@ export const LATEST_RUN_ID = Math.max(...RUNS.map((run) => run.id))
  * serve this task-detail content under a different task id (the M2 loopback
  * fixture drives attention task ids like `input`). Runs keep every
  * shared-namespace field verbatim; only the owning task id is re-stamped so
- * wire cross-references stay consistent with the serving task.
+ * wire cross-references stay consistent with the serving task. The ACTIVE
+ * run is exclusive to the task-detail scenario: the M2 harness asserts the
+ * legacy six-run namespace verbatim, so it stays out of this projection.
  */
 export function fixtureRunsFor(taskId) {
   return RUNS.map((run) => ({ ...run, task_id: taskId }))
@@ -498,6 +550,10 @@ export function runLogReply(fixture, runId, url) {
 
 /** Mutable fixture state owned by the QA server for one scenario run. */
 export function createTaskFixture() {
+  // Per-fixture mutable run state: the shared RUNS/ACTIVE_RUN templates stay
+  // pristine across /qa/reset-fixture; only the copies flip status. The
+  // shared-namespace selector order stays ascending by run ID.
+  const runs = [...RUNS, ACTIVE_RUN].sort((a, b) => a.id - b.id).map((run) => ({ ...run }))
   const logs = new Map()
   for (const [runId, lines] of Object.entries(LOG_LINES)) {
     logs.set(
@@ -558,7 +614,7 @@ export function createTaskFixture() {
 
   return {
     taskDetail() {
-      return { ...task, runs: RUNS, attention }
+      return { ...task, runs: runs.map((run) => ({ ...run })), attention }
     },
     taskActors() {
       return { task_id: TASK_ID, actors: ACTORS, mailbox: MAILBOX }
@@ -578,6 +634,18 @@ export function createTaskFixture() {
     },
     appendFinishLine(runId) {
       logs.get(Number(runId))?.push(JSON.stringify(APPENDED_LOG_LINES.finish))
+    },
+    /**
+     * Flip an active (starting/running) run to done: the real finish
+     * transition behind the console's status-only log-panel update. Runs
+     * already recorded as done stay untouched.
+     */
+    markRunFinished(runId) {
+      const run = runs.find((candidate) => candidate.id === Number(runId))
+      if (run === undefined || (run.status !== 'starting' && run.status !== 'running')) return
+      run.status = 'done'
+      run.finished_at = '2026-02-10T04:07:31Z'
+      run.duration_ms = 451_000
     },
     /** Apply a legal reply write: resolve the attention, move to running. */
     applyReply() {

@@ -228,9 +228,25 @@ function StubMarkdownComponent({ children }: { children: string }) {
   return <div data-testid="markdown-stub">{children}</div>
 }
 
-function StubLogPanel({ taskId, runId, backend }: { taskId: string; runId: number; backend?: string }) {
+function StubLogPanel({
+  taskId,
+  runId,
+  backend,
+  active,
+}: {
+  taskId: string
+  runId: number
+  backend?: string
+  active?: boolean
+}) {
   return (
-    <div data-testid="log-panel-stub" data-run-id={runId} data-backend={backend ?? ''} data-task={taskId}>
+    <div
+      data-testid="log-panel-stub"
+      data-run-id={runId}
+      data-backend={backend ?? ''}
+      data-task={taskId}
+      data-active={active === true ? 'true' : 'false'}
+    >
       logs for {taskId}#{runId}
     </div>
   )
@@ -411,6 +427,22 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-backend="codex"/)
     expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-task="t-abc"/)
     expect(html).toMatch(/<option[^>]*value="20"[^>]*selected=""/)
+  })
+
+  it('marks the log panel active only while the selected run is starting/running', () => {
+    // The default selection (run 20) is done: default-follow is off.
+    expect(renderPage()).toMatch(/data-testid="log-panel-stub"[^>]*data-active="false"/)
+    // A status-only flip to running activates default-follow for the same run.
+    const running = renderWithDetail({
+      runs: DETAIL.runs.map((run) => (run.id === 20 ? { ...run, status: 'running' } : run)),
+    })
+    expect(running).toMatch(/data-testid="log-panel-stub"[^>]*data-run-id="20"/)
+    expect(running).toMatch(/data-testid="log-panel-stub"[^>]*data-active="true"/)
+    // An interrupted run never counts as active.
+    const interrupted = renderWithDetail({
+      runs: DETAIL.runs.map((run) => (run.id === 20 ? { ...run, status: 'interrupted' } : run)),
+    })
+    expect(interrupted).toMatch(/data-testid="log-panel-stub"[^>]*data-active="false"/)
   })
 
   it('lists every individual turn in the legacy run selector (shared namespace)', () => {

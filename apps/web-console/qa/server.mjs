@@ -100,6 +100,7 @@ function emitSse(kind, taskId, runId) {
     }
     case 'finish': {
       fixture.appendFinishLine(runId)
+      fixture.markRunFinished(runId)
       for (const client of [...sseClients]) writeSseFrame(client, 'run.finished', progressFrame(taskId, runId))
       return { emitted: kind, task_id: taskId, run_id: runId, clients: sseClients.size }
     }

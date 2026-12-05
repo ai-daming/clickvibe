@@ -10,14 +10,17 @@
 // - task-detail.scenario.json — layout, logs, SSE, selection, legal write,
 //   the bounded run-log window groups for the 10,000-line soak run and the
 //   multi-megabyte byte-budget run (Older/Newer ranges, explicit Go-to-live
-//   scans, parked SSE isolation, exact raw NDJSON + download), and the
-//   desktop columns;
+//   scans, parked SSE isolation, exact raw NDJSON + download), the active
+//   run default-follow group (one bounded initial GET, then real matching
+//   main-SSE cursors with no click), and the desktop columns;
 // - task-detail-actions.scenario.json — the Lead → Worker/Reviewer run
 //   hierarchy with honest counts, plus the action-failure policy (409
 //   conflict, 500 with explicit same-key replay, applied-but-discarded
 //   response with snapshot GET readback, failing refresh) using per-frame
 //   fetch interception so no real 4xx/5xx ever reaches the wire.
 import {
+  ACTIVE_RUN_ID,
+  ACTIVE_RUN_LINES,
   ACTOR_ID,
   HEAVY_RUN_ID,
   HEAVY_RUN_LINE_COUNT,
@@ -198,14 +201,18 @@ async function resetFixture() {
 
 // --- Windowed run-log helpers ----------------------------------------------
 const SOAK_READ_PREFIX = `/api/v1/tasks/${TASK_ID}/runs/18/logs?`
+const ACTIVE_READ_PREFIX = `/api/v1/tasks/${TASK_ID}/runs/${ACTIVE_RUN_ID}/logs?`
 const HEAVY_READ_PREFIX = `/api/v1/tasks/${TASK_ID}/runs/${HEAVY_RUN_ID}/logs?`
 const isSoakRead = (entry) => entry.method === 'GET' && entry.path.startsWith(SOAK_READ_PREFIX)
+const isActiveRead = (entry) => entry.method === 'GET' && entry.path.startsWith(ACTIVE_READ_PREFIX)
 const isHeavyRead = (entry) => entry.method === 'GET' && entry.path.startsWith(HEAVY_READ_PREFIX)
 const queryOf = (path) => path.slice(path.indexOf('?') + 1)
 const soakReads = async () => (await requests()).filter(isSoakRead)
+const activeReads = async () => (await requests()).filter(isActiveRead)
 const heavyReads = async () => (await requests()).filter(isHeavyRead)
 const soakOffsets = async () =>
   (await soakReads()).map((entry) => Number(queryOf(entry.path).match(/offset=(\d+)/)?.[1] ?? -1))
+const activeQueries = async () => (await activeReads()).map((entry) => queryOf(entry.path))
 const rangeText = (frame) => textOf(frame, '[data-testid="run-log-range"]')
 const scrollEl = (frame) => q(frame, '[data-testid="run-log-scroll"]')
 const domRowCount = (frame) => qa(frame, '[data-testid="run-log-row"]').length
@@ -699,7 +706,7 @@ async function flowActor() {
 async function flowSelect() {
   try {
     const options = qa(FRAME_390, '[data-testid="run-select"] option').map((option) => option.value)
-    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '16', '18', '20'])) {
+    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '16', '17', '18', '20'])) {
       throw new Error('selector options ' + JSON.stringify(options))
     }
     // Selecting from inside the Logs panel must never steal focus from the
@@ -777,10 +784,10 @@ async function flowHierarchy() {
     if (!turn15.includes('1m 01s · 610 in / 204 out')) problems.push('turn 15 counts ' + turn15)
     // The direct legacy selector + flat run list still reach every run.
     const options = qa(FRAME_DESK, '[data-testid="run-select"] option').map((option) => option.value)
-    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '16', '18', '20'])) {
+    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '16', '17', '18', '20'])) {
       problems.push('selector options ' + JSON.stringify(options))
     }
-    if (qa(FRAME_DESK, '[data-testid="run-item"]').length !== 6) problems.push('flat run items changed')
+    if (qa(FRAME_DESK, '[data-testid="run-item"]').length !== 7) problems.push('flat run items changed')
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
     mark('m-hierarchy', true, 'hierarchy ok')
   } catch (error) {
@@ -973,6 +980,10 @@ async function flowReplay500() {
     // No automatic second write: the POST count stays at one after settling.
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 800))
     if (state.posts.length !== 1) problems.push('an automatic retry POST was sent')
+    // Propagate every collected problem to the scenario BEFORE reporting
+    // success; a green mark without this check would mask regressions in the
+    // single-POST/draft/redaction/recovery evidence above.
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
     mark('m-replay500', true, 'replay 500 ok')
   } catch (error) {
     mark('m-replay500', false, 'replay 500 FAIL: ' + error.message)
@@ -1119,12 +1130,14 @@ async function flowWrite() {
 // --- explicit Go-to-live scans, parked SSE isolation, byte-budget cuts -----
 //
 // The console opens EVERY run with a single offset=0 page (mode "history"
-// when more pages exist). History navigation is on-demand (Older/Newer one
-// window at a time over absolute offsets), the tail is reached only through
-// the explicit "Go to live" scan, and a scroll-away parks the live follow so
-// later matching SSE events only raise the behind banner. The flows below
-// drive the committed 10,000-line soak run (run 18) and the byte-budget run
-// (run 16, multi-megabyte UTF-8 rows) on the desktop frame.
+// when more pages exist; only an ACTIVE run publishes its single page as
+// live instead — asserted by flowActiveFollow above). History navigation is
+// on-demand (Older/Newer one window at a time over absolute offsets), the
+// tail is reached only through the explicit "Go to live" scan, and a
+// scroll-away parks the live follow so later matching SSE events only raise
+// the behind banner. The flows below drive the committed 10,000-line soak
+// run (run 18) and the byte-budget run (run 16, multi-megabyte UTF-8 rows)
+// on the desktop frame.
 
 // Initial window: after the readiness/SSE barrier the soak run must arrive
 // through exactly ONE authorized bounded read, render a bounded virtualized
@@ -1436,6 +1449,153 @@ async function flowWindowFinish() {
     mark('m-window-finish', true, 'window finish ok')
   } catch (error) {
     mark('m-window-finish', false, 'window finish FAIL: ' + error.message)
+  }
+}
+
+// --- F4 default-follow: an ACTIVE selected run keeps following ---------------
+// The actually running multi-page fixture (run 17, status running, three
+// pages) opens through exactly ONE bounded initial GET whose single page is
+// published as live ("Following live", auto-pinned to line 200, no scan).
+// The next real matching main-SSE run.progress then walks the recorded GET
+// cursors 200 → 400 (the tail page includes the raced append) WITHOUT any
+// click on Go to live, and stays inside the range/DOM bounds. The
+// run.finished append follows by cursor too, and the resulting status-only
+// running→done refresh (the fixture flips the run) resets nothing: no second
+// offset=0 read, retained follow intent, bounded DOM. Scrolling away then
+// parks: a real matching signal frame afterwards only raises the behind
+// banner — same range, same scroll position, no additional GET.
+const ACTIVE_CATCH_UP_RANGE = `Lines ${ACTIVE_RUN_LINES - LOG_PAGE_SIZE + 2}–${ACTIVE_RUN_LINES + 1}`
+const ACTIVE_FINISHED_RANGE = `Lines ${ACTIVE_RUN_LINES - LOG_PAGE_SIZE + 3}–${ACTIVE_RUN_LINES + 2}`
+const ACTIVE_STATUS_BADGE = `[data-testid="run-item"][data-run-id="${ACTIVE_RUN_ID}"] [data-status]`
+async function flowActiveFollow() {
+  try {
+    await waitForPage(FRAME_DESK)
+    // Barrier: the frame's main SSE stream is live BEFORE the active run is
+    // selected, so every later matched frame is delivered for real.
+    await waitFor(
+      () => q(FRAME_DESK, '[data-testid="stream-status"]')?.getAttribute('data-state') ?? null,
+      (state) => state === 'live',
+    )
+    await resetFixture()
+    selectOption(FRAME_DESK, '[data-testid="run-select"]', String(ACTIVE_RUN_ID))
+    await waitFor(async () => (await activeReads()).length > 0, Boolean)
+    await waitFor(() => rangeText(FRAME_DESK) === `Lines 1–${LOG_PAGE_SIZE}`, Boolean)
+    // The live first page auto-pins to its tail: wait for the pinned position
+    // and the actually rendered virtual tail row (line 200), not line 1.
+    await waitFor(() => isPinned(FRAME_DESK), Boolean, 3000)
+    await waitFor(
+      () =>
+        textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes(
+          `Active soak output line ${LOG_PAGE_SIZE} of ${ACTIVE_RUN_LINES}.`,
+        ),
+      Boolean,
+    )
+    // The app's own snapshot must show the run as running before any event.
+    await waitFor(() => textOf(FRAME_DESK, ACTIVE_STATUS_BADGE) === 'running', Boolean)
+    // Settle so an unexpected open-time scan would surface before the audit.
+    await delay(400)
+    const problems = []
+    const initial = await activeReads()
+    if (initial.length !== 1) problems.push('expected exactly one bounded initial read, saw ' + initial.length)
+    if (initial[0]?.path !== `${ACTIVE_READ_PREFIX}offset=0&limit=${LOG_PAGE_SIZE}`) {
+      problems.push('initial query ' + (initial[0]?.path ?? 'none'))
+    }
+    if (initial[0]?.method !== 'GET') problems.push('initial read not a GET')
+    if (initial[0]?.authorization !== 'Bearer ' + TOKEN) problems.push('initial read authorization')
+    if (rangeText(FRAME_DESK) !== `Lines 1–${LOG_PAGE_SIZE}`) problems.push('open range ' + rangeText(FRAME_DESK))
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') === null) {
+      problems.push('Following live missing on the first active page')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') !== null) {
+      problems.push('Go to live offered while the first page is already live')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-behind"]') !== null) {
+      problems.push('behind banner without a matched event')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-scan-progress"]') !== null) {
+      problems.push('scan progress at open (initial must stay bounded)')
+    }
+
+    // One real matching main-SSE progress frame (with its fixture append):
+    // the console must catch up over the server cursors on its own.
+    await emit('progress', ACTIVE_RUN_ID)
+    await waitFor(
+      async () => (await activeQueries()).includes(`offset=${2 * LOG_PAGE_SIZE}&limit=${LOG_PAGE_SIZE}`),
+      Boolean,
+    )
+    await waitFor(() => rangeText(FRAME_DESK) === ACTIVE_CATCH_UP_RANGE, Boolean)
+    // Settle the virtual rows before inspecting rendered progress text.
+    await waitFor(() => isPinned(FRAME_DESK), Boolean, 3000)
+    const catchUpQueries = await activeQueries()
+    const expectedCatchUp = [0, 1, 2].map((page) => `offset=${page * LOG_PAGE_SIZE}&limit=${LOG_PAGE_SIZE}`)
+    if (JSON.stringify(catchUpQueries) !== JSON.stringify(expectedCatchUp)) {
+      problems.push('catch-up queries ' + JSON.stringify(catchUpQueries))
+    }
+    if (!textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes(APPENDED_PROGRESS_TEXT)) {
+      problems.push('raced append missing from the followed tail window')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-scan-progress"]') !== null) {
+      problems.push('scan progress stuck after the catch-up')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') !== null) {
+      problems.push('Go to live still offered while default-following')
+    }
+    if (domRowCount(FRAME_DESK) > 60) problems.push('unbounded rows after catch-up: ' + domRowCount(FRAME_DESK))
+
+    // run.finished appends the final entry and flips the fixture run to done:
+    // one cursor read, retained intent, and the status-only snapshot refresh
+    // (running → done) must not reset window, intent or resources.
+    await emit('finish', ACTIVE_RUN_ID)
+    await waitFor(() => textOf(FRAME_DESK, ACTIVE_STATUS_BADGE) === 'done', Boolean)
+    await waitFor(
+      async () => (await activeQueries()).at(-1) === `offset=${ACTIVE_RUN_LINES + 1}&limit=${LOG_PAGE_SIZE}`,
+      Boolean,
+    )
+    await waitFor(() => rangeText(FRAME_DESK) === ACTIVE_FINISHED_RANGE, Boolean)
+    await waitFor(() => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes('Run finished cleanly.'), Boolean)
+    const finishQueries = await activeQueries()
+    if (
+      JSON.stringify(finishQueries) !==
+      JSON.stringify([...expectedCatchUp, `offset=${ACTIVE_RUN_LINES + 1}&limit=${LOG_PAGE_SIZE}`])
+    ) {
+      problems.push('finish queries ' + JSON.stringify(finishQueries))
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') === null) problems.push('Following live lost after finish')
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') !== null) problems.push('Go to live reappeared after finish')
+    await waitFor(() => isPinned(FRAME_DESK), Boolean, 3000)
+    if (domRowCount(FRAME_DESK) > 60) problems.push('unbounded rows after finish: ' + domRowCount(FRAME_DESK))
+
+    // Scrolling away parks the finished run. A real matching signal frame
+    // (no append) must only raise the behind banner: same range, same scroll
+    // position, no additional GET, and still no Go-to-live click.
+    const scroller = scrollEl(FRAME_DESK)
+    scroller.scrollTop = 0
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-live"]') !== null, Boolean, 3000)
+    // The virtualizer can snap the viewport back to its tail once during the
+    // first scroll, so seek the top again once parked mode is observed.
+    scroller.scrollTop = 0
+    await waitFor(() => scroller.scrollTop <= 8, Boolean, 3000)
+    const parkedRange = rangeText(FRAME_DESK)
+    const parkedScrollTop = Math.round(scrollEl(FRAME_DESK).scrollTop)
+    const readsBefore = (await activeReads()).length
+    await emit('signal', ACTIVE_RUN_ID)
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-behind"]') !== null, Boolean)
+    await delay(700)
+    if ((await activeReads()).length !== readsBefore) problems.push('parked signal event issued a log read')
+    if (rangeText(FRAME_DESK) !== parkedRange) {
+      problems.push('parked signal moved the range to ' + rangeText(FRAME_DESK))
+    }
+    if (Math.abs(Math.round(scrollEl(FRAME_DESK).scrollTop) - parkedScrollTop) > 2) {
+      problems.push('parked signal moved the scroll position')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') !== null) {
+      problems.push('parked signal resumed following')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null) problems.push('Go to live missing while parked')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-active-follow', true, 'active follow ok')
+  } catch (error) {
+    mark('m-active-follow', false, 'active follow FAIL: ' + error.message)
   }
 }
 
@@ -1800,6 +1960,7 @@ $('btn-window-history').addEventListener('click', () => void flowWindowHistory()
 $('btn-window-live').addEventListener('click', () => void flowWindowLive())
 $('btn-window-park').addEventListener('click', () => void flowWindowPark())
 $('btn-window-finish').addEventListener('click', () => void flowWindowFinish())
+$('btn-active-follow').addEventListener('click', () => void flowActiveFollow())
 $('btn-heavy-init').addEventListener('click', () => void flowHeavyInit())
 $('btn-heavy-live').addEventListener('click', () => void flowHeavyLive())
 $('btn-heavy-history').addEventListener('click', () => void flowHeavyHistory())
