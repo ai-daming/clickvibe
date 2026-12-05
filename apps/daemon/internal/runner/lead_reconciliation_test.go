@@ -107,6 +107,22 @@ func (h *reconHost) UpdatePRBody(context.Context, config.Repo, int, string) erro
 	return errors.New("unexpected UpdatePRBody")
 }
 
+// CloseIssue keeps the reconciliation host fail-closed: a Lead already-merged
+// verdict converges terminally without any Issue write, so a remote close
+// attempt here is always a bug.
+func (h *reconHost) CloseIssue(context.Context, config.Repo, int) error {
+	h.t.Fatal("unexpected source Issue close on a Lead reconciliation path")
+	return errors.New("unexpected CloseIssue")
+}
+
+// GetCommit keeps the reconciliation host fail-closed: exact commit evidence
+// is fetched only by the reviewed merge-delivery proof gate, never on a Lead
+// reconciliation path.
+func (h *reconHost) GetCommit(context.Context, config.Repo, string) (merge.Commit, error) {
+	h.t.Fatal("unexpected merged-commit evidence read on a Lead reconciliation path")
+	return merge.Commit{}, errors.New("unexpected GetCommit")
+}
+
 func (h *reconHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
 	if h.branchSHA == nil {
 		h.t.Fatal("unexpected GetBranchSHA")
@@ -454,7 +470,7 @@ esac
 	if err != nil || readErr != nil || merged || pr.State != "open" {
 		t.Fatalf("lifecycle read: PR=%+v merged=%t err=%v calls=%q (%v)", pr, merged, err, calls, readErr)
 	}
-	want := "pr view 61 --repo testorg/project --json number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository\n"
+	want := "pr view 61 --repo testorg/project --json number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit\n"
 	if string(calls) != want {
 		t.Fatalf("unexpected lifecycle CLI calls: %q", calls)
 	}

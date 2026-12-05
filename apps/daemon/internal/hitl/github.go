@@ -246,6 +246,10 @@ func reconcileInstructions(task store.Task) string {
 	case confirm != "":
 		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded result in the paused " + stage + " stage. " +
 			"After verifying the operation did not complete and its target is usable, reply with `" + confirm + "` (exactly that command) to explicitly authorize recovery of that operation. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):
+		return "The PR was observed merged. Once prior runs are reconciled, reply with `/resume` to verify the merge commit and finish delivery. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.CloseIssue && effect.Allows(reconcile.Resume):
+		return "The PR has already merged. Once prior runs are reconciled, reply with `/resume` to recover the source issue closure and finish delivery. You can also reply with `/cancel`."
 	case effect.Allows(reconcile.Resume):
 		return "Once prior runs are reconciled, reply with `/resume` to continue the paused " + stage + " stage, or `/cancel` to cancel."
 	default:

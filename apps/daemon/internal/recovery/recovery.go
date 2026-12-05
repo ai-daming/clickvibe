@@ -145,13 +145,21 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 	case isProtected:
 		// A live or ambiguous prior process is still attached to the task;
 		// its run and actor records stay intact. Waiting tasks already carry
-		// a human attention, so only active work goes to reconcile.
+		// a human attention, so only active work goes to reconcile. The
+		// persisted reason stays diagnostic-only with the concrete process
+		// blocker first: the channel renders the permitted recovery actions
+		// and the known-merged phase wording from the shared policy, always
+		// after the blocker.
 		if !store.IsActive(task.State) {
 			return nil
 		}
 		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt + " " + reason}, task)
 	case (task.State == store.Merging || task.PendingEffect != "") && store.IsActive(task.State):
-		// The channel projects actions from the durable journal.
+		// The outcome of an interrupted remote write is uncertain and the
+		// persisted reason stays diagnostic-only: no raw effect marker and
+		// no literal commands. The channel projects the permitted actions
+		// from the durable journal per the shared policy, including the
+		// known-merged inspection-only wording.
 		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt}, task)
 	case task.State == store.Running || task.State == store.Reviewing:
 		// No side effect in flight and every prior process is confirmed

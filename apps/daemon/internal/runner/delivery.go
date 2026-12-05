@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -358,7 +359,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if task.PRNumber <= 0 || task.ReviewedSHA != head {
 			return fmt.Errorf("recorded merge does not match the reviewed PR and HEAD")
 		}
-		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		pr, err := e.readMergedPR(ctx, repo, task.PRNumber)
 		if err != nil {
 			return err
 		}
@@ -368,16 +369,45 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if pr.State == "closed" {
 			return closedRecoveryPR(pr.Number)
 		}
+		if pr.State == "merged" {
+			// A reviewed merge-delivery finalization: the exact ordered-parent
+			// proof and the source-issue closure gate run inside finalizeMerge.
+			return e.finalizeMerge(ctx, task, repo, pr)
+		}
 		if !matchesTaskPR(task, repo, pr, head) {
 			return fmt.Errorf("PR moved after the recorded merge operation")
-		}
-		if pr.State == "merged" {
-			return e.confirmMerge(ctx, task, pr)
 		}
 		if pr.State != "open" || !explicit {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
 		}
 		return e.merge(ctx, task, repo)
+	case reconcile.CloseIssue:
+		if task.ReconcileAction != "resume" || task.State != store.Merging ||
+			task.ReviewedSHA != head || task.PRNumber <= 0 {
+			return store.ErrConflict
+		}
+		pr, err := e.readMergedPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return fmt.Errorf("verify merged PR before resuming issue closure: %w", err)
+		}
+		return e.finalizeMerge(ctx, task, repo, pr)
+	case reconcile.VerifyMerge:
+		// The known-merged marker is inspection-only: resume re-runs the proof
+		// gate alone; a later open/moved/missing snapshot keeps the marker and
+		// parks again (no merge replay, no Issue I/O). Only /resume (or the
+		// valid /cancel) applies; resolve_unmerged is refused.
+		if task.State != store.Merging || task.ReconcileAction != "resume" ||
+			task.ReviewedSHA != head || task.PRNumber <= 0 {
+			return store.ErrConflict
+		}
+		pr, err := e.readMergedPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return fmt.Errorf("re-verify the recorded merged PR: %w", err)
+		}
+		if pr.State == "merged" && matchesTaskPR(task, repo, pr, head) {
+			return e.finalizeMerge(ctx, task, repo, pr)
+		}
+		return fmt.Errorf("GitHub did not confirm the recorded merge completed for the reviewed PR. Merge-commit verification is still pending")
 	default:
 		return fmt.Errorf("invalid durable operation record")
 	}
@@ -385,6 +415,15 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 
 func closedRecoveryPR(number int) error {
 	return fmt.Errorf("PR #%d is closed and unmerged. Reopen the same PR on GitHub before requesting recovery", number)
+}
+
+// readMergedPR reads one recorded PR for the merging-phase recovery and
+// finalization paths: the narrow lifecycle projection plus the reported
+// mergeCommit — exactly the evidence the reviewed ordered-parent proof
+// consumes. Mergeability, required-check rollup and the CI query stay
+// reserved for the live merge guard.
+func (e *Engine) readMergedPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return e.GitHub.GetPRLifecycle(ctx, repo, number)
 }
 
 func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string, confirmed bool) error {
@@ -508,11 +547,18 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	for {
 		var writer *runlog.Writer
 		var leave func()
+		effectCtx := ctx
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
-			_, endEffect, err := e.beginEffect(waitCtx)
+			if err := waitCtx.Err(); err != nil {
+				return err
+			}
+			// Carry the same admission into issue closure, which may continue
+			// after the merge guard releases its lock and its CI deadline.
+			admitted, endEffect, err := e.beginEffect(ctx)
 			if err != nil {
 				return err
 			}
+			effectCtx = admitted
 			leave = endEffect
 			record := store.Run{TaskID: task.ID, Role: roleMerge, Label: "guarded merge", Backend: "github"}
 			if parent != nil {
@@ -532,13 +578,19 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		}
 		if writer != nil {
 			record := writer.Run
-			record.Summary = fmt.Sprintf("Merged PR #%d at %s", pr.Number, task.ReviewedSHA)
-			if err := finishRun(waitCtx, writer, record, err); err != nil {
-				return err
+			// Only an acknowledged, confirmed readback may carry the
+			// observed-merged summary — and even then it stays a snapshot, not
+			// delivery success: the merge-commit proof and issue closure
+			// verify afterwards. Failed guards keep finishRun's own report.
+			if err == nil {
+				record.Summary = fmt.Sprintf("PR #%d readback observed merged; delivery verification pending", pr.Number)
+			}
+			if finishErr := finishRun(effectCtx, writer, record, err); finishErr != nil {
+				return finishErr
 			}
 		}
 		if err == nil {
-			return e.confirmMerge(ctx, task, pr)
+			return e.finalizeMerge(effectCtx, task, repo, pr)
 		}
 		var staleBase *merge.BaseBranchStaleError
 		if errors.As(err, &staleBase) {
@@ -571,12 +623,185 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 }
 
-func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
-	if pr.State != "merged" || pr.Number != task.PRNumber || pr.HeadSHA != task.ReviewedSHA ||
-		pr.HeadBranch != task.Branch {
+// finalizeMerge is the reviewed merge-delivery finalization entry: only a
+// merging-phase task that has observed the merged PR identity may enter. The
+// exact ordered-parent proof and the source-issue closure gate below must run
+// before any durable reviewed merge completion, and the terminal write itself
+// goes through the common commitMergedTask transaction.
+func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	if task.State != store.Merging {
+		return fmt.Errorf("%w: reviewed merge-delivery finalization requires the merging phase", store.ErrConflict)
+	}
+	if pr.State != "merged" || task.PRNumber <= 0 || task.Branch == "" || repo.BaseBranch == "" ||
+		!matchesTaskPR(task, repo, pr, task.ReviewedSHA) {
 		return fmt.Errorf("GitHub did not confirm the reviewed PR was merged")
 	}
-	return e.finalizeMergedTask(ctx, task, pr)
+	// The proof and its failure journaling run inside the hot-exit effect
+	// barrier: once admitted, a detach waits for the verification outcome and
+	// no journal write can escape it.
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	// Durable marker before the proof read: the merged identity was just
+	// observed, so the row switches to inspection-only verification before
+	// any evidence is fetched and no later admission can replay the merge.
+	if err := e.persistVerifyMerge(ctx, task); err != nil {
+		return fmt.Errorf("record merge verification phase: %w", err)
+	}
+	if err := e.proveMergedCommit(ctx, task, repo, pr); err != nil {
+		// The verify_merge marker is already durable, so reconciliation can
+		// only resume the proof (or cancel): no re-merge, no Issue I/O.
+		return fmt.Errorf("merge proof: %w", err)
+	}
+	// Staleness gate before the first Issue GET: the persisted row must still
+	// describe the exact operation this engine just proved, or another
+	// admission owns the task and this instance must not touch the issue.
+	current, err := e.Store.Task(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("re-read the merging task before source issue closure: %w", err)
+	}
+	if !sameMergeOperation(&current, task) {
+		return fmt.Errorf("%w: the merging operation changed during delivery verification", store.ErrConflict)
+	}
+	state, err := e.sourceIssueState(ctx, task, repo)
+	if err != nil {
+		inspectErr := fmt.Errorf("inspect source issue before closure: %w", err)
+		// The PR is already merged. Record the recovery phase even though
+		// inspection failed before any PATCH could be attempted.
+		if recordErr := e.recordIssueClosure(ctx, task); recordErr != nil {
+			return fmt.Errorf("%w (record source issue closure phase: %w)", inspectErr, recordErr)
+		}
+		return inspectErr
+	}
+	if state == "open" {
+		if err := e.recordIssueClosure(ctx, task); err != nil {
+			return fmt.Errorf("record source issue closure intent: %w", err)
+		}
+		if err := e.GitHub.CloseIssue(ctx, repo, task.IssueNumber); err != nil {
+			return fmt.Errorf("close source issue after PR merge: %w", err)
+		}
+		state, err = e.sourceIssueState(ctx, task, repo)
+		if err != nil {
+			return fmt.Errorf("read back source issue after closure: %w", err)
+		}
+		if state != "closed" {
+			return fmt.Errorf("read back source issue after closure: GitHub did not confirm it closed")
+		}
+	}
+	if err := e.commitMergedTask(ctx, task, pr); err != nil {
+		return fmt.Errorf("record merge and source issue closure: %w", err)
+	}
+	return nil
+}
+
+// proveMergedCommit is the one merge-proof gate in front of all finalization
+// side effects. It requires the PR's reported MergeCommitOID to be a full
+// 40-hex Git OID (validated before any transport call), to resolve via the
+// phase-local repo-scoped exact commit GET to the very same commit, and that
+// commit to carry the frozen reviewed base and head as its first and second
+// parent in order. Squash (one parent) and octopus (more than two) shapes are
+// explicitly unsupported. Error text never echoes remote SHA strings; the
+// identity and ordered-parent policy lives here, wire integrity in the
+// transport. An empty frozen base or head fails closed.
+func (e *Engine) proveMergedCommit(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	if !merge.ValidCommitOID(pr.MergeCommitOID) {
+		return fmt.Errorf("GitHub did not report a valid merged commit for PR #%d", task.PRNumber)
+	}
+	if task.ReviewedSHA == "" || task.ReviewedBaseSHA == "" {
+		return fmt.Errorf("delivery proof requires the frozen reviewed base and head")
+	}
+	commit, err := e.GitHub.GetCommit(ctx, repo, pr.MergeCommitOID)
+	if err != nil {
+		return fmt.Errorf("read the reported merged commit: %w", err)
+	}
+	if commit.SHA != pr.MergeCommitOID {
+		return fmt.Errorf("the fetched commit does not match the PR's reported merged commit")
+	}
+	if len(commit.Parents) != 2 {
+		return fmt.Errorf("unsupported post-merge shape: the merged commit has %d parents, want exactly [reviewed base, reviewed head]", len(commit.Parents))
+	}
+	if commit.Parents[0] != task.ReviewedBaseSHA || commit.Parents[1] != task.ReviewedSHA {
+		return fmt.Errorf("the merged commit parents do not match the frozen reviewed base and head in order")
+	}
+	return nil
+}
+
+// persistVerifyMerge durably switches the row to the known-merged
+// verify_merge:<sha> intent after finalizeMerge validated the merged PR
+// identity (inside beginEffect, before the proof GET). The sameMergeOperation
+// compare-and-set accepts an empty or matching merge:<sha> intent — dropping
+// any stale resolve_unmerged authorization with it — and preserves
+// close_issue:<sha> or an existing marker untouched; anything else fails
+// closed.
+func (e *Engine) persistVerifyMerge(ctx context.Context, task *store.Task) error {
+	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(current *store.Task) error {
+		if !sameMergeOperation(current, task) {
+			return store.ErrConflict
+		}
+		switch current.PendingEffect {
+		case "", "merge:" + task.ReviewedSHA:
+			current.PendingEffect, current.ReconcileAction = "verify_merge:"+task.ReviewedSHA, ""
+		case "verify_merge:" + task.ReviewedSHA:
+			current.ReconcileAction = ""
+		case "close_issue:" + task.ReviewedSHA:
+		default:
+			return store.ErrConflict
+		}
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
+}
+
+// sameMergeOperation pins the exact reviewed delivery this engine instance
+// is finalizing: lifecycle state, journaled intent, reconciliation mode,
+// frozen candidate and base, PR, branch, repo and issue identity. The frozen
+// ReviewedBaseSHA is part of the transaction identity so a task re-based
+// after a drift can never be finalized against another baseline's evidence.
+// The state comparison uses the caller's expected phase: the reviewed
+// merge-delivery finalization pins merging, while a Running-phase delivery
+// settle pins running with its own journaled intent.
+func sameMergeOperation(current, expected *store.Task) bool {
+	return current.State == expected.State && current.PendingEffect == expected.PendingEffect &&
+		current.ReconcileAction == expected.ReconcileAction && current.ReviewedSHA == expected.ReviewedSHA &&
+		current.ReviewedBaseSHA == expected.ReviewedBaseSHA &&
+		current.PRNumber == expected.PRNumber && current.Branch == expected.Branch &&
+		current.Repo == expected.Repo && current.IssueNumber == expected.IssueNumber
+}
+
+func (e *Engine) recordIssueClosure(ctx context.Context, task *store.Task) error {
+	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(current *store.Task) error {
+		if !sameMergeOperation(current, task) {
+			return store.ErrConflict
+		}
+		current.PendingEffect, current.ReconcileAction = "close_issue:"+task.ReviewedSHA, ""
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
+}
+
+func (e *Engine) sourceIssueState(ctx context.Context, task *store.Task, repo config.Repo) (string, error) {
+	if task.IssueNumber <= 0 || repo.Repo == "" || !strings.EqualFold(task.Repo, repo.Repo) {
+		return "", fmt.Errorf("invalid source issue identity")
+	}
+	issue, err := e.GitHub.GetIssue(ctx, repo, strconv.Itoa(task.IssueNumber))
+	if err != nil {
+		return "", err
+	}
+	if issue.Number != task.IssueNumber || !strings.EqualFold(issue.Repo, task.Repo) || issue.IsPullRequest {
+		return "", fmt.Errorf("GitHub returned a different source issue or a pull request")
+	}
+	if issue.State != "open" && issue.State != "closed" {
+		return "", fmt.Errorf("GitHub returned an unknown issue state")
+	}
+	return issue.State, nil
 }
 
 // closeLeadActorTerminal closes a task's Lead actor and drops its mailbox
@@ -597,24 +822,35 @@ func closeLeadActorTerminal(tx *store.Tx, taskID string) error {
 	return nil
 }
 
-// finalizeMergedTask is confirmMerge's durable finalization transaction for a
-// PR whose merge GitHub has already proven: it stores the proven PR identity
-// (also recovering a creation receipt that was never persisted), closes and
-// drains the Lead actor, converges the task to merged and clears any stale
-// journal and reconcile bookkeeping under an optimistic CAS on both the task
-// state and the journaled effect, so a concurrent task or effect change can
-// never be overwritten. The reviewed merge guards above stay unchanged;
-// callers on preflight or closure paths must have verified the merged PR
-// identity (number, task branch, configured base) for their own path.
+// finalizeMergedTask is the Running-phase terminal entry for a PR whose
+// merge GitHub has already proven: the Lead preflight and closure verdicts
+// and the delivery recovery settles converge here after verifying the merged
+// PR identity (number, task branch, configured base) for their own path. It
+// delegates to the common commitMergedTask transaction and never performs
+// Issue I/O, so a Lead already-merged verdict can never authorize or
+// substitute an Issue close; a merging-phase task may only reach the terminal
+// write through finalizeMerge's reviewed proof and closure gates.
 func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+	// Running-only entry: every Lead already-merged verdict and delivery
+	// settle converges a running-phase row. A merging-phase task may only
+	// reach this terminal write through finalizeMerge's reviewed proof and
+	// closure gates, never through this entry.
+	if task.State != store.Running {
+		return fmt.Errorf("%w: the merged-PR terminal convergence is a Running-phase entry", store.ErrConflict)
+	}
+	return e.commitMergedTask(ctx, task, pr)
+}
+
+// commitMergedTask is the common durable terminal transaction shared by the
+// Running-phase Lead entry and the reviewed merge-delivery finalization.
+func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
 	var merged store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
 			return err
 		}
-		if current.State != task.State || current.PendingEffect != task.PendingEffect ||
-			current.Revision != task.Revision {
+		if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
 			return store.ErrConflict
 		}
 		if err := closeLeadActorTerminal(tx, task.ID); err != nil {

@@ -255,9 +255,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "批准", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "reconcile resume by approver", taskState: "reconcile",
+			name: "reconcile issue closure resume by approver", taskState: "reconcile", pendingEffect: "close_issue:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			wantBodySub: []string{`"attention_id":11`, `"revision":8`},
 		},
 		{
 			name: "reconcile resolve-unmerged is explicit only for merge", taskState: "reconcile", pendingEffect: "push:abc123",
@@ -295,6 +296,22 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			name: "reconcile resolve-unmerged on merge authorizes recovery", taskState: "reconcile", pendingEffect: "merge:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+		},
+		{
+			name: "reconcile verify_merge resume by approver", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			wantBodySub: []string{"\"attention_id\":11", "\"revision\":8"},
+		},
+		{
+			name: "reconcile verify_merge rejects hyphenated resolve-unmerged", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve-unmerged", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile verify_merge rejects underscored resolve_unmerged", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve_unmerged", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
 			name: "reconcile explicit recovery requires a pending effect", taskState: "reconcile",
@@ -388,6 +405,10 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 		{"create PR", "create_pr:abc123", true, true, false},
 		{"update PR body", "update_pr_body:abc123", true, true, false},
 		{"merge", "merge:abc123", true, false, true},
+		// Known-merged inspection phases: resume and cancel only, never the
+		// merge-replaying resolve-unmerged or the delivery confirmation.
+		{"verify merge", "verify_merge:abc123", true, false, false},
+		{"close issue", "close_issue:abc123", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testRoute("compact")
@@ -417,6 +438,49 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
 			}
 		})
+	}
+}
+
+// TestCloseIssueRecoveryOffersResumeAndCancel pins the F3 notification
+// phase: a known-merged closure failure renders the merging-stage note, the
+// phase reason, the daemon's bounded reason and only /resume and the valid
+// /cancel — never /resolve-unmerged or the delivery confirmation.
+func TestCloseIssueRecoveryOffersResumeAndCancel(t *testing.T) {
+	const reason = "Issue closure failed: connection reset"
+	svc, st := newTestService(t, testRoute("compact"))
+	task := testTask(stateReconcile)
+	task.PendingEffect, task.ReconcileReason = "close_issue:abc123", reason
+	attention := testAttention(kindReconcile, 11, 8)
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	item := svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention)
+	body := decodePayload(t, item).Text
+	if !strings.Contains(body, "（合并交付阶段）") || !strings.Contains(body, "PR 已合并，正在核对源 Issue 是否关闭") ||
+		!strings.Contains(body, reason) || !strings.Contains(body, "/resume") ||
+		!strings.Contains(body, "/cancel") || strings.Contains(body, "/resolve-unmerged") ||
+		strings.Contains(body, "/resume --confirm") {
+		t.Fatalf("unexpected issue closure notification: %q", body)
+	}
+}
+
+// TestVerifyMergeRecoveryOffersResumeAndCancel pins the F5 notification
+// phase: a known-merged proof failure renders the merging-stage note, the
+// proof-specific phase reason, the daemon's bounded reason and only /resume
+// and the valid /cancel — never /resolve-unmerged or the delivery
+// confirmation, which are reserved for genuinely unresolved operations.
+func TestVerifyMergeRecoveryOffersResumeAndCancel(t *testing.T) {
+	const reason = "merge proof: read the reported merged commit: fixture GitHub HTTP 503 fetching the exact merge commit"
+	svc, st := newTestService(t, testRoute("compact"))
+	task := testTask(stateReconcile)
+	task.PendingEffect, task.ReconcileReason = "verify_merge:abc123", reason
+	attention := testAttention(kindReconcile, 12, 9)
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	item := svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention)
+	body := decodePayload(t, item).Text
+	if !strings.Contains(body, "（合并交付阶段）") || !strings.Contains(body, mergeVerificationHint) ||
+		!strings.Contains(body, reason) || !strings.Contains(body, "/resume") ||
+		!strings.Contains(body, "/cancel") || strings.Contains(body, "/resolve-unmerged") ||
+		strings.Contains(body, "/resume --confirm") {
+		t.Fatalf("unexpected verify_merge notification: %q", body)
 	}
 }
 

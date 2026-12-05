@@ -127,6 +127,13 @@ func SummarizeDiagnostic(detail string) string {
 	return line
 }
 
+func contextErrorWithCLIDetail(err error, detail string) error {
+	if detail == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, detail)
+}
+
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("invalid GitHub repository identity")
@@ -140,8 +147,9 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			detail := sanitizeCLIError(c.Proxy.RedactURLCredentials(stderr.String()))
+			return nil, contextErrorWithCLIDetail(ctxErr, detail)
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
 			message := strings.TrimSpace(stderr.String())
@@ -193,24 +201,29 @@ func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]b
 // (the initial run plus two retries) with short production backoffs.
 var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
-// runReadOnly executes a gh command that is safe to repeat (pure reads) and
-// retries transient CLI failures within the retry budget. Cancellation while
-// waiting propagates ctx.Err() immediately. Writes must never run through
-// this wrapper: replaying them could duplicate irreversible side effects.
+// runReadOnly retries transient CLI failures within the retry budget for pure
+// reads. Cancellation stops retries and retains any received CLI diagnostic.
+// Writes must never use this wrapper because replay can duplicate side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
 	delays := defaultReadRetryDelays
 	if c.retryDelays != nil {
 		delays = *c.retryDelays
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		out, err := c.run(ctx, repo, args...)
+		var exit *commandError
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return out, err
+			}
+			if errors.As(err, &exit) {
+				return out, contextErrorWithCLIDetail(ctxErr, exit.detail)
+			}
 			return out, ctxErr
 		}
-		var exit *commandError
 		if attempt >= len(delays) || !errors.As(err, &exit) || !exit.retryable() {
 			return out, err
 		}
@@ -218,8 +231,10 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return out, ctx.Err()
 		case <-timer.C:
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return out, contextErrorWithCLIDetail(ctxErr, exit.detail)
 		}
 	}
 }

@@ -298,6 +298,10 @@ func (s *Service) cancelDenied(ctx context.Context, binding *store.Binding, msg 
 		"只有需求提出人或项目管理员可以取消该任务。", "cancel-denied")
 }
 
+// mergeVerificationHint names the known-merged verification phase for the
+// Feishu surfaces; the shared policy decides which actions it permits.
+const mergeVerificationHint = "PR 已合并，正在核对合并提交。"
+
 // hasGuardDisqualifier reports whether the message context disqualifies
 // approval words and authoritative slash commands: @mentioning others in
 // addition to the bot, or carrying attachments, means the text is contextual

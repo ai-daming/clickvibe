@@ -13,6 +13,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
 
+type prMergeCommit struct {
+	OID string `json:"oid"`
+}
+
 type prIdentity struct {
 	Number            int    `json:"number"`
 	URL               string `json:"url"`
@@ -31,12 +35,20 @@ type prIdentity struct {
 
 type prPayload struct {
 	prIdentity
-	Checks []merge.CheckEvidence `json:"statusCheckRollup"`
+	// mergeCommit sits outside prIdentity so the merged-PR readback identity
+	// comparison stays stable regardless of its presence.
+	MergeCommit *prMergeCommit        `json:"mergeCommit"`
+	Checks      []merge.CheckEvidence `json:"statusCheckRollup"`
 }
 
-const prLifecycleFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository"
+// prFields is the full evidence read reserved for the live merge guard and
+// review boundaries: it adds mergeability, gate state and rollup checks. The
+// lifecycle read below stays deliberately narrow and carries only the merged
+// commit used as reviewed merge-delivery proof; the delivery read stays a
+// narrow body read.
+const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,mergeCommit,statusCheckRollup"
+const prLifecycleFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit"
 const prDeliveryFields = "number,url,body,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository"
-const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
 
 func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int, fields string) (prPayload, error) {
 	if number <= 0 {
@@ -148,7 +160,17 @@ func (p prPayload) toPR() merge.PullRequest {
 		Number: p.Number, URL: p.URL, Title: p.Title, Body: p.Body, State: strings.ToLower(p.State),
 		HeadBranch: p.HeadRefName, HeadSHA: p.HeadRefOid, BaseBranch: p.BaseRefName, BaseSHA: p.BaseRefOid,
 		Mergeable: p.Mergeable, MergeStatus: p.MergeStateStatus, IsDraft: p.IsDraft, Checks: p.Checks,
+		MergeCommitOID: p.mergeCommitOID(),
 	}
+}
+
+// mergeCommitOID exposes the merged commit OID only for a merged snapshot:
+// an open PR has no merge commit, so its OID stays empty.
+func (p prPayload) mergeCommitOID() string {
+	if !strings.EqualFold(p.State, "merged") || p.MergeCommit == nil {
+		return ""
+	}
+	return p.MergeCommit.OID
 }
 
 type checkPayload struct {
@@ -313,6 +335,51 @@ func (c *Client) FindPR(ctx context.Context, repo config.Repo, head string) (mer
 	// state and body without any CI gate query.
 	pr, err := c.GetPRDelivery(ctx, repo, candidate)
 	return pr, err == nil, err
+}
+
+// restCommit is the projection of the repo-scoped Git commit endpoint used
+// as merge evidence. The daemon reads an exact, already-observed commit OID;
+// it never resolves symbolic refs here.
+type restCommit struct {
+	SHA     string `json:"sha"`
+	Parents []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+// GetCommit performs the phase-local, repo-scoped exact GET
+// repos/{repo}/git/commits/{oid} for one already-observed commit OID and
+// returns its identity plus the ordered parent SHAs. It is a pure read: the
+// apiGET wrapper may retry transient failures but the endpoint is never
+// used for writes. Wire integrity is enforced here — the identifier must be
+// a full 40-hex OID, the response SHA must be the requested one and every
+// parent must be a full OID — while the delivery policy (identity against
+// the PR snapshot, ordered parents against the frozen pair) stays in the
+// runner. Error text never echoes remote SHA strings. Missing evidence is
+// an error, not an empty result: callers must fail closed.
+func (c *Client) GetCommit(ctx context.Context, repo config.Repo, oid string) (merge.Commit, error) {
+	if !merge.ValidCommitOID(oid) {
+		return merge.Commit{}, fmt.Errorf("read merged commit: the reported commit identifier is not a full Git OID")
+	}
+	out, err := c.apiGET(ctx, repo, "repos/"+repoSlug(repo)+"/git/commits/"+oid)
+	if err != nil {
+		return merge.Commit{}, fmt.Errorf("read merged commit: %w", err)
+	}
+	var result restCommit
+	if err := json.Unmarshal(out, &result); err != nil {
+		return merge.Commit{}, fmt.Errorf("invalid merged-commit evidence: %w", err)
+	}
+	if !merge.ValidCommitOID(result.SHA) || result.SHA != oid {
+		return merge.Commit{}, fmt.Errorf("GitHub returned a commit other than the requested merged commit")
+	}
+	commit := merge.Commit{SHA: result.SHA}
+	for _, parent := range result.Parents {
+		if !merge.ValidCommitOID(parent.SHA) {
+			return merge.Commit{}, fmt.Errorf("invalid merged-commit evidence: malformed parent identifier")
+		}
+		commit.Parents = append(commit.Parents, parent.SHA)
+	}
+	return commit, nil
 }
 
 func (c *Client) GetBranchSHA(ctx context.Context, repo config.Repo, branch string) (string, bool, error) {

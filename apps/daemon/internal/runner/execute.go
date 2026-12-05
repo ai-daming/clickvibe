@@ -15,7 +15,13 @@ import (
 
 type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
+	CloseIssue(context.Context, config.Repo, int) error
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
+	// GetCommit reads one exact, already-observed commit OID repo-scoped
+	// (repos/{repo}/git/commits/{oid}) with its ordered parents. The merge
+	// finalization proof gate is its only caller, so scheduling-only readers
+	// never pay for it.
+	GetCommit(context.Context, config.Repo, string) (merge.Commit, error)
 	GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error)
 	// FindPR discovers the unique PR for a branch across all states and
 	// confirms it with the narrow delivery read (identity, state, body — no
@@ -244,6 +250,11 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
 		return e.pauseForNoChanges(ctx, &task, cause)
 	}
+	// Upstream bounds: the prompt embeds the folded, redacted, bounded
+	// summary of the cause. Producers already sanitize at their own
+	// boundaries (the GitHub CLI sanitizer, the agent execution-error
+	// summarizer); this final pass folds any remaining multi-line cause into
+	// the single persisted diagnostic line with the shared placeholder.
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
@@ -266,6 +277,12 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 		}
 		if current.State != task.State || current.PendingEffect != task.PendingEffect ||
 			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction) {
+			return store.ErrConflict
+		}
+		// A same-state merging task whose operation identity changed (re-based
+		// or re-admitted elsewhere) belongs to another admission: this stale
+		// instance must not create a reconcile attention over it.
+		if current.State == store.Merging && !sameMergeOperation(&current, task) {
 			return store.ErrConflict
 		}
 		current.State = state

@@ -448,12 +448,130 @@ func TestGitHubFeedbackRetiresApprovalAndRequeuesTheOriginalLead(t *testing.T) {
 	}
 }
 
+func TestGitHubReconcileCommentGuidance(t *testing.T) {
+	const prompt = "Issue closure failed: connection reset"
+	for _, tc := range []struct {
+		effect       string
+		wantUnmerged bool
+	}{
+		{"close_issue:expected-head", false},
+		{"verify_merge:expected-head", false},
+		{"merge:expected-head", true},
+		{"push:expected-head", false},
+	} {
+		t.Run(tc.effect, func(t *testing.T) {
+			ctx, db, task := fixture(t, store.Merging)
+			task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+				task.PendingEffect = tc.effect
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeGitHub{}
+			poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
+			if err := poller.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(fake.comments) != 1 {
+				t.Fatalf("expected one reconcile comment, got %d", len(fake.comments))
+			}
+			body := fake.comments[0].Body
+			if !strings.Contains(body, prompt) || !strings.Contains(body, "`/resume`") ||
+				strings.Contains(body, "/resolve-unmerged") != tc.wantUnmerged {
+				t.Fatalf("unexpected guidance for %s: %q", tc.effect, body)
+			}
+
+			// An inapplicable comment must not block a later recovery command.
+			at := fake.comments[0].CreatedAt
+			fake.comments = append(fake.comments,
+				github.Comment{ID: 11, Author: "maintainer", Body: "/resolve-unmerged", CreatedAt: at},
+				github.Comment{ID: 12, Author: "maintainer", Body: "/resume", CreatedAt: at},
+			)
+			if err := poller.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wantAction := "resume"
+			// Only a recorded merge dispatches the merge-replaying explicit
+			// action; delivery and known-merged records ignore the stale
+			// /resolve-unmerged comment so a later /resume still wins.
+			if strings.HasPrefix(tc.effect, "merge:") {
+				wantAction = "resolve_unmerged"
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.ReconcileAction != wantAction {
+				t.Fatalf("reconcile action = %q, want %q, err = %v", got.ReconcileAction, wantAction, err)
+			}
+		})
+	}
+}
+
+func TestResolveUnmergedRejectsPendingIssueClosure(t *testing.T) {
+	const prompt = "Issue closure failed: connection reset"
+	for _, effect := range []string{"close_issue:expected-head", "verify_merge:expected-head"} {
+		t.Run(effect, func(t *testing.T) {
+			ctx, db, task := fixture(t, store.Merging)
+			task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+				task.PendingEffect = effect
+				task.BaseDriftRounds = 2
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attention, err := db.OpenAttention(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var actionErr error
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				_, actionErr = Apply(ctx, tx, task.ID, "resolve_unmerged", ChannelControlAPI, nil)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(actionErr, ErrInvalid) || !strings.Contains(actionErr.Error(), "/resume") {
+				t.Fatalf("resolve_unmerged error = %v", actionErr)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Reconcile || got.Revision != before.Revision ||
+				got.PendingEffect != before.PendingEffect || got.ReconcileReason != prompt ||
+				got.ReconcileAction != "" || got.BaseDriftRounds != before.BaseDriftRounds {
+				t.Fatalf("invalid action changed task: %+v, %v", got, err)
+			}
+			open, err := db.OpenAttention(ctx, task.ID)
+			if err != nil || open.ID != attention.ID || open.Revision != attention.Revision {
+				t.Fatalf("invalid action changed attention: %+v, %v", open, err)
+			}
+		})
+	}
+}
+
 func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
 	const prompt = "合并阶段暂停，需要核对：GitHub merge failed: connection reset"
-	for _, action := range []string{"resume", "resolve_unmerged"} {
+	for _, tc := range []struct {
+		action, effect, stage string
+	}{
+		{"resume", "merge:expected-head", store.Merging},
+		{"resolve_unmerged", "merge:expected-head", store.Merging},
+		{"resume", "verify_merge:expected-head", store.Merging},
+		{"resume", "close_issue:expected-head", store.Merging},
+	} {
+		action := tc.action
 		ctx, db, task := fixture(t, store.Merging)
 		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
-			task.PendingEffect = "merge:expected-head"
+			task.PendingEffect = tc.effect
+			task.ResumeState = store.Reviewing
 			task.ReviewedSHA, task.ApprovedSHA = "expected-head", "expected-head"
 			return nil
 		})
@@ -479,8 +597,8 @@ func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if updated.State != store.Queued || updated.ResumeState != store.Merging ||
-			updated.PendingEffect != "merge:expected-head" || updated.ReconcileAction != action ||
+		if updated.State != store.Queued || updated.ResumeState != tc.stage ||
+			updated.PendingEffect != tc.effect || updated.ReconcileAction != action ||
 			updated.ApprovedSHA != "expected-head" {
 			t.Fatalf("lost recovery evidence: %+v", updated)
 		}
@@ -488,11 +606,11 @@ func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
 			t.Fatalf("%s left a stale reconcile reason: %q", action, updated.ReconcileReason)
 		}
 		// SQLite read-back: the tasks row must not surface the stale reason
-		// while the pending merge and the chosen reconcile action survive.
+		// while the pending effect and the chosen reconcile action survive.
 		got, err := db.Task(ctx, task.ID)
 		if err != nil || got.State != store.Queued || got.ReconcileReason != "" ||
-			got.ReconcileAction != action || got.ResumeState != store.Merging ||
-			got.PendingEffect != "merge:expected-head" {
+			got.ReconcileAction != action || got.ResumeState != tc.stage ||
+			got.PendingEffect != tc.effect {
 			t.Fatalf("unexpected read-back after %s: %+v err=%v", action, got, err)
 		}
 		// The historical attention keeps the original prompt for audit.

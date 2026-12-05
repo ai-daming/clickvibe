@@ -217,17 +217,24 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 
 // reconcileStageNote annotates the paused stage for known journaled
 // operations so both channels name the same stage; unknown records stay
-// unannotated.
+// unannotated. The known-merged phases recover inside the daemon's merging
+// phase, so they carry the same stage note as a recorded merge.
 func reconcileStageNote(pendingEffect string) string {
 	switch reconcile.Parse(pendingEffect).Kind {
 	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
 		return "（开发执行阶段）"
-	case reconcile.Merge:
+	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
 		return "（合并交付阶段）"
 	}
 	return ""
 }
 
+// reconcileReplyInstructions renders the actions the shared policy permits
+// for the durable operation: /resume is always read-back only; the explicit
+// delivery authorization is the literal /resume --confirm; /resolve-unmerged
+// is explicit only for a recorded merge; a known-merged phase is
+// inspection-only (/resume + /cancel); an invalid record offers only
+// inspection and cancellation.
 func reconcileReplyInstructions(pendingEffect string) string {
 	effect := reconcile.Parse(pendingEffect)
 	confirm := effect.ConfirmCommand()
@@ -236,6 +243,10 @@ func reconcileReplyInstructions(pendingEffect string) string {
 		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实合并未完成且目标可用后，可回复 " + confirm + " 明确授权恢复该操作。也可回复 /cancel 取消任务。"
 	case confirm != "":
 		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实操作未完成且目标可用后，可回复 " + confirm + " （原样回复该命令）明确授权恢复该操作。也可回复 /cancel 取消任务。"
+	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):
+		return mergeVerificationHint + "核对上一次运行后，管理员可回复 /resume 完成合并提交核对并完成交付，或回复 /cancel 取消任务。"
+	case effect.Kind == reconcile.CloseIssue && effect.Allows(reconcile.Resume):
+		return "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 恢复源 Issue 关闭核对并完成交付，或回复 /cancel 取消任务。"
 	case effect.Allows(reconcile.Resume):
 		return "核对上一次运行后，管理员可回复 /resume 继续暂停的阶段，或回复 /cancel 取消任务。"
 	default:

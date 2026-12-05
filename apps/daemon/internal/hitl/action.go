@@ -109,7 +109,22 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		task.ApprovedSHA = task.ReviewedSHA
 	case reconcile.Resume, reconcile.ResolveUnmerged:
 		effect := reconcile.Parse(task.PendingEffect)
-		if task.State != store.Reconcile || !effect.Allows(action) {
+		if task.State != store.Reconcile {
+			return store.Task{}, store.ErrConflict
+		}
+		// The shared policy is the single authority: a denied action stays
+		// denied, and only a denial for a known-merged phase (close_issue:/
+		// verify_merge:) is refined with its inspection-only reason — the
+		// merge-replaying resolve_unmerged never applies there.
+		if !effect.Allows(action) {
+			if action == reconcile.ResolveUnmerged {
+				switch effect.Kind {
+				case reconcile.CloseIssue:
+					return store.Task{}, fmt.Errorf("%w: the PR has already merged; use /resume to recover issue closure", ErrInvalid)
+				case reconcile.VerifyMerge:
+					return store.Task{}, fmt.Errorf("%w: use /resume to verify the merge commit for the merged PR", ErrInvalid)
+				}
+			}
 			return store.Task{}, store.ErrConflict
 		}
 		// Only an exact command carried in input.Text interprets to an
@@ -216,10 +231,13 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	return task, nil
 }
 
-// EffectPhase maps journaled operations to the daemon phase allowed to recover them.
+// EffectPhase maps journaled operations to the daemon phase allowed to recover
+// them. Both known-merged phases (verify_merge, close_issue) belong to the
+// merging phase: their recovery replays the merge-delivery finalization path
+// from the recorded merged identity.
 func EffectPhase(kind reconcile.Kind) string {
 	switch kind {
-	case reconcile.Merge:
+	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
 		return store.Merging
 	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
 		return store.Running
