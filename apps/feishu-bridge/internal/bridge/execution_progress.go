@@ -98,8 +98,8 @@ func DisplayWorkerTitle(title string) string {
 var secretFragments = regexp.MustCompile(
 	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
 		`(\bbearer\s+)[^\s"']+|` +
-		`((?:authorization|api[_-]?key|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth|apikey)["':= ]{1,3})[^\s"']{8,}|` +
-		`((?i:\b(?:api[_-]?key|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth|apikey)=))[^\s"']{1,}|` +
+		`((?:authorization|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)["':= ]{1,3})[^\s"']{8,}|` +
+		`((?i:\b(?:access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)=))[^\s"']{1,}|` +
 		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))[^\s"']{4,}|` +
 		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
 
@@ -107,18 +107,101 @@ var secretFragments = regexp.MustCompile(
 // cv-worker send: everything after the fixed verb stays hidden.
 var workerSendPayload = regexp.MustCompile(`(?is)(\bcv-worker\s+send\s+).*$`)
 
+const apiKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key`
+
+var (
+	apiKeyAssignment = regexp.MustCompile(`(?i)\b` + apiKeyName + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
+	quotedAPIKeyName = regexp.MustCompile(`(?i)\A` + apiKeyName + `\z`)
+)
+
+// Find keys on the original text so a credential containing a key never
+// interrupts its enclosing value. Keep the key and any balanced quotes.
+func redactAPIKeyAssignments(text string) string {
+	hits := apiKeyAssignment.FindAllStringIndex(text, -1)
+	if len(hits) == 0 {
+		return text
+	}
+	var result strings.Builder
+	cursor := 0
+	for i, hit := range hits {
+		if hit[0] < cursor {
+			continue
+		}
+		at := apiKeyValueStart(text, hit[1])
+		if at == len(text) || (i+1 < len(hits) && hits[i+1][0] == at) {
+			continue
+		}
+		start, end := at, len(text)
+		switch quote := text[at]; quote {
+		case '\'', '"', '`':
+			if close := quotedAPIKeyValueEnd(text, at, quote); close >= 0 {
+				after := apiKeyValueStart(text, close+1)
+				if after < len(text) && (text[after] == ':' || text[after] == '=') &&
+					quotedAPIKeyName.MatchString(text[at+1:close]) {
+					continue // the value slot holds the next quoted key
+				}
+				start, end = at+1, close
+			}
+		default:
+			plainStart := at
+			if rest, ok := strings.CutPrefix(text[at:], "[REDACTED]"); ok {
+				plainStart = len(text) - len(rest)
+			}
+			if size := strings.IndexFunc(text[plainStart:], func(r rune) bool {
+				return unicode.IsSpace(r) || strings.ContainsRune(`"'`+"`"+`,;)}]>&`, r)
+			}); size >= 0 {
+				end = plainStart + size
+			}
+		}
+		if start == end {
+			continue
+		}
+		result.WriteString(text[cursor:start])
+		result.WriteString("[REDACTED]")
+		cursor = end
+	}
+	result.WriteString(text[cursor:])
+	return result.String()
+}
+
+func apiKeyValueStart(text string, at int) int {
+	for i, r := range text[at:] {
+		if !unicode.IsSpace(r) {
+			return at + i
+		}
+	}
+	return len(text)
+}
+
+func quotedAPIKeyValueEnd(text string, at int, quote byte) int {
+	for i := at + 1; i < len(text); i++ {
+		if text[i] == '\\' && quote != '`' {
+			i++
+		} else if text[i] == quote {
+			return i
+		}
+	}
+	return -1
+}
+
 // RedactCredentials masks credentials while preserving the text's formatting.
 func RedactCredentials(text string) string {
+	return redactCredentialFragments(redactAPIKeyAssignments(text))
+}
+
+func redactCredentialFragments(text string) string {
 	return workerSendPayload.ReplaceAllString(
 		secretFragments.ReplaceAllString(text, "${1}${2}${3}${4}[REDACTED]"),
 		"${1}[REDACTED]")
 }
 
 // SanitizeSummary flattens and redacts a summary before bounding it to max
-// runes. The app renderer also calls it for legacy persisted worker summaries.
+// runes. Redaction runs BEFORE the fold so a multiline quoted credential is
+// masked whole rather than split across the folded separators. The app
+// renderer also calls it for legacy persisted worker summaries.
 func SanitizeSummary(line string, max int) string {
-	flat := strings.Join(strings.Fields(line), " ")
-	return truncateRunes(RedactCredentials(flat), max)
+	flat := strings.Join(strings.Fields(RedactCredentials(line)), " ")
+	return truncateRunes(flat, max)
 }
 
 // executionSummary folds a run result summary into one bounded redacted
@@ -289,6 +372,7 @@ func executionSearchCommands(action string) (string, bool) {
 		if strings.ContainsFunc(command, func(r rune) bool { return unicode.IsControl(r) && !unicode.IsSpace(r) }) {
 			return "", false
 		}
+		command = redactAPIKeyAssignments(command)
 		line := strings.Map(func(r rune) rune {
 			if unicode.IsSpace(r) {
 				return ' '
@@ -299,7 +383,7 @@ func executionSearchCommands(action string) (string, bool) {
 		// and leave its quoted value behind. Mask opaque Bearer values before
 		// intake's narrower patterns, which also cover configured tokens.
 		line = quotedSearchCredential.ReplaceAllString(line, "[REDACTED]")
-		commands[i] = intake.SanitizeSecretsKeepLinks(RedactCredentials(line))
+		commands[i] = intake.SanitizeSecretsKeepLinks(redactCredentialFragments(line))
 	}
 	return truncateRunes(strings.Join(commands, "；"), 512), true
 }
@@ -415,6 +499,23 @@ func executionActivity(progress daemonclient.Progress) string {
 			return verb + " " + oneLine(RedactCredentials(path), 100)
 		}
 	case "bash":
+		// A newer daemon suppresses an unsafe detail to the bare class and
+		// attaches the closed-vocabulary command kind instead; the exact kind
+		// maps to the same generic verbs the legacy projections render. Bare
+		// bash without a kind, legacy details and safely projected details
+		// keep their existing rendering below.
+		if progress.Action == "bash" {
+			switch progress.CommandKind {
+			case "test":
+				return "运行测试"
+			case "build":
+				return "运行构建"
+			case "install":
+				return "安装依赖"
+			case "git":
+				return "检查代码改动"
+			}
+		}
 		// Worker-send instructions stay private: only the fixed generic
 		// label surfaces, never the instruction payload.
 		command := strings.ToLower(progress.Action)
@@ -440,10 +541,9 @@ func executionActivity(progress daemonclient.Progress) string {
 		// Arbitrary commands, compound unrelated segments, "--"/"-" tails,
 		// assignments, redirection, heredocs and substitutions never project
 		// — they keep the generic verb, or no line at all.
-		// Older daemons could cut an action at exactly 1024 runes. A
-		// parseable prefix at that boundary is still ambiguous.
-		legacyCut := utf8.RuneCountInString(progress.Action) == 1024
-		if !legacyCut {
+		// A legacy action at the old 1024-rune cap may be a cut prefix.
+		atLimit := utf8.RuneCountInString(progress.Action) >= 1024
+		if !atLimit && !strings.ContainsAny(progress.Action, "\r\n") {
 			if projected := executionSafeCommand(strings.TrimPrefix(progress.Action, "bash ")); projected != "" {
 				if verb := executionCommandVerb(strings.Fields(projected)); verb != "" {
 					return verb + " · " + projected
@@ -481,7 +581,7 @@ func executionActivity(progress daemonclient.Progress) string {
 			return "检查代码改动（git " + match[1] + "）"
 		}
 		if match := fileSearch.FindStringSubmatch(command); len(match) != 0 {
-			if legacyCut {
+			if atLimit {
 				return "查找项目文件（" + match[1] + "）"
 			}
 			if search, complete := executionSearchCommands(progress.Action); search != "" {

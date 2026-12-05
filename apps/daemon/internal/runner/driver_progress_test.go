@@ -355,20 +355,26 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := feedReplayDriver(t, "codex", &codexProtocol{}, 12)
+	const oversizedMarker = "privateOversizedScript"
+	oversized, err := json.Marshal("go test ./pkg -run " + strings.Repeat(oversizedMarker, 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := feedReplayDriver(t, "codex", &codexProtocol{}, 13)
 	if err := d.feedReplay([]shim.Frame{
 		stdinFrame(1, `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"clickvibe-daemon"}}}`),
 		outFrame(2, `{"id":1,"result":{"thread":{"id":"thread"}}}`),
 		stdinFrame(3, `{"id":2,"method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"hi"}]}}`),
 		outFrame(4, `{"id":2,"result":{"turn":{"id":"turn"}}}`),
 		outFrame(5, `{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"type":"commandExecution","command":`+string(frameCommand)+`,"commandActions":[{"type":"read","command":"cat README.md","name":"cat","path":"/repo/README.md"}],"cwd":"/repo","status":"inProgress"}}}`),
-		outFrame(6, `{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"reasoning","summary":["Checked the remote origin configuration."],"content":["private raw reasoning trace"]}}}`),
+		outFrame(6, `{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"reasoning","summary":["Checked the remote origin configuration. API_KEY = \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 credentialTail288\" Continue."],"content":["private raw reasoning trace"]}}}`),
 		outFrame(7, `{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread","turnId":"turn","itemId":"r1","summaryIndex":0,"delta":"partial public"}}`),
 		outFrame(8, `{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"type":"fileChange","changes":[{"path":"apps/web/src/app.go","kind":"update","diff":"..."}],"status":"inProgress"}}}`),
 		outFrame(9, `{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","phase":"commentary","text":"Verifying the patch now."}}}`),
 		outFrame(10, `{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"agentMessage","phase":"final_answer","text":"done answer"}}}`),
 		outFrame(11, `{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"reasoning","summary":[],"content":["raw-only private reasoning"]}}}`),
-		outFrame(12, `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","error":null}}}`),
+		outFrame(12, `{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"type":"commandExecution","command":`+string(oversized)+`,"status":"inProgress"}}}`),
+		outFrame(13, `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","error":null}}}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -424,6 +430,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 	type progressPayload struct {
 		Type            string `json:"type"`
 		Action          string `json:"action"`
+		CommandKind     string `json:"command_kind"`
 		AnalysisSummary string `json:"analysis_summary"`
 	}
 	var progress []progressPayload
@@ -436,7 +443,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 		defer func() { eventType, frameData = "", "" }()
 		switch eventType {
 		case "run.progress":
-			for _, fragment := range []string{user, password, bearer, "ghp_", "unrelated private words", "private raw", "partial public", "raw-only private", `"detail"`} {
+			for _, fragment := range []string{user, password, bearer, "ghp_", "unrelated private words", "credentialTail288", oversizedMarker, "private raw", "partial public", "raw-only private", `"detail"`} {
 				if strings.Contains(frameData, fragment) {
 					t.Fatalf("run.progress payload contains %q", fragment)
 				}
@@ -472,7 +479,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 
 	// One stored row per source frame despite the double delivery, and a
 	// public summary only from the completed reasoning/commentary items.
-	wantTypes := []string{"bash", "thinking", "turn", "file_edit", "thinking", "message", "turn", "result"}
+	wantTypes := []string{"bash", "thinking", "turn", "file_edit", "thinking", "message", "turn", "bash", "result"}
 	var types []string
 	for _, payload := range progress {
 		types = append(types, payload.Type)
@@ -480,9 +487,14 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 	if !slices.Equal(types, wantTypes) {
 		t.Fatalf("progress types = %v, want %v", types, wantTypes)
 	}
-	bash := progress[0]
-	if bash.Action != "bash" {
-		t.Fatalf("multiline bash action = %q, want the bash class", bash.Action)
+	for i, payload := range progress {
+		if payload.Type == "bash" {
+			if payload.Action != "bash" || payload.CommandKind != "test" {
+				t.Fatalf("bash progress %d = %+v, want bare bash with test kind", i, payload)
+			}
+		} else if payload.CommandKind != "" {
+			t.Fatalf("unexpected command kind on progress %d: %+v", i, payload)
+		}
 	}
 	if got, want := progress[2].Action, "item/reasoning/summaryTextDelta"; got != want {
 		t.Fatalf("summary delta action = %q, want the preexisting turn classification %q", got, want)
@@ -490,13 +502,13 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 	if got, want := progress[3].Action, "file_edit apps/web/src/app.go"; got != want {
 		t.Fatalf("file change action = %q, want %q", got, want)
 	}
-	if got, want := progress[1].AnalysisSummary, "Checked the remote origin configuration."; got != want {
+	if got, want := progress[1].AnalysisSummary, `Checked the remote origin configuration. API_KEY = "[REDACTED]" Continue.`; got != want {
 		t.Fatalf("reasoning summary = %q, want %q", got, want)
 	}
 	if got, want := progress[4].AnalysisSummary, "Verifying the patch now."; got != want {
 		t.Fatalf("commentary summary = %q, want %q", got, want)
 	}
-	for _, i := range []int{0, 2, 3, 5, 6, 7} {
+	for _, i := range []int{0, 2, 3, 5, 6, 7, 8} {
 		if progress[i].AnalysisSummary != "" {
 			t.Fatalf("progress %d published an unexpected summary: %+v", i, progress[i])
 		}
@@ -523,7 +535,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, fragment := range []string{user + ":" + password, bearer, token, "private raw reasoning trace", "partial public", "raw-only private reasoning",
-		"Verifying the patch now.", "done answer", "apps/web/src/app.go", "cat README.md"} {
+		"Verifying the patch now.", "credentialTail288", oversizedMarker, "done answer", "apps/web/src/app.go", "cat README.md"} {
 		if !strings.Contains(string(raw), fragment) {
 			t.Fatalf("raw log lost native evidence %q", fragment)
 		}

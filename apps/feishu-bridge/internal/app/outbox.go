@@ -252,6 +252,8 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	}
 	if content.Execution {
 		content.Result = safeExecutionCardText(content.Result)
+	} else {
+		content.Result = bridge.RedactCredentials(content.Result)
 	}
 	issueKey := item.IssueKey
 	merged := card.Phase == mergedPhase
@@ -306,6 +308,8 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		len(card.Groups) == 0 || len(card.Workers) == 0) {
 		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			a.logger().Warn("hydrate finish card history failed; kept pending",
+				"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
 			return true
 		}
 		var progress store.OutboundPayload
@@ -675,7 +679,7 @@ var privateExecutionPayload = regexp.MustCompile(`(?is)(^|[·：]\s*|\n)(?:bash\
 
 // Legacy snapshots can contain raw command bodies, including multiline instructions.
 func safeExecutionCardText(text string) string {
-	return bridge.RedactCredentials(privateExecutionPayload.ReplaceAllString(text, "${1}[REDACTED]"))
+	return privateExecutionPayload.ReplaceAllString(bridge.RedactCredentials(text), "${1}[REDACTED]")
 }
 
 func formatExecutionCardStep(step store.ExecutionStep, text string) string {
@@ -697,11 +701,14 @@ func formatExecutionCardStep(step store.ExecutionStep, text string) string {
 // cardTimeline renders the legacy shared history: the pre-group Timeline
 // lines plus the ExecutionSteps entries (transport notices, resume and
 // folded history). The per-actor grouped sections (issue #288) are a
-// separate concern rendered by cardGroups, so legacy cards keep their
-// exact original rendering.
+// separate concern rendered by cardGroups.
 func cardTimeline(card *store.IntakeCard) []string {
 	if !hasExecutionCardContent(card) {
-		return card.Timeline
+		lines := make([]string, 0, len(card.Timeline))
+		for _, line := range card.Timeline {
+			lines = append(lines, bridge.RedactCredentials(line))
+		}
+		return lines
 	}
 	lines := make([]string, 0, len(card.Timeline)+len(card.ExecutionSteps))
 	for _, line := range card.Timeline {
@@ -801,7 +808,7 @@ func clipCardRunes(s string, max int) string {
 // the send never clips again.
 func cardFallbackText(card *store.IntakeCard, final string, mentions int) string {
 	if !hasExecutionCardContent(card) {
-		return final
+		return bridge.RedactCredentials(final)
 	}
 	// The fallback must be as safe as the card it replaces: the final text
 	// is redacted (never clipped) before it anchors the rendered sections.
@@ -830,14 +837,25 @@ func cardFallbackText(card *store.IntakeCard, final string, mentions int) string
 	if kept < len(sections) {
 		joined += "\n…"
 	}
-	return joined
+	// The converted execution row passes through the text redactor on
+	// later polls. Persist the same canonical text as that replay path.
+	return safeExecutionCardText(joined)
 }
 
 // cardFallbackSections collects the card's sanitized sections in render
 // order: worker summary rows, grouped per-actor detail, legacy timeline.
 func cardFallbackSections(card *store.IntakeCard) []string {
 	lines := cardWorkerSummary(card)
+	for i := range lines {
+		lines[i] = safeExecutionCardText(lines[i])
+	}
 	for _, group := range cardGroups(card) {
+		// A display clip can cut a redaction marker or quote. Normalize
+		// each already-redacted field before adjoining other history.
+		group.Title = safeExecutionCardText(group.Title)
+		for i := range group.Lines {
+			group.Lines[i] = safeExecutionCardText(group.Lines[i])
+		}
 		lines = append(lines, group.Title+"\n"+strings.Join(group.Lines, "\n"))
 	}
 	return append(lines, cardTimeline(card)...)

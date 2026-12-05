@@ -593,3 +593,26 @@ func TestReopenRejectsUnsafeOrMovedLogs(t *testing.T) {
 		t.Fatal("reopen must not create a missing log")
 	}
 }
+
+func TestSuppressedProgressCommandKindRequiresLiteralHead(t *testing.T) {
+	for _, tc := range []struct{ action, want string }{
+		{"bash go test ./pkg\ngo test ./other", "test"},
+		{"bash go\tbuild ./cmd | head\n", "build"},
+		{"bash pnpm install\n", "install"},
+		{"bash git --no-pager diff\n", "git"},
+		{"bash go test ./pkg -run " + strings.Repeat("x", 1024), "test"},
+		{"bash go test \"private argument\"\necho details", "test"},
+		{"bash printf 'go test ./pkg\n'", ""},
+		{"bash go \"test\"\necho details", ""},
+		{"bash go test${suffix}\necho details", ""},
+		{"bash go\ntest ./pkg", ""},
+		{"bash go\u00a0test ./pkg\n", ""},
+		{"bash cat <<EOF\ngo test ./pkg\nEOF", ""},
+		{"bash TOKEN=private\ngo test ./pkg", ""},
+		{"bash # go test ./pkg\ngo test ./pkg", ""},
+	} {
+		if got := progressCommandKind(tc.action); got != tc.want {
+			t.Errorf("kind for %.80q = %q, want %q", tc.action, got, tc.want)
+		}
+	}
+}

@@ -175,6 +175,11 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
 	}
+	if entry.Type == "bash" && action == entry.Type {
+		if kind := progressCommandKind(entry.Action); kind != "" {
+			payload["command_kind"] = kind
+		}
+	}
 	// Actor-backed runs (normal and resumed logging alike) enrich progress
 	// with the actor identity and its turn attempt. Legacy runs keep the
 	// bare payload: their attempt encodes review rounds, not actor turns.
@@ -321,13 +326,13 @@ func publicAction(entry Entry) string {
 		const limit = 1024
 		// Bridge interprets shell syntax in this action. Folding a line break
 		// or clipping a suffix can turn a script into a different command.
-		if utf8.RuneCountInString(entry.Action) > limit || strings.ContainsFunc(entry.Action, func(r rune) bool {
+		if utf8.RuneCountInString(entry.Action) >= limit || strings.ContainsFunc(entry.Action, func(r rune) bool {
 			return r != ' ' && r != '\t' && (unicode.IsSpace(r) || unicode.IsControl(r))
 		}) {
 			return entry.Type
 		}
 		action := github.RedactDiagnostic(entry.Action)
-		if strings.TrimSpace(action) == "" || utf8.RuneCountInString(action) > limit {
+		if strings.TrimSpace(action) == "" || utf8.RuneCountInString(action) >= limit {
 			return entry.Type
 		}
 		return action
@@ -344,6 +349,38 @@ func publicAction(entry Entry) string {
 		return string(runes[:256])
 	}
 	return action
+}
+
+// Match only literal command words at the beginning of the script, up to
+// shell token boundaries. Quoted text, expansions, assignments and later
+// statements cannot supply the command kind.
+var suppressedCommandHead = regexp.MustCompile(`^[ \t]*(?:` +
+	`go[ \t]+(test|build|install)|` +
+	`(?:npm|pnpm|yarn|bun)[ \t]+(?:run[ \t]+)?(test|build|install|ci)|` +
+	`(git)[ \t]+(?:--no-pager[ \t]+)?(?:status|diff|log|show)|` +
+	`pytest|vitest)(?:[ \t\n;&|<>]|$)`)
+
+func progressCommandKind(action string) string {
+	script, ok := strings.CutPrefix(action, "bash ")
+	if !ok {
+		return ""
+	}
+	match := suppressedCommandHead.FindStringSubmatch(script)
+	if match == nil {
+		return ""
+	}
+	switch {
+	case match[1] != "":
+		return match[1]
+	case match[2] == "ci":
+		return "install"
+	case match[2] != "":
+		return match[2]
+	case match[3] != "":
+		return "git"
+	default:
+		return "test"
+	}
 }
 
 func normalize(entry Entry) Entry {

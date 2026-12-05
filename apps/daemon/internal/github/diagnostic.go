@@ -161,17 +161,11 @@ var (
 	// boundary. A candidate whose value slot holds the next key — an empty
 	// chained field, inline adjacent or across a line break — yields no
 	// span, so rejecting it cannot skip the match that owns the real value.
-	// The qualified key spelling (letter, digit or underscore, then any
-	// word run ending in _ or -, then token) is shared verbatim by the
-	// discovery pattern, the adjacent-key recognizer and the quoted-key
-	// shape, so _token=, 1_token: and "svc_token": read as the same key.
-	// credentialTokenKey is a token credential key with its qualified prefix
-	// (access_token, KEY_2_TOKEN, _token, 1_token). The spelling is shared
-	// verbatim by key discovery, adjacent-key recognition and the quoted
-	// key shape, so every form reads as the same key.
-	credentialTokenKey       = `(?:[a-z0-9_-]*[_-])?token`
+	// Assignments allow a qualified prefix ending in _ or -, for example
+	// ACCESS_TOKEN, SERVICE_API_KEY and "prod-api-key".
+	credentialAssignmentKey  = `(?:[a-z0-9_-]*[_-])?(?:token|api[_-]?key)`
 	credentialAuthHeaderKey  = regexp.MustCompile(`(?im)\b(?:bearer` + credentialValueSpacing + `|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
-	credentialTokenAssignKey = regexp.MustCompile(`(?im)\b` + credentialTokenKey + credentialKeyQuote + credentialSeparator + `[:=]`)
+	credentialAssignKey      = regexp.MustCompile(`(?im)\b` + credentialAssignmentKey + credentialKeyQuote + credentialSeparator + `[:=]`)
 	credentialTokenSchemeKey = regexp.MustCompile(`(?im)\btoken` + credentialValueSpacing)
 	// The egress-only standalone Basic scheme (audit-only coverage; see
 	// BasicCredentialSpans).
@@ -183,10 +177,11 @@ var (
 	// credentialNextKey recognizes the next UNQUOTED credential key sitting
 	// directly in a candidate's value slot (any casing, qualified or bare);
 	// quoted keys chain through parseCredentialValue's quoted branch.
-	credentialNextKey = regexp.MustCompile(`(?i)\A["'` + "`" + `]?` + credentialSeparator + `(?:(?:bearer|token)` + credentialValueSpacing + `|` + credentialTokenKey + credentialKeyQuote + credentialSeparator + `[:=]|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
+	credentialNextKey = regexp.MustCompile(`(?i)\A["'` + "`" + `]?` + credentialSeparator + `(?:(?:bearer|token)` + credentialValueSpacing + `|` + credentialAssignmentKey + credentialKeyQuote + credentialSeparator + `[:=]|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
 	// A quoted form closing straight into an assignment separator chains
-	// only when its content is itself a credential key ("token":, "api_token":).
-	quotedCredentialKeyShape = regexp.MustCompile(`(?i)\A(?:` + credentialTokenKey + `|authorization)\z`)
+	// only when its content is itself a credential key ("token":, "api_token":,
+	// "api_key":).
+	quotedCredentialKeyShape = regexp.MustCompile(`(?i)\A(?:` + credentialAssignmentKey + `|authorization)\z`)
 
 	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
 	// PATs, including suffixes that contain underscores. The whole token is
@@ -199,10 +194,10 @@ var (
 // Credential value families: how the text at a key candidate's boundary
 // becomes the sensitive span.
 const (
-	authHeaderValue      = iota // Authorization: [Bearer/Basic/Token] <value>
-	tokenAssignmentValue        // …TOKEN[:=] <value>
-	tokenSchemeValue            // token <value>; bare words are screened
-	basicSchemeValue            // Basic <value>; audit-only standalone form
+	authHeaderValue           = iota // Authorization: [Bearer/Basic/Token] <value>
+	credentialAssignmentValue        // …TOKEN[:=] <value>
+	tokenSchemeValue                 // token <value>; bare words are screened
+	basicSchemeValue                 // Basic <value>; audit-only standalone form
 )
 
 // credentialKeyCandidates pairs each key pattern with its value family.
@@ -211,7 +206,7 @@ var credentialKeyCandidates = []struct {
 	family  int
 }{
 	{credentialAuthHeaderKey, authHeaderValue},
-	{credentialTokenAssignKey, tokenAssignmentValue},
+	{credentialAssignKey, credentialAssignmentValue},
 	{credentialTokenSchemeKey, tokenSchemeValue},
 }
 
@@ -497,7 +492,7 @@ func parseCredentialValue(text string, boundary, family int) (start, end int, ok
 		}
 		return at + 1, close, true
 	}
-	if family == authHeaderValue || family == tokenAssignmentValue {
+	if family == authHeaderValue || family == credentialAssignmentValue {
 		if bracketCloser(text[at]) != 0 {
 			// An explicit assignment may carry a bracketed object-like value
 			// (<…>, […], {…}, (…)); it must not fall through unmasked.

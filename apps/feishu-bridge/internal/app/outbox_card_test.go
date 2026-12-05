@@ -1214,27 +1214,47 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	}()
 	h.daemon.sendTaskUpdated(t, "1", task)
 	seq := 1
-	send := func(role, actor, label, summary string) {
+	send := func(role, actor, label, summary, commandKind string) {
 		t.Helper()
 		seq++
-		data, err := json.Marshal(daemonclient.Progress{TaskID: "t1", Role: role, RunID: int64(seq),
+		progress := daemonclient.Progress{TaskID: "t1", Role: role, RunID: int64(seq),
 			ActorID: actor, Attempt: 1, Label: label, Type: "thinking", AnalysisSummary: summary,
-			TS: now.Add(time.Duration(seq) * time.Second)})
+			TS: now.Add(time.Duration(seq) * time.Second)}
+		if commandKind != "" {
+			progress.Type, progress.Action, progress.CommandKind = "bash", "bash", commandKind
+		}
+		data, err := json.Marshal(progress)
 		if err != nil {
 			t.Fatal(err)
 		}
 		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: %s\n\n", seq, data)
 	}
-	send("lead", "lead", "", "Quiet lead activity")
-	send("reviewer", "review", "", "Quiet reviewer activity")
+	// The activity was passed as public commentary by an older producer.
+	// Each secret part has a distinct marker to catch partial masking.
+	const liveSummary = `Quiet lead activity · API_KEY = "liveHead288 \"quoted\"` + "\n" + `liveTail288" retained`
+	send("lead", "lead", "", liveSummary, "")
+	send("reviewer", "review", "", "Quiet reviewer activity", "")
+	// A multiline and an oversized command arrive in the same wire shape
+	// after the producer suppresses their detail.
+	send("lead", "lead", "", "", "test")
+	send("reviewer", "review", "", "", "test")
 	const workers = 16
 	for i := range workers {
-		send("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i))
+		send("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i), "")
 	}
 	waitFor(t, "busy execution SSE cursor", func() bool {
 		cursor, err := h.db.Cursor(ctx, testNodeID)
 		return err == nil && cursor == strconv.Itoa(seq)
 	})
+	item, err := h.db.LatestExecutionCardProgress(ctx, "execution-card:"+issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted"} {
+		if strings.Contains(string(item.Payload), forbidden) {
+			t.Fatalf("live aggregation persisted %q", forbidden)
+		}
+	}
 	// The first poll delivers the anchor before the queued updates can PATCH it.
 	h.pollOutbox(t, ctx)
 	h.pollOutbox(t, ctx)
@@ -1253,7 +1273,15 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	if patch == "" || len(wire) != feishu.CardWireBytes(patch) || len(wire) > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
 		t.Fatalf("unexpected PATCH wire size: %d bytes", len(wire))
 	}
-	for _, want := range []string{"Quiet lead activity", "Quiet reviewer activity"} {
+	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted", "go test"} {
+		if strings.Contains(patch, forbidden) {
+			t.Fatalf("live PATCH includes forbidden detail %q", forbidden)
+		}
+	}
+	if got := strings.Count(patch, "运行测试"); got != 2 {
+		t.Fatalf("live PATCH has %d generic testing activities, want 2", got)
+	}
+	for _, want := range []string{"Quiet lead activity", "[REDACTED]", "retained", "Quiet reviewer activity"} {
 		if !strings.Contains(patch, want) {
 			t.Errorf("rendered card lost %q", want)
 		}

@@ -113,9 +113,29 @@ func TestExecutionBashProjectionKeepsStatementBoundaries(t *testing.T) {
 		// A legacy action at the old daemon limit might have lost a
 		// compound or unparseable suffix that the AST never gets to see.
 		{command + strings.Repeat("x", 1024-len(command)), "运行测试"},
+		{command + strings.Repeat("x", 1024), "运行测试"},
 	} {
 		if got := executionActivity(daemonclient.Progress{Type: "bash", Action: tc.action}); got != tc.want {
 			t.Errorf("bash activity = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestExecutionActivityUsesOnlyKnownSuppressedCommandKinds(t *testing.T) {
+	for _, tc := range []struct{ action, kind, want string }{
+		{"bash", "test", "运行测试"},
+		{"bash", "build", "运行构建"},
+		{"bash", "install", "安装依赖"},
+		{"bash", "git", "检查代码改动"},
+		{"bash", "", ""},
+		{"bash", "TEST", ""},
+		{"bash", "private raw script", ""},
+		{"bash go test ./pkg", "", "运行测试 · go test ./pkg"},
+		{"bash go test ./pkg", "private raw script", "运行测试 · go test ./pkg"},
+	} {
+		got := executionActivity(daemonclient.Progress{Type: "bash", Action: tc.action, CommandKind: tc.kind})
+		if got != tc.want {
+			t.Errorf("activity for %q with kind %q = %q, want %q", tc.action, tc.kind, got, tc.want)
 		}
 	}
 }
@@ -654,6 +674,13 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 		{"HTTP 401 Authorization: Bearer a", "HTTP 401 Authorization: Bearer [REDACTED]"},
 		{"HTTP 401 Authorization: Bearer zQ7nP4", "HTTP 401 Authorization: Bearer [REDACTED]"},
 		{"clone https://user:secret123@github.com/o/r failed", "clone [REDACTED]github.com/o/r failed"},
+		{`published API_KEY = "first second" next`, `published API_KEY = "[REDACTED]" next`},
+		{`published "service-api-key" : 'first\' second' next`, `published "service-api-key" : '[REDACTED]' next`},
+		{`published apikey = "Bearer shortSecret` + "\n" + `second" next`, `published apikey = "[REDACTED]" next`},
+		{`published "service_APIKEY" = "clipped secret`, `published "service_APIKEY" = [REDACTED]`},
+		{`API_KEY= "service_api-key": 'first second' next`, `API_KEY= "service_api-key": '[REDACTED]' next`},
+		{"reported API_KEY :\n\t\"first second\" next", `reported API_KEY : "[REDACTED]" next`},
+		{`reported "prod-service-apikey" = a next`, `reported "prod-service-apikey" = [REDACTED] next`},
 	}
 	for _, tc := range cases {
 		if got := SanitizeSummary(tc.in, 120); got != tc.want {
@@ -674,6 +701,11 @@ func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	// token that was visible after the long first token was redacted.
 	if got := executionSummary("ghp_" + strings.Repeat("y", 464) + "\n" + token); got != "[REDACTED] [REDACTED]" {
 		t.Errorf("run summary at credential boundary = %q", got)
+	}
+	prefix := strings.Repeat("x", 128) + " "
+	input := prefix + `api-key = "` + strings.Repeat("private ", 30) + `" retained`
+	if got, want := SanitizeSummary(input, 160), prefix+`api-key = "[REDACTED]" retained`; got != want {
+		t.Errorf("API key must be masked before clipping: %q, want %q", got, want)
 	}
 }
 

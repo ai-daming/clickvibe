@@ -60,6 +60,7 @@ type intakeCardFixture struct {
 	failNextText   int    // first N text replies answer 500
 
 	mu          sync.Mutex
+	patchBodies []string // raw JSON per PATCH attempt
 	replyUUIDs  []string // idempotency uuid per text reply attempt
 	replyTo     []string // recipient message id per text reply attempt
 	replyTexts  []string // transmitted text content per text reply attempt
@@ -132,6 +133,14 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		switch r.Method {
 		case http.MethodPatch:
 			fx.patches.Add(1)
+			wire, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fx.mu.Lock()
+			fx.patchBodies = append(fx.patchBodies, string(wire))
+			fx.mu.Unlock()
 			if fx.dropFirstPatch && fx.patches.Load() == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
@@ -920,20 +929,28 @@ func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) 
 	}
 	h := newIntakeCardHarness(t, fx)
 	ctx := t.Context()
-	completeIntakeCardAnchor(t, ctx, h)
+	const anchor = "execution-card:octo/demo#288"
+	queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, CardOnly: true, Phase: "running"})
+	if err := h.db.CompleteOutbox(ctx, anchor, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
 	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
 	progressPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", IntakeCard: &store.IntakeCard{
-		Anchor: intakeCardAnchor, Phase: "reviewing",
+		Anchor: anchor, Phase: "reviewing",
 		Workers: []store.ExecutionWorker{{RunID: 9, ActorID: "w-1", Turn: 2,
 			Title: "🛠️ 组件接入（第 2 轮）", Status: "running", Activity: "正在思考", UpdatedAt: at}},
 		Groups: []store.ExecutionGroup{
 			{Role: "worker", ActorID: "w-1", RunID: 9, Title: "🛠️ 组件接入（第 2 轮）", Events: []store.ExecutionStep{
-				{Text: "已派发", At: at},
+				{Text: `已派发 "service_API_KEY" : 'groupHead288\' groupTail288' then continued`, At: at},
 				{Text: "运行测试 · go test ./internal/runner", At: at.Add(time.Second)},
 				{Text: "未完成 · token " + secret + " rejected", At: at.Add(2 * time.Second)},
 			}},
-			{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{{Text: "已开始", At: at}}},
+			{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{
+				{Text: strings.Repeat("x", 185) + ` API_KEY = "clipHead288 clipTail288"`, At: at},
+				{Text: "Activity retained after clip", At: at.Add(time.Second)},
+			}},
 		},
+		Timeline: []string{`Lead · legacy "api-key" = "timelineHead288\"` + "\n  " + `timelineTail288" retained`},
 		ExecutionSteps: []store.ExecutionStep{
 			{Text: "🛠️ 组件接入 · 连接重试中（2/5） Bearer " + secret, Since: at, At: at.Add(time.Second), Count: 2},
 		},
@@ -941,17 +958,17 @@ func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	progressKey := intakeCardAnchor + "/update/state/reviewing/1"
+	progressKey := anchor + "/update/state/reviewing/1"
 	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: progressPayload}); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.db.CompleteOutbox(ctx, progressKey, "om_progress"); err != nil {
 		t.Fatal(err)
 	}
-	finalKey := intakeCardAnchor + "/done"
+	finalKey := anchor + "/update/4"
 	queueIntakeCardRow(t, ctx, h, finalKey,
-		"评审完成 · 凭据 "+secret+" 已轮换。",
-		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "reviewing", Finished: true})
+		"评审完成 · 凭据 "+secret+` 已轮换。 apikey = "finalHead288 finalTail288" safely`,
+		&store.IntakeCard{Anchor: anchor, Phase: "reviewing", Finished: true})
 
 	h.pollOutbox(t, ctx)
 
@@ -978,6 +995,10 @@ func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) 
 	fallback := p.Text
 	for _, want := range []string{
 		"评审完成 · 凭据 [REDACTED] 已轮换。",
+		"Activity retained after clip",
+		`apikey = "[REDACTED]" safely`,
+		`"service_API_KEY" : '[REDACTED]' then continued`,
+		`"api-key" = "[REDACTED]" retained`,
 		"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
 		"🛠️ 组件接入（第 2 轮）",
 		"23:46:14 · 运行测试 · go test ./internal/runner",
@@ -988,8 +1009,23 @@ func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) 
 			t.Fatalf("durable fallback missing %q in %q", want, fallback)
 		}
 	}
-	if strings.Contains(fallback, secret) {
-		t.Fatalf("durable fallback leaked the legacy secret: %q", fallback)
+	if len(fx.patchBodies) != 1 {
+		t.Fatalf("captured PATCHes=%d, want 1", len(fx.patchBodies))
+	}
+	for _, surfaces := range [][]string{fx.patchBodies, fx.replyBodies, {fallback}} {
+		for _, output := range surfaces {
+			for _, forbidden := range []string{secret, "groupHead288", "groupTail288",
+				"timelineHead288", "timelineTail288", "finalHead288", "finalTail288", "clipHead288", "clipTail288"} {
+				if strings.Contains(output, forbidden) {
+					t.Fatalf("delivery output leaked legacy credential fragment %q", forbidden)
+				}
+			}
+		}
+	}
+	for _, want := range []string{"then continued", "retained", "safely"} {
+		if !strings.Contains(fx.patchBodies[0], want) {
+			t.Fatalf("PATCH lost surrounding text %q", want)
+		}
 	}
 	// Every sanitized section fits inside the ordinary outgoing budget, so
 	// the send below never re-clips.
@@ -1052,5 +1088,68 @@ func TestExecutionCardMissingAnchorSendsSanitizedFallback(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("fallback missing %q: %q", want, got)
 		}
+	}
+}
+
+func TestIntakeCardFinishHistoryReadFailureRecoversWithSafeCause(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	completeIntakeCardAnchor(t, ctx, h)
+	progressKey := intakeCardAnchor + "/update/running/1"
+	queueIntakeCardRow(t, ctx, h, progressKey, "", &store.IntakeCard{
+		Anchor: intakeCardAnchor, Phase: "running", Timeline: []string{"Hydrated history"},
+	})
+	if err := h.db.CompleteOutbox(ctx, progressKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := intakeCardAnchor + "/done"
+	queueIntakeCardRow(t, ctx, h, finalKey, "工作完成", &store.IntakeCard{
+		Anchor: intakeCardAnchor, Phase: "reviewing", Finished: true,
+	})
+	// SQLite permits text in this integer column. Poison only the already
+	// sent progress row so pending-list and anchor reads still succeed.
+	const private = "private-sqlite-scan-value-288"
+	changeProgressTimestamp := func(value any) {
+		t.Helper()
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec("UPDATE outbox SET created_at=? WHERE key=?", value, progressKey)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changeProgressTimestamp(private)
+	final, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.LatestIntakeCardProgress(ctx, intakeCardAnchor, final.ID); err == nil ||
+		!strings.Contains(err.Error(), private) {
+		t.Fatal("fixture did not inject a private history-read failure")
+	}
+
+	h.pollOutbox(t, ctx)
+
+	requireIntakeCardLog(t, fx,
+		[]string{"hydrate", finalKey, "phase=reviewing", `cause="unknown persistence failure"`},
+		[]string{private, "converting driver.Value"})
+	if fx.auths.Load() != 0 || fx.patches.Load() != 0 || fx.textReplies.Load() != 0 || fx.cardCreates.Load() != 0 {
+		t.Fatal("delivery wrote to Feishu after the history-read failure")
+	}
+	if status, receipt, marker := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxPending ||
+		receipt != "" || marker != "" {
+		t.Fatalf("failed hydration: status=%q receipt=%q marker=%q", status, receipt, marker)
+	}
+
+	changeProgressTimestamp(time.Now().UnixMilli())
+	h.pollOutbox(t, ctx)
+
+	if status, receipt, _ := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxSent || receipt != intakeCardMessage {
+		t.Fatalf("recovered hydration: status=%q receipt=%q", status, receipt)
+	}
+	if len(fx.patchBodies) != 1 || !strings.Contains(fx.patchBodies[0], "Hydrated history") ||
+		fx.reads.Load() != 0 || fx.textReplies.Load() != 0 {
+		t.Fatal("recovered delivery did not PATCH the hydrated final card exactly once")
 	}
 }
