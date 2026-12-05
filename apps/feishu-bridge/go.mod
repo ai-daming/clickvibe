@@ -3,6 +3,7 @@ module github.com/ai-daming/clickvibe/apps/feishu-bridge
 go 1.27.4
 
 require (
+	github.com/ai-daming/clickvibe/apps/internal/reconcile v0.0.0
 	github.com/ai-daming/clickvibe/apps/internal/sqlitebackup v0.0.0
 	github.com/larksuite/oapi-sdk-go/v3 v3.14.0
 	modernc.org/sqlite v1.37.1
@@ -25,3 +26,5 @@ require (
 )
 
 replace github.com/ai-daming/clickvibe/apps/internal/sqlitebackup => ../internal/sqlitebackup
+
+replace github.com/ai-daming/clickvibe/apps/internal/reconcile => ../internal/reconcile

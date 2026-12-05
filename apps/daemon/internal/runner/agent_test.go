@@ -2,12 +2,17 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -74,6 +79,23 @@ func TestActivityUsesWorktreeRelativePaths(t *testing.T) {
 	}
 }
 
+func TestLocalBrowserQAExecutableIsDaemonSupplied(t *testing.T) {
+	t.Setenv("CLICKVIBE_BROWSER_QA", "/inherited/command")
+	cli := CLI{BrowserQAExecutable: "/installed/clickvibe-daemon"}
+	env, err := cli.childEnv(AgentRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := strings.Join(env, "\n")
+	if !strings.Contains(visible, "CLICKVIBE_BROWSER_QA=/installed/clickvibe-daemon") ||
+		strings.Contains(visible, "/inherited/command") {
+		t.Fatal("agent did not receive the configured Browser QA executable")
+	}
+	if _, err := cli.childEnv(AgentRequest{Env: map[string]string{"CLICKVIBE_BROWSER_QA": "/override"}}); err == nil {
+		t.Fatal("agent request overrode the daemon Browser QA executable")
+	}
+}
+
 func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 	t.Setenv("CLICKVIBE_TASK_ID", "stale-task")
 	t.Setenv("CLICKVIBE_PARENT_RUN_ID", "stale-run")
@@ -118,5 +140,157 @@ func TestAgentRequestEnvNoTokenLeak(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "refusing protected child env override") {
 			t.Errorf("protected override %s was accepted: %v", key, err)
 		}
+	}
+}
+
+func TestManagedPathsReachDirectAndDetachedAgentProcesses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	worktrees := newManagedWorktrees(t)
+	lead := mustPrepare(t, worktrees, 276)
+	worker, err := worktrees.CreateSubtask(ctx, lead, "w-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	directReview := prepareManagedReview(t, worktrees, lead)
+	detachedReview := prepareManagedReview(t, worktrees, lead)
+
+	bin := t.TempDir()
+	sessions := t.TempDir()
+	captureDir := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GOCACHE", "/inherited-cache")
+	t.Setenv("TMPDIR", "/inherited-temp")
+	writeScript(t, bin, "pi", `#!/bin/sh
+set -eu
+test -d "$GOCACHE"
+test -d "$TMPDIR"
+printf '%s\n' "$GOCACHE" "$TMPDIR" > "$CV_CAPTURE"
+touch "$TMPDIR/probe"
+while IFS= read -r line; do
+    case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"id":"1","success":true,"data":{"sessionId":"managed-fixture"}}' ;;
+    *'"type":"prompt"'*) printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}' '{"id":"2","success":true,"data":{"disposition":"handled"}}' ;;
+    esac
+done
+`)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := CLI{StateDir: worktrees.StateDir}
+	probe, socketErr := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(captureDir, "probe.sock"), Net: "unix"})
+	if socketErr == nil {
+		probe.Close()
+	} else if !errors.Is(socketErr, syscall.EPERM) && !errors.Is(socketErr, syscall.EACCES) {
+		t.Fatal(socketErr)
+	}
+	scope := filepath.Join(worktrees.StateDir, "agent-tmp", "octo__demo", "issue-276")
+	cache := filepath.Join(worktrees.StateDir, "cache", "go-build")
+
+	for _, tc := range []struct {
+		name     string
+		role     string
+		work     Workspace
+		temp     string
+		detached bool
+	}{
+		{"lead", "lead", lead, "task", false},
+		{"worker", "worker", worker, "task", false},
+		{"detached lead", "lead", lead, "task", true},
+		{"detached worker", "worker", worker, "task", true},
+		{"direct review", roleReview, directReview, filepath.Base(directReview.Dir), false},
+		{"detached review", roleReview, detachedReview, filepath.Base(detachedReview.Dir), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := filepath.Join(captureDir, tc.name)
+			tmp := filepath.Join(scope, tc.temp)
+			req := AgentRequest{
+				Role: config.Role{Backend: "pi"}, WorkDir: tc.work.Dir, SessionDir: sessions, Prompt: "fixture",
+				Env: map[string]string{"CV_CAPTURE": capture, "GOCACHE": "/request-cache", "TMPDIR": "/request-temp"},
+			}
+			if tc.detached {
+				shimBinary := binary
+				if socketErr != nil {
+					// Assert the real launch handoff even when this environment
+					// denies the shim's Unix listener.
+					t.Logf("verifying detached launch configuration: %v", socketErr)
+					shimBinary = writeScript(t, bin, "capture-shim-"+tc.role,
+						fmt.Sprintf("#!/bin/sh\n/bin/cat <&3 > %q\nexit 78\n", capture))
+				}
+				detached := NewDetachedSessions(cli, filepath.Join(worktrees.StateDir, "runtime"), shimBinary)
+				driver := detached.New(ShimIdentity{TaskID: "octo/demo#276", ActorID: tc.role, Role: tc.role, RunID: "1"})
+				defer driver.Close()
+				err := driver.Start(ctx, req)
+				if socketErr == nil && err != nil {
+					t.Fatal(err)
+				}
+				if socketErr != nil && (err == nil || !strings.Contains(err.Error(), "exit status 78")) {
+					t.Fatalf("launch did not reach the shim fixture: %v", err)
+				}
+			} else if _, err := cli.Run(ctx, req, Hooks{}); err != nil {
+				t.Fatal(err)
+			}
+			out, err := os.ReadFile(capture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.detached && socketErr != nil {
+				var spec struct {
+					Path string
+					Dir  string
+					Env  []string
+				}
+				if err := json.Unmarshal(out, &spec); err != nil {
+					t.Fatal(err)
+				}
+				if spec.Dir != tc.work.Dir || spec.Path != filepath.Join(bin, "pi") {
+					t.Fatalf("unexpected shim child command: %s in %s", spec.Path, spec.Dir)
+				}
+				var managed []string
+				for _, entry := range spec.Env {
+					if strings.HasPrefix(entry, "GOCACHE=") || strings.HasPrefix(entry, "TMPDIR=") {
+						managed = append(managed, entry)
+					}
+				}
+				if !slices.Equal(managed, []string{"GOCACHE=" + cache, "TMPDIR=" + tmp}) {
+					t.Fatalf("unexpected shim child paths: %v", managed)
+				}
+			} else if want := cache + "\n" + tmp + "\n"; string(out) != want {
+				t.Fatalf("child environment = %q, want %q", out, want)
+			}
+			if info, err := os.Stat(tmp); err != nil || !info.IsDir() {
+				t.Fatalf("temporary directory was not prepared: %v", err)
+			}
+			if !tc.detached || socketErr == nil {
+				_, err := os.Stat(filepath.Join(tmp, "probe"))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := gitT(t, tc.work.Dir, "status", "--porcelain"); got != "" {
+				t.Fatalf("temporary files changed Git status: %q", got)
+			}
+		})
+	}
+}
+
+func TestManagedLaunchFailsBeforeStartingAgent(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 23)
+	cache := filepath.Join(w.StateDir, "cache")
+	if err := os.WriteFile(cache, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	started := false
+	_, err := (CLI{StateDir: w.StateDir}).Run(t.Context(), AgentRequest{
+		Role: config.Role{Backend: "acp"}, WorkDir: lead.Dir,
+		Env: map[string]string{"GOCACHE": t.TempDir(), "TMPDIR": t.TempDir()},
+	}, Hooks{Started: func(int, string) error {
+		started = true
+		return nil
+	}})
+	if started || err == nil || !strings.Contains(err.Error(), cache) || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("launch fell back after invalid cache: started=%v err=%v", started, err)
 	}
 }

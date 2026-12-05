@@ -48,6 +48,11 @@ func (tx *Tx) OpenAttention(id string) (Attention, error) {
 		" FROM attentions WHERE task_id=? AND status='open'", id))
 }
 
+func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
+	return readAttention(tx.QueryRow("SELECT "+attentionFields+
+		" FROM attentions WHERE task_id=? ORDER BY id DESC LIMIT 1", taskID))
+}
+
 func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
 	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+
 		" FROM attentions WHERE task_id=? AND status='open'", id))
@@ -70,13 +75,32 @@ func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {
 	return result, rows.Err()
 }
 
+const reviewerHandoffRef = "reviewer_ci_handoff"
+
+func (a Attention) HasReviewerCIHandoff() bool {
+	return a.ExternalRefs[reviewerHandoffRef] != ""
+}
+
 func (tx *Tx) NewAttention(task Task, kind, prompt string) error {
+	return tx.newAttention(task, kind, prompt, map[string]string{})
+}
+
+// NewReviewerCIAttention binds the attention to the exact frozen reviewer handoff.
+func (tx *Tx) NewReviewerCIAttention(task Task, prompt, handoff string) error {
+	return tx.newAttention(task, NeedsInput, prompt, map[string]string{reviewerHandoffRef: handoff})
+}
+
+func (tx *Tx) newAttention(task Task, kind, prompt string, refs map[string]string) error {
 	attention := Attention{
 		TaskID: task.ID, Kind: kind, Prompt: prompt, Status: "open", Revision: task.Revision,
-		CreatedAt: time.Now().UTC(), ExternalRefs: map[string]string{},
+		CreatedAt: time.Now().UTC(), ExternalRefs: refs,
 	}
-	result, err := tx.Exec(`INSERT INTO attentions(task_id,kind,revision,prompt_text,created_at)
-		VALUES (?,?,?,?,?)`, task.ID, kind, attention.Revision, prompt, ns(attention.CreatedAt))
+	encoded, err := encode(refs)
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec(`INSERT INTO attentions(task_id,kind,revision,prompt_text,created_at,external_refs_json)
+		VALUES (?,?,?,?,?,?)`, task.ID, kind, attention.Revision, prompt, ns(attention.CreatedAt), encoded)
 	if err != nil {
 		return err
 	}
@@ -102,7 +126,28 @@ func (tx *Tx) ResolveAttention(attention Attention, channel, reply string) error
 	return tx.Event("attention.changed", attention.TaskID, attention)
 }
 
+// ReviewerCIAttention finds the exact attention independently of later task updates.
+func (s *Store) ReviewerCIAttention(ctx context.Context, taskID, handoff string) (Attention, error) {
+	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+`
+		FROM attentions WHERE task_id=? AND kind=? AND json_extract(external_refs_json, '$.reviewer_ci_handoff')=?
+		AND 1=(SELECT COUNT(*) FROM attentions WHERE task_id=? AND json_extract(external_refs_json, '$.reviewer_ci_handoff')=?)`,
+		taskID, NeedsInput, handoff, taskID, handoff))
+}
+
+// LegacyReviewerCIAttention supplies the latest attention only when its
+// historical CI prompt is unique within this run's execution window.
+func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPrefix string, since time.Time) (Attention, error) {
+	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+`
+		FROM attentions WHERE id=(SELECT MAX(id) FROM attentions WHERE task_id=?)
+		AND kind=? AND created_at>=? AND instr(prompt_text,?)=1
+		AND 1=(SELECT COUNT(*) FROM attentions WHERE task_id=? AND kind=? AND created_at>=? AND instr(prompt_text,?)=1)`,
+		taskID, NeedsInput, ns(since), promptPrefix, taskID, NeedsInput, ns(since), promptPrefix))
+}
+
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
+	if key == reviewerHandoffRef {
+		return ErrConflict
+	}
 	return s.Change(ctx, func(tx *Tx) error {
 		attention, err := readAttention(tx.QueryRow("SELECT "+attentionFields+
 			" FROM attentions WHERE id=?", id))

@@ -29,12 +29,19 @@ var (
 type Worktrees struct {
 	// Root is the work root; caches live at <Root>/<owner>__<name>/repo.git.
 	Root string
+	// StateDir enables lifecycle cleanup of managed agent temporary directories.
+	StateDir string
 	// Env supplies per-repo environment (e.g. GH_CONFIG_DIR) for git/gh runs.
 	Env   func(config.Repo) []string
 	Proxy config.Proxy
 
 	// resolveURL is an unexported test hook overriding the clone URL.
 	resolveURL func(config.Repo) string
+
+	// fetchRetryDelays overrides the fetchBaseRef backoffs; tests point it at
+	// fast delays so the retry path is exercised without slowing the suite.
+	// Nil keeps the production defaults.
+	fetchRetryDelays *[2]time.Duration
 }
 
 // Workspace identifies one task worktree.
@@ -180,19 +187,25 @@ func lockRepo(ctx context.Context, lockPath string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("runner: open repo lock: %w", err)
 	}
+	if err := waitRepoLock(ctx, f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func waitRepoLock(ctx context.Context, f *os.File) error {
 	for {
 		err := sysproc.TryLock(f)
 		if err == nil {
-			return f, nil
+			return nil
 		}
 		if !errors.Is(err, sysproc.ErrLockBusy) {
-			_ = f.Close()
-			return nil, fmt.Errorf("runner: flock repo lock: %w", err)
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			_ = f.Close()
-			return nil, ctx.Err()
+			return ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -238,6 +251,62 @@ func (w *Worktrees) ensureCache(ctx context.Context, repo *config.Repo, cache, u
 func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref string) bool {
 	_, err := w.git(ctx, repo, dir, "rev-parse", "--verify", "--quiet", ref)
 	return err == nil
+}
+
+// defaultFetchRetryDelays bounds the idempotent base-branch fetch at three
+// total attempts (the initial fetch plus two retries) with short production
+// backoffs. Only the fetch inside fetchBaseRef may use them: pushes and all
+// other git invocations stay single-shot.
+var defaultFetchRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+
+// Transient faults git reports for GitHub backend hiccups (bare HTTP 5xx,
+// curl's "The requested URL returned error" form and proxy CONNECT tunnel
+// 5xx), flaky TLS/network transports and resolver failures, matched
+// case-insensitively against the folded stderr of a failed fetch.
+var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
+	`\bthe requested url returned error: 5[0-9][0-9]\b` +
+	`|\bhttp 5[0-9][0-9]\b` +
+	`|\bconnect tunnel failed, response 5[0-9][0-9]\b` +
+	`|\btls handshake\b` +
+	`|\bgnutls(,? |_)handshake\b|\bgnutls recv error\b` +
+	`|\bopenssl ssl[_ ]connect\b` +
+	`|\bconnection( was)? reset\b` +
+	`|\btimed? ?out\b` +
+	`|\beof\b` +
+	`|\btemporary failure\b` +
+	`|\bcould not resolve host\b`)
+
+// Permanent fetch failures must never be replayed, even when the same stderr
+// also carries a transient-looking keyword: HTTP 4xx (incl. proxy CONNECT
+// 407), auth/permission rejections, missing repository or remote ref, invalid
+// refs and certificate verification failures are all deterministic.
+var permanentFetchStderrPattern = regexp.MustCompile(`(?i)` +
+	`\bthe requested url returned error: 4[0-9][0-9]\b` +
+	`|\bhttp 4[0-9][0-9]\b` +
+	`|\bconnect tunnel failed, response 4[0-9][0-9]\b` +
+	`|\bauthentication failed\b|\bpermission denied\b` +
+	`|\bcould not read from remote repository\b` +
+	`|\bcouldn't find remote ref\b` +
+	`|\brepository not found\b|\brepository '[^']*' not found\b` +
+	`|\binvalid refspec\b` +
+	`|\bssl certificate problem\b|\bcertificate verification failed\b`)
+
+// Git echoes operands alongside its reasons, for example
+// "unable to access '<url>': <cause>". Keep the surrounding text and the
+// quoted operand slot in "repository '<url>' not found".
+var fetchStderrOperandPattern = regexp.MustCompile(`(?i)` +
+	`(\b(?:unable to access|repository|unsupported proxy syntax in)[ \t]+)'[^'\r\n]*'` +
+	`|'[a-z][a-z0-9+.-]*://[^'\r\n]*'` +
+	`|"[a-z][a-z0-9+.-]*://[^"\r\n]*"` +
+	`|\b[a-z][a-z0-9+.-]*://[^\s'"<>]+`)
+
+// Mask operands and credentials for both retry checks while preserving the
+// original stderr for the bounded, redacted execution error.
+func isTransientFetchStderr(stderr string) bool {
+	message := fetchStderrOperandPattern.ReplaceAllString(stderr, "${1}'<operand>'")
+	message = agentErrorSecret.ReplaceAllString(message, " ")
+	message = strings.Join(strings.Fields(message), " ")
+	return !permanentFetchStderrPattern.MatchString(message) && transientFetchStderrPattern.MatchString(message)
 }
 
 // Prepare ensures the bare cache, fetches, and materializes the isolated
@@ -329,11 +398,12 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 // branch and returns the exact fetched commit SHA. The leading + in the
 // refspec keeps the fetch working after an upstream force push. The caller
 // must hold the per-repo cache lock so no concurrent FetchBase/Prepare can
-// interleave. The returned SHA is resolved from this fetch's own FETCH_HEAD
-// snapshot, not from the shared refs/remotes/origin/<base> tracking ref:
-// FETCH_HEAD lives in the bare cache's own GIT_DIR, while the tracking ref
-// lives in the shared common dir and can be rewritten by a plain `git fetch`
-// from a linked Lead/Worker worktree that holds no cache.lock.
+// interleave. The idempotent fetch retries transient git exit diagnostics
+// within defaultFetchRetryDelays; permanent diagnostics and local git
+// failures fail immediately, and a canceled or expired caller context
+// returns ctx.Err() directly. The returned SHA is resolved from this fetch's
+// own FETCH_HEAD snapshot, not from the shared refs/remotes/origin/<base>
+// tracking ref, which a foreign fetch may rewrite without holding cache.lock.
 func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache string) (string, error) {
 	baseRef := "refs/heads/" + repo.BaseBranch
 	if _, err := w.git(ctx, repo, cache, "check-ref-format", baseRef); err != nil {
@@ -343,10 +413,41 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		return "", fmt.Errorf("runner: invalid base branch")
 	}
 	tracking := "refs/remotes/origin/" + repo.BaseBranch
-	if _, err := w.git(ctx, repo, cache, "fetch", "--no-tags", "origin", "+"+baseRef+":"+tracking); err != nil {
-		return "", fmt.Errorf("runner: fetch base branch: %w", err)
+	fetchArgs := []string{"fetch", "--no-tags", "origin", "+" + baseRef + ":" + tracking}
+	command := strings.Join(fetchArgs, " ")
+	delays := defaultFetchRetryDelays
+	if w.fetchRetryDelays != nil {
+		delays = *w.fetchRetryDelays
 	}
-	return w.resolveFetchSnapshot(ctx, repo, cache)
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		res, err := w.gitRun(ctx, repo, cache, fetchArgs...)
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
+		}
+		if err == nil && res.code == 0 {
+			return w.resolveFetchSnapshot(ctx, repo, cache)
+		}
+		// Only genuine transient git exit diagnostics replay. Local start
+		// failures, gitRun's per-attempt timeout (surfacing as a context
+		// error with the caller context still alive) and permanent stderr
+		// return the exact pre-retry failure shape.
+		if attempt >= len(delays) || err != nil || !isTransientFetchStderr(res.stderr) {
+			if err != nil {
+				return "", fmt.Errorf("runner: fetch base branch: %w", err)
+			}
+			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError(command))
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // resolveFetchSnapshot returns the commit captured by the most recent fetch
@@ -477,16 +578,78 @@ func (w *Worktrees) PrepareReview(ctx context.Context, task Workspace, head stri
 	return ws, nil
 }
 
-// CleanupReview discards build artifacts and unregisters the detached checkout.
-func (w *Worktrees) CleanupReview(ctx context.Context, task, review Workspace) error {
+// validateReviewRemoval refuses any checkout that is not this task's
+// detached review scratch: review worktrees live beside the task under
+// .reviews and carry its name prefix.
+func validateReviewRemoval(task, review Workspace) error {
 	root := filepath.Join(filepath.Dir(task.Dir), ".reviews")
 	if review.Branch != "" || filepath.Dir(review.Dir) != root ||
 		!strings.HasPrefix(filepath.Base(review.Dir), filepath.Base(task.Dir)+"-") {
 		return errors.New("runner: refusing to remove a non-review worktree")
 	}
-	_, err := w.git(ctx, nil, task.Dir, "worktree", "remove", "--force", review.Dir)
+	return nil
+}
+
+// openReviewManagedState resolves the shared task/review managed checkout
+// identity that scopes review cleanup. It returns a nil state without error
+// when no StateDir is configured; the caller closes a non-nil state.
+func (w *Worktrees) openReviewManagedState(task, review Workspace) (*os.Root, managedCheckout, error) {
+	if w.StateDir == "" {
+		return nil, managedCheckout{}, nil
+	}
+	state, err := openManagedState(w.StateDir, w.Proxy)
+	if err != nil {
+		return nil, managedCheckout{}, err
+	}
+	taskID, _, taskErr := identifyManagedCheckout(state, w.StateDir, task.Dir)
+	reviewID, _, reviewErr := identifyManagedCheckout(state, w.StateDir, review.Dir)
+	if taskErr != nil || reviewErr != nil || taskID.temp != taskTempName || taskID.issue != filepath.Base(task.Dir) ||
+		reviewID.repoKey != taskID.repoKey || reviewID.issue != taskID.issue || reviewID.temp == taskTempName {
+		state.Close()
+		return nil, managedCheckout{}, errors.New("runner: refusing to remove a review with an invalid managed checkout identity")
+	}
+	return state, reviewID, nil
+}
+
+// removeReviewManagedTemp finishes an interrupted CleanupReview whose Git
+// worktree state is already gone. It applies the same review layout and
+// managed identity validation as CleanupReview and removes only the scoped
+// managed temp of the review checkout, without extra Git commands.
+func (w *Worktrees) removeReviewManagedTemp(ctx context.Context, task, review Workspace) error {
+	if err := validateReviewRemoval(task, review); err != nil {
+		return err
+	}
+	state, checkout, err := w.openReviewManagedState(task, review)
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		return nil
+	}
+	defer state.Close()
+	_, err = w.removeManagedTemp(ctx, state, checkout.repoKey, checkout.issue, checkout.temp, nil)
+	return err
+}
+
+// CleanupReview discards build artifacts and unregisters the detached checkout.
+func (w *Worktrees) CleanupReview(ctx context.Context, task, review Workspace) error {
+	if err := validateReviewRemoval(task, review); err != nil {
+		return err
+	}
+	state, checkout, err := w.openReviewManagedState(task, review)
+	if err != nil {
+		return err
+	}
+	if state != nil {
+		defer state.Close()
+	}
+	_, err = w.git(ctx, nil, task.Dir, "worktree", "remove", "--force", review.Dir)
 	_, pruneErr := w.git(ctx, nil, task.Dir, "worktree", "prune")
-	return errors.Join(err, pruneErr)
+	if state == nil {
+		return errors.Join(err, pruneErr)
+	}
+	_, tempErr := w.removeManagedTemp(ctx, state, checkout.repoKey, checkout.issue, checkout.temp, nil)
+	return errors.Join(err, pruneErr, tempErr)
 }
 
 func (w *Worktrees) validateWorkspace(ctx context.Context, repo *config.Repo, ws Workspace) error {
@@ -569,6 +732,21 @@ func (w *Worktrees) Head(ctx context.Context, ws Workspace) (string, error) {
 		return "", err
 	}
 	return out, nil
+}
+
+// LeadWorkspaceClean reports whether the workspace tree is clean: no staged,
+// tracked or untracked changes. The check is strictly read-only (git status
+// --porcelain), so a no-change closure can verify the Lead's claim without
+// staging, committing or discarding anything.
+func (w *Worktrees) LeadWorkspaceClean(ctx context.Context, ws Workspace) (bool, error) {
+	if err := w.validateWorkspace(ctx, nil, ws); err != nil {
+		return false, err
+	}
+	out, err := w.git(ctx, nil, ws.Dir, "status", "--porcelain", "-z", "--untracked-files=normal")
+	if err != nil {
+		return false, fmt.Errorf("runner: inspect worktree status: %w", err)
+	}
+	return out == "", nil
 }
 
 // Diff returns the full diff of the workspace against its merge base.

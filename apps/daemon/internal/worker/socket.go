@@ -41,15 +41,6 @@ func isMutation(op string) bool {
 	return false
 }
 
-// post delivers one CLI request. Reads and stable-ID mutations share one
-// aggregate bounded budget: the caller's deadline clamped to 10s (so a
-// longer caller deadline never extends the retry window) with saturating
-// backoff 100/200/500/1000ms across transport retries, mailbox fallback,
-// and daemon-restart busy responses. The underlying
-// error cause and the exact sent state are preserved: once request bytes
-// for a mutation were submitted, the final error reports an unknown
-// outcome. Only a permission failure observed before any bytes were sent
-// falls back from the socket to the mailbox.
 // fallbackError marks a socket-transport failure eligible for the file
 // mailbox fallback: only permission failures observed before any request
 // bytes were sent.
@@ -58,6 +49,16 @@ type fallbackError struct{ cause error }
 func (e *fallbackError) Error() string { return e.cause.Error() }
 func (e *fallbackError) Unwrap() error { return e.cause }
 
+// post delivers one CLI request. Reads and stable-ID mutations share one
+// aggregate bounded budget: the caller's deadline clamped to 10s (so a
+// longer caller deadline never extends the retry window) with saturating
+// backoff 100/200/500/1000ms across transport retries, mailbox fallback,
+// and daemon-restart busy responses. The underlying
+// error cause and the exact sent state are preserved: once request bytes
+// for a mutation were submitted, the final error reports an unknown
+// outcome. Only a permission failure observed before any bytes were sent
+// falls back from the socket to the mailbox. CI diagnostics carry this
+// deadline into the daemon and stop retrying once a request is submitted.
 func post(ctx context.Context, req Request) (Response, error) {
 	if req.RequestID == "" {
 		req.RequestID = uuid.NewString()
@@ -69,6 +70,10 @@ func post(ctx context.Context, req Request) (Response, error) {
 		defer cancel()
 	}
 	budget := time.Now().Add(retryWindow)
+	if req.Op == ciDiagnoseOp {
+		deadline, _ := bounded.Deadline()
+		req.DeadlineMS = deadline.UnixMilli()
+	}
 	sentAny := false
 	final := func(resp Response, err error) (Response, error) {
 		if err == nil && resp.Retryable {
@@ -97,6 +102,9 @@ func post(ctx context.Context, req Request) (Response, error) {
 		} else if !time.Now().Before(budget) {
 			err = errors.Join(err, context.DeadlineExceeded)
 		}
+		if req.Op == ciDiagnoseOp && sentAny {
+			return Response{}, fmt.Errorf("worker: CI diagnostics reply unavailable: %w", err)
+		}
 		return Response{}, transportOutcome(req, sentAny, err)
 	}
 	for attempt := 0; ; attempt++ {
@@ -110,7 +118,7 @@ func post(ctx context.Context, req Request) (Response, error) {
 		if err == nil && !resp.Retryable {
 			return resp, nil
 		}
-		if bounded.Err() != nil || !time.Now().Before(budget) {
+		if bounded.Err() != nil || !time.Now().Before(budget) || (req.Op == ciDiagnoseOp && sentAny) {
 			return final(resp, err)
 		}
 		// Retry only transient transport failures and busy responses;
@@ -160,6 +168,9 @@ func postOnce(ctx context.Context, req Request) (Response, error, bool) {
 			return mailResp, mailErr, sent || mailSent
 		}
 		return Response{}, err, sent
+	}
+	if req.Op == ciDiagnoseOp {
+		return postToAttempt(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
 	}
 	resp, err := postTo(ctx, os.Getenv(envEndpoint), os.Getenv(envToken), req)
 	return resp, err, false

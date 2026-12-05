@@ -25,6 +25,7 @@ type Task struct {
 	ReviewedSHA            string    `json:"reviewed_sha,omitempty"`
 	ReviewRounds           int       `json:"review_rounds"`
 	BaseDriftRounds        int       `json:"base_drift_rounds"`
+	CIRepairRounds         int       `json:"ci_repair_rounds"`
 	ConsecutiveDesignTrips int       `json:"consecutive_design_trips"`
 	Steering               []string  `json:"steering"`
 	ReconcileReason        string    `json:"reconcile_reason,omitempty"`
@@ -44,7 +45,7 @@ type Task struct {
 
 const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_json,
 	branch, pr_number, pr_url, reviewed_sha, review_rounds, base_drift_rounds,
-	consecutive_design_trips, steering_json,
+	ci_repair_rounds, consecutive_design_trips, steering_json,
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
 	setup_complete, pr_body`
@@ -59,8 +60,8 @@ func readTask(row rowScanner) (Task, error) {
 	var dependencies, steering string
 	err := row.Scan(&task.ID, &task.IssueKey, &task.Repo, &task.IssueNumber,
 		&task.Title, &task.State, &dependencies, &task.Branch, &task.PRNumber, &task.PRURL,
-		&task.ReviewedSHA, &task.ReviewRounds, &task.BaseDriftRounds, &task.ConsecutiveDesignTrips,
-		&steering, &task.ReconcileReason,
+		&task.ReviewedSHA, &task.ReviewRounds, &task.BaseDriftRounds, &task.CIRepairRounds,
+		&task.ConsecutiveDesignTrips, &steering, &task.ReconcileReason,
 		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
 		&task.ReconcileAction, &task.SetupComplete, &task.PRBody)
@@ -175,14 +176,15 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 		task.DependsOn = []string{}
 	}
 	task.Steering = []string{}
+	task.CIRepairRounds = task.ciRepairRoundsForSave()
 	dependencies, err := encode(task.DependsOn)
 	if err != nil {
 		return err
 	}
 	result, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,depends_on_json,
-		created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_key) DO NOTHING`,
+		created_at,updated_at,ci_repair_rounds) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_key) DO NOTHING`,
 		task.ID, task.IssueKey, task.Repo, task.IssueNumber, task.Title, task.State,
-		dependencies, ns(task.CreatedAt), ns(now))
+		dependencies, ns(task.CreatedAt), ns(now), task.CIRepairRounds)
 	if err != nil {
 		return err
 	}
@@ -193,19 +195,28 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 	return tx.Event("task.updated", task.ID, task)
 }
 
+func (task *Task) ciRepairRoundsForSave() int {
+	if task.State == Merged || task.State == Cancelled {
+		return 0
+	}
+	return task.CIRepairRounds
+}
+
 func (tx *Tx) SaveTask(task *Task) error {
 	steering, err := encode(task.Steering)
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
+	ciRepairRounds := task.ciRepairRoundsForSave()
 	result, err := tx.Exec(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
-		review_rounds=?,base_drift_rounds=?,consecutive_design_trips=?,steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
+		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
+		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
 		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
-		task.BaseDriftRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now), task.ResumeState, task.LeadSessionID,
-		task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
+		task.BaseDriftRounds, ciRepairRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now),
+		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
 		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody, task.ID, task.Revision)
 	if err != nil {
 		return err
@@ -215,6 +226,7 @@ func (tx *Tx) SaveTask(task *Task) error {
 	}
 	task.Revision++
 	task.UpdatedAt = now
+	task.CIRepairRounds = ciRepairRounds
 	return tx.Event("task.updated", task.ID, task)
 }
 

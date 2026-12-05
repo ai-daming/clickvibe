@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -15,6 +16,8 @@ const (
 	// reuses the plain pending-mailbox semantics: pending messages coalesce in
 	// id order into the Lead's next turn (actor-orchestration.md §5.2).
 	MailboxBaseBranchStale = "base_branch_stale"
+	// MailboxCIChecksFailed reports failed CI checks to the Lead.
+	MailboxCIChecksFailed = "ci_checks_failed"
 )
 
 type ActorMessage struct {
@@ -30,9 +33,23 @@ type ActorMessage struct {
 	DeliveredAt time.Time       `json:"delivered_at"`
 }
 
-const pendingActorMessages = `SELECT id,task_id,to_actor_id,from_actor_id,kind,interrupt,payload_json,status,
-	created_at,delivered_at FROM actor_mailbox
+const actorMessageFields = `id,task_id,to_actor_id,from_actor_id,kind,interrupt,payload_json,status,
+	created_at,delivered_at`
+
+const pendingActorMessages = `SELECT ` + actorMessageFields + ` FROM actor_mailbox
 	WHERE task_id=? AND to_actor_id=? AND status='pending' ORDER BY id`
+
+// ListActorMessages returns the newest messages for a task across all states,
+// in ascending ID order.
+func (s *Store) ListActorMessages(ctx context.Context, taskID string, limit int) ([]ActorMessage, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+actorMessageFields+` FROM (
+		SELECT `+actorMessageFields+` FROM actor_mailbox WHERE task_id=? ORDER BY id DESC LIMIT ?
+	) ORDER BY id`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return collectActorMessages(rows)
+}
 
 func (s *Store) PendingActorMessages(ctx context.Context, taskID, actorID string) ([]ActorMessage, error) {
 	var messages []ActorMessage
@@ -49,6 +66,10 @@ func (tx *Tx) PendingActorMessages(taskID, actorID string) ([]ActorMessage, erro
 	if err != nil {
 		return nil, err
 	}
+	return collectActorMessages(rows)
+}
+
+func collectActorMessages(rows *sql.Rows) ([]ActorMessage, error) {
 	defer rows.Close()
 	messages := make([]ActorMessage, 0)
 	for rows.Next() {

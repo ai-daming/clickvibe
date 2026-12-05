@@ -126,3 +126,88 @@ func TestCodexSandboxConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexManagedWritableRootsMatchChildEnv(t *testing.T) {
+	w := newManagedWorktrees(t)
+	issue := mustPrepare(t, w, 19)
+	review := prepareManagedReview(t, w, issue)
+	cli := CLI{StateDir: w.StateDir}
+	paths, canonical, err := cli.prepareManagedPaths(t.Context(), review.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := SessionConfig{
+		WorkDir: canonical, managed: paths,
+		Env: map[string]string{"GOCACHE": "/override/cache", "TMPDIR": "/override/tmp"},
+	}
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		readOnly bool
+	}{
+		{"workspace write", config.SandboxWorkspaceWrite, false},
+		{"danger full access", config.SandboxDangerFullAccess, false},
+		{"role read only", config.SandboxReadOnly, false},
+		{"request read only", config.SandboxWorkspaceWrite, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.Role.Sandbox, cfg.ReadOnly = tc.mode, tc.readOnly
+			args, err := cli.codexArgs(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var roots []string
+			for _, arg := range args {
+				if raw, ok := strings.CutPrefix(arg, "sandbox_workspace_write.writable_roots="); ok {
+					if err := json.Unmarshal([]byte(raw), &roots); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.mode == config.SandboxWorkspaceWrite && !tc.readOnly {
+				env, err := cli.childEnv(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fromEnv []string
+				for _, name := range []string{"GOCACHE=", "TMPDIR="} {
+					for _, entry := range env {
+						if value, ok := strings.CutPrefix(entry, name); ok {
+							fromEnv = append(fromEnv, value)
+						}
+					}
+				}
+				if !reflect.DeepEqual(roots, []string{paths.goCache, paths.tempDir}) || !reflect.DeepEqual(roots, fromEnv) {
+					t.Fatalf("managed writable roots %v, child env paths %v", roots, fromEnv)
+				}
+			} else if len(roots) != 0 {
+				t.Fatalf("unexpected managed writable roots: %v", roots)
+			}
+		})
+	}
+}
+
+func TestCodexRequestCannotGrantArbitraryWorkerRoot(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 45)
+	cli := CLI{StateDir: w.StateDir}
+	unrelated := t.TempDir()
+	cfg := SessionConfig{WorkDir: lead.Dir, Env: map[string]string{
+		"CLICKVIBE_WORKER_ROOT": unrelated, "CLICKVIBE_WORKER_ENDPOINT": filepath.Join(unrelated, "endpoint"),
+	}}
+	if _, err := cli.codexArgs(t.Context(), cfg); err == nil {
+		t.Fatal("request granted an unrelated writable root")
+	}
+	workerRoot := lead.WorkerRoot()
+	if err := os.MkdirAll(filepath.Dir(workerRoot), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(unrelated, workerRoot); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Env["CLICKVIBE_WORKER_ROOT"], cfg.Env["CLICKVIBE_WORKER_ENDPOINT"] = workerRoot, filepath.Join(workerRoot, "endpoint")
+	if _, err := cli.codexArgs(t.Context(), cfg); err == nil {
+		t.Fatal("request granted a redirected worker root")
+	}
+}
