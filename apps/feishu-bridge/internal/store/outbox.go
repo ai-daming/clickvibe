@@ -133,6 +133,22 @@ type ExecutionStep struct {
 	At    time.Time `json:"at,omitzero"`
 	Since time.Time `json:"since,omitzero"`
 	Count int       `json:"count,omitempty"`
+	// Notice carries the normalized task/actor identity behind a
+	// transport-notice step so accepted consecutive identical notices
+	// share one durable group. Ordinary activity and older rows keep the
+	// zero value; identity is never guessed.
+	Notice ExecutionNotice `json:"notice,omitzero"`
+}
+
+// ExecutionNotice identifies the producer of a transport-notice timeline
+// step: the persistent worker actor when known, the legacy role/run pair
+// otherwise. Actor identity deliberately ignores the run id so one actor
+// keeps its group across attempt runs.
+type ExecutionNotice struct {
+	TaskID  string `json:"task,omitempty"`
+	ActorID string `json:"actor,omitempty"`
+	Role    string `json:"role,omitempty"`
+	RunID   int64  `json:"run,omitempty"`
 }
 
 const ExecutionHistoryLimit = 16

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -254,6 +256,41 @@ func codexInput(text string) []map[string]any {
 	return []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
 }
 
+var codexReconnectCounter = regexp.MustCompile(`^Reconnecting\.\.\. ([1-9][0-9]{0,2})/([1-9][0-9]{0,2})$`)
+
+func codexReconnectAction(raw json.RawMessage) string {
+	var failure struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &failure) == nil {
+		if counter := codexReconnectCounter.FindStringSubmatch(failure.Message); counter != nil {
+			attempt, _ := strconv.Atoi(counter[1])
+			total, _ := strconv.Atoi(counter[2])
+			if attempt <= total {
+				return "reconnect " + counter[1] + "/" + counter[2]
+			}
+		}
+	}
+	return "reconnect"
+}
+
+func codexFallbackAction(raw json.RawMessage) string {
+	var message string
+	if json.Unmarshal(raw, &message) != nil || strings.TrimSpace(message) == "" {
+		return "fallback"
+	}
+	// Codex can append the transport error after the warning's first sentence.
+	heading, _, _ := strings.Cut(message, ".")
+	switch strings.ToLower(strings.TrimSpace(heading)) {
+	case "falling back from websockets to https transport", "falling back to https transport":
+		return "fallback https"
+	case "falling back from websockets", "falling back from websockets to http transport", "falling back to http transport":
+		return "fallback"
+	default:
+		return ""
+	}
+}
+
 func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, raw json.RawMessage) {
 	if frame.Method == "" {
 		return
@@ -263,6 +300,7 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		TurnID    string `json:"turnId"`
 		WillRetry bool   `json:"willRetry"`
 		Error     json.RawMessage
+		Message   json.RawMessage
 		Turn      struct {
 			ID, Status string
 			Error      json.RawMessage
@@ -333,8 +371,14 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		}
 		turn.parse.usage = Usage{In: max(0, total.In-p.lastTotal.In), Out: max(0, total.Out-p.lastTotal.Out)}
 	case "error":
-		if !ev.WillRetry {
+		if ev.WillRetry {
+			traceType, action = "transport_notice", codexReconnectAction(ev.Error)
+		} else {
 			turn.parse.lastError = terminalErrorMessage(ev.Error)
+		}
+	case "warning":
+		if fallback := codexFallbackAction(ev.Message); fallback != "" {
+			traceType, action = "transport_notice", fallback
 		}
 	case "turn/completed":
 		traceType = "result"
