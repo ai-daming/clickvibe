@@ -243,12 +243,31 @@ func TestReconcileGitHubPollBindsOnlyBotAuditAnchorAcrossModeFlip(t *testing.T) 
 	if stillOpen.ExternalRefs[commentRef] != "10" {
 		t.Fatalf("audit anchor not bound: %+v", stillOpen)
 	}
-	gh.comments = append(gh.comments, reply(12, "maintainer", "/resume"))
+
+	// A foreign attention anchor or the audit anchor is never a reply: only
+	// the exact live attention suffix is stripped before the shared allowlist.
+	gh.comments = append(gh.comments,
+		reply(12, "maintainer", "/resume\n<!-- clickvibe:attention id=999 rev=1 kind=reconcile_required -->"),
+		reply(13, "maintainer", "/resume\n"+audit.ReconcileMarkerLine(task.ID, attention.Revision)),
+		reply(14, "daemon-bot", "/resume --confirm\n"+attentionMarker(attention)))
+	requireReconcileOK(t, poller.Tick(ctx))
+	stillOpen, err = db.OpenAttention(ctx, task.ID)
+	requireReconcileOK(t, err)
+	if gh.posts != 1 || stillOpen.ExternalRefs[commentRef] != "10" {
+		t.Fatalf("foreign or audit suffix was trusted: posts=%d ref=%q", gh.posts, stillOpen.ExternalRefs[commentRef])
+	}
+
+	// The exact live attention suffix on /resume --confirm is a quoted
+	// anchor: it strips to the exact command and persists the record-bound
+	// confirmation without any new POST.
+	gh.comments = append(gh.comments,
+		reply(15, "maintainer", "/resume --confirm\n  "+attentionMarker(attention)))
 	requireReconcileOK(t, poller.Tick(ctx))
 	got, err := db.Task(ctx, task.ID)
 	requireReconcileOK(t, err)
-	if gh.posts != 1 || got.State != store.Queued || got.ReconcileAction != "resume" {
-		t.Fatalf("audit reply did not resume the task: posts=%d task=%+v", gh.posts, got)
+	if gh.posts != 1 || got.State != store.Queued || got.ResumeState != store.Running ||
+		got.PendingEffect != "push:expected-head" || got.ReconcileAction != "resume_confirm:push:expected-head" {
+		t.Fatalf("exact-suffix confirm did not persist the record-bound authorization: posts=%d task=%+v", gh.posts, got)
 	}
 }
 
@@ -295,7 +314,7 @@ func TestGitHubReplyReservedMarkersDoNotSuppressOrdinaryProse(t *testing.T) {
 		{Author: "maintainer", Body: "old audit\n" + audit.ReconcileMarkerLine(attention.TaskID, attention.Revision)},
 		{Author: "maintainer", Body: prose},
 	}
-	got := firstResponse(attention, repo, "daemon-bot", false, comments)
+	got := firstResponse(attention, repo, "daemon-bot", attentionMarker(attention), comments, "")
 	if got == nil || got.Action != "reply" || got.Text != prose {
 		t.Fatalf("unexpected accepted reply: %+v", got)
 	}
@@ -355,5 +374,42 @@ exit 1
 				t.Fatal("failed read changed the pause state")
 			}
 		})
+	}
+}
+
+// TestReconcileGitHubPauseStripsLegacySuffixOnce pins the one distinct
+// integrated pause assertion: a legacy persisted prompt still advertising a
+// command suffix is stripped exactly once before the #224 privacy render,
+// so the posted pause carries the safe cause, the validated PR link and the
+// shared policy's own instructions — never the raw prompt or its suffix.
+func TestReconcileGitHubPauseStripsLegacySuffixOnce(t *testing.T) {
+	ctx, db, task := fixture(t, store.Running)
+	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PendingEffect = "push:abc123"
+		task.PRNumber = 19
+		task.PRURL = "https://private.example/unsafe-pr-url"
+		return nil
+	})
+	requireReconcileOK(t, err)
+	const prompt = "untrusted stage context: confidential evidence (HTTP 502). If the remote write did not happen, use resume."
+	attention, task := openReconcile(t, ctx, db, task, prompt)
+	gh := &fakeGitHub{}
+	poller := &Poller{Store: db, GitHub: gh, Resolve: repoResolver(true)}
+	requireReconcileOK(t, poller.Notify(ctx, attention, task))
+	if gh.posts != 1 {
+		t.Fatalf("POST count = %d", gh.posts)
+	}
+	body := gh.comments[0].Body
+	for _, want := range []string{"Phase: Development", "http=502",
+		"https://github.com/example/project/pull/19", "`/resume --confirm`"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("pause body missing %q: %s", want, body)
+		}
+	}
+	for _, unwanted := range []string{"confidential", "untrusted", "(HTTP 502)", task.PRURL,
+		"use resume", "If the remote write"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("pause body contains %q: %s", unwanted, body)
+		}
 	}
 }

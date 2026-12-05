@@ -15,6 +15,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 const (
@@ -127,7 +128,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, repo, bot, canResolveUnmerged(task), comments[i+1:]), nil
+		return firstResponse(attention, repo, bot, marker, comments[i+1:], task.PendingEffect), nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
@@ -186,15 +187,15 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
-		// One pre-write snapshot (after the durable claim, before the POST) judges both the rendered cause and any post warning.
+		// One pre-write snapshot (after the durable claim, before the POST)
+		// judges both the rendered cause and any post warning. The prompt's
+		// legacy command suffixes are stripped once before the privacy
+		// render, so the shared body policy sanitizes exactly once.
 		privacy, _ = audit.LoadPrivacy(ctx, p.Store, task)
 		body = strings.TrimRight(audit.RenderReconcile(audit.ReconcilePhase(task),
-			privacy.Diagnostic(errors.New(attention.Prompt))), "\n")
+			privacy.Diagnostic(errors.New(reconcile.Diagnostic(attention.Prompt)))), "\n")
 		link = reconcilePRLink(task, repo)
-		instructions = "After checking the result, reply with `/resume`."
-		if canResolveUnmerged(task) {
-			instructions = "After checking the result, reply with `/resume`, or use `/resolve-unmerged` if you confirmed the pull request is unmerged."
-		}
+		instructions = reconcileInstructions(task)
 	}
 	if link != "" {
 		body += "\n\n" + link
@@ -239,11 +240,6 @@ func writeCommentRef(tx *store.Tx, attention store.Attention, ref string) error 
 	return err
 }
 
-func canResolveUnmerged(task store.Task) bool {
-	head, pendingMerge := strings.CutPrefix(task.PendingEffect, "merge:")
-	return pendingMerge && head != ""
-}
-
 func reconcilePRLink(task store.Task, repo config.Repo) string {
 	_, name, _ := strings.Cut(task.Repo, "/")
 	if task.PRNumber <= 0 || !strings.EqualFold(task.Repo, repo.Repo) || len(task.Repo) > 140 ||
@@ -285,20 +281,27 @@ func safeReconcileError(operation string, privacy *audit.Privacy, err error) err
 	return safe
 }
 
-func firstResponse(attention store.Attention, repo config.Repo, bot string, allowResolveUnmerged bool, comments []github.Comment) *HumanResponse {
+func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment, pendingEffect string) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
 		}
+		// A reconciliation command may quote the live attention's final
+		// marker line. Other reserved suffixes are ignored.
 		text := strings.TrimSpace(comment.Body)
-		line := strings.TrimSpace(text[strings.LastIndex(text, "\n")+1:])
-		reservedMarker := strings.HasSuffix(line, " -->") &&
-			(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix))
-		if text == "" || reservedMarker {
+		start := strings.LastIndex(text, "\n") + 1
+		line := strings.TrimSpace(text[start:])
+		if attention.Kind == KindReconcileRequired && line == marker {
+			text = strings.TrimSpace(text[:start])
+		} else if strings.HasSuffix(line, " -->") &&
+			(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix)) {
 			continue
 		}
-		action := commandFor(attention.Kind, text)
-		if action != "" && (action != "resolve_unmerged" || allowResolveUnmerged) {
+		if text == "" || strings.Contains(text, markerPrefix) {
+			continue
+		}
+		action := commandFor(attention.Kind, text, pendingEffect)
+		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text}
 		}
@@ -318,23 +321,62 @@ func authorized(author, bot string, responders []string) bool {
 	return false
 }
 
-func commandFor(kind, text string) string {
+func commandFor(kind, text, pendingEffect string) string {
 	switch {
 	case text == "/cancel":
-		return "cancel"
+		return reconcile.Cancel
 	case kind == KindNeedsInput:
 		return "reply"
 	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):
 		return "approve_merge"
 	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
 		return "reply"
-	case kind == KindReconcileRequired && text == "/resume":
-		return "resume"
-	case kind == KindReconcileRequired && text == "/resolve-unmerged":
-		return "resolve_unmerged"
-	default:
-		return ""
+	case kind == KindReconcileRequired:
+		// Exact command-to-intent interpretation is centralized in
+		// apps/internal/reconcile: only a command the journaled operation
+		// advertises is an action.
+		if action, _, ok := reconcile.Parse(pendingEffect).Interpret(text); ok {
+			return action
+		}
 	}
+	return ""
+}
+
+// reconcileInstructions renders the actions the shared policy permits for
+// the durable operation: /resume is always read-back only; the explicit
+// delivery authorization is the literal /resume --confirm; /resolve-unmerged
+// is explicit only for a recorded merge; an invalid record offers only
+// inspection and cancellation.
+func reconcileInstructions(task store.Task) string {
+	stage := reconcileStageLabel(task)
+	effect := reconcile.Parse(task.PendingEffect)
+	confirm := effect.ConfirmCommand()
+	switch {
+	case effect.Allows(reconcile.ResolveUnmerged):
+		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded merge result in the paused " + stage + " stage. " +
+			"After verifying the merge did not land and its target is usable, reply with `" + confirm + "` to explicitly authorize recovery of that merge. You can also reply with `/cancel`."
+	case confirm != "":
+		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded result in the paused " + stage + " stage. " +
+			"After verifying the operation did not complete and its target is usable, reply with `" + confirm + "` (exactly that command) to explicitly authorize recovery of that operation. You can also reply with `/cancel`."
+	case effect.Allows(reconcile.Resume):
+		return "Once prior runs are reconciled, reply with `/resume` to continue the paused " + stage + " stage, or `/cancel` to cancel."
+	default:
+		return "Inspect the invalid operation record for the " + stage + " stage. Once prior runs are reconciled, reply with `/cancel` to cancel."
+	}
+}
+
+// reconcileStageLabel names the stage a `/resume` will replay, so the
+// phase-appropriate hint tells the human what continues after the command.
+func reconcileStageLabel(task store.Task) string {
+	switch recoveryStage(task) {
+	case store.Running:
+		return "development"
+	case store.Reviewing:
+		return "review"
+	case store.Merging:
+		return "merge"
+	}
+	return "execution"
 }
 
 func earlierComment(a, b github.Comment) bool {

@@ -280,3 +280,55 @@ func TestExecutionAuditReconcileUsesLiveCauseWithFeedbackOff(t *testing.T) {
 		})
 	}
 }
+
+// TestEngineRunDeliveryReadBackFailurePausesWithJournal covers a real
+// Engine.Run upstream delivery read-back failure: a plain resume whose
+// journaled push is missing remotely fails the run into the reconcile
+// pause, enqueues the audit milestone bound to the exact open attention
+// revision (feedback off), preserves the journal and writes nothing.
+func TestEngineRunDeliveryReadBackFailurePausesWithJournal(t *testing.T) {
+	ctx := t.Context()
+	engine, host, rw, _, head, _, db, task, repo := concludeFixture(t, 79)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	// The remote branch does not exist: the read-back proves the journaled
+	// push never completed, so a plain resume must fail without writing.
+	host.branchSHA = func(string) (string, bool, error) { return "", false, nil }
+	engine.GitHub = host
+	repo.Enabled, repo.GitHubCommentFeedback = true, false
+	engine.Publisher = audit.NewPublisher(db, nil, engine.ResolveRepo, nil)
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber = 0
+		row.PendingEffect = "push:" + head
+		row.ReconcileAction = "resume"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Run(ctx, fresh); err != nil {
+		t.Fatalf("Run turned the read-back failure into a scheduler error: %v", err)
+	}
+	paused, err := db.Task(ctx, task.ID)
+	if err != nil || paused.State != store.Reconcile || paused.ResumeState != store.Running ||
+		paused.PendingEffect != "push:"+head {
+		t.Fatalf("read-back failure did not pause with the preserved journal: %+v (%v)", paused, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != store.AttentionReconcile {
+		t.Fatalf("reconcile attention = %+v, %v", attention, err)
+	}
+	if attention.Revision != paused.Revision {
+		t.Fatalf("attention revision %d does not match the paused task revision %d", attention.Revision, paused.Revision)
+	}
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Key != audit.ReconcileMarkerKey(attention.Revision) {
+		t.Fatalf("audit outbox = %+v, %v; want the milestone for attention revision %d", events, err, attention.Revision)
+	}
+	if rw.pushes != 0 || rw.prepares != 0 || host.getPRs != 0 || host.getIssues != 0 {
+		t.Fatalf("read-back failure wrote or read beyond the boundary: pushes=%d prepares=%d getPRs=%d getIssues=%d",
+			rw.pushes, rw.prepares, host.getPRs, host.getIssues)
+	}
+}
