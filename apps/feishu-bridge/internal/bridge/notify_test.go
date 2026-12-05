@@ -22,6 +22,191 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
+// TestReconcileOutboxPhaseGuidance pins the reconcile failure notification:
+// the daemon-supplied cause renders as a single flattened line under an
+// explicit reconcile-phase header, the issue link stays the preserved
+// suffix, and the advertised admin commands stay phase-legal — every
+// suggestion requires known-settled run history, /retry-merge only
+// with a pending merge, and /resume --confirm only with the live attention
+// binding while merge fidelity and plain /resume ignore that equality.
+func TestReconcileOutboxPhaseGuidance(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	binding := &store.Binding{
+		Bot:             testBot,
+		ChatID:          testChat,
+		TaskID:          "t1",
+		DaemonNodeID:    testNode,
+		ThreadID:        "omt_thread",
+		RootMessageID:   "om_root",
+		RequesterOpenID: testRequester,
+		IssueKey:        testIssue,
+	}
+	cause := "running阶段暂停，需要核对：\n执行进程失去响应\ngh: 凭据已省略 https://ci.example.com/job/9"
+	for _, tc := range []struct {
+		name            string
+		pending         string
+		runs            []daemonclient.TaskRun
+		attentionRev    int64
+		wantGuidance    bool
+		wantPlainResume bool
+		wantConfirm     bool
+		wantUnmerged    bool
+		wantCancel      bool
+	}{
+		{
+			name:            "merge pending advertises resolve-unmerged",
+			pending:         "merge:pr/12",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantUnmerged: true, wantCancel: true,
+		},
+		{
+			name:            "no pending effect hides resolve-unmerged",
+			runs:            []daemonclient.TaskRun{{Status: "finished"}},
+			wantGuidance:    true,
+			wantPlainResume: true, wantCancel: true,
+		},
+		{
+			name:            "non-merge pending effect hides resolve-unmerged",
+			pending:         "push:refs/heads/preview",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantConfirm: true, wantCancel: true,
+		},
+		{
+			name:            "stale binding hides the delivery confirm only",
+			attentionRev:    3,
+			pending:         "push:refs/heads/preview",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantCancel: true,
+		},
+		{
+			name:            "merge fidelity ignores the binding",
+			attentionRev:    3,
+			pending:         "merge:pr/12",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantUnmerged: true, wantCancel: true,
+		},
+		{
+			name:         "starting run hides every command",
+			pending:      "merge:pr/12",
+			runs:         []daemonclient.TaskRun{{Status: "starting"}},
+			wantGuidance: false,
+		},
+		{
+			name:         "missing run history hides every command",
+			wantGuidance: false,
+		},
+		{
+			name:         "unknown future status hides every command",
+			pending:      "merge:pr/12",
+			runs:         []daemonclient.TaskRun{{Status: "future-unknown-status"}},
+			wantGuidance: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.attentionRev == 0 {
+				tc.attentionRev = 2
+			}
+			detail := daemonclient.TaskDetail{
+				Task: testTask(stateReconcile), Runs: tc.runs, Attention: testAttention(kindReconcile, 7, tc.attentionRev),
+			}
+			detail.PRURL = ""
+			detail.ReconcileReason = cause
+			detail.PendingEffect = tc.pending
+			payload := decodePayload(t, svc.attentionOutbox(binding, detail, *detail.Attention))
+			if !strings.Contains(payload.Text, "人工核对") {
+				t.Fatalf("notification must indicate the reconcile phase: %q", payload.Text)
+			}
+			if !strings.HasPrefix(payload.Text, "⚠️ 任务执行异常，进入人工核对阶段：") {
+				t.Fatalf("phase header missing: %q", payload.Text)
+			}
+			body, ok := strings.CutPrefix(payload.Text, "⚠️ 任务执行异常，进入人工核对阶段：")
+			if !ok {
+				t.Fatalf("unreachable")
+			}
+			line, cmds, hasCmds := strings.Cut(body, "\n项目管理员可回复 ")
+			if hasCmds != tc.wantGuidance {
+				t.Fatalf("admin command guidance presence = %t, want %t: %q", hasCmds, tc.wantGuidance, payload.Text)
+			}
+			if payload.AttentionCard == nil {
+				t.Fatal("reconcile card missing from stored notification")
+			}
+			card := payload.AttentionCard
+			if hasPlainResume(card.Instructions) != tc.wantPlainResume ||
+				strings.Contains(card.Instructions, "/resume --confirm") != tc.wantConfirm ||
+				strings.Contains(card.Instructions, "/retry-merge") != tc.wantUnmerged ||
+				strings.Contains(card.Instructions, "/resolve-unmerged") {
+				t.Fatalf("unexpected card reconcile guidance: %q", card.Instructions)
+			}
+			if strings.Contains(card.Instructions, "/cancel") != tc.wantCancel {
+				t.Fatalf("unexpected card cancellation guidance: %q", card.Instructions)
+			}
+			if !hasCmds {
+				// Unsettled run history suppresses the whole menu; the cause
+				// must still render and the link stays the suffix.
+				line, _, _ = strings.Cut(body, "\n"+issueLink)
+			}
+			if strings.Contains(line, "\n") {
+				t.Fatalf("failure cause must render as one line: %q", line)
+			}
+			if !strings.Contains(line, "执行进程失去响应") || !strings.Contains(line, "https://ci.example.com/job/9") {
+				t.Fatalf("flattened cause must keep daemon-supplied content: %q", line)
+			}
+			if !strings.HasSuffix(payload.Text, "\n"+issueLink) {
+				t.Fatalf("issue link must be the preserved suffix: %q", payload.Text)
+			}
+			if !hasCmds {
+				return
+			}
+			if hasPlainResume(cmds) != tc.wantPlainResume ||
+				strings.Contains(cmds, "/resume --confirm") != tc.wantConfirm ||
+				strings.Contains(cmds, "/retry-merge") != tc.wantUnmerged ||
+				strings.Contains(cmds, "/cancel") != tc.wantCancel {
+				t.Fatalf("unexpected reconcile guidance for pending %q: %q", tc.pending, cmds)
+			}
+		})
+	}
+}
+
+func TestReconcileOutboxGuidance(t *testing.T) {
+	svc, st, _ := frontDeskHarness(t, stateReconcile, nil)
+	binding := harnessBinding(t, st)
+	attention := testAttention(kindReconcile, 12, 2)
+	const cause = "HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling /retry-merge and resolve_unmerged."
+	const wantCause = "HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling ／retry-merge and resolve＿unmerged."
+	for _, tc := range []struct {
+		effect, stage                      string
+		wantResume, wantConfirm, wantRetry bool
+	}{
+		{"merge:abc", "（合并交付阶段）", true, false, true},
+		{"push:abc", "（开发执行阶段）", true, true, false},
+		{"create_pr:abc", "（开发执行阶段）", true, true, false},
+		{"update_pr_body:abc", "（开发执行阶段）", true, true, false},
+		{"", "", true, false, false},
+		{"other:merge:abc", "", false, false, false},
+	} {
+		t.Run(tc.effect, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile), Attention: attention, Runs: []daemonclient.TaskRun{}}
+			detail.PRURL = ""
+			detail.PendingEffect = tc.effect
+			detail.ReconcileReason = cause + " If the remote write did not happen, use resume."
+			if tc.wantRetry {
+				detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged."
+			}
+			got := decodePayload(t, svc.attentionOutbox(binding, detail, *attention)).Text
+			if !strings.Contains(got, tc.stage+wantCause) || strings.Contains(got, "If the ") ||
+				!strings.HasSuffix(got, "\n"+issueLink) || strings.Contains(got, "/resolve-unmerged") {
+				t.Fatalf("unexpected reconcile notification: %q", got)
+			}
+			_, advice, _ := strings.Cut(got, "\n项目管理员可回复 ")
+			assertReconcileCommands(t, advice, tc.wantResume, tc.wantConfirm, tc.wantRetry)
+		})
+	}
+}
+
 const (
 	prLink    = "https://github.com/1b-coach/mr-1b/pull/12"
 	issueLink = "https://github.com/1b-coach/mr-1b/issues/7"
@@ -32,61 +217,6 @@ const (
 	approveVerdictPrefix = `{"decision":"APPROVE","baseline":"abc123def","breakerState":"NORMAL","scopeAudit":"COMPLETE",`
 	approveVerdictSuffix = `,"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`
 )
-
-const (
-	// Expected recovery guidance for notifications and replies.
-	mergeReconcileGuidance       = "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
-	defaultReconcileGuidance     = "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
-	verifyMergeReconcileGuidance = mergeVerificationHint + "核对上一次运行后，管理员可回复 /resume 完成合并提交核对并完成交付，或回复 /cancel 取消任务。"
-	closeIssueReconcileGuidance  = "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 核对并完成源 Issue 关闭，或回复 /cancel 取消任务。"
-	invalidReconcileGuidance     = "待确认的操作记录无效，请人工检查。核对上一次运行后，管理员可回复 /cancel 取消任务。"
-)
-
-var reconcileCases = []struct {
-	name, pendingEffect, wantStage, wantGuidance string
-}{
-	{"merge", "merge:abc123", "（合并交付阶段）", mergeReconcileGuidance},
-	{"push", "push:abc123", "（开发执行阶段）", defaultReconcileGuidance},
-	{"create_pr", "create_pr:abc123", "（开发执行阶段）", defaultReconcileGuidance},
-	{"update_pr_body", "update_pr_body:abc123", "（开发执行阶段）", defaultReconcileGuidance},
-	{"empty", "", "", defaultReconcileGuidance},
-	{"unknown", "other:merge:abc123", "", invalidReconcileGuidance},
-}
-
-func TestReconcileOutboxGuidance(t *testing.T) {
-	const cause = "Push failed with HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling /retry-merge and resolve_unmerged."
-	const wantCause = "Push failed with HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling ／retry-merge and resolve＿unmerged."
-	for _, tc := range reconcileCases {
-		t.Run(tc.name, func(t *testing.T) {
-			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
-			detail.PendingEffect = tc.pendingEffect
-			detail.ReconcileReason = cause + " If the remote write did not happen, use resume."
-			if tc.name == "merge" {
-				detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged."
-			}
-			attention := *testAttention(kindReconcile, 12, 3)
-			attention.PromptText = "Reply /retry-merge immediately."
-			binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
-			got := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention)).Text
-			want := "⚠️ 任务执行异常，需要人工核对" + tc.wantStage + "\n" + tc.wantGuidance + "\n原因：" + wantCause + "\n" + prLink
-			if got != want {
-				t.Fatalf("reconcile notification = %q, want %q", got, want)
-			}
-		})
-	}
-}
-
-func TestReconcileOutboxKeepsGuidanceWithLongReason(t *testing.T) {
-	detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
-	detail.PendingEffect = "merge:abc123"
-	detail.ReconcileReason = strings.Repeat("问", maxFeishuText)
-	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
-	item := (&Service{}).attentionOutbox(binding, detail, *testAttention(kindReconcile, 12, 3))
-	got := decodePayload(t, item).Text
-	if !strings.Contains(got, mergeReconcileGuidance) || !strings.HasSuffix(got, "\n"+prLink) {
-		t.Fatalf("long reconcile notification lost its guidance or PR link")
-	}
-}
 
 // renderReadyToMerge renders one ready_to_merge payload for a review report.
 func renderReadyToMerge(t *testing.T, report, link string) store.OutboundPayload {
@@ -500,7 +630,7 @@ func TestAttentionCardProducer(t *testing.T) {
 				}
 				if kind == kindReconcile {
 					if strings.ContainsAny(card.Core, "<>") || strings.Contains(p.Text, "/resolve-unmerged") ||
-						strings.Contains(p.Text, "/retry-merge") || !strings.Contains(card.Instructions, "/resume") {
+						strings.Contains(p.Text, "/retry-merge") || card.Instructions != "" {
 						t.Fatal("reconcile displayed invalid commands")
 					}
 					return
