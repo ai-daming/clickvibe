@@ -1,0 +1,32 @@
+{
+  "path": "/qa/harness-full-console.html",
+  "service": {
+    "command": ["node", "apps/web-console/qa/server.mjs"],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    { "action": "click", "selector": "#run" },
+    { "action": "expect_text", "selector": "#sign-in-gate", "text": "PASS sign-in gate" },
+    { "action": "expect_text", "selector": "#invalid-token-401", "text": "PASS invalid token 401" },
+    { "action": "expect_text", "selector": "#theme-gate", "text": "PASS theme gate" },
+    { "action": "expect_text", "selector": "#valid-sign-in", "text": "PASS valid sign-in" },
+    { "action": "expect_text", "selector": "#cockpit-and-live", "text": "PASS cockpit and live" },
+    { "action": "expect_text", "selector": "#search-j-k-guard", "text": "PASS search j-k guard" },
+    { "action": "expect_text", "selector": "#task-rows-j-k", "text": "PASS task rows j-k" },
+    { "action": "expect_text", "selector": "#palette-enter", "text": "PASS palette enter" },
+    { "action": "expect_text", "selector": "#task-detail-desktop", "text": "PASS task detail desktop" },
+    { "action": "expect_text", "selector": "#reply-textarea-guard", "text": "PASS reply textarea guard" },
+    { "action": "expect_text", "selector": "#reply-write", "text": "PASS reply write" },
+    { "action": "expect_text", "selector": "#steer-textarea-guard", "text": "PASS steer textarea guard" },
+    { "action": "expect_text", "selector": "#steer-write", "text": "PASS steer write" },
+    { "action": "expect_text", "selector": "#settings-node-config", "text": "PASS settings node config" },
+    { "action": "expect_text", "selector": "#settings-theme-dark", "text": "PASS settings theme dark" },
+    { "action": "expect_text", "selector": "#mobile-cockpit", "text": "PASS mobile cockpit" },
+    { "action": "expect_text", "selector": "#mobile-theme-system", "text": "PASS mobile theme system" },
+    { "action": "expect_text", "selector": "#mobile-detail-fullscreen", "text": "PASS mobile detail fullscreen" },
+    { "action": "expect_text", "selector": "#manifest-icons", "text": "PASS manifest icons" },
+    { "action": "expect_text", "selector": "#throwing-storage-boot", "text": "PASS throwing storage boot" },
+    { "action": "expect_text", "selector": "#request-ledger", "text": "PASS request ledger" },
+    { "action": "expect_text", "selector": "#full-console-complete", "text": "PASS full console sequence" }
+  ]
+}

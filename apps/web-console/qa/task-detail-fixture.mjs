@@ -120,8 +120,11 @@ export function runLineRaw(runId, index) {
   return wireLine(lines[index])
 }
 
-const TASK_REVISION = 11
+/** Shared QA constant: the fixture task's wire revision (list + attention). */
+export const TASK_REVISION = 11
 export const ATTENTION_ID = 42
+/** Exact prompt text of the fixture's open needs_input attention. */
+export const OPEN_ATTENTION_PROMPT = 'Where should the lazy detail chunk load from?'
 export const REPLY_TEXT = 'Please ship the route behind a lazy chunk.'
 
 // --- Isolated ready_to_merge task (review verdict display coverage) -------
@@ -698,7 +701,7 @@ export function createTaskFixture() {
       task_id: TASK_ID,
       kind: 'needs_input',
       revision: TASK_REVISION,
-      prompt_text: 'Where should the lazy detail chunk load from?',
+      prompt_text: OPEN_ATTENTION_PROMPT,
       status: 'open',
       external_refs: {},
       created_at: '2026-02-10T09:00:00Z',

@@ -109,10 +109,11 @@ function useIsDesktop(): boolean {
 
 const BADGE_TONES: Record<string, string> = {
   queued: 'border-border bg-muted text-muted-foreground',
-  active: 'border-sky-300 bg-sky-50 text-sky-800',
-  attention: 'border-amber-300 bg-amber-50 text-amber-800',
-  done: 'border-emerald-300 bg-emerald-50 text-emerald-800',
-  cancelled: 'border-red-300 bg-red-50 text-red-800',
+  active: 'border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-500/40 dark:bg-sky-500/10 dark:text-sky-300',
+  attention:
+    'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300',
+  done: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300',
+  cancelled: 'border-red-300 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300',
   unknown: 'border-border bg-muted text-muted-foreground',
 }
 
@@ -529,7 +530,7 @@ function TaskReadError({ failure, onRetry }: { failure: ApiFailure; onRetry: () 
     <div
       role="status"
       data-testid="task-error"
-      className="rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
+      className="rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
     >
       <p className="font-medium">The task snapshot could not be loaded.</p>
       <p className="wrap-anywhere mt-1">{describeSessionFailure(failure)}</p>
@@ -537,7 +538,7 @@ function TaskReadError({ failure, onRetry }: { failure: ApiFailure; onRetry: () 
         type="button"
         onClick={onRetry}
         data-testid="task-retry"
-        className="mt-2 min-h-8 rounded-md border border-red-300 bg-white px-2 py-1 text-xs font-medium text-red-800 hover:bg-red-100"
+        className="mt-2 min-h-8 rounded-md border border-red-300 bg-white px-2 py-1 text-xs font-medium text-red-800 hover:bg-red-100 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300 dark:bg-red-500/10 dark:hover:bg-red-500/20"
       >
         Retry
       </button>
@@ -595,7 +596,7 @@ function TaskOverview({
         )}
         {detail.reconcile_reason !== undefined && detail.reconcile_reason !== '' && (
           <p
-            className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800"
+            className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
             data-testid="reconcile-reason"
           >
             {stripLegacyDiagnostic(detail.reconcile_reason)}
@@ -603,18 +604,18 @@ function TaskOverview({
         )}
         {detail.attention !== null && (
           <div
-            className="rounded-lg border border-amber-300 bg-amber-50 p-2.5"
+            className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
             data-testid="attention-card"
             data-kind={detail.attention.kind}
           >
-            <p className="text-xs font-medium text-amber-800">
+            <p className="text-xs font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
               Open attention #{detail.attention.id} · {detail.attention.kind} · rev {detail.attention.revision}
             </p>
             {/* Legacy daemon-appended guidance is stripped only from a
                 reconcile_required prompt in the reconcile state; any other
                 attention prompt (e.g. an agent-authored needs_input question)
                 renders verbatim. */}
-            <p className="wrap-anywhere mt-1 text-xs text-amber-900">
+            <p className="wrap-anywhere mt-1 text-xs text-amber-900 dark:text-amber-200">
               {detail.state === 'reconcile' && detail.attention.kind === 'reconcile_required'
                 ? stripLegacyDiagnostic(detail.attention.prompt_text)
                 : detail.attention.prompt_text}
@@ -729,7 +730,7 @@ export function TaskRefreshError({ failure, onRetry }: { failure: ApiFailure | n
     <div
       role="status"
       data-testid="task-refresh-error"
-      className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-800"
+      className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
     >
       <p>
         The task refresh failed — the snapshot below may be outdated. Review it before acting, or retry the refresh.
@@ -743,7 +744,7 @@ export function TaskRefreshError({ failure, onRetry }: { failure: ApiFailure | n
         type="button"
         onClick={onRetry}
         data-testid="task-refresh-retry"
-        className="mt-1.5 min-h-8 rounded-md border border-amber-300 bg-white px-2 py-1 font-medium text-amber-800 hover:bg-amber-100"
+        className="mt-1.5 min-h-8 rounded-md border border-amber-300 bg-white px-2 py-1 font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300 dark:bg-amber-500/10 dark:hover:bg-amber-500/20"
       >
         Retry refresh
       </button>
