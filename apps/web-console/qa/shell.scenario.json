@@ -43,15 +43,6 @@
     },
     {
       "action": "click",
-      "selector": "#btn-requests"
-    },
-    {
-      "action": "expect_text",
-      "selector": "#requests-status",
-      "text": "requests ok"
-    },
-    {
-      "action": "click",
       "selector": "#btn-tabs"
     },
     {
@@ -67,6 +58,15 @@
       "action": "expect_text",
       "selector": "#route-status",
       "text": "all four direct routes ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-requests"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#requests-status",
+      "text": "requests ok"
     },
     {
       "action": "click",

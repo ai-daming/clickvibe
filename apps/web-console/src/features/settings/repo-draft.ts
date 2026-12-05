@@ -1,0 +1,107 @@
+const hotFields = {
+  enabled: true,
+  merge_policy: true,
+  max_workers_per_task: true,
+  worker_turn_timeout_minutes: true,
+  max_consecutive_design_trips: true,
+  required_label: true,
+  github_comment_feedback: true,
+  roles: {
+    lead: roleFields(),
+    worker: roleFields(),
+    reviewer: roleFields(),
+  },
+} satisfies Shape
+
+interface Shape {
+  [field: string]: true | Shape
+}
+
+function roleFields(): Shape {
+  return { backend: true, model: true, sandbox: true, delegate_pi: { provider: true, model: true } }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function project(input: Record<string, unknown>, shape: Shape): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(shape).flatMap<[string, unknown]>(([key, nested]) => {
+      const value = input[key]
+      if (nested === true) {
+        return typeof value === 'string' ||
+          (typeof value === 'number' && Number.isFinite(value)) ||
+          typeof value === 'boolean'
+          ? [[key, value]]
+          : []
+      }
+      return isObject(value) ? [[key, project(value, nested)]] : []
+    }),
+  )
+}
+
+export function formatRepoDraft(config: Record<string, unknown>): string {
+  return JSON.stringify(project(config, hotFields), null, 2)
+}
+
+function validate(input: unknown, shape: Shape): input is Record<string, unknown> {
+  return (
+    isObject(input) &&
+    Object.entries(input).every(([key, value]) => {
+      if (!Object.hasOwn(shape, key)) return false
+      const nested = shape[key]
+      if (nested === true)
+        return (
+          typeof value === 'string' ||
+          (typeof value === 'number' && Number.isFinite(value)) ||
+          typeof value === 'boolean'
+        )
+      return nested !== undefined && validate(value, nested)
+    })
+  )
+}
+
+export function parseRepoDraft(draft: string): Record<string, unknown> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(draft)
+  } catch {
+    throw new Error('Enter valid JSON for the repository override.')
+  }
+  if (!validate(parsed, hotFields)) {
+    throw new Error('Use only supported hot override fields with JSON strings, numbers, booleans, or role objects.')
+  }
+  return parsed
+}
+
+export interface RepoDraft {
+  etag: string
+  latest: string
+  text: string
+  previous: string | undefined
+  conflict: string | undefined
+}
+
+export function loadRepoDraft(
+  result: { etag: string; config: Record<string, unknown> },
+  previous?: RepoDraft,
+): RepoDraft {
+  const latest = formatRepoDraft(result.config)
+  return {
+    etag: result.etag,
+    latest,
+    text: latest,
+    previous: previous && previous.text !== previous.latest ? previous.text : previous?.previous,
+    conflict: undefined,
+  }
+}
+
+export function repoSaveRequest(draft: RepoDraft | undefined) {
+  if (!draft || draft.conflict || draft.text === draft.latest) return undefined
+  return { override: parseRepoDraft(draft.text), etag: draft.etag }
+}
+
+export function repoSaveFailure(draft: RepoDraft, status: number | undefined, message: string): RepoDraft {
+  return status === 409 ? { ...draft, conflict: message } : draft
+}

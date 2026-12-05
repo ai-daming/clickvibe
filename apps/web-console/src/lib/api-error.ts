@@ -151,3 +151,21 @@ export function describeSessionFailure(failure: ApiFailure): string {
       )
   }
 }
+
+/** Show the cause of a control operation, with recovery guidance chosen by its caller. */
+export function describeControlFailure(phase: string, failure: ApiFailure, guidance = ''): string {
+  const detail =
+    failure.kind === 'network' ? failure.cause : failure.message || ('code' in failure ? failure.code : '') || ''
+  const status = failure.kind === 'network' ? '' : ` (HTTP ${failure.status ?? 401})`
+  const diagnostic = toSingleLine(
+    `${phase} failed${status}.${detail ? ` ${detail}` : ''}`,
+    MAX_DIAGNOSTIC_CHARS - guidance.length - 1,
+  )
+  return guidance ? `${diagnostic} ${guidance}` : diagnostic
+}
+
+export function isUncertainWrite(failure: ApiFailure): boolean {
+  if (failure.kind === 'network') return true
+  if (failure.kind === 'unauthorized') return false
+  return failure.status >= 500 || failure.status === 408 || (failure.status >= 200 && failure.status < 300)
+}
