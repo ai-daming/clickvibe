@@ -210,11 +210,13 @@ apps/feishu-bridge/
 | `ready_to_merge` | **精确匹配短审批词**且发信人 ∈ `merge_approvers` | 调 `POST /api/v1/tasks/{id}/actions/approve_merge` |
 | `ready_to_merge` | 精确匹配短审批词但发信人 ∉ `merge_approvers` | 温和提示「已收到，最终合并需由项目管理员确认」 |
 | `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 调 `POST /api/v1/tasks/{id}/reply`，打回 `running` 在原分支返工 |
-| `reconcile` | `/resume` 或 `/cancel`（仅 `merge_approvers`） | 调对应 `/actions/{action}`。`/resume` 核对远端状态，可安全继续时推进交付。当 `pending_effect` 以 `merge:` 开头时，仅核对是否已合并。 |
-| `reconcile`，且 `pending_effect` 以 `merge:` 开头 | `/retry-merge`（仅 `merge_approvers`，确认未合并并重试合并） | 调 `/actions/resolve_unmerged`。继续兼容现有的 `/resolve-unmerged` 和 `/resolve_unmerged` 回复。 |
+| `reconcile` | `/resume` 或 `/cancel`（仅 `merge_approvers`） | 调对应 `/actions/{action}`。`/resume` 对 `merge:` 仅核对是否已合并，对 `push:`、`create_pr:`、`update_pr_body:` 核对远端状态，可安全继续时推进交付。`verify_merge:` 恢复合并提交核对，`close_issue:` 核对并完成源 Issue 关闭。无效记录仅可 `/cancel`。 |
+| `reconcile`，且有有效的 `merge:` 记录 | `/retry-merge`（仅 `merge_approvers`，确认未合并并重试合并） | 将命令文本转换为 Daemon 接受的 `/resolve-unmerged`，调 `/actions/resolve_unmerged`。历史别名 `/resolve-unmerged` 和 `/resolve_unmerged` 仅在此阶段有效。 |
+| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
 
 消息确认路由后，桥接在原用户消息上加 `OK` 表情，表示已收到。进度、答复和操作结果仍按其正常消息通道发送。
-| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
+
+核对通知按 `pending_effect` 标注暂停阶段并展示相应的规范指令。诊断保留错误原因、链接和分支引用，剔除历史恢复指令后缀，并转写诊断中的独立命令，避免与实际操作提示混淆。
 
 > **短审批词精确匹配规则（防误伤）**：将消息去掉 `@Bot`、首尾空白与中英文标点并转小写后，**整句完全等于**以下集合之一才算批准合并：`{"/approve", "/merge", "approve", "merge", "lgtm", "ok", "批准", "合并", "同意合并", "可以合并", "通过"}`。凡带有额外描述或修改要求的句子，一律按修改意见走返工，绝不误合并。
 

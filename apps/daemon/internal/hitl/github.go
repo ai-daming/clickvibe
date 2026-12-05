@@ -12,6 +12,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 const (
@@ -96,7 +97,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 				return nil, err
 			}
 		}
-		return firstResponse(attention, task.PendingEffect, repo, bot, marker, comments[i+1:]), nil
+		return firstResponse(attention, repo, bot, marker, comments[i+1:], task.PendingEffect), nil
 	}
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
@@ -147,7 +148,6 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		return err
 	}
 
-	body := attention.Prompt
 	var instructions string
 	switch attention.Kind {
 	case KindNeedsInput:
@@ -155,14 +155,11 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
-		// Persisted startup attentions may carry guidance from older daemons.
-		// Remove only their known trailing instructions before adding current ones.
-		body = strings.TrimSuffix(body, " If the merge did not land, use resolve_unmerged.")
-		body = strings.TrimSuffix(body, " If the remote write did not happen, use resume.")
-		instructions = "Reply with `/resume` to continue recovery or `/cancel` to cancel the task."
-		if strings.HasPrefix(task.PendingEffect, "merge:") {
-			instructions = "Reply with `/resume` to check whether the PR merged, `/retry-merge` after verifying it is still open, or `/cancel` to cancel the task."
-		}
+		instructions = reconcileInstructions(task)
+	}
+	body := attention.Prompt
+	if attention.Kind == KindReconcileRequired {
+		body = reconcile.Diagnostic(body)
 	}
 	if task.PRURL != "" {
 		body += "\n\n" + task.PRURL
@@ -177,16 +174,21 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	return p.Store.AttentionRef(ctx, attention.ID, commentRef, strconv.FormatInt(comment.ID, 10))
 }
 
-func firstResponse(attention store.Attention, pendingEffect string, repo config.Repo, bot, marker string, comments []github.Comment) *HumanResponse {
+func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment, pendingEffect string) *HumanResponse {
 	for _, comment := range comments {
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
 		}
-		text := strings.TrimSpace(strings.ReplaceAll(comment.Body, marker, ""))
+		// Only a trailing marker line is stripped: a marker embedded inside
+		// a command corrupts it, so such text is never an action.
+		text := strings.TrimSpace(comment.Body)
+		if hasMarkerLine(text, marker) {
+			text = strings.TrimSpace(strings.TrimSuffix(text, marker))
+		}
 		if text == "" || strings.Contains(text, markerPrefix) {
 			continue
 		}
-		action := commandFor(attention.Kind, pendingEffect, text)
+		action := commandFor(attention.Kind, text, pendingEffect)
 		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text}
@@ -207,14 +209,11 @@ func authorized(author, bot string, responders []string) bool {
 	return false
 }
 
-func commandFor(kind, pendingEffect, text string) string {
+func commandFor(kind, text, pendingEffect string) string {
 	switch {
 	case text == "/cancel":
-		return "cancel"
-	case text == "/retry-merge":
-		if kind == KindReconcileRequired && strings.HasPrefix(pendingEffect, "merge:") {
-			return "resolve_unmerged"
-		}
+		return reconcile.Cancel
+	case text == reconcile.RetryMergeCommand && kind != KindReconcileRequired:
 		return ""
 	case kind == KindNeedsInput:
 		return "reply"
@@ -222,13 +221,47 @@ func commandFor(kind, pendingEffect, text string) string {
 		return "approve_merge"
 	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
 		return "reply"
-	case kind == KindReconcileRequired && text == "/resume":
-		return "resume"
-	case kind == KindReconcileRequired && text == "/resolve-unmerged":
-		return "resolve_unmerged"
-	default:
-		return ""
+	case kind == KindReconcileRequired:
+		if action, _, ok := reconcile.Parse(pendingEffect).Interpret(text); ok {
+			return action
+		}
 	}
+	return ""
+}
+
+// reconcileInstructions renders the actions available for the durable operation.
+func reconcileInstructions(task store.Task) string {
+	stage := reconcileStageLabel(task)
+	effect := reconcile.Parse(task.PendingEffect)
+	switch {
+	case effect.Allows(reconcile.ResolveUnmerged):
+		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded merge result in the paused " + stage + " stage. " +
+			"After verifying the merge did not land and the matching PR is still open, reply with `" + reconcile.RetryMergeCommand + "` to retry the merge. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.Push || effect.Kind == reconcile.CreatePR || effect.Kind == reconcile.UpdatePRBody:
+		return "Once prior runs are reconciled, reply with `/resume` to check the recorded result in the paused " + stage + " stage and continue delivery when the checks pass. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):
+		return "The PR was observed merged. Once prior runs are reconciled, reply with `/resume` to verify the merge commit and finish delivery. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.CloseIssue && effect.Allows(reconcile.Resume):
+		return "The PR has already merged. Once prior runs are reconciled, reply with `/resume` to recover the source issue closure and finish delivery. You can also reply with `/cancel`."
+	case effect.Allows(reconcile.Resume):
+		return "Once prior runs are reconciled, reply with `/resume` to continue the paused " + stage + " stage, or `/cancel` to cancel."
+	default:
+		return "Inspect the invalid operation record for the " + stage + " stage. Once prior runs are reconciled, reply with `/cancel` to cancel."
+	}
+}
+
+// reconcileStageLabel names the stage a `/resume` will replay, so the
+// phase-appropriate hint tells the human what continues after the command.
+func reconcileStageLabel(task store.Task) string {
+	switch recoveryStage(task) {
+	case store.Running:
+		return "development"
+	case store.Reviewing:
+		return "review"
+	case store.Merging:
+		return "merge"
+	}
+	return "execution"
 }
 
 func earlierComment(a, b github.Comment) bool {

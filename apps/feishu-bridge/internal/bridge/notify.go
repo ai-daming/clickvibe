@@ -12,6 +12,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // This file implements the notification policy: which state transitions and
@@ -199,25 +200,21 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对。\n" + reconcileGuidance(detail.PendingEffect)
-		if reason := reconcileDiagnostic(detail.ReconcileReason); reason != "" {
+		body = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect) + "\n" + reconcileReplyInstructions(detail.PendingEffect)
+		reason := reconcileDiagnostic(strings.TrimSpace(detail.ReconcileReason))
+		if reason == "" {
+			// Fall back to the attention prompt for pauses whose task row
+			// never carried the reason; legacy command suffixes stay trimmed
+			// and inline commands stay neutralized.
+			reason = reconcileDiagnostic(strings.TrimSpace(attention.PromptText))
+		}
+		if reason != "" {
 			body += "\n原因：" + reason
 		}
 		link = issueURL(detail.Task)
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
-}
-
-func mergePending(pendingEffect string) bool {
-	return strings.HasPrefix(pendingEffect, "merge:")
-}
-
-func reconcileGuidance(pendingEffect string) string {
-	if mergePending(pendingEffect) {
-		return "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
-	}
-	return "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
 }
 
 var (
@@ -242,6 +239,41 @@ func reconcileDiagnostic(reason string) string {
 			return token
 		}
 	})
+}
+
+// reconcileStageNote annotates the paused stage for known journaled
+// operations so both channels name the same stage; unknown records stay
+// unannotated. The known-merged phases recover inside the daemon's merging
+// phase, so they carry the same stage note as a recorded merge.
+func reconcileStageNote(pendingEffect string) string {
+	switch reconcile.Parse(pendingEffect).Kind {
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
+		return "（开发执行阶段）"
+	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
+		return "（合并交付阶段）"
+	}
+	return ""
+}
+
+// reconcileReplyInstructions shows the canonical commands for each pending
+// operation. For merge, /resume checks the result and /retry-merge authorizes
+// another attempt. Delivery recovery can proceed after the daemon verifies
+// remote state. Historical spellings remain available to the reply handler.
+func reconcileReplyInstructions(pendingEffect string) string {
+	effect := reconcile.Parse(pendingEffect)
+	if effect.Allows(reconcile.ResolveUnmerged) {
+		return "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
+	}
+	switch effect.Kind {
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody, reconcile.None:
+		return "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
+	case reconcile.VerifyMerge:
+		return mergeVerificationHint + "核对上一次运行后，管理员可回复 /resume 完成合并提交核对并完成交付，或回复 /cancel 取消任务。"
+	case reconcile.CloseIssue:
+		return "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 核对并完成源 Issue 关闭，或回复 /cancel 取消任务。"
+	default:
+		return "待确认的操作记录无效，请人工检查。核对上一次运行后，管理员可回复 /cancel 取消任务。"
+	}
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

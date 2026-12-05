@@ -11,6 +11,7 @@
     "max_workers_per_task": 3,
     "worktree_setup_cmd": "",
     "max_review_rounds": 3,
+    "max_ci_repair_rounds": 3,
     "max_consecutive_design_trips": 2,
     "required_label": "",
     "github_comment_feedback": false,

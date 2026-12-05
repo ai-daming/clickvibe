@@ -46,7 +46,7 @@ func runScenario(ctx context.Context, d driver, spec scenario, cwd, run string) 
 		if detail != "" {
 			return browserResult{}, fmt.Errorf("Browser QA service readiness: %w; stderr: %s", err, detail)
 		}
-		return browserResult{}, commandError("Browser QA service readiness", err, "")
+		return browserResult{}, fmt.Errorf("Browser QA service readiness: %w", err)
 	}
 	call.URL = origin + spec.Path
 	browserCtx, cancel := context.WithCancelCause(ctx)
@@ -90,6 +90,10 @@ func waitReady(ctx context.Context, p *localProcess, portFile, path string) (str
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
+	return waitReadyWithClient(ctx, p, portFile, path, client)
+}
+
+func waitReadyWithClient(ctx context.Context, p *localProcess, portFile, path string, client *http.Client) (string, error) {
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	last := "service has not published a local port"
@@ -111,6 +115,9 @@ func waitReady(ctx context.Context, p *localProcess, portFile, path string) (str
 			}
 			if err == nil {
 				last = fmt.Sprintf("health endpoint returned HTTP %d", resp)
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				// Cancellation can interrupt the probe or stop the service mid-request.
+				return "", fmt.Errorf("%w, last check: %s", ctxErr, last)
 			} else {
 				last = diagnostic(err.Error())
 			}

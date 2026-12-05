@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,57 @@ func requireCode(t *testing.T, response *httptest.ResponseRecorder, expected int
 	t.Helper()
 	if response.Code != expected {
 		t.Fatalf("status = %d, want %d, body = %s", response.Code, expected, response.Body)
+	}
+}
+
+func TestAPIRouting(t *testing.T) {
+	h := New(Options{Token: "test-token"})
+	for _, path := range []string{"/api", "/api/", "/api/v1/does-not-exist", "/api/v1/does-not-exist/"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete, http.MethodOptions, http.MethodConnect, http.MethodHead} {
+			t.Run(method+" "+path, func(t *testing.T) {
+				rec := request(h, method, path, "", nil)
+				requireAPIError(t, rec, http.StatusNotFound, "not_found", "resource not found")
+			})
+		}
+	}
+
+	known := "/api/v1/tasks/task-id/actors"
+	rec := request(h, http.MethodPost, known, "", nil)
+	requireCode(t, rec, http.StatusMethodNotAllowed)
+	if allow := rec.Header().Get("Allow"); allow != "GET, HEAD" {
+		t.Errorf("Allow = %q, want GET, HEAD", allow)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := request(h, method, known, "", nil)
+		requireAPIError(t, rec, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+	}
+}
+
+func TestAPIRoutingPreservesSSEFlush(t *testing.T) {
+	db := openStore(t, 1)
+	for range 3 {
+		if err := db.AppendEvent(t.Context(), "wave.progress", "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := New(Options{Store: db, Token: "test-token"})
+	rec := request(h, http.MethodGet, "/api/v1/events/stream?after=1", "", map[string]string{"Authorization": authHeader})
+	requireCode(t, rec, http.StatusOK)
+	if rec.Header().Get("Content-Type") != "text/event-stream" || !rec.Flushed ||
+		!strings.Contains(rec.Body.String(), "event: resync") {
+		t.Fatalf("SSE response headers = %v, flushed = %t, body = %q", rec.Header(), rec.Flushed, rec.Body)
+	}
+}
+
+func requireAPIError(t *testing.T, rec *httptest.ResponseRecorder, status int, code, message string) {
+	t.Helper()
+	requireCode(t, rec, status)
+	if contentType := rec.Header().Get("Content-Type"); contentType != "application/json" {
+		t.Fatalf("Content-Type = %q", contentType)
+	}
+	want := `{"error":{"code":` + strconv.Quote(code) + `,"message":` + strconv.Quote(message) + `}}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Fatalf("error body = %s, want %s", got, want)
 	}
 }
 

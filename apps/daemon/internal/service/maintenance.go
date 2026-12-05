@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -29,7 +28,7 @@ type Maintenance struct {
 func (m Maintenance) Run(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	var nextLogSweep time.Time
+	var nextStorageSweep time.Time
 	for ctx.Err() == nil {
 		if m.RefreshSlots != nil {
 			m.RefreshSlots(ctx)
@@ -37,11 +36,12 @@ func (m Maintenance) Run(ctx context.Context) {
 		if err := m.cleanTerminalResources(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("clean terminal worktrees and run logs: %v", err)
 		}
-		if now := time.Now(); now.After(nextLogSweep) {
-			nextLogSweep = now.Add(time.Hour)
+		if now := time.Now(); !now.Before(nextStorageSweep) {
+			nextStorageSweep = now.Add(time.Hour)
 			if err := m.expireLogs(ctx, now); err != nil && ctx.Err() == nil {
 				log.Printf("expire run logs: %v", err)
 			}
+			m.sweepAgentStorage(ctx, now)
 		}
 		select {
 		case <-ticker.C:
@@ -66,23 +66,9 @@ func (m Maintenance) cleanTerminalResources(ctx context.Context) error {
 }
 
 func (m Maintenance) cleanTask(ctx context.Context, task store.Task) error {
-	runs, err := m.Repos.Store.Runs(ctx, task.ID, true)
-	if err != nil {
+	inactive, err := m.issueTempInactive(ctx, task.Repo, task.IssueNumber)
+	if err != nil || !inactive {
 		return err
-	}
-	for _, run := range runs {
-		if task.State == store.Merged || recovery.ProcessMayBeLive(ctx, run.PID, run.ProcessStartTime) {
-			return nil
-		}
-	}
-	actors, err := m.Repos.Store.Actors(ctx, task.ID)
-	if err != nil {
-		return err
-	}
-	for _, actor := range actors {
-		if actor.State == store.ActorRunning || recovery.ProcessMayBeLive(ctx, actor.PID, actor.ProcessStartTime) {
-			return nil
-		}
 	}
 	repo, err := m.Repos.Resolve(ctx, task.Repo)
 	if errors.Is(err, store.ErrNotFound) {

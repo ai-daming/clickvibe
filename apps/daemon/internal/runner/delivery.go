@@ -5,46 +5,68 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
-	if task.PRNumber == 0 {
-		return e.createPR(ctx, task, repo, head)
-	}
 	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 		return err
 	}
-	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+	if task.PRNumber > 0 {
+		pr, err := e.readDeliveryPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return err
+		}
+		return e.syncPRBody(ctx, task, repo, pr, head)
+	}
+	return e.createPR(ctx, task, repo, head)
+}
+
+// confirmPushedBranch proves the remote branch tip still matches the
+// journaled candidate before any write builds on it.
+func (e *Engine) confirmPushedBranch(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
 	if err != nil {
 		return err
 	}
-	return e.syncPRBody(ctx, task, repo, pr, head)
+	if !exists || actual != head {
+		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
+	}
+	return nil
+}
+
+// deliveredBodyMatches compares the delivered PR body with the intended one
+// after CRLF normalization and edge-space trimming, so transport-introduced
+// line-ending or padding differences never re-trigger a body write.
+func deliveredBodyMatches(actual, expected string) bool {
+	return strings.TrimSpace(strings.ReplaceAll(actual, "\r\n", "\n")) ==
+		strings.TrimSpace(strings.ReplaceAll(expected, "\r\n", "\n"))
 }
 
 func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	if pr.State == "closed" && matchesTaskPRBranches(task, repo, pr) {
+		return closedRecoveryPR(pr.Number)
+	}
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
 	if task.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(task)) {
 		return e.confirmPR(ctx, task, repo, pr, head)
 	}
-	if task.ReconcileAction != "" && task.PRNumber == 0 {
-		// FindPR recovered the create outcome. Keep that identity if the
-		// pending delivery has to go back to the Lead for a base sync.
-		if err := e.update(ctx, task, func(t *store.Task) {
-			t.PRNumber, t.PRURL = pr.Number, pr.URL
-		}); err != nil {
-			return err
-		}
-	}
+	// A replayed body edit is a new write: before re-journaling it under a
+	// recovery authorization, verify the frozen candidate against the
+	// current base. A false result without an error means the Lead owns the
+	// next step: the stale intent was retired and the drift handed off.
 	if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
 		return err
 	}
@@ -53,15 +75,24 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 		return err
 	}
 	defer leave()
-	if err := e.update(ctx, task, func(t *store.Task) {
+	// Journaling a new operation always invalidates any earlier queued
+	// recovery authorization: each write binds only to its own record.
+	if err := e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL = pr.Number, pr.URL
 		t.PendingEffect = "update_pr_body:" + head
+		t.ReconcileAction = ""
 	}); err != nil {
 		return err
 	}
 	return e.updatePRBody(ctx, task, repo, head)
 }
 
+// updatePRBody performs the journaled PR body write with reconcile-first
+// retry. Only a transient, uncertain outcome (network fault or HTTP
+// 499/5xx) may be retried, and only after an authoritative read of the
+// same matching open PR proves the desired body is still absent. Permanent
+// failures return immediately carrying the original redacted, bounded CLI
+// cause; every retry delay is bounded and ctx-aware.
 func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
 	body := buildPRBody(task)
 	const maxAttempts = 3
@@ -70,9 +101,6 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 			return err
 		}
 		writeErr := e.GitHub.UpdatePRBody(ctx, repo, task.PRNumber, body)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if writeErr != nil && !github.IsTransientPRBodyUpdate(writeErr) {
 			return writeErr
 		}
@@ -81,17 +109,14 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return ctx.Err()
+				return fmt.Errorf("waiting to reconcile the PR body update: %w: %w", ctx.Err(), writeErr)
 			case <-timer.C:
 			}
 		}
 
 		// The previous write may have landed. A matching, open PR is the
 		// evidence required to either confirm delivery or replay the write.
-		pr, readErr := e.GitHub.GetPR(ctx, repo, task.PRNumber)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+		pr, readErr := e.readDeliveryPR(ctx, repo, task.PRNumber)
 		if writeErr == nil {
 			if readErr != nil {
 				return readErr
@@ -99,7 +124,7 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 			return e.confirmPR(ctx, task, repo, pr, head)
 		}
 		if readErr != nil {
-			return fmt.Errorf("could not reconcile the PR body update: %w (PR read failed: %v)", writeErr, readErr)
+			return fmt.Errorf("could not reconcile the PR body update: %w (PR read failed: %w)", writeErr, readErr)
 		}
 		if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 			return fmt.Errorf("could not reconcile the PR body update: %w (PR identity or open state changed)", writeErr)
@@ -114,58 +139,34 @@ func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config
 }
 
 func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
-	pr, exists, err := e.GitHub.FindPR(ctx, repo, task.Branch)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return e.syncPRBody(ctx, task, repo, pr, head)
-	}
-	if task.PRNumber != 0 {
-		return fmt.Errorf("GitHub did not find the recorded PR for the branch")
-	}
 	if task.ReconcileAction != "" {
-		// A missing PR alone does not justify retiring the stale intent if
-		// the task branch moved. Verify its identity before any drift handoff.
-		if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
-			return err
-		}
+		// afterPush already proved the remote branch. Recheck it after the
+		// base gate, immediately before journaling the recovered creation.
 		if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
 			return err
 		}
-	}
-	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
-		return err
+		if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
+			return err
+		}
 	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
 		return err
 	}
 	defer leave()
-	if err := e.update(ctx, task, func(t *store.Task) { t.PendingEffect = "create_pr:" + head }); err != nil {
+	// Journaling a new operation always invalidates any earlier queued
+	// recovery authorization: each write binds only to its own record.
+	if err := e.updateDelivery(ctx, task, func(t *store.Task) {
+		t.PendingEffect = "create_pr:" + head
+		t.ReconcileAction = ""
+	}); err != nil {
 		return err
 	}
-	pr, err = e.GitHub.CreatePR(ctx, repo, task.Branch, task.Title, buildPRBody(task))
+	pr, err := e.GitHub.CreatePR(ctx, repo, task.Branch, task.Title, buildPRBody(task))
 	if err != nil {
 		return err
 	}
 	return e.confirmPR(ctx, task, repo, pr, head)
-}
-
-func (e *Engine) confirmPushedBranch(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
-	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
-	if err != nil {
-		return err
-	}
-	if !exists || actual != head {
-		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
-	}
-	return nil
-}
-
-func deliveredBodyMatches(actual, expected string) bool {
-	return strings.TrimSpace(strings.ReplaceAll(actual, "\r\n", "\n")) ==
-		strings.TrimSpace(strings.ReplaceAll(expected, "\r\n", "\n"))
 }
 
 func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
@@ -175,7 +176,7 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 	if task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)) {
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
-	return e.update(ctx, task, func(t *store.Task) {
+	return e.updateDelivery(ctx, task, func(t *store.Task) {
 		t.PRNumber, t.PRURL, t.PendingEffect, t.ReconcileAction = pr.Number, pr.URL, "", ""
 		t.ApprovedSHA, t.ReviewedSHA, t.ReconcileReason = "", "", ""
 		t.State = store.Reviewing
@@ -183,62 +184,316 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 }
 
 func matchesTaskPR(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) bool {
+	return matchesTaskPRBranches(task, repo, pr) && pr.HeadSHA == head && head != ""
+}
+
+func matchesTaskPRBranches(task *store.Task, repo config.Repo, pr merge.PullRequest) bool {
 	return pr.Number > 0 && (task.PRNumber == 0 || task.PRNumber == pr.Number) && pr.URL != "" &&
-		pr.HeadSHA == head && head != "" && pr.HeadBranch == task.Branch && pr.BaseBranch == repo.BaseBranch
+		pr.HeadBranch == task.Branch && pr.BaseBranch == repo.BaseBranch
+}
+
+// recoveredPRIdentityErr reports why a recovered PR is not the pushed
+// candidate: the PR identity (number, task branch, configured base) and the
+// exact journaled candidate commit must both match.
+func recoveredPRIdentityErr(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	if !matchesTaskPRBranches(task, repo, pr) {
+		return fmt.Errorf("PR #%d does not match the recorded task branch and configured base", pr.Number)
+	}
+	if head == "" || pr.HeadSHA != head {
+		return fmt.Errorf("PR #%d moved off the recorded candidate commit", pr.Number)
+	}
+	return nil
+}
+
+// deliveryPRReader is the optional narrow delivery read. Production clients
+// implement it; test fakes without it fall back to the full PR read.
+type deliveryPRReader interface {
+	GetPRDelivery(context.Context, config.Repo, int) (merge.PullRequest, error)
+}
+
+// readDeliveryPR reads one known PR with the narrow delivery evidence
+// (identity, state, body — no CI gate queries) when the client supports it.
+func (e *Engine) readDeliveryPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	if r, ok := e.GitHub.(deliveryPRReader); ok {
+		return r.GetPRDelivery(ctx, repo, number)
+	}
+	return e.GitHub.GetPR(ctx, repo, number)
+}
+
+// updateDelivery checks the snapshot used to authorize or settle a journaled write.
+func (e *Engine) updateDelivery(ctx context.Context, task *store.Task, fn func(*store.Task)) error {
+	updated, err := e.Store.UpdateTask(ctx, task.ID, task.State, func(current *store.Task) error {
+		if current.PendingEffect != task.PendingEffect || current.ReconcileAction != task.ReconcileAction ||
+			current.Branch != task.Branch || current.PRNumber != task.PRNumber || current.PRBody != task.PRBody ||
+			current.ReviewedSHA != task.ReviewedSHA || current.ApprovedSHA != task.ApprovedSHA ||
+			current.ReviewedBaseSHA != task.ReviewedBaseSHA ||
+			(task.ReconcileAction != "" && current.Revision != task.Revision) {
+			return store.ErrConflict
+		}
+		fn(current)
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
+}
+
+// recoveryConflict marks a lost recovery CAS so the stale snapshot never
+// pauses over a journal another writer already changed.
+func recoveryConflict(err error) error {
+	if errors.Is(err, store.ErrConflict) {
+		return fmt.Errorf("task or journal changed during the recovery read-back: %w", err)
+	}
+	return err
+}
+
+// deliveryCandidateErr requires the exact journaled candidate before a
+// merged PR settles a journaled creation or body update. The lifecycle merge
+// convergence for a stale push stays independent of the journal.
+func deliveryCandidateErr(effect reconcile.Effect, pr merge.PullRequest) error {
+	if (effect.Kind == reconcile.CreatePR || effect.Kind == reconcile.UpdatePRBody) &&
+		(effect.Identity == "" || pr.HeadSHA != effect.Identity) {
+		return fmt.Errorf("PR #%d merged off the recorded candidate commit", pr.Number)
+	}
+	return nil
+}
+
+// classifyRecoveredPR is the shared read-back verdict for recovered
+// creations and body updates: PR identity (number, task branch, configured
+// base) and the exact journaled candidate must match, and the remote state —
+// including a merge that landed between two reads — decides the outcome.
+func classifyRecoveredPR(task *store.Task, repo config.Repo, pr merge.PullRequest, head string) (state string, bodyDrift bool, err error) {
+	if err := recoveredPRIdentityErr(task, repo, pr, head); err != nil {
+		return "", false, err
+	}
+	switch pr.State {
+	case "merged", "closed", "open":
+	default:
+		return "", false, fmt.Errorf("PR #%d has invalid lifecycle state", pr.Number)
+	}
+	return pr.State, pr.State == "open" && task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)), nil
+}
+
+// settleRecoveredPR settles one recovered creation purely from the shared
+// read-back verdict: a proven merged PR converges terminally while storing
+// the discovered identity with zero remote mutations; a closed-unmerged or
+// moved/wrong PR never settles or writes; an open matching PR advances
+// review after the queued authorization is consumed under the recovery CAS,
+// and a mismatching body only arms a separately authorized body repair.
+func (e *Engine) settleRecoveredPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
+	state, bodyDrift, err := classifyRecoveredPR(task, repo, pr, head)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case "merged":
+		if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+			return recoveryConflict(err)
+		}
+		e.dropStaleLeadCheckpoint(task.ID)
+		return nil
+	case "closed":
+		return closedRecoveryPR(pr.Number)
+	}
+	if bodyDrift {
+		// Arm a separate, explicitly authorized body repair; the recovered
+		// creation authorization never bleeds into a body edit.
+		if err := e.updateDelivery(ctx, task, func(t *store.Task) {
+			t.PRNumber, t.PRURL = pr.Number, pr.URL
+			t.PendingEffect = "update_pr_body:" + head
+			t.ReconcileAction = ""
+		}); err != nil {
+			return recoveryConflict(err)
+		}
+		return fmt.Errorf("GitHub did not confirm the delivered PR body")
+	}
+	return e.confirmPR(ctx, task, repo, pr, head)
 }
 
 func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo config.Repo) error {
-	if task.ReconcileAction != "resume" && task.ReconcileAction != "resolve_unmerged" {
-		return fmt.Errorf("interrupted external operation requires explicit reconciliation")
+	effect := reconcile.Parse(task.PendingEffect)
+	if effect.Kind == reconcile.Invalid || effect.Kind == reconcile.None {
+		return fmt.Errorf("invalid durable operation record")
 	}
-	kind, head, found := strings.Cut(task.PendingEffect, ":")
-	if !found || head == "" {
-		return fmt.Errorf("invalid durable operation identity")
+	if task.State != hitl.EffectPhase(effect.Kind) || strings.TrimSpace(task.Branch) == "" {
+		return fmt.Errorf("durable operation does not match the current phase or task branch")
 	}
-	switch kind {
-	case "push":
-		if task.State != store.Running {
-			return store.ErrConflict
-		}
-		return e.recoverPush(ctx, task, repo, head)
-	case "create_pr":
-		if task.State != store.Running {
-			return store.ErrConflict
-		}
-		return e.createPR(ctx, task, repo, head)
-	case "update_pr_body":
-		if task.State != store.Running || task.PRNumber <= 0 || task.PRBody == "" {
-			return store.ErrConflict
-		}
-		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+
+	// Running recovery uses the same lifecycle evidence as fresh Lead
+	// startup. Merge recovery keeps its exact-head PR read and merge guard.
+	var associated merge.PullRequest
+	if task.State == store.Running {
+		pr, err := e.readRecordedPR(ctx, task, repo)
 		if err != nil {
 			return err
+		}
+		switch pr.State {
+		case "merged":
+			// The lifecycle merge convergence stays independent of the journal
+			// for a stale push; a journaled delivery operation additionally
+			// requires the exact journaled candidate before any settle.
+			if err := deliveryCandidateErr(effect, pr); err != nil {
+				return err
+			}
+			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+				return recoveryConflict(err)
+			}
+			e.dropStaleLeadCheckpoint(task.ID)
+			return nil
+		case "closed":
+			return closedRecoveryPR(pr.Number)
+		case "open":
+			associated = pr
+		default:
+			if task.PRNumber > 0 {
+				return fmt.Errorf("PR #%d has invalid lifecycle state", task.PRNumber)
+			}
+		}
+	}
+	// Invalid, unsupported (including a bare resume_confirm) and stale
+	// queued actions fail closed: the journal is preserved and nothing is
+	// written, with a diagnostic that names the facts, not a command.
+	action := task.ReconcileAction
+	switch {
+	case action == reconcile.Cancel:
+		return fmt.Errorf("the cancelled recovery was interrupted before finishing")
+	case effect.Authorizes(action), action == reconcile.Resume,
+		action == reconcile.ResolveUnmerged && effect.Allows(action):
+	case action == reconcile.ResolveUnmerged:
+		return fmt.Errorf("legacy merge authorization cannot recover this delivery operation")
+	default:
+		if strings.HasPrefix(action, reconcile.ResumeConfirm) {
+			return fmt.Errorf("the queued explicit recovery authorization does not match the current journaled operation")
+		}
+		return fmt.Errorf("the interrupted external operation has no valid recovery authorization")
+	}
+	explicit := action == reconcile.ResolveUnmerged
+	head := effect.Identity
+	switch effect.Kind {
+	case reconcile.Push:
+		return e.recoverPush(ctx, task, repo, head)
+	case reconcile.CreatePR:
+		var (
+			pr     merge.PullRequest
+			exists bool
+			err    error
+		)
+		if associated.Number > 0 {
+			// Lifecycle evidence omits the body. Read the recorded PR with the
+			// narrow delivery read and never search for a replacement.
+			pr, err = e.readDeliveryPR(ctx, repo, associated.Number)
+			exists = err == nil
+		} else {
+			pr, exists, err = e.GitHub.FindPR(ctx, repo, task.Branch)
+		}
+		if err != nil {
+			return err
+		}
+		if exists {
+			// Confirm the discovered identity, state and candidate through
+			// the shared read-back verdict.
+			return e.settleRecoveredPR(ctx, task, repo, pr, head)
+		}
+		// Prove the exact remote branch before journaling the authorized create.
+		return e.afterPush(ctx, task, repo, head)
+	case reconcile.UpdatePRBody:
+		if associated.Number <= 0 || task.PRBody == "" {
+			return fmt.Errorf("recorded PR body update is missing its PR or intended body")
+		}
+		pr, err := e.readDeliveryPR(ctx, repo, associated.Number)
+		if err != nil {
+			return err
+		}
+		state, _, err := classifyRecoveredPR(task, repo, pr, head)
+		if err != nil {
+			return err
+		}
+		switch state {
+		case "merged":
+			// A merge landing between the lifecycle and delivery reads
+			// settles under the same shared verdict; no body edit follows.
+			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+				return recoveryConflict(err)
+			}
+			e.dropStaleLeadCheckpoint(task.ID)
+			return nil
+		case "closed":
+			return closedRecoveryPR(pr.Number)
 		}
 		return e.syncPRBody(ctx, task, repo, pr, head)
-	case "merge":
-		if task.State != store.Merging || task.PRNumber <= 0 || task.ReviewedSHA != head {
-			return store.ErrConflict
+	case reconcile.Merge:
+		if task.PRNumber <= 0 || task.ReviewedSHA != head {
+			return fmt.Errorf("recorded merge does not match the reviewed PR and HEAD")
 		}
-		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		pr, err := e.readMergedPR(ctx, repo, task.PRNumber)
 		if err != nil {
 			return err
+		}
+		if err := verifyPRIdentity(task, repo, pr); err != nil {
+			return err
+		}
+		if pr.State == "closed" {
+			return closedRecoveryPR(pr.Number)
+		}
+		if pr.State == "merged" {
+			// A reviewed merge-delivery finalization: the exact ordered-parent
+			// proof and the source-issue closure gate run inside finalizeMerge.
+			return e.finalizeMerge(ctx, task, repo, pr)
 		}
 		if !matchesTaskPR(task, repo, pr, head) {
 			return fmt.Errorf("PR moved after the recorded merge operation")
 		}
-		if pr.State == "merged" {
-			return e.confirmMerge(ctx, task, pr)
-		}
 		if pr.State != "open" {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
 		}
-		if task.ReconcileAction != "resolve_unmerged" {
-			return fmt.Errorf("the matching PR is still open on GitHub. After verifying the merge did not land, reply with /retry-merge to try again")
+		if !explicit {
+			return fmt.Errorf("GitHub did not confirm the recorded merge completed: the matching PR is still open")
 		}
 		return e.merge(ctx, task, repo)
+	case reconcile.CloseIssue:
+		if task.ReconcileAction != "resume" || task.State != store.Merging ||
+			task.ReviewedSHA != head || task.PRNumber <= 0 {
+			return store.ErrConflict
+		}
+		pr, err := e.readMergedPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return fmt.Errorf("verify merged PR before resuming issue closure: %w", err)
+		}
+		return e.finalizeMerge(ctx, task, repo, pr)
+	case reconcile.VerifyMerge:
+		// The known-merged marker is inspection-only: resume re-runs the proof
+		// gate alone; a later open/moved/missing snapshot keeps the marker and
+		// parks again (no merge replay, no Issue I/O). Only /resume (or the
+		// valid /cancel) applies; resolve_unmerged is refused.
+		if task.State != store.Merging || task.ReconcileAction != "resume" ||
+			task.ReviewedSHA != head || task.PRNumber <= 0 {
+			return store.ErrConflict
+		}
+		pr, err := e.readMergedPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return fmt.Errorf("re-verify the recorded merged PR: %w", err)
+		}
+		if pr.State == "merged" && matchesTaskPR(task, repo, pr, head) {
+			return e.finalizeMerge(ctx, task, repo, pr)
+		}
+		return fmt.Errorf("GitHub did not confirm the recorded merge completed for the reviewed PR. Merge-commit verification is still pending")
 	default:
-		return fmt.Errorf("unknown durable GitHub operation")
+		return fmt.Errorf("invalid durable operation record")
 	}
+}
+
+func closedRecoveryPR(number int) error {
+	return fmt.Errorf("PR #%d is closed and unmerged. Reopen the same PR on GitHub before requesting recovery", number)
+}
+
+// readMergedPR reads one recorded PR for the merging-phase recovery and
+// finalization paths: the narrow lifecycle projection plus the reported
+// mergeCommit — exactly the evidence the reviewed ordered-parent proof
+// consumes. Mergeability, required-check rollup and the CI query stay
+// reserved for the live merge guard.
+func (e *Engine) readMergedPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return e.GitHub.GetPRLifecycle(ctx, repo, number)
 }
 
 func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
@@ -247,6 +502,8 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 		return err
 	}
 	if exists && got == head {
+		// The push is confirmed. Proceed with normal delivery and journal
+		// any subsequent write as a separate operation.
 		return e.afterPush(ctx, task, repo, head)
 	}
 	if exists {
@@ -262,25 +519,33 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	}
 	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
 	if err != nil {
-		return err
+		return fmt.Errorf("GitHub did not confirm the recorded push completed: %w", err)
 	}
 	if proceed, err := e.checkDeliveryBase(ctx, task, repo, ws, head); !proceed {
-		return err
+		if err != nil {
+			return fmt.Errorf("GitHub did not confirm the recorded push completed: %w", err)
+		}
+		return nil
 	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
 		return err
 	}
 	defer leave()
+	// Consume authorization immediately before the push. The journal persists.
+	if err := e.updateDelivery(ctx, task, func(t *store.Task) { t.ReconcileAction = "" }); err != nil {
+		return err
+	}
 	if err := e.Worktrees.PushSHA(ctx, repo, ws, head); err != nil {
 		return err
 	}
 	return e.afterPush(ctx, task, repo, head)
 }
 
-// A landed effect can be confirmed from GitHub alone. Before a resumed
-// delivery performs a new write, apply the Done gate to the journaled HEAD.
-// A false result without an error means the Lead owns the next step.
+// checkDeliveryReplayBase applies the Done gate to the journaled HEAD
+// before a resumed delivery performs a new write. A landed effect can be
+// confirmed from GitHub alone; a false result without an error means the
+// stale intent was retired and the verified drift handed off to the Lead.
 func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, repo config.Repo, head string) (bool, error) {
 	if task.ReconcileAction == "" {
 		return true, nil
@@ -292,6 +557,10 @@ func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, 
 	return e.checkDeliveryBase(ctx, task, repo, ws, head)
 }
 
+// checkDeliveryBase pins the local worktree to the recorded operation
+// (branch and exact HEAD) and requires the candidate to still contain the
+// current base tip. On drift it atomically retires the obsolete intent via
+// handleBaseDrift so the Lead re-syncs and produces a fresh candidate.
 func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head string) (bool, error) {
 	if ws.Branch != task.Branch {
 		return false, fmt.Errorf("local branch differs from the recorded operation")
@@ -399,11 +668,18 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	for {
 		var writer *runlog.Writer
 		var leave func()
+		effectCtx := ctx
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
-			_, endEffect, err := e.beginEffect(waitCtx)
+			if err := waitCtx.Err(); err != nil {
+				return err
+			}
+			// Carry the same admission into issue closure, which may continue
+			// after the merge guard releases its lock and its CI deadline.
+			admitted, endEffect, err := e.beginEffect(ctx)
 			if err != nil {
 				return err
 			}
+			effectCtx = admitted
 			leave = endEffect
 			record := store.Run{TaskID: task.ID, Role: roleMerge, Label: "guarded merge", Backend: "github"}
 			if parent != nil {
@@ -413,20 +689,29 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 			if err != nil {
 				return err
 			}
-			return e.update(waitCtx, task, func(t *store.Task) { t.PendingEffect = "merge:" + t.ReviewedSHA })
+			return e.updateDelivery(waitCtx, task, func(t *store.Task) {
+				t.PendingEffect = "merge:" + t.ReviewedSHA
+				t.ReconcileAction = ""
+			})
 		})
 		if leave != nil {
 			defer leave()
 		}
 		if writer != nil {
 			record := writer.Run
-			record.Summary = fmt.Sprintf("Merged PR #%d at %s", pr.Number, task.ReviewedSHA)
-			if err := finishRun(waitCtx, writer, record, err); err != nil {
-				return err
+			// Only an acknowledged, confirmed readback may carry the
+			// observed-merged summary — and even then it stays a snapshot, not
+			// delivery success: the merge-commit proof and issue closure
+			// verify afterwards. Failed guards keep finishRun's own report.
+			if err == nil {
+				record.Summary = fmt.Sprintf("PR #%d readback observed merged; delivery verification pending", pr.Number)
+			}
+			if finishErr := finishRun(effectCtx, writer, record, err); finishErr != nil {
+				return finishErr
 			}
 		}
 		if err == nil {
-			return e.confirmMerge(ctx, task, pr)
+			return e.finalizeMerge(effectCtx, task, repo, pr)
 		}
 		var staleBase *merge.BaseBranchStaleError
 		if errors.As(err, &staleBase) {
@@ -459,35 +744,241 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 	}
 }
 
-func (e *Engine) confirmMerge(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
-	if pr.State != "merged" || pr.Number != task.PRNumber || pr.HeadSHA != task.ReviewedSHA ||
-		pr.HeadBranch != task.Branch {
+// finalizeMerge is the reviewed merge-delivery finalization entry: only a
+// merging-phase task that has observed the merged PR identity may enter. The
+// exact ordered-parent proof and the source-issue closure gate below must run
+// before any durable reviewed merge completion, and the terminal write itself
+// goes through the common commitMergedTask transaction.
+func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	if task.State != store.Merging {
+		return fmt.Errorf("%w: reviewed merge-delivery finalization requires the merging phase", store.ErrConflict)
+	}
+	if pr.State != "merged" || task.PRNumber <= 0 || task.Branch == "" || repo.BaseBranch == "" ||
+		!matchesTaskPR(task, repo, pr, task.ReviewedSHA) {
 		return fmt.Errorf("GitHub did not confirm the reviewed PR was merged")
 	}
+	// The proof and its failure journaling run inside the hot-exit effect
+	// barrier: once admitted, a detach waits for the verification outcome and
+	// no journal write can escape it.
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	// Durable marker before the proof read: the merged identity was just
+	// observed, so the row switches to inspection-only verification before
+	// any evidence is fetched and no later admission can replay the merge.
+	if err := e.persistVerifyMerge(ctx, task); err != nil {
+		return fmt.Errorf("record merge verification phase: %w", err)
+	}
+	if err := e.proveMergedCommit(ctx, task, repo, pr); err != nil {
+		// The verify_merge marker is already durable, so reconciliation can
+		// only resume the proof (or cancel): no re-merge, no Issue I/O.
+		return fmt.Errorf("merge proof: %w", err)
+	}
+	// Staleness gate before the first Issue GET: the persisted row must still
+	// describe the exact operation this engine just proved, or another
+	// admission owns the task and this instance must not touch the issue.
+	current, err := e.Store.Task(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("re-read the merging task before source issue closure: %w", err)
+	}
+	if !sameMergeOperation(&current, task) {
+		return fmt.Errorf("%w: the merging operation changed during delivery verification", store.ErrConflict)
+	}
+	state, err := e.sourceIssueState(ctx, task, repo)
+	if err != nil {
+		inspectErr := fmt.Errorf("inspect source issue before closure: %w", err)
+		// The PR is already merged. Record the recovery phase even though
+		// inspection failed before any PATCH could be attempted.
+		if recordErr := e.recordIssueClosure(ctx, task); recordErr != nil {
+			return fmt.Errorf("%w (record source issue closure phase: %w)", inspectErr, recordErr)
+		}
+		return inspectErr
+	}
+	if state == "open" {
+		if err := e.recordIssueClosure(ctx, task); err != nil {
+			return fmt.Errorf("record source issue closure intent: %w", err)
+		}
+		if err := e.GitHub.CloseIssue(ctx, repo, task.IssueNumber); err != nil {
+			return fmt.Errorf("close source issue after PR merge: %w", err)
+		}
+		state, err = e.sourceIssueState(ctx, task, repo)
+		if err != nil {
+			return fmt.Errorf("read back source issue after closure: %w", err)
+		}
+		if state != "closed" {
+			return fmt.Errorf("read back source issue after closure: GitHub did not confirm it closed")
+		}
+	}
+	if err := e.commitMergedTask(ctx, task, pr); err != nil {
+		return fmt.Errorf("record merge and source issue closure: %w", err)
+	}
+	return nil
+}
+
+// proveMergedCommit is the one merge-proof gate in front of all finalization
+// side effects. It requires the PR's reported MergeCommitOID to be a full
+// 40-hex Git OID (validated before any transport call), to resolve via the
+// phase-local repo-scoped exact commit GET to the very same commit, and that
+// commit to carry the frozen reviewed base and head as its first and second
+// parent in order. Squash (one parent) and octopus (more than two) shapes are
+// explicitly unsupported. Error text never echoes remote SHA strings; the
+// identity and ordered-parent policy lives here, wire integrity in the
+// transport. An empty frozen base or head fails closed.
+func (e *Engine) proveMergedCommit(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	if !merge.ValidCommitOID(pr.MergeCommitOID) {
+		return fmt.Errorf("GitHub did not report a valid merged commit for PR #%d", task.PRNumber)
+	}
+	if task.ReviewedSHA == "" || task.ReviewedBaseSHA == "" {
+		return fmt.Errorf("delivery proof requires the frozen reviewed base and head")
+	}
+	commit, err := e.GitHub.GetCommit(ctx, repo, pr.MergeCommitOID)
+	if err != nil {
+		return fmt.Errorf("read the reported merged commit: %w", err)
+	}
+	if commit.SHA != pr.MergeCommitOID {
+		return fmt.Errorf("the fetched commit does not match the PR's reported merged commit")
+	}
+	if len(commit.Parents) != 2 {
+		return fmt.Errorf("unsupported post-merge shape: the merged commit has %d parents, want exactly [reviewed base, reviewed head]", len(commit.Parents))
+	}
+	if commit.Parents[0] != task.ReviewedBaseSHA || commit.Parents[1] != task.ReviewedSHA {
+		return fmt.Errorf("the merged commit parents do not match the frozen reviewed base and head in order")
+	}
+	return nil
+}
+
+// persistVerifyMerge durably switches the row to the known-merged
+// verify_merge:<sha> intent after finalizeMerge validated the merged PR
+// identity (inside beginEffect, before the proof GET). The sameMergeOperation
+// compare-and-set accepts an empty or matching merge:<sha> intent — dropping
+// any stale resolve_unmerged authorization with it — and preserves
+// close_issue:<sha> or an existing marker untouched; anything else fails
+// closed.
+func (e *Engine) persistVerifyMerge(ctx context.Context, task *store.Task) error {
+	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(current *store.Task) error {
+		if !sameMergeOperation(current, task) {
+			return store.ErrConflict
+		}
+		switch current.PendingEffect {
+		case "", "merge:" + task.ReviewedSHA:
+			current.PendingEffect, current.ReconcileAction = "verify_merge:"+task.ReviewedSHA, ""
+		case "verify_merge:" + task.ReviewedSHA:
+			current.ReconcileAction = ""
+		case "close_issue:" + task.ReviewedSHA:
+		default:
+			return store.ErrConflict
+		}
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
+}
+
+// sameMergeOperation pins the exact reviewed delivery this engine instance
+// is finalizing: lifecycle state, journaled intent, reconciliation mode,
+// frozen candidate and base, PR, branch, repo and issue identity. The frozen
+// ReviewedBaseSHA is part of the transaction identity so a task re-based
+// after a drift can never be finalized against another baseline's evidence.
+// The state comparison uses the caller's expected phase: the reviewed
+// merge-delivery finalization pins merging, while a Running-phase delivery
+// settle pins running with its own journaled intent.
+func sameMergeOperation(current, expected *store.Task) bool {
+	return current.State == expected.State && current.PendingEffect == expected.PendingEffect &&
+		current.ReconcileAction == expected.ReconcileAction && current.ReviewedSHA == expected.ReviewedSHA &&
+		current.ReviewedBaseSHA == expected.ReviewedBaseSHA &&
+		current.PRNumber == expected.PRNumber && current.Branch == expected.Branch &&
+		current.Repo == expected.Repo && current.IssueNumber == expected.IssueNumber
+}
+
+func (e *Engine) recordIssueClosure(ctx context.Context, task *store.Task) error {
+	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(current *store.Task) error {
+		if !sameMergeOperation(current, task) {
+			return store.ErrConflict
+		}
+		current.PendingEffect, current.ReconcileAction = "close_issue:"+task.ReviewedSHA, ""
+		return nil
+	})
+	if err == nil {
+		*task = updated
+	}
+	return err
+}
+
+func (e *Engine) sourceIssueState(ctx context.Context, task *store.Task, repo config.Repo) (string, error) {
+	if task.IssueNumber <= 0 || repo.Repo == "" || !strings.EqualFold(task.Repo, repo.Repo) {
+		return "", fmt.Errorf("invalid source issue identity")
+	}
+	issue, err := e.GitHub.GetIssue(ctx, repo, strconv.Itoa(task.IssueNumber))
+	if err != nil {
+		return "", err
+	}
+	if issue.Number != task.IssueNumber || !strings.EqualFold(issue.Repo, task.Repo) || issue.IsPullRequest {
+		return "", fmt.Errorf("GitHub returned a different source issue or a pull request")
+	}
+	if issue.State != "open" && issue.State != "closed" {
+		return "", fmt.Errorf("GitHub returned an unknown issue state")
+	}
+	return issue.State, nil
+}
+
+// closeLeadActorTerminal closes a task's Lead actor and drops its mailbox
+// inside the caller's terminal transition transaction. A missing actor is
+// not an error; an already-closed actor is left untouched.
+func closeLeadActorTerminal(tx *store.Tx, taskID string) error {
+	lead, err := tx.Actor(taskID, store.LeadActorID(taskID))
+	switch {
+	case err == nil && lead.State != store.ActorClosed:
+		lead.State = store.ActorClosed
+		if err := tx.SaveActor(&lead); err != nil {
+			return err
+		}
+		return tx.DropActorMessages(taskID, lead.ID)
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		return err
+	}
+	return nil
+}
+
+// finalizeMergedTask is the Running-phase terminal entry for a PR whose
+// merge GitHub has already proven: the Lead preflight and closure verdicts
+// and the delivery recovery settles converge here after verifying the merged
+// PR identity (number, task branch, configured base) for their own path. It
+// delegates to the common commitMergedTask transaction and never performs
+// Issue I/O, so a Lead already-merged verdict can never authorize or
+// substitute an Issue close; a merging-phase task may only reach the terminal
+// write through finalizeMerge's reviewed proof and closure gates.
+func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
+	// Running-only entry: every Lead already-merged verdict and delivery
+	// settle converges a running-phase row. A merging-phase task may only
+	// reach this terminal write through finalizeMerge's reviewed proof and
+	// closure gates, never through this entry.
+	if task.State != store.Running {
+		return fmt.Errorf("%w: the merged-PR terminal convergence is a Running-phase entry", store.ErrConflict)
+	}
+	return e.commitMergedTask(ctx, task, pr)
+}
+
+// commitMergedTask is the common durable terminal transaction shared by the
+// Running-phase Lead entry and the reviewed merge-delivery finalization.
+func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
 	var merged store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
 			return err
 		}
-		if current.State != task.State {
+		if !sameMergeOperation(&current, task) || current.Revision != task.Revision {
 			return store.ErrConflict
 		}
-		lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
-		switch {
-		case err == nil && lead.State != store.ActorClosed:
-			lead.State = store.ActorClosed
-			if err := tx.SaveActor(&lead); err != nil {
-				return err
-			}
-			if err := tx.DropActorMessages(task.ID, lead.ID); err != nil {
-				return err
-			}
-		case err != nil && !errors.Is(err, store.ErrNotFound):
+		if err := closeLeadActorTerminal(tx, task.ID); err != nil {
 			return err
 		}
 		current.State = store.Merged
-		current.PRURL = pr.URL
+		current.PRNumber, current.PRURL = pr.Number, pr.URL
 		current.PendingEffect, current.ReconcileAction, current.ReconcileReason = "", "", ""
 		// A confirmed merge is the definitive end of consecutive drift; later
 		// branch advances never resurrect a merged task.

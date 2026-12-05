@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -412,14 +413,23 @@ func reviewFakeGHScript() string {
 	return `#!/bin/sh
 args="$*"
 printf '%s\n' "$args" >> "$CV_TEST_GH_LOG"
-case "$args" in
-*"repos/fixture/dynamic/issues/1/dependencies"*)
+case "$# $args" in
+*" api --hostname github.com repos/fixture/dynamic/issues/1/dependencies/blocked_by --method GET "*)
   printf '[[]]'
   ;;
-*"repos/fixture/dynamic/issues/1"*)
-  printf '{"number":1,"title":"Fixture issue","body":"","state":"open","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}'
+"10 api --hostname github.com repos/fixture/dynamic/issues/1 --method PATCH -f state=closed -f state_reason=completed")
+  if [ ! -f "$CV_TEST_MERGED_FLAG" ] || [ -f "$CV_TEST_MERGED_FLAG.issue-closed" ]; then
+    echo "fixture issue closure requires a confirmed merge and an open issue" >&2
+    exit 1
+  fi
+  : > "$CV_TEST_MERGED_FLAG.issue-closed"
+  printf '{"number":1,"state":"closed","state_reason":"completed"}'
   ;;
-*"repos/fixture/dynamic/issues"*)
+"6 api --hostname github.com repos/fixture/dynamic/issues/1 --method GET")
+  if [ -f "$CV_TEST_MERGED_FLAG.issue-closed" ]; then state=closed; else state=open; fi
+  printf '{"number":1,"title":"Fixture issue","body":"","state":"%s","repository_url":"","url":"","labels":[],"created_at":"2026-01-01T00:00:00Z"}' "$state"
+  ;;
+*" api --hostname github.com repos/fixture/dynamic/issues --method GET "*)
   printf '[]'
   ;;
 *"pulls/17/merge"*)
@@ -432,11 +442,30 @@ case "$args" in
   done
   sha=$(printf '%s' "$args" | sed -n 's/.*-f sha=\([0-9a-f]*\).*/\1/p')
   : > "$CV_TEST_MERGED_FLAG"
+  # Mint the deterministic merge commit GitHub would report: derived from
+  # the frozen base and the merged head so the exact commit GET below can
+  # serve its real ordered parents.
+  oid=$(printf '%s %s' "$CV_TEST_BASE" "$sha" | git hash-object --stdin)
+  printf '%s' "$oid" > "$CV_TEST_MERGED_FLAG.merge-oid"
   printf '{"sha":"%s","merged":true}' "$sha"
   ;;
+*"git/commits/"*)
+  if [ ! -f "$CV_TEST_MERGED_FLAG.merge-oid" ]; then
+    echo "fixture has no merged commit before the acknowledged merge" >&2
+    exit 1
+  fi
+  oid=$(cat "$CV_TEST_MERGED_FLAG.merge-oid")
+  printf '{"sha":"%s","parents":[{"sha":"%s"},{"sha":"%s"}]}' "$oid" "$CV_TEST_BASE" "$CV_TEST_CANDIDATE"
+  ;;
 *"pr view 17"*)
-  if [ -f "$CV_TEST_MERGED_FLAG" ]; then state=merged; else state=open; fi
-  printf '{"number":17,"url":"https://example.test/pull/17","title":"Fixture PR","body":"Fixture body","state":"%s","headRefName":"clickvibe/issue-1","headRefOid":"%s","baseRefName":"main","baseRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"statusCheckRollup":[]}' "$state" "$CV_TEST_CANDIDATE" "$CV_TEST_BASE"
+  if [ -f "$CV_TEST_MERGED_FLAG" ]; then
+    state=merged
+    mergeCommit=",\"mergeCommit\":{\"oid\":\"$(cat "$CV_TEST_MERGED_FLAG.merge-oid")\"}"
+  else
+    state=open
+    mergeCommit=",\"mergeCommit\":null"
+  fi
+  printf '{"number":17,"url":"https://example.test/pull/17","title":"Fixture PR","body":"Fixture body","state":"%s","headRefName":"clickvibe/issue-1","headRefOid":"%s","baseRefName":"main","baseRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false%s,"statusCheckRollup":[]}' "$state" "$CV_TEST_CANDIDATE" "$CV_TEST_BASE" "$mergeCommit"
   ;;
 *"pr checks 17"*)
   printf '[]'
@@ -968,6 +997,35 @@ func TestReviewHotUpgradeMergeCriticalSection(t *testing.T) {
 	if _, err := os.Stat(fx.mergedFlag); err != nil {
 		t.Fatalf("mock remote merge never confirmed: %v", err)
 	}
+	calls, err := os.ReadFile(fx.ghLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issueCalls []string
+	mergeEntered := false
+	commitReads := 0
+	for _, call := range strings.Split(string(calls), "\n") {
+		if strings.Contains(call, "pulls/17/merge") {
+			mergeEntered = true
+		}
+		if mergeEntered && strings.Contains(call, "git/commits/") {
+			commitReads++
+			if !strings.Contains(call, "--method GET") {
+				t.Fatalf("the merged commit proof must be a repo-scoped GET: %s", call)
+			}
+		}
+		if mergeEntered && strings.HasPrefix(call, "api --hostname github.com repos/fixture/dynamic/issues/1 --method ") {
+			issueCalls = append(issueCalls, call)
+		}
+	}
+	const issueAPI = "api --hostname github.com repos/fixture/dynamic/issues/1 --method "
+	want := []string{issueAPI + "GET", issueAPI + "PATCH -f state=closed -f state_reason=completed", issueAPI + "GET"}
+	if !slices.Equal(issueCalls, want) {
+		t.Fatalf("source issue calls after merge = %q, want %q", issueCalls, want)
+	}
+	if commitReads != 1 {
+		t.Fatalf("the finalization proof fetched the merged commit %d times before any issue I/O, want exactly 1", commitReads)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,15 +1141,14 @@ func TestReviewHotUpgradeTrueCrashMergingReconcile(t *testing.T) {
 	if final.State != store.Reconcile || final.PendingEffect != "merge:"+fx.candidate {
 		t.Fatalf("crashed merge = %+v, want reconcile with pending_effect merge:<sha>", final)
 	}
-	if !strings.Contains(final.ReconcileReason, "/resume") || !strings.Contains(final.ReconcileReason, "/retry-merge") ||
-		strings.Contains(final.ReconcileReason, "resolve_unmerged") || strings.Contains(final.ReconcileReason, "/resolve-unmerged") {
-		t.Fatalf("reconcile prompt does not offer the merge recovery action: %+v", final)
-	}
 	if !strings.Contains(final.ReconcileReason, "merging") ||
-		!strings.Contains(final.ReconcileReason, final.PendingEffect) ||
-		strings.Contains(final.ReconcileReason, "approve_merge") ||
-		strings.Contains(final.ReconcileReason, "retry_review") {
-		t.Fatalf("wrong recovery actions: %s", final.ReconcileReason)
+		!strings.Contains(final.ReconcileReason, "durable operation was still pending") {
+		t.Fatalf("reconcile reason lost phase or cause: %s", final.ReconcileReason)
+	}
+	for _, command := range []string{"resume", "resolve_unmerged", "/resolve-unmerged", "approve_merge", "retry_review"} {
+		if strings.Contains(final.ReconcileReason, command) {
+			t.Fatalf("persisted reconcile reason contains command %q: %s", command, final.ReconcileReason)
+		}
 	}
 	attention, err := db.OpenAttention(t.Context(), seed.ID)
 	if err != nil || attention.Kind != "reconcile_required" || attention.Prompt != final.ReconcileReason {

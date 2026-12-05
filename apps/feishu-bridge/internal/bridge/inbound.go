@@ -11,6 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // reply/steer/action kinds used inside durable action plans.
@@ -18,9 +19,9 @@ const (
 	actReply           = "reply"
 	actSteer           = "steer"
 	actApproveMerge    = "approve_merge"
-	actResume          = "resume"
-	actResolveUnmerged = "resolve_unmerged"
-	actCancel          = "cancel"
+	actResume          = reconcile.Resume
+	actResolveUnmerged = reconcile.ResolveUnmerged
+	actCancel          = reconcile.Cancel
 )
 
 // handleBoundMessage dispatches one message inside a bound topic thread.
@@ -234,30 +235,39 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	command := ""
+	confirmed := false
 	if !hasGuardDisqualifier(msg) {
-		switch normalizeCommand(msg.Text) {
-		case "/resume":
-			command = actResume
-		case "/resolve-unmerged", "/resolve_unmerged":
-			command = actResolveUnmerged
-		case "/retry-merge":
-			if mergePending(detail.PendingEffect) {
-				command = actResolveUnmerged
-			}
-		case "/cancel":
-			command = actCancel
+		effect := reconcile.Parse(detail.PendingEffect)
+		// Keep Feishu's case-insensitive /retry-merge spelling and send
+		// the exact command the daemon validates against the journal.
+		if effect.Allows(reconcile.ResolveUnmerged) && normalizeCommand(msg.Text) == "/retry-merge" {
+			msg.Text = reconcile.ResolveCommand
+		}
+		if action, conf, ok := effect.Interpret(msg.Text); ok {
+			command, confirmed = action, conf
 		}
 	}
 	if command == "" {
 		return s.enqueueHint(ctx, binding, msg,
-			"任务正在人工核对中。"+reconcileGuidance(detail.PendingEffect), "reconcile-hint")
+			"任务正在人工核对中。"+reconcileReplyInstructions(detail.PendingEffect), "reconcile-hint")
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
-			"核对操作仅限项目管理员。"+reconcileGuidance(detail.PendingEffect), "not-approver")
+			"核对操作仅限项目管理员。"+reconcileReplyInstructions(detail.PendingEffect), "not-approver")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
+	}
+	if confirmed {
+		// Bind explicit recovery to the attention that was open when the
+		// operator sent the command.
+		attention := detail.Attention
+		if msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt) {
+			s.logger().Info("recovery confirmation with stale or missing timestamp; prompting instead of authorizing",
+				"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", attention.CreatedAt)
+			return s.enqueueHint(ctx, binding, msg,
+				"这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。", "stale-confirm")
+		}
 	}
 	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command)
 	return err
@@ -289,6 +299,10 @@ func (s *Service) cancelDenied(ctx context.Context, binding *store.Binding, msg 
 	return s.enqueueHint(ctx, binding, msg,
 		"只有需求提出人或项目管理员可以取消该任务。", "cancel-denied")
 }
+
+// mergeVerificationHint names the known-merged verification phase for the
+// Feishu surfaces; the shared policy decides which actions it permits.
+const mergeVerificationHint = "PR 已合并，正在核对合并提交。"
 
 // hasGuardDisqualifier reports whether the message context disqualifies
 // approval words and authoritative slash commands: @mentioning others in
@@ -401,7 +415,7 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 	}
 	if err == nil {
 		if plan.Kind == actResume || plan.Kind == actResolveUnmerged {
-			return true, s.enqueueHint(ctx, binding, msg, "已接受恢复指令，任务会继续执行。", "resume-accepted")
+			return true, s.enqueueHint(ctx, binding, msg, "已接受恢复指令，任务将核对当前状态后处理。", "resume-accepted")
 		}
 		return true, nil
 	}
