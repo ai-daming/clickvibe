@@ -145,16 +145,80 @@ var markdownTextEscaper = strings.NewReplacer(
 	`<`, `\<`, `>`, `\>`, `&`, `\&`, `:`, `\:`,
 )
 
-// mergedTitleBudget bounds the defensively flattened stored title.
-const mergedTitleBudget = 120
+// mergedLineBudgetPx estimates the space for a summary at 16px, allowing
+// for 16px of padding on each side of a 300px card.
+const mergedLineBudgetPx = 264
 
-// truncateRunes bounds s to max runes with an ellipsis.
-func truncateRunes(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
+const (
+	mergedStatusPrefix = "✅ "
+	mergedSeparator    = "："
+)
+
+// mergedRunePx estimates one rune's display width in pixels at the default
+// 16px system font, conservatively: non-ASCII runes count as full-width
+// 16px glyphs, spaces as ~5px, the widest ASCII glyphs (M W m w @) as 16px,
+// '*' as 6px and other ASCII as ~9px; zero-width runes (combining marks,
+// joiners, selectors) count 0px.
+func mergedRunePx(r rune) int {
+	if r <= unicode.MaxASCII {
+		switch r {
+		case ' ':
+			return 5
+		case '*':
+			return 6
+		case 'M', 'W', 'm', 'w', '@':
+			return 16
+		}
+		return 9
 	}
-	return string(runes[:max]) + "…"
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
+		return 0
+	}
+	return 16
+}
+
+// mergedTextPx sums the estimated display width of s in pixels.
+func mergedTextPx(s string) int {
+	width := 0
+	for _, r := range s {
+		width += mergedRunePx(r)
+	}
+	return width
+}
+
+// mergedTitleBudgetPx reserves space for the status prefix, issue label
+// and separator before sizing the title.
+func mergedTitleBudgetPx(label string) int {
+	budget := mergedLineBudgetPx - mergedTextPx(mergedStatusPrefix) - mergedTextPx(label)
+	if label != "" {
+		budget -= mergedTextPx(mergedSeparator)
+	}
+	return budget
+}
+
+// truncateMergedTitle bounds the flattened title to maxPx estimated display
+// pixels, returning "" when not even the ellipsis fits. It truncates before
+// Markdown escaping, and on a cut it trims a trailing space or dangling
+// joiner while keeping combining marks and variation selectors attached to
+// their visible glyph.
+func truncateMergedTitle(title string, maxPx int) string {
+	if mergedTextPx(title) <= maxPx {
+		return title
+	}
+	const ellipsis = "…"
+	remaining := maxPx - mergedTextPx(ellipsis)
+	if remaining < 0 {
+		return ""
+	}
+	cut := 0
+	for i, r := range title {
+		remaining -= mergedRunePx(r)
+		if remaining < 0 {
+			cut = i
+			break
+		}
+	}
+	return strings.TrimRight(title[:cut], " \u200d") + ellipsis
 }
 
 // Encode delimiters that can change the structure of a Markdown link.
@@ -178,11 +242,13 @@ func safeMarkdownLink(link string) string {
 }
 
 func mergedSummaryMarkdown(card IntakeCardContent) string {
-	label, title := strings.TrimSpace(card.MergedIssue),
-		truncateRunes(strings.Join(strings.Fields(card.MergedTitle), " "), mergedTitleBudget)
+	label, title := strings.TrimSpace(card.MergedIssue), strings.Join(strings.Fields(card.MergedTitle), " ")
+	if title != "" {
+		title = truncateMergedTitle(title, mergedTitleBudgetPx(label))
+	}
 	switch {
 	case label != "" && title != "":
-		label += "：" + title
+		label += mergedSeparator + title
 	case label == "":
 		label = title
 	}
@@ -195,12 +261,12 @@ func mergedSummaryMarkdown(card IntakeCardContent) string {
 		if text == "" {
 			text = "查看详情"
 		}
-		return "✅ [" + text + "](" + link + ")"
+		return mergedStatusPrefix + "[" + text + "](" + link + ")"
 	}
 	if text == "" {
 		text = "本次需求已完成合并。"
 	}
-	return "✅ " + text
+	return mergedStatusPrefix + text
 }
 
 // mergedResultPadding reports whether r is edge filler (whitespace or

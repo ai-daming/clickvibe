@@ -940,6 +940,40 @@ func TestMergedCardPatchCompactWiring(t *testing.T) {
 	}
 }
 
+// TestMergedCardPatchBoundsVisibleTitleKeepsStoredTitle pins the review
+// finding end to end: the sender bounds ONLY the visible summary line to
+// the 264px pixel budget (for label "#17" that is exactly 11 CJK runes plus
+// the ellipsis), while the persisted outbox row keeps the full stored title
+// intact for later folds and replays — one PATCH, zero GETs.
+func TestMergedCardPatchBoundsVisibleTitleKeepsStoredTitle(t *testing.T) {
+	const pr = "https://github.com/ai-daming/clickvibe/pull/291"
+	const reproTitle = "优化飞书桥接任务合并完成后的进度卡片显示与历史消息兼容并保留执行详情和回退链接"
+	fx := &execCardFixture{patchAccept: mergedCardHeader}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	updateKey := queueMergedCardRow(t, ctx, h, store.IntakeCard{Anchor: execCardAnchor,
+		CardOnly: true, Phase: "merged", Finished: true, PRURL: pr, MergedTitle: reproTitle},
+		mergedIssueKey)
+
+	h.pollOutbox(t, ctx)
+	requireMergedRowState(t, ctx, h, fx, updateKey)
+	// 21px prefix + 27px label + 16px separator + 16px ellipsis leave
+	// 184px of text — exactly 11 CJK runes of the 264px line budget.
+	mergedPatchShape(t, fx, `✅ [#17：优化飞书桥接任务合并完…](`+pr+`)`, false)
+
+	item, err := h.db.OutboxItem(ctx, updateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.IntakeCard == nil || payload.IntakeCard.MergedTitle != reproTitle {
+		t.Fatalf("persisted row title = %+v, want the full stored title", payload.IntakeCard)
+	}
+}
+
 // TestMergedCardPatchRejectionKeepsBehavior pins the unchanged definite-
 // rejection behavior on a merged row: the bounded refusal (HTTP status and
 // Feishu code) logs safely, the CardOnly row completes without a receipt,

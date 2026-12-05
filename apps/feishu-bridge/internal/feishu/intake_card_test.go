@@ -339,14 +339,14 @@ func TestIntakeCardJSONMergedSummaryFallbacks(t *testing.T) {
 		},
 		{
 			name: "HTML and autolink injection is neutralized", card: IntakeCardContent{Phase: "merged", Finished: true,
-				MergedIssue: "#1", MergedTitle: `<https://evil.com> & <b>x</b>：冒号`, MergedLink: pr, Timeline: []string{"步骤一"}},
-			want: `✅ [#1：\<https\://evil.com\> \& \<b\>x\</b\>：冒号](` + pr + `)`, wantBlocks: 2,
+				MergedIssue: "#1", MergedTitle: `<https://x.y> & <b>x</b>`, MergedLink: pr, Timeline: []string{"步骤一"}},
+			want: `✅ [#1：\<https\://x.y\> \& \<b\>x\</b\>](` + pr + `)`, wantBlocks: 2,
 		},
 		{
 			name: "multiline overlong title is flattened and bounded, punctuation kept",
 			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#1",
 				MergedTitle: "第一行\t第二行，继续！" + strings.Repeat("字", 130), MergedLink: pr, Timeline: []string{"步骤一"}},
-			want:       "✅ [#1：第一行 第二行，继续！" + strings.Repeat("字", 109) + "…](" + pr + ")",
+			want:       "✅ [#1：第一行 第二行，继续！字…](" + pr + ")",
 			wantBlocks: 2,
 		},
 		{
@@ -379,6 +379,101 @@ func TestIntakeCardJSONMergedSummaryFallbacks(t *testing.T) {
 		if line := decodeMergedMarkdown(t, env, 0); line != tc.want {
 			t.Errorf("%s: summary line = %q, want %q", tc.name, line, tc.want)
 		}
+	}
+}
+
+// The prefix, Issue label and separator leave 191 estimated pixels for
+// the title with #240, including the ellipsis when needed.
+func TestIntakeCardJSONMergedTitleBudget(t *testing.T) {
+	const pr = "https://github.com/acme/widget/pull/9"
+	cases := []struct{ name, title, want string }{
+		{
+			name:  "title exactly at the budget stays whole",
+			title: strings.Repeat("字", 11) + "a*",
+			want:  "✅ [#240：" + strings.Repeat("字", 11) + `a\*](` + pr + ")",
+		},
+		{
+			name:  "one cjk rune over the budget gains the ellipsis",
+			title: strings.Repeat("字", 12), // 192px > 191px → 10 glyphs + …
+			want:  "✅ [#240：" + strings.Repeat("字", 10) + "…](" + pr + ")",
+		},
+		{
+			name:  "longest ordinary ASCII title stays whole",
+			title: strings.Repeat("a", 21), // 189px ≤ 191px
+			want:  "✅ [#240：" + strings.Repeat("a", 21) + "](" + pr + ")",
+		},
+		{
+			name:  "one ordinary ascii rune over the boundary gains the ellipsis",
+			title: strings.Repeat("a", 22), // 198px > 191px → 19 glyphs + …
+			want:  "✅ [#240：" + strings.Repeat("a", 19) + "…](" + pr + ")",
+		},
+		{
+			name:  "wide ASCII glyphs use more space",
+			title: strings.Repeat("M", 18), // 288px > 191px → 10 glyphs
+			want:  "✅ [#240：" + strings.Repeat("M", 10) + "…](" + pr + ")",
+		},
+		{
+			name:  "asterisks are sized before escaping",
+			title: strings.Repeat("*", 32), // 192px > 191px → 29 glyphs
+			want:  "✅ [#240：" + strings.Repeat(`\*`, 29) + "…](" + pr + ")",
+		},
+		{
+			name:  "the cut trims a trailing space",
+			title: strings.Repeat("a b", 9), // 207px > 191px → "a b"×7 + "a"
+			want:  "✅ [#240：" + strings.Repeat("a b", 7) + "a…](" + pr + ")",
+		},
+		{
+			name:  "the cut never strands an orphan joiner",
+			title: strings.Repeat("字", 9) + "👩‍💻" + strings.Repeat("字", 30),
+			want:  "✅ [#240：" + strings.Repeat("字", 9) + "👩…](" + pr + ")",
+		},
+		{
+			name:  "truncation precedes escaping and never splits an escape",
+			title: strings.Repeat("字", 10) + "******", // 196px > 191px, raw * counts 6px
+			want:  "✅ [#240：" + strings.Repeat("字", 10) + `\*\*…](` + pr + ")",
+		},
+	}
+	for _, tc := range cases {
+		env := decodeCard(t, IntakeCardContent{Phase: "merged", Finished: true,
+			MergedIssue: "#240", MergedTitle: tc.title, MergedLink: pr, Timeline: []string{"步骤一"}})
+		if line := decodeMergedMarkdown(t, env, 0); line != tc.want {
+			t.Errorf("%s: summary line = %q, want %q", tc.name, line, tc.want)
+		}
+	}
+	// A label too wide to leave room for the ellipsis drops the title whole.
+	longLabel := "#" + strings.Repeat("0", 30)
+	env := decodeCard(t, IntakeCardContent{Phase: "merged", Finished: true,
+		MergedIssue: longLabel, MergedTitle: "字", MergedLink: pr, Timeline: []string{"步骤一"}})
+	if line := decodeMergedMarkdown(t, env, 0); line != "✅ ["+longLabel+"]("+pr+")" {
+		t.Errorf("long label: summary line = %q, want the label alone", line)
+	}
+}
+
+// TestIntakeCardJSONMergedReproTitle pins the issue #240 review fixture:
+// the long Chinese repro title is bounded to the pixel budget inside the
+// clickable PR link text, the same long title degrades identically over the
+// safe Issue fallback and the plain readable line, and the rendered visible
+// line itself stays inside the display budget.
+func TestIntakeCardJSONMergedReproTitle(t *testing.T) {
+	const repro = "优化飞书桥接任务合并完成后的进度卡片显示与历史消息兼容并保留执行详情和回退链接"
+	const pr = "https://github.com/ai-daming/clickvibe/pull/291"
+	const issue = "https://github.com/ai-daming/clickvibe/issues/240"
+	const kept = "优化飞书桥接任务合并" // first 10 CJK runes = 160px of the 175px text budget
+	cases := []struct{ name, link, issueURL, want string }{
+		{"PR destination", pr, "", "✅ [#240：" + kept + "…](" + pr + ")"},
+		{"unsafe PR falls back to the Issue", "javascript:alert(1)", issue, "✅ [#240：" + kept + "…](" + issue + ")"},
+		{"no destination keeps the readable line", "", "", "✅ #240：" + kept + "…"},
+	}
+	for _, tc := range cases {
+		env := decodeCard(t, IntakeCardContent{Phase: "merged", Finished: true,
+			MergedIssue: "#240", MergedTitle: repro, MergedLink: tc.link, IssueURL: tc.issueURL,
+			Timeline: []string{"步骤一"}})
+		if line := decodeMergedMarkdown(t, env, 0); line != tc.want {
+			t.Errorf("%s: summary line = %q, want %q", tc.name, line, tc.want)
+		}
+	}
+	if px := mergedTextPx("✅ #240：" + kept + "…"); px > mergedLineBudgetPx {
+		t.Errorf("repro visible line = %dpx, over the %dpx budget", px, mergedLineBudgetPx)
 	}
 }
 
