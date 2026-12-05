@@ -924,11 +924,8 @@ func (s *Store) StagePreflightRecovery(ctx context.Context, key string) (bool, e
 		if item.Status != OutboxParked {
 			return fmt.Errorf("%w: preflight recovery %s refused: status %s", ErrConflict, key, item.Status)
 		}
-		var p OutboundPayload
-		if err := json.Unmarshal(item.Payload, &p); err != nil || p.IntakeCard == nil {
-			return fmt.Errorf("%w: preflight recovery %s refused: not a qualifying parked notice", ErrConflict, key)
-		}
-		if _, ok := preflightRecoverySource(item, p.ExecutionCardPatchMessageID); !ok {
+		p, ok := parkedRecoveryPayload(item)
+		if !ok {
 			return fmt.Errorf("%w: preflight recovery %s refused: not a qualifying parked notice", ErrConflict, key)
 		}
 		inserted, err := stagePreflightRecoveryTx(tx, item, p, s.now())
@@ -936,6 +933,27 @@ func (s *Store) StagePreflightRecovery(ctx context.Context, key string) (bool, e
 		return err
 	})
 	return staged, err
+}
+
+// parkedRecoveryPayload extracts the claimed target and applies the shared
+// recovery predicate. The caller checks the parked status.
+func parkedRecoveryPayload(item Outbox) (OutboundPayload, bool) {
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil || p.IntakeCard == nil {
+		return OutboundPayload{}, false
+	}
+	return preflightRecoverySource(item, p.ExecutionCardPatchMessageID)
+}
+
+// CanStagePreflightRecovery reports whether this snapshot of a parked
+// notice qualifies for recovery. StagePreflightRecovery checks the current
+// row again inside its write transaction.
+func (o Outbox) CanStagePreflightRecovery() bool {
+	if o.Status != OutboxParked {
+		return false
+	}
+	_, ok := parkedRecoveryPayload(o)
+	return ok
 }
 
 // PrepareCardPatchTextFallback durably converts a claimed progress-card

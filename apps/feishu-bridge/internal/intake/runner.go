@@ -238,10 +238,20 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		if through, ok := strings.CutPrefix(all[markerIdx].MessageID, "preflight:"); ok && through != "" {
 			// The recovery anchors on the marker's batch, not the current turn.
 			feedbackRecoveryKey = store.PreflightRecoveryKey(in.ID, through)
+			// Verified terminal delivery states page the operator BEFORE any
+			// model run; never a wait, resend or promotion.
+			if noticeState == preflightNoticeOriginalParked {
+				s.preflightNoticeStoppedFeedback(ctx, &in, through, last.MessageID)
+				return
+			}
+			if noticeState == preflightNoticeRecoveryParked {
+				s.preflightRecoveryParkedFeedback(ctx, &in, feedbackRecoveryKey, last.MessageID)
+				return
+			}
 		}
 		if stageLegacy {
-			// The original is parked and its recovery row is missing (legacy
-			// park, or a park whose atomic staging rolled back): stage it once.
+			// The original is parked, qualifies for staging, and its recovery
+			// row is missing: stage it once.
 			s.stagePreflightRecovery(ctx, in.ID, all[markerIdx].MessageID)
 		}
 	}
@@ -891,16 +901,20 @@ func latestPreflightNotice(rows []store.Message) int {
 
 // preflightNoticeState classifies the confirmed-delivery evidence of the
 // latest preflight notice for feedback wording: unproven (pending, missing,
-// or parked with a recovery that is not itself parked), recovery-parked
-// (the staged plain-text recovery expired into parked state, needing an
-// operator check), oversized (persisted proof exceeds the transport budget
-// on the notice or recovery row — never honored, operator report only), or
-// proven (confirmed delivered — original card path or recovery text path —
-// with the exact matching handled receipt).
+// or parked with a recovery that is not itself parked), original-parked
+// (parked original whose recovery row is missing and which fails the
+// shared staging predicate — terminally stopped, operator page names the
+// original key), recovery-parked (the staged plain-text recovery expired
+// into parked state, needing an operator check), oversized (persisted
+// proof exceeds the transport budget on the notice or recovery row — never
+// honored, operator report only), or proven (confirmed delivered —
+// original card path or recovery text path — with the exact matching
+// handled receipt).
 type preflightNoticeState int
 
 const (
 	preflightNoticeUnproven preflightNoticeState = iota
+	preflightNoticeOriginalParked
 	preflightNoticeRecoveryParked
 	preflightNoticeOversized
 	preflightNoticeProven
@@ -987,8 +1001,14 @@ func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string,
 	recoveryKey := store.PreflightRecoveryKeyForNotice(key)
 	recovery, err := s.be.OutboxItem(ctx, recoveryKey)
 	if errors.Is(err, store.ErrNotFound) {
-		// Legacy row parked without recovery staging: stage it on this turn.
-		return -1, preflightNoticeUnproven, true
+		// Legacy row parked without recovery staging: stage it on this turn
+		// only when the parked original still qualifies (shared predicate);
+		// otherwise delivery is terminally stopped with no automatic
+		// recovery record.
+		if item.CanStagePreflightRecovery() {
+			return -1, preflightNoticeUnproven, true
+		}
+		return -1, preflightNoticeOriginalParked, false
 	}
 	if err != nil {
 		if ctx.Err() == nil {
@@ -1044,6 +1064,41 @@ func (s *Service) stagePreflightRecovery(ctx context.Context, intakeID, markerMe
 			"intake", intakeID, "phase", "preflight:recovery", "error", ghDiagnostic(err.Error()))
 	}
 	s.deferFailure(intakeID)
+}
+
+// preflightNoticeStoppedFeedback pages the operator about the terminally
+// parked ORIGINAL notice row (no automatic recovery record exists) under a
+// stable per-turn plain-text key: safe reason, exact original outbox key,
+// intake, the --status parked_outbox check and a report to the Feishu
+// Bridge maintainers. No wait, no resend; reprocessing dedupes on the key.
+func (s *Service) preflightNoticeStoppedFeedback(ctx context.Context, in *store.Intake, noticeThrough, turnID string) {
+	noticeKey := preflightNoticeKey(in.ID, noticeThrough)
+	slog.Warn("parked preflight notice without an automatic recovery record; delivery stopped",
+		"intake", in.ID, "phase", "preflight:notice-delivery")
+	text := fmt.Sprintf("⚠️ 预检结果通知已停放，且没有可用的自动恢复记录，投递已终止。"+
+		"请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），"+
+		"核对以下 key 是否出现在 parked_outbox 中（intake %s），并将 key 与状态报告给 Feishu Bridge 维护人员：%s。",
+		in.ID, noticeKey)
+	if err := s.enqueueNotice(ctx, in, "preflight-stopped:"+turnID, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue terminal-parked notice feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
+}
+
+// preflightRecoveryParkedFeedback pages the operator when the staged
+// recovery itself expired into parked, under the existing per-turn key and
+// copy — now also before any model run.
+func (s *Service) preflightRecoveryParkedFeedback(ctx context.Context, in *store.Intake, recoveryKey, turnID string) {
+	slog.Warn("staged preflight recovery expired into parked; delivery stopped",
+		"intake", in.ID, "phase", "preflight:notice-delivery")
+	text := "预检结果卡片和补发文字均未能确认送达。本轮确认暂不生效。\n" +
+		fmt.Sprintf("请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），核对 parked_outbox 中的投递（key %s，intake %s），并将投递状态报告给 Feishu Bridge 维护人员。", recoveryKey, in.ID)
+	if err := s.enqueueNotice(ctx, in, "preflight-parked:"+turnID, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue preflight feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
 }
 
 // Feishu creation and local delivery/admission times have millisecond
@@ -1212,22 +1267,18 @@ func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through
 }
 
 // Delivery feedback uses separate text keys so a pending turn can receive
-// updated guidance if recovery parks or delivery becomes proven.
+// updated guidance if delivery becomes proven. The recovery-parked operator
+// page fires earlier, before any model run.
 func (s *Service) analysisFailureForNotice(ctx context.Context, in *store.Intake, through, fallback string, failure error, state preflightNoticeState, recoveryKey string) {
 	if recoveryKey == "" || (state == preflightNoticeProven && !isPreflightTimingError(failure)) {
 		s.analysisFailure(ctx, in, through, fallback)
 		return
 	}
 	var keySuffix, text string
-	switch state {
-	case preflightNoticeProven:
+	if state == preflightNoticeProven {
 		keySuffix = "analysis-retry:" + through
 		text = fallback + "本次预检确认缺少可核实的预检后消息。请需求提出人在看到预检结果后重新发送：若要关闭，请明确确认关闭；若要建单，请说明尚未覆盖的具体差异并明确要求新建 Issue。"
-	case preflightNoticeRecoveryParked:
-		keySuffix = "preflight-parked:" + through
-		text = "预检结果卡片和补发文字均未能确认送达。本轮确认暂不生效。\n" +
-			fmt.Sprintf("请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），核对 parked_outbox 中的投递（key %s，intake %s），并将投递状态报告给 Feishu Bridge 维护人员。", recoveryKey, in.ID)
-	default:
+	} else {
 		keySuffix = "preflight-wait:" + through
 		text = "预检结果通知还没有确认送达群里，请先等待通知送达。"
 	}

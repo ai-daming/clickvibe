@@ -16,6 +16,7 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -427,18 +428,19 @@ func TestReviewPreflightParkedRecoveryLifecycle(t *testing.T) {
 	// Feedback transition: the recovery row itself expires into parked —
 	// only now does the SAME turn get the operator copy under its own key,
 	// naming clickvibe-feishu --status, the parked_outbox section, the exact
-	// recoverable key and the intake id; the earlier wait row stays.
+	// recoverable key and the intake id; the earlier wait row stays. The
+	// verified terminal branch fires BEFORE any model run, so no scripted
+	// result is consumed here.
 	if err := db.Change(ctx, func(tx *store.Tx) error {
 		_, err := tx.Exec("UPDATE outbox SET status='parked' WHERE key=?", recoveryKey)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ag.results = append(ag.results, Result{
-		Intent: IntentCancel, Reply: "好的，不建了",
-		DecisionMessageID: "m2", DecisionSenderOpenID: in.RequesterOpenID,
-	})
 	svc.processIntake(ctx, in)
+	if got := ag.callCount(); got != 3 {
+		t.Fatalf("model calls = %d, want 3 (no extra call at the recovery park)", got)
+	}
 	parkedMsg, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":preflight-parked:m2")
 	if err != nil {
 		t.Fatalf("parked feedback missing: %v", err)
@@ -696,5 +698,182 @@ func TestReviewPreflightPendingNoticeWaitsForEvidence(t *testing.T) {
 	}
 	if strings.Contains(fp.Text, "重新发送") || strings.Contains(fp.Text, "--status") {
 		t.Fatalf("pending-state feedback must neither ask for a resend nor the operator path: %s", fp.Text)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F6 terminal parked original: an expired park without a claimed card
+// dispatch fails the shared staging predicate, so the barrier reports the
+// original-parked state and the same-topic followup takes the early stable
+// idempotent plain-text operator branch BEFORE any model run. A failed
+// recovery lookup read never infers that terminal state.
+// ---------------------------------------------------------------------------
+
+// pfExpireNoticeSQLite parks the notice row exactly the way the production
+// retry deadline parks it: one aged first attempt, then BeginOutbox's
+// local park — no journaled card dispatch, no remote receipt, no recovery
+// row (the payload of an unclaimed row can never qualify).
+func pfExpireNoticeSQLite(t *testing.T, db *store.Store, intakeID, through string) {
+	t.Helper()
+	ctx := context.Background()
+	key := preflightNoticeKey(intakeID, through)
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET first_attempt_at=? WHERE key=? AND status=?",
+			time.Now().Add(-56*time.Minute).UnixMilli(), key, store.OutboxPending)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if eligible, err := db.BeginOutbox(ctx, key); err != nil || eligible {
+		t.Fatalf("expired begin = %v (err=%v), want a local park", eligible, err)
+	}
+	item, err := db.OutboxItem(ctx, key)
+	if err != nil || item.Status != store.OutboxParked || item.MessageID != "" {
+		t.Fatalf("expired notice = %+v (err=%v), want parked without a receipt", item, err)
+	}
+	if _, err := db.OutboxItem(ctx, store.PreflightRecoveryKey(intakeID, through)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expiry park must not stage a recovery: %v", err)
+	}
+}
+
+// pfStoppedPageSQLite fetches and decodes the terminal-parked operator page
+// queued for one turn.
+func pfStoppedPageSQLite(t *testing.T, db *store.Store, intakeID, through string) (store.Outbox, store.OutboundPayload) {
+	t.Helper()
+	page, err := db.OutboxItem(context.Background(), "notice:intake:"+intakeID+":preflight-stopped:"+through)
+	if err != nil {
+		t.Fatalf("terminal-parked operator page missing: %v", err)
+	}
+	var pp store.OutboundPayload
+	if err := json.Unmarshal(page.Payload, &pp); err != nil {
+		t.Fatal(err)
+	}
+	return page, pp
+}
+
+// failingRecoveryLookupStore fails exactly the parked notice's recovery-row
+// read with the raw fixture cause.
+type failingRecoveryLookupStore struct {
+	storeAdapter
+	fail int
+}
+
+func (f *failingRecoveryLookupStore) OutboxItem(ctx context.Context, key string) (store.Outbox, error) {
+	if f.fail > 0 && store.IsPreflightRecoveryKey(key) {
+		f.fail--
+		return store.Outbox{}, errors.New("preflight inject: recovery lookup failed token=fixture-private-value " + strings.Repeat("x", 300) + " end-of-error")
+	}
+	return f.storeAdapter.OutboxItem(ctx, key)
+}
+
+// A failed recovery lookup never infers a terminal state: the notice stays
+// unproven, nothing stages, the model still runs into the timing gate and
+// the sanitized cause is logged. With the read healthy, the expired park
+// (no claimed card dispatch) fails the shared predicate, so the SAME turn
+// takes the early operator branch — no model call — and repeating the turn
+// dedupes on the stable page key.
+func TestReviewPreflightOriginalParkedRecoveryReadFailureFailsClosed(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	db, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	svc, _, _ := newTestService(t, &failingRecoveryLookupStore{storeAdapter: storeAdapter{db}, fail: 1}, ag, gh)
+	svc.opts.Debounce = 0
+	in := store.Intake{
+		ID: "in_f6_read", Bot: testRoute.Bot, ChatID: testRoute.ChatID,
+		Repo: testRoute.Repo, RootMessageID: "om_in_f6_read",
+		RequesterOpenID: "ou_req", State: StateCollecting,
+	}
+	ctx := context.Background()
+	if _, err := db.CreateIntake(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddMessage(ctx, store.Message{
+		IntakeID: in.ID, MessageID: "m1", SenderOpenID: "ou_req", Role: RoleUser,
+		Text: "帮我加一个导出功能", CreatedAt: time.Now().Add(-time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.processIntake(ctx, in)
+	if item, err := db.OutboxItem(ctx, preflightNoticeKey(in.ID, "m1")); err != nil || item.Status != store.OutboxPending {
+		t.Fatalf("notice item = %+v (err=%v), want pending", item, err)
+	}
+	pfExpireNoticeSQLite(t, db, in.ID, "m1")
+	logs := captureWarnLogs(t)
+	noticeKey := preflightNoticeKey(in.ID, "m1")
+	recoveryKey := store.PreflightRecoveryKey(in.ID, "m1")
+
+	pfSubmitSQLiteTurn(t, svc, in, "m2", "不用建了，关闭吧", time.Now())
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m2", DecisionSenderOpenID: in.RequesterOpenID,
+	})
+	svc.processIntake(ctx, in)
+	if got := ag.callCount(); got != 2 {
+		t.Fatalf("model calls = %d, want 2 (hit + parked turn after the failed read)", got)
+	}
+	if _, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":preflight-stopped:m2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("terminal page inferred from a failed read: %v", err)
+	}
+	if _, err := db.OutboxItem(ctx, recoveryKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed read staged a recovery: %v", err)
+	}
+	wait, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":preflight-wait:m2")
+	if err != nil {
+		t.Fatalf("wait feedback missing after the failed read: %v", err)
+	}
+	var wp store.OutboundPayload
+	if err := json.Unmarshal(wait.Payload, &wp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(wp.Text, "等待通知送达") {
+		t.Fatalf("failed-read path must keep the ordinary wait copy: %s", wp.Text)
+	}
+	line := findLogLine(t, logs.String(), "preflight recovery lookup failed")
+	if !strings.Contains(line, "preflight inject: recovery lookup failed [REDACTED]") ||
+		strings.Contains(line, "fixture-private-value") || strings.Contains(line, "end-of-error") {
+		t.Fatalf("recovery-read failure log must carry the sanitized bounded cause: %s", line)
+	}
+	if got, err := db.IntakeByID(ctx, in.ID); err != nil || got.State != StateCollecting || gh.attempts != 0 {
+		t.Fatalf("failed read authorized something: intake=%+v err=%v writes=%d", got, err, gh.attempts)
+	}
+
+	// Healthy read: the verified terminal branch fires for the same turn
+	// under its stable key before any model run.
+	svc.processIntake(ctx, in)
+	page, pp := pfStoppedPageSQLite(t, db, in.ID, "m2")
+	if page.Status != store.OutboxPending || pp.IntakeCard != nil || pp.ReplyTo != in.RootMessageID {
+		t.Fatalf("terminal page = %+v %+v, want pending plain text on the topic", page, pp)
+	}
+	for _, fragment := range []string{
+		"投递已终止", "clickvibe-feishu --config", "parked_outbox", "维护人员", noticeKey, in.ID,
+	} {
+		if !strings.Contains(pp.Text, fragment) {
+			t.Fatalf("terminal page missing %q: %s", fragment, pp.Text)
+		}
+	}
+	for _, forbidden := range []string{"等待通知送达", "重新发送", "人工建单", "已超过重试窗口"} {
+		if strings.Contains(pp.Text, forbidden) {
+			t.Fatalf("terminal page must not contain %q: %s", forbidden, pp.Text)
+		}
+	}
+	findLogLine(t, logs.String(), "phase=preflight:notice-delivery")
+	if got := ag.callCount(); got != 2 {
+		t.Fatalf("model calls after terminal page = %d, want 2", got)
+	}
+
+	// Idempotency: repeating the turn keeps exactly one page, no model call.
+	svc.processIntake(ctx, in)
+	if page2, pp2 := pfStoppedPageSQLite(t, db, in.ID, "m2"); page2.ID != page.ID || pp2.Text != pp.Text {
+		t.Fatal("repeat must dedupe on the stable page key")
+	}
+	if got := ag.callCount(); got != 2 {
+		t.Fatalf("model calls after repeat = %d, want 2", got)
+	}
+	if _, err := db.OutboxItem(ctx, recoveryKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("terminal park staged a recovery: %v", err)
 	}
 }

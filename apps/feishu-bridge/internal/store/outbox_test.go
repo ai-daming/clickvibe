@@ -1203,6 +1203,11 @@ func TestStagePreflightRecoveryLegacyParkedRowIdempotent(t *testing.T) {
 		t.Fatalf("legacy park must not stage: %v", err)
 	}
 
+	if item, err := db.OutboxItem(ctx, noticeKey); err != nil {
+		t.Fatalf("parked notice row: %v", err)
+	} else if !item.CanStagePreflightRecovery() {
+		t.Fatal("qualifying parked notice must report CanStagePreflightRecovery")
+	}
 	// Lazy staging on a later intake turn: staged once, then idempotent.
 	staged, err := db.StagePreflightRecovery(ctx, noticeKey)
 	if err != nil || !staged {
@@ -1218,6 +1223,9 @@ func TestStagePreflightRecoveryLegacyParkedRowIdempotent(t *testing.T) {
 
 	// Narrow shapes: pending rows and missing rows never stage.
 	noticeKey2 := seedPreflightNoticeRow(t, db, recoveryTestIntake, "om_m2", root)
+	if item2, err := db.OutboxItem(ctx, noticeKey2); err != nil || item2.CanStagePreflightRecovery() {
+		t.Fatalf("pending notice = %+v (err=%v), must not report stageable", item2, err)
+	}
 	if _, err := db.StagePreflightRecovery(ctx, noticeKey2); !errors.Is(err, ErrConflict) {
 		t.Fatalf("pending row staging = %v, want ErrConflict", err)
 	}
@@ -1231,6 +1239,9 @@ func TestStagePreflightRecoveryLegacyParkedRowIdempotent(t *testing.T) {
 	}
 	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil {
 		t.Fatal(err)
+	}
+	if execItem, err := db.OutboxItem(ctx, executionTestUpdateKey); err != nil || execItem.CanStagePreflightRecovery() {
+		t.Fatalf("parked non-notice row = %+v (err=%v), must not report stageable", execItem, err)
 	}
 	if _, err := db.StagePreflightRecovery(ctx, executionTestUpdateKey); !errors.Is(err, ErrConflict) {
 		t.Fatalf("non-notice parked row staging = %v, want ErrConflict", err)
