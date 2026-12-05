@@ -15,6 +15,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
+
+	// Embed the IANA timezone database so attention_reminder.timezone
+	// validation and scheduling work in static (CGO_ENABLED=0) single-binary
+	// deployments whose runtime image has no /usr/share/zoneinfo. The
+	// embedded database is only consulted when the system copy is missing.
+	_ "time/tzdata"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/protocol"
 )
@@ -70,6 +77,54 @@ type Route struct {
 	MergeApprovers []string `json:"merge_approvers"`
 }
 
+// AttentionReminder is the optional top-level scheduled attention digest
+// policy (issue #242). The whole object is optional and the digest is off by
+// default: when the key is absent, or when enabled is false, every other
+// field is ignored and no digest is ever scheduled. All fields are JSON
+// optional; exact defaults and the scheduling semantics live in
+// apps/feishu-bridge/README.md §工作时段注意力汇总.
+type AttentionReminder struct {
+	// Enabled turns the digest on. Default false.
+	Enabled bool `json:"enabled"`
+	// Timezone is a required IANA timezone name (e.g. "Asia/Shanghai")
+	// resolved with time.LoadLocation; every wall-clock field below is
+	// interpreted in this zone.
+	Timezone string `json:"timezone"`
+	// Workdays are ISO weekday numbers, 1 (Monday) … 7 (Sunday). Empty
+	// defaults to Monday–Friday.
+	Workdays []int `json:"workdays"`
+	// WindowStart/WindowEnd are strict local "HH:MM" bounds of the working
+	// window on each working day (start < end, same local day; no overnight
+	// windows). Defaults "09:00"…"19:00".
+	WindowStart string `json:"window_start"`
+	WindowEnd   string `json:"window_end"`
+	// TriggerTimes are local "HH:MM" dispatch points inside the window;
+	// each trigger opens one digest window that ends at the next trigger or
+	// at window_end. Empty defaults to ["10:00", "16:00"].
+	TriggerTimes []string `json:"trigger_times"`
+	// MinAgeMinutes is the minimum open-attention age for a task to be
+	// listed. Zero defaults to 60. The cap is a pure overflow guard (10
+	// years in minutes, far below any time.Duration limit), not a policy.
+	MinAgeMinutes int `json:"min_age_minutes"`
+}
+
+// Defaults for an enabled AttentionReminder whose optional fields are empty.
+const (
+	DefaultReminderWindowStart = "09:00"
+	DefaultReminderWindowEnd   = "19:00"
+	DefaultReminderMinAge      = 60
+)
+
+// varReminderTriggers is the default trigger schedule.
+var defaultReminderTriggers = []string{"10:00", "16:00"}
+
+// defaultReminderWorkdays is Monday–Friday in ISO numbering.
+var defaultReminderWorkdays = []int{1, 2, 3, 4, 5}
+
+// maxReminderMinAge caps min_age_minutes at a value no time.Duration can
+// overflow (10 years of minutes); it is not a policy choice.
+const maxReminderMinAge = 10 * 365 * 24 * 60
+
 // IntakeAgent configures the read-only research agent used while collecting
 // a request before an issue is filed.
 type IntakeAgent struct {
@@ -98,6 +153,10 @@ type Config struct {
 	// path traversal; the default is empty, which disables report file
 	// reading entirely (inline summaries only).
 	FrontDeskReportDirs []string `json:"front_desk_report_dirs,omitempty"`
+	// AttentionReminder is the optional scheduled attention digest policy;
+	// nil (key absent) means the digest is off. The pointer preserves the
+	// absent/present distinction under strict JSON decoding.
+	AttentionReminder *AttentionReminder `json:"attention_reminder"`
 }
 
 // Reasonable upper bounds so downstream byte/time multiplications
@@ -260,6 +319,102 @@ func (c *Config) applyDefaults() {
 			c.Bots[name] = bot
 		}
 	}
+	if c.AttentionReminder != nil && c.AttentionReminder.Enabled {
+		c.AttentionReminder.applyDefaults()
+	}
+}
+
+// reminderClockRe matches a strict local "HH:MM" wall-clock string.
+var reminderClockRe = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+
+func (r *AttentionReminder) applyDefaults() {
+	if len(r.Workdays) == 0 {
+		r.Workdays = append([]int(nil), defaultReminderWorkdays...)
+	}
+	if r.WindowStart == "" {
+		r.WindowStart = DefaultReminderWindowStart
+	}
+	if r.WindowEnd == "" {
+		r.WindowEnd = DefaultReminderWindowEnd
+	}
+	if len(r.TriggerTimes) == 0 {
+		r.TriggerTimes = append([]string(nil), defaultReminderTriggers...)
+	}
+	if r.MinAgeMinutes == 0 {
+		r.MinAgeMinutes = DefaultReminderMinAge
+	}
+}
+
+// ReminderClock parses a strict "HH:MM" local wall-clock string into minutes
+// since local midnight. Exported so the scheduler and validators share one
+// exact grammar (no "9:30", no seconds, no 24:00).
+func ReminderClock(s string) (int, bool) {
+	if !reminderClockRe.MatchString(s) {
+		return 0, false
+	}
+	return int(s[0]-'0')*600 + int(s[1]-'0')*60 + int(s[3]-'0')*10 + int(s[4]-'0'), true
+}
+
+// ValidateReminder checks one attention reminder policy. Only meaningful for
+// an enabled policy; a disabled one is inert and its fields are ignored.
+func ValidateReminder(r AttentionReminder) error {
+	if !r.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(r.Timezone) == "" {
+		return errors.New("attention_reminder.timezone is required when enabled")
+	}
+	// "Local" names the process's ambient zone, which is environment-dependent
+	// and would silently change schedules between hosts: refuse it.
+	if strings.EqualFold(strings.TrimSpace(r.Timezone), "Local") {
+		return errors.New("attention_reminder.timezone must name a fixed IANA zone, not Local")
+	}
+	if _, err := time.LoadLocation(strings.TrimSpace(r.Timezone)); err != nil {
+		return fmt.Errorf("attention_reminder.timezone %q is not a valid IANA timezone", r.Timezone)
+	}
+	if len(r.Workdays) > 7 {
+		return errors.New("attention_reminder.workdays carries more than 7 entries")
+	}
+	seenDay := make(map[int]bool, len(r.Workdays))
+	for _, day := range r.Workdays {
+		if day < 1 || day > 7 {
+			return fmt.Errorf("attention_reminder.workdays entry %d must be an ISO weekday 1 (Monday) … 7 (Sunday)", day)
+		}
+		if seenDay[day] {
+			return fmt.Errorf("attention_reminder.workdays entry %d is duplicated", day)
+		}
+		seenDay[day] = true
+	}
+	start, okStart := ReminderClock(r.WindowStart)
+	end, okEnd := ReminderClock(r.WindowEnd)
+	if !okStart {
+		return fmt.Errorf("attention_reminder.window_start %q must be a strict HH:MM time", r.WindowStart)
+	}
+	if !okEnd {
+		return fmt.Errorf("attention_reminder.window_end %q must be a strict HH:MM time", r.WindowEnd)
+	}
+	if start >= end {
+		return fmt.Errorf("attention_reminder.window_start %s must be strictly before window_end %s (same local day, no overnight windows)", r.WindowStart, r.WindowEnd)
+	}
+	if len(r.TriggerTimes) == 0 || len(r.TriggerTimes) > 48 {
+		return fmt.Errorf("attention_reminder.trigger_times must carry 1–48 entries")
+	}
+	for i, raw := range r.TriggerTimes {
+		trigger, ok := ReminderClock(raw)
+		if !ok {
+			return fmt.Errorf("attention_reminder.trigger_times[%d] %q must be a strict HH:MM time", i, raw)
+		}
+		if trigger < start || trigger >= end {
+			return fmt.Errorf("attention_reminder.trigger_times[%d] %s must lie inside the working window [%s, %s)", i, raw, r.WindowStart, r.WindowEnd)
+		}
+	}
+	if r.MinAgeMinutes < 0 {
+		return errors.New("attention_reminder.min_age_minutes must not be negative")
+	}
+	if r.MinAgeMinutes > maxReminderMinAge {
+		return fmt.Errorf("attention_reminder.min_age_minutes must not exceed %d", maxReminderMinAge)
+	}
+	return nil
 }
 
 // Validate checks identifiers, references, uniqueness and URL forms.
@@ -306,6 +461,11 @@ func (c Config) Validate() error {
 	}
 	if agent.FetchMinIntervalSeconds > durationSecondsLimit {
 		return fmt.Errorf("intake_agent.fetch_min_interval_seconds must not exceed %d", durationSecondsLimit)
+	}
+	if c.AttentionReminder != nil {
+		if err := ValidateReminder(*c.AttentionReminder); err != nil {
+			return err
+		}
 	}
 	seenReportDir := make(map[string]bool, len(c.FrontDeskReportDirs))
 	for i, dir := range c.FrontDeskReportDirs {
@@ -487,6 +647,12 @@ func (c Config) clone() Config {
 	out := c
 	out.Daemons = append([]Daemon(nil), c.Daemons...)
 	out.FrontDeskReportDirs = append([]string(nil), c.FrontDeskReportDirs...)
+	if c.AttentionReminder != nil {
+		reminder := *c.AttentionReminder
+		reminder.Workdays = append([]int(nil), c.AttentionReminder.Workdays...)
+		reminder.TriggerTimes = append([]string(nil), c.AttentionReminder.TriggerTimes...)
+		out.AttentionReminder = &reminder
+	}
 	out.Routes = make([]Route, len(c.Routes))
 	for i, route := range c.Routes {
 		route.MergeApprovers = append([]string(nil), route.MergeApprovers...)

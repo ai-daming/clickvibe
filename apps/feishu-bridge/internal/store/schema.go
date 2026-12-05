@@ -160,6 +160,25 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 	last_event_id TEXT NOT NULL DEFAULT '',
 	updated_at INTEGER NOT NULL
 );
+
+-- Permanent dispatch claims for the scheduled attention digest (issue
+-- #242). One insert-once row per (bot, chat_id, canonical repo, window
+-- identity); the window identity is the civil local date + trigger wall
+-- clock encoded as a UTC wall-clock time, so it is stable across restarts,
+-- timezone database updates and repeated (fall-back) wall-clock windows.
+-- Existence alone is the suppression rule: exactly the caller that created
+-- a row may attempt that window's single card POST, and every uncertain
+-- outcome leaves the row in place — so a crash or unknown result can never
+-- be followed by another post for the same window. There are no resume
+-- states and no persisted render bodies.
+CREATE TABLE IF NOT EXISTS digest_claims (
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	window_start_ms INTEGER NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (bot, chat_id, repo, window_start_ms)
+);
 `
 
 // migrate applies the schema transactionally; existing data is untouched.
@@ -183,6 +202,12 @@ CREATE TABLE IF NOT EXISTS sse_cursors (
 // idempotently by baseSchema, so pre-#228 databases gain them during this
 // transaction without any change to existing rows. Read-only opens skip
 // the migration.
+//
+// The digest_claims table (schema version 2, issue #242) backs the
+// scheduled attention digest with a permanent insert-once dispatch claim
+// per bot/chat/repo/window. It is created idempotently by baseSchema, so
+// version-1 databases gain it during this transaction (after a snapshot)
+// without any change to existing rows.
 //
 // On success the authoritative schemaVersion is stamped; the surrounding
 // transaction rolls both the DDL and the stamp back on any failure, so a

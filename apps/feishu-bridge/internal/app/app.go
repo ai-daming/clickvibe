@@ -67,6 +67,10 @@ type App struct {
 	// injection point (no mutable global) so tests can exercise the drain
 	// deadline with a tiny budget.
 	grace time.Duration
+	// nowFn, when set, overrides the digest scheduler's clock. It is an
+	// unexported injection point so tests can pin or move time without
+	// flakes at window boundaries.
+	nowFn func() time.Time
 }
 
 func (a *App) logger() *slog.Logger {
@@ -74,6 +78,16 @@ func (a *App) logger() *slog.Logger {
 		return a.Logger
 	}
 	return slog.Default()
+}
+
+// now is the digest scheduler's clock; production reads wall time once per
+// check and dispatch gates re-read it, so a clock that moves between the
+// card POST and the fallback gate is honored exactly once more.
+func (a *App) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
 }
 
 // graceBudget returns the effective cooperative drain deadline.
@@ -271,6 +285,11 @@ func (a *App) run(ctx context.Context) error {
 	spawn("outbox", a.runOutboxCtx)
 	spawn("reactions", a.runRootReactions)
 	spawn("intake", a.Intake.RunDrain)
+	// runAttentionDigest (issue #242): one supervised stage, only when the
+	// optional top-level attention_reminder policy is enabled.
+	if digestEnabled(a.Config) {
+		spawn("attention-digest", a.runAttentionDigest)
+	}
 	for _, d := range a.Config.Daemons {
 		node := d
 		spawn("bridge-node:"+node.NodeID, func(drain, op context.Context) error {
