@@ -33,13 +33,13 @@ func attentionVerdict(t *testing.T, fields map[string]any) *review.Verdict {
 // TestReviewWaitAttentionShowsBriefAndBlockingFindings drives the real review
 // entrypoint through a WAIT verdict whose brief references F1/F2/F10 and pins
 // the shared needs_input content contract (#233): the decision brief first,
-// structured findings as blocking-first stable groups, the long summary
-// appendix suppressed, the exact raw report persisted, and the state/resume/
+// structured findings as blocking-first stable groups, the summary
+// appendix folded after the findings, the exact raw report persisted, and the state/resume/
 // round semantics plus the valid reply action.
 func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 	f := newStrictFixture(t, "auto-if-green")
 	f.repo.MaxReviewRounds = 1
-	summary := "外部服务阻断\n\n## B. 技术证据附录\n\n" + strings.Repeat("冗长证据。", 300)
+	summary := "外部服务阻断\n\n## B. 技术证据附录\n\n" + strings.Repeat("冗长证据。", 600)
 	s := f.playVerdicts(t, []reviewVerdictStep{{
 		decision: review.Wait, breakerState: "NORMAL", summary: summary,
 		decisionBrief: "配额审批等待中：F1 阻塞合并，F10 是单点故障，F2 可跟进。",
@@ -55,7 +55,7 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 		t.Fatalf("WAIT verdict did not park for a human: state=%s resume=%s rounds=%d trips=%d",
 			final.State, final.ResumeState, final.ReviewRounds, final.ConsecutiveDesignTrips)
 	}
-	prompt := openPrompt(t, f, final.ID)
+	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
 	requireCleanPrompt(t, prompt, []string{"private-url-password", "/resolve-unmerged", "审查轮次上限"}, nil)
 	if !strings.Contains(prompt, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。") {
 		t.Fatalf("WAIT attention lost its intro and valid action: %.400q", prompt)
@@ -83,10 +83,8 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 		t.Fatalf("attention order wrong (brief first, blockers first): brief=%d f1=%d f10=%d f2=%d\n%s",
 			briefAt, f1At, f10At, f2At, prompt)
 	}
-	// The long summary appendix is suppressed so it cannot displace findings.
-	if strings.Contains(prompt, "技术证据附录") || strings.Contains(prompt, "外部服务阻断") {
-		t.Fatalf("summary appendix leaked into the attention: %.400q", prompt)
-	}
+	requireCleanPrompt(t, prompt, []string{"外部服务阻断", "冗长证据。"}, nil)
+	requireCleanPrompt(t, appendix, []string{"外部服务阻断", "F10 迁移", "private-url-password"}, []string{"冗长证据。"})
 	// The persisted report stays the exact raw verdict JSON, appendix included.
 	if final.ReviewReport != s.lastRaw || !strings.Contains(final.ReviewReport, "技术证据附录") {
 		t.Fatalf("raw ReviewReport was altered: %.400q", final.ReviewReport)
@@ -110,8 +108,8 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 // TestReviewRoundLimitAttentionBoundsBriefKeepsFindings covers the
 // max_review_rounds needs_input outlet (#233): a long decision brief and an
 // earlier long finding are truncated at their own bounds while F10, a later
-// blocking finding, still renders complete; the summary appendix stays
-// suppressed; and the valid reply action resumes the Lead with rounds and
+// blocking finding, still renders complete; the summary appendix follows
+// the core; and the valid reply action resumes the Lead with rounds and
 // the raw report preserved.
 func TestReviewRoundLimitAttentionBoundsBriefKeepsFindings(t *testing.T) {
 	f := newStrictFixture(t, "auto-if-green")
@@ -135,7 +133,7 @@ func TestReviewRoundLimitAttentionBoundsBriefKeepsFindings(t *testing.T) {
 		t.Fatalf("round limit did not park for a human: state=%s resume=%s rounds=%d",
 			final.State, final.ResumeState, final.ReviewRounds)
 	}
-	prompt := openPrompt(t, f, final.ID)
+	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
 	requireCleanPrompt(t, prompt, []string{"/resolve-unmerged"}, nil)
 	if !strings.Contains(prompt, "达到配置的审查轮次上限。请确认如何处理以下审查发现。") {
 		t.Fatalf("round-limit attention lost its intro and valid action: %.400q", prompt)
@@ -160,9 +158,8 @@ func TestReviewRoundLimitAttentionBoundsBriefKeepsFindings(t *testing.T) {
 		t.Fatalf("attention not brief-first with blockers ahead of follow-ups: head=%d f10=%d f9=%d\n%s",
 			headAt, f10At, f9At, prompt)
 	}
-	if strings.Contains(prompt, "技术证据附录") || strings.Contains(prompt, "超出轮次限制") {
-		t.Fatalf("summary appendix leaked into the attention: %.400q", prompt)
-	}
+	requireCleanPrompt(t, prompt, []string{"超出轮次限制", "附录。"}, nil)
+	requireCleanPrompt(t, appendix, []string{"超出轮次限制", "F10 迁移", "live-cred-abc123"}, []string{"附录。"})
 	// The bounded prompt fits Feishu's 2600-rune main block.
 	if runes := len([]rune(prompt)); runes > 2600 {
 		t.Fatalf("round-limit attention prompt exceeded Feishu's main block: %d runes", runes)
@@ -324,6 +321,24 @@ func TestReviewAttentionFindingsBudget(t *testing.T) {
 				f1At, f6At, f8At, strings.Count(block, "\n"))
 		}
 	})
+	t.Run("minimum-overflow-prefers-cited-blockers-and-reports-omissions", func(t *testing.T) {
+		var structured []map[string]any
+		var refs []string
+		for i := 1; i <= 40; i++ {
+			id := fmt.Sprintf("F%d", i)
+			refs = append(refs, id)
+			structured = append(structured, map[string]any{
+				"severity": "WARNING", "blocking": i > 10,
+				"summary": id + " 恢复降级路径。" + strings.Repeat("证", 200),
+			})
+		}
+		verdict := attentionVerdict(t, map[string]any{"summary": "须处理阻断项", "structuredFindings": structured})
+		block := reviewFindingsSection(verdict, task, strings.Join(refs, " "))
+		requireCleanPrompt(t, block, []string{"- F10 "}, []string{"- F11 恢复降级路径。", "- F40 恢复降级路径。", "条引用发现因篇幅省略"})
+		if !strings.HasPrefix(block, "- F11 ") || len([]rune(block)) > reviewFindingsLimit {
+			t.Fatalf("cited blocker preference or total bound failed: %.200q", block)
+		}
+	})
 	t.Run("critical-without-blocking-flag-leads", func(t *testing.T) {
 		verdict := attentionVerdict(t, map[string]any{
 			"summary": "附录式总结",
@@ -379,7 +394,8 @@ func TestReviewWaitAttentionPrioritizesReferencedLateFinding(t *testing.T) {
 		t.Fatalf("WAIT verdict did not park for a human: state=%s resume=%s rounds=%d",
 			final.State, final.ResumeState, final.ReviewRounds)
 	}
-	prompt := openPrompt(t, f, final.ID)
+	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
+	requireCleanPrompt(t, appendix, []string{"回滚哨兵"}, []string{"附录引用 F99", "证据。"})
 	requireCleanPrompt(t, prompt,
 		[]string{"技术证据附录", "附录引用 F99", "证据。", "尾部五", "/resolve-unmerged", "审查轮次上限"},
 		[]string{"审查遇到需要人工处理的阻断", "等待配额审批：先修 F10 迁移回滚。",
@@ -499,7 +515,8 @@ func TestReviewAttentionBriefAppendixBounds(t *testing.T) {
 				strings.Repeat("证据。", 120),
 			"structuredFindings": structured,
 		})
-		content := reviewAttentionContent(verdict, task)
+		content, appendix := reviewAttentionTestLayers(t, reviewAttentionContent(verdict, task))
+		requireCleanPrompt(t, appendix, []string{"F10 主文引用条目"}, []string{"附录引用 F99。", "证据。"})
 		requireCleanPrompt(t, content, []string{"技术证据附录", "附录引用", "证据。"},
 			[]string{"主文引用 F10。", "- F10 主文引用条目"})
 		referencedFirst(t, content)
@@ -529,5 +546,123 @@ func TestReviewAttentionBriefAppendixBounds(t *testing.T) {
 		requireCleanPrompt(t, content, []string{"末尾引用"},
 			[]string{strings.Repeat("简报。", 250), "- F10 主文引用条目"})
 		referencedFirst(t, content)
+	})
+}
+
+func reviewAttentionTestLayers(t *testing.T, prompt string) (string, string) {
+	t.Helper()
+	core, appendix, ok := strings.Cut(prompt, "\n\n## B. 技术证据附录\n\n")
+	if !ok || strings.TrimSpace(appendix) == "" {
+		t.Fatalf("expected a separate technical appendix: %.400q", prompt)
+	}
+	if len([]rune(appendix)) > 1800 {
+		t.Fatalf("appendix exceeded its independent rune budget: %d", len([]rune(appendix)))
+	}
+	return core, appendix
+}
+
+func TestReviewAttentionKeepsAllFiveCitedFindingsInBothPauses(t *testing.T) {
+	const short = "F10 修复迁移回滚，验证降级路径。"
+	for _, decision := range []string{review.Wait, review.ChangesRequired} {
+		t.Run(decision, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			f.repo.MaxReviewRounds = 1
+			var findings []structuredFindingStep
+			for i := 1; i <= 4; i++ {
+				findings = append(findings, structuredFindingStep{
+					severity: "CRITICAL", blocking: true,
+					summary: fmt.Sprintf("F%d 恢复降级路径。", i) + strings.Repeat("证🙂", reviewFindingLimit),
+				})
+			}
+			findings = append(findings, structuredFindingStep{severity: "CRITICAL", blocking: true, summary: short})
+			s := f.playVerdicts(t, []reviewVerdictStep{{
+				decision: decision, breakerState: "NORMAL", summary: "核对发布条件。",
+				decisionBrief: "必须处理 F1、F2、F3、F4 和 F10。", structured: findings,
+			}})
+			final := f.dispatch()
+			if final.State != store.NeedsInput || final.ReviewReport != s.lastRaw {
+				t.Fatalf("review did not pause with exact raw report: %s", final.State)
+			}
+			core, _, _ := strings.Cut(openPrompt(t, f, final.ID), "\n\n## B. 技术证据附录\n\n")
+			_, block, ok := strings.Cut(core, "\n\n- ")
+			if !ok {
+				t.Fatal("missing findings block")
+			}
+			block = "- " + block
+			lines := strings.Split(block, "\n")
+			if len(lines) != 5 || len([]rune(block)) > reviewFindingsLimit {
+				t.Fatalf("expected five findings within %d runes, got %d lines and %d runes",
+					reviewFindingsLimit, len(lines), len([]rune(block)))
+			}
+			for i := 1; i <= 4; i++ {
+				if !strings.HasPrefix(lines[i-1], fmt.Sprintf("- F%d 恢复降级路径。", i)) || !strings.HasSuffix(lines[i-1], "…") {
+					t.Fatalf("cited F%d lost its actionable prefix, stable position or truncation marker", i)
+				}
+			}
+			if lines[4] != "- "+short {
+				t.Fatalf("short F10 was changed: %q", lines[4])
+			}
+		})
+	}
+}
+
+func TestReviewAttentionEvidenceHygiene(t *testing.T) {
+	const safe = "离线回滚验证通过。"
+	const brief = "先修 F10。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const secret = "fixture-only-token-987654321"
+	const private = "synthetic steering phrase reserved for reviewer"
+	task := &store.Task{Steering: []string{private}}
+
+	t.Run("deduplicates-headed-evidence", func(t *testing.T) {
+		evidence := safe + " api_\x07token: " + secret
+		verdict := attentionVerdict(t, map[string]any{
+			"decisionBrief": brief + heading + evidence,
+			"summary":       "审查汇总" + heading + evidence,
+			"findings":      []string{"F10 恢复回滚能力。"},
+		})
+		core, appendix := reviewAttentionTestLayers(t, reviewAttentionContent(verdict, task))
+		requireCleanPrompt(t, core, []string{safe, secret}, []string{brief, "F10 恢复回滚能力。"})
+		requireCleanPrompt(t, appendix, []string{secret, "审查汇总"}, []string{safe, "[REDACTED]"})
+		if strings.Count(appendix, safe) != 1 {
+			t.Fatalf("duplicate evidence: %q", appendix)
+		}
+	})
+
+	t.Run("short-evidence-survives-long-evidence-from-other-field", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"decisionBrief": brief + heading + strings.Repeat("简报证据。", 600) + "截断尾部",
+			"summary":       "审查汇总" + heading + safe,
+			"findings":      []string{"F10 恢复回滚能力。"},
+		})
+		core, appendix := reviewAttentionTestLayers(t, reviewAttentionContent(verdict, task))
+		requireCleanPrompt(t, core, []string{safe, "简报证据。"}, []string{"F10 恢复回滚能力。"})
+		requireCleanPrompt(t, appendix, []string{"截断尾部"}, []string{safe, "简报证据。"})
+	})
+
+	t.Run("plain-summary-stays-folded-only-for-wait-with-a-brief", func(t *testing.T) {
+		for _, decision := range []string{review.Wait, review.ChangesRequired} {
+			verdict := attentionVerdict(t, map[string]any{
+				"decision": decision, "decisionBrief": brief, "summary": safe,
+			})
+			content := reviewAttentionContent(verdict, task)
+			if decision == review.Wait {
+				core, appendix := reviewAttentionTestLayers(t, content)
+				if core != brief || appendix != safe {
+					t.Fatalf("plain summary misplaced: %q", content)
+				}
+			} else if content != brief {
+				t.Fatalf("round limit unexpectedly showed plain summary: %q", content)
+			}
+		}
+	})
+
+	t.Run("private-headed-evidence-is-suppressed", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"decision": review.Wait, "decisionBrief": brief, "summary": "审查汇总" + heading + "引用：" + private,
+		})
+		if content := reviewAttentionContent(verdict, task); content != brief {
+			t.Fatalf("private evidence should leave only the brief: %q", content)
+		}
 	})
 }
