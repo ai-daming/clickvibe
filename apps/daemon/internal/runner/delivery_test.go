@@ -1852,6 +1852,9 @@ func (h prBodyTestHost) UpdatePRBody(ctx context.Context, repo config.Repo, numb
 }
 
 func TestPRBodyWriteReconciliation(t *testing.T) {
+	// Exact evidence stderr: the gh awaiting-headers client timeout that is
+	// uncertain only for the PR body replay path.
+	const clientTimeout = `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`
 	for _, tc := range []struct {
 		name, failure, events, wantError string
 		succeedAt, landAt                int
@@ -1860,6 +1863,8 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 	}{
 		{name: "network error and landed write", failure: "connection reset by peer", events: "write read", landAt: 1},
 		{name: "transient 503 verified still needed", failure: "HTTP 503", events: "write read write read", succeedAt: 2},
+		{name: "client timeout and landed write", failure: clientTimeout, events: "write read", landAt: 1},
+		{name: "client timeout verified still needed", failure: clientTimeout, events: "write read write read", succeedAt: 2},
 		{name: "499 exhaustion", failure: "HTTP 499", events: "write read write read write read", wantError: "HTTP 499"},
 		{name: "499 landed on third failed response", failure: "HTTP 499", events: "write read write read write read", landAt: 3},
 		{name: "403", failure: "HTTP 403", events: "write", wantError: "HTTP 403"},
@@ -1888,7 +1893,9 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			pr.BaseBranch = "different"
 			return nil
 		}},
+		{name: "403 with awaiting-headers timeout text", failure: "forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", events: "write", wantError: "HTTP 403"},
 		{name: "cancellation during retry wait", failure: "HTTP 499", events: "write", cancel: true},
+		{name: "cancellation during client timeout retry wait", failure: clientTimeout, events: "write", cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStrictFixture(t, "manual")
@@ -1958,7 +1965,7 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			}
 			switch {
 			case tc.cancel:
-				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "HTTP 499") ||
+				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.failure) ||
 					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") {
 					t.Fatalf("expected cancellation with the redacted write cause, got %v", err)
 				}

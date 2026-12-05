@@ -58,6 +58,10 @@ func IsTransientPRBodyUpdate(err error) bool {
 
 var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([45][0-9]{2})\b`)
 
+// prBodyAwaitingHeadersPattern recognizes HTTP client timeouts that fired
+// while awaiting response headers; uncertain only for PR body reconciliation.
+var prBodyAwaitingHeadersPattern = regexp.MustCompile(`(?i)\bclient\.timeout exceeded while awaiting headers\b|\btimeout awaiting response headers\b`)
+
 func isTransientPRBodyStderr(message string) bool {
 	transientHTTP := false
 	for _, status := range prBodyHTTPStatus.FindAllStringSubmatch(message, -1) {
@@ -66,7 +70,7 @@ func isTransientPRBodyStderr(message string) bool {
 		}
 		transientHTTP = true
 	}
-	return transientHTTP || isTransientCLIError(message)
+	return transientHTTP || prBodyAwaitingHeadersPattern.MatchString(message) || isTransientCLIError(message)
 }
 
 const stderrSummaryLimit = 240
