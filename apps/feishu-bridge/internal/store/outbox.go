@@ -34,11 +34,15 @@ type Outbox struct {
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
 type OutboundPayload struct {
-	Text           string      `json:"text,omitempty"`
-	MentionOpenIDs []string    `json:"mention_open_ids,omitempty"`
-	Reaction       string      `json:"reaction,omitempty"`
-	ReplyTo        string      `json:"reply_to,omitempty"`
-	IntakeCard     *IntakeCard `json:"intake_card,omitempty"`
+	Text              string            `json:"text,omitempty"`
+	MentionOpenIDs    []string          `json:"mention_open_ids,omitempty"`
+	Reaction          string            `json:"reaction,omitempty"`
+	ReplyTo           string            `json:"reply_to,omitempty"`
+	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
+	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
+	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
+	// AttentionNotBeforeMS also identifies the attempt that follows a confirmed throttle.
+	AttentionNotBeforeMS int64 `json:"attention_not_before_ms,omitempty"`
 	// ScanRepo marks a discovery-scan operation item for the named repo.
 	ScanRepo string `json:"scan_repo,omitempty"`
 	// ExecutionCardPatchMessageID is the dispatch checkpoint written only by
@@ -453,7 +457,7 @@ func (s *Store) EnqueueMessageReceipt(ctx context.Context, bot, chatID, messageI
 // with the thread/root locator auto-filled from the issue binding. The
 // eligibility filter is applied before LIMIT via a joined query so blocked
 // old rows cannot starve unrelated items. Root records and non-issue items
-// are always eligible; an issue-specific reply (regardless of whether an
+// have no reply dependency. An issue-specific reply (regardless of whether an
 // explicit bot/chat is set) requires an effective reply root — the item's
 // own root message id or the binding's — and its recipient scope is
 // enforced from the established binding.
@@ -461,13 +465,15 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 	if limit <= 0 {
 		return nil, errors.New("limit must be positive")
 	}
+	now := s.now()
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT "+outboxPrefix("o.", outboxColumns)+", b.bot, b.chat_id, b.root_message_id, b.thread_id"+
 			" FROM outbox o LEFT JOIN thread_bindings b ON b.issue_key = o.issue_key"+
 			" WHERE o.status = ?"+
 			" AND "+pendingOutboxSelectable+
+			" AND "+pendingOutboxAttentionReady+
 			" ORDER BY o.id LIMIT ?",
-		OutboxPending, limit)
+		OutboxPending, ms(now), ms(now.Add(-outboxRetryDeadline)), limit)
 	if err != nil {
 		return nil, err
 	}
