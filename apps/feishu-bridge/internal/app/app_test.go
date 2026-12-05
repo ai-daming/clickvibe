@@ -125,12 +125,23 @@ func (f *feishuFake) handler() http.Handler {
 	return mux
 }
 
-type feishuTestTransport struct{ http.Handler }
-
-func (transport feishuTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	recorder := httptest.NewRecorder()
-	transport.ServeHTTP(recorder, req)
-	return recorder.Result(), nil
+// cardHeader decodes the outer card header (title and color template) from
+// one outgoing rendered payload, so tests can assert the phase-driven header
+// without re-testing the renderer's full phase table.
+func cardHeader(t *testing.T, content string) (title, template string) {
+	t.Helper()
+	var env struct {
+		Header struct {
+			Title struct {
+				Content string `json:"content"`
+			} `json:"title"`
+			Template string `json:"template"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal([]byte(content), &env); err != nil {
+		t.Fatalf("decode card header: %v", err)
+	}
+	return env.Header.Title.Content, env.Header.Template
 }
 
 func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
@@ -168,6 +179,14 @@ func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
 		!strings.Contains(writes[2].content, "我建议保留现有对话组件。") {
 		t.Fatalf("unexpected card contents: %#v", writes)
 	}
+	// These payloads omit Phase entirely (historical rows): creation keeps the
+	// legacy blue running header and the finished patch keeps legacy grey.
+	if title, template := cardHeader(t, writes[0].content); title != "点点正在处理" || template != "blue" {
+		t.Fatalf("unexpected legacy creation header: %q %q", title, template)
+	}
+	if title, template := cardHeader(t, writes[2].content); title != "本轮处理结束" || template != "grey" {
+		t.Fatalf("unexpected legacy finished header: %q %q", title, template)
+	}
 }
 
 func TestExecutionCardTimelineTrimsExistingSnapshots(t *testing.T) {
@@ -194,27 +213,16 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 	const reason = "HTTP 401 Authorization: Bearer " + secret
 	const redactedReason = "HTTP 401 Authorization: Bearer [REDACTED]"
 	const activity = "Lead · 查找项目文件 · grep 'A  B' src/"
-	cfg := testConfig(t, "https://feishu.invalid", "https://daemon.invalid")
-	db, err := store.Open(cfg.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	h := newHarness(t)
 	const rootKey = "test:execution:redaction:root"
-	if _, err := db.ReserveExternalBinding(t.Context(), store.Binding{
+	if _, err := h.db.ReserveExternalBinding(t.Context(), store.Binding{
 		IssueKey: issue, Bot: testBotName, ChatID: testChatID,
 	}, store.Outbox{Key: rootKey}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CompleteOutbox(t.Context(), rootKey, root); err != nil {
+	if err := h.db.CompleteOutbox(t.Context(), rootKey, root); err != nil {
 		t.Fatal(err)
 	}
-	fake := &feishuFake{}
-	client := feishu.New(feishu.Options{
-		AppID: "cli_redaction_test", AppSecret: "s", Domain: "https://feishu.invalid",
-		HTTPClient: &http.Client{Transport: feishuTestTransport{fake.handler()}},
-	})
-	app := &App{Config: &cfg, Store: db, Bots: map[string]*feishu.Client{testBotName: client}, Logger: testLogger()}
 	queue := func(key string, card store.IntakeCard) {
 		t.Helper()
 		card.Anchor, card.CardOnly = anchor, true
@@ -222,7 +230,7 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.EnqueueOutbox(t.Context(), store.Outbox{
+		if _, err := h.db.EnqueueOutbox(t.Context(), store.Outbox{
 			Key: key, Bot: testBotName, ChatID: testChatID, IssueKey: issue, RootMessageID: root, Payload: payload,
 		}); err != nil {
 			t.Fatal(err)
@@ -240,10 +248,10 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 			RunID: 9, ActorID: "w-1", Turn: 2, Title: "🛠️ 组件接入（第 2 轮）", Status: "completed", Activity: "交付完成",
 		}},
 	})
-	if err := app.pollOutbox(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	writes := fake.cards
+	h.pollOutbox(t, t.Context())
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	writes := h.feishu.cards
 	if len(writes) != 2 || writes[0].method != http.MethodPost || writes[0].target != root ||
 		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" {
 		t.Fatal("expected a card reply and a PATCH to the same message")
@@ -278,10 +286,10 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	}, store.Outbox{Key: rootKey}); err != nil {
 		t.Fatal(err)
 	}
-	queue := func(cardAnchor, key, result string, lines ...string) {
+	queue := func(cardAnchor, key, phase, result string, lines ...string) {
 		t.Helper()
 		card := store.IntakeCard{Anchor: cardAnchor, Timeline: lines, Finished: result != "",
-			WaitingForInput: result == "等待补充信息", CardOnly: true}
+			WaitingForInput: result == "等待补充信息", CardOnly: true, Phase: phase}
 		if result != "" {
 			at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
 			card.ExecutionSteps = []store.ExecutionStep{
@@ -307,15 +315,15 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	queue(anchor, anchor, "", "Lead 已开始")
-	queue(anchor, anchor+"/update/1", "", "Lead 已开始", "Worker · 运行构建")
-	queue(anchor, anchor+"/update/state/needs_input/5", "等待补充信息", "Lead 已开始", "已派发 Worker #8（组件接入）", "Worker · 运行构建")
+	queue(anchor, anchor, "running", "", "Lead 已开始")
+	queue(anchor, anchor+"/update/1", "running", "", "Lead 已开始", "Worker · 运行构建")
+	queue(anchor, anchor+"/update/state/needs_input/5", "needs_input", "等待补充信息", "Lead 已开始", "已派发 Worker #8（组件接入）", "Worker · 运行构建")
 	if err := h.db.CompleteOutbox(ctx, rootKey, "om_root1"); err != nil {
 		t.Fatal(err)
 	}
 	const resumed = anchor + "/resume/4"
-	queue(resumed, resumed, "", "已收到回复，继续执行")
-	queue(resumed, resumed+"/update/9", "", "已收到回复，继续执行", "Lead 已开始")
+	queue(resumed, resumed, "reviewing", "", "已收到回复，继续执行")
+	queue(resumed, resumed+"/update/9", "merged", "", "已收到回复，继续执行", "Lead 已开始")
 	h.pollOutbox(t, ctx)
 
 	h.feishu.mu.Lock()
@@ -332,6 +340,18 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":true`) ||
 		!strings.Contains(writes[3].content, "🧑‍✈️ Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {
 		t.Fatalf("unexpected execution card writes: %#v", writes)
+	}
+	// Outgoing rendered headers follow the payload phase on creation and on
+	// patch: running → needs_input on the first round, reviewing → merged on
+	// the resumed round.
+	wantHeaders := [][2]string{
+		{"点点正在开发中", "blue"}, {"等待补充信息", "orange"},
+		{"点点正在审查代码", "indigo"}, {"已完成并合并", "green"},
+	}
+	for i, want := range wantHeaders {
+		if title, template := cardHeader(t, writes[i].content); title != want[0] || template != want[1] {
+			t.Fatalf("write %d header: got %q %q, want %q %q", i, title, template, want[0], want[1])
+		}
 	}
 }
 

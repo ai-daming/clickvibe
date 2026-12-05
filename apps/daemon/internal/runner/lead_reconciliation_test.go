@@ -1478,7 +1478,7 @@ func TestRecoverUnrecordedCreationNeverSettlesForeignPR(t *testing.T) {
 
 // TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed proves a legacy
 // persisted resolve_unmerged on a delivery record pauses with the journal
-// preserved. A subsequent read-back still leaves the missing write paused.
+// preserved. A subsequent resume can retry the push once the guards pass.
 func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
 	const cause = "legacy merge authorization cannot recover this delivery operation"
 	ctx := t.Context()
@@ -1513,9 +1513,8 @@ func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
 	if rw.pushes != 0 || rw.prepares != 0 {
 		t.Fatalf("rejection pushed or prepared worktrees: pushes=%d prepares=%d", rw.pushes, rw.prepares)
 	}
-	// The failure pauses with the real prompt carrying the factual cause
-	// (no command, no stale authorization advice); the read-back resume is
-	// the offered continuation and still never replays the push.
+	// The failure pauses with the factual cause and clears the stale
+	// authorization. A fresh resume can recover the recorded push.
 	if err := engine.fail(ctx, task, err); err != nil {
 		t.Fatal(err)
 	}
@@ -1532,11 +1531,16 @@ func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
 	}
 	claimed := claimReconcileResume(t, db, paused)
 	err = engine.runPhase(ctx, &claimed, repo)
-	if err == nil || !strings.Contains(err.Error(), "did not confirm the recorded push completed") {
-		t.Fatalf("read-back resume replayed or lost its cause: %v", err)
+	// The fake still reports the branch absent after the replay, so no PR
+	// can be created until GitHub confirms the exact pushed SHA.
+	if err == nil || !strings.Contains(err.Error(), "did not confirm the pushed branch") {
+		t.Fatalf("resume lost the post-push confirmation failure: %v", err)
 	}
-	if rw.pushes != 0 || rw.prepares != 0 {
-		t.Fatalf("read-back resume wrote: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	if rw.pushes != 1 || rw.prepares != 1 {
+		t.Fatalf("resume did not replay the push once: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	}
+	if claimed.PendingEffect != "push:"+head || claimed.PRNumber != 0 {
+		t.Fatalf("resume lost the unconfirmed push journal: %+v", claimed)
 	}
 }
 

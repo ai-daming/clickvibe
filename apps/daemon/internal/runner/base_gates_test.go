@@ -54,6 +54,9 @@ type strictPRHost struct {
 	frozenBase string
 
 	published       int
+	finds           int
+	findsAtCreate   int
+	branchReads     int
 	bodyEdits       int
 	mergeCalls      int // MergePR invocations, including refused ones
 	merged          int
@@ -151,6 +154,7 @@ func (h *strictPRHost) GetCommit(_ context.Context, _ config.Repo, oid string) (
 }
 
 func (h *strictPRHost) FindPR(_ context.Context, _ config.Repo, _ string) (merge.PullRequest, bool, error) {
+	h.finds++
 	if h.pr.Number == 0 {
 		return h.pr, false, nil
 	}
@@ -160,6 +164,7 @@ func (h *strictPRHost) FindPR(_ context.Context, _ config.Repo, _ string) (merge
 
 func (h *strictPRHost) CreatePR(_ context.Context, repo config.Repo, head, title, body string) (merge.PullRequest, error) {
 	h.published++
+	h.findsAtCreate = h.finds
 	h.pr.Number, h.pr.HeadBranch, h.pr.BaseBranch = 17, head, repo.BaseBranch
 	h.pr.URL, h.pr.State, h.pr.ChecksGreen = "https://example.test/pull/17", "open", true
 	h.pr.Title, h.pr.Body = title, body
@@ -175,9 +180,17 @@ func (h *strictPRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int
 	return nil
 }
 
-func (h *strictPRHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
-	sha := h.branchHead(branch)
-	return sha, sha != "", nil
+func (h *strictPRHost) GetBranchSHA(ctx context.Context, _ config.Repo, branch string) (string, bool, error) {
+	h.branchReads++
+	cmd := exec.CommandContext(ctx, "git", "-C", h.origin, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return h.branchHead(branch), true, nil
 }
 
 func (h *strictPRHost) MergePR(_ context.Context, repo config.Repo, n int, sha string) error {

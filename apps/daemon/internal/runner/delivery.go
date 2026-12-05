@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
@@ -18,12 +19,8 @@ import (
 )
 
 func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
-	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
-	if err != nil {
+	if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
 		return err
-	}
-	if !exists || actual != head {
-		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
 	}
 	if task.PRNumber > 0 {
 		pr, err := e.readDeliveryPR(ctx, repo, task.PRNumber)
@@ -35,6 +32,27 @@ func (e *Engine) afterPush(ctx context.Context, task *store.Task, repo config.Re
 	return e.createPR(ctx, task, repo, head)
 }
 
+// confirmPushedBranch proves the remote branch tip still matches the
+// journaled candidate before any write builds on it.
+func (e *Engine) confirmPushedBranch(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	actual, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
+	if err != nil {
+		return err
+	}
+	if !exists || actual != head {
+		return fmt.Errorf("GitHub did not confirm the pushed branch at the journaled HEAD")
+	}
+	return nil
+}
+
+// deliveredBodyMatches compares the delivered PR body with the intended one
+// after CRLF normalization and edge-space trimming, so transport-introduced
+// line-ending or padding differences never re-trigger a body write.
+func deliveredBodyMatches(actual, expected string) bool {
+	return strings.TrimSpace(strings.ReplaceAll(actual, "\r\n", "\n")) ==
+		strings.TrimSpace(strings.ReplaceAll(expected, "\r\n", "\n"))
+}
+
 func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
 	if pr.State == "closed" && matchesTaskPRBranches(task, repo, pr) {
 		return closedRecoveryPR(pr.Number)
@@ -42,34 +60,95 @@ func (e *Engine) syncPRBody(ctx context.Context, task *store.Task, repo config.R
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
-	if task.PRBody != "" && pr.Body != buildPRBody(task) {
-		effectCtx, leave, err := e.beginEffect(ctx)
-		if err != nil {
+	if task.PRBody == "" || deliveredBodyMatches(pr.Body, buildPRBody(task)) {
+		return e.confirmPR(ctx, task, repo, pr, head)
+	}
+	// A replayed body edit is a new write: before re-journaling it under a
+	// recovery authorization, verify the frozen candidate against the
+	// current base. A false result without an error means the Lead owns the
+	// next step: the stale intent was retired and the drift handed off.
+	if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
+		return err
+	}
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	// Journaling a new operation always invalidates any earlier queued
+	// recovery authorization: each write binds only to its own record.
+	if err := e.updateDelivery(ctx, task, func(t *store.Task) {
+		t.PRNumber, t.PRURL = pr.Number, pr.URL
+		t.PendingEffect = "update_pr_body:" + head
+		t.ReconcileAction = ""
+	}); err != nil {
+		return err
+	}
+	return e.updatePRBody(ctx, task, repo, head)
+}
+
+// updatePRBody performs the journaled PR body write with reconcile-first
+// retry. Only a transient, uncertain outcome (network fault or HTTP
+// 499/5xx) may be retried, and only after an authoritative read of the
+// same matching open PR proves the desired body is still absent. Permanent
+// failures return immediately carrying the original redacted, bounded CLI
+// cause; every retry delay is bounded and ctx-aware.
+func (e *Engine) updatePRBody(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	body := buildPRBody(task)
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		defer leave()
-		ctx = effectCtx
-		// Journaling a new operation always invalidates any earlier queued
-		// recovery authorization: each write binds only to its own record.
-		if err := e.updateDelivery(ctx, task, func(t *store.Task) {
-			t.PRNumber, t.PRURL = pr.Number, pr.URL
-			t.PendingEffect = "update_pr_body:" + head
-			t.ReconcileAction = ""
-		}); err != nil {
-			return err
+		writeErr := e.GitHub.UpdatePRBody(ctx, repo, task.PRNumber, body)
+		if writeErr != nil && !github.IsTransientPRBodyUpdate(writeErr) {
+			return writeErr
 		}
-		if err := e.GitHub.UpdatePRBody(ctx, repo, pr.Number, buildPRBody(task)); err != nil {
-			return err
+		if writeErr != nil && attempt < maxAttempts {
+			timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("waiting to reconcile the PR body update: %w: %w", ctx.Err(), writeErr)
+			case <-timer.C:
+			}
 		}
-		pr, err = e.readDeliveryPR(ctx, repo, pr.Number)
-		if err != nil {
-			return err
+
+		// The previous write may have landed. A matching, open PR is the
+		// evidence required to either confirm delivery or replay the write.
+		pr, readErr := e.readDeliveryPR(ctx, repo, task.PRNumber)
+		if writeErr == nil {
+			if readErr != nil {
+				return readErr
+			}
+			return e.confirmPR(ctx, task, repo, pr, head)
+		}
+		if readErr != nil {
+			return fmt.Errorf("could not reconcile the PR body update: %w (PR read failed: %w)", writeErr, readErr)
+		}
+		if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
+			return fmt.Errorf("could not reconcile the PR body update: %w (PR identity or open state changed)", writeErr)
+		}
+		if deliveredBodyMatches(pr.Body, body) {
+			return e.confirmPR(ctx, task, repo, pr, head)
+		}
+		if attempt == maxAttempts {
+			return writeErr
 		}
 	}
-	return e.confirmPR(ctx, task, repo, pr, head)
 }
 
 func (e *Engine) createPR(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
+	if task.ReconcileAction != "" {
+		// afterPush already proved the remote branch. Recheck it after the
+		// base gate, immediately before journaling the recovered creation.
+		if proceed, err := e.checkDeliveryReplayBase(ctx, task, repo, head); !proceed {
+			return err
+		}
+		if err := e.confirmPushedBranch(ctx, task, repo, head); err != nil {
+			return err
+		}
+	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
 		return err
@@ -94,7 +173,7 @@ func (e *Engine) confirmPR(ctx context.Context, task *store.Task, repo config.Re
 	if !matchesTaskPR(task, repo, pr, head) || pr.State != "open" {
 		return fmt.Errorf("PR identity does not match the pushed candidate")
 	}
-	if task.PRBody != "" && pr.Body != buildPRBody(task) {
+	if task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)) {
 		return fmt.Errorf("GitHub did not confirm the delivered PR body")
 	}
 	return e.updateDelivery(ctx, task, func(t *store.Task) {
@@ -193,7 +272,7 @@ func classifyRecoveredPR(task *store.Task, repo config.Repo, pr merge.PullReques
 	default:
 		return "", false, fmt.Errorf("PR #%d has invalid lifecycle state", pr.Number)
 	}
-	return pr.State, pr.State == "open" && task.PRBody != "" && pr.Body != buildPRBody(task), nil
+	return pr.State, pr.State == "open" && task.PRBody != "" && !deliveredBodyMatches(pr.Body, buildPRBody(task)), nil
 }
 
 // settleRecoveredPR settles one recovered creation purely from the shared
@@ -289,12 +368,11 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		}
 		return fmt.Errorf("the interrupted external operation has no valid recovery authorization")
 	}
-	confirmed := effect.Authorizes(action)
 	explicit := action == reconcile.ResolveUnmerged
 	head := effect.Identity
 	switch effect.Kind {
 	case reconcile.Push:
-		return e.recoverPush(ctx, task, repo, head, confirmed)
+		return e.recoverPush(ctx, task, repo, head)
 	case reconcile.CreatePR:
 		var (
 			pr     merge.PullRequest
@@ -317,9 +395,6 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			// the shared read-back verdict.
 			return e.settleRecoveredPR(ctx, task, repo, pr, head)
 		}
-		if !confirmed {
-			return fmt.Errorf("GitHub has no PR for the recorded branch")
-		}
 		// Prove the exact remote branch before journaling the authorized create.
 		return e.afterPush(ctx, task, repo, head)
 	case reconcile.UpdatePRBody:
@@ -330,7 +405,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if err != nil {
 			return err
 		}
-		state, bodyDrift, err := classifyRecoveredPR(task, repo, pr, head)
+		state, _, err := classifyRecoveredPR(task, repo, pr, head)
 		if err != nil {
 			return err
 		}
@@ -346,15 +421,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		case "closed":
 			return closedRecoveryPR(pr.Number)
 		}
-		if confirmed {
-			return e.syncPRBody(ctx, task, repo, pr, head)
-		}
-		if bodyDrift {
-			// Plain read-back: the recorded body update is only proved by the
-			// remote body, never replayed under a plain resume.
-			return fmt.Errorf("GitHub did not confirm the delivered PR body")
-		}
-		return e.confirmPR(ctx, task, repo, pr, head)
+		return e.syncPRBody(ctx, task, repo, pr, head)
 	case reconcile.Merge:
 		if task.PRNumber <= 0 || task.ReviewedSHA != head {
 			return fmt.Errorf("recorded merge does not match the reviewed PR and HEAD")
@@ -377,8 +444,11 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		if !matchesTaskPR(task, repo, pr, head) {
 			return fmt.Errorf("PR moved after the recorded merge operation")
 		}
-		if pr.State != "open" || !explicit {
+		if pr.State != "open" {
 			return fmt.Errorf("GitHub did not confirm the recorded merge completed")
+		}
+		if !explicit {
+			return fmt.Errorf("GitHub did not confirm the recorded merge completed: the matching PR is still open")
 		}
 		return e.merge(ctx, task, repo)
 	case reconcile.CloseIssue:
@@ -426,7 +496,7 @@ func (e *Engine) readMergedPR(ctx context.Context, repo config.Repo, number int)
 	return e.GitHub.GetPRLifecycle(ctx, repo, number)
 }
 
-func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string, confirmed bool) error {
+func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.Repo, head string) error {
 	got, exists, err := e.GitHub.GetBranchSHA(ctx, repo, task.Branch)
 	if err != nil {
 		return err
@@ -435,11 +505,6 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 		// The push is confirmed. Proceed with normal delivery and journal
 		// any subsequent write as a separate operation.
 		return e.afterPush(ctx, task, repo, head)
-	}
-	if !confirmed {
-		// Plain /resume is read-back only: it never replays the journaled
-		// push when the remote evidence is missing or different.
-		return fmt.Errorf("GitHub did not confirm the recorded push completed")
 	}
 	if exists {
 		// After a rejected or manually reopened review ReviewedSHA is cleared.
@@ -454,10 +519,13 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 	}
 	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
 	if err != nil {
-		return err
+		return fmt.Errorf("GitHub did not confirm the recorded push completed: %w", err)
 	}
-	if ws.Branch != task.Branch {
-		return fmt.Errorf("local branch differs from the recorded operation")
+	if proceed, err := e.checkDeliveryBase(ctx, task, repo, ws, head); !proceed {
+		if err != nil {
+			return fmt.Errorf("GitHub did not confirm the recorded push completed: %w", err)
+		}
+		return nil
 	}
 	ctx, leave, err := e.beginEffect(ctx)
 	if err != nil {
@@ -472,6 +540,59 @@ func (e *Engine) recoverPush(ctx context.Context, task *store.Task, repo config.
 		return err
 	}
 	return e.afterPush(ctx, task, repo, head)
+}
+
+// checkDeliveryReplayBase applies the Done gate to the journaled HEAD
+// before a resumed delivery performs a new write. A landed effect can be
+// confirmed from GitHub alone; a false result without an error means the
+// stale intent was retired and the verified drift handed off to the Lead.
+func (e *Engine) checkDeliveryReplayBase(ctx context.Context, task *store.Task, repo config.Repo, head string) (bool, error) {
+	if task.ReconcileAction == "" {
+		return true, nil
+	}
+	ws, err := e.Worktrees.Prepare(ctx, repo, task.IssueNumber)
+	if err != nil {
+		return false, err
+	}
+	return e.checkDeliveryBase(ctx, task, repo, ws, head)
+}
+
+// checkDeliveryBase pins the local worktree to the recorded operation
+// (branch and exact HEAD) and requires the candidate to still contain the
+// current base tip. On drift it atomically retires the obsolete intent via
+// handleBaseDrift so the Lead re-syncs and produces a fresh candidate.
+func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace, head string) (bool, error) {
+	if ws.Branch != task.Branch {
+		return false, fmt.Errorf("local branch differs from the recorded operation")
+	}
+	current, err := e.Worktrees.Head(ctx, ws)
+	if err != nil {
+		return false, err
+	}
+	if current != head {
+		return false, fmt.Errorf("local HEAD differs from the recorded operation")
+	}
+	base, err := e.Worktrees.FetchBase(ctx, repo, ws)
+	if err != nil {
+		return false, err
+	}
+	contains, err := e.Worktrees.ContainsBase(ctx, ws, base)
+	if err != nil {
+		return false, err
+	}
+	if !contains {
+		// The caller confirmed that the write is still needed. Atomically
+		// retire its obsolete intent and send the verified drift to the Lead.
+		frozen := task.ReviewedBaseSHA
+		if frozen == "" {
+			frozen = ws.BaseSHA
+		}
+		if err := e.handleBaseDrift(ctx, task, repo, ws, frozen, base); err != nil {
+			return false, fmt.Errorf("could not return the stale candidate to the Lead: %w", err)
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 func storedReviewBaseline(report string) string {

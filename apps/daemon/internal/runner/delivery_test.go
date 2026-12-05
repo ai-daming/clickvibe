@@ -14,6 +14,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
@@ -1449,11 +1450,11 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 		wantCause                       string
 		rejournal                       bool
 	}{
-		{"create missing", "create_pr", "", 1, 0, 0, "no PR for the recorded branch", false},
-		{"create already present with changed body", "create_pr", "open", 0, 1, 2, "did not confirm the delivered PR body", true},
-		{"update open", "update_pr_body", "open", 0, 1, 2, "did not confirm the delivered PR body", false},
-		{"update closed", "update_pr_body", "closed", 0, 0, 2, "Reopen the same PR", false},
-		{"update moved", "update_pr_body", "moved", 0, 0, 2, "does not match", false},
+		{"create missing", "create_pr", "", 1, 0, 0, "", false},
+		{"create already present with changed body", "create_pr", "open", 0, 1, 1, "did not confirm the delivered PR body", true},
+		{"update open", "update_pr_body", "open", 0, 1, 1, "did not confirm the delivered PR body", false},
+		{"update closed", "update_pr_body", "closed", 0, 0, 1, "Reopen the same PR", false},
+		{"update moved", "update_pr_body", "moved", 0, 0, 1, "does not match", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1482,63 +1483,29 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 			if err := recovery.Startup(ctx, db); err != nil {
 				t.Fatal(err)
 			}
-			claim := func(action, text string) store.Task {
+			claimResume := func() store.Task {
 				t.Helper()
-				var raw []byte
-				if text != "" {
-					attention, err := db.OpenAttention(ctx, task.ID)
-					if err != nil {
-						t.Fatal(err)
-					}
-					raw, err = json.Marshal(map[string]any{
-						"text": text, "attention_id": attention.ID, "revision": attention.Revision,
-					})
-					if err != nil {
-						t.Fatal(err)
-					}
+				attention, err := db.OpenAttention(ctx, task.ID)
+				if err != nil {
+					t.Fatal(err)
 				}
+				raw := fmt.Appendf(nil, `{"text":"/resume","attention_id":%d,"revision":%d}`, attention.ID, attention.Revision)
 				if err := db.Change(ctx, func(tx *store.Tx) error {
-					_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, raw)
+					_, err := hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelControlAPI, raw)
 					return err
 				}); err != nil {
 					t.Fatal(err)
 				}
 				claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
-				if err != nil || !ok {
-					t.Fatalf("claim: ok=%t err=%v", ok, err)
+				if err != nil || !ok || claimed.ReconcileAction != "resume" {
+					t.Fatalf("claim resume: action=%q ok=%t err=%v", claimed.ReconcileAction, ok, err)
 				}
 				return claimed
-			}
-			// confirm claims the literal /resume --confirm recovery: the
-			// queued action binds to the current journaled operation.
-			confirm := func(record string) store.Task {
-				t.Helper()
-				claimed := claim("resume", "/resume --confirm")
-				if want := "resume_confirm:" + record; claimed.ReconcileAction != want {
-					t.Fatalf("the confirm command queued %q, want %q", claimed.ReconcileAction, want)
-				}
-				return claimed
-			}
-			run := func(action, text string) store.Task {
-				t.Helper()
-				claimed := claim(action, text)
-				// Stop after this phase. Real review sessions are unrelated.
-				if err := engine.runPhase(ctx, &claimed, repo); err != nil {
-					if err := engine.fail(ctx, claimed, err); err != nil {
-						t.Fatal(err)
-					}
-				}
-				got, err := db.Task(ctx, task.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return got
 			}
 			if tc.rejournal {
-				// Exercise attention creation under the explicit create
-				// authorization; the confirmed creation must never bleed into
-				// a body repair under the same authorization.
-				claimed := confirm(effect)
+				// Recovering creation consumes that resume. A body edit needs
+				// a separate attention and resume.
+				claimed := claimResume()
 				if err := engine.Run(ctx, claimed); err != nil {
 					t.Fatalf("engine run: %v", err)
 				}
@@ -1552,7 +1519,7 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 					paused.PRBody != "Intended body" || paused.ReconcileAction != "" ||
 					!strings.Contains(paused.ReconcileReason, "开发执行") || !strings.Contains(paused.ReconcileReason, tc.wantCause) ||
 					host.published != 0 || host.bodyEdits != 0 || host.lifecycleReads != 0 {
-					t.Fatalf("the explicit create request did not re-journal safely: %+v", paused)
+					t.Fatalf("the create recovery did not re-journal safely: %+v", paused)
 				}
 				attention, err := db.OpenAttention(ctx, task.ID)
 				if err != nil || attention.Kind != hitl.KindReconcileRequired ||
@@ -1560,12 +1527,16 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 					t.Fatalf("reconcile attention was not created: %+v (%v)", attention, err)
 				}
 			}
-			got := run("resume", "")
-			if got.State != store.Reconcile || got.PendingEffect != effect ||
-				!strings.Contains(got.ReconcileReason, tc.wantCause) || host.published != 0 || host.bodyEdits != 0 {
-				t.Fatalf("read-back did not pause safely: %+v creates=%d edits=%d", got, host.published, host.bodyEdits)
+			claimed := claimResume()
+			if err := engine.runPhase(ctx, &claimed, repo); err != nil {
+				if err := engine.fail(ctx, claimed, err); err != nil {
+					t.Fatal(err)
+				}
 			}
-			got = run("resume", "/resume --confirm")
+			got, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if host.published != tc.wantCreate || host.bodyEdits != tc.wantEdit || host.lifecycleReads != tc.wantReads {
 				t.Fatalf("wrong recovery operations: creates=%d edits=%d lifecycle reads=%d", host.published, host.bodyEdits, host.lifecycleReads)
 			}
@@ -1648,5 +1619,370 @@ func TestPushRecoveryAfterReopeningRecordedPR(t *testing.T) {
 	if claimed.State != store.Reviewing || claimed.PendingEffect != "" || rw.pushes != 1 || lifecycleReads != 2 || host.pr.HeadSHA != head {
 		t.Fatalf("reopened PR did not recover the exact push: %+v pushes=%d lifecycle reads=%d head=%s",
 			claimed, rw.pushes, lifecycleReads, host.pr.HeadSHA)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Issue #273 recovery behavior on the strict fixture.
+func TestInitialDeliveryChecksBranchOnce(t *testing.T) {
+	f := newStrictFixture(t, "manual")
+	final := f.dispatch()
+	// The fresh delivery confirms the pushed branch exactly once and never
+	// runs the branch-discovery lookup: FindPR is reserved for recovery.
+	if final.State != store.ReadyToMerge || f.host.published != 1 ||
+		f.host.finds != 0 || f.host.findsAtCreate != 0 || f.host.branchReads != 1 {
+		t.Fatalf("initial delivery read counts: state=%s creates=%d lookups=%d at-create=%d branch reads=%d",
+			final.State, f.host.published, f.host.finds, f.host.findsAtCreate, f.host.branchReads)
+	}
+}
+
+func TestResumeDeliveryEffects(t *testing.T) {
+	for _, tc := range []struct {
+		name, effect, wantReason                string
+		remoteBranch, existingPR, bodyLanded    bool
+		occupied, staleBase, movedHead, movedPR bool
+		rejournal                               bool
+		wantCreates, wantEdits                  int
+	}{
+		{name: "push absent", effect: "push", wantCreates: 1},
+		{name: "push landed", effect: "push", remoteBranch: true, wantCreates: 1},
+		{name: "push externally occupied", effect: "push", occupied: true, wantReason: "different commit now occupies"},
+		{name: "push local HEAD moved", effect: "push", movedHead: true, wantReason: "local HEAD differs"},
+		{name: "push stale base routes to Lead", effect: "push", staleBase: true},
+		{name: "create absent", effect: "create_pr", remoteBranch: true, wantCreates: 1},
+		{name: "create branch absent", effect: "create_pr", wantReason: "did not confirm the pushed branch"},
+		{name: "create stale base routes to Lead", effect: "create_pr", remoteBranch: true, staleBase: true},
+		{name: "create landed parks for body repair", effect: "create_pr", remoteBranch: true, existingPR: true, staleBase: true, rejournal: true},
+		{name: "create landed and normalized", effect: "create_pr", remoteBranch: true, existingPR: true, bodyLanded: true},
+		{name: "create landed with wrong identity", effect: "create_pr", remoteBranch: true, existingPR: true, movedPR: true, wantReason: "does not match"},
+		{name: "body missing", effect: "update_pr_body", remoteBranch: true, existingPR: true, wantEdits: 1},
+		{name: "body missing after base advances routes to Lead", effect: "update_pr_body", remoteBranch: true, existingPR: true, staleBase: true},
+		{name: "body landed and normalized", effect: "update_pr_body", remoteBranch: true, existingPR: true, bodyLanded: true},
+		{name: "body PR retargeted", effect: "update_pr_body", remoteBranch: true, existingPR: true, movedPR: true, wantReason: "does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			head := f.commitCandidate("delivered candidate")
+			frozen := f.originBase()
+			ref := "refs/heads/" + strictIssueBranch
+			switch {
+			case tc.occupied:
+				f.advanceOrigin("external")
+				f.git(f.origin, "update-ref", ref, f.originBase(), head)
+			case !tc.remoteBranch:
+				f.git(f.origin, "update-ref", "-d", ref, head)
+			}
+			if tc.staleBase {
+				f.advanceOrigin("stale")
+			}
+			if tc.movedHead {
+				ws, err := f.engine.Worktrees.Prepare(f.ctx, f.repo, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.git(ws.Dir, "commit", "--allow-empty", "-m", "new local HEAD")
+			}
+			if tc.existingPR {
+				f.seedPR17()
+				if tc.movedPR {
+					f.host.pr.BaseBranch = "other"
+					f.git(f.origin, "update-ref", "refs/heads/other", frozen)
+				}
+			}
+			intent := tc.effect + ":" + head
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PendingEffect = strictIssueBranch, intent
+				task.PRBody, task.ReviewedBaseSHA = "## Changes\n\nReconciled body", frozen
+				if tc.effect == "update_pr_body" {
+					task.PRNumber, task.PRURL = 17, f.host.pr.URL
+				}
+				if tc.bodyLanded {
+					f.host.pr.Body = " \r\n" + strings.ReplaceAll(buildPRBody(task), "\n", "\r\n") + "\r\n "
+				}
+				task.State = store.Running
+			})
+			if err := recovery.Startup(f.ctx, f.db); err != nil {
+				t.Fatal(err)
+			}
+			f.hitl("resume", "/resume")
+			task := f.claimQueued()
+			var err error
+			if tc.rejournal {
+				// Parking goes through the engine's failure path, like a real
+				// dispatch: the armed body repair pauses for its own attention.
+				err = f.engine.Run(f.ctx, task)
+			} else {
+				err = f.engine.runPhase(f.ctx, &task, f.repo)
+			}
+			if f.host.published != tc.wantCreates || f.host.bodyEdits != tc.wantEdits {
+				t.Fatalf("writes: creates=%d edits=%d, want %d and %d", f.host.published, f.host.bodyEdits, tc.wantCreates, tc.wantEdits)
+			}
+			stored, storeErr := f.db.Task(f.ctx, task.ID)
+			if storeErr != nil {
+				t.Fatal(storeErr)
+			}
+			if tc.rejournal {
+				// A landed creation with a drifted body arms a separate,
+				// explicitly authorized body repair and parks: the creation
+				// authorization never bleeds into a body edit.
+				if err != nil || !strings.Contains(stored.ReconcileReason, "did not confirm the delivered PR body") ||
+					stored.State != store.Reconcile || stored.PendingEffect != "update_pr_body:"+head ||
+					stored.PRNumber != 17 || stored.PRURL != f.host.pr.URL || stored.ReconcileAction != "" {
+					t.Fatalf("landed creation with body drift did not park for an authorized repair: %+v, %v", stored, err)
+				}
+				attention, attErr := f.db.OpenAttention(f.ctx, stored.ID)
+				if attErr != nil || attention.Kind != hitl.KindReconcileRequired ||
+					!strings.Contains(attention.Prompt, "did not confirm the delivered PR body") {
+					t.Fatalf("body repair park lacks a durable attention: %+v (%v)", attention, attErr)
+				}
+				return
+			}
+			if tc.staleBase && tc.wantReason == "" && !tc.bodyLanded {
+				// The confirmed replay detected the stale candidate, retired
+				// its intent atomically and returned the task to the Lead
+				// with the PR identity preserved and zero writes.
+				wantPR, wantURL := 0, ""
+				if tc.existingPR {
+					wantPR, wantURL = 17, f.host.pr.URL
+				}
+				if err != nil || stored.State != store.Running || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+					stored.BaseDriftRounds != 1 || stored.ReviewRounds != 0 || stored.ReviewedBaseSHA != "" ||
+					stored.Branch != strictIssueBranch || stored.PRNumber != wantPR || stored.PRURL != wantURL {
+					t.Fatalf("stale delivery did not hand off to Lead and preserve PR identity: %+v, %v", stored, err)
+				}
+				remote, exists, err := f.host.GetBranchSHA(f.ctx, f.repo, strictIssueBranch)
+				if err != nil || exists != tc.remoteBranch || (exists && remote != head) {
+					t.Fatalf("stale handoff changed the branch: %q present=%t err=%v", remote, exists, err)
+				}
+				f.syncOnLead = true
+				if err := f.engine.Run(f.ctx, stored); err != nil {
+					t.Fatal(err)
+				}
+				final, err := f.db.Task(f.ctx, task.ID)
+				if err != nil || final.State != store.ReadyToMerge || final.ReviewedSHA == head || final.ReviewedBaseSHA != f.originBase() ||
+					final.PRNumber != 17 || (tc.existingPR && f.host.published != 0) || len(f.prompts) != 1 ||
+					!strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], f.originBase()) {
+					t.Fatalf("Lead did not resync and deliver a fresh candidate: %+v, %v", final, err)
+				}
+				return
+			}
+			if tc.wantReason != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantReason) || stored.PendingEffect != intent {
+					t.Fatalf("expected %q and retained intent %q, got %v and %q", tc.wantReason, intent, err, stored.PendingEffect)
+				}
+				if tc.occupied && f.host.branchHead(strictIssueBranch) != f.originBase() {
+					t.Fatal("external branch was overwritten")
+				}
+				if tc.effect == "push" && !tc.occupied {
+					if _, exists, err := f.host.GetBranchSHA(f.ctx, f.repo, strictIssueBranch); err != nil || exists {
+						t.Fatalf("blocked push changed the branch: exists=%v err=%v", exists, err)
+					}
+				}
+				return
+			}
+			if stored.ReviewedBaseSHA != frozen {
+				t.Fatalf("frozen baseline changed: %+v", stored)
+			}
+			if err != nil || stored.State != store.Reviewing || stored.PRNumber != 17 || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+				f.host.branchHead(strictIssueBranch) != head {
+				t.Fatalf("did not advance the delivered candidate: %+v, %v", stored, err)
+			}
+		})
+	}
+}
+
+func TestResumeMergeRequiresExplicitRetry(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("head_moved=%v", moved), func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			head := f.commitCandidate("candidate")
+			f.seedPR17()
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.State = store.Merging
+				task.Branch, task.PRNumber = strictIssueBranch, 17
+				task.ReviewedSHA, task.ApprovedSHA, task.ReviewedBaseSHA = head, head, f.originBase()
+				task.PendingEffect = "merge:" + head
+			})
+			if err := recovery.Startup(f.ctx, f.db); err != nil {
+				t.Fatal(err)
+			}
+			// Merge resume is read-only: it parks with a diagnostic-only
+			// reason that carries no literal command, and the merge endpoint
+			// is never touched.
+			f.hitl("resume", "")
+			final := f.dispatch()
+			if final.State != store.Reconcile || final.PendingEffect != "merge:"+head || f.host.mergeCalls != 0 {
+				t.Fatalf("resume must check without merging: task=%+v merge calls=%d", final, f.host.mergeCalls)
+			}
+			for _, command := range []string{"resume", "resolve_unmerged", "/resolve-unmerged", "/retry-merge"} {
+				if strings.Contains(final.ReconcileReason, command) {
+					t.Fatalf("diagnostic reconcile reason contains command %q: %s", command, final.ReconcileReason)
+				}
+			}
+			if moved {
+				f.commitCandidate("external change")
+			}
+			// Only the explicit merge authorization re-merges, once.
+			f.hitl("resolve_unmerged", "/retry-merge")
+			final = f.dispatch()
+			if moved {
+				if final.State != store.Reconcile || !strings.Contains(final.ReconcileReason, "PR moved") || f.host.mergeCalls != 0 {
+					t.Fatalf("explicit retry ignored PR movement: task=%+v merge calls=%d", final, f.host.mergeCalls)
+				}
+			} else if final.State != store.Merged || final.PendingEffect != "" || f.host.mergeCalls != 1 || !f.host.issueClosed {
+				t.Fatalf("explicit retry did not merge once with issue closure: task=%+v merge calls=%d closed=%t",
+					final, f.host.mergeCalls, f.host.issueClosed)
+			}
+		})
+	}
+}
+
+type prBodyTestHost struct {
+	GitHub
+	get  func(context.Context, config.Repo, int) (merge.PullRequest, error)
+	edit func(context.Context, config.Repo, int, string) error
+}
+
+func (h prBodyTestHost) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.get(ctx, repo, number)
+}
+
+func (h prBodyTestHost) UpdatePRBody(ctx context.Context, repo config.Repo, number int, body string) error {
+	return h.edit(ctx, repo, number, body)
+}
+
+func TestPRBodyWriteReconciliation(t *testing.T) {
+	// Exact evidence stderr: the gh awaiting-headers client timeout that is
+	// uncertain only for the PR body replay path.
+	const clientTimeout = `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`
+	for _, tc := range []struct {
+		name, failure, events, wantError string
+		succeedAt, landAt                int
+		alterRead                        func(*merge.PullRequest) error
+		cancel                           bool
+	}{
+		{name: "network error and landed write", failure: "connection reset by peer", events: "write read", landAt: 1},
+		{name: "transient 503 verified still needed", failure: "HTTP 503", events: "write read write read", succeedAt: 2},
+		{name: "client timeout and landed write", failure: clientTimeout, events: "write read", landAt: 1},
+		{name: "client timeout verified still needed", failure: clientTimeout, events: "write read write read", succeedAt: 2},
+		{name: "499 exhaustion", failure: "HTTP 499", events: "write read write read write read", wantError: "HTTP 499"},
+		{name: "499 landed on third failed response", failure: "HTTP 499", events: "write read write read write read", landAt: 3},
+		{name: "403", failure: "HTTP 403", events: "write", wantError: "HTTP 403"},
+		{name: "404", failure: "HTTP 404", events: "write", wantError: "HTTP 404"},
+		{name: "422", failure: "HTTP 422", events: "write", wantError: "HTTP 422"},
+		{name: "read fails", failure: "HTTP 502", events: "write read", wantError: "PR read failed: fixture read failure", alterRead: func(_ *merge.PullRequest) error {
+			return errors.New("fixture read failure")
+		}},
+		{name: "PR closed", failure: "HTTP 502", events: "write read", wantError: "open state changed", alterRead: func(pr *merge.PullRequest) error {
+			pr.State = "closed"
+			return nil
+		}},
+		{name: "wrong PR number", failure: "HTTP 502", events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.Number++
+			return nil
+		}},
+		{name: "wrong head", failure: "HTTP 502", events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.HeadSHA = "different"
+			return nil
+		}},
+		{name: "wrong head branch", failure: "HTTP 502", events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.HeadBranch = "different"
+			return nil
+		}},
+		{name: "wrong base branch", failure: "HTTP 502", events: "write read", wantError: "PR identity", alterRead: func(pr *merge.PullRequest) error {
+			pr.BaseBranch = "different"
+			return nil
+		}},
+		{name: "403 with awaiting-headers timeout text", failure: "forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", events: "write", wantError: "HTTP 403"},
+		{name: "cancellation during retry wait", failure: "HTTP 499", events: "write", cancel: true},
+		{name: "cancellation during client timeout retry wait", failure: clientTimeout, events: "write", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "manual")
+			const head = "candidate"
+			f.seedMergingAdmission(func(task *store.Task) {
+				task.Branch, task.PRBody, task.PRNumber = strictIssueBranch, "New body\n\n- Tests passed", 17
+			})
+			task := f.claimQueued()
+			pr := merge.PullRequest{Number: task.PRNumber, URL: "https://github.com/testorg/project/pull/17",
+				HeadSHA: head, HeadBranch: task.Branch, BaseBranch: f.repo.BaseBranch, State: "open", Body: "Old body"}
+			wantBody := buildPRBody(&task)
+			intent := "update_pr_body:" + head
+
+			// Exercise the production command error classification and redaction.
+			ghDir := t.TempDir()
+			script := "#!/bin/sh\nprintf '%s\\n%s\\n' \"$CV_PR_BODY_FAILURE\" \"$CV_PR_BODY_DETAIL\" >&2\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", ghDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CV_PR_BODY_FAILURE", tc.failure)
+			t.Setenv("CV_PR_BODY_DETAIL", "ghp_secretFixture "+strings.Repeat("x", 300))
+			client := github.New(nil)
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+
+			var events []string
+			writes := 0
+			f.engine.GitHub = prBodyTestHost{
+				get: func(_ context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+					if repo.Repo != f.repo.Repo || number != task.PRNumber {
+						t.Fatalf("read used wrong PR identity: %s #%d", repo.Repo, number)
+					}
+					events = append(events, "read")
+					actual := pr
+					if tc.alterRead != nil {
+						err := tc.alterRead(&actual)
+						return actual, err
+					}
+					return actual, nil
+				},
+				edit: func(ctx context.Context, repo config.Repo, number int, body string) error {
+					events = append(events, "write")
+					writes++
+					stored, err := f.db.Task(ctx, task.ID)
+					if err != nil || stored.PendingEffect != intent || repo.Repo != f.repo.Repo ||
+						number != task.PRNumber || body != wantBody {
+						t.Fatalf("write did not use the journaled delivery: %+v, %v", stored, err)
+					}
+					if writes == tc.landAt || writes == tc.succeedAt {
+						pr.Body = " \r\n" + strings.ReplaceAll(body, "\n", "\r\n") + "\r\n "
+					}
+					if writes == tc.succeedAt {
+						return nil
+					}
+					writeErr := client.UpdatePRBody(ctx, repo, number, body)
+					if tc.cancel {
+						timer := time.AfterFunc(20*time.Millisecond, cancel)
+						t.Cleanup(func() { timer.Stop() })
+					}
+					return writeErr
+				},
+			}
+			err := f.engine.syncPRBody(ctx, &task, f.repo, pr, head)
+			if got := strings.Join(events, " "); got != tc.events {
+				t.Fatalf("calls = %q, want %q (err=%v)", got, tc.events, err)
+			}
+			switch {
+			case tc.cancel:
+				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.failure) ||
+					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") {
+					t.Fatalf("expected cancellation with the redacted write cause, got %v", err)
+				}
+			case tc.wantError != "":
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), tc.failure) ||
+					!strings.Contains(err.Error(), "[REDACTED]") || strings.Contains(err.Error(), "ghp_secretFixture") ||
+					strings.ContainsAny(err.Error(), "\r\n") || strings.Contains(err.Error(), strings.Repeat("x", 240)) {
+					t.Fatalf("expected original bounded and redacted failure %q with %q, got %v", tc.failure, tc.wantError, err)
+				}
+			case err != nil:
+				t.Fatal(err)
+			}
+			stored, storeErr := f.db.Task(f.ctx, task.ID)
+			if storeErr != nil || (err != nil && (stored.PendingEffect != intent || stored.State != store.Running)) ||
+				(err == nil && (stored.PendingEffect != "" || stored.State != store.Reviewing)) {
+				t.Fatalf("unexpected journal after update: %+v, read error %v, update error %v", stored, storeErr, err)
+			}
+		})
 	}
 }

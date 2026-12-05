@@ -730,6 +730,8 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 		{"could not resolve host", "curl: (6) Could not resolve host: api.github.com", true},
 		{"folded whitespace still classifies", "gh: server error\t(HTTP\n503)", true},
 		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
+		{"awaiting-headers timeout stays out of GET classification", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, false},
+		{"generic deadline stays out of GET classification", "context deadline exceeded", false},
 		{"http 400", "gh: Unprocessable Entity (HTTP 400)", false},
 		{"http 403", "gh: Forbidden (HTTP 403)", false},
 		{"http 404", "gh: Not Found (HTTP 404)", false},
@@ -832,6 +834,43 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			t.Fatalf("legacy formatting = %q", got)
 		}
 	})
+}
+
+func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
+	for _, tc := range []struct {
+		stderr    string
+		transient bool
+	}{
+		{"connection reset by peer", true},
+		{"server unavailable (HTTP 499)", true},
+		{"upstream failure (HTTP 520)", true},
+		{`Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
+		{`Post "https://api.github.com/graphql": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`, true},
+		{`Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, true},
+		{"server unavailable (HTTP 499) with Client.Timeout exceeded while awaiting headers", true},
+		{"deadline without awaiting-headers qualifier: context deadline exceeded", false},
+		{"generic client timeout outside the header phase: Client.Timeout exceeded", false},
+		{"forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", false},
+		{"bad credentials (HTTP 401) then context deadline exceeded (Client.Timeout exceeded while awaiting headers)", false},
+		{"forbidden (HTTP 403): connection reset", false},
+		{"not found (HTTP 404)", false},
+		{"unprocessable (HTTP 422)", false},
+		{"rate limited (HTTP 429) after EOF", false},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "count")
+			countingGH(t, counter, `printf '%s\n' "$CV_PR_BODY_STDERR" >&2; exit 1
+`)
+			t.Setenv("CV_PR_BODY_STDERR", tc.stderr)
+			err := New(nil).UpdatePRBody(t.Context(), config.Repo{Repo: "testorg/project"}, 17, "body")
+			if err == nil || IsTransientPRBodyUpdate(err) != tc.transient || !strings.Contains(err.Error(), tc.stderr) {
+				t.Fatalf("unexpected classification for %q: %v", tc.stderr, err)
+			}
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("PR body edit invoked gh %d times, want once", calls)
+			}
+		})
+	}
 }
 
 // TestFindPRUsesNarrowDeliveryRead proves the branch-discovery read-back is

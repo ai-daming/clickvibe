@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
@@ -210,31 +211,36 @@ const (
 	maxReactionAckBytes = 64 << 10
 )
 
-// reactionEnvelope is the Feishu JSON envelope returned by reaction
-// endpoints; code is a pointer so an absent field stays distinguishable.
-type reactionEnvelope struct {
+// exchangeEnvelope is the Feishu JSON envelope shared by the strict exchange
+// endpoints (dynamic reactions, execution-card writes); code is a pointer so
+// an absent field stays distinguishable.
+type exchangeEnvelope struct {
 	Code *int `json:"code"`
 	Data *struct {
 		ReactionID *string `json:"reaction_id"`
 	} `json:"data"`
 }
 
-// reactionHTTPResult is one completed reaction HTTP exchange.
-type reactionHTTPResult struct {
+// exchangeResult is one completed strict HTTP exchange. usedToken is the
+// tenant credential that was sent; card callers use it to invalidate the
+// cache only when this exact credential was explicitly refused.
+type exchangeResult struct {
 	status    int
 	body      []byte
-	truncated bool // body exceeded maxReactionAckBytes
+	truncated bool   // body exceeded maxReactionAckBytes
+	usedToken string // credential on this exchange's Authorization header
 }
 
-// decodeReactionAck strictly decodes one reaction endpoint response into the
-// Feishu envelope. A valid acknowledgement must be well-formed JSON carrying
-// an explicit semantic "code" — the Feishu contract returns {"code":N,...}
-// for both create and delete — so anything else, including bodies cut off by
-// the bounded read, decodes as not-ok. Raw body bytes are never surfaced.
-func decodeReactionAck(body []byte) (reactionEnvelope, bool) {
-	var env reactionEnvelope
+// decodeExchangeAck strictly decodes one endpoint response into the Feishu
+// envelope. A valid acknowledgement must be well-formed JSON carrying an
+// explicit semantic "code" — the Feishu contract returns {"code":N,...} for
+// reaction create/delete and message patch — so anything else, including
+// bodies cut off by the bounded read, decodes as not-ok. Raw body bytes are
+// never surfaced.
+func decodeExchangeAck(body []byte) (exchangeEnvelope, bool) {
+	var env exchangeEnvelope
 	if json.Unmarshal(body, &env) != nil || env.Code == nil {
-		return reactionEnvelope{}, false
+		return exchangeEnvelope{}, false
 	}
 	return env, true
 }
@@ -333,27 +339,37 @@ func dynamicReactionClient(base *http.Client) (*http.Client, error) {
 	return &dyn, nil
 }
 
-// reactionExchange performs exactly one HTTP request for a dynamic reaction
-// against the configured domain. It reuses the tenant token cache and a
-// dedicated HTTP/1.1-only, no-keep-alive client derived by
-// dynamicReactionClient: exactly one request is ever written, no redirect is
-// followed, and neither the shared client nor any request is mutated. Only
-// Authorization and (for bodies) Content-Type headers are set — no
-// idempotency header. The single response read is bounded; failures surface
-// as transportError values with typed causes, the known HTTP status is
-// preserved when only the body read failed, and body bytes are never echoed.
-func (c *Client) reactionExchange(ctx context.Context, op, method, path string, body []byte) (reactionHTTPResult, error) {
+// exchange performs exactly one HTTP request against the configured domain.
+// It reuses the tenant token cache and a dedicated HTTP/1.1-only,
+// no-keep-alive client derived by dynamicReactionClient: exactly one request
+// is ever written, no redirect is followed, and neither the shared client nor
+// any request is mutated. Only Authorization and (for bodies) Content-Type
+// headers are set — no idempotency header. The single response read is
+// bounded; failures surface as transportError values with typed causes, the
+// known HTTP status is preserved when only the body read failed, and body
+// bytes are never echoed. Shared by the dynamic reaction endpoints and the
+// execution-card PATCH path, which all need strict single-request semantics
+// (writes must never be replayed).
+//
+// beforeDispatch is the optional write gate: after the transport is derived,
+// the tenant token acquired and the request fully prepared, a non-nil gate
+// runs immediately before http.Client.Do with the request-scoped context.
+// A cancelled caller context is guarded before the gate, so the gate is
+// never invoked for a write that cannot even be attempted; a gate failure
+// returns without sending any request (and is never retried); and between a
+// successful gate and Do no other remote call happens. Reactions pass nil.
+func (c *Client) exchange(ctx context.Context, op, method, path string, body []byte, beforeDispatch func(context.Context) error) (exchangeResult, error) {
 	// Derive and validate the dedicated client before any network call, so
 	// an unsupported transport policy fails closed with zero requests.
 	noRedirect, err := dynamicReactionClient(c.httpClient)
 	if err != nil {
-		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+		return exchangeResult{}, fmt.Errorf("%s: %w", op, err)
 	}
 	token, err := c.tokens.get(ctx)
 	if err != nil {
 		// tokenCache errors are already bounded, single-line and redacted;
 		// %w is safe here and keeps typed causes errors.Is-inspectable.
-		return reactionHTTPResult{}, fmt.Errorf("%s: %w", op, err)
+		return exchangeResult{}, fmt.Errorf("%s: %w", op, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, reactionReqTimeout)
 	defer cancel()
@@ -363,25 +379,38 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.domain, "/")+path, reader)
 	if err != nil {
-		return reactionHTTPResult{}, fmt.Errorf("%s: bad request", op)
+		return exchangeResult{}, fmt.Errorf("%s: bad request", op)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
+	// Cancelled caller contexts must never reach the write gate: the request
+	// cannot even be attempted, so the caller must not take its durable side
+	// effect. After the gate succeeds, Do is the very next statement — no
+	// remote call may slip in between.
+	if err := ctx.Err(); err != nil {
+		return exchangeResult{}, &transportError{op: op, reason: "cancelled", err: err}
+	}
+	if beforeDispatch != nil {
+		if err := beforeDispatch(ctx); err != nil {
+			return exchangeResult{}, fmt.Errorf("%s: before dispatch: %w", op, err)
+		}
+	}
 	resp, err := noRedirect.Do(req)
 	if err != nil {
-		return reactionHTTPResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
+		return exchangeResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
-	res := reactionHTTPResult{status: resp.StatusCode}
+	res := exchangeResult{status: resp.StatusCode}
 	res.body, err = io.ReadAll(io.LimitReader(resp.Body, maxReactionAckBytes+1))
 	if err != nil {
 		// A response arrived, so the known status must survive the read
 		// failure instead of being discarded with it.
-		return reactionHTTPResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
+		return exchangeResult{}, &transportError{op: op, reason: "read failed: " + reactionTransportCause(err), status: res.status, err: err}
 	}
 	res.truncated = len(res.body) > maxReactionAckBytes
+	res.usedToken = token
 	return res, nil
 }
 
@@ -399,9 +428,9 @@ func (c *Client) reactionExchange(ctx context.Context, op, method, path string, 
 // nonzero code is still a rejection, while known code=0 plus a wrong-typed
 // remainder stays a malformed acknowledgement — never success. Raw body
 // text is never echoed.
-func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, error) {
+func reactionAckCheck(op string, res exchangeResult) (exchangeEnvelope, error) {
 	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
-	env, ok := decodeReactionAck(res.body)
+	env, ok := decodeExchangeAck(res.body)
 	if res.status != http.StatusOK {
 		if probeOK && probeCode != nil {
 			return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *probeCode)
@@ -425,6 +454,89 @@ func reactionAckCheck(op string, res reactionHTTPResult) (reactionEnvelope, erro
 		return env, fmt.Errorf("%s: rejected status=%d code=%d", op, res.status, *env.Code)
 	}
 	return env, nil
+}
+
+// sdkTransportCause classifies one SDK transport-layer failure into a
+// fixed, single-line, secret-redacted cause, mirroring reactionTransportCause
+// for the SDK's own typed error surface: the SDK's error text embeds full
+// request URLs and dial details, so it is classified, never echoed.
+// DialFailedError, ClientTimeoutError and the HTTP-504 ServerTimeoutError
+// map to dedicated causes; everything else keeps the shared typed
+// classification (cancellation, refused, reset, closed, DNS, TLS, timeout).
+func sdkTransportCause(err error) string {
+	var dial *larkcore.DialFailedError
+	if errors.As(err, &dial) {
+		return "dial failure"
+	}
+	var ctimeout *larkcore.ClientTimeoutError
+	if errors.As(err, &ctimeout) {
+		return "timeout"
+	}
+	var stimeout *larkcore.ServerTimeoutError
+	if errors.As(err, &stimeout) {
+		return "timeout"
+	}
+	return reactionTransportCause(err)
+}
+
+// sdkNonJSONReply reports whether err is the SDK's non-JSON content-type
+// unmarshal failure. That error's own text embeds the full raw response
+// (status, headers, body), so it is recognized by its stable prefix and
+// never propagated into our error strings.
+func sdkNonJSONReply(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "response content-type not json")
+}
+
+// sdkSendError renders one failed SDK IM operation through the bounded,
+// single-line, secret-redacted error surface shared by every transport op:
+// transport failures keep a typed, errors.Is-inspectable cause; non-JSON
+// replies and opaque SDK failures stay bounded without echoing SDK text
+// (full URLs, response bodies). A malformed empty response also lands here
+// as a plain "transport failure".
+func sdkSendError(op string, err error) error {
+	if sdkNonJSONReply(err) {
+		return fmt.Errorf("%s: non-json reply", op)
+	}
+	return &transportError{op: op, reason: sdkTransportCause(err), err: err}
+}
+
+// textAck applies the shared acknowledgement rules to one SDK text-send
+// response (create and reply share the same response shape): the cached
+// credential is dropped only when this exact sent token was explicitly
+// refused (confirmed auth-invalid code at HTTP 200) and the write is never
+// resent within the call; success is exactly HTTP 200 with explicit
+// code==0; errors are bounded and carry the HTTP status and semantic code —
+// never remote descriptions, bodies or credentials. Receipt pointers are
+// extracted nil-safely by the caller.
+func textAck(c *Client, op, token string, resp *larkcore.ApiResp, code int, messageID, rootID, threadID *string) (SentMessage, error) {
+	if resp.StatusCode == http.StatusOK && authInvalidCode(code) {
+		c.tokens.invalidateIf(token)
+	}
+	if resp.StatusCode != http.StatusOK || code != 0 {
+		return SentMessage{}, fmt.Errorf("%s: rejected status=%d code=%d", op, resp.StatusCode, code)
+	}
+	if messageID == nil || *messageID == "" {
+		return SentMessage{}, fmt.Errorf("%s: missing message id in reply", op)
+	}
+	return SentMessage{MessageID: *messageID, RootID: ptrStr(rootID), ThreadID: ptrStr(threadID)}, nil
+}
+
+// textAckData extracts the receipt pointers nil-safely from either text-send
+// response payload (create and reply carry the same field shapes) and
+// validates the acknowledgement via textAck.
+func textAckData(c *Client, op, token string, resp *larkcore.ApiResp, code int, data any) (SentMessage, error) {
+	var messageID, rootID, threadID *string
+	switch d := data.(type) {
+	case *larkim.CreateMessageRespData:
+		if d != nil {
+			messageID, rootID, threadID = d.MessageId, d.RootId, d.ThreadId
+		}
+	case *larkim.ReplyMessageRespData:
+		if d != nil {
+			messageID, rootID, threadID = d.MessageId, d.RootId, d.ThreadId
+		}
+	}
+	return textAck(c, op, token, resp, code, messageID, rootID, threadID)
 }
 
 // dedupeMentions keeps only well-formed, order-preserved unique open_ids.
@@ -483,6 +595,16 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 	}
 	uuid := idempotencyUUID(key)
 
+	// Every SDK IM call shares the per-Client credential: acquired first
+	// (a failed predispatch auth fetch stays bounded, redacted and sends
+	// nothing), passed explicitly to the cache-disabled service, and
+	// invalidated only when Feishu explicitly refused exactly this token.
+	token, err := c.tokens.get(ctx)
+	if err != nil {
+		// tokenCache errors are already bounded, single-line and redacted.
+		return SentMessage{}, fmt.Errorf("%s: %w", op, err)
+	}
+
 	if rootMessageID == "" {
 		req := larkim.NewCreateMessageReqBuilder().
 			ReceiveIdType("chat_id").
@@ -493,21 +615,11 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 				Uuid(uuid).
 				Build()).
 			Build()
-		resp, err := c.api.Message.Create(ctx, req)
-		if err != nil {
-			return SentMessage{}, fmt.Errorf("%s: transport error", op)
+		resp, err := c.api.Message.Create(ctx, req, larkcore.WithTenantAccessToken(token))
+		if err != nil || resp == nil || resp.ApiResp == nil {
+			return SentMessage{}, sdkSendError(op, err)
 		}
-		if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
-			return SentMessage{}, fmt.Errorf("%s: semantic code=%d", op, resp.Code)
-		}
-		if resp.Data == nil || ptrStr(resp.Data.MessageId) == "" {
-			return SentMessage{}, fmt.Errorf("%s: missing message id in reply", op)
-		}
-		return SentMessage{
-			MessageID: ptrStr(resp.Data.MessageId),
-			RootID:    ptrStr(resp.Data.RootId),
-			ThreadID:  ptrStr(resp.Data.ThreadId),
-		}, nil
+		return textAckData(c, op, token, resp.ApiResp, resp.Code, resp.Data)
 	}
 
 	req := larkim.NewReplyMessageReqBuilder().
@@ -519,28 +631,22 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 			Uuid(uuid).
 			Build()).
 		Build()
-	resp, err := c.api.Message.Reply(ctx, req)
-	if err != nil {
-		return SentMessage{}, fmt.Errorf("%s: transport error", op)
+	resp, err := c.api.Message.Reply(ctx, req, larkcore.WithTenantAccessToken(token))
+	if err != nil || resp == nil || resp.ApiResp == nil {
+		return SentMessage{}, sdkSendError(op, err)
 	}
-	if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
-		return SentMessage{}, fmt.Errorf("%s: semantic code=%d", op, resp.Code)
-	}
-	if resp.Data == nil || ptrStr(resp.Data.MessageId) == "" {
-		return SentMessage{}, fmt.Errorf("%s: missing message id in reply", op)
-	}
-	return SentMessage{
-		MessageID: ptrStr(resp.Data.MessageId),
-		RootID:    ptrStr(resp.Data.RootId),
-		ThreadID:  ptrStr(resp.Data.ThreadId),
-	}, nil
+	return textAckData(c, op, token, resp.ApiResp, resp.Code, resp.Data)
 }
 
-// React adds an emoji reaction to a message. The same bot adding the same
-// emoji to the same message is already idempotent on the Feishu side; no
-// non-documented "already applied" code is special-cased here. Kept
-// compatible with callers/test fakes whose successful response carries no
-// reaction_id: only code==0 plus HTTP 200 are required (static OK).
+// React adds an emoji reaction to a message over the SDK service. The same
+// bot adding the same emoji to the same message is already idempotent on the
+// Feishu side; no non-documented "already applied" code is special-cased
+// here. Kept compatible with callers/test fakes whose successful response
+// carries no reaction_id: only code==0 plus HTTP 200 are required (static
+// OK). Like every SDK IM call it uses the shared tenant credential passed
+// explicitly, so no separate cache or auth request is created; a confirmed
+// auth-invalid refusal drops the cached credential (never resent within the
+// call), and failures keep the bounded status/code error surface.
 func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 	const op = "feishu react"
 	if messageID == "" {
@@ -558,12 +664,20 @@ func (c *Client) React(ctx context.Context, messageID, emoji string) error {
 			ReactionType(larkim.NewEmojiBuilder().EmojiType(emoji).Build()).
 			Build()).
 		Build()
-	resp, err := c.api.MessageReaction.Create(ctx, req)
+	token, err := c.tokens.get(ctx)
 	if err != nil {
-		return fmt.Errorf("%s: transport error", op)
+		// tokenCache errors are already bounded, single-line and redacted.
+		return fmt.Errorf("%s: %w", op, err)
 	}
-	if !resp.Success() || resp.ApiResp == nil || resp.ApiResp.StatusCode != 200 {
-		return fmt.Errorf("%s: semantic code=%d", op, resp.Code)
+	resp, err := c.api.MessageReaction.Create(ctx, req, larkcore.WithTenantAccessToken(token))
+	if err != nil || resp == nil || resp.ApiResp == nil {
+		return sdkSendError(op, err)
+	}
+	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
+		c.tokens.invalidateIf(token)
+	}
+	if resp.ApiResp.StatusCode != http.StatusOK || !resp.Success() {
+		return fmt.Errorf("%s: rejected status=%d code=%d", op, resp.ApiResp.StatusCode, resp.Code)
 	}
 	return nil
 }
@@ -598,7 +712,7 @@ func (c *Client) CreateReaction(ctx context.Context, messageID, emoji string) (s
 	// messageID is format-validated above; the escape is belt-and-braces so
 	// the segment can never change URL structure.
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions"
-	res, err := c.reactionExchange(ctx, op, http.MethodPost, path, payload)
+	res, err := c.exchange(ctx, op, http.MethodPost, path, payload, nil)
 	if err != nil {
 		return "", err
 	}
@@ -640,7 +754,7 @@ func (c *Client) DeleteReaction(ctx context.Context, messageID, reactionID strin
 		return fmt.Errorf("%s: invalid reaction id", op)
 	}
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(messageID) + "/reactions/" + url.PathEscape(reactionID)
-	res, err := c.reactionExchange(ctx, op, http.MethodDelete, path, nil)
+	res, err := c.exchange(ctx, op, http.MethodDelete, path, nil, nil)
 	if err != nil {
 		return err
 	}
