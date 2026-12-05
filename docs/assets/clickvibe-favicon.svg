@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ClickVibe">
+  <defs>
+    <linearGradient id="cv-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5346F5"/>
+      <stop offset="48%" stop-color="#1459EC"/>
+      <stop offset="100%" stop-color="#00A88F"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" ry="112" fill="url(#cv-bg)"/>
+  <circle cx="158" cy="256" r="40" fill="#34E096"/>
+  <path
+    d="M 218 106
+       Q 232 92 246 106
+       L 378 238
+       Q 396 256 378 274
+       L 246 406
+       Q 232 420 218 406
+       L 180 368
+       Q 166 354 180 340
+       L 224 296
+       Q 252 256 224 216
+       L 180 172
+       Q 166 158 180 144
+       Z"
+    fill="#FFFFFF"
+  />
+</svg>
