@@ -15,8 +15,8 @@
 //   from flat `parent_run_id` evidence only: run 20 (actor-reviewer) and
 //   turn 15 (actor-worker-1) both point at run 3 (actor-lead), so BOTH the
 //   reviewer li and the worker li nest inside the lead li; the parentless
-//   legacy turn 9 alone would leave the worker as a root. The soak run 18
-//   is actorless and undelegated, so it stays in the flat run
+//   legacy turn 9 alone would leave the worker as a root. The soak runs 16
+//   and 18 are actorless and undelegated, so they stay in the flat run
 //   list/selector only.
 // - Counts stay honest: legacy turn 9 was interrupted before finishing
 //   ("—", no duration), while finished turns show recorded durations.
@@ -28,13 +28,72 @@ export const MISSING_TASK_ID = 'qa-task-missing'
 export const ACTOR_ID = 'actor-worker-1'
 export const TOKEN = 'fixture-valid-token'
 export const TOKEN_KEY = 'clickvibe.console.token'
-
 /**
  * Shared QA constant: exact NDJSON entry count of the soak run (run 18) that
- * the M3 flowVirtual browser group drives. The harness imports this value
- * for its paging, cursor and tail assertions — never a second literal.
+ * the windowed browser groups drive. The harness imports this value for its
+ * paging, cursor and tail assertions — never a second literal.
  */
 export const SOAK_RUN_LINES = 10_000
+
+/**
+ * Shared QA constants for the byte-budget soak run (run 16): a handful of
+ * multi-megabyte UTF-8 rows. Reading more than one full page always crosses
+ * the console's 2 MiB run-log window budget (run-log-window.ts
+ * RUN_LOG_WINDOW_BYTES), so the browser must cut the page at a row boundary
+ * and recover the skipped rows through follow-up absolute offsets.
+ */
+export const HEAVY_RUN_ID = 16
+export const HEAVY_RUN_LINE_COUNT = 5
+// One filler unit is 'é' (2 UTF-8 bytes) + '🚀' (4 UTF-8 bytes) = 6 bytes.
+const HEAVY_FILLER_UNIT = 'é🚀'
+const HEAVY_FILLER_UNIT_BYTES = 6
+// Just over half the 2 MiB window budget: any SECOND such row in one page
+// forces the window cut, while one row alone still fits (the newest row is
+// always retained intact).
+const HEAVY_ROW_TARGET_BYTES = 1_250_000
+const HEAVY_FILLER = HEAVY_FILLER_UNIT.repeat(Math.ceil(HEAVY_ROW_TARGET_BYTES / HEAVY_FILLER_UNIT_BYTES))
+const HEAVY_START_HOUR = 5
+const heavyTimestamp = (index) => {
+  const total = HEAVY_START_HOUR * 3600 + index
+  const pad = (value) => String(value).padStart(2, '0')
+  return `2026-02-10T${pad(Math.floor(total / 3600))}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}Z`
+}
+/**
+ * Shared wire serialization for fixture NDJSON lines and the harness's
+ * expected raw text: deliberately NONCANONICAL but valid JSON whitespace
+ * (indentation collapsed to spaces) so exact-raw assertions prove the
+ * console preserves wire bytes instead of re-serializing.
+ */
+export function wireLine(value) {
+  return JSON.stringify(value, null, 1).replace(/\n/g, ' ')
+}
+
+/** Deterministic raw NDJSON wire line of the byte-budget soak run. */
+export function heavyRunLineRaw(index) {
+  return wireLine({
+    ts: heavyTimestamp(index),
+    type: 'message',
+    detail: {
+      text: HEAVY_FILLER,
+      marker: `heavy output line ${index + 1} of ${HEAVY_RUN_LINE_COUNT}`,
+    },
+    tokens_in: 4,
+    tokens_out: 2,
+  })
+}
+const HEAVY_RUN_LINES_DATA = Array.from({ length: HEAVY_RUN_LINE_COUNT }, (_, index) =>
+  JSON.parse(heavyRunLineRaw(index)),
+)
+
+/**
+ * Exact raw NDJSON wire line of any fixture run log row, for byte-exact raw
+ * view assertions in the harness (same serialization the server sends).
+ */
+export function runLineRaw(runId, index) {
+  const lines = LOG_LINES[Number(runId)]
+  if (!lines || index < 0 || index >= lines.length) return null
+  return wireLine(lines[index])
+}
 
 const TASK_REVISION = 11
 export const ATTENTION_ID = 42
@@ -63,6 +122,7 @@ const SOAK_RUN_LINES_DATA = Array.from({ length: SOAK_RUN_LINES }, (_, index) =>
 
 const LOG_LINES = {
   18: SOAK_RUN_LINES_DATA,
+  16: HEAVY_RUN_LINES_DATA,
   3: [
     { ts: '2026-02-10T08:01:05Z', type: 'turn', detail: { status: 'started' }, tokens_in: 0, tokens_out: 0 },
     {
@@ -164,6 +224,7 @@ const PROMPTS = {
   9: '# Prompt for run 9\n\nImplement the page skeleton for the task detail route.\n',
   15: '# Prompt for run 15\n\nWire `/tasks/:id` to the lazy detail feature and keep the tabs keyboard-reachable.\n\n```bash\npnpm vitest run src/features/task-detail\n```\n',
   18: '# Prompt for run 18\n\nSoak the virtualized run log with many NDJSON pages.\n',
+  16: '# Prompt for run 16\n\nSoak the byte-bounded run log with multi-megabyte UTF-8 rows.\n',
   20: '# Prompt for run 20\n\nReview the diff against `docs/issue-contract.md`.\n\n1. Check the mobile tabs.\n2. Check the desktop column order.\n3. Record the verdict.\n',
 }
 
@@ -232,6 +293,32 @@ const RUNS = [
     actor_id: ACTOR_ID,
     trigger_kind: 'turn',
     role: 'worker',
+  },
+  {
+    // Byte-budget soak run: HEAVY_RUN_LINE_COUNT multi-megabyte UTF-8 rows.
+    // Any full page crosses the console's 2 MiB window budget, so reading it
+    // must cut at a row boundary and recover skipped rows via offsets. The
+    // ID stays below run 20 so the default selection is unchanged; it sits
+    // between runs 15 and 18 in the shared selector order.
+    id: HEAVY_RUN_ID,
+    task_id: TASK_ID,
+    status: 'done',
+    backend: 'codex',
+    model: 'gpt-5',
+    session_id: 'qa-session-16',
+    pid: 106,
+    attempt: 1,
+    target_files: [],
+    changed_files: [],
+    tokens_in: 40_000,
+    tokens_out: 8_000,
+    duration_ms: 6_000,
+    started_at: '2026-02-10T05:00:00Z',
+    finished_at: '2026-02-10T05:00:06Z',
+    actor_id: '',
+    trigger_kind: 'task',
+    role: 'worker',
+    stage: 'soak-heavy',
   },
   {
     // Many-line soak run (exactly SOAK_RUN_LINES NDJSON rows, fifty pages),
@@ -360,7 +447,7 @@ export function createTaskFixture() {
   for (const [runId, lines] of Object.entries(LOG_LINES)) {
     logs.set(
       Number(runId),
-      lines.map((line) => JSON.stringify(line)),
+      lines.map((line) => wireLine(line)),
     )
   }
   let task = taskSnapshot()

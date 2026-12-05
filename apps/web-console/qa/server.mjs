@@ -13,8 +13,9 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 // - GET  /api/v1/tasks/{id}, /tasks/{id}/actors, /tasks/{id}/runs/{run}/logs
 // - POST /tasks/{id}/{reply,steer} and /tasks/{id}/actions/{action} — every
 //   legal write is recorded verbatim (headers + body) into /qa/requests
-// - /qa/emit?kind=progress|finish|unrelated|drop controls the SSE stream so
-//   the harness can assert cursor-based appends and unrelated-event ignores.
+// - /qa/emit?kind=progress|finish|unrelated|drop|updated|signal controls the
+//   SSE stream so the harness can assert cursor-based appends, unrelated-
+//   event ignores, disconnect resume, and matched-event parking/behaviour.
 import { createServer } from 'node:http'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -80,6 +81,13 @@ function progressFrame(taskId, runId) {
 
 function emitSse(kind, taskId, runId) {
   switch (kind) {
+    case 'signal': {
+      // A matched run.progress frame WITHOUT a fixture append: a live window
+      // must issue one cursor read, a parked/history window must only raise
+      // the behind banner, and neither may scan history unprompted.
+      for (const client of [...sseClients]) writeSseFrame(client, 'run.progress', progressFrame(taskId, runId))
+      return { emitted: kind, task_id: taskId, run_id: runId, clients: sseClients.size }
+    }
     case 'progress': {
       fixture.appendProgressLine(runId)
       for (const client of [...sseClients]) writeSseFrame(client, 'run.progress', progressFrame(taskId, runId))
@@ -118,7 +126,7 @@ function emitSse(kind, taskId, runId) {
       return { emitted: kind, dropped: sseClients.size }
     }
     default:
-      return { error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop|updated' } }
+      return { error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop|updated|signal' } }
   }
 }
 

@@ -77,6 +77,15 @@
     },
     {
       "action": "click",
+      "selector": "#btn-stream-resume"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-stream-resume",
+      "text": "sse resume ok"
+    },
+    {
+      "action": "click",
       "selector": "#btn-actor"
     },
     {
@@ -104,12 +113,93 @@
     },
     {
       "action": "click",
-      "selector": "#btn-virtual"
+      "selector": "#btn-window-init"
     },
     {
       "action": "expect_text",
-      "selector": "#m-virtual",
-      "text": "virtual log ok"
+      "selector": "#m-window-init",
+      "text": "window init ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-history"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-history",
+      "text": "window history ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-live"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-live",
+      "text": "window live ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-park"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-park",
+      "text": "window park ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-finish"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-finish",
+      "text": "window finish ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-init"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-init",
+      "text": "heavy init ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-live"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-live",
+      "text": "heavy live ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-history"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-history",
+      "text": "heavy history ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-download"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-download",
+      "text": "heavy download ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-switch"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-switch",
+      "text": "heavy switch ok"
     },
     {
       "action": "click",

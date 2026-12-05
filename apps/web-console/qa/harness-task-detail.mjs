@@ -8,7 +8,10 @@
 //
 // Two scenario files drive it:
 // - task-detail.scenario.json — layout, logs, SSE, selection, legal write,
-//   the 10k soak run and the desktop columns;
+//   the bounded run-log window groups for the 10,000-line soak run and the
+//   multi-megabyte byte-budget run (Older/Newer ranges, explicit Go-to-live
+//   scans, parked SSE isolation, exact raw NDJSON + download), and the
+//   desktop columns;
 // - task-detail-actions.scenario.json — the Lead → Worker/Reviewer run
 //   hierarchy with honest counts, plus the action-failure policy (409
 //   conflict, 500 with explicit same-key replay, applied-but-discarded
@@ -16,8 +19,12 @@
 //   fetch interception so no real 4xx/5xx ever reaches the wire.
 import {
   ACTOR_ID,
+  HEAVY_RUN_ID,
+  HEAVY_RUN_LINE_COUNT,
+  heavyRunLineRaw,
   MISSING_TASK_ID,
   REPLY_TEXT,
+  runLineRaw,
   SOAK_RUN_LINES,
   TASK_ID,
   TOKEN,
@@ -26,17 +33,37 @@ import {
 
 // The console's run-log page size (run-log-api.ts PAGE_SIZE): every log page
 // fetch is offset=N&limit=200, so the committed soak run spans exactly
-// SOAK_RUN_LINES / LOG_PAGE_SIZE pages.
+// SOAK_RUN_LINES / LOG_PAGE_SIZE pages and the console's byte-bounded window
+// (run-log-window.ts RUN_LOG_WINDOW_BYTES) always retains at most one page.
 const LOG_PAGE_SIZE = 200
-const LAST_SOAK_PAGE_OFFSET = SOAK_RUN_LINES - LOG_PAGE_SIZE
+// Console run-log window budget (run-log-window.ts RUN_LOG_WINDOW_BYTES) and
+// the buffered transport's replay chunk size, for byte-cut bounds.
+const RUN_LOG_WINDOW_BYTES = 2 * 1024 * 1024
+const REPLAY_CHUNK_BYTES = 64 * 1024
 // Detail text of the progress line the fixture appends per /qa/emit progress.
 const APPENDED_PROGRESS_TEXT = 'Streaming output appended after run progress.'
+// Absolute window ranges after a pinned append and after the explicit live
+// rescan from the parked window: appending to a full 200-line window evicts
+// its head, so the start index advances past the evicted rows.
+const PINNED_RANGE = `Lines ${SOAK_RUN_LINES - LOG_PAGE_SIZE + 2}–${SOAK_RUN_LINES + 1}`
+const RESCAN_FINISHED_RANGE = `Lines ${SOAK_RUN_LINES - LOG_PAGE_SIZE + 4}–${SOAK_RUN_LINES + 3}`
+// Absolute soak offsets the explicit Go-to-live scan walks after the single
+// bounded initial read: 200 → 400 → … → 9800 (the final page ends at 10000).
+const SOAK_SCAN_OFFSETS = Array.from(
+  { length: SOAK_RUN_LINES / LOG_PAGE_SIZE - 1 },
+  (_, page) => (page + 1) * LOG_PAGE_SIZE,
+)
 
 const $ = (id) => document.getElementById(id)
 const FRAME_390 = $('frame-390')
 const FRAME_360 = $('frame-360')
 const FRAME_DESK = $('frame-desk')
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const encoder = new TextEncoder()
+const HEAVY_ROW_BYTES = Array.from(
+  { length: HEAVY_RUN_LINE_COUNT },
+  (_, index) => encoder.encode(heavyRunLineRaw(index)).length,
+)
 
 function mark(id, ok, text) {
   const el = $(id)
@@ -161,14 +188,145 @@ async function emit(kind, runId) {
   return fetch('/qa/emit?' + query).then((res) => res.json())
 }
 
+const delay = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
+
 /** Pristine fixture task state + empty request log for one flow. */
 async function resetFixture() {
   await fetch('/qa/reset-fixture').then((res) => res.json())
   await fetch('/qa/reset')
 }
 
+// --- Windowed run-log helpers ----------------------------------------------
+const SOAK_READ_PREFIX = `/api/v1/tasks/${TASK_ID}/runs/18/logs?`
+const HEAVY_READ_PREFIX = `/api/v1/tasks/${TASK_ID}/runs/${HEAVY_RUN_ID}/logs?`
+const isSoakRead = (entry) => entry.method === 'GET' && entry.path.startsWith(SOAK_READ_PREFIX)
+const isHeavyRead = (entry) => entry.method === 'GET' && entry.path.startsWith(HEAVY_READ_PREFIX)
+const queryOf = (path) => path.slice(path.indexOf('?') + 1)
+const soakReads = async () => (await requests()).filter(isSoakRead)
+const heavyReads = async () => (await requests()).filter(isHeavyRead)
+const soakOffsets = async () =>
+  (await soakReads()).map((entry) => Number(queryOf(entry.path).match(/offset=(\d+)/)?.[1] ?? -1))
+const rangeText = (frame) => textOf(frame, '[data-testid="run-log-range"]')
+const scrollEl = (frame) => q(frame, '[data-testid="run-log-scroll"]')
+const domRowCount = (frame) => qa(frame, '[data-testid="run-log-row"]').length
+const isPinned = (frame) => {
+  const el = scrollEl(frame)
+  return el.scrollTop + el.clientHeight >= el.scrollHeight - 4
+}
+const rowByOffset = (frame, offset) =>
+  qa(frame, '[data-testid="run-log-row"]').find((row) => row.getAttribute('data-line-offset') === String(offset))
+
+/**
+ * Selective buffered transport for run-log NDJSON reads (any run). The app
+ * intentionally cancels its response-body reader whenever a log resource is
+ * stopped, parked mid-follow, or cut at the window byte budget — and every
+ * such cancel surfaces as a browser-reported net::ERR_ABORTED network error
+ * that fails the whole QA run. This wrapper still performs the REAL request
+ * with the app's real method and headers (the fixture request log proves
+ * every wire read), buffers the full real wire body, and hands the API a
+ * replay stream of the same bytes in small chunks. Cancelling then tears
+ * down only the in-memory stream, and per-read byte accounting (wire vs.
+ * consumed vs. cancelled-early) keeps window cuts observable. Real
+ * transport failures still propagate untouched (no suppression).
+ */
+function installLogTransport(frame) {
+  const W = win(frame)
+  if (W.__qaLogTransport) return
+  const originalFetch = W.fetch.bind(W)
+  const reads = []
+  const CHUNK_BYTES = REPLAY_CHUNK_BYTES
+  const wrapped = (input, init) => {
+    const url = new URL(String(input), W.location.origin)
+    const isRunLogRead =
+      url.pathname.startsWith('/api/v1/tasks/') &&
+      url.pathname.endsWith('/logs') &&
+      (url.search.startsWith('?offset=') || url.search.startsWith('?prompt=true'))
+    if (!isRunLogRead) {
+      return originalFetch(input, init)
+    }
+    // Only offset pages are recorded; prompt replays stay unrecorded so the
+    // harness's per-run read counts keep matching the fixture request log.
+    const record = url.search.startsWith('?offset=')
+      ? { path: url.pathname + url.search, wireBytes: 0, servedBytes: 0, canceledEarly: false }
+      : null
+    if (record) reads.push(record)
+    // The app's abort signal is deliberately not forwarded: an intentional
+    // stream-reader cancel must hit only the buffered replay stream.
+    return originalFetch(input, { ...(init ?? {}), signal: undefined }).then(async (response) => {
+      if (!response.ok) return response
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      // Prompt reads have a null record and are delivered as one plain
+      // buffered response; only offset pages use the replay stream.
+      if (!record) {
+        return new W.Response(bytes, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        })
+      }
+      record.wireBytes = bytes.length
+      let served = 0
+      const stream = new W.ReadableStream({
+        pull(controller) {
+          const end = Math.min(served + CHUNK_BYTES, bytes.length)
+          controller.enqueue(bytes.subarray(served, end))
+          served = end
+          record.servedBytes = served
+          if (served >= bytes.length) controller.close()
+        },
+        cancel() {
+          record.canceledEarly = served < bytes.length
+        },
+      })
+      const headers = new W.Headers()
+      for (const name of ['content-type', 'x-next-offset', 'x-has-more']) {
+        const value = response.headers.get(name)
+        if (value !== null) headers.set(name, value)
+      }
+      return new W.Response(stream, { status: response.status, statusText: response.statusText, headers })
+    })
+  }
+  W.__qaLogTransport = true
+  W.__qaLogReads = reads
+  W.fetch = wrapped
+}
+
+/** Buffered-transport records of one run's offset page reads in a frame. */
+const logRecords = (frame, runId) =>
+  (win(frame).__qaLogReads ?? []).filter(
+    (record) =>
+      record.path.startsWith(`/api/v1/tasks/${TASK_ID}/runs/${runId}/logs?`) && record.path.includes('?offset='),
+  )
+
+/**
+ * Capture run-log row downloads (rows above the inline byte limit render a
+ * download button instead of their full text). The recorder keeps the Blob
+ * itself so the harness can verify the exact multi-megabyte raw bytes.
+ */
+function installDownloadRecorder(frame) {
+  const W = win(frame)
+  if (W.__qaDownloadRecorder) return
+  const originalCreate = W.URL.createObjectURL.bind(W.URL)
+  const downloads = []
+  W.URL.createObjectURL = (blob) => {
+    const url = originalCreate(blob)
+    downloads.push({ url, blob })
+    return url
+  }
+  W.__qaDownloadRecorder = true
+  W.__qaDownloads = downloads
+}
+
 // --- Boot: every frame reaches the login gate ------------------------------
 const frames = [FRAME_390, FRAME_360, FRAME_DESK]
+// Install the buffered run-log transport into every frame whenever its
+// document (re)loads — frames reload at login, and the console only reads
+// run logs after a token exists, so the transport is always in place first.
+for (const frame of frames) {
+  installLogTransport(frame)
+  frame.addEventListener('load', () => installLogTransport(frame), true)
+}
+
 void waitFor(() => frames.every((frame) => q(frame, '[data-testid="login-gate"]')), Boolean)
   .then(() => {
     $('harness-ready').textContent = 'ready'
@@ -340,8 +498,8 @@ async function flowLogs() {
     if (!traceText.includes('docs/design/browser-qa.md')) problems.push('trace file read missing')
 
     buttonByText(FRAME_390, 'NDJSON').click()
-    await waitFor(() => textOf(FRAME_390, '[data-testid="run-log-scroll"]').includes('"type":"message"'), Boolean)
-    if (!textOf(FRAME_390, '[data-testid="run-log-scroll"]').includes('"tokens_in":400'))
+    await waitFor(() => textOf(FRAME_390, '[data-testid="run-log-scroll"]').includes('"type": "message"'), Boolean)
+    if (!textOf(FRAME_390, '[data-testid="run-log-scroll"]').includes('"tokens_in": 400'))
       problems.push('ndjson raw line missing')
 
     buttonByText(FRAME_390, 'Prompt').click()
@@ -362,12 +520,16 @@ async function flowLogs() {
   }
 }
 
-// --- Main SSE: cursor-based append, unrelated ignore, finish refresh, resume -
+// --- Main SSE: cursor-based append, unrelated ignore, finish refresh -------
 const isLogFetch = (entry) => entry.path.startsWith(`/api/v1/tasks/${TASK_ID}/runs/`) && entry.path.includes('/logs?')
 const isDetailFetch = (entry) => entry.path === `/api/v1/tasks/${TASK_ID}` && entry.method === 'GET'
 const isActorsFetch = (entry) => entry.path === `/api/v1/tasks/${TASK_ID}/actors` && entry.method === 'GET'
 const isStreamFetch = (entry) => entry.path === '/api/v1/events/stream' && entry.method === 'GET'
 
+// Cursor semantics on the default run: a matched progress appends one line
+// and the app follows with exactly offset=5, the virtualized container grows
+// and stays pinned, unrelated events refresh nothing, and run.finished
+// triggers the final cursor read plus detail/actor refreshes.
 async function flowStream() {
   try {
     const scroll = q(FRAME_390, '[data-testid="run-log-scroll"]')
@@ -398,6 +560,7 @@ async function flowStream() {
       },
       (value) => value !== null,
     )
+    if (heightAfter <= heightBefore) throw new Error('virtualized rows did not grow')
     const pinned = scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 4
     if (!pinned) throw new Error('log not pinned to latest after append')
 
@@ -406,7 +569,7 @@ async function flowStream() {
     const logsUnrelated = countMatching(beforeUnrelated, isLogFetch)
     const detailUnrelated = countMatching(beforeUnrelated, isDetailFetch)
     await emit('unrelated')
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 1500))
+    await delay(1200)
     const afterUnrelated = await requests()
     if (countMatching(afterUnrelated, isLogFetch) !== logsUnrelated) throw new Error('unrelated event refreshed logs')
     if (countMatching(afterUnrelated, isDetailFetch) !== detailUnrelated)
@@ -423,8 +586,18 @@ async function flowStream() {
     const actorsDelta = countMatching(afterFinish, isActorsFetch) - countMatching(beforeUnrelated, isActorsFetch)
     if (detailDelta < 1) throw new Error('run.finished did not refresh the task detail')
     if (actorsDelta < 1) throw new Error('run.finished did not refresh actors')
+    mark('m-stream', true, 'sse cursor ok')
+  } catch (error) {
+    mark('m-stream', false, 'sse FAIL: ' + error.message)
+  }
+}
 
-    // connection feedback + cursor resume after a forced transport drop.
+// Connection feedback + cursor resume after a forced transport drop: the
+// stream reconnects presenting a numeric Last-Event-ID and returns to live.
+// (Split from the cursor flow: the fixture's SSE reconnect hint alone spans
+// most of a 5s browser step.)
+async function flowStreamResume() {
+  try {
     const streamsBefore = countMatching(await requests(), isStreamFetch)
     await emit('drop')
     await waitFor(async () => {
@@ -436,10 +609,9 @@ async function flowStream() {
       () => q(FRAME_390, '[data-testid="stream-status"]')?.getAttribute('data-state') ?? null,
       (state) => state === 'live',
     )
-    if (heightAfter <= heightBefore) throw new Error('virtualized rows did not grow')
-    mark('m-stream', true, 'sse cursor ok')
+    mark('m-stream-resume', true, 'sse resume ok')
   } catch (error) {
-    mark('m-stream', false, 'sse FAIL: ' + error.message)
+    mark('m-stream-resume', false, 'sse resume FAIL: ' + error.message)
   }
 }
 
@@ -524,7 +696,7 @@ async function flowActor() {
 async function flowSelect() {
   try {
     const options = qa(FRAME_390, '[data-testid="run-select"] option').map((option) => option.value)
-    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '18', '20'])) {
+    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '16', '18', '20'])) {
       throw new Error('selector options ' + JSON.stringify(options))
     }
     // Selecting from inside the Logs panel must never steal focus from the
@@ -602,10 +774,10 @@ async function flowHierarchy() {
     if (!turn15.includes('1m 01s · 610 in / 204 out')) problems.push('turn 15 counts ' + turn15)
     // The direct legacy selector + flat run list still reach every run.
     const options = qa(FRAME_DESK, '[data-testid="run-select"] option').map((option) => option.value)
-    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '18', '20'])) {
+    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '16', '18', '20'])) {
       problems.push('selector options ' + JSON.stringify(options))
     }
-    if (qa(FRAME_DESK, '[data-testid="run-item"]').length !== 5) problems.push('flat run items changed')
+    if (qa(FRAME_DESK, '[data-testid="run-item"]').length !== 6) problems.push('flat run items changed')
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
     mark('m-hierarchy', true, 'hierarchy ok')
   } catch (error) {
@@ -940,28 +1112,158 @@ async function flowWrite() {
   }
 }
 
-// --- Virtualized log: bounded DOM rows, pinned appends, stable history ------
-async function flowVirtual() {
+// --- Windowed run log: one bounded initial read, on-demand Older/Newer, -----
+// --- explicit Go-to-live scans, parked SSE isolation, byte-budget cuts -----
+//
+// The console opens EVERY run with a single offset=0 page (mode "history"
+// when more pages exist). History navigation is on-demand (Older/Newer one
+// window at a time over absolute offsets), the tail is reached only through
+// the explicit "Go to live" scan, and a scroll-away parks the live follow so
+// later matching SSE events only raise the behind banner. The flows below
+// drive the committed 10,000-line soak run (run 18) and the byte-budget run
+// (run 16, multi-megabyte UTF-8 rows) on the desktop frame.
+
+// Initial window: after the readiness/SSE barrier the soak run must arrive
+// through exactly ONE authorized bounded read, render a bounded virtualized
+// DOM at absolute range Lines 1–200, and ignore unrelated SSE plus matched
+// SSE that carries no append (behind banner only, never a history scan).
+async function flowWindowInit() {
   try {
     await waitForPage(FRAME_DESK)
-    await waitFor(() => qa(FRAME_DESK, '[data-testid="run-log-row"]').length > 0, Boolean)
-    const scrollEl = () => q(FRAME_DESK, '[data-testid="run-log-scroll"]')
-    const rowsHeight = () => Number.parseFloat(q(FRAME_DESK, '[data-testid="run-log-rows"]')?.style.height ?? '0')
-    const isPinned = () => {
-      const el = scrollEl()
-      return el.scrollTop + el.clientHeight >= el.scrollHeight - 4
-    }
-    const rowVisible = (index, text) =>
-      qa(FRAME_DESK, '[data-testid="run-log-row"]').some(
-        (row) => row.getAttribute('data-index') === String(index) && row.textContent.includes(text),
-      )
-
-    // The committed 10,000-entry soak run arrives via the legacy selector and
-    // spans fifty 200-line NDJSON pages (offsets 0 → 200 → … → 9800).
+    // Barrier: the frame's SSE stream is live BEFORE the soak run is
+    // selected, so every later matched append is delivered by cursor.
+    await waitFor(
+      () => q(FRAME_DESK, '[data-testid="stream-status"]')?.getAttribute('data-state') ?? null,
+      (state) => state === 'live',
+    )
+    await waitFor(() => domRowCount(FRAME_DESK) > 0, Boolean)
+    await resetFixture()
     selectOption(FRAME_DESK, '[data-testid="run-select"]', '18')
+    await waitFor(async () => (await soakReads()).length > 0, Boolean)
+    await waitFor(() => rangeText(FRAME_DESK) === `Lines 1–${LOG_PAGE_SIZE}`, Boolean)
+    await waitFor(
+      () => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes(`Soak output line 1 of ${SOAK_RUN_LINES}.`),
+      Boolean,
+    )
+    // Settle so any unexpected extra read would surface before the audit.
+    await delay(400)
+    const problems = []
+    const reads = await soakReads()
+    if (reads.length !== 1) problems.push('expected exactly one soak read, saw ' + reads.length)
+    if (reads[0]?.path !== `${SOAK_READ_PREFIX}offset=0&limit=${LOG_PAGE_SIZE}`) {
+      problems.push('initial query ' + (reads[0]?.path ?? 'none'))
+    }
+    if (reads[0]?.method !== 'GET') problems.push('initial read not a GET')
+    if (reads[0]?.authorization !== 'Bearer ' + TOKEN) problems.push('initial read authorization')
+    if (rangeText(FRAME_DESK) !== `Lines 1–${LOG_PAGE_SIZE}`) problems.push('range ' + rangeText(FRAME_DESK))
+    const panelText = textOf(FRAME_DESK, '[data-testid="run-log-panel"]')
+    if (panelText.includes(`Soak output line ${SOAK_RUN_LINES} of ${SOAK_RUN_LINES}.`)) {
+      problems.push('initial window already reaches the tail')
+    }
+    const rows = domRowCount(FRAME_DESK)
+    if (rows < 1 || rows > 60) problems.push('unbounded row DOM count: ' + rows)
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null) problems.push('Go to live missing in history mode')
+    if (q(FRAME_DESK, '[data-testid="run-log-older"]')?.disabled !== true) problems.push('Older enabled at offset 0')
+    if (q(FRAME_DESK, '[data-testid="run-log-newer"]')?.disabled !== false)
+      problems.push('Newer disabled with pages left')
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') !== null)
+      problems.push('Following live shown in history mode')
+    if (q(FRAME_DESK, '[data-testid="run-log-behind"]') !== null) problems.push('behind banner without a matched event')
+
+    // Unrelated SSE must not read the log nor refresh the detail snapshot.
+    const baseline = await requests()
+    await emit('unrelated')
+    await delay(1200)
+    const after = await requests()
+    if (countMatching(after, isSoakRead) !== countMatching(baseline, isSoakRead)) {
+      problems.push('unrelated event read the soak log')
+    }
+    if (countMatching(after, isDetailFetch) !== countMatching(baseline, isDetailFetch)) {
+      problems.push('unrelated event refreshed the detail')
+    }
+
+    // A matched event without an append must only raise the behind banner.
+    await emit('signal', 18)
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-behind"]') !== null, Boolean)
+    if ((await soakReads()).length !== reads.length) problems.push('matched event scanned history')
+    if (rangeText(FRAME_DESK) !== `Lines 1–${LOG_PAGE_SIZE}`) problems.push('matched event moved the window')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-window-init', true, 'window init ok')
+  } catch (error) {
+    mark('m-window-init', false, 'window init FAIL: ' + error.message)
+  }
+}
+
+// Older/Newer are strictly on-demand: one absolute window per press, always
+// contiguous with the current range, and they never move on their own.
+async function flowWindowHistory() {
+  try {
+    await fetch('/qa/reset')
+    const problems = []
+    clickIn(FRAME_DESK, '[data-testid="run-log-newer"]')
     await waitFor(
       async () =>
-        (await requests()).some((entry) => entry.path.includes(`/runs/18/logs?offset=${LAST_SOAK_PAGE_OFFSET}`)),
+        (await soakReads()).some((entry) => queryOf(entry.path) === `offset=${LOG_PAGE_SIZE}&limit=${LOG_PAGE_SIZE}`),
+      Boolean,
+    )
+    await waitFor(() => rangeText(FRAME_DESK) === `Lines ${LOG_PAGE_SIZE + 1}–${2 * LOG_PAGE_SIZE}`, Boolean)
+    const newerPanel = textOf(FRAME_DESK, '[data-testid="run-log-panel"]')
+    if (!newerPanel.includes(`Soak output line ${LOG_PAGE_SIZE + 1} of ${SOAK_RUN_LINES}.`)) {
+      problems.push('newer window lost line 201')
+    }
+    if (newerPanel.includes(`Soak output line 1 of ${SOAK_RUN_LINES}.`)) problems.push('newer kept the old window head')
+    if (q(FRAME_DESK, '[data-testid="run-log-newer"]')?.disabled !== false)
+      problems.push('Newer disabled with pages left')
+    if (q(FRAME_DESK, '[data-testid="run-log-older"]')?.disabled !== false)
+      problems.push('Older disabled at offset 200')
+    if (q(FRAME_DESK, '[data-testid="run-log-behind"]') === null) problems.push('behind banner lost across navigation')
+
+    clickIn(FRAME_DESK, '[data-testid="run-log-older"]')
+    await waitFor(
+      async () => (await soakReads()).some((entry) => queryOf(entry.path) === `offset=0&limit=${LOG_PAGE_SIZE}`),
+      Boolean,
+    )
+    await waitFor(() => rangeText(FRAME_DESK) === `Lines 1–${LOG_PAGE_SIZE}`, Boolean)
+    await waitFor(
+      () => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes(`Soak output line 1 of ${SOAK_RUN_LINES}.`),
+      Boolean,
+    )
+    const reads = await soakReads()
+    if (
+      JSON.stringify(reads.map((entry) => queryOf(entry.path))) !==
+      JSON.stringify([`offset=${LOG_PAGE_SIZE}&limit=${LOG_PAGE_SIZE}`, `offset=0&limit=${LOG_PAGE_SIZE}`])
+    ) {
+      problems.push('on-demand queries ' + JSON.stringify(reads.map((entry) => queryOf(entry.path))))
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-older"]')?.disabled !== true)
+      problems.push('Older not disabled back at offset 0')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-window-history', true, 'window history ok')
+  } catch (error) {
+    mark('m-window-history', false, 'window history FAIL: ' + error.message)
+  }
+}
+
+// Explicit "Go to live" must scan contiguous absolute pages from the known
+// cursor to the final page (200 → … → 9800), then follow pinned appends with
+// exactly one cursor read at the exact tail offset (10000).
+async function flowWindowLive() {
+  try {
+    await fetch('/qa/reset')
+    const problems = []
+    clickIn(FRAME_DESK, '[data-testid="run-log-live"]')
+    // The soak scan is fast, so only completion is required here; the
+    // bounded scan-progress line itself is asserted on the slow multi-
+    // megabyte scan in flowHeavyLive.
+    await waitFor(
+      () =>
+        q(FRAME_DESK, '[data-testid="run-log-scan-progress"]') !== null ||
+        q(FRAME_DESK, '[data-testid="run-log-following"]') !== null,
+      Boolean,
+      3000,
+    )
+    await waitFor(
+      () => rangeText(FRAME_DESK) === `Lines ${SOAK_RUN_LINES - LOG_PAGE_SIZE + 1}–${SOAK_RUN_LINES}`,
       Boolean,
     )
     await waitFor(
@@ -971,121 +1273,414 @@ async function flowVirtual() {
         ),
       Boolean,
     )
-    // Final historical cursor: the initial load fetched exactly the fifty
-    // full pages, in order (offsets 0 → 200 → … → 9800) and never paged past
-    // the committed tail.
-    const historicalSoakOffsets = [
-      ...new Set(
-        (await requests())
-          .filter((entry) => entry.path.includes('/runs/18/logs?') && entry.path.includes('offset='))
-          .map((entry) => Number(/offset=(\d+)/.exec(entry.path)?.[1] ?? -1)),
-      ),
-    ]
-    const expectedPages = Array.from({ length: SOAK_RUN_LINES / LOG_PAGE_SIZE }, (_, page) => page * LOG_PAGE_SIZE)
-    if (JSON.stringify(historicalSoakOffsets) !== JSON.stringify(expectedPages)) {
-      throw new Error('historical offsets ' + JSON.stringify(historicalSoakOffsets))
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') === null) problems.push('Following live missing at the tail')
+    if (q(FRAME_DESK, '[data-testid="run-log-scan-progress"]') !== null) problems.push('scan progress stuck')
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') !== null)
+      problems.push('Go to live still offered while following')
+    const scanQueries = (await soakReads()).map((entry) => queryOf(entry.path))
+    const expectedQueries = SOAK_SCAN_OFFSETS.map((offset) => `offset=${offset}&limit=${LOG_PAGE_SIZE}`)
+    if (JSON.stringify(scanQueries) !== JSON.stringify(expectedQueries)) {
+      problems.push('scan queries ' + JSON.stringify(scanQueries))
     }
-    // Virtualization keeps the DOM bounded even with 10,000 logical rows.
-    const domRows = qa(FRAME_DESK, '[data-testid="run-log-row"]').length
-    if (domRows < 1 || domRows > 60) throw new Error('unbounded row DOM count: ' + domRows)
-    await waitFor(isPinned, Boolean)
+    if (domRowCount(FRAME_DESK) > 60) problems.push('unbounded rows during scan: ' + domRowCount(FRAME_DESK))
+    await waitFor(() => isPinned(FRAME_DESK), Boolean, 3000)
 
-    // Pinned append: a progress event grows the log and the view stays at
-    // end. The append fetch must start exactly at the final historical
-    // cursor (offset = 10,000): history ended precisely at the committed tail.
-    const heightBefore = rowsHeight()
+    // A matching append while pinned: exactly one cursor read at the tail.
     await emit('progress', 18)
     await waitFor(
       async () =>
-        (await requests()).some((entry) =>
-          entry.path.endsWith(`/runs/18/logs?offset=${SOAK_RUN_LINES}&limit=${LOG_PAGE_SIZE}`),
-        ),
+        (await soakReads()).some((entry) => queryOf(entry.path) === `offset=${SOAK_RUN_LINES}&limit=${LOG_PAGE_SIZE}`),
       Boolean,
     )
-    await waitFor(() => rowsHeight() > heightBefore, Boolean)
-    await waitFor(isPinned, Boolean)
-    // Back at the pinned tail the appended row itself is rendered: virtual
-    // row index SOAK_RUN_LINES carries the appended progress line.
-    await waitFor(() => rowVisible(SOAK_RUN_LINES, APPENDED_PROGRESS_TEXT), Boolean)
-
-    // Reading history mid-log: an append must not move the reading position.
-    // The virtualizer end-anchors rows, so it compensates scrollTop by the
-    // appended row's own size — the assertion is that the CONTENT a user is
-    // reading stays at the same viewport position (and the view does not
-    // jump to the end or the top).
-    const W = win(FRAME_DESK)
-    const el = scrollEl()
-    el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) / 2)
-    el.dispatchEvent(new W.Event('scroll', { bubbles: false }))
-    const panelTop = q(FRAME_DESK, '[data-testid="panel-logs"]').getBoundingClientRect().top
-    // Viewport rows are still being measured right after the scroll, so the
-    // baseline must come from a row whose index and position hold steady.
-    let previousSample = null
-    const anchor = await waitFor(() => {
-      const viewport = scrollEl().getBoundingClientRect()
-      const first = qa(FRAME_DESK, '[data-testid="run-log-row"]')
-        .map((row) => ({ index: row.getAttribute('data-index'), top: Math.round(row.getBoundingClientRect().top) }))
-        .find((row) => row.top > Math.max(viewport.top, panelTop + 40) && row.top < viewport.bottom)
-      if (!first) {
-        previousSample = null
-        return null
-      }
-      const settled =
-        previousSample !== null && previousSample.index === first.index && Math.abs(previousSample.top - first.top) <= 1
-      previousSample = first
-      return settled ? first : null
-    }, Boolean)
-    const heightBeforeSecondAppend = rowsHeight()
-    await emit('progress', 18)
-    await waitFor(
-      async () =>
-        (await requests()).some((entry) =>
-          entry.path.endsWith(`/runs/18/logs?offset=${SOAK_RUN_LINES + 1}&limit=${LOG_PAGE_SIZE}`),
-        ),
-      Boolean,
-    )
-    // The append is applied (the rows container grew) before the no-jump
-    // check, so the stable-anchor assertion observes a real rendered append,
-    // not merely its fetch.
-    await waitFor(() => rowsHeight() > heightBeforeSecondAppend, Boolean)
-    // The virtualizer settles its end-anchor compensation over a few frames
-    // (estimate → measured size); wait until the row position is stable.
-    let lastTop = null
-    const anchorTop = await waitFor(
-      () => {
-        const row = qa(FRAME_DESK, '[data-testid="run-log-row"]').find(
-          (candidate) => candidate.getAttribute('data-index') === anchor.index,
-        )
-        if (!row) return null
-        const top = Math.round(row.getBoundingClientRect().top)
-        const stable = lastTop !== null && Math.abs(top - lastTop) <= 1
-        lastTop = top
-        return stable ? top : null
-      },
-      (top) => top !== null,
-      4000,
-    )
-    // The end-anchor compensation is approximate for mid-log reads; accept a
-    // sub-row drift (< one third of a 72px row). A jump to the end or top
-    // would move the anchor by thousands of pixels and fail the midLog guard.
-    if (Math.abs(anchorTop - anchor.top) > 24) {
-      throw new Error(`reading position moved on append: row ${anchor.index} top ${anchor.top} → ${anchorTop}`)
+    await waitFor(() => rangeText(FRAME_DESK) === PINNED_RANGE, Boolean)
+    await waitFor(() => isPinned(FRAME_DESK), Boolean, 3000)
+    await waitFor(() => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes(APPENDED_PROGRESS_TEXT), Boolean)
+    const pinnedQueries = (await soakReads()).map((entry) => queryOf(entry.path))
+    if (pinnedQueries.at(-1) !== `offset=${SOAK_RUN_LINES}&limit=${LOG_PAGE_SIZE}`) {
+      problems.push('pin query ' + pinnedQueries.at(-1))
     }
-    const elAfter = scrollEl()
-    const midLog = elAfter.scrollTop > 0 && elAfter.scrollTop < elAfter.scrollHeight - elAfter.clientHeight - 100
-    if (!midLog) throw new Error('view jumped away from the reading position after append')
-
-    // Then return to the latest output via the visible jump control.
-    const jump = buttonByText(FRAME_DESK, 'Jump to latest')
-    if (!jump) throw new Error('Jump to latest missing after history scroll')
-    jump.click()
-    await waitFor(isPinned, Boolean)
-    // At the tail again, the newest appended row (index SOAK_RUN_LINES + 1)
-    // is rendered with its progress text.
-    await waitFor(() => rowVisible(SOAK_RUN_LINES + 1, APPENDED_PROGRESS_TEXT), Boolean)
-    mark('m-virtual', true, 'virtual log ok')
+    if (pinnedQueries.length !== SOAK_SCAN_OFFSETS.length + 1)
+      problems.push('unexpected pin reads: ' + pinnedQueries.length)
+    if (domRowCount(FRAME_DESK) > 60) problems.push('unbounded rows after append: ' + domRowCount(FRAME_DESK))
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-window-live', true, 'window live ok')
   } catch (error) {
-    mark('m-virtual', false, 'virtual FAIL: ' + error.message)
+    mark('m-window-live', false, 'window live FAIL: ' + error.message)
+  }
+}
+
+// Scrolling away from the tail parks the live follow: the parked window keeps
+// its absolute range, its rendered viewport stays put, and a matching SSE
+// append only raises the behind banner — no movement, no log read. Genuine
+// scroll behavior is driven via scrollTop (each assignment fires a real
+// scroll event through the panel's onScroll park handler); the parked tail
+// row itself sits outside the virtualized DOM, so stability is asserted over
+// the actually rendered first visible row instead of appended text.
+async function flowWindowPark() {
+  try {
+    const problems = []
+    const readsBefore = (await soakReads()).length
+    const scroller = scrollEl(FRAME_DESK)
+    scroller.dispatchEvent(new (win(FRAME_DESK).Event)('scroll'))
+    scroller.scrollTop = 0
+    await waitFor(
+      () => {
+        const el = scrollEl(FRAME_DESK)
+        if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null && el.scrollTop > 0) el.scrollTop = 0
+        return q(FRAME_DESK, '[data-testid="run-log-live"]') !== null
+      },
+      Boolean,
+      3000,
+    )
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') !== null) problems.push('still following after parking')
+    // The virtualizer can snap the viewport back once during the first
+    // scroll, so seek the top again once parked mode is observed.
+    scroller.scrollTop = 0
+    await waitFor(
+      () => scroller.scrollTop <= 8 && rowByOffset(FRAME_DESK, SOAK_RUN_LINES - LOG_PAGE_SIZE + 1) !== undefined,
+      Boolean,
+      2000,
+    )
+    if (rangeText(FRAME_DESK) !== PINNED_RANGE) problems.push('park moved the range to ' + rangeText(FRAME_DESK))
+    if (q(FRAME_DESK, '[data-testid="run-log-behind"]') !== null) problems.push('behind banner before any parked event')
+
+    // Let the virtualizer settle its measurements after the genuine scroll:
+    // two consecutive identical samples of scrollTop and the first rendered
+    // absolute row anchor the reading position.
+    const sample = () => {
+      const el = scrollEl(FRAME_DESK)
+      const viewport = el.getBoundingClientRect()
+      let first = null
+      for (const row of qa(FRAME_DESK, '[data-testid="run-log-row"]')) {
+        const top = Math.round(row.getBoundingClientRect().top)
+        if (top < Math.floor(viewport.top) - 1 || top > viewport.bottom) continue
+        const offset = Number(row.getAttribute('data-line-offset'))
+        if (first === null || offset < first.offset) first = { offset, text: row.textContent }
+      }
+      return { scrollTop: Math.round(el.scrollTop), first }
+    }
+    let previous = null
+    const anchor = await waitFor(
+      () => {
+        const current = sample()
+        if (
+          current.first !== null &&
+          previous !== null &&
+          previous.first !== null &&
+          current.scrollTop === previous.scrollTop &&
+          current.first.offset === previous.first.offset &&
+          current.first.text === previous.first.text
+        ) {
+          return current
+        }
+        previous = current
+        return null
+      },
+      Boolean,
+      3000,
+    )
+
+    // Matching SSE while parked: banner only — no read, no movement.
+    await emit('progress', 18)
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-behind"]') !== null, Boolean)
+    await delay(700)
+    if ((await soakReads()).length !== readsBefore) problems.push('parked event issued a log read')
+    if (rangeText(FRAME_DESK) !== PINNED_RANGE) problems.push('parked event moved the range')
+    const settled = sample()
+    if (settled.scrollTop !== anchor.scrollTop) problems.push('parked event moved the scroll position')
+    if (settled.first === null || settled.first.offset !== anchor.first.offset) {
+      problems.push('parked event moved the rendered window head')
+    } else if (settled.first.text !== anchor.first.text) {
+      problems.push('parked event changed the rendered rows')
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null) problems.push('Go to live missing while parked')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-window-park', true, 'window park ok')
+  } catch (error) {
+    mark('m-window-park', false, 'window park FAIL: ' + error.message)
+  }
+}
+
+// The finished marker appends while parked (still no read); the explicit
+// Go-to-live then scans exactly one contiguous page from the parked window
+// end to the finished tail.
+async function flowWindowFinish() {
+  try {
+    const problems = []
+    const readsBefore = (await soakReads()).length
+    await emit('finish', 18)
+    await delay(300)
+    if ((await soakReads()).length !== readsBefore) problems.push('parked finish event issued a log read')
+    await fetch('/qa/reset')
+    clickIn(FRAME_DESK, '[data-testid="run-log-live"]')
+    await waitFor(
+      async () =>
+        (await soakReads()).some(
+          (entry) => queryOf(entry.path) === `offset=${SOAK_RUN_LINES + 1}&limit=${LOG_PAGE_SIZE}`,
+        ),
+      Boolean,
+    )
+    await waitFor(() => rangeText(FRAME_DESK) === RESCAN_FINISHED_RANGE, Boolean)
+    await waitFor(() => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes('Run finished cleanly.'), Boolean)
+    const finishQueries = (await soakReads()).map((entry) => queryOf(entry.path))
+    if (JSON.stringify(finishQueries) !== JSON.stringify([`offset=${SOAK_RUN_LINES + 1}&limit=${LOG_PAGE_SIZE}`])) {
+      problems.push('finish scan queries ' + JSON.stringify(finishQueries))
+    }
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') === null)
+      problems.push('Following live missing at the finished tail')
+    await waitFor(() => isPinned(FRAME_DESK), Boolean, 3000)
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-window-finish', true, 'window finish ok')
+  } catch (error) {
+    mark('m-window-finish', false, 'window finish FAIL: ' + error.message)
+  }
+}
+
+// Byte-budget run, initial window: the single bounded read crosses the 2 MiB
+// window budget mid-page, so the API must cancel the buffered stream early,
+// retain exactly the first multi-megabyte row, and offer history recovery.
+async function flowHeavyInit() {
+  try {
+    installLogTransport(FRAME_DESK)
+    await fetch('/qa/reset')
+    selectOption(FRAME_DESK, '[data-testid="run-select"]', String(HEAVY_RUN_ID))
+    await waitFor(() => rangeText(FRAME_DESK) === 'Lines 1–1', Boolean)
+    await waitFor(() => buttonByText(FRAME_DESK, 'Download full NDJSON line 1') !== null, Boolean)
+    await delay(300)
+    const problems = []
+    const reads = logRecords(FRAME_DESK, HEAVY_RUN_ID)
+    if (reads.length !== 1) problems.push('expected one buffered heavy read, saw ' + reads.length)
+    const read = reads[0]
+    if (read?.path !== `${HEAVY_READ_PREFIX}offset=0&limit=${LOG_PAGE_SIZE}`)
+      problems.push('heavy initial query ' + read?.path)
+    if (read?.canceledEarly !== true) problems.push('window byte cut did not cancel the stream early')
+    if (read?.servedBytes < HEAVY_ROW_BYTES[0]) problems.push('consumed ' + read?.servedBytes + ' below one full row')
+    if (read?.servedBytes > RUN_LOG_WINDOW_BYTES + 2 * REPLAY_CHUNK_BYTES) {
+      problems.push('consumed ' + read?.servedBytes + ' beyond the window budget')
+    }
+    if (read?.servedBytes >= read?.wireBytes) problems.push('API consumed the whole wire without a cut')
+    if (read?.wireBytes < HEAVY_RUN_LINE_COUNT * HEAVY_ROW_BYTES[0])
+      problems.push('wire too small for five rows: ' + read?.wireBytes)
+    // The identical real request must have reached the fixture.
+    const wire = await heavyReads()
+    if (wire.length !== 1 || queryOf(wire[0]?.path ?? '') !== `offset=0&limit=${LOG_PAGE_SIZE}`) {
+      problems.push('fixture saw heavy queries ' + JSON.stringify(wire.map((entry) => queryOf(entry.path))))
+    }
+    if (wire[0]?.authorization !== 'Bearer ' + TOKEN) problems.push('heavy read authorization')
+    if (rangeText(FRAME_DESK) !== 'Lines 1–1') problems.push('range ' + rangeText(FRAME_DESK))
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null) problems.push('Go to live missing after the cut')
+    if (q(FRAME_DESK, '[data-testid="run-log-following"]') !== null) problems.push('Following live after a cut page')
+    if (q(FRAME_DESK, '[data-testid="run-log-older"]')?.disabled !== true) problems.push('Older enabled at offset 0')
+    if (q(FRAME_DESK, '[data-testid="run-log-newer"]')?.disabled !== false)
+      problems.push('Newer disabled after a cut page')
+    if (domRowCount(FRAME_DESK) > 60) problems.push('unbounded rows: ' + domRowCount(FRAME_DESK))
+    const raw0 = heavyRunLineRaw(0)
+    const pre = q(FRAME_DESK, '[data-testid="run-log-row"] pre')
+    if (pre?.textContent !== raw0.slice(0, 1024) + '…') problems.push('truncated raw prefix mismatch')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-heavy-init', true, 'heavy init ok')
+  } catch (error) {
+    mark('m-heavy-init', false, 'heavy init FAIL: ' + error.message)
+  }
+}
+
+// Byte-budget run, explicit live scan: every multi-megabyte page is cut at
+// its first row boundary, the bounded scan progress line renders between
+// pages, and the scan walks contiguous offsets 1→2→3→4 to the final row.
+async function flowHeavyLive() {
+  try {
+    await fetch('/qa/reset')
+    const readsBefore = logRecords(FRAME_DESK, HEAVY_RUN_ID).length
+    clickIn(FRAME_DESK, '[data-testid="run-log-live"]')
+    // Multi-megabyte pages make the scan observably slow: the bounded
+    // progress line with its current absolute cursor must appear.
+    // A quick 20ms poll cannot miss the bounded progress line even when a
+    // multi-megabyte page resolves fast.
+    let progressText = null
+    const progressDeadline = performance.now() + 4000
+    while (progressText === null && performance.now() < progressDeadline) {
+      const text = textOf(FRAME_DESK, '[data-testid="run-log-scan-progress"]')
+      if (/Finding live tail… Read through line \d+\./.test(text)) progressText = text
+      else await delay(20)
+    }
+    if (progressText === null) throw new Error('bounded scan progress line never rendered')
+    await waitFor(() => rangeText(FRAME_DESK) === `Lines ${HEAVY_RUN_LINE_COUNT}–${HEAVY_RUN_LINE_COUNT}`, Boolean)
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-following"]') !== null, Boolean)
+    const problems = []
+    if (!/Read through line \d+\./.test(progressText)) problems.push('scan progress ' + progressText)
+    if (q(FRAME_DESK, '[data-testid="run-log-scan-progress"]') !== null) problems.push('scan progress stuck')
+    const reads = logRecords(FRAME_DESK, HEAVY_RUN_ID).slice(readsBefore)
+    const queries = reads.map((entry) => queryOf(entry.path))
+    const expected = [1, 2, 3, 4].map((offset) => `offset=${offset}&limit=${LOG_PAGE_SIZE}`)
+    if (JSON.stringify(queries) !== JSON.stringify(expected)) problems.push('scan queries ' + JSON.stringify(queries))
+    for (let index = 0; index < 3; index += 1) {
+      const page = reads[index]
+      if (page?.canceledEarly !== true) problems.push('scan page ' + (index + 1) + ' was not cut early')
+      if (page?.servedBytes < HEAVY_ROW_BYTES[index])
+        problems.push('scan page ' + (index + 1) + ' consumed below one row')
+      if (page?.servedBytes > RUN_LOG_WINDOW_BYTES + 2 * REPLAY_CHUNK_BYTES) {
+        problems.push('scan page ' + (index + 1) + ' consumed ' + page?.servedBytes + ' beyond the window budget')
+      }
+      if (page?.servedBytes >= page?.wireBytes) problems.push('scan page ' + (index + 1) + ' consumed the whole wire')
+    }
+    if (reads[3]?.canceledEarly !== false) problems.push('final scan page reported a cut')
+    const wire = await heavyReads()
+    if (JSON.stringify(wire.map((entry) => queryOf(entry.path))) !== JSON.stringify(expected)) {
+      problems.push('fixture scan queries ' + JSON.stringify(wire.map((entry) => queryOf(entry.path))))
+    }
+    if (domRowCount(FRAME_DESK) > 60) problems.push('unbounded rows: ' + domRowCount(FRAME_DESK))
+    if (!rowByOffset(FRAME_DESK, HEAVY_RUN_LINE_COUNT - 1))
+      problems.push('final row not rendered at its absolute offset')
+    if (buttonByText(FRAME_DESK, `Download full NDJSON line ${HEAVY_RUN_LINE_COUNT}`) === null) {
+      problems.push('line ' + HEAVY_RUN_LINE_COUNT + ' download missing')
+    }
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-heavy-live', true, 'heavy live ok')
+  } catch (error) {
+    mark('m-heavy-live', false, 'heavy live FAIL: ' + error.message)
+  }
+}
+
+// Byte-budget run, history recovery: Older walks the skipped rows with
+// narrowing byte-bounded pages (offset=0&limit=4 → 1&3 → 2&2 → 3&1), Newer
+// resumes at the exact window end, and the heavy Markdown prompt loads once.
+async function flowHeavyHistory() {
+  try {
+    await fetch('/qa/reset')
+    const readsBefore = logRecords(FRAME_DESK, HEAVY_RUN_ID).length
+    clickIn(FRAME_DESK, '[data-testid="run-log-older"]')
+    await waitFor(
+      () => rangeText(FRAME_DESK) === `Lines ${HEAVY_RUN_LINE_COUNT - 1}–${HEAVY_RUN_LINE_COUNT - 1}`,
+      Boolean,
+    )
+    const problems = []
+    const olderQueries = ['offset=0&limit=4', 'offset=1&limit=3', 'offset=2&limit=2', 'offset=3&limit=1']
+    const olderReads = logRecords(FRAME_DESK, HEAVY_RUN_ID).slice(readsBefore)
+    if (JSON.stringify(olderReads.map((entry) => queryOf(entry.path))) !== JSON.stringify(olderQueries)) {
+      problems.push('older queries ' + JSON.stringify(olderReads.map((entry) => queryOf(entry.path))))
+    }
+    for (let index = 0; index < 3; index += 1) {
+      const page = olderReads[index]
+      if (page?.canceledEarly !== true) problems.push('older page ' + index + ' was not cut early')
+      if (page?.servedBytes > RUN_LOG_WINDOW_BYTES + 2 * REPLAY_CHUNK_BYTES) {
+        problems.push('older page ' + index + ' consumed ' + page?.servedBytes + ' beyond the window budget')
+      }
+      if (page?.servedBytes >= page?.wireBytes) problems.push('older page ' + index + ' consumed the whole wire')
+    }
+    if (olderReads[3]?.canceledEarly !== false) problems.push('older final page reported a cut')
+    if (buttonByText(FRAME_DESK, `Download full NDJSON line ${HEAVY_RUN_LINE_COUNT - 1}`) === null) {
+      problems.push('recovered row ' + (HEAVY_RUN_LINE_COUNT - 1) + ' not rendered')
+    }
+    clickIn(FRAME_DESK, '[data-testid="run-log-newer"]')
+    await waitFor(() => rangeText(FRAME_DESK) === `Lines ${HEAVY_RUN_LINE_COUNT}–${HEAVY_RUN_LINE_COUNT}`, Boolean)
+    const allReads = logRecords(FRAME_DESK, HEAVY_RUN_ID).slice(readsBefore)
+    if (allReads.at(-1)?.path !== `${HEAVY_READ_PREFIX}offset=${HEAVY_RUN_LINE_COUNT - 1}&limit=${LOG_PAGE_SIZE}`) {
+      problems.push('newer query ' + allReads.at(-1)?.path)
+    }
+    if (allReads.at(-1)?.canceledEarly !== false) problems.push('newer page reported a cut')
+    if (q(FRAME_DESK, '[data-testid="run-log-newer"]')?.disabled !== true) problems.push('Newer enabled at the tail')
+    if (q(FRAME_DESK, '[data-testid="run-log-live"]') === null)
+      problems.push('Go to live missing in history at the tail')
+    if (buttonByText(FRAME_DESK, `Download full NDJSON line ${HEAVY_RUN_LINE_COUNT}`) === null) {
+      problems.push('newer did not recover the final row')
+    }
+    buttonByText(FRAME_DESK, 'Prompt').click()
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-prompt"] h1') !== null, Boolean)
+    if (!textOf(FRAME_DESK, '[data-testid="run-log-prompt"]').includes(`Prompt for run ${HEAVY_RUN_ID}`)) {
+      problems.push('heavy prompt missing')
+    }
+    const promptReads = (await requests()).filter((entry) =>
+      entry.path.endsWith(`/runs/${HEAVY_RUN_ID}/logs?prompt=true`),
+    )
+    if (promptReads.length !== 1) problems.push('heavy prompt reads ' + promptReads.length)
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-heavy-history', true, 'heavy history ok')
+  } catch (error) {
+    mark('m-heavy-history', false, 'heavy history FAIL: ' + error.message)
+  }
+}
+
+// Exact raw compatibility for an oversized row: the downloaded NDJSON line
+// must carry the byte-exact multi-megabyte UTF-8 wire row, and both view
+// renderings must show its exact truncated prefix.
+async function flowHeavyDownload() {
+  try {
+    installDownloadRecorder(FRAME_DESK)
+    buttonByText(FRAME_DESK, 'Trace').click()
+    await waitFor(() => buttonByText(FRAME_DESK, `Download full NDJSON line ${HEAVY_RUN_LINE_COUNT}`) !== null, Boolean)
+    const problems = []
+    const raw = heavyRunLineRaw(HEAVY_RUN_LINE_COUNT - 1)
+    const expected = encoder.encode(raw + '\n')
+    buttonByText(FRAME_DESK, `Download full NDJSON line ${HEAVY_RUN_LINE_COUNT}`).click()
+    const download = await waitFor(
+      () => win(FRAME_DESK).__qaDownloads?.find((entry) => entry.blob?.size === expected.length) ?? null,
+      Boolean,
+    )
+    const bytes = new Uint8Array(await download.blob.arrayBuffer())
+    let identical = bytes.length === expected.length
+    for (let index = 0; identical && index < expected.length; index += 1) {
+      if (bytes[index] !== expected[index]) identical = false
+    }
+    if (!identical) problems.push('downloaded row bytes differ from the fixture wire line')
+    buttonByText(FRAME_DESK, 'NDJSON').click()
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-row"] pre') !== null, Boolean)
+    const pre = q(FRAME_DESK, '[data-testid="run-log-row"] pre')
+    if (pre?.textContent !== raw.slice(0, 1024) + '…') problems.push('ndjson truncated prefix mismatch')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-heavy-download', true, 'heavy download ok')
+  } catch (error) {
+    mark('m-heavy-download', false, 'heavy download FAIL: ' + error.message)
+  }
+}
+
+// Run switches must drop the inactive resource and refetch it on return:
+// switching to run 20 exercises the exact raw NDJSON row and Markdown prompt
+// again, and switching back to the byte-budget run must re-run the bounded
+// cut from offset 0.
+async function flowHeavySwitch() {
+  try {
+    await fetch('/qa/reset')
+    const problems = []
+    const heavyBefore = (await heavyReads()).length
+    const run20Reads = async () =>
+      (await requests()).filter((entry) => entry.path.startsWith(`/api/v1/tasks/${TASK_ID}/runs/20/logs?`))
+    const run20Before = (await run20Reads()).length
+    selectOption(FRAME_DESK, '[data-testid="run-select"]', '20')
+    await waitFor(() => rangeText(FRAME_DESK) === 'Lines 1–5', Boolean)
+    await waitFor(
+      () => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes('Findings recorded in the review report.'),
+      Boolean,
+    )
+    let reads20 = await run20Reads()
+    if (reads20.length !== run20Before + 1) problems.push('run 20 refetch reads ' + (reads20.length - run20Before))
+    if (!reads20.some((entry) => queryOf(entry.path) === `offset=0&limit=${LOG_PAGE_SIZE}`))
+      problems.push('run 20 refetch query')
+    buttonByText(FRAME_DESK, 'NDJSON').click()
+    await waitFor(() => domRowCount(FRAME_DESK) === 5, Boolean)
+    const row = rowByOffset(FRAME_DESK, 4)
+    if (row?.querySelector('pre')?.textContent !== runLineRaw(20, 4)) problems.push('run 20 raw NDJSON row mismatch')
+    buttonByText(FRAME_DESK, 'Prompt').click()
+    await waitFor(() => q(FRAME_DESK, '[data-testid="run-log-prompt"] h1') !== null, Boolean)
+    if (!textOf(FRAME_DESK, '[data-testid="run-log-prompt"]').includes('Prompt for run 20'))
+      problems.push('run 20 prompt missing')
+    reads20 = await run20Reads()
+    if (reads20.filter((entry) => queryOf(entry.path) === 'prompt=true').length !== 1)
+      problems.push('run 20 prompt reads')
+
+    const instrumentedBefore = logRecords(FRAME_DESK, HEAVY_RUN_ID).length
+    selectOption(FRAME_DESK, '[data-testid="run-select"]', String(HEAVY_RUN_ID))
+    await waitFor(() => rangeText(FRAME_DESK) === 'Lines 1–1', Boolean)
+    const wire = await heavyReads()
+    if (wire.length !== heavyBefore + 1) problems.push('heavy refetch reads ' + (wire.length - heavyBefore))
+    if (queryOf(wire.at(-1)?.path ?? '') !== `offset=0&limit=${LOG_PAGE_SIZE}`) problems.push('heavy refetch query')
+    const instrumented = logRecords(FRAME_DESK, HEAVY_RUN_ID)
+    if (instrumented.length !== instrumentedBefore + 1 || instrumented.at(-1)?.canceledEarly !== true) {
+      problems.push('heavy refetch did not cut at the window budget again')
+    }
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-heavy-switch', true, 'heavy switch ok')
+  } catch (error) {
+    mark('m-heavy-switch', false, 'heavy switch FAIL: ' + error.message)
   }
 }
 
@@ -1146,9 +1741,13 @@ async function flowDesktop() {
     const logScroll = rect('[data-testid="run-log-scroll"]')
     if (!logScroll || logScroll.height < 300) problems.push('log scroll too short')
     // True fill: the scroll region is the panel minus its toolbar, i.e. it
-    // consumes the whole column height via flex. The toolbar can wrap to two
-    // rows at 1024 (view buttons + Jump to latest), so allow for that.
-    if (!logs || !logScroll || logScroll.height < logs.height * 0.75) problems.push('log does not fill its column')
+    // consumes the whole column height via flex. The toolbar height varies
+    // with wrapped navigation controls, so assert by geometry: the scroll
+    // region keeps a usable minimum height and its bottom sits within the
+    // panel's 1px border allowance (2 CSS px) of the panel bottom.
+    const fillsColumn = (panel, scroll) =>
+      scroll !== undefined && panel !== undefined && Math.abs(scroll.bottom - panel.bottom) <= 2
+    if (!fillsColumn(logs, logScroll)) problems.push('log does not fill its column')
     const de = doc(FRAME_DESK).documentElement
     if (de.scrollWidth !== de.clientWidth) problems.push('horizontal overflow')
     if (!q(FRAME_DESK, '[data-testid="sidebar-nav"]')) problems.push('sidebar missing')
@@ -1167,7 +1766,7 @@ async function flowDesktop() {
     if (panelsStyle() !== 'grid') problems.push('grid not restored at 1024')
     const restoredLogs = rect('[data-testid="panel-logs"]')
     const restoredScroll = rect('[data-testid="run-log-scroll"]')
-    if (!restoredLogs || !restoredScroll || restoredScroll.height < restoredLogs.height * 0.75) {
+    if (!restoredLogs || !restoredScroll || restoredScroll.height < 300 || !fillsColumn(restoredLogs, restoredScroll)) {
       problems.push('log column not restored at 1024')
     }
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
@@ -1184,6 +1783,7 @@ $('btn-layout').addEventListener('click', () => void flowLayout())
 $('btn-tabs').addEventListener('click', () => void flowTabs())
 $('btn-logs').addEventListener('click', () => void flowLogs())
 $('btn-stream').addEventListener('click', () => void flowStream())
+$('btn-stream-resume').addEventListener('click', () => void flowStreamResume())
 $('btn-actor').addEventListener('click', () => void flowActor())
 $('btn-select').addEventListener('click', () => void flowSelect())
 $('btn-hierarchy').addEventListener('click', () => void flowHierarchy())
@@ -1192,6 +1792,15 @@ $('btn-replay500').addEventListener('click', () => void flowReplay500())
 $('btn-lost-response').addEventListener('click', () => void flowLostResponse())
 $('btn-refresh-failure').addEventListener('click', () => void flowRefreshFailure())
 $('btn-write').addEventListener('click', () => void flowWrite())
-$('btn-virtual').addEventListener('click', () => void flowVirtual())
+$('btn-window-init').addEventListener('click', () => void flowWindowInit())
+$('btn-window-history').addEventListener('click', () => void flowWindowHistory())
+$('btn-window-live').addEventListener('click', () => void flowWindowLive())
+$('btn-window-park').addEventListener('click', () => void flowWindowPark())
+$('btn-window-finish').addEventListener('click', () => void flowWindowFinish())
+$('btn-heavy-init').addEventListener('click', () => void flowHeavyInit())
+$('btn-heavy-live').addEventListener('click', () => void flowHeavyLive())
+$('btn-heavy-history').addEventListener('click', () => void flowHeavyHistory())
+$('btn-heavy-download').addEventListener('click', () => void flowHeavyDownload())
+$('btn-heavy-switch').addEventListener('click', () => void flowHeavySwitch())
 $('btn-review').addEventListener('click', () => void flowReview())
 $('btn-desktop').addEventListener('click', () => void flowDesktop())
