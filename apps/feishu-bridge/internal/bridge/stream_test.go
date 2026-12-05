@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -37,37 +38,34 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 		name          string
 		pendingEffect string
 		wantResume    bool
-		wantRetry     bool
-		wantStage     string
+		wantConfirm   bool
+		wantUnmerged  bool
 	}{
-		{"no pending effect", "", true, false, ""},
-		{"unknown effect", "future:abc123", false, false, ""},
-		{"missing identity", "merge:", false, false, ""},
-		{"blank identity", "push: ", false, false, ""},
-		{"merge pending effect", "merge:abc123", true, true, "（合并交付阶段）"},
-		{"push pending effect", "push:def456", true, false, "（开发执行阶段）"},
-		{"create PR pending effect", "create_pr:abc123", true, false, "（开发执行阶段）"},
-		{"update PR body pending effect", "update_pr_body:abc123", true, false, "（开发执行阶段）"},
+		{"no pending effect", "", true, false, false},
+		{"unknown effect", "future:abc123", false, false, false},
+		{"missing identity", "merge:", false, false, false},
+		{"blank identity", "push: ", false, false, false},
+		{"merge pending effect", "merge:abc123", true, false, true},
+		{"push pending effect", "push:def456", true, true, false},
+		{"create PR pending effect", "create_pr:abc123", true, true, false},
+		{"update PR body pending effect", "update_pr_body:abc123", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
+			daemon := newMockDaemon()
+			t.Cleanup(daemon.close)
 			const attentionID int64 = 10
 			eventTask := testTask(stateReconcile)
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
 			liveTask.ReconcileReason = strings.Repeat("操作结果不明。", maxFeishuText)
-			client := daemonclient.New(testNode, "http://daemon.test", "test-token", &http.Client{
-				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/t1" {
-						t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
-					}
-					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{
-						Task: liveTask, Attention: testAttention(kindReconcile, attentionID, 2),
-					})
-				}),
-			})
-			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
-			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, client); err != nil {
+			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
+			seedTaskBinding(t, st)
+			binding, err := st.BindingByIssue(t.Context(), testIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.notifyAttentionState(t.Context(), testRoute("compact"), binding, eventTask, daemon.roundTripperClient()); err != nil {
 				t.Fatalf("notifyAttentionState: %v", err)
 			}
 			item, ok := notificationItem(t, st, fmt.Sprintf("notify:%s:%s:%d", testIssue, kindReconcile, attentionID))
@@ -75,13 +73,16 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantRetry)
+			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
 			// The notification outbox annotates the correct known stage.
-			if tc.wantStage != "" && !strings.Contains(payload.Text, tc.wantStage) {
-				t.Fatalf("reconcile outbox missing the %s stage annotation: %q", tc.wantStage, payload.Text)
+			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
+				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
 			}
-			if !strings.Contains(payload.Text, "操作结果不明。") {
-				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
+			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
+				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
+			}
+			if !strings.Contains(payload.Text, "操作结果不明。") || !strings.HasSuffix(payload.Text, "\n"+issueLink) {
+				t.Fatalf("reconcile prompt lost the cause or issue link: %q", payload.Text)
 			}
 		})
 	}
@@ -95,23 +96,27 @@ func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return w.Result(), nil
 }
 
-// assertReconcileCommands pins which recovery commands a reconcile surface
-// advertises: /resume read-back and /cancel where the journal permits, and
-// the canonical /retry-merge only for a recorded merge (#273). The
-// historical /resolve-unmerged, /resolve_unmerged aliases and the delivery
-// /resume --confirm authorization stay accepted inbound but are never
-// advertised on any surface.
-func assertReconcileCommands(t *testing.T, text string, wantResume, wantRetry bool) {
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm, wantUnmerged bool) {
 	t.Helper()
 	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
 		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
 	}
-	if got := strings.Contains(text, "/retry-merge"); got != wantRetry {
-		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantRetry, text)
+	if got := strings.Contains(text, "/retry-merge"); got != wantUnmerged {
+		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantUnmerged, text)
 	}
-	for _, hidden := range []string{"/resolve-unmerged", "/resolve_unmerged", "/resume --confirm"} {
-		if strings.Contains(text, hidden) {
-			t.Fatalf("reconcile prompt must not advertise %s: %q", hidden, text)
+	if strings.Contains(text, "/resume --confirm") != wantConfirm {
+		t.Fatalf("incorrect explicit confirmation guidance, want confirm=%t: %q", wantConfirm, text)
+	}
+	// The read-back guidance only ships with a journaled operation; the
+	// no-effect prompt keeps the plain continue/cancel wording.
+	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume（核对") {
+		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
+	}
+	if wantUnmerged {
+		for _, phrase := range []string{"/resume（核对是否已合并）", "/retry-merge（确认未合并并重试合并）"} {
+			if !strings.Contains(text, phrase) {
+				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
+			}
 		}
 	}
 }
@@ -120,20 +125,20 @@ func assertReconcileCommands(t *testing.T, text string, wantResume, wantRetry bo
 // fallback: an empty task reconcile reason renders the attention prompt,
 // with legacy persisted command suffixes trimmed.
 func TestReconcileOutboxFallsBackToAttentionPrompt(t *testing.T) {
-	svc, st := newTestService(t, testRoute("compact"))
+	svc, _ := newTestService(t, testRoute("compact"))
 	const attentionID int64 = 10
 	task := testTask(stateReconcile)
 	task.PendingEffect = "push:def456"
 	task.ReconcileReason = ""
 	attention := testAttention(kindReconcile, attentionID, 2)
-	attention.PromptText = "The daemon stopped during the development stage. A durable operation was still pending. If the remote write did not happen, use resume."
+	attention.PromptText = "The daemon stopped during the development stage. A durable operation was still pending. password=q7short If the remote write did not happen, use resume."
 	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 	payload := decodePayload(t, svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention))
 	if !strings.Contains(payload.Text, "A durable operation was still pending.") ||
-		strings.Contains(payload.Text, "use resume") || strings.Contains(payload.Text, "If the remote write") {
+		strings.Contains(payload.Text, "use resume") || strings.Contains(payload.Text, "If the remote write") ||
+		strings.Contains(payload.Text, "q7short") || !strings.Contains(payload.Text, "[REDACTED]") {
 		t.Fatalf("the attention fallback lost the diagnostic or leaked a legacy suffix: %q", payload.Text)
 	}
-	_ = st
 }
 
 func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
@@ -142,7 +147,7 @@ func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
 	attention := testAttention(kindNeedsInput, 10, 2)
 	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 	payload := decodePayload(t, svc.attentionOutbox(binding, task, *attention))
-	for _, command := range []string{"/resume", "/resolve-unmerged", "/cancel"} {
+	for _, command := range []string{"/resume", "/retry-merge", "/cancel"} {
 		if strings.Contains(payload.Text, command) {
 			t.Fatalf("needs_input advertised %s: %q", command, payload.Text)
 		}
@@ -1299,5 +1304,152 @@ func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
 	}
 	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9"); got != 1 {
 		t.Fatalf("exactly one notification expected, got %d (%v)", got, pendingKeys(t, st))
+	}
+}
+
+func TestRecoveryBroadcastScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, mismatch string
+		runs                   []daemonclient.TaskRun
+		wantNotice, wantRole   bool
+	}{
+		{"task event", "task", "", []daemonclient.TaskRun{}, true, true},
+		{"resync snapshot", "snapshot", "", []daemonclient.TaskRun{}, true, true},
+		{"detached resync root", "root", "", []daemonclient.TaskRun{}, true, true},
+		{"attention event", "attention", "", []daemonclient.TaskRun{}, true, true},
+		{"attention already replaced", "attention", "attention", []daemonclient.TaskRun{}, false, false},
+		{"attention revision changed", "attention", "revision", []daemonclient.TaskRun{}, false, false},
+		{"snapshot detail wrong repo", "snapshot", "repo", []daemonclient.TaskRun{}, false, false},
+		{"detached detail wrong issue", "root", "issue", []daemonclient.TaskRun{}, false, false},
+		{"bound node mismatch", "task", "node", []daemonclient.TaskRun{}, false, false},
+		{"broadcast without configured role", "task", "role", []daemonclient.TaskRun{}, true, false},
+		{"task event with future-unknown run status", "task", "",
+			[]daemonclient.TaskRun{{Status: "future-unknown-status"}}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testRoute("compact")
+			if tc.mismatch == "role" {
+				route.MergeApprovers = nil
+			}
+			svc, st := newTestService(t, route)
+			const daemonSecret, botSecret = "synthetic-configured-daemon", "synthetic-configured-bot"
+			svc.Config.Daemons = []config.Daemon{{NodeID: testNode, Token: daemonSecret}}
+			svc.Config.Bots = map[string]config.Bot{testBot: {AppSecret: botSecret}}
+			daemon := newMockDaemon()
+			client := daemon.roundTripperClient()
+			svc.Owners[testRepo] = client
+			node := &nodeState{client: client, revs: map[string]int64{}, taskIndex: map[string]taskRef{}}
+			if tc.source != "root" {
+				binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+				if tc.mismatch == "node" {
+					// The placeholder already names testNode, so use a
+					// different stream owner to simulate the mismatch.
+					node.client = daemonclient.New("another-node", "http://in-memory", "unused", &http.Client{Transport: daemon.transport(nil)})
+					svc.Owners[testRepo] = node.client
+				}
+				if err := st.UpdateBindingTask(t.Context(), binding.IssueKey, testNode, "t1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			eventTask := testTask(stateReconcile)
+			eventAttention := testAttention(kindReconcile, 10, 2)
+			liveTask, liveAttention := eventTask, *eventAttention
+			liveTask.PendingEffect = "merge:pr/12"
+			liveTask.ReconcileReason = "review request failed\npassword=\"synthetic pass phrase\" token=secret-token\r\n" +
+				"Authorization: Bearer synthetic-bearer " + daemonSecret + " " + botSecret + " " + strings.Repeat("长", 3200) + " BUDGET-END"
+			switch tc.mismatch {
+			case "attention":
+				liveAttention.ID++
+			case "revision":
+				liveAttention.Revision++
+			case "repo":
+				liveTask.Repo = "another/repo"
+			case "issue":
+				liveTask.IssueKey, liveTask.IssueNumber = "1b-coach/mr-1b#8", 8
+			}
+			daemon.setTask(liveTask, &liveAttention)
+			daemon.setRuns(liveTask.ID, tc.runs, true)
+			var err error
+			switch tc.source {
+			case "root", "snapshot":
+				err = svc.processSnapshotTask(t.Context(), node, &eventTask)
+			case "attention":
+				err = svc.handleAttentionEvent(t.Context(), node, eventAttention)
+			default:
+				err = svc.processTask(t.Context(), node, &eventTask)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := notifyKey(testIssue, kindReconcile, "10")
+			item, ok := notificationItem(t, st, key)
+			if ok != tc.wantNotice {
+				t.Fatalf("notification presence = %t, want %t (%v)", ok, tc.wantNotice, pendingKeys(t, st))
+			}
+			if !ok {
+				if countKeys(t, st, "notify:") != 0 {
+					t.Fatalf("wrong-scope notification: %v", pendingKeys(t, st))
+				}
+				return
+			}
+			if tc.source == "root" && !item.Root {
+				t.Fatal("detached reconcile notice did not become the root")
+			}
+			body := decodePayload(t, item).Text
+			cause, _, _ := strings.Cut(body, "\n")
+			if !strings.Contains(cause, "人工核对") || !strings.Contains(cause, "review request failed") ||
+				strings.ContainsRune(cause, '\r') || !strings.HasSuffix(body, "\n"+issueLink) {
+				t.Fatalf("unexpected diagnostic or issue link: %.200q", body)
+			}
+			for _, secret := range []string{"synthetic pass phrase", "secret-token", "synthetic-bearer", daemonSecret, botSecret, "BUDGET-END"} {
+				if strings.Contains(body, secret) {
+					t.Fatalf("notification retained %q", secret)
+				}
+			}
+			if strings.Contains(body, "项目管理员可回复") != tc.wantRole ||
+				strings.Contains(body, "/resume") != tc.wantRole ||
+				strings.Contains(body, "/retry-merge") != tc.wantRole ||
+				strings.Contains(body, "/cancel") != tc.wantRole {
+				_, guidance, _ := strings.Cut(body, "\n")
+				t.Fatalf("unexpected recovery guidance: %q", guidance)
+			}
+		})
+	}
+}
+
+func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
+	t.Setenv("ZAI_API_KEY", "synthetic-run-config")
+	svc, st, _ := frontDeskHarness(t, stateRunning, nil)
+	binding, err := st.BindingByIssue(t.Context(), testIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := testTask(stateRunning)
+	node := &nodeState{taskIndex: map[string]taskRef{
+		task.ID: boundTaskRef(testRoute("compact"), binding, &task),
+	}}
+	data, err := json.Marshal(daemonclient.RunLifecycle{
+		TaskID: task.ID, RunID: 7, Role: "worker", Status: "failed",
+		Summary: "worker disconnected\npassword='synthetic run secret'\rtoken=synthetic-run-token\npassword=q7short provider synthetic-run-config",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.handleEvent(t.Context(), node, daemonclient.Event{ID: "40", Type: "run.finished", Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.LatestExecutionCardProgress(t.Context(), executionCardKey(testIssue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decodePayload(t, item).IntakeCard
+	if card == nil || len(card.Workers) != 1 || len(card.ExecutionSteps) != 1 {
+		t.Fatalf("unexpected execution card: %+v", card)
+	}
+	for _, text := range []string{card.ExecutionSteps[0].Text, card.Workers[0].Activity} {
+		if !strings.Contains(text, "worker disconnected") || strings.ContainsAny(text, "\r\n") ||
+			strings.Contains(text, "synthetic") || strings.Contains(text, "q7short") {
+			t.Fatalf("unsafe diagnostic: %q", text)
+		}
 	}
 }

@@ -11,24 +11,38 @@ import (
 )
 
 // actionPlan is the durable, exact record of one Daemon mutation. It is
-// persisted under the canonical store.ActionKey over (bot, message) BEFORE the call so
-// that a crashed or redelivered message replays the identical endpoint and
-// body with the identical Idempotency-Key — a needs_input answer must never
-// turn into a steer after a crash.
+// persisted under the canonical store.ActionKey over (bot, message) before
+// dispatch. Only plans saved under the attempt journal protocol can be
+// proven unsent by an absent attempt marker.
 type actionPlan struct {
+	JournalVersion  json.RawMessage      `json:"journal_version,omitempty"`
 	NodeID          string               `json:"node"`
 	TaskID          string               `json:"task"`
 	Kind            string               `json:"kind"`
 	Key             string               `json:"key"`
 	Command         daemonclient.Command `json:"command"`
 	SourceMessageID string               `json:"source_message_id,omitempty"`
+	// ReplyKind labels actReply plans ("answer" for a needs_input decision,
+	// "rework" for a ready_to_merge send-back) so acknowledgements label a
+	// re-queued task as continued work vs rework deterministically, including
+	// on replay. Empty for every other kind.
+	ReplyKind string `json:"reply_kind,omitempty"`
 }
+
+// actionJournalVersion is the encoded version of the pre-POST attempt journal.
+const actionJournalVersion = "1"
+
+// Reply kinds for actReply plans.
+const (
+	replyAnswer = "answer"
+	replyRework = "rework"
+)
 
 // planAction loads the saved plan for this message or builds and saves a new
 // one. SaveAction is first-write-wins, so concurrent deliveries converge on
 // one plan.
 func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Binding,
-	action string, cmd daemonclient.Command) (*actionPlan, error) {
+	action string, cmd daemonclient.Command, replyKind string) (*actionPlan, error) {
 	key := store.ActionKey(msg.Bot, msg.MessageID)
 	raw, err := s.Store.LoadAction(ctx, key)
 	if err == nil {
@@ -42,12 +56,14 @@ func (s *Service) planAction(ctx context.Context, msg Message, binding *store.Bi
 		return nil, err
 	}
 	plan := &actionPlan{
+		JournalVersion:  json.RawMessage(actionJournalVersion),
 		NodeID:          binding.DaemonNodeID,
 		TaskID:          binding.TaskID,
 		Kind:            action,
 		Key:             key,
 		Command:         cmd,
 		SourceMessageID: msg.MessageID,
+		ReplyKind:       replyKind,
 	}
 	encoded, err := json.Marshal(plan)
 	if err != nil {
