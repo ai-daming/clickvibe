@@ -1,20 +1,15 @@
 import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
-import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
+import { type NodeInfo } from '@/api/node'
 import { saveNodeCapacity } from '@/api/node-controls'
 import { saveRepoConfig } from '@/api/repos'
 import { useNodeInfo } from '@/api/use-node-info'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import {
-  type ControlSession,
-  isCurrentSession,
-  refreshNodeInfo,
-  useControlMutation,
-} from '@/features/node/control-session'
+import { type ControlSession, isCurrentSession, useControlMutation } from '@/features/node/control-session'
 import { knownCapacityKey } from '@/features/node/known-capacity'
-import { asApiFailure, describeControlFailure, isUncertainWrite } from '@/lib/api-error'
 import { useSessionStore } from '@/session/store'
+import { type CapacityState, capacityEditorOptions, reconcileCapacityState, saveCapacityState } from './capacity-state'
 import { type RepoEditorState, readRepoEditor, repoEditorOptions, saveRepoEditor } from './repo-editor-state'
 
 const backends = ['pi', 'codex', 'claude', 'acp']
@@ -83,62 +78,58 @@ function SessionSettings({ session }: { session: ControlSession }) {
 }
 
 function CapacitySettings({ session, node }: { session: ControlSession; node: NodeInfo | undefined }) {
-  const [draft, setDraft] = useState<string | undefined>()
-  const [notice, setNotice] = useState<{ error: boolean; text: string } | undefined>()
   const cache = useQueryClient()
-  const key = knownCapacityKey(session.sessionId)
+  const { data: state } = useQuery<CapacityState>(capacityEditorOptions(session.sessionId))
   const { data: knownCapacity } = useQuery<number>({
-    queryKey: key,
+    queryKey: knownCapacityKey(session.sessionId),
     queryFn: skipToken,
     gcTime: Infinity,
     staleTime: Infinity,
   })
   const capacity = node?.draining ? knownCapacity : node?.slots.capacity
-  const value = draft ?? String(capacity || '')
+  const value = state?.draft ?? String(capacity || '')
   const { busy, start } = useControlMutation(session, ['node-controls'], (token, capacity: number) =>
     saveNodeCapacity({ token }, capacity),
   )
+  // Locked while the PUT is in flight, a check runs, or an unresolved write
+  // outcome awaits readback; a resolved mismatch releases the deliberate save.
+  const read = useRef<AbortController | null>(null)
+  const [checking, setChecking] = useState(false)
+  const locked = Boolean(busy || state?.saving || checking || state?.needsCheck)
+
+  useEffect(
+    () => () => {
+      read.current?.abort()
+      read.current = null
+    },
+    [],
+  )
+
+  function edit(text: string) {
+    if (locked || !isCurrentSession(session)) return
+    cache.setQueryData<CapacityState>(capacityEditorOptions(session.sessionId).queryKey, (current) => ({
+      ...(current ?? {}),
+      draft: text,
+    }))
+  }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const proposed = Number(value)
-    if (!Number.isSafeInteger(proposed) || proposed <= 0) {
-      setNotice({ error: true, text: 'Enter a positive whole number for maximum concurrent tasks.' })
-      return
-    }
-    const pending = start(proposed)
-    if (!pending) return
-    setNotice(undefined)
+    await saveCapacityState(cache, session, value, start)
+  }
+
+  async function check() {
+    if (busy || state?.saving || checking || read.current || !isCurrentSession(session)) return
+    const controller = new AbortController()
+    read.current = controller
+    setChecking(true)
     try {
-      const result = await pending
-      if (!isCurrentSession(session)) return
-      cache.setQueryData(key, result.max_concurrent_tasks)
-      if (useSessionStore.getState().resync === null) {
-        cache.setQueryData<NodeInfo>(NODE_INFO_KEY, (current) =>
-          current && !current.draining
-            ? {
-                ...current,
-                slots: { ...current.slots, capacity: result.max_concurrent_tasks },
-              }
-            : current,
-        )
+      await reconcileCapacityState(cache, session, controller.signal)
+    } finally {
+      if (read.current === controller) {
+        read.current = null
+        setChecking(false)
       }
-      setDraft(undefined)
-      setNotice({ error: false, text: 'Node capacity saved.' })
-      void refreshNodeInfo(cache, session)
-    } catch (cause) {
-      if (!isCurrentSession(session)) return
-      const failure = asApiFailure(cause, session.token ?? '')
-      const uncertain = isUncertainWrite(failure)
-      if (uncertain) void refreshNodeInfo(cache, session)
-      setNotice({
-        error: true,
-        text: describeControlFailure(
-          'Save node capacity',
-          failure,
-          uncertain ? 'Check node capacity before trying again.' : '',
-        ),
-      })
     }
   }
 
@@ -165,22 +156,44 @@ function CapacitySettings({ session, node }: { session: ControlSession; node: No
             step={1}
             required
             value={value}
-            disabled={busy}
-            onChange={(event) => setDraft(event.target.value)}
+            disabled={locked}
+            onChange={(event) => edit(event.target.value)}
             aria-describedby={node?.draining ? 'capacity-drain' : undefined}
             data-testid="node-capacity-input"
           />
         </label>
-        <Button type="submit" disabled={busy || !node || !value} data-testid="node-capacity-save">
-          Save capacity
-        </Button>
-        {notice && (
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" disabled={locked || !node || !value} data-testid="node-capacity-save">
+            {state?.saving ? 'Saving capacity…' : 'Save capacity'}
+          </Button>
+          {state?.needsCheck && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || state.saving || checking}
+              onClick={() => void check()}
+              data-testid="node-capacity-check"
+            >
+              {checking ? 'Checking…' : 'Check effective capacity'}
+            </Button>
+          )}
+        </div>
+        {state?.notice && (
           <p
-            role={notice.error ? 'alert' : 'status'}
+            role={state.notice.error ? 'alert' : 'status'}
             className="wrap-anywhere text-sm"
             data-testid="node-capacity-result"
           >
-            {notice.text}
+            {state.notice.text}
+          </p>
+        )}
+        {state?.readback && (
+          <p
+            role={state.readback.error ? 'alert' : 'status'}
+            className="wrap-anywhere text-sm"
+            data-testid="node-capacity-readback"
+          >
+            {state.readback.text}
           </p>
         )}
       </form>
