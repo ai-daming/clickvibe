@@ -9,8 +9,8 @@ Use this skill to produce a consistent, pixel-faithful 1024×1024 Feishu/GitHub 
 
 ## Default Recipe (Pixel-Faithful, Zero Distortion)
 - **Canvas**: `1024×1024` RGB PNG, background auto-matched to the input icon's opaque corner (or `#FFFFFF` for transparent PNGs; override with `--bg #RRGGBB`).
-- **Project Icon**: Scaled to `74%` (`--icon-scale 0.74`), optically placed at `(11%, 11%)` so the full project logo stays clearly readable inside circular crops without being covered.
-- **ClickVibe Badge**: Circular crop of `assets/clickvibe-icon.jpg` at `33%` diameter (`--badge-scale 0.33`), wrapped in a `3.2%` crisp white separation ring + soft elevation shadow, positioned automatically inside the lower-right circular avatar safe zone.
+- **Project Icon**: Scaled to `72%` (`--icon-scale 0.72`), optically placed at `(11%, 10%)` so the full project logo stays clearly readable inside circular crops without being covered.
+- **ClickVibe Badge**: Circular crop of `assets/clickvibe-icon.jpg` at `41%` diameter (`--badge-scale 0.41`), wrapped in a `3.8%` crisp white separation ring + soft elevation shadow, positioned automatically inside the lower-right circular avatar safe zone (verified legible at 32–36px Feishu sidebar sizes).
 
 ## Command
 
@@ -25,7 +25,7 @@ python3 scripts/compose_dev_avatar.py \
 
 Optional overrides:
 - `--bg auto` (default) or `--bg #FFFFFF` / `--bg #0A0E1A`
-- `--badge-scale 0.33` (adjust smaller/larger if the user asks, e.g. `0.28`–`0.40`)
-- `--icon-scale 0.74`
+- `--badge-scale 0.41` (adjust smaller/larger if the user asks, e.g. `0.33`–`0.44`)
+- `--icon-scale 0.72`
 
 After generating, inspect the output image with `read_file` to confirm clean balance and no clipping before presenting it to the user.

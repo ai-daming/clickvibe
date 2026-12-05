@@ -31,7 +31,7 @@ def parse_bg(bg_arg: str, src: Image.Image) -> tuple[int, int, int, int]:
 
 
 def compose(project_icon: Path, badge_icon: Path, output: Path, bg: str = "auto",
-            icon_scale: float = 0.74, badge_scale: float = 0.33) -> Path:
+            icon_scale: float = 0.72, badge_scale: float = 0.41) -> Path:
     src = Image.open(project_icon).convert("RGBA")
     bg_rgba = parse_bg(bg, src)
     canvas = Image.new("RGBA", (SIZE, SIZE), bg_rgba)
@@ -41,12 +41,12 @@ def compose(project_icon: Path, badge_icon: Path, output: Path, bg: str = "auto"
     src_copy = src.copy()
     src_copy.thumbnail((box, box), Image.Resampling.LANCZOS)
     x = int(SIZE * 0.11) + (box - src_copy.width) // 2
-    y = int(SIZE * 0.11) + (box - src_copy.height) // 2
+    y = int(SIZE * 0.10) + (box - src_copy.height) // 2
     canvas.alpha_composite(src_copy, (x, y))
 
     # ClickVibe circular badge at lower-right, strictly within circular avatar safe zone.
     badge_diam = int(SIZE * badge_scale)
-    ring_width = int(SIZE * 0.032)
+    ring_width = int(SIZE * 0.038)
     outer_diam = badge_diam + 2 * ring_width
     outer_r = outer_diam // 2
     # Position scales automatically so the badge hugs the lower-right circular safe zone cleanly.
@@ -93,8 +93,8 @@ def main() -> None:
     parser.add_argument("output", type=Path, help="Output PNG path")
     parser.add_argument("--badge", type=Path, default=DEFAULT_BADGE, help="ClickVibe badge icon path")
     parser.add_argument("--bg", default="auto", help="Canvas background: 'auto' or #RRGGBB (default: auto)")
-    parser.add_argument("--icon-scale", type=float, default=0.74, help="Project icon scale (default: 0.74)")
-    parser.add_argument("--badge-scale", type=float, default=0.33, help="ClickVibe badge diameter ratio (default: 0.33)")
+    parser.add_argument("--icon-scale", type=float, default=0.72, help="Project icon scale (default: 0.72)")
+    parser.add_argument("--badge-scale", type=float, default=0.41, help="ClickVibe badge diameter ratio (default: 0.41)")
     args = parser.parse_args()
     out = compose(args.project_icon, args.badge, args.output, args.bg, args.icon_scale, args.badge_scale)
     print(out)
