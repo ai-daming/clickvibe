@@ -37,17 +37,17 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 		name          string
 		pendingEffect string
 		wantResume    bool
-		wantConfirm   bool
-		wantUnmerged  bool
+		wantRetry     bool
+		wantStage     string
 	}{
-		{"no pending effect", "", true, false, false},
-		{"unknown effect", "future:abc123", false, false, false},
-		{"missing identity", "merge:", false, false, false},
-		{"blank identity", "push: ", false, false, false},
-		{"merge pending effect", "merge:abc123", true, false, true},
-		{"push pending effect", "push:def456", true, true, false},
-		{"create PR pending effect", "create_pr:abc123", true, true, false},
-		{"update PR body pending effect", "update_pr_body:abc123", true, true, false},
+		{"no pending effect", "", true, false, ""},
+		{"unknown effect", "future:abc123", false, false, ""},
+		{"missing identity", "merge:", false, false, ""},
+		{"blank identity", "push: ", false, false, ""},
+		{"merge pending effect", "merge:abc123", true, true, "（合并交付阶段）"},
+		{"push pending effect", "push:def456", true, false, "（开发执行阶段）"},
+		{"create PR pending effect", "create_pr:abc123", true, false, "（开发执行阶段）"},
+		{"update PR body pending effect", "update_pr_body:abc123", true, false, "（开发执行阶段）"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
@@ -75,13 +75,10 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
+			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantRetry)
 			// The notification outbox annotates the correct known stage.
-			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
-				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
-			}
-			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
-				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
+			if tc.wantStage != "" && !strings.Contains(payload.Text, tc.wantStage) {
+				t.Fatalf("reconcile outbox missing the %s stage annotation: %q", tc.wantStage, payload.Text)
 			}
 			if !strings.Contains(payload.Text, "操作结果不明。") {
 				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
@@ -98,27 +95,23 @@ func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return w.Result(), nil
 }
 
-func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm, wantUnmerged bool) {
+// assertReconcileCommands pins which recovery commands a reconcile surface
+// advertises: /resume read-back and /cancel where the journal permits, and
+// the canonical /retry-merge only for a recorded merge (#273). The
+// historical /resolve-unmerged, /resolve_unmerged aliases and the delivery
+// /resume --confirm authorization stay accepted inbound but are never
+// advertised on any surface.
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantRetry bool) {
 	t.Helper()
 	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
 		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
 	}
-	if got := strings.Contains(text, "/resolve-unmerged"); got != wantUnmerged {
-		t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, wantUnmerged, text)
+	if got := strings.Contains(text, "/retry-merge"); got != wantRetry {
+		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantRetry, text)
 	}
-	if wantConfirm && !strings.Contains(text, "/resume --confirm") {
-		t.Fatalf("reconcile prompt missing the literal confirm command: %q", text)
-	}
-	// The read-back guidance only ships with a journaled operation; the
-	// no-effect prompt keeps the plain continue/cancel wording.
-	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume 回查已记录操作的结果") {
-		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
-	}
-	if wantUnmerged {
-		for _, phrase := range []string{"核实合并未完成", "/resolve-unmerged 明确授权恢复"} {
-			if !strings.Contains(text, phrase) {
-				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
-			}
+	for _, hidden := range []string{"/resolve-unmerged", "/resolve_unmerged", "/resume --confirm"} {
+		if strings.Contains(text, hidden) {
+			t.Fatalf("reconcile prompt must not advertise %s: %q", hidden, text)
 		}
 	}
 }

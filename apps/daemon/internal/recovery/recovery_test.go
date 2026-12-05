@@ -16,7 +16,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
-	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
@@ -382,12 +381,12 @@ func (f *startupComments) PostComment(_ context.Context, _ config.Repo, _ int, b
 func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
 	for _, tc := range []struct {
 		name, effect, phase string
-		resume, confirm     bool
+		resume, retryMerge  bool
 	}{
 		{"no effect", "", store.Merging, true, false},
-		{"push", "push:abc123", store.Running, true, true},
-		{"create", "create_pr:abc123", store.Running, true, true},
-		{"body update", "update_pr_body:abc123", store.Running, true, true},
+		{"push", "push:abc123", store.Running, true, false},
+		{"create", "create_pr:abc123", store.Running, true, false},
+		{"body update", "update_pr_body:abc123", store.Running, true, false},
 		{"merge", "merge:abc123", store.Merging, true, true},
 		{"verify merge", "verify_merge:abc123", store.Merging, true, false},
 		{"close issue", "close_issue:abc123", store.Merging, true, false},
@@ -434,22 +433,16 @@ func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
 				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
 			}
 			body := comments.comments[0].Body
-			effect := reconcile.Parse(tc.effect)
 			if (strings.Count(body, "`/resume`") == 1) != tc.resume ||
-				(strings.Contains(body, "`/resolve-unmerged`") != (effect.Kind == reconcile.Merge)) ||
+				strings.Contains(body, "`/retry-merge`") != tc.retryMerge ||
+				strings.Contains(body, "`/resolve-unmerged`") || strings.Contains(body, "`/resume --confirm`") ||
 				strings.Count(body, "`/cancel`") != 1 {
 				t.Fatalf("commands disagree with pending effect %q: %q", tc.effect, body)
 			}
-			if tc.confirm && effect.Kind != reconcile.Merge && !strings.Contains(body, "`/resume --confirm`") {
-				t.Fatalf("startup projection missing the literal confirm command: %q", body)
-			}
 			command, want, wantQueued := "/cancel", store.Cancelled, ""
 			switch {
-			case !tc.resume:
-			case effect.Kind == reconcile.Merge:
-				command, want, wantQueued = "/resolve-unmerged", store.Queued, "resolve_unmerged"
-			case tc.confirm:
-				command, want, wantQueued = effect.ConfirmCommand(), store.Queued, effect.ConfirmAction()
+			case tc.retryMerge:
+				command, want, wantQueued = "/retry-merge", store.Queued, "resolve_unmerged"
 			case tc.resume:
 				command, want, wantQueued = "/resume", store.Queued, "resume"
 			}
@@ -783,7 +776,7 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 			if !strings.Contains(body, reason) || !strings.Contains(body, "The PR was observed merged") ||
 				!strings.Contains(body, "verify the merge commit") ||
 				strings.Count(body, "`/resume`") != 1 || strings.Count(body, "`/cancel`") != 1 ||
-				strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
+				strings.Contains(body, "/retry-merge") || strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
 				t.Fatalf("channel projection disagrees with the known-merged policy: %q", body)
 			}
 			check := func() error {
@@ -931,7 +924,7 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 			if !strings.Contains(body, reason) || !strings.Contains(body, "The PR has already merged") ||
 				!strings.Contains(body, "recover the source issue closure") ||
 				strings.Count(body, "`/resume`") != 1 || strings.Count(body, "`/cancel`") != 1 ||
-				strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
+				strings.Contains(body, "/retry-merge") || strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
 				t.Fatalf("channel projection disagrees with the known-merged policy: %q", body)
 			}
 			check := func() error {
