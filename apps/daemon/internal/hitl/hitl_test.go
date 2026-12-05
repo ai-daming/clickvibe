@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -463,6 +464,9 @@ func TestGitHubReconcileCommentGuidance(t *testing.T) {
 			if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
 				t.Fatal(err)
 			}
+			if stored, err := db.Task(ctx, task.ID); err != nil || stored.ReconcileReason != prompt {
+				t.Fatalf("legacy prompt must stay persisted verbatim: %+v (%v)", stored, err)
+			}
 			fake := &fakeGitHub{}
 			poller := &Poller{Store: db, GitHub: fake, Resolve: repoResolver(true)}
 			if err := poller.Tick(ctx); err != nil {
@@ -472,8 +476,14 @@ func TestGitHubReconcileCommentGuidance(t *testing.T) {
 				t.Fatalf("expected one reconcile comment, got %d", len(fake.comments))
 			}
 			body := fake.comments[0].Body
-			if !strings.Contains(body, prompt) || !strings.Contains(body, "`/resume`") ||
-				strings.Contains(body, "/retry-merge") != tc.wantUnmerged {
+			// The stored prompt is legacy prose: the shared policy renders the
+			// validated phase metadata and the withheld-cause label, never the
+			// prompt text, and projects the effect's own actions only.
+			if strings.Contains(body, prompt) || !strings.Contains(body, "Phase: Merge") ||
+				!strings.Contains(body, "[withheld: stored failure detail]") ||
+				!strings.Contains(body, "`/resume`") || strings.Count(body, "`/cancel`") != 1 ||
+				strings.Contains(body, "/retry-merge") != tc.wantUnmerged ||
+				strings.Contains(body, "`/resolve-unmerged`") {
 				t.Fatalf("unexpected guidance for %s: %q", tc.effect, body)
 			}
 
@@ -947,10 +957,18 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 			}
 			comment := fake.comments[0]
 			merge := strings.HasPrefix(tc.pendingEffect, "merge:")
-			// The structured guidance projects the shared policy: the persisted
-			// diagnosis without the legacy suffixes, /resume and /cancel always,
-			// and /retry-merge only for a recorded merge.
-			if !strings.HasPrefix(comment.Body, diagnosis+"\n\n") || strings.Contains(comment.Body, legacy) ||
+			wantPhase := "Development"
+			if tc.merging {
+				wantPhase = "Merge"
+			}
+			// The stored diagnosis is legacy prose: the shared policy renders
+			// the validated phase metadata with the withheld-cause label, keeps
+			// the legacy command suffixes out, and projects the effect's own
+			// actions only. The full prompt stays persisted verbatim on the
+			// task row.
+			if strings.Contains(comment.Body, diagnosis) || strings.Contains(comment.Body, legacy) ||
+				!strings.Contains(comment.Body, "Phase: "+wantPhase) ||
+				!strings.Contains(comment.Body, "[withheld: stored failure detail]") ||
 				!strings.Contains(comment.Body, "`/resume`") || strings.Count(comment.Body, "`/cancel`") != 1 ||
 				strings.Contains(comment.Body, "/retry-merge") != merge ||
 				strings.Contains(comment.Body, "`/resolve-unmerged`") || strings.Contains(comment.Body, "`/resume --confirm`") {
@@ -984,6 +1002,118 @@ func TestGitHubReconcileGuidance(t *testing.T) {
 				t.Fatalf("reply %q did not persist %q: %+v", tc.reply, tc.action, got)
 			}
 		})
+	}
+}
+
+// TestReconcileLiveMarkerReplyStripsExactAnchorOnly pins the reconcile
+// reply parsing: the exact live attention marker is a strippable quoted
+// anchor that keeps the reply identity and annotations, while any other
+// reserved trailing marker (audit anchor, foreign attention anchor) or a
+// body that still embeds a marker prefix is rejected wholesale.
+func TestReconcileLiveMarkerReplyStripsExactAnchorOnly(t *testing.T) {
+	attention := store.Attention{ID: 3, TaskID: "reconcile-task", Revision: 7, Kind: KindReconcileRequired}
+	repo, _ := repoResolver(true)(t.Context(), testRepo)
+	marker := attentionMarker(attention)
+	// The exact live marker strips; identity stays bound to the live
+	// attention and the command keeps its annotations.
+	got := firstResponse(attention, repo, "daemon-bot", marker, []github.Comment{
+		{Author: "maintainer", Body: "/resume\n  " + marker},
+	}, "push:abc")
+	if got == nil || got.Action != "resume" || got.Text != "/resume" ||
+		got.TaskID != attention.TaskID || got.AttentionID != attention.ID || got.Revision != attention.Revision {
+		t.Fatalf("exact live marker did not strip to the bound command: %+v", got)
+	}
+	// Reserved trailers and embedded markers are never reply prose.
+	for _, body := range []string{
+		"/resume\n" + audit.ReconcileMarkerLine(attention.TaskID, attention.Revision),
+		"/resume\n<!-- clickvibe:attention id=999 rev=7 kind=reconcile_required -->",
+		"/resume " + marker,
+	} {
+		if got := firstResponse(attention, repo, "daemon-bot", marker, []github.Comment{
+			{Author: "maintainer", Body: body},
+		}, "push:abc"); got != nil {
+			t.Fatalf("reserved or embedded marker was trusted as %q: %+v", got.Action, got)
+		}
+	}
+}
+
+// TestControlAPINotifyBindsFreshReconcileEvidence pins the ControlAPI
+// producer seam: with a producer set, a reconcile pause binds the reserved
+// versioned evidence to the attention's post-save revision in the same
+// transaction; without one (or for non-reconcile kinds) the legacy behavior
+// is retained, and a failing producer aborts the whole transition.
+func TestControlAPINotifyBindsFreshReconcileEvidence(t *testing.T) {
+	ctx, db, task := fixture(t, store.Merging)
+	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PendingEffect = "merge:abc123"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A typed context cause keeps its safe phrase; untyped prose around it
+	// stays withheld — the adapter never widens what is trusted.
+	cause := fmt.Errorf("GitHub merge failed: %w", context.DeadlineExceeded)
+	channel := ControlAPI{Store: db, ProduceReconcileEvidence: ReconcileCauseEvidence(cause)}
+	if err := channel.Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Merge paused."}, task); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := db.Task(ctx, task.ID)
+	if err != nil || stored.State != store.Reconcile || stored.ResumeState != store.Merging || stored.ReconcileReason != "Merge paused." {
+		t.Fatalf("producer pause changed the transition: %+v (%v)", stored, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != KindReconcileRequired {
+		t.Fatalf("pause attention: %+v (%v)", attention, err)
+	}
+	if attention.Revision != stored.Revision {
+		t.Fatalf("evidence revision %d does not match the post-save task revision %d", attention.Revision, stored.Revision)
+	}
+	phase, bound, ok := audit.PauseEvidence(attention)
+	if !ok || phase != store.Merging || !strings.Contains(bound.String(), "interrupted: deadline exceeded") ||
+		strings.Contains(bound.String(), "GitHub merge failed") {
+		t.Fatalf("fresh evidence not bound atomically: ok=%v phase=%q cause=%q", ok, phase, bound.String())
+	}
+
+	// A non-reconcile attention never invokes the producer and keeps the
+	// legacy transition.
+	ctx, db, task = fixture(t, store.Running)
+	channel = ControlAPI{Store: db, ProduceReconcileEvidence: func(context.Context, *store.Tx, store.Task, store.Attention) (string, error) {
+		return "", errors.New("producer must not run for ordinary kinds")
+	}}
+	if err := channel.Notify(ctx, store.Attention{Kind: KindNeedsInput, Prompt: "Need a decision."}, task); err != nil {
+		t.Fatal(err)
+	}
+	if attention, err = db.OpenAttention(ctx, task.ID); err != nil || attention.Kind != KindNeedsInput ||
+		len(attention.ExternalRefs) != 0 {
+		t.Fatalf("ordinary pause invoked the evidence producer: %+v (%v)", attention, err)
+	}
+
+	// An empty payload keeps the legacy metadata-only pause; a failing
+	// producer aborts the whole transition.
+	ctx, db, task = fixture(t, store.Merging)
+	channel = ControlAPI{Store: db, ProduceReconcileEvidence: ReconcileCauseEvidence(nil)}
+	if err := channel.Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Interrupted."}, task); err != nil {
+		t.Fatal(err)
+	}
+	if attention, err = db.OpenAttention(ctx, task.ID); err != nil || attention.Kind != KindReconcileRequired {
+		t.Fatalf("nil-cause pause failed: %+v (%v)", attention, err)
+	}
+	if _, _, ok := audit.PauseEvidence(attention); ok {
+		t.Fatalf("nil cause must keep the metadata-only pause: %+v", attention)
+	}
+	before, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel = ControlAPI{Store: db, ProduceReconcileEvidence: func(context.Context, *store.Tx, store.Task, store.Attention) (string, error) {
+		return "", errors.New("producer failure")
+	}}
+	if err := channel.Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: "Interrupted."}, task); err == nil {
+		t.Fatal("failing producer did not abort the transition")
+	}
+	if after, err := db.Task(ctx, task.ID); err != nil || after.State != before.State || after.Revision != before.Revision {
+		t.Fatalf("failed producer half-applied the transition: %+v (%v)", after, err)
 	}
 }
 

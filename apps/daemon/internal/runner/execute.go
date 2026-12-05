@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"modernc.org/sqlite"
 )
 
 type GitHub interface {
@@ -63,6 +67,7 @@ type WorktreeManager interface {
 // merge) and gates them behind durable pending-effect records.
 type Engine struct {
 	Store          *store.Store
+	Publisher      *audit.Publisher
 	GitHub         GitHub
 	Worktrees      WorktreeManager
 	Agent          AgentRunner
@@ -204,6 +209,13 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 	return nil
 }
 
+// auditTxStep enqueues one outbound milestone inside the caller's state
+// transaction. It receives the post-mutation task row so the milestone's
+// privacy envelope is judged over exactly the row that commits. A returned
+// error is captured for the caller's best-effort handling and never aborts
+// the surrounding transition.
+type auditTxStep func(ctx context.Context, tx *store.Tx, task *store.Task) error
+
 func (e *Engine) update(ctx context.Context, task *store.Task, fn func(*store.Task)) error {
 	updated, err := e.Store.UpdateTask(ctx, task.ID, task.State, func(latest *store.Task) error {
 		fn(latest)
@@ -256,7 +268,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	// summarizer); this final pass folds any remaining multi-line cause into
 	// the single persisted diagnostic line with the shared placeholder.
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
-	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
+	err := e.setAttentionWithCause(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
 		t.ReconcileAction = ""
@@ -264,25 +276,104 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if err != nil {
 		return errors.Join(cause, err)
 	}
+	if e.Publisher != nil && e.ResolveRepo != nil && audit.ReconcilePhase(task) != "" {
+		e.enqueueAudit(ctx, task, "reconcile", func(ctx context.Context) error {
+			repo, err := e.ResolveRepo(ctx, task.Repo)
+			if err != nil {
+				return err
+			}
+			if !repo.Enabled || repo.GitHubCommentFeedback {
+				return nil
+			}
+			// The milestone renders from the same persisted-attention
+			// evidence both Poller modes read — never from the live cause.
+			return e.Publisher.EnqueueReconcile(ctx, task, task.Revision)
+		})
+	}
 	return nil
+}
+
+// enqueueAudit bounds the local outbox work after a committed state change.
+// Shutdown can interrupt the producer without discarding its committed milestone.
+func (e *Engine) enqueueAudit(ctx context.Context, task store.Task, milestone string, enqueue func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := enqueue(ctx); err != nil {
+		cause := audit.ReconcileCause(ctx, e.Store, task, err)
+		slog.Warn("audit enqueue failed", "milestone", milestone, "cause", cause.String(), "withheld", cause.Reason())
+	}
+}
+
+// settleAuditTx reports an in-transaction milestone enqueue after the
+// caller's state transaction committed. An isolated local enqueue failure
+// keeps the committed milestone and logs one bounded single-line warning;
+// a successful enqueue wakes the publisher so the committed outbox row
+// drains immediately. Merge keeps its typed CLI-style redaction; any other
+// caller's local SQL errors can quote stored rows, so they render only a
+// safe SQLite error code or a static cause. The publisher's durable claim
+// still gives every marker at most one POST attempt, and the poll timer
+// covers rows written without a Publisher attached.
+func (e *Engine) settleAuditTx(milestone, taskID string, auditErr error) {
+	if auditErr == nil {
+		e.Publisher.Wake()
+		return
+	}
+	var cause string
+	if milestone == "merge" {
+		cause = github.SummarizeDiagnostic(auditErr.Error())
+	} else {
+		var sqliteErr *sqlite.Error
+		if errors.As(auditErr, &sqliteErr) {
+			cause = fmt.Sprintf("sqlite code %d", sqliteErr.Code())
+		} else {
+			cause = "local review milestone enqueue rejected"
+		}
+	}
+	slog.Warn("audit enqueue failed", "milestone", milestone, "task", taskID, "cause", cause)
 }
 
 func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind, text string,
 	update func(*store.Task)) error {
+	return e.commitTaskTx(ctx, task, state, kind, text, nil, update, nil)
+}
+
+// setAttentionWithCause commits the state transition, the attention and —
+// for a fresh pause with a typed cause — its durable evidence in ONE
+// transaction: the outbound privacy envelope is loaded INSIDE the
+// transaction from the latest task row and the resolved reply history
+// (tx.ResolvedReplies), the bounded Safe cause is bound to the reserved
+// versioned immutable ref (store.AttentionCauseRef) tied to the attention
+// revision. A privacy read failure fails the envelope closed WITHOUT
+// aborting the transition. The single durable reader (audit.PauseEvidence)
+// then serves the Publisher and both HITL modes across restarts and mode
+// changes; the stored prompt text itself is never trusted as prose.
+func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, state, kind, text string,
+	cause error, update func(*store.Task)) error {
+	return e.commitTaskTx(ctx, task, state, kind, text, cause, update, nil)
+}
+
+// commitTaskTx is the extracted setAttentionWithCause transaction: one
+// compare-and-set transaction for the task row, an optional attention
+// (empty kind skips it, keeping only the state guard) and an optional
+// review outbox step whose isolated failure keeps the committed task
+// progress and settles through the shared merge postcommit warning/wake.
+func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind, text string,
+	cause error, update func(*store.Task), milestone auditTxStep) error {
 	var changed store.Task
+	var auditErr error
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
 			return err
 		}
-		if current.State != task.State || current.PendingEffect != task.PendingEffect ||
-			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction) {
+		if current.State != task.State || (kind != "" && (current.PendingEffect != task.PendingEffect ||
+			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction))) {
 			return store.ErrConflict
 		}
 		// A same-state merging task whose operation identity changed (re-based
 		// or re-admitted elsewhere) belongs to another admission: this stale
 		// instance must not create a reconcile attention over it.
-		if current.State == store.Merging && !sameMergeOperation(&current, task) {
+		if kind != "" && current.State == store.Merging && !sameMergeOperation(&current, task) {
 			return store.ErrConflict
 		}
 		current.State = state
@@ -292,14 +383,32 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
-		if err := tx.NewAttention(current, kind, text); err != nil {
-			return err
+		switch {
+		case kind == "":
+		case kind == store.AttentionReconcile:
+			refs := map[string]string{}
+			if cause != nil {
+				refs[store.AttentionCauseRef] = audit.BindPauseCause(ctx, tx, current, cause)
+			}
+			if err := tx.NewReconcileAttention(current, text, refs); err != nil {
+				return err
+			}
+		default:
+			if err := tx.NewAttention(current, kind, text); err != nil {
+				return err
+			}
+		}
+		if milestone != nil {
+			auditErr = milestone(ctx, tx, &current)
 		}
 		changed = current
 		return nil
 	})
 	if err == nil {
 		*task = changed
+		if milestone != nil {
+			e.settleAuditTx("review", changed.ID, auditErr)
+		}
 	}
 	return err
 }

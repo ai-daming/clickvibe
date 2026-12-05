@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -58,6 +59,59 @@ func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error)
 		" FROM attentions WHERE task_id=? AND status='open'", id))
 }
 
+// scanResolvedReplies drains bounded reply rows, newest first.
+func scanResolvedReplies(rows *sql.Rows, err error) ([]string, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var replies []string
+	for rows.Next() {
+		var reply string
+		if err := rows.Scan(&reply); err != nil {
+			return nil, err
+		}
+		replies = append(replies, reply)
+	}
+	return replies, rows.Err()
+}
+
+const resolvedRepliesQuery = `SELECT response_text FROM attentions
+	WHERE task_id=? AND status='resolved' AND response_text<>''
+	ORDER BY id DESC LIMIT ?`
+
+// ResolvedReplies is the transaction-scoped read backing the outbound audit
+// privacy envelope: a pause producer loads the latest task and this reply
+// history INSIDE its own transaction, so the sanitized pause evidence is
+// bound in the same atomic commit as the attention (issue #224). Same
+// contract as Store.ResolvedReplies — a pure local read, newest first,
+// bounded to limit; never returns open attention prompts, never mutates.
+func (tx *Tx) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	// The context is part of the envelope's ReplySource signature; the
+	// transaction's own lifetime governs the statement.
+	_ = ctx
+	return scanResolvedReplies(tx.Query(resolvedRepliesQuery, taskID, limit))
+}
+
+// ResolvedReplies returns the response texts recorded on the task's resolved
+// attentions, newest first, bounded to limit entries. These are the earlier
+// human replies and merge-queue feedback that hitl.Apply overwrote on the
+// task row but that stay durable here; the outbound audit privacy envelope
+// reads them so a historical reply quoted back by a later reviewer report
+// cannot reach GitHub. A pure local read of existing rows — no scheduling
+// semantics, no remote calls — it never returns open attention prompts and
+// never mutates anything. The caller bounds usage: a result of exactly limit
+// entries says nothing about older rows beyond the cut.
+func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	return scanResolvedReplies(s.db.QueryContext(ctx, resolvedRepliesQuery, taskID, limit))
+}
+
 func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+attentionFields+" FROM attentions WHERE status='open' ORDER BY id")
 	if err != nil {
@@ -81,8 +135,26 @@ func (a Attention) HasReviewerCIHandoff() bool {
 	return a.ExternalRefs[reviewerHandoffRef] != ""
 }
 
+// NewAttention creates an attention without external refs.
 func (tx *Tx) NewAttention(task Task, kind, prompt string) error {
 	return tx.newAttention(task, kind, prompt, map[string]string{})
+}
+
+// NewReconcileAttention is the narrow constructor for a reconcile pause: it
+// fixes the kind, requires a resumable reconcile state, and accepts only the
+// reserved versioned pause-cause ref (AttentionCauseRef), which the pause
+// producer binds in this same transaction. Arbitrary external refs are never
+// accepted here.
+func (tx *Tx) NewReconcileAttention(task Task, prompt string, refs map[string]string) error {
+	if task.State != Reconcile || task.ResumeState == "" {
+		return errors.New("reconcile attention requires a resumable reconcile state")
+	}
+	for key := range refs {
+		if key != AttentionCauseRef {
+			return fmt.Errorf("reserved attention ref %q is not accepted here", key)
+		}
+	}
+	return tx.newAttention(task, AttentionReconcile, prompt, refs)
 }
 
 // NewReviewerCIAttention binds the attention to the exact frozen reviewer handoff.
@@ -145,7 +217,10 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef {
+	if key == reviewerHandoffRef || key == AttentionCauseRef {
+		// Reserved immutable refs: the reviewer handoff is settled at
+		// creation and the pause cause is bound only inside the creating
+		// pause transaction; neither is ever rewritten afterwards.
 		return ErrConflict
 	}
 	return s.Change(ctx, func(tx *Tx) error {
@@ -184,7 +259,26 @@ func (s *Store) UpdateTask(ctx context.Context, id, expectedState string, update
 	return task, err
 }
 
+// SetAttention is the legacy attention transition: the attention row is
+// created without fresh evidence, so a reconcile pause it creates renders
+// through the centralized metadata-only fallback. Fresh pause producers
+// use SetAttentionEvidence.
 func (s *Store) SetAttention(ctx context.Context, id, expectedState, newState, kind, prompt string) error {
+	return s.SetAttentionEvidence(ctx, id, expectedState, newState, kind, prompt, nil)
+}
+
+// SetAttentionEvidence is SetAttention with a narrow producer seam for
+// reconcile pause evidence (issue #224): produce runs INSIDE the same
+// transaction after the task save and receives the post-save task, so the
+// evidence it returns is bound to the attention's exact (current) revision
+// atomically. It returns the reserved AttentionCauseRef payload already
+// rendered by the outbound audit layer — store never imports audit, and
+// the payload string is the only value this seam accepts — or "" to keep
+// the legacy metadata-only pause. A producer error aborts the whole
+// transition; the producer itself never fails on a privacy read (the
+// envelope fails closed instead).
+func (s *Store) SetAttentionEvidence(ctx context.Context, id, expectedState, newState, kind, prompt string,
+	produce func(tx *Tx, task Task) (string, error)) error {
 	return s.Change(ctx, func(tx *Tx) error {
 		task, err := tx.Task(id)
 		if err != nil {
@@ -201,7 +295,21 @@ func (s *Store) SetAttention(ctx context.Context, id, expectedState, newState, k
 		if err := tx.SaveTask(&task); err != nil {
 			return err
 		}
-		return tx.NewAttention(task, kind, prompt)
+		if produce == nil {
+			return tx.NewAttention(task, kind, prompt)
+		}
+		if newState != Reconcile || kind != AttentionReconcile {
+			return errors.New("attention evidence producer requires a reconcile pause")
+		}
+		payload, err := produce(tx, task)
+		if err != nil {
+			return err
+		}
+		refs := map[string]string{}
+		if payload != "" {
+			refs[AttentionCauseRef] = payload
+		}
+		return tx.NewReconcileAttention(task, prompt, refs)
 	})
 }
 

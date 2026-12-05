@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
@@ -126,21 +127,65 @@ func (w *Worktrees) operationEnv(repo *config.Repo) []string {
 }
 
 type gitResult struct {
-	stdout string
-	stderr string
-	code   int
+	stdout         string
+	detail         string // bounded redacted local summary of the invocation's stderr
+	transientFetch bool   // pre-summary classification on the same proxy-sanitized input as before
+	code           int
+	Capture        github.ProcessCapture // Exported so fmt can use its Formatter.
+	mode           string
+	attempt        int
 }
 
+// gitExitError keeps the local summary separate from the audit evidence.
+type gitExitError struct {
+	command string
+	mode    string
+	attempt int
+	code    int
+	capture github.ProcessCapture
+	detail  string
+}
+
+func (e gitExitError) Error() string {
+	return fmt.Sprintf("git %s: exit %d: %s", e.command, e.code, e.detail)
+}
+
+// Format pins every verb to the bounded redacted Error text.
+func (e gitExitError) Format(s fmt.State, verb rune) {
+	fmt.Fprintf(s, fmt.FormatString(s, verb), e.Error())
+}
+
+func (e gitExitError) Mode() string          { return e.mode }
+func (e gitExitError) Attempt() int          { return e.attempt }
+func (e gitExitError) StderrState() string   { return e.capture.State() }
+func (e gitExitError) ExitCode() (int, bool) { return e.code, true }
+func (e gitExitError) Cancelled() error      { return nil }
+
+func (e gitExitError) Stderr() (string, bool) { return e.capture.Source() }
+
+// PersistLabel identifies the Git subcommand and exit without stderr text.
+func (e gitExitError) PersistLabel() string {
+	command, _, _ := strings.Cut(e.command, " ")
+	return fmt.Sprintf("git %s attempt=%d exit=%d stderr=%s",
+		command, e.attempt, e.code, e.capture.Token())
+}
+
+var _ github.Diagnostic = (*gitExitError)(nil)
+
 func (res gitResult) exitError(command string) error {
-	detail := summarizeExecutionError(res.stderr)
+	detail := res.detail
 	if detail == "" {
 		detail = "no diagnostic on stderr"
 	}
-	return fmt.Errorf("git %s: exit %d: %s", command, res.code, detail)
+	return &gitExitError{
+		command: command, mode: res.mode, attempt: res.attempt,
+		code: res.code, capture: res.Capture, detail: detail,
+	}
 }
 
 func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, args ...string) (gitResult, error) {
-	var buf stdBuf
+	var stdout bytes.Buffer
+	var stderr github.StderrCapture
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	prefix := []string{"-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
@@ -149,16 +194,26 @@ func (w *Worktrees) gitRun(ctx context.Context, repo *config.Repo, dir string, a
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Dir = dir
 	cmd.Env = w.operationEnv(repo)
-	cmd.Stdout = &buf.out
-	cmd.Stderr = &buf.err
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return gitResult{}, ctx.Err()
 	}
-	res := gitResult{stdout: strings.TrimSpace(buf.out.String()), stderr: w.Proxy.RedactURLCredentials(buf.err.String())}
+	res := gitResult{
+		stdout:  strings.TrimSpace(stdout.String()),
+		mode:    github.ModeSingle,
+		attempt: 1,
+	}
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			res.code = ee.ExitCode()
+			res.Capture = stderr.Capture(res.code < 0)
+			raw := stderr.Output()
+			res.detail = summarizeExecutionError(github.RedactDiagnostic(raw))
+			if len(args) > 0 && args[0] == "fetch" {
+				res.transientFetch = isTransientFetchStderr(w.Proxy.RedactURLCredentials(raw))
+			}
 			return res, nil
 		}
 		return res, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
@@ -175,10 +230,6 @@ func (w *Worktrees) git(ctx context.Context, repo *config.Repo, dir string, args
 		return "", res.exitError(strings.Join(args, " "))
 	}
 	return res.stdout, nil
-}
-
-type stdBuf struct {
-	out, err bytes.Buffer
 }
 
 // lockRepo serializes cache init/fetch per repo across goroutines and processes.
@@ -427,6 +478,7 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		if cerr := ctx.Err(); cerr != nil {
 			return "", cerr
 		}
+		res.mode, res.attempt = github.ModeRead, attempt+1
 		if err == nil && res.code == 0 {
 			return w.resolveFetchSnapshot(ctx, repo, cache)
 		}
@@ -434,7 +486,7 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		// failures, gitRun's per-attempt timeout (surfacing as a context
 		// error with the caller context still alive) and permanent stderr
 		// return the exact pre-retry failure shape.
-		if attempt >= len(delays) || err != nil || !isTransientFetchStderr(res.stderr) {
+		if attempt >= len(delays) || err != nil || !res.transientFetch {
 			if err != nil {
 				return "", fmt.Errorf("runner: fetch base branch: %w", err)
 			}
@@ -815,7 +867,10 @@ func (w *Worktrees) Commit(ctx context.Context, ws Workspace) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if staged.code > 1 {
+	// git diff --cached --quiet: 0 (identical) and 1 (differences) are
+	// normal outcomes; any other status, including a negative one from a
+	// signal-killed git, is an error.
+	if staged.code != 0 && staged.code != 1 {
 		return "", staged.exitError("diff --cached")
 	}
 	if staged.code == 1 {

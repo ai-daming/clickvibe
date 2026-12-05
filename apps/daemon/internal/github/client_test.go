@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,18 +44,295 @@ func TestClientEnvironmentWithProxy(t *testing.T) {
 	}
 }
 
+// F21: an authenticated proxy's own failure diagnostic survives end to end.
+// The capture stays intact (SourceComplete) — the daemon never edits its own
+// source — and the credentials the configured proxy injected are redacted
+// from the local Error text by the same union spans the egress sweep reuses;
+// the intact source rides only Diagnostic.Stderr for the consumer's central
+// redaction.
 func TestClientProxyFailureRedactsCredentials(t *testing.T) {
 	fakeGH(t, `printf 'proxy %s\nconnection refused\n' "$HTTPS_PROXY" >&2
 exit 1
 `)
+	const proxyURL = "http://proxy-user:proxy-secret'fixture@proxy.example:7890"
 	client := New(nil)
-	client.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret'fixture@proxy.example:7890"}
+	client.Proxy = config.Proxy{URL: proxyURL}
+	var d Diagnostic
+	client.OnDiagnostic = func(_ context.Context, diag Diagnostic) { d = diag }
 	_, err := client.Actor(context.Background(), config.Repo{Repo: "testorg/project"})
 	if err == nil || !strings.Contains(err.Error(), "proxy.example:7890 connection refused") {
 		t.Fatalf("missing proxy failure detail: %v", err)
 	}
 	if strings.Contains(err.Error(), "proxy-secret") || strings.Contains(err.Error(), "proxy-user") {
 		t.Fatal("GitHub CLI error exposed proxy credentials")
+	}
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	if got := d.StderrState(); got != SourceComplete {
+		t.Fatalf("intact capture state = %q, want %q", got, SourceComplete)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.Contains(source, proxyURL) {
+		t.Fatalf("intact pre-redaction source not handed off: %q (complete=%v)", source, complete)
+	}
+	if got := d.PersistLabel(); got != "gh mode=read attempt=1 exit=1 stderr=complete class=permanent" {
+		t.Fatalf("persist label = %q", got)
+	}
+	for verb, rendered := range map[string]string{"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err)} {
+		if strings.Contains(rendered, "proxy-secret") {
+			t.Errorf("%s formatting leaked the intact source: %q", verb, rendered)
+		}
+	}
+}
+
+// TestConfiguredProxyCredentialGrammar pins the union-span reading of the
+// configured proxy URL grammar with CredentialSpans(text, false) directly:
+// the config-validated scheme families match, no username yields no spans,
+// percent escapes and apostrophes stay inside the value span, and a
+// schemeless form is never guessed at.
+func TestConfiguredProxyCredentialGrammar(t *testing.T) {
+	for _, tc := range []struct {
+		name, url, secret string
+		wantSpans         int
+	}{
+		{"https no username", "http://proxy.example:7890", "", 0},
+		{"https plain userinfo", "http://proxy-user:proxy-secret@proxy.example:7890", "proxy-user:proxy-secret", 1},
+		{"https escaped userinfo", "http://proxy-user:p%40ss%2Fword@proxy.example:7890", "proxy-user:p%40ss%2Fword", 1},
+		{"https apostrophe userinfo", "http://proxy-user:proxy-secret'fixture@proxy.example:7890", "proxy-user:proxy-secret'fixture", 1},
+		{"socks5 userinfo", "socks5://u-1:s3cret@proxy.internal:1080", "u-1:s3cret", 1},
+		{"socks5h userinfo", "socks5h://u-1:s3cret@proxy.internal:1080", "u-1:s3cret", 1},
+		// Schemeless forms never occur through configuration validation and
+		// the grammar deliberately does not guess at them.
+		{"schemeless not guessed", "proxy-user:proxy-secret@proxy.example:1080", "proxy-user:proxy-secret", 0},
+		{"empty", "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := CredentialSpans(tc.url, false)
+			if len(spans) != tc.wantSpans {
+				t.Fatalf("CredentialSpans = %v, want %d spans", spans, tc.wantSpans)
+			}
+			if tc.wantSpans == 0 {
+				return
+			}
+			for _, span := range spans {
+				if got := tc.url[span.Start:span.End]; got != tc.secret {
+					t.Fatalf("span covers %q, want exactly the configured secret %q", got, tc.secret)
+				}
+			}
+			swept := ApplyCredentialSpans(tc.url, spans)
+			if strings.Contains(swept, tc.secret) {
+				t.Fatalf("union sweep left the configured secret readable: %q", swept)
+			}
+			if !strings.Contains(swept, redacted) {
+				t.Fatalf("union sweep lost the fixed placeholder: %q", swept)
+			}
+		})
+	}
+}
+
+// F21 grammar at the capture boundary: with a no-username proxy the echo
+// carries nothing sensitive and the evidence stays fully readable; with an
+// escaped userinfo the same union spans redact the local summary while the
+// intact source still flows to the egress consumer.
+func TestClientProxyEchoGrammarBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, proxyURL, secret string
+	}{
+		{"no username", "http://proxy.example:7890", ""},
+		{"escaped userinfo", "http://proxy-user:p%40ss@proxy.example:7890", "p%40ss"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeGH(t, `printf 'could not resolve proxy using %s\n' "$HTTPS_PROXY" >&2
+exit 1
+`)
+			client := New(nil)
+			client.Proxy = config.Proxy{URL: tc.proxyURL}
+			var d Diagnostic
+			client.OnDiagnostic = func(_ context.Context, diag Diagnostic) { d = diag }
+			_, err := client.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+			if err == nil || !strings.Contains(err.Error(), "could not resolve proxy") {
+				t.Fatalf("missing proxy diagnosis: %v", err)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("local error exposed the configured credential: %v", err)
+			}
+			if got := d.StderrState(); got != SourceComplete {
+				t.Fatalf("capture state = %q, want %q", got, SourceComplete)
+			}
+			source, complete := d.Stderr()
+			if !complete || !strings.Contains(source, tc.proxyURL) {
+				t.Fatalf("intact source not handed off: %q (complete=%v)", source, complete)
+			}
+		})
+	}
+}
+
+// F18: cancellation during the read-only backoff keeps the context identity
+// (errors.Is deadline), exactly one CLI invocation, and the latest bounded
+// redacted stderr — locally in Error() and, intact and pre-redaction, only
+// through Diagnostic.Stderr.
+func TestReadOnlyBackoffCancellationPreservesRedactedStderr(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: temporary response (HTTP 503), Bearer syntheticBackoffCredential\n' >&2
+exit 1
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	c.retryDelays = &[2]time.Duration{5 * time.Second, 5 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded identity, got %v", err)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("backoff cancellation produced %d CLI invocations, want exactly 1", n)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "HTTP 503") {
+		t.Errorf("backoff cancellation lost the last attempt's stderr: %v", err)
+	}
+	if strings.Contains(msg, "syntheticBackoffCredential") {
+		t.Errorf("cancellation error leaked the credential: %v", err)
+	}
+	if runes := len([]rune(msg)); runes > stderrSummaryLimit+128 {
+		t.Errorf("cancellation error is unbounded: %d runes", runes)
+	}
+	if rendered := fmt.Sprintf("%+v", err); strings.Contains(rendered, "syntheticBackoffCredential") {
+		t.Errorf("ordinary formatting leaked the raw source: %q", rendered)
+	}
+	if len(events) != 2 {
+		t.Fatalf("egress produced %d events, want the failed attempt plus the abort", len(events))
+	}
+	attempt, ok := events[0].(*commandError)
+	if !ok {
+		t.Fatalf("event 0 is %T, want *commandError", events[0])
+	}
+	if attempt.Mode() != ModeRead || attempt.Attempt() != 1 {
+		t.Errorf("attempt event lost its structured source: %s/%d", attempt.Mode(), attempt.Attempt())
+	}
+	if code, exited := attempt.ExitCode(); !exited || code != 1 {
+		t.Errorf("attempt exit = (%d, %v), want (1, true)", code, exited)
+	}
+	if attempt.Cancelled() != nil {
+		t.Error("attempt event must not carry a cancellation")
+	}
+	if got, complete := attempt.Stderr(); !complete ||
+		!strings.Contains(got, "HTTP 503") || !strings.Contains(got, "syntheticBackoffCredential") {
+		t.Errorf("complete pre-redaction source not handed off: %q (complete=%v)", got, complete)
+	}
+	var abort *cliFailure
+	if !errors.As(err, &abort) {
+		t.Fatalf("returned error chain lost the typed cancellation: %v", err)
+	}
+	if abort != events[1] {
+		t.Fatalf("returned cancellation %v differs from the reported abort event", err)
+	}
+	if !errors.Is(abort.Cancelled(), context.DeadlineExceeded) {
+		t.Errorf("abort event lost the deadline cause: %v", abort.Cancelled())
+	}
+	if got, complete := abort.Stderr(); !complete || !strings.Contains(got, "HTTP 503") {
+		t.Errorf("abort event lost the intact last-attempt source: %q (complete=%v)", got, complete)
+	}
+	if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=deadline exit=1 stderr=complete" {
+		t.Errorf("persist label = %q, want the deterministic classification without stderr material", got)
+	}
+}
+
+// F18: a write killed in flight keeps the context identity, is never
+// replayed, keeps a redacted bounded stderr in Error(), and never hands the
+// partial capture off as a complete source — in the error, its formatting,
+// or its persistence label.
+func TestInFlightWriteCancellationKeepsContextIdentityAndPrivacy(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
+  printf 'gh: merge conflict after token ghs_SECRETVALUE0123456789' >&2
+  sleep 5
+  exit 1
+fi
+exit 31
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := c.MergePR(ctx, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want context.DeadlineExceeded identity, got %v", err)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("write replayed %d times, want exactly 1", n)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "merge conflict") || !strings.Contains(msg, "[REDACTED]") {
+		t.Fatalf("in-flight cancellation lost the redacted captured stderr: %v", err)
+	}
+	if strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("cancellation error leaked the credential: %v", err)
+	}
+	for verb, rendered := range map[string]string{
+		"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err), "%q": fmt.Sprintf("%q", err),
+	} {
+		if strings.Contains(rendered, "ghs_SECRETVALUE0123456789") {
+			t.Errorf("%s formatting leaked the raw in-memory source: %q", verb, rendered)
+		}
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("returned error is not a Diagnostic: %v", err)
+	}
+	if code, exited := d.ExitCode(); exited || code != 0 {
+		t.Errorf("killed process reported exit (%d, %v), want none", code, exited)
+	}
+	if !errors.Is(d.Cancelled(), context.DeadlineExceeded) {
+		t.Errorf("diagnostic lost the deadline cause: %v", d.Cancelled())
+	}
+	if got := d.StderrState(); got != SourceTruncated {
+		t.Errorf("in-flight capture state = %q, want %q", got, SourceTruncated)
+	}
+	if source, complete := d.Stderr(); complete || source != "" {
+		t.Errorf("partial source handed off as complete: %q", source)
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 cancel=deadline exit=none stderr=truncated" {
+		t.Errorf("persist label = %q, want the deterministic classification without stderr material", got)
+	}
+	if len(events) != 1 || events[0] != d {
+		t.Fatalf("egress produced %d events, want exactly the returned in-flight failure", len(events))
+	}
+}
+
+func TestOversizedStderrIsLabelledTruncatedNotHandedOff(t *testing.T) {
+	fakeGH(t, `printf 'gh: %09000d\n' 0 >&2
+exit 1
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "api", "x")
+	if err == nil {
+		t.Fatal("exit failure must surface as an error")
+	}
+	if !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("oversized stderr was not bounded in Error(): %q", err.Error())
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	if got := d.StderrState(); got != SourceTruncated {
+		t.Fatalf("oversized capture state = %q, want %q", got, SourceTruncated)
+	}
+	if _, complete := d.Stderr(); complete {
+		t.Fatal("oversized capture handed off as a complete source")
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 exit=1 stderr=truncated class=permanent" {
+		t.Fatalf("persist label = %q", got)
+	}
+	if len(events) != 1 {
+		t.Fatalf("egress produced %d events, want 1", len(events))
 	}
 }
 
@@ -192,19 +470,24 @@ exit 1
 	}
 }
 
+// TestCLIDeadlinePreservesStderr pins the deadline contract across read and
+// single-shot operations: the typed cancellation keeps the context identity
+// and its operation (mode/attempt), folds the latest captured stderr — proxy
+// userinfo included — into the bounded redacted single-line summary, and
+// never replays the invocation inside the deadline window.
 func TestCLIDeadlinePreservesStderr(t *testing.T) {
 	for _, tc := range []struct {
-		name, method, prefix string
-		call                 func(*Client, context.Context, config.Repo) error
+		name, method, mode, prefix string
+		call                       func(*Client, context.Context, config.Repo) error
 	}{
-		{"close issue", "PATCH", "close issue testorg/project#113", func(c *Client, ctx context.Context, repo config.Repo) error {
+		{"close issue", "PATCH", ModeSingle, "close issue testorg/project#113", func(c *Client, ctx context.Context, repo config.Repo) error {
 			return c.CloseIssue(ctx, repo, 113)
 		}},
-		{"read actor", "GET", "github: resolve actor for testorg/project", func(c *Client, ctx context.Context, repo config.Repo) error {
+		{"read actor", "GET", ModeRead, "github: resolve actor for testorg/project", func(c *Client, ctx context.Context, repo config.Repo) error {
 			_, err := c.Actor(ctx, repo)
 			return err
 		}},
-		{"read merged commit", "GET", "read merged commit", func(c *Client, ctx context.Context, repo config.Repo) error {
+		{"read merged commit", "GET", ModeRead, "read merged commit", func(c *Client, ctx context.Context, repo config.Repo) error {
 			_, err := c.GetCommit(ctx, repo, mergedOID)
 			return err
 		}},
@@ -229,17 +512,29 @@ exec sleep 30
 			if calls := callCount(t, counter); calls != 1 {
 				t.Fatalf("deadline produced %d calls, want 1", calls)
 			}
-			prefix := tc.prefix + ": context deadline exceeded: "
-			detail, ok := strings.CutPrefix(err.Error(), prefix)
-			wantDetail := "gh: connection reset while calling " + tc.method +
+			var abort *cliFailure
+			if !errors.As(err, &abort) {
+				t.Fatalf("deadline error lost its typed cancellation diagnostic: %v", err)
+			}
+			if abort.Mode() != tc.mode || abort.Attempt() != 1 {
+				t.Errorf("deadline error lost its operation: mode=%s attempt=%d", abort.Mode(), abort.Attempt())
+			}
+			if !errors.Is(abort.Cancelled(), context.DeadlineExceeded) {
+				t.Errorf("cancellation diagnostic lost the deadline cause: %v", abort.Cancelled())
+			}
+			wantSummary := "gh: connection reset while calling " + tc.method +
 				" Authorization: Bearer [REDACTED] [REDACTED] proxy http://[REDACTED]@proxy.example:7890 "
-			if !ok || !strings.HasPrefix(detail, wantDetail) ||
-				len(detail) != stderrSummaryLimit+len("...") || !strings.HasSuffix(detail, "...") {
+			summary, ok := strings.CutPrefix(err.Error(),
+				tc.prefix+": gh "+tc.mode+" attempt 1 interrupted: context deadline exceeded (captured stderr: ")
+			if !ok || !strings.HasSuffix(summary, ")") ||
+				!strings.HasPrefix(strings.TrimSuffix(summary, ")"), wantSummary) ||
+				len([]rune(strings.TrimSuffix(summary, ")"))) != stderrSummaryLimit+len("...") ||
+				!strings.HasSuffix(summary, "...)") {
 				t.Fatal("deadline error lost its operation or bounded, sanitized CLI diagnostic")
 			}
-			if strings.ContainsAny(detail, "\r\n\t") ||
-				strings.Contains(detail, "short-secret") || strings.Contains(detail, "FIXTURE_TOKEN") ||
-				strings.Contains(detail, "proxy-user") || strings.Contains(detail, "proxy-secret") {
+			if strings.ContainsAny(summary, "\r\n\t") ||
+				strings.Contains(summary, "short-secret") || strings.Contains(summary, "FIXTURE_TOKEN") ||
+				strings.Contains(summary, "proxy-user") || strings.Contains(summary, "proxy-secret") {
 				t.Fatal("deadline error retained raw whitespace or exposed credentials")
 			}
 		})
@@ -746,6 +1041,112 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 	}
 }
 
+// TestCredentialSpansMatchRedactDiagnostic pins the sharing contract behind
+// the #224 outbound envelope: CredentialSpans exposes exactly the classes
+// RedactDiagnostic applies — Authorization variants, complete quoted and
+// qualified token assignments (multiword, escaped, backtick), token schemes
+// (including the diagnosis-word whitelist), GitHub token prefixes and URL
+// userinfo — as value-only byte ranges. The safe keys, schemes and prose
+// stay outside every span, so applying the unioned spans reproduces
+// RedactDiagnostic byte-for-byte and can never re-insert a safe prefix over
+// a credential.
+func TestCredentialSpansMatchRedactDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"authorization header", "gh: comment rejected (HTTP 502): Authorization: SynthOpaqueValue"},
+		{"authorization bearer line", "Authorization: Bearer fixture-value\nAuthorization: token a"},
+		{"lowercase quoted header", `error: {"authorization": "basic abc123def456"}`},
+		{"quoted multiword header value", `"authorization": "Custom opaqueQuotedAuth224"`},
+		{"escaped quoted header value", `"authorization": "ab\"cd opaqueEscape224"`},
+		{"control-fold header", "Authorization:\vBearer\u0085opaqueControlSpace224"},
+		{"unicode-fold header", "AUTHORIZATION:\n\tBearer\u00a0opaqueFold224"},
+		{"qualified double-quoted assignment", `payload {"api_token": "quoted-secret-42"} failed`},
+		{"qualified single-quoted assignment", "export MY_TOKEN='single-quoted-secret' and retry"},
+		{"qualified backtick assignment", "service-token = `opaqueBacktick224`"},
+		{"github token as qualified key", "ghp_overlapSecret224_TOKEN=opaqueValue224"},
+		{"unterminated quoted header value", "Authorization: \"prefix opaqueUnterminated224"},
+		{"bare value with userinfo colon", "Authorization: Basic synthetic-user:opaqueBasicSuffix224"},
+		{"url-escaped assignment value", "SERVICE_TOKEN=prefix%3DopaqueAssignedSuffix224"},
+		{"punctuated assignment value", "token=LOCAL!TAIL"},
+		{"unicode assignment value", "access_token=秘密値"},
+		{"empty chained headers across lines", "POST failed: Authorization:\nAuthorization: opaqueSecondValue"},
+		{"inline adjacent chained headers", "Authorization:Authorization: inlineAdjacent224"},
+		{"mixed-case chained headers", "AUTHORIZATION:authorization: mixedCaseChain224"},
+		{"empty chained token assignments", "token= token= chainedTail224"},
+		{"quoted qualified key chains at candidate boundary", `token="api_token": qualifiedChain224`},
+		{"chained standalone scheme words", "Bearer Bearer bearerChain224"},
+		{"quoted value with key-shaped prefix", `Authorization: "token: real secret" tail`},
+		{"unclosed quoted assignment", `api_token="unclosed quotedChainTail`},
+		{"underscore-prefixed assignment", "_token=VALUE@opaqueUnderScore"},
+		{"number-prefixed quoted assignment", `export 1_token="opaqueNumberPrefix224" now`},
+		{"bracketed explicit assignment value", "SERVICE_TOKEN=[opaqueBracket224] done"},
+		{"angle explicit assignment value", "Authorization: <opaqueAngle224> tail"},
+		{"unclosed bracketed assignment value", "token={opaqueUnclosedBrace224 tail"},
+		{"plain value with inner opening punctuation", "token=prefix(opaqueParenTail) tail"},
+		{"bracketed value with quoted and nested closers", `Authorization: ["opaque]first", ["opaqueSecond"], "opaqueThird"] retry later`},
+		{"mismatched bracketed assignment fails closed", "token=[opaqueMismatched) tail"},
+		{"hyphenated quoted qualification chains", `Bearer "svc-set-token": opaqueHyphenQual224`},
+		{"bare assignment", "export GITHUB_TOKEN=abc123secret before retry"},
+		{"token scheme quoted", "use token \"abc123secret\" when calling the API"},
+		{"token scheme quoted multiword", `ToKeN "first-part opaqueQuotedTokenScheme224"`},
+		{"token scheme single-quoted", "ToKeN 'opaqueTokenScheme224'"},
+		{"token scheme prose words untouched", "the token expired, token missing, token was rejected"},
+		{"github token prefixes", "creds ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890_ end"},
+		{"https userinfo", "Mirror https://fixture:credential@example.test/path"},
+		{"socks5h userinfo", "proxy socks5h://user:pass@proxy.example.net:1080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := CredentialSpans(tc.in, false)
+			for _, span := range spans {
+				if span.Start < 0 || span.End > len(tc.in) || span.Start >= span.End {
+					t.Fatalf("span out of bounds: %+v", span)
+				}
+			}
+			redacted := RedactDiagnostic(tc.in)
+			// Unioned span application reproduces the redactor byte-for-byte:
+			// one vocabulary, one edit set, no prefix re-insertion.
+			if got := ApplyCredentialSpans(tc.in, spans); got != redacted {
+				t.Fatalf("spans applied = %q, RedactDiagnostic = %q", got, redacted)
+			}
+		})
+	}
+}
+
+// TestExitFailureKeepsActionableDNSWithoutCredentials pins the actionable
+// failure contract for a single-shot write: the typed Error keeps the
+// actionable DNS diagnosis and the framed status as one bounded redacted
+// line, never the credential, while the intact source stays available for
+// the egress-only hand-off.
+func TestExitFailureKeepsActionableDNSWithoutCredentials(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: could not resolve host github.com (HTTP 502), Bearer syntheticDnsCredential\n' >&2
+exit 1
+`)
+	c := New(nil)
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+	if err == nil || !strings.Contains(err.Error(), "could not resolve host github.com (HTTP 502)") ||
+		strings.Contains(err.Error(), "syntheticDnsCredential") {
+		t.Fatalf("typed error lost the actionable DNS diagnosis or leaked: %v", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("typed error is not a single line: %v", err)
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) || d.Attempt() != 1 || d.Mode() != ModeSingle {
+		t.Fatalf("typed identity lost: %v", err)
+	}
+	code, exited := d.ExitCode()
+	if !exited || code != 1 {
+		t.Fatalf("exit identity = %d %v", code, exited)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.Contains(source, "syntheticDnsCredential") {
+		t.Fatalf("complete capture must hand off the raw source to egress: %q %v", source, complete)
+	}
+}
+
 func TestRedactDiagnosticPreservesMultilineWording(t *testing.T) {
 	input := "The registry token expired. Rotate the token before retrying.\n" +
 		"Log reported token opaqueFixtureValue01.\n" +
@@ -814,6 +1215,62 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			}
 		}
 	})
+	t.Run("redacts punctuation and unicode assignment values", func(t *testing.T) {
+		got := sanitizeCLIError("token=LOCAL!TAIL access_token=秘密値")
+		if want := "token=[REDACTED] access_token=[REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts chained empty headers on the complete source before folding", func(t *testing.T) {
+		got := sanitizeCLIError("POST failed: Authorization:\nAuthorization: opaqueSecondValue")
+		if strings.ContainsAny(got, "\n\r") || strings.Contains(got, "opaqueSecondValue") {
+			t.Fatalf("summary leaked or kept line breaks: %q", got)
+		}
+		if want := "POST failed: Authorization: Authorization: [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts keys split by control characters before folding", func(t *testing.T) {
+		// The stripped matching view keeps the shared detectors in charge of
+		// a control-split key; the folded presentation may retain the
+		// space-bearing original key spelling as long as no secret survives.
+		got := sanitizeCLIError("Authoriz\x02ation: opaqueCtrlKey224")
+		if strings.Contains(got, "opaqueCtrlKey224") || !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("summary = %q, want the secret masked", got)
+		}
+		if want := "Authoriz ation: [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("keeps the separator between prose and a control-adjacent token", func(t *testing.T) {
+		// The raw separator (a NUL byte here) must survive outside the
+		// masked span, so the summary reads "build windows [REDACTED]".
+		got := sanitizeCLIError("build\nwindows\x00ghp_shortFixture")
+		for _, forbidden := range []string{"ghp_", "windows[REDACTED]"} {
+			if strings.Contains(got, forbidden) {
+				t.Fatalf("summary = %q, leaked or glued %q", got, forbidden)
+			}
+		}
+		if want := "build windows [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("keeps the boundary when a control precedes a key", func(t *testing.T) {
+		// The control-as-space view owns this boundary: the stripped view
+		// concatenates prefixAuthorization and would hide the key.
+		for _, sep := range []string{"\x00", "\u009f"} {
+			got := sanitizeCLIError("prefix" + sep + "Authorization:\nAuthorization: opaqueSplitKey224")
+			if want := "prefix Authorization: Authorization: [REDACTED]"; got != want {
+				t.Fatalf("summary with separator %q = %q, want %q", sep, got, want)
+			}
+		}
+	})
+	t.Run("redacts underscore-prefixed and bracketed assignment values", func(t *testing.T) {
+		got := sanitizeCLIError("_token=VALUE@opaqueUnderScore SERVICE_TOKEN=[opaqueBracket224]")
+		if want := "_token=[REDACTED] SERVICE_TOKEN=[REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
 	t.Run("truncates long unicode by runes", func(t *testing.T) {
 		in := strings.Repeat("中文🎯", 500)
 		got := sanitizeCLIError(in)
@@ -834,6 +1291,285 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			t.Fatalf("legacy formatting = %q", got)
 		}
 	})
+}
+
+// TestExitFailureRedactsChainedAndOpaqueCredentials pins the issue #224
+// follow-up failure path for a single-shot write: a typed gh exit failure
+// whose stderr carries punctuated, Unicode and chained-header credentials
+// keeps the actionable summary one line and fully redacted — through the
+// actual CLI summary path — while the intact raw source stays available for
+// the egress-only hand-off.
+func TestExitFailureRedactsChainedAndOpaqueCredentials(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'token=LOCAL!TAIL access_token=秘密値\nAuthorization:\nAuthorization: opaqueSecondValue\n' >&2
+exit 1
+`)
+	c := New(nil)
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+	if err == nil {
+		t.Fatal("fixture invocation unexpectedly succeeded")
+	}
+	msg := err.Error()
+	for _, secret := range []string{"LOCAL!TAIL", "TAIL", "秘密値", "opaqueSecondValue"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("typed error leaked %q: %v", secret, err)
+		}
+	}
+	if strings.ContainsAny(msg, "\n\r") {
+		t.Fatalf("typed error is not a single line: %v", err)
+	}
+	for _, frame := range []string{
+		"GitHub CLI exited with status 1",
+		"token=[REDACTED] access_token=[REDACTED]",
+		"Authorization: Authorization: [REDACTED]",
+	} {
+		if !strings.Contains(msg, frame) {
+			t.Fatalf("typed error lost the %q framing: %v", frame, err)
+		}
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) || d.Mode() != ModeSingle || d.Attempt() != 1 {
+		t.Fatalf("typed identity lost: %v", err)
+	}
+	if code, exited := d.ExitCode(); !exited || code != 1 {
+		t.Fatalf("exit identity = %d %v", code, exited)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.Contains(source, "opaqueSecondValue") {
+		t.Fatalf("complete capture must hand off the raw source to egress: %q %v", source, complete)
+	}
+}
+
+// windowContext is a minimal test context whose Err flips only when expire
+// runs, so a deadline can be landed deterministically inside the gap between
+// command() returning and runReadOnly's context check (triggered from the
+// egress callback, which fires just before command() returns).
+type windowContext struct {
+	mu   sync.Mutex
+	done chan struct{}
+	err  error
+}
+
+func newWindowContext() *windowContext { return &windowContext{done: make(chan struct{})} }
+
+func (c *windowContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *windowContext) Done() <-chan struct{}       { return c.done }
+func (c *windowContext) Value(any) any               { return nil }
+
+func (c *windowContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *windowContext) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = context.DeadlineExceeded
+		close(c.done)
+	}
+}
+
+// F18 window A: when the parent deadline lands after command() returned an
+// exit failure, runReadOnly must surface a typed abort with context identity
+// and the latest attempt's evidence — never the bare uncanceled commandError
+// — and report at most one abort event.
+func TestReadOnlyDeadlineWindowKeepsIdentityAndSingleAbort(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com user" ]; then
+  printf 'gh: temporary response (HTTP 503)\n' >&2
+  exit 1
+fi
+exit 31
+`)
+	wc := newWindowContext()
+	var events []Diagnostic
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{5 * time.Second, 5 * time.Second}
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+		events = append(events, d)
+		wc.expire() // land the deadline where command() reports its attempt event
+	}
+	_, err := c.runReadOnly(wc, config.Repo{Repo: "testorg/project"},
+		"api", "--hostname", "github.com", "user")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("window abort lost the context identity: %v", err)
+	}
+	var uncanceled *commandError
+	if errors.As(err, &uncanceled) {
+		t.Fatalf("window surfaced the bare uncanceled exit failure: %v", err)
+	}
+	var abort *cliFailure
+	if !errors.As(err, &abort) {
+		t.Fatalf("window abort is not typed: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want the attempt plus exactly one abort", len(events))
+	}
+	if attempt, ok := events[0].(*commandError); !ok || attempt.Cancelled() != nil {
+		t.Fatalf("event 0 is not the plain attempt: %v", events[0])
+	}
+	if abort != events[1] {
+		t.Fatal("returned abort differs from the single reported abort event")
+	}
+	if code, exited := abort.ExitCode(); !exited || code != 1 {
+		t.Errorf("abort lost the last exit: (%d, %v)", code, exited)
+	}
+	if got, complete := abort.Stderr(); !complete || !strings.Contains(got, "HTTP 503") {
+		t.Errorf("abort lost the last attempt's source: %q (complete=%v)", got, complete)
+	}
+	if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=deadline exit=1 stderr=complete" {
+		t.Errorf("persist label = %q", got)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("attempts = %d, want 1", n)
+	}
+}
+
+// Cancellation before any attempt runs composes a metadata-only abort with
+// context identity, zero invocations, and exactly one abort event.
+func TestRunReadOnlyAbortsBeforeFirstAttempt(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, "exit 0\n")
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.runReadOnly(ctx, config.Repo{Repo: "testorg/project"},
+		"api", "--hostname", "github.com", "user")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want canceled identity, got %v", err)
+	}
+	var abort *cliFailure
+	if !errors.As(err, &abort) {
+		t.Fatalf("abort is not typed: %v", err)
+	}
+	if code, exited := abort.ExitCode(); exited || code != 0 {
+		t.Errorf("abort claimed an exit: (%d, %v)", code, exited)
+	}
+	if got := abort.StderrState(); got != SourceUnavailable {
+		t.Errorf("state = %q, want %q", got, SourceUnavailable)
+	}
+	if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=canceled exit=none stderr=unavailable" {
+		t.Errorf("persist label = %q", got)
+	}
+	if len(events) != 1 || events[0] != Diagnostic(abort) {
+		t.Fatalf("events = %d, want exactly one abort and no attempt events", len(events))
+	}
+	if _, err := os.Stat(counter); !os.IsNotExist(err) {
+		t.Fatalf("pre-cancelled loop still invoked gh: %v", err)
+	}
+}
+
+// F7/F10 consumers of in-flight kills: a bounded capture that ends in a
+// newline is a complete record and composes a full source hand-off, while
+// the error text stays redacted.
+func TestInFlightTerminatedCaptureComposesCompleteRecord(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
+  printf 'gh: merge aborted after token ghs_SECRETVALUE0123456789\n' >&2
+  exec sleep 5
+  exit 1
+fi
+exit 31
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := c.MergePR(ctx, config.Repo{Repo: "testorg/project"}, 17, "exact-head")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want deadline identity, got %v", err)
+	}
+	if n := callCount(t, counter); n != 1 {
+		t.Fatalf("write replayed %d times, want exactly 1", n)
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("returned error is not a Diagnostic: %v", err)
+	}
+	if got := d.StderrState(); got != SourceComplete {
+		t.Fatalf("line-terminated capture state = %q, want %q", got, SourceComplete)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.HasSuffix(source, "\n") || !strings.Contains(source, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("complete pre-redaction record not composed: %q (complete=%v)", source, complete)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "[REDACTED]") || strings.Contains(msg, "ghs_SECRETVALUE0123456789") {
+		t.Fatalf("error text lost redaction: %v", err)
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 cancel=deadline exit=none stderr=complete" {
+		t.Fatalf("persist label = %q", got)
+	}
+	if len(events) != 1 || events[0] != d {
+		t.Fatalf("events = %d, want exactly the returned in-flight failure", len(events))
+	}
+}
+
+func TestReadAbortFailureComposition(t *testing.T) {
+	t.Run("composes latest attempt evidence", func(t *testing.T) {
+		last := &commandError{
+			mode: ModeRead, attempt: 2, code: 1,
+			detail: "gh: server error (HTTP 502)", transient: true,
+			capture: ProcessCapture{state: SourceComplete, source: "gh: server error (HTTP 502)\n"},
+		}
+		abort := readAbortFailure(3, context.Canceled, last, "")
+		if abort.Mode() != ModeRead || abort.Attempt() != 2 {
+			t.Fatalf("abort lost the evidence attempt: %s/%d", abort.Mode(), abort.Attempt())
+		}
+		if code, exited := abort.ExitCode(); !exited || code != 1 {
+			t.Fatalf("exit = (%d, %v), want (1, true)", code, exited)
+		}
+		if source, complete := abort.Stderr(); !complete || source != "gh: server error (HTTP 502)\n" {
+			t.Fatalf("source = %q (complete=%v)", source, complete)
+		}
+		if got := abort.PersistLabel(); got != "gh mode=read attempt=2 cancel=canceled exit=1 stderr=complete" {
+			t.Fatalf("persist label = %q", got)
+		}
+	})
+	t.Run("stays metadata-only without attempt evidence", func(t *testing.T) {
+		abort := readAbortFailure(1, context.DeadlineExceeded, nil, "start GitHub CLI: exec failure")
+		if code, exited := abort.ExitCode(); exited || code != 0 {
+			t.Fatalf("exit = (%d, %v), want none", code, exited)
+		}
+		if abort.StderrState() != SourceUnavailable {
+			t.Fatalf("state = %q, want %q", abort.StderrState(), SourceUnavailable)
+		}
+		if got := abort.PersistLabel(); got != "gh mode=read attempt=1 cancel=deadline exit=none stderr=unavailable" {
+			t.Fatalf("persist label = %q", got)
+		}
+	})
+}
+
+// PersistLabel is fixed vocabulary even when the public Command gets a
+// non-gh executable: neither its path nor any free-form stderr material may
+// reach durable records.
+func TestPersistLabelStaysFixedVocabularyForForeignExecutable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gh-weird-1.2.3")
+	script := "#!/bin/sh\nprintf 'secretary output from %s\\n' \"$0\" >&2\nexit 7\n"
+	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var d Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, dg Diagnostic) { d = dg }
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, path, "anything")
+	if err == nil {
+		t.Fatal("exit failure must surface as an error")
+	}
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	label := d.PersistLabel()
+	if label != "gh mode=single-shot attempt=1 exit=7 stderr=complete class=permanent" {
+		t.Fatalf("persist label = %q, want fixed vocabulary", label)
+	}
+	if strings.Contains(label, path) || strings.Contains(label, "secretary") || strings.Contains(label, "gh-weird") {
+		t.Fatalf("persist label emitted free-form material: %q", label)
+	}
 }
 
 func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
@@ -931,5 +1667,66 @@ exit 31
 	pr, found, err := c.FindPR(t.Context(), config.Repo{Repo: "testorg/project", BaseBranch: "main"}, "candidate")
 	if err != nil || !found || pr.State != "merged" || pr.Number != 22 {
 		t.Fatalf("FindPR merged delivery read: found=%t pr=%+v err=%v", found, pr, err)
+	}
+}
+
+// A nonzero exit with a newline-terminated capture still proves nothing
+// when WaitDelay force-closed the pipe (a forked child kept holding
+// stderr): the sink never drained, so the record can not hand off as
+// complete even though its bytes look intact.
+func TestStderrForcedCloseIsNeverComplete(t *testing.T) {
+	fakeGH(t, `printf 'looks like a complete record\n' >&2
+sleep 3 &
+exit 1
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	if code, exited := d.ExitCode(); !exited || code != 1 {
+		t.Errorf("exit = (%d, %v), want (1, true)", code, exited)
+	}
+	if got := d.StderrState(); got != SourceTruncated {
+		t.Errorf("force-closed capture state = %q, want %q", got, SourceTruncated)
+	}
+	if source, complete := d.Stderr(); complete || source != "" {
+		t.Errorf("force-closed capture handed off: %q (complete=%v)", source, complete)
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 exit=1 stderr=truncated class=permanent" {
+		t.Errorf("persist label = %q", got)
+	}
+	if len(events) != 1 || events[0] != d {
+		t.Errorf("egress produced %d events, want exactly the typed failure", len(events))
+	}
+}
+
+// The shared sink and capture render fixed safe metadata under ordinary and
+// recursive formatting: neither the collected bytes nor the intact source
+// can leak through %v, %+v, %q or %#v, including through an exported field
+// on an owning struct (unexported fields skip Formatters entirely, which is
+// why the sink never rides them with ordinary data).
+func TestCaptureFormattingNeverLeaksSource(t *testing.T) {
+	var sink StderrCapture
+	sink.ReadFrom(strings.NewReader("secret-fixture-user:secret-fixture-pass\n"))
+	capture := sink.Capture(false)
+	owner := struct{ Capture ProcessCapture }{capture}
+	for name, subject := range map[string]any{
+		"capture": capture, "sink": sink, "owner": owner,
+	} {
+		for _, verb := range []string{"%v", "%+v", "%q", "%#v"} {
+			if rendered := fmt.Sprintf(verb, subject); strings.Contains(rendered, "secret-fixture") {
+				t.Errorf("%s with %s leaked the source: %q", name, verb, rendered)
+			}
+		}
+	}
+	if got := fmt.Sprintf("%v", capture); got != "stderr complete" {
+		t.Errorf("capture metadata = %q, want the fixed token", got)
+	}
+	if got := fmt.Sprintf("%v", sink); got != "stderr capture" {
+		t.Errorf("sink metadata = %q, want the fixed token", got)
 	}
 }
