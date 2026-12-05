@@ -13,7 +13,7 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 - **下游反馈通路**：订阅 Daemon SSE（`Last-Event-ID` 断点续传），按 quiet/compact/verbose 三档把进展推回话题，并把话题内回复翻译为 Daemon Control API（reply/steer/actions），短审批词精确匹配防误伤。
 - **话题内只读前台助手**：绑定话题的自然语言消息先经只读模型分诊——提问直接回答，明确指令才落到 Daemon；已知指令的畸形/误置形式与问句形式绝不改写为动作，特权动作（批准/恢复/收尾/取消）要求发信人授权且消息不带 @他人/附件。分诊读取任务报告引用的本地文件默认关闭：按需配置顶层 `front_desk_report_dirs` 白名单目录（绝对路径或 `~/` 开头，禁止相对与穿越路径）后开启，目录外的文件永不读取。
 - **话题内取消**：排队或等待依赖时，`/cancel` 只提供进展提示，自然语言仍可查询任务。对账阶段由项目管理员使用有效的 attention ID 和版本执行取消，Daemon 核对未收尾的执行进程。
-- **发送幂等 outbox**：所有飞书发送走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
+- **发送幂等 outbox**：事件驱动的飞书通知走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
 - **工作时段注意力汇总（可选，默认关闭）**：按顶层可选 `attention_reminder` 策略，在每个触发窗口内只读扫描各 route 对应 daemon 的未关闭 open attention，仅当存在超过最小滞留时长的阻塞任务时，在该 route 的群会话发送 **一张** Schema 2.0 汇总卡片（含任务标识、人工阶段、滞留时长、同仓库安全 GitHub Issue/PR 双链接、恒展示的下游 `waiting_deps` 阻塞计数、独立的部分可见性告知与溢出计数、收尾指路行；无任何变更指令，无空日报）。详见下文 [工作时段注意力汇总](#工作时段注意力汇总attention_reminder)。
 
 ## 运行环境
@@ -156,5 +156,3 @@ digest_qa_dir=$(mktemp -d)
 CLICKVIBE_DIGEST_EXPORT_DIR="$digest_qa_dir" go test -count=1 -v ./internal/feishu -run '^TestDigestCardQAExport$'
 python3 -m json.tool "$digest_qa_dir/attention-digest-card.schema2.json"
 ```
-
-本地离线测试（`go test`）只验证行为，不访问外部网络。

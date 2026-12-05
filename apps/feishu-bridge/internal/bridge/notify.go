@@ -409,36 +409,17 @@ func mentionList(ids ...string) []string {
 	return out
 }
 
-// feishuOpenIDRe mirrors feishu.openIDRe. The card parity test checks that
-// the bridge and sender accept the same IDs without normalization.
-var feishuOpenIDRe = regexp.MustCompile(`^ou_[0-9a-zA-Z]{32}$`)
-
-// trustedMentionIDs stably filters and dedupes candidate mention ids to
-// sender-trusted open_ids, preserving first-seen order.
-func trustedMentionIDs(ids []string) []string {
-	seen := make(map[string]bool, len(ids))
-	var out []string
-	for _, id := range ids {
-		if !feishuOpenIDRe.MatchString(id) || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	return out
-}
-
 func attentionMentions(kind, requester string, approvers []string) []string {
 	switch kind {
 	case kindNeedsInput, kindReconcile:
-		if feishuOpenIDRe.MatchString(requester) {
-			return []string{requester}
+		if ids := feishu.ValidMentionOpenIDs([]string{requester}); len(ids) != 0 {
+			return ids
 		}
 	case kindReadyToMerge:
 	default:
 		return nil
 	}
-	return trustedMentionIDs(approvers)
+	return feishu.ValidMentionOpenIDs(approvers)
 }
 
 // decodeEventPayload strictly decodes a typed SSE payload; malformed frames

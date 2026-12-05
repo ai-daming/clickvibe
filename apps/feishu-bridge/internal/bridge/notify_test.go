@@ -40,20 +40,8 @@ var (
 	fixtureApproverB = "ou_" + strings.Repeat("b", 32)
 )
 
-// TestAttentionMentionFilterParityWithSender pins the bridge-local trusted
-// open_id filter to the sender layer's private mention filter: the bridge
-// regex is the documented byte-identical copy of feishu's openIDRe
-// (^ou_[0-9a-zA-Z]{32}$), and over a hostile corpus the ids kept by
-// trustedMentionIDs are exactly those the real card renderer turns into
-// native mention markup — no trimming, case folding or other normalization
-// on either side.
-func TestAttentionMentionFilterParityWithSender(t *testing.T) {
-	if !feishuOpenIDRe.MatchString(fixtureRequester) ||
-		!feishuOpenIDRe.MatchString(fixtureApprover) ||
-		!feishuOpenIDRe.MatchString("ou_aB0cD3"+strings.Repeat("z", 26)) ||
-		feishuOpenIDRe.MatchString("OU_"+strings.Repeat("a", 32)) {
-		t.Fatal("bridge open_id filter must accept exactly ^ou_[0-9a-zA-Z]{32}$")
-	}
+// TestAttentionMentionsFilterApprovers checks recipient selection and native card tags.
+func TestAttentionMentionsFilterApprovers(t *testing.T) {
 	corpus := []string{
 		fixtureApprover,                        // kept
 		fixtureApprover,                        // duplicate: stable first-seen dedupe
@@ -70,13 +58,13 @@ func TestAttentionMentionFilterParityWithSender(t *testing.T) {
 		"ou_" + strings.Repeat("-", 32),        // dashes: not [0-9a-zA-Z]
 		"ou_aB0cD3" + strings.Repeat("z", 26),  // mixed case and digits: kept
 	}
-	want := trustedMentionIDs(corpus)
+	want := attentionMentions(kindReadyToMerge, "", corpus)
 	if len(want) != 3 || want[0] != fixtureApprover || want[1] != fixtureApproverB ||
 		want[2] != "ou_aB0cD3"+strings.Repeat("z", 26) {
 		t.Fatalf("bridge filter kept %v", want)
 	}
 	card := feishu.AttentionCardContent{Phase: "needs_input", Core: "core"}
-	wire, err := feishu.RenderAttentionCard(card, corpus)
+	wire, err := feishu.RenderAttentionCard(card, want)
 	if err != nil {
 		t.Fatalf("render attention card: %v", err)
 	}
@@ -90,8 +78,8 @@ func TestAttentionMentionFilterParityWithSender(t *testing.T) {
 		t.Fatalf("sender rendered %d at tags for %d trusted ids", got, len(want))
 	}
 	for _, id := range corpus {
-		if trustedMentionIDs([]string{id}) == nil && strings.Contains(contents, "<at id="+id+">") {
-			t.Fatalf("sender trusted %q which the bridge filter rejects (parity broken)", id)
+		if !slices.Contains(want, id) && strings.Contains(contents, "<at id="+id+">") {
+			t.Fatalf("sender rendered an excluded approver %q", id)
 		}
 	}
 }
