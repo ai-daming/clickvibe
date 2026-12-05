@@ -96,10 +96,16 @@ func newDownloadHTTPClient(injected *http.Client, domain string) *http.Client {
 	}
 }
 
-// tokenCache is a small tenant_access_token cache for the raw HTTP download
-// path, mirroring the SDK's internal token endpoint contract. It reuses the
-// injected HTTPClient (with a finite timeout fallback) so tests can mock the
-// token endpoint.
+// tokenCache is the small tenant_access_token cache — the single credential
+// source per client. It serves the raw HTTP download path, the strict
+// single-write exchange paths (dynamic reactions, all card PATCHes) and,
+// via an explicit larkcore.WithTenantAccessToken, every SDK-backed IM call
+// (text sends, SDK reactions, card reply) on the token-cache-disabled SDK
+// service — one credential source per client, so a cold-start sequence of
+// any mix of those calls authenticates exactly once and no SDK operation
+// can create a second cache or auth request. It mirrors the SDK's internal
+// token endpoint contract and reuses the injected HTTPClient (with a finite
+// timeout fallback) so tests can mock the token endpoint.
 type tokenCache struct {
 	appID      string
 	appSecret  string
@@ -116,6 +122,32 @@ func newTokenCache(appID, appSecret, domain string, hc *http.Client) *tokenCache
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &tokenCache{appID: appID, appSecret: appSecret, domain: domain, httpClient: hc}
+}
+
+// authInvalidCode reports the Feishu semantic codes that explicitly refuse
+// the supplied tenant credential (99991663 invalid, 99991671 invalid access
+// token). Callers use it to drop the local cached credential so the next
+// independent operation refreshes it; the failed operation itself is never
+// retried, no request is issued, and ambiguous (missing or unparseable code)
+// responses never invalidate.
+func authInvalidCode(code int) bool {
+	switch code {
+	case 99991663, 99991671:
+		return true
+	}
+	return false
+}
+
+// invalidateIf drops the cached credential only when it is still exactly
+// the one that was used and explicitly refused, so a newer refresh is never
+// evicted. It never issues requests and never retries anything.
+func (t *tokenCache) invalidateIf(used string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if used != "" && t.token == used {
+		t.token = ""
+		t.expireAt = time.Time{}
+	}
 }
 
 func (t *tokenCache) get(ctx context.Context) (string, error) {

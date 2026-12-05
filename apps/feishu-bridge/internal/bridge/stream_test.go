@@ -759,6 +759,112 @@ func TestExecutionCardResumesAfterManualPause(t *testing.T) {
 	}
 }
 
+// TestExecutionCardPhaseTracksActiveTransitions: state-only active-to-active
+// transitions (reached by SSE/resync via notifyIndexedTask) must refresh the
+// existing card phase promptly without any intermediate progress frames —
+// including entering merging with no reviewer activity — while active-to-
+// same-active replays stay suppressed; waiting and merged snapshots persist
+// their phases and merged stays idempotent.
+func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	ctx := context.Background()
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask("running")
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+	send := func(id, kind string, payload any) {
+		t.Helper()
+		if err := daemon.sendEvent(id, kind, payload); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == id
+		}, "SSE cursor "+id)
+	}
+	anchor := executionCardKey(testIssue)
+	latestCard := func() (store.Outbox, store.IntakeCard) {
+		t.Helper()
+		item, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card := decodePayload(t, item).IntakeCard
+		if card == nil {
+			t.Fatalf("latest card payload has no card: %s", item.Key)
+		}
+		return item, *card
+	}
+	send("11", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
+	if _, card := latestCard(); card.Finished || card.Phase != stateRunning || len(card.Workers) != 1 ||
+		len(card.ExecutionSteps) != 2 || card.OmittedSteps != 0 {
+		t.Fatalf("open running card = %+v", card)
+	}
+
+	// Direct active transitions with no intermediate run activity: the phase
+	// must move promptly on the existing card, retaining its history.
+	reviewing := testTask("reviewing")
+	reviewing.Revision = running.Revision + 1
+	daemon.setTask(reviewing, nil)
+	send("13", "task.updated", reviewing)
+	_, reviewingCard := latestCard()
+	if reviewingCard.Finished || reviewingCard.Phase != stateReviewing || len(reviewingCard.Workers) != 1 ||
+		len(reviewingCard.ExecutionSteps) != 2 || reviewingCard.OmittedSteps != 0 ||
+		reviewingCard.LastExecutionEvent != 12 {
+		t.Fatalf("reviewing card lost its history = %+v", reviewingCard)
+	}
+	merging := testTask("merging")
+	merging.Revision = reviewing.Revision + 1
+	daemon.setTask(merging, nil)
+	send("14", "task.updated", merging) // no reviewer progress frames in between
+	mergeItem, mergeCard := latestCard()
+	if mergeCard.Finished || mergeCard.Phase != stateMerging || mergeItem.Key != anchor+"/update/state/merging/"+fmt.Sprint(merging.Revision) ||
+		len(mergeCard.Workers) != 1 || len(mergeCard.ExecutionSteps) != 2 || mergeCard.OmittedSteps != 0 {
+		t.Fatalf("merging card = %+v, key = %s", mergeCard, mergeItem.Key)
+	}
+
+	// Active-to-same-active revision bump stays suppressed: no new updates.
+	duplicate := testTask("merging")
+	duplicate.Revision = merging.Revision + 1
+	daemon.setTask(duplicate, nil)
+	send("15", "task.updated", duplicate)
+	if item, card := latestCard(); item.ID != mergeItem.ID || card.Phase != stateMerging ||
+		countKeys(t, st, anchor+"/update/") != 3 { // worker start + reviewing + merging, no duplicate
+		t.Fatalf("same-active replay must not update the card: key = %s, card = %+v, keys = %v",
+			item.Key, card, pendingKeys(t, st))
+	}
+
+	// Waiting persists needs_input on the folded card.
+	waiting := testTask("needs_input")
+	waiting.Revision = duplicate.Revision + 1
+	daemon.setTask(waiting, testAttention(kindNeedsInput, 22, waiting.Revision))
+	send("16", "task.updated", waiting)
+	if _, card := latestCard(); !card.Finished || !card.WaitingForInput || card.Phase != stateNeedsInput {
+		t.Fatalf("waiting card = %+v", card)
+	}
+
+	// Merged persists its final phase and replays stay idempotent.
+	merged := testTask("merged")
+	merged.Revision = waiting.Revision + 1
+	daemon.setTask(merged, nil)
+	send("17", "task.updated", merged)
+	mergedItem, mergedCard := latestCard()
+	if !mergedCard.Finished || mergedCard.Phase != stateMerged || mergedItem.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) {
+		t.Fatalf("merged card = %+v, key = %s", mergedCard, mergedItem.Key)
+	}
+	send("18", "task.updated", merged) // same-state replay
+	if item, card := latestCard(); item.ID != mergedItem.ID || card.Phase != stateMerged ||
+		countKeys(t, st, anchor+"/update/state/merged/") != 1 {
+		t.Fatalf("merged replay must stay idempotent: key = %s, keys = %v", item.Key, pendingKeys(t, st))
+	}
+}
+
 // TestDeferredExternalPromotionAndResync: ErrPromotionPending defers the
 // task without blocking the cursor; the periodic retry promotes it through
 // the atomic reservation (reusing an existing topic on race, never queuing
