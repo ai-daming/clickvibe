@@ -194,7 +194,8 @@ func TestPublisherMigratesV7AndAttemptsOnlyMetadataOnce(t *testing.T) {
 	requirePublisherOK(t, p.EnqueueMerge(ctx, task, 7, publisherHead))
 	waitPublisher(t, startPublisher(ctx, p))
 	body = waitPublisher(t, posts)
-	if !strings.Contains(body, "before closing it") || !strings.HasSuffix(body,
+	if !strings.Contains(body, "verify the delivered change") || !strings.Contains(body, "Reopen the issue") ||
+		strings.Contains(body, "before closing it") || !strings.HasSuffix(body,
 		"<!-- clickvibe:audit task=task-1 kind=merged key=merge/pr=7:head="+publisherHead+" -->\n") {
 		t.Fatalf("expected the next milestone after reopen, got %q", body)
 	}

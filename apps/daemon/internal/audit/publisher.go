@@ -629,7 +629,8 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 		if head != "unknown" {
 			fmt.Fprintf(&body, "Merged HEAD: %s\n", head)
 		}
-		body.WriteString("\nPlease verify the change resolves this issue before closing it.\n")
+		// Source closure can precede audit delivery.
+		body.WriteString("\nPlease verify the delivered change resolves this issue. Reopen the issue if the problem persists.\n")
 	case store.AuditReconcile:
 		if event.Round <= 0 || event.Key != ReconcileMarkerKey(event.Round) {
 			return ""

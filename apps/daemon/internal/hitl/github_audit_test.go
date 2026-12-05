@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -57,17 +58,21 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 	const historicalReply = "legacy reply with confidential release instructions"
 	const currentReply = "current reply with private validation instructions"
 	for _, tc := range []struct {
-		name, reply string
-		history     int
-		source      string
-		wantStatus  bool
+		name, reply, source string
+		history             int
+		timeout, wantStatus bool
 	}{
-		{"legacy", historicalReply, 1, "complete", true},
-		{"current", currentReply, 1, "complete", true},
-		{"clipped", currentReply, 1, "truncated", false},
+		{"legacy", historicalReply, "complete", 1, false, true},
+		{"current", currentReply, "complete", 1, false, true},
+		{"clipped", currentReply, "truncated", 1, false, false},
 		// History over cap fails the one pre-write snapshot closed, so even
 		// benign stderr prose is withheld from the post warning.
-		{"overcap", "transient backend outage", 65, "complete", false},
+		{"overcap", "transient backend outage", "complete", 65, false, false},
+		// The single POST is killed while awaiting the response: the comment
+		// may or may not have landed, so the write outcome stays uncertain
+		// and the durable attempted-ref claim must keep every later poll
+		// single-shot.
+		{"timeout", currentReply, "complete", 1, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db, task := fixture(t, store.Reviewing)
@@ -88,6 +93,7 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 			t.Setenv("TEST_GH_COMMENT_BODIES", bodyPath)
 			t.Setenv("TEST_GH_PRIVATE_REPLY", tc.reply)
 			t.Setenv("TEST_GH_STDERR_SOURCE", tc.source)
+			t.Setenv("TEST_GH_POST_TIMEOUT", strconv.FormatBool(tc.timeout))
 			requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
 case "$4:$5:$6" in
 	user:*) printf '%s\n' daemon-bot ;;
@@ -97,22 +103,43 @@ case "$4:$5:$6" in
 		printf 'gh: denied (HTTP 503): %s' "$TEST_GH_PRIVATE_REPLY" >&2
 		if [ "$TEST_GH_STDERR_SOURCE" = truncated ]; then printf ' %09000d' 0 >&2; fi
 		printf '\n' >&2
+		if [ "$TEST_GH_POST_TIMEOUT" = true ]; then exec sleep 30; fi
 		exit 1 ;;
 	*) exit 2 ;;
 esac
 `), 0700))
 			poller := &Poller{Store: db, GitHub: github.New(repoResolver(true)), Resolve: repoResolver(true)}
-			err = poller.Notify(ctx, attention, task)
+			notifyCtx := ctx
+			if tc.timeout {
+				var cancel context.CancelFunc
+				notifyCtx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+				defer cancel()
+			}
+			err = poller.Notify(notifyCtx, attention, task)
 			var raw github.Diagnostic
-			if err == nil || !strings.Contains(err.Error(), "exit=1 stderr="+tc.source+" class=transient") || errors.As(err, &raw) {
-				t.Fatalf("warning lacks the safe CLI classification or exposes the underlying diagnostic: %v", err)
+			if err == nil || errors.As(err, &raw) {
+				t.Fatal("missing safe warning or raw diagnostic escaped the warning boundary")
+			}
+			if tc.timeout {
+				if !errors.Is(err, context.DeadlineExceeded) ||
+					!strings.Contains(err.Error(), "post reconciliation comment") ||
+					!strings.Contains(err.Error(), "gh mode=single-shot attempt=1 cancel=deadline exit=none stderr=complete") {
+					t.Fatalf("uncertain POST timeout lost its typed single-shot classification: %v", err)
+				}
+				fresh, refErr := db.OpenAttention(ctx, task.ID)
+				requireReconcileOK(t, refErr)
+				if fresh.ExternalRefs[store.AttentionCommentRef] != store.AttentionRefAttempted {
+					t.Fatal("uncertain POST left no durable single-attempt claim")
+				}
+			} else if !strings.Contains(err.Error(), "exit=1 stderr="+tc.source+" class=transient") {
+				t.Fatal("warning lacks the safe CLI classification")
 			}
 			if strings.Contains(err.Error(), "HTTP 503") != tc.wantStatus {
-				t.Fatalf("unexpected status attribution: %v", err)
+				t.Fatal("unexpected status attribution")
 			}
 			for _, formatted := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
 				if strings.Contains(formatted, tc.reply) || strings.Contains(formatted, "gh: denied") {
-					t.Fatalf("private stderr in warning: %s", formatted)
+					t.Fatal("private stderr in warning")
 				}
 			}
 			for range 2 {
@@ -299,12 +326,16 @@ func TestReconcileGitHubHistoryFallbackPreservesMergePhaseAndActions(t *testing.
 		t.Fatalf("POST count = %d", gh.posts)
 	}
 	body := gh.comments[0].Body
+	// The shared policy advertises the merge phase's own recovery commands
+	// (/resume to read back the recorded result, /retry-merge as the explicit
+	// merge-recovery command, /cancel) and never the withheld stored cause.
 	if !strings.Contains(body, "Phase: Merge") || !strings.Contains(body, "/resume") ||
-		!strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "confidential replay evidence") {
+		!strings.Contains(body, "/retry-merge") || !strings.Contains(body, "/cancel") ||
+		strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "confidential replay evidence") {
 		t.Fatalf("unsafe merge pause: %s", body)
 	}
 	gh.comments = append(gh.comments, github.Comment{
-		ID: 11, Author: "maintainer", Body: "/resolve-unmerged", CreatedAt: gh.comments[0].CreatedAt,
+		ID: 11, Author: "maintainer", Body: "/retry-merge", CreatedAt: gh.comments[0].CreatedAt,
 	})
 	requireReconcileOK(t, poller.Tick(ctx))
 	got, err := db.Task(ctx, task.ID)
@@ -528,7 +559,7 @@ func TestReconcileGitHubLegacyPromptIsMetadataOnly(t *testing.T) {
 		}
 		body := gh.comments[0].Body
 		for _, want := range []string{"Phase: Development",
-			"https://github.com/example/project/pull/19", "`/resume --confirm`"} {
+			"https://github.com/example/project/pull/19", "`/resume`", "`/cancel`"} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("pause body missing %q: %s", want, body)
 			}
@@ -540,7 +571,7 @@ func TestReconcileGitHubLegacyPromptIsMetadataOnly(t *testing.T) {
 			}
 		}
 		for _, unwanted := range []string{"confidential", "untrusted", "(HTTP 502)", task.PRURL,
-			"use resume", "If the remote write"} {
+			"use resume", "If the remote write", "`/retry-merge`", "`/resume --confirm`"} {
 			if strings.Contains(body, unwanted) {
 				t.Fatalf("pause body contains %q: %s", unwanted, body)
 			}

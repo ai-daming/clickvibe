@@ -374,19 +374,24 @@ exit 1
 	}
 }
 
+// TestCLIDeadlinePreservesStderr pins the deadline contract across read and
+// single-shot operations: the typed cancellation keeps the context identity
+// and its operation (mode/attempt), folds the latest captured stderr — proxy
+// userinfo included — into the bounded redacted single-line summary, and
+// never replays the invocation inside the deadline window.
 func TestCLIDeadlinePreservesStderr(t *testing.T) {
 	for _, tc := range []struct {
-		name, method, prefix string
-		call                 func(*Client, context.Context, config.Repo) error
+		name, method, mode, prefix string
+		call                       func(*Client, context.Context, config.Repo) error
 	}{
-		{"close issue", "PATCH", "close issue testorg/project#113", func(c *Client, ctx context.Context, repo config.Repo) error {
+		{"close issue", "PATCH", ModeSingle, "close issue testorg/project#113", func(c *Client, ctx context.Context, repo config.Repo) error {
 			return c.CloseIssue(ctx, repo, 113)
 		}},
-		{"read actor", "GET", "github: resolve actor for testorg/project", func(c *Client, ctx context.Context, repo config.Repo) error {
+		{"read actor", "GET", ModeRead, "github: resolve actor for testorg/project", func(c *Client, ctx context.Context, repo config.Repo) error {
 			_, err := c.Actor(ctx, repo)
 			return err
 		}},
-		{"read merged commit", "GET", "read merged commit", func(c *Client, ctx context.Context, repo config.Repo) error {
+		{"read merged commit", "GET", ModeRead, "read merged commit", func(c *Client, ctx context.Context, repo config.Repo) error {
 			_, err := c.GetCommit(ctx, repo, mergedOID)
 			return err
 		}},
@@ -411,17 +416,29 @@ exec sleep 30
 			if calls := callCount(t, counter); calls != 1 {
 				t.Fatalf("deadline produced %d calls, want 1", calls)
 			}
-			prefix := tc.prefix + ": context deadline exceeded: "
-			detail, ok := strings.CutPrefix(err.Error(), prefix)
-			wantDetail := "gh: connection reset while calling " + tc.method +
+			var abort *cliFailure
+			if !errors.As(err, &abort) {
+				t.Fatalf("deadline error lost its typed cancellation diagnostic: %v", err)
+			}
+			if abort.Mode() != tc.mode || abort.Attempt() != 1 {
+				t.Errorf("deadline error lost its operation: mode=%s attempt=%d", abort.Mode(), abort.Attempt())
+			}
+			if !errors.Is(abort.Cancelled(), context.DeadlineExceeded) {
+				t.Errorf("cancellation diagnostic lost the deadline cause: %v", abort.Cancelled())
+			}
+			wantSummary := "gh: connection reset while calling " + tc.method +
 				" Authorization: Bearer [REDACTED] [REDACTED] proxy http://[REDACTED]@proxy.example:7890 "
-			if !ok || !strings.HasPrefix(detail, wantDetail) ||
-				len(detail) != stderrSummaryLimit+len("...") || !strings.HasSuffix(detail, "...") {
+			summary, ok := strings.CutPrefix(err.Error(),
+				tc.prefix+": gh "+tc.mode+" attempt 1 interrupted: context deadline exceeded (captured stderr: ")
+			if !ok || !strings.HasSuffix(summary, ")") ||
+				!strings.HasPrefix(strings.TrimSuffix(summary, ")"), wantSummary) ||
+				len([]rune(strings.TrimSuffix(summary, ")"))) != stderrSummaryLimit+len("...") ||
+				!strings.HasSuffix(summary, "...)") {
 				t.Fatal("deadline error lost its operation or bounded, sanitized CLI diagnostic")
 			}
-			if strings.ContainsAny(detail, "\r\n\t") ||
-				strings.Contains(detail, "short-secret") || strings.Contains(detail, "FIXTURE_TOKEN") ||
-				strings.Contains(detail, "proxy-user") || strings.Contains(detail, "proxy-secret") {
+			if strings.ContainsAny(summary, "\r\n\t") ||
+				strings.Contains(summary, "short-secret") || strings.Contains(summary, "FIXTURE_TOKEN") ||
+				strings.Contains(summary, "proxy-user") || strings.Contains(summary, "proxy-secret") {
 				t.Fatal("deadline error retained raw whitespace or exposed credentials")
 			}
 		})

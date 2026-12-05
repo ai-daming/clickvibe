@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -100,6 +101,10 @@ func TestExecutionAuditAllowsMergeWhileReviewPostIsBlocked(t *testing.T) {
 	if final.State != store.Merged || f.host.merged != 1 {
 		t.Fatalf("blocked review POST held up merge: state=%s, merges=%d", final.State, f.host.merged)
 	}
+	if !f.host.issueClosed || f.host.issueCloseCalls != 1 {
+		t.Fatalf("reviewed merge did not close the source issue once: closed=%v close calls=%d",
+			f.host.issueClosed, f.host.issueCloseCalls)
+	}
 	select {
 	case <-reviewPostReturned:
 		t.Fatal("review POST returned before the merge committed")
@@ -138,8 +143,9 @@ func TestExecutionAuditAllowsMergeWhileReviewPostIsBlocked(t *testing.T) {
 	stopResumed := startRunnerAudit(t, f.engine.Publisher)
 	select {
 	case body := <-mergePosts:
-		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditMerge, mergeKey)) {
-			t.Fatalf("resumed POST did not identify the verified merge: %q", body)
+		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditMerge, mergeKey)) ||
+			!strings.Contains(body, "Reopen the issue if the problem persists.") {
+			t.Fatal("resumed POST did not identify the verified merge and give an applicable acceptance reminder")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("resumed publisher did not POST pending merge")
@@ -181,12 +187,17 @@ func TestExecutionAuditSkipsReviewRejectedByFinalCIGate(t *testing.T) {
 func TestExecutionAuditPublishesRecoveredMerge(t *testing.T) {
 	f := newStrictFixture(t, "auto-if-green")
 	head := f.commitCandidate("candidate")
+	frozen := f.originBase()
 	f.seedPR17()
-	f.host.pr.State = "merged"
-	base := f.originBase()
+	// The merge already landed on GitHub: materialize the real two-parent
+	// merge commit the reviewed proof consumes, then admit the journaled
+	// merge recovery. The authoritative finalization must verify the exact
+	// merged commit, close the source issue and publish the reviewed merge
+	// milestone without ever replaying the single-shot merge PUT.
+	materializeMerge(t, f, head)
 	f.seedMergingAdmission(func(task *store.Task) {
 		task.Branch, task.PRNumber = strictIssueBranch, 17
-		task.ReviewedSHA, task.ReviewedBaseSHA = head, base
+		task.ReviewedSHA, task.ReviewedBaseSHA = head, frozen
 		task.ResumeState, task.ReconcileAction = store.Merging, "resume"
 		task.PendingEffect = "merge:" + head
 	})
@@ -194,6 +205,10 @@ func TestExecutionAuditPublishesRecoveredMerge(t *testing.T) {
 	final := f.dispatch()
 	if final.State != store.Merged || final.PendingEffect != "" || f.host.mergeCalls != 0 {
 		t.Fatalf("recovered merge state=%s effect=%q merge calls=%d", final.State, final.PendingEffect, f.host.mergeCalls)
+	}
+	if !f.host.issueClosed || f.host.issueCloseCalls != 1 || f.host.commitReads != 1 {
+		t.Fatalf("recovery did not prove the merge and close the source issue: closed=%v close calls=%d commit reads=%d",
+			f.host.issueClosed, f.host.issueCloseCalls, f.host.commitReads)
 	}
 	events, err := f.db.AuditEvents(f.ctx, 10)
 	if err != nil || len(events) != 1 || events[0].Kind != store.AuditMerge ||
@@ -371,17 +386,21 @@ exit 1
 }
 
 // TestEngineRunDeliveryReadBackFailurePausesWithJournal covers a real
-// Engine.Run upstream delivery read-back failure: a plain resume whose
-// journaled push is missing remotely fails the run into the reconcile
-// pause, enqueues the audit milestone bound to the exact open attention
-// revision (feedback off), preserves the journal and writes nothing.
+// Engine.Run upstream delivery read-back failure: a branch read that errors
+// outright leaves the journaled push outcome uncertain (unlike a proven
+// absence, which an authorized resume may continue), so a plain resume must
+// fail the run into the reconcile pause, enqueue the audit milestone bound
+// to the exact open attention revision (feedback off), preserve the journal
+// and write nothing.
 func TestEngineRunDeliveryReadBackFailurePausesWithJournal(t *testing.T) {
 	ctx := t.Context()
 	engine, host, rw, _, head, _, db, task, repo := concludeFixture(t, 79)
 	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
-	// The remote branch does not exist: the read-back proves the journaled
-	// push never completed, so a plain resume must fail without writing.
-	host.branchSHA = func(string) (string, bool, error) { return "", false, nil }
+	// The branch read-back fails with a genuine read error: the push outcome
+	// stays uncertain, so a plain resume must fail closed without writing.
+	host.branchSHA = func(string) (string, bool, error) {
+		return "", false, errors.New("fixture GitHub branch read outage")
+	}
 	engine.GitHub = host
 	repo.Enabled, repo.GitHubCommentFeedback = true, false
 	engine.Publisher = audit.NewPublisher(db, nil, engine.ResolveRepo, nil)
