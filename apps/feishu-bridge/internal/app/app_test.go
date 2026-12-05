@@ -125,14 +125,6 @@ func (f *feishuFake) handler() http.Handler {
 	return mux
 }
 
-type feishuTestTransport struct{ http.Handler }
-
-func (transport feishuTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	recorder := httptest.NewRecorder()
-	transport.ServeHTTP(recorder, req)
-	return recorder.Result(), nil
-}
-
 // cardHeader decodes the outer card header (title and color template) from
 // one outgoing rendered payload, so tests can assert the phase-driven header
 // without re-testing the renderer's full phase table.
@@ -221,27 +213,16 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 	const reason = "HTTP 401 Authorization: Bearer " + secret
 	const redactedReason = "HTTP 401 Authorization: Bearer [REDACTED]"
 	const activity = "Lead · 查找项目文件 · grep 'A  B' src/"
-	cfg := testConfig(t, "https://feishu.invalid", "https://daemon.invalid")
-	db, err := store.Open(cfg.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	h := newHarness(t)
 	const rootKey = "test:execution:redaction:root"
-	if _, err := db.ReserveExternalBinding(t.Context(), store.Binding{
+	if _, err := h.db.ReserveExternalBinding(t.Context(), store.Binding{
 		IssueKey: issue, Bot: testBotName, ChatID: testChatID,
 	}, store.Outbox{Key: rootKey}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.CompleteOutbox(t.Context(), rootKey, root); err != nil {
+	if err := h.db.CompleteOutbox(t.Context(), rootKey, root); err != nil {
 		t.Fatal(err)
 	}
-	fake := &feishuFake{}
-	client := feishu.New(feishu.Options{
-		AppID: "cli_redaction_test", AppSecret: "s", Domain: "https://feishu.invalid",
-		HTTPClient: &http.Client{Transport: feishuTestTransport{fake.handler()}},
-	})
-	app := &App{Config: &cfg, Store: db, Bots: map[string]*feishu.Client{testBotName: client}, Logger: testLogger()}
 	queue := func(key string, card store.IntakeCard) {
 		t.Helper()
 		card.Anchor, card.CardOnly = anchor, true
@@ -249,7 +230,7 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.EnqueueOutbox(t.Context(), store.Outbox{
+		if _, err := h.db.EnqueueOutbox(t.Context(), store.Outbox{
 			Key: key, Bot: testBotName, ChatID: testChatID, IssueKey: issue, RootMessageID: root, Payload: payload,
 		}); err != nil {
 			t.Fatal(err)
@@ -267,10 +248,10 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 			RunID: 9, ActorID: "w-1", Turn: 2, Title: "🛠️ 组件接入（第 2 轮）", Status: "completed", Activity: "交付完成",
 		}},
 	})
-	if err := app.pollOutbox(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	writes := fake.cards
+	h.pollOutbox(t, t.Context())
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	writes := h.feishu.cards
 	if len(writes) != 2 || writes[0].method != http.MethodPost || writes[0].target != root ||
 		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" {
 		t.Fatal("expected a card reply and a PATCH to the same message")
