@@ -134,7 +134,16 @@ type ExecutionStep struct {
 const ExecutionHistoryLimit = 16
 
 type ExecutionWorker struct {
-	RunID     int64     `json:"run_id"`
+	RunID int64 `json:"run_id"`
+	// ActorID/Turn identify the persistent worker actor and its 1-based
+	// turn; both are optional so legacy persisted rows decode unchanged and
+	// legacy daemon frames keep matching by exact run id. Turn is only
+	// recorded when ActorID is known: a legacy attempt never claims an
+	// actor turn. Label keeps the known run label so labelless updates can
+	// preserve it.
+	ActorID   string    `json:"actor_id,omitempty"`
+	Turn      int       `json:"turn,omitempty"`
+	Label     string    `json:"label,omitempty"`
 	Title     string    `json:"title"`
 	Status    string    `json:"status"`
 	Activity  string    `json:"activity,omitempty"`

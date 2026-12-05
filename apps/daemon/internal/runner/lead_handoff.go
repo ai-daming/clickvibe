@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -21,8 +21,8 @@ import (
 // leaves behind so a restarted daemon can re-attach to its live controller
 // without repeating remote discovery, worktree preparation or setup. It
 // deliberately stores no GitHub data and no model prompt copy: only the
-// workspace identity and the worktree HEAD captured before the controller
-// started.
+// workspace identity, the worktree HEAD captured before the controller
+// started and the minimal closed-startup-PR marker below.
 type leadCheckpoint struct {
 	Workspace Workspace `json:"workspace"`
 	Before    string    `json:"before"`
@@ -33,6 +33,14 @@ type leadCheckpoint struct {
 	// crash replays as unclean and can refuse to redeliver pending
 	// messages.
 	CleanDetach bool `json:"clean_detach,omitempty"`
+	// StartupClosedPR records the number of the PR whose startup snapshot
+	// was closed and unmerged, so an adopted Lead controller still refuses
+	// to deliver against that known-closed PR. It is 0 when the task has no
+	// PR or the startup PR was open; older checkpoints without the field
+	// decode as 0 and behave exactly like before. No remote read is spent on
+	// it: the delivery gate rechecks the recorded PR only when a delivery is
+	// actually attempted, and PRNumber == 0 tasks never gain one.
+	StartupClosedPR int `json:"startup_closed_pr,omitempty"`
 }
 
 // leadCheckpointPath resolves the checkpoint file for a task: a hashed
@@ -53,8 +61,9 @@ func leadCheckpointPath(root, taskID string) (path, name string, err error) {
 
 // writeLeadCheckpoint atomically persists the checkpoint: a same-directory
 // temporary file is written, synced and renamed over the final name. A
-// missing log root is created with mode 0700.
-func writeLeadCheckpoint(root, taskID string, ws Workspace, before string, cleanDetach bool) (string, error) {
+// missing log root is created with mode 0700. closedPR is the number of the
+// PR whose startup snapshot was closed and unmerged (0 when none or open).
+func writeLeadCheckpoint(root, taskID string, ws Workspace, before string, closedPR int, cleanDetach bool) (string, error) {
 	path, name, err := leadCheckpointPath(root, taskID)
 	if err != nil {
 		return "", err
@@ -76,7 +85,9 @@ func writeLeadCheckpoint(root, taskID string, ws Workspace, before string, clean
 	if err != nil {
 		return "", err
 	}
-	encErr := json.NewEncoder(file).Encode(leadCheckpoint{Workspace: ws, Before: before, CleanDetach: cleanDetach})
+	encErr := json.NewEncoder(file).Encode(leadCheckpoint{
+		Workspace: ws, Before: before, CleanDetach: cleanDetach, StartupClosedPR: closedPR,
+	})
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if encErr != nil || syncErr != nil || closeErr != nil {
@@ -134,11 +145,14 @@ func removeLeadCheckpoint(path string) {
 // phase on the checkpointed workspace. No remote GetIssue, Prepare, setup or
 // worktree reset runs: the controller attaches to the persisted actors
 // through the adopted metas and notifies ready exactly once after its
-// initialization and adoption attach completed. Early validation failures
-// notify ready with the error and leave every existing engine state
-// untouched. On a clean controller completion the remaining phases are
-// delegated to the ordinary engine loop; a parked outcome never starts
-// another Lead.
+// initialization and adoption attach completed. Adopting a live controller is
+// a continuation of the already-preflighted phase — it never repeats the
+// startup PR preflight; the checkpoint marker keeps the known-closed startup
+// PR snapshot, so an adopted delivery still refuses the closed PR without any
+// new remote read for no-PR tasks. Early validation failures notify ready
+// with the error and leave every existing engine state untouched. On a clean
+// controller completion the remaining phases are delegated to the ordinary
+// engine loop; a parked outcome never starts another Lead.
 func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim.Meta, ready func(error)) error {
 	notify := func(err error) {
 		if ready != nil {
@@ -163,6 +177,14 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 			return err
 		}
 		adopted[meta.ActorID] = meta
+	}
+	// Rejecting a resume of a merged or cancelled task is pure input
+	// validation: it runs before any checkpoint or session plumbing is
+	// touched so a stale trigger fails fast with a state-specific error.
+	if task.State != store.Running && task.State != store.NeedsInput {
+		err := fmt.Errorf("runner: resume requires a running or parked task, state is %q", task.State)
+		notify(err)
+		return err
 	}
 	ck, ckPath, err := readLeadCheckpoint(e.LogRoot, task.ID)
 	if err != nil {
@@ -192,21 +214,25 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 		notify(err)
 		return err
 	}
-	if task.State != store.Running && task.State != store.NeedsInput {
-		err := fmt.Errorf("runner: resume requires a running or parked task, state is %q", task.State)
-		notify(err)
-		return err
-	}
 	// The resumed control phase starts from a clean slate: rewrite the
 	// checkpoint as an unclean replay before any controller is launched, so
 	// a crash of this daemon mid-resume can never look like a clean detach.
-	if ckPath, err = writeLeadCheckpoint(e.LogRoot, task.ID, ck.Workspace, ck.Before, false); err != nil {
+	// The closed-startup-PR marker is carried over unchanged.
+	if ckPath, err = writeLeadCheckpoint(e.LogRoot, task.ID, ck.Workspace, ck.Before, ck.StartupClosedPR, false); err != nil {
 		err = fmt.Errorf("persist lead checkpoint: %w", err)
 		notify(err)
 		return err
 	}
-	if err := e.controlLead(ctx, &task, repo, discovery.Issue{}, ck.Workspace, ck.Before,
-		e.Detached, adopted, ready, ckPath, !clean); err != nil {
+	// A live adoption continues the existing phase: the startup snapshot is
+	// rebuilt from the checkpoint marker alone. A zero marker (no PR, or the
+	// startup PR was open) keeps the zero snapshot, so the closed-delivery
+	// gate stays inert and no-PR tasks never gain a remote PR read.
+	startupPR := merge.PullRequest{}
+	if ck.StartupClosedPR > 0 {
+		startupPR = merge.PullRequest{Number: ck.StartupClosedPR, State: "closed"}
+	}
+	if err := e.controlLead(ctx, &task, repo, nil, ck.Workspace, ck.Before,
+		startupPR, e.Detached, adopted, ready, ckPath, !clean); err != nil {
 		// A parked outcome is a normal terminal state at this boundary: the
 		// task stays parked for the queue and the remaining phases run on
 		// the ordinary engine loop after a later resume, so it is not an

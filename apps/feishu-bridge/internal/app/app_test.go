@@ -50,6 +50,12 @@ type testCardWrite struct {
 func newFeishuFake(t *testing.T) *feishuFake {
 	t.Helper()
 	f := &feishuFake{}
+	f.srv = httptest.NewServer(f.handler())
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *feishuFake) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -116,9 +122,15 @@ func newFeishuFake(t *testing.T) *feishuFake {
 			http.NotFound(w, r)
 		}
 	})
-	f.srv = httptest.NewServer(mux)
-	t.Cleanup(f.srv.Close)
-	return f
+	return mux
+}
+
+type feishuTestTransport struct{ http.Handler }
+
+func (transport feishuTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	transport.ServeHTTP(recorder, req)
+	return recorder.Result(), nil
 }
 
 // cardHeader decodes the outer card header (title and color template) from
@@ -201,6 +213,87 @@ func TestExecutionCardTimelineTrimsExistingSnapshots(t *testing.T) {
 	}
 }
 
+func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
+	const issue = testRepo + "#7"
+	const anchor = "execution-card:" + issue
+	const root = "om_root1"
+	const secret = "zQ7nP4"
+	const reason = "HTTP 401 Authorization: Bearer " + secret
+	const redactedReason = "HTTP 401 Authorization: Bearer [REDACTED]"
+	const activity = "Lead · 查找项目文件 · grep 'A  B' src/"
+	cfg := testConfig(t, "https://feishu.invalid", "https://daemon.invalid")
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	const rootKey = "test:execution:redaction:root"
+	if _, err := db.ReserveExternalBinding(t.Context(), store.Binding{
+		IssueKey: issue, Bot: testBotName, ChatID: testChatID,
+	}, store.Outbox{Key: rootKey}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(t.Context(), rootKey, root); err != nil {
+		t.Fatal(err)
+	}
+	fake := &feishuFake{}
+	client := feishu.New(feishu.Options{
+		AppID: "cli_redaction_test", AppSecret: "s", Domain: "https://feishu.invalid",
+		HTTPClient: &http.Client{Transport: feishuTestTransport{fake.handler()}},
+	})
+	app := &App{Config: &cfg, Store: db, Bots: map[string]*feishu.Client{testBotName: client}, Logger: testLogger()}
+	queue := func(key string, card store.IntakeCard) {
+		t.Helper()
+		card.Anchor, card.CardOnly = anchor, true
+		payload, err := json.Marshal(store.OutboundPayload{ReplyTo: root, IntakeCard: &card})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.EnqueueOutbox(t.Context(), store.Outbox{
+			Key: key, Bot: testBotName, ChatID: testChatID, IssueKey: issue, RootMessageID: root, Payload: payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue(anchor, store.IntakeCard{Timeline: []string{"Lead 已开始"}})
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	queue(anchor+"/update/5", store.IntakeCard{
+		Timeline: []string{activity, "Worker #8（组件接入） 未完成 · " + reason},
+		ExecutionSteps: []store.ExecutionStep{
+			{Text: "Review 未完成 · " + reason, Since: at, At: at.Add(time.Second), Count: 2},
+			{Text: "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成"},
+		},
+		Workers: []store.ExecutionWorker{{
+			RunID: 9, ActorID: "w-1", Turn: 2, Title: "🛠️ 组件接入（第 2 轮）", Status: "completed", Activity: "交付完成",
+		}},
+	})
+	if err := app.pollOutbox(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	writes := fake.cards
+	if len(writes) != 2 || writes[0].method != http.MethodPost || writes[0].target != root ||
+		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" {
+		t.Fatal("expected a card reply and a PATCH to the same message")
+	}
+	for _, write := range writes {
+		if strings.Contains(write.content, secret) {
+			t.Fatal("Feishu card request contains the cleartext Bearer value")
+		}
+	}
+	patch := writes[1].content
+	for _, want := range []string{
+		"🧑‍✈️ " + activity,
+		"🛠️ 组件接入 未完成 · " + redactedReason,
+		"23:46:13–23:46:14 · 🔍 Review 未完成 · " + redactedReason + " ×2",
+		"本轮已派发 1 个 Worker · 执行中 0 · 已完成 1 · 未完成 0",
+		"🛠️ 组件接入（第 2 轮） · 已完成 · 交付完成",
+	} {
+		if !strings.Contains(patch, want) {
+			t.Errorf("Feishu PATCH missing %q", want)
+		}
+	}
+}
+
 func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	h := newHarness(t)
 	ctx := t.Context()
@@ -258,10 +351,10 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 	if len(writes) != 4 || len(h.feishu.replies) != 2 || writes[0].method != http.MethodPost || writes[0].target != "om_root1" ||
 		writes[1].method != http.MethodPatch || writes[1].target != "om_sent_reply" || !strings.Contains(writes[1].content, `"expanded":false`) ||
 		!strings.Contains(writes[1].content, "运行构建") || !strings.Contains(writes[1].content, "等待补充信息") ||
-		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · 🛠️ Worker #8 · 查询依赖信息 ×3") ||
+		!strings.Contains(writes[1].content, "23:46:13–23:46:14 · 🛠️ Worker · 查询依赖信息 ×3") ||
 		!strings.Contains(writes[1].content, "23:46:15 · 🔍 Review · 运行测试") ||
-		!strings.Contains(writes[1].content, "已派发 🛠️ Worker #8（组件接入）") ||
-		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ Worker #8（组件接入） · 23:46:13 · 未完成 · agent output error") ||
+		!strings.Contains(writes[1].content, "已派发 🛠️ 组件接入") ||
+		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ 组件接入 · 23:46:13 · 未完成 · agent output error") ||
 		writes[2].method != http.MethodPost || writes[2].target != "om_root1" || !strings.Contains(writes[2].content, "已收到回复，继续执行") ||
 		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":true`) ||
 		!strings.Contains(writes[3].content, "🧑‍✈️ Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {

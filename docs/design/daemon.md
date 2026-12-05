@@ -81,7 +81,9 @@ apps/daemon/
     "max_workers_per_task": 3,
     "worktree_setup_cmd": "",
     "max_review_rounds": 3,
+    "max_ci_repair_rounds": 3,
     "max_consecutive_design_trips": 2,
+    "lead_session_reset_tokens": 200000,
     "required_label": "",
     "github_comment_feedback": false,
     "authorized_responders": ["ai-daming"],
@@ -112,6 +114,14 @@ apps/daemon/
 ```
 
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
+
+Lead、Worker 和 Reviewer 共用 `<state_dir>/cache/go-build` 作为 `GOCACHE`。任务的 `TMPDIR` 为 `<state_dir>/agent-tmp/<owner>__<repo>/issue-<num>/task`，Lead 恢复时沿用该路径。独立评审在同一 Issue 目录下使用自己的 `issue-<num>-<id>` 子目录。这些路径均位于 Git 工作区之外。任务终态和独立评审结束时仍按各自生命周期回收临时目录。
+
+Daemon 启动时及之后每小时在后台维护这些目录。临时目录以 Issue 目录最后一次启动刷新的 mtime 为准，超过 7 天且本地记录确认没有使用者时回收，已移出配置的仓库也会扫描。非终态任务（包括带 Worker 的 `needs_input`）、待启动或仍在运行的进程，以及进程归属未确认的目录均保留。仓库目录保留为启动与回收共用的 flock 锁 inode。
+
+Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片内超过 5 天加 1 小时的 Go action 和 data 对象，包括常规的单文件可执行产物目录。额外一小时用于兼容 Go 的 mtime 更新时间粒度。维护保留其他文件、符号链接和缓存元数据，无需宿主机安装 Go。
+
+此变更无需修改现有配置或迁移历史临时文件。升级前已脱离 Daemon 的会话继续沿用启动时的环境，新启动的会话使用托管路径。回收范围限于上述 `state_dir` 目录。
 
 二进制内置完整的 `clickvibe-pr-analyze` 审查协议和引用文档。可选的 `skills_dir` 指向覆盖目录。字段省略、为空或有效目录中没有 `clickvibe-pr-analyze` 时使用内置版本。有覆盖时从该目录读取 `SKILL.md` 和全部引用文件。目录无效、文件缺失或不可读会在启动时报告路径和原因。
 
@@ -163,13 +173,15 @@ stateDiagram-v2
 
   queued --> running: 领单 (占 1 槽位 · Lead Agent 接管)
   queued --> merging: 有空闲槽位时优先恢复合并交割
+  running --> merged: 已知 PR 核对确认已合入 (启动预检 / ErrNoChanges 重查 / no_changes 结单核对 · 仅 PRNumber>0 · 严格 PR 身份核对 · 清理过期 reconcile/pending 元数据)
   running --> needs_input: Lead 识别关键歧义需拍板 (发 HITL / 释放槽位)
+  running --> needs_input: done 后 ErrNoChanges 重查确认无已合并 PR (查询成功 · 人工给具体修改请求或显式结单 · 不盲重试 reconcile；查询失败保留双诊断同样停 needs_input)
   needs_input --> queued: 收到人类答复 (关闭 Attention · 领单后恢复暂停阶段)
 
   running --> reviewing: Done Gate 严格基线核对通过且确认 PR 分支和正文
   queued --> reviewing: 领单恢复审查 (占 1 槽位)
-  reviewing --> running: CHANGES_REQUIRED (有返工轮次) 或严格基线校验发现 base_branch 推进
-  reviewing --> needs_input: WAIT、返工达审查上限、连续设计熔断或连续基线漂移达上限
+  reviewing --> running: CHANGES_REQUIRED (有返工轮次)、CI 失败且有自动修复额度，或严格基线校验发现 base_branch 推进
+  reviewing --> needs_input: WAIT、返工达审查上限、连续设计熔断、连续基线漂移达上限，或 CI 修复禁用或耗尽
   reviewing --> merging: APPROVE + 基线一致 + CI 绿 + auto-if-green
   reviewing --> ready_to_merge: APPROVE + 基线一致 + manual (发 HITL / 释放槽位)
 
@@ -186,6 +198,7 @@ stateDiagram-v2
   queued --> cancelled: 人工 cancel
   waiting_deps --> cancelled: 人工 cancel
   needs_input --> cancelled: 人工 cancel
+  running --> cancelled: no_changes 显式结单且核对既有 PR 未合入 (人工明确授权 · 无新增改动 / 活跃 Worker / 未消费消息)
   ready_to_merge --> cancelled: 人工 cancel
   cancelled --> [*]
 ```
@@ -195,7 +208,7 @@ stateDiagram-v2
 | 表名 | 核心字段 | 用途 |
 |---|---|---|
 | `discovery_cursors` | `repo (PK)`, `started_at`, `cursor`, `enabled`, `last_dispatched_at` | 各 Repo 发现游标与编码派单 Round-Robin 时间戳（`last_dispatched_at` 仅编码领单推进） |
-| `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `pr_body`, `lead_session_id`, `reviewed_sha`, `reviewed_base_sha`, `review_rounds`, `base_drift_rounds`, `consecutive_design_trips`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态、待同步的交付描述、审查计数及严格基线校验快照 |
+| `tasks` | `id (PK)`, `issue_key (UNIQUE)`, `repo`, `issue_number`, `title`, `state`, `depends_on_json`, `branch`, `pr_number`, `pr_url`, `pr_body`, `lead_session_id`, `reviewed_sha`, `reviewed_base_sha`, `review_rounds`, `ci_repair_rounds`, `base_drift_rounds`, `consecutive_design_trips`, `steering_json`, `reconcile_reason`, `created_at`, `updated_at` | 任务主状态、待同步的交付描述、审查计数及严格基线校验快照 |
 | `task_runs` | `id (PK)`, `task_id`, `parent_run_id (NULLABLE)`, `role (lead/worker/reviewer/merge)`, `label`, `prompt_path`, `target_files_json`, `backend`, `model`, `session_id`, `attempt`, `pid`, `process_start_time`, `status`, `changed_files_json`, `tokens_in`, `tokens_out`, `duration_ms`, `result_summary`, `log_path`, `started_at`, `finished_at` | **Run Tree 主表**：记录所有 Lead / Worker / Reviewer 的父子分工、进程 marker、日志路径与用量 |
 | `attentions` | `id (PK)`, `task_id`, `kind`, `revision`, `prompt_text`, `status (open/resolved)`, `resolved_by_channel`, `response_text`, `external_refs_json`, `created_at`, `resolved_at` | 统一 HITL 待处理事项，保证多通路原子收敛 |
 | `repo_overrides` | `repo (PK)`, `config_json`, `etag`, `updated_at` | API 热更新的 Repo 级配置覆写 |
@@ -212,7 +225,7 @@ stateDiagram-v2
 
 | 角色 | 典型模型 | 职责边界 |
 |---|---|---|
-| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR。 |
+| **`lead`**（单 Issue 总控） | 强模型（Codex / Gemini 4 Neon） | 领到 1 个 Issue + 1 个干净 `worktree` 后判断歧义、确定接口方案，通过 `cv-worker` 并行派发大段编码、单测和修复，自行处理极小改动。集成验证后输出交付摘要和 PR 描述，由 Daemon 推分支和同步 PR；人工明确授权无需改动时可输出 `no_changes` 显式结单（§6.6）。 |
 | **`worker`**（便宜执行器） | 便宜管够模型（`pi` + `glm-5.3-flash` 等） | 由 Lead 通过 `cv-worker` 动态拉起，在划定的文件边界内完成具体编码/单测/修复，实时产出结构化日志并向 Lead 返回精简结果摘要。 |
 | **`reviewer`**（独立门禁） | 强模型（全新上下文） | 加载 `skills/clickvibe-pr-analyze/`，在独立的可写 detached worktree 验证精确候选版本及 PR 元数据，输出三态决策。 |
 
@@ -222,13 +235,16 @@ stateDiagram-v2
 
 ### 6.3 PR 交付、严格基线核对与独立 Review
 
-- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
+- **Review 前置基线门禁（Done Gate）**：Lead 在 `done` 结论中提供 `pr_body` Markdown（省略时使用 `summary`）。在确认无 `running` Worker 后，Daemon 先执行 `git fetch origin <base_branch>` 核对当前任务分支是否已包含最新 `origin/<base_branch>`（`git merge-base --is-ancestor origin/<base_branch> HEAD`）。若落后，**拦截不进入 `reviewing`**，向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 在主 worktree 同步最新基线、解决冲突并复测后再输出 `done`。提交候选时若主 worktree 相对 base 无改动（`ErrNoChanges`），不进入基线核对与 PR 交付，按 §6.6 分流收口。通过门禁后，Daemon 冻结当前 `origin/<base_branch>` SHA 作为候选 `reviewed_base_sha`，持久化 `pr_body` 并拼接 `Closes #<issue>` 创建/更新 PR 并回读确认（远端更新结果不明时进入 `reconcile`）。
 - Reviewer 收到冻结的 PR 标题、正文、基线（`reviewed_base_sha`）和 CI 证据。每轮从精确 HEAD 创建可写的 detached worktree，在其中执行 `worktree_setup_cmd` 和验证命令，审查后删除构建产物及临时工作树。Daemon 核对开发 worktree 的 HEAD 和远端候选快照。
 - **Review 后置基线门禁（APPROVE Gate）**：Reviewer 输出 `APPROVE` 时，Daemon 再次 `git fetch origin <base_branch>` 核对当前远端 `origin/<base_branch>` HEAD 是否仍等于冻结的 `reviewed_base_sha`：
   - 若一致：锁定 `(reviewed_sha, reviewed_base_sha)` 并进入审批（`ready_to_merge`）或合并（`merging`）；
   - 若已推进（严格模式）：不进入审批或合并，直接打回 `running` 并向 Lead Mailbox 投递 `base_branch_stale` 事件，要求 Lead 同步最新基线后重走独立 Review。
 - `CHANGES_REQUIRED` 消耗一轮审查额度，返工交给原 Lead，达到上限则等待人工。`WAIT` 说明需要人工处理的外部阻断或契约问题，直接暂停，回复后从 `reviewing` 重试且不消耗审查轮次。
-- `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。
+- `CHANGES_REQUIRED` 同时带有 `DESIGN_TRIPPED` 时，返工进入 [Design Reset](./actor-orchestration.md#7-配置与执行护栏)。Daemon 在保存审查结果时递增 `consecutive_design_trips`，其他结论清零。基线漂移保留计数。达到连续熔断上限时转为 `needs_input`，提示连续轮次和脱敏审查要点。人工回复后恢复 `running` 并清零连续计数，保留审查报告和总审查轮次。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead 无条件使用全新会话（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见 §6.5 Lead 会话轮换。
+- **审查阶段 CI 修复**：审查门禁确认当前 PR、HEAD 和冻结基线匹配但检查失败时，Daemon 使用已有快照中的失败检查名称和结论（脱敏并限制长度）。CI 失败转回开发时清除 `reviewed_sha`、`approved_sha` 和冻结的 `reviewed_base_sha`，保留历史审查报告供 Lead、Reviewer 和 Design Reset 使用。原 HEAD 再次提交时仍须经过 Done Gate 和独立审查。无待确认的远端操作且仍有额度时，Daemon 在同一事务中递增 `ci_repair_rounds`、切回 `running` 并投递 `ci_checks_failed` 给原 Lead。Lead 按需在任务环境运行 `cv-worker ci-diagnose --head <候选完整 SHA>`。命令通过已认证的任务 IPC 调用 Daemon，校验当前任务和故障事件，再使用仓库配置的 GitHub 身份（包括 `gh_config_dir`）读取匹配 PR 的检查和候选提交的失败步骤日志。响应限时、限量并脱敏。若 GitHub 无法提供可选日志，Lead 结合已有检查摘要和本地复现继续诊断，再修复代码或测试并本地验证。遇到外部服务、账单、权限、密钥或基础设施阻断时，Lead 立即请求人工处理，说明原因和处理动作。推送及其他远端写入仍由 Daemon 执行。
+- **CI 修复配置与暂停**：`defaults.max_ci_repair_rounds` 默认 `3`，仓库可在 `repos` 中覆盖，`0` 禁用自动修复。额度耗尽或禁用时，任务在开发恢复点暂停，提示失败检查，支持回复，Daemon 控制面也可取消任务。确认匹配候选的 CI 转绿时清零；普通重试保留计数。CI 修复不消耗审查轮次，合并阶段仍执行原有合并守卫。
+- Daemon 在提交 detached Reviewer 的 CI 交接时，将原执行的冻结记录与同一事务中的暂停提醒或 Lead 邮箱消息关联。重启后验证原执行、会话和工作树，完成尚未结束的 Reviewer 运行并清理其 Shim 与临时工作树。回复、后续指导与取消保留在任务上；清理过程不重放审查或 CI，也不重新计算审查轮次。
 - **基线返工独立计数与防活锁**：因外部 `base_branch` 推进触发的基线同步返工**不消耗 `max_review_rounds`**，改由 `base_drift_rounds` 单独记录连续漂移次数（每次成功进入最新基线合并或人工介入后清零）；达到连续上限（默认 `3` 次）仍持续漂移时转入 `needs_input` 等待人工协调，防止高并发下无限重审活锁。
 
 ### 6.4 Steering、返工闭环与合并守卫
@@ -239,10 +255,24 @@ stateDiagram-v2
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **连续设计熔断**由 `max_consecutive_design_trips`（默认 `2`）限制。可通过 `defaults`、仓库配置或 Repo 配置 API 的热覆写设置。设为 `0` 时关闭提前暂停，Design Reset 继续生效。配置负值会报错。已有任务迁移后从零开始计连续轮次。
+- **Lead 会话轮换**在具备完整 Issue 的新控制轮启动时评估。`DESIGN_TRIPPED` Design Reset 换用新会话。普通返工、基线同步等新控制轮仅在最近一次成功完成的 Lead turn 的持久化会话 ID 与 Lead actor 将恢复的会话一致时读取该 turn 的本地 NDJSON 日志，在最近一次 Codex 模型调用的 `last.inputTokens` 达到阈值时换用新会话。会话 ID 缺失或不匹配，或日志缺失、不可读或缺少有效记录时沿用当前会话。新轮次的事务同时清空任务和 Lead actor 的旧会话 ID，后端返回新 ID 后再同时写入两处。新会话收到包含 Issue 原文、最新审查报告和人工回复的完整提示词。同轮 Worker 事件、Watchdog 和人工回复唤醒继续复用当前会话。热升级接管不读取远程 Issue，仅接管 Worker shim 时也会恢复既有 Lead 会话，并将两种轮换延后到常规 Lead 入口取得完整 Issue 时。恢复提示使用任务保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，同时保留最新审查、人工回复和邮箱消息。详见 [Actor 编排规格 §7](./actor-orchestration.md#7-配置与执行护栏)。
+- **轮换配置** `lead_session_reset_tokens` 可在 `defaults` 或仓库配置中设置。既有 `daemon.json` 可直接加载，省略字段时使用默认值 `200000`。显式 `0` 关闭按 token 轮换，Design Reset 仍会换用新会话。负值会使配置加载失败。该字段在启动时加载，复用现有 SQLite 会话字段。
 - **Worker Watchdog** 在运行中的 Worker 连续 `10` 分钟没有事件，或达到 `worker_turn_timeout_minutes`（默认 `20`）时，停止该 Worker 当前轮次并向 Lead 报告。
 - **Worktree 依赖初始化与磁盘回收**：
   - 按 Repo 支持可选 `worktree_setup_cmd`（如 `pnpm install --frozen-lockfile`），在 Lead 工作树首次交接前，以及每轮独立 Review 前执行。初始化失败会记录日志并等待输入，回复后重试暂停的阶段。
   - 任务已合并且没有运行中的执行单元时，同一轮回收对应 worktree 和原始 NDJSON。数据库保留交付摘要、审查验证报告及 PR 链接。暂停、等待输入和待恢复任务保留日志；取消任务按既有规则回收 worktree，终态的剩余日志和提示词在 30 天后过期。
+
+### 6.6 已合并 PR 启动预检与无改动收口
+
+> **背景**：GitHub 只在 PR 合入**默认分支**时自动关闭 `Closes #<issue>` 对应的 Issue；PR 合入非默认 `base_branch`（如 `dev` / `v2`）后 Issue 仍为 `open`，已合并任务可能被再次领单，陷入「复用旧分支跑 Lead → `ErrNoChanges` → `reconcile` 提示 `/resume` → 重启后再领单」的空转死循环。本节约束**仅在 `task.PRNumber > 0` 的执行路径生效**，与 discovery 准入、依赖调度完全解耦。
+
+- **启动预检（仅核对已有 PR 引用）**：任务**新鲜启动**进入 Lead 阶段时（首次领单，含从 `needs_input` / `reconcile` 恢复、daemon 重启恢复后的再次领单），若 `task.PRNumber > 0`，Daemon 在启动 Lead 会话前执行**一次只读 `GetPRLifecycle`** 并做严格 PR 身份核对：远端 PR 号 == `task.PRNumber`、PR head 分支 == `task.Branch`、PR base 分支 == `repo.BaseBranch`。该查询只取状态和身份字段，拒绝跨仓库 head，审查及合并仍使用原有 CI 门禁。三项全部匹配且远端 PR 已合并（`merged`）时，**不启动 Lead 会话、不创建新 PR**，直接按既有 `merged` 收敛路径收口（存在 Lead Actor 时关闭并清理其 Mailbox，沿用既有 CAS 乐观锁落库），并**清空过期的 `reconcile_reason` / `reconcile_action` / `pending_effect`**；任务随既有规则释放槽位并回收 worktree。此时 Issue 仍为 `open` 属预期：发现层按 `issue_key` 幂等去重，不会为终态任务重新建单。`task.PRNumber == 0` 的任务不新增任何远端 PR 查询（生命周期与读路径隔离，不向 discovery 准入热路径扩散）。热分离（hot detach）后新 daemon **接管仍在运行的 Lead 控制器属于同一阶段的延续，不重复预检**：checkpoint 中的最小 `startup_closed_pr` 标记延续已知的关闭 PR 启动快照，交付尝试时仍按该快照复核（老 checkpoint 无此字段时按无标记处理）。
+- **失败不得误判（Failure Paths）**：
+  - **PR 已关闭但未合并**（`closed` 且 `merged == false`）：不得标记为 `merged`，按明确失败/人工核对路径暂停在 `needs_input`，提示仅含当前状态合法的选择——重新打开同一 PR 后再要求交付，或单独回复「无需继续改动，结单」或「暂不修复」显式结单；**不提示通用取消**（`needs_input` 态不接受 `/cancel`，Feishu 通路会拒绝该指令）；
+  - **`GetPRLifecycle` 查询失败**（网络 / 权限 / 5xx）：不得误标 `merged` 或 `cancelled`；保留单行、长度受限、已脱敏的底层错误原因，沿用既有失败处理进入 `reconcile_required` 暂停（状态随之进入 `reconcile` 等人工放行）；只读查询可按既有只读短退避重试（尊重 `ctx.Done()`），**不新增任何远端写操作，也不盲目重试**。
+- **`ErrNoChanges` 分流收口**：Lead 正常输出 `done` 后，交付阶段提交发现主 worktree 相对 base 无改动（`ErrNoChanges`）时，**不再落入通用 `reconcile` 盲重试**（该路径从未推分支或写 PR，不属于「外部副作用不明」的 reconcile 场景）：Daemon 以同一只读 `GetPRLifecycle` 重查该任务已知 PR——已知 PR 已合入目标基线 → 按 `merged` 收敛（同上清理过期元数据）；查询成功且**无**已合并 PR → 暂停在 `needs_input`，向人工提出**具体修改请求或显式结单确认**，答复后恢复 Lead；提示中只出现当前状态合法的动作，**无待确认操作时不提示 `/resolve-unmerged`**；查询失败 → 无改动诊断与脱敏根因**两个诊断都保留**，在正常执行和热接管的交付路径上都直接落在 `needs_input`（提示仍只含具体改动或显式结单两种合法选择，不含 `/resume` / `/resolve-unmerged`）。
+- **`no_changes` 显式结单协议**：人工经任一 HITL 通路在 `needs_input` 单独回复「无需继续改动，结单」或「暂不修复」后，收到该答复的 Lead 回合可输出 `{"status":"no_changes","summary":"..."}` 显式结单。控制器侧仅在同时满足以下条件时接受：最新 attention 已解决且原文与任务答复逐字相同，解决时间早于本轮开始、晚于上一轮开始（若有上一轮，则本轮须由人工输入触发），以及**无活跃（`running`）Worker**、Lead Mailbox **无未消费消息**；任一不满足即按违反终态协议处理（拒绝收单并投递 `system_nudge`），不静默放行。接受后 Daemon 先以**只读护栏**复核：主 worktree 无新增改动且 HEAD 未前移；该护栏失败**不是投递给 Lead 的 `system_nudge`**，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）。护栏通过后**不做任何 PR 交付**（不推分支、不创建/更新 PR）：收单时若 `task.PRNumber > 0`，先用只读 `GetPRLifecycle` 核对既有 PR——已合入目标基线 → `merged`（关闭并清理 Lead Actor 与 Mailbox）；未合入或无 PR → `cancelled`（同一事务内关闭并清理 Lead Actor 与 Mailbox、清空 pending/reconcile 元数据，并记录人工授权与结单摘要作为终态依据）。终态事务在 PR 复查后重新核对任务版本、Lead 回合、授权、Worker 和 Mailbox，并在写入终态前再次检查主 worktree 干净且 HEAD 等于回合开始时的值。取消后的即时清理与周期清理共用 Git 的非强制 worktree 删除，保留最终检查后仍写入的 Lead 工作区改动。Worker 与审查 worktree 仍可强制清理。清理失败记录限长脱敏原因，任务保持 `cancelled`。未知 `status` 或缺少必填字段仍按严格 JSON 协议拒绝。
+- **兼容性**：既有 `done` / `needs_input` 结论语义、HTTP Control API、SQLite Schema、配置文件均不变；不修改 GitHub Issue 关闭策略（仍依赖 `Closes #<issue>` 随默认分支合并自动关闭），也不修改 discovery 的无 PR 新任务准入逻辑。
 
 ---
 
@@ -253,7 +283,7 @@ stateDiagram-v2
 ### 7.1 双层存储
 1. **SQLite 结构化树索引**：`actor_turns` 投影到 Run Tree，与独立阶段的记录一起通过 `parent_run_id` 表示 Lead、Worker 与 Reviewer 的关系。
 2. **本地日志文件（完整过程归档）**：
-   - 过程流归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`。事件字段为 `ts`、`type`、`detail`、`tokens_in` 和 `tokens_out`，类型包括 `turn`、`file_read`、`file_edit`、`bash`、`message`、`stderr` 和 `result`。
+   - 过程流归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-<role>.ndjson`。事件字段为 `ts`、`type`、`detail`、`tokens_in` 和 `tokens_out`，类型包括 `turn`、`file_read`、`file_edit`、`bash`、`message`、`stderr` 和 `result`。`detail` 保留后端原生帧：Codex 的 `thread/tokenUsage/updated` 事件同时携带累计 `total` 与最近一次模型调用的 `last` token 用量，是 §6.5 Lead 会话轮换护栏判定上下文规模（`last.inputTokens`）的数据来源，也可用于离线排障。
    - Lead 给 Worker 的任务原文归档到 `<state_dir>/logs/<owner>__<repo>/issue-<num>/run-<run_id>-prompt.md`。
 
 ### 7.2 看板实时与历史消费能力
@@ -274,7 +304,10 @@ stateDiagram-v2
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `needs_input` 态：任意非空回复作为答复并继续；
   - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；
-  - `reconcile_required` 态：识别 `/resume` 或 `/resolve-unmerged`。
+  - `reconcile_required` 持久化暂停阶段与故障原因。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
+  - 有待确认操作时，`/resume` 先回查已记录操作。结果缺失或冲突时保留记录并暂停。`push`、`create_pr` 和 `update_pr_body` 可通过原样回复 `/resume --confirm` 显式授权恢复。仍使用既有 `resume` 动作的 `text` 字段，须提供当前 attention ID 和 revision。Daemon 将绑定当前操作的授权存入 `reconcile_action`。`/resolve-unmerged` 专用于合并。旧版为交付操作排队的合并授权无法触发远端写入。
+  - 恢复写入前先核对任务、配置基线和候选 HEAD。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。
+  - PR 创建回执未落库时，按分支查找唯一 PR，再窄读身份、状态和正文。只有 PR 身份、任务分支、配置基线及候选 HEAD 一致才可结算。若已合并，Daemon 在同一事务中保存 PR 号与 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，清除待确认操作、对账及漂移状态。事务校验任务版本和操作记录，完成后清理过期 Lead checkpoint。这个路径没有远端写入。打开的 PR 正文一致时进入审查。正文有偏差时登记 `update_pr_body` 并暂停，等待针对正文的新授权。
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
 
 ### 8.2 Control HTTP API & SSE 契约
@@ -305,7 +338,7 @@ stateDiagram-v2
 - **部署清单**。含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`、配置 `/etc/clickvibe/config.json`（`0600`）、凭据文件 `/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。Daemon 在 `state_dir/runtime/bin/` 维护 Lead 使用的 `cv-worker` 入口。
 - **维护协议**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
 - **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
-- **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。
+- **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。`--resolve-unmerged` 专用于已记录的合并操作。
 
 ### 9.1 热升级与排空
 
@@ -333,6 +366,10 @@ macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plis
 [Service]
 EnvironmentFile=-%h/.config/clickvibe/proxy.env
 ```
+
+Reviewer 的 CI handoff 已提交、但本地清理尚未完成时，Store 暂停该任务的领单并将它排除在槽位、公平分配和合并优先级计数之外。运行期在提交路由前登记 hold，重启后用 SQLite 中的精确关联与冻结 continuation 重建。只有身份可验证的唯一 Reviewer 记录适用任务级 hold。未知、重复或冲突的存活记录继续暂停全局领单，同一任务存在未验证的存活 runner 时暂缓清理和后继执行。
+
+进程退出后，hold 仍保留到 scratch 清理及 continuation 移除都完成。此前终态维护保留该任务的工作树和 Shim journal。清理失败会记录单行、限长、脱敏的本地原因，后续启动重新核验并清理。
 
 ---
 

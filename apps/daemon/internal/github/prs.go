@@ -13,6 +13,10 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 )
 
+type prMergeCommit struct {
+	OID string `json:"oid"`
+}
+
 type prIdentity struct {
 	Number            int    `json:"number"`
 	URL               string `json:"url"`
@@ -31,13 +35,26 @@ type prIdentity struct {
 
 type prPayload struct {
 	prIdentity
-	Checks []merge.CheckEvidence `json:"statusCheckRollup"`
+	// mergeCommit sits outside prIdentity so the merged-PR readback identity
+	// comparison stays stable regardless of its presence.
+	MergeCommit *prMergeCommit        `json:"mergeCommit"`
+	Checks      []merge.CheckEvidence `json:"statusCheckRollup"`
 }
 
-const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
+// prFields is the full evidence read reserved for the live merge guard and
+// review boundaries: it adds mergeability, gate state and rollup checks. The
+// lifecycle read below stays deliberately narrow and carries only the merged
+// commit used as reviewed merge-delivery proof; the delivery read stays a
+// narrow body read.
+const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,mergeCommit,statusCheckRollup"
+const prLifecycleFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit"
+const prDeliveryFields = "number,url,body,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository"
 
-func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPayload, error) {
-	out, err := c.runReadOnly(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", prFields)
+func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int, fields string) (prPayload, error) {
+	if number <= 0 {
+		return prPayload{}, fmt.Errorf("read PR: a positive PR number is required")
+	}
+	out, err := c.runReadOnly(ctx, repo, "pr", "view", strconv.Itoa(number), "--repo", repoSlug(repo), "--json", fields)
 	if err != nil {
 		return prPayload{}, fmt.Errorf("read PR #%d: %w", number, err)
 	}
@@ -45,15 +62,55 @@ func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int) (prPa
 	if err := json.Unmarshal(out, &result); err != nil {
 		return prPayload{}, fmt.Errorf("invalid PR evidence: %w", err)
 	}
-	if number <= 0 || result.Number != number || result.URL == "" || result.HeadRefOid == "" ||
+	if result.Number != number || result.URL == "" || result.HeadRefOid == "" ||
 		result.HeadRefName == "" || result.BaseRefOid == "" || result.BaseRefName == "" {
 		return prPayload{}, fmt.Errorf("incomplete evidence for PR #%d", number)
 	}
 	return result, nil
 }
 
+// GetPRLifecycle reads the identity and state used at Lead lifecycle boundaries.
+func (c *Client) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	p, err := c.viewPR(ctx, repo, number, prLifecycleFields)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	if p.IsCrossRepository {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+	}
+	pr := p.toPR()
+	switch pr.State {
+	case "open", "closed", "merged":
+		return pr, nil
+	default:
+		return merge.PullRequest{}, fmt.Errorf("PR #%d has invalid lifecycle state", number)
+	}
+}
+
+// GetPRDelivery reads the identity, state and body used by delivery recovery
+// read-back. It deliberately omits mergeability and required-check evidence:
+// CI gate reads stay reserved for the review and merge boundaries, so a
+// delivery read-back is a narrow body read even for a PR discovered by
+// branch.
+func (c *Client) GetPRDelivery(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	p, err := c.viewPR(ctx, repo, number, prDeliveryFields)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	if p.IsCrossRepository {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+	}
+	pr := p.toPR()
+	switch pr.State {
+	case "open", "closed", "merged":
+		return pr, nil
+	default:
+		return merge.PullRequest{}, fmt.Errorf("PR #%d has invalid lifecycle state", number)
+	}
+}
+
 func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
-	p, err := c.viewPR(ctx, repo, number)
+	p, err := c.viewPR(ctx, repo, number, prFields)
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
@@ -74,13 +131,13 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 	}
 
 	out, err := c.runReadOnly(ctx, repo, "pr", "checks", strconv.Itoa(number), "--repo", repoSlug(repo),
-		"--required", "--json", "bucket,state")
+		"--required", "--json", "bucket,state,name")
 	var exit *commandError
 	noChecks := errors.As(err, &exit) && exit.noChecks
 	if err != nil && !noChecks {
 		return merge.PullRequest{}, fmt.Errorf("read required checks of PR #%d: %w", number, err)
 	}
-	latest, err := c.viewPR(ctx, repo, number)
+	latest, err := c.viewPR(ctx, repo, number, prFields)
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
@@ -94,7 +151,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 		return pr, nil
 	}
 	pr = latest.toPR()
-	pr.ChecksGreen, pr.ChecksPending, err = checkGate(p.MergeStateStatus, out, noChecks, latest.Checks)
+	pr.ChecksGreen, pr.ChecksPending, pr.RequiredFailedChecks, err = checkGateWithFailures(p.MergeStateStatus, out, noChecks, latest.Checks)
 	return pr, err
 }
 
@@ -103,21 +160,37 @@ func (p prPayload) toPR() merge.PullRequest {
 		Number: p.Number, URL: p.URL, Title: p.Title, Body: p.Body, State: strings.ToLower(p.State),
 		HeadBranch: p.HeadRefName, HeadSHA: p.HeadRefOid, BaseBranch: p.BaseRefName, BaseSHA: p.BaseRefOid,
 		Mergeable: p.Mergeable, MergeStatus: p.MergeStateStatus, IsDraft: p.IsDraft, Checks: p.Checks,
+		MergeCommitOID: p.mergeCommitOID(),
 	}
+}
+
+// mergeCommitOID exposes the merged commit OID only for a merged snapshot:
+// an open PR has no merge commit, so its OID stays empty.
+func (p prPayload) mergeCommitOID() string {
+	if !strings.EqualFold(p.State, "merged") || p.MergeCommit == nil {
+		return ""
+	}
+	return p.MergeCommit.OID
 }
 
 type checkPayload struct {
 	Bucket string `json:"bucket"`
 	State  string `json:"state"`
+	Name   string `json:"name"`
+}
+
+func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, err error) {
+	green, pending, _, err = checkGateWithFailures(mergeStatus, out, noChecks, rollup)
+	return green, pending, err
 }
 
 // "No required checks reported" can also mean expected contexts have not
 // reported yet. Only a CLEAN GitHub merge state proves an empty gate.
-func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, err error) {
+func checkGateWithFailures(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, failures []merge.CheckEvidence, err error) {
 	var checks []checkPayload
 	if !noChecks {
 		if err := json.Unmarshal(out, &checks); err != nil || checks == nil {
-			return false, false, fmt.Errorf("invalid required-check evidence")
+			return false, false, nil, fmt.Errorf("invalid required-check evidence")
 		}
 	}
 	for _, check := range checks {
@@ -126,32 +199,48 @@ func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.Che
 		case "pending":
 			pending = true
 		case "fail", "cancel":
-			return false, false, nil
+			return false, false, requiredFailedChecks(checks), nil
 		default:
-			return false, false, fmt.Errorf("unknown required-check state")
+			return false, false, nil, fmt.Errorf("unknown required-check state")
 		}
 	}
 	if pending {
-		return false, true, nil
+		return false, true, nil, nil
 	}
 	if mergeStatus == "CLEAN" || (len(checks) > 0 && mergeStatus == "HAS_HOOKS") {
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	if mergeStatus == "BLOCKED" || mergeStatus == "UNKNOWN" || mergeStatus == "BEHIND" {
-		return false, true, nil
+		return false, true, nil, nil
 	}
 	if mergeStatus == "UNSTABLE" {
 		for _, check := range rollup {
 			if check.State == "PENDING" || check.State == "EXPECTED" {
-				return false, true, nil
+				return false, true, nil, nil
 			}
 			switch check.Status {
 			case "QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED":
-				return false, true, nil
+				return false, true, nil, nil
 			}
 		}
 	}
-	return false, false, nil
+	return false, false, nil, nil
+}
+
+func requiredFailedChecks(checks []checkPayload) []merge.CheckEvidence {
+	var failures []merge.CheckEvidence
+	for _, check := range checks {
+		if strings.TrimSpace(check.Name) == "" {
+			continue
+		}
+		switch check.Bucket {
+		case "fail":
+			failures = append(failures, merge.CheckEvidence{Name: check.Name, Conclusion: check.State})
+		case "cancel":
+			failures = append(failures, merge.CheckEvidence{Name: check.Name, Conclusion: "CANCELLED"})
+		}
+	}
+	return failures
 }
 
 func (c *Client) MergePR(ctx context.Context, repo config.Repo, number int, expectedHead string) error {
@@ -242,8 +331,55 @@ func (c *Client) FindPR(ctx context.Context, repo config.Repo, head string) (mer
 	if candidate == 0 {
 		return merge.PullRequest{}, false, nil
 	}
-	pr, err := c.GetPR(ctx, repo, candidate)
+	// The recovered PR is confirmed with the narrow delivery read: identity,
+	// state and body without any CI gate query.
+	pr, err := c.GetPRDelivery(ctx, repo, candidate)
 	return pr, err == nil, err
+}
+
+// restCommit is the projection of the repo-scoped Git commit endpoint used
+// as merge evidence. The daemon reads an exact, already-observed commit OID;
+// it never resolves symbolic refs here.
+type restCommit struct {
+	SHA     string `json:"sha"`
+	Parents []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+// GetCommit performs the phase-local, repo-scoped exact GET
+// repos/{repo}/git/commits/{oid} for one already-observed commit OID and
+// returns its identity plus the ordered parent SHAs. It is a pure read: the
+// apiGET wrapper may retry transient failures but the endpoint is never
+// used for writes. Wire integrity is enforced here — the identifier must be
+// a full 40-hex OID, the response SHA must be the requested one and every
+// parent must be a full OID — while the delivery policy (identity against
+// the PR snapshot, ordered parents against the frozen pair) stays in the
+// runner. Error text never echoes remote SHA strings. Missing evidence is
+// an error, not an empty result: callers must fail closed.
+func (c *Client) GetCommit(ctx context.Context, repo config.Repo, oid string) (merge.Commit, error) {
+	if !merge.ValidCommitOID(oid) {
+		return merge.Commit{}, fmt.Errorf("read merged commit: the reported commit identifier is not a full Git OID")
+	}
+	out, err := c.apiGET(ctx, repo, "repos/"+repoSlug(repo)+"/git/commits/"+oid)
+	if err != nil {
+		return merge.Commit{}, fmt.Errorf("read merged commit: %w", err)
+	}
+	var result restCommit
+	if err := json.Unmarshal(out, &result); err != nil {
+		return merge.Commit{}, fmt.Errorf("invalid merged-commit evidence: %w", err)
+	}
+	if !merge.ValidCommitOID(result.SHA) || result.SHA != oid {
+		return merge.Commit{}, fmt.Errorf("GitHub returned a commit other than the requested merged commit")
+	}
+	commit := merge.Commit{SHA: result.SHA}
+	for _, parent := range result.Parents {
+		if !merge.ValidCommitOID(parent.SHA) {
+			return merge.Commit{}, fmt.Errorf("invalid merged-commit evidence: malformed parent identifier")
+		}
+		commit.Parents = append(commit.Parents, parent.SHA)
+	}
+	return commit, nil
 }
 
 func (c *Client) GetBranchSHA(ctx context.Context, repo config.Repo, branch string) (string, bool, error) {

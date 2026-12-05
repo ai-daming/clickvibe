@@ -110,6 +110,119 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 	}
 }
 
+// TestActorTurnEventsProjectActorMetadata pins the store contract that the
+// run_history projection and persisted run.started/run.resumed/run.finished
+// payloads of a non-first actor turn carry actor_id and attempt = turn_index,
+// while legacy runs keep their lifecycle attempt without actor identity.
+func TestActorTurnEventsProjectActorMetadata(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 100)
+	seedTasks(t, db, "test/actors-meta", Running)
+	tasks, _, err := db.Tasks(ctx, Filter{})
+	if err != nil || len(tasks) == 0 {
+		t.Fatalf("seed: %v (%d)", err, len(tasks))
+	}
+	task := tasks[0]
+	lead := Actor{ID: LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "pi"}
+	finish := func(turn *ActorTurn, summary string) error {
+		return db.Change(ctx, func(tx *Tx) error {
+			pending, err := tx.Actor(turn.TaskID, turn.ActorID)
+			if err != nil {
+				return err
+			}
+			pending.State = ActorIdle
+			turn.Status, turn.Summary = TurnDone, summary
+			return tx.FinishActorTurn(turn, pending)
+		})
+	}
+	first := ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if err := tx.CreateActor(&lead); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&first, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(&first, "first"); err != nil {
+		t.Fatal(err)
+	}
+	second := ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "steer"}
+	if err := db.Change(ctx, func(tx *Tx) error { return tx.StartActorTurn(&second, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	if second.TurnIndex != 2 || second.ResumedFrom == nil || *second.ResumedFrom != first.ID {
+		t.Fatalf("second turn ancestry: index=%d resumed=%v", second.TurnIndex, second.ResumedFrom)
+	}
+	if err := finish(&second, "second"); err != nil {
+		t.Fatal(err)
+	}
+
+	projected, err := db.Run(ctx, task.ID, second.ID)
+	if err != nil || projected.ActorID != lead.ID || projected.Attempt != 2 || projected.TriggerKind != "steer" ||
+		projected.ResumedFrom == nil || *projected.ResumedFrom != first.ID {
+		t.Fatalf("projection lost actor metadata: %+v (%v)", projected, err)
+	}
+	type payload struct {
+		ID      int64  `json:"id"`
+		RunID   int64  `json:"run_id"`
+		ActorID string `json:"actor_id"`
+		Attempt int    `json:"attempt"`
+	}
+	seen := map[string]bool{}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.RunID == nil || *event.RunID != second.ID {
+			continue
+		}
+		var got payload
+		if err := json.Unmarshal(event.Payload, &got); err != nil {
+			t.Fatalf("event %s: %v", event.Type, err)
+		}
+		if got.ID != second.ID || got.RunID != second.ID || got.ActorID != lead.ID || got.Attempt != 2 {
+			t.Fatalf("%s lost actor metadata: %s", event.Type, event.Payload)
+		}
+		seen[event.Type] = true
+	}
+	for _, typ := range []string{"run.started", "run.resumed", "run.finished"} {
+		if !seen[typ] {
+			t.Fatalf("missing %s event for the second actor turn", typ)
+		}
+	}
+
+	// Legacy lifecycle attempt contract: attempt stays >= 1 with no actor_id.
+	// Production legacy runs emit run.started through the logged start path.
+	legacy, err := db.StartLoggedRun(ctx, Run{TaskID: task.ID, Role: "reviewer", Attempt: task.ReviewRounds + 1},
+		func(*Run) error { return nil })
+	if err != nil || legacy.ActorID != "" || legacy.Attempt != task.ReviewRounds+1 {
+		t.Fatalf("legacy run identity: %+v (%v)", legacy, err)
+	}
+	events, _, _, err = db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Type != "run.started" || event.RunID == nil || *event.RunID != legacy.ID {
+			continue
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(event.Payload, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := raw["actor_id"]; ok {
+			t.Fatalf("legacy run.started carries actor_id: %s", event.Payload)
+		}
+		if attempt, ok := raw["attempt"].(float64); !ok || attempt != float64(task.ReviewRounds+1) {
+			t.Fatalf("legacy run.started lost attempt: %s", event.Payload)
+		}
+		return
+	}
+	t.Fatal("missing run.started event for the legacy run")
+}
+
 func TestActorMailboxPreservesOrderAcrossRestart(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "state.db")

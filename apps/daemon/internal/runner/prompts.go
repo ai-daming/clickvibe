@@ -44,13 +44,23 @@ candidate. This round allows one active worker: keep at most one worker
 active, and spawn the next worker only after the previous one finishes or is
 closed.`
 
+const ciRepairBrief = `For a ci_checks_failed mailbox event, use its PR number, candidate HEAD,
+failed-check summary, and repair round and limit. Run cv-worker ci-diagnose --head <candidate-HEAD>
+to read the candidate's PR checks and available failed-step logs through the daemon.
+If optional log details are unavailable, use the check summary and local reproduction.
+Fix code, test, type, lint, or build failures in the worktree and run the relevant local checks
+before reporting done. For a confirmed external service, billing, permission, missing secret,
+or infrastructure blocker, immediately return {"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
+Name the check and the human action needed. Omit credential values and private log content.
+The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
+
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
 func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
 	}
-	scoping := "Give parallel workers disjoint file scopes."
+	scoping := "Give parallel workers disjoint file scopes. Right-size delegation: for small or single-module changes, use one worker end to end (implementation and its tests in the same worktree) rather than splitting implementation and tests across two parallel worktrees. Spawn multiple parallel workers only when modules have clear, independent boundaries. When a worker completes with out_of_scope_files, review those extra files before integrating."
 	if isDesignTripReport(priorReview) {
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
@@ -74,6 +84,8 @@ worktree before closing the worker. For dependent work, integrate the prerequisi
 close its worker, and spawn a new worker from the resulting Lead HEAD.
 
 Review the complete candidate against base SHA %s and run the relevant local checks.
+For UI acceptance, run "$CLICKVIBE_BROWSER_QA" browser-qa --help, then use a local
+scenario and record the revision, assertions, JSON report and screenshot path.
 For any change touching external I/O, CLI/API error handling, retries, or user-facing
 notifications: keep scheduling-only remote lookups out of execution hot paths, preserve
 redacted/truncated error details instead of bare exit codes, retry only idempotent reads
@@ -89,6 +101,17 @@ If a material decision needs a human, return {"status":"needs_input","question":
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
+Only done enters daemon delivery and review. Return
+{"status":"no_changes","summary":"<why no code changes were made>"} only when the
+current turn received a fresh human needs_input reply consisting exactly of
+「无需继续改动，结单」 or 「暂不修复」. Present those exact standalone replies if
+asking for confirmation. After confirming the reply, check that the Lead worktree has no new commits
+and no staged, unstaged or untracked edits, and that no worker is running. A worker
+result, a review finding or your own judgement is never that authorization. Keep
+private human replies and steering out of the summary. no_changes ends the task
+locally without delivery: it is recorded as merged when the candidate is verified,
+otherwise cancelled.
+
 Strict baseline: before a candidate can enter review the daemon verifies that the task
 branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
 event, confirm no worker is running, then fetch origin/%s and merge it into the task
@@ -99,8 +122,33 @@ rebasing. Sync rounds do not consume review rounds; after %d consecutive drifts 
 pauses for a human decision.
 
 %s
+
+%s
 %s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, repo.BaseBranch, repo.BaseBranch,
-		maxBaseDriftRounds, review, requirements(issue, steering, reply))
+		maxBaseDriftRounds, ciRepairBrief, review, requirements(issue, steering, reply))
+}
+
+func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
+	prompt := spec.Prompt
+	if len(spec.TargetFiles) > 0 {
+		prompt += "\n\nAssigned file boundaries:\n- " + strings.Join(spec.TargetFiles, "\n- ")
+	}
+	if role.Backend == config.BackendCodex && role.DelegatePi != nil {
+		provider := strings.TrimSpace(role.DelegatePi.Provider)
+		model := strings.TrimSpace(role.DelegatePi.Model)
+		prompt += fmt.Sprintf(`
+
+Local Pi sub-execution protocol:
+- Act as the supervising subagent in this detached worktree.
+- Delegate substantive code edits and initial targeted test runs to the Pi CLI in this worktree:
+  pi --provider %s --model %s -p -- "<focused task brief>"
+- After Pi finishes, inspect git status and git diff and run targeted checks yourself.
+- If gaps or test failures remain, drive short, surgical follow-ups with:
+  pi --continue --provider %s --model %s -p -- "<focused follow-up>"
+- Ensure no background Pi child process remains running before finishing. If Pi fails (rate limit, auth/network error, or non-zero exit), report the exact redacted cause instead of hiding it.`, provider, model, provider, model)
+	}
+	prompt += "\n\nImplement only this assignment in your detached worktree. Run targeted checks, commit the verified changes in your worktree and report the commit and results. The Lead integrates changes. The daemon owns GitHub writes and publication. For UI acceptance, run \"$CLICKVIBE_BROWSER_QA\" browser-qa --help, then report the tested revision, assertions, JSON report and screenshot path."
+	return prompt
 }
 
 type reviewRunEvidence struct {
@@ -121,6 +169,8 @@ The daemon fetched the attached GitHub snapshot, including the PR title and body
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
 You are in an independent writable temporary worktree at the exact HEAD. Run the
 repository's build, typecheck, and tests directly. Temporary outputs are allowed.
+For UI acceptance, "$CLICKVIBE_BROWSER_QA" browser-qa --help describes how to reproduce
+the local scenario in this worktree and record the evidence against the candidate HEAD.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
@@ -136,6 +186,8 @@ Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
 needs a human decision and cannot be resolved by Lead rework. Explain what would unblock review.
 Use findings for brief string summaries and structuredFindings for objects with severity and summary.
+Calibrate blocking findings by real-world reachability and cost-benefit: only mark blocking=true for CRITICAL defects or WARNING defects reachable in normal flow or a single common failure. Compound rare-failure chains (e.g., hot-upgrade timing combined with manual config removal or a locked worktree) without silent data corruption or security impact must be non-blocking WARNING/follow-up items and must NOT trip or sustain DESIGN_TRIPPED.
+On re-review, prioritize convergence: verify prior blockers and regressions introduced by the new delta rather than stacking progressively rarer fault-injection chains.
 APPROVE cannot contain critical or blocking findings, an incomplete scope audit, or a tripped breaker.
 
 %s

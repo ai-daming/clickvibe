@@ -1,0 +1,104 @@
+{
+  "path": "/qa/harness-shell.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "expect_visible",
+      "selector": "#harness-ready"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#layout-status",
+      "text": "layout ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#auth-status",
+      "text": "logged in"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#shell-layout-status",
+      "text": "shell layout ok"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#node-status",
+      "text": "node ok"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#stream-status",
+      "text": "stream live"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-requests"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#requests-status",
+      "text": "requests ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-tabs"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#tabs-status",
+      "text": "all four tabs focus and navigate"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-direct"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#route-status",
+      "text": "all four direct routes ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-reload"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#reload-status",
+      "text": "reload verified persisted token"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-logout"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#auth-status",
+      "text": "logged out"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#logout-status",
+      "text": "logout cleared credential"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#auth-status",
+      "text": "logged in"
+    }
+  ]
+}

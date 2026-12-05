@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -30,19 +33,21 @@ const (
 var errStageDrain = errors.New("node is draining; new turns are paused")
 
 type ControllerConfig struct {
-	Store          *store.Store
-	Task           store.Task
-	Repo           config.Repo
-	Workspace      Workspace
-	LeadPrompt     string
-	LeadSessionDir string
-	LeadEnv        map[string]string
-	LogRoot        string
-	NewDriver      func(config.Role) (SessionDriver, error)
-	CreateWorker   func(context.Context, string) (Workspace, error)
-	RemoveWorker   func(context.Context, store.Actor) error
-	WorkerChanges  func(context.Context, store.Actor, bool) ([]string, error)
-	NeedsInput     func(*store.Tx, leadResult) error
+	Store      *store.Store
+	Task       store.Task
+	Repo       config.Repo
+	Workspace  Workspace
+	LeadPrompt string
+	// LeadIssueUnavailable marks a hot takeover without a full Issue snapshot.
+	LeadIssueUnavailable bool
+	LeadSessionDir       string
+	LeadEnv              map[string]string
+	LogRoot              string
+	NewDriver            func(config.Role) (SessionDriver, error)
+	CreateWorker         func(context.Context, string) (Workspace, error)
+	RemoveWorker         func(context.Context, store.Actor) error
+	WorkerChanges        func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error)
+	NeedsInput           func(*store.Tx, leadResult) error
 	// DrainMode optionally reports the node drain mode: "" when not
 	// draining, otherwise "stage" or "task".
 	DrainMode func(context.Context) (string, error)
@@ -101,9 +106,14 @@ type TaskController struct {
 }
 
 type controllerActor struct {
-	actor        store.Actor
-	turn         *store.ActorTurn
-	latest       *store.ActorTurn
+	actor  store.Actor
+	turn   *store.ActorTurn
+	latest *store.ActorTurn
+	// lastDone is the most recent completed and successful turn observed
+	// for this actor; it is captured during the initialize history scan and
+	// refreshed on completion, so the Lead seed boundary never needs a
+	// second turn-history read.
+	lastDone     *store.ActorTurn
 	log          *runlog.ActorLog
 	driver       SessionDriver
 	stopEvents   context.CancelFunc
@@ -115,6 +125,10 @@ type controllerActor struct {
 	mailDirty    bool
 	blocked      bool
 	stop         *actorStop
+	// resetSession is armed by deliver at the seeded Lead control-round
+	// boundary and consumed by the next beginTurn, which then drops the
+	// durable session identity inside the turn-start transaction.
+	resetSession bool
 }
 
 func NewTaskController(cfg ControllerConfig) *TaskController {
@@ -195,6 +209,12 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 			// Attached drivers were already detached without killing the
 			// running processes; the persisted state stays untouched.
 		case ctx.Err() != nil && errors.Is(context.Cause(ctx), ErrHotDetach):
+			// An in-flight SQLite operation can report its own interrupt
+			// instead of the controller's cancellation. Keep both causes
+			// and classify only the operation error, before joining detach errors.
+			if dbErr, ok := errors.AsType[*sqlite.Error](runErr); ok && dbErr.Code() == sqlite3.SQLITE_INTERRUPT {
+				runErr = errors.Join(ctx.Err(), runErr)
+			}
 			runErr = errors.Join(runErr, c.hotDetach(cleanupCtx))
 		case ctx.Err() != nil:
 			runErr = errors.Join(runErr, c.suspend(cleanupCtx, ""))
@@ -345,6 +365,13 @@ func (c *TaskController) initialize() error {
 		rt.blocked = actor.State == store.ActorFailed && (actor.LastAction == "worker_aborted" || actor.LastAction == "worker_stalled")
 		if len(turns) > 0 {
 			rt.latest = &turns[len(turns)-1]
+			for i := len(turns) - 1; i >= 0; i-- {
+				if turns[i].Status == store.TurnDone {
+					done := turns[i]
+					rt.lastDone = &done
+					break
+				}
+			}
 		}
 		if actor.State == store.ActorRunning {
 			if _, adopted := c.config.Adopted[actor.ID]; adopted && c.config.Detached != nil && c.task.State != store.Cancelled {
@@ -483,6 +510,9 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 			turn.ParentRunID = &id
 		}
 	}
+	resetSession := rt.resetSession
+	rt.resetSession = false
+	var clearedTask *store.Task
 	var log *runlog.ActorLog
 	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
 		task, err := tx.Task(c.task.ID)
@@ -510,6 +540,23 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 				return err
 			}
 		}
+		if resetSession {
+			// Fresh Lead control round: drop the previous backend session
+			// atomically with the new turn row, before any driver can start
+			// against the old identity. Turn history is preserved; the new
+			// session ID is persisted by the existing saveDriverIdentity flow
+			// once the backend reports it.
+			if err := tx.ResetActorSession(task.ID, rt.actor.ID); err != nil {
+				return err
+			}
+			if task.LeadSessionID != "" {
+				task.LeadSessionID = ""
+				if err := tx.SaveTask(&task); err != nil {
+					return err
+				}
+				clearedTask = &task
+			}
+		}
 		return tx.StartActorTurn(&turn, func(turn *store.ActorTurn) error {
 			log, err = runlog.PrepareActorLog(c.config.LogRoot, task, rt.actor, turn, prompt)
 			return err
@@ -518,8 +565,18 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 	if err != nil {
 		return errors.Join(err, log.Close())
 	}
+	if clearedTask != nil {
+		// Only the committed cleared task version updates the controller's
+		// view; a failed transaction leaves the previous state untouched.
+		c.task = *clearedTask
+	}
 	rt.turn, rt.latest, rt.log = &turn, &turn, log
 	rt.actor.State, rt.deferSteer, rt.lastActivity = store.ActorRunning, false, time.Now()
+	if resetSession {
+		// The in-memory identity must reflect the committed fresh state
+		// until saveDriverIdentity persists the new backend session.
+		rt.actor.SessionID, rt.actor.PID, rt.actor.ProcessStartTime = "", 0, ""
+	}
 	return nil
 }
 
@@ -531,7 +588,7 @@ type mailboxInput struct {
 func mailboxPrompt(messages []store.ActorMessage, initial string) (string, string, []int64, bool) {
 	inputs := make([]mailboxInput, 0, len(messages))
 	ids := make([]int64, 0, len(messages))
-	interrupt := false
+	interrupt, ciWake := false, false
 	trigger := "steer"
 	for _, msg := range messages {
 		inputs = append(inputs, mailboxInput{Kind: msg.Kind, Payload: msg.Payload})
@@ -546,15 +603,22 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 				// worker wake-ups: a stale candidate cannot enter review.
 				trigger = "base_drift"
 			}
-		case "worker_stalled":
+		case store.MailboxCIChecksFailed:
+			ciWake = true
 			switch trigger {
 			case "human_input", "base_drift":
+			default:
+				trigger = "ci_repair"
+			}
+		case "worker_stalled":
+			switch trigger {
+			case "human_input", "base_drift", "ci_repair":
 			default:
 				trigger = "watchdog"
 			}
 		case "worker_finished", "worker_failed":
 			switch trigger {
-			case "human_input", "base_drift", "watchdog":
+			case "human_input", "base_drift", "ci_repair", "watchdog":
 			default:
 				trigger = "worker_event"
 			}
@@ -579,10 +643,11 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 			prompt += "\n\n"
 		}
 		prompt += "Daemon mailbox events in delivery order:\n" + string(data)
+		if ciWake && initial == "" {
+			prompt += "\n\n" + ciRepairBrief
+		}
 	}
-	if initial != "" && trigger != "human_input" && trigger != "base_drift" {
-		// A seeded Lead whose mailbox carries a human reply or a baseline
-		// stale event records that specific trigger; other seeds stay initial.
+	if initial != "" && trigger != "human_input" && trigger != "base_drift" && trigger != "ci_repair" {
 		trigger = "initial"
 	}
 	return prompt, trigger, ids, interrupt
@@ -617,6 +682,8 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 	switch {
 	case verdict.Status == "done" && len(running) == 0:
 		return c.acceptLeadDone(rt, event, verdict)
+	case verdict.Status == "no_changes" && len(running) == 0:
+		return c.acceptLeadNoChanges(rt, event, verdict)
 	case verdict.Status == "done":
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
@@ -624,8 +691,15 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 				"running_workers": running,
 			})
 		})
+	case verdict.Status == "no_changes":
+		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
+				"message":         "The no_changes verdict was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before reporting no_changes.",
+				"running_workers": running,
+			})
+		})
 	case verdict.Status == "needs_input":
-		event.Text = verdict.Question
+		event.Text = github.RedactDiagnostic(verdict.Question)
 		if c.config.NeedsInput == nil {
 			return errors.New("needs_input callback is unavailable")
 		}
@@ -669,6 +743,13 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 
 var errUndeliveredLeadInput = errors.New("Lead has undelivered mailbox input")
 
+// errUnauthorizedNoChanges is the private sentinel returned by the
+// acceptLeadNoChanges transaction when no persisted human answer backs the
+// Lead's explicit no-code closure. It rolls the turn settlement back so the
+// verdict is rejected through the normal nudge flow instead of ending the
+// task on an untrusted result.
+var errUnauthorizedNoChanges = errors.New("Lead reported no_changes without an authorized human reply")
+
 func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent, verdict leadResult) error {
 	id := rt.turn.ID
 	event.Text = verdict.Summary
@@ -706,6 +787,65 @@ func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent,
 	return nil
 }
 
+// acceptLeadNoChanges checks that the completed turn received a fresh
+// confirmation. The engine repeats the check when committing the terminal state.
+func (c *TaskController) acceptLeadNoChanges(rt *controllerActor, event SessionEvent, verdict leadResult) error {
+	id := rt.turn.ID
+	event.Text = verdict.Summary
+	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadDone, func(tx *store.Tx) error {
+		task, err := tx.Task(c.task.ID)
+		if err != nil {
+			return err
+		}
+		c.task = task
+		if task.State != store.Running {
+			return store.ErrConflict
+		}
+		pending, err := tx.PendingActorMessages(c.task.ID, c.leadID)
+		if err != nil {
+			return err
+		}
+		if len(pending) > 0 {
+			return errUndeliveredLeadInput
+		}
+		return authorizeNoChanges(tx, task, id)
+	})
+	if errors.Is(err, errUndeliveredLeadInput) {
+		// The remaining Worker results or human input can race the Lead's
+		// verdict. Preserve artifacts until the Lead gets that information.
+		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+	}
+	if errors.Is(err, errUnauthorizedNoChanges) {
+		// An unauthorized no_changes is an invalid verdict, not a ground for
+		// cancellation: reject it through the normal nudge flow, counting the
+		// turn as progress-free so a looping Lead still escalates.
+		exhausted := false
+		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			messages, err := tx.PendingActorMessages(c.task.ID, c.leadID)
+			if err != nil || len(messages) > 0 {
+				return err
+			}
+			c.noProgress++
+			if c.noProgress >= 3 {
+				exhausted = true
+				return nil
+			}
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
+				"message": "The no_changes verdict was rejected: this turn needs a fresh needs_input reply of exactly 无需继续改动，结单 or 暂不修复. Continue the work and report done, or report needs_input if a human decision is required.",
+			})
+		})
+		if err == nil && exhausted {
+			return errors.New("Lead reported unauthorized no_changes three times")
+		}
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	c.result = &ControllerResult{Verdict: verdict, LeadTurnID: id}
+	return nil
+}
+
 func (c *TaskController) workerSessionDir(id string) string {
 	if c.config.LogRoot != "" {
 		return filepath.Join(c.config.LogRoot, "sessions", c.task.ID, id)
@@ -715,4 +855,18 @@ func (c *TaskController) workerSessionDir(id string) string {
 
 func shortActorSummary(text string) string {
 	return safeAttentionReport(strings.TrimSpace(text))
+}
+
+// actorTurnSummary selects the shared summary for a terminal session event:
+// a nonnil Err (diagnostic even when the event is marked aborted) renders as
+// the single-line, redacted, length-bounded failure summary, so the root
+// cause is never overwritten by midway model text; successful and nil-error
+// aborted turns keep their existing event text summary. The persisted actor
+// turn, the actor LastSummary, the derived run.finished event and the worker
+// mailbox payload all render it.
+func actorTurnSummary(event SessionEvent) string {
+	if event.Err != nil {
+		return failureSummary(event.Err.Error())
+	}
+	return shortActorSummary(event.Text)
 }

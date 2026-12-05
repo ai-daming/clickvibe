@@ -175,7 +175,7 @@ type SessionDriver interface {
 
 ## 5. Task Orchestrator：纯事件驱动调度循环
 
-每个处于 `running`（或 `needs_input` 但有活跃 Worker）的 Task 在内存中由一个 **`TaskController`** 驱动。
+每个处于 `running`（或 `needs_input` 但有活跃 Worker）的 Task 在内存中由一个 **`TaskController`** 驱动。**新鲜启动**的控制器启动前，Daemon 对 `task.PRNumber > 0` 的任务执行一次只读**已合并 PR 启动预检**（覆盖首次领单、从 `needs_input` / `reconcile` 恢复、daemon 重启后的重新领单；`task.PRNumber == 0` 不新增远端 PR 查询）：仅当远端 PR 号、task head 分支、repo 基线三项身份核对全部匹配且 PR 已合并时，直接收敛 `merged` 并清空过期 `reconcile_reason` / `reconcile_action` / `pending_effect`，不启动 Lead 会话；PR 关闭未合并不得误判，查询失败保留单行脱敏根因并沿用既有失败处理（详见 [daemon.md](./daemon.md) §6.6）。热分离后**接管仍在运行的控制器属于同一阶段的延续，不重复预检**：checkpoint 的最小 `startup_closed_pr` 标记延续已知的关闭 PR 启动快照，交付尝试时仍按该快照复核。
 
 ### 5.1 完整事件流
 
@@ -187,6 +187,8 @@ sequenceDiagram
     participant W1 as Worker 1
     participant W2 as Worker 2
 
+    D->>D: Lead 启动预检 (仅 task.PRNumber>0 · 单次只读 GetPRLifecycle)
+    Note over D: PR 已合入目标基线 → 直接收敛 merged, 不启动 Lead 会话
     D->>L: Start + Initial Issue Prompt
     L->>D: cv-worker spawn (W1)
     D->>W1: Start(W1) [running]
@@ -227,20 +229,25 @@ sequenceDiagram
    每次 Worker 结束 turn（`idle` / `failed` / `stalled`），Daemon 投递给 Lead 的事件必须同时包含：
    - 触发事件的 Worker 详情：`worker_id`, `label`, `state`, `worktree_path`, `changed_files`, `summary`, `log_path`, `tokens_in/out`, `duration_ms`；
    - **全局 Worker 快照**：当前 Task 下所有未关闭 Worker 的 `(worker_id, label, state, elapsed_ms, last_action)` 列表，让 Lead 一醒来就掌握全局态势，无需再盲目调 `status`。
-3. **Lead `turn_finished` 的 4 种分支判定**：
+3. **Lead `turn_finished` 的 5 种分支判定**：
    - **分支 A：Lead 输出结构化终态 `{"status":"done", ...}`**
      - 若仍有 `running` Worker → **拒绝结束**，Daemon 向 Lead Mailbox 投递 `system_nudge`（列出仍在运行的 `worker_id`），要求 Lead 等待事件或显式 `close`/`abort` 后再宣告完成；
      - 若无 `running` Worker → 先统一关闭剩余 `idle`/`failed` Worker 并清理其 worktree，再执行 **Done Gate 严格基线核对**（`git fetch origin <base_branch>`，校验主 worktree 分支已包含最新 `origin/<base_branch>`）：
        - 若主 worktree 落后于 `origin/<base_branch>` → **拦截不进入 Review**，向 Lead Mailbox 投递 `base_branch_stale` 事件（含最新 `origin/<base_branch>` SHA 与变更摘要），要求 Lead 在主 worktree 同步最新基线并复测后再输出 `done`（不消耗 `max_review_rounds`，由 `base_drift_rounds` 单独防活锁计数）；
-       - 若基线一致 → Daemon 冻结候选 `reviewed_base_sha`，保存 Lead 提供的 `pr_body`（省略时使用 `summary`），Task 流转到 PR 交付和独立审查阶段。后续在 Review 结束或合并锁内若再次检测到 `origin/<base_branch>` 推进，Daemon 同样以 `base_branch_stale` 唤醒 Lead 同步并重审（详见 [daemon.md](./daemon.md) §6.3–§6.4）。
+       - 若基线一致 → Daemon 冻结候选 `reviewed_base_sha`，保存 Lead 提供的 `pr_body`（省略时使用 `summary`），Task 流转到 PR 交付和独立审查阶段。后续在 Review 结束或合并锁内若再次检测到 `origin/<base_branch>` 推进，Daemon 同样以 `base_branch_stale` 唤醒 Lead 同步并重审（详见 [daemon.md](./daemon.md) §6.3–§6.4）；
+       - 交付阶段提交候选时若返回 `ErrNoChanges`（Lead worktree 相对 base 无改动，例如改动已在已合并 PR 中）→ 不进入通用 `reconcile` 盲重试：Daemon 以一次只读 `GetPRLifecycle` 重查已知 PR——已合入目标基线 → 按 `merged` 收敛并清理过期 reconcile/pending 元数据；查询成功且无已合并 PR → 暂停 `needs_input` 要求人工给出具体修改请求或显式结单；查询失败 → 无改动诊断与脱敏根因两个诊断都保留，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）（详见 [daemon.md](./daemon.md) §6.6）。
    - **分支 B：Lead 输出 `{"status":"needs_input", "question":..., "options":...}`（方案 A）**
      - Task 进入 `needs_input` 并创建 `attention` 通知管理员；
      - **不中止**后台正在 `running` 的 Worker；
      - 在 `needs_input` 期间，后台 Worker 陆续完成产生的 `worker_finished`/`worker_failed` 事件正常写入 Lead Mailbox（`status='pending'`），但**暂不唤醒 Lead**；
      - 待人工回复到达，Daemon 将 `human_reply` 也写入 Lead Mailbox，Task 切回 `running`，一次性唤醒 Lead 并把“人工回复 + 期间排队的 Worker 事件”一起交付。
-   - **分支 C：Lead 未输出终态 JSON，且存在 `running` Worker**
+   - **分支 C：Lead 输出 `{"status":"no_changes","summary":"..."}`（显式无改动结单）**
+     - 仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认时才合法；控制器检查最新 attention 的已解决答复及其与 Lead 回合的时间关系，已有上一轮时还要求本轮由人工输入触发，同时校验无 `running` Worker、Lead Mailbox 无未消费消息，任一不满足即按违反终态协议处理（拒绝收单并向 Lead Mailbox 投递 `system_nudge`），不静默放行；
+     - 接受后 Daemon 先以只读护栏复核主 worktree 无新增改动且 HEAD 未前移；该护栏失败不是投递给 Lead 的 `system_nudge`，而是保持任务状态不变并以脱敏原因沿用既有失败处理（`reconcile` 暂停）；随后**不做任何 PR 交付**（不推分支、不建/改 PR）：`task.PRNumber > 0` 时先用只读取状态和身份的 `GetPRLifecycle` 核对既有 PR，已合入目标基线 → `merged`，未合入或无 PR → `cancelled`（两者均在同一事务内关闭并清理 Lead Actor 与 Mailbox，记录人工授权与结单摘要）。PR 复查后，终态事务重新验证回合、授权、Worker 和 Mailbox，并在写入终态前再次检查主 worktree 干净且 HEAD 未前移。即时和周期清理都对 Lead 主 worktree 使用 Git 非强制删除，保留晚到的未提交改动。Worker 与审查 worktree 仍可强制清理。清理失败记录脱敏原因，状态保持 `cancelled`；
+     - 未知 `status` 或缺少必填字段仍被严格 JSON 协议拒绝；既有 `done` / `needs_input` 语义不变。
+   - **分支 D：Lead 未输出终态 JSON，且存在 `running` Worker**
      - **这是正常且推荐的“派完活去休眠”路径**：Lead 进入 `idle`（0 token 消耗），等待下一个任意 Worker 事件或人工输入唤醒。
-   - **分支 D：Lead 未输出终态 JSON，且已无任何 `running` Worker**
+   - **分支 E：Lead 未输出终态 JSON，且已无任何 `running` Worker**
      - 防止任务永久死挂：Daemon 向 Lead Mailbox 投递一条 `system_nudge`（告知当前已无活跃 Worker，请继续 `spawn`/`send`、或合并验证后输出 `done`/`needs_input`）。若连续 N 次（如 3 次）无实质进展则转入 `reconcile`。
 4. **Watchdog（替代人工轮询）**：
    - 单个 Worker 连续 10 分钟无事件输出时由 Watchdog 终止。单轮最长执行时间由 `worker_turn_timeout_minutes` 配置，默认 20 分钟。
@@ -295,7 +302,7 @@ Usage: cv-worker <command> [arguments]
 1. **无 `wait` 声明**：明确告知 Lead 调度是事件驱动的；用 `cv-worker spawn` 派完活后，**不要轮询、不要 sleep、不要尝试等待，直接简短说明当前安排并结束本轮输出**，系统会在**任意一个** Worker 结束时自动唤醒你。
 2. **动态调度指导**：被任意 Worker 唤醒后，可根据其结果选择：合并其改动、用 `cv-worker send` 对其他运行中 Worker 实时纠偏、用 `abort`/`close` 止损、或趁空出槽位继续 `spawn` 新 Worker；全部处理完本轮动作后，若还有 Worker 在跑，再次直接结束本轮休眠。
 3. **Worktree 隔离声明**：每个 Worker 永远看到其 `spawn` 时的代码基线；若后续任务依赖前置 Worker 已合并到主分支的代码，须先合并、再 `close` 旧 Worker、再 `spawn` 新 Worker。
-4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。
+4. **终态协议**：只有当全部改动已合并到主 worktree、验证通过、且确认没有未收口的 `running` Worker 时，才输出 `{"status":"done","summary":"..."}`。仅当本轮携带人工在 `needs_input` 单独回复的「无需继续改动，结单」或「暂不修复」确认、且自己未对主 worktree 产生新增改动、无活跃 Worker、Mailbox 无未消费消息时，才输出 `{"status":"no_changes","summary":"..."}` 显式结单（由 Daemon 核对既有 PR 后转 `merged` 或 `cancelled`，不做 PR 交付）；其余场景一律使用 `done` 或 `needs_input`。
 5. **严格基线同步响应**：当收到 Daemon 投递的 `base_branch_stale` 事件时，确认当前无 `running` Worker 后，在主 worktree 拉取并同步最新 `origin/<base_branch>`（rebase 或 merge）、解决冲突并重新运行验证；若改动量较大需再次派发 Worker，同步完成后再 `spawn` 基于最新 `HEAD` 的新 Worker，全部验证通过后重新输出 `done`。
 
 ---
@@ -303,7 +310,14 @@ Usage: cv-worker <command> [arguments]
 ## 7. 配置与执行护栏
 
 - `max_workers_per_task`（默认 `3`）限制同时 `running` 的 Worker 数量。
-- **Design Reset**。最近一次有效审查为 `CHANGES_REQUIRED` 且带有 `DESIGN_TRIPPED` 时，Lead 根据审查报告梳理根不变量及冻结范围内的各执行点，交给一个 Worker 处理共同根因，覆盖原复现和同范围的相邻路径。Daemon 将此任务的活跃 Worker 上限设为 `1`，包括启动或恢复 Worker。已结束轮次的 Worker 释放并发槽位。其他结论、空报告和无法解析的旧报告沿用普通 Worker 调度。
+- **Design Reset**。最近一次有效审查为 `CHANGES_REQUIRED` 且带有 `DESIGN_TRIPPED` 时，Lead 根据审查报告梳理根不变量及冻结范围内的各执行点，交给一个 Worker 处理共同根因，覆盖原复现和同范围的相邻路径。Daemon 将此任务的活跃 Worker 上限设为 `1`，包括启动或恢复 Worker。已结束轮次的 Worker 释放并发槽位。其他结论、空报告和无法解析的旧报告沿用普通 Worker 调度。常规入口取得完整 Issue 后，Design Reset 返工开启的新一轮 Lead **无条件使用全新会话**（不携带旧 `lead_session_id`，完整上下文由提示词重新注入），详见下文 Lead 会话轮换。
+- **Lead 会话轮换（Session Reset）**。长会话无限复用会让 Codex rollout 文件与单次请求上下文滚雪球（实测事故 `ai-daming/clickvibe#224`/#221：单次请求 `last.inputTokens` 达 `418,102`，逼近 `475,000` 窗口上限，因 KV cache 失效导致 prefill 数分钟无工具输出）。因此仅在**具备完整 Issue 的新一轮 Lead 控制轮启动边界**评估是否放弃旧 Lead 会话（`tasks.lead_session_id` 与 Lead actor `session_id`）；新会话一律由完整任务提示词播种——Issue 原文、最新审查报告与人类回复均已由 `leadPrompt` 注入，放弃旧会话不丢失决策上下文。判定规则：
+  - **Design Reset 无条件重置**：新一轮 Lead 以 `DESIGN_TRIPPED` 返工模式启动时，无条件放弃旧会话，不受阈值配置影响；
+  - **上下文规模阈值轮换**：已有 Lead 会话进入普通返工、基线同步等新控制轮时，仅当最近一次成功完成的 Lead turn 的 `actor_turns.session_id` 非空且与 Lead actor 将恢复的会话一致时，才读取该 turn 的 NDJSON 日志。后续失败的 turn 不覆盖这条成功记录。最后一个 Codex 原生用量事件（`thread/tokenUsage/updated`）中的 `last.inputTokens` 表示最近一次模型调用的上下文输入规模。达到 `lead_session_reset_tokens`（默认 `200000`）即换新会话。累计用量继续用于运行统计；
+  - **轮内连续性保留**：同一轮编排内的 `worker_event`、`watchdog`、`steer`、`human_reply` 唤醒继续复用当前活跃会话；热升级接管时不读取远程 Issue。有活跃 Lead shim 时直接接管当前会话。只有 Worker shim 时，如有既有 Lead 会话则恢复它，两种轮换均延后到取得完整 Issue 的常规 Lead 入口。恢复提示使用任务中保存的 Issue 编号和标题，指引 Lead 从既有会话获取原始需求，并继续提供最新审查、人工回复和邮箱消息；
+  - **安全回退**：成功 turn 的会话 ID 缺失或与当前会话不一致，或日志缺失、不可读或无有效 token 事件（非 Codex 后端、历史旧记录等）时跳过按 token 轮换，沿用既有会话复用行为；不 panic、不阻塞 Lead 启动；判定只读取已落盘的本地日志，不新增任何 GitHub / CLI 外部 I/O；
+  - **原子持久化**：创建新轮次时，在同一事务中清空任务和 Lead actor 的旧会话 ID，保留历史轮次。后端返回新会话 ID 后，Daemon 在同一事务中写入两个字段。
+- `lead_session_reset_tokens`（默认 `200000`）经 `defaults` 继承与仓库配置覆写，不纳入 Repo 配置 API 热覆写；显式 `0` 关闭按 token 轮换（Design Reset 重置不受影响），负值在配置加载时明确报错。字段可选，既有 `daemon.json` 无需修改即可加载（内置默认值生效）；复用既有 SQLite 字段，不修改 Schema。
 - `max_review_rounds`（默认 `3`）限制独立审查轮次。达到上限且仍需返工时，任务等待人工处理。
 - `max_consecutive_design_trips`（默认 `2`）可让仍处于设计熔断的任务提前暂停。回复架构方向后，Lead 在原分支继续返工并开始新一段连续计数，总审查轮次保留。
 - Worker Watchdog 固定在连续 10 分钟无事件输出时终止该轮。`worker_turn_timeout_minutes` 限制单轮执行时长，默认 20 分钟。
@@ -316,8 +330,9 @@ Usage: cv-worker <command> [arguments]
 1. Daemon 重启时扫描所有非终态 Task 下 `state='running'` 的 `task_actors`：
    - 用 `pid + process_start_time` 核对真实进程存活（因双工 stdio 管道已随旧 daemon 断开，存活的孤儿进程统一清理终止）。
    - 将中断的 `running` Worker 标为 `failed`（保留 worktree 和 `session_id`），并向 Lead Mailbox 投递 `worker_failed`（reason: daemon restarted）事件。
-   - 将中断的 `running` Lead 标为 `idle`（或按外部副作用边界进 `reconcile`：若 `pending_effect != ""` 仍严格遵守原不变量进 `reconcile`）。
-2. Task 恢复调度后，若 Lead Mailbox 有未投递事件，自动唤醒 Lead 盘点各 Worker 现场决定 `send` 续跑还是 `close` 重派。
+   - 将中断的 `running` Lead 标为 `idle`。若有 `pending_effect`，任务进入 `reconcile` 并保留操作记录。GitHub 和 Feishu 根据共享策略提示 `/resume` 回查。`/resume --confirm` 通过当前 attention ID 和 revision 授权当前交付操作，`/resolve-unmerged` 专用于已记录的合并操作。
+   - 创建 PR 的回执未落库时，Daemon 查找唯一 PR 并验证任务分支、配置基线和候选 HEAD。若已合并，在同一事务中保存 PR 号和 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，全程只读 GitHub。已关闭未合并或身份不符时保留日志并暂停。若打开的 PR 正文有偏差，单独登记正文修复并等待新的授权（见 [daemon.md](./daemon.md) §8.1）。
+2. Task 恢复调度后，若 Lead Mailbox 有未投递事件，自动唤醒 Lead 盘点各 Worker 现场决定 `send` 续跑还是 `close` 重派；**新鲜启动恢复（重新领单）**进入 Lead 前同样先执行已合并 PR 启动预检（见 §5 与 [daemon.md](./daemon.md) §6.6），PR 已合入的直接收敛 `merged`，不再空转占用槽位；**接管热分离留下的存活控制器则直接延续原阶段，不重复预检**，checkpoint 标记延续已知的关闭 PR 启动快照。
 
 ---
 
@@ -329,7 +344,7 @@ Usage: cv-worker <command> [arguments]
 | `apps/daemon/internal/runner/driver_*.go` | 新增 | 实现 `SessionDriver` 接口及 4 个双工驱动：`driver_pi.go`（`--mode rpc`）、`driver_codex.go`（`app-server`）、`driver_claude.go`（`stream-json`）、`driver_acp.go` |
 | `apps/daemon/internal/runner/agent.go`, `adapters.go` | 精简/替换 | 废弃一次性 `-p` / `codex exec` 启动路径（Reviewer 若仅单轮也可复用 `SessionDriver` 的单 turn 能力，保持全系统只有一套执行通道） |
 | `apps/daemon/internal/worker/` | 重构 | 移除 `leadLease` 强杀逻辑、`wait`、`resume`、`run`；改为 Task 级 IPC Endpoint + `spawn`/`send`/`abort`/`close`/`list`/`status`/`logs` |
-| `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、4 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
+| `apps/daemon/internal/runner/lead.go`, `prompts.go` | 重构 | 替换为 `TaskController` 事件驱动主循环（Mailbox 消费、Wake-on-Any、5 分支判定、Watchdog、透明休眠）及新版 Lead Prompt |
 | `apps/daemon/internal/config/` | 更新 | 配置全局任务并发、Worker 并发及独立审查轮次 |
 | `apps/daemon/internal/recovery/` | 更新 | 适配 `task_actors` 与 `actor_mailbox` 的重启恢复逻辑 |
 | `apps/daemon/internal/api/` | 适配 | 将 `/tasks/{id}/runs`、SSE 事件流、人类回复/steering 端点对接到 `task_actors` / `actor_turns` / `actor_mailbox` |
@@ -349,3 +364,6 @@ Usage: cv-worker <command> [arguments]
 7. **Task 取消与资源回收**。任务取消后，关闭所有 `running` / `idle` Worker 和 Lead 进程，并回收工作区。
 8. **真实驱动冒烟**：分别在 `pi --mode rpc` 与 `codex app-server` 上验证 `Start → Send(prompt) → Send(steer) → Abort → idle → Close → Resume` 全链路。
 9. **严格基线门禁（`base_branch_stale`）**：分别在 Lead 宣告 `done` 前、Review 输出 `APPROVE` 后、以及合并锁内模拟 `origin/<base_branch>` 推进，验证均被拦截并向 Lead 投递 `base_branch_stale` 触发同步重审，且不消耗 `max_review_rounds`（连续漂移超限时转 `needs_input`）。
+10. **已合并 PR 启动预检**：`task.PRNumber > 0` 且 PR 已合入 `repo.BaseBranch`（GitHub Issue 仍 `open`，覆盖首次领单、从 `needs_input` / `reconcile` / 重启恢复的新鲜启动路径；热分离接管为阶段延续，不重复预检）→ 不启动 Lead 会话直接转 `merged`，清空过期 `reconcile_reason` / `reconcile_action` / `pending_effect`；`task.PRNumber == 0` 时 `GetPRLifecycle` 调用次数为 0；PR `closed` 未合并不误判 `merged`；`GetPRLifecycle` 失败保留单行脱敏原因且不误标终态（沿用既有 reconcile 暂停）。
+11. **`ErrNoChanges` 分流收口**：Lead 正常 `done` 后交付阶段无改动 → 重查已知 PR：已合入转 `merged`；查询成功且无已合并 PR → 暂停 `needs_input`，提示不含当前状态非法的恢复指令（无待确认操作时不出现 `/resolve-unmerged`）；查询失败 → 保留无改动诊断与脱敏根因，最终同样落在 `needs_input`（提示不含 `/resume` / `/resolve-unmerged`）。
+12. **`no_changes` 显式结单**：人工明确授权后 Lead 输出 `no_changes` → 既有 PR 已合入转 `merged`、否则转 `cancelled`，全程无 PR 交付；存在活跃 Worker 或未消费 Mailbox 消息时控制器经 `system_nudge` 拒绝收单；主 worktree 出现新增改动或 HEAD 前移由 Daemon 只读护栏拒绝（保持状态、走既有失败处理，不是 `system_nudge`）；未知 `status` 仍被严格 JSON 协议拒绝。

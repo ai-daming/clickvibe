@@ -113,6 +113,65 @@ func TestRunLifecycleConsistency(t *testing.T) {
 	}
 }
 
+// TestLegacyRunProgressOmitsActorMetadata pins the legacy contract: progress
+// events of runs without an actor identity never carry actor_id or attempt
+// (the legacy attempt encodes review rounds, not actor turns), while the
+// legacy lifecycle events keep projecting their existing attempt untouched.
+func TestLegacyRunProgressOmitsActorMetadata(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+	w, err := Open(ctx, db, root, task, store.Run{TaskID: task.ID, Role: "reviewer"}, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	run := w.Run
+	if run.ActorID != "" || run.Attempt != 1 {
+		t.Fatalf("legacy run identity: %+v", run)
+	}
+	// SourceSeq exercises the deduplicated sequenced progress path.
+	if err := w.Trace(ctx, Entry{Type: "stdout", Action: "legacy", TokensIn: 3, TokensOut: 1, SourceSeq: 6, SourceIndex: 1}); err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	fin := run
+	fin.Status = "succeeded"
+	if err := w.Finish(ctx, fin); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress := 0
+	for _, event := range events {
+		if event.RunID == nil || *event.RunID != run.ID {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := payload["actor_id"]; ok {
+			t.Fatalf("legacy %s carries actor_id: %s", event.Type, event.Payload)
+		}
+		switch event.Type {
+		case "run.progress":
+			progress++
+			if _, ok := payload["attempt"]; ok {
+				t.Fatalf("legacy progress carries attempt: %s", event.Payload)
+			}
+		case "run.started", "run.finished":
+			// The legacy lifecycle attempt contract stays unchanged.
+			if attempt, ok := payload["attempt"].(float64); !ok || attempt < 1 {
+				t.Fatalf("legacy %s lost attempt: %s", event.Type, event.Payload)
+			}
+		}
+	}
+	if progress != 1 {
+		t.Fatalf("legacy progress events = %d, want 1", progress)
+	}
+}
+
 func TestTraceEventFailureKeepsFileOpen(t *testing.T) {
 	ctx := context.Background()
 	db, task := newTestStore(t)

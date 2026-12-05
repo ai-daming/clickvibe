@@ -33,8 +33,10 @@ type AgentRequest struct {
 	Resume     bool
 	ReadOnly   bool
 	// Env supplies daemon-owned overrides such as the active worker context.
-
 	Env map[string]string
+
+	// Set by the driver after preparing directories for a fresh launch.
+	managed managedPaths
 }
 
 type Usage struct{ In, Out int }
@@ -86,8 +88,10 @@ func Available() map[string]bool {
 }
 
 type CLI struct {
-	ControlTokenEnv string
-	Proxy           config.Proxy
+	ControlTokenEnv     string
+	Proxy               config.Proxy
+	BrowserQAExecutable string
+	StateDir            string
 }
 
 func (cli CLI) Run(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
@@ -101,15 +105,31 @@ func (cli CLI) childEnv(req AgentRequest) ([]string, error) {
 	for _, entry := range parent {
 		key, _, _ := strings.Cut(entry, "=")
 		_, overridden := req.Env[key]
-		if !overridden && !blockedChildEnv[key] && key != cli.ControlTokenEnv && !strings.HasPrefix(key, "CLICKVIBE_") {
+		if !overridden && !req.managed.ownsEnv(key) && !blockedChildEnv[key] && key != cli.ControlTokenEnv && !strings.HasPrefix(key, "CLICKVIBE_") {
 			env = append(env, entry)
 		}
 	}
 	for key, value := range req.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") {
+			return nil, fmt.Errorf("invalid child env key")
+		}
+		if req.managed.ownsEnv(key) {
+			continue
+		}
 		if blockedChildEnv[key] || key == cli.ControlTokenEnv || strings.HasPrefix(key, "CLICKVIBE_") && !workerContextEnv[key] {
 			return nil, fmt.Errorf("refusing protected child env override %q", key)
 		}
 		env = append(env, key+"="+value)
 	}
+	if req.managed.goCache != "" {
+		env = append(env, "GOCACHE="+req.managed.goCache, "TMPDIR="+req.managed.tempDir)
+	}
+	if cli.BrowserQAExecutable != "" {
+		env = append(env, "CLICKVIBE_BROWSER_QA="+cli.BrowserQAExecutable)
+	}
 	return cli.Proxy.ApplyEnv(env), nil
+}
+
+func (paths managedPaths) ownsEnv(key string) bool {
+	return paths.goCache != "" && (key == "GOCACHE" || key == "TMPDIR")
 }

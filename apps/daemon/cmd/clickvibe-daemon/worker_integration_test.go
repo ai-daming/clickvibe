@@ -37,10 +37,27 @@ type deliveryHost struct {
 	checksPendingPoll int
 	created           int
 	merged            int
+	issueClosed       bool
 }
 
 func (h *deliveryHost) GetIssue(_ context.Context, repo config.Repo, _ string) (discovery.Issue, error) {
-	return discovery.Issue{Repo: repo.Repo, Number: 1, Title: "Update two files", State: "open"}, nil
+	state := "open"
+	if h.issueClosed {
+		state = "closed"
+	}
+	return discovery.Issue{Repo: repo.Repo, Number: 1, Title: "Update two files", State: state}, nil
+}
+
+func (h *deliveryHost) CloseIssue(_ context.Context, repo config.Repo, number int) error {
+	if repo.Repo != fixtureRepo || number != 1 || h.merged != 1 || h.issueClosed {
+		return errors.New("unexpected source issue closure")
+	}
+	h.issueClosed = true
+	return nil
+}
+
+func (h *deliveryHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
 }
 
 func (h *deliveryHost) GetPR(ctx context.Context, repo config.Repo, _ int) (merge.PullRequest, error) {
@@ -89,13 +106,43 @@ func (h *deliveryHost) GetBranchSHA(ctx context.Context, _ config.Repo, branch s
 	return out, err == nil, err
 }
 
+// GetCommit serves the exact merged-commit evidence from the local origin:
+// git rev-list --parents on the exact OID — the commit's identity plus Git's
+// own ordered parent list, never a ref or a show-format projection.
+func (h *deliveryHost) GetCommit(ctx context.Context, _ config.Repo, oid string) (merge.Commit, error) {
+	if oid == "" {
+		return merge.Commit{}, errors.New("a merged commit oid is required")
+	}
+	out, err := deliveryGit(ctx, h.origin, "rev-list", "--parents", "-n", "1", oid)
+	if err != nil {
+		return merge.Commit{}, fmt.Errorf("read merged commit: %w", err)
+	}
+	fields := strings.Fields(out)
+	return merge.Commit{SHA: fields[0], Parents: fields[1:]}, nil
+}
+
 func (h *deliveryHost) MergePR(ctx context.Context, repo config.Repo, number int, expectedSHA string) error {
 	got, err := h.GetPR(ctx, repo, number)
 	if err != nil || got.HeadSHA != expectedSHA || got.State != "open" {
 		return errors.Join(errors.New("merge candidate was not pinned"), err)
 	}
+	// Materialize GitHub's merge result on the local origin: a real
+	// two-parent commit with the pre-merge base first, second the PR head.
+	base := got.BaseSHA
+	tree, err := deliveryGit(ctx, h.origin, "rev-parse", "refs/heads/"+got.BaseBranch+"^{tree}")
+	if err != nil {
+		return errors.Join(errors.New("merge could not read the base tree"), err)
+	}
+	oid, err := deliveryGit(ctx, h.origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+		"commit-tree", tree, "-p", base, "-p", expectedSHA, "-m", fmt.Sprintf("Merge PR #%d", number))
+	if err != nil {
+		return errors.Join(errors.New("merge could not create the merge commit"), err)
+	}
+	if _, err := deliveryGit(ctx, h.origin, "update-ref", "refs/heads/"+got.BaseBranch, oid, base); err != nil {
+		return errors.Join(errors.New("merge could not advance the base branch"), err)
+	}
 	h.merged++
-	h.pr.State = "merged"
+	h.pr.MergeCommitOID, h.pr.State = oid, "merged"
 	return nil
 }
 
@@ -465,9 +512,17 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	request("POST", route+"/actions/approve_merge", "{}")
 	final := dispatch()
-	if final.State != store.Merged || host.created != 1 || host.merged != 1 || git(origin, "show", fixtureBranch+":a.txt") != "refined a" ||
+	if final.State != store.Merged || host.created != 1 || host.merged != 1 || !host.issueClosed || git(origin, "show", fixtureBranch+":a.txt") != "refined a" ||
 		git(origin, "show", fixtureBranch+":b.txt") != "repaired b" {
 		t.Fatalf("wrong delivery outcome: %+v, created=%d, merged=%d", final, host.created, host.merged)
+	}
+	// The local origin must carry the recorded merge as a real two-parent
+	// commit (pre-merge base first, reviewed head second), matching the
+	// merged-commit evidence the finalization proof fetched.
+	mergeOID := git(origin, "rev-parse", "refs/heads/main")
+	if mergeOID != host.pr.MergeCommitOID || git(origin, "rev-parse", "refs/heads/main^2") != final.ReviewedSHA {
+		t.Fatalf("origin merge commit does not match the recorded evidence: oid=%s recorded=%s head-parent=%s reviewed=%s",
+			mergeOID, host.pr.MergeCommitOID, git(origin, "rev-parse", "refs/heads/main^2"), final.ReviewedSHA)
 	}
 	runs, err := db.Runs(ctx, final.ID, false)
 	if err != nil {

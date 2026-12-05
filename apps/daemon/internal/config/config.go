@@ -47,6 +47,12 @@ const (
 	DefaultListen   = "127.0.0.1:7857"
 	ControlTokenEnv = "CLICKVIBE_DAEMON_TOKEN"
 
+	// DefaultLeadSessionResetTokens is the context-size threshold (input
+	// tokens of the last model call in the prior completed Lead turn) above
+	// which a new Lead control round starts a fresh session instead of
+	// resuming the previous one. Zero disables token-based rotation.
+	DefaultLeadSessionResetTokens = 200000
+
 	SandboxWorkspaceWrite   = "workspace-write"
 	SandboxDangerFullAccess = "danger-full-access"
 	SandboxReadOnly         = "read-only"
@@ -58,11 +64,20 @@ var validSandboxes = map[string]bool{
 	SandboxReadOnly:         true,
 }
 
+// PiDelegate configures a Codex worker to act as a local supervisor that
+// invokes the Pi CLI inside its worktree for substantive edits and iterative
+// follow-up before reporting back to the Lead.
+type PiDelegate struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
 // Role selects a backend/model pair for one agent role.
 type Role struct {
-	Backend string `json:"backend"`
-	Model   string `json:"model"`
-	Sandbox string `json:"sandbox,omitempty"`
+	Backend    string      `json:"backend"`
+	Model      string      `json:"model"`
+	Sandbox    string      `json:"sandbox,omitempty"`
+	DelegatePi *PiDelegate `json:"delegate_pi,omitempty"`
 }
 
 // Roles assigns backends to the three agent roles.
@@ -85,7 +100,9 @@ type Repo struct {
 	WorkerTurnTimeoutMinutes  int      `json:"worker_turn_timeout_minutes"`
 	WorktreeSetupCmd          string   `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           int      `json:"max_review_rounds"`
+	MaxCIRepairRounds         int      `json:"max_ci_repair_rounds"`
 	MaxConsecutiveDesignTrips int      `json:"max_consecutive_design_trips"`
+	LeadSessionResetTokens    int      `json:"lead_session_reset_tokens"`
 	RequiredLabel             string   `json:"required_label,omitempty"`
 	GitHubCommentFeedback     bool     `json:"github_comment_feedback"`
 	AuthorizedResponders      []string `json:"authorized_responders"`
@@ -129,7 +146,9 @@ type defaultsDoc struct {
 	WorkerTurnTimeoutMinutes  *int     `json:"worker_turn_timeout_minutes,omitempty"`
 	WorktreeSetupCmd          *string  `json:"worktree_setup_cmd,omitempty"`
 	MaxReviewRounds           *int     `json:"max_review_rounds,omitempty"`
+	MaxCIRepairRounds         *int     `json:"max_ci_repair_rounds,omitempty"`
 	MaxConsecutiveDesignTrips *int     `json:"max_consecutive_design_trips,omitempty"`
+	LeadSessionResetTokens    *int     `json:"lead_session_reset_tokens,omitempty"`
 	RequiredLabel             *string  `json:"required_label,omitempty"`
 	GitHubCommentFeedback     *bool    `json:"github_comment_feedback,omitempty"`
 	AuthorizedResponders      []string `json:"authorized_responders,omitempty"`
@@ -253,9 +272,15 @@ func Parse(data []byte) (Config, error) {
 
 	def := resolveDefaults(raw.Defaults)
 
-	// Validate the default even if every repo supplies its own threshold.
+	// Validate defaults even if every repo supplies its own thresholds.
 	if def.MaxConsecutiveDesignTrips < 0 {
 		return Config{}, fmt.Errorf("config: defaults.max_consecutive_design_trips must be >= 0")
+	}
+	if def.MaxCIRepairRounds < 0 {
+		return Config{}, fmt.Errorf("config: defaults.max_ci_repair_rounds must be >= 0")
+	}
+	if def.LeadSessionResetTokens < 0 {
+		return Config{}, fmt.Errorf("config: defaults.lead_session_reset_tokens must be >= 0")
 	}
 
 	for i, r := range raw.Repos {
@@ -300,7 +325,9 @@ func resolveDefaults(raw *defaultsDoc) Repo {
 		MaxWorkersPerTask:         3,
 		WorkerTurnTimeoutMinutes:  20,
 		MaxReviewRounds:           3,
+		MaxCIRepairRounds:         3,
 		MaxConsecutiveDesignTrips: 2,
+		LeadSessionResetTokens:    DefaultLeadSessionResetTokens,
 		AuthorizedResponders:      []string{},
 		Roles: Roles{
 			Lead:     Role{Backend: BackendCodex, Model: "default"},
@@ -343,8 +370,14 @@ func applyDefaultsOverlay(dst *Repo, ov *defaultsDoc) {
 	if ov.MaxReviewRounds != nil {
 		dst.MaxReviewRounds = *ov.MaxReviewRounds
 	}
+	if ov.MaxCIRepairRounds != nil {
+		dst.MaxCIRepairRounds = *ov.MaxCIRepairRounds
+	}
 	if ov.MaxConsecutiveDesignTrips != nil {
 		dst.MaxConsecutiveDesignTrips = *ov.MaxConsecutiveDesignTrips
+	}
+	if ov.LeadSessionResetTokens != nil {
+		dst.LeadSessionResetTokens = *ov.LeadSessionResetTokens
 	}
 	if ov.RequiredLabel != nil {
 		dst.RequiredLabel = strings.TrimSpace(*ov.RequiredLabel)
@@ -369,14 +402,45 @@ func applyRolesOverlay(dst *Roles, ov *Roles) {
 
 // applyRoleOverlay sparsely merges one role.
 func applyRoleOverlay(dst *Role, ov Role) {
+	backendChanged := false
 	if strings.TrimSpace(ov.Backend) != "" {
-		dst.Backend = strings.TrimSpace(ov.Backend)
+		next := strings.TrimSpace(ov.Backend)
+		backendChanged = next != dst.Backend
+		dst.Backend = next
 	}
 	if strings.TrimSpace(ov.Model) != "" {
 		dst.Model = strings.TrimSpace(ov.Model)
 	}
 	if strings.TrimSpace(ov.Sandbox) != "" {
 		dst.Sandbox = strings.TrimSpace(ov.Sandbox)
+	}
+	if ov.DelegatePi != nil {
+		provider := strings.TrimSpace(ov.DelegatePi.Provider)
+		model := strings.TrimSpace(ov.DelegatePi.Model)
+		if provider == "" && model == "" {
+			// An explicit empty object opts out of a defaulted delegate_pi.
+			dst.DelegatePi = nil
+		} else {
+			merged := &PiDelegate{}
+			if dst.DelegatePi != nil {
+				*merged = *dst.DelegatePi
+			}
+			if provider != "" {
+				merged.Provider = provider
+			}
+			if model != "" {
+				merged.Model = model
+			}
+			dst.DelegatePi = merged
+		}
+	} else if backendChanged && dst.Backend != BackendCodex {
+		// Switching a repo's backend away from codex clears an inherited default
+		// delegate_pi unless the override explicitly specifies one.
+		dst.DelegatePi = nil
+	} else if dst.DelegatePi != nil {
+		// Clone inherited pointer so per-repo copies never alias defaults.
+		copied := *dst.DelegatePi
+		dst.DelegatePi = &copied
 	}
 }
 
@@ -462,9 +526,17 @@ func validateRepo(r Repo) error {
 	if r.MaxReviewRounds <= 0 {
 		return fmt.Errorf("max_review_rounds must be > 0")
 	}
+	if r.MaxCIRepairRounds < 0 {
+		return fmt.Errorf("max_ci_repair_rounds must be >= 0")
+	}
 	// Zero is a valid opt-out: it disables the design-trip early escalation.
 	if r.MaxConsecutiveDesignTrips < 0 {
 		return fmt.Errorf("max_consecutive_design_trips must be >= 0")
+	}
+	// Zero is a valid opt-out: it disables token-based Lead session rotation;
+	// DESIGN_TRIPPED session resets are unaffected.
+	if r.LeadSessionResetTokens < 0 {
+		return fmt.Errorf("lead_session_reset_tokens must be >= 0")
 	}
 	for _, entry := range []struct {
 		name string
@@ -479,6 +551,36 @@ func validateRepo(r Repo) error {
 		}
 		if entry.role.Sandbox != "" && !validSandboxes[entry.role.Sandbox] {
 			return fmt.Errorf("roles.%s.sandbox %q must be one of workspace-write/danger-full-access/read-only", entry.name, entry.role.Sandbox)
+		}
+		if entry.role.DelegatePi != nil {
+			if entry.name != "worker" {
+				return fmt.Errorf("roles.%s.delegate_pi is only supported on the worker role", entry.name)
+			}
+			if entry.role.Backend != BackendCodex {
+				return fmt.Errorf("roles.worker.delegate_pi requires backend %q, got %q", BackendCodex, entry.role.Backend)
+			}
+			if err := validatePiDelegateToken("provider", entry.role.DelegatePi.Provider); err != nil {
+				return err
+			}
+			if err := validatePiDelegateToken("model", entry.role.DelegatePi.Model); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePiDelegateToken(field, value string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fmt.Errorf("roles.worker.delegate_pi.%s is required", field)
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.', r == '/', r == ':':
+		default:
+			return fmt.Errorf("roles.worker.delegate_pi.%s %q contains unsupported character %q", field, value, r)
 		}
 	}
 	return nil
