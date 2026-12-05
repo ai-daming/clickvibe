@@ -931,7 +931,7 @@ func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
 		t.Fatalf("merged snapshot = key %s card %+v", item.Key, card)
 	}
 	if card.MergedTiming != "⏱️ 总耗时 5m（实际执行 1m） · 🛠️ 1 Worker / 1 轮（1m）" ||
-		card.MergedTokens != "🪙 Token：Worker(test-model) 入 1.2K/出 50" {
+		card.MergedTokens != "🪙 Token：🛠️ Worker(test-model) 入 1.2K/出 50" {
 		t.Fatalf("merged statistics = %q / %q", card.MergedTiming, card.MergedTokens)
 	}
 	notice, err := st.OutboxItem(ctx, notifyKey(testIssue, "merged", ""))

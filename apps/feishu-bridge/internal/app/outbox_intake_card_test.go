@@ -1156,7 +1156,7 @@ func TestIntakeCardFinishHistoryReadFailureRecoversWithSafeCause(t *testing.T) {
 
 func TestMergedCardPatchCarriesSanitizedStatsLines(t *testing.T) {
 	const pr = "https://github.com/octo/demo/pull/9"
-	const storedTokens = "输入 1,234 · 输出 567"
+	const storedTokens = "🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M/出 8.1K · 🛠️ Worker(claude-sonnet-4-5) 入 1.1M/出 22K"
 	storedTiming := "总耗时 2分13秒\nworker 输出附带 ghp_ABCDEFGHIJKLMNOPQRSTUV 泄漏\n"
 	fx := &execCardFixture{patchAccept: mergedCardHeader}
 	h := newExecCardHarness(t, fx)
@@ -1178,7 +1178,7 @@ func TestMergedCardPatchCarriesSanitizedStatsLines(t *testing.T) {
 	}
 	wantDivs := []string{
 		"总耗时 2分13秒 worker 输出附带 [REDACTED] 泄漏",
-		"输入 1,234 · 输出 567",
+		"🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M/出 8.1K · 🛠️ Worker(claude-sonnet-4-5) 入 1.1M/出 22K",
 	}
 	if len(patch.Body.Elements) != len(wantDivs)+2 {
 		t.Fatalf("merged body elements = %d, want summary row + %d stats lines + panel",

@@ -16,6 +16,12 @@ import (
 
 const mergedStatsLineBudget = 600
 
+const (
+	mergedLeadIcon   = "🧑‍✈️"
+	mergedWorkerIcon = "🛠️"
+	mergedReviewIcon = "🔍"
+)
+
 type mergedRoleStats struct {
 	rounds int
 	ms     int64
@@ -53,7 +59,8 @@ func (s *Service) summarizeMergedStats(task daemonclient.Task, runs []daemonclie
 			}
 		}
 		switch run.Status {
-		case "failed", "aborted", "interrupted":
+		// Wire run_history maps aborted Worker turns to "stopped".
+		case "failed", "aborted", "interrupted", "stopped":
 			failures++
 		}
 		if run.TokensIn > 0 || run.TokensOut > 0 {
@@ -79,13 +86,13 @@ func (s *Service) summarizeMergedStats(task daemonclient.Task, runs []daemonclie
 		times = append(times, "⏱️ 实际执行 "+mergedFormatDuration(executionMS))
 	}
 	if lead := roles["lead"]; lead != nil {
-		times = append(times, fmt.Sprintf("🧑‍✈️ Lead %d 轮%s", lead.rounds, mergedDurationSuffix(lead.ms)))
+		times = append(times, fmt.Sprintf("%s Lead %d 轮%s", mergedLeadIcon, lead.rounds, mergedDurationSuffix(lead.ms)))
 	}
 	if worker := roles["worker"]; worker != nil {
-		times = append(times, fmt.Sprintf("🛠️ %d Worker / %d 轮%s", len(workers)+anonymousWorkers, worker.rounds, mergedDurationSuffix(worker.ms)))
+		times = append(times, fmt.Sprintf("%s %d Worker / %d 轮%s", mergedWorkerIcon, len(workers)+anonymousWorkers, worker.rounds, mergedDurationSuffix(worker.ms)))
 	}
 	if review := roles["reviewer"]; review != nil {
-		times = append(times, fmt.Sprintf("🔍 Review %d 轮%s", review.rounds, mergedDurationSuffix(review.ms)))
+		times = append(times, fmt.Sprintf("%s Review %d 轮%s", mergedReviewIcon, review.rounds, mergedDurationSuffix(review.ms)))
 	}
 	if failures > 0 {
 		times = append(times, fmt.Sprintf("⚠️ 失败重试 %d 次", failures))
@@ -95,7 +102,7 @@ func (s *Service) summarizeMergedStats(task daemonclient.Task, runs []daemonclie
 
 func (s *Service) mergedTokenLine(roles map[string]*mergedRoleStats) string {
 	roleOrder := []string{"lead", "worker", "reviewer", "merge"}
-	roleLabels := []string{"Lead", "Worker", "Review", "Merge"}
+	roleLabels := []string{mergedLeadIcon + " Lead", mergedWorkerIcon + " Worker", mergedReviewIcon + " Review", "Merge"}
 	ordered := make([]string, 0, len(roles))
 	for role := range roles {
 		ordered = append(ordered, role)

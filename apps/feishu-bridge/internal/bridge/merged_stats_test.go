@@ -60,8 +60,8 @@ func TestSummarizeMergedStatsFullExample(t *testing.T) {
 	if timing != wantTiming {
 		t.Errorf("timing =\n%q\nwant\n%q", timing, wantTiming)
 	}
-	wantTokens := "🪙 Token：Lead(gpt) 入 3.2M/出 8.1K · " +
-		"Worker(claude-sonnet-4-5) 入 1.1M/出 22K · Review(gpt) 入 400K/出 5K"
+	wantTokens := "🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M/出 8.1K · " +
+		"🛠️ Worker(claude-sonnet-4-5) 入 1.1M/出 22K · 🔍 Review(gpt) 入 400K/出 5K"
 	if tokens != wantTokens {
 		t.Errorf("tokens =\n%q\nwant\n%q", tokens, wantTokens)
 	}
@@ -136,6 +136,23 @@ func TestSummarizeMergedStatsWorkerCounting(t *testing.T) {
 	}
 }
 
+// TestSummarizeMergedStatsStoppedWorkerFailure pins the wire contract from
+// daemon run_history: aborted Worker turns surface as status "stopped" and
+// must count as failed retries alongside failed and aborted statuses.
+func TestSummarizeMergedStatsStoppedWorkerFailure(t *testing.T) {
+	runs := []daemonclient.TaskRun{
+		mergedRun("worker", "w-1", "pi", "m", "stopped", 60_000, 0, 0),
+		mergedRun("worker", "w-2", "pi", "m", "failed", 60_000, 0, 0),
+		mergedRun("reviewer", "", "pi", "m", "aborted", 60_000, 0, 0),
+		mergedRun("worker", "w-3", "pi", "m", "done", 60_000, 0, 0),
+	}
+	timing, _ := (&Service{}).summarizeMergedStats(daemonclient.Task{}, runs)
+	want := "⏱️ 实际执行 4m · 🛠️ 3 Worker / 3 轮（3m） · 🔍 Review 1 轮（1m） · ⚠️ 失败重试 3 次"
+	if timing != want {
+		t.Errorf("timing =\n%q\nwant\n%q", timing, want)
+	}
+}
+
 // TestSummarizeMergedStatsDurationFallbacks pins the unknown-vs-zero rule:
 // terminal runs without duration_ms fall back to a positive started/
 // finished interval; running or legacy runs without usable data are
@@ -178,9 +195,9 @@ func TestSummarizeMergedStatsDeterministicOrdering(t *testing.T) {
 	}
 	_, tokens := (&Service{}).summarizeMergedStats(daemonclient.Task{}, runs)
 
-	want := "🪙 Token：Lead(alpha) 入 1K · Lead(beta) 入 1K · " +
-		"Worker(aa) 入 1K · Worker(zz) 入 1K · " +
-		"Review(rv-1) 入 1K · Review(rv-2) 入 1K · " +
+	want := "🪙 Token：🧑‍✈️ Lead(alpha) 入 1K · 🧑‍✈️ Lead(beta) 入 1K · " +
+		"🛠️ Worker(aa) 入 1K · 🛠️ Worker(zz) 入 1K · " +
+		"🔍 Review(rv-1) 入 1K · 🔍 Review(rv-2) 入 1K · " +
 		"Merge(m1) 入 1K · zeta 入 1K"
 	if tokens != want {
 		t.Errorf("tokens =\n%q\nwant\n%q", tokens, want)
@@ -197,7 +214,7 @@ func TestSummarizeMergedStatsModelFallbacks(t *testing.T) {
 	}
 	_, tokens := (&Service{}).summarizeMergedStats(daemonclient.Task{}, runs)
 
-	want := "🪙 Token：Lead(pi) 入 1K · Worker(codex) 入 2K · Review(未知) 出 300"
+	want := "🪙 Token：🧑‍✈️ Lead(pi) 入 1K · 🛠️ Worker(codex) 入 2K · 🔍 Review(未知) 出 300"
 	if tokens != want {
 		t.Errorf("tokens =\n%q\nwant\n%q", tokens, want)
 	}

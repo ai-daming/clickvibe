@@ -669,7 +669,7 @@ func TestIntakeCardJSONMergedStatsLines(t *testing.T) {
 
 	testingCard := base
 	testingCard.MergedTiming = "🧑‍✈️ Lead 2 轮\nworker\t×2 隐\u200f形"
-	testingCard.MergedTokens = "  <at id=all> & [model](link)  "
+	testingCard.MergedTokens = "  🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M · <at id=all> & [model](link)  "
 	env := decodeCard(t, testingCard)
 	if len(env.Body.Elements) != 4 {
 		t.Fatalf("merged body elements = %d, want summary row, timing, tokens and panel", len(env.Body.Elements))
@@ -678,7 +678,7 @@ func TestIntakeCardJSONMergedStatsLines(t *testing.T) {
 		t.Fatalf("merged summary = %q", line)
 	}
 	decodeStatDiv(t, env.Body.Elements[1], "🧑‍✈️ Lead 2 轮 worker ×2 隐形", "timing")
-	decodeStatDiv(t, env.Body.Elements[2], "<at id=all> & [model](link)", "tokens")
+	decodeStatDiv(t, env.Body.Elements[2], "🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M · <at id=all> & [model](link)", "tokens")
 	panel := decodeMergedPanel(t, env, 3)
 	if panel.Expanded || panel.Header.Title.Content != "处理过程" {
 		t.Errorf("last element = (expanded:%v header:%q)", panel.Expanded, panel.Header.Title.Content)
