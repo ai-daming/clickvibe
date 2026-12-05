@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 )
 
 // Outbox is one idempotent Feishu send: replies, notifications, root topic
@@ -55,6 +57,22 @@ type OutboundPayload struct {
 // from a storage error and from "already claimed" so callers can resolve a
 // superseded row locally — never by replaying a write.
 var ErrOutboxSuperseded = errors.New("outbox card patch superseded by a newer delivered snapshot")
+
+// PreflightProofOversized reports whether this row is a durable preflight
+// proof (exact notice or recovery key namespace) whose text exceeds the
+// transport's no-mention budget: it can never reach the requester unclipped
+// and must never be dispatched or recorded as delivered. The key is checked
+// before the payload is decoded; other rows are never oversized.
+func (o Outbox) PreflightProofOversized() bool {
+	if !IsPreflightNoticeKey(o.Key) && !IsPreflightRecoveryKey(o.Key) {
+		return false
+	}
+	var p OutboundPayload
+	if json.Unmarshal(o.Payload, &p) != nil || p.Text == "" {
+		return false
+	}
+	return !feishu.FitsPlainOutgoingBudget(p.Text)
+}
 
 // Evidence kinds reported with ErrOutboxSuperseded. Both are bounded,
 // secret-free diagnostics.
@@ -456,8 +474,8 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 
 // BeginOutbox durably marks the start of a Feishu send attempt for the
 // item's first attempt and reports eligibility. It returns false when the
-// item is not pending or when its retry age reached the deadline, in which
-// case the item is parked instead of risking a duplicate send.
+// item is not pending. Expired attempts and oversized preflight proof park
+// locally without another Feishu write.
 func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 	eligible := false
 	err := s.Change(ctx, func(tx *Tx) error {
@@ -472,22 +490,19 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 			return nil
 		}
 		now := s.now()
+		expired := !item.FirstAttemptAt.IsZero() && now.Sub(item.FirstAttemptAt) >= outboxRetryDeadline
+		if expired || item.PreflightProofOversized() {
+			_, err := tx.Exec(
+				"UPDATE outbox SET status=? WHERE key=? AND status=?",
+				OutboxParked, key, OutboxPending)
+			return err
+		}
 		if item.FirstAttemptAt.IsZero() {
 			if _, err := tx.Exec(
 				"UPDATE outbox SET first_attempt_at=? WHERE key=? AND status=?",
 				ms(now), key, OutboxPending); err != nil {
 				return err
 			}
-			eligible = true
-			return nil
-		}
-		if now.Sub(item.FirstAttemptAt) >= outboxRetryDeadline {
-			if _, err := tx.Exec(
-				"UPDATE outbox SET status=? WHERE key=? AND status=?",
-				OutboxParked, key, OutboxPending); err != nil {
-				return err
-			}
-			return nil
 		}
 		eligible = true
 		return nil
@@ -789,6 +804,7 @@ func preflightRecoverySource(item Outbox, target string) (OutboundPayload, bool)
 	case anchor == "" || card.Anchor != anchor: // expected anchor, same intake/batch
 	case !card.Finished || card.CardOnly: // final evidence/question snapshot only
 	case strings.TrimSpace(p.Text) == "": // nonempty trusted original text
+	case !feishu.FitsPlainOutgoingBudget(p.Text): // oversized originals never stage
 	case p.ExecutionCardPatchMessageID != target: // exact journaled dispatch target
 	case p.ReplyTo == "" || p.ReplyTo != item.RootMessageID: // valid topic reply
 	default:
@@ -1011,6 +1027,12 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
+		}
+		if item.PreflightProofOversized() {
+			// Fail closed on oversized proof: such text can never reach the
+			// requester unclipped, so no completion — pending, sent replay
+			// or upgrade — may ever record it as delivered.
+			return fmt.Errorf("%w: preflight proof %s exceeds the outgoing budget and is refused", ErrConflict, key)
 		}
 		if recoveryKey && item.Status == OutboxPending {
 			// Recovery proof only: validate the exact derived recovery against

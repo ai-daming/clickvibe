@@ -273,3 +273,114 @@ func idempotencyTestUUID(key string) string {
 	}
 	return uuid
 }
+
+// An oversized proof persisted by an older binary fails closed at the App
+// boundary: the journaled claimed row still parks locally (no recovery is
+// staged for oversized originals), BeginOutbox quarantines unclaimed rows
+// into parked_outbox (including an already-staged oversized recovery row),
+// and nothing ever reaches Feishu.
+func TestReviewPreflightOversizedLegacyProofFailsClosed(t *testing.T) {
+	oversized := strings.Repeat("预检", 2000) // 4000 runes > budget
+	noticeKey := store.PreflightNoticeKey(preflightTestIntake, preflightTestThrough)
+	recoveryKey := store.PreflightRecoveryKey(preflightTestIntake, preflightTestThrough)
+
+	t.Run("journaled_parks_without_recovery", func(t *testing.T) {
+		fx := &intakeCardFixture{}
+		h := newIntakeCardHarness(t, fx)
+		ctx := t.Context()
+		if _, err := h.db.CreateIntake(ctx, store.Intake{
+			ID: preflightTestIntake, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+			RootMessageID: "om_root1", RequesterOpenID: testRequester,
+			State: store.IntakeCollecting,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		completeIntakeCardAnchor(t, ctx, h)
+		queueIntakeCardRow(t, ctx, h, noticeKey, oversized,
+			&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+		if claimed, err := h.db.BeginExecutionCardPatch(ctx, noticeKey, intakeCardMessage); err != nil || !claimed {
+			t.Fatalf("prior-process claim: claimed=%v err=%v", claimed, err)
+		}
+
+		h.pollOutbox(t, ctx)
+		status, remoteID, marker := intakeCardRowState(t, ctx, h, noticeKey)
+		if status != store.OutboxParked || remoteID != "" || marker != intakeCardMessage {
+			t.Fatalf("oversized claimed row = %s %q marker=%q, want parked on its journal", status, remoteID, marker)
+		}
+		if _, err := h.db.OutboxItem(ctx, recoveryKey); err == nil {
+			t.Fatal("recovery staged for an oversized original")
+		}
+		if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load() + fx.textReplies.Load(); got != 0 {
+			t.Fatalf("oversized proof touched feishu: auth+PATCH+GET+text=%d, want 0", got)
+		}
+		requireIntakeCardLog(t, fx, []string{"parked for human verification"}, nil)
+	})
+
+	t.Run("pending_quarantined_into_parked_outbox", func(t *testing.T) {
+		fx := &intakeCardFixture{}
+		h := newIntakeCardHarness(t, fx)
+		ctx := t.Context()
+		if _, err := h.db.CreateIntake(ctx, store.Intake{
+			ID: preflightTestIntake, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+			RootMessageID: "om_root1", RequesterOpenID: testRequester,
+			State: store.IntakeCollecting,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		completeIntakeCardAnchor(t, ctx, h)
+		queueIntakeCardRow(t, ctx, h, noticeKey, oversized,
+			&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true})
+
+		for range 3 {
+			h.pollOutbox(t, ctx)
+		}
+		status, remoteID, _ := intakeCardRowState(t, ctx, h, noticeKey)
+		if status != store.OutboxParked || remoteID != "" {
+			t.Fatalf("oversized pending row = %s %q, want parked before any attempt", status, remoteID)
+		}
+		parked, err := h.db.ListParkedOutbox(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range parked {
+			if item.Key == noticeKey {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("oversized row missing from parked_outbox")
+		}
+		if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load() + fx.textReplies.Load(); got != 0 {
+			t.Fatalf("oversized proof touched feishu: auth+PATCH+GET+text=%d, want 0", got)
+		}
+		requireIntakeCardLog(t, fx, []string{"oversized preflight proof parked before attempt"}, nil)
+	})
+
+	t.Run("already_staged_oversized_recovery", func(t *testing.T) {
+		fx := &intakeCardFixture{}
+		h := newIntakeCardHarness(t, fx)
+		ctx := t.Context()
+		if _, err := h.db.CreateIntake(ctx, store.Intake{
+			ID: preflightTestIntake, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+			RootMessageID: "om_root1", RequesterOpenID: testRequester,
+			State: store.IntakeCollecting,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// An oversized recovery-shaped row persisted by an older binary.
+		queueIntakeCardRow(t, ctx, h, recoveryKey, oversized, nil)
+
+		for range 3 {
+			h.pollOutbox(t, ctx)
+		}
+		item, err := h.db.OutboxItem(ctx, recoveryKey)
+		if err != nil || item.Status != store.OutboxParked || item.MessageID != "" {
+			t.Fatalf("oversized recovery row = %+v (err=%v), want parked without receipt", item, err)
+		}
+		if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load() + fx.textReplies.Load(); got != 0 {
+			t.Fatalf("oversized recovery touched feishu: auth+PATCH+GET+text=%d, want 0", got)
+		}
+		requireIntakeCardLog(t, fx, []string{"oversized preflight proof parked before attempt"}, nil)
+	})
+}

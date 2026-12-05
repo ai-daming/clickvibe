@@ -109,7 +109,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		return
 	}
 	if !eligible {
-		// Parked past the retry deadline or not pending anymore.
+		// Parked past the retry deadline, quarantined as oversized preflight
+		// proof, or not pending anymore.
+		if item.PreflightProofOversized() {
+			a.logger().Warn("oversized preflight proof parked before attempt; kept for operator",
+				"key", item.Key, "phase", "preflight:text")
+		}
 		return
 	}
 	if p.IntakeCard != nil && a.deliverIntakeCard(ctx, item, client, p) {

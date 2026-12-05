@@ -16,7 +16,12 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +44,291 @@ func pfParkNoticeLegacySQLite(t *testing.T, db *store.Store, intakeID, through s
 	}
 	if _, err := db.OutboxItem(ctx, store.PreflightRecoveryKey(intakeID, through)); err == nil {
 		t.Fatal("legacy park must not stage a recovery row")
+	}
+}
+
+// pfSeedHitSQLite seeds a collecting intake with one requester turn and
+// runs processIntake against the given scripted hit on real SQLite.
+func pfSeedHitSQLite(t *testing.T, ag *fakeAgent, gh *fakeGH, intakeID string, hit Result) (*Service, *store.Store, store.Intake) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	svc, _, _ := newTestService(t, db, ag, gh)
+	svc.opts.Debounce = 0
+	in := store.Intake{
+		ID: intakeID, Bot: testRoute.Bot, ChatID: testRoute.ChatID,
+		Repo: testRoute.Repo, RootMessageID: "om_" + intakeID,
+		RequesterOpenID: "ou_req", State: StateCollecting,
+	}
+	ctx := context.Background()
+	if _, err := db.CreateIntake(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddMessage(ctx, store.Message{
+		IntakeID: in.ID, MessageID: "m1", SenderOpenID: "ou_req", Role: RoleUser,
+		Text: "帮我加一个导出功能", CreatedAt: time.Now().Add(-time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ag.results = []Result{hit}
+	svc.processIntake(ctx, in)
+	return svc, db, in
+}
+
+// A valid model Reply far beyond the transport budget must never clip the
+// proof away: the durable marker and notice payload keep the mandatory
+// heading, the COMPLETE evidence entries in order and the FULL requester
+// question under the shared no-mention budget (Reply omitted), and that
+// exact durable text reaches real local Feishu HTTP unclipped.
+func TestReviewPreflightLongReplyBoundedProofReachesFeishu(t *testing.T) {
+	hit := Result{
+		Intent: IntentAlreadySatisfied,
+		Reply:  strings.Repeat("这个功能其实已经基本实现了，", 400), // far beyond budget
+		PreflightEvidence: []PreflightEvidence{
+			{Path: "web/src/export.ts", Fact: "导出入口已实装，走同一个后端接口"},
+			{Path: "web/src/export2.ts", Fact: "导出设置也已在同一模块落地"},
+			{Path: "web/src/huge.ts", Fact: strings.Repeat("超长事实", 2000)},
+		},
+	}
+	ag := &fakeAgent{}
+	gh := &fakeGH{}
+	_, db, in := pfSeedHitSQLite(t, ag, gh, "in_f5_long", hit)
+	ctx := context.Background()
+
+	markerText := ""
+	for _, r := range mustRows(t, db, in.ID) {
+		if r.MessageID == "preflight:m1" {
+			markerText = r.Text
+		}
+	}
+	if markerText == "" {
+		t.Fatal("preflight marker missing")
+	}
+	notice, err := db.OutboxItem(ctx, preflightNoticeKey(in.ID, "m1"))
+	if err != nil || notice.Status != store.OutboxPending {
+		t.Fatalf("notice row = %+v (err=%v), want pending", notice, err)
+	}
+	var np store.OutboundPayload
+	if err := json.Unmarshal(notice.Payload, &np); err != nil {
+		t.Fatal(err)
+	}
+	if np.Text != markerText {
+		t.Fatalf("notice payload text diverges from the marker: %d vs %d runes",
+			len([]rune(np.Text)), len([]rune(markerText)))
+	}
+	const question = "\n如果不需要再建 Issue，请回复确认关闭（如「不用建了」）；如果还有没覆盖到的差异，请描述具体差异，并明确要求新建 Issue。"
+	if !feishu.FitsPlainOutgoingBudget(markerText) {
+		t.Fatalf("durable proof exceeds the budget: %d runes", len([]rune(markerText)))
+	}
+	for _, fragment := range []string{
+		"点点核对了当前分支的代码",
+		"- web/src/export.ts：导出入口已实装，走同一个后端接口\n",
+		"- web/src/export2.ts：导出设置也已在同一模块落地\n",
+		question,
+	} {
+		if !strings.Contains(markerText, fragment) {
+			t.Fatalf("bounded proof missing mandatory fragment %q in %q", fragment, markerText)
+		}
+	}
+	for _, dropped := range []string{"超长事实", "这个功能其实已经基本实现了", "…"} {
+		if strings.Contains(markerText, dropped) {
+			t.Fatalf("bounded proof must omit optional/oversized content %q: %q", dropped, markerText)
+		}
+	}
+
+	// Exercise the durable recovery path from an ambiguous card dispatch.
+	const cardID = "om_progress_long"
+	if claimed, err := db.BeginExecutionCardPatch(ctx, notice.Key, cardID); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, notice.Key, cardID); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := db.OutboxItem(ctx, store.PreflightRecoveryKeyForNotice(notice.Key))
+	if err != nil || recovery.Status != store.OutboxPending {
+		t.Fatalf("recovery row = %+v (err=%v), want pending", recovery, err)
+	}
+	var proof store.OutboundPayload
+	if err := json.Unmarshal(recovery.Payload, &proof); err != nil {
+		t.Fatal(err)
+	}
+
+	// The staged recovery reaches the Feishu HTTP fixture in-thread.
+	var mu sync.Mutex
+	var gotText, gotRoot string
+	var gotThread bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open-apis/auth/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"tenant_access_token":"t","expire":7200}`)
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages/om_"+in.ID+"/reply", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body struct {
+			Content       string `json:"content"`
+			ReplyInThread bool   `json:"reply_in_thread"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var content struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal([]byte(body.Content), &content)
+		mu.Lock()
+		gotText, gotThread = content.Text, body.ReplyInThread
+		gotRoot = r.URL.Path
+		mu.Unlock()
+		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_sent_long"}}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	client := feishu.New(feishu.Options{AppID: "cli_long", AppSecret: "s", Domain: srv.URL})
+	sent, err := client.SendTextWithMentions(ctx, recovery.ChatID, proof.ReplyTo, proof.Text, recovery.Key, proof.MentionOpenIDs)
+	if err != nil {
+		t.Fatalf("real feishu text send: %v", err)
+	}
+	if sent.MessageID != "om_sent_long" {
+		t.Fatalf("send receipt = %q, want om_sent_long", sent.MessageID)
+	}
+	mu.Lock()
+	text, threaded, root := gotText, gotThread, gotRoot
+	mu.Unlock()
+	if text != markerText || !threaded || root != "/open-apis/im/v1/messages/om_"+in.ID+"/reply" {
+		t.Fatalf("transport captured clipped/altered text (%d runes, thread=%v, path=%s)",
+			len([]rune(text)), threaded, root)
+	}
+	if err := db.CompleteOutbox(ctx, recovery.Key, sent.MessageID); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range mustRows(t, db, in.ID) {
+		if row.MessageID == store.PreflightReceiptMessageID(recovery.Key) && row.Intent == store.PreflightReceiptIntent && row.Handled {
+			return
+		}
+	}
+	t.Fatal("matching recovery receipt missing")
+}
+
+// When even the COMPLETE first evidence plus structure and question cannot
+// fit the budget, nothing is persisted: no marker, no notice row; the
+// intake stays collecting with the generic bounded failure feedback.
+func TestReviewPreflightImpossibleEvidenceFailsSafely(t *testing.T) {
+	hit := Result{
+		Intent: IntentAlreadySatisfied, Reply: "短回复",
+		PreflightEvidence: []PreflightEvidence{
+			{Path: "web/src/huge.ts", Fact: strings.Repeat("超长事实", 2000)},
+		},
+	}
+	ag := &fakeAgent{}
+	gh := &fakeGH{}
+	_, db, in := pfSeedHitSQLite(t, ag, gh, "in_f5_impossible", hit)
+	ctx := context.Background()
+	if _, err := db.OutboxItem(ctx, preflightNoticeKey(in.ID, "m1")); !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("notice row persisted despite impossible proof: %v", err)
+	}
+	for _, r := range mustRows(t, db, in.ID) {
+		if r.MessageID == "preflight:m1" {
+			t.Fatal("marker persisted despite impossible proof")
+		}
+		if r.Role == RoleUser && r.MessageID == "m1" && r.Handled {
+			t.Fatal("batch advanced despite impossible proof")
+		}
+	}
+	got, err := db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0", n)
+	}
+	retry, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:m1")
+	if err != nil || !strings.Contains(string(retry.Payload), "无法在长度限制内安全发送") {
+		t.Fatalf("bounded analysis failure feedback missing (err=%v)", err)
+	}
+}
+
+// An oversized proof persisted by an older binary fails closed even when it
+// was already SENT with a receipt: it is never honored, no decision runs,
+// and the operator gets one stable plain-text page identifying the original
+// outbox key and intake with --status guidance — no wait-forever/resend.
+func TestReviewPreflightOversizedSentProofFailsClosed(t *testing.T) {
+	oversized := strings.Repeat("预检", 2000) // 4000 runes
+	t.Run("oversized_marker_blocks_replay", func(t *testing.T) {
+		assertOversizedLegacyProofFailsClosed(t, oversized, oversized, false)
+	})
+	t.Run("oversized_outbox_blocks_sent_receipt", func(t *testing.T) {
+		assertOversizedLegacyProofFailsClosed(t, "已核对", oversized, true)
+	})
+}
+
+func assertOversizedLegacyProofFailsClosed(t *testing.T, markerText, payloadText string, originalHandled bool) {
+	t.Helper()
+	ag := &fakeAgent{}
+	gh := &fakeGH{}
+	fs := newFakeStore()
+	svc, _, _ := newTestService(t, fs, ag, gh)
+	in := pfSeedIntake(t, fs, "in_f5_big_sent")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", originalHandled)
+	pfAddMarker(t, fs, in.ID, "m1", markerText)
+	// Persist the oversized notice payload exactly as an old binary would.
+	if _, err := fs.EnqueueOutbox(context.Background(), store.Outbox{
+		Key: preflightNoticeKey(in.ID, "m1"), Bot: in.Bot, ChatID: in.ChatID,
+		RootMessageID: in.RootMessageID,
+		Payload: mustMarshal(store.OutboundPayload{Text: payloadText, ReplyTo: in.RootMessageID,
+			IntakeCard: &store.IntakeCard{Anchor: intakeCardKey(in.ID, "m1"), Finished: true}}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pfForceNoticeStatus(t, fs, in.ID, "m1", store.OutboxSent, "om_notice_m1")
+	// The legacy receipt row already exists.
+	if _, err := fs.AddMessage(context.Background(), store.Message{
+		IntakeID: in.ID, MessageID: store.PreflightReceiptMessageID(preflightNoticeKey(in.ID, "m1")),
+		Role: RoleAssistant, Intent: store.PreflightReceiptIntent,
+		Text: store.PreflightReceiptText, CreatedAt: pfReceiptAt(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "不用建了，关闭吧", false)
+
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	if ag.callCount() != 0 {
+		t.Fatalf("model ran on an oversized persisted proof: %d calls", ag.callCount())
+	}
+	got, err := fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0", n)
+	}
+	page, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight-oversize:m1")
+	if err != nil {
+		t.Fatalf("operator page missing: %v", err)
+	}
+	var pp store.OutboundPayload
+	if err := json.Unmarshal(page.Payload, &pp); err != nil {
+		t.Fatal(err)
+	}
+	if pp.IntakeCard != nil {
+		t.Fatal("operator page must be plain text")
+	}
+	for _, fragment := range []string{
+		"clickvibe-feishu --config",
+		"parked",
+		preflightNoticeKey(in.ID, "m1"),
+		in.ID,
+	} {
+		if !strings.Contains(pp.Text, fragment) {
+			t.Fatalf("operator page missing %q: %s", fragment, pp.Text)
+		}
+	}
+	if strings.Contains(pp.Text, "重新发送") || strings.Contains(pp.Text, "等待通知送达") {
+		t.Fatalf("operator page must neither resend nor wait-forever: %s", pp.Text)
 	}
 }
 
@@ -157,7 +447,7 @@ func TestReviewPreflightParkedRecoveryLifecycle(t *testing.T) {
 	if err := json.Unmarshal(parkedMsg.Payload, &pp); err != nil {
 		t.Fatal(err)
 	}
-	for _, fragment := range []string{"clickvibe-feishu --status", "parked_outbox", recoveryKey, in.ID} {
+	for _, fragment := range []string{"clickvibe-feishu --config", "parked_outbox", recoveryKey, in.ID} {
 		if !strings.Contains(pp.Text, fragment) {
 			t.Fatalf("operator copy missing %q: %s", fragment, pp.Text)
 		}

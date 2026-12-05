@@ -1403,3 +1403,90 @@ func TestCompleteOutboxPreflightRecoveryReceipt(t *testing.T) {
 		t.Fatalf("conflicting replay completion = %v, want ErrConflict", err)
 	}
 }
+
+// Oversized persisted proof fails closed everywhere: completion of the
+// original notice is refused while pending AND on the legacy already-sent
+// path, oversized originals never stage a recovery, and fabricated
+// recovery-shaped rows with oversized text are refused without receipts.
+func TestCompleteOutboxRefusesOversizedPreflightProof(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, recoveryTestIntake, "om_root_f5")
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	oversized := strings.Repeat("预检", 2000) // 4000 runes > budget
+	noticeKey := PreflightNoticeKey(recoveryTestIntake, through)
+	payload, err := json.Marshal(OutboundPayload{Text: oversized, ReplyTo: root,
+		IntakeCard: &IntakeCard{Anchor: PreflightNoticeCardAnchor(noticeKey), Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: noticeKey, Bot: "main-bot", ChatID: "oc_group",
+		ThreadID: root, RootMessageID: root, Payload: payload}); err != nil || !queued {
+		t.Fatalf("seed oversized notice: queued=%v err=%v", queued, err)
+	}
+
+	// Pending completion refused; the row is untouched.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("oversized completion = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, noticeKey); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("refusal mutated the row: %+v", item)
+	}
+
+	// The legacy already-sent path is refused too: no replay or upgrade can
+	// record clipped proof as delivered.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET status='sent', message_id='om_legacy' WHERE key=?", noticeKey)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_legacy"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("already-sent oversized proof replay = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, noticeKey); item.Status != OutboxSent || item.MessageID != "om_legacy" {
+		t.Fatalf("replay refusal mutated the row: %+v", item)
+	}
+
+	// An oversized original never stages a recovery: the qualifying
+	// predicate refuses, so the row parks plain under its journal (fresh
+	// pending row: the first one is already sent above).
+	pendingKey := PreflightNoticeKey(recoveryTestIntake, "om_m2")
+	payload2, err := json.Marshal(OutboundPayload{Text: oversized, ReplyTo: root,
+		IntakeCard: &IntakeCard{Anchor: PreflightNoticeCardAnchor(pendingKey), Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: pendingKey, Bot: "main-bot", ChatID: "oc_group",
+		ThreadID: root, RootMessageID: root, Payload: payload2}); err != nil || !queued {
+		t.Fatalf("seed second oversized notice: queued=%v err=%v", queued, err)
+	}
+	if claimed, err := db.BeginExecutionCardPatch(ctx, pendingKey, target); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, pendingKey, target); err != nil {
+		t.Fatalf("plain park of oversized original: %v", err)
+	}
+	if item, _ := db.OutboxItem(ctx, pendingKey); item.Status != OutboxParked || item.MessageID != "" {
+		t.Fatalf("oversized original = %+v, want plain parked", item)
+	}
+	if _, err := db.OutboxItem(ctx, PreflightRecoveryKey(recoveryTestIntake, "om_m2")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recovery staged for an oversized original: %v", err)
+	}
+
+	// A fabricated recovery-shaped row with oversized text is refused.
+	fake := PreflightRecoveryKey(recoveryTestIntake, through)
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: fake, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"` + oversized + `"}`)}); err != nil || !queued {
+		t.Fatalf("seed fabricated recovery: queued=%v err=%v", queued, err)
+	}
+	if err := db.CompleteOutbox(ctx, fake, "om_rec"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("oversized recovery completion = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, fake); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("fabricated recovery mutated: %+v", item)
+	}
+	if n := countReceiptRows(t, db, recoveryTestIntake); n != 0 {
+		t.Fatalf("oversized proofs produced %d receipts, want 0", n)
+	}
+}

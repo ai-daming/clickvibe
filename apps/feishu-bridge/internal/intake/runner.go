@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -186,6 +188,14 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// re-running the model — a regular result on replay must never bypass a
 	// persisted preflight hit.
 	markerIdx := latestPreflightNotice(all)
+	// Oversized persisted proof fails closed BEFORE the replay path and
+	// regardless of old sent/receipt state: clipped proof is never honored
+	// and its receipt never synthesized or trusted. The payload itself is
+	// checked on the barrier's own reads below.
+	if markerIdx >= 0 && !feishu.FitsPlainOutgoingBudget(all[markerIdx].Text) {
+		s.preflightOversizeFeedback(ctx, &in, all[markerIdx].MessageID)
+		return
+	}
 	if through, ok := unhandledPreflightBatch(all, markerIdx); ok {
 		s.enqueuePreflightNotice(ctx, &in, all[markerIdx].Text, through)
 		return
@@ -219,6 +229,12 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if pendingPreflight {
 		var stageLegacy bool
 		delivered, noticeState, stageLegacy = s.preflightDeliveryBarrier(ctx, in.ID, all, markerIdx)
+		if noticeState == preflightNoticeOversized {
+			// Oversized persisted proof on the same reads that could grant
+			// proof: page the operator and stop before any model run.
+			s.preflightOversizeFeedback(ctx, &in, all[markerIdx].MessageID)
+			return
+		}
 		if through, ok := strings.CutPrefix(all[markerIdx].MessageID, "preflight:"); ok && through != "" {
 			// The recovery anchors on the marker's batch, not the current turn.
 			feedbackRecoveryKey = store.PreflightRecoveryKey(in.ID, through)
@@ -877,13 +893,16 @@ func latestPreflightNotice(rows []store.Message) int {
 // latest preflight notice for feedback wording: unproven (pending, missing,
 // or parked with a recovery that is not itself parked), recovery-parked
 // (the staged plain-text recovery expired into parked state, needing an
-// operator check), or proven (confirmed delivered — original card path or
-// recovery text path — with the exact matching handled receipt).
+// operator check), oversized (persisted proof exceeds the transport budget
+// on the notice or recovery row — never honored, operator report only), or
+// proven (confirmed delivered — original card path or recovery text path —
+// with the exact matching handled receipt).
 type preflightNoticeState int
 
 const (
 	preflightNoticeUnproven preflightNoticeState = iota
 	preflightNoticeRecoveryParked
+	preflightNoticeOversized
 	preflightNoticeProven
 )
 
@@ -929,6 +948,10 @@ func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string,
 		}
 		return -1, preflightNoticeUnproven, false
 	}
+	if item.PreflightProofOversized() {
+		// Oversized proof never grants proof, whatever its delivery state.
+		return -1, preflightNoticeOversized, false
+	}
 	if item.Status == store.OutboxSent && strings.TrimSpace(item.MessageID) != "" {
 		receiptID := store.PreflightReceiptMessageID(key)
 		for i, r := range rows {
@@ -973,6 +996,10 @@ func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string,
 				"intake", intakeID, "error", ghDiagnostic(err.Error()))
 		}
 		return -1, preflightNoticeUnproven, false
+	}
+	if recovery.PreflightProofOversized() {
+		// An oversized recovery row proves nothing either.
+		return -1, preflightNoticeOversized, false
 	}
 	if recovery.Status == store.OutboxParked {
 		// Even the recovery expired: operator check/report is the only way
@@ -1045,7 +1072,16 @@ func unhandledPreflightBatch(rows []store.Message, markerIdx int) (string, bool)
 }
 
 func (s *Service) recordPreflightNotice(ctx context.Context, in *store.Intake, res Result, through string) {
-	text := preflightNoticeText(res)
+	text, ok := preflightNoticeText(res)
+	if !ok {
+		// The complete first evidence plus structure and question cannot fit
+		// the transport budget: fail safely BEFORE any persistence — no
+		// marker, no outbox row; the batch stays pending for retry.
+		slog.Warn("preflight proof does not fit the outgoing budget; nothing persisted",
+			"intake", in.ID, "phase", "preflight:render")
+		s.analysisFailure(ctx, in, through, "本轮预检结果无法在长度限制内安全发送，点点会重试。")
+		return
+	}
 	// Record the outcome before queueing the reply so replay cannot rerun
 	// the model and replace the already-satisfied decision.
 	if _, err := s.be.AddMessage(ctx, store.Message{
@@ -1092,23 +1128,76 @@ func (s *Service) enqueuePreflightNotice(ctx context.Context, in *store.Intake, 
 	s.clearFailure(in.ID)
 }
 
-// preflightNoticeText renders the concise plain-language preflight notice:
-// the validated conclusion, one line per validated evidence entry
-// (repo-relative path + observed fact), and the single question the
-// requester must answer — close the topic, or describe the uncovered
-// difference and explicitly ask for new work.
-func preflightNoticeText(res Result) string {
+// preflightNoticeText renders the bounded plain-language preflight notice.
+// Mandatory: the heading, the COMPLETE first evidence entry, and the full
+// requester question — without those no notice is produced (ok=false).
+// Remaining evidence entries follow in order as complete lines while they
+// fit; the model Reply is optional and omitted when it does not fit after
+// the priority evidence. Nothing is clipped, partial or fabricated. The
+// builder stays bounded: a running rune counter sizes each complete line
+// before it is written, so dropped evidence is never rendered or joined.
+func preflightNoticeText(res Result) (string, bool) {
+	const heading = "点点核对了当前分支的代码，发现已经有对应的功能或修复。\n"
+	const proofHeader = "\n核对到的依据：\n"
+	const question = "\n如果不需要再建 Issue，请回复确认关闭（如「不用建了」）；如果还有没覆盖到的差异，请描述具体差异，并明确要求新建 Issue。"
 	var b strings.Builder
-	b.WriteString("点点核对了当前分支的代码，发现已经有对应的功能或修复。\n")
-	if reply := strings.TrimSpace(res.Reply); reply != "" {
-		b.WriteString(reply + "\n")
-	}
-	b.WriteString("\n核对到的依据：\n")
+	b.WriteString(heading)
+	b.WriteString(proofHeader)
+	runes := utf8.RuneCountInString(heading) + utf8.RuneCountInString(proofHeader)
+	questionRunes := utf8.RuneCountInString(question)
+	linePunctuationRunes := utf8.RuneCountInString("- ：\n")
+	wroteFirst := false
 	for _, ev := range res.PreflightEvidence {
-		fmt.Fprintf(&b, "- %s：%s\n", strings.TrimSpace(ev.Path), strings.TrimSpace(ev.Fact))
+		path, fact := strings.TrimSpace(ev.Path), strings.TrimSpace(ev.Fact)
+		if path == "" || fact == "" {
+			continue // never render a partial evidence entry
+		}
+		lineRunes := linePunctuationRunes + utf8.RuneCountInString(path) + utf8.RuneCountInString(fact)
+		if runes+lineRunes+questionRunes > feishu.MaxPlainOutgoingRunes {
+			if !wroteFirst {
+				return "", false // the complete first entry itself cannot fit
+			}
+			break // later entries stay in order; nothing partial
+		}
+		fmt.Fprintf(&b, "- %s：%s\n", path, fact)
+		runes += lineRunes
+		wroteFirst = true
 	}
-	b.WriteString("\n如果不需要再建 Issue，请回复确认关闭（如「不用建了」）；如果还有没覆盖到的差异，请描述具体差异，并明确要求新建 Issue。")
-	return b.String()
+	if !wroteFirst {
+		return "", false
+	}
+	b.WriteString(question)
+	body := b.String()
+	reply := strings.TrimSpace(res.Reply)
+	if reply != "" && runes+questionRunes+utf8.RuneCountInString(reply)+1 <= feishu.MaxPlainOutgoingRunes {
+		return heading + reply + "\n" + body[len(heading):], true
+	}
+	return body, true
+}
+
+// preflightOversizeFeedback pages the operator about a persisted oversized
+// proof under a stable per-proof key: it identifies the original outbox key
+// and intake, points at the existing status surface (check parked_outbox,
+// with the --config path note for nondefault installs) and asks the
+// operator to report the key and status to Bridge maintainers — never a
+// wait or resend.
+func (s *Service) preflightOversizeFeedback(ctx context.Context, in *store.Intake, markerMessageID string) {
+	through, ok := strings.CutPrefix(markerMessageID, "preflight:")
+	if !ok || through == "" {
+		return
+	}
+	noticeKey := preflightNoticeKey(in.ID, through)
+	slog.Warn("oversized preflight proof detected; delivery and receipts stopped",
+		"intake", in.ID, "phase", "preflight:oversize")
+	text := fmt.Sprintf("⚠️ 预检结果文本超过可发送长度上限，已停止投递与采信。"+
+		"请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），"+
+		"核对以下 key 是否出现在 parked_outbox 中（intake %s），并将 key 与状态报告给 Feishu Bridge 维护人员：%s、%s。"+
+		"在管理员处理前，本轮确认暂不生效，请勿人工建单。", in.ID, noticeKey, store.PreflightRecoveryKeyForNotice(noticeKey))
+	if err := s.enqueueNotice(ctx, in, "preflight-oversize:"+through, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue oversized-proof feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
 }
 
 // analysisFailure keeps the batch pending and reports a retry even if the
@@ -1137,7 +1226,7 @@ func (s *Service) analysisFailureForNotice(ctx context.Context, in *store.Intake
 	case preflightNoticeRecoveryParked:
 		keySuffix = "preflight-parked:" + through
 		text = "预检结果卡片和补发文字均未能确认送达。本轮确认暂不生效。\n" +
-			fmt.Sprintf("请管理员运行 clickvibe-feishu --status，核对 parked_outbox 中的投递（key %s，intake %s），并将投递状态报告给 Feishu Bridge 维护人员。", recoveryKey, in.ID)
+			fmt.Sprintf("请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），核对 parked_outbox 中的投递（key %s，intake %s），并将投递状态报告给 Feishu Bridge 维护人员。", recoveryKey, in.ID)
 	default:
 		keySuffix = "preflight-wait:" + through
 		text = "预检结果通知还没有确认送达群里，请先等待通知送达。"
