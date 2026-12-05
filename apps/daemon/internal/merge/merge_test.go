@@ -3,6 +3,7 @@ package merge
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,15 +38,19 @@ func (f *fakeRemote) GetPR(ctx context.Context, repo config.Repo, number int) (P
 
 func (f *fakeRemote) MergePR(ctx context.Context, repo config.Repo, number int, expectedHead string) error {
 	f.merges.Add(1)
-	if f.onMerge != nil {
-		f.onMerge(number, expectedHead)
-	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.mergeErr != nil {
+		f.mu.Unlock()
 		return f.mergeErr
 	}
 	f.merged = true
+	// Like the real host, a completed merge is observable by the next read:
+	// the guard's post-PUT readback must observe it through GetPR.
+	f.pr.State = "merged"
+	f.mu.Unlock()
+	if f.onMerge != nil {
+		f.onMerge(number, expectedHead)
+	}
 	return nil
 }
 
@@ -319,6 +324,9 @@ func TestMergeAlreadyMergedMatchingIdentity(t *testing.T) {
 	if fr.merged {
 		t.Fatal("remote merge should not be invoked for already-merged PR")
 	}
+	if got := fr.getCalls(); got != 1 {
+		t.Fatalf("GetPR calls = %d, want 1 (the legacy already-merged identity is definitive without a readback)", got)
+	}
 }
 
 func TestMergeAlreadyMergedMismatchedIdentity(t *testing.T) {
@@ -374,6 +382,101 @@ func TestMergeErrorIsUnknownOutcomeAndNoRetry(t *testing.T) {
 	}
 	if fr.getCalls() != 1 || fetches != 1 || fr.merges.Load() != 1 {
 		t.Fatalf("calls: get=%d fetch=%d merge=%d, want one of each", fr.getCalls(), fetches, fr.merges.Load())
+	}
+}
+
+// An acknowledged PUT is not proof: the guard must read the PR back and
+// return the fresh snapshot it observed, not its pre-merge local copy.
+func TestMergeReturnsFreshReadbackSnapshot(t *testing.T) {
+	fr := &fakeRemote{pr: openPR()}
+	fr.onMerge = func(_ int, _ string) {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		fr.pr.Body = "evidence produced by the merge itself"
+	}
+	g := New(fr)
+
+	got, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if got.Number != 7 || got.State != "merged" || got.HeadSHA != reviewedHead || got.BaseBranch != "main" {
+		t.Fatalf("readback snapshot = %+v, want the observed merged evidence", got)
+	}
+	if got.Body != "evidence produced by the merge itself" {
+		t.Fatalf("returned snapshot is the stale pre-merge copy: %+v", got)
+	}
+	if got := fr.getCalls(); got != 2 {
+		t.Fatalf("GetPR calls = %d, want the locked pre-merge read plus the readback", got)
+	}
+	if fr.merges.Load() != 1 {
+		t.Fatalf("merge PUTs = %d, want exactly one", fr.merges.Load())
+	}
+}
+
+// The readback must prove merged state, the exact number, the reviewed HEAD
+// and the configured base: any absent or mismatched evidence is an
+// indeterminate outcome for reconciliation, never a success.
+func TestMergeReadbackEvidenceMismatchIsUnknown(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		update func(*PullRequest)
+	}{
+		{"absent snapshot", func(pr *PullRequest) { *pr = PullRequest{} }},
+		{"still open", func(pr *PullRequest) { pr.State = "open" }},
+		{"closed without merge", func(pr *PullRequest) { pr.State = "closed" }},
+		{"different number", func(pr *PullRequest) { pr.Number = 8 }},
+		{"head moved past the reviewed sha", func(pr *PullRequest) { pr.HeadSHA = "moved" }},
+		{"retargeted to another base", func(pr *PullRequest) { pr.BaseBranch = "release" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fr := &fakeRemote{pr: openPR()}
+			fr.onMerge = func(_ int, _ string) {
+				fr.mu.Lock()
+				defer fr.mu.Unlock()
+				// The host acknowledged the PUT and now reports merged; the
+				// readback must still observe the rest of the required evidence.
+				test.update(&fr.pr)
+			}
+			g := New(fr)
+
+			beginCalled := false
+			_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch,
+				func() error { beginCalled = true; return nil })
+			if !errors.Is(err, ErrUnknownOutcome) {
+				t.Fatalf("err = %v, want ErrUnknownOutcome for %s", err, test.name)
+			}
+			if !beginCalled || fr.merges.Load() != 1 || fr.getCalls() != 2 {
+				t.Fatalf("calls: begin=%v put=%d get=%d, want acknowledged intent with one PUT and one readback",
+					beginCalled, fr.merges.Load(), fr.getCalls())
+			}
+		})
+	}
+}
+
+// A failed readback is unavailable evidence, not a confirmed merge: the
+// unknown outcome must wrap the underlying cause and no further writes may
+// follow.
+func TestMergeReadbackFailureWrapsCause(t *testing.T) {
+	fr := &fakeRemote{pr: openPR()}
+	readErr := errors.New("gh: read timeout after credential [REDACTED]")
+	fr.onMerge = func(_ int, _ string) {
+		fr.mu.Lock()
+		defer fr.mu.Unlock()
+		fr.getErr = readErr
+	}
+	g := New(fr)
+
+	_, err := g.Merge(context.Background(), testRepo, 7, reviewedHead, baseSHA, noopFetch, noopBegin)
+	if !errors.Is(err, ErrUnknownOutcome) {
+		t.Fatalf("err = %v, want ErrUnknownOutcome", err)
+	}
+	if !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want it to wrap the readback cause", err)
+	}
+	if fr.merges.Load() != 1 || fr.getCalls() != 2 {
+		t.Fatalf("calls: put=%d get=%d, want one acknowledged PUT and one failed readback with no retry",
+			fr.merges.Load(), fr.getCalls())
 	}
 }
 
@@ -515,6 +618,12 @@ func (r remoteFuncs) MergePR(ctx context.Context, repo config.Repo, number int, 
 	return r.merge(ctx, repo, number, head)
 }
 
+// testRepoKey keys the fake merge state by normalized repo and base branch,
+// mirroring the guard's lock granularity.
+func testRepoKey(repo config.Repo) string {
+	return repoKey(repo) + "/" + strings.TrimSpace(repo.BaseBranch)
+}
+
 func TestDifferentReposAndBasesProceedConcurrently(t *testing.T) {
 	started := make(chan struct{}, 3)
 	release := make(chan struct{})
@@ -527,16 +636,21 @@ func TestDifferentReposAndBasesProceedConcurrently(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	var merged sync.Map
 	g := New(remoteFuncs{
-		get: func(_ context.Context, repo config.Repo, _ int) (PullRequest, error) {
+		get: func(_ context.Context, repo config.Repo, n int) (PullRequest, error) {
 			pr := openPR()
 			pr.BaseBranch = repo.BaseBranch
+			if _, done := merged.Load(testRepoKey(repo)); done {
+				pr.State = "merged"
+			}
 			return pr, nil
 		},
-		merge: func(ctx context.Context, _ config.Repo, _ int, _ string) error {
+		merge: func(ctx context.Context, repo config.Repo, n int, _ string) error {
 			started <- struct{}{}
 			select {
 			case <-release:
+				merged.Store(testRepoKey(repo), struct{}{})
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
@@ -599,6 +713,9 @@ func TestWrongBaseAndNumberNeverWrite(t *testing.T) {
 			}
 			if fr.merged {
 				t.Fatal("remote merge should not be invoked")
+			}
+			if got := fr.getCalls(); got != 1 {
+				t.Fatalf("GetPR calls = %d, want the single locked pre-write read", got)
 			}
 		})
 	}

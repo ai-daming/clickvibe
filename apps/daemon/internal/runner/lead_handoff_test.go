@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,6 +57,13 @@ func (f *fakeWorktrees) FetchBase(context.Context, config.Repo, Workspace) (stri
 func (f *fakeWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {
 	return true, nil
 }
+func (f *fakeWorktrees) LeadWorkspaceClean(context.Context, Workspace) (bool, error) {
+	return true, nil
+}
+
+func (f *fakeWorktrees) Cleanup(context.Context, config.Repo, int) error {
+	return nil
+}
 
 func checkpointDir(t *testing.T) (string, string) {
 	t.Helper()
@@ -70,7 +78,7 @@ func checkpointDir(t *testing.T) (string, string) {
 func TestLeadCheckpointRoundTrip(t *testing.T) {
 	_, logs := checkpointDir(t)
 	ws := Workspace{Dir: filepath.Join(logs, "ws"), Branch: "cv/issue-3", BaseSHA: "abc123"}
-	path, err := writeLeadCheckpoint(logs, "task-1", ws, "abc123", false)
+	path, err := writeLeadCheckpoint(logs, "task-1", ws, "abc123", 0, false)
 	if err != nil {
 		t.Fatalf("write checkpoint: %v", err)
 	}
@@ -95,17 +103,24 @@ func TestLeadCheckpointRoundTrip(t *testing.T) {
 	if gotPath != path {
 		t.Fatalf("read returned %s, want %s", gotPath, path)
 	}
-	if got.Workspace != ws || got.Before != "abc123" {
+	if got.Workspace != ws || got.Before != "abc123" || got.StartupClosedPR != 0 {
 		t.Fatalf("round trip mismatch: %+v", got)
 	}
-	// Rewriting the same task atomically replaces the checkpoint.
+	// Rewriting the same task atomically replaces the checkpoint, including
+	// the closed-startup-PR marker.
 	ws2 := Workspace{Dir: filepath.Join(logs, "ws2"), Branch: "cv/issue-3", BaseSHA: "def456"}
-	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", false); err != nil {
+	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", 0, false); err != nil {
 		t.Fatalf("rewrite checkpoint: %v", err)
 	}
 	got, _, err = readLeadCheckpoint(logs, "task-1")
 	if err != nil || got.Workspace != ws2 || got.Before != "def456" {
 		t.Fatalf("checkpoint was not replaced: %+v (%v)", got, err)
+	}
+	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", 9, false); err != nil {
+		t.Fatalf("rewrite checkpoint with marker: %v", err)
+	}
+	if got, _, err = readLeadCheckpoint(logs, "task-1"); err != nil || got.StartupClosedPR != 9 {
+		t.Fatalf("closed-startup-PR marker did not round trip: %+v (%v)", got, err)
 	}
 	entries, err := os.ReadDir(logs)
 	if err != nil {
@@ -127,7 +142,7 @@ func TestLeadCheckpointMissingOrIncomplete(t *testing.T) {
 	if _, _, err := readLeadCheckpoint(logs, "task-none"); !os.IsNotExist(err) {
 		t.Fatalf("missing checkpoint must surface a not-exist error, got %v", err)
 	}
-	path, err := writeLeadCheckpoint(logs, "task-x", Workspace{Dir: "d", Branch: "b"}, "before", false)
+	path, err := writeLeadCheckpoint(logs, "task-x", Workspace{Dir: "d", Branch: "b"}, "before", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +165,7 @@ func TestLeadCheckpointMissingOrIncomplete(t *testing.T) {
 	}
 }
 
-func newResumeTask(t *testing.T, db *store.Store, repoName, branch string) store.Task {
+func newResumeTask(t *testing.T, db *store.Store, repoName, branch string, issue int) store.Task {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -158,7 +173,8 @@ func newResumeTask(t *testing.T, db *store.Store, repoName, branch string) store
 		t.Fatal(err)
 	}
 	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{
-		Repo: repoName, IssueKey: repoName + "#7", IssueNumber: 7, Title: "resume fixture",
+		Repo: repoName, IssueKey: repoName + "#" + strconv.Itoa(issue),
+		IssueNumber: issue, Title: "resume fixture",
 		State: store.Queued, CreatedAt: now,
 	}}, nil); err != nil {
 		t.Fatal(err)
@@ -189,9 +205,9 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 	}
 	defer db.Close()
 	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	ws := Workspace{Dir: filepath.Join(root, "ws"), Branch: "cv/issue-7", BaseSHA: ""}
-	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", false); err != nil {
+	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	repo := config.Repo{Repo: repoName, BaseBranch: "main"}
@@ -220,10 +236,16 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 			{ActorID: "a1", TaskID: task.ID}, {ActorID: "a1", TaskID: task.ID}},
 			errParts: []string{"duplicate adopted shim"}},
 		"branch-mismatch": {branch: "cv/other", errParts: []string{"branch", "does not match"}},
+		"merged-state":    {branch: "cv/issue-7", errParts: []string{"resume requires a running or parked task"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			probe := task
 			probe.Branch = tc.branch
+			if name == "merged-state" {
+				// A converged task must never re-attach to a controller: the
+				// resume refuses before touching any engine state.
+				probe.State = store.Merged
+			}
 			logRoot := logs
 			if tc.logRoot != "" {
 				logRoot = tc.logRoot
@@ -366,10 +388,10 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 	}
 	defer db.Close()
 	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
 	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
-	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, false)
+	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, 51, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +538,10 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 	if err != nil {
 		t.Fatalf("checkpoint must survive a hot detach: %v", err)
 	}
-	if path != ckPath || ck.Workspace != ws || ck.Before != head || !ck.CleanDetach {
+	// Both checkpoint rewrites (the resume clean-slate rewrite and the hot
+	// detach rewrite) must carry the closed-startup-PR marker forward, so an
+	// adopted controller keeps refusing delivery to the known-closed PR.
+	if path != ckPath || ck.Workspace != ws || ck.Before != head || !ck.CleanDetach || ck.StartupClosedPR != 51 {
 		t.Fatalf("unexpected clean detach checkpoint at %s: %+v", path, ck)
 	}
 }
@@ -700,11 +725,13 @@ func TestResumeActorsPreservesSQLiteInterrupt(t *testing.T) {
 
 // TestLeadCheckpointCleanDetachRoundTrip verifies the clean-detach marker:
 // fresh checkpoints are false, and only an explicitly marked rewrite is
-// read back as true.
+// read back as true. It also proves older checkpoints without the
+// closed-startup-PR field decode as 0 (hot detach / older checkpoint
+// compatibility).
 func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	_, logs := checkpointDir(t)
 	ws := Workspace{Dir: filepath.Join(logs, "ws"), Branch: "cv/issue-3", BaseSHA: "abc123"}
-	path, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", false)
+	path, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,12 +739,105 @@ func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	if err != nil || got.CleanDetach {
 		t.Fatalf("fresh checkpoint must not be a clean detach: %+v (%v)", got, err)
 	}
-	if _, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", true); err != nil {
+	if _, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", 7, true); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err = readLeadCheckpoint(logs, "task-clean")
-	if err != nil || !got.CleanDetach {
-		t.Fatalf("marked checkpoint must round-trip as a clean detach: %+v (%v)", got, err)
+	if err != nil || !got.CleanDetach || got.StartupClosedPR != 7 {
+		t.Fatalf("marked checkpoint must round-trip clean detach and PR marker: %+v (%v)", got, err)
+	}
+	// An older checkpoint JSON without the marker field keeps working and
+	// decodes as "no closed startup PR".
+	if err := os.WriteFile(path, []byte(`{"workspace":{"dir":"d","branch":"b"},"before":"x"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err = readLeadCheckpoint(logs, "task-clean"); err != nil || got.StartupClosedPR != 0 || got.CleanDetach {
+		t.Fatalf("older checkpoint without the marker must stay compatible: %+v (%v)", got, err)
 	}
 	removeLeadCheckpoint(path)
+}
+
+func TestResumeActorsPausesWhenNoChangesPRReadFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	worktrees := &reconWorktrees{Worktrees: newWorktrees(t, newOriginRepo(t))}
+	ws := mustPrepare(t, worktrees.Worktrees, 63)
+	task := newReconTask(t, db, ws.Branch, func(task *store.Task) { task.PRNumber = 63 })
+	checkpoint, err := writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+			log, err := runlog.PrepareActorLog(logs, task, actor, active, "already sent")
+			if err != nil {
+				return err
+			}
+			return log.Close()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host := &reconHost{t: t, failIssue: true, getPRErr: errors.New("HTTP 403: PR state unavailable")}
+	lead := newMockDetached()
+	engine := &Engine{
+		Store: db, LogRoot: logs, Worktrees: worktrees, GitHub: host,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{
+			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+				if anchor != turnAnchor(&turn) || meta.ActorID != actor.ID || cfg.WorkDir != ws.Dir {
+					return nil, errors.New("unexpected Lead adoption identity")
+				}
+				return lead, nil
+			},
+		},
+	}
+	ready, done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		done <- engine.ResumeActors(ctx, task,
+			[]shim.Meta{{TaskID: task.ID, ActorID: actor.ID, Role: "lead", ShimPID: 4242}},
+			func(err error) { ready <- err })
+	}()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatalf("could not adopt Lead: %v", err)
+	}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
+	if err := nextValue(t, ctx, done); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	stored, err := db.Task(ctx, task.ID)
+	if err != nil || stored.State != store.NeedsInput || stored.ResumeState != store.Running {
+		t.Fatalf("adopted Lead did not persist the pause: %+v (%v)", stored, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != "needs_input" {
+		t.Fatalf("failed recheck attention: %+v (%v)", attention, err)
+	}
+	for _, want := range []string{ErrNoChanges.Error(), "recheck recorded PR #63", "HTTP 403: PR state unavailable", "无需继续改动，结单", "暂不修复"} {
+		if !strings.Contains(attention.Prompt, want) {
+			t.Errorf("failed recheck prompt misses %q: %s", want, attention.Prompt)
+		}
+	}
+	if strings.Contains(attention.Prompt, "/resume") || strings.Contains(attention.Prompt, "/resolve-unmerged") {
+		t.Errorf("failed recheck prompt advertises reconcile commands: %s", attention.Prompt)
+	}
+	if host.getPRs != 1 || host.getIssues != 0 || worktrees.prepares != 0 || worktrees.commits != 1 || worktrees.pushes != 0 {
+		t.Fatalf("adoption repeated preflight or attempted delivery: reads=%d issue reads=%d prepares=%d commits=%d pushes=%d",
+			host.getPRs, host.getIssues, worktrees.prepares, worktrees.commits, worktrees.pushes)
+	}
+	if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
+		t.Fatalf("paused Lead kept a resumable checkpoint: %v", err)
+	}
 }
