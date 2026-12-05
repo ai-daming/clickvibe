@@ -200,9 +200,19 @@ const (
 // after it and then requires the exact "preflight:" namespace, so a
 // progress or card key that merely contains ":preflight:" later never
 // matches.
+//
+// The plain-text recovery staged for an ambiguous claimed notice lives in
+// its OWN exact namespace notice:intake:<intakeID>:preflight-recovery:
+// <through>: it never parses as a preflight notice key ("preflight-"
+// breaks the literal "preflight:" prefix) and is never a suffix of the
+// original notice key, so the two identities can never be confused and a
+// recovery completion can never be mistaken for the original notice.
 const (
-	preflightNoticeKeyPrefix = "notice:intake:"
-	preflightNoticeKeySep    = "preflight:"
+	preflightNoticeKeyPrefix  = "notice:intake:"
+	preflightNoticeKeySep     = "preflight:"
+	preflightRecoveryKeySep   = "preflight-recovery:"
+	preflightReceiptKeyPrefix = "preflight-receipt:"
+	preflightCardAnchorKeySep = ":card:"
 )
 
 // PreflightNoticeKey is the durable outbox key of one preflight notice.
@@ -212,54 +222,119 @@ func PreflightNoticeKey(intakeID, through string) string {
 	return preflightNoticeKeyPrefix + intakeID + ":" + preflightNoticeKeySep + through
 }
 
+// PreflightRecoveryKey is the durable outbox key of the plain-text recovery
+// staged for one preflight notice, in the separate exact recovery
+// namespace. The stable key doubles as the Feishu idempotency UUID, so
+// re-staging the same recovery never double-sends.
+func PreflightRecoveryKey(intakeID, through string) string {
+	return preflightNoticeKeyPrefix + intakeID + ":" + preflightRecoveryKeySep + through
+}
+
+// PreflightRecoveryKeyForNotice is the ONE recovery-key derivation shared
+// by staging, barrier lookup and completion validation: a preflight notice
+// key maps to its recovery key; any other key maps to "".
+func PreflightRecoveryKeyForNotice(noticeKey string) string {
+	intakeID, through, ok := preflightNoticeComponents(noticeKey)
+	if !ok {
+		return ""
+	}
+	return PreflightRecoveryKey(intakeID, through)
+}
+
 // PreflightReceiptMessageID derives the stable receipt message id keyed to
-// one preflight notice outbox key, so receipt insertion stays idempotent
-// across completion replays.
-func PreflightReceiptMessageID(noticeKey string) string {
-	return "preflight-receipt:" + noticeKey
+// one preflight notice or recovery outbox key, so receipt insertion stays
+// idempotent across completion replays. Notice and recovery keys are
+// distinct namespaces, so their receipts can never collide.
+func PreflightReceiptMessageID(key string) string {
+	return preflightReceiptKeyPrefix + key
 }
 
 // IsPreflightNoticeKey reports whether key is a durable preflight notice
 // outbox key naming a nonempty intake and batch id.
 func IsPreflightNoticeKey(key string) bool {
-	_, ok := preflightNoticeIntakeID(key)
+	_, _, ok := preflightNoticeComponents(key)
 	return ok
 }
 
-// preflightNoticeIntakeID returns the intake id named by a preflight
-// notice outbox key, parsed in the exact namespace: intake id, first
+// IsPreflightRecoveryKey reports whether key is a durable preflight
+// recovery outbox key naming a nonempty intake and batch id. A preflight
+// notice key never parses as a recovery key and vice versa.
+func IsPreflightRecoveryKey(key string) bool {
+	_, _, ok := preflightRecoveryComponents(key)
+	return ok
+}
+
+// preflightNoticeComponents splits a durable preflight notice key into its
+// intake id and batch id, parsed in the exact namespace: intake id, first
 // colon, then literally "preflight:".
-func preflightNoticeIntakeID(key string) (string, bool) {
+func preflightNoticeComponents(key string) (intakeID, through string, ok bool) {
+	intakeID, remainder, ok := prefixedIntakeKey(key, preflightNoticeKeySep)
+	return intakeID, remainder, ok
+}
+
+// preflightRecoveryComponents splits a durable preflight recovery key into
+// its intake id and batch id, parsed in the exact recovery namespace.
+func preflightRecoveryComponents(key string) (intakeID, through string, ok bool) {
+	intakeID, remainder, ok := prefixedIntakeKey(key, preflightRecoveryKeySep)
+	return intakeID, remainder, ok
+}
+
+// prefixedIntakeKey parses notice:intake:<intakeID>:<sep><through> for the
+// given exact separator namespace.
+func prefixedIntakeKey(key, sep string) (intakeID, through string, ok bool) {
 	rest, ok := strings.CutPrefix(key, preflightNoticeKeyPrefix)
 	if !ok {
-		return "", false
+		return "", "", false
 	}
 	intakeID, remainder, ok := strings.Cut(rest, ":")
 	if !ok || intakeID == "" {
-		return "", false
+		return "", "", false
 	}
-	through, ok := strings.CutPrefix(remainder, preflightNoticeKeySep)
+	through, ok = strings.CutPrefix(remainder, sep)
 	if !ok || through == "" {
-		return "", false
+		return "", "", false
 	}
-	return intakeID, true
+	return intakeID, through, true
+}
+
+// PreflightNoticeCardAnchor derives the Intake progress card anchor a
+// preflight notice row must reference — notice:intake:<id>:card:<through>
+// for the same intake and batch. Keys outside the preflight notice
+// namespace return "".
+func PreflightNoticeCardAnchor(noticeKey string) string {
+	intakeID, through, ok := preflightNoticeComponents(noticeKey)
+	if !ok {
+		return ""
+	}
+	return preflightNoticeKeyPrefix + intakeID + preflightCardAnchorKeySep + through
+}
+
+// preflightReceiptSourceIntake returns the intake a confirmed-delivery
+// receipt belongs to: exact preflight notice keys and exact preflight
+// recovery keys only.
+func preflightReceiptSourceIntake(key string) (string, bool) {
+	if id, _, ok := preflightNoticeComponents(key); ok {
+		return id, true
+	}
+	id, _, ok := preflightRecoveryComponents(key)
+	return id, ok
 }
 
 // insertPreflightReceiptTx records the handled internal assistant receipt
-// for one confirmed-delivered preflight notice inside the caller's
-// transaction. Idempotent: an existing receipt row (same stable message
-// id) is left untouched. The referencing intake row must exist; otherwise
-// the insert fails on the foreign key and the caller's whole completion
-// rolls back.
-func insertPreflightReceiptTx(tx *Tx, noticeKey string, now time.Time) error {
-	intakeID, ok := preflightNoticeIntakeID(noticeKey)
+// for one confirmed-delivered preflight notice or recovery row inside the
+// caller's transaction. Idempotent: an existing receipt row (same stable
+// message id) is left untouched. The referencing intake row must exist;
+// otherwise the insert fails on the foreign key and the caller's whole
+// completion rolls back.
+func insertPreflightReceiptTx(tx *Tx, sourceKey string, now time.Time) error {
+	intakeID, ok := preflightReceiptSourceIntake(sourceKey)
 	if !ok {
-		return fmt.Errorf("preflight receipt: notice key %q does not name an intake", noticeKey)
+		return fmt.Errorf("preflight receipt: key %q does not name an intake", sourceKey)
 	}
 	if _, err := readIntakeTx(tx, intakeID); err != nil {
 		return fmt.Errorf("preflight receipt for %s: %w", intakeID, err)
 	}
-	receiptID := PreflightReceiptMessageID(noticeKey)
+	receiptID := PreflightReceiptMessageID(sourceKey)
 	var seen int
 	if err := tx.QueryRow(
 		"SELECT COUNT(*) FROM intake_messages WHERE intake_id=? AND message_id=?",

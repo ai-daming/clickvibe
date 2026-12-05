@@ -1,0 +1,410 @@
+package intake
+
+// Issue #222 F5 offline reproductions on real SQLite: an ambiguous journaled
+// claimed preflight evidence final PATCH parks the original notice (target
+// journal kept, remote receipt empty) and stages ONE distinct plain-text
+// recovery row in the separate exact recovery namespace. An already parked
+// legacy row lazily stages the same recovery on the next intake turn,
+// idempotently, and the parked-state feedback rides the plain text path
+// with the actionable operator check/report wording. Only the recovery's
+// nonempty genuine remote id plus its exact matching handled internal
+// receipt proves delivery for the intake barrier — no synthesis, no
+// backfill — while stale decisions, third-party closures and unverifiable
+// differences keep failing closed, and fresh cancellation / fresh creation
+// with a verbatim genuine uncovered difference recover the session.
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+// pfParkNoticeLegacySQLite journals the dispatch checkpoint and parks the
+// notice row through the LEGACY code path (ParkExecutionCardPatch), leaving
+// no recovery row — modeling a row parked by a prior (pre-F5) binary.
+func pfParkNoticeLegacySQLite(t *testing.T, db *store.Store, intakeID, through string) {
+	t.Helper()
+	ctx := context.Background()
+	key := preflightNoticeKey(intakeID, through)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, key, "om_card_target"); err != nil || !claimed {
+		t.Fatalf("journal claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, key, "om_card_target"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.OutboxItem(ctx, store.PreflightRecoveryKey(intakeID, through)); err == nil {
+		t.Fatal("legacy park must not stage a recovery row")
+	}
+}
+
+// pfBackdateSQLiteMessage rewinds any stored intake message's admission
+// time (fixture only: the runner itself never backdates).
+func pfBackdateSQLiteMessage(t *testing.T, db *store.Store, intakeID, messageID string, at time.Time) {
+	t.Helper()
+	if err := db.Change(context.Background(), func(tx *store.Tx) error {
+		_, err := tx.Exec(
+			"UPDATE intake_messages SET created_at=? WHERE intake_id=? AND message_id=?",
+			at.UnixMilli(), intakeID, messageID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pfDeliverRecoverySQLite simulates the recovery POST landing on Feishu and
+// the ordinary text-path completion: the row is confirmed with a nonempty
+// remote id and the atomic handled internal receipt commits with it.
+func pfDeliverRecoverySQLite(t *testing.T, db *store.Store, intakeID, through string) {
+	t.Helper()
+	if err := db.CompleteOutbox(context.Background(),
+		store.PreflightRecoveryKey(intakeID, through), "om_recovery_post"); err != nil {
+		t.Fatal(err)
+	}
+	pfBackdateSQLiteMessage(t, db, intakeID,
+		store.PreflightReceiptMessageID(store.PreflightRecoveryKey(intakeID, through)), pfReceiptAt())
+}
+
+// The parked legacy row lazily stages the same recovery ONLY when the
+// recovery row is missing; the same pending user turn first receives the
+// wait copy and, once the recovery row itself expires into parked, the
+// later operator copy (clickvibe-feishu --status, parked_outbox, exact
+// recovery key); once the recovery is confirmed delivered, a FRESH
+// cancellation cancels without any GitHub write.
+func TestReviewPreflightParkedRecoveryLifecycle(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_f5_life")
+	ctx := context.Background()
+	pfParkNoticeLegacySQLite(t, db, in.ID, "m1")
+
+	// Queued while the notice was parked (unproven): never eligible.
+	pfSubmitSQLiteTurn(t, svc, in, "m2", "看到了，不用建了，关闭吧", time.Now())
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m2", DecisionSenderOpenID: in.RequesterOpenID,
+	})
+	svc.processIntake(ctx, in)
+	pfAssertTurnNotAfterPreflight(t, ag.calls[ag.callCount()-1], "m2", "parked notice")
+	got, err := db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCollecting || gh.attempts != 0 {
+		t.Fatalf("parked decision went through: intake=%+v err=%v writes=%d", got, err, gh.attempts)
+	}
+	recoveryKey := store.PreflightRecoveryKey(in.ID, "m1")
+
+	// First turn: the missing recovery is staged once and the feedback is
+	// the WAIT copy on the plain text wait key.
+	if item, err := db.OutboxItem(ctx, recoveryKey); err != nil || item.Status != store.OutboxPending {
+		t.Fatalf("recovery row = %+v (err=%v), want pending", item, err)
+	}
+	wait, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":preflight-wait:m2")
+	if err != nil {
+		t.Fatalf("wait feedback missing: %v", err)
+	}
+	var fp store.OutboundPayload
+	if err := json.Unmarshal(wait.Payload, &fp); err != nil {
+		t.Fatal(err)
+	}
+	if fp.IntakeCard != nil || !strings.Contains(fp.Text, "等待通知送达") || strings.Contains(fp.Text, "--status") {
+		t.Fatalf("wait feedback = %+v, want plain text asking to wait", fp)
+	}
+
+	// A second turn with the recovery row present re-stages nothing (still
+	// exactly one recovery row) and keeps the wait copy key distinct.
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m2", DecisionSenderOpenID: in.RequesterOpenID,
+	})
+	svc.processIntake(ctx, in)
+	pending, err := db.PendingOutbox(ctx, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveries := 0
+	for _, item := range pending {
+		if item.Key == recoveryKey {
+			recoveries++
+		}
+	}
+	if recoveries != 1 {
+		t.Fatalf("recovery rows pending = %d, want exactly 1", recoveries)
+	}
+
+	// Feedback transition: the recovery row itself expires into parked —
+	// only now does the SAME turn get the operator copy under its own key,
+	// naming clickvibe-feishu --status, the parked_outbox section, the exact
+	// recoverable key and the intake id; the earlier wait row stays.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET status='parked' WHERE key=?", recoveryKey)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m2", DecisionSenderOpenID: in.RequesterOpenID,
+	})
+	svc.processIntake(ctx, in)
+	parkedMsg, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":preflight-parked:m2")
+	if err != nil {
+		t.Fatalf("parked feedback missing: %v", err)
+	}
+	var pp store.OutboundPayload
+	if err := json.Unmarshal(parkedMsg.Payload, &pp); err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{"clickvibe-feishu --status", "parked_outbox", recoveryKey, in.ID} {
+		if !strings.Contains(pp.Text, fragment) {
+			t.Fatalf("operator copy missing %q: %s", fragment, pp.Text)
+		}
+	}
+	if strings.Contains(pp.Text, "重新发送") {
+		t.Fatalf("operator copy must not ask for a resend: %s", pp.Text)
+	}
+	if _, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":preflight-wait:m2"); err != nil {
+		t.Fatalf("earlier wait feedback must stay: %v", err)
+	}
+
+	// The recovery POST lands and completes: its own receipt proves
+	// delivery. A fresh cancellation now recovers the session.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET status='pending' WHERE key=?", recoveryKey)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pfDeliverRecoverySQLite(t, db, in.ID, "m1")
+	pfSubmitSQLiteTurn(t, svc, in, "m3", "刚看到补发的结果了，不用建了，关闭吧", time.Now())
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m3", DecisionSenderOpenID: in.RequesterOpenID,
+	})
+	svc.processIntake(ctx, in)
+	got, err = db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCancelled {
+		t.Fatalf("fresh cancellation after recovery = %v (err=%v), want cancelled", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0 on the cancel path", n)
+	}
+}
+
+// A fresh creation after the recovery barrier requires a verbatim genuine
+// uncovered difference cited from a post-receipt requester turn: a stale
+// difference admitted before the recovery receipt cannot authorize, the
+// proven-state feedback still asks for a qualified fresh reply, and the
+// verbatim fresh difference creates exactly one issue.
+func TestReviewPreflightRecoveryFreshCreationWithVerbatimDifference(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_f5_new")
+	ctx := context.Background()
+	pfParkNoticeLegacySQLite(t, db, in.ID, "m1")
+
+	// The first intake turn lazily stages the recovery for the legacy row.
+	const staleDifference = "还要支持 UTF-16 编码，请新建 Issue"
+	pfSubmitSQLiteTurn(t, svc, in, "m2", staleDifference, time.Now())
+	ag.results = append(ag.results, Result{Intent: IntentUnclear, Reply: "收到"})
+	svc.processIntake(ctx, in)
+	recoveryKey := store.PreflightRecoveryKey(in.ID, "m1")
+	if _, err := db.OutboxItem(ctx, recoveryKey); err != nil {
+		t.Fatalf("lazy recovery staging missing: %v", err)
+	}
+
+	// Recovery delivered: m2 predates the receipt, m3 is fresh.
+	pfDeliverRecoverySQLite(t, db, in.ID, "m1")
+	pfSubmitSQLiteTurn(t, svc, in, "m3", "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出", time.Now())
+
+	// The stale citation must fail closed: the difference was admitted
+	// before the recovery was delivered, so nothing is created and the
+	// proven-state feedback asks for a qualified fresh reply.
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m3", DecisionSenderOpenID: in.RequesterOpenID,
+		Draft:                        pfValidDraft("导出UTF-16"),
+		PreflightDifference:          staleDifference,
+		PreflightDifferenceMessageID: "m2",
+	})
+	svc.processIntake(ctx, in)
+	if n := gh.createCount(); n != 0 || gh.attempts != 0 {
+		t.Fatalf("stale citation created: writes=%d/%d", gh.createCount(), gh.attempts)
+	}
+	got, err := db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("stale citation state = %v (err=%v), want collecting", got, err)
+	}
+	retry, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:m3")
+	if err != nil || !strings.Contains(string(retry.Payload), "重新发送") {
+		t.Fatalf("proven-state feedback missing the fresh-reply ask (err=%v payload=%s)", err, retry.Payload)
+	}
+
+	// The verbatim genuine uncovered difference from the fresh turn creates
+	// exactly one issue.
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m3", DecisionSenderOpenID: in.RequesterOpenID,
+		Draft:                        pfValidDraft("导出GBK"),
+		PreflightDifference:          "另外还要支持 GBK 编码的导出",
+		PreflightDifferenceMessageID: "m3",
+	})
+	svc.processIntake(ctx, in)
+	if n := gh.createCount(); n != 1 {
+		t.Fatalf("CreateIssue calls = %d, want 1", n)
+	}
+	got, err = db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StatePromoted {
+		t.Fatalf("fresh creation state = %v (err=%v), want promoted", got, err)
+	}
+}
+
+// A sent recovery WITHOUT its exact matching handled receipt proves
+// nothing: the barrier never synthesizes or backfills a receipt on the
+// recovery path, so even a fresh closure fails closed until delivery is
+// genuinely provable.
+func TestReviewPreflightRecoverySentWithoutReceiptProvesNothing(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_f5_norc")
+	ctx := context.Background()
+	pfParkNoticeLegacySQLite(t, db, in.ID, "m1")
+	pfSubmitSQLiteTurn(t, svc, in, "m2", "占位", time.Now())
+	ag.results = append(ag.results, Result{Intent: IntentUnclear, Reply: "收到"})
+	svc.processIntake(ctx, in) // lazy staging for the legacy parked row
+
+	// Simulate a mixed-version delivery: the recovery POST landed (the row
+	// is sent with a remote id) but the receipt is missing.
+	recoveryKey := store.PreflightRecoveryKey(in.ID, "m1")
+	if err := db.CompleteOutbox(ctx, recoveryKey, "om_recovery_post"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec("DELETE FROM intake_messages WHERE intake_id=? AND message_id=?",
+			in.ID, store.PreflightReceiptMessageID(recoveryKey))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pfSubmitSQLiteTurn(t, svc, in, "m3", "不用建了，关闭吧", time.Now())
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m3", DecisionSenderOpenID: in.RequesterOpenID,
+	})
+	svc.processIntake(ctx, in)
+	got, err := db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("receiptless recovery authorized: state=%v (err=%v)", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0", n)
+	}
+	// No synth/backfill: the recovery receipt row must not exist.
+	rows, err := db.Messages(ctx, in.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Intent == store.PreflightReceiptIntent && r.MessageID == store.PreflightReceiptMessageID(recoveryKey) {
+			t.Fatal("the barrier synthesized a receipt for the sent recovery")
+		}
+	}
+}
+
+// A third-party closure stays blocked even on a recovery-proven barrier:
+// the pending-preflight timing gate requires the decision turn to be the
+// stored requester's own post-receipt message, so another member's closure
+// never cancels and the batch stays pending for the requester.
+func TestReviewPreflightRecoveryThirdPartyClosureCannotCancel(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_f5_3rd")
+	ctx := context.Background()
+	pfParkNoticeLegacySQLite(t, db, in.ID, "m1")
+	pfSubmitSQLiteTurn(t, svc, in, "m2", "占位", time.Now())
+	ag.results = append(ag.results, Result{Intent: IntentUnclear, Reply: "收到"})
+	svc.processIntake(ctx, in)
+	pfDeliverRecoverySQLite(t, db, in.ID, "m1")
+
+	msg := feishu.Message{
+		MessageID: "m3", SenderOpenID: "ou_other", SenderType: "user",
+		ChatID: testRoute.ChatID, RootID: in.RootMessageID,
+		Text: "不用建了，关闭吧", CreatedAt: time.Now(),
+	}
+	if err := svc.Submit(ctx, testRoute, msg); err != nil {
+		t.Fatal(err)
+	}
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_other",
+	})
+	svc.processIntake(ctx, in)
+	got, err := db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("third-party closure state = %v (err=%v), want collecting", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0", n)
+	}
+	// The timing gate rejected the third-party decision turn (it is not the
+	// requester's own post-receipt message): the batch stays pending and
+	// the receipt itself never leaks into the prompt.
+	for _, turn := range ag.calls[ag.callCount()-1].Turns {
+		if strings.Contains(turn.Text, store.PreflightReceiptText) || strings.HasPrefix(turn.MessageID, "preflight-receipt:") {
+			t.Fatalf("internal delivery receipt leaked into the prompt: %+v", turn)
+		}
+	}
+	// The proven-state feedback asks for a qualified FRESH REQUESTER reply,
+	// never treating the closure as a decision.
+	retry, rerr := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:m3")
+	if rerr != nil || !strings.Contains(string(retry.Payload), "请需求提出人") {
+		t.Fatalf("proven-state feedback missing the qualified fresh-reply ask (err=%v payload=%s)", rerr, retry.Payload)
+	}
+}
+
+// While the notice is still pending/unproven (not parked), the timing
+// feedback asks the requester to WAIT for the evidence notice — never a
+// resend of a decision they could not have based on anything.
+func TestReviewPreflightPendingNoticeWaitsForEvidence(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	fs := newFakeStore()
+	svc, _, _ := newTestService(t, fs, ag, gh)
+	in := pfSeedIntake(t, fs, "in_f5_wait")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
+	svc.processIntake(context.Background(), in) // hit: notice pending
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "直接建单吧", false)
+
+	// Missing difference evidence fails validation before the timing check.
+	// The feedback still reflects the unproven notice.
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	pfAssertTurnNotAfterPreflight(t, ag.calls[ag.callCount()-1], "m2", "pending notice")
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0", n)
+	}
+	got, err := fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
+	}
+	retry, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight-wait:m2")
+	if err != nil {
+		t.Fatalf("pending-state feedback missing: %v", err)
+	}
+	var fp store.OutboundPayload
+	if err := json.Unmarshal(retry.Payload, &fp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fp.Text, "等待通知送达") {
+		t.Fatalf("pending-state feedback must ask to wait for the evidence notice: %s", fp.Text)
+	}
+	if strings.Contains(fp.Text, "重新发送") || strings.Contains(fp.Text, "--status") {
+		t.Fatalf("pending-state feedback must neither ask for a resend nor the operator path: %s", fp.Text)
+	}
+}

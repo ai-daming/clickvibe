@@ -78,6 +78,11 @@ type Backend interface {
 	BindingByThread(ctx context.Context, bot, chat, root, thread string) (*store.Binding, error)
 	EnqueueOutbox(ctx context.Context, item store.Outbox) (bool, error)
 	OutboxItem(ctx context.Context, key string) (store.Outbox, error)
+	// StagePreflightRecovery idempotently stages the durable plain-text
+	// recovery row for an already-parked preflight notice row (legacy park
+	// or a park whose atomic staging rolled back). It reports whether a new
+	// recovery row was inserted; non-qualifying shapes are ErrConflict.
+	StagePreflightRecovery(ctx context.Context, noticeKey string) (bool, error)
 }
 
 // storeAdapter is a zero-forwarding adapter: *store.Store already

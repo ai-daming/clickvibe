@@ -214,8 +214,20 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	turns := make([]Turn, 0, len(all))
 	pendingPreflight := markerIdx >= 0
 	delivered := -1
+	noticeState := preflightNoticeUnproven
+	feedbackRecoveryKey := ""
 	if pendingPreflight {
-		delivered = s.preflightDeliveryBarrier(ctx, in.ID, all, markerIdx)
+		var stageLegacy bool
+		delivered, noticeState, stageLegacy = s.preflightDeliveryBarrier(ctx, in.ID, all, markerIdx)
+		if through, ok := strings.CutPrefix(all[markerIdx].MessageID, "preflight:"); ok && through != "" {
+			// The recovery anchors on the marker's batch, not the current turn.
+			feedbackRecoveryKey = store.PreflightRecoveryKey(in.ID, through)
+		}
+		if stageLegacy {
+			// The original is parked and its recovery row is missing (legacy
+			// park, or a park whose atomic staging rolled back): stage it once.
+			s.stagePreflightRecovery(ctx, in.ID, all[markerIdx].MessageID)
+		}
 	}
 	var receiptMS int64
 	if delivered >= 0 && delivered < len(all) && !all[delivered].CreatedAt.IsZero() {
@@ -262,11 +274,13 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		if ctx.Err() == nil {
 			slog.Warn("intake analysis failed", "intake", in.ID, "error", ghDiagnostic(aerr.Error()))
 		}
-		s.analysisFailure(ctx, &in, last.MessageID, preflightTimingFeedback(aerr, "本轮分析未完成，点点会重试。"))
+		s.analysisFailureForNotice(ctx, &in, last.MessageID,
+			"本轮分析未完成，点点会重试。", aerr, noticeState, feedbackRecoveryKey)
 		return
 	}
 	if err := validatePreflightResult(res, req); !validIntent(res.Intent) || err != nil {
-		s.analysisFailure(ctx, &in, last.MessageID, preflightTimingFeedback(err, "这轮分析结果没有通过校验，点点会重试。"))
+		s.analysisFailureForNotice(ctx, &in, last.MessageID,
+			"这轮分析结果没有通过校验，点点会重试。", err, noticeState, feedbackRecoveryKey)
 		return
 	}
 
@@ -859,20 +873,50 @@ func latestPreflightNotice(rows []store.Message) int {
 	return -1
 }
 
+// preflightNoticeState classifies the confirmed-delivery evidence of the
+// latest preflight notice for feedback wording: unproven (pending, missing,
+// or parked with a recovery that is not itself parked), recovery-parked
+// (the staged plain-text recovery expired into parked state, needing an
+// operator check), or proven (confirmed delivered — original card path or
+// recovery text path — with the exact matching handled receipt).
+type preflightNoticeState int
+
+const (
+	preflightNoticeUnproven preflightNoticeState = iota
+	preflightNoticeRecoveryParked
+	preflightNoticeProven
+)
+
+// isPreflightTimingError reports whether a validation/analysis failure is
+// one of the two preflight decision-timing sentinels.
+func isPreflightTimingError(err error) bool {
+	return errors.Is(err, errPreflightDecisionTiming) || errors.Is(err, errPreflightCitationTiming)
+}
+
 // preflightDeliveryBarrier returns the admission-order position of the
 // matching handled internal delivery receipt after the latest preflight
-// marker, or -1 when the notice is missing, still pending, parked past the
-// retry deadline, or has no confirmed remote message id.
+// marker, the notice's delivery-evidence state, and whether the legacy
+// recovery staging is needed (the original row is parked AND its recovery
+// row is missing). The position is -1 when the notice is missing, still
+// pending, parked past the retry deadline, or has no confirmed remote
+// message id.
 //
-// For a notice already confirmed delivered with a remote id but recorded
-// before receipts existed, a fresh barrier is safely established at the
-// CURRENT tail of the conversation — never backdated — so turns admitted
-// up to that moment stay ineligible until a fresh turn follows the
-// receipt.
-func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string, rows []store.Message, markerIdx int) int {
+// The original card path is unchanged: a notice confirmed delivered with a
+// remote id but recorded before receipts existed gets a fresh barrier at
+// the CURRENT tail of the conversation — never backdated — so turns
+// admitted up to that moment stay ineligible until a fresh turn follows
+// the receipt.
+//
+// The recovery path is consulted ONLY for a parked original row and adds a
+// second proof without any synthesis or backfill: only the recovery row
+// itself confirmed sent with a nonempty remote id AND its exact matching
+// handled internal receipt (already committed atomically by the recovery
+// completion) establishes the barrier. A sent recovery without its receipt
+// proves nothing and never gets a synthesized one.
+func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string, rows []store.Message, markerIdx int) (int, preflightNoticeState, bool) {
 	through, ok := strings.CutPrefix(rows[markerIdx].MessageID, "preflight:")
 	if !ok || through == "" {
-		return -1
+		return -1, preflightNoticeUnproven, false
 	}
 	key := preflightNoticeKey(intakeID, through)
 	item, err := s.be.OutboxItem(ctx, key)
@@ -883,35 +927,96 @@ func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string,
 			slog.Warn("preflight notice lookup failed; notice stays unproven",
 				"intake", intakeID, "error", ghDiagnostic(err.Error()))
 		}
-		return -1
+		return -1, preflightNoticeUnproven, false
 	}
-	if item.Status != store.OutboxSent || strings.TrimSpace(item.MessageID) == "" {
-		return -1
+	if item.Status == store.OutboxSent && strings.TrimSpace(item.MessageID) != "" {
+		receiptID := store.PreflightReceiptMessageID(key)
+		for i, r := range rows {
+			if i > markerIdx && r.Role == RoleAssistant && r.Handled &&
+				r.Intent == store.PreflightReceiptIntent && r.MessageID == receiptID {
+				return i, preflightNoticeProven, false
+			}
+		}
+		if _, err := s.be.AddMessage(ctx, store.Message{
+			IntakeID:  intakeID,
+			MessageID: receiptID,
+			Role:      RoleAssistant,
+			Intent:    store.PreflightReceiptIntent,
+			Text:      store.PreflightReceiptText,
+			CreatedAt: time.Now(),
+		}); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("preflight delivery receipt could not be established; notice stays unproven",
+					"intake", intakeID, "error", ghDiagnostic(err.Error()))
+			}
+			return -1, preflightNoticeUnproven, false
+		}
+		// The fresh receipt sits at the tail of the admission order: no turn
+		// already stored can be after it, and every later admission is.
+		return len(rows), preflightNoticeProven, false
 	}
-	receiptID := store.PreflightReceiptMessageID(key)
+	if item.Status != store.OutboxParked {
+		// Pending/missing/unproven (and sent-empty) originals never consult
+		// the recovery row.
+		return -1, preflightNoticeUnproven, false
+	}
+	// Parked original: only the recovery row can restore proof.
+	recoveryKey := store.PreflightRecoveryKeyForNotice(key)
+	recovery, err := s.be.OutboxItem(ctx, recoveryKey)
+	if errors.Is(err, store.ErrNotFound) {
+		// Legacy row parked without recovery staging: stage it on this turn.
+		return -1, preflightNoticeUnproven, true
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("preflight recovery lookup failed; notice stays unproven",
+				"intake", intakeID, "error", ghDiagnostic(err.Error()))
+		}
+		return -1, preflightNoticeUnproven, false
+	}
+	if recovery.Status == store.OutboxParked {
+		// Even the recovery expired: operator check/report is the only way
+		// forward.
+		return -1, preflightNoticeRecoveryParked, false
+	}
+	if recovery.Status != store.OutboxSent || strings.TrimSpace(recovery.MessageID) == "" {
+		// Pending or otherwise unproven recovery: ask to wait.
+		return -1, preflightNoticeUnproven, false
+	}
+	receiptID := store.PreflightReceiptMessageID(recoveryKey)
 	for i, r := range rows {
 		if i > markerIdx && r.Role == RoleAssistant && r.Handled &&
 			r.Intent == store.PreflightReceiptIntent && r.MessageID == receiptID {
-			return i
+			return i, preflightNoticeProven, false
 		}
 	}
-	if _, err := s.be.AddMessage(ctx, store.Message{
-		IntakeID:  intakeID,
-		MessageID: receiptID,
-		Role:      RoleAssistant,
-		Intent:    store.PreflightReceiptIntent,
-		Text:      store.PreflightReceiptText,
-		CreatedAt: time.Now(),
-	}); err != nil {
-		if ctx.Err() == nil {
-			slog.Warn("preflight delivery receipt could not be established; notice stays unproven",
-				"intake", intakeID, "error", ghDiagnostic(err.Error()))
-		}
-		return -1
+	// No synth/backfill: a sent recovery without its receipt proves nothing.
+	return -1, preflightNoticeUnproven, false
+}
+
+// stagePreflightRecovery stages the durable plain-text recovery for a
+// parked preflight notice row whose recovery row is missing, exactly once
+// per intake turn. Storage failures are logged with a bounded redacted
+// cause under the explicit recovery phase and arm the ordinary per-intake
+// backoff; the next intake turn retries.
+func (s *Service) stagePreflightRecovery(ctx context.Context, intakeID, markerMessageID string) {
+	through, ok := strings.CutPrefix(markerMessageID, "preflight:")
+	if !ok || through == "" {
+		return
 	}
-	// The fresh receipt sits at the tail of the admission order: no turn
-	// already stored can be after it, and every later admission is.
-	return len(rows)
+	staged, err := s.be.StagePreflightRecovery(ctx, preflightNoticeKey(intakeID, through))
+	if err == nil {
+		if staged && ctx.Err() == nil {
+			slog.Info("preflight plain-text recovery staged for the parked notice",
+				"intake", intakeID, "phase", "preflight:recovery")
+		}
+		return
+	}
+	if ctx.Err() == nil {
+		slog.Warn("preflight recovery staging failed; parked notice stays without recovery",
+			"intake", intakeID, "phase", "preflight:recovery", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(intakeID)
 }
 
 // Feishu creation and local delivery/admission times have millisecond
@@ -919,13 +1024,6 @@ func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string,
 func sentAfterReceipt(r store.Message, receiptMS int64) bool {
 	sentMS := r.SentAt.UnixMilli()
 	return receiptMS > 0 && sentMS > receiptMS && sentMS <= r.CreatedAt.UnixMilli()
-}
-
-func preflightTimingFeedback(err error, fallback string) string {
-	if errors.Is(err, errPreflightDecisionTiming) || errors.Is(err, errPreflightCitationTiming) {
-		return fallback + "本次预检确认缺少可核实的预检后消息。请需求提出人在看到预检结果后重新发送：若要关闭，请明确确认关闭；若要建单，请说明尚未覆盖的具体差异并明确要求新建 Issue。"
-	}
-	return fallback
 }
 
 // unhandledPreflightBatch identifies the original batch if the persisted
@@ -1020,6 +1118,33 @@ func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through
 		Anchor: intakeCardKey(in.ID, through), Finished: true,
 	}); err != nil && ctx.Err() == nil {
 		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
+}
+
+// Delivery feedback uses separate text keys so a pending turn can receive
+// updated guidance if recovery parks or delivery becomes proven.
+func (s *Service) analysisFailureForNotice(ctx context.Context, in *store.Intake, through, fallback string, failure error, state preflightNoticeState, recoveryKey string) {
+	if recoveryKey == "" || (state == preflightNoticeProven && !isPreflightTimingError(failure)) {
+		s.analysisFailure(ctx, in, through, fallback)
+		return
+	}
+	var keySuffix, text string
+	switch state {
+	case preflightNoticeProven:
+		keySuffix = "analysis-retry:" + through
+		text = fallback + "本次预检确认缺少可核实的预检后消息。请需求提出人在看到预检结果后重新发送：若要关闭，请明确确认关闭；若要建单，请说明尚未覆盖的具体差异并明确要求新建 Issue。"
+	case preflightNoticeRecoveryParked:
+		keySuffix = "preflight-parked:" + through
+		text = "预检结果卡片和补发文字均未能确认送达。本轮确认暂不生效。\n" +
+			fmt.Sprintf("请管理员运行 clickvibe-feishu --status，核对 parked_outbox 中的投递（key %s，intake %s），并将投递状态报告给 Feishu Bridge 维护人员。", recoveryKey, in.ID)
+	default:
+		keySuffix = "preflight-wait:" + through
+		text = "预检结果通知还没有确认送达群里，请先等待通知送达。"
+	}
+	if err := s.enqueueNotice(ctx, in, keySuffix, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue preflight feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
 	}
 	s.deferFailure(in.ID)
 }

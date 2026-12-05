@@ -3,6 +3,7 @@ package intake
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -181,6 +182,32 @@ func pfForceNoticeStatus(t *testing.T, fs *fakeStore, intakeID, through, status,
 			fs.outbox[i].MessageID = messageID
 			found = true
 		}
+	}
+	if !found {
+		t.Fatalf("preflight notice %q not enqueued", key)
+	}
+}
+
+// pfStampNoticeMarker stamps the journaled dispatch checkpoint marker on
+// the notice item's payload, modeling the durable target a real claim
+// (BeginExecutionCardPatch) always leaves before a parked row can exist.
+func pfStampNoticeMarker(t *testing.T, fs *fakeStore, intakeID, through, target string) {
+	t.Helper()
+	key := preflightNoticeKey(intakeID, through)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	found := false
+	for i := range fs.outbox {
+		if fs.outbox[i].Key != key {
+			continue
+		}
+		found = true
+		var p store.OutboundPayload
+		if err := json.Unmarshal(fs.outbox[i].Payload, &p); err != nil {
+			t.Fatalf("notice payload %q: %v", fs.outbox[i].Payload, err)
+		}
+		p.ExecutionCardPatchMessageID = target
+		fs.outbox[i].Payload = mustMarshal(p)
 	}
 	if !found {
 		t.Fatalf("preflight notice %q not enqueued", key)
@@ -1668,7 +1695,10 @@ func mustRows(t *testing.T, db *store.Store, intakeID string) []store.Message {
 }
 
 // Fail closed on a notice PARKED past the retry deadline: the delivery is
-// unproven forever, so a fresh reply cannot authorize either intent.
+// unproven forever, so a fresh reply cannot authorize either intent. The
+// missing recovery is staged exactly once for the parked legacy row, and
+// the timing feedback rides the plain text path under the wait key — the
+// operator copy only appears once the recovery row itself expires.
 func TestPreflightBarrierParkedNoticeFailsClosed(t *testing.T) {
 	ag := &fakeAgent{results: []Result{pfHitResult()}}
 	gh := &fakeGH{}
@@ -1678,6 +1708,8 @@ func TestPreflightBarrierParkedNoticeFailsClosed(t *testing.T) {
 	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
 	svc.processIntake(context.Background(), in)
 	pfForceNoticeStatus(t, fs, in.ID, "m1", store.OutboxParked, "")
+	// Model the journaled dispatch checkpoint a real park always leaves.
+	pfStampNoticeMarker(t, fs, in.ID, "m1", "om_card_target")
 	pfAddUser(t, fs, in.ID, "m2", "ou_req", "不用建了，关闭吧", false)
 
 	ag.results = append(ag.results, Result{
@@ -1685,7 +1717,46 @@ func TestPreflightBarrierParkedNoticeFailsClosed(t *testing.T) {
 		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
 	})
 	svc.processIntake(context.Background(), in)
-	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m2", "没有通过校验")
+	if n := gh.createCount(); n != 0 || gh.attempts != 0 {
+		t.Fatalf("GitHub writes = %d/%d, want 0/0", gh.createCount(), gh.attempts)
+	}
+	got, err := fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want still collecting", got, err)
+	}
+	svc.mu.Lock()
+	backoffArmed := !svc.failureBackoff[in.ID].IsZero()
+	svc.mu.Unlock()
+	if !backoffArmed {
+		t.Fatal("bounded backoff must stay armed on the wait feedback path")
+	}
+	// The recovery is staged exactly once for the parked legacy row.
+	recoveryKey := store.PreflightRecoveryKey(in.ID, "m1")
+	if item, err := fs.OutboxItem(context.Background(), recoveryKey); err != nil {
+		t.Fatalf("recovery row missing: %v", err)
+	} else if item.Status != store.OutboxPending {
+		t.Fatalf("recovery row = %+v, want pending", item)
+	}
+	// The feedback rides the plain text path under the wait key and asks to
+	// wait for the evidence notice — no operator path, no resend ask, and
+	// no analysis-retry row for a parked notice.
+	feedback, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight-wait:m2")
+	if err != nil {
+		t.Fatalf("wait feedback missing: %v", err)
+	}
+	var fp store.OutboundPayload
+	if err := json.Unmarshal(feedback.Payload, &fp); err != nil {
+		t.Fatal(err)
+	}
+	if fp.IntakeCard != nil || !strings.Contains(fp.Text, "等待通知送达") {
+		t.Fatalf("wait feedback = %+v, want plain text asking to wait", fp)
+	}
+	if strings.Contains(fp.Text, "重新发送") || strings.Contains(fp.Text, "--status") {
+		t.Fatalf("wait feedback must neither resend nor page the operator: %s", fp.Text)
+	}
+	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":analysis-retry:m2"); !errors.Is(err, errNotFound) {
+		t.Fatalf("analysis-retry staged on the parked path: %v", err)
+	}
 }
 
 // A notice confirmed delivered before receipts existed (legacy sent-with-id
@@ -1755,7 +1826,27 @@ func TestPreflightBarrierReceiptFailureFailsClosed(t *testing.T) {
 		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
 	})
 	svc.processIntake(context.Background(), in)
-	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m2", "没有通过校验")
+	// The failed receipt leaves the notice unproven: the timing feedback is
+	// the WAIT copy on the plain text wait key (not the proven analysis-retry
+	// card), and nothing is cancelled.
+	if n := gh.createCount(); n != 0 || gh.attempts != 0 {
+		t.Fatalf("GitHub writes = %d/%d, want 0/0", gh.createCount(), gh.attempts)
+	}
+	got, gerr := fs.IntakeByID(context.Background(), in.ID)
+	if gerr != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want still collecting", got, gerr)
+	}
+	wait, werr := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight-wait:m2")
+	if werr != nil {
+		t.Fatalf("wait feedback missing: %v", werr)
+	}
+	var wp store.OutboundPayload
+	if err := json.Unmarshal(wait.Payload, &wp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(wp.Text, "等待通知送达") {
+		t.Fatalf("wait feedback copy wrong: %s", wp.Text)
+	}
 	line := findLogLine(t, logs.String(), "preflight delivery receipt could not be established")
 	if !strings.Contains(line, "receipt append failed") {
 		t.Fatalf("sanitized cause missing from log: %s", line)
