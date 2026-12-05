@@ -363,6 +363,17 @@ func transportNotice(action string) (transportNoticeKind, string) {
 	return transportUnknown, ""
 }
 
+// executionNoticeIdentity normalizes a notice's task/actor identity: the
+// persistent actor when known, the legacy role/run pair otherwise. It is
+// shared by the suppression key and the persisted step so throttled and
+// accepted notices group by exactly the same evidence.
+func executionNoticeIdentity(taskID, actorID, role string, runID int64) store.ExecutionNotice {
+	if actorID != "" {
+		return store.ExecutionNotice{TaskID: taskID, ActorID: actorID}
+	}
+	return store.ExecutionNotice{TaskID: taskID, Role: role, RunID: runID}
+}
+
 func executionWorker(role string, id int64, actor string, turn int, label, title, status, activity string, at time.Time) *store.ExecutionWorker {
 	if role != "worker" || id == 0 {
 		return nil
@@ -507,19 +518,24 @@ const (
 	executionResumedText = "已收到回复，继续执行"
 )
 
-func appendExecutionStep(card *store.IntakeCard, line string, at time.Time) {
+// appendExecutionStep appends one timeline step, folding a consecutive
+// identical step with the same notice identity into the last step's group
+// — first time, latest time, count. Ordinary steps carry a zero Notice, so
+// they never merge into a notice group nor absorb one.
+func appendExecutionStep(card *store.IntakeCard, step store.ExecutionStep) {
 	steps := card.ExecutionSteps
-	if n := len(steps); n > 0 && steps[n-1].Text == line && !at.IsZero() {
+	if n := len(steps); n > 0 && steps[n-1].Text == step.Text && !step.At.IsZero() &&
+		steps[n-1].Notice == step.Notice {
 		last := &steps[n-1]
-		if !last.At.IsZero() && !at.Before(last.At) {
+		if !last.At.IsZero() && !step.At.Before(last.At) {
 			if last.Since.IsZero() {
 				last.Since = last.At
 			}
-			last.At, last.Count = at, max(last.Count, 1)+1
+			last.At, last.Count = step.At, max(last.Count, 1)+1
 			return
 		}
 	}
-	card.ExecutionSteps = append(steps, store.ExecutionStep{Text: line, At: at})
+	card.ExecutionSteps = append(steps, step)
 	trimExecutionHistory(card)
 }
 
@@ -533,16 +549,20 @@ func trimExecutionHistory(card *store.IntakeCard) {
 // The latest outbox snapshot is the card's durable timeline. Worker
 // activities continue filling it while the Lead awaits an answer.
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, false)
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, store.ExecutionNotice{})
 	return err
 }
 
-func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, transport bool) (bool, error) {
+// enqueueExecutionLine persists one execution snapshot. A non-zero notice
+// identity marks a transport notice, so consecutive identical notices share
+// one durable timeline group.
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, notice store.ExecutionNotice) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return false, nil
 	}
 	waiting := ref.state == stateNeedsInput
 	active := executionActive(ref.state)
+	transport := notice != store.ExecutionNotice{} // non-zero identity marks a transport notice
 	resumeCheck := active && line == "" && final == "" && worker == nil
 	if final == "" && !resumeCheck && (line == "" || (!active && !(waiting && worker != nil))) {
 		return false, nil
@@ -593,14 +613,14 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 						card.Workers = append(card.Workers, previousWorker)
 					}
 				}
-				appendExecutionStep(&card, executionResumedText, at)
+				appendExecutionStep(&card, store.ExecutionStep{Text: executionResumedText, At: at})
 			case resumeCheck && old.Phase == ref.state:
 				// Same active phase already persisted: nothing to update.
 				return false, nil
 			case final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
 				for _, oldLine := range old.Timeline {
-					appendExecutionStep(&card, oldLine, time.Time{})
+					appendExecutionStep(&card, store.ExecutionStep{Text: oldLine})
 				}
 				card.ExecutionSteps = append(card.ExecutionSteps, old.ExecutionSteps...)
 				trimExecutionHistory(&card)
@@ -626,11 +646,11 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 	}
 	if transport {
-		// Two distinct actors can have the same display title.
-		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: line, At: at})
-		trimExecutionHistory(&card)
+		// Two distinct actors can share one display title; the identity
+		// keeps their notice groups apart.
+		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at, Notice: notice})
 	} else if line != "" {
-		appendExecutionStep(&card, line, at)
+		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at})
 	}
 	if waiting && final == "" {
 		final = executionWaitingText

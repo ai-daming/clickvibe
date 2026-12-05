@@ -1369,6 +1369,87 @@ func TestTransportNoticeStreamToCardOutbox(t *testing.T) {
 	}
 }
 
+// TestTransportNoticeCrossWindowGroupsIdenticalNotices drives the real SSE
+// dispatch end to end: with the existing five-second throttle intact, an
+// accepted notice after the window must share the durable outbox timeline
+// group of the identical preceding notice from the same task and actor
+// (first time, latest time, accepted count), while a same-label actor of a
+// distinct identity keeps its own group.
+func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	daemon := newMockDaemon()
+	ctx := t.Context()
+	seedBinding(t, st, testIssue, testRequester, stateRunning)
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask(stateRunning)
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+
+	waitCursor := func(want string) {
+		t.Helper()
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == want
+		}, "SSE cursor "+want)
+	}
+	waitCursor("10")
+	anchor := executionCardKey(testIssue)
+	t0 := clock.Now()
+	notice := func(id, actor string, run int64, advance time.Duration) {
+		t.Helper()
+		clock.Advance(advance)
+		err := daemon.sendEvent(id, "run.progress", daemonclient.Progress{
+			TaskID: "t1", Role: "worker", RunID: run, ActorID: actor, Label: "组件接入",
+			Type: "transport_notice", Action: "reconnect 2/5", TS: clock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCursor(id)
+	}
+	if err := daemon.sendEvent("11", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Label: "组件接入",
+		Type: "thinking", TS: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitCursor("11")
+	notice("12", "w-1", 8, 0)             // t0: accepted, opens the group
+	notice("13", "w-1", 8, 4*time.Second) // t4: inside the throttle window, no snapshot
+	notice("14", "w-1", 8, 1*time.Second) // t5: window expired, joins the group
+	notice("15", "w-2", 9, 0)             // same label, distinct actor: separate group
+
+	if countKeys(t, st, anchor+"/update/13") != 0 {
+		t.Fatalf("throttled notice persisted a snapshot: %v", pendingKeys(t, st))
+	}
+	item, card := latestExecutionCard(t, st, anchor)
+	if item.Key != anchor+"/update/15" || countKeys(t, st, anchor+"/update/") != 3 {
+		t.Fatalf("unexpected snapshots: %s (%v)", item.Key, pendingKeys(t, st))
+	}
+	if !slices.Equal(timelineTexts(card.IntakeCard), []string{
+		"🛠️ 组件接入 · 正在分析", "🛠️ 组件接入 · 连接重试中（2/5）", "🛠️ 组件接入 · 连接重试中（2/5）",
+	}) {
+		t.Fatalf("timeline texts = %q", timelineTexts(card.IntakeCard))
+	}
+	steps := card.IntakeCard.ExecutionSteps
+	group, other := steps[1], steps[2]
+	if group.Count != 2 || !group.Since.Equal(t0) || !group.At.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("consecutive group lost its time range and count: %+v", group)
+	}
+	if group.Notice != (store.ExecutionNotice{TaskID: "t1", ActorID: "w-1"}) {
+		t.Fatalf("group notice identity = %+v", group.Notice)
+	}
+	if other.Count != 0 || !other.Since.IsZero() || !other.At.Equal(t0.Add(5*time.Second)) ||
+		other.Notice != (store.ExecutionNotice{TaskID: "t1", ActorID: "w-2"}) {
+		t.Fatalf("same-label actor must keep its own group: %+v", other)
+	}
+}
+
 func TestTransportNoticeSuppressionScopeExpiryAndReplay(t *testing.T) {
 	svc, st := newTestService(t, testRoute("compact"))
 	clock := newFakeClock()

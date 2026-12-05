@@ -32,11 +32,8 @@ type nodeState struct {
 const transportNoticeWindow = 5 * time.Second
 
 type transportNoticeKey struct {
-	taskID  string
-	actorID string
-	role    string
-	runID   int64
-	kind    transportNoticeKind
+	notice store.ExecutionNotice
+	kind   transportNoticeKind
 }
 
 type recentTransportNotice struct {
@@ -798,17 +795,15 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 }
 
 func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker) error {
-	key := transportNoticeKey{taskID: progress.TaskID, actorID: progress.ActorID, kind: kind}
-	if key.actorID == "" {
-		key.role, key.runID = progress.Role, progress.RunID
-	}
+	notice := executionNoticeIdentity(progress.TaskID, progress.ActorID, progress.Role, progress.RunID)
+	key := transportNoticeKey{notice: notice, kind: kind}
 	now := s.now()
 	for _, last := range st.transport {
 		if last.key == key && now.Sub(last.at) < transportNoticeWindow {
 			return nil
 		}
 	}
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, true)
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, notice)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)

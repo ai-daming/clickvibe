@@ -162,11 +162,11 @@ func TestExecutionTimelineRetainsMoreStepsAndGroupsRepeats(t *testing.T) {
 	var card store.IntakeCard
 	at := time.Date(2026, 12, 2, 15, 49, 55, 0, time.UTC)
 	for i := range 65 {
-		appendExecutionStep(&card, fmt.Sprintf("step %02d", i), at.Add(time.Duration(i)*time.Second))
+		appendExecutionStep(&card, store.ExecutionStep{Text: fmt.Sprintf("step %02d", i), At: at.Add(time.Duration(i) * time.Second)})
 	}
 	lastAt := at.Add(64 * time.Second)
-	appendExecutionStep(&card, "step 64", lastAt.Add(time.Second))
-	appendExecutionStep(&card, "step 64", lastAt.Add(2*time.Second))
+	appendExecutionStep(&card, store.ExecutionStep{Text: "step 64", At: lastAt.Add(time.Second)})
+	appendExecutionStep(&card, store.ExecutionStep{Text: "step 64", At: lastAt.Add(2 * time.Second)})
 	if card.OmittedSteps != 49 || len(card.ExecutionSteps) != 16 || card.ExecutionSteps[0].Text != "step 49" {
 		t.Fatalf("unexpected retained window: %d, %d, %+v", card.OmittedSteps, len(card.ExecutionSteps), card.ExecutionSteps[0])
 	}
@@ -174,6 +174,138 @@ func TestExecutionTimelineRetainsMoreStepsAndGroupsRepeats(t *testing.T) {
 	if last.Count != 3 || !last.Since.Equal(lastAt) || !last.At.Equal(lastAt.Add(2*time.Second)) {
 		t.Fatalf("repeat grouping lost its time range: %+v", last)
 	}
+}
+
+// noticeEdgeHarness builds a compact-route service with a fake clock and a
+// pre-indexed running task so transport frames flow through the real
+// handleEvent dispatch (suppression ring included).
+func noticeEdgeHarness(t *testing.T) (*Service, *store.Store, *fakeClock, *nodeState) {
+	t.Helper()
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	node := &nodeState{taskIndex: map[string]taskRef{
+		"t1": {issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"},
+	}}
+	return svc, st, clock, node
+}
+
+// sendNotice delivers one transport-notice frame at fake time at.
+func sendNotice(t *testing.T, svc *Service, clock *fakeClock, n *nodeState,
+	id, role, actor string, run int64, action string, at time.Time) {
+	t.Helper()
+	clock.Advance(at.Sub(clock.Now()))
+	sendRunFrame(t, svc, n, id, "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: role, RunID: run, ActorID: actor, Label: "组件接入",
+		Type: "transport_notice", Action: action, TS: at,
+	})
+}
+
+// TestExecutionAppendKeepsNoticeAndOrdinaryGroupsApart: identical text
+// never lets an ordinary step absorb a notice group or join one, while each
+// kind still groups its own consecutive repeats.
+func TestExecutionAppendKeepsNoticeAndOrdinaryGroupsApart(t *testing.T) {
+	at := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	text := "🛠️ 组件接入 · 连接重试中（2/5）"
+	notice := store.ExecutionNotice{TaskID: "t1", ActorID: "w-1"}
+	var card store.IntakeCard
+	appendExecutionStep(&card, store.ExecutionStep{Text: text, At: at, Notice: notice})
+	appendExecutionStep(&card, store.ExecutionStep{Text: text, At: at.Add(time.Second), Notice: notice})
+	// Identical ordinary text after the notice starts its own group.
+	appendExecutionStep(&card, store.ExecutionStep{Text: text, At: at.Add(2 * time.Second)})
+	appendExecutionStep(&card, store.ExecutionStep{Text: text, At: at.Add(3 * time.Second)})
+	steps := card.ExecutionSteps
+	if len(steps) != 2 || steps[0].Count != 2 || !steps[0].Since.Equal(at) ||
+		steps[0].Notice != notice || steps[1].Count != 2 ||
+		steps[1].Notice != (store.ExecutionNotice{}) || !steps[1].Since.Equal(at.Add(2*time.Second)) {
+		t.Fatalf("notice and ordinary groups mixed: %+v", steps)
+	}
+}
+
+// TestTransportNoticeGroupingEdges covers the durable notice-group edges
+// beyond the cross-window dispatch regression: distinct intervening entries
+// break consecutiveness, legacy role/run identities stay apart from actors
+// and each other, and older rows without notice metadata never merge.
+func TestTransportNoticeGroupingEdges(t *testing.T) {
+	at := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	anchor := executionCardKey(testIssue)
+	workerNotice := store.ExecutionNotice{TaskID: "t1", Role: "worker", RunID: 8}
+
+	t.Run("a distinct intervening entry breaks the group", func(t *testing.T) {
+		svc, st, clock, node := noticeEdgeHarness(t)
+		sendNotice(t, svc, clock, node, "21", "worker", "w-1", 8, "reconnect 1/5", at)
+		sendNotice(t, svc, clock, node, "22", "worker", "w-1", 8, "fallback", at.Add(6*time.Second))
+		sendNotice(t, svc, clock, node, "23", "worker", "w-1", 8, "reconnect 1/5", at.Add(12*time.Second))
+		_, payload := latestExecutionCard(t, st, anchor)
+		steps := payload.IntakeCard.ExecutionSteps
+		if len(steps) != 3 || steps[0].Count != 0 || steps[2].Count != 0 ||
+			steps[0].Text != steps[2].Text || steps[1].Text != "🛠️ 组件接入 · 传输方式降级" {
+			t.Fatalf("intervening notice failed to split the groups: %+v", steps)
+		}
+	})
+
+	t.Run("legacy run identity and actor identity stay apart", func(t *testing.T) {
+		svc, st, clock, node := noticeEdgeHarness(t)
+		sendNotice(t, svc, clock, node, "31", "worker", "", 8, "reconnect 1/5", at)
+		sendNotice(t, svc, clock, node, "32", "worker", "", 8, "reconnect 1/5", at.Add(6*time.Second))
+		sendNotice(t, svc, clock, node, "33", "worker", "", 9, "reconnect 1/5", at.Add(12*time.Second))
+		sendNotice(t, svc, clock, node, "34", "worker", "w-1", 8, "reconnect 1/5", at.Add(18*time.Second))
+		// Same display text as the actor's step, but the legacy identity differs.
+		sendNotice(t, svc, clock, node, "35", "worker", "", 8, "reconnect 1/5", at.Add(24*time.Second))
+		_, payload := latestExecutionCard(t, st, anchor)
+		steps := payload.IntakeCard.ExecutionSteps
+		wantNotices := []store.ExecutionNotice{workerNotice,
+			{TaskID: "t1", Role: "worker", RunID: 9}, {TaskID: "t1", ActorID: "w-1"}, workerNotice}
+		if len(steps) != len(wantNotices) || steps[0].Count != 2 {
+			t.Fatalf("identity rows = %+v", steps)
+		}
+		for i, step := range steps {
+			if step.Notice != wantNotices[i] {
+				t.Fatalf("step %d notice = %+v, want %+v", i, step.Notice, wantNotices[i])
+			}
+			if i > 0 && step.Count != 0 {
+				t.Fatalf("step %d merged across identities: %+v", i, step)
+			}
+		}
+	})
+
+	t.Run("lead notices group by their own identity", func(t *testing.T) {
+		svc, st, clock, node := noticeEdgeHarness(t)
+		sendNotice(t, svc, clock, node, "41", "lead", "", 2, "reconnect 1/5", at)
+		sendNotice(t, svc, clock, node, "42", "lead", "", 2, "reconnect 1/5", at.Add(6*time.Second))
+		sendNotice(t, svc, clock, node, "43", "worker", "", 2, "reconnect 1/5", at.Add(12*time.Second))
+		_, payload := latestExecutionCard(t, st, anchor)
+		steps := payload.IntakeCard.ExecutionSteps
+		if len(steps) != 2 || steps[0].Count != 2 || steps[0].Text != "Lead · 连接重试中（1/5）" ||
+			steps[1].Text != "🛠️ 组件接入 · 连接重试中（1/5）" ||
+			steps[0].Notice != (store.ExecutionNotice{TaskID: "t1", Role: "lead", RunID: 2}) ||
+			steps[1].Notice != (store.ExecutionNotice{TaskID: "t1", Role: "worker", RunID: 2}) {
+			t.Fatalf("lead grouping = %+v", steps)
+		}
+	})
+
+	t.Run("older rows without notice metadata never merge", func(t *testing.T) {
+		svc, st, clock, node := noticeEdgeHarness(t)
+		legacy := store.ExecutionStep{Text: "🛠️ 组件接入 · 连接重试中（1/5）", At: at, Count: 5}
+		payload, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+			Anchor: anchor, CardOnly: true, Phase: stateRunning, LastExecutionEvent: 100,
+			ExecutionSteps: []store.ExecutionStep{legacy},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		sendNotice(t, svc, clock, node, "101", "worker", "w-1", 8, "reconnect 1/5", at.Add(6*time.Second))
+		sendNotice(t, svc, clock, node, "102", "worker", "w-1", 8, "reconnect 1/5", at.Add(12*time.Second))
+		_, card := latestExecutionCard(t, st, anchor)
+		steps := card.IntakeCard.ExecutionSteps
+		if len(steps) != 2 || steps[0].Count != 5 || steps[0].Notice != (store.ExecutionNotice{}) ||
+			!steps[0].At.Equal(at) || steps[1].Count != 2 {
+			t.Fatalf("legacy row must stay untouched and new notices group apart: %+v", steps)
+		}
+	})
 }
 
 // sendRunFrame drives one encoded SSE frame through the normal handleEvent
