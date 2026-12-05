@@ -3,11 +3,15 @@ package store
 import (
 	"context"
 	"crypto/sha256"
-
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
+)
+
+const (
+	actionAttemptSuffix = ":attempt"
+	actionOutcomeSuffix = ":outcome"
 )
 
 // ActionKey derives the stable durable-plan key for one bot/message action.
@@ -58,6 +62,55 @@ func (s *Store) SaveAction(ctx context.Context, key string, payload []byte) erro
 		}
 		return nil
 	})
+}
+
+// BeginActionAttempt reserves the sole dispatch of a saved plan. The insert
+// must commit before the caller can send the daemon request.
+func (s *Store) BeginActionAttempt(ctx context.Context, key string) (bool, error) {
+	var acquired bool
+	err := s.Change(ctx, func(tx *Tx) error {
+		var err error
+		acquired, err = insertActionRecord(tx, key, actionAttemptSuffix, ms(s.now()))
+		return err
+	})
+	return acquired && err == nil, err
+}
+
+// ActionOutcomeRecorded reports whether the plan has a durable outcome.
+func (s *Store) ActionOutcomeRecorded(ctx context.Context, key string) (bool, error) {
+	_, err := s.LoadAction(ctx, key+actionOutcomeSuffix)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// RecordActionOutcome commits the first outcome and its delivery together.
+// If the enqueue fails, the attempt remains and replay can record uncertainty.
+func (s *Store) RecordActionOutcome(ctx context.Context, key string, item Outbox) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		now := s.now()
+		inserted, err := insertActionRecord(tx, key, actionOutcomeSuffix, ms(now))
+		if err != nil || !inserted {
+			return err
+		}
+		_, err = enqueueOutboxTx(tx, item, now)
+		return err
+	})
+}
+
+func insertActionRecord(tx *Tx, key, suffix string, createdAt int64) (bool, error) {
+	result, err := tx.Exec(`
+		INSERT INTO actions (key,payload,created_at)
+		SELECT ?, X'', ? FROM actions WHERE key=?
+		AND NOT EXISTS (SELECT 1 FROM actions WHERE key=?)
+		ON CONFLICT(key) DO NOTHING`,
+		key+suffix, createdAt, key, key+actionOutcomeSuffix)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected == 1, err
 }
 
 func isUniqueViolation(err error) bool {
@@ -137,9 +190,9 @@ func (s *Store) PendingInbound(ctx context.Context, limit int) ([]Inbound, error
 
 // CompleteInbound marks an inbound event processed while retaining the row
 // for dedup: bot, event id, message id and status survive, but the raw
-// payload is atomically erased to an empty blob and the saved action plan
-// for the same bot/message is deleted, in one transaction. Repeated ACKs of
-// an already completed event stay ErrNotFound, as before.
+// payload is atomically erased to an empty blob and the action plan,
+// attempt and outcome records for the same bot/message are deleted.
+// Repeated ACKs of an already completed event stay ErrNotFound.
 func (s *Store) CompleteInbound(ctx context.Context, bot, eventID string) error {
 	if bot == "" || eventID == "" {
 		return errors.New("complete inbound requires bot and event id")
@@ -163,7 +216,9 @@ func (s *Store) CompleteInbound(ctx context.Context, bot, eventID string) error 
 		} else if affected == 0 {
 			return ErrNotFound
 		}
-		_, err = tx.Exec("DELETE FROM actions WHERE key=?", ActionKey(bot, messageID))
+		key := ActionKey(bot, messageID)
+		_, err = tx.Exec("DELETE FROM actions WHERE key IN (?,?,?)",
+			key, key+actionAttemptSuffix, key+actionOutcomeSuffix)
 		return err
 	})
 }

@@ -203,22 +203,25 @@ apps/feishu-bridge/
 
 ## 7. 话题内全生命周期交互路由与审批防误伤
 
-| 任务当前状态 | 用户在话题回复的内容 | Bridge 动作 |
-|---|---|---|
-| `running` / `reviewing` | 任意文字（非取消指令） | 调 `POST /api/v1/tasks/{id}/steer` |
-| `needs_input` | 任意文字（群内成员均可答复） | 调 `POST /api/v1/tasks/{id}/reply`（带 `Idempotency-Key`），推动任务继续 |
-| `ready_to_merge` | **精确匹配短审批词**且发信人 ∈ `merge_approvers` | 调 `POST /api/v1/tasks/{id}/actions/approve_merge` |
-| `ready_to_merge` | 精确匹配短审批词但发信人 ∉ `merge_approvers` | 温和提示「已收到，最终合并需由项目管理员确认」 |
-| `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 调 `POST /api/v1/tasks/{id}/reply`，打回 `running` 在原分支返工 |
-| `reconcile` | `/resume` 或 `/cancel`（仅 `merge_approvers`） | 调对应 `/actions/{action}`。`/resume` 对 `merge:` 仅核对是否已合并，对 `push:`、`create_pr:`、`update_pr_body:` 核对远端状态，可安全继续时推进交付。`verify_merge:` 恢复合并提交核对，`close_issue:` 核对并完成源 Issue 关闭。无效记录仅可 `/cancel`。对 `push:`、`create_pr:`、`update_pr_body:` 的普通 `/resume` 受可信时间戳门控：消息 `CreatedAt` 非空且不早于当前开放 attention 的 `CreatedAt`（相等即新鲜），严格更早或任一侧缺失则仅提示不执行。精确的显式恢复确认（`/resume --confirm`，及 merge 的 `/retry-merge`、`/resolve-unmerged`、`/resolve_unmerged`）同样要求新鲜时间戳；`/cancel` 与其他普通 `/resume` 不受门控。 |
-| `reconcile`，且有有效的 `merge:` 记录 | `/retry-merge`（仅 `merge_approvers`，确认未合并并重试合并） | 仅精确拼写生效：大小写不敏感、只容忍首尾空白；问号、引号、行内代码与整句一律不授权（零 POST/变更，任务读取照常进行，回复合并阶段提示）。命中时将命令文本转换为 Daemon 接受的 `/resolve-unmerged`，调 `/actions/resolve_unmerged`。历史别名 `/resolve-unmerged` 和 `/resolve_unmerged`（精确匹配）仅在此阶段有效。 |
-| `queued` / `waiting_deps` | `/cancel`（提出人或 `merge_approvers`） | 调 `POST /api/v1/tasks/{id}/actions/cancel` |
+绑定话题按当前任务阶段处理消息。已知斜杠指令走确定性快路径。收件箱最多并行处理八个普通话题，并为绑定任务的显式指令保留一个名额。同一话题按持久化顺序处理，根消息和话题 ID 共享该顺序。其他文字经只读前台分诊。问答直接回复，模糊意图先澄清，明确动作须通过桥接阶段、权限及 attention 校验。阶段允许集用于提示分类器。分类结果超出该提示范围时，桥接按分诊失败处理，并核对当前绑定、任务阶段、待办、挂起操作、运行记录及发信人权限后给出可用指令。
 
-消息确认路由后，桥接在原用户消息上加 `OK` 表情，表示已收到。进度、答复和操作结果仍按其正常消息通道发送。
+| 任务阶段 | 显式指令与自然语言动作 |
+|---|---|
+| `running` / `reviewing` | `/steer <意见>` 或明确纠偏走 `steer`。 |
+| `needs_input` | `/reply <答复>` 或明确回答当前待办，携带有效 attention ID 和版本走 `reply`。 |
+| `ready_to_merge` | `/reply <意见>` 或明确返工走 `reply`。批准须由项目管理员发出，消息时间不早于当前开放 attention，且符合短审批词规则或明确的批准意图。 |
+| `reconcile` | 项目管理员可按有效 attention 和共享对账策略提交恢复或取消。自然分诊只可提出普通恢复或取消。 |
+| `queued` / `waiting_deps` | 保留只读问答。话题内 `/cancel` 回复当前限制。 |
 
-核对通知按 `pending_effect` 标注暂停阶段并展示相应的规范指令。诊断保留错误原因、链接和分支引用，剔除历史恢复指令后缀，并转写诊断中的独立命令，避免与实际操作提示混淆。
+**#245 AC2 的排队阶段取消边界**适用于 `queued` 和 `waiting_deps`。这两个阶段的话题内 `/cancel` 只回复提示。现有 Control API 的无条件取消也可作用于刚被领走的任务，重复读取也无法消除状态检查与取消请求之间的竞态。对账阶段的取消仍须由项目管理员针对当前有效待办提交。
 
-> **短审批词精确匹配规则（防误伤）**：将消息去掉 `@Bot`、首尾空白与中英文标点并转小写后，**整句完全等于**以下集合之一才算批准合并：`{"/approve", "/merge", "approve", "merge", "lgtm", "ok", "批准", "合并", "同意合并", "可以合并", "通过"}`。凡带有额外描述或修改要求的句子，一律按修改意见走返工，绝不误合并。
+对账时，`/resume` 按待核对操作回查状态。对投递操作 `push:`、`create_pr:`、`update_pr_body:`，普通恢复及精确的 `/resume --confirm` 都要求可信消息时间。显式确认还须绑定当前任务版本与 attention 版本。合并核对中的 `/retry-merge` 仅接受精确命令（忽略首尾空白和大小写），以 `/resolve-unmerged` 提交；历史精确别名继续可用。该指令要求新鲜时间戳，仅适用于有效的 `merge:` 记录。已知合并后的 `verify_merge:` 和 `close_issue:` 走普通 `/resume`。待办必须匹配当前阶段，Daemon 在写入时核对未收尾的运行记录。
+
+会话确认以 OK 表情标记已收件。Daemon 接受动作后，桥接通过话题 outbox 回执，排队时尽力附上同节点槽位和队列信息。已尝试或发送历史不明的旧计划进入只读核对，当前格式且确认从未尝试的计划沿用不可变端点、请求体和幂等键。
+
+主动对账通知和交互失败共用恢复提示策略。分诊后生成提示前重新验证绑定、任务阶段、attention、挂起效果和运行记录。阶段变化、attention 替换或无法验证时，保留限长脱敏原因，省略命令。对账建议要求已知的运行记录均已结束。诊断中的历史命令会被移除或转写。
+
+> **短审批词精确匹配规则**：去掉 @Bot、首尾空白与中英文标点并转小写后，整句须等于 `/approve`、`/merge`、`approve`、`merge`、`lgtm`、`ok`、`批准`、`合并`、`同意合并`、`可以合并` 或 `通过`。问句保持只读，@他人或附件使特权指令失去效力。
 
 ---
 
