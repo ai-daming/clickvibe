@@ -1,6 +1,10 @@
+import { ACTOR_ID, LATEST_RUN_ID } from '/qa/task-detail-fixture.mjs'
+
 const token = 'fixture-valid-token'
 const repo = 'ai-daming/clickvibe'
 const repoPath = '/api/v1/repos/' + repo + '/config'
+/** Full path of the M2 detail visit's first log page for the selected run. */
+const FIRST_LOG_PAGE_PATH = '/api/v1/tasks/input/runs/' + LATEST_RUN_ID + '/logs?offset=0&limit=200'
 const testId = (id) => `[data-testid="${id}"]`
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const state = () => fetch('/qa/m2/state').then((response) => response.json())
@@ -113,6 +117,19 @@ async function openConsole(width) {
     ) {
       // Let the finite loopback response finish before the app consumes the
       // frame and cancels its reader. Live streams still use the fetch body.
+      return new win.Response(await response.arrayBuffer(), { status: response.status, headers: response.headers })
+    }
+    if (
+      url.origin === win.location.origin &&
+      url.pathname + url.search === FIRST_LOG_PAGE_PATH &&
+      (init?.method ?? 'GET') === 'GET' &&
+      response.status === 200
+    ) {
+      // The run-log API cancels its reader after the expected rows while
+      // Chromium may still hold the wire response open; buffer this one
+      // finite loopback response like the retention resync above so the
+      // cancellation never surfaces as net::ERR_ABORTED. Non-200s and every
+      // other request keep the original streaming response.
       return new win.Response(await response.arrayBuffer(), { status: response.status, headers: response.headers })
     }
     const status = Number(response.headers.get('X-QA-Managed-Status'))
@@ -301,10 +318,52 @@ async function cockpit(ui) {
       matching().join() === 'task-item-build',
   )
   await navigate('/attention', 'attention-page')
+  // The visit's ledger: capture immediately before the click so the delta
+  // pins exactly the page's three scoped reads — no list, node or stream
+  // request, and no writes.
+  const beforeVisit = await state()
   await click('task-item-input')
+  // The attention card opens the REAL task detail route: the snapshot,
+  // actor panel and the newest run's log page render from the shared
+  // task-detail fixture data re-stamped onto this task.
+  const inDetail = (selector) => doc.querySelector(`[data-testid="task-detail-page"] ${selector}`)
+  const detailTitle = () => inDetail('h1')?.textContent.trim()
   await waitFor(
     'task link opened the detail route',
-    () => win.location.pathname === '/tasks/input' && ui.text('task-detail-title') === 'Review build options',
+    () => win.location.pathname === '/tasks/input' && detailTitle() === 'Review build options',
+  )
+  check(q('back-link')?.getAttribute('href') === '/tasks', 'The detail back link must return to /tasks')
+  check(q('task-state-badge')?.dataset.state === 'needs_input', 'The detail state badge must mirror the list')
+  check(q('task-issue-key')?.textContent === repo + '#269', 'Unexpected detail issue key')
+  check(q('task-revision')?.textContent === 'rev 1', 'The detail revision must come from the snapshot')
+  // Representative actor + selected-run assertions; the dedicated task-detail
+  // scenario already covers the full forest, turn aggregation and log paging.
+  await waitFor('realistic actor panel rendered', () => doc.querySelectorAll(testId('actor-item')).length === 3)
+  const actorItem = (id) => doc.querySelector(`[data-testid="actor-item"][data-actor-id="${id}"]`)
+  check(actorItem('actor-lead').contains(actorItem(ACTOR_ID)), 'The worker actor must nest under the lead actor')
+  await waitFor('shared run list rendered', () => doc.querySelectorAll(testId('run-item')).length === 6)
+  check(q('selected-run')?.dataset.runId === String(LATEST_RUN_ID), 'The newest run must be selected by default')
+  // The real fixture log page rendered at least one row of the selected run.
+  await waitFor('newest run log rendered', () => doc.querySelectorAll(testId('run-log-row')).length > 0)
+  // input carries attention:null at this stage: reply and cancel must stay
+  // disabled, naming the missing open attention — without fixture mutation.
+  const reason = 'Requires the open attention for this state'
+  for (const id of ['action-reply', 'action-cancel']) {
+    const button = q(id)
+    check(button?.disabled === true, id + ' must stay disabled without an open attention')
+    check(
+      button.getAttribute('title') === reason,
+      id + ' must name the missing attention, got: ' + button.getAttribute('title'),
+    )
+  }
+  const delta = (await state()).requests.slice(beforeVisit.requests.length)
+  const visitPaths = ['/api/v1/tasks/input', '/api/v1/tasks/input/actors', FIRST_LOG_PAGE_PATH]
+  check(
+    delta.length === 3 &&
+      delta.every(({ method }) => method === 'GET') &&
+      visitPaths.every((path) => delta.filter(({ path: seen }) => seen === path).length === 1),
+    'The detail visit must add exactly one detail/actors/log-page GET: ' +
+      JSON.stringify(delta.map(({ method, path }) => method + ' ' + path)),
   )
 }
 
@@ -752,6 +811,10 @@ async function auditRequests() {
     detailPath('input'),
     detailPath('merge'),
     detailPath('reconcile'),
+    // The cockpit stage's detail visit: actor panel snapshot plus the
+    // default (newest) run's first log page.
+    detailPath('input') + '/actors',
+    FIRST_LOG_PAGE_PATH,
   ]
   check(
     reads.every(
@@ -761,16 +824,25 @@ async function auditRequests() {
   )
   // Scoped audited attention recovery: detail GETs only ever target the
   // attention-state tasks (exact Bearer proven above) with bounded counts —
-  // the deterministic core is three commits' worth of scoped reads.
+  // the deterministic core is three commits' worth of scoped reads plus the
+  // cockpit stage's single detail visit.
   const detailCounts = ['input', 'merge', 'reconcile'].map(
     (id) => reads.filter(({ path }) => path === detailPath(id)).length,
   )
   check(
-    detailCounts[0] >= 3 &&
+    detailCounts[0] >= 4 &&
       detailCounts[1] >= 3 &&
       detailCounts[2] >= 2 &&
-      detailCounts.reduce((a, b) => a + b, 0) <= 11,
+      detailCounts.reduce((a, b) => a + b, 0) <= 12,
     'Unexpected task detail GET counts (input/merge/reconcile): ' + detailCounts.join('/'),
+  )
+  // The detail visit reads the actor panel exactly once and the selected
+  // run's first log page exactly once.
+  const actorsReads = reads.filter(({ path }) => path === detailPath('input') + '/actors').length
+  const logReads = reads.filter(({ path }) => path === FIRST_LOG_PAGE_PATH).length
+  check(
+    actorsReads === 1 && logReads === 1,
+    'Unexpected detail-visit read counts (actors/run-log): ' + actorsReads + '/' + logReads,
   )
   // Audit the retention reconnects, the acknowledgement while the list is
   // parked, and the fresh mobile stream.

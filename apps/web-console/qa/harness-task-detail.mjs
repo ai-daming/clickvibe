@@ -368,6 +368,9 @@ async function flowDetail() {
   try {
     pushRoute(FRAME_390, '/tasks/' + TASK_ID)
     await waitForPage(FRAME_390)
+    // waitForPage only proves the shell: wait for the asynchronously loaded
+    // snapshot (its revision element) before asserting any content.
+    await waitFor(() => q(FRAME_390, '[data-testid="task-revision"]') !== null, Boolean)
     const checks = [
       [
         textOf(FRAME_390, '[data-testid="task-detail-page"] h1').includes('Fixture: implement the task detail route'),

@@ -441,6 +441,61 @@ const MAILBOX = [
   },
 ]
 
+/** The default selected run: the shared namespace's highest ID (run 20). */
+export const LATEST_RUN_ID = Math.max(...RUNS.map((run) => run.id))
+
+/**
+ * Per-task projections of the shared fixture data for host scenarios that
+ * serve this task-detail content under a different task id (the M2 loopback
+ * fixture drives attention task ids like `input`). Runs keep every
+ * shared-namespace field verbatim; only the owning task id is re-stamped so
+ * wire cross-references stay consistent with the serving task.
+ */
+export function fixtureRunsFor(taskId) {
+  return RUNS.map((run) => ({ ...run, task_id: taskId }))
+}
+
+export function fixtureActorsFor(taskId) {
+  return {
+    task_id: taskId,
+    actors: ACTORS.map((actor) => ({ ...actor })),
+    mailbox: MAILBOX.map((message) => ({ ...message, task_id: taskId })),
+  }
+}
+
+/**
+ * Shared response for GET /api/v1/tasks/{id}/runs/{run}/logs: paged NDJSON
+ * with the daemon paging headers, or the raw prompt markdown behind
+ * `prompt=true`. Returns null for an unknown run so each caller answers 404
+ * exactly like the daemon.
+ */
+export function runLogReply(fixture, runId, url) {
+  const lines = fixture.logLines(runId)
+  const prompt = fixture.prompt(runId)
+  if (lines.length === 0 && prompt === '') return null
+  if (url.searchParams.get('prompt') === 'true') {
+    return {
+      status: 200,
+      headers: { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' },
+      body: prompt,
+    }
+  }
+  const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset') ?? '0', 10) || 0)
+  const limit = Math.min(1000, Math.max(1, Number.parseInt(url.searchParams.get('limit') ?? '200', 10) || 200))
+  const page = lines.slice(offset, offset + limit)
+  const nextOffset = offset + page.length
+  return {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/x-ndjson',
+      'Cache-Control': 'no-store',
+      'X-Next-Offset': String(nextOffset),
+      'X-Has-More': nextOffset < lines.length ? 'true' : 'false',
+    },
+    body: page.length > 0 ? page.join('\n') + '\n' : '',
+  }
+}
+
 /** Mutable fixture state owned by the QA server for one scenario run. */
 export function createTaskFixture() {
   const logs = new Map()

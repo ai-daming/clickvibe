@@ -551,6 +551,11 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     )
     expect(html).toContain('data-testid="task-loading"')
     expect(html).toContain('Loading task…')
+    // Direct URLs render the return link even before any snapshot arrives
+    // (migrated from the retired cockpit detail placeholder coverage).
+    expect(html).toContain('data-testid="back-link"')
+    expect(html).toContain('href="/tasks"')
+    expect(html).toContain('aria-label="Back to tasks"')
   })
 
   it('fits the h-dvh flex main without page-level layout', () => {

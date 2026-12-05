@@ -2,6 +2,13 @@
 // models fixture state (the latest committed stream frame id) instead of a
 // hardcoded value, so retention resyncs, same-cursor replays and audited
 // detail reads are exercisable end to end.
+//
+// Task detail responses reuse the dedicated task-detail fixture data
+// (shared run namespace, actor forest, mailbox, run logs) re-stamped per
+// task id, so the real /tasks/:id console renders realistic content when
+// the cockpit navigates to a task.
+import { createTaskFixture, fixtureActorsFor, fixtureRunsFor, runLogReply } from './task-detail-fixture.mjs'
+
 export const repo = 'ai-daming/clickvibe'
 export const repoPath = '/api/v1/repos/' + repo + '/config'
 export const managedErrorHeader = 'X-QA-Managed-Status'
@@ -21,12 +28,12 @@ const tasks = [
   title,
   state,
   branch: 'fixture/' + id,
-  depends_on: null,
+  depends_on: [],
   review_rounds: 0,
   base_drift_rounds: 0,
   ci_repair_rounds: 0,
   consecutive_design_trips: 0,
-  steering: null,
+  steering: [],
   revision: 1,
   created_at: timestamp,
   updated_at: timestamp,
@@ -96,6 +103,8 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
   const pendingRepoWrites = []
   const pendingNodeWrites = []
   const attentions = new Map()
+  // Read-only view over the shared task-detail fixture's run logs/prompts.
+  const sharedRunLogs = createTaskFixture()
 
   const tag = () => '"qa-repo-' + configRevision + '"'
   const response = (res, code, message, status) => sendJSON(res, status, { error: { code, message } })
@@ -373,10 +382,38 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
           response(res, 'not_found', 'Unknown task ' + id, 404)
           return
         }
-        sendJSON(res, 200, { ...task, attention: attentions.get(id) ?? null })
+        sendJSON(res, 200, { ...task, runs: fixtureRunsFor(id), attention: attentions.get(id) ?? null })
       }
       if (holdDetailReads) park(pendingDetailReads, res, path, reply)
       else reply()
+      return true
+    }
+
+    // Actor/mailbox snapshot for the detail page's actor panel, projected
+    // onto the serving task like the daemon would.
+    const actorsMatch = method === 'GET' ? url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/actors$/) : null
+    if (actorsMatch) {
+      const id = decodeURIComponent(actorsMatch[1])
+      if (!taskById(id)) {
+        response(res, 'not_found', 'Unknown task ' + id, 404)
+        return true
+      }
+      sendJSON(res, 200, fixtureActorsFor(id))
+      return true
+    }
+
+    // Run log pages/prompts for the detail page's log panel, served from the
+    // shared task-detail fixture data under the same paging contract.
+    const logsMatch = method === 'GET' ? url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)\/runs\/(\d+)\/logs$/) : null
+    if (logsMatch) {
+      const id = decodeURIComponent(logsMatch[1])
+      const reply = taskById(id) === undefined ? null : runLogReply(sharedRunLogs, Number(logsMatch[2]), url)
+      if (reply === null) {
+        response(res, 'not_found', 'Unknown task or run', 404)
+        return true
+      }
+      res.writeHead(reply.status, { ...reply.headers, 'Content-Length': Buffer.byteLength(reply.body) })
+      res.end(reply.body)
       return true
     }
 

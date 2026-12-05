@@ -25,6 +25,7 @@ import {
   TOKEN as FIXTURE_TOKEN,
   MISSING_TASK_ID,
   OTHER_TASK_ID,
+  runLogReply,
   TASK_ID,
 } from './task-detail-fixture.mjs'
 
@@ -233,36 +234,13 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       notFound(res, 'task not found')
       return
     }
-    const runId = Number(logsMatch[1])
-    if (fixture.logLines(runId).length === 0 && fixture.prompt(runId) === '') {
+    const reply = runLogReply(fixture, Number(logsMatch[1]), url)
+    if (reply === null) {
       notFound(res, 'run not found')
       return
     }
-    if (url.searchParams.get('prompt') === 'true') {
-      const body = fixture.prompt(runId)
-      res.writeHead(200, {
-        'Content-Type': 'text/markdown; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Content-Length': Buffer.byteLength(body),
-      })
-      res.end(body)
-      return
-    }
-    const total = fixture.logLines(runId)
-    const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset') ?? '0', 10) || 0)
-    const limit = Math.min(1000, Math.max(1, Number.parseInt(url.searchParams.get('limit') ?? '200', 10) || 200))
-    const lines = total.slice(offset, offset + limit)
-    const nextOffset = offset + lines.length
-    const hasMore = nextOffset < total.length
-    const body = lines.length > 0 ? `${lines.join('\n')}\n` : ''
-    res.writeHead(200, {
-      'Content-Type': 'application/x-ndjson',
-      'Cache-Control': 'no-store',
-      'X-Next-Offset': String(nextOffset),
-      'X-Has-More': hasMore ? 'true' : 'false',
-      'Content-Length': Buffer.byteLength(body),
-    })
-    res.end(body)
+    res.writeHead(reply.status, { ...reply.headers, 'Content-Length': Buffer.byteLength(reply.body) })
+    res.end(reply.body)
     return
   }
   const writeMatch = /^\/(actions\/)?(reply|steer|approve_merge|resume|resolve_unmerged|cancel)$/.exec(rest)
