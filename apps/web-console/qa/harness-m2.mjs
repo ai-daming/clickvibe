@@ -4,6 +4,33 @@ const repoPath = '/api/v1/repos/' + repo + '/config'
 const testId = (id) => `[data-testid="${id}"]`
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const state = () => fetch('/qa/m2/state').then((response) => response.json())
+const post = async (path, body) => {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  })
+  check(response.ok, 'fixture control failed: ' + path)
+  return response.json()
+}
+
+async function waitForState(description, read) {
+  const until = performance.now() + 4000
+  while (performance.now() < until) {
+    const result = read(await state())
+    if (result) return result
+    await sleep(50)
+  }
+  throw new Error('Timed out: ' + description)
+}
+
+const hasPrompt = (ui, id) => !!ui.q('task-attention-prompt-' + id)
+const promptText = (ui, id) => ui.text('task-attention-prompt-' + id)
+const queueStates = (ui) =>
+  [...ui.q('attention-queue').querySelectorAll(testId('task-state-badge'))].map((el) => el.dataset.state).sort()
+
+/** Fixture facts shared by the stream-resync stages and the final audit. */
+const f1 = {}
 
 function check(condition, message) {
   if (!condition) throw new Error(message)
@@ -73,12 +100,21 @@ async function openConsole(width) {
     await waitFor(path, () => win.location.pathname === path && visible(q(page)))
   }
 
-  // Only the designated repo errors are modeled as synthetic HTTP failures.
-  // The fixture still sees every original request and verifies its headers.
+  // The loopback fixture receives each original request and audits its headers.
   const fetchFromFrame = win.fetch.bind(win)
   win.fetch = async (input, init) => {
     const response = await fetchFromFrame(input, init)
     const url = new URL(String(input), win.location.origin)
+    if (
+      url.origin === win.location.origin &&
+      url.pathname === '/api/v1/events/stream' &&
+      response.status === 200 &&
+      response.headers.get('X-QA-Retention-Resync') === '1'
+    ) {
+      // Let the finite loopback response finish before the app consumes the
+      // frame and cancels its reader. Live streams still use the fetch body.
+      return new win.Response(await response.arrayBuffer(), { status: response.status, headers: response.headers })
+    }
     const status = Number(response.headers.get('X-QA-Managed-Status'))
     if (
       url.origin === win.location.origin &&
@@ -102,7 +138,7 @@ async function openConsole(width) {
   return { frame, doc, win, q, text, visible, click, fill, navigate }
 }
 
-async function initial(ui, capacity) {
+async function initial(ui, capacity, { noPrompts = false, minReconcile = 0, expectParked = false } = {}) {
   const { q, text, visible } = ui
   await waitFor(
     'initial task board and live status',
@@ -115,6 +151,32 @@ async function initial(ui, capacity) {
   check(text('header-slots') === `1/${capacity} slots`, 'Initial slots: ' + text('header-slots'))
   check(text('header-active-runners') === '1 active runners', 'Initial runner count')
   check(text('node-unattached-alert') === '2 unattached runners', 'Initial unattached runner warning')
+  if (noPrompts) {
+    // The fixture holds no open attention yet: the scoped recovery may
+    // consult the authoritative detail endpoint, but no prompt can be known.
+    for (const id of ['input', 'merge', 'reconcile']) {
+      check(!hasPrompt(ui, id), 'unexpected prompt before any open attention: ' + id)
+    }
+    const wrapper = q('tasks-controls')
+    check(
+      wrapper.scrollWidth <= wrapper.clientWidth,
+      'Desktop controls must not scroll: ' + wrapper.scrollWidth + '/' + wrapper.clientWidth,
+    )
+  }
+  // The scoped post-commit recovery (input, merge, reconcile) must quiesce
+  // before the live stage's request-window assertions. With detail reads
+  // gated, exactly the first two scoped reads park under the concurrency
+  // cap — reconcile can only fire once a slot is released.
+  await waitForState('initial attention recovery settled', (snapshot) => {
+    if (expectParked) {
+      const reads = [...snapshot.pendingReads].sort()
+      return JSON.stringify(reads) === JSON.stringify(['/api/v1/tasks/input', '/api/v1/tasks/merge']) ? reads : null
+    }
+    const reconcile = snapshot.requests.filter(({ path }) => path === '/api/v1/tasks/reconcile').length
+    return reconcile >= minReconcile && snapshot.pendingReads.every((path) => path.startsWith('/api/v1/tasks/'))
+      ? snapshot
+      : null
+  })
 }
 
 async function live(ui) {
@@ -246,6 +308,311 @@ async function cockpit(ui) {
   )
 }
 
+// --- F1: retention resync, same-cursor hydration, audited detail recovery -
+// The fixture drops the stream window (real close), models one lost open
+// attention only the authoritative detail endpoint still knows, and the
+// gates pin the ordering: the list snapshot stays parked while same-cursor
+// open frames arrive, and detail reads park until the commit scopes them.
+async function streamResync(ui) {
+  const { q, visible, navigate, win } = ui
+  // Gate first so a possible stale-remount refetch drains inside the
+  // preflight instead of racing the resync stage.
+  await post('/qa/m2/gate', { tasks: true, detail: true })
+  await navigate('/tasks', 'tasks-page')
+  let stale = false
+  const preflightDeadline = performance.now() + 600
+  while (performance.now() < preflightDeadline) {
+    if ((await state()).pendingReads.includes('/api/v1/tasks')) {
+      stale = true
+      break
+    }
+    await sleep(50)
+  }
+  if (stale) {
+    await post('/qa/m2/release', { target: 'tasks' })
+    await waitForState('preflight recovery parked', (snapshot) => (snapshot.pendingReads.length > 0 ? snapshot : null))
+    await post('/qa/m2/release', { target: 'detail' })
+    await sleep(120)
+  }
+  await post('/qa/m2/gate', { tasks: true, detail: true })
+  await waitFor('tasks controls ready', () => visible(q('tasks-controls')))
+
+  const resync = await post('/qa/m2/resync')
+  f1.preCursor = resync.previousCursor
+  f1.resyncCursor = resync.resyncCursor
+  f1.lostPrompt = resync.lostPrompt
+  f1.lostAttentionId = resync.lostAttentionId
+  // Closing stream: the console reconnects, consumes the retention resync
+  // (explicit latest cursor) and reconnects again resuming exactly from it.
+  const resumes = await waitForState('reconnects after the resync', (snapshot) =>
+    snapshot.streamLastEventIds.length >= 3 && snapshot.streams === 1 ? snapshot.streamLastEventIds : null,
+  )
+  check(
+    JSON.stringify(resumes) === JSON.stringify([null, f1.preCursor, f1.resyncCursor]),
+    'Unexpected stream resume sequence: ' + JSON.stringify(resumes),
+  )
+  await waitFor('resync badge while the snapshot refetch is parked', () => visible(q('tasks-resync')))
+  // The resume carries no historical replay: the retention gap is closed for
+  // good and only the authoritative detail endpoint can restore lost prompts.
+  // Open attention at the SAME cursor as the parked list snapshot: buffered
+  // before the commit, replayed by it — never dropped as covered history.
+  const sameCursorPrompt = 'Reconcile plan ' + (resync.lostFrame + 1)
+  f1.sameCursorPrompt = sameCursorPrompt
+  const openFrame = await post('/qa/m2/attention', {
+    task: 'reconcile',
+    status: 'open',
+    prompt: sameCursorPrompt,
+    close: true,
+  })
+  check(openFrame.frame === resync.lostFrame + 1, 'unexpected same-cursor frame id')
+  f1.beforeCommitCursor = String(openFrame.frame)
+  // The reconnect echoes the open event's ID only after the client reads it.
+  await waitForState(
+    'stream acknowledged the open event before the list commit',
+    (snapshot) => snapshot.streamLastEventIds.at(-1) === f1.beforeCommitCursor && snapshot.streams === 1,
+  )
+  check(!hasPrompt(ui, 'reconcile'), 'frame applied before the list commit')
+  const parked = await state()
+  check(parked.cursor === String(openFrame.frame), 'list cursor ' + parked.cursor + ' is not the same-cursor frame')
+  check(parked.pendingReads.includes('/api/v1/tasks'), 'list refetch is not parked')
+  f1.parkedCount = parked.requests.length
+  await post('/qa/m2/release', { target: 'tasks' })
+  await waitFor(
+    'same-cursor replay hydrated at commit',
+    () => promptText(ui, 'reconcile') === 'Reconcile: ' + sameCursorPrompt,
+  )
+  const list = (await state()).requests.findLast(({ path }) => path === '/api/v1/tasks')
+  check(list?.streamCursor === f1.beforeCommitCursor, 'The committed list cursor must match the open event ID')
+  check(!visible(q('tasks-resync')), 'resync badge stuck after commit')
+  check(!hasPrompt(ui, 'input') && !hasPrompt(ui, 'merge'), 'commit invented prompts before authoritative answers')
+  // The commit scopes recovery to exactly the two prompts unknown to the
+  // overlay; the reconciled task must not be re-requested.
+  const pending = await waitForState('scoped detail recovery parked', (snapshot) =>
+    snapshot.pendingReads.length === 2 ? snapshot.pendingReads : null,
+  )
+  check(
+    JSON.stringify([...pending].sort()) === JSON.stringify(['/api/v1/tasks/input', '/api/v1/tasks/merge']),
+    'Recovery requested unexpected details: ' + JSON.stringify(pending),
+  )
+}
+
+async function streamRecovery(ui) {
+  await post('/qa/m2/release', { target: 'detail' })
+  await waitFor(
+    'detail recovered the lost prompt',
+    () => promptText(ui, 'merge') === 'Ready to merge: ' + f1.lostPrompt,
+  )
+  check(!hasPrompt(ui, 'input'), 'null detail did not keep the prompt closed')
+  const after = await state()
+  const window = after.requests.slice(f1.parkedCount)
+  check(
+    window.length === 2 &&
+      window.every(
+        ({ method, path }) => method === 'GET' && ['input', 'merge'].includes(path.slice('/api/v1/tasks/'.length)),
+      ),
+    'Recovery issued unexpected requests: ' + JSON.stringify(window),
+  )
+}
+
+async function streamResolution(ui) {
+  const before = await state()
+  const prompt = 'Fresh input question ' + before.cursor
+  await post('/qa/m2/attention', { task: 'input', status: 'open', prompt })
+  await waitFor('open stream hydration after the commit', () => promptText(ui, 'input') === 'Needs input: ' + prompt)
+  const hydrated = await state()
+  check(
+    hydrated.requests.length === before.requests.length,
+    'hydration after the commit issued requests: ' + JSON.stringify(hydrated.requests.slice(before.requests.length)),
+  )
+  await post('/qa/m2/attention', { task: 'merge', status: 'resolved' })
+  await waitFor('resolution closed the prompt', () => !hasPrompt(ui, 'merge'))
+  await waitFor('queue dropped the resolved task', () => queueStates(ui).join(',') === 'needs_input,reconcile')
+  // A stale open replay (same attention id, fresh stream id) must not
+  // resurrect the resolved prompt.
+  await post('/qa/m2/replay', {
+    task: 'merge',
+    attentionId: f1.lostAttentionId,
+    prompt: f1.lostPrompt,
+  })
+  await sleep(150)
+  check(!hasPrompt(ui, 'merge'), 'stale replay restored the resolved prompt')
+  check(queueStates(ui).join(',') === 'needs_input,reconcile', 'stale replay requeued the resolved task')
+  check(promptText(ui, 'input') === 'Needs input: ' + prompt, 'resolution disturbed the unrelated prompt')
+  const end = await state()
+  check(
+    end.requests.length === before.requests.length,
+    'resolution stage issued requests: ' + JSON.stringify(end.requests.slice(before.requests.length)),
+  )
+}
+
+// --- F1 (fresh mobile document): same-cursor hydration AFTER the commit ---
+// Before the mobile document opens, the fixture gates detail reads and
+// reserves one open input frame (cursor advanced, frame undelivered). The
+// fresh document commits its list snapshot at exactly the reserved cursor,
+// the scoped recovery details park, and only the later reserved frame —
+// delivered on the existing stream at that same cursor — hydrates the prompt.
+async function mobileSameCursor(ui) {
+  // The fresh document's recovery parked exactly its two first scoped reads
+  // under the concurrency cap; reconcile waits for a freed slot.
+  await waitForState('scoped mobile reads parked', (snapshot) => {
+    const reads = [...snapshot.pendingReads].sort()
+    return JSON.stringify(reads) === JSON.stringify(['/api/v1/tasks/input', '/api/v1/tasks/merge']) ? reads : null
+  })
+  for (const id of ['input', 'merge', 'reconcile']) {
+    check(!hasPrompt(ui, id), 'prompt before any delivered answer: ' + id)
+  }
+  // The fresh document committed at exactly the reserved cursor.
+  const ledger = (await state()).requests
+  const listEntry = [...ledger].reverse().find(({ path }) => path === '/api/v1/tasks')
+  check(
+    listEntry && listEntry.streamCursor === String(f1.reservedFrame),
+    'List cursor ' + (listEntry && listEntry.streamCursor) + ' is not the reserved frame ' + f1.reservedFrame,
+  )
+  // Deliver the reserved open frame at that same cursor on the live stream.
+  await post('/qa/m2/replay', {
+    task: 'input',
+    attentionId: f1.reservedAttentionId,
+    prompt: f1.reservedPrompt,
+    frameId: f1.reservedFrame,
+  })
+  await waitFor(
+    'same-cursor hydration after the commit',
+    () => promptText(ui, 'input') === 'Needs input: ' + f1.reservedPrompt,
+  )
+  const mid = await state()
+  check(
+    mid.pendingReads.includes('/api/v1/tasks/input'),
+    'The input detail read must stay parked until the stream prompt appears',
+  )
+  await post('/qa/m2/release', { target: 'detail' })
+  // The freed slot must still scope the remaining read to reconcile.
+  await waitForState('scoped mobile details settled', (snapshot) => {
+    const reconcile = snapshot.requests.filter(({ path }) => path === '/api/v1/tasks/reconcile').length
+    return reconcile >= 2 && snapshot.pendingReads.length === 0 ? snapshot : null
+  })
+  // The merge null verdict keeps its prompt closed; the reconcile detail
+  // authoritatively restores the still-open cross-document prompt.
+  check(!hasPrompt(ui, 'merge'), 'merge prompt must stay closed after its null detail')
+  await waitFor(
+    'mobile reconcile detail prompt',
+    () => promptText(ui, 'reconcile') === 'Reconcile: ' + f1.sameCursorPrompt,
+  )
+}
+
+// --- F2: parked ambiguous write survives navigation -----------------------
+async function parkedWrite(ui) {
+  const { q, text, fill, click, navigate } = ui
+  await navigate('/settings', 'settings-page')
+  await waitFor('repository configuration loaded', () => editorValue(ui))
+  const before = await state()
+  await post('/qa/m2/gate', { repoWrite: true })
+  const draft = override('parked-500')
+  fill('repo-config-editor', draft)
+  await click('repo-config-save')
+  const parked = await waitForState('repository write parked', (snapshot) =>
+    snapshot.pendingRepoWrites === 1 ? snapshot : null,
+  )
+  const [put] = parked.requests.slice(before.requests.length)
+  check(
+    put && put.method === 'PUT' && put.path === repoPath && put.body.required_label === 'parked-500',
+    'Unexpected parked write: ' + JSON.stringify(put),
+  )
+  check(put.ifMatch === before.etag, 'Parked PUT sent If-Match ' + put.ifMatch + ' instead of ' + before.etag)
+  // The in-flight write must not block navigation, and the draft survives it.
+  await navigate('/stats', 'stats-page')
+  await waitFor('stats render while the write is parked', () => text('stats-tokens-total') === '120')
+  const onStats = await state()
+  check(
+    onStats.requests.slice(parked.requests.length).every(({ path }) => path !== repoPath),
+    'Repository was re-read while the write was parked',
+  )
+  check(onStats.pendingRepoWrites === 1, 'The parked write changed while navigating')
+  // Releasing answers the committed write with the intentional 500; the
+  // managed conversion keeps the browser diagnostics empty.
+  await post('/qa/m2/release', { target: 'repoWrite' })
+  await waitForState('parked write released', (snapshot) => (snapshot.pendingRepoWrites === 0 ? snapshot : null))
+  const committed = await waitForState('fixture committed the ambiguous write', (snapshot) =>
+    snapshot.config.required_label === 'parked-500' ? snapshot : null,
+  )
+  check(committed.etag !== before.etag, 'Committed write did not advance the etag')
+  await navigate('/settings', 'settings-page')
+  await waitFor('uncertain write notice rendered', () => text('repo-config-result')?.includes('fixture storage error'))
+  const notice = text('repo-config-result')
+  check(notice.includes('500') && notice.includes('***') && !notice.includes(token), 'Unsafe error cause: ' + notice)
+  check(notice.includes('Refresh latest configuration'), 'Missing reconciliation guidance: ' + notice)
+  check(editorValue(ui) === draft, 'Original draft lost across navigation')
+  check(!q('repo-config-conflict'), 'Unexpected conflict banner for an uncertain write')
+  const returned = await state()
+  check(
+    returned.requests.slice(onStats.requests.length).every(({ path }) => path !== repoPath),
+    'Ambiguous write was read back without an explicit Refresh',
+  )
+  check(writes(returned).length === writes(before).length + 1, 'A second PUT was issued')
+  // The committed state may only be read back via the explicit Refresh.
+  await click('repo-config-refresh')
+  await waitFor('explicit refresh confirmation', () => text('repo-config-result') === 'Latest configuration loaded.')
+  check(JSON.parse(editorValue(ui)).required_label === 'parked-500', 'Refresh did not read back the committed write')
+  const refreshed = await state()
+  const refreshReads = refreshed.requests.slice(returned.requests.length)
+  check(
+    refreshReads.length === 1 && refreshReads[0].method === 'GET' && refreshReads[0].path === repoPath,
+    'Refresh issued unexpected requests: ' + JSON.stringify(refreshReads),
+  )
+}
+
+// --- F3: 390px filter controls scroll without page overflow ---------------
+async function mobileControls(ui) {
+  const { doc, q } = ui
+  const root = doc.documentElement
+  check(root.clientWidth === 390, 'Expected a 390px viewport')
+  const wrapper = q('tasks-controls')
+  check(wrapper, 'tasks-controls wrapper missing')
+  const bounds = wrapper.getBoundingClientRect()
+  check(
+    bounds.width <= root.clientWidth && bounds.width > root.clientWidth - 40,
+    'Wrapper width ' + bounds.width + ' does not track the viewport',
+  )
+  check(
+    wrapper.scrollWidth > wrapper.clientWidth,
+    'Controls do not overflow at 390px: ' + wrapper.scrollWidth + '/' + wrapper.clientWidth,
+  )
+  check(wrapper.scrollLeft <= 8, 'Controls should start near the left edge: ' + wrapper.scrollLeft)
+  const controls = ['tasks-search', 'tasks-state-filter', 'tasks-view-board', 'tasks-view-list'].map((id) => q(id))
+  // Keyboard accessibility: focusing the trailing control scrolls it into
+  // view inside the wrapper.
+  const list = q('tasks-view-list')
+  list.focus()
+  check(doc.activeElement === list, 'List control did not receive focus')
+  await waitFor('focusing the trailing control scrolled it into view', () => wrapper.scrollLeft > 0)
+  const maxScroll = wrapper.scrollWidth - wrapper.clientWidth
+  check(
+    wrapper.scrollLeft >= maxScroll - 8,
+    'Trailing control not fully in view: ' + wrapper.scrollLeft + '/' + maxScroll,
+  )
+  for (const control of controls) {
+    check(ui.visible(control), 'Control is not rendered')
+    const box = control.getBoundingClientRect()
+    check(box.width >= 40 && box.height >= 40, `${control.dataset.testid}: touch target ${box.width}×${box.height}`)
+  }
+  const listBox = list.getBoundingClientRect()
+  check(
+    listBox.left >= bounds.left - 1 && listBox.right <= bounds.right + 1,
+    'Focused trailing control is not visible inside the wrapper',
+  )
+  // Focusing the leading control scrolls back: every control stays reachable.
+  const search = q('tasks-search')
+  search.focus()
+  check(doc.activeElement === search, 'Search control did not receive focus')
+  await waitFor('focusing the leading control scrolled back', () => wrapper.scrollLeft <= 8)
+  // The wrapper absorbs the overflow: the page itself never scrolls.
+  for (const element of [root, doc.querySelector('main'), q('tasks-page')]) {
+    check(
+      element.scrollWidth <= element.clientWidth,
+      `Horizontal overflow in ${element.getAttribute('data-testid') ?? element.tagName}: ${element.scrollWidth}/${element.clientWidth}`,
+    )
+  }
+}
+
 const override = (label) => JSON.stringify({ required_label: label })
 const editorValue = (ui) => ui.q('repo-config-editor')?.value
 const writes = (snapshot) => snapshot.requests.filter(({ method }) => method !== 'GET')
@@ -349,10 +716,11 @@ async function auditRequests() {
     ['PUT', '/api/v1/node/config', { max_concurrent_tasks: 5 }, null],
     configWrite('conflicting-draft', 2),
     configWrite('after-refresh', 3),
-    configWrite('bad-draft', 4),
-    configWrite('uncertain-draft', 4),
+    configWrite('parked-500', 4),
+    configWrite('bad-draft', 5),
+    configWrite('uncertain-draft', 5),
     ...drainWrites,
-    configWrite('mobile-edit', 4),
+    configWrite('mobile-edit', 5),
     ['POST', '/api/v1/discovery/scan', null, null],
     ['POST', '/api/v1/node/shutdown?kill_runners=true', null, null],
   ]
@@ -373,6 +741,7 @@ async function auditRequests() {
     'Non-exact Bearer header',
   )
   const reads = requests.filter(({ method }) => method === 'GET')
+  const detailPath = (id) => '/api/v1/tasks/' + id
   const readPaths = [
     '/api/v1/node/info',
     '/api/v1/events/stream',
@@ -380,6 +749,9 @@ async function auditRequests() {
     repoPath,
     '/api/v1/stats?range=7d',
     '/api/v1/stats?range=30d',
+    detailPath('input'),
+    detailPath('merge'),
+    detailPath('reconcile'),
   ]
   check(
     reads.every(
@@ -387,15 +759,42 @@ async function auditRequests() {
     ) && readPaths.every((path) => reads.some((request) => request.path === path)),
     'Unexpected daemon read paths or headers',
   )
+  // Scoped audited attention recovery: detail GETs only ever target the
+  // attention-state tasks (exact Bearer proven above) with bounded counts —
+  // the deterministic core is three commits' worth of scoped reads.
+  const detailCounts = ['input', 'merge', 'reconcile'].map(
+    (id) => reads.filter(({ path }) => path === detailPath(id)).length,
+  )
   check(
-    reads.filter(({ path }) => path === '/api/v1/events/stream').length === 2 && snapshot.streams === 2,
-    'Expected exactly one live stream per document',
+    detailCounts[0] >= 3 &&
+      detailCounts[1] >= 3 &&
+      detailCounts[2] >= 2 &&
+      detailCounts.reduce((a, b) => a + b, 0) <= 11,
+    'Unexpected task detail GET counts (input/merge/reconcile): ' + detailCounts.join('/'),
+  )
+  // Audit the retention reconnects, the acknowledgement while the list is
+  // parked, and the fresh mobile stream.
+  const streamCalls = reads.filter(({ path }) => path === '/api/v1/events/stream')
+  check(
+    streamCalls.length === 5 && snapshot.streams === 2,
+    'Expected 5 stream calls with 2 live connections, got ' + streamCalls.length + ' and ' + snapshot.streams,
+  )
+  const resumes = streamCalls.map(({ lastEventId }) => lastEventId)
+  check(
+    JSON.stringify(resumes) === JSON.stringify([null, f1.preCursor, f1.resyncCursor, f1.beforeCommitCursor, null]),
+    'Unexpected Last-Event-ID resume sequence: ' + JSON.stringify(resumes),
+  )
+  // Only the stream may carry a resume cursor; every other request must
+  // never send Last-Event-ID.
+  check(
+    requests.filter(({ path }) => path !== '/api/v1/events/stream').every(({ lastEventId }) => lastEventId === null),
+    'A non-stream request carried Last-Event-ID',
   )
 }
 
 async function run() {
   const desktop = await openConsole(1280)
-  await verify('desktop initial', () => initial(desktop, 3))
+  await verify('desktop initial', () => initial(desktop, 3, { noPrompts: true, minReconcile: 1 }))
   await verify('desktop live', () => live(desktop))
   await verify('desktop drain', () => drain(desktop, 3))
   await verify('cockpit', () => cockpit(desktop))
@@ -415,7 +814,11 @@ async function run() {
     check((await state()).capacity === 5, 'Capacity PUT did not apply')
   })
   await verify('conflict', () => conflict(desktop))
+  await verify('parked write', () => parkedWrite(desktop))
   await verify('write errors', () => errors(desktop))
+  await verify('stream resync', () => streamResync(desktop))
+  await verify('stream recovery', () => streamRecovery(desktop))
+  await verify('stream resolution', () => streamResolution(desktop))
   await verify('stats', async () => {
     await desktop.navigate('/stats', 'stats-page')
     await waitFor('7-day tokens', () => desktop.text('stats-tokens-total') === '120')
@@ -425,9 +828,21 @@ async function run() {
     await waitFor('7-day tokens restored', () => desktop.text('stats-tokens-total') === '120')
   })
 
+  await post('/qa/m2/gate', { detail: true })
+  const reserved = await post('/qa/m2/attention', {
+    task: 'input',
+    status: 'open',
+    prompt: 'Reserved same-cursor question',
+    emit: false,
+  })
+  f1.reservedFrame = reserved.frame
+  f1.reservedAttentionId = reserved.attention.id
+  f1.reservedPrompt = reserved.attention.prompt_text
   const mobile = await openConsole(390)
-  await verify('mobile initial', () => initial(mobile, 5))
+  await verify('mobile initial', () => initial(mobile, 5, { expectParked: true }))
+  await verify('mobile same cursor', () => mobileSameCursor(mobile))
   await verify('mobile layout', () => mobileLayout(mobile))
+  await verify('mobile controls', () => mobileControls(mobile))
   await verify('mobile live', () => live(mobile))
   await verify('mobile drain', () => drain(mobile, 5))
   await verify('mobile repo', async () => {

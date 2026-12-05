@@ -1,5 +1,7 @@
-// Mutable daemon-shaped API for the M2 scenario. Snapshots stay at the
-// original task cursor so a visible live update cannot come from a GET.
+// Mutable daemon-shaped API for the M2 scenario. The list snapshot cursor
+// models fixture state (the latest committed stream frame id) instead of a
+// hardcoded value, so retention resyncs, same-cursor replays and audited
+// detail reads are exercisable end to end.
 export const repo = 'ai-daming/clickvibe'
 export const repoPath = '/api/v1/repos/' + repo + '/config'
 export const managedErrorHeader = 'X-QA-Managed-Status'
@@ -63,10 +65,17 @@ async function readJSON(req) {
   return chunks.length === 0 ? null : JSON.parse(Buffer.concat(chunks).toString())
 }
 
+const KIND_BY_STATE = {
+  needs_input: 'needs_input',
+  ready_to_merge: 'ready_to_merge',
+  reconcile: 'reconcile_required',
+}
+
 export function createM2Fixture(snapshot, bearer, sendJSON) {
   const connections = new Set()
   const requests = []
   let eventId = 10
+  let attentionId = 30
   let revision = 1
   let capacity = snapshot.slots.capacity
   let drainMode = ''
@@ -74,7 +83,15 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
   let configRevision = 1
   let stopped = false
   let holdNodeRead = false
+  let holdTasksRead = false
+  let holdDetailReads = false
+  let holdRepoWrite = false
+  let retention = null
   const pendingNodeReads = []
+  const pendingTasksReads = []
+  const pendingDetailReads = []
+  const pendingRepoWrites = []
+  const attentions = new Map()
 
   const tag = () => '"qa-repo-' + configRevision + '"'
   const response = (res, code, message, status) => sendJSON(res, status, { error: { code, message } })
@@ -83,11 +100,48 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
     res.setHeader(managedErrorHeader, String(status))
     response(res, code, message, 200)
   }
+  const taskById = (id) => tasks.find((task) => task.id === id)
+  const attentionRecord = (task, id, status, prompt) => ({
+    id,
+    task_id: task.id,
+    kind: KIND_BY_STATE[task.state] ?? task.state,
+    status,
+    prompt_text: prompt,
+    revision: task.revision,
+    external_refs: null,
+    created_at: timestamp,
+  })
+
+  function writeFrame(id, name, payload) {
+    const event = `id: ${id}\nevent: ${name}\ndata: ${JSON.stringify(payload)}\n\n`
+    for (const connection of connections) connection.write(event)
+  }
 
   function emit(name, payload) {
     eventId += 1
-    const event = `id: ${eventId}\nevent: ${name}\ndata: ${JSON.stringify(payload)}\n\n`
-    for (const connection of connections) connection.write(event)
+    writeFrame(eventId, name, payload)
+    return eventId
+  }
+
+  // Parked replies stay answerable only while the console keeps the request
+  // open: a cancelled GET (resync epoch cancel) must never be answered later
+  // on a dead socket.
+  function park(queue, res, path, reply) {
+    const entry = { path, reply, alive: true }
+    res.on('close', () => {
+      entry.alive = false
+    })
+    queue.push(entry)
+  }
+
+  function releaseQueue(queue) {
+    let released = 0
+    for (const entry of queue.splice(0)) {
+      if (!entry.alive) continue
+      entry.reply()
+      released += 1
+    }
+    return released
   }
 
   return async function handleM2(req, res, url) {
@@ -101,14 +155,125 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
         capacity,
         stopped,
         streams: connections.size,
+        cursor: String(eventId),
+        streamLastEventIds: requests
+          .filter((request) => request.path === '/api/v1/events/stream')
+          .map((request) => request.lastEventId),
+        pendingReads: [...pendingTasksReads, ...pendingDetailReads].map((entry) => entry.path),
         pendingNodeReads: pendingNodeReads.length,
+        pendingRepoWrites: pendingRepoWrites.length,
+        attentions: Object.fromEntries(
+          [...attentions].map(([id, record]) => [id, { status: record.status, prompt_text: record.prompt_text }]),
+        ),
       })
       return true
     }
+    const controlBody = method === 'POST' && path.startsWith('/qa/m2/') ? await readJSON(req) : null
     if (path === '/qa/m2/release' && method === 'POST') {
-      holdNodeRead = false
-      for (const reply of pendingNodeReads.splice(0)) reply()
-      sendJSON(res, 200, { released: true })
+      const target = controlBody?.target ?? 'all'
+      let released = 0
+      const drain = (flag, queue) => {
+        if (target !== 'all' && target !== flag) return
+        if (flag === 'node') holdNodeRead = false
+        if (flag === 'tasks') holdTasksRead = false
+        if (flag === 'detail') holdDetailReads = false
+        if (flag === 'repoWrite') holdRepoWrite = false
+        released += releaseQueue(queue)
+      }
+      drain('node', pendingNodeReads)
+      drain('tasks', pendingTasksReads)
+      drain('detail', pendingDetailReads)
+      drain('repoWrite', pendingRepoWrites)
+      sendJSON(res, 200, { released })
+      return true
+    }
+    if (path === '/qa/m2/gate' && method === 'POST') {
+      if (controlBody?.node !== undefined) holdNodeRead = Boolean(controlBody.node)
+      if (controlBody?.tasks !== undefined) holdTasksRead = Boolean(controlBody.tasks)
+      if (controlBody?.detail !== undefined) holdDetailReads = Boolean(controlBody.detail)
+      if (controlBody?.repoWrite !== undefined) holdRepoWrite = Boolean(controlBody.repoWrite)
+      sendJSON(res, 200, {
+        held: { node: holdNodeRead, tasks: holdTasksRead, detail: holdDetailReads, repoWrite: holdRepoWrite },
+      })
+      return true
+    }
+    if (path === '/qa/m2/resync' && method === 'POST') {
+      const previousCursor = String(eventId)
+      // Retention resync: the daemon drops the stream window, ending every
+      // live connection. Events the closed window never delivered are lost
+      // for good; the fixture models one lost open attention that only the
+      // authoritative detail endpoint still knows.
+      for (const connection of [...connections]) connection.end()
+      connections.clear()
+      eventId += 1
+      const lostFrame = eventId
+      retention = { previousCursor, cursor: String(eventId) }
+      const lostPrompt = 'Merge decision ' + lostFrame + ' (lost at resync)'
+      const lost = attentionRecord(taskById('merge'), ++attentionId, 'open', lostPrompt)
+      attentions.set('merge', lost)
+      sendJSON(res, 200, {
+        previousCursor,
+        resyncCursor: retention.cursor,
+        lostFrame,
+        lostPrompt,
+        lostAttentionId: lost.id,
+      })
+      return true
+    }
+    if (path === '/qa/m2/attention' && method === 'POST') {
+      const task = taskById(controlBody?.task ?? '')
+      if (!task) {
+        response(res, 'unknown_task', 'Unknown task ' + (controlBody?.task ?? ''), 400)
+        return true
+      }
+      const status = controlBody.status ?? 'open'
+      if (status === 'open') {
+        const record = attentionRecord(task, ++attentionId, 'open', controlBody.prompt ?? 'Open attention')
+        attentions.set(task.id, record)
+        if (controlBody.emit === false) {
+          // Reserve the next frame id without delivering it: the harness
+          // pins the reserved cursor and delivers it later via the replay.
+          eventId += 1
+          sendJSON(res, 200, { frame: eventId, attention: record })
+          return true
+        }
+        const frame = emit('attention.changed', record)
+        if (controlBody.close === true) {
+          for (const connection of connections) connection.end()
+        }
+        sendJSON(res, 200, { frame, attention: record })
+        return true
+      }
+      if (status === 'resolved') {
+        const prior = attentions.get(task.id)
+        if (!prior || prior.status !== 'open') {
+          response(res, 'no_open_attention', 'No open attention to resolve for ' + task.id, 400)
+          return true
+        }
+        const record = { ...prior, status: 'resolved' }
+        attentions.delete(task.id)
+        const frame = emit('attention.changed', record)
+        sendJSON(res, 200, { frame, attention: record })
+        return true
+      }
+      response(res, 'invalid_status', 'Expected attention status open or resolved', 400)
+      return true
+    }
+    if (path === '/qa/m2/replay' && method === 'POST') {
+      const task = taskById(controlBody?.task ?? '')
+      const replayId = controlBody?.attentionId
+      const prompt = controlBody?.prompt
+      if (!task || typeof replayId !== 'number' || typeof prompt !== 'string') {
+        response(res, 'invalid_replay', 'Expected task, attentionId and prompt', 400)
+        return true
+      }
+      // An explicit frameId replays history verbatim (id at or below the
+      // resume cursor); without one the stale payload rides a fresh frame.
+      const historical = typeof controlBody.frameId === 'number'
+      const frameId = historical ? controlBody.frameId : eventId + 1
+      if (!historical) eventId += 1
+      writeFrame(frameId, 'attention.changed', attentionRecord(task, replayId, 'open', prompt))
+      sendJSON(res, 200, { frame: frameId })
       return true
     }
     if (path === '/qa/m2/emit' && method === 'POST') {
@@ -153,8 +318,9 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
     const authorization = req.headers.authorization ?? null
     const idempotencyKey = req.headers['idempotency-key'] ?? null
     const ifMatch = req.headers['if-match'] ?? null
+    const lastEventId = req.headers['last-event-id'] ?? null
     const body = method === 'GET' ? null : await readJSON(req)
-    requests.push({ method, path, authorization, idempotencyKey, ifMatch, body })
+    requests.push({ method, path, authorization, idempotencyKey, ifMatch, lastEventId, body })
     if (authorization !== bearer) {
       response(res, 'unauthorized', 'Expected the fixture Bearer token', 401)
       return true
@@ -164,8 +330,47 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
       return true
     }
 
+    // Authenticated, fixture-only flattened detail: task fields inline plus
+    // the open attention read in the same store transaction — matching open
+    // attention, or an explicit null when the task has none.
+    const detailMatch = method === 'GET' ? url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)$/) : null
+    if (detailMatch) {
+      const id = decodeURIComponent(detailMatch[1])
+      const reply = () => {
+        const task = taskById(id)
+        if (!task) {
+          response(res, 'not_found', 'Unknown task ' + id, 404)
+          return
+        }
+        sendJSON(res, 200, { ...task, attention: attentions.get(id) ?? null })
+      }
+      if (holdDetailReads) park(pendingDetailReads, res, path, reply)
+      else reply()
+      return true
+    }
+
     switch (method + ' ' + path) {
       case 'GET /api/v1/events/stream': {
+        if (retention !== null) {
+          if (lastEventId !== retention.previousCursor) {
+            response(res, 'unexpected_cursor', 'Expected the previous stream cursor', 400)
+            break
+          }
+          const payload =
+            'retry: 3000\n\n' +
+            'event: resync\ndata: ' +
+            JSON.stringify({ reason: 'cursor_outside_window', stream_cursor: retention.cursor }) +
+            '\n\n'
+          retention = null
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Content-Length': Buffer.byteLength(payload),
+            'X-QA-Retention-Resync': '1',
+          })
+          res.end(payload)
+          break
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
         res.write(': connected\n\n')
         connections.add(res)
@@ -176,9 +381,20 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
         })
         break
       }
-      case 'GET /api/v1/tasks':
-        sendJSON(res, 200, { tasks, stream_cursor: '10' })
+      case 'GET /api/v1/tasks': {
+        // The cursor models fixture state so a staged commit cannot hand the
+        // console a stale window for free. The actual served cursor is
+        // recorded on the request's ledger entry.
+        const ledgerIndex = requests.length - 1
+        const reply = () => {
+          const cursor = String(eventId)
+          requests[ledgerIndex].streamCursor = cursor
+          sendJSON(res, 200, { tasks, stream_cursor: cursor })
+        }
+        if (holdTasksRead) park(pendingTasksReads, res, path, reply)
+        else reply()
         break
+      }
       case 'GET /api/v1/node/info': {
         const reply = () =>
           sendJSON(res, 200, {
@@ -190,7 +406,7 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
           })
         // A partial heartbeat intentionally triggers an authoritative GET.
         // Park it so the harness can observe the streamed slots first.
-        if (holdNodeRead) pendingNodeReads.push(reply)
+        if (holdNodeRead) park(pendingNodeReads, res, path, reply)
         else reply()
         break
       }
@@ -225,28 +441,41 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
         res.setHeader('ETag', tag())
         sendJSON(res, 200, { repo, config, etag: tag() })
         break
-      case 'PUT ' + repoPath:
-        if (body.required_label === 'conflicting-draft' && ifMatch === tag()) {
-          config = { required_label: 'external-change' }
+      case 'PUT ' + repoPath: {
+        const respond = () => {
+          if (body.required_label === 'conflicting-draft' && ifMatch === tag()) {
+            config = { required_label: 'external-change' }
+            configRevision += 1
+          }
+          if (ifMatch !== tag()) {
+            managedError(res, 409, 'conflict', 'state or configuration changed')
+            return
+          }
+          if (body.required_label === 'bad-draft') {
+            managedError(res, 400, 'invalid_request', 'fixture rejected label for ' + bearer)
+            return
+          }
+          if (body.required_label === 'uncertain-draft') {
+            managedError(res, 500, 'internal_error', 'fixture storage error for ' + bearer)
+            return
+          }
+          if (body.required_label === 'parked-500') {
+            // The write commits before the simulated lost response: the
+            // outcome is ambiguous, the state change is real.
+            config = { ...config, ...body }
+            configRevision += 1
+            managedError(res, 500, 'internal_error', 'fixture storage error for ' + bearer)
+            return
+          }
+          config = { ...config, ...body }
           configRevision += 1
+          res.setHeader('ETag', tag())
+          sendJSON(res, 200, { repo, config, etag: tag() })
         }
-        if (ifMatch !== tag()) {
-          managedError(res, 409, 'conflict', 'state or configuration changed')
-          break
-        }
-        if (body.required_label === 'bad-draft') {
-          managedError(res, 400, 'invalid_request', 'fixture rejected label for ' + bearer)
-          break
-        }
-        if (body.required_label === 'uncertain-draft') {
-          managedError(res, 500, 'internal_error', 'fixture storage error for ' + bearer)
-          break
-        }
-        config = { ...config, ...body }
-        configRevision += 1
-        res.setHeader('ETag', tag())
-        sendJSON(res, 200, { repo, config, etag: tag() })
+        if (holdRepoWrite) park(pendingRepoWrites, res, path, respond)
+        else respond()
         break
+      }
       default:
         response(res, 'not_found', 'Unexpected M2 request: ' + method + ' ' + path, 404)
     }
