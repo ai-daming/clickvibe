@@ -15,7 +15,17 @@ import (
 
 type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
+	CloseIssue(context.Context, config.Repo, int) error
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
+	// GetCommit reads one exact, already-observed commit OID repo-scoped
+	// (repos/{repo}/git/commits/{oid}) with its ordered parents. The merge
+	// finalization proof gate is its only caller, so scheduling-only readers
+	// never pay for it.
+	GetCommit(context.Context, config.Repo, string) (merge.Commit, error)
+	GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error)
+	// FindPR discovers the unique PR for a branch across all states and
+	// confirms it with the narrow delivery read (identity, state, body — no
+	// CI gate queries), so creation-recovery read-back stays cheap.
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
 	UpdatePRBody(context.Context, config.Repo, int, string) error
@@ -38,6 +48,13 @@ type WorktreeManager interface {
 	// ContainsBase reports whether the workspace HEAD already contains the
 	// given base SHA as an ancestor (git merge-base --is-ancestor).
 	ContainsBase(context.Context, Workspace, string) (bool, error)
+	// LeadWorkspaceClean reports, strictly read-only, whether the workspace
+	// has no staged, tracked or untracked changes relative to HEAD.
+	LeadWorkspaceClean(context.Context, Workspace) (bool, error)
+	// Cleanup removes the registered worktrees of a terminal issue while
+	// retaining Git history; it is only invoked after a durable terminal
+	// transition.
+	Cleanup(context.Context, config.Repo, int) error
 }
 
 // Engine drives the Lead-based execution kernel. The Lead agent owns dynamic
@@ -180,7 +197,7 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 	case store.Running:
 		return e.lead(ctx, task, repo)
 	case store.Reviewing:
-		return e.review(ctx, task, repo)
+		return e.routeReviewCIError(ctx, task, repo, e.review(ctx, task, repo))
 	case store.Merging:
 		return e.merge(ctx, task, repo)
 	}
@@ -213,6 +230,13 @@ func stageLabel(state string) string {
 }
 
 func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
+	if errors.Is(cause, store.ErrDeferredReviewerCleanup) {
+		// A committed Reviewer CI handoff deferred its verified teardown:
+		// the durable route is already committed, so pass the actual error
+		// to the scheduler without a failure write — a produced cleanup
+		// error wins a concurrent hot-detach context.
+		return cause
+	}
 	// A hot detach only cancels this daemon's ownership: it must never write
 	// a failure state for the still-running detached work.
 	if errors.Is(cause, ErrHotDetach) || errors.Is(context.Cause(ctx), ErrHotDetach) {
@@ -221,15 +245,17 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if task.State == store.Reviewing && errors.Is(cause, merge.ErrChecksFailed) {
-		prompt := "GitHub CI 未通过。请回复需要 Lead 处理的检查或修复意见，也可以取消任务。"
-		return e.setAttention(ctx, &task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			t.ResumeState = store.Running
-			t.ReviewedSHA, t.ApprovedSHA = "", ""
-			t.ReconcileReason, t.ReconcileAction = "", ""
-		})
+	// An ErrNoChanges that reaches the generic handler still asks what
+	// changes are needed or whether the human wants to close the task.
+	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
+		return e.pauseForNoChanges(ctx, &task, cause)
 	}
-	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
+	// Upstream bounds: the prompt embeds the folded, redacted, bounded
+	// summary of the cause. Producers already sanitize at their own
+	// boundaries (the GitHub CLI sanitizer, the agent execution-error
+	// summarizer); this final pass folds any remaining multi-line cause into
+	// the single persisted diagnostic line with the shared placeholder.
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
@@ -249,7 +275,14 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 		if err != nil {
 			return err
 		}
-		if current.State != task.State {
+		if current.State != task.State || current.PendingEffect != task.PendingEffect ||
+			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction) {
+			return store.ErrConflict
+		}
+		// A same-state merging task whose operation identity changed (re-based
+		// or re-admitted elsewhere) belongs to another admission: this stale
+		// instance must not create a reconcile attention over it.
+		if current.State == store.Merging && !sameMergeOperation(&current, task) {
 			return store.ErrConflict
 		}
 		current.State = state

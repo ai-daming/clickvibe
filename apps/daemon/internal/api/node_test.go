@@ -232,3 +232,27 @@ func TestNodeInfoActiveRunnersFallsBackToDBCount(t *testing.T) {
 		t.Fatalf("fallback active_runners missing, body = %s", rec.Body)
 	}
 }
+
+func TestNodeInfoUnattachedRunnersTransitions(t *testing.T) {
+	db := openStore(t, 100)
+	insertTask(t, db)
+	h := New(Options{Store: db, Token: "test-token", MaxConcurrentTasks: 4})
+
+	for _, count := range []int{0, 2, 0} {
+		db.SetUnattachedRunners(count)
+		rec := nodeRequest(h, http.MethodGet, "/api/v1/node/info", "", nil)
+		requireCode(t, rec, http.StatusOK)
+		var info struct {
+			Slots             map[string]int `json:"slots"`
+			ActiveRunners     int            `json:"active_runners"`
+			UnattachedRunners *int           `json:"unattached_runners"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+			t.Fatal(err)
+		}
+		if info.UnattachedRunners == nil || *info.UnattachedRunners != count ||
+			info.ActiveRunners != 1+count || info.Slots["used"] != 1+count || info.Slots["capacity"] != 4 {
+			t.Fatalf("handoff count %d returned %s", count, rec.Body)
+		}
+	}
+}

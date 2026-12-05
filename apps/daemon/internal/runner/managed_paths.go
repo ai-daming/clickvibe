@@ -1,0 +1,420 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+)
+
+const (
+	agentTempRoot    = "agent-tmp"
+	taskTempName     = "task"
+	agentCacheRoot   = "cache"
+	goBuildCacheName = "go-build"
+)
+
+var (
+	managedOwnerPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`)
+	reviewPathPattern   = regexp.MustCompile(`^issue-([1-9][0-9]*)-[0-9]+$`)
+)
+
+type managedPaths struct {
+	goCache string
+	tempDir string
+}
+
+type managedCheckout struct {
+	repoKey string
+	issue   string
+	temp    string
+	// workRoot is the single work root selected for this checkout and rel
+	// the validated checkout suffix below it, so the traversal walks exactly
+	// what identity validated. When the configured worktrees root is a
+	// symlink the walk opens workRoot at its canonical target; ordinary and
+	// missing roots are walked beneath the pinned state root.
+	workRoot  string
+	rel       string
+	symlinked bool
+}
+
+func managedRepoKey(repo config.Repo) (string, error) {
+	owner, name := repoOwner(repo), repoName(repo)
+	if !managedOwnerPattern.MatchString(owner) || !safeNameRe.MatchString(name) {
+		return "", errors.New("invalid repository identity for managed agent paths")
+	}
+	return repoKey(owner, name), nil
+}
+
+func managedRepoFromKey(key string) (config.Repo, bool) {
+	owner, name, _ := strings.Cut(key, "__")
+	repo := config.Repo{Repo: owner + "/" + name}
+	canonical, err := managedRepoKey(repo)
+	return repo, err == nil && canonical == key
+}
+
+func managedIssueNumber(number string) (int, bool) {
+	n, err := strconv.Atoi(number)
+	return n, err == nil && n > 0 && strconv.Itoa(n) == number
+}
+
+// resolveManagedWorkRoot selects the single canonical work root that
+// Worktrees.Prepare accepts: the worktrees directory below the canonical
+// state directory, resolved once per launch. An ordinary or missing root is
+// reached through the pinned state root; a configured symlink root is
+// resolved to its canonical target here. Unexpected Lstat and resolution
+// failures (dangling alias, links beyond the limit) are surfaced instead of
+// silently falling back to the unresolved location.
+func resolveManagedWorkRoot(state *os.Root) (string, bool, error) {
+	joined := filepath.Join(state.Name(), "worktrees")
+	info, err := state.Lstat("worktrees")
+	if errors.Is(err, os.ErrNotExist) {
+		return joined, false, nil
+	}
+	if err != nil {
+		return "", false, managedPathError(config.Proxy{}, "inspect managed worktrees root", joined, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return joined, false, nil
+	}
+	canonical, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", false, managedPathError(config.Proxy{}, "resolve managed worktrees root", joined, err)
+	}
+	return canonical, true, nil
+}
+
+// The persisted Lead, Worker and Reviewer paths all come from Worktrees.
+// Match them against the single canonical work root, lexically rebasing the
+// configured state and worktrees alias spellings onto it. Only the state and
+// worktrees aliases are resolved, never candidate checkout components.
+func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedCheckout, string, error) {
+	invalid := errors.New("invalid managed agent checkout identity")
+	if workDir == "" {
+		return managedCheckout{}, "", invalid
+	}
+	abs, err := filepath.Abs(workDir)
+	if err != nil {
+		return managedCheckout{}, "", err
+	}
+	if configured, err := filepath.Abs(stateDir); err == nil && within(configured, abs) {
+		rel, err := filepath.Rel(configured, abs)
+		if err != nil {
+			return managedCheckout{}, "", err
+		}
+		abs = filepath.Join(state.Name(), rel)
+	}
+	workRoot, symlinked, err := resolveManagedWorkRoot(state)
+	if err != nil {
+		return managedCheckout{}, "", err
+	}
+	rel := ""
+	if within(filepath.Join(state.Name(), "worktrees"), abs) {
+		rel, err = filepath.Rel(filepath.Join(state.Name(), "worktrees"), abs)
+	} else {
+		rel, err = filepath.Rel(workRoot, abs)
+	}
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return managedCheckout{}, "", invalid
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) < 3 || len(parts) > 4 || parts[1] != "worktrees" {
+		return managedCheckout{}, "", invalid
+	}
+	key := parts[0]
+	if _, ok := managedRepoFromKey(key); !ok {
+		return managedCheckout{}, "", invalid
+	}
+	var number string
+	temp := taskTempName
+	leaf := parts[len(parts)-1]
+	switch {
+	case len(parts) == 4 && parts[2] == ".reviews":
+		match := reviewPathPattern.FindStringSubmatch(leaf)
+		if match == nil {
+			return managedCheckout{}, "", invalid
+		}
+		number, temp = match[1], leaf
+	case len(parts) == 3:
+		var ok bool
+		if number, ok = strings.CutPrefix(leaf, "issue-"); !ok {
+			var id string
+			number, id, ok = strings.Cut(leaf, "-sub-")
+			if !ok || !subtaskRe.MatchString(id) {
+				return managedCheckout{}, "", invalid
+			}
+		}
+	default:
+		return managedCheckout{}, "", invalid
+	}
+	if _, ok := managedIssueNumber(number); !ok {
+		return managedCheckout{}, "", invalid
+	}
+	return managedCheckout{
+		repoKey: key, issue: "issue-" + number, temp: temp,
+		workRoot: workRoot, rel: rel, symlinked: symlinked,
+	}, filepath.Join(workRoot, rel), nil
+}
+
+func managedPathError(proxy config.Proxy, action, target string, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	safe := func(s string) string {
+		return summarizeExecutionError(proxy.RedactURLCredentials(s))
+	}
+	return fmt.Errorf("runner: %s %s: %s", action, safe(target), safe(err.Error()))
+}
+
+func openManagedState(stateDir string, proxy config.Proxy) (*os.Root, error) {
+	target, err := filepath.Abs(stateDir)
+	if err != nil {
+		return nil, managedPathError(proxy, "resolve agent state directory", stateDir, err)
+	}
+	canonical, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return nil, managedPathError(proxy, "resolve agent state directory", target, err)
+	}
+	root, err := os.OpenRoot(canonical)
+	if err != nil {
+		return nil, managedPathError(proxy, "open agent state directory", canonical, err)
+	}
+	return root, nil
+}
+
+// Step one component at a time. The opened root pins the checked directory
+// for subsequent operations. Lstat and SameFile prevent redirecting even to
+// siblings that os.Root would otherwise allow.
+func openManagedDir(parent *os.Root, name string, create bool, proxy config.Proxy) (*os.Root, error) {
+	target := filepath.Join(parent.Name(), name)
+	if create {
+		if err := parent.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, managedPathError(proxy, "mkdir managed directory", target, err)
+		}
+	}
+	before, err := parent.Lstat(name)
+	if err != nil {
+		if !create && errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, managedPathError(proxy, "inspect managed directory", target, err)
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, managedPathError(proxy, "reject symlink at managed directory", target, syscall.ELOOP)
+	}
+	if !before.IsDir() {
+		return nil, managedPathError(proxy, "open managed directory", target, syscall.ENOTDIR)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, managedPathError(proxy, "open managed directory", target, err)
+	}
+	opened, err := child.Stat(".")
+	if err == nil {
+		var after os.FileInfo
+		after, err = parent.Lstat(name)
+		if err == nil && (!os.SameFile(before, opened) || !os.SameFile(after, opened)) {
+			err = errors.New("directory changed while opening")
+		}
+	}
+	if err != nil {
+		child.Close()
+		return nil, managedPathError(proxy, "verify managed directory", target, err)
+	}
+	return child, nil
+}
+
+func openManagedTempRepo(ctx context.Context, state *os.Root, key string, create bool, proxy config.Proxy) (*os.Root, *os.File, error) {
+	temp, err := openManagedDir(state, agentTempRoot, create, proxy)
+	if err != nil || temp == nil {
+		return nil, nil, err
+	}
+	defer temp.Close()
+	repo, err := openManagedDir(temp, key, create, proxy)
+	if err != nil || repo == nil {
+		return nil, nil, err
+	}
+	// Lock the repo directory itself. Leave it in place when removing issues
+	// so launch and cleanup always lock the same inode.
+	lock, err := repo.Open(".")
+	if err == nil {
+		err = waitRepoLock(ctx, lock)
+		if err == nil {
+			return repo, lock, nil
+		}
+		lock.Close()
+	}
+	repo.Close()
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	return nil, nil, managedPathError(proxy, "lock managed temp repository", repo.Name(), err)
+}
+
+func (cli CLI) prepareManagedPaths(ctx context.Context, workDir string) (managedPaths, string, error) {
+	state, err := openManagedState(cli.StateDir, cli.Proxy)
+	if err != nil {
+		return managedPaths{}, "", err
+	}
+	defer state.Close()
+	checkout, dir, err := identifyManagedCheckout(state, cli.StateDir, workDir)
+	if err != nil {
+		return managedPaths{}, "", managedPathError(cli.Proxy, "identify agent checkout", workDir, err)
+	}
+	// Walk the exact root and suffix identity validated; the configured
+	// root is never resolved twice.
+	parent, walk := state, filepath.Join("worktrees", checkout.rel)
+	if checkout.symlinked {
+		work, err := os.OpenRoot(checkout.workRoot)
+		if err != nil {
+			return managedPaths{}, "", managedPathError(cli.Proxy, "open managed worktrees root", checkout.workRoot, err)
+		}
+		defer work.Close()
+		parent, walk = work, checkout.rel
+	}
+	for _, part := range strings.Split(walk, string(filepath.Separator)) {
+		child, err := openManagedDir(parent, part, false, cli.Proxy)
+		if err != nil {
+			return managedPaths{}, "", err
+		}
+		if child == nil {
+			return managedPaths{}, "", managedPathError(cli.Proxy, "open agent checkout", filepath.Join(parent.Name(), part), os.ErrNotExist)
+		}
+		defer child.Close()
+		parent = child
+	}
+	cache, err := openManagedDir(state, agentCacheRoot, true, cli.Proxy)
+	if err != nil {
+		return managedPaths{}, "", err
+	}
+	defer cache.Close()
+	goBuild, err := openManagedDir(cache, goBuildCacheName, true, cli.Proxy)
+	if err != nil {
+		return managedPaths{}, "", err
+	}
+	defer goBuild.Close()
+
+	repo, lock, err := openManagedTempRepo(ctx, state, checkout.repoKey, true, cli.Proxy)
+	if err != nil {
+		return managedPaths{}, "", err
+	}
+	defer repo.Close()
+	defer lock.Close()
+	issue, err := openManagedDir(repo, checkout.issue, true, cli.Proxy)
+	if err != nil {
+		return managedPaths{}, "", err
+	}
+	defer issue.Close()
+	temp, err := openManagedDir(issue, checkout.temp, true, cli.Proxy)
+	if err != nil {
+		return managedPaths{}, "", err
+	}
+	defer temp.Close()
+
+	now := time.Now()
+	if err := issue.Chtimes(".", now, now); err != nil {
+		return managedPaths{}, "", managedPathError(cli.Proxy, "refresh managed issue temp directory", issue.Name(), err)
+	}
+	return managedPaths{goCache: goBuild.Name(), tempDir: temp.Name()}, dir, nil
+}
+
+func (w *Worktrees) removeManagedTemp(ctx context.Context, state *os.Root, key, issueName, review string, eligible func(os.FileInfo) (bool, error)) (bool, error) {
+	return w.removeManagedTempWith(ctx, state, key, issueName, review, eligible, (*os.Root).RemoveAll)
+}
+
+func (w *Worktrees) removeManagedTempWith(ctx context.Context, state *os.Root, key, issueName, review string, eligible func(os.FileInfo) (bool, error), remove func(*os.Root, string) error) (bool, error) {
+	repo, lock, err := openManagedTempRepo(ctx, state, key, false, w.Proxy)
+	if err != nil || repo == nil {
+		return false, err
+	}
+	defer repo.Close()
+	defer lock.Close()
+
+	parent, leaf := repo, issueName
+	if review != "" {
+		issue, err := openManagedDir(repo, issueName, false, w.Proxy)
+		if err != nil || issue == nil {
+			return false, err
+		}
+		defer issue.Close()
+		parent, leaf = issue, review
+	}
+	target := filepath.Join(parent.Name(), leaf)
+	info, err := parent.Lstat(leaf)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, managedPathError(w.Proxy, "inspect managed agent temp", target, err)
+	}
+	if eligible != nil {
+		remove, err := eligible(info)
+		if err != nil || !remove {
+			return false, err
+		}
+		current, err := parent.Lstat(leaf)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, managedPathError(w.Proxy, "recheck managed agent temp", target, err)
+		}
+		if !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
+			return false, nil
+		}
+	} else if !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		return false, managedPathError(w.Proxy, "inspect managed agent temp", target, syscall.ENOTDIR)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := remove(parent, leaf); err != nil {
+		return false, managedPathError(w.Proxy, "remove managed agent temp", target, err)
+	}
+	return true, nil
+}
+
+// CleanupStaleIssueTemp removes an existing issue temp directory older than
+// cutoff if inactive confirms the issue has no live task or review. Both
+// checks run under the same per-repo lock as launch preparation. Sweep callers
+// can enumerate agent-tmp/<owner__repo>/issue-<N>, leaving repo directories
+// in place, and should report each error before continuing with other issues.
+// inactive should query current lifecycle state and must not reenter runner
+// temp management for the same repository.
+func (w *Worktrees) CleanupStaleIssueTemp(ctx context.Context, repo config.Repo, number int, cutoff time.Time, inactive func(context.Context) (bool, error)) (bool, error) {
+	key, err := managedRepoKey(repo)
+	if err != nil {
+		return false, err
+	}
+	if number <= 0 || inactive == nil {
+		return false, errors.New("stale agent temp cleanup requires a valid issue and inactivity check")
+	}
+	if w.StateDir == "" {
+		return false, nil
+	}
+	state, err := openManagedState(w.StateDir, w.Proxy)
+	if err != nil {
+		return false, err
+	}
+	defer state.Close()
+	return w.cleanupStaleIssueTemp(ctx, state, key, number, cutoff, inactive, (*os.Root).RemoveAll)
+}
+
+func (w *Worktrees) cleanupStaleIssueTemp(ctx context.Context, state *os.Root, key string, number int, cutoff time.Time, inactive func(context.Context) (bool, error), remove func(*os.Root, string) error) (bool, error) {
+	issue := fmt.Sprintf("issue-%d", number)
+	return w.removeManagedTempWith(ctx, state, key, issue, "", func(info os.FileInfo) (bool, error) {
+		if !info.IsDir() || !info.ModTime().Before(cutoff) {
+			return false, nil
+		}
+		return inactive(ctx)
+	}, remove)
+}

@@ -15,6 +15,7 @@ type ActorTurn struct {
 	TurnIndex   int
 	TriggerKind string
 	Status      string
+	SessionID   string
 	TokensIn    int
 	TokensOut   int
 	DurationMS  int64
@@ -28,14 +29,14 @@ type ActorTurn struct {
 	FinishedAt  time.Time
 }
 
-const turnFields = `id,task_id,actor_id,turn_index,trigger_kind,status,tokens_in,tokens_out,duration_ms,summary,
+const turnFields = `id,task_id,actor_id,turn_index,trigger_kind,status,session_id,tokens_in,tokens_out,duration_ms,summary,
 	last_action,log_path,prompt_path,parent_run_id,resumed_from,started_at,finished_at`
 
 func readActorTurn(row rowScanner) (ActorTurn, error) {
 	var t ActorTurn
 	var parent, resumed sql.NullInt64
 	var startedAt, finishedAt int64
-	err := row.Scan(&t.ID, &t.TaskID, &t.ActorID, &t.TurnIndex, &t.TriggerKind, &t.Status, &t.TokensIn, &t.TokensOut,
+	err := row.Scan(&t.ID, &t.TaskID, &t.ActorID, &t.TurnIndex, &t.TriggerKind, &t.Status, &t.SessionID, &t.TokensIn, &t.TokensOut,
 		&t.DurationMS, &t.Summary, &t.LastAction, &t.LogPath, &t.PromptPath, &parent, &resumed, &startedAt, &finishedAt)
 	if err != nil {
 		return ActorTurn{}, ifMissing(err)
@@ -72,6 +73,16 @@ func (s *Store) ActorTurns(ctx context.Context, taskID, actorID string) ([]Actor
 func (tx *Tx) ActorTurns(taskID, actorID string) ([]ActorTurn, error) {
 	query, args := turnListQuery(taskID, actorID)
 	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return collectActorTurns(rows)
+}
+
+// RecentActorTurns returns up to two turns, newest first.
+func (tx *Tx) RecentActorTurns(taskID, actorID string) ([]ActorTurn, error) {
+	rows, err := tx.Query("SELECT "+turnFields+
+		" FROM actor_turns WHERE task_id=? AND actor_id=? ORDER BY turn_index DESC LIMIT 2", taskID, actorID)
 	if err != nil {
 		return nil, err
 	}

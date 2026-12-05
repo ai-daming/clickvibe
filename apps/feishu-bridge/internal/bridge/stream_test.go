@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -35,23 +36,38 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		pendingEffect string
+		wantResume    bool
+		wantConfirm   bool
 		wantUnmerged  bool
 	}{
-		{"no pending effect", "", false},
-		{"merge pending effect", "merge:abc123", true},
-		{"non-merge pending effect", "push:def456", false},
+		{"no pending effect", "", true, false, false},
+		{"unknown effect", "future:abc123", false, false, false},
+		{"missing identity", "merge:", false, false, false},
+		{"blank identity", "push: ", false, false, false},
+		{"merge pending effect", "merge:abc123", true, false, true},
+		{"push pending effect", "push:def456", true, true, false},
+		{"create PR pending effect", "create_pr:abc123", true, true, false},
+		{"update PR body pending effect", "update_pr_body:abc123", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
-			daemon := newMockDaemon()
-			t.Cleanup(daemon.close)
 			const attentionID int64 = 10
 			eventTask := testTask(stateReconcile)
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
-			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
+			liveTask.ReconcileReason = strings.Repeat("操作结果不明。", maxFeishuText)
+			client := daemonclient.New(testNode, "http://daemon.test", "test-token", &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/t1" {
+						t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+					}
+					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{
+						Task: liveTask, Attention: testAttention(kindReconcile, attentionID, 2),
+					})
+				}),
+			})
 			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
-			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, daemon.client()); err != nil {
+			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, client); err != nil {
 				t.Fatalf("notifyAttentionState: %v", err)
 			}
 			item, ok := notificationItem(t, st, fmt.Sprintf("notify:%s:%s:%d", testIssue, kindReconcile, attentionID))
@@ -59,13 +75,84 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			if !strings.Contains(payload.Text, "/resume") || !strings.Contains(payload.Text, "/cancel") {
-				t.Fatalf("reconcile prompt lost /resume or /cancel: %q", payload.Text)
+			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
+			// The notification outbox annotates the correct known stage.
+			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
+				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
 			}
-			if got := strings.Contains(payload.Text, "/resolve-unmerged"); got != tc.wantUnmerged {
-				t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, tc.wantUnmerged, payload.Text)
+			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
+				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
+			}
+			if !strings.Contains(payload.Text, "操作结果不明。") {
+				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
 			}
 		})
+	}
+}
+
+type taskDetailTransport http.HandlerFunc
+
+func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	f(w, r)
+	return w.Result(), nil
+}
+
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm, wantUnmerged bool) {
+	t.Helper()
+	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
+		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
+	}
+	if got := strings.Contains(text, "/resolve-unmerged"); got != wantUnmerged {
+		t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, wantUnmerged, text)
+	}
+	if wantConfirm && !strings.Contains(text, "/resume --confirm") {
+		t.Fatalf("reconcile prompt missing the literal confirm command: %q", text)
+	}
+	// The read-back guidance only ships with a journaled operation; the
+	// no-effect prompt keeps the plain continue/cancel wording.
+	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume 回查已记录操作的结果") {
+		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
+	}
+	if wantUnmerged {
+		for _, phrase := range []string{"核实合并未完成", "/resolve-unmerged 明确授权恢复"} {
+			if !strings.Contains(text, phrase) {
+				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
+			}
+		}
+	}
+}
+
+// TestReconcileOutboxFallsBackToAttentionPrompt proves the diagnostic
+// fallback: an empty task reconcile reason renders the attention prompt,
+// with legacy persisted command suffixes trimmed.
+func TestReconcileOutboxFallsBackToAttentionPrompt(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	const attentionID int64 = 10
+	task := testTask(stateReconcile)
+	task.PendingEffect = "push:def456"
+	task.ReconcileReason = ""
+	attention := testAttention(kindReconcile, attentionID, 2)
+	attention.PromptText = "The daemon stopped during the development stage. A durable operation was still pending. If the remote write did not happen, use resume."
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	payload := decodePayload(t, svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention))
+	if !strings.Contains(payload.Text, "A durable operation was still pending.") ||
+		strings.Contains(payload.Text, "use resume") || strings.Contains(payload.Text, "If the remote write") {
+		t.Fatalf("the attention fallback lost the diagnostic or leaked a legacy suffix: %q", payload.Text)
+	}
+	_ = st
+}
+
+func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	task := daemonclient.TaskDetail{Task: testTask(stateNeedsInput)}
+	attention := testAttention(kindNeedsInput, 10, 2)
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	payload := decodePayload(t, svc.attentionOutbox(binding, task, *attention))
+	for _, command := range []string{"/resume", "/resolve-unmerged", "/cancel"} {
+		if strings.Contains(payload.Text, command) {
+			t.Fatalf("needs_input advertised %s: %q", command, payload.Text)
+		}
 	}
 }
 
