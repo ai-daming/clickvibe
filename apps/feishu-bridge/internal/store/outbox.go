@@ -414,7 +414,7 @@ func (s *Store) EnqueueMessageReceipt(ctx context.Context, bot, chatID, messageI
 // with the thread/root locator auto-filled from the issue binding. The
 // eligibility filter is applied before LIMIT via a joined query so blocked
 // old rows cannot starve unrelated items. Root records and non-issue items
-// are always eligible; an issue-specific reply (regardless of whether an
+// have no reply dependency. An issue-specific reply (regardless of whether an
 // explicit bot/chat is set) requires an effective reply root — the item's
 // own root message id or the binding's — and its recipient scope is
 // enforced from the established binding.

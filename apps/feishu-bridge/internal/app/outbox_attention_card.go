@@ -13,16 +13,29 @@ func (a *App) deliverAttention(ctx context.Context, item store.Outbox, client *f
 	if root == "" {
 		root = item.RootMessageID
 	}
-	if item.Root || root == "" {
+	if !item.Root && root == "" {
 		a.logger().Error("attention delivery requires a bound topic", "key", item.Key)
 		return
 	}
+	// A root attention row creates the issue's topic itself: both the card
+	// and its text fallback post through the chat locator, the existing
+	// route guard and binding recipient scoping already applied, and the
+	// acknowledged receipt is atomically bound by CompleteOutbox. Replies on
+	// an already bound topic keep the existing root lookup and thread reply.
+	createRoot := item.Root
 
 	if p.AttentionDelivery == store.AttentionCardPending {
 		sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 		claimed := false
-		sent, err := client.ReplyAttentionCard(sendCtx, root, item.Key, feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs,
-			a.attentionDispatchGate(item.Key, store.AttentionCardPending, store.AttentionCardDispatching, p.AttentionNotBeforeMS, &claimed))
+		var sent feishu.SentMessage
+		var err error
+		if createRoot {
+			sent, err = client.SendAttentionCard(sendCtx, item.ChatID, item.Key, feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs,
+				a.attentionDispatchGate(item.Key, store.AttentionCardPending, store.AttentionCardDispatching, p.AttentionNotBeforeMS, &claimed))
+		} else {
+			sent, err = client.ReplyAttentionCard(sendCtx, root, item.Key, feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs,
+				a.attentionDispatchGate(item.Key, store.AttentionCardPending, store.AttentionCardDispatching, p.AttentionNotBeforeMS, &claimed))
+		}
 		cancel()
 		if err == nil {
 			a.completeAttentionDelivery(item, sent)
@@ -59,8 +72,16 @@ func (a *App) deliverAttention(ctx context.Context, item store.Outbox, client *f
 	defer cancel()
 	claimed := false
 	// This is a distinct message from the rejected card and has its own UUID.
-	sent, err := client.ReplyAttentionText(sendCtx, root, item.Key+"/text-fallback", p.Text, p.MentionOpenIDs,
-		a.attentionDispatchGate(item.Key, store.AttentionTextPending, store.AttentionTextDispatching, p.AttentionNotBeforeMS, &claimed))
+	fallbackKey := item.Key + "/text-fallback"
+	var sent feishu.SentMessage
+	var err error
+	if createRoot {
+		sent, err = client.SendAttentionText(sendCtx, item.ChatID, fallbackKey, p.Text, p.MentionOpenIDs,
+			a.attentionDispatchGate(item.Key, store.AttentionTextPending, store.AttentionTextDispatching, p.AttentionNotBeforeMS, &claimed))
+	} else {
+		sent, err = client.ReplyAttentionText(sendCtx, root, fallbackKey, p.Text, p.MentionOpenIDs,
+			a.attentionDispatchGate(item.Key, store.AttentionTextPending, store.AttentionTextDispatching, p.AttentionNotBeforeMS, &claimed))
+	}
 	if err != nil {
 		a.handleAttentionFailure(item, store.AttentionTextDispatching, p.AttentionNotBeforeMS, claimed, err)
 		return

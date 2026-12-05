@@ -59,8 +59,32 @@ func (c *Client) ReplyAttentionText(ctx context.Context, root, key, text string,
 	return c.replyAttention(ctx, op, root, key, "text", string(content), beforeDispatch)
 }
 
+// SendAttentionText creates a new topic root carrying the bounded fallback
+// text: the create-path counterpart of ReplyAttentionText for issues that
+// have no topic yet. Same gated one-POST exchange and acknowledgement
+// classification; the receipt's message_id is the new root itself.
+func (c *Client) SendAttentionText(ctx context.Context, chatID, key, text string, mentionOpenIDs []string, beforeDispatch func(context.Context) error) (SentMessage, error) {
+	const op = "feishu send attention text"
+	content, err := json.Marshal(map[string]string{"text": textWithMentions(text, mentionOpenIDs)})
+	if err != nil {
+		return SentMessage{}, fmt.Errorf("%s: encode content", op)
+	}
+	return c.sendAttention(ctx, op, chatID, key, "text", string(content), beforeDispatch)
+}
+
 func (c *Client) replyAttention(ctx context.Context, op, root, key, msgType, content string, beforeDispatch func(context.Context) error) (SentMessage, error) {
 	res, err := c.exchangeThreadReply(ctx, op, root, key, msgType, content, beforeDispatch)
+	if err != nil {
+		return SentMessage{}, err
+	}
+	return c.attentionReplyAck(op, res, msgType == "interactive")
+}
+
+// sendAttention is the create-path counterpart of replyAttention: one strict
+// gated POST on the root create endpoint, classified by the same shared
+// attention acknowledgement rules (throttles, card refusals, receipts).
+func (c *Client) sendAttention(ctx context.Context, op, chatID, key, msgType, content string, beforeDispatch func(context.Context) error) (SentMessage, error) {
+	res, err := c.exchangeThreadCreate(ctx, op, chatID, key, msgType, content, beforeDispatch)
 	if err != nil {
 		return SentMessage{}, err
 	}

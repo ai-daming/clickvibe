@@ -32,9 +32,12 @@ func (d AttentionDelivery) Dispatching() bool {
 
 // Select expired rows for parking even when Feishu's cooldown is longer
 // than the attempt window. A dispatch checkpoint is always eligible for
-// local reconciliation. CASE keeps malformed legacy payloads out of JSON
-// functions, and leaves other outbox kinds on their existing read path.
-const pendingOutboxAttentionReady = `CASE WHEN o.root = 0 AND json_valid(CAST(o.payload AS TEXT)) THEN
+// local reconciliation. Root attention rows (a first notification that
+// creates the topic itself) carry the same journal and respect the same
+// cooldown, checkpoint and parked-status gating as replies. CASE keeps
+// malformed legacy payloads out of JSON functions, and leaves other outbox
+// kinds on their existing read path.
+const pendingOutboxAttentionReady = `CASE WHEN json_valid(CAST(o.payload AS TEXT)) THEN
 	(json_extract(CAST(o.payload AS TEXT), '$.attention_card') IS NULL
 	 OR COALESCE(json_extract(CAST(o.payload AS TEXT), '$.attention_delivery'), '') NOT IN ('', 'text_pending')
 	 OR COALESCE(json_extract(CAST(o.payload AS TEXT), '$.attention_not_before_ms'), 0) <= ?
@@ -84,7 +87,7 @@ func (s *Store) changeAttentionDelivery(ctx context.Context, key string, from At
 			return err
 		}
 		var fields map[string]json.RawMessage
-		if json.Unmarshal(item.Payload, &fields) != nil || item.Root ||
+		if json.Unmarshal(item.Payload, &fields) != nil ||
 			len(fields["attention_card"]) == 0 || string(fields["attention_card"]) == "null" {
 			return fmt.Errorf("%w: invalid attention delivery row", ErrConflict)
 		}

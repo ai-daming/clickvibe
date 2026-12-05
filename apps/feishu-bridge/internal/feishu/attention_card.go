@@ -166,3 +166,16 @@ func (c *Client) ReplyAttentionCard(ctx context.Context, root, key string, card 
 	}
 	return c.replyAttention(ctx, "feishu reply attention card", root, key, "interactive", content, beforeDispatch)
 }
+
+// SendAttentionCard creates a new topic root carrying the attention card:
+// the create-path counterpart of ReplyAttentionCard for issues that have no
+// topic yet. Same strict gated one-POST exchange and acknowledgement
+// classification; the receipt's message_id is the new root itself and its
+// optional thread_id names the created topic.
+func (c *Client) SendAttentionCard(ctx context.Context, chatID, key string, card AttentionCardContent, mentions []string, beforeDispatch func(context.Context) error) (SentMessage, error) {
+	content, err := RenderAttentionCard(card, mentions)
+	if err != nil {
+		return SentMessage{}, err
+	}
+	return c.sendAttention(ctx, "feishu send attention card", chatID, key, "interactive", content, beforeDispatch)
+}

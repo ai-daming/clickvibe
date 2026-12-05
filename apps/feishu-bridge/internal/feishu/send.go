@@ -574,6 +574,31 @@ func (c *Client) exchangeThreadReply(ctx context.Context, op, root, key, msgType
 	return c.exchange(ctx, op, http.MethodPost, path, payload, beforeDispatch)
 }
 
+// marshalThreadCreate builds the create-message body addressed to a chat.
+// The create receipt's message_id identifies the new root, and its optional
+// thread_id identifies the topic.
+func marshalThreadCreate(chatID, key, msgType, content string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"receive_id": chatID, "msg_type": msgType, "content": content,
+		"uuid": idempotencyUUID(key),
+	})
+}
+
+// exchangeThreadCreate prepares a single strict, gated create of a new topic
+// root addressed by the chat locator (receive_id_type=chat_id). Same
+// one-request semantics as exchangeThreadReply, on the root endpoint.
+func (c *Client) exchangeThreadCreate(ctx context.Context, op, chatID, key, msgType, content string, beforeDispatch func(context.Context) error) (exchangeResult, error) {
+	if chatID == "" || key == "" {
+		return exchangeResult{}, fmt.Errorf("%s: invalid chat id or idempotency key", op)
+	}
+	payload, err := marshalThreadCreate(chatID, key, msgType, content)
+	if err != nil {
+		return exchangeResult{}, fmt.Errorf("%s: encode create", op)
+	}
+	query := url.Values{"receive_id_type": []string{"chat_id"}}.Encode()
+	return c.exchange(ctx, op, http.MethodPost, "/open-apis/im/v1/messages?"+query, payload, beforeDispatch)
+}
+
 func textWithMentions(text string, mentionOpenIDs []string) string {
 	trusted := dedupeMentions(mentionOpenIDs)
 	content := escapeAtMarkup(clipOutgoing(text, len(trusted)))
