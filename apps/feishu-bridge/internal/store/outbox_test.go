@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -538,5 +539,331 @@ func TestPrepareCardPatchTextFallback(t *testing.T) {
 	}
 	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" || p.Text != "旧版结果" || item.Status != OutboxPending {
 		t.Fatalf("legacy converted row: %+v payload=%s", item, item.Payload)
+	}
+}
+
+// outboxEvidenceRow enqueues one pending row with an explicit recipient and
+// an anchored-card payload, for supersession evidence scenarios.
+func outboxEvidenceRow(t *testing.T, db *Store, key, anchor, bot, chatID string, cardOnly bool) {
+	t.Helper()
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root",
+		IntakeCard: &IntakeCard{Anchor: anchor, CardOnly: cardOnly, Phase: "reviewing"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := db.EnqueueOutbox(context.Background(), Outbox{
+		Key: key, Bot: bot, ChatID: chatID, Payload: payload,
+	})
+	if err != nil || !queued {
+		t.Fatalf("seed evidence %s: queued=%v err=%v", key, queued, err)
+	}
+}
+
+// TestBeginExecutionCardPatchSupersededEvidence pins the authoritative
+// supersession leg of the common PATCH checkpoint transaction: a first claim
+// is refused with ErrOutboxSuperseded — distinctly from an already-claimed
+// re-verify and from storage errors — when a strictly newer row of the same
+// anchored card, same recipient and same durable target carries a confirmed
+// receipt or a journaled dispatch checkpoint, under the real production
+// final-key shapes. Queued, failed pre-dispatch, receipt-less,
+// differently-targeted, differently-anchored, differently-addressed and
+// LIKE-adjacent rows are never evidence, and a refusal never mutates the row.
+func TestBeginExecutionCardPatchSupersededEvidence(t *testing.T) {
+	ctx := context.Background()
+	const otherAnchor = "execution-card:1b-coach/mr-1b#24"
+
+	// Superseding evidence: refused with ErrOutboxSuperseded, row untouched.
+	for _, tc := range []struct {
+		name      string
+		anchor    string
+		evidence  func(db *Store, target string)
+		wantProof string // bounded cause fragment naming the evidence kind
+	}{
+		{"newer sent receipt", executionTestAnchor, func(db *Store, target string) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", target); err != nil {
+				t.Fatal(err)
+			}
+		}, supersededByReceipt},
+		{"intake card-only hold sent receipt", intakeTestAnchor, func(db *Store, target string) {
+			outboxEvidenceRow(t, db, intakeTestAnchor+"/hold", intakeTestAnchor, "main-bot", "oc_group", true)
+			if err := db.CompleteOutbox(ctx, intakeTestAnchor+"/hold", target); err != nil {
+				t.Fatal(err)
+			}
+		}, supersededByReceipt},
+		{"newer journaled pending row", executionTestAnchor, func(db *Store, target string) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor+"/update/900", target); err != nil || !claimed {
+				t.Fatalf("journal evidence: claimed=%v err=%v", claimed, err)
+			}
+		}, supersededByJournal},
+		{"newer parked journaled row", executionTestAnchor, func(db *Store, target string) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor+"/update/900", target); err != nil || !claimed {
+				t.Fatalf("journal evidence: claimed=%v err=%v", claimed, err)
+			}
+			if err := db.ParkExecutionCardPatch(ctx, executionTestAnchor+"/update/900", target); err != nil {
+				t.Fatal(err)
+			}
+		}, supersededByJournal},
+		{"intake reply-key sent receipt", intakeTestAnchor, func(db *Store, target string) {
+			outboxEvidenceRow(t, db, "notice:intake:in_9:reply:om_latest", intakeTestAnchor, "main-bot", "oc_group", false)
+			if err := db.CompleteOutbox(ctx, "notice:intake:in_9:reply:om_latest", target); err != nil {
+				t.Fatal(err)
+			}
+		}, supersededByReceipt},
+		{"promote receipt sent", intakeTestAnchor, func(db *Store, target string) {
+			outboxEvidenceRow(t, db, "notify:1b-coach/mr-1b#23:promoted", intakeTestAnchor, "main-bot", "oc_group", false)
+			if err := db.CompleteOutbox(ctx, "notify:1b-coach/mr-1b#23:promoted", target); err != nil {
+				t.Fatal(err)
+			}
+		}, supersededByReceipt},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestStore(t)
+			seedOutboxRow(t, db, executionTestUpdateKey, nil)
+			if tc.anchor != executionTestAnchor {
+				// Re-anchor the candidate row for the Intake-anchor shapes.
+				seedIntakeStaleRow(t, db, executionTestUpdateKey, tc.anchor)
+			}
+			tc.evidence(db, executionTestCardMsg)
+
+			_, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg)
+			if !errors.Is(err, ErrOutboxSuperseded) {
+				t.Fatalf("claim error %v, want ErrOutboxSuperseded", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantProof) || !strings.Contains(err.Error(), executionTestCardMsg) {
+				t.Fatalf("refusal must name the evidence kind and target: %v", err)
+			}
+			if err != nil && errors.Is(err, ErrConflict) {
+				t.Fatal("supersession must stay distinct from ErrConflict")
+			}
+			item, err := db.OutboxItem(ctx, executionTestUpdateKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if item.Status != OutboxPending || item.MessageID != "" || claimedMarker(t, db, executionTestUpdateKey) != "" {
+				t.Fatalf("refusal mutated the row: %+v marker=%s", item, claimedMarker(t, db, executionTestUpdateKey))
+			}
+			// A later first claim still fails: the evidence is durable.
+			if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrOutboxSuperseded) {
+				t.Fatalf("repeated claim: %v", err)
+			}
+		})
+	}
+
+	// A stale ordinary finished TEXT-BEARING row is durably converted to an
+	// ordinary text row inside the refusing transaction: the refusal reports
+	// ErrOutboxSuperseded only after the conversion committed.
+	t.Run("text-bearing stale row converts", func(t *testing.T) {
+		db := openTestStore(t)
+		seedOutboxRow(t, db, executionTestUpdateKey, []byte(`{"text":"评审完成，可合并。","reply_to":"om_topic_root",`+
+			`"intake_card":{"anchor":"`+executionTestAnchor+`","finished":true}}`))
+		outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+		if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrOutboxSuperseded) {
+			t.Fatalf("claim error %v, want ErrOutboxSuperseded", err)
+		}
+		item, err := db.OutboxItem(ctx, executionTestUpdateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p OutboundPayload
+		if err := json.Unmarshal(item.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" || p.Text != "评审完成，可合并。" ||
+			item.Status != OutboxPending || item.MessageID != "" {
+			t.Fatalf("converted row: %+v payload=%s", item, item.Payload)
+		}
+	})
+
+	// A binding defines the effective recipient: evidence from the bound
+	// bot/chat supersedes a row whose raw columns point elsewhere, and rows
+	// outside the bound scope are not evidence.
+	t.Run("binding defines effective recipient", func(t *testing.T) {
+		db := openTestStore(t)
+		seedOutboxRow(t, db, executionTestUpdateKey, nil)
+		// Re-scope the candidate row: raw obsolete recipient, but the issue
+		// is bound to the seed recipient (main-bot / oc_group).
+		if err := db.Change(ctx, func(tx *Tx) error {
+			if _, err := tx.Exec("UPDATE outbox SET bot='obsolete-bot', chat_id='obsolete-chat', issue_key='1b-coach/mr-1b#23' WHERE key=?", executionTestUpdateKey); err != nil {
+				return err
+			}
+			_, err := tx.Exec("INSERT INTO thread_bindings(issue_key,bot,chat_id,created_at,updated_at) VALUES ('1b-coach/mr-1b#23','main-bot','oc_group',1,1)")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+		if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrOutboxSuperseded) {
+			t.Fatalf("binding-scoped evidence: %v", err)
+		}
+		// A candidate outside the bound scope is not evidence.
+		db2 := openTestStore(t)
+		seedOutboxRow(t, db2, executionTestUpdateKey, nil)
+		if err := db2.Change(ctx, func(tx *Tx) error {
+			_, err := tx.Exec("UPDATE outbox SET bot='obsolete-bot', chat_id='obsolete-chat', issue_key='1b-coach/mr-1b#23' WHERE key=?", executionTestUpdateKey)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.Change(ctx, func(tx *Tx) error {
+			_, err := tx.Exec("INSERT INTO thread_bindings(issue_key,bot,chat_id,created_at,updated_at) VALUES ('1b-coach/mr-1b#23','main-bot','oc_group',1,1)")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		outboxEvidenceRow(t, db2, executionTestAnchor+"/update/900", executionTestAnchor, "other-bot", "oc_other", true)
+		if err := db2.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+			t.Fatal(err)
+		}
+		if claimed, err := db2.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
+			t.Fatalf("out-of-scope evidence must not supersede: claimed=%v err=%v", claimed, err)
+		}
+	})
+
+	// Non-evidence newer rows: the first claim succeeds.
+	for _, tc := range []struct {
+		name     string
+		evidence func(db *Store)
+	}{
+		{"queued unclaimed newer row", func(db *Store) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+		}},
+		{"newer sent receipt-less row", func(db *Store) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", ""); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"newer sent different target", func(db *Store) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", "om_other_target"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"newer row of another anchor", func(db *Store) {
+			outboxEvidenceRow(t, db, otherAnchor+"/update/900", otherAnchor, "main-bot", "oc_group", true)
+			if err := db.CompleteOutbox(ctx, otherAnchor+"/update/900", executionTestCardMsg); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"newer row other recipient", func(db *Store) {
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "other-bot", "oc_other", true)
+			if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"LIKE-adjacent marker never matches", func(db *Store) {
+			// The journaled marker differs only where the target carries an
+			// underscore; an unescaped LIKE would treat `_` as a wildcard and
+			// false-positive on "om_anchorXcard".
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor+"/update/900", "om_anchorXcard"); err != nil || !claimed {
+				t.Fatalf("adjacent-marker claim: claimed=%v err=%v", claimed, err)
+			}
+		}},
+		{"definite rejection is not evidence despite old marker", func(db *Store) {
+			// The newer row was claimed, Feishu definitively refused the
+			// PATCH, and the row completed with an empty receipt: its old
+			// marker never means the write landed.
+			outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+			if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil || !claimed {
+				t.Fatalf("rejection claim: claimed=%v err=%v", claimed, err)
+			}
+			if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", ""); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestStore(t)
+			seedOutboxRow(t, db, executionTestUpdateKey, nil)
+			tc.evidence(db)
+			claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg)
+			if err != nil || !claimed {
+				t.Fatalf("claim must succeed: claimed=%v err=%v", claimed, err)
+			}
+			if marker := claimedMarker(t, db, executionTestUpdateKey); marker != executionTestCardMsg {
+				t.Fatalf("claim marker: %s", marker)
+			}
+		})
+	}
+}
+
+// seedIntakeStaleRow re-seeds the stale candidate row with an Intake anchor
+// payload (same key, same recipient) for the Intake-shape supersession cases.
+func seedIntakeStaleRow(t *testing.T, db *Store, key, anchor string) {
+	t.Helper()
+	payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_topic_root",
+		IntakeCard: &IntakeCard{Anchor: anchor, Phase: "intake"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(context.Background(), func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=?", payload, key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBeginExecutionCardPatchSupersededAcrossRestart pins the reopen legs
+// through the checkpoint transaction only: an unclaimed stale row is refused
+// across an open/close cycle by a newer journaled checkpoint (possibly
+// dispatched) and, once the receipt lands after the reopen, by the confirmed
+// receipt; an already-claimed re-verify stays read-only (already claimed —
+// never a new claim nor a supersession error).
+func TestBeginExecutionCardPatchSupersededAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bridge.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
+	const newer = executionTestAnchor + "/update/901"
+	outboxEvidenceRow(t, db, newer, executionTestAnchor, "main-bot", "oc_group", true)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, newer, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("newer claim: claimed=%v err=%v", claimed, err)
+	}
+	// The stale row is overdue: its attempt clock started two hours ago.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET first_attempt_at=? WHERE key=?",
+			time.Now().Add(-2*time.Hour).UnixMilli(), executionTestUpdateKey)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Before the receipt: the newer journaled checkpoint is already
+	// possibly-dispatched evidence, even though the stale row is overdue.
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrOutboxSuperseded) {
+		t.Fatalf("journal evidence across restart: %v", err)
+	}
+
+	// The receipt lands after the reopen: the evidence upgrades, and the
+	// refusal keeps reporting the stronger kind.
+	if err := db.CompleteOutbox(ctx, newer, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg)
+	if !errors.Is(err, ErrOutboxSuperseded) || !strings.Contains(err.Error(), supersededByReceipt) {
+		t.Fatalf("receipt evidence after reopen: %v", err)
 	}
 }

@@ -888,3 +888,254 @@ func TestExecutionPatchAuthInvalidRefresh(t *testing.T) {
 		t.Fatalf("5xx stage auths=%d writes=%d, want 2/3 (no refresh, no retry)", cr.auths.Load(), cr.numWrites())
 	}
 }
+
+// --- Issue #237 review round: the card create through the real common
+// one-shot create boundary (ReplyIntakeCard over the shared exchange), with
+// HTTP status, classification and semantic code preserved on malformed
+// replies and body bytes, URLs and credentials never echoed.
+
+func newCreateRoutes(t *testing.T, reply func(w http.ResponseWriter, r *http.Request)) (*Client, *reactionHits) {
+	t.Helper()
+	m := newMockFeishu(t)
+	hits := &reactionHits{}
+	if reply == nil {
+		reply = func(w http.ResponseWriter, r *http.Request) {
+			respondJSON(w, http.StatusOK, `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt"}}`)
+		}
+	}
+	mux := m.srv.Config.Handler.(*http.ServeMux)
+	mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		hits.add(r)
+		reply(w, r)
+	})
+	return newTestClient(m.srv.URL, m.srv.Client()), hits
+}
+
+// TestReplyIntakeCardCreateAcknowledgement pins the common create boundary:
+// success is exactly HTTP 200 plus an explicitly parsed code=0 and a valid
+// card message id; definite 400/404 refusals and known 200 semantic codes
+// wrap ErrIntakeCardRejected; non-JSON 5xx bodies, wrong-typed/missing or
+// truncated codes and missing receipts stay bounded ambiguous failures that
+// keep the HTTP status and the semantic code when one is plainly available.
+// Every failure surfaces exactly one request, single-line and redacted.
+func TestReplyIntakeCardCreateAcknowledgement(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		payload  string
+		rejected bool
+		want     []string
+	}{
+		{"success", 200, `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt"}}`, false, nil},
+		{"http-400", 400, `{"msg":"bad"}`, true, []string{"status=400", "code=unknown"}},
+		{"http-400-nonjson", 400, "<html>nope</html>", true, []string{"status=400", "code=unknown"}},
+		{"http-404-code", 404, `{"code":230002}`, true, []string{"status=404", "code=230002"}},
+		{"code-230001", 200, `{"code":230001,"msg":"card rejected"}`, true, []string{"status=200", "code=230001"}},
+		{"code-99991672", 200, `{"code":99991672}`, true, []string{"status=200", "code=99991672"}},
+		{"nonjson-503", 503, "gateway time-out page", false, []string{"create not confirmed", "status=503", "code=unknown", "non-json reply"}},
+		{"http-500-rejected-code", 500, `{"code":99991672}`, false, []string{"create not confirmed", "status=500", "code=99991672"}},
+		{"http-200-html", 200, "<html>busy</html>", false, []string{"create not confirmed", "status=200", "code=unknown"}},
+		{"http-200-missing-code", 200, `{"msg":"ok"}`, false, []string{"create not confirmed", "status=200", "code=unknown"}},
+		{"http-200-wrong-code-type", 200, `{"code":"0"}`, false, []string{"create not confirmed", "status=200", "code=unknown"}},
+		{"http-200-truncated", 200, `{"code":0,"data":`, false, []string{"create not confirmed", "status=200", "code=unknown"}},
+		{"http-200-oversized", 200, `{"code":0,"data":{"message_id":"om_card_receipt"},"pad":"` + strings.Repeat("a", maxReactionAckBytes+16) + `"}`, false, []string{"create not confirmed", "status=200", "code=unknown"}},
+		{"http-200-missing-receipt", 200, `{"code":0,"msg":"success"}`, false, []string{"missing card message id", "status=200", "code=0"}},
+		{"http-200-wrong-data-type", 200, `{"code":0,"data":"private gateway data"}`, false, []string{"missing card message id", "status=200", "code=0"}},
+		{"http-200-invalid-receipt", 200, `{"code":0,"msg":"success","data":{"message_id":"bad/../id"}}`, false, []string{"missing card message id", "status=200", "code=0"}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			c, hits := newCreateRoutes(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.payload == "<html>busy</html>" || tc.payload == "gateway time-out page" || tc.payload == "<html>nope</html>" {
+					// Realistic malformed replies: non-JSON content type.
+					w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.payload)
+					return
+				}
+				respondJSON(w, tc.status, tc.payload)
+			})
+			sent, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:ack", executionSampleCard())
+			if tc.name == "success" {
+				if err != nil {
+					t.Fatalf("success ack failed: %v", err)
+				}
+				if sent.MessageID != "om_card_receipt" {
+					t.Fatalf("create receipt: %+v", sent)
+				}
+			} else {
+				assertSafeFailure(t, err)
+				if got := errors.Is(err, ErrIntakeCardRejected); got != tc.rejected {
+					t.Fatalf("ErrIntakeCardRejected=%v, want %v: %v", got, tc.rejected, err)
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("error %q missing %q", err.Error(), want)
+					}
+				}
+			}
+			if got := hits.count(); got != 1 {
+				t.Fatalf("expected exactly one request, got %d", got)
+			}
+		})
+	}
+}
+
+// TestReplyIntakeCardCreateSingleWriteStableUUID pins one-shot semantics on
+// the create boundary: 3xx redirects are never followed and carry the HTTP
+// status; a torn connection surfaces as a typed redacted cause; an ambiguous
+// failure followed by a manual retry reuses the SAME stable idempotency UUID
+// (Feishu-side reconciliation) with exactly one reply write and one auth
+// fetch per attempt; invalid arguments never issue a request; and the wire
+// body carries the interactive card content byte-identical to the renderer.
+func TestReplyIntakeCardCreateSingleWriteStableUUID(t *testing.T) {
+	const targetPath = "/open-apis/im/v1/redirected-create-target"
+	card := executionSampleCard()
+	for _, status := range []int{307, 308} {
+		t.Run("redirect-"+strconv.Itoa(status), func(t *testing.T) {
+			var attempts, target atomic.Int64
+			m := newMockFeishu(t)
+			mux := m.srv.Config.Handler.(*http.ServeMux)
+			mux.HandleFunc(targetPath, func(w http.ResponseWriter, r *http.Request) { target.Add(1) })
+			mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				respondRedirect(w, status, targetPath)
+			})
+			c := newTestClient(m.srv.URL, m.srv.Client())
+			_, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:redir", card)
+			assertSafeFailure(t, err)
+			if !strings.Contains(err.Error(), "status="+strconv.Itoa(status)) {
+				t.Fatalf("redirect status lost: %v", err)
+			}
+			if attempts.Load() != 1 || target.Load() != 0 {
+				t.Fatalf("attempts=%d target=%d, want one attempt, no follow", attempts.Load(), target.Load())
+			}
+		})
+	}
+
+	t.Run("torn connection", func(t *testing.T) {
+		m := newMockFeishu(t)
+		mux := m.srv.Config.Handler.(*http.ServeMux)
+		mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("no hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0)
+			}
+			_ = conn.Close()
+		})
+		c := newTestClient(m.srv.URL, m.srv.Client())
+		_, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:torn", card)
+		assertSafeFailure(t, err)
+		switch cause := strings.TrimPrefix(err.Error(), "feishu reply intake card: "); cause {
+		case "connection closed", "connection reset":
+		default:
+			t.Fatalf("torn-connection cause: %q", cause)
+		}
+		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("cause not errors.Is-inspectable: %v", err)
+		}
+	})
+
+	t.Run("ambiguous then retry reconciles by stable uuid", func(t *testing.T) {
+		var auths, replies atomic.Int64
+		var mu sync.Mutex
+		var bodies []string
+		mux := http.NewServeMux()
+		mux.HandleFunc(tokenPath, func(w http.ResponseWriter, r *http.Request) {
+			if auths.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":0,"msg":"ok","tenant_access_token":"t-create-seq","expire":7200}`)
+		})
+		mux.HandleFunc("POST /open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			bodies = append(bodies, string(body))
+			mu.Unlock()
+			if replies.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "ambiguous gateway page")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":0,"msg":"success","data":{"message_id":"om_card_receipt"}}`)
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		c := newTestClient(srv.URL, srv.Client())
+
+		// Attempt 1: pre-dispatch auth 503 — nothing sent, nothing cached.
+		_, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:retry", card)
+		assertSafeFailure(t, err)
+		if !strings.Contains(err.Error(), "feishu token: rejected status=503") {
+			t.Fatalf("pre-dispatch auth classification: %v", err)
+		}
+		// Attempt 2: the reply lands ambiguous (503 gateway page).
+		_, err = c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:retry", card)
+		assertSafeFailure(t, err)
+		if !strings.Contains(err.Error(), "create not confirmed status=503") || strings.Contains(err.Error(), "ambiguous gateway page") {
+			t.Fatalf("ambiguous create classification: %v", err)
+		}
+		// Attempt 3: recovery — the SAME stable uuid reconciles at Feishu, on
+		// the credential cached by attempt 2.
+		sent, err := c.ReplyIntakeCard(context.Background(), "om_root1", "card:create:retry", card)
+		if err != nil || sent.MessageID != "om_card_receipt" {
+			t.Fatalf("retry after ambiguity: %+v err=%v", sent, err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(bodies) != 2 {
+			t.Fatalf("reply writes=%d, want exactly one per attempt", len(bodies))
+		}
+		var uuids []string
+		for i, body := range bodies {
+			var wire struct {
+				MsgType string `json:"msg_type"`
+				UUID    string `json:"uuid"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal([]byte(body), &wire); err != nil {
+				t.Fatalf("attempt %d body: %v", i+1, err)
+			}
+			if wire.MsgType != "interactive" || wire.Content != intakeCardJSON(card) {
+				t.Fatalf("attempt %d wire: msg_type=%q content mismatch", i+1, wire.MsgType)
+			}
+			if wire.UUID == "" {
+				t.Fatalf("attempt %d carried no idempotency uuid", i+1)
+			}
+			uuids = append(uuids, wire.UUID)
+		}
+		if uuids[0] != uuids[1] {
+			t.Fatalf("retry changed the idempotency uuid: %q != %q", uuids[0], uuids[1])
+		}
+		if got := auths.Load(); got != 2 {
+			t.Fatalf("auth fetches=%d, want one per attempt (failed fetch never cached)", got)
+		}
+	})
+
+	t.Run("invalid arguments send nothing", func(t *testing.T) {
+		c, hits := newCreateRoutes(t, nil)
+		for _, tc := range []struct{ root, key string }{
+			{"", "card:create:x"}, {"bad/../id", "card:create:x"}, {"om_root1", ""},
+		} {
+			if _, err := c.ReplyIntakeCard(context.Background(), tc.root, tc.key, card); err == nil {
+				t.Fatalf("ReplyIntakeCard(%q,%q) must fail", tc.root, tc.key)
+			}
+		}
+		if got := hits.count(); got != 0 {
+			t.Fatalf("invalid arguments issued %d requests, want 0", got)
+		}
+	})
+}

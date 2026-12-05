@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -482,5 +483,411 @@ func TestIntakeCardPatchRejectionFallbackPrepFailsStaysClaimed(t *testing.T) {
 	if fx.patches.Load() != 1 || fx.textReplies.Load() != 0 {
 		t.Fatalf("total writes patch=%d text=%d, want exactly one refused PATCH and no text",
 			fx.patches.Load(), fx.textReplies.Load())
+	}
+}
+
+// --- Issue #237 review round: supersession — recovered older snapshots can
+// never overwrite a newer delivered or possibly dispatched snapshot of the
+// same anchored card, recipient and durable target. The authoritative check
+// lives in the common PATCH checkpoint transaction; journaled rows resolve
+// locally before the attempt deadline and before any Feishu call.
+
+// seedDeliveredIntakeAnchor enqueues the anchor creation row and marks it
+// delivered with the card receipt, so update rows resolve through the gated
+// PATCH path (completeIntakeCardAnchor uses the running phase; these
+// supersession tests use the F10-style intake anchor).
+func seedDeliveredIntakeAnchor(t *testing.T, ctx context.Context, h *harness) {
+	t.Helper()
+	queueIntakeCardRow(t, ctx, h, intakeCardAnchor, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, CardOnly: true, Phase: "intake"})
+	if err := h.db.CompleteOutbox(ctx, intakeCardAnchor, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIntakeCardStaleProgressResolvedLocally mirrors the F10 repro in one
+// deterministic poll: a pending progress row arrives after the terminal
+// snapshot of the same card was already delivered for the same target (its
+// receipt sits in the store). The checkpoint must refuse the claim and the
+// stale progress must be marked done locally WITHOUT a fabricated receipt —
+// zero card writes, zero reads — and the bounded log must name the evidence
+// kind and the surviving target.
+func TestIntakeCardStaleProgressResolvedLocally(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	updateKey := intakeCardAnchor + "/update/1"
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, updateKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake", Timeline: []string{"分析进行中"}})
+	holdKey := intakeCardAnchor + "/hold"
+	queueIntakeCardRow(t, ctx, h, holdKey, "已暂停这轮讨论。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+	// A prior process already delivered the terminal snapshot.
+	if err := h.db.CompleteOutbox(ctx, holdKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker := intakeCardRowState(t, ctx, h, updateKey)
+	if status != store.OutboxSent || messageID != "" || marker != "" {
+		t.Fatalf("stale progress: status=%q receipt=%q marker=%q, want sent without a fabricated receipt",
+			status, messageID, marker)
+	}
+	if fx.patches.Load() != 0 || fx.reads.Load() != 0 {
+		t.Fatalf("stale progress wrote: PATCH=%d GET=%d, want 0/0", fx.patches.Load(), fx.reads.Load())
+	}
+	requireIntakeCardLog(t, fx,
+		[]string{
+			`msg="stale card patch superseded; resolved locally without a receipt"`,
+			updateKey,
+			"phase=intake",
+			"newer confirmed receipt",
+			intakeCardMessage,
+		}, nil)
+}
+
+// TestIntakeCardStaleProgressCrossPollAuthFail pins the cross-poll timing of
+// the invariant: the first poll's auth 503 leaves the older progress row
+// unclaimed while the terminal row still delivers (no eager Intake
+// filtering — queued rows are not evidence); on the second poll the older
+// row resolves locally against the newer confirmed receipt and never
+// re-PATCHes the finished card.
+func TestIntakeCardStaleProgressCrossPollAuthFail(t *testing.T) {
+	fx := &intakeCardFixture{failFirstAuth: true}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	updateKey := intakeCardAnchor + "/update/1"
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, updateKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake", Timeline: []string{"分析进行中"}})
+	holdKey := intakeCardAnchor + "/hold"
+	queueIntakeCardRow(t, ctx, h, holdKey, "已暂停这轮讨论。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+
+	// Poll 1: the auth 503 fails the progress row pre-dispatch (unclaimed),
+	// while the terminal row delivers — newer evidence is created.
+	h.pollOutbox(t, ctx)
+	status, messageID, _ := intakeCardRowState(t, ctx, h, updateKey)
+	if status != store.OutboxPending || messageID != "" {
+		t.Fatalf("after auth fail: status=%q receipt=%q, want pending without receipt", status, messageID)
+	}
+	status, messageID, _ = intakeCardRowState(t, ctx, h, holdKey)
+	if status != store.OutboxSent || messageID != intakeCardMessage {
+		t.Fatalf("terminal row: status=%q receipt=%q, want sent as %q", status, messageID, intakeCardMessage)
+	}
+	if fx.auths.Load() != 2 || fx.patches.Load() != 1 {
+		t.Fatalf("poll 1: auth=%d PATCH=%d, want 2/1", fx.auths.Load(), fx.patches.Load())
+	}
+
+	// Polls 2–3: the stale progress row resolves locally, once, with no
+	// further Feishu traffic of any kind.
+	for i := 0; i < 2; i++ {
+		h.pollOutbox(t, ctx)
+		status, messageID, marker := intakeCardRowState(t, ctx, h, updateKey)
+		if status != store.OutboxSent || messageID != "" || marker != "" {
+			t.Fatalf("poll %d: status=%q receipt=%q marker=%q, want sent without receipt or marker", i+2, status, messageID, marker)
+		}
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("stale progress re-PATCHed the finished card: PATCH=%d, want 1", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("GETs=%d, want 0", got)
+	}
+	requireIntakeCardLog(t, fx,
+		[]string{
+			`msg="stale card patch superseded; resolved locally without a receipt"`,
+			"newer confirmed receipt",
+		}, nil)
+}
+
+// TestIntakeCardStaleFinalKeepsTextFallback pins the durable text fallback
+// for an ordinary stale final: when a newer snapshot already reached the
+// same target (delivered by a prior process — its receipt sits in the
+// store), the checkpoint transaction converts the finished text-bearing row
+// to ordinary text before refusing the claim, so the older final never
+// PATCHes and the ordinary text send proceeds on the row's stable
+// idempotency key.
+func TestIntakeCardStaleFinalKeepsTextFallback(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	finalKey := intakeCardAnchor + "/done"
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, finalKey, "最终答复：已修复",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "reviewing", Finished: true})
+	newerKey := intakeCardAnchor + "/hold"
+	queueIntakeCardRow(t, ctx, h, newerKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+	if err := h.db.CompleteOutbox(ctx, newerKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, _ := intakeCardRowState(t, ctx, h, finalKey)
+	if status != store.OutboxSent || messageID != "om_fallback_reply" {
+		t.Fatalf("stale final: status=%q receipt=%q, want sent as om_fallback_reply", status, messageID)
+	}
+	var p store.OutboundPayload
+	item, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" || p.Text != "最终答复：已修复" {
+		t.Fatalf("the checkpoint must convert the stale final to durable text: %+v", p)
+	}
+	if fx.textReplies.Load() != 1 || fx.patches.Load() != 0 || fx.reads.Load() != 0 {
+		t.Fatalf("writes text=%d PATCH=%d GET=%d, want one text and zero card writes",
+			fx.textReplies.Load(), fx.patches.Load(), fx.reads.Load())
+	}
+	requireIntakeCardLog(t, fx,
+		[]string{
+			`msg="stale card patch superseded; keeping durable text fallback"`,
+			finalKey,
+			"newer confirmed receipt",
+		}, nil)
+}
+
+// reopenStoreForTest closes and reopens the harness store on the same
+// database file, mirroring a process restart.
+func reopenStoreForTest(t *testing.T, h *harness) {
+	t.Helper()
+	path := h.app.Config.Database
+	if err := h.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.db = db
+	h.app.Store = db
+}
+
+// backdateOutboxRow sets a row's first attempt two hours in the past, past
+// the outbox retry deadline.
+func backdateOutboxRow(t *testing.T, h *harness, key string) {
+	t.Helper()
+	if err := h.db.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET first_attempt_at=? WHERE key=?",
+			time.Now().Add(-2*time.Hour).UnixMilli(), key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIntakeCardJournaledRowsParkAcrossReopen pins the journal rule: an
+// already journaled row is ambiguous (its PATCH may have landed) and parks
+// for human verification EVEN when a newer snapshot of the same anchored
+// card has a confirmed receipt for the same target — for progress rows and
+// for text-bearing finals alike — across an actual SQLite reopen, with the
+// checkpoint retained and zero auth/PATCH/GET/text traffic.
+func TestIntakeCardJournaledRowsParkAcrossReopen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+		card store.IntakeCard
+	}{
+		{"progress", "", store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"}},
+		{"text final", "potentially already visible", store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, Phase: "needs_input"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &intakeCardFixture{}
+			h := newIntakeCardHarness(t, fx)
+			ctx := t.Context()
+			oldKey := intakeCardAnchor + "/update/1"
+			seedDeliveredIntakeAnchor(t, ctx, h)
+			queueIntakeCardRow(t, ctx, h, oldKey, tc.text, &tc.card)
+			// Prior process journaled its dispatch checkpoint before dying.
+			if claimed, err := h.db.BeginExecutionCardPatch(ctx, oldKey, intakeCardMessage); err != nil || !claimed {
+				t.Fatalf("prior-process claim: claimed=%v err=%v", claimed, err)
+			}
+			holdKey := intakeCardAnchor + "/hold"
+			queueIntakeCardRow(t, ctx, h, holdKey, "",
+				&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+			if err := h.db.CompleteOutbox(ctx, holdKey, intakeCardMessage); err != nil {
+				t.Fatal(err)
+			}
+
+			reopenStoreForTest(t, h)
+			for range 2 {
+				h.pollOutbox(t, ctx)
+			}
+
+			status, receipt, marker := intakeCardRowState(t, ctx, h, oldKey)
+			if status != store.OutboxParked || receipt != "" || marker != intakeCardMessage {
+				t.Fatalf("journaled row: status=%s receipt=%q marker=%q, want parked with checkpoint", status, receipt, marker)
+			}
+			if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load() + fx.textReplies.Load(); got != 0 {
+				t.Fatalf("parked journal touched feishu: auth+PATCH+GET+text=%d, want 0", got)
+			}
+			forbidden := []string{"open-apis", intakeCardToken}
+			if tc.text != "" {
+				forbidden = append(forbidden, tc.text)
+			}
+			requireIntakeCardLog(t, fx,
+				[]string{"parked for human verification", oldKey, tc.card.Phase, intakeCardMessage, "dispatch checkpoint journaled by a prior process"},
+				forbidden)
+		})
+	}
+}
+
+// TestIntakeCardJournaledOverdueStillParks pins that the journaled park
+// happens before the attempt deadline and before any Feishu call: even an
+// overdue journaled row with a newer confirmed receipt parks with its
+// checkpoint, instead of being deadline-parked ambiguously, resolved, or
+// expired, with zero Feishu traffic.
+func TestIntakeCardJournaledOverdueStillParks(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	oldKey := intakeCardAnchor + "/update/1"
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, oldKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+	if claimed, err := h.db.BeginExecutionCardPatch(ctx, oldKey, intakeCardMessage); err != nil || !claimed {
+		t.Fatalf("prior-process claim: claimed=%v err=%v", claimed, err)
+	}
+	holdKey := intakeCardAnchor + "/hold"
+	queueIntakeCardRow(t, ctx, h, holdKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+	if err := h.db.CompleteOutbox(ctx, holdKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	backdateOutboxRow(t, h, oldKey)
+
+	h.pollOutbox(t, ctx)
+
+	status, receipt, marker := intakeCardRowState(t, ctx, h, oldKey)
+	if status != store.OutboxParked || receipt != "" || marker != intakeCardMessage {
+		t.Fatalf("overdue journaled row: status=%s receipt=%q marker=%q, want parked with checkpoint", status, receipt, marker)
+	}
+	if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load() + fx.textReplies.Load(); got != 0 {
+		t.Fatalf("park touched feishu: %d, want 0", got)
+	}
+}
+
+// TestIntakeCardSupersededFinalConversionFault pins the failed conversion
+// leg of the checkpoint's stale-unclaimed-final conversion: while the
+// conversion cannot persist, the claim fails as a distinct bounded storage
+// failure, NO text is sent, NO PATCH is attempted and the row stays pending
+// unclaimed; the moment the fault clears, the conversion commits inside the
+// refusing transaction and the ordinary text send delivers the durable text.
+func TestIntakeCardSupersededFinalConversionFault(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	finalKey := intakeCardAnchor + "/done"
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, finalKey, "最终答复：已修复",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "reviewing", Finished: true})
+	holdKey := intakeCardAnchor + "/hold"
+	queueIntakeCardRow(t, ctx, h, holdKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+	if err := h.db.CompleteOutbox(ctx, holdKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	// The fault fires exactly on the conversion (the payload UPDATE that
+	// removes the card from the stale row).
+	dropFault := execCardStoreFault(t, h,
+		"CAST(NEW.payload AS TEXT) <> CAST(OLD.payload AS TEXT) AND CAST(OLD.payload AS TEXT) LIKE '%intake_card%'")
+
+	h.pollOutbox(t, ctx)
+
+	status, receipt, marker := intakeCardRowState(t, ctx, h, finalKey)
+	if status != store.OutboxPending || receipt != "" || marker != "" {
+		t.Fatalf("after failed conversion: status=%s receipt=%q marker=%q, want pending unclaimed", status, receipt, marker)
+	}
+	requireIntakeCardLog(t, fx,
+		[]string{
+			`msg="intake card patch blocked before dispatch; kept pending"`,
+			finalKey,
+			"intake card patch claim failed: constraint violation",
+		},
+		[]string{execCardFaultMarker, "最终答复：已修复"})
+	if fx.patches.Load() != 0 || fx.textReplies.Load() != 0 {
+		t.Fatalf("failed conversion wrote: PATCH=%d text=%d, want 0/0", fx.patches.Load(), fx.textReplies.Load())
+	}
+
+	dropFault()
+	h.pollOutbox(t, ctx)
+
+	// The conversion commits inside the refusing transaction and the
+	// ordinary text send proceeds on the same stable idempotency key.
+	status, receipt, marker = intakeCardRowState(t, ctx, h, finalKey)
+	if status != store.OutboxSent || receipt != "om_fallback_reply" || marker != "" {
+		t.Fatalf("after recovery: status=%s receipt=%q marker=%q, want sent fallback text", status, receipt, marker)
+	}
+	var p store.OutboundPayload
+	item, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" || p.Text != "最终答复：已修复" {
+		t.Fatalf("converted payload lost the durable text or kept card data: %+v", p)
+	}
+	if fx.patches.Load() != 0 || fx.textReplies.Load() != 1 {
+		t.Fatalf("totals: PATCH=%d text=%d, want zero PATCH and one text", fx.patches.Load(), fx.textReplies.Load())
+	}
+}
+
+// TestIntakeCardSupersededCompletionStoreFault drives a real SQLite failure
+// into the superseded-row completion via a RAISE(ABORT) trigger: the bounded
+// store category is logged (never the trigger's private text), the row stays
+// pending with its durable evidence and NO Feishu call happens, and after
+// the fault clears the next poll resolves the row without any PATCH.
+func TestIntakeCardSupersededCompletionStoreFault(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	updateKey := intakeCardAnchor + "/update/1"
+	seedDeliveredIntakeAnchor(t, ctx, h)
+	queueIntakeCardRow(t, ctx, h, updateKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "intake"})
+	newerKey := intakeCardAnchor + "/hold"
+	queueIntakeCardRow(t, ctx, h, newerKey, "",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Finished: true, CardOnly: true})
+	if err := h.db.CompleteOutbox(ctx, newerKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	dropFault := execCardStoreFault(t, h, "NEW.status = 'sent' AND NEW.key = '"+updateKey+"'")
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, _ := intakeCardRowState(t, ctx, h, updateKey)
+	if status != store.OutboxPending || messageID != "" {
+		t.Fatalf("after failed resolution: status=%q receipt=%q, want pending", status, messageID)
+	}
+	if fx.patches.Load()+fx.reads.Load() != 0 {
+		t.Fatalf("failed resolution wrote to feishu: PATCH=%d GET=%d, want 0/0",
+			fx.patches.Load(), fx.reads.Load())
+	}
+	requireIntakeCardLog(t, fx,
+		[]string{
+			`msg="complete superseded card patch failed; row stays pending"`,
+			`persist_cause="constraint violation"`,
+			"newer confirmed receipt",
+		},
+		[]string{execCardFaultMarker})
+
+	dropFault()
+	h.pollOutbox(t, ctx)
+
+	status, messageID, _ = intakeCardRowState(t, ctx, h, updateKey)
+	if status != store.OutboxSent || messageID != "" {
+		t.Fatalf("after recovery: status=%q receipt=%q, want resolved sent without receipt", status, messageID)
+	}
+	if fx.patches.Load() != 0 {
+		t.Fatalf("recovery PATCHed: %d, want 0", fx.patches.Load())
 	}
 }

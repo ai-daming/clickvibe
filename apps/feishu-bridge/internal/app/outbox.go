@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -71,6 +70,17 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 				"key", item.Key)
 			return
 		}
+	}
+	// A journaled dispatch checkpoint (written by a prior process or
+	// version) makes the row ambiguous: park it locally against its durable
+	// target — before any Feishu call, route decision or attempt clock —
+	// keeping the checkpoint visible. Only a definite rejection observed on
+	// a live gated PATCH call may ever convert such a row to text.
+	if p.IntakeCard != nil && p.ExecutionCardPatchMessageID != "" {
+		a.parkCardPatch(item, p.ExecutionCardPatchMessageID, p.IntakeCard.Phase,
+			"dispatch checkpoint journaled by a prior process",
+			cardPatchWording(strings.HasPrefix(p.IntakeCard.Anchor, "execution-card:")))
+		return
 	}
 
 	// Discovery scan items are daemon mutations, not Feishu sends: they have
@@ -173,17 +183,6 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, "execution-card:")
 	phrases := cardPatchWording(execution)
-	// A journaled dispatch checkpoint (written by a prior process or
-	// version) makes this update row ambiguous: its PATCH may already have
-	// landed. Park it for human verification before auth or any other
-	// Feishu call; ParkExecutionCardPatch re-verifies the stored target in
-	// the parking transaction. Newer phase snapshots keep their normal
-	// unclaimed path.
-	if p.ExecutionCardPatchMessageID != "" {
-		a.parkCardPatch(item, p.ExecutionCardPatchMessageID, card.Phase,
-			"dispatch checkpoint journaled by a prior process", phrases)
-		return true
-	}
 	root := p.ReplyTo
 	if execution && root == "" {
 		// The external issue can begin before its topic root is sent.
@@ -238,18 +237,20 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	}
 	sameRoot := anchor.RootMessageID == root || (execution && anchor.RootMessageID == "" && anchor.IssueKey == item.IssueKey)
 	if anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID || !sameRoot {
-		if card.Finished && !card.CardOnly && p.Text != "" {
+		if cardPatchTextBearing(card, p) {
 			return false
 		}
 		complete("")
 		return true
 	}
 	if execution {
-		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, math.MaxInt)
+		newer, err := a.Store.HasNewerExecutionCardUpdate(ctx, item, card.Anchor)
 		if err != nil {
+			a.logger().Warn("execution card coalescing lookup failed; kept pending",
+				"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
 			return true
 		}
-		if latest.ID > item.ID {
+		if newer {
 			complete("")
 			return true
 		}
@@ -272,6 +273,14 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	// durable claim runs inside the client's beforeDispatch gate and every
 	// uncertain outcome parks the row instead of ever replaying a write.
 	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete, phrases)
+}
+
+// cardPatchTextBearing reports whether an ordinary final snapshot must keep
+// its durable text when the card write can no longer happen: the exact
+// fallback precondition shared by the definite-rejection and superseded
+// paths (a finished, non-CardOnly card carrying non-empty text).
+func cardPatchTextBearing(card *store.IntakeCard, p store.OutboundPayload) bool {
+	return card.Finished && !card.CardOnly && p.Text != ""
 }
 
 // cardPatchPhrases carries the operation prefix ("execution card" or
@@ -315,7 +324,13 @@ var errCardPatchClaimBlocked = errors.New("card patch already claimed for this t
 // (BeginExecutionCardPatch) runs inside the client's beforeDispatch gate,
 // immediately before the one HTTP PATCH: nothing is journaled for a write
 // that never reaches the wire, and a CAS miss returns a sentinel that blocks
-// the request. An acknowledged PATCH completes with the anchor receipt; a
+// the request. The checkpoint transaction is also authoritative for
+// supersession: a first claim is refused (ErrOutboxSuperseded) when a
+// strictly newer snapshot of the same anchored card already reached the same
+// effective recipient and durable target — supersession is distinct from
+// "already claimed" and from storage errors, and a superseded text-bearing
+// final leaves the transaction already converted to ordinary text. An
+// acknowledged PATCH completes with the anchor receipt; a
 // definite Feishu refusal (wrapped ErrIntakeCardRejected) is logged with its
 // bounded status and Feishu code and keeps the prior fallback rules — the
 // durable text conversion (PrepareCardPatchTextFallback) runs BEFORE the
@@ -338,6 +353,12 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
 		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID)
 		if err != nil {
+			if errors.Is(err, store.ErrOutboxSuperseded) {
+				// The authoritative checkpoint refused the claim before any
+				// reservation: a newer snapshot already reached this target,
+				// so no request may be sent either.
+				return err
+			}
 			// The raw store error can embed driver SQL, trigger messages,
 			// table or file names and arbitrary injected content: convert
 			// it to the typed bounded category here, before the transport
@@ -360,7 +381,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		// The typed cause carries the bounded status and Feishu code.
 		a.logger().Warn(phrases.rejected(),
 			"key", item.Key, "phase", card.Phase, "error", err)
-		if card.Finished && !card.CardOnly && p.Text != "" {
+		if cardPatchTextBearing(card, p) {
 			// Convert the claimed row to an ordinary text row BEFORE the
 			// fallback send: the row key (the stable Feishu client UUID) and
 			// recipient survive byte-exact, so the send stays idempotent.
@@ -378,6 +399,34 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			return false
 		}
 		complete("")
+	case errors.Is(err, store.ErrOutboxSuperseded):
+		// The checkpoint refused the first claim before any reservation or
+		// request; the transaction already resolved the durable state (a
+		// text-bearing final left it converted to ordinary text).
+		if cardPatchTextBearing(card, p) {
+			// Ordinary stale finals keep the durable text fallback: the
+			// ordinary send proceeds below with the row's stable idempotency
+			// UUID, and later retries never re-enter the PATCH/claim path.
+			if ctx.Err() == nil {
+				a.logger().Warn("stale card patch superseded; keeping durable text fallback",
+					"key", item.Key, "phase", card.Phase, "cause", err.Error())
+			}
+			return false
+		}
+		// Stale progress (and card-only finals): mark locally done without
+		// a fabricated receipt. A persistence failure leaves it pending
+		// with its durable supersession evidence.
+		if cerr := a.Store.CompleteOutbox(ctx, item.Key, ""); cerr != nil && ctx.Err() == nil {
+			a.logger().Warn("complete superseded card patch failed; row stays pending",
+				"key", item.Key, "phase", card.Phase, "cause", err.Error(),
+				"persist_cause", store.RootReactionPersistenceCause(cerr))
+			return true
+		}
+		if ctx.Err() == nil {
+			a.logger().Warn("stale card patch superseded; resolved locally without a receipt",
+				"key", item.Key, "phase", card.Phase, "cause", err.Error())
+		}
+		return true
 	case errors.Is(err, errCardPatchClaimBlocked):
 		// This attempt sent nothing, but the earlier claimant may already
 		// have dispatched: the row is ambiguous, so park it like any other

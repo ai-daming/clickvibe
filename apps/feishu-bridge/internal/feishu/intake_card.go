@@ -8,9 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
-	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
-	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 // ErrIntakeCardRejected allows the bridge to preserve the final text reply
@@ -129,11 +126,56 @@ func intakeCardRejectedCode(code int) bool {
 	return false
 }
 
-func intakeCardAPIError(op string, status, code int) error {
-	if intakeCardRejectedStatus(status) || intakeCardRejectedCode(code) {
-		return fmt.Errorf("%s: %w (status=%d code=%d)", op, ErrIntakeCardRejected, status, code)
+// intakeCardCreateAck classifies one bounded create result. Success is
+// exactly HTTP 200 with an explicitly parsed code=0 and a valid card message
+// id. Definite refusals (400/403/404, or known card-refusal codes at HTTP 200)
+// wrap ErrIntakeCardRejected. Every malformed or
+// ambiguous reply — non-JSON bodies, 5xx, missing/wrong-typed/truncated
+// code, missing receipt — stays a bounded "create not confirmed" failure
+// keeping the HTTP status and semantic code when plainly available, never
+// echoing body bytes, URLs or credentials (the row's stable UUID reconciles
+// a later retry; nothing is replayed here). The cached credential is
+// dropped only when this exact sent token was explicitly refused at 200.
+func (c *Client) intakeCardCreateAck(op string, res exchangeResult) (SentMessage, error) {
+	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
+	code := "unknown"
+	if probeOK && probeCode != nil {
+		code = fmt.Sprint(*probeCode)
 	}
-	return fmt.Errorf("%s: status=%d code=%d", op, status, code)
+	rejected := func() error {
+		return fmt.Errorf("%s: %w (status=%d code=%s)", op, ErrIntakeCardRejected, res.status, code)
+	}
+	notConfirmed := func() error {
+		if !res.truncated && !probeOK && !json.Valid(res.body) {
+			return fmt.Errorf("%s: create not confirmed status=%d code=%s: non-json reply", op, res.status, code)
+		}
+		return fmt.Errorf("%s: create not confirmed status=%d code=%s", op, res.status, code)
+	}
+	if res.status == http.StatusOK && probeOK && probeCode != nil && authInvalidCode(*probeCode) {
+		c.tokens.invalidateIf(res.usedToken)
+	}
+	if intakeCardRejectedStatus(res.status) {
+		return SentMessage{}, rejected()
+	}
+	if res.status != http.StatusOK || !probeOK || probeCode == nil {
+		return SentMessage{}, notConfirmed()
+	}
+	if *probeCode != 0 {
+		if intakeCardRejectedCode(*probeCode) {
+			return SentMessage{}, rejected()
+		}
+		return SentMessage{}, notConfirmed()
+	}
+	var ack struct {
+		Data *struct {
+			MessageID *string `json:"message_id"`
+		} `json:"data"`
+	}
+	if res.truncated || json.Unmarshal(res.body, &ack) != nil || ack.Data == nil ||
+		ack.Data.MessageID == nil || !validMessageID(*ack.Data.MessageID) {
+		return SentMessage{}, fmt.Errorf("%s: missing card message id status=%d code=%s", op, res.status, code)
+	}
+	return SentMessage{MessageID: *ack.Data.MessageID}, nil
 }
 
 // executionCardPatchCheck classifies one execution-progress PATCH response
@@ -220,44 +262,33 @@ func (c *Client) patchCard(ctx context.Context, op, messageID string, card Intak
 	return executionCardPatchCheck(op, res)
 }
 
-// ReplyIntakeCard creates one shared card inside the original topic. Like
-// every Feishu IM call it acquires the shared per-Client tenant credential
-// first (a failed predispatch auth fetch keeps the bounded, redacted token
-// cause and sends nothing) and passes it explicitly via
-// larkcore.WithTenantAccessToken on the token-cache-disabled SDK service,
-// so a create → update/PATCH sequence of one client authenticates exactly
-// once and the SDK can never auto-replay a card write on a token-invalid
-// semantic code. Such a reply drops the cached credential only if it is
-// still the one refused; the failed create is never retried. Transport
-// failures keep the typed bounded cause of the shared SDK error surface.
+// ReplyIntakeCard creates one shared card inside the original topic with
+// exactly one HTTP request over the shared one-shot exchange (no SDK retry
+// loop, no redirect following): the same per-Client tenant credential is
+// acquired first (a failed predispatch auth fetch sends nothing) and the
+// reply carries the stable idempotency UUID from the row key, so Feishu's
+// UUID deduplication reconciles a later retry of an ambiguous create. See
+// intakeCardCreateAck for the acknowledgement contract.
 func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card IntakeCardContent) (SentMessage, error) {
 	const op = "feishu reply intake card"
 	if !validMessageID(root) || key == "" {
 		return SentMessage{}, fmt.Errorf("%s: invalid topic or idempotency key", op)
 	}
-	req := larkim.NewReplyMessageReqBuilder().MessageId(root).
-		Body(larkim.NewReplyMessageReqBodyBuilder().MsgType("interactive").
-			Content(intakeCardJSON(card)).ReplyInThread(true).
-			Uuid(idempotencyUUID(key)).Build()).Build()
-	token, err := c.tokens.get(ctx)
+	payload, err := json.Marshal(map[string]any{
+		"msg_type": "interactive", "content": intakeCardJSON(card),
+		"reply_in_thread": true, "uuid": idempotencyUUID(key),
+	})
 	if err != nil {
-		// tokenCache errors are already bounded, single-line and redacted.
-		return SentMessage{}, fmt.Errorf("%s: %w", op, err)
+		return SentMessage{}, fmt.Errorf("%s: encode card content", op)
 	}
-	resp, err := c.api.Message.Reply(ctx, req, larkcore.WithTenantAccessToken(token))
-	if err != nil || resp == nil || resp.ApiResp == nil {
-		return SentMessage{}, sdkSendError(op, err)
+	// root is format-validated above; the escape is belt-and-braces so the
+	// segment can never change URL structure.
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(root) + "/reply"
+	res, err := c.exchange(ctx, op, http.MethodPost, path, payload, nil)
+	if err != nil {
+		return SentMessage{}, err
 	}
-	if resp.ApiResp.StatusCode == http.StatusOK && authInvalidCode(resp.Code) {
-		c.tokens.invalidateIf(token)
-	}
-	if !resp.Success() || resp.ApiResp.StatusCode != 200 {
-		return SentMessage{}, intakeCardAPIError(op, resp.ApiResp.StatusCode, resp.Code)
-	}
-	if resp.Data == nil || !validMessageID(ptrStr(resp.Data.MessageId)) {
-		return SentMessage{}, fmt.Errorf("%s: missing card message id", op)
-	}
-	return SentMessage{MessageID: ptrStr(resp.Data.MessageId)}, nil
+	return c.intakeCardCreateAck(op, res)
 }
 
 // UpdateIntakeCard replaces the content of that same message. A finished

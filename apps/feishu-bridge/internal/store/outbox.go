@@ -47,6 +47,21 @@ type OutboundPayload struct {
 	ExecutionCardPatchMessageID string `json:"execution_card_patch_message_id,omitempty"`
 }
 
+// ErrOutboxSuperseded reports that a newer snapshot of the same anchored
+// card already reached the same recipient and target message (a newer
+// scoped confirmed receipt or a newer journaled dispatch checkpoint), so an
+// older recovered snapshot must never PATCH over it. It is distinct from a
+// storage error and from "already claimed" so callers can resolve a
+// superseded row locally — never by replaying a write.
+var ErrOutboxSuperseded = errors.New("outbox card patch superseded by a newer delivered snapshot")
+
+// Evidence kinds reported with ErrOutboxSuperseded and by
+// OutboxCardPatchSuperseded. Both are bounded, secret-free diagnostics.
+const (
+	supersededByReceipt = "newer confirmed receipt"
+	supersededByJournal = "newer journaled dispatch checkpoint"
+)
+
 // Execution-card dispatch markers: anchors carry executionCardAnchorPrefix
 // and their update rows key as <anchor>/update/<event id>.
 const (
@@ -150,6 +165,101 @@ func (s *Store) LatestExecutionCardProgress(ctx context.Context, firstAnchor str
 	return scanOutbox(s.db.QueryRowContext(ctx, "SELECT "+outboxColumns+" FROM outbox "+
 		"WHERE key=? OR (key >= ? AND key < ?) ORDER BY id DESC LIMIT 1",
 		firstAnchor, firstAnchor+"/", firstAnchor+"0"))
+}
+
+// effectiveOutboxScopeTx resolves a row's effective recipient inside the
+// transaction with the PendingOutbox rule: a non-empty binding for the row's
+// issue wins over the raw columns.
+func effectiveOutboxScopeTx(tx *Tx, item Outbox) (bot, chat string, err error) {
+	if item.IssueKey != "" {
+		binding, err := readBindingTx(tx, item.IssueKey)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return "", "", err
+		}
+		if binding.Bot != "" {
+			return binding.Bot, binding.ChatID, nil
+		}
+	}
+	return item.Bot, item.ChatID, nil
+}
+
+const newerOutboxInRecipient = " FROM outbox o LEFT JOIN thread_bindings b ON b.issue_key = o.issue_key" +
+	" WHERE o.id > ? AND COALESCE(NULLIF(b.bot,''),o.bot) = ?" +
+	" AND (CASE WHEN COALESCE(b.bot,'') != '' THEN b.chat_id ELSE o.chat_id END) = ?"
+
+// HasNewerExecutionCardUpdate checks for a newer snapshot eligible for
+// coalescing. item carries the effective recipient from PendingOutbox.
+func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, anchor string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT o.key, o.payload"+newerOutboxInRecipient+
+		" AND o.key >= ? AND o.key < ?",
+		item.ID, item.Bot, item.ChatID, anchor+executionCardUpdateInfix, anchor+"/update0")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var candidate Outbox
+		if err := rows.Scan(&candidate.Key, &candidate.Payload); err != nil {
+			return false, err
+		}
+		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err == nil && p.IntakeCard.Anchor == anchor {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// supersedingCardEvidence is the supersession probe the PATCH checkpoint
+// transaction runs on a first claim: strictly newer rows (id >) in the same
+// effective recipient scope (PendingOutbox rule — binding wins over raw
+// columns; an empty effective scope never wildcard-matches) carrying
+// evidence for the exact durable target: a confirmed receipt (sent with
+// message_id = target) or a journaled checkpoint (pending/parked with the
+// decoded marker = target). A sent row with an empty receipt — a definite
+// rejection kept its old marker — is never evidence. Candidates are narrowed
+// by id, recipient, and the receipt or marker name. Decoding the candidate
+// verifies its update shape and anchor, including legacy final keys.
+func supersedingCardEvidence(tx *Tx, item Outbox, anchor, target string) (string, bool, error) {
+	if anchor == "" || strings.TrimSpace(target) == "" {
+		return "", false, nil
+	}
+	effBot, effChat, err := effectiveOutboxScopeTx(tx, item)
+	if err != nil {
+		return "", false, err
+	}
+	if effBot == "" || effChat == "" {
+		// No effective recipient identity: a scoped match is impossible and
+		// a wildcard would be unsound.
+		return "", false, nil
+	}
+	rows, err := tx.Query(
+		"SELECT o.key, o.status, o.payload"+newerOutboxInRecipient+
+			" AND ((o.status=? AND o.message_id=?)"+
+			" OR (o.status IN (?,?) AND instr(CAST(o.payload AS TEXT), ?) > 0))",
+		item.ID, effBot, effChat, OutboxSent, target, OutboxPending, OutboxParked,
+		`"`+executionCardPatchMarker+`"`)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var candidate Outbox
+		if err := rows.Scan(&candidate.Key, &candidate.Status, &candidate.Payload); err != nil {
+			return "", false, err
+		}
+		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err != nil || p.IntakeCard.Anchor != anchor {
+			continue
+		}
+		if candidate.Status == OutboxSent {
+			return supersededByReceipt, true, nil
+		}
+		if p.ExecutionCardPatchMessageID == target {
+			return supersededByJournal, true, nil
+		}
+	}
+	return "", false, rows.Err()
 }
 
 func readOutboxTx(tx *Tx, key string) (Outbox, error) {
@@ -396,27 +506,25 @@ func decodeCardPatchUpdate(item Outbox, key string) (OutboundPayload, error) {
 }
 
 // BeginExecutionCardPatch is the durable dispatch checkpoint before a
-// progress-card PATCH: in one transaction it verifies the row is a pending
-// progress-card update — an execution-card <anchor>/update/ row (strict
-// guard preserved) or any non-anchor row of a recognized Intake anchor,
-// ordinary Intake final rows included — and CASes its payload, stamping
-// ExecutionCardPatchMessageID with the target messageID. Only the first
-// claim returns true; the same target verifies
-// read-only false, so a restarted sender re-checks through this call, while
-// a mismatched target or any missing, undecodable, non-card or non-pending
-// row errors out — a stale caller can neither send to nor read a wrong
-// target. No schema or receipt field changes: the row stays pending for the
-// ordinary polling path, CompleteOutbox sets message_id only after the PATCH
-// is confirmed, and ParkExecutionCardPatch moves a claimed row to parked for
-// local human reconciliation. Callers must not touch Feishu before this
-// commit succeeded.
+// progress-card PATCH (execution-card <anchor>/update/ rows and any
+// non-anchor row of a recognized Intake anchor alike): in one transaction it
+// verifies the pending row, refuses a first claim superseded by a newer
+// confirmed receipt or journaled checkpoint in the same effective recipient
+// scope and durable target (ErrOutboxSuperseded — converting a stale
+// text-bearing final to ordinary text first, committed atomically, so a
+// failed conversion stays an ordinary storage failure), and CASes the
+// payload marker to the target. Only the first claim returns true; the same
+// target re-verifies read-only false; a mismatched target or any missing,
+// undecodable, non-card or non-pending row errors out. Status and receipts
+// stay untouched; callers must not touch Feishu before this commit.
 func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string) (bool, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return false, errors.New("execution card patch requires the target feishu message id")
 	}
 	first := false
+	var superseded error
 	err := s.Change(ctx, func(tx *Tx) error {
-		first = false
+		first, superseded = false, nil
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
@@ -430,8 +538,33 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 		}
 		switch p.ExecutionCardPatchMessageID {
 		case "":
-			// First claim: journal the target on the durable snapshot that
-			// will be patched, without touching status or receipt fields.
+			// First claim: refuse when a strictly newer snapshot of this
+			// anchored card already confirmed or possibly dispatched to the
+			// same effective recipient and target — supersession is distinct
+			// from an already-claimed re-verify and from any storage error.
+			evidence, hit, err := supersedingCardEvidence(tx, item, p.IntakeCard.Anchor, messageID)
+			if err != nil {
+				return err
+			}
+			if hit {
+				card := p.IntakeCard
+				if card.Finished && !card.CardOnly && p.Text != "" {
+					// Persist the durable text conversion before reporting
+					// supersession, so ordinary pending text retries never
+					// re-enter this PATCH/claim path. A failed conversion
+					// aborts the transaction and surfaces as a storage
+					// failure — never the sentinel.
+					if err := convertCardPatchToTextTx(tx, item); err != nil {
+						return err
+					}
+				}
+				superseded = fmt.Errorf("%w: card patch %s: %s for target %s",
+					ErrOutboxSuperseded, key, evidence, messageID)
+				// Commit the (possibly converted) state, then report.
+				return nil
+			}
+			// Journal the target on the durable snapshot that will be
+			// patched, without touching status or receipt fields.
 			encoded, err := stampPayloadMarker(item.Payload, messageID)
 			if err != nil {
 				return fmt.Errorf("%w: execution card patch %s refused: %v", ErrConflict, key, err)
@@ -459,7 +592,32 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 	if err != nil {
 		return false, err
 	}
+	if superseded != nil {
+		// Reported only after the transaction — including any stale
+		// text-bearing conversion — committed successfully.
+		return false, superseded
+	}
 	return first, nil
+}
+
+// convertCardPatchToTextTx leaves the row key and text delivery data intact
+// so subsequent polls use the existing UUID reconciliation.
+func convertCardPatchToTextTx(tx *Tx, item Outbox) error {
+	encoded, err := removePayloadKeys(item.Payload, intakeCardMarker, executionCardPatchMarker)
+	if err != nil {
+		return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
+	}
+	result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
+		encoded, item.Key, OutboxPending)
+	if err != nil {
+		return err
+	}
+	if affected, err := result.RowsAffected(); err != nil {
+		return err
+	} else if affected != 1 {
+		return fmt.Errorf("%w: card patch text fallback %s changed concurrently", ErrConflict, item.Key)
+	}
+	return nil
 }
 
 // ParkExecutionCardPatch parks a claimed progress-card update row for local
@@ -563,21 +721,7 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 		case !card.Finished || card.CardOnly || p.Text == "":
 			return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
 		}
-		encoded, err := removePayloadKeys(item.Payload, intakeCardMarker, executionCardPatchMarker)
-		if err != nil {
-			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, key, err)
-		}
-		result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
-			encoded, key, OutboxPending)
-		if err != nil {
-			return err
-		}
-		if affected, err := result.RowsAffected(); err != nil {
-			return err
-		} else if affected != 1 {
-			return fmt.Errorf("%w: card patch text fallback %s changed concurrently", ErrConflict, key)
-		}
-		return nil
+		return convertCardPatchToTextTx(tx, item)
 	})
 }
 

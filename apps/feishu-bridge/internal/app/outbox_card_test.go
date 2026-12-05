@@ -160,6 +160,36 @@ func execCardRowState(t *testing.T, ctx context.Context, h *harness, key string)
 	return item.Status, item.MessageID, marker
 }
 
+func TestExecutionCardCoalescingKeepsRecipientScope(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	sameChat := execCardAnchor + "/update/3"
+	foreignChat := execCardAnchor + "/update/4"
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	queueExecCardRow(t, ctx, h, sameChat, "", true)
+	snapshot, err := h.db.OutboxItem(ctx, sameChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: foreignChat, Bot: testBotName, ChatID: "oc_other", RootMessageID: "om_root1", Payload: snapshot.Payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("coalesced row: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, sameChat); status != store.OutboxSent || receipt != execCardMessage {
+		t.Fatalf("newest scoped row: status=%s receipt=%q", status, receipt)
+	}
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 {
+		t.Fatalf("PATCH=%d GET=%d, want 1/0", fx.patches.Load(), fx.reads.Load())
+	}
+}
+
 // execCardFaultMarker is the RAISE(ABORT) message of the injected trigger.
 // It models exactly the private driver/trigger content a raw SQLite error
 // can carry: no log line may ever echo it.
@@ -559,4 +589,66 @@ func TestReview244ExecutionCardPersistenceFailures(t *testing.T) {
 			requireSafeExecCardLog(t, fx, nil, recovered...)
 		})
 	}
+}
+
+// TestExecutionCardJournaledParksAcrossReopen pins the journal rule for
+// execution-card updates: an older row whose dispatch checkpoint a prior
+// process journaled parks for human verification — even when a strictly
+// newer snapshot of the same anchored card already confirmed the same
+// target — across an actual SQLite reopen, with the checkpoint retained and
+// zero Feishu calls of any kind.
+func TestExecutionCardJournaledParksAcrossReopen(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	// Prior process journaled its dispatch checkpoint before dying.
+	if claimed, err := h.db.BeginExecutionCardPatch(ctx, execCardUpdateKey, execCardMessage); err != nil || !claimed {
+		t.Fatalf("prior-process claim: claimed=%v err=%v", claimed, err)
+	}
+	// A newer update row of the same anchored card already confirmed the
+	// same target.
+	newerKey := execCardAnchor + "/update/state/reviewing/3"
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "reviewing"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: newerKey, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, newerKey, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+
+	path := h.app.Config.Database
+	if err := h.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.db = db
+	h.app.Store = db
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+	if status != store.OutboxParked || messageID != "" || marker != execCardMessage {
+		t.Fatalf("journaled row: status=%q receipt=%q marker=%q, want parked with checkpoint", status, messageID, marker)
+	}
+	if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load(); got != 0 {
+		t.Fatalf("park touched feishu: auth+PATCH+GET=%d, want 0", got)
+	}
+	requireSafeExecCardLog(t, fx,
+		[]string{
+			`msg="execution card parked for human verification"`,
+			execCardUpdateKey,
+			"phase=reviewing",
+			"message=" + execCardMessage,
+			"dispatch checkpoint journaled by a prior process",
+		},
+		"parked for human verification")
 }
