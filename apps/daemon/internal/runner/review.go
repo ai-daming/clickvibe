@@ -251,14 +251,15 @@ const designTripSummaryLimit = 600
 
 // suppressPrivateComponent reports whether normalized text quotes the
 // current task reply or steering verbatim; whole-component suppression keeps
-// overlapping quotations from leaving fragments exposed.
-func suppressPrivateComponent(normalized string, task *store.Task) bool {
+// overlapping quotations from leaving fragments exposed. Both sides use the
+// caller's normalization.
+func suppressPrivateComponent(normalized string, task *store.Task, normalize func(string) string) bool {
 	private := make([]string, 0, len(task.Steering)+1)
-	if reply := safeAttentionReport(task.ReplyText); reply != "" {
+	if reply := normalize(task.ReplyText); reply != "" {
 		private = append(private, reply)
 	}
 	for _, entry := range task.Steering {
-		if trimmed := safeAttentionReport(entry); trimmed != "" {
+		if trimmed := normalize(entry); trimmed != "" {
 			private = append(private, trimmed)
 		}
 	}
@@ -274,7 +275,7 @@ func suppressPrivateComponent(normalized string, task *store.Task) bool {
 // cannot leave fragments exposed through sequential replacement.
 func sanitizeVerdictComponent(text string, task *store.Task) string {
 	normalized := safeAttentionReport(text)
-	if normalized == "" || suppressPrivateComponent(normalized, task) {
+	if normalized == "" || suppressPrivateComponent(normalized, task, safeAttentionReport) {
 		return ""
 	}
 	return summarizeExecutionError(normalized)
@@ -311,13 +312,24 @@ func clampMarkdownText(text string, limit int) string {
 	return text
 }
 
-// Check private quotations in normalized text and redact credentials in the
-// original, where the redactor can still detect control-obscured credentials.
-// The result stays untruncated so appendix boundaries and finding labels are
-// derived from the full component; callers bound what they render.
+// attentionNewlines mirrors the bridge's visualReviewNewlines and gives
+// actual LF and CRLF the same display form.
+func attentionNewlines(text string) string {
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n")
+	return strings.ReplaceAll(text, "\r\n", "\n")
+}
+
+func attentionComparison(text string) string {
+	return strings.TrimSpace(safeAttentionReport(attentionNewlines(text)))
+}
+
+// Redact with visual line breaks and other controls intact so the redactor
+// can recognize cross-line and control-obscured credentials. Callers split
+// and bound the full sanitized component.
 func sanitizeAttentionComponent(text string, task *store.Task) string {
+	text = attentionNewlines(text)
 	normalized := strings.TrimSpace(safeAttentionReport(text))
-	if normalized == "" || suppressPrivateComponent(normalized, task) {
+	if normalized == "" || suppressPrivateComponent(normalized, task, attentionComparison) {
 		return ""
 	}
 	return strings.TrimSpace(safeAttentionReport(github.RedactDiagnostic(text)))

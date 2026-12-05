@@ -666,3 +666,114 @@ func TestReviewAttentionEvidenceHygiene(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewAttentionNewlineNormalization(t *testing.T) {
+	const credential = "sk-fixture-crossline-987654321012"
+	const rawEvidence = "Authorization: Bearer\n" + credential + "\n回滚演练通过。"
+	const wantEvidence = "Authorization: Bearer\n[REDACTED]\n回滚演练通过。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const brief = "先修 F10 迁移回滚并核对 F9。\n\n~~~text\n### 技术证据附录\n示例标题。\n~~~"
+	const structuredBody = "F10 迁移脚本缺少回滚路径\n补齐 down 迁移并演练。"
+	const legacyBody = "F9 指标命名不一致\n统一命名后再合并。"
+	const wantCore = brief + "\n\n- " + structuredBody + "\n- " + legacyBody
+
+	forms := []struct{ name, sep string }{
+		{"lf", "\n"}, {"crlf", "\r\n"}, {"escaped-lf", `\n`}, {"escaped-crlf", `\r\n`},
+	}
+	pauses := []struct {
+		decision, intro, resume string
+		rounds                  int
+	}{
+		{review.Wait, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。", store.Reviewing, 0},
+		{review.ChangesRequired, "达到配置的审查轮次上限。请确认如何处理以下审查发现。", store.Running, 1},
+	}
+
+	for i, form := range forms {
+		t.Run(form.name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			f.repo.MaxReviewRounds = 1
+			encode := func(text string) string { return strings.ReplaceAll(text, "\n", form.sep) }
+			// Use a different encoding for the duplicate summary evidence.
+			other := forms[(i+1)%len(forms)].sep
+			var steps []reviewVerdictStep
+			for _, pause := range pauses {
+				steps = append(steps, reviewVerdictStep{
+					decision: pause.decision, breakerState: "NORMAL",
+					decisionBrief: encode(brief + heading + rawEvidence),
+					summary:       encode("审查汇总。"+heading) + strings.ReplaceAll(rawEvidence, "\n", other),
+					structured:    []structuredFindingStep{{severity: "CRITICAL", blocking: true, summary: encode(structuredBody)}},
+					findings:      []string{encode(legacyBody)},
+				})
+			}
+			steps = append(steps, reviewVerdictStep{decision: review.Approve, breakerState: "NORMAL", summary: "approved"})
+			s := f.playVerdicts(t, steps)
+
+			for _, pause := range pauses {
+				parked := f.dispatch()
+				if parked.State != store.NeedsInput || parked.ResumeState != pause.resume ||
+					parked.ReviewRounds != pause.rounds || parked.ConsecutiveDesignTrips != 0 {
+					t.Fatalf("%s state=%s resume=%s rounds=%d trips=%d",
+						pause.decision, parked.State, parked.ResumeState, parked.ReviewRounds, parked.ConsecutiveDesignTrips)
+				}
+				prompt := openPrompt(t, f, parked.ID)
+				core, evidence := reviewAttentionTestLayers(t, prompt)
+				if core != pause.intro+"\n \n"+wantCore || evidence != wantEvidence || strings.Count(prompt, heading) != 1 {
+					t.Fatalf("%s expected equivalent core and one sanitized appendix, got %q", pause.decision, prompt)
+				}
+				if parked.ReviewReport != s.lastRaw || !strings.Contains(parked.ReviewReport, credential) {
+					t.Fatalf("%s changed the stored raw review report", pause.decision)
+				}
+				resumed := f.hitl("reply", "按清单修复")
+				if resumed.State != store.Queued || resumed.ResumeState != pause.resume || resumed.ReviewRounds != pause.rounds ||
+					resumed.ReviewReport != parked.ReviewReport {
+					t.Fatalf("%s reply failed to retain resume state, review rounds or raw report", pause.decision)
+				}
+			}
+			final := f.dispatch()
+			if final.State != store.Merged || final.ReviewRounds != 2 || final.ConsecutiveDesignTrips != 0 {
+				t.Fatalf("replies did not complete the flow: state=%s rounds=%d trips=%d",
+					final.State, final.ReviewRounds, final.ConsecutiveDesignTrips)
+			}
+			if _, err := f.db.OpenAttention(f.ctx, final.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("merged task kept an open attention: %v", err)
+			}
+		})
+	}
+}
+
+func TestReviewAttentionMixedNewlinePrivacySuppression(t *testing.T) {
+	t.Run("reply-actual-quote-literal", func(t *testing.T) {
+		task := &store.Task{ReplyText: "先轮换内部凭据\r\n再演练\\n回滚路径。"}
+		verdict := attentionVerdict(t, map[string]any{
+			"decision":      review.Wait,
+			"decisionBrief": "独立的等待说明。",
+			"summary":       "按回复执行：先轮换内部凭据\\r\\n再演练\n回滚路径。",
+		})
+		content := reviewAttentionContent(verdict, task)
+		if content != "独立的等待说明。" {
+			t.Fatalf("differently encoded reply quotation was not suppressed whole: %q", content)
+		}
+	})
+	t.Run("steering-literal-quote-actual", func(t *testing.T) {
+		task := &store.Task{Steering: []string{"聚焦缓存键设计\\r\\n先量化\n命中率。"}}
+		verdict := attentionVerdict(t, map[string]any{
+			"decisionBrief": "审查计划：聚焦缓存键设计\r\n先量化\\n命中率。",
+			"summary":       "安全的独立总结。",
+			"structuredFindings": []map[string]any{
+				{"severity": "CRITICAL", "summary": "F5 安全阻塞项", "blocking": true},
+			},
+		})
+		content := reviewAttentionContent(verdict, task)
+		if content != "- F5 安全阻塞项" {
+			t.Fatalf("differently encoded steering quotation was not suppressed whole: %q", content)
+		}
+	})
+	t.Run("preserves-other-escapes", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"summary": "无关联制表\\t中间字\\r转义换行\\n保持显示。",
+		})
+		if content := reviewAttentionContent(verdict, &store.Task{}); content != "无关联制表\\t中间字\\r转义换行\n保持显示。" {
+			t.Fatalf("unexpected newline normalization: %q", content)
+		}
+	})
+}
