@@ -47,6 +47,7 @@ type taskRef struct {
 	repo            string
 	issueNumber     int
 	title           string
+	prURL           string
 	state           string
 	mode            string // route notify mode snapshot for progress gating
 	bot             string
@@ -719,6 +720,7 @@ func boundTaskRef(route config.Route, binding *store.Binding, task *daemonclient
 		repo:            task.Repo,
 		issueNumber:     task.IssueNumber,
 		title:           task.Title,
+		prURL:           task.PRURL,
 		state:           task.State,
 		mode:            route.NotifyMode,
 		bot:             binding.Bot,

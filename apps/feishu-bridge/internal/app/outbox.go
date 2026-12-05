@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -187,11 +188,34 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	}
 }
 
+// mergedPhase is the terminal lifecycle phase whose card renders the
+// compact merged layout (issue #240).
+const mergedPhase = "merged"
+
+// executionCardAnchorPrefix is the anchor prefix of execution-progress
+// rows; the suffix carries the issue key.
+const executionCardAnchorPrefix = "execution-card:"
+
+// anchorIssueKey recovers an issue key from an execution card or a resumed round.
+func anchorIssueKey(anchor string) string {
+	key := strings.TrimPrefix(anchor, executionCardAnchorPrefix)
+	if rest, id, ok := strings.Cut(key, "/resume/"); ok {
+		if n, err := strconv.Atoi(id); err != nil || n <= 0 {
+			return ""
+		}
+		key = rest
+	}
+	if !issueKeyRe.MatchString(key) {
+		return ""
+	}
+	return key
+}
+
 // deliverIntakeCard returns false when the ordinary final text should be
 // sent. A progress write is optional, while final responses stay durable.
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
 	card := p.IntakeCard
-	execution := strings.HasPrefix(card.Anchor, "execution-card:")
+	execution := strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
 	phrases := cardPatchWording(execution)
 	// Shared topic rule: an ordinary row's topic is its payload reply; an
 	// execution row falls back to its effective root (PendingOutbox filled a
@@ -209,8 +233,20 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
 	}
-	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
-		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
+	issueKey := item.IssueKey
+	merged := card.Phase == mergedPhase
+	if merged {
+		content.MergedTitle = card.MergedTitle
+		content.MergedLink = card.PRURL
+		if issueKey == "" && execution {
+			issueKey = anchorIssueKey(card.Anchor)
+		}
+	}
+	if repo, number, ok := strings.Cut(issueKey, "#"); ok {
+		content.IssueURL = issueURL(repo, issueKey)
+		if merged {
+			content.MergedIssue = "#" + number
+		}
 	}
 	if item.Key == card.Anchor {
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
