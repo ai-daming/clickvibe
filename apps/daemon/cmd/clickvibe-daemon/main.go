@@ -224,6 +224,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	runtime := service.NewRuntime(repos)
 	runtime.Discover, runtime.Execute, runtime.Feedback = scanner.Scan, engine.Run, poller.Tick
+	runtime.Labels = &service.LabelProjector{Client: client, Repos: repos}
 	engine.DrainMode = runtime.DrainMode
 
 	adopted, unattached, err := adoptRunners(ctx, runCtx, runtime, engine, shimRoot)
