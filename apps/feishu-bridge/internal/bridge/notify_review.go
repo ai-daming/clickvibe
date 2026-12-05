@@ -112,27 +112,6 @@ const (
 	reviewFindingObservation
 )
 
-const (
-	// reviewFindingRunes bounds one displayed finding (the ellipsis reports
-	// the bound, mirroring the daemon's designTripSummaryLimit) and
-	// reviewFindingsBlockRunes caps the whole block at half the card core.
-	reviewFindingRunes       = 600
-	reviewFindingsBlockRunes = feishu.AttentionCoreRunes / 2
-	// Allow for the trusted introduction in feishu's 12 KB serialized block.
-	// The overflow limit fits even with seven escaped bytes per rune.
-	reviewCardBlockBytes    = 12000 - 128
-	reviewOverflowCoreRunes = 1600
-)
-
-// reviewCoreWireBytes estimates the serialized card block size exactly as
-// the feishu wire bounding does: the inner card JSON is sent as a string in
-// the outer reply JSON, so both escaping layers count.
-func reviewCoreWireBytes(text string) int {
-	inner, _ := json.Marshal(text)
-	outer, _ := json.Marshal(string(inner))
-	return len(outer)
-}
-
 // rankedReviewFinding is one display-ready finding with its folded dedup
 // key and priority tier.
 type rankedReviewFinding struct {
@@ -210,91 +189,163 @@ func reviewPriorityFindings(verdict *reviewVerdictWire) []rankedReviewFinding {
 	return ranked
 }
 
-// reviewFindingsBlock renders ranked findings as bullets within budget:
-// entries visible in the folded retained core are skipped, each entry is
-// ellipsis-bounded, and on overflow the next highest-priority finding keeps
-// a prefix before the block stops.
-func reviewFindingsBlock(findings []rankedReviewFinding, core string, budget int) string {
-	foldedCore := ""
-	if core != "" {
-		foldedCore = reviewDedupeForm(core)
+// reviewSections joins only the nonempty parts of the core.
+func reviewSections(parts ...string) string {
+	var sections []string
+	for _, part := range parts {
+		if part != "" {
+			sections = append(sections, part)
+		}
 	}
-	var (
-		lines []string
-		used  int
-	)
-	for _, finding := range findings {
-		if foldedCore != "" && strings.Contains(foldedCore, finding.key) {
-			continue
-		}
-		line := "- " + feishu.AttentionMarkdown(finding.text, reviewFindingRunes)
-		need := utf8.RuneCountInString(line)
-		if len(lines) > 0 {
-			need++
-		}
-		if used+need > budget {
-			room := budget - used
-			if len(lines) > 0 {
-				room--
-			}
-			if room > 3 { // "- " plus one visible rune plus the ellipsis
-				lines = append(lines, "- "+feishu.AttentionMarkdown(finding.text, room-2))
-			}
-			break
-		}
-		lines = append(lines, line)
-		used += need
-	}
-	return strings.Join(lines, "\n")
+	return strings.Join(sections, "\n\n")
 }
 
-// reviewFairSplit splits budget between two prose pieces, each keeping at
-// most its fair half, with unused budget rebalanced to the other side.
+func reviewFindingsBlock(findings []rankedReviewFinding, summary, brief string) string {
+	foldedSummary, foldedBrief := reviewDedupeForm(summary), reviewDedupeForm(brief)
+	var bullets []string
+	for _, finding := range findings {
+		if !strings.Contains(foldedSummary, finding.key) && !strings.Contains(foldedBrief, finding.key) {
+			bullets = append(bullets, "- "+finding.text)
+		}
+	}
+	return strings.Join(bullets, "\n")
+}
+
+func reviewCoreFits(core string) bool {
+	return utf8.RuneCountInString(core) <= feishu.AttentionCoreRunes &&
+		feishu.AttentionCardCoreFits(needsInputIntro+"\n\n"+core)
+}
+
+// reviewFairSplit splits a prose allowance evenly, giving each piece what
+// the other cannot use.
 func reviewFairSplit(firstLen, secondLen, budget int) (int, int) {
 	firstKeep := min(firstLen, max(budget/2, budget-secondLen))
 	return firstKeep, min(secondLen, budget-firstKeep)
 }
 
-// reviewRoundLimitCore folds the brief complement and the ranked findings
-// into the round-limit prompt core. Content that fits the rune and
-// serialized wire budgets keeps the ordinary order (prompt core, brief,
-// findings); overflowing content composes within the conservative
-// 1600-rune bound instead, with the findings after the intact context line
-// and before any truncated prose, and dedup against the prose actually
-// retained, so findings in a trimmed tail come back as bullets.
+// reviewFitProse holds the finding block fixed when measuring prose. A
+// single trailing ellipsis marks any cut, so each longer trial can only
+// use more space until the full prose fits and the marker is unnecessary.
+func reviewFitProse(context, block string, summary, brief []rune) (keptSummary, keptBrief, marked string, cut bool) {
+	full := reviewSections(string(summary), string(brief))
+	if reviewCoreFits(reviewSections(context, block, full)) {
+		return string(summary), string(brief), full, false
+	}
+
+	prefix := func(n int) (string, string) {
+		s, b := reviewFairSplit(len(summary), len(brief), n)
+		return string(summary[:s]), string(brief[:b])
+	}
+	limit := min(len(summary)+len(brief), feishu.AttentionCoreRunes+1)
+	firstTooLarge := sort.Search(limit, func(n int) bool {
+		s, b := prefix(n)
+		return !reviewCoreFits(reviewSections(context, block, reviewSections(s, b)+"…"))
+	})
+	if firstTooLarge == 0 {
+		return "", "", "", true
+	}
+	keptSummary, keptBrief = prefix(firstTooLarge - 1)
+	return keptSummary, keptBrief, reviewSections(keptSummary, keptBrief) + "…", true
+}
+
+// reviewPackFindings keeps a complete prefix in report order and spends
+// any remaining space on the next finding. The caller supplies the fixed
+// context and any retained prose for exact capacity checks.
+func reviewPackFindings(block string, findings []rankedReviewFinding, summary, brief string, fits func(string) bool) (string, bool) {
+	foldedSummary, foldedBrief := reviewDedupeForm(summary), reviewDedupeForm(brief)
+	for _, finding := range findings {
+		if strings.Contains(foldedSummary, finding.key) || strings.Contains(foldedBrief, finding.key) {
+			continue
+		}
+		start := "- "
+		if block != "" {
+			start = block + "\n" + start
+		}
+		if fits(start + finding.text) {
+			block = start + finding.text
+			continue
+		}
+		runes := []rune(finding.text)
+		limit := min(len(runes), feishu.AttentionCoreRunes+1)
+		firstTooLarge := sort.Search(limit, func(n int) bool {
+			return !fits(start + string(runes[:n]) + "…")
+		})
+		if firstTooLarge > 1 {
+			return start + string(runes[:firstTooLarge-1]) + "…", true
+		}
+		return block, true
+	}
+	return block, false
+}
+
+// reviewOverflowMarker can borrow the blank line before the finding
+// block when the core has room for the complete findings alone.
+func reviewOverflowMarker(context, core string) string {
+	if reviewCoreFits(core + "…") {
+		return core + "…"
+	}
+	compact := context + "\n" + strings.TrimPrefix(core, context+"\n\n")
+	if compact != core && reviewCoreFits(compact+"…") {
+		return compact + "…"
+	}
+	return core
+}
+
+// reviewRoundLimitCore preserves all content when it fits. On overflow,
+// budget whole blocking findings with the round-limit context first, then
+// fit prose and any remaining lower-priority findings.
 func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictWire) string {
 	findings := reviewPriorityFindings(verdict)
-	core := promptCore
-	if complement != "" {
-		core += "\n\n" + complement
-	}
+	prose := reviewSections(promptCore, complement)
 	if len(findings) == 0 {
-		return core
+		return prose
 	}
-	complete := core
-	if block := reviewFindingsBlock(findings, core, reviewFindingsBlockRunes); block != "" {
-		complete += "\n\n" + block
-	}
-	if utf8.RuneCountInString(complete) <= feishu.AttentionCoreRunes &&
-		reviewCoreWireBytes(complete) <= reviewCardBlockBytes {
+	complete := reviewSections(prose, reviewFindingsBlock(findings, prose, ""))
+	if reviewCoreFits(complete) {
 		return complete
 	}
-	ctx := strings.TrimSpace(reviewRoundLimitPromptPrefix)
-	summary := strings.TrimSpace(strings.TrimPrefix(promptCore, ctx))
-	reserve := utf8.RuneCountInString(reviewFindingsBlock(findings, "", reviewFindingsBlockRunes))
-	summaryKeep, briefKeep := reviewFairSplit(utf8.RuneCountInString(summary), utf8.RuneCountInString(complement),
-		reviewOverflowCoreRunes-utf8.RuneCountInString(ctx)-reserve-6)
-	summary = feishu.AttentionMarkdown(summary, summaryKeep)
-	complement = feishu.AttentionMarkdown(complement, briefKeep)
-	core = ctx
-	if block := reviewFindingsBlock(findings, summary+"\n"+complement, reserve); block != "" {
-		core += "\n\n" + block
+
+	context := strings.TrimSpace(reviewRoundLimitPromptPrefix)
+	summary := strings.TrimSpace(strings.TrimPrefix(promptCore, context))
+	endBlocking := sort.Search(len(findings), func(i int) bool {
+		return findings[i].tier != reviewFindingBlocking
+	})
+	blockers, optional := findings[:endBlocking], findings[endBlocking:]
+	keptSummary, keptBrief := summary, complement
+	kept := reviewSections(summary, complement)
+	block := reviewFindingsBlock(blockers, summary, complement)
+	proseCut := false
+	if !reviewCoreFits(reviewSections(context, block, kept)) {
+		block = reviewFindingsBlock(blockers, "", "")
+		if !reviewCoreFits(reviewSections(context, block)) {
+			block, _ = reviewPackFindings("", blockers, "", "", func(block string) bool {
+				return reviewCoreFits(reviewSections(context, block))
+			})
+			core := reviewSections(context, block)
+			if strings.HasSuffix(block, "…") {
+				return core
+			}
+			return reviewOverflowMarker(context, core)
+		}
+
+		summaryRunes, briefRunes := []rune(summary), []rune(complement)
+		// More visible prose can cover more blockers. Each pass removes at
+		// least one bullet or stops, and never cuts back the visible prose.
+		for {
+			keptSummary, keptBrief, kept, proseCut = reviewFitProse(context, block, summaryRunes, briefRunes)
+			deduped := reviewFindingsBlock(blockers, keptSummary, keptBrief)
+			if deduped == block {
+				break
+			}
+			block = deduped
+		}
 	}
-	if summary != "" {
-		core += "\n\n" + summary
-	}
-	if complement != "" {
-		core += "\n\n" + complement
+	block, findingCut := reviewPackFindings(block, optional, keptSummary, keptBrief, func(block string) bool {
+		return reviewCoreFits(reviewSections(context, block, kept))
+	})
+	core := reviewSections(context, block, kept)
+	if (proseCut || findingCut) && !strings.HasSuffix(block, "…") && !strings.HasSuffix(kept, "…") {
+		return reviewOverflowMarker(context, core)
 	}
 	return core
 }

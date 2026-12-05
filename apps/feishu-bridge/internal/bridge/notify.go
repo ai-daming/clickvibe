@@ -188,6 +188,8 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
 }
 
+const needsInputIntro = "任务想跟你确认几个问题："
+
 // attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
@@ -197,7 +199,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	switch attention.Kind {
 	case kindNeedsInput:
 		mentions = mentionList(binding.RequesterOpenID)
-		prefix = "任务想跟你确认几个问题："
+		prefix = needsInputIntro
 		instructions = "请在此话题回复。"
 		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
 	case kindReadyToMerge:

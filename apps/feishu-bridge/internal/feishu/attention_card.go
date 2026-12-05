@@ -70,21 +70,30 @@ func AttentionMarkdown(text string, limit int) string {
 	return text
 }
 
+// attentionCardBlockWireSize counts both JSON escaping layers because
+// the inner card JSON is sent as a string in the outer reply JSON.
+func attentionCardBlockWireSize(text string) int {
+	inner, _ := json.Marshal(text)
+	outer, _ := json.Marshal(string(inner))
+	return len(outer)
+}
+
+// AttentionCardCoreFits reports whether a sanitized core, including its
+// trusted introduction, fits without truncation in the rendered card.
+func AttentionCardCoreFits(core string) bool {
+	return utf8.RuneCountInString(core) <= AttentionCoreRunes+128 &&
+		attentionCardBlockWireSize(core) <= attentionBlockMaxBytes
+}
+
 // boundAttentionCardBlock applies the wire byte budget to an already
-// rune-bounded Markdown block. The inner card JSON is sent as a string in
-// the outer reply JSON, so both layers of escaping count.
+// rune-bounded Markdown block.
 func boundAttentionCardBlock(text string) string {
-	wireSize := func(s string) int {
-		inner, _ := json.Marshal(s)
-		outer, _ := json.Marshal(string(inner))
-		return len(outer)
-	}
-	if wireSize(text) <= attentionBlockMaxBytes {
+	if attentionCardBlockWireSize(text) <= attentionBlockMaxBytes {
 		return text
 	}
 	runes := []rune(text)
 	firstTooLarge := sort.Search(len(runes), func(n int) bool {
-		return wireSize(string(runes[:n])+"…") > attentionBlockMaxBytes
+		return attentionCardBlockWireSize(string(runes[:n])+"…") > attentionBlockMaxBytes
 	})
 	return string(runes[:firstTooLarge-1]) + "…"
 }
