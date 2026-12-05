@@ -1,0 +1,106 @@
+{
+  "path": "/qa/harness-task-detail.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "expect_visible",
+      "selector": "#harness-ready"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#auth-status",
+      "text": "logged in"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-detail"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-detail",
+      "text": "detail ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-actor"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-actor",
+      "text": "actor selection ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-select"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-select",
+      "text": "legacy selector ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-hierarchy"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-hierarchy",
+      "text": "hierarchy ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-conflict409"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-conflict409",
+      "text": "conflict 409 ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-replay500"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-replay500",
+      "text": "replay 500 ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-lost-response"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-lost-response",
+      "text": "lost response ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-refresh-failure"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-refresh-failure",
+      "text": "refresh failure ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-verdict-review"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-verdict-review",
+      "text": "verdict review ok"
+    }
+  ]
+}

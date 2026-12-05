@@ -1,7 +1,7 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import { MemoryRouter } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
 import { queryClient } from '@/api/query-client'
@@ -9,7 +9,6 @@ import { TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
 import { AttentionPage } from '@/features/cockpit/attention-page'
 import { useCockpitStore } from '@/features/cockpit/event-cache'
 import { AttentionRecoveryNotice, TasksErrorCard } from '@/features/cockpit/task-bits'
-import { TaskDetailPage } from '@/features/cockpit/task-detail-page'
 import { TasksPage } from '@/features/cockpit/tasks-page'
 import { useSessionStore } from '@/session/store'
 
@@ -181,7 +180,7 @@ describe('TasksPage markup', () => {
   })
 })
 
-describe('AttentionPage and TaskDetailPage markup', () => {
+describe('AttentionPage markup', () => {
   it('renders the focused attention queue', () => {
     seed([task({ id: 't-run', state: 'running' }), task({ id: 't-old', state: 'reconcile' })])
     const markup = render(<AttentionPage />)
@@ -189,45 +188,16 @@ describe('AttentionPage and TaskDetailPage markup', () => {
     expect(markup).toContain('>Attention</h1>')
     expect(markup).toContain('task-item-t-old')
     expect(markup).not.toContain('task-item-t-run')
+    // Rows are route links into the lazy task-detail console (the placeholder
+    // /tasks/:id page was retired; its coverage lives in features/task-detail
+    // and the M2 browser scenario).
+    expect(markup).toContain('href="/tasks/t-old"')
   })
 
   it('renders the attention empty state', () => {
     seed([task({ state: 'running' })])
     const markup = render(<AttentionPage />)
     expect(markup).toContain('data-testid="attention-empty"')
-  })
-
-  it('renders the tasks/:id return link with cached task context', () => {
-    seed([task({ id: 't-abc' })])
-    const markup = renderToStaticMarkup(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/tasks/t-abc']}>
-          <Routes>
-            <Route path="tasks/:id" element={<TaskDetailPage />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    )
-    expect(markup).toContain('data-testid="task-detail-page"')
-    expect(markup).toContain('href="/tasks"')
-    expect(markup).toContain('data-testid="task-back-link"')
-    expect(markup).toContain('Back to tasks')
-    expect(markup).toContain('data-testid="task-detail-title"')
-  })
-
-  it('renders the return link even without a cached task', () => {
-    seed([])
-    const markup = renderToStaticMarkup(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/tasks/t-missing']}>
-          <Routes>
-            <Route path="tasks/:id" element={<TaskDetailPage />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    )
-    expect(markup).toContain('href="/tasks"')
-    expect(markup).toContain('data-testid="task-detail-empty"')
   })
 })
 

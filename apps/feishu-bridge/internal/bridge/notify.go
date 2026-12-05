@@ -7,10 +7,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
@@ -187,43 +188,122 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
 }
 
-// attentionOutbox renders needs_input / ready_to_merge / reconcile prompts.
+const needsInputIntro = "任务想跟你确认几个问题："
+
+// attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
-	var body, link string
+	// Bound replies and external roots both carry the destination bot and
+	// chat in the binding. Resolve its current route before selecting mentions.
+	var route config.Route
+	var scoped bool
+	if s.Config != nil {
+		route, scoped = s.Config.Route(binding.Bot, binding.ChatID)
+		scoped = scoped && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID)
+	}
+	var prefix, instructions string
 	var mentions []string
+	if scoped {
+		mentions = attentionMentions(attention.Kind, binding.RequesterOpenID, route.MergeApprovers)
+	}
+	var core, appendix string
 	switch attention.Kind {
 	case kindNeedsInput:
-		mentions = mentionList(binding.RequesterOpenID)
-		body = "任务想跟你确认几个问题：\n" + strings.TrimSpace(attention.PromptText)
-		link = issueURL(detail.Task)
+		prefix = needsInputIntro
+		instructions = "请在此话题回复。"
+		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
 	case kindReadyToMerge:
-		link = detail.PRURL
-		if link == "" {
-			link = issueURL(detail.Task)
+		prefix = mergeReadyHeader
+		// Reuse the scoped, valid approver mention audience: the approval
+		// prefix rides only with at least one valid configured approver,
+		// while the shared rework sentence stays on every route.
+		instructions = mergeReadyRework
+		if len(mentions) > 0 {
+			instructions = mergeReadyApprovalPrefix + instructions
 		}
-		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
+		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 	case kindReconcile:
-		mentions = mentionList(binding.RequesterOpenID)
-		// The daemon-supplied reason renders redacted and single-line; a
-		// pause whose task row never carried the reason falls back to the
-		// attention prompt, with legacy persisted command suffixes trimmed.
-		reason := reconcileDiagnostic(s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)), reconcileCauseBudget))
-		if reason == "" {
-			reason = reconcileDiagnostic(s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(attention.PromptText)), reconcileCauseBudget))
+		prefix = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect)
+		// Split before redacting and flattening the diagnostic, so each block
+		// stays bounded and the appendix heading can still be recognized.
+		diagnosticLayers := func(reason string) (string, string) {
+			main, evidence := splitAttentionAppendix(reconcile.Diagnostic(strings.TrimSpace(reason)))
+			return reconcileDiagnostic(s.recoveryDiagnostic(main, reconcileCauseBudget)),
+				reconcileDiagnostic(s.recoveryDiagnostic(evidence, reconcileCauseBudget))
 		}
-		body = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect) + reason
-		if s.Config != nil {
-			route, ok := s.Config.Route(binding.Bot, binding.ChatID)
-			if ok && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID) &&
-				sameOpenAttention(detail.Attention, &attention) {
-				body = recoveryNotice(body, route, binding, &detail, nil)
-			}
+		core, appendix = diagnosticLayers(detail.ReconcileReason)
+		if core == "" && appendix == "" {
+			core, appendix = diagnosticLayers(attention.PromptText)
 		}
-		link = issueURL(detail.Task)
+		if scoped && sameOpenAttention(detail.Attention, &attention) {
+			instructions = recoveryNotice("", route, binding, &detail, nil)
+		}
 	}
-	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
-		composeOutbound(body, link, mentions))
+	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
+	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
+
+	link := detail.PRURL
+	if feishu.AttentionLinkKind(link) != "PR" {
+		link = issueURL(detail.Task)
+		if feishu.AttentionLinkKind(link) != "Issue" {
+			link = ""
+		}
+	}
+
+	body, cardCore := prefix, prefix
+	if core != "" {
+		cardCore += "\n\n" + core
+		if attention.Kind == kindReconcile {
+			body += core
+		} else {
+			body += "\n" + core
+		}
+	}
+	if instructions != "" {
+		if attention.Kind == kindReconcile {
+			body += instructions
+		} else {
+			body += "\n" + instructions
+		}
+	}
+	payload := composeOutbound(body, link, mentions)
+	payload.AttentionCard = &store.AttentionCard{
+		Phase: attention.Kind, Core: cardCore, Appendix: appendix,
+		Instructions: strings.TrimSpace(instructions), Link: link,
+	}
+	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)), payload)
+}
+
+var (
+	attentionAppendixHeading = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(?:B\.[ \t]*)?技术证据附录(?:[ \t]+#+)?[ \t]*$`)
+	attentionCodeFence       = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+)
+
+func splitAttentionAppendix(text string) (core, appendix string) {
+	var fence string
+	rest := text
+	for rest != "" {
+		line, next, _ := strings.Cut(rest, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		marker := attentionCodeFence.FindStringSubmatch(line)
+		switch {
+		case fence != "":
+			// A closing fence must use the opener's character, have at
+			// least as many markers, and have only trailing whitespace.
+			if marker != nil && strings.HasPrefix(marker[1], fence) && strings.Trim(marker[2], " \t") == "" {
+				fence = ""
+			}
+		case marker != nil:
+			// Backtick info strings cannot contain backticks.
+			if marker[1][0] == '~' || !strings.ContainsRune(marker[2], '`') {
+				fence = marker[1]
+			}
+		case attentionAppendixHeading.MatchString(line):
+			return strings.TrimSpace(text[:len(text)-len(rest)]), strings.TrimSpace(next)
+		}
+		rest = next
+	}
+	return strings.TrimSpace(text), ""
 }
 
 var (
@@ -235,7 +315,7 @@ var (
 // Strip those suffixes and neutralize standalone commands embedded in other
 // diagnostics. Match path-like tokens whole so URLs and refs stay intact.
 func reconcileDiagnostic(reason string) string {
-	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
+	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimRightFunc(reason, unicode.IsSpace), "")
 	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
 		word := strings.ToLower(strings.TrimRight(token, "."))
 		if knownSlashCommands[word] {
@@ -266,32 +346,18 @@ func reconcileStageNote(pendingEffect string) string {
 	return ""
 }
 
-// Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered
-// summary so the complete approval/rework prompt, its explicit /approve
-// alternative and the chosen link always fit inside one Feishu message
-// (maxFeishuText, see composeOutbound).
 const (
-	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要：\n"
-	mergeReadyPrompt = "\n回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
-	// emptyReviewSummary replaces blank or content-less review reports so an
-	// approval message never ships an empty summary section.
-	emptyReviewSummary = "（审查报告为空）"
+	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要："
+	// mergeReadyRework is the shared, always-available rework sentence for
+	// every route; mergeReadyApprovalPrefix is prepended only when the
+	// scoped route carries at least one valid configured approver (the
+	// audience mentioned natively) and names who may approve and by which
+	// standalone command. Degraded scopes therefore omit every approval
+	// command.
+	mergeReadyApprovalPrefix = "仅项目管理员/合并审批人可单独回复「批准」或 /approve 批准合并；"
+	mergeReadyRework         = "直接回复修改意见（或 /reply 意见）会打回返工。"
+	emptyReviewSummary       = "（审查报告为空）"
 )
-
-// mergeSummaryBudget sizes the summary between the fixed header and prompt so
-// the complete approval/rework prompt, its explicit /approve alternative and
-// the actually chosen link (composeOutbound appends it as "\n"+link, with room
-// for truncateRunes' ellipsis) always fit inside one Feishu message.
-func mergeSummaryBudget(link string) int {
-	used := utf8.RuneCountInString(mergeReadyHeader) + utf8.RuneCountInString(mergeReadyPrompt) + 1 // ellipsis
-	if link != "" {
-		used += utf8.RuneCountInString("\n" + link)
-	}
-	if budget := maxFeishuText - used; budget > 0 {
-		return budget
-	}
-	return 0
-}
 
 // reviewContentField is one review report content field decoded tolerantly:
 // a wrong-typed member never fails the surrounding object nor hides a valid
@@ -310,77 +376,6 @@ func (f *reviewContentField) UnmarshalJSON(raw []byte) error {
 	}
 	f.usable = true
 	return nil
-}
-
-// reviewContent projects the readable content fields of a review report for
-// tagged-struct decoding with daemon review.Parse matching semantics.
-type reviewContent struct {
-	DecisionBrief reviewContentField `json:"decisionBrief"`
-	Summary       reviewContentField `json:"summary"`
-}
-
-// mergeReviewSummary renders detail.ReviewReport as a human-readable merge
-// summary bounded to budget runes. A complete Markdown JSON envelope (the
-// ```json code block form accepted by the daemon review protocol) is
-// unwrapped before parsing. Structured Review JSON shows decisionBrief (then
-// summary) with real newlines, matching the daemon review.Parse tagged
-// struct field semantics: keys fold case-insensitively (Unicode-aware, e.g.
-// "Summary" or "ſummary" match "summary") with exact keys preferred, the
-// last matching string in input order wins for a field, and null never
-// clears a string already decoded into the same field. Historical plain
-// text, malformed JSON, partial or unexpected JSON (including null), and
-// valid objects without a recognized review shape render the trimmed
-// original; review-shaped reports with empty content render a readable
-// placeholder.
-func mergeReviewSummary(report string, budget int) string {
-	trimmed := strings.TrimSpace(report)
-	if trimmed == "" {
-		return truncateRunes(emptyReviewSummary, budget)
-	}
-	// Recognize the complete Markdown JSON envelope accepted by the daemon
-	// review protocol (apps/daemon/internal/review/protocol.go Parse): an
-	// exact ```json\n opener plus \n``` closer after trimming. An opener
-	// without the closer is a partial envelope: keep the original text.
-	candidate := trimmed
-	if body, opened := strings.CutPrefix(trimmed, "```json\n"); opened {
-		inner, closed := strings.CutSuffix(body, "\n```")
-		if !closed {
-			return truncateRunes(trimmed, budget)
-		}
-		candidate = inner
-	}
-	// Single decode into the tagged projection: an error (plain text,
-	// malformed/truncated JSON, arrays, scalars) or a nil pointer (top-level
-	// null) keeps the original text, so a non-nil result is a decoded object.
-	var content *reviewContent
-	if err := json.Unmarshal([]byte(candidate), &content); err != nil || content == nil {
-		return truncateRunes(trimmed, budget)
-	}
-	// Literal escaped newlines (double-escaped JSON from model output)
-	// become real newlines, and trimming happens after normalization so
-	// whitespace-only text still falls through.
-	normalize := func(text string) string {
-		return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n"))
-	}
-	// decisionBrief is preferred; a blank or unusable field falls through to
-	// summary, so blank last strings still permit the fallback.
-	for _, field := range []*reviewContentField{&content.DecisionBrief, &content.Summary} {
-		if !field.usable {
-			continue // never decoded as a string: unusable without a valid sibling
-		}
-		if text := normalize(field.text); text != "" {
-			return truncateRunes(text, budget)
-		}
-	}
-	if content.DecisionBrief.usable || content.Summary.usable || emptyObjectLiteral(candidate) {
-		// Recognized review shape with empty content (e.g. blank
-		// decisionBrief/summary) or an empty object (emptyObjectLiteral
-		// tolerates whitespace left by the fence unwrap): placeholder rather
-		// than exposing the raw metadata/evidence envelope.
-		return truncateRunes(emptyReviewSummary, budget)
-	}
-	// Valid JSON object without readable fields or review shape: original text.
-	return truncateRunes(trimmed, budget)
 }
 
 // emptyObjectLiteral reports whether candidate is an empty JSON object:
@@ -425,6 +420,19 @@ func mentionList(ids ...string) []string {
 		return nil
 	}
 	return out
+}
+
+func attentionMentions(kind, requester string, approvers []string) []string {
+	switch kind {
+	case kindNeedsInput, kindReconcile:
+		if ids := feishu.ValidMentionOpenIDs([]string{requester}); len(ids) != 0 {
+			return ids
+		}
+	case kindReadyToMerge:
+	default:
+		return nil
+	}
+	return feishu.ValidMentionOpenIDs(approvers)
 }
 
 // decodeEventPayload strictly decodes a typed SSE payload; malformed frames

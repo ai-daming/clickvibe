@@ -65,3 +65,16 @@ func issueRepo(key string) (string, error) {
 	repo, _, _ := strings.Cut(canonical, "#")
 	return repo, nil
 }
+
+// CanonicalIssueKey normalizes an owner/repo#N key (lower-case repo, positive
+// decimal issue number) for callers outside the package: digest scheduling
+// matches DependsOn entries and downstream tasks by this canonical form.
+func CanonicalIssueKey(key string) (string, error) {
+	return canonicalIssueKey(key)
+}
+
+// CanonicalRepo normalizes an owner/name repository to lower case and
+// verifies GitHub repository syntax.
+func CanonicalRepo(repo string) (string, error) {
+	return canonicalRepo(repo)
+}
