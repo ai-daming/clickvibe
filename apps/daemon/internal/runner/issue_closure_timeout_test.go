@@ -3,12 +3,14 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -16,6 +18,21 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+type closureComments struct {
+	bodies []string
+}
+
+func (f *closureComments) Actor(context.Context, config.Repo) (string, error) { return "bot", nil }
+
+func (f *closureComments) Comments(context.Context, config.Repo, int) ([]github.Comment, error) {
+	return nil, nil
+}
+
+func (f *closureComments) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	f.bodies = append(f.bodies, body)
+	return github.Comment{ID: 1, Author: "bot", Body: body}, nil
+}
 
 func TestIssueClosureTimeoutPersistsReconciliationReason(t *testing.T) {
 	const head = "cafebabecafebabecafebabecafebabecafebabe"
@@ -110,15 +127,62 @@ exec sleep 30
 		stored.PendingEffect != "close_issue:"+head || stored.ReconcileAction != "" {
 		t.Fatalf("wrong closure reconciliation state: %+v", stored)
 	}
-	// The upstream final pass folds the client's intermediate [REDACTED]
-	// into its placeholder while retaining the underlying phase and cause.
-	const wantReason = "close source issue after PR merge: close issue testorg/project#9: context deadline exceeded: gh: connection reset after sending PATCH [凭据已省略]"
-	if !strings.HasSuffix(stored.ReconcileReason, wantReason) || strings.ContainsAny(stored.ReconcileReason, "\r\n") ||
-		strings.Contains(stored.ReconcileReason, "[REDACTED]") || strings.Contains(stored.ReconcileReason, "Bearer") {
+	// The persisted reason keeps the closure phase and the folded, redacted
+	// timeout diagnostic on one durable line: the actionable deadline and
+	// connection-reset facts stay, the credential capture never crosses.
+	for _, want := range []string{"close source issue after PR merge", "context deadline exceeded",
+		"connection reset after sending PATCH"} {
+		if !strings.Contains(stored.ReconcileReason, want) {
+			t.Fatalf("persisted reason lost %q: %q", want, stored.ReconcileReason)
+		}
+	}
+	if strings.ContainsAny(stored.ReconcileReason, "\r\n") ||
+		strings.Contains(stored.ReconcileReason, "Bearer") ||
+		strings.Contains(stored.ReconcileReason, "ghp_") {
 		t.Fatal("persisted reason lost the closure phase or sanitized timeout diagnostic")
 	}
 	attention, err := db.OpenAttention(ctx, task.ID)
 	if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Prompt != stored.ReconcileReason {
 		t.Fatalf("persisted reason did not reach the reconciliation prompt (error = %v)", err)
+	}
+	// The pause evidence is bound to the attention's exact (current) task
+	// revision, and the rendered comment retains the safe typed cause plus
+	// the valid instructions for the pending issue-closure operation.
+	if attention.Revision != stored.Revision {
+		t.Fatalf("reconcile evidence revision %d does not match the current task revision %d",
+			attention.Revision, stored.Revision)
+	}
+	// The reserved versioned ref on the current attention revision carries
+	// the merging phase and the safe typed timeout cause.
+	phase, bound, ok := audit.PauseEvidence(attention)
+	if !ok || phase != store.Merging {
+		t.Fatalf("PauseEvidence ok=%v phase=%q, want the merging phase bound to the current ref", ok, phase)
+	}
+	if !strings.Contains(bound.String(), "cancel=deadline") ||
+		!strings.Contains(bound.String(), "connection reset after sending PATCH") ||
+		strings.Contains(bound.String(), "ghp_") {
+		t.Fatalf("current-ref cause lost the safe timeout diagnostic: %q", bound.String())
+	}
+	comments := &closureComments{}
+	poller := &hitl.Poller{Store: db, GitHub: comments,
+		Resolve: func(context.Context, string) (config.Repo, error) {
+			return config.Repo{Repo: repo.Repo, Enabled: true, GitHubCommentFeedback: true,
+				AuthorizedResponders: []string{"maintainer"}}, nil
+		}}
+	if err := poller.Tick(ctx); err != nil || len(comments.bodies) != 1 {
+		t.Fatalf("reconcile comment: %v, %d", err, len(comments.bodies))
+	}
+	body := comments.bodies[0]
+	for _, want := range []string{"Phase: Merge", "cancel=deadline", "connection reset after sending PATCH",
+		"recover the source issue closure", "`/resume`", "`/cancel`",
+		fmt.Sprintf("<!-- clickvibe:attention id=%d rev=%d kind=reconcile_required -->", attention.ID, attention.Revision)} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("rendered comment lost %q: %q", want, body)
+		}
+	}
+	for _, banned := range []string{"ghp_", "[withheld:", "`/resolve-unmerged`", "/retry-merge", "close_issue:"} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("rendered comment leaked or misprojected %q: %q", banned, body)
+		}
 	}
 }

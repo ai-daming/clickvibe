@@ -534,7 +534,7 @@ func PauseEvidence(attention store.Attention) (phase string, cause Safe, ok bool
 // AttentionReconcileEvidence is the centralized pause-evidence reader shared
 // by the Publisher enqueue and both HITL channel modes: a fresh pause reads
 // the reserved versioned ref written atomically with the attention; a legacy
-// attention (older stored prompts, static and recovery-only producers) falls
+// attention (older stored prompts and producers without fresh evidence) falls
 // back to the metadata-only withheld label with the established safe numeric
 // HTTP/exit metadata retained — prompt prose is never trusted or rendered.
 func AttentionReconcileEvidence(task store.Task, attention store.Attention) (string, Safe) {
@@ -629,8 +629,15 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 		if head != "unknown" {
 			fmt.Fprintf(&body, "Merged HEAD: %s\n", head)
 		}
-		// Source closure can precede audit delivery.
-		body.WriteString("\nPlease verify the delivered change resolves this issue. Reopen the issue if the problem persists.\n")
+		// Source closure can precede audit delivery and the Running-phase
+		// convergence never reads the issue, so the milestone cannot know the
+		// source issue's live state. The acceptance reminder is therefore
+		// conditional: an open issue can be closed once the delivery is
+		// accepted, or left open while the problem persists; a closed issue
+		// can be reopened if the problem persists.
+		body.WriteString("\nPlease verify the delivered change resolves this issue. " +
+			"If the issue is open, close it once you accept the delivery, or leave it open if the problem persists. " +
+			"If the issue is already closed, reopen it if the problem persists.\n")
 	case store.AuditReconcile:
 		if event.Round <= 0 || event.Key != ReconcileMarkerKey(event.Round) {
 			return ""

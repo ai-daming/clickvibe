@@ -289,12 +289,14 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
 		}
-		// A reconciliation command may quote the live attention's final
-		// marker line. Other reserved suffixes are ignored.
+		// The exact live attention marker is a quoted anchor: it strips for
+		// reconcile and ordinary replies alike, and the reply prose is then
+		// judged normally. Any other reserved suffix — a foreign attention
+		// anchor or an audit marker — is never reply prose.
 		text := strings.TrimSpace(comment.Body)
 		start := strings.LastIndex(text, "\n") + 1
 		line := strings.TrimSpace(text[start:])
-		if attention.Kind == KindReconcileRequired && line == marker {
+		if line == marker {
 			text = strings.TrimSpace(text[:start])
 		} else if strings.HasSuffix(line, " -->") &&
 			(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix)) {

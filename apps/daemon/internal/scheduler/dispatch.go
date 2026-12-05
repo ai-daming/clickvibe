@@ -165,6 +165,14 @@ func finishTask(ctx context.Context, db *store.Store, task store.Task, err error
 			err = errors.New("execution returned before completing its active stage")
 		}
 		channel := hitl.ControlAPI{Store: db}
+		// Only a fresh typed CLI diagnostic binds its sanitized evidence to
+		// the reconcile pause through the shared producer seam. Untyped or
+		// legacy error strings keep the metadata-only fallback: sharing the
+		// producer never widens what is trusted.
+		var diagnostic github.Diagnostic
+		if errors.As(err, &diagnostic) {
+			channel.ProduceReconcileEvidence = hitl.ReconcileCauseEvidence(err)
+		}
 		attention := store.Attention{Kind: hitl.KindReconcileRequired, Prompt: err.Error()}
 		if noteErr := channel.Notify(ctx, attention, current); noteErr != nil {
 			log.Printf("task %s reconcile: %v", task.ID, noteErr)

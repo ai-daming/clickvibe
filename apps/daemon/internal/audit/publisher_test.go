@@ -194,7 +194,10 @@ func TestPublisherMigratesV7AndAttemptsOnlyMetadataOnce(t *testing.T) {
 	requirePublisherOK(t, p.EnqueueMerge(ctx, task, 7, publisherHead))
 	waitPublisher(t, startPublisher(ctx, p))
 	body = waitPublisher(t, posts)
-	if !strings.Contains(body, "verify the delivered change") || !strings.Contains(body, "Reopen the issue") ||
+	if !strings.Contains(body, "verify the delivered change") ||
+		!strings.Contains(body, "If the issue is open, close it once you accept the delivery") ||
+		!strings.Contains(body, "leave it open if the problem persists") ||
+		!strings.Contains(body, "If the issue is already closed, reopen it if the problem persists") ||
 		strings.Contains(body, "before closing it") || !strings.HasSuffix(body,
 		"<!-- clickvibe:audit task=task-1 kind=merged key=merge/pr=7:head="+publisherHead+" -->\n") {
 		t.Fatalf("expected the next milestone after reopen, got %q", body)
@@ -676,5 +679,122 @@ func TestPauseEvidenceRoundTripsBoundedCause(t *testing.T) {
 	attention.Revision++
 	if _, _, ok := PauseEvidence(attention); ok {
 		t.Fatal("evidence crossed its attention revision")
+	}
+}
+
+// TestBindPauseCauseJudgesFreshStartupFacts pins the fresh-provenance verb
+// used by the startup recovery producer: a FreshCause is judged through the
+// same outbound envelope as any free-form field — a quoted transcript
+// withholds wholesale, credential and path shapes redact in one sweep — and
+// the folded, bounded fact stays renderable in the versioned payload. A
+// nil cause renders an empty (phase-only) payload.
+func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	ctx := t.Context()
+	task := seedPublisherTask(t, db)
+	const privateReply = "confidential release instructions"
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.NewAttention(task, store.NeedsInput, "fixture question"); err != nil {
+			return err
+		}
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "control_api", privateReply)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name        string
+		detail      string
+		want        []string
+		unwanted    []string
+		expectEmpty bool
+	}{
+		{
+			name:   "plain daemon fact renders",
+			detail: "The daemon stopped during the merge delivery stage. Process 4242 from merger is still running.",
+			want:   []string{"The daemon stopped during the merge delivery stage.", "Process 4242 from merger is still running."},
+		},
+		{
+			name:     "quoted transcript withholds wholesale",
+			detail:   "Restart note: " + privateReply,
+			want:     []string{"[withheld: quotes a private transcript]"},
+			unwanted: []string{privateReply, "Restart note"},
+		},
+		{
+			name:     "paths and credentials redact in one sweep",
+			detail:   "Prior run kept /home/operator/.clickvibe/state.sqlite open. Authorization: Bearer SyntheticOpaqueSecret",
+			want:     []string{"[REDACTED]", "open."},
+			unwanted: []string{"/home/operator", "SyntheticOpaqueSecret"},
+		},
+		{
+			name:     "long facts fold and bound",
+			detail:   strings.Repeat("startup fact ", 100),
+			want:     []string{"startup fact"},
+			unwanted: []string{"\n"},
+		},
+		{
+			name:        "empty fact renders phase-only",
+			detail:      "",
+			expectEmpty: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var ref string
+			err := db.Change(ctx, func(tx *store.Tx) error {
+				// Each case re-pauses the same task: retire the previous open
+				// attention first (one open attention per task).
+				if previous, err := tx.OpenAttention(task.ID); err == nil {
+					if err := tx.ResolveAttention(previous, "control_api", ""); err != nil {
+						return err
+					}
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				current, readErr := tx.Task(task.ID)
+				if readErr != nil {
+					return readErr
+				}
+				current.State, current.ResumeState = store.Reconcile, store.Merging
+				if err := tx.SaveTask(&current); err != nil {
+					return err
+				}
+				ref = BindPauseCause(ctx, tx, current, FreshCause{Detail: tc.detail})
+				return tx.NewReconcileAttention(current, "local prompt stays diagnostic-only",
+					map[string]string{store.AttentionCauseRef: ref})
+			})
+			requirePublisherOK(t, err)
+			attention, err := db.OpenAttention(ctx, task.ID)
+			requirePublisherOK(t, err)
+			phase, cause, ok := PauseEvidence(attention)
+			if !ok || phase != store.Merging {
+				t.Fatalf("fresh fact payload rejected: ok=%v phase=%q", ok, phase)
+			}
+			if tc.expectEmpty {
+				if cause.String() != "" {
+					t.Fatalf("empty fact rendered %q", cause.String())
+				}
+				return
+			}
+			if strings.ContainsAny(cause.String(), "\n\r") {
+				t.Fatalf("fresh cause stayed multi-line: %q", cause.String())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(cause.String(), want) {
+					t.Fatalf("fresh cause lost %q: %q", want, cause.String())
+				}
+			}
+			for _, unwanted := range append(tc.unwanted, privateReply) {
+				if strings.Contains(cause.String(), unwanted) {
+					t.Fatalf("fresh cause leaked %q: %q", unwanted, cause.String())
+				}
+			}
+			if utf8.RuneCountInString(cause.String()) > maxCauseRunes+3 {
+				t.Fatalf("fresh cause exceeded its bound: %d runes", utf8.RuneCountInString(cause.String()))
+			}
+		})
 	}
 }

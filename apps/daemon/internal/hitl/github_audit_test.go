@@ -348,14 +348,36 @@ func TestReconcileGitHubHistoryFallbackPreservesMergePhaseAndActions(t *testing.
 func TestGitHubReplyReservedMarkersDoNotSuppressOrdinaryProse(t *testing.T) {
 	attention := store.Attention{ID: 2, TaskID: "test-task", Revision: 1, Kind: KindNeedsInput}
 	repo, _ := repoResolver(true)(t.Context(), testRepo)
+	marker := attentionMarker(attention)
 	prose := "The literal " + audit.MarkerPrefix + "prefix appears in the docs."
-	comments := []github.Comment{
-		{Author: "daemon-bot", Body: "a bot comment"},
-		{Author: "maintainer", Body: "old prompt\n" + attentionMarker(attention)},
-		{Author: "maintainer", Body: "old audit\n" + audit.ReconcileMarkerLine(attention.TaskID, attention.Revision)},
-		{Author: "maintainer", Body: prose},
+	// The exact live marker trailing line is a quoted anchor: it strips for
+	// ordinary and reconcile replies alike, and the reply keeps its identity
+	// (task, attention id and revision) and its remaining annotations.
+	got := firstResponse(attention, repo, "daemon-bot", marker, []github.Comment{
+		{ID: 1, Author: "daemon-bot", Body: "a bot comment"},
+		{ID: 2, Author: "maintainer", Body: "old prompt\n" + marker},
+	}, "")
+	if got == nil || got.Action != "reply" || got.Text != "old prompt" ||
+		got.TaskID != attention.TaskID || got.AttentionID != attention.ID || got.Revision != attention.Revision {
+		t.Fatalf("exact live marker did not strip to the annotated reply: %+v", got)
 	}
-	got := firstResponse(attention, repo, "daemon-bot", attentionMarker(attention), comments, "")
+	// Any other reserved trailing marker — an audit anchor or a foreign
+	// attention anchor — is rejected wholesale, never treated as reply prose.
+	for _, trailer := range []string{
+		audit.ReconcileMarkerLine(attention.TaskID, attention.Revision),
+		"<!-- clickvibe:attention id=999 rev=1 kind=needs_input -->",
+	} {
+		if got := firstResponse(attention, repo, "daemon-bot", marker, []github.Comment{
+			{Author: "maintainer", Body: "reply\n" + trailer},
+		}, ""); got != nil {
+			t.Fatalf("reserved trailing marker was trusted: %+v", got)
+		}
+	}
+	// Ordinary prose that merely mentions a marker prefix mid-text is never
+	// suppressed.
+	got = firstResponse(attention, repo, "daemon-bot", marker, []github.Comment{
+		{Author: "maintainer", Body: prose},
+	}, "")
 	if got == nil || got.Action != "reply" || got.Text != prose {
 		t.Fatalf("unexpected accepted reply: %+v", got)
 	}

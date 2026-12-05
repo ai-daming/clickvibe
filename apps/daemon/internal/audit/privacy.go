@@ -98,6 +98,18 @@ const (
 	labelPersisted = "[withheld: stored failure detail]"
 )
 
+// FreshCause carries one daemon-generated pause fact (startup recovery,
+// process liveness) with explicit fresh provenance. Only code that itself
+// assembles the fact from sanitized local inputs may construct it: the
+// detail is judged through the same outbound field policy as any free-form
+// field — a quoted transcript withholds wholesale, credential and path
+// shapes redact in one sweep, and the folded text is bounded — but unlike a
+// bare legacy error string it is never treated as an unverifiable persisted
+// failure whose free-form detail must be withheld wholesale.
+type FreshCause struct{ Detail string }
+
+func (c FreshCause) Error() string { return c.Detail }
+
 // Safe is a rendered-once outbound string. The zero value renders empty.
 // Text is terminal: it is already withheld or redacted, so callers embed it
 // verbatim; String is the plain form, Markdown the comment-body form.
@@ -271,6 +283,18 @@ func (p *Privacy) Text(raw string) Safe {
 func (p *Privacy) Diagnostic(err error) Safe {
 	if err == nil {
 		return Safe{}
+	}
+	var fresh FreshCause
+	if errors.As(err, &fresh) {
+		// A fresh daemon-generated fact is judged on its normalized original
+		// exactly like any free-form field, then folded and bounded; there is
+		// no metadata prefix, because the fact itself is the provenance.
+		field := normalizeField(fresh.Detail)
+		text, reason := p.evaluate(fresh.Detail, field)
+		if reason != "" {
+			return Safe{text, reason}
+		}
+		return Safe{bound(foldLine(text), maxCauseRunes), ""}
 	}
 	var d github.Diagnostic
 	if errors.As(err, &d) {

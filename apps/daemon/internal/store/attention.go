@@ -259,7 +259,26 @@ func (s *Store) UpdateTask(ctx context.Context, id, expectedState string, update
 	return task, err
 }
 
+// SetAttention is the legacy attention transition: the attention row is
+// created without fresh evidence, so a reconcile pause it creates renders
+// through the centralized metadata-only fallback. Fresh pause producers
+// use SetAttentionEvidence.
 func (s *Store) SetAttention(ctx context.Context, id, expectedState, newState, kind, prompt string) error {
+	return s.SetAttentionEvidence(ctx, id, expectedState, newState, kind, prompt, nil)
+}
+
+// SetAttentionEvidence is SetAttention with a narrow producer seam for
+// reconcile pause evidence (issue #224): produce runs INSIDE the same
+// transaction after the task save and receives the post-save task, so the
+// evidence it returns is bound to the attention's exact (current) revision
+// atomically. It returns the reserved AttentionCauseRef payload already
+// rendered by the outbound audit layer — store never imports audit, and
+// the payload string is the only value this seam accepts — or "" to keep
+// the legacy metadata-only pause. A producer error aborts the whole
+// transition; the producer itself never fails on a privacy read (the
+// envelope fails closed instead).
+func (s *Store) SetAttentionEvidence(ctx context.Context, id, expectedState, newState, kind, prompt string,
+	produce func(tx *Tx, task Task) (string, error)) error {
 	return s.Change(ctx, func(tx *Tx) error {
 		task, err := tx.Task(id)
 		if err != nil {
@@ -276,7 +295,21 @@ func (s *Store) SetAttention(ctx context.Context, id, expectedState, newState, k
 		if err := tx.SaveTask(&task); err != nil {
 			return err
 		}
-		return tx.NewAttention(task, kind, prompt)
+		if produce == nil {
+			return tx.NewAttention(task, kind, prompt)
+		}
+		if newState != Reconcile || kind != AttentionReconcile {
+			return errors.New("attention evidence producer requires a reconcile pause")
+		}
+		payload, err := produce(tx, task)
+		if err != nil {
+			return err
+		}
+		refs := map[string]string{}
+		if payload != "" {
+			refs[AttentionCauseRef] = payload
+		}
+		return tx.NewReconcileAttention(task, prompt, refs)
 	})
 }
 

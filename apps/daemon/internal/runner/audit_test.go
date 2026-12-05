@@ -144,8 +144,10 @@ func TestExecutionAuditAllowsMergeWhileReviewPostIsBlocked(t *testing.T) {
 	select {
 	case body := <-mergePosts:
 		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditMerge, mergeKey)) ||
-			!strings.Contains(body, "Reopen the issue if the problem persists.") {
-			t.Fatal("resumed POST did not identify the verified merge and give an applicable acceptance reminder")
+			!strings.Contains(body, "If the issue is open, close it once you accept the delivery") ||
+			!strings.Contains(body, "leave it open if the problem persists") ||
+			!strings.Contains(body, "If the issue is already closed, reopen it if the problem persists") {
+			t.Fatal("resumed POST did not identify the verified merge and give the conditional acceptance reminder")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("resumed publisher did not POST pending merge")
@@ -215,6 +217,79 @@ func TestExecutionAuditPublishesRecoveredMerge(t *testing.T) {
 		events[0].PRNumber != 17 || events[0].HeadSHA != head {
 		t.Fatalf("recovered merge outbox = %+v, %v", events, err)
 	}
+}
+
+// TestExecutionAuditPublishesRunningKnownMergedConvergence exercises the
+// Running-phase Lead preflight convergence of a proven external merge
+// (patterned on TestLeadPreflightConvergesProvenMerge): the task converges
+// terminally and the merged milestone is enqueued and delivered with the
+// conditional acceptance guidance — without any source-issue read or write
+// and without any production write by the fixture, which only attaches an
+// audit publisher and drains the outbox.
+func TestExecutionAuditPublishesRunningKnownMergedConvergence(t *testing.T) {
+	ctx := t.Context()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ws := mustPrepare(t, w, 21)
+	reconRepo := config.Repo{Repo: "testorg/project", BaseBranch: "main"}
+	const mergedHead = "8f2c41aa8f2c41aa8f2c41aa8f2c41aa8f2c41aa"
+	host := &reconHost{t: t, pr: merge.PullRequest{Number: 21,
+		URL: "https://example.test/pull/21", State: "merged", HeadSHA: mergedHead,
+		HeadBranch: ws.Branch, BaseBranch: reconRepo.BaseBranch}, failIssue: true}
+	task := newReconTask(t, db, ws.Branch, func(latest *store.Task) {
+		latest.PRNumber = 21
+		latest.ReconcileReason = "过期的对账原因"
+		latest.ReconcileAction = "resume"
+		latest.BaseDriftRounds = 2
+	})
+	seededLeadActor(t, db, reconRepo, ws, task.ID)
+	if _, err := writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	mergePosts := make(chan string, 1)
+	engine := &Engine{Store: db, GitHub: host, Worktrees: &reconWorktrees{Worktrees: w}, LogRoot: logs,
+		Publisher: audit.NewPublisher(db, auditCommentEndpoint(func(_ context.Context, got config.Repo, issue int, body string) (github.Comment, error) {
+			if got.Repo != reconRepo.Repo || issue != task.IssueNumber {
+				t.Errorf("milestone POST target = %s#%d", got.Repo, issue)
+			}
+			select {
+			case mergePosts <- body:
+			default:
+			}
+			return github.Comment{ID: 1}, nil
+		}), func(context.Context, string) (config.Repo, error) { return reconRepo, nil }, nil)}
+	if err := engine.lead(ctx, &task, reconRepo); err != nil {
+		t.Fatalf("lead preflight: %v", err)
+	}
+	if task.State != store.Merged || task.PRURL != host.pr.URL {
+		t.Fatalf("proven merge did not converge the task: %+v", task)
+	}
+	if host.getPRs != 1 || host.getIssues != 0 {
+		t.Fatalf("preflight boundary violated: getPRs=%d getIssues=%d", host.getPRs, host.getIssues)
+	}
+	stop := startRunnerAudit(t, engine.Publisher)
+	mergeKey := fmt.Sprintf("merge/pr=%d:head=%s", task.PRNumber, mergedHead)
+	select {
+	case body := <-mergePosts:
+		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(task.ID, store.AuditMerge, mergeKey)) ||
+			!strings.Contains(body, "merged, awaiting acceptance") ||
+			!strings.Contains(body, "https://github.com/testorg/project/pull/21") ||
+			!strings.Contains(body, "Merged HEAD: "+mergedHead) ||
+			!strings.Contains(body, "If the issue is open, close it once you accept the delivery") ||
+			!strings.Contains(body, "leave it open if the problem persists") ||
+			!strings.Contains(body, "If the issue is already closed, reopen it if the problem persists") {
+			t.Fatalf("running known-merged milestone lost the conditional acceptance guidance: %q", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("publisher never posted the running known-merged milestone")
+	}
+	stop()
 }
 
 func TestExecutionAuditResumesAppliedDetachedReview(t *testing.T) {
