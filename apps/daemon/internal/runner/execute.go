@@ -16,6 +16,10 @@ import (
 type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
+	GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error)
+	// FindPR discovers the unique PR for a branch across all states and
+	// confirms it with the narrow delivery read (identity, state, body — no
+	// CI gate queries), so creation-recovery read-back stays cheap.
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
 	UpdatePRBody(context.Context, config.Repo, int, string) error
@@ -38,6 +42,13 @@ type WorktreeManager interface {
 	// ContainsBase reports whether the workspace HEAD already contains the
 	// given base SHA as an ancestor (git merge-base --is-ancestor).
 	ContainsBase(context.Context, Workspace, string) (bool, error)
+	// LeadWorkspaceClean reports, strictly read-only, whether the workspace
+	// has no staged, tracked or untracked changes relative to HEAD.
+	LeadWorkspaceClean(context.Context, Workspace) (bool, error)
+	// Cleanup removes the registered worktrees of a terminal issue while
+	// retaining Git history; it is only invoked after a durable terminal
+	// transition.
+	Cleanup(context.Context, config.Repo, int) error
 }
 
 // Engine drives the Lead-based execution kernel. The Lead agent owns dynamic
@@ -228,7 +239,12 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%v", stageLabel(task.State), cause)
+	// An ErrNoChanges that reaches the generic handler still asks what
+	// changes are needed or whether the human wants to close the task.
+	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
+		return e.pauseForNoChanges(ctx, &task, cause)
+	}
+	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
 	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
@@ -248,7 +264,8 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 		if err != nil {
 			return err
 		}
-		if current.State != task.State {
+		if current.State != task.State || current.PendingEffect != task.PendingEffect ||
+			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction) {
 			return store.ErrConflict
 		}
 		current.State = state

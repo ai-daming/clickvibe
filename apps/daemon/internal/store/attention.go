@@ -48,6 +48,11 @@ func (tx *Tx) OpenAttention(id string) (Attention, error) {
 		" FROM attentions WHERE task_id=? AND status='open'", id))
 }
 
+func (tx *Tx) LatestAttention(taskID string) (Attention, error) {
+	return readAttention(tx.QueryRow("SELECT "+attentionFields+
+		" FROM attentions WHERE task_id=? ORDER BY id DESC LIMIT 1", taskID))
+}
+
 func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error) {
 	return readAttention(s.db.QueryRowContext(ctx, "SELECT "+attentionFields+
 		" FROM attentions WHERE task_id=? AND status='open'", id))

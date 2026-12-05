@@ -734,6 +734,21 @@ func (w *Worktrees) Head(ctx context.Context, ws Workspace) (string, error) {
 	return out, nil
 }
 
+// LeadWorkspaceClean reports whether the workspace tree is clean: no staged,
+// tracked or untracked changes. The check is strictly read-only (git status
+// --porcelain), so a no-change closure can verify the Lead's claim without
+// staging, committing or discarding anything.
+func (w *Worktrees) LeadWorkspaceClean(ctx context.Context, ws Workspace) (bool, error) {
+	if err := w.validateWorkspace(ctx, nil, ws); err != nil {
+		return false, err
+	}
+	out, err := w.git(ctx, nil, ws.Dir, "status", "--porcelain", "-z", "--untracked-files=normal")
+	if err != nil {
+		return false, fmt.Errorf("runner: inspect worktree status: %w", err)
+	}
+	return out == "", nil
+}
+
 // Diff returns the full diff of the workspace against its merge base.
 func (w *Worktrees) Diff(ctx context.Context, ws Workspace) (string, error) {
 	if ws.BaseSHA == "" {
