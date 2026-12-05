@@ -1,0 +1,133 @@
+{
+  "path": "/qa/harness-task-detail.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "expect_visible",
+      "selector": "#harness-ready"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#auth-status",
+      "text": "logged in"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-detail"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-detail",
+      "text": "detail ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-error"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-error",
+      "text": "task GET error ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-layout"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-layout",
+      "text": "mobile layout ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-tabs"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-tabs",
+      "text": "360 tabs ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-logs"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-logs",
+      "text": "log views ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-stream"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-stream",
+      "text": "sse cursor ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-actor"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-actor",
+      "text": "actor selection ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-select"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-select",
+      "text": "legacy selector ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-write"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-write",
+      "text": "legal write ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-virtual"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-virtual",
+      "text": "virtual log ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-review"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-review",
+      "text": "review ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-desktop"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-desktop",
+      "text": "desktop columns ok"
+    }
+  ]
+}

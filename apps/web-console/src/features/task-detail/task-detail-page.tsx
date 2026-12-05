@@ -1,18 +1,26 @@
 /**
- * Task detail page: snapshot overview + state-aware human controls, the
- * actor/mailbox panel and the injected log panel for the selected run.
+ * Task detail page: the execution trace/log panel, the actor/mailbox panel
+ * and the state-aware human controls + task details.
  *
  * Composition rules:
  * - Full-width layout that fits the `h-dvh` flex main; the three panels
- *   scroll locally (>=1024px: three columns; below: keyboard-accessible
- *   tabs, with every panel kept mounted so controls, drafts and the log
- *   virtualizer survive tab toggles — the hidden log panel stays in a
- *   finite measurable offscreen container marked inert/aria-hidden).
+ *   scroll locally (>=1024px: three columns ordered Actor, Execution Trace,
+ *   Controls & details; below: keyboard-accessible tabs "Logs & trace" /
+ *   "Actors & mailbox" / "Controls & details", with every panel kept
+ *   mounted so controls, drafts and the log virtualizer survive tab
+ *   toggles — the hidden log panel stays in a finite measurable offscreen
+ *   container marked inert/aria-hidden). Selecting a run or actor on
+ *   mobile opens the logs tab; the log panel truly fills its column via
+ *   flex.
  * - Live updates arrive only through the injected `subscribeToEvents` and
  *   are matched against this task BY PAYLOAD via `matchTaskEvent`; log
- *   progress events never trigger refreshes. A stream resync invalidates
- *   the whole snapshot.
- * - Reads are session-guarded; failures are panel-local with manual retry.
+ *   progress events never trigger detail refreshes. A stream resync
+ *   invalidates the whole snapshot.
+ * - An actor click selects the actor's LATEST associated run in the shared
+ *   task.runs ID namespace; the legacy run selector and keyboard
+ *   roving-tabindex tabs are preserved.
+ * - Reads are session-guarded; failures (including a failed task GET) are
+ *   panel-local with manual retry in the initial view.
  * - Writes are single-attempt idempotent actions; after any failure the task
  *   and actor queries refresh, and controls stay unavailable until a fresh
  *   snapshot succeeds.
@@ -49,6 +57,7 @@ import {
   type HeldActionRetry,
   humanizeTaskState,
   isAmbiguousFailure,
+  latestActorRunId,
   matchTaskEvent,
   type PlannedAction,
   planTaskActions,
@@ -73,8 +82,20 @@ export interface TaskDetailPageProps {
 }
 
 const DESKTOP_QUERY = '(min-width: 1024px)'
-const TAB_IDS = ['overview', 'actors', 'logs'] as const
+/** Mobile tab order: logs first, details last; the desktop grid uses the same order. */
+const TAB_IDS = ['logs', 'actors', 'controls'] as const
 type TabId = (typeof TAB_IDS)[number]
+const TAB_LABELS: Record<TabId, string> = {
+  logs: 'Logs & trace',
+  actors: 'Actors & mailbox',
+  controls: 'Controls & details',
+}
+/** Panel id/testid per tab; TaskControls already owns `panel-controls` internally. */
+const PANEL_IDS: Record<TabId, string> = {
+  logs: 'panel-logs',
+  actors: 'panel-actors',
+  controls: 'panel-details',
+}
 
 function subscribeDesktop(callback: () => void): () => void {
   const query = window.matchMedia(DESKTOP_QUERY)
@@ -203,9 +224,10 @@ function useTaskActions(taskId: string) {
 
 /**
  * The task detail page. Stable testids: `task-detail-page`, `back-link`,
- * `task-state-badge`, `task-revision`, `panel-overview`, `panel-actors`,
- * `panel-logs`, `tab-<id>`, `run-list`, `run-select`, `selected-run`,
- * `review-report`, `attention-card`, `log-panel-container`, `task-retry`.
+ * `task-state-badge`, `task-revision`, `task-tabs`, `panel-logs`,
+ * `panel-actors`, `panel-details`, `tab-<id>`, `run-list`, `run-select`,
+ * `selected-run`, `review-report`, `attention-card`, `log-panel-container`,
+ * `task-retry`, `task-refresh-error`.
  */
 export function TaskDetailPage(props: TaskDetailPageProps) {
   return <TaskDetail key={props.taskId} {...props} />
@@ -217,7 +239,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   // The context client keeps every read/write/refresh inside the provider tree.
   const queryClient = useQueryClient()
   const isDesktop = useIsDesktop()
-  const [tab, setTab] = useState<TabId>('overview')
+  const [tab, setTab] = useState<TabId>('controls')
   const [selectedRun, setSelectedRun] = useState<number | null>(null)
   const [drafts, setDrafts] = useState<ActionDrafts>({})
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([])
@@ -271,6 +293,44 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   const runs: TaskRun[] = detail?.runs ?? []
   const runId = selectRunId(runs, selectedRun)
   const selected = runs.find((run) => run.id === runId) ?? null
+  const actors = actorsQuery.data?.actors ?? []
+  // Each actor's individually recorded turns in the shared namespace, newest
+  // first, so the panel can offer the latest-actor button plus one button
+  // per older turn.
+  const actorTurns = useMemo(() => {
+    const map = new Map<string, TaskRun[]>()
+    for (const actor of actors) {
+      const own = runs.filter((run) => run.actor_id === actor.id).sort((a, b) => b.id - a.id)
+      map.set(actor.id, own)
+    }
+    return map
+  }, [actors, runs])
+
+  /**
+   * Selecting a run (actor card, actor turn or legacy selector) lands in the
+   * same shared `selectedRun` state. On mobile a selection from another tab
+   * opens the Logs tab and moves focus to the Logs tab button (selection
+   * follows focus); a selection made from inside the Logs panel — the run
+   * selector — never steals focus.
+   */
+  const selectRun = (nextRunId: number) => {
+    setSelectedRun(nextRunId)
+    if (!isDesktop && tab !== 'logs') {
+      setTab('logs')
+      tabRefs.current[TAB_IDS.indexOf('logs')]?.focus()
+    }
+  }
+
+  /**
+   * An actor click opens that actor's LATEST turn from task.runs (shared ID
+   * namespace, highest run ID); the legacy run selector and the per-turn
+   * buttons still reach every individual turn.
+   */
+  const selectActor = (actorId: string) => {
+    const nextRunId = latestActorRunId(runs, actorId)
+    if (nextRunId === null) return
+    selectRun(nextRunId)
+  }
 
   const onTabKeyDown = (event: ReactKeyboardEvent) => {
     const index = TAB_IDS.indexOf(tab)
@@ -301,18 +361,19 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   }
 
   const panelVisible = (id: TabId): boolean => isDesktop || tab === id
-  const overviewVisible = panelVisible('overview')
-  const actorsVisible = panelVisible('actors')
   const logsActive = panelVisible('logs')
+  const actorsActive = panelVisible('actors')
+  const controlsActive = panelVisible('controls')
 
   const panelShell = 'flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border bg-card'
-  const overviewClass = overviewVisible ? cn(panelShell, isDesktop ? '' : 'flex-1') : 'hidden'
-  const actorsClass = actorsVisible ? cn(panelShell, isDesktop ? '' : 'flex-1') : 'hidden'
+  const actorsClass = actorsActive ? cn(panelShell, isDesktop ? '' : 'flex-1') : 'hidden'
+  const controlsClass = controlsActive ? cn(panelShell, isDesktop ? '' : 'flex-1') : 'hidden'
   // When inactive on mobile the log panel moves to a finite, measurable
   // offscreen box (absolute inset-3 inside the relative panels area,
   // visibility:hidden keeps layout/measurement for a mounted virtualizer,
-  // unlike display:none) marked inert + aria-hidden.
-  const logsClass = logsActive
+  // unlike display:none) marked inert + aria-hidden. When active it truly
+  // fills the panel via flex.
+  const logsPanelClass = logsActive
     ? cn(panelShell, isDesktop ? '' : 'flex-1')
     : 'pointer-events-none invisible absolute inset-3 flex flex-col overflow-hidden rounded-lg border bg-card'
 
@@ -369,18 +430,18 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
               role="tab"
               id={`tab-${id}`}
               aria-selected={tab === id}
-              aria-controls={`panel-${id}`}
+              aria-controls={PANEL_IDS[id]}
               data-testid={`tab-${id}`}
               tabIndex={tab === id ? 0 : -1}
               onClick={() => setTab(id)}
               className={cn(
-                'min-h-9 flex-1 rounded-md px-3 text-sm font-medium capitalize transition-colors',
+                'min-h-9 flex-1 rounded-md px-2 text-sm font-medium transition-colors',
                 tab === id
                   ? 'bg-primary text-primary-foreground'
                   : 'text-muted-foreground hover:bg-accent hover:text-foreground',
               )}
             >
-              {id}
+              {TAB_LABELS[id]}
             </button>
           ))}
         </div>
@@ -391,17 +452,88 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
         className={cn(
           'min-h-0 min-w-0 flex-1',
           isDesktop
-            ? 'grid grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)_minmax(0,1.3fr)] gap-3 p-3'
+            ? 'grid grid-cols-[minmax(0,0.95fr)_minmax(0,1.3fr)_minmax(0,1.05fr)] gap-3 p-3'
             : 'relative flex min-h-0 flex-col p-3',
         )}
       >
-        {/* Overview + controls */}
+        {/* Actors + mailbox (first desktop column) */}
         <div
-          id="panel-overview"
+          id="panel-actors"
           role="tabpanel"
-          aria-labelledby="tab-overview"
-          className={overviewClass}
-          data-testid="panel-overview"
+          aria-labelledby="tab-actors"
+          className={actorsClass}
+          data-testid="panel-actors"
+        >
+          <div className="min-h-0 flex-1 overflow-y-auto p-3">
+            <ActorPanel
+              actors={actorsQuery.data?.actors ?? []}
+              mailbox={actorsQuery.data?.mailbox ?? []}
+              isLoading={actorsQuery.isPending}
+              error={actorsQuery.isError ? asApiFailure(actorsQuery.error) : null}
+              onRetry={() => void actorsQuery.refetch()}
+              onSelectActor={selectActor}
+              onSelectActorRun={selectRun}
+              selectedRunId={runId}
+              turns={actorTurns}
+            />
+          </div>
+        </div>
+
+        {/* Execution trace + logs for the selected run (second desktop column) */}
+        <div
+          id="panel-logs"
+          role="tabpanel"
+          aria-labelledby="tab-logs"
+          className={logsPanelClass}
+          data-testid="panel-logs"
+          data-offscreen={!logsActive}
+          aria-hidden={!logsActive}
+          inert={!logsActive}
+        >
+          <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+            <h2 className="text-sm font-semibold">Logs</h2>
+            <label
+              className="ml-auto flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+              htmlFor="run-select"
+            >
+              Run
+              <select
+                id="run-select"
+                data-testid="run-select"
+                value={runId === null ? '' : String(runId)}
+                onChange={(event) => {
+                  const value = Number(event.target.value)
+                  if (Number.isFinite(value) && value > 0) selectRun(value)
+                }}
+                className="max-w-52 min-w-0 rounded-md border border-input bg-background px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-primary/40"
+              >
+                {runId === null && <option value="">No runs</option>}
+                {runs.map((run) => (
+                  <option key={run.id} value={run.id}>
+                    {describeRun(run)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="log-panel-container">
+            {runId !== null ? (
+              <LogPanel taskId={taskId} runId={runId} {...(selected !== null ? { backend: selected.backend } : {})} />
+            ) : (
+              <p className="p-3 text-xs text-muted-foreground" data-testid="logs-empty">
+                No runs have been recorded for this task yet.
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Controls + details (third desktop column) */}
+        <div
+          id="panel-details"
+          role="tabpanel"
+          aria-labelledby="tab-controls"
+          className={controlsClass}
+          data-testid="panel-details"
         >
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
             {refreshFailed && <TaskRefreshError onRetry={() => void detailQuery.refetch()} />}
@@ -418,7 +550,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                 detail={detail}
                 runs={runs}
                 selected={selected}
-                onSelectRun={setSelectedRun}
+                onSelectRun={selectRun}
                 Markdown={Markdown}
                 controls={
                   snapshot !== null && (
@@ -440,73 +572,6 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                   )
                 }
               />
-            )}
-          </div>
-        </div>
-
-        {/* Actors + mailbox */}
-        <div
-          id="panel-actors"
-          role="tabpanel"
-          aria-labelledby="tab-actors"
-          className={actorsClass}
-          data-testid="panel-actors"
-        >
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            <ActorPanel
-              actors={actorsQuery.data?.actors ?? []}
-              mailbox={actorsQuery.data?.mailbox ?? []}
-              isLoading={actorsQuery.isPending}
-              error={actorsQuery.isError ? asApiFailure(actorsQuery.error) : null}
-              onRetry={() => void actorsQuery.refetch()}
-            />
-          </div>
-        </div>
-
-        {/* Logs for the selected run */}
-        <div
-          id="panel-logs"
-          role="tabpanel"
-          aria-labelledby="tab-logs"
-          className={logsClass}
-          data-testid="panel-logs"
-          data-offscreen={!logsActive}
-          aria-hidden={!logsActive}
-          inert={!logsActive}
-        >
-          <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
-            <h2 className="text-sm font-semibold">Logs</h2>
-            <label
-              className="ml-auto flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
-              htmlFor="run-select"
-            >
-              Run
-              <select
-                id="run-select"
-                data-testid="run-select"
-                value={runId === null ? '' : String(runId)}
-                onChange={(event) => {
-                  const value = Number(event.target.value)
-                  if (Number.isFinite(value) && value > 0) setSelectedRun(value)
-                }}
-                className="max-w-52 min-w-0 rounded-md border border-input bg-background px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-primary/40"
-              >
-                {runId === null && <option value="">No runs</option>}
-                {runs.map((run) => (
-                  <option key={run.id} value={run.id}>
-                    {describeRun(run)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <div className="min-h-0 flex-1" data-testid="log-panel-container">
-            {runId !== null ? (
-              <LogPanel taskId={taskId} runId={runId} {...(selected !== null ? { backend: selected.backend } : {})} />
-            ) : (
-              <p className="p-3 text-xs text-muted-foreground" data-testid="logs-empty">
-                No runs have been recorded for this task yet.
-              </p>
             )}
           </div>
         </div>

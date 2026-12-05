@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { ApiFailure } from '@/lib/api-error'
 import { ActorPanel } from './actor-panel'
-import type { MailboxMessage, TaskActor } from './task-detail-model'
+import type { MailboxMessage, TaskActor, TaskRun } from './task-detail-model'
 
 const ACTOR: TaskActor = {
   id: 'a-1',
@@ -35,6 +35,28 @@ const MESSAGE: MailboxMessage = {
   delivered_at: '0001-01-01T00:00:00Z',
 }
 
+/** A legacy actor turn from the shared task.runs ID namespace. */
+const TURN_NEWEST: TaskRun = {
+  id: 15,
+  task_id: 't-abc',
+  actor_id: 'a-1',
+  trigger_kind: 'turn',
+  role: 'worker',
+  status: 'done',
+  backend: 'claude',
+  model: 'sonnet-4',
+  session_id: 's4',
+  pid: 0,
+  attempt: 1,
+  target_files: [],
+  changed_files: [],
+  tokens_in: 40,
+  tokens_out: 20,
+  duration_ms: 61000,
+  started_at: '2026-02-10T09:00:00Z',
+  finished_at: '2026-02-10T09:01:01Z',
+}
+
 function render(props: Partial<Parameters<typeof ActorPanel>[0]> = {}): string {
   return renderToString(
     <ActorPanel
@@ -43,9 +65,16 @@ function render(props: Partial<Parameters<typeof ActorPanel>[0]> = {}): string {
       isLoading={props.isLoading ?? false}
       error={props.error ?? null}
       onRetry={props.onRetry ?? (() => {})}
+      onSelectActor={props.onSelectActor}
+      onSelectActorRun={props.onSelectActorRun}
+      selectedRunId={props.selectedRunId}
+      turns={props.turns}
     />,
   )
 }
+
+/** renderToString splits adjacent text nodes with comments; strip for text assertions. */
+const textOf = (html: string): string => html.replaceAll('<!-- -->', '')
 
 describe('ActorPanel', () => {
   it('renders actor display fields only', () => {
@@ -113,5 +142,70 @@ describe('ActorPanel', () => {
     const error: ApiFailure = { kind: 'network', cause: 'request failed before a response was received' }
     const html = render({ error })
     expect(html).toContain('Lost contact with the daemon')
+  })
+
+  it('renders plain non-interactive cards when no selection handler is provided', () => {
+    const html = render()
+    const item = /<li[^>]*data-testid="actor-item"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(item).toContain('class="rounded-lg border bg-card p-3"')
+    expect(html).not.toContain('aria-pressed')
+    expect(html).not.toContain('data-turns')
+  })
+
+  it('renders the latest-actor button plus one distinct button per individual turn', () => {
+    const turns = [
+      { ...TURN_NEWEST, id: 15, status: 'done' },
+      { ...TURN_NEWEST, id: 9, status: 'interrupted' },
+    ]
+    const html = renderToString(
+      <ActorPanel
+        actors={[ACTOR]}
+        mailbox={[]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        onSelectActor={() => {}}
+        onSelectActorRun={() => {}}
+        selectedRunId={9}
+        turns={new Map([['a-1', turns]])}
+      />,
+    )
+    // Latest button (newest run first) with phrasing-only content.
+    const latest = /<button([^>]*)data-testid="actor-latest"([^>]*)>/.exec(html)
+    expect(latest?.[0]).toContain('type="button"')
+    expect(latest?.[2] ?? '').toContain('data-run-id="15"')
+    expect(textOf(html)).toContain('2 turns')
+    // The selected run (9) is pressed on its own turn button, not on latest.
+    const latestAttrs = `${latest?.[1] ?? ''}${latest?.[2] ?? ''}`
+    expect(latestAttrs).toContain('aria-pressed="false"')
+    const turn9 = /<button([^>]*)data-run-id="9"([^>]*)>/.exec(html)
+    expect(turn9).not.toBeNull()
+    expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('data-testid="actor-turn"')
+    expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('aria-pressed="true"')
+    expect(html).toContain('data-run-id="15"')
+    // Buttons are never nested and hold only phrasing elements (no div/p).
+    expect(html).not.toMatch(/<(div|p)[^>]*>[^<]*<button|<button[^>]*>\s*<(div|p)[^>]*>/)
+    const latestInner = /<button[^>]*data-testid="actor-latest"[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] ?? ''
+    expect(latestInner).not.toContain('<div')
+    expect(latestInner).not.toContain('<p')
+    expect(latestInner).not.toContain('<button')
+  })
+
+  it('keeps the disabled state for actors without recorded turns', () => {
+    const html = renderToString(
+      <ActorPanel
+        actors={[ACTOR]}
+        mailbox={[]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        onSelectActor={() => {}}
+        turns={new Map()}
+      />,
+    )
+    const latest = /<button([^>]*)data-testid="actor-latest"([^>]*)>/.exec(html)
+    expect(`${latest?.[1] ?? ''}${latest?.[2] ?? ''}`).toContain('disabled=""')
+    expect(`${latest?.[1] ?? ''}${latest?.[2] ?? ''}`).toContain('data-turns="0"')
+    expect(html).not.toContain('data-testid="actor-turn"')
   })
 })

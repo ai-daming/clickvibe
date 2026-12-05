@@ -1,0 +1,383 @@
+// Committed fixture state for the task-detail Browser QA scenario.
+//
+// Everything here is deterministic, synthetic test data: it mirrors the
+// daemon wire contract (docs/contracts/daemon-api.openapi.yaml) without any
+// private content. The scenario drives the BUILT web console against this
+// fixture via the loopback server in ./server.mjs.
+//
+// Shape highlights:
+// - `task.runs` unions task runs with legacy actor turns in ONE shared ID
+//   namespace (3, 9, 15, 20 — interleaved, never contiguous).
+// - Actor `actor-worker-1` owns turns 9 and 15, so "latest associated run"
+//   must resolve to 15 (highest ID), not the first list entry.
+// - Run 20 is the newest run overall and is the default selection.
+
+export const TASK_ID = 'qa-task-270'
+export const OTHER_TASK_ID = 'qa-task-other'
+export const MISSING_TASK_ID = 'qa-task-missing'
+const ACTOR_ID = 'actor-worker-1'
+export const TOKEN = 'fixture-valid-token'
+export const TOKEN_KEY = 'clickvibe.console.token'
+
+const TASK_REVISION = 11
+export const ATTENTION_ID = 42
+export const REPLY_TEXT = 'Please ship the route behind a lazy chunk.'
+
+const ZERO_TIME = '0001-01-01T00:00:00Z'
+
+// NDJSON log lines per run (RunLogEntry: ts/type/detail/tokens_in/tokens_out).
+// Run 18 is the many-line soak run: 600 entries force real NDJSON paging
+// (three 200-line pages) inside the virtualized log.
+const SOAK_RUN_LINES = Array.from({ length: 600 }, (_, index) => ({
+  ts: `2026-02-10T06:${String(Math.floor(index / 60)).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}Z`,
+  type: 'message',
+  detail: `Soak output line ${index + 1} of 600.`,
+  tokens_in: 10 + (index % 7),
+  tokens_out: index % 5,
+}))
+
+const LOG_LINES = {
+  18: SOAK_RUN_LINES,
+  3: [
+    { ts: '2026-02-10T08:01:05Z', type: 'turn', detail: { status: 'started' }, tokens_in: 0, tokens_out: 0 },
+    {
+      ts: '2026-02-10T08:01:30Z',
+      type: 'message',
+      detail: 'Planned the task detail route and panels.',
+      tokens_in: 180,
+      tokens_out: 42,
+    },
+    {
+      ts: '2026-02-10T08:03:00Z',
+      type: 'file_edit',
+      detail: { path: 'src/routes/app-routes.tsx' },
+      tokens_in: 300,
+      tokens_out: 120,
+    },
+    { ts: '2026-02-10T08:05:10Z', type: 'result', detail: { text: 'Plan complete.' }, tokens_in: 360, tokens_out: 180 },
+  ],
+  9: [
+    {
+      ts: '2026-02-10T08:10:02Z',
+      type: 'message',
+      detail: 'Implemented the page skeleton.',
+      tokens_in: 40,
+      tokens_out: 12,
+    },
+    { ts: '2026-02-10T08:10:04Z', type: 'turn', detail: { status: 'interrupted' }, tokens_in: 0, tokens_out: 0 },
+  ],
+  15: [
+    {
+      ts: '2026-02-10T09:00:10Z',
+      type: 'message',
+      detail: 'Wired the route to the lazy detail feature.',
+      tokens_in: 60,
+      tokens_out: 18,
+    },
+    {
+      ts: '2026-02-10T09:00:40Z',
+      type: 'bash',
+      detail: { command: 'pnpm vitest run src/features/task-detail' },
+      tokens_in: 90,
+      tokens_out: 30,
+    },
+    {
+      ts: '2026-02-10T09:01:00Z',
+      type: 'result',
+      detail: { text: 'All focused tests passed.' },
+      tokens_in: 120,
+      tokens_out: 44,
+    },
+  ],
+  20: [
+    { ts: '2026-02-10T09:20:10Z', type: 'turn', detail: { status: 'started' }, tokens_in: 0, tokens_out: 0 },
+    {
+      ts: '2026-02-10T09:21:00Z',
+      type: 'message',
+      detail: 'Reviewing the diff against the issue contract.',
+      tokens_in: 400,
+      tokens_out: 88,
+    },
+    {
+      ts: '2026-02-10T09:22:30Z',
+      type: 'file_read',
+      detail: { path: 'docs/design/browser-qa.md' },
+      tokens_in: 220,
+      tokens_out: 0,
+    },
+    { ts: '2026-02-10T09:24:00Z', type: 'bash', detail: { command: 'pnpm check' }, tokens_in: 150, tokens_out: 40 },
+    {
+      ts: '2026-02-10T09:25:00Z',
+      type: 'message',
+      detail: 'Findings recorded in the review report.',
+      tokens_in: 90,
+      tokens_out: 32,
+    },
+  ],
+}
+
+/** Lines appended live by /qa/emit progress/finish emissions. */
+const APPENDED_LOG_LINES = {
+  progress: {
+    ts: '2026-02-10T09:26:00Z',
+    type: 'message',
+    detail: 'Streaming output appended after run progress.',
+    tokens_in: 12,
+    tokens_out: 6,
+  },
+  finish: {
+    ts: '2026-02-10T09:27:00Z',
+    type: 'result',
+    detail: { text: 'Run finished cleanly.' },
+    tokens_in: 30,
+    tokens_out: 12,
+  },
+}
+
+const PROMPTS = {
+  3: '# Prompt for run 3\n\nPlan the task detail route.\n\n- Read the issue contract.\n- Split the feature behind a lazy chunk.\n',
+  9: '# Prompt for run 9\n\nImplement the page skeleton for the task detail route.\n',
+  15: '# Prompt for run 15\n\nWire `/tasks/:id` to the lazy detail feature and keep the tabs keyboard-reachable.\n\n```bash\npnpm vitest run src/features/task-detail\n```\n',
+  18: '# Prompt for run 18\n\nSoak the virtualized run log with many NDJSON pages.\n',
+  20: '# Prompt for run 20\n\nReview the diff against `docs/issue-contract.md`.\n\n1. Check the mobile tabs.\n2. Check the desktop column order.\n3. Record the verdict.\n',
+}
+
+const RUNS = [
+  {
+    id: 3,
+    task_id: TASK_ID,
+    status: 'done',
+    backend: 'codex',
+    model: 'gpt-5',
+    session_id: 'qa-session-3',
+    pid: 101,
+    attempt: 1,
+    target_files: ['src/routes/app-routes.tsx'],
+    changed_files: ['src/routes/app-routes.tsx'],
+    tokens_in: 1200,
+    tokens_out: 340,
+    duration_ms: 252000,
+    started_at: '2026-02-10T08:01:00Z',
+    finished_at: '2026-02-10T08:05:12Z',
+    actor_id: '',
+    trigger_kind: 'task',
+    role: 'lead',
+    stage: 'plan',
+  },
+  {
+    id: 9,
+    task_id: TASK_ID,
+    status: 'interrupted',
+    backend: 'claude',
+    model: 'sonnet-4',
+    session_id: 'qa-session-9',
+    pid: 102,
+    attempt: 1,
+    target_files: [],
+    changed_files: [],
+    tokens_in: 40,
+    tokens_out: 12,
+    duration_ms: 2100,
+    started_at: '2026-02-10T08:10:00Z',
+    finished_at: '2026-02-10T08:10:02Z',
+    actor_id: ACTOR_ID,
+    trigger_kind: 'turn',
+    role: 'worker',
+  },
+  {
+    id: 15,
+    task_id: TASK_ID,
+    status: 'done',
+    backend: 'claude',
+    model: 'sonnet-4',
+    session_id: 'qa-session-15',
+    pid: 103,
+    attempt: 1,
+    target_files: ['src/routes/app-routes.tsx'],
+    changed_files: ['src/features/task-detail/task-detail-route.tsx'],
+    tokens_in: 610,
+    tokens_out: 204,
+    duration_ms: 61000,
+    started_at: '2026-02-10T09:00:00Z',
+    finished_at: '2026-02-10T09:01:01Z',
+    actor_id: ACTOR_ID,
+    trigger_kind: 'turn',
+    role: 'worker',
+  },
+  {
+    // Many-line soak run (600 NDJSON rows, three pages), reached only via
+    // the legacy selector; its ID stays below run 20 so the default
+    // selection is unchanged.
+    id: 18,
+    task_id: TASK_ID,
+    status: 'done',
+    backend: 'codex',
+    model: 'gpt-5',
+    session_id: 'qa-session-18',
+    pid: 105,
+    attempt: 1,
+    target_files: [],
+    changed_files: [],
+    tokens_in: 6000,
+    tokens_out: 1200,
+    duration_ms: 600000,
+    started_at: '2026-02-10T07:00:00Z',
+    finished_at: '2026-02-10T07:10:00Z',
+    actor_id: '',
+    trigger_kind: 'task',
+    role: 'worker',
+    stage: 'soak',
+  },
+  {
+    id: 20,
+    task_id: TASK_ID,
+    status: 'done',
+    backend: 'codex',
+    model: 'gpt-5',
+    session_id: 'qa-session-20',
+    pid: 104,
+    attempt: 1,
+    target_files: ['src/routes/app-routes.tsx'],
+    changed_files: ['src/routes/app-routes.tsx', 'src/components/app-shell.tsx'],
+    tokens_in: 860,
+    tokens_out: 160,
+    duration_ms: 305000,
+    started_at: '2026-02-10T09:20:00Z',
+    finished_at: '2026-02-10T09:25:05Z',
+    actor_id: '',
+    trigger_kind: 'task',
+    role: 'reviewer',
+    stage: 'review',
+  },
+]
+
+const ACTORS = [
+  {
+    id: ACTOR_ID,
+    role: 'worker',
+    label: 'worker · task detail route',
+    backend: 'claude',
+    model: 'sonnet-4',
+    state: 'idle',
+    worktree_path: 'worktrees/qa-task-270',
+    base_sha: '0123456789abcdef0123456789abcdef01234567',
+    target_files: ['src/routes/app-routes.tsx'],
+    changed_files: ['src/features/task-detail/task-detail-route.tsx'],
+    last_action: 'edit file',
+    last_summary: 'Wired the route to the lazy detail feature.',
+    created_at: '2026-02-10T08:00:00Z',
+    updated_at: '2026-02-10T09:01:01Z',
+    closed_at: ZERO_TIME,
+  },
+]
+
+const MAILBOX = [
+  {
+    id: 7,
+    task_id: TASK_ID,
+    to_actor_id: ACTOR_ID,
+    from_actor_id: '',
+    kind: 'base_branch_stale',
+    interrupt: true,
+    status: 'delivered',
+    created_at: '2026-02-10T08:30:00Z',
+    delivered_at: '2026-02-10T08:30:05Z',
+  },
+]
+
+/** Mutable fixture state owned by the QA server for one scenario run. */
+export function createTaskFixture() {
+  const logs = new Map()
+  for (const [runId, lines] of Object.entries(LOG_LINES)) {
+    logs.set(
+      Number(runId),
+      lines.map((line) => JSON.stringify(line)),
+    )
+  }
+  let task = taskSnapshot()
+  let attention = openAttention()
+
+  function taskSnapshot() {
+    return {
+      id: TASK_ID,
+      issue_key: 'ai-daming/clickvibe#270',
+      repo: 'ai-daming/clickvibe',
+      issue_number: 270,
+      title: 'Fixture: implement the task detail route',
+      state: 'needs_input',
+      depends_on: [],
+      steering: ['Keep the console free of private content'],
+      review_rounds: 1,
+      base_drift_rounds: 0,
+      ci_repair_rounds: 0,
+      consecutive_design_trips: 0,
+      created_at: '2026-02-10T08:00:00Z',
+      updated_at: '2026-02-10T09:30:00Z',
+      revision: TASK_REVISION,
+      branch: 'clickvibe/issue-270',
+      pr_number: 299,
+      pr_url: 'https://github.com/ai-daming/clickvibe/pull/299',
+      reviewed_sha: '0123456789abcdef0123456789abcdef01234567',
+      review_report: [
+        '## Verdict',
+        '',
+        '**Approved** with two notes.',
+        '',
+        '- Keep the mobile tabs keyboard-reachable.',
+        '- Bound the log page size.',
+        '',
+        'See the [issue contract](https://github.com/ai-daming/clickvibe/blob/main/docs/issue-contract.md).',
+      ].join('\n'),
+      pending_effect: '',
+    }
+  }
+
+  function openAttention() {
+    return {
+      id: ATTENTION_ID,
+      task_id: TASK_ID,
+      kind: 'needs_input',
+      revision: TASK_REVISION,
+      prompt_text: 'Where should the lazy detail chunk load from?',
+      status: 'open',
+      external_refs: {},
+      created_at: '2026-02-10T09:00:00Z',
+    }
+  }
+
+  return {
+    taskDetail() {
+      return { ...task, runs: RUNS, attention }
+    },
+    taskActors() {
+      return { task_id: TASK_ID, actors: ACTORS, mailbox: MAILBOX }
+    },
+    snapshot() {
+      return { ...task }
+    },
+    logLines(runId) {
+      return logs.get(Number(runId)) ?? []
+    },
+    prompt(runId) {
+      return PROMPTS[Number(runId)] ?? ''
+    },
+    /** Append one fixture line to a run log (cursor-based appends observe it). */
+    appendProgressLine(runId) {
+      logs.get(Number(runId))?.push(JSON.stringify(APPENDED_LOG_LINES.progress))
+    },
+    appendFinishLine(runId) {
+      logs.get(Number(runId))?.push(JSON.stringify(APPENDED_LOG_LINES.finish))
+    },
+    /** Apply a legal reply write: resolve the attention, move to running. */
+    applyReply() {
+      task = {
+        ...task,
+        state: 'running',
+        revision: task.revision + 1,
+        updated_at: '2026-02-10T09:35:00Z',
+      }
+      attention = null
+      return task
+    },
+  }
+}

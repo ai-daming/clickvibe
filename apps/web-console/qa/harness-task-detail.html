@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClickVibe QA — Task Detail Harness</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; background: #f4f4f6; }
+  #screens { grid-area: screens; }
+  @media (min-width: 1100px) { body { display: grid; grid-template: "screens checks" / 1100px minmax(0, 1fr); gap: 12px; } }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+  .panel { background: #fff; border: 1px solid #ccc; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+  button { min-height: 40px; min-width: 96px; margin: 2px 4px 2px 0; }
+  iframe { border: 1px solid #999; background: #fff; display: block; }
+  .ok { color: #0a7d38; font-weight: 600; }
+  .fail { color: #b42318; font-weight: 600; }
+  pre { white-space: pre-wrap; margin: 4px 0; }
+</style>
+</head>
+<body>
+<aside>
+<div class="panel">
+  <strong>ClickVibe task-detail harness</strong>
+  <span id="harness-ready">booting…</span>
+  <div class="row">
+    <button id="btn-login">login</button>
+    <button id="btn-detail">open task</button>
+    <button id="btn-error">missing task GET</button>
+    <button id="btn-layout">mobile layout</button>
+    <button id="btn-tabs">360 tabs</button>
+    <button id="btn-logs">log views</button>
+    <button id="btn-stream">sse cursor</button>
+    <button id="btn-actor">actor selection</button>
+    <button id="btn-select">legacy selector</button>
+    <button id="btn-write">legal write</button>
+    <button id="btn-virtual">virtual log</button>
+    <button id="btn-review">streamdown review</button>
+    <button id="btn-desktop">desktop columns</button>
+  </div>
+</div>
+<div class="panel">
+  <div id="auth-status">pending</div>
+  <div id="m-detail">pending</div>
+  <div id="m-error">pending</div>
+  <div id="m-layout">pending</div>
+  <div id="m-tabs">pending</div>
+  <div id="m-logs">pending</div>
+  <div id="m-stream">pending</div>
+  <div id="m-actor">pending</div>
+  <div id="m-select">pending</div>
+  <div id="m-write">pending</div>
+  <div id="m-virtual">pending</div>
+  <div id="m-review">pending</div>
+  <div id="m-desktop">pending</div>
+  <pre id="detail"></pre>
+</div>
+</aside>
+<div id="screens" class="row">
+  <div><div>390 × 780</div><iframe id="frame-390" width="390" height="780" src="/"></iframe></div>
+  <div><div>360 × 780</div><iframe id="frame-360" width="360" height="780" src="/tasks/qa-task-270"></iframe></div>
+  <div><div>1024 × 840</div><iframe id="frame-desk" width="1024" height="840" src="/tasks/qa-task-270"></iframe></div>
+</div>
+<script type="module" src="/qa/harness-task-detail.mjs"></script>
+</body>
+</html>

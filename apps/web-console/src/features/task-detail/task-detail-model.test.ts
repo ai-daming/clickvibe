@@ -17,8 +17,8 @@ import {
   formatTokens,
   heldRetryMatches,
   humanizeTaskState,
-  interpretEffectCommand,
   isAmbiguousFailure,
+  latestActorRunId,
   matchTaskEvent,
   type PlannedAction,
   parsePendingEffect,
@@ -149,34 +149,6 @@ describe('effect capability helpers (mirrors reconcile.Effect)', () => {
     expect(describePendingEffect(parsePendingEffect('push:abc'))).toBe('Push pending: abc')
     expect(describePendingEffect(parsePendingEffect('update_pr_body:9'))).toBe('Update PR body pending: 9')
     expect(describePendingEffect(parsePendingEffect('weird:x'))).toContain('Unknown pending operation')
-  })
-})
-
-describe('interpretEffectCommand (mirrors reconcile.Effect.Interpret)', () => {
-  const push = parsePendingEffect('push:abc')
-  const merge = parsePendingEffect('merge:abc')
-  const verify = parsePendingEffect('verify_merge:abc')
-
-  it('interprets the exact commands', () => {
-    expect(interpretEffectCommand(push, '/resume')).toEqual({ action: 'resume', confirmed: false })
-    expect(interpretEffectCommand(push, RESUME_CONFIRM_COMMAND)).toEqual({ action: 'resume', confirmed: true })
-    expect(interpretEffectCommand(merge, '/resolve-unmerged')).toEqual({ action: 'resolve_unmerged', confirmed: true })
-    expect(interpretEffectCommand(merge, '/resolve_unmerged')).toEqual({ action: 'resolve_unmerged', confirmed: true })
-    expect(interpretEffectCommand(push, '/cancel')).toEqual({ action: 'cancel', confirmed: false })
-  })
-
-  it('trims surrounding whitespace before exact matching', () => {
-    expect(interpretEffectCommand(push, '  /resume  ')).toEqual({ action: 'resume', confirmed: false })
-  })
-
-  it('never permits a command the effect does not allow', () => {
-    expect(interpretEffectCommand(merge, RESUME_CONFIRM_COMMAND)).toBeNull()
-    expect(interpretEffectCommand(push, '/resolve-unmerged')).toBeNull()
-    expect(interpretEffectCommand(verify, '/resolve-unmerged')).toBeNull()
-    expect(interpretEffectCommand(parsePendingEffect('invalid'), '/resume')).toBeNull()
-    expect(interpretEffectCommand(push, '/resume --confirm extra')).toBeNull()
-    expect(interpretEffectCommand(push, 'please resume')).toBeNull()
-    expect(interpretEffectCommand(push, '')).toBeNull()
   })
 })
 
@@ -616,6 +588,39 @@ describe('selectRunId and activeRunCount', () => {
     expect(control.task.reviewed_sha).toBe('abc')
     expect(control.activeRuns).toBe(1)
     expect(control.attention?.id).toBe(42)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Actor → turn association over the shared run ID namespace
+// ---------------------------------------------------------------------------
+
+describe('latestActorRunId', () => {
+  const runs = [
+    run({ id: 3, status: 'done', actor_id: '' }),
+    run({ id: 9, status: 'interrupted', actor_id: 'a-1' }),
+    run({ id: 12, status: 'done' }), // task run without an actor_id field
+    run({ id: 15, status: 'done', actor_id: 'a-1' }),
+    run({ id: 20, status: 'running', actor_id: 'a-2' }),
+  ]
+
+  it('associates an actor with its newest turn by actor_id, never by position', () => {
+    expect(latestActorRunId(runs, 'a-1')).toBe(15)
+    expect(latestActorRunId(runs, 'a-2')).toBe(20)
+  })
+
+  it('ignores task runs with empty or absent actor_id', () => {
+    expect(latestActorRunId(runs, '')).toBeNull()
+  })
+
+  it('returns null for an unknown actor or empty run list', () => {
+    expect(latestActorRunId(runs, 'a-9')).toBeNull()
+    expect(latestActorRunId([], 'a-1')).toBeNull()
+  })
+
+  it('finds a single turn regardless of list order', () => {
+    const reversed = [...runs].reverse()
+    expect(latestActorRunId(reversed, 'a-1')).toBe(15)
   })
 })
 

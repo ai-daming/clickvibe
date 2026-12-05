@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToString } from 'react-dom/server'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { useSessionStore } from '@/session/store'
@@ -89,9 +89,52 @@ const DETAIL: TaskDetailData = {
       role: 'worker',
     },
     {
-      id: 12,
+      // The actor's newest turn: an actor click must land HERE, not on 9.
+      id: 15,
       task_id: 't-abc',
-      status: 'running',
+      status: 'done',
+      backend: 'claude',
+      model: 'sonnet-4',
+      session_id: 's4',
+      pid: 0,
+      attempt: 1,
+      target_files: [],
+      changed_files: ['src/b.ts'],
+      tokens_in: 40,
+      tokens_out: 20,
+      duration_ms: 61000,
+      started_at: '2026-02-10T09:00:00Z',
+      finished_at: '2026-02-10T09:01:01Z',
+      actor_id: 'a-1',
+      trigger_kind: 'turn',
+      role: 'worker',
+    },
+    {
+      // A soak run with many log pages, reachable via the legacy selector.
+      id: 18,
+      task_id: 't-abc',
+      status: 'done',
+      backend: 'codex',
+      model: 'gpt-5',
+      session_id: 's5',
+      pid: 105,
+      attempt: 1,
+      target_files: [],
+      changed_files: [],
+      tokens_in: 6000,
+      tokens_out: 1200,
+      duration_ms: 600000,
+      started_at: '2026-02-10T09:10:00Z',
+      finished_at: '2026-02-10T09:20:00Z',
+      actor_id: '',
+      trigger_kind: 'task',
+      role: 'worker',
+      stage: 'soak',
+    },
+    {
+      id: 20,
+      task_id: 't-abc',
+      status: 'done',
       backend: 'codex',
       model: 'gpt-5',
       session_id: 's3',
@@ -101,8 +144,9 @@ const DETAIL: TaskDetailData = {
       changed_files: ['src/x.ts'],
       tokens_in: 900,
       tokens_out: 120,
-      duration_ms: 0,
+      duration_ms: 305000,
       started_at: '2026-02-10T09:20:00Z',
+      finished_at: '2026-02-10T09:25:05Z',
       role: 'reviewer',
     },
   ],
@@ -124,6 +168,23 @@ const ACTORS: TaskActorsData = {
       changed_files: ['src/page.tsx'],
       last_action: 'edit file',
       last_summary: 'Implemented the page skeleton.',
+      created_at: '2026-02-10T08:00:00Z',
+      updated_at: '2026-02-10T09:30:00Z',
+      closed_at: '0001-01-01T00:00:00Z',
+    },
+    {
+      id: 'a-2',
+      role: 'reviewer',
+      label: 'reviewer · gate',
+      backend: 'codex',
+      model: 'gpt-5',
+      state: 'idle',
+      worktree_path: '',
+      base_sha: 'abc1234def',
+      target_files: [],
+      changed_files: [],
+      last_action: '',
+      last_summary: '',
       created_at: '2026-02-10T08:00:00Z',
       updated_at: '2026-02-10T09:30:00Z',
       closed_at: '0001-01-01T00:00:00Z',
@@ -230,24 +291,30 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(textOf(html)).toContain('rev 11')
   })
 
-  it('renders three keyboard-accessible tabs with roving tabindex', () => {
+  it('renders the Logs & trace / Actors & mailbox / Controls & details tabs with roving tabindex', () => {
     const html = renderPage()
     expect(html).toContain('role="tablist"')
     expect(html).toContain('aria-label="Task sections"')
-    for (const id of ['overview', 'actors', 'logs']) {
-      expect(html).toContain(`data-testid="tab-${id}"`)
-      expect(html).toContain(`id="tab-${id}"`)
-      expect(html).toContain(`aria-controls="panel-${id}"`)
+    for (const label of ['Logs &amp; trace', 'Actors &amp; mailbox', 'Controls &amp; details']) {
+      expect(html).toContain(label)
     }
-    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="tab-overview"/)
-    const actorsTab = /<button[^>]*data-testid="tab-actors"[^>]*>/.exec(html)?.[0] ?? ''
-    expect(actorsTab).toContain('tabindex="-1"')
+    // Roving tabindex: the default tab (controls) is selected and reachable,
+    // the others are focusable only via the arrow-key roving order.
+    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="tab-controls"/)
+    const logsTab = /<button[^>]*data-testid="tab-logs"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(logsTab).toContain('tabindex="-1"')
+    // Each tab points at its panel; TaskControls owns the inner panel-controls
+    // testid, so the third page panel is panel-details.
+    expect(html).toContain('aria-controls="panel-logs"')
+    expect(html).toContain('aria-controls="panel-actors"')
+    expect(html).toContain('aria-controls="panel-details"')
   })
 
   it('keeps every panel mounted so controls, drafts and the log panel survive tab toggles', () => {
     const html = renderPage()
-    // Active overview content…
-    expect(html).toContain('data-testid="panel-overview"')
+    // Active details content…
+    expect(html).toContain('data-testid="panel-details"')
+    expect(html).toContain('data-testid="panel-controls"')
     // …and the hidden actors/logs panels are still fully rendered in HTML.
     expect(html).toContain('data-testid="panel-actors"')
     expect(html).toContain('Implemented the page skeleton.')
@@ -257,9 +324,13 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
 
   it('hides inactive mobile panels via hidden or an inert measurable offscreen container for logs', () => {
     const html = renderPage()
-    // Overview is the active tab; the actors panel is plain `hidden`.
+    // Details is the default tab; it renders expanded (no standalone hidden).
+    const details = /<div[^>]*data-testid="panel-details"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(details).toContain('flex-1')
+    expect(details).not.toContain(' hidden')
+    // The actors panel is plain `hidden`.
     const actors = /<div[^>]*data-testid="panel-actors"[^>]*>/.exec(html)?.[0] ?? ''
-    expect(actors).toContain('hidden')
+    expect(actors).toContain('"hidden"')
     // The log panel stays measurable (absolute inset-3 keeps a finite box,
     // visibility:hidden keeps layout for a mounted virtualizer), inert + aria-hidden.
     const logs = /<div[^>]*data-testid="panel-logs"[^>]*>/.exec(html)?.[0] ?? ''
@@ -277,7 +348,9 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toContain('data-testid="run-list"')
     expect(html).toContain('data-run-id="3"')
     expect(html).toContain('data-run-id="9"')
-    expect(html).toContain('data-run-id="12"')
+    expect(html).toContain('data-run-id="15"')
+    expect(html).toContain('data-run-id="18"')
+    expect(html).toContain('data-run-id="20"')
     expect(html).toContain('4m 12s')
     expect(html).toContain('1.2k in / 340 out')
   })
@@ -285,16 +358,47 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
   it('selects the newest run by default and passes taskId/runId/backend to LogPanel', () => {
     const html = renderPage()
     expect(html).toContain('data-testid="run-select"')
-    expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-run-id="12"/)
+    expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-run-id="20"/)
     expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-backend="codex"/)
     expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-task="t-abc"/)
-    expect(html).toMatch(/<option[^>]*value="12"[^>]*selected=""/)
+    expect(html).toMatch(/<option[^>]*value="20"[^>]*selected=""/)
+  })
+
+  it('lists every individual turn in the legacy run selector (shared namespace)', () => {
+    const html = renderPage()
+    for (const id of [3, 9, 15, 18]) expect(html).toContain(`<option value="${id}">`)
+    expect(html).toContain('<option value="20" selected="">')
+  })
+
+  it('renders the latest-actor button and per-turn buttons from task.runs.actor_id', () => {
+    const html = renderPage()
+    const latest = /<button([^>]*)data-testid="actor-latest"([^>]*)>/.exec(html)
+    expect(latest).not.toBeNull()
+    const latestAttrs = `${latest?.[1] ?? ''}${latest?.[2] ?? ''}`
+    expect(latestAttrs).toContain('type="button"')
+    expect(latestAttrs).toContain('data-run-id="15"')
+    expect(latestAttrs).not.toContain('disabled')
+    expect(textOf(html)).toContain('2 turns')
+    // Individual turns: one distinct native button per associated run.
+    const turn9 = /<button([^>]*)data-run-id="9"([^>]*)>/.exec(html)
+    expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('data-testid="actor-turn"')
+    expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('aria-pressed="false"')
+    // Buttons never nest and contain only phrasing elements.
+    const latestInner = /<button[^>]*data-testid="actor-latest"[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] ?? ''
+    expect(latestInner).not.toContain('<button')
+    expect(latestInner).not.toContain('<div')
+    expect(latestInner).not.toContain('<p')
+    // The reviewer has no recorded turns: still keyboard-visible but disabled.
+    const a2 = /data-actor-id="a-2"[\s\S]*?<button((?:[^>])*)>/.exec(html)?.[1] ?? ''
+    expect(a2).toContain('disabled=""')
+    expect(a2).toContain('data-turns="0"')
+    expect(a2).toContain('data-testid="actor-latest"')
   })
 
   it('renders selected run timing, tokens and changed files', () => {
     const html = renderPage()
     expect(html).toContain('data-testid="selected-run"')
-    expect(html).toContain('data-run-id="12"')
+    expect(html).toContain('data-run-id="20"')
     expect(html).toContain('src/x.ts')
     expect(html).toContain('900 in / 120 out')
   })
@@ -346,13 +450,32 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toMatch(/data-testid="task-detail-page"[^>]*class="[^"]*h-full[^"]*min-h-0/)
     expect(html).toMatch(/data-testid="task-panels"[^>]*class="[^"]*flex-1/)
   })
+
+  it('truly fills the log panel: the log container is a flex column that grows', () => {
+    const html = renderPage()
+    const container = /<div class="([^"]*)" data-testid="log-panel-container">/.exec(html)?.[1] ?? ''
+    for (const token of ['flex', 'min-h-0', 'flex-1', 'flex-col']) {
+      expect(container.split(' ')).toContain(token)
+    }
+  })
 })
 
 describe('TaskDetailPage composition (desktop >=1024px)', () => {
+  it('renders the three columns Actor → Execution Trace → controls in DOM order', () => {
+    ;(globalThis as { window?: unknown }).window = { matchMedia: matchMediaStub(true) }
+    const html = renderPage()
+    expect(html).toMatch(/data-testid="task-panels"[^>]*class="[^"]*grid grid-cols-\[minmax\(0,0\.95fr\)/)
+    const actorsAt = html.indexOf('data-testid="panel-actors"')
+    const logsAt = html.indexOf('data-testid="panel-logs"')
+    const detailsAt = html.indexOf('data-testid="panel-details"')
+    expect(actorsAt).toBeGreaterThan(-1)
+    expect(logsAt).toBeGreaterThan(actorsAt)
+    expect(detailsAt).toBeGreaterThan(logsAt)
+  })
+
   it('renders all three columns in flow without inert log containers', () => {
     ;(globalThis as { window?: unknown }).window = { matchMedia: matchMediaStub(true) }
     const html = renderPage()
-    expect(html).toMatch(/data-testid="task-panels"[^>]*class="[^"]*grid grid-cols-\[minmax\(0,1\.05fr\)/)
     const logs = /<div[^>]*data-testid="panel-logs"[^>]*>/.exec(html)?.[0] ?? ''
     expect(logs).not.toContain('-left-[9999px]')
     expect(logs).toContain('aria-hidden="false"')
@@ -376,9 +499,13 @@ describe('TaskDetailPage guards', () => {
     expect(html).toContain('data-testid="logs-empty"')
     expect(html).not.toContain('data-testid="log-panel-stub"')
     expect(html).toContain('data-testid="runs-empty"')
+    // Actors without turns render disabled instead of dead clicks.
+    const a1 = /<li[^>]*data-actor-id="a-1"[^>]*><button([^>]*)>/.exec(html)?.[1] ?? ''
+    expect(a1).toContain('disabled=""')
+    expect(a1).toContain('data-turns="0"')
   })
 
-  it('shows the local read error with a manual retry for a failed snapshot', async () => {
+  it('shows the local read error with a manual retry for a failed snapshot in the initial view', async () => {
     const failing = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity, refetchOnMount: false } },
     })
@@ -420,5 +547,35 @@ describe('panel wiring', () => {
     expect(html).toContain('data-testid="task-refresh-retry"')
     expect(html).toContain('Retry refresh')
     expect(html).toContain('outdated')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Route adapter (lazy feature + lazy Markdown + real dependencies)
+// ---------------------------------------------------------------------------
+
+describe('TaskDetailRoute adapter', () => {
+  it('binds the real log panel, lazily code-split Markdown and the main SSE subscription', async () => {
+    const { default: TaskDetailRoute } = await import('./task-detail-route')
+    const html = renderToString(
+      <MemoryRouter initialEntries={['/tasks/t-abc']}>
+        <QueryClientProvider client={makeCache()}>
+          <Routes>
+            <Route path="tasks/:id" element={<TaskDetailRoute />} />
+          </Routes>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    // The real virtualized log panel is composed (its own stable testids).
+    expect(html).toContain('data-testid="run-log-panel"')
+    expect(html).toContain('aria-label="Run log view"')
+    expect(html).toMatch(/data-testid="run-log-scroll"/)
+    // The review report Markdown is lazy: SSR shows the Suspense fallback
+    // because the Streamdown chunk loads client-side only.
+    expect(html).toContain('Loading report…')
+    expect(html).not.toContain('Approved with notes.')
+    // The page shell still renders around it.
+    expect(html).toContain('data-testid="task-detail-page"')
+    expect(html).toContain('data-testid="back-link"')
   })
 })

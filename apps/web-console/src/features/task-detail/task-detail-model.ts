@@ -146,36 +146,6 @@ export function describePendingEffect(effect: PendingEffect): string {
 
 /** The exact literal reply command that explicitly authorizes recovery. */
 export const RESUME_CONFIRM_COMMAND = '/resume --confirm'
-export const RESUME_COMMAND = '/resume'
-export const RESOLVE_UNMERGED_COMMAND = '/resolve-unmerged'
-export const RESOLVE_UNMERGED_ALIAS = '/resolve_unmerged'
-export const CANCEL_COMMAND = '/cancel'
-
-export interface EffectInterpretation {
-  action: 'resume' | 'resolve_unmerged' | 'cancel'
-  confirmed: boolean
-}
-
-/**
- * Mirror `reconcile.Effect.Interpret`: exact-match commands only; a command
- * the effect does not permit is not an action.
- */
-export function interpretEffectCommand(effect: PendingEffect, rawText: string): EffectInterpretation | null {
-  const text = rawText.trim()
-  switch (text) {
-    case CANCEL_COMMAND:
-      return { action: 'cancel', confirmed: false }
-    case RESUME_COMMAND:
-      return effectAllowsResume(effect) ? { action: 'resume', confirmed: false } : null
-    case RESUME_CONFIRM_COMMAND:
-      return effectAllowsResumeConfirm(effect) ? { action: 'resume', confirmed: true } : null
-    case RESOLVE_UNMERGED_COMMAND:
-    case RESOLVE_UNMERGED_ALIAS:
-      return effectAllowsResolveUnmerged(effect) ? { action: 'resolve_unmerged', confirmed: true } : null
-    default:
-      return null
-  }
-}
 
 export function effectAllowsResume(effect: PendingEffect): boolean {
   return effect.kind !== 'invalid'
@@ -367,8 +337,6 @@ export interface PlannedAction {
   exactText: string | null
   /** Sends the live open attention id + attention revision. */
   binding: boolean
-  /** Sends the task revision as a hint (steer; daemon currently ignores it). */
-  sendsTaskRevision: boolean
   enabled: boolean
   /** Why the control is unavailable; null when enabled. */
   disabledReason: string | null
@@ -435,7 +403,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: true,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: reason === null,
           disabledReason: reason,
         },
@@ -447,7 +414,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: reason === null,
           disabledReason: reason,
         },
@@ -467,7 +433,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: true,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: reason === null,
           disabledReason: reason,
         },
@@ -479,7 +444,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: approveReason === null,
           disabledReason: approveReason,
         },
@@ -491,7 +455,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: reason === null,
           disabledReason: reason,
         },
@@ -508,7 +471,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: true,
           exactText: null,
           binding: false,
-          sendsTaskRevision: true,
           enabled: true,
           disabledReason: null,
         },
@@ -525,7 +487,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: false,
-          sendsTaskRevision: false,
           enabled: cancelReason === null,
           disabledReason: cancelReason,
         })
@@ -544,7 +505,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: false,
-          sendsTaskRevision: false,
           enabled: cancelReason === null,
           disabledReason: cancelReason,
         },
@@ -567,7 +527,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: resumeReason === null,
           disabledReason: resumeReason,
         },
@@ -581,7 +540,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: true,
           exactText: RESUME_CONFIRM_COMMAND,
           binding: true,
-          sendsTaskRevision: false,
           enabled: confirmReason === null,
           disabledReason: confirmReason,
         })
@@ -597,7 +555,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           requiresText: false,
           exactText: null,
           binding: true,
-          sendsTaskRevision: false,
           enabled: baseReason === null,
           disabledReason: baseReason,
         })
@@ -610,7 +567,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
         requiresText: false,
         exactText: null,
         binding: true,
-        sendsTaskRevision: false,
         enabled: baseReason === null,
         disabledReason: baseReason,
       })
@@ -737,6 +693,23 @@ export function selectRunId(runs: readonly Pick<TaskRun, 'id'>[], previous: numb
   let newest = runs[0]!
   for (const run of runs) if (run.id > newest.id) newest = run
   return newest.id
+}
+
+/**
+ * The newest run associated with one actor. Legacy actor turns carry the
+ * actor id in `actor_id` inside the shared task.runs ID namespace, so the
+ * association is by payload field and the newest turn is the numerically
+ * highest run ID — never a list position. Task runs (actor_id empty) are
+ * associated with the task itself, not with any actor.
+ */
+export function latestActorRunId(runs: readonly TaskRun[], actorId: string): number | null {
+  if (actorId === '') return null
+  let latest: number | null = null
+  for (const run of runs) {
+    if (run.actor_id !== actorId) continue
+    if (latest === null || run.id > latest) latest = run.id
+  }
+  return latest
 }
 
 // ---------------------------------------------------------------------------

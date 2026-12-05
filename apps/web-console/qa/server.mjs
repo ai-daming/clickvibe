@@ -8,15 +8,29 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 // nested error payloads, SSE stream with keep-alives), and a /qa/* harness
 // root. Launched by the Browser QA CLI with HOST=127.0.0.1, PORT=0 and
 // BROWSER_QA_PORT_FILE; the chosen port is published atomically.
+//
+// Task-detail scenario support (see ./task-detail-fixture.mjs):
+// - GET  /api/v1/tasks/{id}, /tasks/{id}/actors, /tasks/{id}/runs/{run}/logs
+// - POST /tasks/{id}/{reply,steer} and /tasks/{id}/actions/{action} — every
+//   legal write is recorded verbatim (headers + body) into /qa/requests
+// - /qa/emit?kind=progress|finish|unrelated|drop controls the SSE stream so
+//   the harness can assert cursor-based appends and unrelated-event ignores.
 import { createServer } from 'node:http'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  createTaskFixture,
+  TOKEN as FIXTURE_TOKEN,
+  MISSING_TASK_ID,
+  OTHER_TASK_ID,
+  TASK_ID,
+} from './task-detail-fixture.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const DIST_DIR = resolve(process.env.QA_DIST_DIR ?? join(here, '..', '..', 'daemon', 'internal', 'webui', 'dist'))
 const QA_DIR = here
-const VALID_TOKEN = 'fixture-valid-token'
-const BEARER = `Bearer ${VALID_TOKEN}`
+const VALID_TOKEN = FIXTURE_TOKEN
+const BEARER_PREFIX = 'Bearer '
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -27,8 +41,75 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
 }
 
-/** Requests to the fixture API, for exact GET/Bearer assertions. */
+/** Requests to the fixture API, for exact GET/Bearer/write assertions. */
 const requestLog = []
+
+const fixture = createTaskFixture()
+
+/** Connected SSE clients of /api/v1/events/stream (per-connection id cursor). */
+const sseClients = new Set()
+
+function writeSseFrame(client, event, data) {
+  client.nextId += 1
+  try {
+    client.res.write(`id: ${client.nextId}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  } catch {
+    sseClients.delete(client)
+  }
+}
+
+function progressFrame(taskId, runId) {
+  return {
+    run_id: runId,
+    task_id: taskId,
+    parent_run_id: null,
+    role: 'reviewer',
+    type: 'log',
+    action: 'append',
+    ts: '2026-02-10T09:26:00Z',
+    elapsed_ms: 1200,
+    tokens_in: 12,
+    tokens_out: 6,
+  }
+}
+
+function emitSse(kind, taskId, runId) {
+  switch (kind) {
+    case 'progress': {
+      fixture.appendProgressLine(runId)
+      for (const client of [...sseClients]) writeSseFrame(client, 'run.progress', progressFrame(taskId, runId))
+      return { emitted: kind, task_id: taskId, run_id: runId, clients: sseClients.size }
+    }
+    case 'finish': {
+      fixture.appendFinishLine(runId)
+      for (const client of [...sseClients]) writeSseFrame(client, 'run.finished', progressFrame(taskId, runId))
+      return { emitted: kind, task_id: taskId, run_id: runId, clients: sseClients.size }
+    }
+    case 'unrelated': {
+      for (const client of [...sseClients]) {
+        writeSseFrame(client, 'run.progress', progressFrame(OTHER_TASK_ID, 99))
+        writeSseFrame(client, 'task.updated', { task_id: OTHER_TASK_ID })
+      }
+      return { emitted: kind, clients: sseClients.size }
+    }
+    case 'drop': {
+      // Clean end-of-stream (no transport error frame): the app must treat
+      // the premature close as a disconnect and resume with Last-Event-ID.
+      for (const client of [...sseClients]) {
+        sseClients.delete(client)
+        if (client.keepAlive) clearInterval(client.keepAlive)
+        try {
+          client.res.end()
+        } catch {
+          client.res.destroy()
+        }
+      }
+      return { emitted: kind, dropped: sseClients.size }
+    }
+    default:
+      return { error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop' } }
+  }
+}
 
 const NODE_INFO = {
   node_id: 'qa-node',
@@ -55,7 +136,7 @@ function sendJSON(res, status, body) {
 
 function bearerOf(req) {
   const header = req.headers.authorization ?? ''
-  return header.startsWith('Bearer ') ? header.slice('Bearer '.length) : ''
+  return header.startsWith(BEARER_PREFIX) ? header.slice(BEARER_PREFIX.length) : ''
 }
 
 function startEventStream(res) {
@@ -65,15 +146,159 @@ function startEventStream(res) {
     'X-Accel-Buffering': 'no',
   })
   res.write('retry: 3000\n\n')
-  let id = 0
-  const sendEvent = () => {
-    id += 1
-    res.write(`id: ${id}\nevent: task.updated\ndata: {"task_id":"qa-task-${id}"}\n\n`)
+  const client = { res, nextId: 0, keepAlive: null }
+  // One unrelated initial frame: the app must not refresh anything for it.
+  writeSseFrame(client, 'task.updated', { task_id: OTHER_TASK_ID })
+  client.keepAlive = setInterval(() => {
+    try {
+      res.write(': keep-alive\n\n')
+    } catch {
+      clearInterval(client.keepAlive)
+    }
+  }, 1000)
+  sseClients.add(client)
+  res.on('close', () => {
+    if (client.keepAlive) clearInterval(client.keepAlive)
+    sseClients.delete(client)
+  })
+}
+
+const TASK_API = /^\/api\/v1\/tasks\/([^/]+)(\/.*)?$/
+
+function notFound(res, message) {
+  sendJSON(res, 404, { error: { code: 'not_found', message } })
+}
+
+async function serveTaskApi(req, res, taskId, rest, url) {
+  if (bearerOf(req) !== VALID_TOKEN) {
+    sendJSON(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } })
+    return
   }
-  sendEvent()
-  sendEvent()
-  const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 1000)
-  res.on('close', () => clearInterval(keepAlive))
+  if (req.method === 'GET') {
+    requestLog.push({
+      path: pathname0(req) + url.search,
+      method: 'GET',
+      authorization: req.headers.authorization ?? null,
+    })
+  }
+  if (rest === null || rest === '' || rest === '/') {
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
+      return
+    }
+    if (taskId === MISSING_TASK_ID) notFound(res, 'task not found')
+    else if (taskId !== TASK_ID) notFound(res, 'task not found')
+    else sendJSON(res, 200, fixture.taskDetail())
+    return
+  }
+  if (rest === '/actors') {
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
+      return
+    }
+    if (taskId !== TASK_ID) notFound(res, 'task not found')
+    else sendJSON(res, 200, fixture.taskActors())
+    return
+  }
+  const logsMatch = /^\/runs\/(\d+)\/logs$/.exec(rest)
+  if (logsMatch) {
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
+      return
+    }
+    if (taskId !== TASK_ID) {
+      notFound(res, 'task not found')
+      return
+    }
+    const runId = Number(logsMatch[1])
+    if (fixture.logLines(runId).length === 0 && fixture.prompt(runId) === '') {
+      notFound(res, 'run not found')
+      return
+    }
+    if (url.searchParams.get('prompt') === 'true') {
+      const body = fixture.prompt(runId)
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Length': Buffer.byteLength(body),
+      })
+      res.end(body)
+      return
+    }
+    const total = fixture.logLines(runId)
+    const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset') ?? '0', 10) || 0)
+    const limit = Math.min(1000, Math.max(1, Number.parseInt(url.searchParams.get('limit') ?? '200', 10) || 200))
+    const lines = total.slice(offset, offset + limit)
+    const nextOffset = offset + lines.length
+    const hasMore = nextOffset < total.length
+    const body = lines.length > 0 ? `${lines.join('\n')}\n` : ''
+    res.writeHead(200, {
+      'Content-Type': 'application/x-ndjson',
+      'Cache-Control': 'no-store',
+      'X-Next-Offset': String(nextOffset),
+      'X-Has-More': hasMore ? 'true' : 'false',
+      'Content-Length': Buffer.byteLength(body),
+    })
+    res.end(body)
+    return
+  }
+  const writeMatch = /^\/(actions\/)?(reply|steer|approve_merge|resume|resolve_unmerged|cancel)$/.exec(rest)
+  if (writeMatch) {
+    if (req.method !== 'POST') {
+      sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'POST only' } })
+      return
+    }
+    if (taskId !== TASK_ID) {
+      notFound(res, 'task not found')
+      return
+    }
+    const contentType = req.headers['content-type'] ?? ''
+    const idempotencyKey = req.headers['idempotency-key'] ?? ''
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      parsed = undefined
+    }
+    // Record the observed wire shape for the harness's legality assertions.
+    requestLog.push({
+      path: pathname0(req) + url.search,
+      method: 'POST',
+      authorization: req.headers.authorization ?? null,
+      contentType,
+      idempotencyKey: idempotencyKey === '' ? null : idempotencyKey,
+      body: raw,
+    })
+    if (
+      !contentType.startsWith('application/json') ||
+      idempotencyKey === '' ||
+      typeof parsed !== 'object' ||
+      parsed === null
+    ) {
+      sendJSON(res, 400, {
+        error: { code: 'bad_request', message: 'write needs JSON body, Content-Type and Idempotency-Key' },
+      })
+      return
+    }
+    const action = writeMatch[2]
+    if (action === 'reply') {
+      const text = typeof parsed.text === 'string' ? parsed.text : ''
+      if (text === '') {
+        sendJSON(res, 400, { error: { code: 'bad_request', message: 'reply needs non-empty text' } })
+        return
+      }
+      fixture.applyReply()
+    }
+    sendJSON(res, 200, { task: fixture.snapshot() })
+    return
+  }
+  notFound(res, 'resource not found')
+}
+
+function pathname0(req) {
+  return req.url === undefined ? '' : new URL(req.url, 'http://invalid').pathname
 }
 
 function serveFile(res, filePath, cacheable) {
@@ -127,6 +352,18 @@ const server = createServer((req, res) => {
     sendJSON(res, 200, { requests: requestLog })
     return
   }
+  if (pathname === '/qa/emit') {
+    sendJSON(
+      res,
+      200,
+      emitSse(
+        url.searchParams.get('kind') ?? '',
+        url.searchParams.get('task_id') ?? TASK_ID,
+        Number(url.searchParams.get('run_id') ?? '0'),
+      ),
+    )
+    return
+  }
   if (pathname.startsWith('/qa/')) {
     const candidate = resolve(join(QA_DIR, pathname.slice('/qa/'.length)))
     if (candidate.startsWith(QA_DIR + sep) && existsSync(candidate) && statSync(candidate).isFile()) {
@@ -160,6 +397,7 @@ const server = createServer((req, res) => {
       path: pathname + url.search,
       method: req.method,
       authorization: req.headers.authorization ?? null,
+      lastEventId: req.headers['last-event-id'] ?? null,
     })
     if (req.method !== 'GET' || bearerOf(req) !== VALID_TOKEN) {
       sendJSON(res, req.method === 'GET' ? 401 : 405, {
@@ -171,6 +409,11 @@ const server = createServer((req, res) => {
       return
     }
     startEventStream(res)
+    return
+  }
+  const taskMatch = TASK_API.exec(pathname)
+  if (taskMatch) {
+    void serveTaskApi(req, res, decodeURIComponent(taskMatch[1] ?? ''), taskMatch[2] ?? null, url)
     return
   }
   if (pathname.startsWith('/api/')) {
