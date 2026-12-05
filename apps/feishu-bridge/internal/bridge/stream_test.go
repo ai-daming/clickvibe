@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -37,37 +38,34 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 		name          string
 		pendingEffect string
 		wantResume    bool
-		wantRetry     bool
-		wantStage     string
+		wantConfirm   bool
+		wantUnmerged  bool
 	}{
-		{"no pending effect", "", true, false, ""},
-		{"unknown effect", "future:abc123", false, false, ""},
-		{"missing identity", "merge:", false, false, ""},
-		{"blank identity", "push: ", false, false, ""},
-		{"merge pending effect", "merge:abc123", true, true, "（合并交付阶段）"},
-		{"push pending effect", "push:def456", true, false, "（开发执行阶段）"},
-		{"create PR pending effect", "create_pr:abc123", true, false, "（开发执行阶段）"},
-		{"update PR body pending effect", "update_pr_body:abc123", true, false, "（开发执行阶段）"},
+		{"no pending effect", "", true, false, false},
+		{"unknown effect", "future:abc123", false, false, false},
+		{"missing identity", "merge:", false, false, false},
+		{"blank identity", "push: ", false, false, false},
+		{"merge pending effect", "merge:abc123", true, false, true},
+		{"push pending effect", "push:def456", true, true, false},
+		{"create PR pending effect", "create_pr:abc123", true, true, false},
+		{"update PR body pending effect", "update_pr_body:abc123", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
+			daemon := newMockDaemon()
+			t.Cleanup(daemon.close)
 			const attentionID int64 = 10
 			eventTask := testTask(stateReconcile)
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
 			liveTask.ReconcileReason = strings.Repeat("操作结果不明。", maxFeishuText)
-			client := daemonclient.New(testNode, "http://daemon.test", "test-token", &http.Client{
-				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/t1" {
-						t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
-					}
-					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{
-						Task: liveTask, Attention: testAttention(kindReconcile, attentionID, 2),
-					})
-				}),
-			})
-			binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
-			if err := svc.notifyAttentionState(t.Context(), binding, eventTask, client); err != nil {
+			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
+			seedTaskBinding(t, st)
+			binding, err := st.BindingByIssue(t.Context(), testIssue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.notifyAttentionState(t.Context(), testRoute("compact"), binding, eventTask, daemon.roundTripperClient()); err != nil {
 				t.Fatalf("notifyAttentionState: %v", err)
 			}
 			item, ok := notificationItem(t, st, fmt.Sprintf("notify:%s:%s:%d", testIssue, kindReconcile, attentionID))
@@ -75,13 +73,16 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantRetry)
+			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
 			// The notification outbox annotates the correct known stage.
-			if tc.wantStage != "" && !strings.Contains(payload.Text, tc.wantStage) {
-				t.Fatalf("reconcile outbox missing the %s stage annotation: %q", tc.wantStage, payload.Text)
+			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
+				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
 			}
-			if !strings.Contains(payload.Text, "操作结果不明。") {
-				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
+			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
+				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
+			}
+			if !strings.Contains(payload.Text, "操作结果不明。") || !strings.HasSuffix(payload.Text, "\n"+issueLink) {
+				t.Fatalf("reconcile prompt lost the cause or issue link: %q", payload.Text)
 			}
 		})
 	}
@@ -95,23 +96,27 @@ func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return w.Result(), nil
 }
 
-// assertReconcileCommands pins which recovery commands a reconcile surface
-// advertises: /resume read-back and /cancel where the journal permits, and
-// the canonical /retry-merge only for a recorded merge (#273). The
-// historical /resolve-unmerged, /resolve_unmerged aliases and the delivery
-// /resume --confirm authorization stay accepted inbound but are never
-// advertised on any surface.
-func assertReconcileCommands(t *testing.T, text string, wantResume, wantRetry bool) {
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm, wantUnmerged bool) {
 	t.Helper()
 	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
 		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
 	}
-	if got := strings.Contains(text, "/retry-merge"); got != wantRetry {
-		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantRetry, text)
+	if got := strings.Contains(text, "/retry-merge"); got != wantUnmerged {
+		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantUnmerged, text)
 	}
-	for _, hidden := range []string{"/resolve-unmerged", "/resolve_unmerged", "/resume --confirm"} {
-		if strings.Contains(text, hidden) {
-			t.Fatalf("reconcile prompt must not advertise %s: %q", hidden, text)
+	if strings.Contains(text, "/resume --confirm") != wantConfirm {
+		t.Fatalf("incorrect explicit confirmation guidance, want confirm=%t: %q", wantConfirm, text)
+	}
+	// The read-back guidance only ships with a journaled operation; the
+	// no-effect prompt keeps the plain continue/cancel wording.
+	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume（核对") {
+		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
+	}
+	if wantUnmerged {
+		for _, phrase := range []string{"/resume（核对是否已合并）", "/retry-merge（确认未合并并重试合并）"} {
+			if !strings.Contains(text, phrase) {
+				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
+			}
 		}
 	}
 }
@@ -120,20 +125,20 @@ func assertReconcileCommands(t *testing.T, text string, wantResume, wantRetry bo
 // fallback: an empty task reconcile reason renders the attention prompt,
 // with legacy persisted command suffixes trimmed.
 func TestReconcileOutboxFallsBackToAttentionPrompt(t *testing.T) {
-	svc, st := newTestService(t, testRoute("compact"))
+	svc, _ := newTestService(t, testRoute("compact"))
 	const attentionID int64 = 10
 	task := testTask(stateReconcile)
 	task.PendingEffect = "push:def456"
 	task.ReconcileReason = ""
 	attention := testAttention(kindReconcile, attentionID, 2)
-	attention.PromptText = "The daemon stopped during the development stage. A durable operation was still pending. If the remote write did not happen, use resume."
+	attention.PromptText = "The daemon stopped during the development stage. A durable operation was still pending. password=q7short If the remote write did not happen, use resume."
 	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 	payload := decodePayload(t, svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention))
 	if !strings.Contains(payload.Text, "A durable operation was still pending.") ||
-		strings.Contains(payload.Text, "use resume") || strings.Contains(payload.Text, "If the remote write") {
+		strings.Contains(payload.Text, "use resume") || strings.Contains(payload.Text, "If the remote write") ||
+		strings.Contains(payload.Text, "q7short") || !strings.Contains(payload.Text, "[REDACTED]") {
 		t.Fatalf("the attention fallback lost the diagnostic or leaked a legacy suffix: %q", payload.Text)
 	}
-	_ = st
 }
 
 func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
@@ -142,7 +147,7 @@ func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
 	attention := testAttention(kindNeedsInput, 10, 2)
 	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 	payload := decodePayload(t, svc.attentionOutbox(binding, task, *attention))
-	for _, command := range []string{"/resume", "/resolve-unmerged", "/cancel"} {
+	for _, command := range []string{"/resume", "/retry-merge", "/cancel"} {
 		if strings.Contains(payload.Text, command) {
 			t.Fatalf("needs_input advertised %s: %q", command, payload.Text)
 		}
@@ -1300,4 +1305,518 @@ func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
 	if got := countKeys(t, st, "notify:ai-daming/clickvibe#9"); got != 1 {
 		t.Fatalf("exactly one notification expected, got %d (%v)", got, pendingKeys(t, st))
 	}
+}
+
+func TestRecoveryBroadcastScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, mismatch string
+		runs                   []daemonclient.TaskRun
+		wantNotice, wantRole   bool
+	}{
+		{"task event", "task", "", []daemonclient.TaskRun{}, true, true},
+		{"resync snapshot", "snapshot", "", []daemonclient.TaskRun{}, true, true},
+		{"detached resync root", "root", "", []daemonclient.TaskRun{}, true, true},
+		{"attention event", "attention", "", []daemonclient.TaskRun{}, true, true},
+		{"attention already replaced", "attention", "attention", []daemonclient.TaskRun{}, false, false},
+		{"attention revision changed", "attention", "revision", []daemonclient.TaskRun{}, false, false},
+		{"snapshot detail wrong repo", "snapshot", "repo", []daemonclient.TaskRun{}, false, false},
+		{"detached detail wrong issue", "root", "issue", []daemonclient.TaskRun{}, false, false},
+		{"bound node mismatch", "task", "node", []daemonclient.TaskRun{}, false, false},
+		{"broadcast without configured role", "task", "role", []daemonclient.TaskRun{}, true, false},
+		{"task event with future-unknown run status", "task", "",
+			[]daemonclient.TaskRun{{Status: "future-unknown-status"}}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := testRoute("compact")
+			if tc.mismatch == "role" {
+				route.MergeApprovers = nil
+			}
+			svc, st := newTestService(t, route)
+			const daemonSecret, botSecret = "synthetic-configured-daemon", "synthetic-configured-bot"
+			svc.Config.Daemons = []config.Daemon{{NodeID: testNode, Token: daemonSecret}}
+			svc.Config.Bots = map[string]config.Bot{testBot: {AppSecret: botSecret}}
+			daemon := newMockDaemon()
+			client := daemon.roundTripperClient()
+			svc.Owners[testRepo] = client
+			node := &nodeState{client: client, revs: map[string]int64{}, taskIndex: map[string]taskRef{}}
+			if tc.source != "root" {
+				binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+				if tc.mismatch == "node" {
+					// The placeholder already names testNode, so use a
+					// different stream owner to simulate the mismatch.
+					node.client = daemonclient.New("another-node", "http://in-memory", "unused", &http.Client{Transport: daemon.transport(nil)})
+					svc.Owners[testRepo] = node.client
+				}
+				if err := st.UpdateBindingTask(t.Context(), binding.IssueKey, testNode, "t1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			eventTask := testTask(stateReconcile)
+			eventAttention := testAttention(kindReconcile, 10, 2)
+			liveTask, liveAttention := eventTask, *eventAttention
+			liveTask.PendingEffect = "merge:pr/12"
+			liveTask.ReconcileReason = "review request failed\npassword=\"synthetic pass phrase\" token=secret-token\r\n" +
+				"Authorization: Bearer synthetic-bearer " + daemonSecret + " " + botSecret + " " + strings.Repeat("长", 3200) + " BUDGET-END"
+			switch tc.mismatch {
+			case "attention":
+				liveAttention.ID++
+			case "revision":
+				liveAttention.Revision++
+			case "repo":
+				liveTask.Repo = "another/repo"
+			case "issue":
+				liveTask.IssueKey, liveTask.IssueNumber = "1b-coach/mr-1b#8", 8
+			}
+			daemon.setTask(liveTask, &liveAttention)
+			daemon.setRuns(liveTask.ID, tc.runs, true)
+			var err error
+			switch tc.source {
+			case "root", "snapshot":
+				err = svc.processSnapshotTask(t.Context(), node, &eventTask)
+			case "attention":
+				err = svc.handleAttentionEvent(t.Context(), node, eventAttention)
+			default:
+				err = svc.processTask(t.Context(), node, &eventTask)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := notifyKey(testIssue, kindReconcile, "10")
+			item, ok := notificationItem(t, st, key)
+			if ok != tc.wantNotice {
+				t.Fatalf("notification presence = %t, want %t (%v)", ok, tc.wantNotice, pendingKeys(t, st))
+			}
+			if !ok {
+				if countKeys(t, st, "notify:") != 0 {
+					t.Fatalf("wrong-scope notification: %v", pendingKeys(t, st))
+				}
+				return
+			}
+			if tc.source == "root" && !item.Root {
+				t.Fatal("detached reconcile notice did not become the root")
+			}
+			body := decodePayload(t, item).Text
+			cause, _, _ := strings.Cut(body, "\n")
+			if !strings.Contains(cause, "人工核对") || !strings.Contains(cause, "review request failed") ||
+				strings.ContainsRune(cause, '\r') || !strings.HasSuffix(body, "\n"+issueLink) {
+				t.Fatalf("unexpected diagnostic or issue link: %.200q", body)
+			}
+			for _, secret := range []string{"synthetic pass phrase", "secret-token", "synthetic-bearer", daemonSecret, botSecret, "BUDGET-END"} {
+				if strings.Contains(body, secret) {
+					t.Fatalf("notification retained %q", secret)
+				}
+			}
+			if strings.Contains(body, "项目管理员可回复") != tc.wantRole ||
+				strings.Contains(body, "/resume") != tc.wantRole ||
+				strings.Contains(body, "/retry-merge") != tc.wantRole ||
+				strings.Contains(body, "/cancel") != tc.wantRole {
+				_, guidance, _ := strings.Cut(body, "\n")
+				t.Fatalf("unexpected recovery guidance: %q", guidance)
+			}
+		})
+	}
+}
+
+func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
+	t.Setenv("ZAI_API_KEY", "synthetic-run-config")
+	svc, st, _ := frontDeskHarness(t, stateRunning, nil)
+	binding, err := st.BindingByIssue(t.Context(), testIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := testTask(stateRunning)
+	node := &nodeState{taskIndex: map[string]taskRef{
+		task.ID: boundTaskRef(testRoute("compact"), binding, &task),
+	}}
+	data, err := json.Marshal(daemonclient.RunLifecycle{
+		TaskID: task.ID, RunID: 7, Role: "worker", Status: "failed",
+		Summary: "worker disconnected\npassword='synthetic run secret'\rtoken=synthetic-run-token\npassword=q7short provider synthetic-run-config",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.handleEvent(t.Context(), node, daemonclient.Event{ID: "40", Type: "run.finished", Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	item, err := st.LatestExecutionCardProgress(t.Context(), executionCardKey(testIssue))
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decodePayload(t, item).IntakeCard
+	if card == nil || len(card.Workers) != 1 || len(card.ExecutionSteps) != 1 {
+		t.Fatalf("unexpected execution card: %+v", card)
+	}
+	for _, text := range []string{card.ExecutionSteps[0].Text, card.Workers[0].Activity} {
+		if !strings.Contains(text, "worker disconnected") || strings.ContainsAny(text, "\r\n") ||
+			strings.Contains(text, "synthetic") || strings.Contains(text, "q7short") {
+			t.Fatalf("unsafe diagnostic: %q", text)
+		}
+	}
+}
+
+func TestTransportNoticeStreamToCardOutbox(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	daemon := newMockDaemon()
+	ctx := t.Context()
+	seedBinding(t, st, testIssue, testRequester, stateRunning)
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask(stateRunning)
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+
+	waitCursor := func(want string) {
+		t.Helper()
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == want
+		}, "SSE cursor "+want)
+	}
+	waitCursor("10")
+	send := func(id, kind, action string) {
+		t.Helper()
+		err := daemon.sendEvent(id, "run.progress", daemonclient.Progress{
+			TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Label: "组件接入",
+			Type: kind, Action: action, TS: clock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCursor(id)
+	}
+
+	anchor := executionCardKey(testIssue)
+	send("11", "thinking", "")
+	_, before := latestExecutionCard(t, st, anchor)
+	send("12", "transport_notice", "reconnect 2/5")
+	send("13", "transport_notice", "reconnect 3/5")
+	send("14", "transport_notice", "reconnect 2/5")
+	send("15", "transport_notice", "fallback https")
+	send("16", "transport_notice", "fallback https")
+	send("17", "transport_notice", "reconnect 4/5")
+	send("18", "transport_notice", "fallback https://example.invalid/private")
+	send("19", "future_notice", "fallback https")
+	send("20", "transport_notice", "fallback Bearer private")
+
+	item, after := latestExecutionCard(t, st, anchor)
+	want := []string{
+		"🛠️ 组件接入 · 正在分析",
+		"🛠️ 组件接入 · 连接重试中（2/5）",
+		"🛠️ 组件接入 · 已切换至 HTTPS 传输",
+		"🛠️ 组件接入 · 传输方式降级",
+	}
+	if got := timelineTexts(after.IntakeCard); !slices.Equal(got, want) {
+		t.Fatalf("timeline = %q, want %q", got, want)
+	}
+	if !slices.Equal(before.IntakeCard.Workers, after.IntakeCard.Workers) ||
+		after.IntakeCard.Anchor != anchor || after.IntakeCard.Finished {
+		t.Fatalf("transport notices changed worker rows or card lifecycle: %+v", after.IntakeCard)
+	}
+	if item.Key != anchor+"/update/18" || countKeys(t, st, anchor) != 4 {
+		t.Fatalf("unexpected outbox snapshots: %v", pendingKeys(t, st))
+	}
+}
+
+// TestTransportNoticeCrossWindowGroupsIdenticalNotices drives the real SSE
+// dispatch end to end: with the existing five-second throttle intact, an
+// accepted notice after the window must share the durable outbox timeline
+// group of the identical preceding notice from the same task and actor
+// (first time, latest time, accepted count), while a same-label actor of a
+// distinct identity keeps its own group.
+func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	daemon := newMockDaemon()
+	ctx := t.Context()
+	seedBinding(t, st, testIssue, testRequester, stateRunning)
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask(stateRunning)
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+
+	waitCursor := func(want string) {
+		t.Helper()
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == want
+		}, "SSE cursor "+want)
+	}
+	waitCursor("10")
+	anchor := executionCardKey(testIssue)
+	t0 := clock.Now()
+	notice := func(id, actor string, run int64, advance time.Duration) {
+		t.Helper()
+		clock.Advance(advance)
+		err := daemon.sendEvent(id, "run.progress", daemonclient.Progress{
+			TaskID: "t1", Role: "worker", RunID: run, ActorID: actor, Label: "组件接入",
+			Type: "transport_notice", Action: "reconnect 2/5", TS: clock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCursor(id)
+	}
+	if err := daemon.sendEvent("11", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Label: "组件接入",
+		Type: "thinking", TS: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitCursor("11")
+	notice("12", "w-1", 8, 0)             // t0: accepted, opens the group
+	notice("13", "w-1", 8, 4*time.Second) // t4: inside the throttle window, no snapshot
+	notice("14", "w-1", 8, 1*time.Second) // t5: window expired, joins the group
+	notice("15", "w-2", 9, 0)             // same label, distinct actor: separate group
+
+	if countKeys(t, st, anchor+"/update/13") != 0 {
+		t.Fatalf("throttled notice persisted a snapshot: %v", pendingKeys(t, st))
+	}
+	item, card := latestExecutionCard(t, st, anchor)
+	if item.Key != anchor+"/update/15" || countKeys(t, st, anchor+"/update/") != 3 {
+		t.Fatalf("unexpected snapshots: %s (%v)", item.Key, pendingKeys(t, st))
+	}
+	if !slices.Equal(timelineTexts(card.IntakeCard), []string{
+		"🛠️ 组件接入 · 正在分析", "🛠️ 组件接入 · 连接重试中（2/5）", "🛠️ 组件接入 · 连接重试中（2/5）",
+	}) {
+		t.Fatalf("timeline texts = %q", timelineTexts(card.IntakeCard))
+	}
+	steps := card.IntakeCard.ExecutionSteps
+	group, other := steps[1], steps[2]
+	if group.Count != 2 || !group.Since.Equal(t0) || !group.At.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("consecutive group lost its time range and count: %+v", group)
+	}
+	if group.Notice != (store.ExecutionNotice{TaskID: "t1", ActorID: "w-1"}) {
+		t.Fatalf("group notice identity = %+v", group.Notice)
+	}
+	if other.Count != 0 || !other.Since.IsZero() || !other.At.Equal(t0.Add(5*time.Second)) ||
+		other.Notice != (store.ExecutionNotice{TaskID: "t1", ActorID: "w-2"}) {
+		t.Fatalf("same-label actor must keep its own group: %+v", other)
+	}
+}
+
+func TestTransportNoticeSuppressionScopeExpiryAndReplay(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	otherIssue := "1b-coach/mr-1b#8"
+	tasks := map[string]taskRef{
+		"t1":    {issueKey: testIssue, state: stateRunning, mode: "compact"},
+		"t2":    {issueKey: otherIssue, state: stateRunning, mode: "compact"},
+		"quiet": {issueKey: "1b-coach/mr-1b#9", state: stateRunning, mode: "quiet"},
+	}
+	node := &nodeState{taskIndex: tasks}
+	send := func(id, task, actor string, run int64, action string) {
+		t.Helper()
+		sendRunFrame(t, svc, node, id, "run.progress", daemonclient.Progress{
+			TaskID: task, Role: "worker", ActorID: actor, RunID: run,
+			Label: "同名", Type: "transport_notice", Action: action, TS: clock.Now(),
+		})
+	}
+	send("21", "t1", "a", 8, "reconnect 1/5")
+	send("22", "t1", "b", 9, "reconnect 1/5")
+	send("23", "t2", "a", 8, "reconnect 1/5")
+	send("24", "t1", "", 8, "reconnect 2/5")
+	send("25", "t1", "", 9, "reconnect 2/5")
+	send("26", "t1", "", 9, "reconnect 3/5")
+	send("27", "quiet", "a", 8, "reconnect 1/5")
+	if got := countKeys(t, st, executionCardKey(tasks["quiet"].issueKey)); got != 0 {
+		t.Fatalf("quiet route emitted %d snapshots", got)
+	}
+	anchor := executionCardKey(testIssue)
+	item, card := latestExecutionCard(t, st, anchor)
+	if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{
+		"🛠️ 同名 · 连接重试中（1/5）", "🛠️ 同名 · 连接重试中（1/5）",
+		"🛠️ 同名 · 连接重试中（2/5）", "🛠️ 同名 · 连接重试中（2/5）",
+	}) || item.Key != anchor+"/update/25" || len(card.IntakeCard.Workers) != 0 {
+		t.Fatalf("suppression crossed actor or legacy run identities: %s %q", item.Key, got)
+	}
+	if _, other := latestExecutionCard(t, st, executionCardKey(otherIssue)); len(other.IntakeCard.ExecutionSteps) != 1 {
+		t.Fatalf("suppression crossed tasks: %q", timelineTexts(other.IntakeCard))
+	}
+
+	// A cache reset still leaves the durable event-ID guard in place.
+	node = &nodeState{taskIndex: tasks}
+	send("25", "t1", "", 9, "reconnect 2/5")
+	if replay, _ := latestExecutionCard(t, st, anchor); replay.ID != item.ID {
+		t.Fatalf("replayed event added snapshot %s", replay.Key)
+	}
+	send("28", "t1", "a", 8, "reconnect 2/5")
+	clock.Advance(transportNoticeWindow)
+	send("29", "t1", "a", 8, "reconnect 3/5")
+	if latest, _ := latestExecutionCard(t, st, anchor); latest.Key != anchor+"/update/29" {
+		t.Fatalf("expired window suppressed notice: %s", latest.Key)
+	}
+}
+
+func TestTransportNoticeStoreFailureStaysReplayable(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	node := &nodeState{taskIndex: map[string]taskRef{
+		"t1": {issueKey: testIssue, state: stateRunning, mode: "compact"},
+	}}
+	data, err := json.Marshal(daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1",
+		Type: "transport_notice", Action: "reconnect 1/5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec("CREATE TRIGGER reject_transport_snapshot BEFORE INSERT ON outbox " +
+			"BEGIN SELECT RAISE(ABORT, 'test transport snapshot failure'); END")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	event := daemonclient.Event{ID: "201", Type: "run.progress", Data: data}
+	for range 2 {
+		if err := svc.handleEvent(t.Context(), node, event); err == nil || !strings.Contains(err.Error(), "test transport snapshot failure") {
+			t.Fatalf("store failure should propagate on each delivery, got %v", err)
+		}
+	}
+	if err := st.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec("DROP TRIGGER reject_transport_snapshot")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.handleEvent(t.Context(), node, event); err != nil {
+		t.Fatal(err)
+	}
+	_, payload := latestExecutionCard(t, st, executionCardKey(testIssue))
+	if payload.IntakeCard.LastExecutionEvent != 201 {
+		t.Fatalf("failed write prevented replay: %+v", payload.IntakeCard)
+	}
+}
+
+func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
+	at := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	anchor := executionCardKey(testIssue)
+	seed := func(t *testing.T, st *store.Store, state string, finished bool, workers []store.ExecutionWorker) *nodeState {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+			Anchor: anchor, CardOnly: true, Phase: state, Finished: finished, WaitingForInput: state == stateNeedsInput,
+			LastExecutionEvent: 100, Workers: workers,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		return &nodeState{taskIndex: map[string]taskRef{
+			"t1": {issueKey: testIssue, state: state, mode: "compact", rootMessage: "om_root"},
+		}}
+	}
+	frame := func(t *testing.T, svc *Service, n *nodeState, id, role string, run int64, actor string, attempt int64, action string) {
+		t.Helper()
+		sendRunFrame(t, svc, n, id, "run.progress", daemonclient.Progress{
+			TaskID: "t1", Role: role, RunID: run, ActorID: actor, Attempt: attempt, Label: "组件接入",
+			Type: "transport_notice", Action: action, TS: at,
+		})
+	}
+
+	t.Run("lead notice renders while active", func(t *testing.T) {
+		svc, st := newTestService(t, testRoute("compact"))
+		running := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Label: "组件接入",
+			Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
+		node := seed(t, st, stateRunning, false, []store.ExecutionWorker{running})
+		frame(t, svc, node, "101", "lead", 8, "", 0, "reconnect 1/5")
+		item, card := latestExecutionCard(t, st, anchor)
+		if item.Key != anchor+"/update/101" || card.IntakeCard.LastExecutionEvent != 101 {
+			t.Fatalf("snapshot = %s event %d", item.Key, card.IntakeCard.LastExecutionEvent)
+		}
+		if !slices.Equal(card.IntakeCard.Workers, []store.ExecutionWorker{running}) {
+			t.Fatalf("transport changed worker rows: %+v", card.IntakeCard.Workers)
+		}
+		if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{"Lead · 连接重试中（1/5）"}) {
+			t.Fatalf("timeline = %q", got)
+		}
+	})
+
+	t.Run("lead and late workers stay out during wait", func(t *testing.T) {
+		svc, st := newTestService(t, testRoute("compact"))
+		actorRow := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 2, Label: "组件接入",
+			Title: "🛠️ 组件接入（第 2 轮）", Status: "completed", Activity: "交付完成", UpdatedAt: at}
+		legacyRow := store.ExecutionWorker{RunID: 7, Label: "组件接入", Title: "🛠️ 组件接入",
+			Status: "completed", Activity: "交付完成", UpdatedAt: at}
+		live := store.ExecutionWorker{RunID: 9, ActorID: "w-2", Turn: 1, Title: "🛠️ 组件接入",
+			Status: "running", Activity: "正在分析", UpdatedAt: at}
+		workers := []store.ExecutionWorker{actorRow, legacyRow, live}
+		node := seed(t, st, stateNeedsInput, true, workers)
+		// The waiting card admits only worker activity.
+		frame(t, svc, node, "101", "lead", 8, "", 0, "reconnect 1/5")
+		frame(t, svc, node, "100", "worker", 9, "w-2", 1, "fallback https") // already persisted event
+		// Older actor turn.
+		frame(t, svc, node, "102", "worker", 8, "w-1", 1, "reconnect 1/5")
+		// Terminal same-run.
+		frame(t, svc, node, "103", "worker", 8, "w-1", 2, "reconnect 2/5")
+		// Superseded run.
+		frame(t, svc, node, "104", "worker", 7, "w-1", 2, "reconnect 3/5")
+		// A legacy run-only row proves the terminal outcome for a new actor id.
+		frame(t, svc, node, "105", "worker", 7, "w-9", 0, "reconnect 4/5")
+		if n := countKeys(t, st, anchor); n != 1 {
+			t.Fatalf("late frames created snapshots: %v", pendingKeys(t, st))
+		}
+		// A live worker's notice still reports while the Lead awaits input.
+		frame(t, svc, node, "106", "worker", 9, "w-2", 1, "reconnect 1/5")
+		item, card := latestExecutionCard(t, st, anchor)
+		if item.Key != anchor+"/update/106" || card.IntakeCard.LastExecutionEvent != 106 {
+			t.Fatalf("snapshot = %s event %d", item.Key, card.IntakeCard.LastExecutionEvent)
+		}
+		if !slices.Equal(card.IntakeCard.Workers, workers) {
+			t.Fatalf("transport changed or refolded worker rows: %+v", card.IntakeCard.Workers)
+		}
+		if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{"🛠️ 组件接入 · 连接重试中（1/5）"}) {
+			t.Fatalf("timeline = %q", got)
+		}
+		if card.Text != executionWaitingText || !card.IntakeCard.Finished || !card.IntakeCard.WaitingForInput ||
+			card.IntakeCard.Phase != stateNeedsInput {
+			t.Fatalf("transport changed the waiting card: %+v", card)
+		}
+	})
+
+	t.Run("admission precedes the resume filter", func(t *testing.T) {
+		svc, st := newTestService(t, testRoute("compact"))
+		finished := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 1, Label: "组件接入",
+			Title: "🛠️ 组件接入", Status: "completed", Activity: "交付完成", UpdatedAt: at}
+		live := store.ExecutionWorker{RunID: 9, ActorID: "w-2", Turn: 1, Label: "组件接入",
+			Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
+		node := seed(t, st, stateNeedsInput, true, []store.ExecutionWorker{finished, live})
+		// The task resumed before this card was updated.
+		ref := node.taskIndex["t1"]
+		ref.state = stateRunning
+		node.taskIndex["t1"] = ref
+		frame(t, svc, node, "107", "worker", 8, "w-1", 1, "reconnect 1/5")
+		if n := countKeys(t, st, anchor); n != 1 {
+			t.Fatalf("late frame after resume created a snapshot: %v", pendingKeys(t, st))
+		}
+		frame(t, svc, node, "108", "worker", 10, "w-3", 1, "fallback https")
+		if n := countKeys(t, st, anchor+"/resume/"); n != 1 {
+			t.Fatalf("resume snapshots = %d (%v)", n, pendingKeys(t, st))
+		}
+		item, err := st.LatestExecutionCardProgress(t.Context(), anchor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card := decodePayload(t, item).IntakeCard
+		if item.Key != card.Anchor || !strings.HasPrefix(item.Key, anchor+"/resume/") || card.Finished {
+			t.Fatalf("resume snapshot = %s finished=%v", item.Key, card.Finished)
+		}
+		if !slices.Equal(card.Workers, []store.ExecutionWorker{live}) {
+			t.Fatalf("resume rows = %+v, want the running row only", card.Workers)
+		}
+		if got := timelineTexts(card); !slices.Equal(got, []string{
+			executionResumedText, "🛠️ 组件接入 · 已切换至 HTTPS 传输",
+		}) {
+			t.Fatalf("resume timeline = %q", got)
+		}
+	})
 }

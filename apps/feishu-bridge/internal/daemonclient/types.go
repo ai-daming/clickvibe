@@ -5,12 +5,26 @@ import (
 	"time"
 )
 
+// NodeSlots is the optional slot accounting of GET /api/v1/node/info
+// (contract: {used, capacity}). Fields are pointers so callers can reserve
+// unknown (absent field, older daemon) from zero: a present 0 is a real
+// observation (e.g. capacity 0 while draining), an absent field is not.
+type NodeSlots struct {
+	Used     *int `json:"used"`
+	Capacity *int `json:"capacity"`
+}
+
 // NodeInfo mirrors GET /api/v1/node/info (minimum typed subset of the
-// contract schema needed for discovery).
+// contract schema needed for discovery). Slots and Draining are optional:
+// the contract marks them required, but the client tolerates older daemons
+// that omit them, leaving the pointer nil (unknown) instead of conflating
+// unknown with a zero/false observation.
 type NodeInfo struct {
-	NodeID  string   `json:"node_id"`
-	Healthy bool     `json:"healthy"`
-	Repos   []string `json:"repos"` // owner/repo form
+	NodeID   string     `json:"node_id"`
+	Healthy  bool       `json:"healthy"`
+	Repos    []string   `json:"repos"` // owner/repo form
+	Slots    *NodeSlots `json:"slots,omitempty"`
+	Draining *bool      `json:"draining,omitempty"`
 }
 
 // Snapshot mirrors GET /api/v1/tasks. Cursor is the wire stream_cursor
@@ -56,10 +70,18 @@ type Attention struct {
 }
 
 // TaskDetail mirrors GET /api/v1/tasks/{id}: the Task fields inlined (the
-// contract uses allOf) plus the open attention, or nil when none is pending.
+// contract uses allOf) plus the run history and open attention.
 type TaskDetail struct {
 	Task
 	Attention *Attention `json:"attention"`
+	// An empty array confirms there are no runs. An omitted or null field
+	// leaves the run history unknown.
+	Runs []TaskRun `json:"runs"`
+}
+
+// TaskRun is the status of one entry in the task's run history.
+type TaskRun struct {
+	Status string `json:"status"`
 }
 
 // Progress is the typed payload of run.progress events. ActorID/Attempt
@@ -100,7 +122,10 @@ type RunLifecycle struct {
 
 // Command is the request body for reply / steer / action mutations, matching
 // the contract's ReplyInput and ActionInput schemas (text takes precedence;
-// attention_id selects the exact Attention; revision performs CAS).
+// attention_id selects the exact Attention and revision compares the
+// attention revision for attention actions). The bridge only sends cancel
+// bound to an open reconcile attention with a positive id and revision:
+// queued-phase cancellation has no Feishu entry point.
 type Command struct {
 	Text        string `json:"text,omitempty"`
 	AttentionID int64  `json:"attention_id,omitempty"`

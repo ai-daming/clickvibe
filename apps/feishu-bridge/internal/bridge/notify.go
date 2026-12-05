@@ -113,7 +113,7 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 			empty = true
 		}
 	case requiresAttention(task.State):
-		return s.notifyAttentionState(ctx, binding, task, client)
+		return s.notifyAttentionState(ctx, route, binding, task, client)
 	case task.State == stateMerged:
 		// Deliverable confirmation in every mode (design §4).
 		item = s.mergedOutbox(binding, task)
@@ -133,13 +133,14 @@ func (s *Service) notifyTaskEvent(ctx context.Context, route config.Route, bindi
 // notifyAttentionState reads the task detail for the *current* open
 // attention and notifies per matrix. Stale attention payloads never attach
 // a wrong prompt: only a kind-matching open attention is used.
-func (s *Service) notifyAttentionState(ctx context.Context, binding *store.Binding,
+func (s *Service) notifyAttentionState(ctx context.Context, route config.Route, binding *store.Binding,
 	task daemonclient.Task, client *daemonclient.Client) error {
 	detail, err := client.Task(ctx, task.ID)
 	if err != nil {
 		return err
 	}
-	if detail.ID != task.ID || detail.IssueKey != task.IssueKey {
+	if !taskMatchesBinding(&detail.Task, binding, route, client.ID()) ||
+		!sameTask(&detail.Task, &task) || detail.Revision < task.Revision {
 		// Task moved on in between; the next event will re-evaluate.
 		return nil
 	}
@@ -150,6 +151,10 @@ func (s *Service) notifyAttentionState(ctx context.Context, binding *store.Bindi
 			"issue_key", binding.IssueKey, "event_state", task.State, "live_state", detail.State)
 		return nil
 	}
+	return s.recordAttentionNotification(ctx, binding, detail)
+}
+
+func (s *Service) recordAttentionNotification(ctx context.Context, binding *store.Binding, detail daemonclient.TaskDetail) error {
 	if !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
 		// Attention already resolved (raced event): record baseline only.
 		return s.Store.RecordNotification(ctx, binding.IssueKey, detail.State, 0, store.Outbox{})
@@ -200,16 +205,20 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect) + "\n" + reconcileReplyInstructions(detail.PendingEffect)
-		reason := reconcileDiagnostic(strings.TrimSpace(detail.ReconcileReason))
+		// The daemon-supplied reason renders redacted and single-line; a
+		// pause whose task row never carried the reason falls back to the
+		// attention prompt, with legacy persisted command suffixes trimmed.
+		reason := reconcileDiagnostic(s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)), reconcileCauseBudget))
 		if reason == "" {
-			// Fall back to the attention prompt for pauses whose task row
-			// never carried the reason; legacy command suffixes stay trimmed
-			// and inline commands stay neutralized.
-			reason = reconcileDiagnostic(strings.TrimSpace(attention.PromptText))
+			reason = reconcileDiagnostic(s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(attention.PromptText)), reconcileCauseBudget))
 		}
-		if reason != "" {
-			body += "\n原因：" + reason
+		body = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect) + reason
+		if s.Config != nil {
+			route, ok := s.Config.Route(binding.Bot, binding.ChatID)
+			if ok && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID) &&
+				sameOpenAttention(detail.Attention, &attention) {
+				body = recoveryNotice(body, route, binding, &detail, nil)
+			}
 		}
 		link = issueURL(detail.Task)
 	}
@@ -219,7 +228,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 
 var (
 	legacyReconcileInstruction = regexp.MustCompile(`(?:^|\s+)(?:If the merge did not land, use resolve_unmerged\.|If the remote write did not happen, use resume\.)$`)
-	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN_./-]+`)
+	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[a-z0-9_./-]+`)
 )
 
 // The daemon historically appends recovery instructions to ReconcileReason.
@@ -228,9 +237,11 @@ var (
 func reconcileDiagnostic(reason string) string {
 	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
 	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
-		switch strings.ToLower(strings.TrimRight(token, ".")) {
-		case "/resume", "/cancel", "/retry-merge", "/resolve-unmerged", "/resolve_unmerged":
+		word := strings.ToLower(strings.TrimRight(token, "."))
+		if knownSlashCommands[word] {
 			return "／" + token[1:]
+		}
+		switch word {
 		case "retry-merge", "resolve-unmerged":
 			return strings.Replace(token, "-", "‑", 1)
 		case "resolve_unmerged":
@@ -253,27 +264,6 @@ func reconcileStageNote(pendingEffect string) string {
 		return "（合并交付阶段）"
 	}
 	return ""
-}
-
-// reconcileReplyInstructions shows the canonical commands for each pending
-// operation. For merge, /resume checks the result and /retry-merge authorizes
-// another attempt. Delivery recovery can proceed after the daemon verifies
-// remote state. Historical spellings remain available to the reply handler.
-func reconcileReplyInstructions(pendingEffect string) string {
-	effect := reconcile.Parse(pendingEffect)
-	if effect.Allows(reconcile.ResolveUnmerged) {
-		return "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
-	}
-	switch effect.Kind {
-	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody, reconcile.None:
-		return "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
-	case reconcile.VerifyMerge:
-		return mergeVerificationHint + "核对上一次运行后，管理员可回复 /resume 完成合并提交核对并完成交付，或回复 /cancel 取消任务。"
-	case reconcile.CloseIssue:
-		return "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 核对并完成源 Issue 关闭，或回复 /cancel 取消任务。"
-	default:
-		return "待确认的操作记录无效，请人工检查。核对上一次运行后，管理员可回复 /cancel 取消任务。"
-	}
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered
