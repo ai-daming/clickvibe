@@ -154,11 +154,14 @@ func ParseDependencies(repo string, body string, native []string) []string {
 }
 
 // admits applies the opt-out / required-label admission rules (spec §4.2/§4.3).
+// The required_label gate is evaluated first; the built-in opt-out labels
+// then always exclude, honoring clickvibe:ignored as a case-insensitive
+// alias of clickvibe:ignore so either canonical spelling blocks admission.
 func admits(repo config.Repo, is Issue) bool {
 	if repo.RequiredLabel != "" && !hasLabel(is.Labels, repo.RequiredLabel) {
 		return false
 	}
-	for _, want := range [...]string{"clickvibe:ignore", "draft", "wontfix", "question"} {
+	for _, want := range [...]string{"clickvibe:ignore", "clickvibe:ignored", "draft", "wontfix", "question"} {
 		if hasLabel(is.Labels, want) {
 			return false
 		}

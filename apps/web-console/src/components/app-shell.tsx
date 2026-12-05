@@ -2,6 +2,7 @@ import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } f
 import type { ComponentType } from 'react'
 import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
 import { useNodeInfo } from '@/api/use-node-info'
+import { CommandPalette } from '@/components/command-palette'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { StreamStatusPill } from '@/components/stream-status-pill'
 import { Button } from '@/components/ui/button'
@@ -9,6 +10,7 @@ import { NodeToolbar } from '@/features/node/node-toolbar'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { useEventStream } from '@/stream/use-event-stream'
+import { ThemeSelect } from '@/theme/theme-control'
 
 interface NavItem {
   to: string
@@ -84,6 +86,7 @@ export function AppShell() {
         </nav>
         <div className="border-t border-sidebar-border px-3 py-3">
           <NodeIdentity />
+          <ThemeSelect testId="theme-select-sidebar" className="mt-2" />
           <Button
             variant="outline"
             size="sm"
@@ -108,6 +111,7 @@ export function AppShell() {
           </span>
           <DesktopNodeStatus />
           <span className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
+            <CommandPalette />
             <StreamStatusPill status={status} />
             <Button
               variant="ghost"

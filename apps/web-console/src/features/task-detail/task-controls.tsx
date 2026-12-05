@@ -116,7 +116,7 @@ export function TaskControls({
         </span>
         {!snapshotFresh && (
           <span
-            className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800"
+            className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
             data-testid="controls-stale"
           >
             Snapshot stale
@@ -126,7 +126,7 @@ export function TaskControls({
 
       {effectSummary !== '' && (
         <p
-          className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800"
+          className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
           data-testid="controls-pending-effect"
         >
           {effectSummary}
@@ -138,7 +138,7 @@ export function TaskControls({
           role="alert"
           data-testid="action-error"
           data-action={failure.actionId}
-          className="wrap-anywhere rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs text-red-800"
+          className="wrap-anywhere rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
         >
           <p data-testid="action-error-message">{failure.message}</p>
           {failure.recovery !== null && failure.recovery !== '' && (
@@ -153,7 +153,7 @@ export function TaskControls({
           )}
           <button
             type="button"
-            className="mt-1.5 min-h-7 rounded-md border border-red-300 bg-white px-2 py-0.5 font-medium hover:bg-red-100"
+            className="mt-1.5 min-h-7 rounded-md border border-red-300 bg-white px-2 py-0.5 font-medium hover:bg-red-100 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300 dark:bg-red-500/10 dark:hover:bg-red-500/20"
             onClick={onDismissFailure}
             data-testid="action-error-dismiss"
           >
@@ -199,7 +199,7 @@ export function TaskControls({
                       className="wrap-anywhere min-h-16 w-full resize-y rounded-md border border-input bg-background px-2 py-1.5 text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-50"
                     />
                     {textBlocker !== null && (
-                      <span className="text-red-700" data-testid={`action-text-hint-${action.id}`}>
+                      <span className="text-red-700 dark:text-red-400" data-testid={`action-text-hint-${action.id}`}>
                         {textBlocker}
                       </span>
                     )}
@@ -217,12 +217,20 @@ export function TaskControls({
                     {busyAction === action.id ? 'Working…' : action.label}
                   </button>
                   {held?.kind === 'reuse' && !finalDisabled && (
-                    <span className="text-xs text-amber-800" data-testid="action-retry-note" data-action={action.id}>
+                    <span
+                      className="text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
+                      data-testid="action-retry-note"
+                      data-action={action.id}
+                    >
                       Last outcome unknown — retrying reuses the same Idempotency-Key
                     </span>
                   )}
                   {heldBlocked && (
-                    <span className="text-xs text-amber-800" data-testid="action-retry-blocked" data-action={action.id}>
+                    <span
+                      className="text-xs text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
+                      data-testid="action-retry-blocked"
+                      data-action={action.id}
+                    >
                       {held.reason}
                     </span>
                   )}

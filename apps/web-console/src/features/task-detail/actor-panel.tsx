@@ -49,26 +49,26 @@ const ACTOR_STATES = new Set(['running', 'idle', 'failed', 'closed'])
 function actorStateTone(state: string): string {
   switch (state) {
     case 'running':
-      return 'border-emerald-300 bg-emerald-50 text-emerald-800'
+      return 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300'
     case 'idle':
       return 'border-border bg-muted text-muted-foreground'
     case 'failed':
-      return 'border-red-300 bg-red-50 text-red-800'
+      return 'border-red-300 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300'
     case 'closed':
       return 'border-border bg-muted text-muted-foreground'
     default:
-      return 'border-amber-300 bg-amber-50 text-amber-800'
+      return 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300'
   }
 }
 
 function mailboxStatusTone(status: string): string {
   switch (status) {
     case 'pending':
-      return 'border-amber-300 bg-amber-50 text-amber-800'
+      return 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300'
     case 'delivered':
-      return 'border-emerald-300 bg-emerald-50 text-emerald-800'
+      return 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300'
     case 'dropped':
-      return 'border-red-300 bg-red-50 text-red-800'
+      return 'border-red-300 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300'
     default:
       return 'border-border bg-muted text-muted-foreground'
   }
@@ -308,7 +308,7 @@ export function ActorPanel({
         <div
           role="status"
           data-testid="actors-error"
-          className="wrap-anywhere rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800"
+          className="wrap-anywhere rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
         >
           <p className="font-medium">The actor panel could not be loaded.</p>
           <p className="mt-1">{describeSessionFailure(error)}</p>
@@ -316,7 +316,7 @@ export function ActorPanel({
             type="button"
             onClick={onRetry}
             data-testid="actors-retry"
-            className="mt-2 min-h-8 rounded-md border border-red-300 bg-white px-2 py-1 text-xs font-medium text-red-800 hover:bg-red-100"
+            className="mt-2 min-h-8 rounded-md border border-red-300 bg-white px-2 py-1 text-xs font-medium text-red-800 hover:bg-red-100 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300 dark:bg-red-500/10 dark:hover:bg-red-500/20"
           >
             Retry
           </button>
@@ -355,7 +355,7 @@ export function ActorPanel({
                 <div className="flex min-w-0 items-center gap-2 text-xs">
                   <span className="min-w-0 truncate font-medium">{message.kind}</span>
                   {message.interrupt && (
-                    <span className="shrink-0 rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px font-medium text-amber-800">
+                    <span className="shrink-0 rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
                       interrupt
                     </span>
                   )}

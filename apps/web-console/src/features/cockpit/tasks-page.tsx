@@ -11,6 +11,7 @@ import {
   TaskList,
   TasksErrorCard,
 } from '@/features/cockpit/task-bits'
+import { taskMatchesQuery } from '@/features/cockpit/task-search'
 import { useTasks } from '@/features/cockpit/use-tasks'
 
 const BOARD_GROUPS: ReadonlyArray<{ key: string; heading: string; states: readonly string[] }> = [
@@ -22,11 +23,6 @@ const BOARD_GROUPS: ReadonlyArray<{ key: string; heading: string; states: readon
   },
   { key: 'closed', heading: 'Closed', states: ['merged', 'cancelled'] },
 ]
-
-function matchesSearch(task: TaskRecord, needle: string): boolean {
-  const haystack = `${task.title} ${task.repo} ${task.issue_key} ${task.id} ${task.branch}`.toLowerCase()
-  return haystack.includes(needle)
-}
 
 /**
  * `/tasks` cockpit: the attention queue leads, the filterable board/list
@@ -48,7 +44,7 @@ export function TasksPage() {
 
   const needle = search.trim().toLowerCase()
   const filtered = tasks.filter(
-    (task) => (stateFilter === 'all' || task.state === stateFilter) && (needle === '' || matchesSearch(task, needle)),
+    (task) => (stateFilter === 'all' || task.state === stateFilter) && taskMatchesQuery(task, needle),
   )
 
   return (
@@ -61,7 +57,7 @@ export function TasksPage() {
             role="status"
             aria-live="polite"
             data-testid="tasks-resync"
-            className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-xs font-medium text-amber-800"
+            className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-xs font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
           >
             Refreshing task snapshot…
           </span>
@@ -77,7 +73,7 @@ export function TasksPage() {
       ) : (
         <>
           <section aria-labelledby="tasks-attention-heading" className="mb-6" data-testid="attention-queue">
-            <h2 id="tasks-attention-heading" className="mb-2 text-sm font-semibold text-amber-800">
+            <h2 id="tasks-attention-heading" className="mb-2 text-sm font-semibold text-amber-800 dark:text-amber-300">
               Needs your attention
             </h2>
             {attention.length === 0 ? (
@@ -93,7 +89,6 @@ export function TasksPage() {
               onRetry={() => retryAttentionRecovery()}
             />
           </section>
-
           <div
             className="-mx-1 mb-4 flex min-w-0 items-center gap-2 overflow-x-auto px-1 py-1 sm:mx-0 sm:flex-wrap sm:overflow-x-visible sm:px-0"
             data-testid="tasks-controls"
@@ -142,7 +137,6 @@ export function TasksPage() {
               </button>
             </div>
           </div>
-
           {tasks.length === 0 ? (
             <p className="text-sm text-muted-foreground" data-testid="tasks-empty">
               No tasks yet. Intake arrives through the Feishu bridge and GitHub issues.
@@ -155,7 +149,7 @@ export function TasksPage() {
             <TaskList tasks={filtered} attentions={attentions} />
           ) : (
             <Board tasks={filtered} attentions={attentions} />
-          )}
+          )}{' '}
         </>
       )}
 
@@ -183,23 +177,31 @@ function Board({
   const columns = other.length > 0 ? [...grouped, { key: 'other', heading: 'Other', items: other }] : grouped
 
   return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="tasks-board">
-      {columns.map((column) => (
-        <section key={column.key} aria-labelledby={`board-${column.key}`} className="min-w-0">
-          <h3
-            id={`board-${column.key}`}
-            className="mb-2 flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
-          >
-            {column.heading}
-            <span className="tabular-nums">({column.items.length})</span>
-          </h3>
-          {column.items.length === 0 ? (
-            <p className="text-xs text-muted-foreground">Empty</p>
-          ) : (
-            <TaskList tasks={column.items} attentions={attentions} />
-          )}
-        </section>
-      ))}
+    <div data-testid="tasks-board-wrap">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="tasks-board">
+        {columns.map((column) => (
+          <section key={column.key} aria-labelledby={`board-${column.key}`} className="min-w-0">
+            <h3
+              id={`board-${column.key}`}
+              className="mb-2 flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+            >
+              {column.heading}
+              <span className="tabular-nums">({column.items.length})</span>
+            </h3>
+            {column.items.length === 0 ? (
+              <p className="text-xs text-muted-foreground">Empty</p>
+            ) : (
+              <TaskList tasks={column.items} attentions={attentions} hint={false} />
+            )}
+          </section>
+        ))}
+      </div>
+      {tasks.length > 0 && (
+        <p className="mt-1 text-xs text-muted-foreground" data-testid="task-list-shortcut-hint">
+          <kbd className="font-mono">j</kbd>/<kbd className="font-mono">k</kbd> move ·{' '}
+          <kbd className="font-mono">↵</kbd> open
+        </p>
+      )}
     </div>
   )
 }

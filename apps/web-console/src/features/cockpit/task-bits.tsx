@@ -1,9 +1,11 @@
 import { TriangleAlert } from 'lucide-react'
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Link } from 'react-router'
 import { ATTENTION_STATES, type AttentionRecord, isTerminalTaskState, type TaskRecord } from '@/api/tasks'
 import { Button } from '@/components/ui/button'
 import { type AttentionRecoveryFailure, attentionForTask } from '@/features/cockpit/event-cache'
 import { type ApiFailure, describeSessionFailure } from '@/lib/api-error'
+import { adjacentTaskIndex, resolveListKeyAction } from '@/lib/keyboard'
 import { cn } from '@/lib/utils'
 
 /** Display labels; unknown future states fall back to their raw value. */
@@ -26,9 +28,11 @@ export const ATTENTION_KIND_LABELS: Record<string, string> = {
   reconcile_required: 'Reconcile',
 }
 
-const ATTENTION_BADGE_CLASS = 'border-amber-300 bg-amber-50 text-amber-800'
+const ATTENTION_BADGE_CLASS =
+  'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300'
 const CLOSED_BADGE_CLASS = 'border-border bg-muted text-muted-foreground'
-const ACTIVE_BADGE_CLASS = 'border-emerald-300 bg-emerald-50 text-emerald-800'
+const ACTIVE_BADGE_CLASS =
+  'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300'
 
 export function stateBadgeClass(state: string): string {
   if (ATTENTION_STATES.includes(state)) return ATTENTION_BADGE_CLASS
@@ -64,6 +68,30 @@ export function byRecentUpdate(a: TaskRecord, b: TaskRecord): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
+// Scope single-key shortcuts to a focused task link in this list.
+function handleTaskListKeyDown(event: ReactKeyboardEvent<HTMLUListElement>) {
+  if (!(event.target instanceof HTMLAnchorElement)) return
+  const action = resolveListKeyAction({
+    key: event.key,
+    ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey,
+    altKey: event.altKey,
+    shiftKey: event.shiftKey,
+    isComposing: event.nativeEvent.isComposing,
+    keyCode: event.nativeEvent.keyCode,
+    defaultPrevented: event.defaultPrevented,
+    target: event.target,
+  })
+  if (action === null) return
+  const links = Array.from(event.currentTarget.querySelectorAll<HTMLAnchorElement>(':scope > li > a'))
+  const current = links.indexOf(event.target)
+  const next = adjacentTaskIndex(current, links.length, action)
+  const target = links[next]
+  if (!target || next === current) return
+  event.preventDefault()
+  target.focus()
+}
+
 function TaskListItem({ task, attention }: { task: TaskRecord; attention: AttentionRecord | undefined }) {
   return (
     <li>
@@ -80,7 +108,10 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
           {task.repo} · #{task.issue_number} · updated {shortTimestamp(task.updated_at)}
         </p>
         {attention?.status === 'open' && (
-          <p className="mt-1 truncate text-xs text-amber-800" data-testid={`task-attention-prompt-${task.id}`}>
+          <p
+            className="mt-1 truncate text-xs text-amber-800 dark:text-amber-300"
+            data-testid={`task-attention-prompt-${task.id}`}
+          >
             {ATTENTION_KIND_LABELS[attention.kind] ?? attention.kind}: {attention.prompt_text}
           </p>
         )}
@@ -92,16 +123,27 @@ function TaskListItem({ task, attention }: { task: TaskRecord; attention: Attent
 export function TaskList({
   tasks,
   attentions,
+  hint = true,
 }: {
   tasks: TaskRecord[]
   attentions: Record<string, AttentionRecord> | undefined
+  /** Show the j/k shortcut hint (single-column lists); the board renders one shared hint instead. */
+  hint?: boolean
 }) {
   return (
-    <ul className="space-y-2">
-      {tasks.map((task) => (
-        <TaskListItem key={task.id} task={task} attention={attentionForTask(attentions, task)} />
-      ))}
-    </ul>
+    <div>
+      <ul className="space-y-2" onKeyDown={handleTaskListKeyDown} data-testid="task-list">
+        {tasks.map((task) => (
+          <TaskListItem key={task.id} task={task} attention={attentionForTask(attentions, task)} />
+        ))}
+      </ul>
+      {hint && tasks.length > 0 && (
+        <p className="mt-1 text-xs text-muted-foreground" data-testid="task-list-shortcut-hint">
+          <kbd className="font-mono">j</kbd>/<kbd className="font-mono">k</kbd> move ·{' '}
+          <kbd className="font-mono">↵</kbd> open
+        </p>
+      )}
+    </div>
   )
 }
 
@@ -119,7 +161,7 @@ export function TasksErrorCard({
     <div
       role="alert"
       data-testid={testId}
-      className="mb-4 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 shadow-sm"
+      className="mb-4 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 shadow-sm dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
     >
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-start gap-2">
@@ -169,7 +211,7 @@ export function AttentionRecoveryNotice({
     <div
       role="alert"
       data-testid="attention-recovery"
-      className="mt-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 shadow-sm"
+      className="mt-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 shadow-sm dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
     >
       <div className="flex min-w-0 items-start gap-2">
         <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />

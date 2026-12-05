@@ -22,6 +22,7 @@ type Runtime struct {
 	Feedback           func(context.Context) error
 	Execute            func(context.Context, store.Task) error
 	Maintain           func(context.Context)
+	Labels             *LabelProjector
 	MaxConcurrentTasks int
 	Interval           time.Duration
 	scanSignals        map[string]chan struct{}
@@ -142,6 +143,13 @@ func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.A
 		go func() {
 			defer group.Done()
 			rt.Maintain(ctx)
+		}()
+	}
+	if rt.Labels != nil {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			rt.Labels.Run(ctx)
 		}()
 	}
 	done := make(chan struct{})
