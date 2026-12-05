@@ -122,6 +122,14 @@ type IntakeCard struct {
 	WaitingForInput    bool              `json:"waiting_for_input,omitempty"`
 	Finished           bool              `json:"finished,omitempty"`
 	CardOnly           bool              `json:"card_only,omitempty"`
+	// Merged compact-summary inputs (issue #240). Both stay optional so
+	// legacy persisted payloads decode unchanged. PRURL is the delivered
+	// PR's web URL, empty when the merge landed without one; MergedTitle is
+	// the bounded single-line issue title for the compact summary. The
+	// sender falls back to the row's Issue URL and label when they are
+	// absent.
+	PRURL       string `json:"pr_url,omitempty"`
+	MergedTitle string `json:"merged_title,omitempty"`
 }
 
 type ExecutionStep struct {

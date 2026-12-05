@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,6 +179,54 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	}
 }
 
+// mergedPhase is the terminal lifecycle phase whose card renders the
+// compact merged layout (issue #240).
+const mergedPhase = "merged"
+
+// executionCardAnchorPrefix is the anchor prefix of execution-progress
+// rows; the suffix carries the issue key.
+const executionCardAnchorPrefix = "execution-card:"
+
+// applyMergedCardContent fills the compact merged-summary fields (issue
+// #240) from the persisted card and the row metadata: the raw PR link (the
+// renderer validates it and falls back to the card's safe Issue URL), the
+// bounded single-line title, and the "#<number>" label. Older merged
+// payloads missing the new fields still derive their Issue info here from
+// the row key (or the anchor suffix); a row with no usable label keeps the
+// renderer's readable no-link fallback text.
+func applyMergedCardContent(content *feishu.IntakeCardContent, card *store.IntakeCard, issueKey string) {
+	if card.Phase != mergedPhase {
+		return
+	}
+	content.MergedTitle = card.MergedTitle
+	content.MergedLink = card.PRURL
+	if label, ok := mergedIssueLabel(issueKey); ok {
+		content.MergedIssue = label
+	} else if label, ok := mergedIssueLabel(strings.TrimPrefix(card.Anchor, executionCardAnchorPrefix)); ok {
+		content.MergedIssue = label
+	}
+}
+
+// mergedIssueLabel resolves the "#<number>" compact label from an issue key
+// or anchor suffix ("repo#17"). Resumed execution cards anchor as
+// "repo#17/resume/<id>", so the number ends at the first slash and never
+// displays the resume suffix; ok=false unless the number is positive and
+// numeric.
+func mergedIssueLabel(candidate string) (string, bool) {
+	_, number, ok := strings.Cut(candidate, "#")
+	if !ok {
+		return "", false
+	}
+	if slash := strings.IndexByte(number, '/'); slash >= 0 {
+		number = number[:slash]
+	}
+	n, err := strconv.Atoi(number)
+	if err != nil || n <= 0 {
+		return "", false
+	}
+	return "#" + strconv.Itoa(n), true
+}
+
 // deliverIntakeCard returns false when the ordinary final text should be
 // sent. A progress write is optional, while final responses stay durable.
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
@@ -203,6 +252,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
 		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
 	}
+	applyMergedCardContent(&content, card, item.IssueKey)
 	if item.Key == card.Anchor {
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
 		switch {

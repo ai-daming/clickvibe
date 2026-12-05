@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -55,6 +56,32 @@ type execCardFixture struct {
 	failFirstAuth bool   // first tenant-token request answers 503
 	patchStatus   int    // nonzero: respond with this refusal/5xx status
 	patchBody     string // body for patchStatus, or a malformed 200 body
+	// patchAccept is the card header the PATCH handler requires inside the
+	// content (default: the reviewing header); merged compact rows set the
+	// merged header instead. lastPatch captures the last applied content
+	// for layout assertions.
+	patchAccept string
+	patchMu     sync.Mutex
+	lastPatch   string
+}
+
+func (fx *execCardFixture) acceptHeader() string {
+	if fx.patchAccept != "" {
+		return fx.patchAccept
+	}
+	return reviewingHeader
+}
+
+func (fx *execCardFixture) recordPatch(content string) {
+	fx.patchMu.Lock()
+	defer fx.patchMu.Unlock()
+	fx.lastPatch = content
+}
+
+func (fx *execCardFixture) lastPatchContent() string {
+	fx.patchMu.Lock()
+	defer fx.patchMu.Unlock()
+	return fx.lastPatch
 }
 
 func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
@@ -77,12 +104,13 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 			var body struct {
 				Content string `json:"content"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.Contains(body.Content, reviewingHeader) {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.Contains(body.Content, fx.acceptHeader()) {
 				http.Error(w, "missing reviewing header", http.StatusBadRequest)
 				return
 			}
 			// Model a committed PATCH whose response is then shaped per case.
 			fx.patches.Add(1)
+			fx.recordPatch(body.Content)
 			if fx.dropFirst && fx.patches.Load() == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
@@ -701,4 +729,236 @@ func TestExecutionCardJournaledParksAcrossReopen(t *testing.T) {
 			"dispatch checkpoint journaled by a prior process",
 		},
 		"parked for human verification")
+}
+
+// --- Issue #240: the merged compact card keeps the same sender wiring —
+// exactly one gated PATCH per update row and the unchanged rejection
+// fallback — while rendering the compact layout from the payload metadata
+// and the row's issue key. ---
+
+const (
+	mergedCardHeader   = "已完成并合并"
+	mergedUpdateKey    = execCardAnchor + "/update/state/merged/9"
+	mergedIssueKey     = testRepo + "#17"
+	mergedIssueURL     = "https://github.com/" + testRepo + "/issues/17"
+	mergedFinalText    = "已合并交付"
+	mergedRejectionLog = "execution card patch rejected"
+)
+
+// mergedCardPatchJSON mirrors the card envelope the sender PATCHes.
+type mergedCardPatchJSON struct {
+	Header struct {
+		Title struct {
+			Content string `json:"content"`
+		} `json:"title"`
+		Template string `json:"template"`
+	} `json:"header"`
+	Body struct {
+		Elements []json.RawMessage `json:"elements"`
+	} `json:"body"`
+}
+
+// queueMergedCardRow mirrors queueExecCardRow for the merged terminal
+// snapshot: the bound thread for the row's issue (progress rows carrying an
+// issue key deliver only through a binding, like production), the completed
+// anchor row at the card's anchor (receipt om_phase — resumed anchors
+// included), and one pending merged update row under that anchor carrying
+// the given card and row issue key. It returns the update row's key.
+func queueMergedCardRow(t *testing.T, ctx context.Context, h *harness, card store.IntakeCard, issueKey string) string {
+	t.Helper()
+	updateKey := card.Anchor + "/update/state/merged/9"
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: mergedIssueKey, Bot: testBotName, ChatID: testChatID,
+	}, store.Outbox{Key: "root:" + mergedIssueKey, Payload: []byte(`{"text":"root"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: card.Anchor, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: card.Anchor, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, card.Anchor, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	payload, err = json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: mergedFinalText, IntakeCard: &card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: updateKey, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", IssueKey: issueKey, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	return updateKey
+}
+
+// mergedPatchShape decodes the captured PATCH content and asserts the green
+// merged header plus the expected summary line / detail-panel shape.
+func mergedPatchShape(t *testing.T, fx *execCardFixture, wantSummary string, wantPanel bool) {
+	t.Helper()
+	var patch mergedCardPatchJSON
+	if err := json.Unmarshal([]byte(fx.lastPatchContent()), &patch); err != nil {
+		t.Fatalf("merged patch content invalid: %v", err)
+	}
+	if patch.Header.Title.Content != mergedCardHeader || patch.Header.Template != "green" {
+		t.Fatalf("merged header = (%q, %q), want (已完成并合并, green)", patch.Header.Title.Content, patch.Header.Template)
+	}
+	if len(patch.Body.Elements) == 0 {
+		t.Fatal("merged patch rendered an empty body")
+	}
+	var first struct {
+		Tag     string `json:"tag"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(patch.Body.Elements[0], &first); err != nil {
+		t.Fatalf("merged first block invalid: %v", err)
+	}
+	if first.Tag != "markdown" || first.Content != wantSummary {
+		t.Fatalf("merged summary = (%q, %q), want (%q, %q)", first.Tag, first.Content, "markdown", wantSummary)
+	}
+	if !wantPanel {
+		if len(patch.Body.Elements) != 1 {
+			t.Fatalf("merged body elements = %d, want only the summary line", len(patch.Body.Elements))
+		}
+		return
+	}
+	if len(patch.Body.Elements) != 2 {
+		t.Fatalf("merged body elements = %d, want summary line + detail panel", len(patch.Body.Elements))
+	}
+	var panel struct {
+		Tag      string `json:"tag"`
+		Expanded bool   `json:"expanded"`
+	}
+	if err := json.Unmarshal(patch.Body.Elements[1], &panel); err != nil {
+		t.Fatalf("merged panel invalid: %v", err)
+	}
+	if panel.Tag != "collapsible_panel" || panel.Expanded {
+		t.Fatalf("merged panel = (%q, expanded:%v), want a default-collapsed collapsible_panel", panel.Tag, panel.Expanded)
+	}
+}
+
+// requireMergedRowState asserts the row reached sent with the anchor
+// receipt, its journaled checkpoint retained, after exactly one PATCH and
+// zero GETs across two polls.
+func requireMergedRowState(t *testing.T, ctx context.Context, h *harness, fx *execCardFixture, updateKey string) {
+	t.Helper()
+	h.pollOutbox(t, ctx) // a completed row is never revisited
+	if status, receipt, marker := execCardRowState(t, ctx, h, updateKey); status != store.OutboxSent ||
+		receipt != execCardMessage || marker != execCardMessage {
+		t.Fatalf("merged row: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("PATCHes=%d, want exactly 1", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("GETs=%d, want 0", got)
+	}
+}
+
+// TestMergedCardPatchCompactWiring: the merged update row PATCHes exactly
+// once with the compact layout — the green header, one markdown summary
+// line built from the row's issue label and the payload's PR link and
+// bounded title — with the detail default-collapsed when a timeline exists
+// and omitted otherwise; blank titles degrade to the issue label alone and
+// legacy payloads without the new fields derive their Issue info from the
+// row metadata.
+func TestMergedCardPatchCompactWiring(t *testing.T) {
+	const pr = "https://github.com/octo/demo/pull/9"
+	cases := []struct {
+		name        string
+		card        store.IntakeCard
+		issueKey    string
+		wantSummary string
+		wantPanel   bool
+	}{
+		{
+			name: "PR link with escaped bounded title and collapsed timeline",
+			card: store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true,
+				PRURL: pr, MergedTitle: "修复 *卡片* 布局", Timeline: []string{"🧑‍✈️ Lead 已开始"}},
+			issueKey:    mergedIssueKey,
+			wantSummary: `✅ [#17：修复 \*卡片\* 布局](` + pr + `)`,
+			wantPanel:   true,
+		},
+		{
+			name:        "legacy merged payload derives the issue fallback from the row",
+			card:        store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true},
+			issueKey:    mergedIssueKey,
+			wantSummary: `✅ [#17](` + mergedIssueURL + `)`,
+			wantPanel:   false,
+		},
+		{
+			name:        "legacy payload without a row issue key stays readable",
+			card:        store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true},
+			issueKey:    "",
+			wantSummary: `✅ #17`,
+			wantPanel:   false,
+		},
+		{
+			name: "blank title keeps the label on the PR link",
+			card: store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true,
+				PRURL: pr},
+			issueKey:    mergedIssueKey,
+			wantSummary: `✅ [#17](` + pr + `)`,
+			wantPanel:   false,
+		},
+		{
+			name:        "resumed legacy anchor keeps the numeric label without the resume suffix",
+			card:        store.IntakeCard{Anchor: execCardAnchor + "/resume/4", CardOnly: true, Phase: "merged", Finished: true},
+			issueKey:    "",
+			wantSummary: `✅ #17`,
+			wantPanel:   false,
+		},
+		{
+			name:        "no numeric label and no derivable link stays a readable line",
+			card:        store.IntakeCard{Anchor: "execution-card:" + testRepo, CardOnly: true, Phase: "merged", Finished: true},
+			issueKey:    "",
+			wantSummary: "✅ 本次需求已完成合并。",
+			wantPanel:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{patchAccept: mergedCardHeader}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			updateKey := queueMergedCardRow(t, ctx, h, tc.card, tc.issueKey)
+
+			h.pollOutbox(t, ctx)
+			requireMergedRowState(t, ctx, h, fx, updateKey)
+			mergedPatchShape(t, fx, tc.wantSummary, tc.wantPanel)
+		})
+	}
+}
+
+// TestMergedCardPatchRejectionKeepsBehavior pins the unchanged definite-
+// rejection behavior on a merged row: the bounded refusal (HTTP status and
+// Feishu code) logs safely, the CardOnly row completes without a receipt,
+// the journaled checkpoint stays visible, and across both polls exactly one
+// PATCH and zero GETs happen.
+func TestMergedCardPatchRejectionKeepsBehavior(t *testing.T) {
+	fx := &execCardFixture{patchAccept: mergedCardHeader,
+		patchStatus: http.StatusForbidden, patchBody: `{"code":99991672,"msg":"permission denied"}`}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueMergedCardRow(t, ctx, h, store.IntakeCard{Anchor: execCardAnchor, CardOnly: true,
+		Phase: "merged", Finished: true, PRURL: "https://github.com/octo/demo/pull/9",
+		MergedTitle: "修复布局"}, mergedIssueKey)
+
+	h.pollOutbox(t, ctx)
+
+	if status, receipt, marker := execCardRowState(t, ctx, h, mergedUpdateKey); status != store.OutboxSent ||
+		receipt != "" || marker != execCardMessage {
+		t.Fatalf("rejected merged row: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("PATCHes=%d, want exactly 1", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("GETs=%d, want 0", got)
+	}
+	requireSafeExecCardLog(t, fx,
+		[]string{mergedUpdateKey, "phase=merged", "status=403", "code=99991672"},
+		mergedRejectionLog)
 }
