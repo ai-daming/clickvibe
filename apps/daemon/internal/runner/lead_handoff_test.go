@@ -599,10 +599,10 @@ func TestResumeActorsPreservesSQLiteInterrupt(t *testing.T) {
 	}
 	defer db.Close()
 	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
 	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
-	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, false)
+	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
