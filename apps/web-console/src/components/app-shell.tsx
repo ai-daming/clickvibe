@@ -1,5 +1,5 @@
 import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
-import type { ComponentType, ReactNode } from 'react'
+import type { ComponentType } from 'react'
 import { NavLink, Outlet } from 'react-router'
 import { useNodeInfo } from '@/api/use-node-info'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
@@ -208,30 +208,5 @@ function DesktopNodeStatus() {
       </span>
       <ResyncRecoveryBadge />
     </span>
-  )
-}
-
-export function Placeholder({
-  icon: Icon,
-  title,
-  description,
-  testId,
-  children,
-}: {
-  icon: ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>
-  title: string
-  description: string
-  testId: string
-  children?: ReactNode
-}) {
-  return (
-    <div className="mx-auto w-full max-w-3xl p-4 sm:p-6" data-testid={testId}>
-      <div className="mb-4 flex items-center gap-2">
-        <Icon aria-hidden className="size-5 text-primary" />
-        <h1 className="text-lg font-semibold">{title}</h1>
-      </div>
-      <p className="mb-4 max-w-prose text-sm text-muted-foreground">{description}</p>
-      {children}
-    </div>
   )
 }
