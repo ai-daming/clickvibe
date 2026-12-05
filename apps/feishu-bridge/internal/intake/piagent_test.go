@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -59,6 +60,25 @@ func TestParseBoundedJSONStrict(t *testing.T) {
 	}
 }
 
+// The parse boundary keeps no decodable decoder chain: its fresh errors
+// carry only fixed categories and numeric offsets, so the Runner fakes' and
+// PiAgent's "pi intake: %w" phase wrap can never resurface raw model or
+// decoder text via Unwrap.
+func TestParseBoundedJSONNoDecoderChain(t *testing.T) {
+	var res Result
+	err := parseBoundedJSON([]byte(`{"intent":"already_satisfied","private-model-value":true}`), &res)
+	if err == nil {
+		t.Fatal("expected rejection")
+	}
+	if errors.Unwrap(err) != nil {
+		t.Fatalf("parser error must not retain a wrapped decoder chain: %v", errors.Unwrap(err))
+	}
+	if got := err.Error(); !strings.HasPrefix(got, "output contains unknown fields (near byte ") ||
+		strings.Contains(got, "private-model-value") || strings.Contains(got, `unknown field "`) {
+		t.Fatalf("error lost the static category or echoes model/decoder text: %q", got)
+	}
+}
+
 func TestParseDedupeNonNegative(t *testing.T) {
 	var r DedupeResult
 	if err := parseBoundedJSON([]byte(`{"duplicate_issue":7}`), &r); err != nil || r.DuplicateIssue != 7 {
@@ -69,8 +89,13 @@ func TestParseDedupeNonNegative(t *testing.T) {
 	_, _ = fakePi(t, dir, `{"duplicate_issue":-1}`)
 	p := NewPiAgent(PiOptions{WorkCacheDir: dir})
 	p.bin = filepath.Join(dir, "fakepi")
-	if _, err := p.Dedupe(context.Background(), DedupeRequest{Draft: Draft{Title: "t", Goal: "g"}}); err == nil {
+	_, err := p.Dedupe(context.Background(), DedupeRequest{Draft: Draft{Title: "t", Goal: "g"}})
+	if err == nil {
 		t.Fatal("negative duplicate_issue accepted")
+	}
+	// Static diagnostic: the model-controlled number is never echoed.
+	if got := err.Error(); got != "pi dedupe: negative duplicate_issue" || strings.Contains(got, "-1") {
+		t.Fatalf("dedupe diagnostic must stay static without the number, got %q", got)
 	}
 }
 

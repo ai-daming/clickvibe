@@ -233,7 +233,8 @@ func (p *PiAgent) Dedupe(ctx context.Context, req DedupeRequest) (DedupeResult, 
 		return DedupeResult{}, fmt.Errorf("pi dedupe: %w", err)
 	}
 	if res.DuplicateIssue < 0 {
-		return DedupeResult{}, fmt.Errorf("pi dedupe: negative duplicate_issue %d", res.DuplicateIssue)
+		// Static category: the model-controlled number is never echoed.
+		return DedupeResult{}, errors.New("pi dedupe: negative duplicate_issue")
 	}
 	return res, nil
 }
@@ -747,10 +748,42 @@ func guardPath(snap string) string {
 	return filepath.Join(filepath.Dir(snap), "scope-guard.mjs")
 }
 
+// unknownFieldErrorPrefix matches the encoding/json unknown-field failure by
+// its static lead-in; the model-controlled field token after it is dropped.
+const unknownFieldErrorPrefix = "json: unknown field"
+
+// decodeResultError classifies one untrusted decoder failure into a fresh
+// error carrying only a fixed static category and a numeric offset. The
+// decoder's own text is never wrapped or retained: syntax errors embed the
+// offending model-controlled character, type errors embed the field path and
+// value kind, and unknown-field errors embed the field name. A truncated
+// value is distinguished from a malformed one via io.ErrUnexpectedEOF.
+func decodeResultError(err error, dec *json.Decoder, payloadLen int64) error {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		// Truncated value: the decoder reports no consumed position here, so
+		// the end of the extracted payload is the approximate end.
+		return fmt.Errorf("output ended before a complete JSON value (near byte %d of the extracted JSON payload)", payloadLen)
+	}
+	var se *json.SyntaxError
+	if errors.As(err, &se) {
+		return fmt.Errorf("output is not valid JSON (near byte %d of the extracted JSON payload)", se.Offset)
+	}
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		return fmt.Errorf("output JSON does not match the result schema (near byte %d of the extracted JSON payload)", te.Offset)
+	}
+	if strings.HasPrefix(err.Error(), unknownFieldErrorPrefix) {
+		return fmt.Errorf("output contains unknown fields (near byte %d of the extracted JSON payload)", dec.InputOffset())
+	}
+	return errors.New("output JSON could not be decoded")
+}
+
 // parseBoundedJSON decodes exactly one complete, strict JSON object
 // (optionally wrapped in an exact ``` / ```json Markdown fence). Any prose
 // before or after, unknown fields, or invalid UTF-8 is rejected. It never
-// substrings at a nested object's braces.
+// substrings at a nested object's braces. Rejections are fresh errors with
+// fixed static categories and numeric offsets only; raw model output,
+// decoder text, fence labels and field tokens are never echoed.
 func parseBoundedJSON(data []byte, v any) error {
 	s := strings.TrimSpace(stripANSI(string(data)))
 	if s == "" {
@@ -765,7 +798,7 @@ func parseBoundedJSON(data []byte, v any) error {
 			return errors.New("unterminated code fence")
 		}
 		if info := strings.TrimSpace(s[3:nl]); info != "" && info != "json" {
-			return fmt.Errorf("unexpected fence language %q", info)
+			return errors.New("unsupported code fence label")
 		}
 		body := s[nl+1:]
 		if !strings.HasSuffix(body, "```") {
@@ -773,13 +806,16 @@ func parseBoundedJSON(data []byte, v any) error {
 		}
 		s = strings.TrimSpace(strings.TrimSuffix(body, "```"))
 	}
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+	// Opening-brace gate only; Decode and the trailing Token check enforce
+	// exactly one complete object, so truncated values reach the decoder's
+	// unexpected-EOF classification instead of a shape guess.
+	if !strings.HasPrefix(s, "{") {
 		return errors.New("output is not exactly one JSON object")
 	}
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
+		return decodeResultError(err, dec, int64(len(s)))
 	}
 	// Anything after the object (another JSON value, prose) is rejected.
 	if _, err := dec.Token(); err != io.EOF {
@@ -830,7 +866,8 @@ func decisionEvidence(res *Result, req Request, intent string) error {
 
 func validateIntakeResult(res *Result, req Request) error {
 	if !validIntent(res.Intent) {
-		return fmt.Errorf("invalid intent %q", res.Intent)
+		// Static category: the model-controlled intent value is never echoed.
+		return errors.New("invalid intent")
 	}
 	if err := validatePreflightResult(*res, req); err != nil {
 		return err
@@ -853,7 +890,8 @@ func validateIntakeResult(res *Result, req Request) error {
 			return errors.New("duplicate_choice without a pending question")
 		}
 		if res.DuplicateChoice != DupChoiceReuse && res.DuplicateChoice != DupChoiceNew {
-			return fmt.Errorf("invalid duplicate_choice %q", res.DuplicateChoice)
+			// Static category: the model-controlled choice is never echoed.
+			return errors.New("invalid duplicate_choice")
 		}
 		if res.DuplicateChoice == DupChoiceReuse && res.DuplicateIssue <= 0 {
 			return errors.New("duplicate_choice reuse requires duplicate_issue")

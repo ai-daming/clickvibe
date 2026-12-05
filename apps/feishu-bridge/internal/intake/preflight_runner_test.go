@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -767,6 +769,190 @@ func TestPreflightInvalidJSONGetsFastFailureFeedback(t *testing.T) {
 		if strings.Contains(notice, "private-model-value") {
 			t.Fatalf("model output appeared in user feedback: %q", notice)
 		}
+	}
+}
+
+// rawOutputAgent replays one exact raw model stdout payload per Intake call
+// through the shared parseBoundedJSON boundary and validateIntakeResult,
+// wrapping fresh errors exactly like PiAgent.Intake ("pi intake: %w").
+type rawOutputAgent struct {
+	mu      sync.Mutex
+	outputs []string
+	calls   []Request
+}
+
+func (a *rawOutputAgent) Intake(_ context.Context, req Request) (Result, error) {
+	a.mu.Lock()
+	a.calls = append(a.calls, req)
+	i := len(a.calls) - 1
+	var raw string
+	if i < len(a.outputs) {
+		raw = a.outputs[i]
+	}
+	a.mu.Unlock()
+	var res Result
+	if perr := parseBoundedJSON([]byte(raw), &res); perr != nil {
+		// The parser error must be fresh and chain-free, so the phase wrap
+		// below can never resurface raw model or decoder text.
+		if errors.Unwrap(perr) != nil {
+			return Result{}, fmt.Errorf("pi intake: parser error retains a decoder chain")
+		}
+		return Result{}, fmt.Errorf("pi intake: %w", perr)
+	}
+	if err := validateIntakeResult(&res, req); err != nil {
+		return Result{}, fmt.Errorf("pi intake: %w", err)
+	}
+	return res, nil
+}
+
+func (a *rawOutputAgent) Dedupe(context.Context, DedupeRequest) (DedupeResult, error) {
+	return DedupeResult{}, nil
+}
+
+func (a *rawOutputAgent) callCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.calls)
+}
+
+// TestPreflightRawModelOutputLeaksNowhere drives the REAL runner failure
+// path for every model-controlled rejection class at the parse/validation
+// boundary (unknown top-level and nested fields, the syntax error character,
+// the decoder type-error field path, an unsupported fence label, a value
+// truncated before completion, invalid intent, invalid duplicate choice)
+// and asserts:
+//   - the captured slog warning carries only the static category and the
+//     exact numeric position — every unique model-controlled marker and the
+//     synthetic conversation text are absent from logs AND durable feedback;
+//   - the intake keeps collecting with the batch unhandled (no silent
+//     close), no GitHub writes happen, and the generic retry feedback is
+//     the only durable reply.
+func TestPreflightRawModelOutputLeaksNowhere(t *testing.T) {
+	const chatMarker = "机密需求内容M7X"
+	classes := []struct {
+		name     string
+		raw      string
+		category string // static diagnostic category expected in the log line
+		offset   int64  // exact numeric position; -1 = unpositioned category
+		markers  []string
+		dupKey   string // duplicate issue key seeded before processing
+	}{
+		{
+			name:     "unknown top-level field",
+			raw:      `{"intent":"already_satisfied","private-model-value":"` + chatMarker + `"}`,
+			category: "output contains unknown fields",
+			offset:   76,
+			markers:  []string{"private-model-value", chatMarker},
+		},
+		{
+			name:     "unknown nested field",
+			raw:      `{"intent":"complete","issue_draft":{"title":"t","goal":"g","NESTED-LEAK-k3":1}}`,
+			category: "output contains unknown fields",
+			offset:   79,
+			markers:  []string{"NESTED-LEAK-k3"},
+		},
+		{
+			name:     "syntax error character",
+			raw:      `{"intent": "hold" BADCHAR-Z9 }`,
+			category: "output is not valid JSON",
+			offset:   19,
+			markers:  []string{"BADCHAR-Z9", "invalid character"},
+		},
+		{
+			name:     "type error field path",
+			raw:      `{"intent":"hold","duplicate_issue":"NOTATYPE-p5"}`,
+			category: "output JSON does not match the result schema",
+			offset:   48,
+			markers:  []string{"NOTATYPE-p5", "duplicate_issue"},
+		},
+		{
+			name:     "unsupported fence label",
+			raw:      "```fence-leak-label-f2\n{\"intent\":\"hold\"}\n```",
+			category: "unsupported code fence label",
+			offset:   -1,
+			markers:  []string{"fence-leak-label-f2"},
+		},
+		{
+			name:     "unexpected EOF",
+			raw:      `{"intent":"` + chatMarker,
+			category: "output ended before a complete JSON value",
+			offset:   32,
+			markers:  []string{chatMarker},
+		},
+		{
+			name:     "invalid intent",
+			raw:      `{"intent":"SNEAKY-INTENT-9f","reply":"假装正常回复"}`,
+			category: "invalid intent",
+			offset:   -1,
+			markers:  []string{"SNEAKY-INTENT-9f", "假装正常回复"},
+		},
+		{
+			name:     "invalid duplicate choice",
+			raw:      `{"intent":"supplement","reply":"r","duplicate_choice":"SNEAKY-CHOICE-2d"}`,
+			category: "invalid duplicate_choice",
+			offset:   -1,
+			markers:  []string{"SNEAKY-CHOICE-2d"},
+			dupKey:   "1b-coach/mr-1b#7",
+		},
+	}
+	for _, tc := range classes {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureWarnLogs(t)
+			fs, gh := newFakeStore(), &fakeGH{}
+			ag := &rawOutputAgent{outputs: []string{tc.raw}}
+			svc, _, _ := newTestService(t, fs, ag, gh)
+
+			in := pfSeedIntake(t, fs, "in_pf_raw_leak")
+			pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我做："+chatMarker, false)
+			if tc.dupKey != "" {
+				if err := fs.SetDuplicate(context.Background(), in.ID, tc.dupKey); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			svc.processIntake(context.Background(), in)
+
+			if ag.callCount() != 1 {
+				t.Fatalf("model calls = %d, want 1", ag.callCount())
+			}
+			// Shared failure invariants: safe feedback, collecting state,
+			// unhandled batch, no GitHub writes, backoff armed.
+			pfAssertAnalysisFailure(t, svc, fs, gh, in, "m1", "本轮分析未完成")
+			// No silent close: no preflight marker row was recorded.
+			rows, err := fs.Messages(context.Background(), in.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if strings.HasPrefix(r.MessageID, "preflight:") {
+					t.Fatalf("invalid output must not record a preflight marker: %+v", r)
+				}
+			}
+
+			// The analysis-failure warning keeps the phase prefix and the
+			// static category plus the exact numeric position (when the
+			// decoder provides one), and none of the model-controlled
+			// markers or the conversation text reach logs or feedback.
+			wantLog := tc.category
+			if tc.offset >= 0 {
+				wantLog += fmt.Sprintf(" (near byte %d of the extracted JSON payload)", tc.offset)
+			}
+			logText := logs.String()
+			line := findLogLine(t, logText, "intake analysis failed")
+			if !strings.Contains(line, "pi intake: "+wantLog) {
+				t.Fatalf("log line lost the static category/position, want %q: %q", wantLog, line)
+			}
+			for _, leak := range append(tc.markers, chatMarker) {
+				if strings.Contains(logText, leak) {
+					t.Fatalf("logs leak %q:\n%s", leak, logText)
+				}
+				for _, notice := range fs.noticeTexts() {
+					if strings.Contains(notice, leak) {
+						t.Fatalf("durable feedback leaks %q: %q", leak, notice)
+					}
+				}
+			}
+		})
 	}
 }
 
