@@ -38,14 +38,14 @@ For local pre-PR ClickVibe deliveries, save under `~/.clickvibe/pr-reports/local
 Determine the mode explicitly:
 
 - `first-review`: complete 5-pass review against the frozen Contract / PR baseline.
-- `re-review`:
+- `re-review` (**convergence-first**):
   1. Build a **Closure Ledger** for every prior finding (`finding`, `invariantId`, `contractAnchor`, original reproduction, claimed fix, current-head verified result).
-  2. Rerun prior reproductions at exact current HEAD, then review the delta and every affected invariant.
+  2. Rerun prior reproductions at exact current HEAD, then focus on regressions introduced by the new delta. Do **not** expand re-review by stacking progressively rarer external fault injections on unchanged or peripheral paths; any low-probability compound edge case noticed along the way goes to non-blocking `follow-up`.
   3. Run mandatory **Circuit Breaker Preflight** (see `references/circuit-breaker.md`):
      - `NORMAL`: no breaker tripped.
-     - `DESIGN_TRIPPED`: same contract-anchored invariant has a second independently reachable violating enforcement point, or a repair leaves another point inside frozen scope unresolved.
+     - `DESIGN_TRIPPED`: same contract-anchored invariant has a second independently reachable **blocking-grade** (`CRITICAL` or single common failure) violating enforcement point, or a repair leaves another blocking point inside frozen scope unresolved. Non-blocking `WARNING` / compound rare-failure edge cases must **never** trip or sustain `DESIGN_TRIPPED`.
      - `EVIDENCE_TRIPPED`: closure claim is not supported by exact current HEAD, original reproduction, or claimed validation.
-     - `RELEASED`: prior breaker cleanly closed with full evidence.
+     - `RELEASED`: prior breaker cleanly closed with full evidence (remaining low-probability compound edge cases, if any, recorded as non-blocking follow-up).
   4. Record **Scope Audit** explicitly: `NOT_REQUIRED`, `INCOMPLETE`, or `COMPLETE` (`COMPLETE` is only allowed with row-level inventory/matrix evidence at exact HEAD).
 
 ## 4. Exact source & 5-pass review
@@ -64,10 +64,10 @@ Apply the **Occam gate** to any proposed new abstraction/layer: name the accepta
 ## 5. Evidence-bound findings & Severity calibration
 
 Every finding MUST record:
-- `severity`:
-  - `CRITICAL`: demonstrated runtime bug, security vulnerability, data loss/corruption, or correctness failure reachable in normal flow without safety net — **blocks approval**
-  - `WARNING`: meaningful abnormal behavior or operational risk — normally fix, does not automatically block unless policy/contract requires
-  - `INFORMATIONAL`: clarity/maintainability improvement — non-blocking
+- `severity` & **Blocking bar (cost-benefit calibration)**:
+  - `CRITICAL`: demonstrated runtime bug, security vulnerability, data loss/corruption, or correctness failure reachable in normal flow without safety net — **blocks approval** (`blocking: true`)
+  - `WARNING`: meaningful abnormal behavior or operational risk — only set `blocking: true` when reachable via normal flow or a **single common failure** (e.g., network timeout, upstream 5xx, process crash/normal restart) without an adequate safety net. Edge cases that require **multiple independent rare external faults to coincide** (e.g., hot-upgrade timing combined with concurrent manual config deletion or a manually locked git worktree) and do not cause silent data corruption or security exposure MUST be non-blocking (`blocking: false`) and recorded as follow-up — being reproducible via fault injection does not by itself justify blocking merge.
+  - `INFORMATIONAL`: clarity/maintainability improvement — non-blocking (`blocking: false`)
 - `confidence`: `1`–`10` (omit below 5 unless exceptional)
 - `location`: exact file path and line at reviewed HEAD
 - `contractAnchor`: which Contract AC / invariant / requirement is violated
