@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -41,8 +43,10 @@ type IntakeCardContent struct {
 // by its activity lines, kept together so a header is never orphaned from
 // its activities and vice versa.
 type IntakeCardGroup struct {
-	Title string
-	Lines []string
+	Title     string
+	Lines     []string
+	Priority  int // Higher priority groups get space first under wire pressure.
+	UpdatedAt time.Time
 }
 
 // legacyFinishedTitle is the title a finished card had before phases; body
@@ -116,36 +120,117 @@ func CardWireBytes(cardJSON string) int {
 }
 
 func intakeCardJSON(card IntakeCardContent) string {
-	title, color := intakeCardHeader(card)
+	data := renderIntakeCard(card)
 	limit := MaxCardWireBytes - CardWireHeadroom
-	bounded := card.Execution || len(card.Groups) != 0
-	for {
-		var elements []any
-		if card.Phase == mergedPhase {
-			elements = mergedCardElements(card)
+	if (!card.Execution && len(card.Groups) == 0) || CardWireBytes(data) <= limit {
+		return data
+	}
+
+	groups, summary, timeline := card.Groups, card.Summary, card.Timeline
+	card.Groups = make([]IntakeCardGroup, len(groups))
+	card.Summary, card.Timeline = nil, nil
+	order := make([]int, 0, len(groups))
+	for i := len(groups) - 1; i >= 0; i-- {
+		if groupDivElement(groups[i]) != nil {
+			order = append(order, i)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		if groups[a].Priority != groups[b].Priority {
+			if groups[a].Priority > groups[b].Priority {
+				return -1
+			}
+			return 1
+		}
+		return groups[b].UpdatedAt.Compare(groups[a].UpdatedAt)
+	})
+	size := CardWireBytes(renderIntakeCard(card))
+	hasGroup := false
+	for _, i := range order {
+		group := groups[i]
+		last := len(group.Lines) - 1
+		for strings.TrimSpace(group.Lines[last]) == "" {
+			last--
+		}
+		group.Lines = group.Lines[last : last+1]
+		if hasGroup {
+			// After the first div, another group adds only its encoded
+			// bytes and the comma separating the two elements.
+			cost := groupWireBytes(group) + 1
+			if size+cost <= limit {
+				card.Groups[i], size = group, size+cost
+			}
+			continue
+		}
+		card.Groups[i] = group
+		if candidate := CardWireBytes(renderIntakeCard(card)); candidate <= limit {
+			size, hasGroup = candidate, true
 		} else {
-			elements = legacyCardElements(card)
+			card.Groups[i] = IntakeCardGroup{}
 		}
-		data, _ := json.Marshal(map[string]any{
-			"schema": "2.0", "config": map[string]bool{"update_multi": true},
-			"header": map[string]any{"title": cardPlainText(title), "template": color},
-			"body":   map[string]any{"elements": elements},
-		})
-		if !bounded || CardWireBytes(string(data)) <= limit {
-			return string(data)
-		}
-		// Drop whole groups and legacy lines. Keep the final result and its link.
+	}
+
+	// The latest activity gets space before optional history and summary.
+	// Restore those sections and trim from their existing omission ends.
+	card.Summary, card.Timeline = summary, timeline
+	data = renderIntakeCard(card)
+	for CardWireBytes(data) > limit {
 		switch {
-		case len(card.Groups) != 0:
-			card.Groups = card.Groups[1:]
 		case len(card.Timeline) != 0:
 			card.Timeline = card.Timeline[1:]
 		case len(card.Summary) != 0:
 			card.Summary = card.Summary[:len(card.Summary)-1]
 		default:
-			return string(data)
+			return data
+		}
+		data = renderIntakeCard(card)
+	}
+	// Use remaining space for older activities in the groups that fit.
+	size = CardWireBytes(data)
+	for _, i := range order {
+		kept := &card.Groups[i]
+		if len(kept.Lines) == 0 {
+			continue
+		}
+		lines := groups[i].Lines
+		last := len(lines) - 1
+		for strings.TrimSpace(lines[last]) == "" {
+			last--
+		}
+		cost := groupWireBytes(*kept)
+		for start := last - 1; start >= 0; start-- {
+			previous := kept.Lines
+			kept.Lines = lines[start : last+1]
+			newCost := groupWireBytes(*kept)
+			if size+newCost-cost > limit {
+				kept.Lines = previous
+				break
+			}
+			size, cost = size+newCost-cost, newCost
 		}
 	}
+	return renderIntakeCard(card)
+}
+
+func groupWireBytes(group IntakeCardGroup) int {
+	div, _ := json.Marshal(groupDivElement(group))
+	return CardWireBytes(string(div)) - CardWireBytes("")
+}
+
+func renderIntakeCard(card IntakeCardContent) string {
+	title, color := intakeCardHeader(card)
+	var elements []any
+	if card.Phase == mergedPhase {
+		elements = mergedCardElements(card)
+	} else {
+		elements = legacyCardElements(card)
+	}
+	data, _ := json.Marshal(map[string]any{
+		"schema": "2.0", "config": map[string]bool{"update_multi": true},
+		"header": map[string]any{"title": cardPlainText(title), "template": color},
+		"body":   map[string]any{"elements": elements},
+	})
+	return string(data)
 }
 
 // progressElements renders the 处理过程 panel body: one native plain_text

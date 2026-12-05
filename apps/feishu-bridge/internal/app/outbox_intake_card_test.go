@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -62,6 +63,7 @@ type intakeCardFixture struct {
 	replyUUIDs  []string // idempotency uuid per text reply attempt
 	replyTo     []string // recipient message id per text reply attempt
 	replyTexts  []string // transmitted text content per text reply attempt
+	replyBodies []string // raw JSON per text reply attempt
 	replyThread []bool   // reply_in_thread flag per text reply attempt
 }
 
@@ -97,7 +99,8 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 			Content       string `json:"content"`
 			ReplyInThread bool   `json:"reply_in_thread"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		wire, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(wire, &body) != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -115,6 +118,7 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		fx.replyUUIDs = append(fx.replyUUIDs, body.UUID)
 		fx.replyTo = append(fx.replyTo, "om_root1")
 		fx.replyTexts = append(fx.replyTexts, content.Text)
+		fx.replyBodies = append(fx.replyBodies, string(wire))
 		fx.replyThread = append(fx.replyThread, body.ReplyInThread)
 		fx.mu.Unlock()
 		if fx.textFailDue() {
@@ -1006,6 +1010,9 @@ func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) 
 	texts := fx.replyTexts
 	if len(texts) != 2 || texts[0] != texts[1] || texts[1] != fallback {
 		t.Fatalf("retry texts=%q, want the exact persisted fallback twice", texts)
+	}
+	if len(fx.replyBodies) != 2 || fx.replyBodies[0] != fx.replyBodies[1] || fx.reads.Load() != 0 {
+		t.Fatalf("fallback request bodies differ across attempts or made %d GETs", fx.reads.Load())
 	}
 	status, messageID, _ := intakeCardRowState(t, ctx, h, finalKey)
 	if status != store.OutboxSent || messageID != "om_fallback_reply" {

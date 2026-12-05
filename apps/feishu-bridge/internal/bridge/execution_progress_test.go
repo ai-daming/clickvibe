@@ -80,15 +80,70 @@ func TestExecutionSearchShowsTheCommandArguments(t *testing.T) {
 		{`bash cd web && rg -n 'onOpenAutoFocus|Drawer' src/ -A 3 | head -30`, `查找项目文件 · rg -n 'onOpenAutoFocus|Drawer' src/ -A 3`},
 		{`bash ls -la "src/components/ui" 2>/dev/null; echo private; grep -in "A  B" src/theme.ts`, `查找项目文件 · ls -la "src/components/ui"；grep -in "A  B" src/theme.ts`},
 		{`bash find src -name '*.tsx' -exec echo private '{}' \;`, `查找项目文件 · find src -name '*.tsx' …`},
+		{`bash find src '-exec' sh -c 'private command body' \;`, `查找项目文件 · find src …`},
+		{`bash find src "$mode" sh -c 'private command body' \;`, `查找项目文件 · find src …`},
+		{"bash find src -ex\\\nec sh -c 'private command body' \\;", "查找项目文件 · find src …"},
+		{`bash find src $'\x2dexec' sh -c 'private command body' \;`, `查找项目文件 · find src …`},
+		{`bash rg needle --pre='private command body' src`, `查找项目文件 · rg needle …`},
 		{`bash rg "$(echo private)" src`, `查找项目文件 · rg … src`},
 		{`bash /bin/bash -lc 'rg -n "AppShell" src'`, `查找项目文件 · rg -n "AppShell" src`},
+		{`bash rg private src; echo 'unclosed`, "查找项目文件（rg）"},
+		{`bash /bin/bash -lc 'rg private src; echo "unclosed'`, "查找项目文件（rg）"},
+		{`bash /bin/bash -lc 'rg private src; echo "unclosed' && /bin/bash -lc 'rg safe src'`, "查找项目文件（rg）"},
+		{"bash rg 'two\nlines' ./pkg", "查找项目文件 · rg 'two lines' ./pkg"},
+		{`bash rg 'Bearer fixtureToken!opaque' ./pkg`, `查找项目文件 · rg 'Bearer [REDACTED]' ./pkg`},
+		{`bash rg 'Bearer token="whole multiword credential"' ./pkg`, `查找项目文件 · rg 'Bearer [REDACTED]' ./pkg`},
 		// A quoted rg mention inside an arbitrary command never renders as a
 		// search action — and arbitrary commands carry no detail at all.
 		{`bash echo 'rg -n fake src'`, ""},
+		{`bash private_function() { rg -n fake src; }`, ""},
 	} {
 		if got := executionActivity(daemonclient.Progress{Type: "bash", Action: tc.action}); got != tc.want {
 			t.Errorf("activity for %q = %q, want %q", tc.action, got, tc.want)
 		}
+	}
+}
+
+func TestExecutionBashProjectionKeepsStatementBoundaries(t *testing.T) {
+	const command = "bash go test ./pkg"
+	for _, tc := range []struct{ action, want string }{
+		{"bash", ""},
+		{command, "运行测试 · go test ./pkg"},
+		{command + "\nunrelated private words", "运行测试"},
+		// A legacy action at the old daemon limit might have lost a
+		// compound or unparseable suffix that the AST never gets to see.
+		{command + strings.Repeat("x", 1024-len(command)), "运行测试"},
+	} {
+		if got := executionActivity(daemonclient.Progress{Type: "bash", Action: tc.action}); got != tc.want {
+			t.Errorf("bash activity = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestExecutionSearchRedactsLegacyFrameBeforeStoringDetail(t *testing.T) {
+	svc, st := newTestService(t)
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+	const token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+	const prefix = "rg -n ./pkg "
+	// The old 512-rune clip kept just "ghp_". Later credential detectors
+	// could no longer recognize it as a complete credential.
+	action := "bash " + prefix + strings.Repeat("a", 507-len(prefix)) + " " + token
+	sendRunFrame(t, svc, node, "1", "run.progress", daemonclient.Progress{
+		TaskID: "t1", Role: "worker", ActorID: "w-1", RunID: 8, Attempt: 1,
+		Type: "bash", Action: action, TS: time.Now(),
+	})
+	item, payload := latestExecutionCard(t, st, executionCardKey(testIssue))
+	if strings.Contains(string(item.Payload), "ghp_") || strings.Contains(string(item.Payload), "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+		t.Fatal("stored execution snapshot contains a synthetic credential fragment")
+	}
+	group := findExecutionGroup(payload.IntakeCard, "worker", "w-1", 8)
+	if group == nil || len(group.Events) != 1 ||
+		!strings.HasPrefix(group.Events[0].Text, "查找项目文件 · "+prefix) ||
+		!strings.HasSuffix(group.Events[0].Text, "…") ||
+		strings.ContainsAny(group.Events[0].Text, "\r\n\t") {
+		t.Fatalf("unexpected stored search detail: %+v", group)
 	}
 }
 
@@ -972,6 +1027,34 @@ func TestExecutionGroupRollingInterleaved(t *testing.T) {
 		!slices.Equal(groupTexts(*findExecutionGroup(card.IntakeCard, "worker", "w-2", 9)),
 			[]string{"已派发", "正在思考"}) {
 		t.Fatalf("interleaved rolling lost a window boundary: %+v", card.IntakeCard.Groups)
+	}
+}
+
+func TestExecutionGroupRetentionBoundsCompletedWorkers(t *testing.T) {
+	var card store.IntakeCard
+	at := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	for _, role := range []string{"lead", "reviewer"} {
+		appendExecutionDetail(&card, executionDetail{role: role, text: "quiet"}, at, role)
+	}
+	// This group survives the entire burst despite being the oldest worker.
+	card.Workers = append(card.Workers, store.ExecutionWorker{ActorID: "active", RunID: 1, Status: "running"})
+	appendExecutionDetail(&card, executionDetail{role: "worker", actorID: "active", runID: 1, text: "working"}, at, "Active")
+	for i := range store.ExecutionGroupLimit + 3 {
+		id := int64(i + 2)
+		card.Workers = append(card.Workers, store.ExecutionWorker{RunID: id, Status: "done"})
+		appendExecutionDetail(&card, executionDetail{role: "worker", runID: id, text: "done"},
+			at.Add(time.Duration(i+1)*time.Second), "Finished")
+	}
+	if got := len(card.Groups); got != store.ExecutionGroupLimit+3 {
+		t.Fatalf("retained %d groups, want two stable, one running, and %d completed", got, store.ExecutionGroupLimit)
+	}
+	for i, role := range []string{"lead", "reviewer", "worker"} {
+		if card.Groups[i].Role != role {
+			t.Fatalf("retained group %d has role %q, want %q", i, card.Groups[i].Role, role)
+		}
+	}
+	if card.Groups[2].ActorID != "active" || card.Groups[3].RunID != 5 {
+		t.Fatalf("unexpected retention boundary: %+v", card.Groups[:4])
 	}
 }
 

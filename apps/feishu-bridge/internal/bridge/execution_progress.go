@@ -10,11 +10,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -268,25 +271,49 @@ func executionRunUpdate(event string, run daemonclient.RunLifecycle) (string, ti
 }
 
 var (
-	gitActivity    = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
-	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
-	fileSearch     = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
-	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint|view|info)(?:[\s:;&|'"]|$)`)
-	searchLine     = strings.NewReplacer("\n", `\n`, "\r", `\r`, "\t", `\t`)
+	gitActivity            = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
+	workerActivity         = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
+	fileSearch             = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
+	packageAction          = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint|view|info)(?:[\s:;&|'"]|$)`)
+	searchFlagQuotes       = strings.NewReplacer("\\\n", "", `"`, "", "'", "", `\`, "")
+	quotedSearchCredential = regexp.MustCompile(`(?i)\b(?:authorization|cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key)|passwd|pwd|pass|pw|auth)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
 )
 
 func executionSearchCommands(action string) (string, bool) {
 	source := strings.TrimPrefix(action, "bash ")
 	commands, err := searchCommands(source, true)
-	return truncateRunes(searchLine.Replace(strings.Join(commands, "；")), 512), err == nil
+	if err != nil {
+		return "", false
+	}
+	for i, command := range commands {
+		if strings.ContainsFunc(command, func(r rune) bool { return unicode.IsControl(r) && !unicode.IsSpace(r) }) {
+			return "", false
+		}
+		line := strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return ' '
+			}
+			return r
+		}, command)
+		// Consume quoted assignments before the Bearer pass can hide a key
+		// and leave its quoted value behind. Mask opaque Bearer values before
+		// intake's narrower patterns, which also cover configured tokens.
+		line = quotedSearchCredential.ReplaceAllString(line, "[REDACTED]")
+		commands[i] = intake.SanitizeSecretsKeepLinks(RedactCredentials(line))
+	}
+	return truncateRunes(strings.Join(commands, "；"), 512), true
 }
 
 func searchCommands(source string, unwrapShell bool) ([]string, error) {
 	var commands []string
+	var nestedErr error
 	err := syntax.NewParser().Stmts(strings.NewReader(source), func(stmt *syntax.Stmt) bool {
 		syntax.Walk(stmt, func(node syntax.Node) bool {
+			if nestedErr != nil {
+				return false
+			}
 			switch node.(type) {
-			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.Redirect:
+			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.Redirect, *syntax.FuncDecl:
 				return false
 			}
 			call, ok := node.(*syntax.CallExpr)
@@ -303,7 +330,8 @@ func searchCommands(source string, unwrapShell bool) ([]string, error) {
 				if unwrapShell && len(call.Args) == 3 && slices.Contains([]string{"-c", "-lc", "-cl"}, call.Args[1].Lit()) {
 					if parts := call.Args[2].Parts; len(parts) == 1 {
 						if script, ok := parts[0].(*syntax.SglQuoted); ok && !script.Dollar {
-							nested, _ := searchCommands(script.Value, false)
+							var nested []string
+							nested, nestedErr = searchCommands(script.Value, false)
 							commands = append(commands, nested...)
 						}
 					}
@@ -311,28 +339,44 @@ func searchCommands(source string, unwrapShell bool) ([]string, error) {
 			}
 			return false
 		})
-		return true
+		return nestedErr == nil
 	})
+	if err == nil {
+		err = nestedErr
+	}
 	return commands, err
 }
 
 func searchCommandText(source string, words []*syntax.Word) string {
 	args := make([]string, 0, len(words))
-	find := filepath.Base(words[0].Lit()) == "find"
+	binary := filepath.Base(words[0].Lit())
 	for _, word := range words {
-		if find && slices.Contains([]string{"-exec", "-execdir", "-ok", "-okdir"}, word.Lit()) {
+		arg := source[word.Pos().Offset():word.End().Offset()]
+		flag := searchFlagQuotes.Replace(arg)
+		if binary == "find" && slices.Contains([]string{"-exec", "-execdir", "-ok", "-okdir"}, flag) ||
+			binary == "rg" && (flag == "--pre" || strings.HasPrefix(flag, "--pre=")) {
 			args = append(args, "…")
 			break
 		}
-		arg := source[word.Pos().Offset():word.End().Offset()]
+		dynamicOption := false
 		syntax.Walk(word, func(node syntax.Node) bool {
-			switch node.(type) {
+			switch part := node.(type) {
+			case *syntax.SglQuoted:
+				dynamicOption = dynamicOption || part.Dollar && (binary == "find" || binary == "rg")
+			case *syntax.ParamExp, *syntax.ArithmExp:
+				dynamicOption = dynamicOption || binary == "find"
 			case *syntax.CmdSubst, *syntax.ProcSubst:
+				dynamicOption = dynamicOption || binary == "find"
 				arg = "…"
 				return false
 			}
 			return true
 		})
+		if dynamicOption {
+			// This argument can introduce an execution option.
+			args = append(args, "…")
+			break
+		}
 		args = append(args, arg)
 	}
 	return strings.Join(args, " ")
@@ -396,11 +440,16 @@ func executionActivity(progress daemonclient.Progress) string {
 		// Arbitrary commands, compound unrelated segments, "--"/"-" tails,
 		// assignments, redirection, heredocs and substitutions never project
 		// — they keep the generic verb, or no line at all.
-		if projected := executionSafeCommand(strings.TrimPrefix(progress.Action, "bash ")); projected != "" {
-			if verb := executionCommandVerb(strings.Fields(projected)); verb != "" {
-				return verb + " · " + projected
+		// Older daemons could cut an action at exactly 1024 runes. A
+		// parseable prefix at that boundary is still ambiguous.
+		legacyCut := utf8.RuneCountInString(progress.Action) == 1024
+		if !legacyCut {
+			if projected := executionSafeCommand(strings.TrimPrefix(progress.Action, "bash ")); projected != "" {
+				if verb := executionCommandVerb(strings.Fields(projected)); verb != "" {
+					return verb + " · " + projected
+				}
+				return ""
 			}
-			return ""
 		}
 		if match := packageAction.FindStringSubmatch(command); len(match) != 0 {
 			switch match[1] {
@@ -432,6 +481,9 @@ func executionActivity(progress daemonclient.Progress) string {
 			return "检查代码改动（git " + match[1] + "）"
 		}
 		if match := fileSearch.FindStringSubmatch(command); len(match) != 0 {
+			if legacyCut {
+				return "查找项目文件（" + match[1] + "）"
+			}
 			if search, complete := executionSearchCommands(progress.Action); search != "" {
 				return "查找项目文件 · " + search
 			} else if !complete {
@@ -884,16 +936,26 @@ func executionGroupLastAt(group store.ExecutionGroup) time.Time {
 	return time.Time{}
 }
 
-// trimExecutionGroups keeps at most ExecutionGroupLimit groups, evicting
-// the group whose latest event is oldest (earliest position breaks ties)
-// so many concurrent actors stay inside the card budget.
+// trimExecutionGroups caps the card's completed and untracked worker
+// groups at ExecutionGroupLimit (issue #288), evicting the group whose
+// latest event is oldest (earliest position breaks ties). Lead and
+// Reviewer role groups and still-running worker groups — their Workers
+// identity — survive regardless of age, so active work always keeps its
+// grouped window however many finished workers accumulated.
 func trimExecutionGroups(card *store.IntakeCard) {
-	for len(card.Groups) > store.ExecutionGroupLimit {
-		oldest := 0
-		for i := 1; i < len(card.Groups); i++ {
-			if executionGroupLastAt(card.Groups[i]).Before(executionGroupLastAt(card.Groups[oldest])) {
+	for {
+		oldest, completed := -1, 0
+		for i := range card.Groups {
+			if card.Groups[i].Role != "worker" || card.Groups[i].IsRunning(card.Workers) {
+				continue
+			}
+			completed++
+			if oldest == -1 || executionGroupLastAt(card.Groups[i]).Before(executionGroupLastAt(card.Groups[oldest])) {
 				oldest = i
 			}
+		}
+		if oldest == -1 || completed <= store.ExecutionGroupLimit {
+			return
 		}
 		card.Groups = slices.Delete(card.Groups, oldest, oldest+1)
 	}
@@ -990,24 +1052,13 @@ func executionGroupEndsInThinking(groups []store.ExecutionGroup, actorID string,
 }
 
 // runningExecutionGroups keeps the grouped detail windows of still-running
-// workers across a resume: the actor identity first, the legacy run id
-// when the group carries none. Role groups and finished actors rebuild
-// from the fresh round's events.
+// workers across a resume via ExecutionGroup.IsRunning. Role groups and
+// finished actors rebuild from the fresh round's events.
 func runningExecutionGroups(groups []store.ExecutionGroup, workers []store.ExecutionWorker) []store.ExecutionGroup {
 	kept := make([]store.ExecutionGroup, 0, len(groups))
 	for _, group := range groups {
-		if group.Role != "worker" {
-			continue
-		}
-		for _, worker := range workers {
-			if worker.Status != "running" {
-				continue
-			}
-			if group.ActorID != "" && group.ActorID == worker.ActorID ||
-				group.ActorID == "" && group.RunID != 0 && group.RunID == worker.RunID {
-				kept = append(kept, group)
-				break
-			}
+		if group.IsRunning(workers) {
+			kept = append(kept, group)
 		}
 	}
 	return kept

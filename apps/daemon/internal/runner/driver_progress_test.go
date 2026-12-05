@@ -346,7 +346,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 
 	const user, password = "deploy-bot", "s3cret-Password42"
 	const bearer, token = "opaquesecretvalue456", "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
-	command := "cd /repo &&\n" +
+	command := "go test ./pkg\nunrelated private words\n" +
 		"curl -sS -H 'Authorization: Bearer " + bearer + "' https://example.invalid/api &&\n" +
 		"export GH_TOKEN=" + token + "\n" +
 		"git clone https://" + user + ":" + password + "@example.invalid/repo.git"
@@ -436,7 +436,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 		defer func() { eventType, frameData = "", "" }()
 		switch eventType {
 		case "run.progress":
-			for _, fragment := range []string{user, password, bearer, "ghp_", "private raw", "partial public", "raw-only private", `"detail"`} {
+			for _, fragment := range []string{user, password, bearer, "ghp_", "unrelated private words", "private raw", "partial public", "raw-only private", `"detail"`} {
 				if strings.Contains(frameData, fragment) {
 					t.Fatalf("run.progress payload contains %q", fragment)
 				}
@@ -481,10 +481,8 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 		t.Fatalf("progress types = %v, want %v", types, wantTypes)
 	}
 	bash := progress[0]
-	if strings.ContainsRune(bash.Action, '\n') ||
-		!strings.Contains(bash.Action, "bash cd /repo && curl -sS -H 'Authorization: Bearer [REDACTED]' https://example.invalid/api") ||
-		!strings.Contains(bash.Action, "export GH_TOKEN=[REDACTED] git clone https://[REDACTED]@example.invalid/repo.git") {
-		t.Fatalf("multiline bash action was not redacted and folded: %q", bash.Action)
+	if bash.Action != "bash" {
+		t.Fatalf("multiline bash action = %q, want the bash class", bash.Action)
 	}
 	if got, want := progress[2].Action, "item/reasoning/summaryTextDelta"; got != want {
 		t.Fatalf("summary delta action = %q, want the preexisting turn classification %q", got, want)
@@ -530,8 +528,7 @@ func TestCodexReplayPublishesSanitizedPublicProgress(t *testing.T) {
 			t.Fatalf("raw log lost native evidence %q", fragment)
 		}
 	}
-	// The NDJSON writer escapes "&" as \u0026; the escaped newline stays.
-	if !strings.Contains(string(raw), `cd /repo \u0026\u0026\ncurl -sS -H 'Authorization: Bearer opaquesecretvalue456'`) ||
+	if !strings.Contains(string(raw), `go test ./pkg\nunrelated private words\ncurl -sS -H 'Authorization: Bearer opaquesecretvalue456'`) ||
 		strings.Contains(string(raw), "[REDACTED]") {
 		t.Fatal("raw log must keep the multiline command unredacted")
 	}

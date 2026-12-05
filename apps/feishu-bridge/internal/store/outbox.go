@@ -195,9 +195,11 @@ const ExecutionHistoryLimit = 16
 // detailed activities; older events roll off.
 const ExecutionGroupDetailLimit = 3
 
-// ExecutionGroupLimit bounds the card's total group count so many
-// concurrent actors cannot blow the card budget; the group whose latest
-// event is oldest rolls off first.
+// ExecutionGroupLimit bounds the card's completed and untracked worker
+// groups (issue #288) so many finished actors cannot blow the card
+// budget; the group whose latest event is oldest rolls off first. Lead
+// and Reviewer role groups and still-running worker groups (their
+// Workers identity) never roll off, however old or numerous.
 const ExecutionGroupLimit = 12
 
 // ExecutionGroup is one actor's rolling window of detailed execution
@@ -211,6 +213,26 @@ type ExecutionGroup struct {
 	RunID   int64           `json:"run_id,omitempty"`
 	Title   string          `json:"title"`
 	Events  []ExecutionStep `json:"events,omitempty"`
+}
+
+// IsRunning reports whether this group's identity matches a still-running
+// row in workers: the persistent actor id first, the legacy run id only
+// when the group carries no actor id. Lead and Reviewer groups are never
+// running.
+func (g ExecutionGroup) IsRunning(workers []ExecutionWorker) bool {
+	if g.Role != "worker" {
+		return false
+	}
+	for _, worker := range workers {
+		if worker.Status != "running" {
+			continue
+		}
+		if g.ActorID != "" && g.ActorID == worker.ActorID ||
+			g.ActorID == "" && g.RunID != 0 && g.RunID == worker.RunID {
+			return true
+		}
+	}
+	return false
 }
 
 type ExecutionWorker struct {

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -166,23 +167,8 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 			}
 		}
 	}
-	// Redact and fold progress text before clipping. The event and stored
-	// last_action share the same sanitized action.
-	action := sanitizePublic(entry.Action)
-	if action == "" {
-		action = entry.Type
-	}
-	// A folded file target must remain a local workspace-relative path.
-	if class, target, ok := strings.Cut(action, " "); ok && (class == "file_read" || class == "file_edit") && !filepath.IsLocal(target) {
-		action = class
-	}
-	actionLimit := 256
-	if entry.Type == "bash" {
-		actionLimit = 1024
-	}
-	if runes := []rune(action); len(runes) > actionLimit {
-		action = string(runes[:actionLimit])
-	}
+	// The event and stored last_action share the same sanitized action.
+	action := publicAction(entry)
 	payload := map[string]any{
 		"run_id": w.Run.ID, "task_id": w.Run.TaskID, "parent_run_id": w.Run.ParentRunID,
 		"role": w.Run.Role, "label": w.Run.Label, "type": entry.Type, "action": action,
@@ -328,6 +314,36 @@ func sanitizePublic(text string) string {
 		return unicode.IsSpace(r) || unicode.IsControl(r)
 	})
 	return strings.Join(fields, " ")
+}
+
+func publicAction(entry Entry) string {
+	if entry.Type == "bash" {
+		const limit = 1024
+		// Bridge interprets shell syntax in this action. Folding a line break
+		// or clipping a suffix can turn a script into a different command.
+		if utf8.RuneCountInString(entry.Action) > limit || strings.ContainsFunc(entry.Action, func(r rune) bool {
+			return r != ' ' && r != '\t' && (unicode.IsSpace(r) || unicode.IsControl(r))
+		}) {
+			return entry.Type
+		}
+		action := github.RedactDiagnostic(entry.Action)
+		if strings.TrimSpace(action) == "" || utf8.RuneCountInString(action) > limit {
+			return entry.Type
+		}
+		return action
+	}
+	action := sanitizePublic(entry.Action)
+	if action == "" {
+		return entry.Type
+	}
+	// A folded file target must remain a local workspace-relative path.
+	if class, target, ok := strings.Cut(action, " "); ok && (class == "file_read" || class == "file_edit") && !filepath.IsLocal(target) {
+		return class
+	}
+	if runes := []rune(action); len(runes) > 256 {
+		return string(runes[:256])
+	}
+	return action
 }
 
 func normalize(entry Entry) Entry {

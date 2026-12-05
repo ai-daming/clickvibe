@@ -301,14 +301,7 @@ func TestTraceRedactsPublicActionsAndSummaries(t *testing.T) {
 	const user, password = "deploy-bot", "s3cret-Password42"
 	const host = "example.invalid"
 	clone := "git clone https://" + user + ":" + password + "@" + host + "/repo.git"
-	// A multiline long command pushes the clone URL across the 1024 bash
-	// action limit, so the clip boundary lands inside the credential value.
-	// Redact and fold run first: the published window then shows the
-	// complete [REDACTED] marker, never a cut of the user or password.
-	bashAction := "bash " + strings.Repeat("x", 985) + " &&\n" + clone
-	if len(bashAction) <= 1024 {
-		t.Fatalf("fixture must exceed the bash action limit: %d", len(bashAction))
-	}
+	bashAction := "bash " + clone
 	// A non-bash action is clipped at 256 runes; place the credential so the
 	// boundary falls inside the password while the redacted form still fits
 	// its marker. The padding is separated by a space so the URL is matched
@@ -371,15 +364,8 @@ func TestTraceRedactsPublicActionsAndSummaries(t *testing.T) {
 		switch payload.Type {
 		case "bash":
 			bashPayload = payload.Action
-			// The clip boundary falls inside the credential value, so a
-			// clip-then-redact order would leak a partial user:password
-			// fragment here. Redaction ran first: the marker and the @
-			// survive the window, folded to a single line.
-			if strings.ContainsRune(bashPayload, '\n') || !strings.Contains(bashPayload, "https://[REDACTED]@") {
-				t.Fatalf("bash action lost the folded redacted credential span: %q", bashPayload)
-			}
-			if runes := []rune(bashPayload); len(runes) > 1024 {
-				t.Fatalf("bash action exceeded 1024 runes: %d", len(runes))
+			if want := "bash git clone https://[REDACTED]@" + host + "/repo.git"; bashPayload != want {
+				t.Fatalf("bash action = %q, want %q", bashPayload, want)
 			}
 		case "file_edit":
 			fileActions = append(fileActions, payload.Action)
@@ -439,6 +425,26 @@ func TestTraceRedactsPublicActionsAndSummaries(t *testing.T) {
 	}
 	if strings.Contains(raw, "[REDACTED]") {
 		t.Fatal("raw log must keep native evidence unredacted")
+	}
+}
+
+func TestPublicBashActionKeepsStatementBoundaries(t *testing.T) {
+	const command = "bash go test ./pkg"
+	const token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+	longTarget := command + strings.Repeat("x", 1024-len(command))
+	for _, tc := range []struct{ name, action, want string }{
+		{"single line", command, command},
+		{"quoted spaces", `bash rg 'two  spaces' ./pkg`, `bash rg 'two  spaces' ./pkg`},
+		{"statement after newline", command + "\nunrelated private words", "bash"},
+		{"compound after old cut", longTarget + "; unrelated private words", "bash"},
+		{"unclosed quote after old cut", longTarget + " 'private words", "bash"},
+		{"credential across old cut", longTarget[:1018] + " " + token, "bash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := publicAction(Entry{Type: "bash", Action: tc.action}); got != tc.want {
+				t.Fatalf("public bash action = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

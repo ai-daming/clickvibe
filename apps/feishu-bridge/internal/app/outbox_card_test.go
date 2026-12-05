@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -1194,19 +1195,88 @@ func TestExecutionCardPatchRendersGroupedPayload(t *testing.T) {
 	}
 }
 
+func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	const issue = testRepo + "#288"
+	now := time.Date(2026, 12, 6, 1, 2, 3, 0, time.UTC)
+	task := daemonclient.Task{ID: "t1", Repo: testRepo, IssueKey: issue, IssueNumber: 288,
+		State: "running", Revision: 1, Title: "Grouped progress", UpdatedAt: now}
+	h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(task)
+	})
+	done := make(chan error, 1)
+	go func() { done <- h.app.Bridge.RunNode(ctx, h.app.Nodes[testNodeID]) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	h.daemon.sendTaskUpdated(t, "1", task)
+	seq := 1
+	send := func(role, actor, label, summary string) {
+		t.Helper()
+		seq++
+		data, err := json.Marshal(daemonclient.Progress{TaskID: "t1", Role: role, RunID: int64(seq),
+			ActorID: actor, Attempt: 1, Label: label, Type: "thinking", AnalysisSummary: summary,
+			TS: now.Add(time.Duration(seq) * time.Second)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: %s\n\n", seq, data)
+	}
+	send("lead", "lead", "", "Quiet lead activity")
+	send("reviewer", "review", "", "Quiet reviewer activity")
+	const workers = 16
+	for i := range workers {
+		send("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i))
+	}
+	waitFor(t, "busy execution SSE cursor", func() bool {
+		cursor, err := h.db.Cursor(ctx, testNodeID)
+		return err == nil && cursor == strconv.Itoa(seq)
+	})
+	// The first poll delivers the anchor before the queued updates can PATCH it.
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	patch := ""
+	for _, card := range h.feishu.cards {
+		if card.method == http.MethodPatch {
+			patch = card.content
+		}
+	}
+	wire, err := json.Marshal(map[string]string{"content": patch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patch == "" || len(wire) != feishu.CardWireBytes(patch) || len(wire) > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+		t.Fatalf("unexpected PATCH wire size: %d bytes", len(wire))
+	}
+	for _, want := range []string{"Quiet lead activity", "Quiet reviewer activity"} {
+		if !strings.Contains(patch, want) {
+			t.Errorf("rendered card lost %q", want)
+		}
+	}
+	for i := range workers {
+		if want := fmt.Sprintf(`Worker task %02d\n`, i); !strings.Contains(patch, want) {
+			t.Errorf("rendered card lost %q", want)
+		}
+	}
+}
+
 func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 	fx := &execCardFixture{}
 	h := newExecCardHarness(t, fx)
 	ctx := t.Context()
 	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
-	bigLine := "运行测试 · go test ./internal/runner -run " + strings.Repeat("字", 300)
-	// A hand-crafted legacy/foreign payload may carry more than the store's
-	// rolling 12-group window; twenty groups overflow the wire budget.
+	// Twenty three-line groups overflow the wire budget, but all fit with
+	// their latest activity. Keep each event marker ahead of the line cap.
 	var groups []store.ExecutionGroup
 	for i := range 20 {
 		events := make([]store.ExecutionStep, 0, 3)
 		for j := range 3 {
-			events = append(events, store.ExecutionStep{Text: bigLine + " " + strconv.Itoa(i) + strconv.Itoa(j), At: at})
+			events = append(events, store.ExecutionStep{Text: fmt.Sprintf("活动-%02d-%d ", i, j) + strings.Repeat("字", 300), At: at})
 		}
 		groups = append(groups, store.ExecutionGroup{
 			Role: "worker", ActorID: "w-" + strconv.Itoa(i), RunID: int64(i + 1),
@@ -1227,11 +1297,10 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 		t.Fatalf("twice-encoded card size = %d exceeds the enforced budget %d",
 			size, feishu.MaxCardWireBytes-feishu.CardWireHeadroom)
 	}
-	// The cap engaged and dropped the OLDEST groups whole: the newest
-	// group survives, the oldest is gone, and every rendered group keeps
-	// its header together with its activities.
-	if !strings.Contains(patch, `🛠️ 大组11\n`) || strings.Contains(patch, `🛠️ 大组0\n`) {
-		t.Fatalf("cap must roll the oldest groups off first: size=%d patch=%s", size, patch)
+	for i := range groups {
+		if want := fmt.Sprintf("活动-%02d-2", i); !strings.Contains(patch, want) {
+			t.Errorf("missing latest group activity %q", want)
+		}
 	}
 	var env struct {
 		Body struct {
@@ -1241,7 +1310,7 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 	if err := json.Unmarshal([]byte(patch), &env); err != nil {
 		t.Fatal(err)
 	}
-	groupDivs := 0
+	groupDivs, shortened := 0, 0
 	for _, el := range env.Body.Elements {
 		var probe struct {
 			Tag  string `json:"tag"`
@@ -1269,14 +1338,14 @@ func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
 					continue
 				}
 				groupDivs++
-				if len(lines) != 4 {
-					t.Fatalf("capped group div lost header/activities: %q", lines)
+				if len(lines) < 4 {
+					shortened++
 				}
 			}
 		}
 	}
-	if groupDivs == 0 || groupDivs == 20 {
-		t.Fatalf("group cap did not engage: %d of 20 groups rendered, size=%d", groupDivs, size)
+	if groupDivs != len(groups) || shortened == 0 {
+		t.Fatalf("wire pruning rendered %d of %d groups, %d shortened, size=%d", groupDivs, len(groups), shortened, size)
 	}
 	if got := fx.reads.Load(); got != 0 {
 		t.Fatalf("GETs=%d, want 0", got)

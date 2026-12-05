@@ -767,7 +767,14 @@ func cardGroups(card *store.IntakeCard) []feishu.IntakeCardGroup {
 		if len(lines) == 0 {
 			continue // never render a bare header without its activities
 		}
-		groups = append(groups, feishu.IntakeCardGroup{Title: title, Lines: lines})
+		rendered := feishu.IntakeCardGroup{Title: title, Lines: lines, UpdatedAt: events[len(events)-1].At}
+		switch {
+		case group.Role == "lead" || group.Role == "reviewer":
+			rendered.Priority = 2
+		case group.IsRunning(card.Workers):
+			rendered.Priority = 1
+		}
+		groups = append(groups, rendered)
 	}
 	if len(groups) == 0 {
 		return nil

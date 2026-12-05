@@ -1745,46 +1745,70 @@ func mustJSON(v any) []byte {
 }
 
 func TestIntakeCardJSONCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
-	bigLine := "运行测试 · go test ./internal/runner -run " + strings.Repeat("字", 300)
+	bigLine := strings.Repeat("字<&", 110)
 	var groups []IntakeCardGroup
 	for i := range 12 {
-		lines := make([]string, 0, 3)
+		var lines []string
 		for j := range 3 {
-			lines = append(lines, bigLine+" "+strconv.Itoa(i)+strconv.Itoa(j))
+			lines = append(lines, "activity-"+strconv.Itoa(i)+"-"+strconv.Itoa(j)+" "+bigLine)
 		}
 		groups = append(groups, IntakeCardGroup{Title: "🛠️ 大组" + strconv.Itoa(i), Lines: lines})
 	}
 	card := IntakeCardContent{Groups: groups, Phase: "running"}
 	out := intakeCardJSON(card)
 	size := CardWireBytes(out)
-	if size > MaxCardWireBytes {
-		t.Fatalf("twice-encoded card size = %d exceeds the %d ceiling", size, MaxCardWireBytes)
-	}
 	if size > MaxCardWireBytes-CardWireHeadroom {
-		t.Fatalf("twice-encoded card size = %d exceeds the enforced budget %d",
-			size, MaxCardWireBytes-CardWireHeadroom)
+		t.Fatalf("twice-encoded card exceeds wire budget: %d bytes", size)
 	}
-	env := decodeCard(t, card)
-	elements := panelElements(t, env)
-	// The cap engaged: not all 12 groups fit, so the oldest rolled off.
-	if len(elements) < 2 || len(elements) > 12+1 {
-		t.Fatalf("panel elements = %d", len(elements))
+	elements := panelElements(t, decodeCard(t, card))
+	if len(elements) != len(groups) {
+		t.Fatalf("panel has %d groups, want %d", len(elements), len(groups))
 	}
-	rendered := 0
-	for _, raw := range elements[:len(elements)-1] {
+	var shortened bool
+	for i, raw := range elements {
 		lines := divLines(t, raw)
-		if len(lines) < 2 {
-			t.Fatalf("group div lost its header or activities: %q", lines)
+		if len(lines) < 2 || !strings.HasPrefix(lines[len(lines)-1], "activity-"+strconv.Itoa(i)+"-2 ") {
+			t.Fatalf("group %d lost its latest activity", i)
 		}
-		rendered++
+		shortened = shortened || len(lines) < 4
 	}
-	if rendered == 12 || rendered == 0 {
-		t.Fatalf("group cap did not engage: %d of 12 groups rendered", rendered)
+	if !shortened {
+		t.Fatal("fixture did not exercise dropping older activities")
 	}
-	// Oldest groups roll off first: the newest survives, the oldest does
-	// not (the \n after a JSON-escaped title is the escaped form).
-	if !strings.Contains(out, "🛠️ 大组11") || strings.Contains(out, `🛠️ 大组0\n`) {
-		t.Fatalf("cap must keep the newest groups: rendered=%d size=%d", rendered, size)
+}
+
+func TestIntakeCardExactBudgetPrefersStableAndRunningGroups(t *testing.T) {
+	for _, phase := range []string{"running", "merged"} {
+		t.Run(phase, func(t *testing.T) {
+			card := IntakeCardContent{Phase: phase, Groups: []IntakeCardGroup{
+				{Title: "Quiet Lead", Priority: 2, Lines: []string{"lead latest"}},
+				{Title: "Quiet Reviewer", Priority: 2, Lines: []string{"review latest"}},
+				{Title: "Running worker", Priority: 1, Lines: []string{`active "latest" <&\`}},
+			}}
+			budget := MaxCardWireBytes - CardWireHeadroom
+			exact := card.Groups[2].Lines[0] + strings.Repeat("x", budget-CardWireBytes(renderIntakeCard(card)))
+			card.Groups[2].Lines = []string{"older running detail", exact}
+			card.Groups = append(card.Groups, IntakeCardGroup{Title: "Completed worker", Lines: []string{"completed latest"}})
+
+			out := intakeCardJSON(card)
+			wire, err := json.Marshal(map[string]string{"content": out})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(wire) != budget || CardWireBytes(out) != len(wire) {
+				t.Fatalf("wire size = %d, want exactly %d", len(wire), budget)
+			}
+			for _, want := range []string{"lead latest", "review latest", "active"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("wire is missing %q", want)
+				}
+			}
+			for _, forbidden := range []string{"older running detail", "Completed worker"} {
+				if strings.Contains(out, forbidden) {
+					t.Errorf("wire unexpectedly contains %q", forbidden)
+				}
+			}
+		})
 	}
 }
 
