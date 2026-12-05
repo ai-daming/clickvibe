@@ -77,8 +77,14 @@ func TestIntakeCardJSONPhaseHeaders(t *testing.T) {
 			t.Errorf("phase %q header = (%q, %q), want (%q, %q)",
 				tc.phase, env.Header.Title.Content, env.Header.Template, tc.title, tc.template)
 		}
-		if len(env.Body.Elements) != 1 {
-			t.Errorf("phase %q body elements = %d, want only the progress panel", tc.phase, len(env.Body.Elements))
+		// The merged compact layout always emits its readable summary line
+		// first; every other phase shows only the progress panel.
+		wantElements := 1
+		if tc.phase == "merged" {
+			wantElements = 2
+		}
+		if len(env.Body.Elements) != wantElements {
+			t.Errorf("phase %q body elements = %d, want %d", tc.phase, len(env.Body.Elements), wantElements)
 		}
 	}
 }
@@ -120,22 +126,20 @@ func TestIntakeCardJSONResultDedupLegacyTitle(t *testing.T) {
 		{"result equals legacy title", "等待补充信息", true, 2, false},
 	}
 	for _, tc := range cases {
+		// Phase-less finished cards keep the pre-phase renderer byte-for-byte,
+		// including the legacy-title dedup; the merged phase renders the
+		// compact layout instead and is covered by the merged tests below.
 		legacy := IntakeCardContent{Timeline: []string{"步骤一"}, Result: tc.result,
 			IssueURL: issue, Finished: true, WaitingForInput: tc.waiting}
-		phased := legacy
-		phased.Phase = "merged"
-		legacyEnv, phasedEnv := decodeCard(t, legacy), decodeCard(t, phased)
-		if legacyBody, phasedBody := joinedElements(legacyEnv), joinedElements(phasedEnv); legacyBody != phasedBody {
-			t.Errorf("%s: phased body differs from legacy:\nlegacy: %s\nphased: %s", tc.name, legacyBody, phasedBody)
-		}
-		if len(phasedEnv.Body.Elements) != tc.wantElements {
-			t.Errorf("%s: body elements = %d, want %d", tc.name, len(phasedEnv.Body.Elements), tc.wantElements)
+		env := decodeCard(t, legacy)
+		if len(env.Body.Elements) != tc.wantElements {
+			t.Errorf("%s: body elements = %d, want %d", tc.name, len(env.Body.Elements), tc.wantElements)
 		}
 		var link struct {
 			Tag     string `json:"tag"`
 			Content string `json:"content"`
 		}
-		if err := json.Unmarshal(phasedEnv.Body.Elements[0], &link); err != nil {
+		if err := json.Unmarshal(env.Body.Elements[0], &link); err != nil {
 			t.Fatalf("%s: first block invalid: %v", tc.name, err)
 		}
 		if link.Tag != "markdown" || link.Content != "[查看 Issue]("+issue+")" {
@@ -148,7 +152,7 @@ func TestIntakeCardJSONResultDedupLegacyTitle(t *testing.T) {
 			Tag  string        `json:"tag"`
 			Text plainTextJSON `json:"text"`
 		}
-		if err := json.Unmarshal(phasedEnv.Body.Elements[1], &result); err != nil {
+		if err := json.Unmarshal(env.Body.Elements[1], &result); err != nil {
 			t.Fatalf("%s: result block invalid: %v", tc.name, err)
 		}
 		if result.Tag != "div" || result.Text.Content != "已完成并合并" {
@@ -171,6 +175,467 @@ func TestIntakeCardJSONFoldFollowsFinished(t *testing.T) {
 		}
 		if panel.Expanded != tc.expanded {
 			t.Errorf("finished=%v expanded = %v, want %v", tc.finished, panel.Expanded, tc.expanded)
+		}
+	}
+}
+
+// --- Issue #240: compact merged rendering. ---
+
+// mergedCardPanel decodes body element index as the merged detail panel.
+type mergedCardPanel struct {
+	Tag      string `json:"tag"`
+	Expanded bool   `json:"expanded"`
+	Header   struct {
+		Title plainTextJSON `json:"title"`
+	} `json:"header"`
+	Elements []json.RawMessage `json:"elements"`
+}
+
+func decodeMergedPanel(t *testing.T, env cardEnvelopeJSON, index int) mergedCardPanel {
+	t.Helper()
+	var panel mergedCardPanel
+	if err := json.Unmarshal(env.Body.Elements[index], &panel); err != nil {
+		t.Fatalf("merged panel invalid: %v", err)
+	}
+	if panel.Tag != "collapsible_panel" {
+		t.Fatalf("merged panel tag = %q, want collapsible_panel", panel.Tag)
+	}
+	return panel
+}
+
+// mergedRowJSON mirrors the native wire shape of the merged summary row: a
+// bare single-line div, or the same div nested in a zero-padding
+// interactive_container whose open_url behavior makes the whole row
+// clickable.
+type mergedRowJSON struct {
+	Tag  string `json:"tag"`
+	Text struct {
+		Tag     string `json:"tag"`
+		Content string `json:"content"`
+		Lines   int    `json:"lines"`
+	} `json:"text"`
+	Padding   string            `json:"padding"`
+	Elements  []json.RawMessage `json:"elements"`
+	Behaviors []struct {
+		Type       string `json:"type"`
+		DefaultURL string `json:"default_url"`
+	} `json:"behaviors"`
+}
+
+// mergedRowText asserts one decoded row carries a single-line plain_text
+// and returns its content.
+func mergedRowText(t *testing.T, row mergedRowJSON, what string) string {
+	t.Helper()
+	if row.Text.Tag != "plain_text" || row.Text.Lines != 1 {
+		t.Fatalf("%s text = (%q, lines:%d), want a single-line plain_text", what, row.Text.Tag, row.Text.Lines)
+	}
+	return row.Text.Content
+}
+
+// decodeMergedSummary decodes body element index as the merged summary row
+// and returns its visible plain text. It pins the native wire structure; a
+// nonempty wantLink additionally pins the compact clickable container
+// (zero padding, exactly one open_url default_url) around the behavior-free
+// div, an empty one the bare single-line div without any behavior.
+func decodeMergedSummary(t *testing.T, env cardEnvelopeJSON, index int, wantLink string) string {
+	t.Helper()
+	var row mergedRowJSON
+	if err := json.Unmarshal(env.Body.Elements[index], &row); err != nil {
+		t.Fatalf("merged summary row invalid: %v", err)
+	}
+	if wantLink == "" {
+		if row.Tag != "div" || len(row.Behaviors) != 0 || len(row.Elements) != 0 {
+			t.Fatalf("merged summary row = (tag %q, behaviors:%d, elements:%d), want a bare single-line div",
+				row.Tag, len(row.Behaviors), len(row.Elements))
+		}
+		return mergedRowText(t, row, "bare summary row")
+	}
+	if row.Tag != "interactive_container" || row.Padding != "0px" || len(row.Elements) != 1 {
+		t.Fatalf("merged summary row = (tag %q, padding %q, elements:%d), want the compact clickable container",
+			row.Tag, row.Padding, len(row.Elements))
+	}
+	if len(row.Behaviors) != 1 || row.Behaviors[0].Type != "open_url" || row.Behaviors[0].DefaultURL != wantLink {
+		t.Fatalf("merged summary behaviors = %+v, want exactly open_url → %q", row.Behaviors, wantLink)
+	}
+	var div mergedRowJSON
+	if err := json.Unmarshal(row.Elements[0], &div); err != nil {
+		t.Fatalf("nested summary div invalid: %v", err)
+	}
+	if div.Tag != "div" || len(div.Behaviors) != 0 || len(div.Elements) != 0 {
+		t.Fatalf("nested summary div = (tag %q, behaviors:%d, elements:%d), want a behavior-free single-line div",
+			div.Tag, len(div.Behaviors), len(div.Elements))
+	}
+	return mergedRowText(t, div, "nested summary div")
+}
+
+// TestIntakeCardJSONMergedCompactLayout pins the compact merged layout: the
+// green 已完成并合并 header, exactly one visible native summary row — a
+// single-line plain_text div with the exact mixed literal title (issue
+// number plus title, unescaped), whole-row clickable through the PR via an
+// open_url behavior on a zero-padding interactive_container — and a
+// default-collapsed panel holding the worker summaries and timeline while
+// the merged final text never counts as detail.
+func TestIntakeCardJSONMergedCompactLayout(t *testing.T) {
+	const issue = "https://github.com/acme/widget/issues/240"
+	const pr = "https://github.com/acme/widget/pull/9"
+	card := IntakeCardContent{
+		Phase: "merged", Finished: true,
+		MergedIssue: "#240", MergedTitle: `[WIP] 修复 *卡片* 布局`, MergedLink: pr,
+		Result: mergedFinalText + " " + issue, IssueURL: issue,
+		Summary:  []string{"本轮已派发 2 个 Worker · 执行中 0 · 已完成 2 · 未完成 0", "🛠️ 组件接入 · 已完成"},
+		Timeline: []string{"🧑‍✈️ Lead 已开始", "已派发 🛠️ 组件接入"},
+	}
+	env := decodeCard(t, card)
+	if env.Header.Title.Content != "已完成并合并" || env.Header.Template != "green" {
+		t.Fatalf("merged header = (%q, %q), want (已完成并合并, green)", env.Header.Title.Content, env.Header.Template)
+	}
+	if len(env.Body.Elements) != 2 {
+		t.Fatalf("merged body elements = %d, want summary row + panel", len(env.Body.Elements))
+	}
+	if body := joinedElements(env); strings.Contains(body, "查看 Issue") || strings.Contains(body, mergedFinalText) {
+		t.Fatalf("merged body leaks legacy blocks: %s", body)
+	}
+	wantText := "✅ #240：[WIP] 修复 *卡片* 布局"
+	if line := decodeMergedSummary(t, env, 0, pr); line != wantText {
+		t.Fatalf("merged summary text = %q, want %q literal and unescaped", line, wantText)
+	}
+	panel := decodeMergedPanel(t, env, 1)
+	if panel.Expanded {
+		t.Errorf("merged panel expanded = true, want default-collapsed")
+	}
+	if panel.Header.Title.Content != "处理过程" {
+		t.Errorf("merged panel header = %q, want 处理过程", panel.Header.Title.Content)
+	}
+	if len(panel.Elements) != 2 {
+		t.Fatalf("merged panel children = %d, want worker summary + timeline (merged final text dropped)", len(panel.Elements))
+	}
+	for i, child := range panel.Elements {
+		var div struct {
+			Tag  string        `json:"tag"`
+			Text plainTextJSON `json:"text"`
+		}
+		if err := json.Unmarshal(child, &div); err != nil {
+			t.Fatalf("panel child %d invalid: %v", i, err)
+		}
+		if div.Tag != "div" || strings.TrimSpace(div.Text.Content) == "" {
+			t.Errorf("panel child %d = (%q, %q), want a non-blank div", i, div.Tag, div.Text.Content)
+		}
+	}
+	var summary struct {
+		Text plainTextJSON `json:"text"`
+	}
+	if err := json.Unmarshal(panel.Elements[0], &summary); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Join(card.Summary, "\n"); summary.Text.Content != want {
+		t.Errorf("panel summary = %q, want %q", summary.Text.Content, want)
+	}
+}
+
+// TestIntakeCardJSONMergedSummaryFallbacks covers the readable degradations
+// of the compact summary row: missing title, missing issue label, unsafe or
+// absent link destinations (bare readable div), literal destinations kept
+// verbatim, injection attempts that stay inert literal text, and the
+// link-only label.
+func TestIntakeCardJSONMergedSummaryFallbacks(t *testing.T) {
+	const pr = "https://github.com/acme/widget/pull/9"
+	const issue = "https://github.com/acme/widget/issues/240"
+	cases := []struct {
+		name       string
+		card       IntakeCardContent
+		want       string // exact visible row text
+		wantLink   string // expected open_url default_url; "" pins the bare div
+		wantBlocks int    // total body elements for this card
+	}{
+		{
+			name: "label and title", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#240", MergedTitle: "修复布局", MergedLink: pr, Timeline: []string{"步骤一"}},
+			want: "✅ #240：修复布局", wantLink: pr, wantBlocks: 2,
+		},
+		{
+			name: "label only falls back to the link", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#240", MergedLink: pr, Timeline: []string{"步骤一"}},
+			want: "✅ #240", wantLink: pr, wantBlocks: 2,
+		},
+		{
+			name: "missing link stays a bare readable div", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#240", MergedTitle: "修复布局", Timeline: []string{"步骤一"}},
+			want: "✅ #240：修复布局", wantLink: "", wantBlocks: 2,
+		},
+		{
+			name: "raw spaces become %20 while parens stay verbatim", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedLink: "https://github.com/a/b/pull/9 (预览)", Timeline: []string{"步骤一"}},
+			want: "✅ #1", wantLink: "https://github.com/a/b/pull/9%20(预览)", wantBlocks: 2,
+		},
+		{
+			name: "raw backslashes become %5C while query, fragment and existing percent escapes stay verbatim", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedLink: `https://github.com/a/b/pull/9\)evil?q=%E7%A0%81&x=1#锚点`, Timeline: []string{"步骤一"}},
+			want: "✅ #1", wantLink: `https://github.com/a/b/pull/9%5C)evil?q=%E7%A0%81&x=1#锚点`, wantBlocks: 2,
+		},
+		{
+			name: "percent escapes pass through without double-encoding", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedLink: "https://github.com/a/b/pull/9%28x%20y%29", Timeline: []string{"步骤一"}},
+			want: "✅ #1", wantLink: "https://github.com/a/b/pull/9%28x%20y%29", wantBlocks: 2,
+		},
+		{
+			name: "unsafe PR scheme falls back to the safe Issue URL", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#240", MergedLink: "javascript:alert(1)", IssueURL: issue, Timeline: []string{"步骤一"}},
+			want: "✅ #240", wantLink: issue, wantBlocks: 2,
+		},
+		{
+			name: "malformed PR host falls back to the Issue URL", card: IntakeCardContent{Phase: "merged",
+				MergedIssue: "#240", MergedLink: "https://bad|host/pull/9", IssueURL: issue},
+			want: "✅ #240", wantLink: issue, wantBlocks: 1,
+		},
+		{
+			name: "host-less and scheme-less targets keep the readable div", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedTitle: "修复布局", MergedLink: "github.com/a/b", Timeline: []string{"步骤一"}},
+			want: "✅ #1：修复布局", wantLink: "", wantBlocks: 2,
+		},
+		{
+			name: "userinfo destinations are refused", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedTitle: "修复布局", MergedLink: "https://user:pass@github.com/a/b/pull/9"},
+			want: "✅ #1：修复布局", wantLink: "", wantBlocks: 1,
+		},
+		{
+			name: "control characters and disallowed whitespace are refused", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedTitle: "修复布局", MergedLink: "https://github.com/a/b/pull/9\t\ndefault_url=evil"},
+			want: "✅ #1：修复布局", wantLink: "", wantBlocks: 1,
+		},
+		{
+			name: "every unsafe destination keeps the readable div", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedTitle: "修复布局", MergedLink: "javascript:alert(1)", IssueURL: "ftp://x/y"},
+			want: "✅ #1：修复布局", wantLink: "", wantBlocks: 1,
+		},
+		{
+			name: "HTML and autolink markup stays literal text", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedTitle: `<https://x.y> & <b>x</b>`, MergedLink: pr, Timeline: []string{"步骤一"}},
+			want: `✅ #1：<https://x.y> & <b>x</b>`, wantLink: pr, wantBlocks: 2,
+		},
+		{
+			name: "multiline historical title is flattened, capped, punctuation kept",
+			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#1",
+				MergedTitle: "第一行\t第二行，继续！" + strings.Repeat("字", 130), MergedLink: pr, Timeline: []string{"步骤一"}},
+			want:       "✅ #1：第一行 第二行，继续！" + strings.Repeat("字", 89) + "…",
+			wantLink:   pr,
+			wantBlocks: 2,
+		},
+		{
+			name: "link-injection title stays one inert literal line", card: IntakeCardContent{Phase: "merged", Finished: true,
+				MergedIssue: "#1", MergedTitle: "点](http://evil 的标题", MergedLink: pr, Timeline: []string{"步骤一"}},
+			want: `✅ #1：点](http://evil 的标题`, wantLink: pr, wantBlocks: 2,
+		},
+		{
+			name: "no text no link with detail keeps the readable line plus the panel",
+			card: IntakeCardContent{Phase: "merged", Finished: true,
+				Timeline: []string{"步骤一"}},
+			want: "✅ 本次需求已完成合并。", wantLink: "", wantBlocks: 2,
+		},
+		{
+			name: "empty payload keeps one readable completion line", card: IntakeCardContent{Phase: "merged", Finished: true},
+			want: "✅ 本次需求已完成合并。", wantLink: "", wantBlocks: 1,
+		},
+	}
+	for _, tc := range cases {
+		env := decodeCard(t, tc.card)
+		if len(env.Body.Elements) != tc.wantBlocks {
+			t.Errorf("%s: body elements = %d, want %d", tc.name, len(env.Body.Elements), tc.wantBlocks)
+			continue
+		}
+		if line := decodeMergedSummary(t, env, 0, tc.wantLink); line != tc.want {
+			t.Errorf("%s: summary text = %q, want %q", tc.name, line, tc.want)
+		}
+	}
+}
+
+// TestIntakeCardJSONMergedTitleRuneCap pins the defensive rune cap:
+// titles at or under the cap stay verbatim, one rune over is cut with an
+// ellipsis regardless of glyph width — the cap only bounds the wire
+// payload, while Feishu's native plain_text lines:1 bounds the visible
+// line.
+func TestIntakeCardJSONMergedTitleRuneCap(t *testing.T) {
+	const pr = "https://github.com/acme/widget/pull/9"
+	cases := []struct{ name, title, want string }{
+		{
+			name:  "title exactly at the cap stays whole",
+			title: strings.Repeat("字", mergedTitleRuneCap),
+			want:  "✅ #240：" + strings.Repeat("字", mergedTitleRuneCap),
+		},
+		{
+			name:  "one cjk rune over the cap gains the ellipsis",
+			title: strings.Repeat("字", mergedTitleRuneCap+1),
+			want:  "✅ #240：" + strings.Repeat("字", mergedTitleRuneCap) + "…",
+		},
+		{
+			name:  "ascii runes count as one rune each",
+			title: strings.Repeat("a", mergedTitleRuneCap+5),
+			want:  "✅ #240：" + strings.Repeat("a", mergedTitleRuneCap) + "…",
+		},
+	}
+	for _, tc := range cases {
+		env := decodeCard(t, IntakeCardContent{Phase: "merged", Finished: true,
+			MergedIssue: "#240", MergedTitle: tc.title, MergedLink: pr, Timeline: []string{"步骤一"}})
+		if line := decodeMergedSummary(t, env, 0, pr); line != tc.want {
+			t.Errorf("%s: summary text = %q, want %q", tc.name, line, tc.want)
+		}
+	}
+}
+
+// TestIntakeCardJSONMergedReproTitle pins the issue #240 review fixture:
+// the long Chinese repro title stays exact — the native single-line row
+// bounds the display, so no width estimation trims it — on the clickable
+// PR row, degrades identically over the safe Issue fallback, and keeps the
+// full literal text on the bare readable div when no destination is valid.
+func TestIntakeCardJSONMergedReproTitle(t *testing.T) {
+	const repro = "优化飞书桥接任务合并完成后的进度卡片显示与历史消息兼容并保留执行详情和回退链接"
+	const pr = "https://github.com/ai-daming/clickvibe/pull/291"
+	const issue = "https://github.com/ai-daming/clickvibe/issues/240"
+	cases := []struct{ name, link, issueURL, wantLink string }{
+		{"PR destination", pr, "", pr},
+		{"unsafe PR falls back to the Issue", "javascript:alert(1)", issue, issue},
+		{"no destination keeps the bare readable div", "", "", ""},
+	}
+	for _, tc := range cases {
+		env := decodeCard(t, IntakeCardContent{Phase: "merged", Finished: true,
+			MergedIssue: "#240", MergedTitle: repro, MergedLink: tc.link, IssueURL: tc.issueURL,
+			Timeline: []string{"步骤一"}})
+		if line := decodeMergedSummary(t, env, 0, tc.wantLink); line != "✅ #240："+repro {
+			t.Errorf("%s: summary text = %q, want the exact original long title", tc.name, line)
+		}
+	}
+}
+
+// TestIntakeCardJSONMergedDetailGroups pins the detail-panel groups
+// separately: blank worker summaries and an empty timeline each stay
+// omitted so either populated group still renders, meaningful result text
+// keeps its original punctuation, and boilerplate or filler-only results
+// never create a panel child.
+func TestIntakeCardJSONMergedDetailGroups(t *testing.T) {
+	const issue = "https://github.com/acme/widget/issues/7"
+	cases := []struct {
+		name        string
+		card        IntakeCardContent
+		wantPanel   bool
+		wantTagText []string // per-child (tag, text) for the panel, when present
+	}{
+		{
+			name: "whitespace-only summaries stay omitted, timeline remains",
+			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
+				Summary: []string{"  ", ""}, Timeline: []string{"🧑‍✈️ Lead 已开始"}},
+			wantPanel:   true,
+			wantTagText: []string{"div", "🧑‍✈️ Lead 已开始"},
+		},
+		{
+			name: "empty timeline stays omitted, worker summaries remain",
+			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
+				Summary: []string{"本轮已派发 1 个 Worker"}},
+			wantPanel:   true,
+			wantTagText: []string{"div", "本轮已派发 1 个 Worker"},
+		},
+		{
+			name: "meaningful result keeps its exact text including the Issue URL",
+			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
+				Result: "\t交付说明，含冒号：细节！ " + issue, IssueURL: issue, Timeline: []string{"步骤一"}},
+			wantPanel:   true,
+			wantTagText: []string{"div", "\t交付说明，含冒号：细节！ " + issue, "div", "步骤一"},
+		},
+		{
+			name: "header-repeating results never count as detail",
+			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
+				Result: "！本轮处理结束。 " + issue, IssueURL: issue, Timeline: []string{"步骤一"}},
+			wantPanel:   true,
+			wantTagText: []string{"div", "步骤一"},
+		},
+		{
+			name: "filler-only result never creates a panel child",
+			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
+				Result: "\t。\u3000", Timeline: []string{"步骤一"}},
+			wantPanel:   true,
+			wantTagText: []string{"div", "步骤一"},
+		},
+		{
+			name:      "summary-only card carries no panel",
+			card:      IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue},
+			wantPanel: false,
+		},
+	}
+	for _, tc := range cases {
+		env := decodeCard(t, tc.card)
+		if !tc.wantPanel {
+			if len(env.Body.Elements) != 1 {
+				t.Errorf("%s: body elements = %d, want only the summary row", tc.name, len(env.Body.Elements))
+				continue
+			}
+			decodeMergedSummary(t, env, 0, issue)
+			continue
+		}
+		// Summary row first, panel last.
+		decodeMergedSummary(t, env, 0, issue)
+		if len(env.Body.Elements) != 2 {
+			t.Errorf("%s: body elements = %d, want summary line + panel", tc.name, len(env.Body.Elements))
+			continue
+		}
+		panel := decodeMergedPanel(t, env, 1)
+		if len(panel.Elements)*2 != len(tc.wantTagText) {
+			t.Errorf("%s: panel children = %d, want %d", tc.name, len(panel.Elements), len(tc.wantTagText)/2)
+			continue
+		}
+		for i, child := range panel.Elements {
+			var div struct {
+				Tag  string        `json:"tag"`
+				Text plainTextJSON `json:"text"`
+			}
+			if err := json.Unmarshal(child, &div); err != nil {
+				t.Fatalf("%s: panel child %d invalid: %v", tc.name, i, err)
+			}
+			if div.Tag != tc.wantTagText[i*2] || div.Text.Content != tc.wantTagText[i*2+1] {
+				t.Errorf("%s: panel child %d = (%q, %q), want (%q, %q)", tc.name, i,
+					div.Tag, div.Text.Content, tc.wantTagText[i*2], tc.wantTagText[i*2+1])
+			}
+		}
+	}
+}
+
+// TestIntakeCardJSONMergedLegacyAndNonMerged pins the compatibility edges:
+// an older merged payload missing the finish flag and result still renders
+// the readable completion line plus a collapsed panel from its timeline,
+// and phase-less or unknown phases ignore the merged fields entirely,
+// keeping the legacy layout.
+func TestIntakeCardJSONMergedLegacyAndNonMerged(t *testing.T) {
+	// Older merged payload: only phase and timeline — the readable
+	// completion line comes first, the collapsed panel follows.
+	env := decodeCard(t, IntakeCardContent{Phase: "merged", Timeline: []string{"步骤一"}})
+	if len(env.Body.Elements) != 2 {
+		t.Fatalf("legacy merged body elements = %d, want the readable line + collapsed panel", len(env.Body.Elements))
+	}
+	if line := decodeMergedSummary(t, env, 0, ""); line != "✅ 本次需求已完成合并。" {
+		t.Errorf("legacy merged summary = %q, want the readable completion line", line)
+	}
+	panel := decodeMergedPanel(t, env, 1)
+	if panel.Expanded || len(panel.Elements) != 1 {
+		t.Errorf("legacy merged panel = expanded:%v children:%d, want collapsed with the timeline", panel.Expanded, len(panel.Elements))
+	}
+
+	// Legacy finished rendering ignores merged fields outside the phase.
+	legacy := IntakeCardContent{Finished: true, IssueURL: "https://github.com/acme/widget/issues/240",
+		MergedIssue: "#240", MergedTitle: "修复布局",
+		MergedLink: "https://github.com/acme/widget/pull/9", Timeline: []string{"步骤一"}}
+	for _, phase := range []string{"", "deploying", "MERGED"} {
+		legacy.Phase = phase
+		env := decodeCard(t, legacy)
+		if len(env.Body.Elements) != 2 { // issue link + collapsed panel, no summary line
+			t.Errorf("phase %q body elements = %d, want the legacy issue link + panel", phase, len(env.Body.Elements))
+			continue
+		}
+		var link struct {
+			Tag     string `json:"tag"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(env.Body.Elements[0], &link); err != nil {
+			t.Fatalf("phase %q: first block invalid: %v", phase, err)
+		}
+		if link.Tag != "markdown" || !strings.HasPrefix(link.Content, "[查看 Issue](") {
+			t.Errorf("phase %q first block = (%q, %q), want the legacy issue link", phase, link.Tag, link.Content)
 		}
 	}
 }

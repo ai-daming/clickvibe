@@ -546,8 +546,13 @@ func trimExecutionHistory(card *store.IntakeCard) {
 	}
 }
 
-// The latest outbox snapshot is the card's durable timeline. Worker
-// activities continue filling it while the Lead awaits an answer.
+// executionMergedTitleMax bounds the single-line issue title carried on a
+// merged compact snapshot (same budget as the standalone start message).
+const executionMergedTitleMax = 120
+
+// recordExecutionLine persists one execution-progress snapshot and enqueues
+// its card write; the latest outbox snapshot is the card's durable timeline
+// and worker activities keep filling it while the Lead awaits an answer.
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
 	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, store.ExecutionNotice{})
 	return err
@@ -584,6 +589,12 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 	}
 	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
+	if ref.state == stateMerged {
+		// Merged compact summary inputs (issue #240): the bounded single-line
+		// title and the delivered PR link from the bound task reference.
+		card.MergedTitle = oneLine(ref.title, executionMergedTitleMax)
+		card.PRURL = strings.TrimSpace(ref.prURL)
+	}
 	key := firstAnchor
 	if !first {
 		var previous store.OutboundPayload
