@@ -187,51 +187,26 @@ const mergedPhase = "merged"
 // rows; the suffix carries the issue key.
 const executionCardAnchorPrefix = "execution-card:"
 
-// applyMergedCardContent fills the compact merged-summary fields (issue
-// #240) from the persisted card and the row metadata: the raw PR link (the
-// renderer validates it and falls back to the card's safe Issue URL), the
-// bounded single-line title, and the "#<number>" label. Older merged
-// payloads missing the new fields still derive their Issue info here from
-// the row key (or the anchor suffix); a row with no usable label keeps the
-// renderer's readable no-link fallback text.
-func applyMergedCardContent(content *feishu.IntakeCardContent, card *store.IntakeCard, issueKey string) {
-	if card.Phase != mergedPhase {
-		return
+// anchorIssueKey recovers an issue key from an execution card or a resumed round.
+func anchorIssueKey(anchor string) string {
+	key := strings.TrimPrefix(anchor, executionCardAnchorPrefix)
+	if rest, id, ok := strings.Cut(key, "/resume/"); ok {
+		if n, err := strconv.Atoi(id); err != nil || n <= 0 {
+			return ""
+		}
+		key = rest
 	}
-	content.MergedTitle = card.MergedTitle
-	content.MergedLink = card.PRURL
-	if label, ok := mergedIssueLabel(issueKey); ok {
-		content.MergedIssue = label
-	} else if label, ok := mergedIssueLabel(strings.TrimPrefix(card.Anchor, executionCardAnchorPrefix)); ok {
-		content.MergedIssue = label
+	if !issueKeyRe.MatchString(key) {
+		return ""
 	}
-}
-
-// mergedIssueLabel resolves the "#<number>" compact label from an issue key
-// or anchor suffix ("repo#17"). Resumed execution cards anchor as
-// "repo#17/resume/<id>", so the number ends at the first slash and never
-// displays the resume suffix; ok=false unless the number is positive and
-// numeric.
-func mergedIssueLabel(candidate string) (string, bool) {
-	_, number, ok := strings.Cut(candidate, "#")
-	if !ok {
-		return "", false
-	}
-	if slash := strings.IndexByte(number, '/'); slash >= 0 {
-		number = number[:slash]
-	}
-	n, err := strconv.Atoi(number)
-	if err != nil || n <= 0 {
-		return "", false
-	}
-	return "#" + strconv.Itoa(n), true
+	return key
 }
 
 // deliverIntakeCard returns false when the ordinary final text should be
 // sent. A progress write is optional, while final responses stay durable.
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
 	card := p.IntakeCard
-	execution := strings.HasPrefix(card.Anchor, "execution-card:")
+	execution := strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
 	phrases := cardPatchWording(execution)
 	// Shared topic rule: an ordinary row's topic is its payload reply; an
 	// execution row falls back to its effective root (PendingOutbox filled a
@@ -249,10 +224,21 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
 	}
-	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
-		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
+	issueKey := item.IssueKey
+	merged := card.Phase == mergedPhase
+	if merged {
+		content.MergedTitle = card.MergedTitle
+		content.MergedLink = card.PRURL
+		if issueKey == "" && execution {
+			issueKey = anchorIssueKey(card.Anchor)
+		}
 	}
-	applyMergedCardContent(&content, card, item.IssueKey)
+	if repo, number, ok := strings.Cut(issueKey, "#"); ok {
+		content.IssueURL = issueURL(repo, issueKey)
+		if merged {
+			content.MergedIssue = "#" + number
+		}
+	}
 	if item.Key == card.Anchor {
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
 		switch {

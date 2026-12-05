@@ -469,30 +469,10 @@ func trimExecutionHistory(card *store.IntakeCard) {
 // merged compact snapshot (same budget as the standalone start message).
 const executionMergedTitleMax = 120
 
-// applyExecutionMergedMetadata stamps the compact merged-summary inputs
-// (issue #240) onto a terminal merged snapshot: the bounded single-line
-// issue title from the bound task reference and, when the notifying task is
-// supplied, its delivered PR URL. Everything stays optional so legacy
-// callers and non-merged phases keep rendering unchanged; the sender
-// derives the Issue-link fallback and the issue-number label from row
-// metadata.
-func applyExecutionMergedMetadata(card *store.IntakeCard, ref taskRef, mergedTask []daemonclient.Task) {
-	if ref.state != stateMerged {
-		return
-	}
-	card.MergedTitle = oneLine(ref.title, executionMergedTitleMax)
-	if len(mergedTask) > 0 {
-		card.PRURL = strings.TrimSpace(mergedTask[0].PRURL)
-	}
-}
-
 // recordExecutionLine persists one execution-progress snapshot and enqueues
 // its card write; the latest outbox snapshot is the card's durable timeline
 // and worker activities keep filling it while the Lead awaits an answer.
-// mergedTask optionally carries the notifying daemon task (issue #240): only notifyIndexedTask passes it, so merged terminal
-// snapshots can carry the PR link of the delivered change; the SSE progress
-// callers keep the legacy signature unchanged.
-func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, mergedTask ...daemonclient.Task) error {
+func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return nil
 	}
@@ -519,7 +499,12 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 		}
 	}
 	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
-	applyExecutionMergedMetadata(&card, ref, mergedTask)
+	if ref.state == stateMerged {
+		// Merged compact summary inputs (issue #240): the bounded single-line
+		// title and the delivered PR link from the bound task reference.
+		card.MergedTitle = oneLine(ref.title, executionMergedTitleMax)
+		card.PRURL = strings.TrimSpace(ref.prURL)
+	}
 	key := firstAnchor
 	if !first {
 		var previous store.OutboundPayload
@@ -610,7 +595,7 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	// so same-active replays stay suppressed.
 	if final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
 		ref := boundTaskRef(route, binding, &task)
-		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil, task); err != nil {
+		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil); err != nil {
 			return err
 		}
 	}

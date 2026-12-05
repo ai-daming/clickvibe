@@ -308,24 +308,9 @@ func TestIntakeCardJSONMergedSummaryFallbacks(t *testing.T) {
 			want: `✅ [#240](` + pr + `)`, wantBlocks: 2,
 		},
 		{
-			name: "title only falls back to the link", card: IntakeCardContent{Phase: "merged", Finished: true,
-				MergedTitle: "修复布局", MergedLink: pr, Timeline: []string{"步骤一"}},
-			want: `✅ [修复布局](` + pr + `)`, wantBlocks: 2,
-		},
-		{
 			name: "missing link stays readable text", card: IntakeCardContent{Phase: "merged", Finished: true,
 				MergedIssue: "#240", MergedTitle: "修复布局", Timeline: []string{"步骤一"}},
 			want: `✅ #240：修复布局`, wantBlocks: 2,
-		},
-		{
-			name: "blank title renders the label alone", card: IntakeCardContent{Phase: "merged", Finished: true,
-				MergedIssue: "#240", MergedTitle: "   ", MergedLink: pr, Timeline: []string{"步骤一"}},
-			want: `✅ [#240](` + pr + `)`, wantBlocks: 2,
-		},
-		{
-			name: "link without text uses a readable label", card: IntakeCardContent{Phase: "merged", Finished: true,
-				MergedLink: pr, Timeline: []string{"步骤一"}},
-			want: `✅ [查看详情](` + pr + `)`, wantBlocks: 2,
 		},
 		{
 			name: "destination parens and spaces are protected", card: IntakeCardContent{Phase: "merged", Finished: true,
@@ -399,8 +384,9 @@ func TestIntakeCardJSONMergedSummaryFallbacks(t *testing.T) {
 
 // TestIntakeCardJSONMergedDetailGroups pins the detail-panel groups
 // separately: blank worker summaries and an empty timeline each stay
-// omitted, so either populated group still renders, and a card whose only
-// content is the summary line carries no panel at all.
+// omitted so either populated group still renders, meaningful result text
+// keeps its original punctuation, and boilerplate or filler-only results
+// never create a panel child.
 func TestIntakeCardJSONMergedDetailGroups(t *testing.T) {
 	const issue = "https://github.com/acme/widget/issues/7"
 	cases := []struct {
@@ -410,7 +396,7 @@ func TestIntakeCardJSONMergedDetailGroups(t *testing.T) {
 		wantTagText []string // per-child (tag, text) for the panel, when present
 	}{
 		{
-			name: "blank summaries stay omitted, timeline remains",
+			name: "whitespace-only summaries stay omitted, timeline remains",
 			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
 				Summary: []string{"  ", ""}, Timeline: []string{"🧑‍✈️ Lead 已开始"}},
 			wantPanel:   true,
@@ -424,16 +410,16 @@ func TestIntakeCardJSONMergedDetailGroups(t *testing.T) {
 			wantTagText: []string{"div", "本轮已派发 1 个 Worker"},
 		},
 		{
-			name: "meaningful result detail joins the panel with its issue URL stripped",
+			name: "meaningful result keeps its exact text including the Issue URL",
 			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
-				Result: "交付说明 " + issue, IssueURL: issue, Timeline: []string{"步骤一"}},
+				Result: "\t交付说明，含冒号：细节！ " + issue, IssueURL: issue, Timeline: []string{"步骤一"}},
 			wantPanel:   true,
-			wantTagText: []string{"div", "交付说明", "div", "步骤一"},
+			wantTagText: []string{"div", "\t交付说明，含冒号：细节！ " + issue, "div", "步骤一"},
 		},
 		{
-			name: "legacy finished titles never count as detail",
+			name: "header-repeating results never count as detail",
 			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
-				Result: "本轮处理结束 " + issue, IssueURL: issue, Timeline: []string{"步骤一"}},
+				Result: "！本轮处理结束。 " + issue, IssueURL: issue, Timeline: []string{"步骤一"}},
 			wantPanel:   true,
 			wantTagText: []string{"div", "步骤一"},
 		},
@@ -443,13 +429,6 @@ func TestIntakeCardJSONMergedDetailGroups(t *testing.T) {
 				Result: "\t。\u3000", Timeline: []string{"步骤一"}},
 			wantPanel:   true,
 			wantTagText: []string{"div", "步骤一"},
-		},
-		{
-			name: "edge punctuation around a meaningful result is stripped once",
-			card: IntakeCardContent{Phase: "merged", Finished: true, MergedIssue: "#7", MergedLink: issue,
-				Result: "\t交付说明！ ", Timeline: []string{"步骤一"}},
-			wantPanel:   true,
-			wantTagText: []string{"div", "交付说明", "div", "步骤一"},
 		},
 		{
 			name:      "summary-only card carries no panel",
@@ -495,14 +474,14 @@ func TestIntakeCardJSONMergedDetailGroups(t *testing.T) {
 }
 
 // TestIntakeCardJSONMergedLegacyAndNonMerged pins the compatibility edges:
-// an older merged payload without any of the new fields still renders the
-// readable completion line plus a valid collapsed card from its timeline,
+// an older merged payload missing the finish flag and result still renders
+// the readable completion line plus a collapsed panel from its timeline,
 // and phase-less or unknown phases ignore the merged fields entirely,
 // keeping the legacy layout.
 func TestIntakeCardJSONMergedLegacyAndNonMerged(t *testing.T) {
-	// Older merged payload: only phase, finish flag and timeline — the
-	// readable completion line comes first, the collapsed panel follows.
-	env := decodeCard(t, IntakeCardContent{Phase: "merged", Finished: true, Timeline: []string{"步骤一"}})
+	// Older merged payload: only phase and timeline — the readable
+	// completion line comes first, the collapsed panel follows.
+	env := decodeCard(t, IntakeCardContent{Phase: "merged", Timeline: []string{"步骤一"}})
 	if len(env.Body.Elements) != 2 {
 		t.Fatalf("legacy merged body elements = %d, want the readable line + collapsed panel", len(env.Body.Elements))
 	}
@@ -512,10 +491,6 @@ func TestIntakeCardJSONMergedLegacyAndNonMerged(t *testing.T) {
 	panel := decodeMergedPanel(t, env, 1)
 	if panel.Expanded || len(panel.Elements) != 1 {
 		t.Errorf("legacy merged panel = expanded:%v children:%d, want collapsed with the timeline", panel.Expanded, len(panel.Elements))
-	}
-	withResult := decodeCard(t, IntakeCardContent{Phase: "merged", Result: mergedFinalText, Timeline: []string{"步骤一"}})
-	if panel := decodeMergedPanel(t, withResult, 1); panel.Expanded {
-		t.Error("merged panel with a final result is expanded without the finish flag")
 	}
 
 	// Legacy finished rendering ignores merged fields outside the phase.

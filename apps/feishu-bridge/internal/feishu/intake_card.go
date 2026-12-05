@@ -137,35 +137,16 @@ func legacyCardElements(card IntakeCardContent) []any {
 	return elements
 }
 
-// markdownTextEscaper backslash-escapes the characters that could break
-// the compact summary's structure or inject content: the Feishu markdown
-// syntax characters (backtick, asterisk, underscore, square brackets, tilde
-// and the escape character itself) plus the inline-HTML and autolink
-// openers (< > & :) so a raw issue title renders verbatim, punctuation
-// included, instead of closing the link label early or injecting
-// formatting. Each is a standard backslash escape before an ASCII
-// punctuation character, so all render as the literal characters.
+// markdownTextEscaper backslash-escapes the markdown syntax characters
+// plus the inline-HTML and autolink openers (< > & :), all standard escapes
+// that render as the literal characters, so a raw title stays verbatim.
 var markdownTextEscaper = strings.NewReplacer(
 	`\`, `\\`, "`", "\\`", `*`, `\*`, `_`, `\_`, `[`, `\[`, `]`, `\]`, `~`, `\~`,
 	`<`, `\<`, `>`, `\>`, `&`, `\&`, `:`, `\:`,
 )
 
-// escapeMarkdownText neutralizes raw markdown and inline HTML in free-form
-// card text.
-func escapeMarkdownText(text string) string {
-	return markdownTextEscaper.Replace(text)
-}
-
-// mergedTitleBudget bounds the defensively flattened stored title (the
-// producer already bounds its titles; legacy payloads may not).
+// mergedTitleBudget bounds the defensively flattened stored title.
 const mergedTitleBudget = 120
-
-// flattenBoundedTitle flattens one stored title into a single bounded line,
-// preserving punctuation literally: whitespace runs (tabs and Unicode
-// whitespace included) collapse to single spaces.
-func flattenBoundedTitle(title string) string {
-	return truncateRunes(strings.Join(strings.Fields(title), " "), mergedTitleBudget)
-}
 
 // truncateRunes bounds s to max runes with an ellipsis.
 func truncateRunes(s string, max int) string {
@@ -196,76 +177,58 @@ func safeMarkdownLink(link string) string {
 	return link
 }
 
-// mergedSummaryText joins the issue label and the defensively flattened
-// and bounded title into the one compact summary text; empty when the
-// payload carried neither.
-func mergedSummaryText(card IntakeCardContent) string {
-	label, title := strings.TrimSpace(card.MergedIssue), flattenBoundedTitle(card.MergedTitle)
+func mergedSummaryMarkdown(card IntakeCardContent) string {
+	label, title := strings.TrimSpace(card.MergedIssue),
+		truncateRunes(strings.Join(strings.Fields(card.MergedTitle), " "), mergedTitleBudget)
 	switch {
 	case label != "" && title != "":
-		return label + "：" + title
-	case label != "":
-		return label
-	case title != "":
-		return title
+		label += "：" + title
+	case label == "":
+		label = title
 	}
-	return ""
-}
-
-// mergedSummaryMarkdown renders the single visible completion line of a
-// merged card: the summary text clicking through to the safe PR target,
-// falling back to the safe card Issue URL when the PR link is missing or
-// not a valid web URL, otherwise the same text as readable plain markdown.
-// Empty only when there is nothing to say at all (the caller then keeps one
-// plain completion line).
-func mergedSummaryMarkdown(card IntakeCardContent) string {
-	text := escapeMarkdownText(mergedSummaryText(card))
+	text := markdownTextEscaper.Replace(label)
 	link := safeMarkdownLink(card.MergedLink)
 	if link == "" {
 		link = safeMarkdownLink(card.IssueURL)
 	}
-	if link == "" {
+	if link != "" {
 		if text == "" {
-			return ""
+			text = "查看详情"
 		}
-		return "✅ " + text
+		return "✅ [" + text + "](" + link + ")"
 	}
 	if text == "" {
-		text = "查看详情"
+		text = "本次需求已完成合并。"
 	}
-	return "✅ [" + text + "](" + link + ")"
+	return "✅ " + text
 }
 
-// mergedResultPadding reports whether r is edge filler around a merged
-// result: whitespace (tabs and Unicode whitespace included) or punctuation.
+// mergedResultPadding reports whether r is edge filler (whitespace or
+// punctuation) used only to identify filler-only results.
 func mergedResultPadding(r rune) bool {
 	return unicode.IsSpace(r) || unicode.IsPunct(r)
 }
 
-// mergedResultDetail extracts the result detail worth folding into the
-// merged panel: the result text with the issue URL stripped, edges stripped
-// of whitespace and punctuation so a filler-only result never creates a
-// panel child, then dropping the texts that only repeat the header (the
-// legacy finished titles and the merged final text). Empty when nothing
-// meaningful remains.
+// mergedResultDetail keeps the exact stored result text — punctuation,
+// whitespace and any embedded Issue URL included; the URL-stripped,
+// whitespace/punctuation-trimmed form only identifies filler-only or
+// header-repeating results, which yield no detail.
 func mergedResultDetail(card IntakeCardContent) string {
-	result := card.Result
+	detect := card.Result
 	if card.IssueURL != "" {
-		result = strings.ReplaceAll(result, card.IssueURL, "")
+		detect = strings.ReplaceAll(detect, card.IssueURL, "")
 	}
-	result = strings.TrimFunc(result, mergedResultPadding)
-	switch result {
+	switch strings.TrimFunc(detect, mergedResultPadding) {
 	case "", legacyFinishedTitle(card.WaitingForInput), mergedFinalText:
 		return ""
 	}
-	return result
+	return card.Result
 }
 
 // mergedDetailPanel folds the worker summaries, meaningful result detail
-// and timeline into one panel. Each group is joined and trimmed once; a
-// group whose trimmed content is empty stays omitted, so a merged card
-// never renders an empty panel or blank children. Legacy snapshots without
-// a completion flag or final result retain their previous open state.
+// and timeline into one panel, always default-collapsed. Each group is
+// joined and trimmed once; blank groups stay omitted, so neither an empty
+// panel nor blank children ever render.
 func mergedDetailPanel(card IntakeCardContent) map[string]any {
 	var elements []any
 	if summary := strings.TrimSpace(strings.Join(card.Summary, "\n")); summary != "" {
@@ -281,23 +244,15 @@ func mergedDetailPanel(card IntakeCardContent) map[string]any {
 		return nil
 	}
 	return map[string]any{
-		"tag": "collapsible_panel", "expanded": !card.Finished && strings.TrimSpace(card.Result) == "",
+		"tag": "collapsible_panel", "expanded": false,
 		"background_color": "grey", "padding": "8px",
 		"header":   map[string]any{"title": cardPlainText("处理过程")},
 		"elements": elements,
 	}
 }
 
-// mergedCardElements renders the compact merged layout (issue #240):
-// exactly one readable completion summary line — emitted even when the
-// payload carries no metadata, link or detail at all — plus, only when
-// meaningful detail exists, one default-collapsed detail panel after it.
 func mergedCardElements(card IntakeCardContent) []any {
-	line := mergedSummaryMarkdown(card)
-	if line == "" {
-		line = "✅ 本次需求已完成合并。"
-	}
-	elements := []any{map[string]any{"tag": "markdown", "content": line}}
+	elements := []any{map[string]any{"tag": "markdown", "content": mergedSummaryMarkdown(card)}}
 	if panel := mergedDetailPanel(card); panel != nil {
 		elements = append(elements, panel)
 	}

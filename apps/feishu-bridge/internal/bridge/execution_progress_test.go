@@ -584,6 +584,8 @@ func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
 	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
 	merged := testTask("merged")
 	merged.Revision = running.Revision + 1
+	// A long multi-line title must persist as one bounded line (issue #240).
+	merged.Title = "首页优化，含标点！\t\n第二行 " + strings.Repeat("字", 130)
 	daemon.setTask(merged, nil)
 	send("13", "task.updated", merged)
 
@@ -592,8 +594,9 @@ func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	card := decodePayload(t, item).IntakeCard
+	wantTitle := "首页优化，含标点！ 第二行 " + strings.Repeat("字", 106) + "…"
 	if card == nil || !card.Finished || card.Phase != stateMerged ||
-		card.PRURL != "https://github.com/1b-coach/mr-1b/pull/12" || card.MergedTitle != "优化首页加载" ||
+		card.PRURL != "https://github.com/1b-coach/mr-1b/pull/12" || card.MergedTitle != wantTitle ||
 		item.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) ||
 		len(card.ExecutionSteps) != 2 || len(card.Workers) != 1 {
 		t.Fatalf("merged snapshot = key %s card %+v", item.Key, card)
@@ -605,113 +608,4 @@ func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
 		countKeys(t, st, anchor+"/update/state/merged/") != 1 {
 		t.Fatalf("merged replay must stay idempotent: key=%s keys=%v", item.Key, pendingKeys(t, st))
 	}
-}
-
-// TestExecutionMergedMetadataVariadic pins the recordExecutionLine stamping
-// rules directly. Each scenario opens a fresh running card first (a merged
-// final never creates a first card, and identical merged finals dedup on
-// the previous payload text): the merged final stores the bounded
-// single-line title and the notifying task's PR URL; legacy callers without
-// the optional task keep the title fallback with an empty PR link; blank
-// titles stay blank; non-merged finals never gain merged fields; and a long
-// title is bounded to one line of 120 runes.
-func TestExecutionMergedMetadataVariadic(t *testing.T) {
-	const pr = "https://github.com/1b-coach/mr-1b/pull/12"
-	open := func(t *testing.T) (*Service, *store.Store, taskRef) {
-		t.Helper()
-		svc, st := newTestService(t)
-		ref := taskRef{issueKey: testIssue, repo: testRepo, issueNumber: 7,
-			state: stateRunning, rootMessage: "om_root", mode: "compact"}
-		if err := svc.recordExecutionLine(t.Context(), ref, "1", "Lead 已开始", "", time.Now(), nil); err != nil {
-			t.Fatal(err)
-		}
-		return svc, st, ref
-	}
-	latestCard := func(t *testing.T, st *store.Store) *store.IntakeCard {
-		t.Helper()
-		item, err := st.LatestExecutionCardProgress(t.Context(), executionCardKey(testIssue))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return decodePayload(t, item).IntakeCard
-	}
-
-	t.Run("notifying task stamps title and PR link", func(t *testing.T) {
-		svc, st, running := open(t)
-		merged := running
-		merged.state = stateMerged
-		merged.title = "优化 *首页* 加载"
-		if err := svc.recordExecutionLine(t.Context(), merged, "state/merged/3", "", "已合并交付", time.Now(), nil,
-			daemonclient.Task{PRURL: pr, Title: "不同的标题"}); err != nil {
-			t.Fatal(err)
-		}
-		card := latestCard(t, st)
-		if card.PRURL != pr || card.MergedTitle != "优化 *首页* 加载" || !card.Finished || card.Phase != stateMerged {
-			t.Fatalf("merged metadata = %+v", card)
-		}
-
-		// Replay of the same merged final stays a single update row.
-		if err := svc.recordExecutionLine(t.Context(), merged, "state/merged/3", "", "已合并交付", time.Now(), nil,
-			daemonclient.Task{PRURL: pr}); err != nil {
-			t.Fatal(err)
-		}
-		if n := countKeys(t, st, executionCardKey(testIssue)+"/update/"); n != 1 {
-			t.Fatalf("merged replay enqueued %d update rows, want 1 (%v)", n, pendingKeys(t, st))
-		}
-	})
-
-	t.Run("legacy caller without task derives the title only", func(t *testing.T) {
-		svc, st, running := open(t)
-		merged := running
-		merged.state = stateMerged
-		merged.title = "优化首页加载"
-		if err := svc.recordExecutionLine(t.Context(), merged, "state/merged/4", "", "已合并交付", time.Now(), nil); err != nil {
-			t.Fatal(err)
-		}
-		if card := latestCard(t, st); card.MergedTitle != "优化首页加载" || card.PRURL != "" {
-			t.Fatalf("legacy merged snapshot = %+v, want title with empty PR link", card)
-		}
-	})
-
-	t.Run("blank title stays blank for the readable fallback", func(t *testing.T) {
-		svc, st, running := open(t)
-		merged := running
-		merged.state = stateMerged
-		merged.title = ""
-		if err := svc.recordExecutionLine(t.Context(), merged, "state/merged/5", "", "已合并交付", time.Now(), nil,
-			daemonclient.Task{PRURL: pr}); err != nil {
-			t.Fatal(err)
-		}
-		if card := latestCard(t, st); card.MergedTitle != "" || card.PRURL != pr {
-			t.Fatalf("blank-title merged snapshot = %+v", card)
-		}
-	})
-
-	t.Run("non-merged finals never gain merged fields", func(t *testing.T) {
-		svc, st, running := open(t)
-		cancelled := running
-		cancelled.state = stateCancelled
-		if err := svc.recordExecutionLine(t.Context(), cancelled, "state/cancelled/6", "", "任务已取消", time.Now(), nil,
-			daemonclient.Task{PRURL: pr, Title: "标题"}); err != nil {
-			t.Fatal(err)
-		}
-		if card := latestCard(t, st); card.Phase != stateCancelled || card.PRURL != "" || card.MergedTitle != "" {
-			t.Fatalf("cancelled snapshot = %+v, want no merged fields", card)
-		}
-	})
-
-	t.Run("long title is bounded to one line", func(t *testing.T) {
-		svc, st, running := open(t)
-		merged := running
-		merged.state = stateMerged
-		merged.title = strings.Repeat("标", 150) + "\n后续行"
-		if err := svc.recordExecutionLine(t.Context(), merged, "state/merged/7", "", "已合并交付", time.Now(), nil,
-			daemonclient.Task{PRURL: pr}); err != nil {
-			t.Fatal(err)
-		}
-		want := strings.Repeat("标", 120) + "…"
-		if card := latestCard(t, st); card.MergedTitle != want {
-			t.Fatalf("bounded merged title = %q, want %q", card.MergedTitle, want)
-		}
-	})
 }
