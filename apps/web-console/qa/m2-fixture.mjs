@@ -86,11 +86,15 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
   let holdTasksRead = false
   let holdDetailReads = false
   let holdRepoWrite = false
+  let holdNodeWrite = false
+  let detail503Left = 0
+  let detail503Task = ''
   let retention = null
   const pendingNodeReads = []
   const pendingTasksReads = []
   const pendingDetailReads = []
   const pendingRepoWrites = []
+  const pendingNodeWrites = []
   const attentions = new Map()
 
   const tag = () => '"qa-repo-' + configRevision + '"'
@@ -162,6 +166,8 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
         pendingReads: [...pendingTasksReads, ...pendingDetailReads].map((entry) => entry.path),
         pendingNodeReads: pendingNodeReads.length,
         pendingRepoWrites: pendingRepoWrites.length,
+        pendingNodeWrites: pendingNodeWrites.length,
+        draining: Boolean(drainMode),
         attentions: Object.fromEntries(
           [...attentions].map(([id, record]) => [id, { status: record.status, prompt_text: record.prompt_text }]),
         ),
@@ -178,12 +184,14 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
         if (flag === 'tasks') holdTasksRead = false
         if (flag === 'detail') holdDetailReads = false
         if (flag === 'repoWrite') holdRepoWrite = false
+        if (flag === 'nodeWrite') holdNodeWrite = false
         released += releaseQueue(queue)
       }
       drain('node', pendingNodeReads)
       drain('tasks', pendingTasksReads)
       drain('detail', pendingDetailReads)
       drain('repoWrite', pendingRepoWrites)
+      drain('nodeWrite', pendingNodeWrites)
       sendJSON(res, 200, { released })
       return true
     }
@@ -192,9 +200,27 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
       if (controlBody?.tasks !== undefined) holdTasksRead = Boolean(controlBody.tasks)
       if (controlBody?.detail !== undefined) holdDetailReads = Boolean(controlBody.detail)
       if (controlBody?.repoWrite !== undefined) holdRepoWrite = Boolean(controlBody.repoWrite)
+      if (controlBody?.nodeWrite !== undefined) holdNodeWrite = Boolean(controlBody.nodeWrite)
       sendJSON(res, 200, {
         held: { node: holdNodeRead, tasks: holdTasksRead, detail: holdDetailReads, repoWrite: holdRepoWrite },
       })
+      return true
+    }
+    if (path === '/qa/m2/detail503' && method === 'POST') {
+      // Opt-in transient read failures for one task's missing-prompt detail
+      // GETs: the managed conversion keeps the network diagnostics empty
+      // while the ledger records every real failed read.
+      detail503Task = controlBody?.task ?? ''
+      detail503Left = Number(controlBody?.count ?? 0)
+      sendJSON(res, 200, { task: detail503Task, left: detail503Left })
+      return true
+    }
+    if (path === '/qa/m2/drain' && method === 'POST') {
+      // Fixture-only drain state (no audited /api write, no stream frames):
+      // the explicit capacity check reads the authoritative snapshot, which
+      // now reflects this state.
+      drainMode = controlBody?.on ? (controlBody.mode ?? 'stage') : ''
+      sendJSON(res, 200, { draining: Boolean(drainMode), drain_mode: drainMode })
       return true
     }
     if (path === '/qa/m2/resync' && method === 'POST') {
@@ -336,6 +362,11 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
     const detailMatch = method === 'GET' ? url.pathname.match(/^\/api\/v1\/tasks\/([^/]+)$/) : null
     if (detailMatch) {
       const id = decodeURIComponent(detailMatch[1])
+      if (detail503Left > 0 && id === detail503Task) {
+        detail503Left -= 1
+        managedError(res, 503, 'unavailable', 'fixture detail temporarily unavailable\n' + bearer)
+        return true
+      }
       const reply = () => {
         const task = taskById(id)
         if (!task) {
@@ -433,10 +464,24 @@ export function createM2Fixture(snapshot, bearer, sendJSON) {
         stopped = true
         sendJSON(res, 202, { shutting_down: true })
         break
-      case 'PUT /api/v1/node/config':
-        capacity = body.max_concurrent_tasks
-        sendJSON(res, 200, { max_concurrent_tasks: capacity, etag: '"qa-capacity"' })
+      case 'PUT /api/v1/node/config': {
+        // Parked replies keep the held-write verdict captured at park time:
+        // releasing the gate must not turn the answer into a success.
+        const parkedFailed = holdNodeWrite
+        const respond = () => {
+          // The write commits before the simulated lost response: the
+          // outcome is ambiguous, the state change is real (parked-500).
+          capacity = body.max_concurrent_tasks
+          if (parkedFailed) {
+            managedError(res, 500, 'internal_error', 'fixture capacity storage failure\n' + bearer)
+            return
+          }
+          sendJSON(res, 200, { max_concurrent_tasks: capacity, etag: '"qa-capacity"' })
+        }
+        if (holdNodeWrite) park(pendingNodeWrites, res, path, respond)
+        else respond()
         break
+      }
       case 'GET ' + repoPath:
         res.setHeader('ETag', tag())
         sendJSON(res, 200, { repo, config, etag: tag() })
