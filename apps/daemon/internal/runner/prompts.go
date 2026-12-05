@@ -44,6 +44,16 @@ candidate. This round allows one active worker: keep at most one worker
 active, and spawn the next worker only after the previous one finishes or is
 closed.`
 
+const ciRepairBrief = `For a ci_checks_failed mailbox event, use its PR number, candidate HEAD,
+failed-check summary, and repair round and limit. Run cv-worker ci-diagnose --head <candidate-HEAD>
+to read the candidate's PR checks and available failed-step logs through the daemon.
+If optional log details are unavailable, use the check summary and local reproduction.
+Fix code, test, type, lint, or build failures in the worktree and run the relevant local checks
+before reporting done. For a confirmed external service, billing, permission, missing secret,
+or infrastructure blocker, immediately return {"status":"needs_input","question":"<specific safe cause and actionable request>","options":[]}.
+Name the check and the human action needed. Omit credential values and private log content.
+The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
+
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
 func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
@@ -112,8 +122,10 @@ rebasing. Sync rounds do not consume review rounds; after %d consecutive drifts 
 pauses for a human decision.
 
 %s
+
+%s
 %s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, repo.BaseBranch, repo.BaseBranch,
-		maxBaseDriftRounds, review, requirements(issue, steering, reply))
+		maxBaseDriftRounds, ciRepairBrief, review, requirements(issue, steering, reply))
 }
 
 func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
@@ -174,6 +186,8 @@ Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
 needs a human decision and cannot be resolved by Lead rework. Explain what would unblock review.
 Use findings for brief string summaries and structuredFindings for objects with severity and summary.
+Calibrate blocking findings by real-world reachability and cost-benefit: only mark blocking=true for CRITICAL defects or WARNING defects reachable in normal flow or a single common failure. Compound rare-failure chains (e.g., hot-upgrade timing combined with manual config removal or a locked worktree) without silent data corruption or security impact must be non-blocking WARNING/follow-up items and must NOT trip or sustain DESIGN_TRIPPED.
+On re-review, prioritize convergence: verify prior blockers and regressions introduced by the new delta rather than stacking progressively rarer fault-injection chains.
 APPROVE cannot contain critical or blocking findings, an incomplete scope audit, or a tripped breaker.
 
 %s

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -579,7 +580,7 @@ type mailboxInput struct {
 func mailboxPrompt(messages []store.ActorMessage, initial string) (string, string, []int64, bool) {
 	inputs := make([]mailboxInput, 0, len(messages))
 	ids := make([]int64, 0, len(messages))
-	interrupt := false
+	interrupt, ciWake := false, false
 	trigger := "steer"
 	for _, msg := range messages {
 		inputs = append(inputs, mailboxInput{Kind: msg.Kind, Payload: msg.Payload})
@@ -594,15 +595,22 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 				// worker wake-ups: a stale candidate cannot enter review.
 				trigger = "base_drift"
 			}
-		case "worker_stalled":
+		case store.MailboxCIChecksFailed:
+			ciWake = true
 			switch trigger {
 			case "human_input", "base_drift":
+			default:
+				trigger = "ci_repair"
+			}
+		case "worker_stalled":
+			switch trigger {
+			case "human_input", "base_drift", "ci_repair":
 			default:
 				trigger = "watchdog"
 			}
 		case "worker_finished", "worker_failed":
 			switch trigger {
-			case "human_input", "base_drift", "watchdog":
+			case "human_input", "base_drift", "ci_repair", "watchdog":
 			default:
 				trigger = "worker_event"
 			}
@@ -627,10 +635,11 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 			prompt += "\n\n"
 		}
 		prompt += "Daemon mailbox events in delivery order:\n" + string(data)
+		if ciWake && initial == "" {
+			prompt += "\n\n" + ciRepairBrief
+		}
 	}
-	if initial != "" && trigger != "human_input" && trigger != "base_drift" {
-		// A seeded Lead whose mailbox carries a human reply or a baseline
-		// stale event records that specific trigger; other seeds stay initial.
+	if initial != "" && trigger != "human_input" && trigger != "base_drift" && trigger != "ci_repair" {
 		trigger = "initial"
 	}
 	return prompt, trigger, ids, interrupt
@@ -682,7 +691,7 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 			})
 		})
 	case verdict.Status == "needs_input":
-		event.Text = verdict.Question
+		event.Text = github.RedactDiagnostic(verdict.Question)
 		if c.config.NeedsInput == nil {
 			return errors.New("needs_input callback is unavailable")
 		}

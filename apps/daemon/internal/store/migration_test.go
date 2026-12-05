@@ -369,6 +369,151 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 	}
 }
 
+func TestMigrateV8AddsCIRepairRoundsAcrossReopens(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v8.db")
+	seedV5(t, path)
+	legacy, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = legacy.Change(ctx, func(tx *Tx) error {
+		for _, migration := range []string{migrationV6, migrationV7, migrationV8} {
+			if _, err := tx.Exec(migration); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if closeErr := legacy.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed v8: %v, close: %v", err, closeErr)
+	}
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate v8: %v", err)
+	}
+	task, err := db.Task(ctx, "t-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.CIRepairRounds != 0 || task.State != Reviewing || task.ReviewRounds != 1 ||
+		task.ReviewedBaseSHA != "frozen-base" || task.PRBody != "old body" || task.Revision != 1 {
+		t.Fatalf("unexpected migrated task: %+v", task)
+	}
+	updated, err := db.UpdateTask(ctx, task.ID, Reviewing, func(task *Task) error {
+		task.CIRepairRounds = 2
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(updated)
+	if err != nil || !strings.Contains(string(wire), `"ci_repair_rounds":2`) {
+		t.Fatalf("task JSON lacks saved CI repair rounds: %s (%v)", wire, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for reopen := 1; reopen <= 2; reopen++ {
+		db, err := Open(path, 100)
+		if err != nil {
+			t.Fatalf("reopen %d: %v", reopen, err)
+		}
+		var version int
+		versionErr := db.db.QueryRow("PRAGMA user_version").Scan(&version)
+		saved, taskErr := db.Task(ctx, task.ID)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if versionErr != nil || version != schemaVersion {
+			t.Fatalf("reopen %d schema version = %d (%v), want %d", reopen, version, versionErr, schemaVersion)
+		}
+		if taskErr != nil || saved.CIRepairRounds != 2 || saved.State != Reviewing ||
+			saved.Revision != task.Revision+1 {
+			t.Fatalf("reopen %d lost saved task state: %+v (%v)", reopen, saved, taskErr)
+		}
+	}
+	if snapshots := snapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("expected one pre-migration snapshot, got %v", snapshots)
+	}
+}
+
+func TestSaveTaskCIRepairRoundsByState(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 100)
+	const repo = "test/project"
+	const rounds = 3
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []Task{
+		{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: Queued, CIRepairRounds: rounds, CreatedAt: now},
+		{IssueKey: repo + "#2", Repo: repo, IssueNumber: 2, State: Queued, CIRepairRounds: rounds, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, lastEvent, err := db.Tasks(ctx, Filter{Repo: repo})
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("load discovered tasks: %+v (%v)", tasks, err)
+	}
+	for _, task := range tasks {
+		if task.CIRepairRounds != rounds {
+			t.Fatalf("discovered task %s has %d CI repair rounds, want %d", task.ID, task.CIRepairRounds, rounds)
+		}
+	}
+	for _, state := range []string{WaitingDeps, Queued, Running, NeedsInput, Reviewing, ReadyToMerge, Merging, Reconcile} {
+		if err := db.Change(ctx, func(tx *Tx) error {
+			task, err := tx.Task(tasks[0].ID)
+			if err != nil {
+				return err
+			}
+			task.State = state
+			return tx.SaveTask(&task)
+		}); err != nil {
+			t.Fatalf("save %s: %v", state, err)
+		}
+		saved, err := db.Task(ctx, tasks[0].ID)
+		if err != nil || saved.State != state || saved.CIRepairRounds != rounds {
+			t.Fatalf("save %s lost CI repair rounds: %+v (%v)", state, saved, err)
+		}
+	}
+	for i, state := range []string{Merged, Cancelled} {
+		if err := db.Change(ctx, func(tx *Tx) error {
+			task, err := tx.Task(tasks[i].ID)
+			if err != nil {
+				return err
+			}
+			task.State = state
+			if err := tx.SaveTask(&task); err != nil {
+				return err
+			}
+			if task.CIRepairRounds != 0 {
+				return fmt.Errorf("saved task still has %d CI repair rounds", task.CIRepairRounds)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("save %s: %v", state, err)
+		}
+		saved, err := db.Task(ctx, tasks[i].ID)
+		if err != nil || saved.State != state || saved.CIRepairRounds != 0 {
+			t.Fatalf("save %s did not clear CI repair rounds: %+v (%v)", state, saved, err)
+		}
+	}
+	events, _, _, err := db.Events(ctx, lastEvent)
+	if err != nil || len(events) < 2 {
+		t.Fatalf("load task events: %+v (%v)", events, err)
+	}
+	for i, event := range events[len(events)-2:] {
+		if event.Type != "task.updated" || event.TaskID != tasks[i].ID ||
+			!strings.Contains(string(event.Payload), `"ci_repair_rounds":0`) {
+			t.Fatalf("terminal update event has unexpected payload: %+v", event)
+		}
+	}
+}
+
 func TestMigrateFromV2BranchSchemaPreservesDesignTrips(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "previous-v6.db")

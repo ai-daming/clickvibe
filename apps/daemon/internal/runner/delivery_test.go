@@ -155,6 +155,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 		manualRework  bool
 		setupRetry    bool
 		ciAction      string
+		ciLimit       int
 		reviewWait    bool
 		bodyOnly      bool
 		lostBodyEdit  bool
@@ -172,6 +173,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 		{name: "reconcile-lost-pr-body-edit-response", mode: "auto-if-green", bodyOnly: true, lostBodyEdit: true},
 		{name: "failed-ci-reply-resumes-original-lead", mode: "manual", ciAction: "reply"},
 		{name: "failed-ci-can-be-cancelled", mode: "manual", ciAction: "cancel"},
+		{name: "failed-ci-automatically-repairs", mode: "manual", ciAction: "auto", ciLimit: 2},
+		{name: "failed-ci-exhausts-repair-rounds", mode: "manual", ciAction: "cap", ciLimit: 2},
+		{name: "failed-ci-external-blocker-needs-input", mode: "manual", ciAction: "external", ciLimit: 2},
 		{name: "reconcile-lost-merge-response", mode: "auto-if-green", lostMerge: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -204,12 +208,19 @@ func TestDeliveryLocalGit(t *testing.T) {
 			remote := &fakePRHost{pr: merge.PullRequest{BaseSHA: git(origin, "rev-parse", "refs/heads/main")},
 				branchHead: func(branch string) string { return git(origin, "rev-parse", "refs/heads/"+branch) },
 				loseMerge:  scenario.lostMerge, loseEdit: scenario.lostBodyEdit, failChecks: scenario.ciAction != ""}
+			if scenario.ciAction != "" {
+				remote.pr.Checks = []merge.CheckEvidence{
+					{Name: "build and typecheck", Conclusion: "FAILURE"},
+					{Context: "deployment", State: "ERROR"},
+					{Name: "packaging\nAuthorization: Bearer local-fixture-secret", Conclusion: "FAILURE"},
+				}
+			}
 			db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: scenario.mode, MaxReviewRounds: 3,
+			repo := config.Repo{Repo: "testorg/project", BaseBranch: "main", MergePolicy: scenario.mode, MaxReviewRounds: 3, MaxCIRepairRounds: scenario.ciLimit,
 				Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}, Reviewer: config.Role{Backend: "claude"}}}
 			if scenario.setupRetry {
 				marker := filepath.Join(root, "setup-first-attempt")
@@ -260,6 +271,9 @@ func TestDeliveryLocalGit(t *testing.T) {
 						if leadCalls == 1 && (req.Resume || req.SessionID != "") {
 							return Result{}, errors.New("a new Lead incorrectly inherited a session")
 						}
+						if leadCalls == 1 && !strings.Contains(req.Prompt, "cv-worker ci-diagnose --head <candidate-HEAD>") {
+							return Result{}, errors.New("new Lead prompt omitted the task-local CI diagnostics command")
+						}
 						if leadCalls > 1 && (!req.Resume || req.SessionID != leadSession) {
 							return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)
 						}
@@ -286,6 +300,42 @@ func TestDeliveryLocalGit(t *testing.T) {
 							return Result{}, errors.New("interrupted Lead")
 						}
 						patch := "draft\n"
+						if scenario.ciLimit > 0 && leadCalls > 1 {
+							taskID := req.Env["FIXTURE_TASK_ID"]
+							current, err := db.Task(agentCtx, taskID)
+							if err != nil {
+								return Result{}, err
+							}
+							if current.State != store.Running || current.CIRepairRounds != leadCalls-1 ||
+								current.ReviewRounds != 0 || current.ReviewedBaseSHA != "" {
+								return Result{}, fmt.Errorf("unexpected task on automatic CI wake: %+v", current)
+							}
+							if _, err := db.OpenAttention(agentCtx, taskID); !errors.Is(err, store.ErrNotFound) {
+								return Result{}, fmt.Errorf("automatic CI wake opened attention: %v", err)
+							}
+							for _, evidence := range []string{
+								"ci_checks_failed", "cv-worker ci-diagnose --head <candidate-HEAD>", "optional log details are unavailable", "needs_input",
+								"build and typecheck (FAILURE)", "deployment (ERROR)", "packaging Authorization: Bearer [REDACTED] (FAILURE)", `"pr_number":17`,
+								fmt.Sprintf(`"round":%d`, leadCalls-1), `"limit":2`, remote.branchHead(remote.pr.HeadBranch),
+							} {
+								if !strings.Contains(req.Prompt, evidence) {
+									return Result{}, fmt.Errorf("resumed Lead CI wake omitted %q", evidence)
+								}
+							}
+							if strings.Contains(req.Prompt, "local-fixture-secret") {
+								return Result{}, errors.New("CI wake exposed a credential")
+							}
+							patch = fmt.Sprintf("CI repair %d\n", leadCalls-1)
+							switch scenario.ciAction {
+							case "auto":
+								remote.pr.ChecksGreen = true
+							case "external":
+								if err := os.WriteFile(path, []byte("unpublished edit\n"), 0600); err != nil {
+									return Result{}, err
+								}
+								return Result{Text: `{"status":"needs_input","question":"The deployment check failed because the CI service account token expired and cannot read the staging registry. Rotate the staging registry credential. Authorization: Bearer fixture-lead-token","options":["Reply after rotating the credential"]}`}, nil
+							}
+						}
 						if scenario.ciAction == "reply" && leadCalls == 2 {
 							if !strings.Contains(req.Prompt, "Fix the failing check") {
 								return Result{}, errors.New("CI repair instructions did not reach the original Lead")
@@ -340,7 +390,7 @@ func TestDeliveryLocalGit(t *testing.T) {
 							return Result{}, errors.New("the delivered PR title and body are missing from the frozen review prompt")
 						}
 						decision := review.ChangesRequired
-						if (reviews > 1 || scenario.ciAction == "reply") && !scenario.reviewCap {
+						if (reviews > 1 || scenario.ciAction == "reply" || scenario.ciAction == "auto") && !scenario.reviewCap {
 							decision = review.Approve
 						}
 						if scenario.reviewWait && reviews == 1 {
@@ -355,6 +405,10 @@ func TestDeliveryLocalGit(t *testing.T) {
 				})}
 			engine.NewDriver = func(config.Role) (SessionDriver, error) {
 				return &fixtureLeadDriver{fake: engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)}, nil
+			}
+			if scenario.ciAction == "external" {
+				// Close idle actor sessions once the waiting state is durable.
+				engine.DrainMode = func(context.Context) (string, error) { return "task", nil }
 			}
 			now := time.Now().UTC()
 			if _, err := db.GetOrStartCursor(ctx, repo.Repo, now); err != nil {
@@ -444,11 +498,44 @@ func TestDeliveryLocalGit(t *testing.T) {
 				}
 				final = dispatch()
 			}
+			if scenario.ciLimit > 0 {
+				turns, err := db.ActorTurns(ctx, final.ID, store.LeadActorID(final.ID))
+				if err != nil || len(turns) != leadCalls || len(turns) < 2 || turns[1].TriggerKind != "ci_repair" {
+					t.Fatalf("CI repair did not consume a Lead mailbox turn: %+v (%v)", turns, err)
+				}
+				attention, err := db.OpenAttention(ctx, final.ID)
+				switch scenario.ciAction {
+				case "auto":
+					if final.State != store.ReadyToMerge || final.CIRepairRounds != 0 || final.ReviewRounds != 1 ||
+						leadCalls != 2 || reviews != 1 || remote.published != 1 || attention.Kind != store.ReadyToMerge || err != nil {
+						t.Fatalf("automatic repair did not reach approval: %+v, attention=%+v (%v), Lead=%d, reviews=%d", final, attention, err, leadCalls, reviews)
+					}
+					return
+				case "cap", "external":
+					if final.State != store.NeedsInput || final.ResumeState != store.Running || final.ReviewRounds != 0 ||
+						reviews != 0 || remote.published != 1 || remote.merged != 0 || err != nil || attention.Kind != store.NeedsInput {
+						t.Fatalf("CI failure did not pause safely: %+v, attention=%+v (%v)", final, attention, err)
+					}
+				}
+				if scenario.ciAction == "cap" {
+					if final.CIRepairRounds != 2 || leadCalls != 3 ||
+						!strings.Contains(attention.Prompt, "build and typecheck (FAILURE)") ||
+						!strings.Contains(attention.Prompt, "deployment (ERROR)") || strings.Contains(attention.Prompt, "local-fixture-secret") {
+						t.Fatalf("unexpected CI exhaustion: %+v, attention=%+v, Lead=%d", final, attention, leadCalls)
+					}
+				} else if final.CIRepairRounds != 1 || leadCalls != 2 ||
+					!strings.Contains(attention.Prompt, "Rotate the staging registry credential") ||
+					!strings.Contains(attention.Prompt, "token expired") || strings.Contains(attention.Prompt, "fixture-lead-token") ||
+					git(origin, "show", final.Branch+":readme.txt") != "draft" {
+					t.Fatalf("external CI blocker lost the actionable Lead verdict or pushed edits: %+v, attention=%+v", final, attention)
+				}
+				return
+			}
 			if scenario.ciAction != "" {
 				attention, err := db.OpenAttention(ctx, final.ID)
 				slots, slotsErr := db.ActiveCount(ctx)
-				if final.State != store.NeedsInput || final.ResumeState != store.Running || final.PRNumber == 0 ||
-					err != nil || !strings.Contains(attention.Prompt, "GitHub CI") || slotsErr != nil || slots != 0 || reviews != 0 {
+				if final.State != store.NeedsInput || final.ResumeState != store.Running || final.PRNumber == 0 || final.CIRepairRounds != 0 || leadCalls != 1 ||
+					err != nil || !strings.Contains(attention.Prompt, "build and typecheck (FAILURE)") || slotsErr != nil || slots != 0 || reviews != 0 {
 					t.Fatalf("failed CI did not pause before review: task=%+v, attention=%+v, slots=%d", final, attention, slots)
 				}
 				var resolved store.Task

@@ -446,6 +446,7 @@ func TestWithOverrideSparseOverlay(t *testing.T) {
 	for _, payload := range []string{
 		`{"repo":"other/repo"}`, `{"gh_config_dir":"/other"}`, `{"base_branch":"elsewhere"}`,
 		`{"authorized_responders":["nobody"]}`, `{"max_review_rounds":6}`, `null`, `[]`,
+		`{"max_ci_repair_rounds":0}`,
 		`{"roles":{"worker":{"backend":"unknown"}}}`, `{"admission":{"mode":"label"}}`, `{"max_task_duration_hours":1}`, `{"max_concurrency_per_repo":1}`, `{"merge_policy":"unknown"}`,
 	} {
 		if _, err := r.WithOverride([]byte(payload)); err == nil {
@@ -532,6 +533,63 @@ func TestMaxConsecutiveDesignTripsDefaultsAndOverrides(t *testing.T) {
 	}
 	if _, err := r.WithOverride([]byte(`{"max_consecutive_design_trips":-1}`)); err == nil {
 		t.Fatal("negative max_consecutive_design_trips hot override accepted")
+	}
+}
+
+func TestMaxCIRepairRoundsDefaultsAndOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings string
+		want     int
+	}{
+		{"omitted", `"repos":[{"repo":"a/b"}]`, 3},
+		{"inherited", `"defaults":{"max_ci_repair_rounds":5},"repos":[{"repo":"a/b"}]`, 5},
+		{"repo override", `"defaults":{"max_ci_repair_rounds":5},"repos":[{"repo":"a/b","max_ci_repair_rounds":2}]`, 2},
+		{"zero default", `"defaults":{"max_ci_repair_rounds":0},"repos":[{"repo":"a/b"}]`, 0},
+		{"zero repo override", `"defaults":{"max_ci_repair_rounds":5},"repos":[{"repo":"a/b","max_ci_repair_rounds":0}]`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(`{"node_id":"n","state_dir":"/state",` + tc.settings + `}`))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			repo, ok := cfg.FindRepo("a/b")
+			if !ok || repo.MaxCIRepairRounds != tc.want {
+				t.Fatalf("FindRepo(a/b) returned max_ci_repair_rounds = %d, found = %t, want %d", repo.MaxCIRepairRounds, ok, tc.want)
+			}
+
+			data, err := json.Marshal(repo)
+			if err != nil {
+				t.Fatalf("Marshal repo: %v", err)
+			}
+			var effective map[string]json.RawMessage
+			if err := json.Unmarshal(data, &effective); err != nil {
+				t.Fatalf("Unmarshal effective repo: %v", err)
+			}
+			if got := string(effective["max_ci_repair_rounds"]); got != fmt.Sprint(tc.want) {
+				t.Errorf("serialized max_ci_repair_rounds = %q, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMaxCIRepairRoundsRejectsNegative(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings string
+		want     string
+	}{
+		{"repo", `"repos":[{"repo":"a/b","max_ci_repair_rounds":-1}]`, "config: repos[0]: max_ci_repair_rounds must be >= 0"},
+		{"inherited default", `"defaults":{"max_ci_repair_rounds":-1},"repos":[{"repo":"a/b"}]`, "config: defaults.max_ci_repair_rounds must be >= 0"},
+		{"overridden default", `"defaults":{"max_ci_repair_rounds":-1},"repos":[{"repo":"a/b","max_ci_repair_rounds":1}]`, "config: defaults.max_ci_repair_rounds must be >= 0"},
+		{"default without repos", `"defaults":{"max_ci_repair_rounds":-1}`, "config: defaults.max_ci_repair_rounds must be >= 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(`{"node_id":"n","state_dir":"/state",` + tc.settings + `}`))
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("Parse error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 

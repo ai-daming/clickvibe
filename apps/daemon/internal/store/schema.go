@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 8
+const schemaVersion = 9
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -311,6 +311,11 @@ CREATE TABLE IF NOT EXISTS shim_progress (
 PRAGMA user_version = 8;
 `
 
+const migrationV9 = `
+ALTER TABLE tasks ADD COLUMN ci_repair_rounds INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 9;
+`
+
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -365,7 +370,12 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 7:
-			_, err := tx.Exec(migrationV8)
+			if _, err := tx.Exec(migrationV8); err != nil {
+				return err
+			}
+			fallthrough
+		case 8:
+			_, err := tx.Exec(migrationV9)
 			return err
 		case schemaVersion:
 			return nil

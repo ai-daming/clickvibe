@@ -191,7 +191,7 @@ func (e *Engine) runPhase(ctx context.Context, task *store.Task, repo config.Rep
 	case store.Running:
 		return e.lead(ctx, task, repo)
 	case store.Reviewing:
-		return e.review(ctx, task, repo)
+		return e.routeReviewCIError(ctx, task, repo, e.review(ctx, task, repo))
 	case store.Merging:
 		return e.merge(ctx, task, repo)
 	}
@@ -224,6 +224,13 @@ func stageLabel(state string) string {
 }
 
 func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
+	if errors.Is(cause, store.ErrDeferredReviewerCleanup) {
+		// A committed Reviewer CI handoff deferred its verified teardown:
+		// the durable route is already committed, so pass the actual error
+		// to the scheduler without a failure write — a produced cleanup
+		// error wins a concurrent hot-detach context.
+		return cause
+	}
 	// A hot detach only cancels this daemon's ownership: it must never write
 	// a failure state for the still-running detached work.
 	if errors.Is(cause, ErrHotDetach) || errors.Is(context.Cause(ctx), ErrHotDetach) {
@@ -231,14 +238,6 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
-	}
-	if task.State == store.Reviewing && errors.Is(cause, merge.ErrChecksFailed) {
-		prompt := "GitHub CI 未通过。请回复需要 Lead 处理的检查或修复意见，也可以取消任务。"
-		return e.setAttention(ctx, &task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			t.ResumeState = store.Running
-			t.ReviewedSHA, t.ApprovedSHA = "", ""
-			t.ReconcileReason, t.ReconcileAction = "", ""
-		})
 	}
 	// An ErrNoChanges that reaches the generic handler still asks what
 	// changes are needed or whether the human wants to close the task.
