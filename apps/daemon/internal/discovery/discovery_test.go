@@ -492,6 +492,57 @@ func TestRequiredLabelStillHonorsBuiltInOptOut(t *testing.T) {
 	}
 }
 
+func TestIgnoredAliasExcludedWithRequiredLabelPrecedence(t *testing.T) {
+	repo := testRepo()
+	repo.RequiredLabel = "ready"
+	for _, issue := range []Issue{
+		{Labels: []string{"ready", "ClickVibe:Ignored"}},
+		{Labels: []string{"ready", "CLICKVIBE:IGNORED"}},
+		{Labels: []string{"ClickVibe:Ignored"}},
+	} {
+		if admits(repo, issue) {
+			t.Errorf("clickvibe:ignored alias was admitted: %+v", issue)
+		}
+	}
+	if !admits(repo, Issue{Labels: []string{"ready"}}) {
+		t.Error("issue carrying only the required label must be admitted")
+	}
+	// A required_label exactly equal to the canonical ignore label or its
+	// alias must not override the built-in opt-out: the exclusion wins.
+	for _, tc := range []struct{ required, label string }{
+		{"clickvibe:ignore", "clickvibe:ignore"},
+		{"ClickVibe:Ignore", "CLICKVIBE:IGNORE"},
+		{"clickvibe:ignored", "ClickVibe:Ignored"},
+	} {
+		optOut := testRepo()
+		optOut.RequiredLabel = tc.required
+		if admits(optOut, Issue{Labels: []string{tc.label}, Title: "plain", State: "open"}) {
+			t.Errorf("required_label %q satisfied by ignore label %q was admitted", tc.required, tc.label)
+		}
+	}
+}
+
+func TestScanDefersIgnoredAliasAndKeepsRequiredLabelPrecedence(t *testing.T) {
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	repo := testRepo()
+	repo.RequiredLabel = "clickvibe:go"
+	src := &fakeSource{listed: []Issue{
+		{Repo: "ai-daming/clickvibe", Number: 1, Title: "alias opt out", Labels: []string{"clickvibe:go", "ClickVibe:Ignored"}, State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 2, Title: "missing required label", Labels: []string{"ClickVibe:Ignored"}, State: "open", CreatedAt: now.Add(time.Second)},
+		{Repo: "ai-daming/clickvibe", Number: 3, Title: "admitted", Labels: []string{"ClickVibe:Go"}, State: "open", CreatedAt: now.Add(time.Second)},
+	}}
+	st := &fakeStore{}
+	if err := newScanner(src, st, now).Scan(context.Background(), repo); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if len(st.lastTasks) != 1 || st.lastTasks[0].IssueKey != "ai-daming/clickvibe#3" {
+		t.Fatalf("tasks = %+v", st.lastTasks)
+	}
+	if slices.Contains(st.lastDefer, "ai-daming/clickvibe#3") || !slices.Contains(st.lastDefer, "ai-daming/clickvibe#1") {
+		t.Fatalf("deferred = %v", st.lastDefer)
+	}
+}
+
 func TestRequiredLabelFiltersOpenIssues(t *testing.T) {
 	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
 	repo := testRepo()
