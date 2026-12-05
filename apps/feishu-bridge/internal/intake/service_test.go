@@ -315,6 +315,10 @@ func (f *fakeStore) EnqueueOutbox(ctx context.Context, item store.Outbox) (bool,
 			return false, nil
 		}
 	}
+	if item.Status == "" {
+		// Faithful to the real store: enqueued rows start pending.
+		item.Status = store.OutboxPending
+	}
 	f.outbox = append(f.outbox, item)
 	return true, nil
 }
@@ -328,6 +332,49 @@ func (f *fakeStore) OutboxItem(_ context.Context, key string) (store.Outbox, err
 		}
 	}
 	return store.Outbox{}, errNotFound
+}
+
+// StagePreflightRecovery mirrors the real store's lazy staging on the fake:
+// parked journaled notice with an empty receipt and a qualifying final
+// card; the recovery row derives from the shared store derivation and
+// dedupes by its stable key.
+func (f *fakeStore) StagePreflightRecovery(_ context.Context, noticeKey string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	item := (*store.Outbox)(nil)
+	for i := range f.outbox {
+		if f.outbox[i].Key == noticeKey {
+			item = &f.outbox[i]
+			break
+		}
+	}
+	if item == nil {
+		return false, errNotFound
+	}
+	recoveryKey := store.PreflightRecoveryKeyForNotice(noticeKey)
+	if recoveryKey == "" || item.Status != store.OutboxParked || item.MessageID != "" {
+		return false, store.ErrConflict
+	}
+	for _, e := range f.outbox {
+		if e.Key == recoveryKey {
+			return false, nil
+		}
+	}
+	anchor := store.PreflightNoticeCardAnchor(noticeKey)
+	var p store.OutboundPayload
+	if json.Unmarshal(item.Payload, &p) != nil || p.IntakeCard == nil ||
+		p.IntakeCard.Anchor != anchor || !p.IntakeCard.Finished ||
+		strings.TrimSpace(p.Text) == "" || p.ExecutionCardPatchMessageID == "" ||
+		p.ReplyTo == "" || p.ReplyTo != item.RootMessageID {
+		return false, store.ErrConflict
+	}
+	f.outbox = append(f.outbox, store.Outbox{
+		Key: recoveryKey, Bot: item.Bot, ChatID: item.ChatID,
+		ThreadID: item.ThreadID, RootMessageID: item.RootMessageID, IssueKey: item.IssueKey,
+		Payload: mustMarshal(store.OutboundPayload{Text: p.Text, ReplyTo: p.ReplyTo}),
+		Status:  store.OutboxPending,
+	})
+	return true, nil
 }
 func (f *fakeStore) notices() []store.Outbox {
 	f.mu.Lock()

@@ -57,16 +57,11 @@ type intakeCardFixture struct {
 	patchBody      string // body for patchStatus
 	failNextText   int    // first N text replies answer 500
 
-	mu         sync.Mutex
-	replyUUIDs []string // idempotency uuid per text reply attempt
-	replyTo    []string // recipient message id per text reply attempt
-}
-
-func (fx *intakeCardFixture) captureReply(uuid, target string) {
-	fx.mu.Lock()
-	defer fx.mu.Unlock()
-	fx.replyUUIDs = append(fx.replyUUIDs, uuid)
-	fx.replyTo = append(fx.replyTo, target)
+	mu          sync.Mutex
+	replyUUIDs  []string // idempotency uuid per text reply attempt
+	replyTo     []string // recipient message id per text reply attempt
+	replyTexts  []string // transmitted text content per text reply attempt
+	replyThread []bool   // reply_in_thread flag per text reply attempt
 }
 
 func (fx *intakeCardFixture) textFailDue() bool {
@@ -96,8 +91,10 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 	mux.HandleFunc("/open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body struct {
-			MsgType string `json:"msg_type"`
-			UUID    string `json:"uuid"`
+			MsgType       string `json:"msg_type"`
+			UUID          string `json:"uuid"`
+			Content       string `json:"content"`
+			ReplyInThread bool   `json:"reply_in_thread"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
@@ -109,7 +106,16 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 			return
 		}
 		fx.textReplies.Add(1)
-		fx.captureReply(body.UUID, "om_root1")
+		var content struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal([]byte(body.Content), &content)
+		fx.mu.Lock()
+		fx.replyUUIDs = append(fx.replyUUIDs, body.UUID)
+		fx.replyTo = append(fx.replyTo, "om_root1")
+		fx.replyTexts = append(fx.replyTexts, content.Text)
+		fx.replyThread = append(fx.replyThread, body.ReplyInThread)
+		fx.mu.Unlock()
 		if fx.textFailDue() {
 			http.Error(w, "busy", http.StatusInternalServerError)
 			return
