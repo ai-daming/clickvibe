@@ -1141,14 +1141,14 @@ func TestReviewHotUpgradeTrueCrashMergingReconcile(t *testing.T) {
 	if final.State != store.Reconcile || final.PendingEffect != "merge:"+fx.candidate {
 		t.Fatalf("crashed merge = %+v, want reconcile with pending_effect merge:<sha>", final)
 	}
-	if !strings.Contains(final.ReconcileReason, "resolve_unmerged") {
-		t.Fatalf("reconcile prompt does not offer the merge recovery action: %+v", final)
-	}
 	if !strings.Contains(final.ReconcileReason, "merging") ||
-		!strings.Contains(final.ReconcileReason, final.PendingEffect) ||
-		strings.Contains(final.ReconcileReason, "approve_merge") ||
-		strings.Contains(final.ReconcileReason, "retry_review") {
-		t.Fatalf("wrong recovery actions: %s", final.ReconcileReason)
+		!strings.Contains(final.ReconcileReason, "durable operation was still pending") {
+		t.Fatalf("reconcile reason lost phase or cause: %s", final.ReconcileReason)
+	}
+	for _, command := range []string{"resume", "resolve_unmerged", "/resolve-unmerged", "approve_merge", "retry_review"} {
+		if strings.Contains(final.ReconcileReason, command) {
+			t.Fatalf("persisted reconcile reason contains command %q: %s", command, final.ReconcileReason)
+		}
 	}
 	attention, err := db.OpenAttention(t.Context(), seed.ID)
 	if err != nil || attention.Kind != "reconcile_required" || attention.Prompt != final.ReconcileReason {

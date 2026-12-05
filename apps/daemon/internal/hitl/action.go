@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // ErrInvalid indicates a malformed or unsupported action.
@@ -47,7 +48,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		return store.Task{}, err
 	}
 	var attentionKind, actorKind string
-	var retainSlot bool
+	var retainSlot, bindRecoveryAttention bool
 	switch action {
 	case "reply":
 		if text == "" {
@@ -106,24 +107,62 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		attentionKind = KindReadyToMerge
 		task.State, task.ResumeState = store.Queued, store.Merging
 		task.ApprovedSHA = task.ReviewedSHA
-	case "resume", "resolve_unmerged":
+	case reconcile.Resume, reconcile.ResolveUnmerged:
+		effect := reconcile.Parse(task.PendingEffect)
 		if task.State != store.Reconcile {
 			return store.Task{}, store.ErrConflict
 		}
-		if action == "resolve_unmerged" && mergedEffectPending(task.PendingEffect) {
-			if strings.HasPrefix(task.PendingEffect, "close_issue:") {
-				return store.Task{}, fmt.Errorf("%w: the PR has already merged; use /resume to recover issue closure", ErrInvalid)
+		// The shared policy is the single authority: a denied action stays
+		// denied, and only a denial for a known-merged phase (close_issue:/
+		// verify_merge:) is refined with its inspection-only reason — the
+		// merge-replaying resolve_unmerged never applies there.
+		if !effect.Allows(action) {
+			if action == reconcile.ResolveUnmerged {
+				switch effect.Kind {
+				case reconcile.CloseIssue:
+					return store.Task{}, fmt.Errorf("%w: the PR has already merged; use /resume to recover issue closure", ErrInvalid)
+				case reconcile.VerifyMerge:
+					return store.Task{}, fmt.Errorf("%w: use /resume to verify the merge commit for the merged PR", ErrInvalid)
+				}
 			}
-			return store.Task{}, fmt.Errorf("%w: use /resume to verify the merge commit for the merged PR", ErrInvalid)
+			return store.Task{}, store.ErrConflict
+		}
+		// Only an exact command carried in input.Text interprets to an
+		// authorization; a reply-only payload can never confirm, and any
+		// other text is not a command for the recorded operation.
+		queued := action
+		text = strings.TrimSpace(input.Text)
+		if text != "" {
+			intent, confirmed, ok := effect.Interpret(text)
+			if !ok || intent != action {
+				return store.Task{}, fmt.Errorf("%w: reply text is not a command advertised for the recorded operation", ErrInvalid)
+			}
+			if confirmed && intent == reconcile.Resume {
+				if input.AttentionID == nil || input.Revision == nil {
+					return store.Task{}, fmt.Errorf("%w: explicit recovery requires the live attention id and revision", ErrInvalid)
+				}
+				queued = effect.ConfirmAction()
+				if queued == "" {
+					return store.Task{}, store.ErrConflict
+				}
+				bindRecoveryAttention = true
+			}
+		}
+		runs, err := tx.ActiveRuns(id)
+		if err != nil {
+			return store.Task{}, err
+		}
+		if len(runs) != 0 {
+			return store.Task{}, fmt.Errorf("%w: prior runs have not been reconciled", store.ErrConflict)
 		}
 		attentionKind = KindReconcileRequired
-		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
+		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), queued
 		// Delivery still needs ReconcileAction to resolve any pending effect.
 		task.ReconcileReason = ""
 		// Human reconciliation of an indeterminate result is human intervention
 		// (§6.3); the task replays its stage with the drift streak cleared.
 		task.BaseDriftRounds = 0
-	case "cancel":
+	case reconcile.Cancel:
 		switch task.State {
 		case store.NeedsInput:
 			attentionKind = KindNeedsInput
@@ -160,6 +199,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, err
 		}
 		if attention.Kind != attentionKind ||
+			(bindRecoveryAttention && attention.Revision != task.Revision) ||
 			(input.AttentionID != nil && *input.AttentionID != attention.ID) ||
 			(input.Revision != nil && *input.Revision != attention.Revision) {
 			return store.Task{}, store.ErrConflict
@@ -191,26 +231,30 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	return task, nil
 }
 
-// mergedEffectPending reports whether the pending effect is a known-merged
-// phase (close_issue:/verify_merge:): inspection-only, so the merge-replaying
-// resolve_unmerged never applies.
-func mergedEffectPending(pendingEffect string) bool {
-	return strings.HasPrefix(pendingEffect, "close_issue:") || strings.HasPrefix(pendingEffect, "verify_merge:")
+// EffectPhase maps journaled operations to the daemon phase allowed to recover
+// them. Both known-merged phases (verify_merge, close_issue) belong to the
+// merging phase: their recovery replays the merge-delivery finalization path
+// from the recorded merged identity.
+func EffectPhase(kind reconcile.Kind) string {
+	switch kind {
+	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
+		return store.Merging
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
+		return store.Running
+	default:
+		return ""
+	}
 }
 
 func recoveryStage(task store.Task) string {
-	switch {
-	case strings.HasPrefix(task.PendingEffect, "merge:"), strings.HasPrefix(task.PendingEffect, "verify_merge:"),
-		strings.HasPrefix(task.PendingEffect, "close_issue:"):
-		return store.Merging
-	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"),
-		strings.HasPrefix(task.PendingEffect, "update_pr_body:"):
-		return store.Running
-	case task.ResumeState != "":
-		return task.ResumeState
-	case task.PRNumber > 0:
-		return store.Reviewing
-	default:
-		return store.Running
+	if phase := EffectPhase(reconcile.Parse(task.PendingEffect).Kind); phase != "" {
+		return phase
 	}
+	if task.ResumeState != "" {
+		return task.ResumeState
+	}
+	if task.PRNumber > 0 {
+		return store.Reviewing
+	}
+	return store.Running
 }

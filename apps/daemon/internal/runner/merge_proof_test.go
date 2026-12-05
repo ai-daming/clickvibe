@@ -687,15 +687,18 @@ esac
 		t.Fatal(err)
 	}
 	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
-	// The parked cause is a folded single line: redacted, bounded to the
-	// 240-rune CLI summary and closed by its truncation ellipsis.
+	// The parked cause is a folded single line: the upstream final pass
+	// replaces the CLI's intermediate redaction with its placeholder while
+	// retaining the bounded 240-rune CLI summary, closed by its truncation
+	// ellipsis — no credential material leaks.
 	reason := stored.ReconcileReason
 	_, summary, ok := strings.Cut(reason, "GitHub CLI exited with status 1: ")
 	if !ok {
 		t.Fatalf("reconcile reason lost the proof cause: %q", reason)
 	}
 	if strings.ContainsAny(reason, "\r\n") || !strings.Contains(summary, "HTTP 503") ||
-		!strings.Contains(summary, "[REDACTED]") || !strings.HasSuffix(summary, "...") ||
+		!strings.Contains(summary, "[凭据已省略]") || strings.Contains(reason, "[REDACTED]") ||
+		!strings.HasSuffix(summary, "...") ||
 		strings.Contains(reason, "ghs_") || strings.Contains(reason, "faketoken") ||
 		len([]rune(summary)) > 243 {
 		t.Fatalf("the outage cause was not folded, redacted and bounded: %q", reason)

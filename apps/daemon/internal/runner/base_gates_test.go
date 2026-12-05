@@ -110,6 +110,10 @@ func (h *strictPRHost) CloseIssue(_ context.Context, _ config.Repo, number int) 
 	return nil
 }
 
+func (h *strictPRHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
+}
+
 func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
 	pr := h.pr
 	pr.HeadSHA = h.branchHead(pr.HeadBranch)

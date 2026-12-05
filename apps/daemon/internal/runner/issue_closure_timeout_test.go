@@ -110,8 +110,11 @@ exec sleep 30
 		stored.PendingEffect != "close_issue:"+head || stored.ReconcileAction != "" {
 		t.Fatalf("wrong closure reconciliation state: %+v", stored)
 	}
-	const wantReason = "close source issue after PR merge: close issue testorg/project#9: context deadline exceeded: gh: connection reset after sending PATCH Authorization: Bearer [REDACTED]"
-	if !strings.HasSuffix(stored.ReconcileReason, wantReason) || strings.ContainsAny(stored.ReconcileReason, "\r\n") {
+	// The upstream final pass folds the client's intermediate [REDACTED]
+	// into its placeholder while retaining the underlying phase and cause.
+	const wantReason = "close source issue after PR merge: close issue testorg/project#9: context deadline exceeded: gh: connection reset after sending PATCH [凭据已省略]"
+	if !strings.HasSuffix(stored.ReconcileReason, wantReason) || strings.ContainsAny(stored.ReconcileReason, "\r\n") ||
+		strings.Contains(stored.ReconcileReason, "[REDACTED]") || strings.Contains(stored.ReconcileReason, "Bearer") {
 		t.Fatal("persisted reason lost the closure phase or sanitized timeout diagnostic")
 	}
 	attention, err := db.OpenAttention(ctx, task.ID)

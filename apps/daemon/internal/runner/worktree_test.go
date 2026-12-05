@@ -229,6 +229,49 @@ func TestCommitNoChanges(t *testing.T) {
 	}
 }
 
+func TestLeadWorkspaceClean(t *testing.T) {
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		num   int
+		name  string
+		edit  func(t *testing.T, ws Workspace)
+		clean bool
+	}{
+		{201, "clean", func(*testing.T, Workspace) {}, true},
+		{202, "untracked", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, "stray.txt"), []byte("x\n"), 0o644)
+		}, false},
+		{203, "tracked-edit", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, "README.md"), []byte("changed\n"), 0o644)
+		}, false},
+		{204, "staged", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, "staged.txt"), []byte("x\n"), 0o644)
+			gitT(t, ws.Dir, "add", "staged.txt")
+		}, false},
+		{205, "ignored-artifacts", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, ".gitignore"), []byte("build/\n"), 0o644)
+			gitT(t, ws.Dir, "add", ".gitignore")
+			gitT(t, ws.Dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "ignore")
+			os.MkdirAll(filepath.Join(ws.Dir, "build"), 0o755)
+			os.WriteFile(filepath.Join(ws.Dir, "build", "out.txt"), []byte("artifact\n"), 0o644)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := mustPrepare(t, w, tc.num)
+			tc.edit(t, ws)
+			clean, err := w.LeadWorkspaceClean(ctx, ws)
+			if err != nil {
+				t.Fatalf("LeadWorkspaceClean: %v", err)
+			}
+			if clean != tc.clean {
+				t.Fatalf("clean = %v, want %v", clean, tc.clean)
+			}
+		})
+	}
+}
+
 func TestSubtaskIntegrateRemove(t *testing.T) {
 	origin := newOriginRepo(t)
 	w := newWorktrees(t, origin)

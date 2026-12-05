@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -28,7 +27,7 @@ var processState = func(ctx context.Context, pid int, marker string) (live, ambi
 //   - a confirmed-dead (or never-started) running/reviewing task without a
 //     pending effect is requeued with its resume state preserved;
 //   - merging or any pending effect goes to reconcile with the phase and
-//     the applicable HITL action in the prompt.
+//     the interruption cause in the prompt.
 func Startup(ctx context.Context, db *store.Store, attached ...map[string]bool) error {
 	skip := make(map[string]bool)
 	for _, ids := range attached {
@@ -83,9 +82,9 @@ func reconcileRuns(ctx context.Context, db *store.Store, skip map[string]bool) (
 				role = run.Stage
 			}
 			if ambiguous {
-				protected[run.TaskID] = fmt.Sprintf("Process %d from %s could not be verified. Inspect it manually before resolving this task.", run.PID, role)
+				protected[run.TaskID] = fmt.Sprintf("Process %d from %s could not be verified.", run.PID, role)
 			} else {
-				protected[run.TaskID] = fmt.Sprintf("Process %d from %s is still running. Wait for it to exit before resolving this task.", run.PID, role)
+				protected[run.TaskID] = fmt.Sprintf("Process %d from %s is still running.", run.PID, role)
 			}
 			continue
 		}
@@ -118,53 +117,49 @@ func inspectProcess(ctx context.Context, pid int, marker string) (live, ambiguou
 	return ok, false
 }
 
+// stageDisplay names a task state in human-readable words for the cold
+// startup prompt, keeping the raw state token for ops correlation; unknown
+// states fall back verbatim.
+func stageDisplay(state string) string {
+	switch state {
+	case store.Running:
+		return "development (running)"
+	case store.Reviewing:
+		return "review (reviewing)"
+	case store.Merging:
+		return "merge delivery (merging)"
+	}
+	return state
+}
+
 // settleTask finalizes recovery for one unattached task after process
 // inspection.
 func settleTask(ctx context.Context, db *store.Store, task store.Task, protected map[string]string) error {
 	reason, isProtected := protected[task.ID]
 	channel := hitl.ControlAPI{Store: db}
+	prompt := fmt.Sprintf("The daemon stopped during the %s stage.", stageDisplay(task.State))
+	if task.PendingEffect != "" {
+		prompt += " A durable operation was still pending."
+	}
 	switch {
 	case isProtected:
 		// A live or ambiguous prior process is still attached to the task;
 		// its run and actor records stay intact. Waiting tasks already carry
-		// a human attention, so only active work goes to reconcile.
+		// a human attention, so only active work goes to reconcile. The
+		// persisted reason stays diagnostic-only with the concrete process
+		// blocker first: the channel renders the permitted recovery actions
+		// and the known-merged phase wording from the shared policy, always
+		// after the blocker.
 		if !store.IsActive(task.State) {
 			return nil
 		}
-		if task.PendingEffect != "" {
-			switch {
-			case strings.HasPrefix(task.PendingEffect, "close_issue:"):
-				reason += " " + issueClosureResume("Only after resolving the process blocker, use /resume to finish recovery")
-			case strings.HasPrefix(task.PendingEffect, "verify_merge:"):
-				reason += " " + verifyMergeResume("Only after resolving the process blocker, use /resume to finish recovery")
-			default:
-				reason += fmt.Sprintf(" Verify the result of %s on GitHub.", task.PendingEffect)
-			}
-		}
-		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: reason}, task)
+		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt + " " + reason}, task)
 	case (task.State == store.Merging || task.PendingEffect != "") && store.IsActive(task.State):
-		// Remote-write critical section of still active work: the outcome is
-		// uncertain, so the task reconciles with its phase and the applicable
-		// HITL action. Preexisting waiting/terminal states and historical
-		// pending effects stay untouched.
-		stage := task.State
-		if stage == "" {
-			stage = store.Running
-		}
-		prompt := fmt.Sprintf("The daemon stopped during the %s stage with an unfinished remote operation. Check the worktree and GitHub before resolving this task.", stage)
-		if task.PendingEffect != "" {
-			prompt = fmt.Sprintf("The daemon stopped during the %s stage while %s was in flight.", stage, task.PendingEffect)
-			switch {
-			case strings.HasPrefix(task.PendingEffect, "merge:"):
-				prompt += " Verify the remote result before resolving this task. If the merge did not land, use resolve_unmerged."
-			case strings.HasPrefix(task.PendingEffect, "verify_merge:"):
-				prompt += " " + verifyMergeResume("Use /resume to finish recovery")
-			case strings.HasPrefix(task.PendingEffect, "close_issue:"):
-				prompt += " " + issueClosureResume("Use /resume to finish recovery")
-			default:
-				prompt += " Verify the remote result before resolving this task. If the remote write did not happen, use resume."
-			}
-		}
+		// The outcome of an interrupted remote write is uncertain and the
+		// persisted reason stays diagnostic-only: no raw effect marker and
+		// no literal commands. The channel projects the permitted actions
+		// from the durable journal per the shared policy, including the
+		// known-merged inspection-only wording.
 		return channel.Notify(ctx, store.Attention{Kind: hitl.KindReconcileRequired, Prompt: prompt}, task)
 	case task.State == store.Running || task.State == store.Reviewing:
 		// No side effect in flight and every prior process is confirmed
@@ -172,20 +167,6 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 		return requeueTask(ctx, db, task)
 	}
 	return nil
-}
-
-// issueClosureResume renders the recovery guidance for an interrupted
-// close_issue:<sha> effect. The lead clause states when /resume may be
-// used; /resume itself reads the source Issue back before finishing.
-func issueClosureResume(lead string) string {
-	return "The PR has merged. Source Issue closure is incomplete. " + lead + ". If the source Issue is already closed, the daemon finishes the local task. If it is still open, the daemon closes it and confirms closure."
-}
-
-// verifyMergeResume renders the recovery guidance for an interrupted
-// verify_merge:<sha> effect: /resume is the only recovery action; a later
-// non-merged PR read keeps the marker and stays paused for inspection.
-func verifyMergeResume(lead string) string {
-	return "The PR has merged. The merge-commit proof and delivery finalization are pending. " + lead + ". If the PR no longer reads merged at the reviewed head, the daemon keeps the verification marker and stays paused for inspection."
 }
 
 // requeueTask requeues a dead, side-effect-free task preserving its resume

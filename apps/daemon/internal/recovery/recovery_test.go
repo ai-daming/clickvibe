@@ -11,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
@@ -360,35 +363,107 @@ func TestStartupDeadReviewRequeuesWithoutRerunning(t *testing.T) {
 	}
 }
 
-func TestStartupPendingMergeGoesReconcileWithAction(t *testing.T) {
-	ctx := t.Context()
-	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	const repo = "fixture/pending-merge"
-	task := fixtureTask(t, ctx, db, repo)
-	const effect = "merge:abc123"
-	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
-		task.Branch = "issue-1"
-		task.State, task.PendingEffect, task.ResumeState = store.Merging, effect, store.Merging
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := Startup(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	current, err := db.Task(ctx, task.ID)
-	if err != nil || current.State != store.Reconcile || current.PendingEffect != effect {
-		t.Fatalf("pending merge must reconcile: %+v (%v)", current, err)
-	}
-	if !strings.Contains(current.ReconcileReason, "merging") || !strings.Contains(current.ReconcileReason, effect) {
-		t.Fatalf("reconcile prompt must name the phase and effect: %q", current.ReconcileReason)
-	}
-	if !strings.Contains(current.ReconcileReason, "resolve_unmerged") {
-		t.Fatalf("reconcile prompt must offer the valid merge action: %q", current.ReconcileReason)
+type startupComments struct {
+	comments []github.Comment
+}
+
+func (f *startupComments) Actor(context.Context, config.Repo) (string, error) { return "bot", nil }
+
+func (f *startupComments) Comments(context.Context, config.Repo, int) ([]github.Comment, error) {
+	return append([]github.Comment(nil), f.comments...), nil
+}
+
+func (f *startupComments) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	comment := github.Comment{ID: 1, Author: "bot", Body: body, CreatedAt: time.Unix(1, 0)}
+	f.comments = append(f.comments, comment)
+	return comment, nil
+}
+
+func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
+	for _, tc := range []struct {
+		name, effect, phase string
+		resume, confirm     bool
+	}{
+		{"no effect", "", store.Merging, true, false},
+		{"push", "push:abc123", store.Running, true, true},
+		{"create", "create_pr:abc123", store.Running, true, true},
+		{"body update", "update_pr_body:abc123", store.Running, true, true},
+		{"merge", "merge:abc123", store.Merging, true, true},
+		{"verify merge", "verify_merge:abc123", store.Merging, true, false},
+		{"close issue", "close_issue:abc123", store.Merging, true, false},
+		{"unknown", "future:abc123", store.Running, false, false},
+		{"blank identity", "push: ", store.Running, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			task := fixtureTask(t, ctx, db, "fixture/pending")
+			if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(task *store.Task) error {
+				task.Branch = "clickvibe/issue-1"
+				task.State, task.PendingEffect = tc.phase, tc.effect
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := Startup(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Reconcile || got.PendingEffect != tc.effect {
+				t.Fatalf("startup lost durable recovery evidence: %+v (%v)", got, err)
+			}
+			attention, err := db.OpenAttention(ctx, task.ID)
+			stage := "development (running)"
+			if tc.phase == store.Merging {
+				stage = "merge delivery (merging)"
+			}
+			if err != nil || attention.Prompt != got.ReconcileReason || !strings.Contains(attention.Prompt, stage) ||
+				strings.Contains(attention.Prompt, "resume") || strings.Contains(attention.Prompt, "resolve_unmerged") {
+				t.Fatalf("expected diagnostic-only persisted attention: %+v (%v)", attention, err)
+			}
+			comments := &startupComments{}
+			poller := &hitl.Poller{Store: db, GitHub: comments, BeforeResolve: CheckTask,
+				Resolve: func(context.Context, string) (config.Repo, error) {
+					return config.Repo{Enabled: true, GitHubCommentFeedback: true, AuthorizedResponders: []string{"maintainer"}}, nil
+				}}
+			if err := poller.Tick(ctx); err != nil || len(comments.comments) != 1 {
+				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
+			}
+			body := comments.comments[0].Body
+			effect := reconcile.Parse(tc.effect)
+			if (strings.Count(body, "`/resume`") == 1) != tc.resume ||
+				(strings.Contains(body, "`/resolve-unmerged`") != (effect.Kind == reconcile.Merge)) ||
+				strings.Count(body, "`/cancel`") != 1 {
+				t.Fatalf("commands disagree with pending effect %q: %q", tc.effect, body)
+			}
+			if tc.confirm && effect.Kind != reconcile.Merge && !strings.Contains(body, "`/resume --confirm`") {
+				t.Fatalf("startup projection missing the literal confirm command: %q", body)
+			}
+			command, want, wantQueued := "/cancel", store.Cancelled, ""
+			switch {
+			case !tc.resume:
+			case effect.Kind == reconcile.Merge:
+				command, want, wantQueued = "/resolve-unmerged", store.Queued, "resolve_unmerged"
+			case tc.confirm:
+				command, want, wantQueued = effect.ConfirmCommand(), store.Queued, effect.ConfirmAction()
+			case tc.resume:
+				command, want, wantQueued = "/resume", store.Queued, "resume"
+			}
+			comments.comments = append(comments.comments, github.Comment{ID: 2, Author: "maintainer",
+				Body: command, CreatedAt: time.Unix(2, 0)})
+			if err := poller.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got, err = db.Task(ctx, task.ID)
+			if err != nil || got.State != want || got.PendingEffect != tc.effect || got.ReconcileAction != wantQueued ||
+				(want == store.Queued && got.ResumeState != tc.phase) {
+				t.Fatalf("consume startup command %s: %+v (%v)", command, got, err)
+			}
+		})
 	}
 }
 
@@ -623,13 +698,15 @@ func TestStartupLiveActorWithoutMarkerFailsClosed(t *testing.T) {
 
 // TestStartupVerifyMergeReconcilesWithResumeGuidance pins F5 for an
 // interrupted verify_merge:<head> effect of active merging: Startup
-// reconciles with the exact marker preserved and a persisted reason plus
-// open attention stating the PR has merged, that only the merge-commit
-// proof and finalization remain, and that /resume finishes recovery — with
-// no resolve_unmerged offer. If the PR later reads open, moved or missing,
-// the daemon keeps the marker and stays paused for inspection. A live prior
-// process keeps the concrete process warning first, keeps its run intact,
-// and CheckTask stays conflicted until the process is proved gone.
+// reconciles with the exact marker preserved, a diagnostic-only persisted
+// reason (no raw marker, no literal commands) and an open attention. The
+// channel projects the inspection-only guidance from the shared policy —
+// known-merged wording, /resume and the valid /cancel, never
+// /resolve-unmerged — keeping the concrete process blocker before the
+// recovery guidance. If the PR later reads open, moved or missing, the
+// daemon keeps the marker and stays paused for inspection. A live prior
+// process keeps its run intact, and CheckTask stays conflicted until the
+// process is proved gone.
 func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 	for _, tc := range []struct{ live bool }{{}, {live: true}} {
 		name := map[bool]string{false: "interrupted", true: "live-process"}[tc.live]
@@ -669,18 +746,20 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 			if current.ResumeState != store.Merging {
 				t.Fatalf("reconcile must preserve the merging resume state: %+v", current)
 			}
+			// The persisted reason stays diagnostic-only: the stage note and
+			// the pending-operation fact, but no raw marker and no literal
+			// commands — those are projected by the channel from the shared
+			// policy.
 			reason := current.ReconcileReason
 			for _, want := range []string{
-				"The PR has merged",
-				"merge-commit proof",
-				"/resume to finish recovery",
-				"keeps the verification marker and stays paused for inspection",
+				"The daemon stopped during the merge delivery (merging) stage.",
+				"A durable operation was still pending.",
 			} {
 				if !strings.Contains(reason, want) {
 					t.Fatalf("reconcile reason must mention %q: %q", want, reason)
 				}
 			}
-			for _, banned := range []string{"resolve_unmerged", "/resolve-unmerged", "merge did not land"} {
+			for _, banned := range []string{"verify_merge:", "The PR has merged", "/resume", "resolve_unmerged", "/resolve-unmerged", "merge did not land"} {
 				if strings.Contains(reason, banned) {
 					t.Fatalf("reconcile reason must not contain %q: %q", banned, reason)
 				}
@@ -689,12 +768,30 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 			if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Prompt != reason {
 				t.Fatalf("stored reconcile attention: %+v (%v) reason=%q", attention, err, reason)
 			}
+			// The channel projects the inspection-only guidance from the
+			// shared policy: known-merged wording, /resume and the valid
+			// /cancel — never /resolve-unmerged or the delivery confirm.
+			comments := &startupComments{}
+			poller := &hitl.Poller{Store: db, GitHub: comments,
+				Resolve: func(context.Context, string) (config.Repo, error) {
+					return config.Repo{Enabled: true, GitHubCommentFeedback: true, AuthorizedResponders: []string{"maintainer"}}, nil
+				}}
+			if err := poller.Tick(ctx); err != nil || len(comments.comments) != 1 {
+				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
+			}
+			body := comments.comments[0].Body
+			if !strings.Contains(body, reason) || !strings.Contains(body, "The PR was observed merged") ||
+				!strings.Contains(body, "verify the merge commit") ||
+				strings.Count(body, "`/resume`") != 1 || strings.Count(body, "`/cancel`") != 1 ||
+				strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
+				t.Fatalf("channel projection disagrees with the known-merged policy: %q", body)
+			}
 			check := func() error {
 				return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
 			}
 			if !tc.live {
-				if !strings.Contains(reason, "The daemon stopped during the merging stage while "+effect+" was in flight") {
-					t.Fatalf("interrupted reason must name the stage and effect: %q", reason)
+				if strings.Contains(reason, effect) {
+					t.Fatalf("interrupted reason must stay diagnostic-only without the raw marker: %q", reason)
 				}
 				if finished, err := db.Run(ctx, task.ID, run.ID); err != nil || finished.Status != "interrupted" {
 					t.Fatalf("dead merge run must be marked interrupted: %+v (%v)", finished, err)
@@ -725,8 +822,11 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 				return
 			}
 			warning := "from merger is still running"
-			if !strings.Contains(reason, warning) || strings.Index(reason, warning) > strings.Index(reason, "/resume") {
-				t.Fatalf("protected reason must keep the process warning first: %q", reason)
+			if !strings.Contains(reason, warning) {
+				t.Fatalf("persisted reason must keep the process blocker: %q", reason)
+			}
+			if !strings.Contains(body, warning) || strings.Index(body, warning) > strings.Index(body, "/resume") {
+				t.Fatalf("channel projection must keep the process blocker before the recovery guidance: %q", body)
 			}
 			if got, err := db.Run(ctx, task.ID, run.ID); err != nil || got.Status != "starting" {
 				t.Fatalf("live merge run must stay unfinalized: %+v (%v)", got, err)
@@ -749,14 +849,13 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 
 // TestStartupIssueClosureReconcilesWithResumeGuidance pins F3 for an
 // interrupted close_issue:<head> effect of active merging: Startup
-// reconciles with the exact pending effect preserved and a persisted
-// reason plus open attention stating the PR has merged, that the source
-// Issue closure is incomplete, and that /resume finishes the local task
-// when the source Issue is already closed or closes it and confirms
-// closure when it is still open, with no generic verification or
-// merge-rerun guidance. A live prior process keeps the concrete process
-// warning first, keeps its run intact, and CheckTask stays conflicted
-// until the process is proved gone.
+// reconciles with the exact pending effect preserved, a diagnostic-only
+// persisted reason (no raw marker, no literal commands) and an open
+// attention. The channel projects the inspection-only guidance from the
+// shared policy — known-merged wording, /resume and the valid /cancel,
+// never /resolve-unmerged — keeping the concrete process blocker before
+// the recovery guidance. A live prior process keeps its run intact, and
+// CheckTask stays conflicted until the process is proved gone.
 func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 	for _, tc := range []struct{ live bool }{{}, {live: true}} {
 		name := map[bool]string{false: "interrupted", true: "live-process"}[tc.live]
@@ -796,19 +895,19 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 			if current.ResumeState != store.Merging {
 				t.Fatalf("reconcile must preserve the merging resume state: %+v", current)
 			}
+			// The persisted reason stays diagnostic-only: no raw marker and
+			// no literal commands — commands are projected by the channel
+			// from the shared policy.
 			reason := current.ReconcileReason
 			for _, want := range []string{
-				"The PR has merged.",
-				"Source Issue closure is incomplete.",
-				"/resume to finish recovery",
-				"If the source Issue is already closed, the daemon finishes the local task.",
-				"If it is still open, the daemon closes it and confirms closure.",
+				"The daemon stopped during the merge delivery (merging) stage.",
+				"A durable operation was still pending.",
 			} {
 				if !strings.Contains(reason, want) {
 					t.Fatalf("reconcile reason must mention %q: %q", want, reason)
 				}
 			}
-			for _, banned := range []string{"Verify", "resolve_unmerged", "/resolve-unmerged", "merge did not land"} {
+			for _, banned := range []string{"close_issue:", "The PR has merged", "/resume", "Verify", "resolve_unmerged", "/resolve-unmerged", "merge did not land"} {
 				if strings.Contains(reason, banned) {
 					t.Fatalf("reconcile reason must not contain %q: %q", banned, reason)
 				}
@@ -817,12 +916,30 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 			if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Prompt != reason {
 				t.Fatalf("stored reconcile attention: %+v (%v) reason=%q", attention, err, reason)
 			}
+			// The channel projects the inspection-only guidance from the
+			// shared policy: known-merged wording, /resume and the valid
+			// /cancel — never /resolve-unmerged or the delivery confirm.
+			comments := &startupComments{}
+			poller := &hitl.Poller{Store: db, GitHub: comments,
+				Resolve: func(context.Context, string) (config.Repo, error) {
+					return config.Repo{Enabled: true, GitHubCommentFeedback: true, AuthorizedResponders: []string{"maintainer"}}, nil
+				}}
+			if err := poller.Tick(ctx); err != nil || len(comments.comments) != 1 {
+				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
+			}
+			body := comments.comments[0].Body
+			if !strings.Contains(body, reason) || !strings.Contains(body, "The PR has already merged") ||
+				!strings.Contains(body, "recover the source issue closure") ||
+				strings.Count(body, "`/resume`") != 1 || strings.Count(body, "`/cancel`") != 1 ||
+				strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
+				t.Fatalf("channel projection disagrees with the known-merged policy: %q", body)
+			}
 			check := func() error {
 				return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
 			}
 			if !tc.live {
-				if !strings.Contains(reason, "The daemon stopped during the merging stage while "+effect+" was in flight") {
-					t.Fatalf("interrupted reason must name the stage and effect: %q", reason)
+				if strings.Contains(reason, effect) {
+					t.Fatalf("interrupted reason must stay diagnostic-only without the raw marker: %q", reason)
 				}
 				if finished, err := db.Run(ctx, task.ID, run.ID); err != nil || finished.Status != "interrupted" {
 					t.Fatalf("dead merge run must be marked interrupted: %+v (%v)", finished, err)
@@ -833,8 +950,11 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 				return
 			}
 			warning := "from merger is still running"
-			if !strings.Contains(reason, warning) || strings.Index(reason, warning) > strings.Index(reason, "/resume") {
-				t.Fatalf("protected reason must keep the process warning first: %q", reason)
+			if !strings.Contains(reason, warning) {
+				t.Fatalf("persisted reason must keep the process blocker: %q", reason)
+			}
+			if !strings.Contains(body, warning) || strings.Index(body, warning) > strings.Index(body, "/resume") {
+				t.Fatalf("channel projection must keep the process blocker before the recovery guidance: %q", body)
 			}
 			if got, err := db.Run(ctx, task.ID, run.ID); err != nil || got.Status != "starting" {
 				t.Fatalf("live merge run must stay unfinalized: %+v (%v)", got, err)
