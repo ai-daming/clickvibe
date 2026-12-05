@@ -1,6 +1,8 @@
 # ClickVibe Web Console
 
-Use the ClickVibe Web Console to monitor node health and live task updates, review the attention queue, manage node capacity and repository overrides, and view delivery and token statistics. Tasks, individual task details, Attention, Settings and Stats support direct URLs. The console uses a desktop sidebar and a fixed four-tab bar below 640px.
+Use the ClickVibe Web Console to monitor node health and live task updates, review the attention queue, manage node capacity and repository overrides, and view delivery and token statistics. Tasks, individual task details, Attention, Settings and Stats support direct URLs. The console uses a desktop sidebar and a fixed four-tab bar below 640px. On a focused task row, `j` and `k` move between rows and Enter opens the focused task. On desktop, Cmd+K or Ctrl+K opens the task search palette. Choose System, Light or Dark from the theme selector. The console saves the preference when local storage is available.
+
+To open the console in a standalone window, use your browser's install or Add to Home Screen command on the deployed HTTPS console. See the [deployment guide](../daemon/deploy/) for the HTTPS proxy templates.
 
 ## Development
 
@@ -25,14 +27,16 @@ Vite writes the generated site to `apps/daemon/internal/webui/dist/`. Build it b
 
 ## Browser QA
 
-Install Playwright 1.61.1 and its Chromium as directed in [Browser QA](../../docs/design/browser-qa.md). Set `BROWSER_QA_PLAYWRIGHT_DIR` and run from the repository root:
+Install Playwright 1.61.1 and its Chromium, then export `BROWSER_QA_PLAYWRIGHT_DIR` with the installed package path. Set `CLICKVIBE_BROWSER_QA` to the Daemon binary. The Daemon provides this variable to agents automatically. Run the build and scenarios from the repository root. [Browser QA setup](../../docs/design/browser-qa.md)
 
 ```sh
+pnpm --dir apps/web-console install --frozen-lockfile
 pnpm --dir apps/web-console build
 "$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/shell.scenario.json --timeout 1m
 "$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/failures.scenario.json --timeout 1m
 "$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/m2.scenario.json --timeout 1m
 "$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/f4f5.scenario.json --timeout 1m
+"$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/full-console.scenario.json --timeout 1m
 ```
 
 - **Shell** checks real login against a loopback fixture, exact Bearer GET requests for every section it visits (node snapshot, live tasks snapshot, default stats window, selected repository's configuration and the event stream), the node snapshot and live status, layout at 360px, 390px and 1280px, keyboard focus and navigation on all four tabs, direct loads, fresh-document reload with token re-verification, and credential removal on logout. The harness supplies an in-page SSE body so deliberate cancellation does not add a browser network diagnostic.
@@ -45,5 +49,10 @@ pnpm --dir apps/web-console build
 - **F4/F5** runs the built app at 390px against the same managed loopback fixture.
   - The fixture seeds a missing input prompt with `emit: false` and marks three detail responses for the fetch shim to present as HTTP 503. Tasks and Attention retain their rows and Live status with a redacted, single-line cause. Retry stays disabled while the fourth detail GET is held. Releasing it restores the prompt in the same document, with one list GET and one retry in the request ledger.
   - The fixture holds the capacity PUT from 3 to 7 until the app reaches Stats, then commits 7 and returns a managed HTTP 500. Settings retains the draft and redacted notice, disables Save, and offers Check. Each check issues one node-info GET. A draining result reports effective capacity 0 and keeps Save disabled. The next check observes 7 after undraining. The ledger records one PUT with its idempotency key.
+- **Full Console** runs the built console against a managed loopback fixture at 1280px and 390px. Each stage reports its own assertion result.
+  - The sign-in gate renders the app's redacted error from a 401 emulated at the fetch boundary, then verifies a valid fixture token over HTTP. The populated cockpit goes Live and renders an attention prompt from a fixture SSE frame.
+  - The harness checks focus, default prevention and editing for `j` and `k` in cockpit search and both control textareas. It verifies task-row focus movement, both palette chords, search results and Enter navigation.
+  - Task detail renders the Actor tree, Mailbox and Trace rows from the fixture log endpoint. Reply resolves attention and enables Steer. The ledger records exactly one POST per action with the expected body, Bearer header and distinct idempotency key. Settings shows backend availability, node capacity and repository configuration.
+  - At 390px the task detail fills the viewport and stays within its width. The scenario exercises System, Light and Dark, verifies theme persistence on reload, and checks the desktop and mobile theme controls. An isolated iframe denies storage before boot and verifies the System fallback and in-memory theme changes. The linked standalone manifest and icons are fetched from the built assets.
 
-Each scenario serves the built files and writes a report and screenshot to a private temporary directory outside Git. The 1m timeout applies to each scenario. All four reports should have empty console, page and network diagnostic lists.
+Each scenario serves the built files and writes a report and screenshot to a private temporary directory outside Git. The 1m timeout applies to each scenario. All five reports should have empty console, page and network diagnostic lists.
