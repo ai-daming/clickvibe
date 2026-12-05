@@ -108,12 +108,11 @@ func failureFieldSpans(diagnostic string) []failureSpan {
 				continue
 			}
 			if len(value) > 0 && value[0] == '"' {
-				// JSON strings can start on another line but cannot contain
-				// unescaped line breaks.
-				start = valueStart
-				if start >= lineEnd {
-					lineEnd = failureLineEnd(diagnostic, start)
+				// Unicode diagnostic line separators can occur inside JSON strings.
+				if end, _ := failureJSONStringEnd(value); end > 1 {
+					spans = append(spans, failureSpan{start: valueStart + 1, end: valueStart + end})
 				}
+				continue
 			}
 		}
 		if start >= lineEnd {
@@ -150,6 +149,35 @@ func failureLineEnd(diagnostic string, start int) int {
 	return len(diagnostic)
 }
 
+// failureJSONStringEnd returns the closing quote's offset or the masking
+// limit for an unterminated string. Raw ASCII line breaks stop the scan even
+// after a backslash. Other raw C0 controls mark the string malformed but leave
+// its closing quote usable as a scalar boundary.
+func failureJSONStringEnd(value string) (end int, ok bool) {
+	malformed := false
+	escaped := false
+	for i := 1; i < len(value); i++ {
+		c := value[i]
+		if c < 0x20 {
+			if failureLineBreak(rune(c)) {
+				return i, false
+			}
+			malformed = true
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '"':
+			return i, !malformed
+		}
+	}
+	return len(value), false
+}
+
 // Scan nested delimiters while ignoring those inside escaped JSON strings.
 // Without a matching close, the rest of the diagnostic may be credential data.
 func failureJSONValueEnd(value string) int {
@@ -157,7 +185,13 @@ func failureJSONValueEnd(value string) int {
 	for i := 0; i < len(value); i++ {
 		switch value[i] {
 		case '"':
-			i += failureQuotedEnd(value[i:])
+			end, ok := failureJSONStringEnd(value[i:])
+			if !ok {
+				// Malformed string inside a container: mask conservatively
+				// to the end of the diagnostic.
+				return len(value)
+			}
+			i += end
 		case '[':
 			closing = append(closing, ']')
 		case '{':

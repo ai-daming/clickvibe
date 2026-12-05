@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -131,6 +132,21 @@ func TestFailureSummaryStructuredCredentials(t *testing.T) {
 			`{"api_key":"[REDACTED]"`},
 		{"fallback inside and outside the array", `{"api_key":["Bearer ghp_inside","two"],"code":429} Bearer outside`,
 			`{"api_key":"[REDACTED]","code":429} Bearer [REDACTED]`},
+		{"unterminated scalar stops at hard LF", "{\"api_key\":\"secret\n{\"code\":429}",
+			`{"api_key":"[REDACTED] {"code":429}`},
+		{"raw LF after backslash preserves next line", "{\"api_key\":\"synthetic\\\n429 retry later",
+			`{"api_key":"[REDACTED] 429 retry later`},
+		{"non-line C0 keeps closing quote and code", "{\"api_key\":\"a\x00b\",\"code\":429}",
+			`{"api_key":"[REDACTED]","code":429}`},
+		{"non-line C0 after backslash keeps closing quote", "{\"api_key\":\"a\\\x00\",\"code\":429}",
+			`{"api_key":"[REDACTED]","code":429}`},
+		{"empty quoted scalar", `{"api_key":"","code":429}`, `{"api_key":"","code":429}`},
+		{"literal U+0085 inside container string", "{\"api_key\":[\"pre\u0085tail\"],\"code\":429}",
+			`{"api_key":"[REDACTED]","code":429}`},
+		{"literal U+2028 scalar bypasses line scan", "{\"api_key\":\"pre\u2028tail\",\"code\":429}",
+			`{"api_key":"[REDACTED]","code":429}`},
+		{"literal U+2029 scalar bypasses line scan", "{\"api_key\":\"pre\u2029tail\",\"code\":429}",
+			`{"api_key":"[REDACTED]","code":429}`},
 		{"long structured secret is redacted before truncation", `{"token":["` + strings.Repeat("界", 300) + `","tail"],"code":429}`,
 			`{"token":"[REDACTED]","code":429}`},
 	} {
@@ -139,6 +155,18 @@ func TestFailureSummaryStructuredCredentials(t *testing.T) {
 				t.Errorf("summary = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFailureSummaryJSONScalarUnicode(t *testing.T) {
+	// Marshal emits U+0085 literally and escapes U+2028 and U+2029.
+	payload, err := json.Marshal(map[string]string{"api_key": "synthetic-prefix\u0085synthetic-tail", "code": "429"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"api_key":"[REDACTED]","code":"429"}`
+	if got := failureSummary(string(payload)); got != want {
+		t.Errorf("summary = %q, want %q", got, want)
 	}
 }
 
