@@ -767,6 +767,79 @@ func TestReviewRoundLimitBlockerFillsEntireCore(t *testing.T) {
 	}
 }
 
+func TestReviewRoundLimitOverflowPriority(t *testing.T) {
+	const appendix = "离线复现证据。"
+	const summary = "## B. 技术证据附录\n\n" + appendix
+	const reply = "请在此话题回复。"
+	const legacy = "独立发现：修复通知回执丢失。"
+	const observation = "低优先级观察。"
+	const laterBlocker = "F2 后续阻塞可完整容纳。"
+	const firstBlockerStart = "F1 开头 "
+	oversize := firstBlockerStart + strings.Repeat("&", 3500)
+	for _, tt := range []struct {
+		name, brief string
+		blockers    []map[string]any
+		wantWhole   string
+		wantAbsent  string
+	}{
+		{
+			name:       "legacy finding before discretionary prose",
+			brief:      "简报开头。" + strings.Repeat("补", 3000),
+			wantWhole:  legacy,
+			wantAbsent: strings.Repeat("补", 3000),
+		},
+		{
+			name: "whole blocker before clipping an earlier blocker",
+			blockers: []map[string]any{
+				{"summary": oversize, "blocking": true},
+				{"summary": laterBlocker, "blocking": true},
+			},
+			wantWhole:  laterBlocker,
+			wantAbsent: oversize,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			findings := append([]map[string]any{{"summary": observation, "blocking": false}}, tt.blockers...)
+			report := wireVerdict(t, map[string]any{
+				"decision": "CHANGES_REQUIRED", "summary": summary, "decisionBrief": tt.brief,
+				"findings": []string{legacy}, "structuredFindings": findings,
+			})
+			p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+			wire := renderCardWire(t, p)
+			core := reviewWireCore(t, wire)
+			if core != p.AttentionCard.Core || !reviewCoreFits(strings.TrimPrefix(core, needsInputIntro+"\n\n")) {
+				t.Fatal("the rendered core was clipped again or exceeded capacity")
+			}
+			if !strings.Contains(wire, "collapsible_panel") || !strings.Contains(wire, appendix) ||
+				!strings.Contains(wire, reply) || !strings.Contains(wire, "[查看 PR]("+prLink+")") ||
+				!strings.HasSuffix(p.Text, "\n"+prLink) || !strings.Contains(p.Text, reply) ||
+				strings.Contains(p.Text, appendix) || utf8.RuneCountInString(p.Text) > maxFeishuText {
+				t.Fatal("wire or fallback lost the footer or changed appendix placement")
+			}
+			for _, surface := range []struct{ name, text string }{{"wire core", core}, {"fallback", p.Text}} {
+				if !strings.Contains(surface.text, strings.TrimSpace(reviewRoundLimitPromptPrefix)) ||
+					strings.Count(surface.text, "- "+tt.wantWhole) != 1 || !strings.Contains(surface.text, "…") ||
+					strings.Contains(surface.text, tt.wantAbsent) || strings.Contains(surface.text, observation) {
+					t.Fatalf("%s lost a whole finding, its context or the overflow marker", surface.name)
+				}
+				if len(tt.blockers) == 0 {
+					if !strings.Contains(surface.text, "- "+legacy+"\n\n简报开头。") {
+						t.Fatalf("%s did not keep the legacy finding ahead of clipped prose", surface.name)
+					}
+					continue
+				}
+
+				_, finding, found := strings.Cut(surface.text, "\n- "+firstBlockerStart)
+				first, rest, _ := strings.Cut(finding, "\n")
+				if !found || !strings.HasSuffix(first, "…") || !strings.HasPrefix(rest, "- "+laterBlocker) ||
+					strings.Contains(surface.text, legacy) {
+					t.Fatalf("%s did not keep the clipped first blocker ahead of the whole second blocker", surface.name)
+				}
+			}
+		})
+	}
+}
+
 // TestReviewNeedsInputOrdinaryPromptUnchanged keeps the ordinary needs_input
 // prompt behavior, including the existing splitter, whatever unrelated
 // report happens to be attached.

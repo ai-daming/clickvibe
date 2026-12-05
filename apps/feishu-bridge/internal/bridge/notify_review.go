@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -248,34 +249,46 @@ func reviewFitProse(context, block string, summary, brief []rune) (keptSummary, 
 	return keptSummary, keptBrief, reviewSections(keptSummary, keptBrief) + "…", true
 }
 
-// reviewPackFindings keeps a complete prefix in report order and spends
-// any remaining space on the next finding. The caller supplies the fixed
-// context and any retained prose for exact capacity checks.
+// reviewPackFindings tries each whole finding in the tier before clipping
+// the first skipped entry. The clipped entry goes back at its original
+// position. The boolean reports an omission that still needs a marker.
 func reviewPackFindings(block string, findings []rankedReviewFinding, summary, brief string, fits func(string) bool) (string, bool) {
 	foldedSummary, foldedBrief := reviewDedupeForm(summary), reviewDedupeForm(brief)
+	var lines []string
+	if block != "" {
+		lines = append(lines, block)
+	}
+	var skipped string
+	var position int
 	for _, finding := range findings {
 		if strings.Contains(foldedSummary, finding.key) || strings.Contains(foldedBrief, finding.key) {
 			continue
 		}
-		start := "- "
-		if block != "" {
-			start = block + "\n" + start
+		line := "- " + finding.text
+		trial := append(lines, line)
+		if fits(strings.Join(trial, "\n")) {
+			lines = trial
+		} else if skipped == "" {
+			skipped, position = finding.text, len(lines)
 		}
-		if fits(start + finding.text) {
-			block = start + finding.text
-			continue
-		}
-		runes := []rune(finding.text)
-		limit := min(len(runes), feishu.AttentionCoreRunes+1)
-		firstTooLarge := sort.Search(limit, func(n int) bool {
-			return !fits(start + string(runes[:n]) + "…")
-		})
-		if firstTooLarge > 1 {
-			return start + string(runes[:firstTooLarge-1]) + "…", true
-		}
-		return block, true
 	}
-	return block, false
+	if skipped == "" {
+		return strings.Join(lines, "\n"), false
+	}
+
+	packed := strings.Join(lines, "\n")
+	lines = slices.Insert(lines, position, "")
+	runes := []rune(skipped)
+	limit := min(len(runes), feishu.AttentionCoreRunes+1)
+	firstTooLarge := sort.Search(limit, func(n int) bool {
+		lines[position] = "- " + string(runes[:n]) + "…"
+		return !fits(strings.Join(lines, "\n"))
+	})
+	if firstTooLarge > 1 {
+		lines[position] = "- " + string(runes[:firstTooLarge-1]) + "…"
+		return strings.Join(lines, "\n"), false
+	}
+	return packed, true
 }
 
 // reviewOverflowMarker can borrow the blank line before the finding
@@ -292,8 +305,8 @@ func reviewOverflowMarker(context, core string) string {
 }
 
 // reviewRoundLimitCore preserves all content when it fits. On overflow,
-// budget whole blocking findings with the round-limit context first, then
-// fit prose and any remaining lower-priority findings.
+// keep the round-limit context and allocate space to explicit blockers, then
+// legacy findings, prose, and finally nonblocking observations.
 func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictWire) string {
 	findings := reviewPriorityFindings(verdict)
 	prose := reviewSections(promptCore, complement)
@@ -310,41 +323,46 @@ func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictW
 	endBlocking := sort.Search(len(findings), func(i int) bool {
 		return findings[i].tier != reviewFindingBlocking
 	})
-	blockers, optional := findings[:endBlocking], findings[endBlocking:]
+	endLegacy := sort.Search(len(findings), func(i int) bool {
+		return findings[i].tier == reviewFindingObservation
+	})
+	prioritized, observations := findings[:endLegacy], findings[endLegacy:]
 	keptSummary, keptBrief := summary, complement
 	kept := reviewSections(summary, complement)
-	block := reviewFindingsBlock(blockers, summary, complement)
+	block := reviewFindingsBlock(prioritized, summary, complement)
 	proseCut := false
 	if !reviewCoreFits(reviewSections(context, block, kept)) {
-		block = reviewFindingsBlock(blockers, "", "")
+		block = reviewFindingsBlock(prioritized, "", "")
 		if !reviewCoreFits(reviewSections(context, block)) {
-			block, _ = reviewPackFindings("", blockers, "", "", func(block string) bool {
+			fits := func(block string) bool {
 				return reviewCoreFits(reviewSections(context, block))
-			})
-			core := reviewSections(context, block)
-			if strings.HasSuffix(block, "…") {
-				return core
 			}
-			return reviewOverflowMarker(context, core)
+			block, blockersNeedMarker := reviewPackFindings("", prioritized[:endBlocking], "", "", fits)
+			block, legacyNeedsMarker := reviewPackFindings(block, prioritized[endBlocking:], "", "", fits)
+			core := reviewSections(context, block)
+			if blockersNeedMarker || legacyNeedsMarker {
+				return reviewOverflowMarker(context, core)
+			}
+			return core
 		}
 
 		summaryRunes, briefRunes := []rune(summary), []rune(complement)
-		// More visible prose can cover more blockers. Each pass removes at
+		// More visible prose can cover more findings. Each pass removes at
 		// least one bullet or stops, and never cuts back the visible prose.
 		for {
 			keptSummary, keptBrief, kept, proseCut = reviewFitProse(context, block, summaryRunes, briefRunes)
-			deduped := reviewFindingsBlock(blockers, keptSummary, keptBrief)
+			deduped := reviewFindingsBlock(prioritized, keptSummary, keptBrief)
 			if deduped == block {
 				break
 			}
 			block = deduped
 		}
 	}
-	block, findingCut := reviewPackFindings(block, optional, keptSummary, keptBrief, func(block string) bool {
+	block, findingNeedsMarker := reviewPackFindings(block, observations, keptSummary, keptBrief, func(block string) bool {
 		return reviewCoreFits(reviewSections(context, block, kept))
 	})
 	core := reviewSections(context, block, kept)
-	if (proseCut || findingCut) && !strings.HasSuffix(block, "…") && !strings.HasSuffix(kept, "…") {
+	if (proseCut && kept == "") || (findingNeedsMarker && !proseCut) {
 		return reviewOverflowMarker(context, core)
 	}
 	return core
