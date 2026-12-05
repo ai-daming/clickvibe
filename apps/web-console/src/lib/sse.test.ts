@@ -586,24 +586,30 @@ describe('connectEventStream', () => {
 
   it('reports live while a healthy stream stays open', async () => {
     // Server that streams events and keep-alives forever (like the daemon).
+    let keepAlive: ReturnType<typeof setInterval> | undefined
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const encoder2 = new TextEncoder()
         controller.enqueue(encoder2.encode('retry: 3000\n\n'))
         controller.enqueue(encoder2.encode('id: 1\nevent: task.updated\ndata: {}\n\n'))
-        const interval = setInterval(() => controller.enqueue(encoder2.encode(': keep-alive\n\n')), 50)
-        void interval
+        keepAlive = setInterval(() => controller.enqueue(encoder2.encode(': keep-alive\n\n')), 50)
+      },
+      cancel() {
+        clearInterval(keepAlive)
       },
     })
     const { fetchImpl } = fetchQueue([
       new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
     ])
     const { harness, handle } = startStream(fetchImpl)
-    await flush(12)
-    expect(harness.statuses.map((status) => status.state)).toEqual(['connecting', 'live'])
-    expect(harness.events).toHaveLength(1)
-    handle.close()
-    await flush()
+    try {
+      await flush(12)
+      expect(harness.statuses.map((status) => status.state)).toEqual(['connecting', 'live'])
+      expect(harness.events).toHaveLength(1)
+    } finally {
+      handle.close()
+      await flush()
+    }
   })
 
   it('cancels a response body that arrives after close', async () => {
