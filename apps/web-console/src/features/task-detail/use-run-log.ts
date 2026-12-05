@@ -1,43 +1,44 @@
-import { useEffect, useState } from 'react'
-import { type ApiFailure, asApiFailure, describeSessionFailure } from '@/lib/api-error'
+import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import { type ApiFailure, asApiFailure, describeSessionFailure, isRetryable } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { useSessionStore } from '@/session/store'
 import { subscribeToEvents } from '@/stream/use-event-stream'
 import { fetchRunLogPage, fetchRunPrompt } from './run-log-api'
-
-interface LogPage {
-  offset: number
-  lines: string[]
-}
+import {
+  appendRunLogWindow,
+  emptyRunLogWindow,
+  RUN_LOG_PAGE_SIZE,
+  type RunLogWindow,
+  windowEnd,
+} from './run-log-window'
 
 type LoadState<T> = { value?: T; loading: boolean; error?: string }
+type Mode = 'opening' | 'history' | 'live'
+type Operation = 'initial' | 'older' | 'newer' | 'live' | 'follow'
 
 interface RunLogSnapshot {
-  pages: readonly LogPage[]
-  count: number
+  window: RunLogWindow
+  mode: Mode
+  hasMore: boolean
+  behind: boolean
+  scanOffset?: number | undefined
+  navigation: number
   log: LoadState<never>
   prompt: LoadState<string>
 }
 
 const emptySnapshot: RunLogSnapshot = {
-  pages: [],
-  count: 0,
+  window: emptyRunLogWindow,
+  mode: 'opening',
+  hasMore: false,
+  behind: false,
+  navigation: 0,
   log: { loading: false },
   prompt: { loading: false },
 }
 
-export function rawRunLogLine(pages: readonly LogPage[], index: number): string {
-  let low = 0
-  let high = pages.length
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2)
-    const page = pages[middle]!
-    if (index < page.offset) high = middle
-    else if (index >= page.offset + page.lines.length) low = middle + 1
-    else return page.lines[index - page.offset]!
-  }
-  return ''
-}
+const getEmptySnapshot = () => emptySnapshot
+const subscribeEmpty = () => () => {}
 
 export function matchesRunLogEvent(message: SSEMessage, taskId: string, runId: number): boolean {
   if (message.event !== 'run.progress' && message.event !== 'run.finished') return false
@@ -56,15 +57,21 @@ interface RunLogIdentity {
   runId: number
 }
 
-type Listener = (snapshot: RunLogSnapshot) => void
-type Load = 'log' | 'prompt'
+function canRefetch(failure: ApiFailure) {
+  return (
+    isRetryable(failure) || (failure.kind === 'server' && failure.status === 404 && failure.code === 'log_not_found')
+  )
+}
 
 export function createRunLogResource({ sessionId, token, taskId, runId }: RunLogIdentity) {
-  const listeners = new Set<Listener>()
+  const listeners = new Set<() => void>()
   let snapshot = emptySnapshot
-  let logRequest: AbortController | undefined
+  let logRequest: { operation: Operation; controller: AbortController } | undefined
   let promptRequest: AbortController | undefined
-  let catchUp = false
+  let logFailure: { operation: Operation; failure: ApiFailure } | undefined
+  let highWater = 0
+  let queued = false
+  let disconnect: (() => void) | undefined
 
   const isCurrent = () => {
     const session = useSessionStore.getState()
@@ -73,7 +80,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
 
   function update(patch: Partial<RunLogSnapshot>) {
     snapshot = { ...snapshot, ...patch }
-    for (const listener of listeners) listener(snapshot)
+    for (const listener of listeners) listener()
   }
 
   function failure(cause: unknown): ApiFailure {
@@ -82,55 +89,100 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
     return diagnostic
   }
 
-  function stop() {
-    logRequest?.abort()
-    promptRequest?.abort()
+  function cancelLog() {
+    const request = logRequest
     logRequest = undefined
-    promptRequest = undefined
-    catchUp = false
-    update({
-      log: { ...snapshot.log, loading: false },
-      prompt: { ...snapshot.prompt, loading: false },
-    })
+    queued = false
+    request?.controller.abort()
   }
 
-  async function refresh(manual = false) {
-    if (!isCurrent() || listeners.size === 0 || (snapshot.log.error && !manual)) return
-    if (logRequest) {
-      catchUp = true
-      return
-    }
+  function stop() {
+    cancelLog()
+    promptRequest?.abort()
+    promptRequest = undefined
+    logFailure = undefined
+    highWater = 0
+    snapshot = emptySnapshot
+    for (const listener of listeners) listener()
+  }
+
+  async function load(operation: Operation) {
+    if (!isCurrent() || !listeners.size || logRequest) return
     const controller = new AbortController()
     const { signal } = controller
-    logRequest = controller
-    update({ log: { loading: true } })
+    logRequest = { operation, controller }
+    const current = () => !signal.aborted && isCurrent() && logRequest?.controller === controller
+    const request = { taskId, runId, token, signal }
+    const visible = snapshot.window
+    const end = windowEnd(visible)
+    const olderEnd = operation === 'older' ? visible.start : undefined
+    const scanning = operation === 'live' || operation === 'follow'
+    let offset = end
+    if (operation === 'initial') offset = 0
+    if (olderEnd !== undefined) offset = Math.max(0, olderEnd - RUN_LOG_PAGE_SIZE)
+    if (operation === 'live') offset = Math.max(end, highWater - RUN_LOG_PAGE_SIZE)
+    // Keep the published window fixed while the request builds one bounded
+    // replacement. The API owns the separate transient stream/page budget.
+    let window = scanning && offset === end ? visible : { ...emptyRunLogWindow, start: offset }
+    logFailure = undefined
+    update({
+      mode: operation === 'older' || operation === 'newer' ? 'history' : snapshot.mode,
+      log: { loading: true },
+      scanOffset: operation === 'live' ? offset : undefined,
+    })
     try {
+      let hasMore = false
       do {
-        catchUp = false
-        let hasMore: boolean
+        queued = false
         do {
-          const offset = snapshot.count
-          const page = await fetchRunLogPage({ token, taskId, runId, signal }, offset)
-          if (signal.aborted || !isCurrent()) return
-          if (page.lines.length) {
-            update({
-              pages: [...snapshot.pages, { offset, lines: page.lines }],
-              count: page.nextOffset,
-            })
-          }
+          const limit = olderEnd === undefined ? RUN_LOG_PAGE_SIZE : olderEnd - offset
+          const page = await fetchRunLogPage(request, offset, limit)
+          if (!current()) return
+          if (page.lines.length > 0) window = appendRunLogWindow(window, offset, page.lines)
+          offset = page.nextOffset
+          highWater = Math.max(highWater, offset)
           hasMore = page.hasMore
-        } while (hasMore)
-      } while (catchUp)
-      update({ log: { loading: false } })
+          if (operation === 'live') update({ scanOffset: offset })
+          if (olderEnd !== undefined && !hasMore && offset < olderEnd) {
+            throw { kind: 'malformed', status: 200, message: 'The run log ended before the requested history window.' }
+          }
+        } while ((scanning && hasMore) || (olderEnd !== undefined && offset < olderEnd))
+      } while ((scanning || (operation === 'initial' && !hasMore)) && queued)
+      const mode = scanning || (operation === 'initial' && !hasMore) ? 'live' : 'history'
+      update({
+        // A read at a history window's end can return no new entries.
+        window: window.lines.length > 0 || operation === 'initial' ? window : visible,
+        mode,
+        hasMore,
+        behind: mode === 'history' && (snapshot.behind || queued),
+        navigation: snapshot.navigation + (operation === 'follow' ? 0 : 1),
+        log: { loading: false },
+        scanOffset: undefined,
+      })
     } catch (cause) {
-      if (signal.aborted || !isCurrent()) return
+      if (!current()) return
       const diagnostic = failure(cause)
-      if (isCurrent()) update({ log: { loading: false, error: describeSessionFailure(diagnostic) } })
-    } finally {
-      if (logRequest === controller) {
-        logRequest = undefined
-        catchUp = false
+      if (current()) {
+        logFailure = { operation, failure: diagnostic }
+        update({ log: { loading: false, error: describeSessionFailure(diagnostic) }, scanOffset: undefined })
       }
+    } finally {
+      if (logRequest?.controller === controller) {
+        logRequest = undefined
+        queued = false
+      }
+    }
+  }
+
+  function onStream() {
+    if (!isCurrent()) return
+    if (logRequest?.operation === 'live' || snapshot.mode !== 'history') {
+      if (logRequest) queued = true
+      else if (!logFailure || canRefetch(logFailure.failure)) {
+        void load(snapshot.mode === 'opening' ? 'initial' : 'follow')
+      }
+    } else if (!snapshot.behind) {
+      update({ behind: true })
     }
   }
 
@@ -159,21 +211,14 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
     }
   }
 
-  let disconnect: (() => void) | undefined
   return {
-    get active() {
-      return listeners.size > 0
-    },
-    subscribe(listener: Listener) {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
       listeners.add(listener)
-      listener(snapshot)
       if (!disconnect) {
-        const unsubscribeEvents = subscribeToEvents(
-          (message) => {
-            if (matchesRunLogEvent(message, taskId, runId)) void refresh()
-          },
-          () => void refresh(),
-        )
+        const unsubscribeEvents = subscribeToEvents((message) => {
+          if (matchesRunLogEvent(message, taskId, runId)) onStream()
+        }, onStream)
         const unsubscribeSession = useSessionStore.subscribe(() => {
           if (!isCurrent()) stop()
         })
@@ -181,7 +226,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
           unsubscribeEvents()
           unsubscribeSession()
         }
-        void refresh()
+        void load('initial')
       }
       return () => {
         listeners.delete(listener)
@@ -192,54 +237,53 @@ export function createRunLogResource({ sessionId, token, taskId, runId }: RunLog
         }
       }
     },
-    refresh,
+    older() {
+      if (snapshot.window.start > 0) return load('older')
+    },
+    newer() {
+      if (snapshot.hasMore) return load('newer')
+    },
+    live() {
+      return load('live')
+    },
+    park() {
+      if (snapshot.mode !== 'live' || logRequest?.operation === 'live') return
+      if (logRequest?.operation === 'follow') {
+        cancelLog()
+        update({ mode: 'history', behind: true, log: { loading: false } })
+      } else {
+        update({ mode: 'history' })
+      }
+    },
+    cancel() {
+      if (logRequest?.operation !== 'live') return
+      cancelLog()
+      update({ log: { loading: false }, scanOffset: undefined })
+    },
+    retry() {
+      if (logFailure) return load(logFailure.operation)
+    },
     loadPrompt,
   }
-}
-
-type RunLogResource = ReturnType<typeof createRunLogResource>
-
-const cache = new Map<string, RunLogResource>()
-const MAX_INACTIVE_RUNS = 4
-
-useSessionStore.subscribe((current, previous) => {
-  if (current.sessionId !== previous.sessionId || current.token !== previous.token) cache.clear()
-})
-
-function trimCache() {
-  const inactive = [...cache].filter(([, resource]) => !resource.active)
-  for (const [key] of inactive.slice(0, Math.max(0, inactive.length - MAX_INACTIVE_RUNS))) cache.delete(key)
 }
 
 export function useRunLog(taskId: string, runId: number, showPrompt: boolean) {
   const sessionId = useSessionStore((state) => state.sessionId)
   const token = useSessionStore((state) => state.token)
-  const key = JSON.stringify([sessionId, taskId, runId])
-  const [current, setCurrent] = useState<{ key: string; resource: RunLogResource; snapshot: RunLogSnapshot }>()
-
-  useEffect(() => {
-    if (token === null || !Number.isSafeInteger(runId) || runId <= 0) return
-    const resource = cache.get(key) ?? createRunLogResource({ sessionId, token, taskId, runId })
-    cache.delete(key)
-    cache.set(key, resource)
-    const unsubscribe = resource.subscribe((snapshot) => setCurrent({ key, resource, snapshot }))
-    return () => {
-      unsubscribe()
-      trimCache()
-    }
-  }, [key, runId, sessionId, taskId, token])
-
-  const active = token !== null && current?.key === key ? current : undefined
-  const resource = active?.resource
+  const resource = useMemo(
+    () =>
+      token && Number.isSafeInteger(runId) && runId > 0
+        ? createRunLogResource({ sessionId, token, runId, taskId })
+        : undefined,
+    [sessionId, token, runId, taskId],
+  )
+  const snapshot = useSyncExternalStore(
+    resource?.subscribe ?? subscribeEmpty,
+    resource?.getSnapshot ?? getEmptySnapshot,
+    getEmptySnapshot,
+  )
   useEffect(() => {
     if (showPrompt) void resource?.loadPrompt()
   }, [resource, showPrompt])
-
-  return {
-    ...(active?.snapshot ?? emptySnapshot),
-    retry(mode: Load) {
-      if (mode === 'log') void resource?.refresh(true)
-      else void resource?.loadPrompt(true)
-    },
-  }
+  return { ...snapshot, resource }
 }
