@@ -2,8 +2,12 @@ package bridge
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 )
 
 // This file composes the two-layer review report (issue #239 review F3):
@@ -11,7 +15,9 @@ import (
 // technical evidence appendix, and the daemon folds only one selected field
 // into each needs_input prompt. The Feishu card must show the core as the
 // card body and keep the B appendix in the collapsible panel, without
-// duplicating content across fields or exposing raw verdict JSON.
+// duplicating content across fields or exposing raw verdict JSON. A matched
+// CHANGES_REQUIRED round-limit prompt additionally folds the priority-
+// ranked blocking findings into both surfaces.
 //
 // The prompt prefixes mirror apps/daemon/internal/runner/review.go
 // completeReview verbatim, so matching only accepts prompts the daemon
@@ -51,31 +57,35 @@ func visualReviewNewlines(text string) string {
 }
 
 // reviewFindingWire is one findings entry decoded tolerantly: strings and
-// objects with a summary are usable content; numbers, objects without a
-// summary, and other shapes contribute nothing (never raw JSON).
+// objects are usable content; numbers, nulls and other shapes contribute
+// nothing (never raw JSON). The structured members mirror the reviewer
+// protocol objects, so a shaped object without a summary renders the same
+// daemon-style textual parts as apps/daemon/internal/review/protocol.go.
 type reviewFindingWire struct {
-	Summary string `json:"summary"`
+	Summary  string `json:"summary"`
+	ID       string `json:"id"`
+	Severity string `json:"severity"`
+	Blocking *bool  `json:"blocking"`
+	Location string `json:"location"`
+	Impact   string `json:"impact"`
+	Fact     string `json:"fact"`
 }
 
-// UnmarshalJSON accepts a string or an object with a summary member and
-// ignores every other shape without failing the surrounding decode.
+// UnmarshalJSON keeps readable members even if finding metadata is malformed.
 func (f *reviewFindingWire) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, &f.Summary); err == nil {
 		return nil
 	}
-	f.Summary = ""
-	var obj struct {
-		Summary string `json:"summary"`
-	}
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return nil // unknown shape: skipped, never surfaced as raw JSON
-	}
-	f.Summary = obj.Summary
+	type findingObject reviewFindingWire
+	var obj findingObject
+	_ = json.Unmarshal(raw, &obj)
+	*f = reviewFindingWire(obj)
 	return nil
 }
 
 // reviewFindingsWire collects findings entries; a wrong-typed findings
-// member (not an array) simply yields no findings.
+// member (not an array) simply yields no findings. Blank summaries are kept
+// here: shaped objects gain their display text at rendering time.
 type reviewFindingsWire []reviewFindingWire
 
 // UnmarshalJSON isolates per-entry decoding so one malformed element never
@@ -88,11 +98,205 @@ func (l *reviewFindingsWire) UnmarshalJSON(raw []byte) error {
 	for _, entry := range entries {
 		var finding reviewFindingWire
 		_ = json.Unmarshal(entry, &finding)
-		if strings.TrimSpace(finding.Summary) != "" {
-			*l = append(*l, finding)
-		}
+		*l = append(*l, finding)
 	}
 	return nil
+}
+
+// Finding priority tiers for the matched round-limit prompt: true blocking
+// flags or case-insensitive trimmed CRITICAL severities first, then
+// unclassified legacy findings, then explicitly nonblocking observations.
+const (
+	reviewFindingBlocking = iota
+	reviewFindingLegacy
+	reviewFindingObservation
+)
+
+const (
+	// reviewFindingRunes bounds one displayed finding (the ellipsis reports
+	// the bound, mirroring the daemon's designTripSummaryLimit) and
+	// reviewFindingsBlockRunes caps the whole block at half the card core.
+	reviewFindingRunes       = 600
+	reviewFindingsBlockRunes = feishu.AttentionCoreRunes / 2
+	// Allow for the trusted introduction in feishu's 12 KB serialized block.
+	// The overflow limit fits even with seven escaped bytes per rune.
+	reviewCardBlockBytes    = 12000 - 128
+	reviewOverflowCoreRunes = 1600
+)
+
+// reviewCoreWireBytes estimates the serialized card block size exactly as
+// the feishu wire bounding does: the inner card JSON is sent as a string in
+// the outer reply JSON, so both escaping layers count.
+func reviewCoreWireBytes(text string) int {
+	inner, _ := json.Marshal(text)
+	outer, _ := json.Marshal(string(inner))
+	return len(outer)
+}
+
+// rankedReviewFinding is one display-ready finding with its folded dedup
+// key and priority tier.
+type rankedReviewFinding struct {
+	text string
+	key  string
+	tier int
+}
+
+func reviewDisplay(text string) string {
+	text = visualReviewNewlines(text)
+	return feishu.AttentionMarkdown(text, len(text))
+}
+
+func reviewDedupeForm(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// reviewFindingEntry shapes one decoded entry into display text, a folded
+// dedup key and a priority tier. The text mirrors the daemon protocol's
+// shaped fallback (ID · Severity · Location · Impact · Fact) when the
+// summary is blank; entries with neither a summary nor textual parts
+// contribute nothing and never surface as raw JSON.
+func reviewFindingEntry(finding reviewFindingWire) (string, string, int) {
+	var tier int
+	switch {
+	case (finding.Blocking != nil && *finding.Blocking) ||
+		strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL"):
+		tier = reviewFindingBlocking
+	case finding.Blocking != nil || strings.TrimSpace(finding.Severity) != "":
+		tier = reviewFindingObservation
+	default:
+		tier = reviewFindingLegacy
+	}
+	text := strings.TrimSpace(finding.Summary)
+	if text == "" {
+		parts := make([]string, 0, 5)
+		for _, value := range []string{finding.ID, finding.Severity, finding.Location, finding.Impact, finding.Fact} {
+			if part := strings.TrimSpace(value); part != "" {
+				parts = append(parts, part)
+			}
+		}
+		if len(parts) == 0 {
+			return "", "", 0
+		}
+		text = strings.Join(parts, " · ")
+	}
+	text = reviewDisplay(text)
+	return text, reviewDedupeForm(text), tier
+}
+
+// reviewPriorityFindings collects the findings strings, the shaped objects
+// and the structuredFindings into one priority-ordered list. Duplicates
+// collapse across fields on the folded key to the highest priority;
+// equal-priority entries keep their report order.
+func reviewPriorityFindings(verdict *reviewVerdictWire) []rankedReviewFinding {
+	ranked := make([]rankedReviewFinding, 0, len(verdict.Findings)+len(verdict.Structured))
+	position := make(map[string]int, len(verdict.Findings)+len(verdict.Structured))
+	for _, source := range [][]reviewFindingWire{verdict.Findings, verdict.Structured} {
+		for _, finding := range source {
+			text, key, tier := reviewFindingEntry(finding)
+			if key == "" {
+				continue
+			}
+			if at, ok := position[key]; ok {
+				if tier < ranked[at].tier {
+					ranked[at].tier = tier
+				}
+				continue
+			}
+			position[key] = len(ranked)
+			ranked = append(ranked, rankedReviewFinding{text: text, key: key, tier: tier})
+		}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].tier < ranked[j].tier })
+	return ranked
+}
+
+// reviewFindingsBlock renders ranked findings as bullets within budget:
+// entries visible in the folded retained core are skipped, each entry is
+// ellipsis-bounded, and on overflow the next highest-priority finding keeps
+// a prefix before the block stops.
+func reviewFindingsBlock(findings []rankedReviewFinding, core string, budget int) string {
+	foldedCore := ""
+	if core != "" {
+		foldedCore = reviewDedupeForm(core)
+	}
+	var (
+		lines []string
+		used  int
+	)
+	for _, finding := range findings {
+		if foldedCore != "" && strings.Contains(foldedCore, finding.key) {
+			continue
+		}
+		line := "- " + feishu.AttentionMarkdown(finding.text, reviewFindingRunes)
+		need := utf8.RuneCountInString(line)
+		if len(lines) > 0 {
+			need++
+		}
+		if used+need > budget {
+			room := budget - used
+			if len(lines) > 0 {
+				room--
+			}
+			if room > 3 { // "- " plus one visible rune plus the ellipsis
+				lines = append(lines, "- "+feishu.AttentionMarkdown(finding.text, room-2))
+			}
+			break
+		}
+		lines = append(lines, line)
+		used += need
+	}
+	return strings.Join(lines, "\n")
+}
+
+// reviewFairSplit splits budget between two prose pieces, each keeping at
+// most its fair half, with unused budget rebalanced to the other side.
+func reviewFairSplit(firstLen, secondLen, budget int) (int, int) {
+	firstKeep := min(firstLen, max(budget/2, budget-secondLen))
+	return firstKeep, min(secondLen, budget-firstKeep)
+}
+
+// reviewRoundLimitCore folds the brief complement and the ranked findings
+// into the round-limit prompt core. Content that fits the rune and
+// serialized wire budgets keeps the ordinary order (prompt core, brief,
+// findings); overflowing content composes within the conservative
+// 1600-rune bound instead, with the findings after the intact context line
+// and before any truncated prose, and dedup against the prose actually
+// retained, so findings in a trimmed tail come back as bullets.
+func reviewRoundLimitCore(promptCore, complement string, verdict *reviewVerdictWire) string {
+	findings := reviewPriorityFindings(verdict)
+	core := promptCore
+	if complement != "" {
+		core += "\n\n" + complement
+	}
+	if len(findings) == 0 {
+		return core
+	}
+	complete := core
+	if block := reviewFindingsBlock(findings, core, reviewFindingsBlockRunes); block != "" {
+		complete += "\n\n" + block
+	}
+	if utf8.RuneCountInString(complete) <= feishu.AttentionCoreRunes &&
+		reviewCoreWireBytes(complete) <= reviewCardBlockBytes {
+		return complete
+	}
+	ctx := strings.TrimSpace(reviewRoundLimitPromptPrefix)
+	summary := strings.TrimSpace(strings.TrimPrefix(promptCore, ctx))
+	reserve := utf8.RuneCountInString(reviewFindingsBlock(findings, "", reviewFindingsBlockRunes))
+	summaryKeep, briefKeep := reviewFairSplit(utf8.RuneCountInString(summary), utf8.RuneCountInString(complement),
+		reviewOverflowCoreRunes-utf8.RuneCountInString(ctx)-reserve-6)
+	summary = feishu.AttentionMarkdown(summary, summaryKeep)
+	complement = feishu.AttentionMarkdown(complement, briefKeep)
+	core = ctx
+	if block := reviewFindingsBlock(findings, summary+"\n"+complement, reserve); block != "" {
+		core += "\n\n" + block
+	}
+	if summary != "" {
+		core += "\n\n" + summary
+	}
+	if complement != "" {
+		core += "\n\n" + complement
+	}
+	return core
 }
 
 // reviewVerdictWire is the tolerant wire projection of a review verdict,
@@ -237,21 +441,12 @@ func reviewApprovalLayers(report string) (string, string) {
 	return coreOut, appendixOut
 }
 
-// reviewNeedsInputLayers composes the needs_input card layers when the
-// open prompt is exactly the daemon-generated review prompt for this
-// report: literal runner prefix + safeAttentionReport of the raw selected
-// field, matched before any visual newline normalization (the report is not
-// decoded at all when the prompt carries neither prefix). CHANGES_REQUIRED
-// round-limit prompts select the summary; WAIT prompts select the trimmed
-// decisionBrief falling back to the summary when blank. The generated
-// prompt stays the core. A WAIT prompt whose brief already supplies the A
-// core never gains summary prose or findings; only the summary's headed B
-// (or a distinct plain unheaded summary when no headed appendix exists)
-// feeds the appendix. A summary-generated prompt gains an explicit distinct
-// brief as complement, and findings only when neither applicable field
-// supplies a core (the summary part of the prompt carried none). The B
-// appendix of both layers stays out of the plain-text fallback. Any other
-// prompt and any non-decodable report keep the ordinary prompt behavior.
+// reviewNeedsInputLayers enriches only an exact daemon prompt for the
+// persisted verdict, matching the raw selected field before display
+// normalization. CHANGES_REQUIRED round-limit prompts select the summary
+// and gain the distinct brief and findings. WAIT selects the brief when
+// present, otherwise the summary, and uses findings only as a stand-in for
+// a bare core. Evidence stays in the appendix on both paths.
 func reviewNeedsInputLayers(report, prompt string) (string, string) {
 	if !strings.HasPrefix(prompt, reviewRoundLimitPromptPrefix) &&
 		!strings.HasPrefix(prompt, reviewWaitPromptPrefix) {
@@ -298,20 +493,29 @@ func reviewNeedsInputLayers(report, prompt string) (string, string) {
 		}
 		return promptCore, appendixOut
 	}
-	// Summary-generated prompt: an explicit distinct brief complements the
-	// core; findings stand in only when neither the brief nor the summary
-	// part of the prompt supplied a core.
+	// Summary-generated prompt: only a matched CHANGES_REQUIRED round-limit
+	// prompt gains the priority-ranked findings and the folded brief
+	// complement; a WAIT prompt without a usable brief keeps its historical
+	// findings stand-in for a bare core.
 	coreOut := promptCore
 	complement, otherAppendix := reviewFieldLayers(verdict.DecisionBrief)
-	if complement != "" {
-		if strings.Contains(coreOut, complement) {
+	if prefix == reviewRoundLimitPromptPrefix {
+		coreOut, complement = reviewDisplay(coreOut), reviewDisplay(complement)
+		if complement != "" && strings.Contains(reviewDedupeForm(coreOut), reviewDedupeForm(complement)) {
 			complement = "" // already carried by the generated prompt field
 		}
-	} else if promptCore == strings.TrimSpace(prefix) {
-		complement = reviewFindingsCore(publicReviewFindings(verdict), coreOut)
-	}
-	if complement != "" {
-		coreOut = coreOut + "\n\n" + complement
+		coreOut = reviewRoundLimitCore(coreOut, complement, verdict)
+	} else {
+		if complement != "" {
+			if strings.Contains(coreOut, complement) {
+				complement = ""
+			}
+		} else if promptCore == strings.TrimSpace(prefix) {
+			complement = reviewFindingsCore(publicReviewFindings(verdict), coreOut)
+		}
+		if complement != "" {
+			coreOut = coreOut + "\n\n" + complement
+		}
 	}
 	appendixOut := promptAppendix
 	if otherAppendix != "" && !strings.Contains(appendixOut, otherAppendix) {

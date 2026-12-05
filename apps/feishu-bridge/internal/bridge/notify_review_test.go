@@ -395,31 +395,44 @@ func TestReviewNeedsInputDuplicateSuppression(t *testing.T) {
 			t.Fatalf("core = %q; the last duplicate key must win before matching", core)
 		}
 	})
-	t.Run("summary generated prompt carrying a core suppresses findings", func(t *testing.T) {
+	t.Run("wait summary core keeps findings out", func(t *testing.T) {
+		summary := "## A. 决策简报\n\n需要人工授权。\n\n## B. 技术证据附录\n\n附录证据"
+		report := wireVerdict(t, map[string]any{
+			"decision": "WAIT", "summary": summary, "findings": []any{"额外发现"},
+		})
+		p := renderNeedsInput(t, report, reviewWaitPromptPrefix+summary)
+		wantCore := "任务想跟你确认几个问题：\n\n" + reviewWaitPromptPrefix + "## A. 决策简报\n\n需要人工授权。"
+		if p.AttentionCard.Core != wantCore || strings.Contains(p.Text, "额外发现") ||
+			p.AttentionCard.Appendix != "附录证据" {
+			t.Fatalf("core=%q appendix=%q text=%q", p.AttentionCard.Core, p.AttentionCard.Appendix, p.Text)
+		}
+	})
+	t.Run("unclassified finding joins a summary-carried core", func(t *testing.T) {
 		summary := "## A. 决策简报\n\n需要回滚开关。\n\n## B. 技术证据附录\n\n附录证据"
 		report := wireVerdict(t, map[string]any{
 			"decision": "CHANGES_REQUIRED", "summary": summary, "findings": []any{"额外发现"},
 		})
 		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
-		wantCore := "任务想跟你确认几个问题：\n\n" + reviewRoundLimitPromptPrefix + "## A. 决策简报\n\n需要回滚开关。"
-		if p.AttentionCard.Core != wantCore || strings.Contains(p.AttentionCard.Core, "额外发现") ||
-			p.AttentionCard.Appendix != "附录证据" {
-			t.Fatalf("core=%q appendix=%q; the prompt already carries an A core",
-				p.AttentionCard.Core, p.AttentionCard.Appendix)
+		wantCore := "任务想跟你确认几个问题：\n\n" + reviewRoundLimitPromptPrefix +
+			"## A. 决策简报\n\n需要回滚开关。\n\n- 额外发现"
+		if p.AttentionCard.Core != wantCore || p.AttentionCard.Appendix != "附录证据" ||
+			!strings.Contains(p.Text, "额外发现") || strings.Contains(p.Text, "附录证据") {
+			t.Fatalf("core=%q appendix=%q text=%q", p.AttentionCard.Core, p.AttentionCard.Appendix, p.Text)
 		}
 	})
-	t.Run("round limit explicit brief complements a different summary", func(t *testing.T) {
+	t.Run("round limit brief and finding complement a summary", func(t *testing.T) {
 		const summary = "## B. 技术证据附录\n\n证据"
 		report := wireVerdict(t, map[string]any{
 			"decision": "CHANGES_REQUIRED", "decisionBrief": "需要回滚开关。", "summary": summary,
 			"findings": []any{"合并前修复通知"},
 		})
 		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
-		wantCore := "任务想跟你确认几个问题：\n\n" + reviewRoundLimitPromptPrefix + "需要回滚开关。"
-		if p.AttentionCard.Core != wantCore || strings.Contains(p.AttentionCard.Core, "合并前修复通知") ||
-			p.AttentionCard.Appendix != "证据" {
-			t.Fatalf("core=%q appendix=%q; the explicit brief complements without findings",
-				p.AttentionCard.Core, p.AttentionCard.Appendix)
+		wantCore := "任务想跟你确认几个问题：\n\n" + reviewRoundLimitPromptPrefix +
+			"需要回滚开关。\n\n- 合并前修复通知"
+		if p.AttentionCard.Core != wantCore || p.AttentionCard.Appendix != "证据" ||
+			!strings.Contains(p.Text, "合并前修复通知") || strings.Contains(p.Text, "证据") ||
+			!strings.Contains(p.Text, "请在此话题回复。") || !strings.HasSuffix(p.Text, "\n"+prLink) {
+			t.Fatalf("core=%q appendix=%q text=%q", p.AttentionCard.Core, p.AttentionCard.Appendix, p.Text)
 		}
 	})
 }
@@ -462,6 +475,180 @@ func TestReviewCoreLimitAndFooter(t *testing.T) {
 		if card.Appendix != "附录证据" || !strings.Contains(p.Text, "请在此话题回复。") ||
 			!strings.HasSuffix(p.Text, "\n"+prLink) || utf8.RuneCountInString(p.Text) > maxFeishuText {
 			t.Fatalf("footer lost: appendix=%q text=%q", card.Appendix, p.Text)
+		}
+	})
+}
+
+// renderCardWire renders the exact wire content the delivery path would
+// POST for one payload's attention card (app/outbox_attention_card.go), so
+// the tests see the serialized card after the wire block bounding.
+func renderCardWire(t *testing.T, p store.OutboundPayload) string {
+	t.Helper()
+	if p.AttentionCard == nil {
+		t.Fatal("missing attention card")
+	}
+	wire, err := feishu.RenderAttentionCard(feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs)
+	if err != nil {
+		t.Fatalf("render attention card: %v", err)
+	}
+	return wire
+}
+
+// TestReviewRoundLimitBlockingFindings locks the matched round-limit
+// enrichment: legacy strings, shaped objects and structuredFindings collapse
+// to one priority-ranked findings block (blocking/CRITICAL, then
+// unclassified, then explicitly nonblocking) that reaches both the card and
+// the fallback, with daemon-style shaped parts, exact trimmed dedup against
+// the retained core, reserved budgets when a long summary or brief would
+// push the findings out, and the appendix, reply instructions, link and
+// serialized card bounds preserved.
+func TestReviewRoundLimitBlockingFindings(t *testing.T) {
+	const contextLine = "达到配置的审查轮次上限。请确认如何处理以下审查发现。"
+	t.Run("legacy findings stand alone", func(t *testing.T) {
+		const summary = "## B. 技术证据附录\n\n离线复现证据。"
+		report := wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "summary": summary,
+			"findings": []any{"修复审批通知降级", "补齐回执测试"},
+		})
+		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+		wantCore := "任务想跟你确认几个问题：\n\n" + contextLine + "\n\n- 修复审批通知降级\n- 补齐回执测试"
+		card := p.AttentionCard
+		if card == nil || card.Core != wantCore || card.Appendix != "离线复现证据。" ||
+			!strings.Contains(p.Text, "修复审批通知降级") || strings.Contains(p.Text, "离线复现证据。") ||
+			!strings.Contains(p.Text, "请在此话题回复。") || !strings.HasSuffix(p.Text, "\n"+prLink) {
+			t.Fatalf("core=%q appendix=%q text=%q", card.Core, card.Appendix, p.Text)
+		}
+	})
+	t.Run("priority across accepted forms", func(t *testing.T) {
+		const summary = "## B. 技术证据附录\n\n证据。"
+		report := wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "summary": summary,
+			"findings": []any{"普通发现", map[string]any{"no": "shape"},
+				map[string]any{"id": "F2", "severity": "CRITICAL", "location": "a.go", "impact": "影响", "fact": "事实"}},
+			"structuredFindings": []any{
+				map[string]any{"severity": "WARNING", "blocking": false, "summary": "观察项"},
+				map[string]any{"severity": "CRITICAL", "summary": "致命缺陷"},
+				map[string]any{"blocking": true, "summary": "阻断缺陷"},
+				map[string]any{"severity": "critical", "summary": "大小写致命"},
+			},
+		})
+		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+		wantCore := "任务想跟你确认几个问题：\n\n" + contextLine +
+			"\n\n- F2 · CRITICAL · a.go · 影响 · 事实\n- 致命缺陷\n- 阻断缺陷\n- 大小写致命\n- 普通发现\n- 观察项"
+		card := p.AttentionCard
+		if card == nil || card.Core != wantCore || !strings.Contains(p.Text, strings.SplitN(wantCore, "\n\n", 2)[1]) {
+			t.Fatalf("card=%+v fallback=%q", card, p.Text)
+		}
+		for _, marker := range []string{"{", "}", "severity", "blocking", "WARNING"} {
+			if strings.Contains(card.Core, marker) {
+				t.Fatalf("core leaks raw JSON marker %q: %q", marker, card.Core)
+			}
+		}
+	})
+	t.Run("normalized display dedup keeps distinct wording", func(t *testing.T) {
+		const summary = "## B. 技术证据附录\n\n证据。"
+		const brief = "简报提到去重\t形态。还需确认 AB 标识。"
+		report := wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "decisionBrief": brief, "summary": summary,
+			"findings": []any{"重复\t发现", "重复  发现", " 去重  形态 "},
+			"structuredFindings": []any{
+				map[string]any{"summary": "重复\\n发现", "blocking": true},
+				map[string]any{"summary": "还需确认 A B 标识。", "blocking": false},
+			},
+		})
+		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+		card := p.AttentionCard
+		wantCore := "任务想跟你确认几个问题：\n\n" + contextLine + "\n\n" + brief + "\n\n- 重复\t发现\n- 还需确认 A B 标识。"
+		if card == nil || card.Core != wantCore || strings.Count(card.Core, "重复") != 1 ||
+			strings.Count(card.Core, "去重") != 1 || card.Appendix != "证据。" ||
+			strings.Count(p.Text, "重复") != 1 || !strings.Contains(p.Text, "还需确认 A B 标识。") {
+			t.Fatalf("core=%q appendix=%q", card.Core, card.Appendix)
+		}
+	})
+	t.Run("wire keeps blockers under an escape-heavy summary", func(t *testing.T) {
+		summary := "## A. 决策简报\n\n" + strings.Repeat("&", 1900) + "摘要尾部阻断" +
+			"\n\n## B. 技术证据附录\n\n附录证据"
+		brief := "简报开头。" + strings.Repeat("简", 800) + "简报尾部重复发现"
+		report := wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "decisionBrief": brief, "summary": summary,
+			"structuredFindings": []any{
+				map[string]any{"blocking": true, "summary": "缺失阻断"},
+				map[string]any{"blocking": true, "summary": "摘要尾部阻断"},
+				map[string]any{"blocking": true, "summary": "简报尾部重复发现"},
+			},
+		})
+		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+		card := p.AttentionCard
+		coreSection := strings.TrimPrefix(card.Core, "任务想跟你确认几个问题：\n\n")
+		if card == nil || !strings.HasPrefix(coreSection, contextLine) ||
+			utf8.RuneCountInString(coreSection) > reviewOverflowCoreRunes ||
+			!strings.Contains(card.Core, "简报开头。") || card.Appendix != "附录证据" {
+			t.Fatalf("runes=%d hasContext=%v hasLead=%v appendix=%q head=%q tail=%q",
+				utf8.RuneCountInString(coreSection), strings.HasPrefix(coreSection, contextLine),
+				strings.Contains(card.Core, "简报开头。"), card.Appendix,
+				card.Core[:60], card.Core[len(card.Core)-60:])
+		}
+		for _, finding := range []string{"缺失阻断", "摘要尾部阻断", "简报尾部重复发现"} {
+			if !strings.Contains(card.Core, "- "+finding) || !strings.Contains(p.Text, finding) ||
+				strings.Index(card.Core, "- "+finding) > strings.Index(card.Core, "&&&&&") {
+				t.Fatalf("finding %q lost or placed after the escape-heavy prose", finding)
+			}
+		}
+		if !strings.Contains(p.Text, "请在此话题回复。") || !strings.HasSuffix(p.Text, "\n"+prLink) ||
+			utf8.RuneCountInString(p.Text) > maxFeishuText {
+			t.Fatalf("fallback lost the footer: text=%q", p.Text)
+		}
+		wire := renderCardWire(t, p)
+		for _, marker := range []string{"缺失阻断", "摘要尾部阻断", "简报尾部重复发现", "请在此话题回复。", prLink} {
+			if !strings.Contains(wire, marker) {
+				t.Fatalf("serialized card lost %q", marker)
+			}
+		}
+	})
+	t.Run("escape-heavy prose never evicts findings", func(t *testing.T) {
+		const finding = "阻断发现"
+		const summary = "## B. 技术证据附录\n\n证据。"
+		brief := strings.Repeat("&", 2400) + "简报尾部标记"
+		report := wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "decisionBrief": brief, "summary": summary,
+			"structuredFindings": []any{map[string]any{"blocking": true, "summary": finding}},
+		})
+		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+		card := p.AttentionCard
+		if card == nil || !strings.Contains(card.Core, "- "+finding) ||
+			strings.Index(card.Core, "- "+finding) > strings.Index(card.Core, "&&&&&") ||
+			card.Appendix != "证据。" || !strings.Contains(p.Text, finding) {
+			t.Fatalf("core head=%q tail=%q appendix=%q", card.Core[:80], card.Core[len(card.Core)-60:], card.Appendix)
+		}
+		wire := renderCardWire(t, p)
+		for _, marker := range []string{finding, "请在此话题回复。", prLink} {
+			if !strings.Contains(wire, marker) {
+				t.Fatalf("serialized card lost %q", marker)
+			}
+		}
+		if strings.Contains(wire, "简报尾部标记") {
+			t.Fatalf("the wire bound must shorten the prose tail, not the findings: wire tail=%q", wire[len(wire)-300:])
+		}
+	})
+	t.Run("overlong findings keep highest-priority prefixes", func(t *testing.T) {
+		const summary = "请确认修复范围。"
+		long := strings.Repeat("&", reviewFindingRunes+100)
+		report := wireVerdict(t, map[string]any{
+			"decision": "CHANGES_REQUIRED", "summary": summary,
+			"findings": []any{"次要观察", map[string]any{"summary": "甲" + long, "blocking": true}},
+			"structuredFindings": []any{
+				map[string]any{"summary": "乙" + long, "blocking": true},
+				map[string]any{"summary": "丙" + long, "blocking": true},
+			},
+		})
+		p := renderNeedsInput(t, report, reviewRoundLimitPromptPrefix+summary)
+		wire := renderCardWire(t, p)
+		for _, surface := range []string{wire, p.Text} {
+			if !strings.Contains(surface, "- 甲") || !strings.Contains(surface, "- 乙") ||
+				!strings.Contains(surface, "- 丙") || !strings.Contains(surface, "…") ||
+				!strings.Contains(surface, summary) || strings.Contains(surface, "次要观察") {
+				t.Fatal("truncation displaced blocking findings or review context")
+			}
 		}
 	})
 }
