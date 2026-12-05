@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -44,11 +45,32 @@ type actorUpdate struct {
 	err       error
 }
 
+// actorRole builds the runtime Role for a Lead or Worker actor, keeping its
+// persisted backend/model while preserving configured execution settings such
+// as Sandbox and DelegatePi when the backend still matches the repo role.
+func (c *TaskController) actorRole(actor store.Actor) config.Role {
+	role := config.Role{Backend: actor.Backend, Model: actor.Model}
+	var configured config.Role
+	switch actor.Role {
+	case roleLead:
+		configured = c.config.Repo.Roles.Lead
+	case "worker":
+		configured = c.config.Repo.Roles.Worker
+	default:
+		return role
+	}
+	if configured.Backend == "" || configured.Backend == actor.Backend {
+		role.Sandbox = configured.Sandbox
+		role.DelegatePi = configured.DelegatePi
+	}
+	return role
+}
+
 // sessionConfig builds the driver start configuration shared by fresh
 // launches and adopted attach paths.
 func (c *TaskController) sessionConfig(rt *controllerActor) SessionConfig {
 	cfg := SessionConfig{
-		Role:    config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model},
+		Role:    c.actorRole(rt.actor),
 		WorkDir: rt.actor.WorktreePath, SessionID: rt.actor.SessionID, SessionDir: rt.actor.SessionDir,
 		Resume: rt.actor.SessionID != "",
 	}
@@ -84,7 +106,7 @@ func (c *TaskController) newDriver(rt *controllerActor) (SessionDriver, error) {
 		return c.config.Detached.New(identity), nil
 	}
 	if c.config.NewDriver != nil {
-		return c.config.NewDriver(config.Role{Backend: rt.actor.Backend, Model: rt.actor.Model})
+		return c.config.NewDriver(c.actorRole(rt.actor))
 	}
 	return NewSessionDriver(""), nil
 }
@@ -224,13 +246,60 @@ func (c *TaskController) drainExited(rt *controllerActor, driver SessionDriver) 
 	}
 }
 
+// leadSessionResetDue decides once at the seeded Lead control-round
+// boundary whether the new round must start a fresh backend session instead
+// of resuming the previous one. The full issue/review/reply prompt re-seeds
+// the whole context, so dropping the session loses nothing durable. A hot
+// takeover without the Issue snapshot defers rotation to ordinary Lead entry.
+// With the snapshot, rotation fires unconditionally for DESIGN_TRIPPED rework, and
+// otherwise when the last completed successful Lead turn belongs to the
+// actor session that sessionConfig will resume and carries a
+// trustworthy Codex native reading (thread/tokenUsage/updated
+// last.inputTokens — never the cumulative total) at or above
+// Repo.LeadSessionResetTokens. Missing, unreadable or invalid evidence and a
+// zero threshold fall back to reusing the existing session. It is never
+// evaluated for same-round continuations (worker, watchdog, human or
+// steering wakes), and never for an adopted shim: a live takeover owns its
+// running session, and the strict attach checks compare persisted IDs
+// against the shim, so rotation is confined to fresh launches at this
+// boundary.
+func (c *TaskController) leadSessionResetDue(rt *controllerActor) bool {
+	if c.config.LeadIssueUnavailable || rt.actor.ID != c.leadID || rt.driver != nil {
+		return false
+	}
+	if rt.actor.SessionID == "" && c.task.LeadSessionID == "" {
+		return false
+	}
+	if isDesignTripReport(c.task.ReviewReport) {
+		return true
+	}
+	// Token-based rotation reads Codex native usage evidence only; other
+	// backends never produce the thread/tokenUsage/updated frame and must
+	// not rotate by threshold.
+	if threshold := c.config.Repo.LeadSessionResetTokens; threshold > 0 && rt.actor.Backend == config.BackendCodex {
+		done := rt.lastDone
+		if done == nil || done.SessionID == "" || done.SessionID != rt.actor.SessionID {
+			return false
+		}
+		return runlog.LastCodexInputTokens(c.config.LogRoot, *done) >= threshold
+	}
+	return false
+}
+
 func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMessage, initial bool, reply chan workerResponse) error {
 	var initialPrompt string
 	if initial {
 		initialPrompt = c.config.LeadPrompt
+		if c.config.LeadIssueUnavailable {
+			initialPrompt = resumeLeadPrompt(c.config.Repo, c.task, c.config.Workspace.BaseSHA)
+		}
 	}
 	prompt, trigger, ids, interrupt := mailboxPrompt(messages, initialPrompt)
 	if rt.turn == nil {
+		// The seeded Lead control round is the only session-reset boundary:
+		// a new round can arrive with mailbox input, so the decision keys on
+		// the seed boundary, never on the mailbox trigger alone.
+		rt.resetSession = initial && c.leadSessionResetDue(rt)
 		if err := c.beginTurn(rt, trigger, prompt, false); err != nil {
 			return err
 		}
@@ -547,6 +616,10 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 	}
 	logErr := rt.log.Finish(turn, actor.SessionID, actor.ChangedFiles)
 	rt.turn, rt.latest, rt.log = nil, &turn, nil
+	if turn.Status == store.TurnDone {
+		// Keep the context-evidence anchor current for the next seed boundary.
+		rt.lastDone = rt.latest
+	}
 	rt.actor, rt.deferSteer, rt.idleSince = actor, false, time.Now()
 	c.markMailDirty()
 	return logErr

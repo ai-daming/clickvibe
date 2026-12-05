@@ -74,7 +74,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 	}
 
 	out, err := c.runReadOnly(ctx, repo, "pr", "checks", strconv.Itoa(number), "--repo", repoSlug(repo),
-		"--required", "--json", "bucket,state")
+		"--required", "--json", "bucket,state,name")
 	var exit *commandError
 	noChecks := errors.As(err, &exit) && exit.noChecks
 	if err != nil && !noChecks {
@@ -94,7 +94,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 		return pr, nil
 	}
 	pr = latest.toPR()
-	pr.ChecksGreen, pr.ChecksPending, err = checkGate(p.MergeStateStatus, out, noChecks, latest.Checks)
+	pr.ChecksGreen, pr.ChecksPending, pr.RequiredFailedChecks, err = checkGateWithFailures(p.MergeStateStatus, out, noChecks, latest.Checks)
 	return pr, err
 }
 
@@ -109,15 +109,21 @@ func (p prPayload) toPR() merge.PullRequest {
 type checkPayload struct {
 	Bucket string `json:"bucket"`
 	State  string `json:"state"`
+	Name   string `json:"name"`
+}
+
+func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, err error) {
+	green, pending, _, err = checkGateWithFailures(mergeStatus, out, noChecks, rollup)
+	return green, pending, err
 }
 
 // "No required checks reported" can also mean expected contexts have not
 // reported yet. Only a CLEAN GitHub merge state proves an empty gate.
-func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, err error) {
+func checkGateWithFailures(mergeStatus string, out []byte, noChecks bool, rollup []merge.CheckEvidence) (green, pending bool, failures []merge.CheckEvidence, err error) {
 	var checks []checkPayload
 	if !noChecks {
 		if err := json.Unmarshal(out, &checks); err != nil || checks == nil {
-			return false, false, fmt.Errorf("invalid required-check evidence")
+			return false, false, nil, fmt.Errorf("invalid required-check evidence")
 		}
 	}
 	for _, check := range checks {
@@ -126,32 +132,48 @@ func checkGate(mergeStatus string, out []byte, noChecks bool, rollup []merge.Che
 		case "pending":
 			pending = true
 		case "fail", "cancel":
-			return false, false, nil
+			return false, false, requiredFailedChecks(checks), nil
 		default:
-			return false, false, fmt.Errorf("unknown required-check state")
+			return false, false, nil, fmt.Errorf("unknown required-check state")
 		}
 	}
 	if pending {
-		return false, true, nil
+		return false, true, nil, nil
 	}
 	if mergeStatus == "CLEAN" || (len(checks) > 0 && mergeStatus == "HAS_HOOKS") {
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	if mergeStatus == "BLOCKED" || mergeStatus == "UNKNOWN" || mergeStatus == "BEHIND" {
-		return false, true, nil
+		return false, true, nil, nil
 	}
 	if mergeStatus == "UNSTABLE" {
 		for _, check := range rollup {
 			if check.State == "PENDING" || check.State == "EXPECTED" {
-				return false, true, nil
+				return false, true, nil, nil
 			}
 			switch check.Status {
 			case "QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED":
-				return false, true, nil
+				return false, true, nil, nil
 			}
 		}
 	}
-	return false, false, nil
+	return false, false, nil, nil
+}
+
+func requiredFailedChecks(checks []checkPayload) []merge.CheckEvidence {
+	var failures []merge.CheckEvidence
+	for _, check := range checks {
+		if strings.TrimSpace(check.Name) == "" {
+			continue
+		}
+		switch check.Bucket {
+		case "fail":
+			failures = append(failures, merge.CheckEvidence{Name: check.Name, Conclusion: check.State})
+		case "cancel":
+			failures = append(failures, merge.CheckEvidence{Name: check.Name, Conclusion: "CANCELLED"})
+		}
+	}
+	return failures
 }
 
 func (c *Client) MergePR(ctx context.Context, repo config.Repo, number int, expectedHead string) error {

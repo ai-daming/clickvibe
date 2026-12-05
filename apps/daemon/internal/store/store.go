@@ -43,6 +43,8 @@ type Store struct {
 	watchMu           sync.Mutex
 	watches           map[string]map[chan struct{}]struct{}
 	unattachedRunners atomic.Int64
+	holdsMu           sync.Mutex
+	holds             map[string]string
 }
 
 func Open(path string, retention int) (*Store, error) {

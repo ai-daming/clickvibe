@@ -587,3 +587,70 @@ func TestTaskControllerReleasesSlotAfterLastWorkerWhileWaitingForHuman(t *testin
 		t.Fatalf("completion: %+v", exit)
 	}
 }
+
+func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
+	c := &TaskController{
+		leadID: "t1:lead",
+		config: ControllerConfig{
+			Repo: config.Repo{
+				Roles: config.Roles{
+					Lead: config.Role{
+						Backend: config.BackendCodex,
+						Model:   "default",
+						Sandbox: config.SandboxDangerFullAccess,
+					},
+					Worker: config.Role{
+						Backend: config.BackendCodex,
+						Model:   "default",
+						Sandbox: config.SandboxDangerFullAccess,
+						DelegatePi: &config.PiDelegate{
+							Provider: "zai-coding-cn",
+							Model:    "glm-5.3-flash",
+						},
+					},
+				},
+			},
+			LeadEnv: map[string]string{"CLICKVIBE_WORKER_ROOT": "/tmp/worker-root"},
+		},
+	}
+
+	leadRT := &controllerActor{actor: store.Actor{
+		ID: "t1:lead", Role: roleLead, Backend: config.BackendCodex, Model: "default", WorktreePath: "/tmp/lead",
+	}}
+	if got := c.sessionConfig(leadRT); got.Role.Sandbox != config.SandboxDangerFullAccess {
+		t.Fatalf("lead sessionConfig sandbox = %q, want %q", got.Role.Sandbox, config.SandboxDangerFullAccess)
+	}
+
+	workerRT := &controllerActor{actor: store.Actor{
+		ID: "w-1", Role: "worker", Backend: config.BackendCodex, Model: "default", WorktreePath: "/tmp/w1",
+	}}
+	workerCfg := c.sessionConfig(workerRT)
+	if workerCfg.Role.Sandbox != config.SandboxDangerFullAccess {
+		t.Fatalf("worker sessionConfig sandbox = %q, want %q", workerCfg.Role.Sandbox, config.SandboxDangerFullAccess)
+	}
+	if workerCfg.Role.DelegatePi == nil || workerCfg.Role.DelegatePi.Model != "glm-5.3-flash" {
+		t.Fatalf("worker sessionConfig DelegatePi = %+v, want preserved delegate_pi", workerCfg.Role.DelegatePi)
+	}
+
+	var driverRoles []config.Role
+	c.config.NewDriver = func(role config.Role) (SessionDriver, error) {
+		driverRoles = append(driverRoles, role)
+		return nil, nil
+	}
+	if _, err := c.newDriver(leadRT); err != nil {
+		t.Fatalf("newDriver(lead): %v", err)
+	}
+	if _, err := c.newDriver(workerRT); err != nil {
+		t.Fatalf("newDriver(worker): %v", err)
+	}
+	if len(driverRoles) != 2 || driverRoles[0].Sandbox != config.SandboxDangerFullAccess || driverRoles[1].Sandbox != config.SandboxDangerFullAccess {
+		t.Fatalf("newDriver roles = %+v, want danger-full-access for lead and worker", driverRoles)
+	}
+
+	mismatchedWorkerRT := &controllerActor{actor: store.Actor{
+		ID: "w-old", Role: "worker", Backend: config.BackendClaude, Model: "opus", WorktreePath: "/tmp/wold",
+	}}
+	if got := c.sessionConfig(mismatchedWorkerRT); got.Role.Sandbox != "" || got.Role.DelegatePi != nil {
+		t.Fatalf("mismatched backend must not inherit codex sandbox/delegate_pi: %+v", got.Role)
+	}
+}

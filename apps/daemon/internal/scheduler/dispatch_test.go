@@ -414,3 +414,110 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 	cancel()
 	<-dispatched
 }
+
+// TestDispatchOwnedHonorsStoreTaskHold is the dispatch-level regression for
+// the Store-owned synchronized task hold: a committed detached Reviewer CI
+// handoff whose verified teardown failed holds exactly its own task out of
+// admission — irrespective of process liveness — while unrelated tasks stay
+// claimable through DispatchOwned's ClaimExcluding loop. The hold may exist
+// before the dispatch starts (startup rebuild after a failed restart settle)
+// or appear while the dispatch runs (runtime deferral), and releasing it
+// after the verified cleanup restores ordinary admission without a restart.
+func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		preHeld bool // hold recorded before the dispatch starts
+	}{
+		{name: "startup-rebuilt-hold", preHeld: true},
+		{name: "runtime-deferred-hold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			db, err := store.Open(filepath.Join(t.TempDir(), "state.db"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			const repo = "org/hold"
+			now := time.Now().UTC()
+			if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+				t.Fatal(err)
+			}
+			held := store.Task{Repo: repo, IssueKey: repo + "#1", IssueNumber: 1, State: store.Queued, CreatedAt: now}
+			ordinary := store.Task{Repo: repo, IssueKey: repo + "#2", IssueNumber: 2, State: store.Queued, CreatedAt: now.Add(time.Second)}
+			if err := db.CommitDiscovery(ctx, repo, now, []store.Task{held, ordinary}, nil); err != nil {
+				t.Fatal(err)
+			}
+			tasks, _, err := db.Tasks(ctx, store.Filter{Repo: repo})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, task := range tasks {
+				if task.IssueNumber == 1 {
+					held = task
+				}
+				if task.IssueNumber == 2 {
+					ordinary = task
+				}
+			}
+			const cause = "committed detached Reviewer CI handoff cleanup deferred: fixture blocker [REDACTED]"
+			if tc.preHeld {
+				db.HoldTask(held.ID, cause)
+			}
+			executions := make(chan store.Task, 4)
+			wake := make(chan struct{}, 1)
+			dispatchDone := make(chan struct{})
+			dispatchCtx, stopDispatch := context.WithCancel(ctx)
+			t.Cleanup(func() { stopDispatch(); <-dispatchDone })
+			go func() {
+				defer close(dispatchDone)
+				DispatchOwned(dispatchCtx, ctx, db, 2,
+					func(context.Context) ([]string, error) { return []string{repo}, nil },
+					func(_ context.Context, claimed store.Task) error {
+						executions <- claimed
+						return nil
+					}, wake, nil)
+			}()
+			if !tc.preHeld {
+				// The deferral lands while the dispatch lifetime is live: the
+				// next admission pass must observe the synchronized hold.
+				db.HoldTask(held.ID, cause)
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
+			// Only the unrelated task is admitted; the held task is never
+			// claimed even though capacity remains.
+			select {
+			case claimed := <-executions:
+				if claimed.ID != ordinary.ID {
+					t.Fatalf("task #%d admitted, want only the unrelated #%d", claimed.IssueNumber, ordinary.IssueNumber)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the unrelated task was never admitted")
+			}
+			select {
+			case claimed := <-executions:
+				t.Fatalf("the held task #%d was admitted: #%d", held.IssueNumber, claimed.IssueNumber)
+			case <-time.After(300 * time.Millisecond):
+			}
+			// Releasing the hold after the verified cleanup restores ordinary
+			// admission without a restart.
+			db.ReleaseTaskHold(held.ID)
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+			select {
+			case claimed := <-executions:
+				if claimed.ID != held.ID {
+					t.Fatalf("task #%d admitted after release, want the held #%d", claimed.IssueNumber, held.IssueNumber)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the released task was never admitted")
+			}
+		})
+	}
+}

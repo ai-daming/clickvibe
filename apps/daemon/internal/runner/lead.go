@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -77,7 +78,16 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 			return fmt.Errorf("persist lead checkpoint: %w", err)
 		}
 	}
-	return e.controlLead(ctx, task, repo, issue, ws, before, e.Detached, nil, nil, checkpoint, false)
+	return e.controlLead(ctx, task, repo, &issue, ws, before, e.Detached, nil, nil, checkpoint, false)
+}
+
+func resumeLeadPrompt(repo config.Repo, task store.Task, base string) string {
+	issue := discovery.Issue{
+		Number: task.IssueNumber,
+		Title:  task.Title,
+		Body:   "Use the existing Lead conversation for the original requirements if it is available.",
+	}
+	return leadPrompt(repo, issue, base, task.Steering, task.ReplyText, task.ReviewReport)
 }
 
 // controlLead drives the shared Lead control phase: the task controller
@@ -89,10 +99,15 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 // once by the controller once initialization and adoption attach completed.
 // checkpoint is the durable lead checkpoint path, removed only after an
 // ordinary successful phase completion or a hard cancellation with no live
-// actor left; a hot detach preserves it.
+// actor left; a hot detach preserves it. The issue is nil on hot takeover,
+// which skips the remote issue read.
 func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.Repo,
-	issue discovery.Issue, ws Workspace, before string, det *DetachedSessions,
+	issue *discovery.Issue, ws Workspace, before string, det *DetachedSessions,
 	adopted map[string]shim.Meta, ready func(error), checkpoint string, checkPendingDelivery bool) error {
+	var prompt string
+	if issue != nil {
+		prompt = leadPrompt(repo, *issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport)
+	}
 	ctrl := NewTaskController(ControllerConfig{
 		Store: e.Store, Task: *task, Repo: repo, Workspace: ws, NewDriver: e.NewDriver,
 		DrainMode:            e.DrainMode,
@@ -102,7 +117,8 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		CheckPendingDelivery: checkPendingDelivery,
 		Ready:                ready,
 		LeadSessionDir:       filepath.Join(filepath.Dir(ws.Dir), ".lead-sessions", fmt.Sprint(task.IssueNumber)),
-		LeadPrompt:           leadPrompt(repo, issue, ws.BaseSHA, task.Steering, task.ReplyText, task.ReviewReport),
+		LeadPrompt:           prompt,
+		LeadIssueUnavailable: issue == nil,
 		NeedsInput: func(tx *store.Tx, verdict leadResult) error {
 			return leadNeedsInput(tx, task.ID, verdict)
 		},
@@ -255,9 +271,9 @@ func (e *Engine) controlLead(ctx context.Context, task *store.Task, repo config.
 		}
 		return e.handleBaseDrift(ctx, task, repo, ws, stale, latest)
 	}
-	if task.PRNumber > 0 && storedReviewBaseline(task.ReviewReport) == head {
-		// Same-HEAD bypass: no normal push follows, so persist the latest
-		// base separately before handing off.
+	if task.PRNumber > 0 && task.ReviewedBaseSHA != "" && storedReviewBaseline(task.ReviewReport) == head {
+		// Same-HEAD bypass requires a prior freeze. CI routing clears the
+		// freeze, so a historical report alone follows normal delivery.
 		if task.ReviewedBaseSHA != latest {
 			if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = latest }); err != nil {
 				return err
@@ -289,9 +305,9 @@ func leadNeedsInput(tx *store.Tx, taskID string, verdict leadResult) error {
 	if task.State != store.Running {
 		return store.ErrConflict
 	}
-	question := verdict.Question
+	question := github.RedactDiagnostic(verdict.Question)
 	for _, option := range verdict.Options {
-		question += "\n- " + option
+		question += "\n- " + github.RedactDiagnostic(option)
 	}
 	task.State, task.ResumeState, task.ReconcileAction = store.NeedsInput, store.Running, ""
 	if err := tx.SaveTask(&task); err != nil {
