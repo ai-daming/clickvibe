@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
@@ -323,6 +324,59 @@ func attentionComparison(text string) string {
 	return strings.TrimSpace(safeAttentionReport(attentionNewlines(text)))
 }
 
+// Match explicit assignments to common credential names, optionally qualified
+// by a prefix such as db_, db. or x-. Keep the key and separator readable.
+var reviewConfigAssignKey = regexp.MustCompile(`(?i)\b(?:[\w.-]*[_.-])?(?:password|passwd|secret|(?:api|private|access)[_. -]?key)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
+
+func reviewConfigSpans(text string) []github.CredentialSpan {
+	var spans []github.CredentialSpan
+	keys := reviewConfigAssignKey.FindAllStringSubmatchIndex(text, -1)
+	for i, key := range keys {
+		start := key[1]
+		if start == len(text) || (len(spans) > 0 && key[0] < spans[len(spans)-1].End) {
+			continue
+		}
+		quotedKey := key[2] != key[3]
+		if quotedKey && (key[0] == 0 || text[key[0]-1] != text[key[2]]) {
+			continue
+		}
+		// An empty slot immediately followed by another credential key
+		// leaves that key and its own value available to the next iteration.
+		if start > key[5] && i+1 < len(keys) {
+			next := keys[i+1]
+			if next[0] == start || (next[0] == start+1 && next[2] != next[3] && text[start] == text[next[2]]) {
+				continue
+			}
+		}
+
+		value := text[start:]
+		end := len(text)
+		switch value[0] {
+		case '"', '\'':
+			// Keep the opening quote and mask everything up to the close.
+			// Without a close, the remainder could still be multiline data.
+			close := failureQuotedEnd(value)
+			for value[0] == '\'' && close+1 < len(value) && value[close+1] == '\'' {
+				// YAML uses a doubled apostrophe within single quotes.
+				close += 1 + failureQuotedEnd(value[close+1:])
+			}
+			end = start + close
+			start++
+		default:
+			flowField := text[key[4]] == ':'
+			if stop := strings.IndexFunc(value, func(r rune) bool {
+				return unicode.IsSpace(r) || r == '`' || (flowField && strings.ContainsRune(",]}", r))
+			}); stop >= 0 {
+				end = start + stop
+			}
+		}
+		if end > start {
+			spans = append(spans, github.CredentialSpan{Start: start, End: end})
+		}
+	}
+	return spans
+}
+
 // Redact with visual line breaks and other controls intact so the redactor
 // can recognize cross-line and control-obscured credentials. Callers split
 // and bound the full sanitized component.
@@ -332,7 +386,9 @@ func sanitizeAttentionComponent(text string, task *store.Task) string {
 	if normalized == "" || suppressPrivateComponent(normalized, task, attentionComparison) {
 		return ""
 	}
-	return strings.TrimSpace(safeAttentionReport(github.RedactDiagnostic(text)))
+	// Collect both sets on the same source before replacing any value.
+	spans := append(github.CredentialSpans(text, false), reviewConfigSpans(text)...)
+	return strings.TrimSpace(safeAttentionReport(github.ApplyCredentialSpans(text, spans)))
 }
 
 // The Feishu bridge splits needs_input bodies at this exact headed appendix

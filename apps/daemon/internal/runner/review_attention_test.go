@@ -1,12 +1,16 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -776,4 +780,99 @@ func TestReviewAttentionMixedNewlinePrivacySuppression(t *testing.T) {
 			t.Fatalf("unexpected newline normalization: %q", content)
 		}
 	})
+}
+
+type reviewAttentionCommentRecorder struct {
+	hitl.GHClient
+	body string
+}
+
+func (r *reviewAttentionCommentRecorder) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	r.body = body
+	return github.Comment{ID: 401}, nil
+}
+
+func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
+	const (
+		password   = "fixture-db-password-987654"
+		token      = "fixture-api-token-987654"
+		privateKey = "fixture-private-key-445679"
+		evidence   = "离线核对证据。"
+	)
+	for _, decision := range []string{review.Wait, review.ChangesRequired} {
+		t.Run(decision, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			f.repo.MaxReviewRounds = 1
+			feedbackRepo := f.repo
+			feedbackRepo.Enabled = true
+			feedbackRepo.GitHubCommentFeedback = true
+			s := f.playVerdicts(t, []reviewVerdictStep{{
+				decision: decision, breakerState: "NORMAL",
+				summary:       "需人工核对。\n\n## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"" + privateKey + "\"",
+				decisionBrief: "先处理 F1 数据库配置。",
+				structured: []structuredFindingStep{{
+					severity: "WARNING", blocking: true,
+					summary: "F1 数据库配置仍使用旧凭据。\nDB_PASSWORD=" + password + "\napi_token: " + token,
+				}},
+			}})
+			parked := f.dispatch()
+			if parked.State != store.NeedsInput || parked.ReviewReport != s.lastRaw {
+				t.Fatal("review did not pause with the byte-identical raw report")
+			}
+			attention, err := f.db.OpenAttention(f.ctx, parked.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := &reviewAttentionCommentRecorder{}
+			poller := hitl.Poller{Store: f.db, GitHub: endpoint, Resolve: func(context.Context, string) (config.Repo, error) {
+				return feedbackRepo, nil
+			}}
+			if err := poller.Notify(f.ctx, attention, parked); err != nil {
+				t.Fatal(err)
+			}
+			for _, secret := range []string{password, token, privateKey} {
+				if !strings.Contains(parked.ReviewReport, secret) || strings.Contains(endpoint.body, secret) {
+					t.Error("synthetic credential was missing from the raw report or reached the comment")
+				}
+			}
+			for _, want := range []string{
+				"F1 数据库配置仍使用旧凭据", "Reply here with your answer.",
+				"DB_PASSWORD=[REDACTED]", "api_token: [REDACTED]",
+				"## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"[REDACTED]\"",
+			} {
+				if !strings.Contains(endpoint.body, want) {
+					t.Errorf("comment lost %q", want)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewAttentionConfigAssignments(t *testing.T) {
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	verdict := attentionVerdict(t, map[string]any{
+		"decisionBrief": "先处理 F1 和 F2。\n" +
+			"export dB_PassWord=fixture-db-123 # 核对轮换\n" +
+			"Db.Passwd: 'fixture yaml''s value'\n" +
+			"DB_PASSWORD=APP_SECRET=fixture-embedded\n" +
+			"SECRET=\n保留下一行操作。",
+		"structuredFindings": []map[string]any{{
+			"severity": "CRITICAL", "blocking": true,
+			"summary": "F1 核对发布配置。 " + `{"service_api_key":"fixture \"quoted\" value","status":"rotate"}`,
+		}},
+		"findings": []string{
+			"F2 重新发布。 " + `ACCESS_KEY="fixture prefix ghp_fixtureToken0123456789 fixture suffix"` + " 后续核对。",
+		},
+		"summary": "配置核对。" + heading +
+			`SERVICE_PRIVATE_KEY="fixture escaped\r\n tail"` + "\nservice.secret='fixture actual\n tail'\n离线核对证据。",
+	})
+
+	want := "先处理 F1 和 F2。\nexport dB_PassWord=[REDACTED] # 核对轮换\n" +
+		"Db.Passwd: '[REDACTED]'\nDB_PASSWORD=[REDACTED]\nSECRET=\n保留下一行操作。\n\n" +
+		"- F1 核对发布配置。 " + `{"service_api_key":"[REDACTED]","status":"rotate"}` + "\n" +
+		"- F2 重新发布。 " + `ACCESS_KEY="[REDACTED]"` + " 后续核对。" + heading +
+		`SERVICE_PRIVATE_KEY="[REDACTED]"` + "\nservice.secret='[REDACTED]'\n离线核对证据。"
+	if got := reviewAttentionContent(verdict, &store.Task{}); got != want {
+		t.Fatal("expected config values to be fully masked while preserving the brief, findings, and appendix")
+	}
 }
