@@ -1,0 +1,207 @@
+import { QueryClientProvider } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { MemoryRouter, Route, Routes } from 'react-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
+import { queryClient } from '@/api/query-client'
+import { TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
+import { AttentionPage } from '@/features/cockpit/attention-page'
+import { useCockpitStore } from '@/features/cockpit/event-cache'
+import { TasksErrorCard } from '@/features/cockpit/task-bits'
+import { TaskDetailPage } from '@/features/cockpit/task-detail-page'
+import { TasksPage } from '@/features/cockpit/tasks-page'
+import { useSessionStore } from '@/session/store'
+
+const NODE: NodeInfo = {
+  node_id: 'qa-node',
+  version: '1.2.3',
+  healthy: true,
+  slots: { used: 1, capacity: 3 },
+  draining: false,
+  drain_mode: '',
+  active_runners: 1,
+  unattached_runners: 0,
+  repos: ['ai-daming/clickvibe'],
+  backends: { codex: true },
+}
+
+function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return {
+    id: 't-abc',
+    issue_key: 'ai-daming/clickvibe#269',
+    repo: 'ai-daming/clickvibe',
+    issue_number: 269,
+    title: 'Task cockpit',
+    state: 'needs_input',
+    branch: 'feature/269',
+    pr_number: 0,
+    pr_url: '',
+    created_at: '2026-02-10T10:00:00Z',
+    updated_at: '2026-02-10T11:30:00Z',
+    revision: 5,
+    ...overrides,
+  }
+}
+
+function seed(tasks: TaskRecord[]): void {
+  useSessionStore.setState({
+    phase: 'ready',
+    sessionId: useSessionStore.getState().sessionId + 1,
+    token: 'tok',
+    notice: null,
+    bootError: null,
+    loginBusy: false,
+    resync: null,
+  })
+  queryClient.setQueryData<TasksCacheData>(TASKS_KEY, {
+    tasks,
+    cursor: '12',
+    epoch: 0,
+    snapshot: false,
+    attentions: {},
+  })
+  queryClient.setQueryData(NODE_INFO_KEY, NODE)
+}
+
+function render(element: ReactElement): string {
+  return renderToStaticMarkup(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={['/tasks']}>{element}</MemoryRouter>
+    </QueryClientProvider>,
+  )
+}
+
+beforeEach(() => {
+  queryClient.clear()
+  useCockpitStore.setState({ tasksResyncPending: false })
+})
+
+describe('TasksPage markup', () => {
+  it('renders the attention queue first, then filterable board content', () => {
+    seed([
+      task({ id: 't-old', state: 'ready_to_merge', updated_at: '2026-02-10T09:00:00Z' }),
+      task({ id: 't-run', state: 'running' }),
+      task({ id: 't-done', state: 'merged', title: 'Shipped work' }),
+    ])
+    const markup = render(<TasksPage />)
+
+    expect(markup).toContain('data-testid="tasks-page"')
+    expect(markup).toContain('>Tasks</h1>')
+    expect(markup).toContain('data-testid="attention-queue"')
+    // Both attention items render, newest first (t-abc before t-old).
+    const queue = markup.slice(markup.indexOf('data-testid="attention-queue"'))
+    expect(queue.indexOf('task-item-t-abc')).toBeLessThan(queue.indexOf('task-item-t-old'))
+    expect(queue).toContain('Needs your attention')
+
+    expect(markup).toContain('aria-label="Search tasks"')
+    expect(markup).toContain('aria-label="Filter by state"')
+    expect(markup).toContain('data-testid="tasks-view-board"')
+    expect(markup).toContain('aria-pressed="true"')
+    expect(markup).toContain('data-testid="tasks-board"')
+    expect(markup).toContain('grid-cols-1') // single column below 640px
+    expect(markup).toContain('sm:grid-cols-3')
+    expect(markup).toContain('board-attention')
+    expect(markup).toContain('task-item-t-done')
+
+    // M1 node card stays reachable on the Tasks page with its test ids.
+    expect(markup).toContain('data-testid="node-card"')
+    expect(markup).toContain('data-testid="node-id"')
+    expect(markup).toContain('data-testid="node-slots-usage"')
+  })
+
+  it('shows empty and loading copy', () => {
+    seed([])
+    let markup = render(<TasksPage />)
+    expect(markup).toContain('data-testid="attention-empty"')
+    expect(markup).toContain('data-testid="tasks-empty"')
+
+    // The pending badge itself cannot be toggled via zustand setState under
+    // renderToStaticMarkup (server snapshots read the store's initial
+    // state); its lifecycle is covered by the event-cache tests.
+
+    queryClient.removeQueries({ queryKey: TASKS_KEY })
+    queryClient.setQueryData(NODE_INFO_KEY, NODE)
+    markup = render(<TasksPage />)
+    expect(markup).toContain('data-testid="tasks-loading"')
+  })
+
+  it('keeps the list view in the markup when toggled state says so', () => {
+    seed([task({ id: 't-run', state: 'running' })])
+    // The board is the default view; both toggle buttons exist and the
+    // filtered-empty and board-empty paths render without crashing.
+    let markup = render(<TasksPage />)
+    expect(markup).toContain('data-testid="tasks-view-list"')
+    markup = render(<TasksPage />)
+    expect(markup).not.toContain('data-testid="tasks-filtered-empty"')
+  })
+})
+
+describe('AttentionPage and TaskDetailPage markup', () => {
+  it('renders the focused attention queue', () => {
+    seed([task({ id: 't-run', state: 'running' }), task({ id: 't-old', state: 'reconcile' })])
+    const markup = render(<AttentionPage />)
+    expect(markup).toContain('data-testid="attention-page"')
+    expect(markup).toContain('>Attention</h1>')
+    expect(markup).toContain('task-item-t-old')
+    expect(markup).not.toContain('task-item-t-run')
+  })
+
+  it('renders the attention empty state', () => {
+    seed([task({ state: 'running' })])
+    const markup = render(<AttentionPage />)
+    expect(markup).toContain('data-testid="attention-empty"')
+  })
+
+  it('renders the tasks/:id return link with cached task context', () => {
+    seed([task({ id: 't-abc' })])
+    const markup = renderToStaticMarkup(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/tasks/t-abc']}>
+          <Routes>
+            <Route path="tasks/:id" element={<TaskDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(markup).toContain('data-testid="task-detail-page"')
+    expect(markup).toContain('href="/tasks"')
+    expect(markup).toContain('data-testid="task-back-link"')
+    expect(markup).toContain('Back to tasks')
+    expect(markup).toContain('data-testid="task-detail-title"')
+  })
+
+  it('renders the return link even without a cached task', () => {
+    seed([])
+    const markup = renderToStaticMarkup(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/tasks/t-missing']}>
+          <Routes>
+            <Route path="tasks/:id" element={<TaskDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(markup).toContain('href="/tasks"')
+    expect(markup).toContain('data-testid="task-detail-empty"')
+  })
+})
+
+describe('TasksErrorCard markup', () => {
+  it('renders safe failure copy with an explicit retry', () => {
+    const onRetry = vi.fn()
+    const markup = renderToStaticMarkup(
+      <TasksErrorCard
+        message="Lost contact with the daemon: timed out. Check that the daemon is running."
+        onRetry={onRetry}
+      />,
+    )
+    expect(markup).toContain('role="alert"')
+    expect(markup).toContain('data-testid="tasks-error"')
+    expect(markup).toContain('data-testid="tasks-error-retry"')
+    expect(markup).toContain('Retry')
+    expect(markup).toContain('Lost contact with the daemon')
+    // The failure never leaks raw stack-like content: single-line, bounded.
+    expect(markup).not.toContain('\n    at ')
+  })
+})

@@ -1,0 +1,196 @@
+import type { ApiFailure } from '@/lib/api-error'
+import { getJson } from '@/lib/http'
+
+export const TASKS_PATH = '/api/v1/tasks'
+
+/**
+ * `GET /api/v1/tasks` snapshot plus the exact stream cursor it was taken at.
+ * The daemon's cursor is a non-negative int64 rendered as a decimal string;
+ * it must never pass through a JS number.
+ */
+export interface TasksSnapshot {
+  /** Go nil slices marshal as null; normalized to an empty array here. */
+  tasks: TaskRecord[]
+  streamCursor: string
+}
+
+/** Only the fields the cockpit renders; the rest of the wire payload is ignored. */
+export interface TaskRecord {
+  id: string
+  issue_key: string
+  repo: string
+  issue_number: number
+  title: string
+  state: string
+  branch: string
+  pr_number: number
+  pr_url: string
+  created_at: string
+  updated_at: string
+  revision: number
+}
+
+export interface AttentionRecord {
+  id: number
+  task_id: string
+  kind: string
+  status: 'open' | 'resolved'
+  prompt_text: string
+  /** Task revision the attention was created at (guards replay order). */
+  revision: number
+}
+
+/** Cache entry for the single shared tasks query (`GET /api/v1/tasks`). */
+export interface TasksCacheData {
+  tasks: TaskRecord[]
+  /** Exact cursor string of the snapshot this array was built from. */
+  cursor: string
+  /** Timeline epoch the content belongs to (bumped on every resync). */
+  epoch: number
+  /** True while the content came straight from a GET and awaits merge. */
+  snapshot: boolean
+  /** Attention overlay by task id; entries with status 'resolved' are tombstones. */
+  attentions: Record<string, AttentionRecord>
+}
+
+/** Task states whose open attention means a human decision is pending. */
+export const ATTENTION_STATES: readonly string[] = ['needs_input', 'ready_to_merge', 'reconcile']
+
+/** States after which no open attention can exist. */
+export const TERMINAL_TASK_STATES: readonly string[] = ['merged', 'cancelled']
+
+export const TASK_STATES: readonly string[] = [
+  'waiting_deps',
+  'queued',
+  'running',
+  'needs_input',
+  'reviewing',
+  'ready_to_merge',
+  'merging',
+  'merged',
+  'reconcile',
+  'cancelled',
+]
+
+export function isAttentionState(state: string): boolean {
+  return ATTENTION_STATES.includes(state)
+}
+
+export function isTerminalTaskState(state: string): boolean {
+  return TERMINAL_TASK_STATES.includes(state)
+}
+
+export const TASKS_KEY = ['tasks', 'list'] as const
+
+/**
+ * Exact int64 cursor helpers. Cursors are decimal digit strings of at most 19
+ * digits; comparisons pad to equal length so `'9' < '10'` holds lexically.
+ */
+/** int64 cursors are decimal digit strings within the signed range. */
+const CURSOR_MAX = '9223372036854775807'
+
+export function isCursorString(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{1,19}$/.test(value)) return false
+  const digits = value.replace(/^0+(?=\d)/, '')
+  return digits.length < CURSOR_MAX.length || digits <= CURSOR_MAX
+}
+
+export function compareCursors(a: string, b: string): number {
+  const left = a.padStart(19, '0')
+  const right = b.padStart(19, '0')
+  return left === right ? 0 : left < right ? -1 : 1
+}
+
+export function maxCursor(a: string, b: string): string {
+  return compareCursors(a, b) >= 0 ? a : b
+}
+
+function isTaskRecord(value: unknown): value is TaskRecord {
+  if (typeof value !== 'object' || value === null) return false
+  const task = value as Record<string, unknown>
+  return (
+    typeof task.id === 'string' &&
+    task.id !== '' &&
+    typeof task.issue_key === 'string' &&
+    typeof task.repo === 'string' &&
+    typeof task.title === 'string' &&
+    typeof task.issue_number === 'number' &&
+    Number.isSafeInteger(task.issue_number) &&
+    typeof task.state === 'string' &&
+    typeof task.created_at === 'string' &&
+    typeof task.updated_at === 'string' &&
+    typeof task.revision === 'number' &&
+    Number.isSafeInteger(task.revision) &&
+    task.revision >= 0
+  )
+}
+
+export function isAttentionRecord(value: unknown): value is AttentionRecord {
+  if (typeof value !== 'object' || value === null) return false
+  const attention = value as Record<string, unknown>
+  return (
+    typeof attention.id === 'number' &&
+    Number.isSafeInteger(attention.id) &&
+    attention.id > 0 &&
+    typeof attention.task_id === 'string' &&
+    attention.task_id !== '' &&
+    typeof attention.kind === 'string' &&
+    typeof attention.revision === 'number' &&
+    Number.isSafeInteger(attention.revision) &&
+    attention.revision >= 0 &&
+    (attention.status === 'open' || attention.status === 'resolved') &&
+    typeof attention.prompt_text === 'string'
+  )
+}
+
+export function parseTaskRecord(value: unknown): TaskRecord | undefined {
+  if (!isTaskRecord(value)) return undefined
+  return {
+    id: value.id,
+    issue_key: value.issue_key,
+    repo: value.repo,
+    issue_number: value.issue_number,
+    title: value.title,
+    state: value.state,
+    branch: typeof value.branch === 'string' ? value.branch : '',
+    pr_number: Number.isSafeInteger(value.pr_number) ? value.pr_number : 0,
+    pr_url: typeof value.pr_url === 'string' ? value.pr_url : '',
+    created_at: value.created_at,
+    updated_at: value.updated_at,
+    revision: value.revision,
+  }
+}
+
+function malformed(message: string): ApiFailure {
+  return { kind: 'malformed', status: 200, message }
+}
+
+export function parseTasksSnapshot(body: unknown): TasksSnapshot {
+  if (typeof body !== 'object' || body === null) throw malformed('Expected a JSON task snapshot.')
+  const raw = body as { tasks?: unknown; stream_cursor?: unknown }
+  if (!isCursorString(raw.stream_cursor)) {
+    throw malformed('The task snapshot was missing its stream cursor.')
+  }
+  if (raw.tasks === null) return { tasks: [], streamCursor: raw.stream_cursor }
+  if (!Array.isArray(raw.tasks)) throw malformed('The task snapshot carried an unexpected tasks payload.')
+  const tasks: TaskRecord[] = []
+  for (const item of raw.tasks) {
+    const task = parseTaskRecord(item)
+    if (task === undefined) throw malformed('A task entry was missing required fields.')
+    tasks.push(task)
+  }
+  return { tasks, streamCursor: raw.stream_cursor }
+}
+
+/**
+ * GET /api/v1/tasks. A null `tasks` array (Go nil slice) is normalized to
+ * `[]`; the snapshot cursor stays an exact string.
+ */
+export async function fetchTasks(
+  token: string,
+  fetchImpl?: typeof fetch | undefined,
+  signal?: AbortSignal | undefined,
+): Promise<TasksSnapshot> {
+  const body = await getJson<unknown>({ token, path: TASKS_PATH, fetchImpl, signal })
+  return parseTasksSnapshot(body)
+}
