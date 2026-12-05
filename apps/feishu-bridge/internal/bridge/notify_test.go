@@ -31,6 +31,61 @@ const (
 	approveVerdictSuffix = `,"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`
 )
 
+const (
+	// Expected recovery guidance for notifications and replies.
+	mergeReconcileGuidance       = "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
+	defaultReconcileGuidance     = "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
+	verifyMergeReconcileGuidance = mergeVerificationHint + "核对上一次运行后，管理员可回复 /resume 完成合并提交核对并完成交付，或回复 /cancel 取消任务。"
+	closeIssueReconcileGuidance  = "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 核对并完成源 Issue 关闭，或回复 /cancel 取消任务。"
+	invalidReconcileGuidance     = "待确认的操作记录无效，请人工检查。核对上一次运行后，管理员可回复 /cancel 取消任务。"
+)
+
+var reconcileCases = []struct {
+	name, pendingEffect, wantStage, wantGuidance string
+}{
+	{"merge", "merge:abc123", "（合并交付阶段）", mergeReconcileGuidance},
+	{"push", "push:abc123", "（开发执行阶段）", defaultReconcileGuidance},
+	{"create_pr", "create_pr:abc123", "（开发执行阶段）", defaultReconcileGuidance},
+	{"update_pr_body", "update_pr_body:abc123", "（开发执行阶段）", defaultReconcileGuidance},
+	{"empty", "", "", defaultReconcileGuidance},
+	{"unknown", "other:merge:abc123", "", invalidReconcileGuidance},
+}
+
+func TestReconcileOutboxGuidance(t *testing.T) {
+	const cause = "Push failed with HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling /retry-merge and resolve_unmerged."
+	const wantCause = "Push failed with HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling ／retry-merge and resolve＿unmerged."
+	for _, tc := range reconcileCases {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+			detail.PendingEffect = tc.pendingEffect
+			detail.ReconcileReason = cause + " If the remote write did not happen, use resume."
+			if tc.name == "merge" {
+				detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged."
+			}
+			attention := *testAttention(kindReconcile, 12, 3)
+			attention.PromptText = "Reply /retry-merge immediately."
+			binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+			got := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention)).Text
+			want := "⚠️ 任务执行异常，需要人工核对" + tc.wantStage + "\n" + tc.wantGuidance + "\n原因：" + wantCause + "\n" + issueLink
+			if got != want {
+				t.Fatalf("reconcile notification = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestReconcileOutboxKeepsGuidanceWithLongReason(t *testing.T) {
+	detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+	detail.PendingEffect = "merge:abc123"
+	detail.ReconcileReason = strings.Repeat("问", maxFeishuText)
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	item := (&Service{}).attentionOutbox(binding, detail, *testAttention(kindReconcile, 12, 3))
+	got := decodePayload(t, item).Text
+	if !strings.Contains(got, mergeReconcileGuidance) || !strings.HasSuffix(got, "\n"+issueLink) {
+		t.Fatalf("long reconcile notification lost its guidance or issue link")
+	}
+}
+
 // renderReadyToMerge renders one ready_to_merge payload for a review report.
 func renderReadyToMerge(t *testing.T, report, link string) store.OutboundPayload {
 	t.Helper()
