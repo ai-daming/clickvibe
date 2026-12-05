@@ -12,8 +12,8 @@ import (
 
 func TestEmbeddedIndex(t *testing.T) {
 	ui := New()
-	const heading = "<h1>ClickVibe Web Console</h1>"
-	for _, target := range []string{"/", "/index.html", "/tasks/issue-1", "/tasks/issue-1/"} {
+	const title = "<title>ClickVibe Web Console</title>"
+	for _, target := range []string{"/", "/index.html", "/tasks", "/attention", "/settings", "/stats", "/tasks/issue-1", "/tasks/issue-1/"} {
 		t.Run(target, func(t *testing.T) {
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				response := httptest.NewRecorder()
@@ -22,11 +22,43 @@ func TestEmbeddedIndex(t *testing.T) {
 					!strings.HasPrefix(response.Header().Get("Content-Type"), "text/html") {
 					t.Fatalf("%s %s: status %d, headers %v", method, target, response.Code, response.Header())
 				}
-				if method == http.MethodGet && !strings.Contains(response.Body.String(), heading) {
-					t.Fatalf("missing heading in %q", response.Body.String())
+				if method == http.MethodGet && !strings.Contains(response.Body.String(), title) {
+					t.Fatalf("missing title in %q", response.Body.String())
 				}
 				if method == http.MethodHead && response.Body.Len() != 0 {
 					t.Fatalf("HEAD response has a body: %q", response.Body.String())
+				}
+			}
+		})
+	}
+}
+
+// TestFallbackSelection verifies the dist/fallback switch in both compile
+// states: without a console build (dist carries only .gitkeep) the tracked
+// stub is served; with a build, dist/index.html wins.
+func TestFallbackSelection(t *testing.T) {
+	const stub = "<h1>ClickVibe Web Console</h1>"
+	const built = "<!doctype html><html><head><title>ClickVibe Web Console</title></head><body><div id=\"root\"></div></body></html>"
+	fallback := fstest.MapFS{"index.html": {Data: []byte(stub)}}
+	for _, test := range []struct {
+		name string
+		dist fstest.MapFS
+		want string
+	}{
+		{"fresh checkout", fstest.MapFS{".gitkeep": {Data: []byte("")}}, stub},
+		{"built console", fstest.MapFS{
+			".gitkeep":               {Data: []byte("")},
+			"index.html":             {Data: []byte(built)},
+			"assets/app-9jYW8iu_.js": {Data: []byte("export const app = true;")},
+		}, built},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var ui http.Handler = handler{dist: selectDist(test.dist, fallback)}
+			for _, target := range []string{"/", "/tasks"} {
+				response := httptest.NewRecorder()
+				ui.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+				if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), test.want) {
+					t.Fatalf("%s: status %d, body %q", target, response.Code, response.Body.String())
 				}
 			}
 		})
