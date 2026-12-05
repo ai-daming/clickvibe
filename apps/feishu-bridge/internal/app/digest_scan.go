@@ -131,11 +131,12 @@ func (a *App) digestNodeSnapshots(ctx context.Context) *digestSnapshots {
 	return out
 }
 
-// digestDownstream counts, per canonical issue key, the distinct direct
+// digestDownstreamIDs counts, per canonical issue key, the distinct direct
 // waiting_deps dependents across every visible node, deduplicated by the
-// dependent task's own canonical issue key. Computed once per pass and
-// shared by every route.
-func digestDownstream(snapshots *digestSnapshots) map[string]int {
+// dependent task's own canonical issue key, and returns the sorted
+// dependent keys. The count map and the ID list always agree: digestDownstream
+// derives its counts from this single computation.
+func digestDownstreamIDs(snapshots *digestSnapshots) map[string][]string {
 	seen := make(map[string]map[string]bool)
 	for _, node := range snapshots.byNode {
 		for _, task := range node.tasks {
@@ -158,9 +159,27 @@ func digestDownstream(snapshots *digestSnapshots) map[string]int {
 			}
 		}
 	}
-	counts := make(map[string]int, len(seen))
+	ids := make(map[string][]string, len(seen))
 	for key, dependents := range seen {
-		counts[key] = len(dependents)
+		list := make([]string, 0, len(dependents))
+		for dependent := range dependents {
+			list = append(list, dependent)
+		}
+		sort.Strings(list)
+		ids[key] = list
+	}
+	return ids
+}
+
+// digestDownstream counts, per canonical issue key, the distinct direct
+// waiting_deps dependents across every visible node, deduplicated by the
+// dependent task's own canonical issue key. Computed once per pass and
+// shared by every route.
+func digestDownstream(snapshots *digestSnapshots) map[string]int {
+	ids := digestDownstreamIDs(snapshots)
+	counts := make(map[string]int, len(ids))
+	for key, list := range ids {
+		counts[key] = len(list)
 	}
 	return counts
 }

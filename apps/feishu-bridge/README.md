@@ -15,6 +15,7 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 - **话题内取消**：排队或等待依赖时，`/cancel` 只提供进展提示，自然语言仍可查询任务。对账阶段由项目管理员使用有效的 attention ID 和版本执行取消，Daemon 核对未收尾的执行进程。
 - **发送幂等 outbox**：事件驱动的飞书通知走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
 - **工作时段注意力汇总（可选，默认关闭）**：按顶层可选 `attention_reminder` 策略，在每个触发窗口内只读扫描各 route 对应 daemon 的未关闭 open attention，仅当存在超过最小滞留时长的阻塞任务时，在该 route 的群会话发送 **一张** Schema 2.0 汇总卡片（含任务标识、人工阶段、滞留时长、同仓库安全 GitHub Issue/PR 双链接、恒展示的下游 `waiting_deps` 阻塞计数、独立的部分可见性告知与溢出计数、收尾指路行；无任何变更指令，无空日报）。详见下文 [工作时段注意力汇总](#工作时段注意力汇总attention_reminder)。
+- **群注意力看板（可选，默认关闭）**：按 route 可选 `attention_dashboard` 开关，为每个启用的 bot/群维护 **一张** 常驻 Schema 2.0 看板卡片：只在存在待人工介入任务（needs_input / ready_to_merge / reconcile）时创建并置顶，之后原地更新；全部解决后显示绿色空态，超出飞书编辑窗口时安全换卡。详见下文 [群注意力看板](#群注意力看板attention_dashboard)。
 
 ## 运行环境
 
@@ -147,6 +148,34 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu
 - **展示与提及**。每行包含任务编号、人工阶段、滞留时长、可用的 GitHub Issue 和同仓 PR 链接，以及直接依赖该任务的不同 `waiting_deps` 任务数，含 0。跨仓任务按快照中的规范 `DependsOn` 键匹配。审批项提及 route 的合法审批人。其他项提及匹配当前 bot、群、仓库及已绑定的任务和节点的 requester，缺少有效 requester 时按项使用审批人。两种格式都按预算整行取舍，遗漏的任务或提及人数单独标注。处理请进入对应任务话题。
 - **数据库兼容性**。SQLite schema v2 增量创建 `digest_claims`。升级前自动生成数据库快照。旧版二进制会拒绝打开较新的 schema。
 
+## 群注意力看板（attention_dashboard）
+
+`attention_dashboard` 是可选的 per-route 布尔开关，默认 `false`，旧配置可直接使用。为某个 route 启用后，桥接进程为该 bot/群组合维护恰好一张常驻看板卡片：
+
+```json
+{
+  "routes": [
+    {
+      "bot": "main-bot",
+      "chat_id": "oc_clickvibe_group_id",
+      "repo": "ai-daming/clickvibe",
+      "attention_dashboard": true
+    }
+  ]
+}
+```
+
+- **触发与节流**。启动快照、SSE resync、`task.updated`、`attention.changed` 事件通过一个容量为一的非阻塞信号唤醒监督下的串行刷新循环（run 进度、心跳等无关帧不触发）；信号在去抖窗口（约 2 秒）内合并，刷新进行期间到达的信号保留到下一轮。刷新并行读取已配置节点的快照以统计下游阻塞，同时向 route 所属节点核对未关闭的 attention（与定时汇总共用 #242 的快照/明细原语，无最短滞留门槛、无提及、无绑定读取），仅列出 `needs_input` / `ready_to_merge` / `reconcile` 三种开放状态。
+- **只建一张卡，只对可行动工作建卡**。群内没有看板卡且存在待介入任务时才创建（稳定 UUID）；创建成功后用官方 [Pin 接口](https://open.feishu.cn/document/server-docs/im-v1/pin/create)（`POST /open-apis/im/v1/pins`，body 为 `message_id`）尽力置顶一次。任务全部解决后更新为绿色空态，新任务出现后更新为橙色。飞书明确确认旧消息已消失或已进入安全换卡流程时，才会创建替换卡片。
+- **展示内容**。每行为稳定 Issue 标识、人工阶段、固定中文安全原因（needs_input/ready_to_merge 为固定文案；reconcile 优先显示受信任的 `pending_effect` 枚举映射标签，如「核对原因：待确认合并结果」，原始 SHA/prompt 永不上卡）、精确的直接 `waiting_deps` 下游阻塞任务数与最多若干个有序依赖标识（超出行内「等 N 个」披露）、同仓库且经严格校验的 GitHub Issue/PR 双链接。卡片正文不含时间戳、不含提及、不含任何私有字段；行数与卡片组件数受飞书上限约束，溢出以「另有 N 项未展示」显式披露。
+- **派发安全**。创建、更新、置顶和取消置顶都在传输准备完成后持久记录派发状态。关停时中断读取和去抖，停止接纳新的写请求，已通过持久化派发门的请求可在关停宽限期内完成，并记录回执或隔离原因。飞书以有效的 HTTP 200 响应明确拒绝创建或 PATCH 所用的凭证（业务码 `99991663` 或 `99991671`）时，桥接释放该次派发记录并清除对应的缓存令牌，将重试留给独立的后续刷新，例如凭证恢复后的启动刷新。
+- **隔离核对**。创建结果未知时跨重启隔离，由人工核对。PATCH 结果未知时，桥接通过[读取单条消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/get)请求 `card_msg_content_type=user_card_content`，并为该路由每隔约 30 秒安排一次只读核对，最多五次。启动时也会核对遗留记录。只有远端内容与待写内容一致，或 GET 确认指定旧消息已删除，才会解除隔离。GET 的 HTTP 400 业务码 `230110` 或成功响应中该消息的 `deleted: true` 均可确认删除。读到旧内容或 GET 失败时维持隔离。如需人工恢复，请由有权限的群管理员在群设置允许时撤回警告中指定的看板，再重启桥接以核实该消息确已消失。
+- **换卡**。根据[官方 PATCH 错误码](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/patch)，结构有效的 HTTP 400 / `230011`（撤回）或 `230110`（删除）可直接换卡。HTTP 400 / `230031` 表示发送已超过 14 天编辑窗口。桥接会记录换卡状态，如果旧卡的 Pin 已发送且未明确拒绝，就对旧消息调用一次[取消 Pin 接口](https://open.feishu.cn/document/server-docs/im-v1/pin/delete)（`DELETE /open-apis/im/v1/pins/:message_id`）。确认取消后再建卡，并保留聊天中的旧消息。旧 Pin 从未派发或已被明确拒绝时，可以直接换卡。若取消结果不明、受权限限制或回执未能入库，桥接暂停换卡，后续刷新仅核对该消息是否消失。管理员可撤回警告中指定的旧看板，再等待下次刷新或重启桥接。通用 403/404/429/5xx、鉴权失败、畸形回执和超时均不构成换卡依据。
+- **置顶一次性**。置顶持久标记（pending → pinning）同样在传输层 after-prep 门内提交；一旦离开 pending（含崩溃遗留的 pinning）绝不再试同一置顶。置顶失败（含无权限）只记录单行脱敏警告，卡片仍可正常 PATCH。崩溃发生在回执之后、置顶之前时，pin_state 仍为 pending，下一个刷新会补做这唯一一次置顶。
+- **读失败恢复与展示上限**。快照或必需明细读取失败时保留上一张已确认视图，仅对受影响的路由约每 30 秒重新读取，恢复后再用当前视图决定是否更新。每轮按稳定标识核对最多 200 个候选任务。超出的候选数在卡片中单独提示；仍有未核对候选时保留橙色提示。卡片大小造成的展示溢出另行计数。渲染指纹未变化时跳过 PATCH。
+- **数据库兼容**。schema 仍为 v2；看板表 `dashboard_cards` 随 baseSchema 增量创建（`CREATE TABLE IF NOT EXISTS`），旧版二进制打开不受影响；已盖章 v2 的存量库由启用看板的 worker 在启动时调用幂等的 `EnsureDashboardSchema` 补建，不触碰任何既有行。
+- **权限**。卡片创建/更新沿用现有 `im:message`、`im:message:send_as_bot` 发送权限；更新卡片也可使用 `im:message:update`。置顶和取消置顶支持 `im:message`、`im:message:send_as_bot`、`im:message.pins:write_only` 中任一权限，并受群设置限制。PATCH 隔离核对使用 [读取单条消息接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/get)，需要 `im:message:readonly` 或 `im:message`。
+
 ### 本地 QA
 
 从 `apps/feishu-bridge` 运行以下命令，从离线测试导出实际生成的 Schema 2.0 卡片内容到 Git 之外的目录。
@@ -155,4 +184,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu
 digest_qa_dir=$(mktemp -d)
 CLICKVIBE_DIGEST_EXPORT_DIR="$digest_qa_dir" go test -count=1 -v ./internal/feishu -run '^TestDigestCardQAExport$'
 python3 -m json.tool "$digest_qa_dir/attention-digest-card.schema2.json"
+```
+
+看板卡片的对应导出（`blocked.json` 为被飞书明确拒收的建卡请求实际内容，`empty.json` 为绿色空态 PATCH 实际内容；均为离线测试中的假数据）：
+
+```sh
+dash_qa_dir=$(mktemp -d)
+CLICKVIBE_DASHBOARD_EXPORT_DIR="$dash_qa_dir" go test -count=1 -v ./internal/app -run '^TestDashboardCardQAExport$'
+python3 -m json.tool "$dash_qa_dir/blocked.json"
+python3 -m json.tool "$dash_qa_dir/empty.json"
 ```

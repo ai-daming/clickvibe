@@ -182,6 +182,9 @@ func (s *Service) streamLoop(ctx context.Context, st *nodeState, work chan nodeW
 		streamErr := st.client.Stream(ctx, cursor, func(ev daemonclient.Event) error {
 			if ev.Type == "resync" {
 				st.resynced = true
+				// Resync reception wakes the dashboard too: the following
+				// snapshot may change what the card should show.
+				s.NotifyDashboardRefresh()
 				s.logger().Info("daemon requested resync; pulling snapshot", "node", st.client.ID())
 				return nil
 			}
@@ -282,6 +285,10 @@ func (s *Service) bootstrap(ctx context.Context, st *nodeState, work chan nodeWo
 				return err
 			}
 		}
+		// The dashboard refresh pass re-reads authoritative state after the
+		// snapshot, so one coalesced signal per bootstrap (startup or SSE
+		// resync) is enough.
+		s.NotifyDashboardRefresh()
 		if !validEventID(snap.Cursor) {
 			return nil // daemon did not expose a valid snapshot cursor yet
 		}
@@ -298,6 +305,10 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			s.logger().Warn("malformed task.updated payload dropped", "err", err)
 			return nil
 		}
+		// A task state change may move a dashboard item; the refresh pass
+		// filters by route and re-reads live state, so the signal itself is
+		// cheap and nonblocking.
+		s.NotifyDashboardRefresh()
 		return s.processTask(ctx, st, &task)
 	case "attention.changed":
 		var attention daemonclient.Attention
@@ -305,6 +316,9 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			s.logger().Warn("malformed attention.changed payload dropped", "err", err)
 			return nil
 		}
+		// Resolution frames must also wake the dashboard: an empty item list
+		// is what PATCHes the card to its green empty view.
+		s.NotifyDashboardRefresh()
 		return s.handleAttentionEvent(ctx, st, &attention)
 	case "run.progress":
 		var progress daemonclient.Progress
