@@ -42,19 +42,19 @@ func FitsPlainOutgoingBudget(text string) bool {
 // message can keep the link the user must click.
 var issueURLTailRe = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/\d+`)
 
+// PlainOutgoingBudget is the text rune budget after reserving room for
+// newlines and the requested number of validated mention tags.
+func PlainOutgoingBudget(mentionCount int) int {
+	const perMention = 64
+	return max(0, maxOutgoingRunes-mentionCount*perMention)
+}
+
 // clipOutgoing clips text so the full outgoing payload (text plus one newline
 // per trusted mention tag) fits maxOutgoingRunes, cutting on rune boundaries.
 // When the text contains a GitHub issue/PR URL that clipping would drop, the
 // URL is preserved as a trailing tail so the actionable link always survives.
 func clipOutgoing(text string, mentionCount int) string {
-	// Reserve a generous fixed budget per mention tag (~57 runes plus a
-	// newline); mentions are appended after the text and must never be
-	// truncated away.
-	const perMention = 64
-	budget := maxOutgoingRunes - mentionCount*perMention
-	if budget < 0 {
-		budget = 0
-	}
+	budget := PlainOutgoingBudget(mentionCount)
 	r := []rune(text)
 	if len(r) <= budget {
 		return text

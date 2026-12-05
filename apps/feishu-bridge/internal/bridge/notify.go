@@ -193,21 +193,36 @@ const needsInputIntro = "任务想跟你确认几个问题："
 // attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
+	// Bound replies and external roots both carry the destination bot and
+	// chat in the binding. Resolve its current route before selecting mentions.
+	var route config.Route
+	var scoped bool
+	if s.Config != nil {
+		route, scoped = s.Config.Route(binding.Bot, binding.ChatID)
+		scoped = scoped && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID)
+	}
 	var prefix, instructions string
 	var mentions []string
+	if scoped {
+		mentions = attentionMentions(attention.Kind, binding.RequesterOpenID, route.MergeApprovers)
+	}
 	var core, appendix string
 	switch attention.Kind {
 	case kindNeedsInput:
-		mentions = mentionList(binding.RequesterOpenID)
 		prefix = needsInputIntro
 		instructions = "请在此话题回复。"
 		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
 	case kindReadyToMerge:
 		prefix = mergeReadyHeader
-		instructions = mergeReadyPrompt
+		// Reuse the scoped, valid approver mention audience: the approval
+		// prefix rides only with at least one valid configured approver,
+		// while the shared rework sentence stays on every route.
+		instructions = mergeReadyRework
+		if len(mentions) > 0 {
+			instructions = mergeReadyApprovalPrefix + instructions
+		}
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 	case kindReconcile:
-		mentions = mentionList(binding.RequesterOpenID)
 		prefix = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect)
 		// Split before redacting and flattening the diagnostic, so each block
 		// stays bounded and the appendix heading can still be recognized.
@@ -220,12 +235,8 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		if core == "" && appendix == "" {
 			core, appendix = diagnosticLayers(attention.PromptText)
 		}
-		if s.Config != nil {
-			route, ok := s.Config.Route(binding.Bot, binding.ChatID)
-			if ok && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID) &&
-				sameOpenAttention(detail.Attention, &attention) {
-				instructions = recoveryNotice("", route, binding, &detail, nil)
-			}
+		if scoped && sameOpenAttention(detail.Attention, &attention) {
+			instructions = recoveryNotice("", route, binding, &detail, nil)
 		}
 	}
 	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
@@ -336,9 +347,16 @@ func reconcileStageNote(pendingEffect string) string {
 }
 
 const (
-	mergeReadyHeader   = "✅ 任务已完成，等待合并审批。\n改动摘要："
-	mergeReadyPrompt   = "回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
-	emptyReviewSummary = "（审查报告为空）"
+	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要："
+	// mergeReadyRework is the shared, always-available rework sentence for
+	// every route; mergeReadyApprovalPrefix is prepended only when the
+	// scoped route carries at least one valid configured approver (the
+	// audience mentioned natively) and names who may approve and by which
+	// standalone command. Degraded scopes therefore omit every approval
+	// command.
+	mergeReadyApprovalPrefix = "仅项目管理员/合并审批人可单独回复「批准」或 /approve 批准合并；"
+	mergeReadyRework         = "直接回复修改意见（或 /reply 意见）会打回返工。"
+	emptyReviewSummary       = "（审查报告为空）"
 )
 
 // reviewContentField is one review report content field decoded tolerantly:
@@ -402,6 +420,19 @@ func mentionList(ids ...string) []string {
 		return nil
 	}
 	return out
+}
+
+func attentionMentions(kind, requester string, approvers []string) []string {
+	switch kind {
+	case kindNeedsInput, kindReconcile:
+		if ids := feishu.ValidMentionOpenIDs([]string{requester}); len(ids) != 0 {
+			return ids
+		}
+	case kindReadyToMerge:
+	default:
+		return nil
+	}
+	return feishu.ValidMentionOpenIDs(approvers)
 }
 
 // decodeEventPayload strictly decodes a typed SSE payload; malformed frames

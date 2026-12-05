@@ -17,19 +17,162 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-func TestReconcileAlertMentionsOnlyTheRequester(t *testing.T) {
-	svc, _ := newTestService(t, testRoute("compact"))
-	task := daemonclient.TaskDetail{Task: testTask("reconcile")}
-	attention := daemonclient.Attention{ID: 10, Kind: kindReconcile}
-	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
-	item := svc.attentionOutbox(binding, task, attention)
-	payload := decodePayload(t, item)
-	if len(payload.MentionOpenIDs) != 1 || payload.MentionOpenIDs[0] != testRequester {
-		t.Fatalf("reconcile mentions = %v", payload.MentionOpenIDs)
+func TestAttentionMentionAudience(t *testing.T) {
+	approverRoute := testRoute("compact")
+	approverRoute.MergeApprovers = []string{"ou_admin", fixtureApprover, fixtureApprover,
+		fixtureApproverB, "not-an-open-id", " " + fixtureApproverB}
+	noApprovers := approverRoute
+	noApprovers.MergeApprovers = nil
+	outside := approverRoute
+	outside.Repo = "other/repo"
+	blankRepo := approverRoute
+	blankRepo.Repo = "   "
+	otherBot := approverRoute
+	otherBot.Bot = "other-bot"
+	otherBot.MergeApprovers = []string{fixtureRequester}
+	otherChat := otherBot
+	otherChat.Bot, otherChat.ChatID = testBot, "oc_elsewhere"
+
+	// scopedBinding mirrors the bound reply shape; the external root shape is
+	// the same minus the requester (the placeholder never carries one).
+	scopedBinding := func(requester string) *store.Binding {
+		return &store.Binding{Bot: testBot, ChatID: testChat, TaskID: "t1", DaemonNodeID: testNode,
+			IssueKey: testIssue, RequesterOpenID: requester}
 	}
-	binding.RequesterOpenID = ""
-	if got := decodePayload(t, svc.attentionOutbox(binding, task, attention)).MentionOpenIDs; len(got) != 0 {
-		t.Fatalf("reconcile without a Feishu requester mentioned %v", got)
+	staleBinding := scopedBinding(fixtureRequester)
+	staleBinding.TaskID = "old_task"
+	detail := func(kind string) (daemonclient.TaskDetail, daemonclient.Attention) {
+		state := stateNeedsInput
+		if kind == kindReadyToMerge {
+			state = stateReadyMerge
+		} else if kind == kindReconcile {
+			state = stateReconcile
+		}
+		attention := testAttention(kind, 10, 2)
+		return daemonclient.TaskDetail{Task: testTask(state), Attention: attention}, *attention
+	}
+
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		routes  []config.Route
+		nilConf bool
+		binding *store.Binding
+		want    []string
+	}{
+		{name: "needs_input mentions the valid requester alone", kind: kindNeedsInput,
+			routes: []config.Route{approverRoute}, binding: scopedBinding(fixtureRequester), want: []string{fixtureRequester}},
+		{name: "needs_input falls back to scoped deduped approvers", kind: kindNeedsInput,
+			routes: []config.Route{otherBot, otherChat, approverRoute}, binding: scopedBinding(""),
+			want: []string{fixtureApprover, fixtureApproverB}},
+		{name: "needs_input drops a legacy synthetic requester", kind: kindNeedsInput,
+			routes: []config.Route{approverRoute}, binding: scopedBinding(testRequester),
+			want: []string{fixtureApprover, fixtureApproverB}},
+		{name: "needs_input never trims a padded requester", kind: kindNeedsInput,
+			routes: []config.Route{approverRoute}, binding: scopedBinding(" " + fixtureRequester + " "),
+			want: []string{fixtureApprover, fixtureApproverB}},
+		{name: "reconcile mentions the valid requester alone", kind: kindReconcile,
+			routes: []config.Route{approverRoute}, binding: scopedBinding(fixtureRequester), want: []string{fixtureRequester}},
+		{name: "reconcile falls back to scoped approvers", kind: kindReconcile,
+			routes: []config.Route{approverRoute}, binding: scopedBinding(""),
+			want: []string{fixtureApprover, fixtureApproverB}},
+		{name: "ready_to_merge chooses only the approvers", kind: kindReadyToMerge,
+			routes: []config.Route{approverRoute}, binding: scopedBinding(fixtureRequester),
+			want: []string{fixtureApprover, fixtureApproverB}},
+		{name: "ready_to_merge never mentions a requester, even valid", kind: kindReadyToMerge,
+			routes: []config.Route{noApprovers}, binding: scopedBinding(fixtureRequester), want: nil},
+		{name: "outside route repo mismatch hides every mention", kind: kindNeedsInput,
+			routes: []config.Route{outside}, binding: scopedBinding(""), want: nil},
+		{name: "outside route gates off a valid requester too", kind: kindNeedsInput,
+			routes: []config.Route{outside}, binding: scopedBinding(fixtureRequester), want: nil},
+		{name: "superseded task binding contributes no recipients", kind: kindNeedsInput,
+			routes: []config.Route{approverRoute}, binding: staleBinding, want: nil},
+		{name: "outside route never mentions approvers on approval", kind: kindReadyToMerge,
+			routes: []config.Route{outside}, binding: scopedBinding(fixtureRequester), want: nil},
+		{name: "blank repo route is malformed and out of scope", kind: kindReadyToMerge,
+			routes: []config.Route{blankRepo}, binding: scopedBinding(""), want: nil},
+		{name: "unconfigured bot+chat hides the approvers", kind: kindReconcile,
+			routes: []config.Route{approverRoute}, binding: &store.Binding{Bot: "other-bot", ChatID: "oc_elsewhere",
+				TaskID: "t1", DaemonNodeID: testNode, IssueKey: testIssue}, want: nil},
+		{name: "empty config is out of scope", kind: kindNeedsInput,
+			routes: []config.Route{}, binding: scopedBinding(""), want: nil},
+		{name: "nil config gates off a valid requester too", kind: kindNeedsInput,
+			nilConf: true, binding: scopedBinding(fixtureRequester), want: nil},
+		{name: "nil config never mentions approvers on approval", kind: kindReadyToMerge,
+			nilConf: true, binding: scopedBinding(fixtureRequester), want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{}
+			if !tc.nilConf {
+				svc.Config = &config.Config{Routes: tc.routes}
+			}
+			det, attention := detail(tc.kind)
+			got := decodePayload(t, svc.attentionOutbox(tc.binding, det, attention)).MentionOpenIDs
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("%s mentions = %v, want %v", tc.kind, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAttentionMentionsBoundReply pins the mention audience end to end
+// (issue #242) on the real bound stream path: a topic bound to a
+// well-formed requester mentions that requester alone on
+// needs_input/reconcile and the scoped current merge approvers on
+// ready_to_merge. Detached-root coverage for every kind lives in
+// TestUnboundUrgentAndMergedRootIsActualNotice.
+func TestAttentionMentionsBoundReply(t *testing.T) {
+	approverRoute := testRoute("compact")
+	approverRoute.MergeApprovers = []string{fixtureApprover, fixtureApproverB}
+	wantApprovers := []string{fixtureApprover, fixtureApproverB}
+
+	svc, st := newTestService(t, approverRoute)
+	daemon := newMockDaemon()
+	// The binding carries the requester, and the reconciling scope guard
+	// runs against the live task detail.
+	seedBinding(t, st, testIssue, fixtureRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(testTask("needs_input"), testAttention(kindNeedsInput, 11, 2))
+	startRunNode(t, svc, daemon)
+	if err := daemon.sendEvent("21", "task.updated", testTask("needs_input")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		return countKeys(t, st, "notify:"+testIssue+":needs_input:11") == 1
+	}, "bound needs_input notice")
+	ready := testTask("ready_to_merge")
+	daemon.setTask(ready, testAttention(kindReadyToMerge, 12, 6))
+	if err := daemon.sendEvent("22", "task.updated", ready); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		return countKeys(t, st, "notify:"+testIssue+":ready_to_merge:12") == 1
+	}, "bound ready_to_merge notice")
+	reconciled := testTask("reconcile")
+	reconciled.PendingEffect = "push:def456"
+	reconcileAttention := testAttention(kindReconcile, 13, 8)
+	daemon.setTask(reconciled, reconcileAttention)
+	daemon.setRuns(reconciled.ID, []daemonclient.TaskRun{}, true)
+	if err := daemon.sendEvent("23", "task.updated", reconciled); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		return countKeys(t, st, "notify:"+testIssue+":reconcile_required:13") == 1
+	}, "bound reconcile notice")
+	for key, want := range map[string][]string{
+		"needs_input:11":        {fixtureRequester},
+		"ready_to_merge:12":     wantApprovers,
+		"reconcile_required:13": {fixtureRequester},
+	} {
+		item, err := st.OutboxItem(context.Background(), "notify:"+testIssue+":"+key)
+		if err != nil {
+			t.Fatalf("%s notice missing: %v (%v)", key, err, pendingKeys(t, st))
+		}
+		if got := decodePayload(t, item).MentionOpenIDs; !slices.Equal(got, want) {
+			t.Fatalf("%s mentions = %v, want %v", key, got, want)
+		}
 	}
 }
 
@@ -217,9 +360,15 @@ func TestNotificationMatrix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
-			svc, st := newTestService(t, testRoute(tc.mode))
+			// The approval notice must advertise the approval flow through a
+			// production-like, well-formed approver audience (F1): the legacy
+			// synthetic ou_admin route id is filtered as malformed, so this
+			// matrix uses the legal fixture approvers instead.
+			route := testRoute(tc.mode)
+			route.MergeApprovers = []string{fixtureApprover, fixtureApproverB}
+			svc, st := newTestService(t, route)
 			daemon := newMockDaemon()
-			seedBinding(t, st, testIssue, testRequester, "")
+			seedBinding(t, st, testIssue, fixtureRequester, "")
 			if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
 				t.Fatal(err)
 			}
@@ -314,7 +463,7 @@ func TestNotificationMatrix(t *testing.T) {
 			if tc.wantAsk {
 				item, _ := notificationItem(t, st, "notify:"+testIssue+":needs_input:11")
 				payload := decodePayload(t, item)
-				if len(payload.MentionOpenIDs) != 1 || payload.MentionOpenIDs[0] != testRequester {
+				if len(payload.MentionOpenIDs) != 1 || payload.MentionOpenIDs[0] != fixtureRequester {
 					t.Fatalf("needs_input must mention the requester: %+v", payload.MentionOpenIDs)
 				}
 				if !strings.Contains(payload.Text, "蓝色还是绿色") {
@@ -329,6 +478,12 @@ func TestNotificationMatrix(t *testing.T) {
 				}
 				if !strings.Contains(payload.Text, "批准") {
 					t.Fatalf("ready_to_merge must explain the approval flow: %q", payload.Text)
+				}
+				if !strings.Contains(payload.Text, "「批准」") || !strings.Contains(payload.Text, "/approve") {
+					t.Fatalf("ready_to_merge must advertise the approval commands to the configured approvers: %q", payload.Text)
+				}
+				if want := []string{fixtureApprover, fixtureApproverB}; !slices.Equal(payload.MentionOpenIDs, want) {
+					t.Fatalf("ready_to_merge mentions = %v, want %v", payload.MentionOpenIDs, want)
 				}
 			}
 			if tc.wantRework {
@@ -1041,21 +1196,29 @@ func TestUnboundExternalStartBootstrap(t *testing.T) {
 }
 
 // TestUnboundUrgentAndMergedRootIsActualNotice: with no binding, an urgent
-// (needs_input) or merged task roots the topic on the corresponding actual
-// notice — never a start ping plus an extra reply (especially quiet).
+// (needs_input / ready_to_merge / reconcile) or merged task roots the topic
+// on the corresponding actual notice — never a start ping plus an extra
+// reply (especially quiet). The detached root placeholder never carries a
+// requester, so every attention kind mentions only the scoped current merge
+// approver (issue #242).
 func TestUnboundUrgentAndMergedRootIsActualNotice(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, state, key string
 		attention              *daemonclient.Attention
 	}{
-		{name: "quiet needs_input", mode: "quiet", state: "needs_input", key: ":needs_input:31", attention: extAttention("needs_input", 31, 3)},
-		{name: "compact needs_input", mode: "compact", state: "needs_input", key: ":needs_input:32", attention: extAttention("needs_input", 32, 3)},
+		{name: "quiet needs_input", mode: "quiet", state: stateNeedsInput, key: ":needs_input:31", attention: extAttention(kindNeedsInput, 31, 3)},
+		{name: "compact needs_input", mode: "compact", state: stateNeedsInput, key: ":needs_input:32", attention: extAttention(kindNeedsInput, 32, 3)},
+		{name: "quiet ready_to_merge", mode: "quiet", state: stateReadyMerge, key: ":ready_to_merge:33", attention: extAttention(kindReadyToMerge, 33, 3)},
+		{name: "compact ready_to_merge", mode: "compact", state: stateReadyMerge, key: ":ready_to_merge:34", attention: extAttention(kindReadyToMerge, 34, 3)},
+		{name: "quiet reconcile", mode: "quiet", state: stateReconcile, key: ":reconcile_required:35", attention: extAttention(kindReconcile, 35, 3)},
+		{name: "compact reconcile", mode: "compact", state: stateReconcile, key: ":reconcile_required:36", attention: extAttention(kindReconcile, 36, 3)},
 		{name: "quiet merged", mode: "quiet", state: "merged", key: ":merged"},
 		{name: "compact merged", mode: "compact", state: "merged", key: ":merged"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			extRoute := externalRoute()
 			extRoute.NotifyMode = tc.mode
+			extRoute.MergeApprovers = []string{fixtureApprover}
 			svc, st := newTestService(t, extRoute)
 			daemon := newMockDaemon()
 			ext := daemonclient.Task{
@@ -1088,11 +1251,22 @@ func TestUnboundUrgentAndMergedRootIsActualNotice(t *testing.T) {
 			}
 			payload := decodePayload(t, item)
 			if tc.attention != nil {
+				// The placeholder binding has no requester and the detached root
+				// is fully scoped, so the single-attention audience is exactly
+				// the current merge approver for every attention kind.
+				if got := payload.MentionOpenIDs; !slices.Equal(got, []string{fixtureApprover}) {
+					t.Fatalf("%s root mentions = %v, want [%s]", tc.state, got, fixtureApprover)
+				}
+			}
+			switch tc.state {
+			case stateNeedsInput:
 				if !strings.Contains(payload.Text, "蓝色还是绿色") {
 					t.Fatalf("needs_input root must carry the daemon prompt: %q", payload.Text)
 				}
-			} else if !strings.Contains(payload.Text, "已合并交付") {
-				t.Fatalf("merged root must be the delivery confirmation: %q", payload.Text)
+			case "merged":
+				if !strings.Contains(payload.Text, "已合并交付") {
+					t.Fatalf("merged root must be the delivery confirmation: %q", payload.Text)
+				}
 			}
 		})
 	}

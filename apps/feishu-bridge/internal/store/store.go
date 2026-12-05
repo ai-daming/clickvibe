@@ -30,7 +30,10 @@ import (
 // stamps schemaVersion after its idempotent DDL commits, and Open rejects
 // databases stamped by a newer binary. Bump it together with a new additive
 // migration step.
-const schemaVersion = 1
+//
+// Version 2 (issue #242) adds the digest_claims table backing the scheduled
+// attention digest.
+const schemaVersion = 2
 
 // Intake lifecycle states. Transitions are explicit and restricted; see
 // TransitionIntake and CompletePromotion.
