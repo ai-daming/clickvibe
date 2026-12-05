@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -49,6 +50,9 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		return fmt.Errorf("PR base %s does not match the frozen review baseline %s", pr.BaseSHA, frozen)
 	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
+		if repo.MergePolicy == "manual" {
+			return e.finishApprovedReview(ctx, task, repo, ws, pr)
+		}
 		return e.afterReview(ctx, task, repo, ws)
 	}
 	// The reviewer protocol requires live green gates at the frozen baseline.
@@ -338,7 +342,9 @@ func (e *Engine) runReviewer(ctx context.Context, task *store.Task, repo config.
 
 func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.Repo, ws Workspace) error {
 	if repo.MergePolicy == "manual" {
-		return e.readyForApproval(ctx, task, nil)
+		// The detached resume already proved this exact approved outcome.
+		// Persisting that verdict required green CI for its frozen candidate.
+		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 })
 	}
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -361,6 +367,9 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 			return e.parkAndStop(ctx, task)
 		}
 		return err
+	}
+	if repo.MergePolicy == "manual" {
+		return e.readyForApproval(ctx, task, nil)
 	}
 	return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
 }
@@ -404,10 +413,14 @@ func (e *Engine) waitForChecks(ctx context.Context, task *store.Task, repo confi
 			return merge.PullRequest{}, fmt.Errorf("the PR is no longer eligible for review or merge")
 		}
 		if pr.ChecksGreen {
+			if err := e.resetCIRepair(ctx, task); err != nil {
+				return merge.PullRequest{}, err
+			}
 			return pr, nil
 		}
 		if !pr.ChecksPending {
-			return merge.PullRequest{}, merge.ErrChecksFailed
+			return merge.PullRequest{}, &ciFailure{workspace: ws, prNumber: pr.Number,
+				head: github.SummarizeDiagnostic(pr.HeadSHA), summary: failingCheckSummary(pr)}
 		}
 		// Only an opt-in boundary may yield to a stage drain; the caller
 		// enables it where the review state is durable, preserving it so the

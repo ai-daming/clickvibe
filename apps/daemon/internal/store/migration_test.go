@@ -381,6 +381,151 @@ func TestMigrateV5AddsConsecutiveDesignTripsAcrossReopen(t *testing.T) {
 	}
 }
 
+func TestMigrateV8AddsCIRepairRoundsAcrossReopens(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-v8.db")
+	seedV5(t, path)
+	legacy, err := open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = legacy.Change(ctx, func(tx *Tx) error {
+		for _, migration := range []string{migrationV6, migrationV7, migrationV8} {
+			if _, err := tx.Exec(migration); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if closeErr := legacy.Close(); err != nil || closeErr != nil {
+		t.Fatalf("seed v8: %v, close: %v", err, closeErr)
+	}
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate v8: %v", err)
+	}
+	task, err := db.Task(ctx, "t-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.CIRepairRounds != 0 || task.State != Reviewing || task.ReviewRounds != 1 ||
+		task.ReviewedBaseSHA != "frozen-base" || task.PRBody != "old body" || task.Revision != 1 {
+		t.Fatalf("unexpected migrated task: %+v", task)
+	}
+	updated, err := db.UpdateTask(ctx, task.ID, Reviewing, func(task *Task) error {
+		task.CIRepairRounds = 2
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(updated)
+	if err != nil || !strings.Contains(string(wire), `"ci_repair_rounds":2`) {
+		t.Fatalf("task JSON lacks saved CI repair rounds: %s (%v)", wire, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for reopen := 1; reopen <= 2; reopen++ {
+		db, err := Open(path, 100)
+		if err != nil {
+			t.Fatalf("reopen %d: %v", reopen, err)
+		}
+		var version int
+		versionErr := db.db.QueryRow("PRAGMA user_version").Scan(&version)
+		saved, taskErr := db.Task(ctx, task.ID)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if versionErr != nil || version != schemaVersion {
+			t.Fatalf("reopen %d schema version = %d (%v), want %d", reopen, version, versionErr, schemaVersion)
+		}
+		if taskErr != nil || saved.CIRepairRounds != 2 || saved.State != Reviewing ||
+			saved.Revision != task.Revision+1 {
+			t.Fatalf("reopen %d lost saved task state: %+v (%v)", reopen, saved, taskErr)
+		}
+	}
+	if snapshots := snapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("expected one pre-migration snapshot, got %v", snapshots)
+	}
+}
+
+func TestSaveTaskCIRepairRoundsByState(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 100)
+	const repo = "test/project"
+	const rounds = 3
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []Task{
+		{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: Queued, CIRepairRounds: rounds, CreatedAt: now},
+		{IssueKey: repo + "#2", Repo: repo, IssueNumber: 2, State: Queued, CIRepairRounds: rounds, CreatedAt: now},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, lastEvent, err := db.Tasks(ctx, Filter{Repo: repo})
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("load discovered tasks: %+v (%v)", tasks, err)
+	}
+	for _, task := range tasks {
+		if task.CIRepairRounds != rounds {
+			t.Fatalf("discovered task %s has %d CI repair rounds, want %d", task.ID, task.CIRepairRounds, rounds)
+		}
+	}
+	for _, state := range []string{WaitingDeps, Queued, Running, NeedsInput, Reviewing, ReadyToMerge, Merging, Reconcile} {
+		if err := db.Change(ctx, func(tx *Tx) error {
+			task, err := tx.Task(tasks[0].ID)
+			if err != nil {
+				return err
+			}
+			task.State = state
+			return tx.SaveTask(&task)
+		}); err != nil {
+			t.Fatalf("save %s: %v", state, err)
+		}
+		saved, err := db.Task(ctx, tasks[0].ID)
+		if err != nil || saved.State != state || saved.CIRepairRounds != rounds {
+			t.Fatalf("save %s lost CI repair rounds: %+v (%v)", state, saved, err)
+		}
+	}
+	for i, state := range []string{Merged, Cancelled} {
+		if err := db.Change(ctx, func(tx *Tx) error {
+			task, err := tx.Task(tasks[i].ID)
+			if err != nil {
+				return err
+			}
+			task.State = state
+			if err := tx.SaveTask(&task); err != nil {
+				return err
+			}
+			if task.CIRepairRounds != 0 {
+				return fmt.Errorf("saved task still has %d CI repair rounds", task.CIRepairRounds)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("save %s: %v", state, err)
+		}
+		saved, err := db.Task(ctx, tasks[i].ID)
+		if err != nil || saved.State != state || saved.CIRepairRounds != 0 {
+			t.Fatalf("save %s did not clear CI repair rounds: %+v (%v)", state, saved, err)
+		}
+	}
+	events, _, _, err := db.Events(ctx, lastEvent)
+	if err != nil || len(events) < 2 {
+		t.Fatalf("load task events: %+v (%v)", events, err)
+	}
+	for i, event := range events[len(events)-2:] {
+		if event.Type != "task.updated" || event.TaskID != tasks[i].ID ||
+			!strings.Contains(string(event.Payload), `"ci_repair_rounds":0`) {
+			t.Fatalf("terminal update event has unexpected payload: %+v", event)
+		}
+	}
+}
+
 func TestMigrateFromV2BranchSchemaPreservesDesignTrips(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "previous-v6.db")
@@ -489,7 +634,7 @@ func seedV4(t *testing.T, path string) {
 }
 
 // Legacy #224-lineage audit shapes, kept verbatim from the removed design:
-// migration_test replays them to build upgrade fixtures, and migrateV9
+// migration_test replays them to build upgrade fixtures, and migrateV10
 // re-ensures the journal with the same columns so claims made by earlier
 // binaries still gate delivery.
 const legacyAuditV6 = `
@@ -906,6 +1051,331 @@ func TestMigrateUpstreamV8AddsAuditOutbox(t *testing.T) {
 	}
 	if events, err = reopened.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
 		t.Fatalf("claimed identity re-enqueued after restart: %+v, %v", events, err)
+	}
+}
+
+// seedDraftV9 builds the real #224 draft v9 shape on top of seedV5: the
+// upstream pieces, a live design-trip streak, the audit boundary holding one
+// legacy-retired metadata ref plus one runtime evidence event, one claimed
+// identity retired from the outbox, and the retained audit_pending archive
+// including a stale reconcile row retired with no journal claim —
+// ClaimReconcileAuditMarker leaves no marker for stale revisions, so only
+// the completed-audit pre-probe can keep this row retired. Closed at
+// version 9, before ci_repair_rounds existed. Returns the claimed merge
+// marker for reuse.
+func seedDraftV9(t *testing.T, path string) string {
+	t.Helper()
+	seedV5(t, path)
+	now := ns(time.Now().UTC())
+	mergeMarker := "merge/pr=7:head=abcdef0123456789abcdef0123456789abcdef01"
+	s, err := open(path, false)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	failed := true
+	defer func() {
+		if err := s.db.Close(); failed && err != nil {
+			t.Errorf("close raw: %v", err)
+		}
+	}()
+	// migrationV10's ensures are byte-identical to the draft v9 audit DDL,
+	// so replaying them here reproduces the exact retired-source shape.
+	for _, schema := range []string{migrationV6, migrationV7, migrationV8, migrationV10, legacyAuditV7} {
+		if _, err := s.db.Exec(schema); err != nil {
+			t.Fatalf("apply draft v9 schema: %v", err)
+		}
+	}
+	stmts := []string{
+		`UPDATE tasks SET consecutive_design_trips=2 WHERE id='t-old'`,
+		`INSERT INTO audit_events(task_id,marker_key,kind,round,created_at) VALUES
+			('t-old','review/run=1','review',1,` + strconv.FormatInt(now-2, 10) + `)`,
+		`INSERT INTO audit_events(task_id,marker_key,kind,round,decision,evidence_json,version,created_at) VALUES
+			('t-old','review/run=3','review',3,'` + AuditApprove + `','{"summary":"sanitized bounded evidence"}',1,` +
+			strconv.FormatInt(now-1, 10) + `)`,
+		`INSERT INTO audit_comments(task_id,marker_key,claimed_at) VALUES
+			('t-old','` + mergeMarker + `',` + strconv.FormatInt(now, 10) + `)`,
+		// Retired source rows: their identities already live in the outbox
+		// and the journal, but the archive stays retained with full bodies.
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'review','review/run=1','` + f16LegacyBody + `',` + strconv.FormatInt(now-2, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'merged','` + mergeMarker + `','` + f16MergedBody + `',` + strconv.FormatInt(now-1, 10) + `)`,
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'report','review/run=9','unknown milestone kind',` + strconv.FormatInt(now, 10) + `)`,
+		// Valid identity retired with neither event nor claim: a stale
+		// reconcile revision leaves no journal marker, so claim/event dedupe
+		// alone would resurrect it on a reimport.
+		`INSERT INTO audit_pending(task_id,repo,issue_number,kind,marker_key,body,created_at) VALUES
+			('t-old','legacy/repo',7,'reconcile','reconcile/rev=7','stale reconcile retired without claim',` + strconv.FormatInt(now, 10) + `)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.Exec(stmt); err != nil {
+			t.Fatalf("seed draft v9: %v\n%s", err, stmt)
+		}
+	}
+	if _, err := s.db.Exec("PRAGMA user_version = 9"); err != nil {
+		t.Fatalf("set version: %v", err)
+	}
+	failed = false
+	return mergeMarker
+}
+
+func TestMigrateDraftV9PreservesAuditStateAndAddsCIRepairRounds(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "previous-draft-v9.db")
+	mergeMarker := seedDraftV9(t, path)
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate draft v9: %v", err)
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	// The missing counter column was detected and added at zero while the
+	// live design-trip streak was left untouched.
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.CIRepairRounds != 0 || task.ConsecutiveDesignTrips != 2 {
+		t.Fatalf("draft v9 counters after migration: %+v, %v", task, err)
+	}
+	if snapshots := snapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("want one v9 pre-migration snapshot, got %v", snapshots)
+	}
+
+	// Every retained event survives verbatim and nothing is resurrected:
+	// the completed-audit pre-probe skips the archive pass, so the stale
+	// unclaimed reconcile row stays retired. The legacy-retired ref stays
+	// metadata-only at version 0 and the runtime event keeps its decision,
+	// evidence, and version.
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("retained outbox after draft v9 migration: %+v, %v", events, err)
+	}
+	if events[0].Key != "review/run=1" || events[0].Kind != AuditReview || events[0].Round != 1 ||
+		events[0].Decision != "" || events[0].Evidence != "" || events[0].Version != 0 {
+		t.Fatalf("legacy-retired ref changed: %+v", events[0])
+	}
+	if events[1].Key != "review/run=3" || events[1].Decision != AuditApprove ||
+		events[1].Evidence != `{"summary":"sanitized bounded evidence"}` || events[1].Version != AuditEventVersion {
+		t.Fatalf("runtime evidence event changed: %+v", events[1])
+	}
+	if dump := dumpTable(t, db, "audit_events"); strings.Contains(dump, f16Credential) {
+		t.Fatalf("archive body fragment reached a retained event:\n%s", dump)
+	}
+
+	// The claim journal is intact and the retired archive row for the
+	// claimed merge identity must not resurrect it.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-old", mergeMarker)
+		if err != nil {
+			return err
+		}
+		if !attempted {
+			t.Fatal("draft v9 claim journal lost")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if archiveRows := dumpTable(t, db, "audit_pending"); !strings.Contains(archiveRows, f16Credential) {
+		t.Fatalf("retired archive must stay retained with bodies:\n%s", archiveRows)
+	}
+	for i, want := range []string{"review/run=1", "review/run=3"} {
+		event, ok, err := db.ClaimAuditEvent(ctx)
+		if err != nil || !ok || event.Key != want {
+			t.Fatalf("claim %d = %+v ok=%v, %v; want %s", i, event, ok, err, want)
+		}
+	}
+	if _, ok, err := db.ClaimAuditEvent(ctx); ok || err != nil {
+		t.Fatalf("claimed merge identity resurrected from archive: ok=%v, %v", ok, err)
+	}
+
+	// The new counter is usable and everything survives a reopen that reruns
+	// migrate() harmlessly.
+	updated, err := db.UpdateTask(ctx, "t-old", task.State, func(task *Task) error {
+		task.CIRepairRounds = 2
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	saved, err := reopened.Task(ctx, "t-old")
+	if err != nil || saved.CIRepairRounds != 2 || saved.ConsecutiveDesignTrips != 2 ||
+		saved.Revision != updated.Revision {
+		t.Fatalf("counters lost across reopen: %+v, %v", saved, err)
+	}
+	if events, err = reopened.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
+		t.Fatalf("claimed events re-delivered after restart: %+v, %v", events, err)
+	}
+	if err := reopened.Change(ctx, func(tx *Tx) error {
+		for _, key := range []string{"review/run=1", "review/run=3", mergeMarker} {
+			attempted, err := tx.AuditAttempted("t-old", key)
+			if err != nil {
+				return err
+			}
+			if !attempted {
+				t.Fatalf("journal lost identity %s across restart", key)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var archiveRows int
+	if err := reopened.db.QueryRow(`SELECT COUNT(*) FROM audit_pending`).Scan(&archiveRows); err != nil {
+		t.Fatal(err)
+	} else if archiveRows != 4 {
+		t.Fatalf("archive rows = %d, want 4", archiveRows)
+	}
+}
+
+func TestMigrateUpstreamV9KeepsCountersAndAddsAuditOutbox(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "upstream-v9.db")
+	func() {
+		s, err := open(path, false)
+		if err != nil {
+			t.Fatalf("open raw: %v", err)
+		}
+		defer s.db.Close()
+		if _, err := s.db.Exec(baseSchema); err != nil {
+			t.Fatalf("create v1 schema: %v", err)
+		}
+		for _, schema := range []string{migrationV2, migrationV3, migrationV4, migrationV5,
+			migrationV6, migrationV7, migrationV8, migrationV9} {
+			if _, err := s.db.Exec(schema); err != nil {
+				t.Fatalf("apply migration: %v", err)
+			}
+		}
+		// migrationV9 left the database at version 9; seed one task with the
+		// review-state columns the rest of the fixture asserts on.
+		now := ns(time.Now().UTC())
+		if _, err := s.db.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,created_at,updated_at,
+			review_rounds,reviewed_base_sha,pr_body) VALUES
+			('t-old','legacy/repo#7','legacy/repo',7,'upstream v9','reviewing',` +
+			strconv.FormatInt(now, 10) + `,` + strconv.FormatInt(now, 10) + `,1,'frozen-base','old body')`); err != nil {
+			t.Fatalf("seed task: %v", err)
+		}
+		// Live counters written by the running upstream v9 daemon: both must
+		// survive the v10 convergence byte-for-byte.
+		if _, err := s.db.Exec(`UPDATE tasks SET consecutive_design_trips=3, ci_repair_rounds=1
+			WHERE id='t-old'`); err != nil {
+			t.Fatalf("seed counters: %v", err)
+		}
+	}()
+
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate upstream v9: %v", err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("schema version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	// Both existing counter values are detected and preserved, not reset.
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.CIRepairRounds != 1 || task.ConsecutiveDesignTrips != 3 ||
+		task.ReviewRounds != 1 || task.PRBody != "old body" {
+		t.Fatalf("upstream v9 counters after migration: %+v, %v", task, err)
+	}
+	var pending int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='audit_pending'`).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("upstream lineage must not grow a legacy archive: %d (%v)", pending, err)
+	}
+	if snapshots := snapshotPaths(t, path); len(snapshots) != 1 {
+		t.Fatalf("want one v9 pre-migration snapshot, got %v", snapshots)
+	}
+
+	// The freshly created outbox and journal are usable immediately.
+	evidence := `{"summary":"sanitized bounded evidence","paths":["pkg/x.go"]}`
+	if err := db.EnqueueAuditEvent(ctx, AuditEvent{TaskID: "t-old", Key: "review/run=4", Kind: AuditReview,
+		Round: 4, Decision: AuditApprove, Evidence: evidence, Version: AuditEventVersion}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	claimed, ok, err := db.ClaimAuditEvent(ctx)
+	if err != nil || !ok || claimed.Key != "review/run=4" || claimed.Evidence != evidence {
+		t.Fatalf("claim from fresh outbox: %+v ok=%v %v", claimed, ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("reopened version = %d, %v; want %d", version, err, schemaVersion)
+	}
+	task, err = reopened.Task(ctx, "t-old")
+	if err != nil || task.CIRepairRounds != 1 || task.ConsecutiveDesignTrips != 3 {
+		t.Fatalf("counters did not survive reopen: %+v, %v", task, err)
+	}
+	if err := reopened.Change(ctx, func(tx *Tx) error {
+		attempted, err := tx.AuditAttempted("t-old", "review/run=4")
+		if err != nil {
+			return err
+		}
+		if !attempted {
+			t.Fatal("journal lost claimed identity across restart")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrateV10ConvergeIsIdempotent(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "converge-twice.db")
+	seedDraftV9(t, path)
+	db, err := Open(path, 100)
+	if err != nil {
+		t.Fatalf("migrate draft v9: %v", err)
+	}
+	defer db.Close()
+	before := map[string]string{
+		"audit_events":   dumpTable(t, db, "audit_events"),
+		"audit_comments": dumpTable(t, db, "audit_comments"),
+		"audit_pending":  dumpTable(t, db, "audit_pending"),
+	}
+	task, err := db.Task(ctx, "t-old")
+	if err != nil || task.ConsecutiveDesignTrips != 2 || task.CIRepairRounds != 0 {
+		t.Fatalf("counters before rerun: %+v, %v", task, err)
+	}
+
+	// Re-executing the full convergence in one transaction — the same way
+	// migrate runs it — must be a no-op: the ensures keep tables, the
+	// counter probes keep stored values, and the archive pass imports only
+	// identities that are neither journaled nor already persisted.
+	if err := db.Change(ctx, func(tx *Tx) error { return migrateV10(tx) }); err != nil {
+		t.Fatalf("convergence rerun: %v", err)
+	}
+	task, err = db.Task(ctx, "t-old")
+	if err != nil || task.ConsecutiveDesignTrips != 2 || task.CIRepairRounds != 0 {
+		t.Fatalf("convergence rerun reset counters: %+v, %v", task, err)
+	}
+	for _, table := range []string{"audit_events", "audit_comments", "audit_pending"} {
+		if after := dumpTable(t, db, table); after != before[table] {
+			t.Fatalf("convergence rerun changed %s:\nbefore:\n%s\nafter:\n%s", table, before[table], after)
+		}
+	}
+	var version int
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("version after rerun = %d, %v; want %d", version, err, schemaVersion)
 	}
 }
 
