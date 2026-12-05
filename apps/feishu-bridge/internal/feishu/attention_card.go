@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -16,6 +17,12 @@ const (
 	// GitHub link, phase label and requester mention.
 	AttentionCoreRunes     = 2600
 	AttentionAppendixRunes = 3200
+
+	// Feishu's reply API limits interactive request bodies to 30 KB.
+	// Leave headroom for service-side expansion of markup. Separate block
+	// budgets leave space for the card structure and the trusted footer.
+	attentionReplyMaxBytes = 27_000
+	attentionBlockMaxBytes = 12_000
 )
 
 type AttentionCardContent struct {
@@ -63,6 +70,25 @@ func AttentionMarkdown(text string, limit int) string {
 	return text
 }
 
+// boundAttentionCardBlock applies the wire byte budget to an already
+// rune-bounded Markdown block. The inner card JSON is sent as a string in
+// the outer reply JSON, so both layers of escaping count.
+func boundAttentionCardBlock(text string) string {
+	wireSize := func(s string) int {
+		inner, _ := json.Marshal(s)
+		outer, _ := json.Marshal(string(inner))
+		return len(outer)
+	}
+	if wireSize(text) <= attentionBlockMaxBytes {
+		return text
+	}
+	runes := []rune(text)
+	firstTooLarge := sort.Search(len(runes), func(n int) bool {
+		return wireSize(string(runes[:n])+"…") > attentionBlockMaxBytes
+	})
+	return string(runes[:firstTooLarge-1]) + "…"
+}
+
 // ErrAttentionCardInvalid identifies a local failure before any Feishu write.
 var ErrAttentionCardInvalid = errors.New("invalid attention card")
 
@@ -91,13 +117,13 @@ func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (st
 		return map[string]string{"tag": "markdown", "content": text}
 	}
 	// Account for the bridge's trusted introductory text above the bounded core.
-	elements := []any{markdown(AttentionMarkdown(card.Core, AttentionCoreRunes+128))}
+	elements := []any{markdown(boundAttentionCardBlock(AttentionMarkdown(card.Core, AttentionCoreRunes+128)))}
 	if appendix := AttentionMarkdown(card.Appendix, AttentionAppendixRunes); appendix != "" {
 		elements = append(elements, map[string]any{
 			"tag": "collapsible_panel", "expanded": false,
 			"background_color": "grey", "padding": "8px",
 			"header":   map[string]any{"title": plain("技术证据附录")},
-			"elements": []any{markdown(appendix)},
+			"elements": []any{markdown(boundAttentionCardBlock(appendix))},
 		})
 	}
 
@@ -123,6 +149,12 @@ func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (st
 	})
 	if err != nil {
 		return "", fmt.Errorf("%w: encode content", ErrAttentionCardInvalid)
+	}
+	// Use the actual envelope encoder with a placeholder key. The UUID
+	// generated from any key has the same length and needs no escaping.
+	body, err := marshalThreadReply("attention-size-check", "interactive", string(data))
+	if err != nil || len(body) > attentionReplyMaxBytes {
+		return "", fmt.Errorf("%w: reply exceeds the byte budget", ErrAttentionCardInvalid)
 	}
 	return string(data), nil
 }

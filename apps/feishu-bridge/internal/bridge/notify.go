@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -248,13 +249,31 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)), payload)
 }
 
-var attentionAppendixHeading = regexp.MustCompile(`^#{1,6}[ \t]+(?:B\.[ \t]*)?技术证据附录(?:[ \t]+#+)?$`)
+var (
+	attentionAppendixHeading = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(?:B\.[ \t]*)?技术证据附录(?:[ \t]+#+)?[ \t]*$`)
+	attentionCodeFence       = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+)
 
 func splitAttentionAppendix(text string) (core, appendix string) {
+	var fence string
 	rest := text
 	for rest != "" {
 		line, next, _ := strings.Cut(rest, "\n")
-		if attentionAppendixHeading.MatchString(strings.TrimSpace(line)) {
+		line = strings.TrimSuffix(line, "\r")
+		marker := attentionCodeFence.FindStringSubmatch(line)
+		switch {
+		case fence != "":
+			// A closing fence must use the opener's character, have at
+			// least as many markers, and have only trailing whitespace.
+			if marker != nil && strings.HasPrefix(marker[1], fence) && strings.Trim(marker[2], " \t") == "" {
+				fence = ""
+			}
+		case marker != nil:
+			// Backtick info strings cannot contain backticks.
+			if marker[1][0] == '~' || !strings.ContainsRune(marker[2], '`') {
+				fence = marker[1]
+			}
+		case attentionAppendixHeading.MatchString(line):
 			return strings.TrimSpace(text[:len(text)-len(rest)]), strings.TrimSpace(next)
 		}
 		rest = next
@@ -271,7 +290,7 @@ var (
 // Strip those suffixes and neutralize standalone commands embedded in other
 // diagnostics. Match path-like tokens whole so URLs and refs stay intact.
 func reconcileDiagnostic(reason string) string {
-	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
+	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimRightFunc(reason, unicode.IsSpace), "")
 	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
 		switch strings.ToLower(strings.TrimRight(token, ".")) {
 		case "/resume", "/cancel", "/retry-merge", "/resolve-unmerged", "/resolve_unmerged":
@@ -379,7 +398,7 @@ func mergeReviewSummary(report string) string {
 	if body, opened := strings.CutPrefix(trimmed, "```json\n"); opened {
 		inner, closed := strings.CutSuffix(body, "\n```")
 		if !closed {
-			return trimmed
+			return report
 		}
 		candidate = inner
 	}
@@ -388,13 +407,12 @@ func mergeReviewSummary(report string) string {
 	// null) keeps the original text, so a non-nil result is a decoded object.
 	var content *reviewContent
 	if err := json.Unmarshal([]byte(candidate), &content); err != nil || content == nil {
-		return trimmed
+		return report
 	}
 	// Literal escaped newlines (double-escaped JSON from model output)
-	// become real newlines, and trimming happens after normalization so
-	// whitespace-only text still falls through.
+	// become real newlines. Keep indentation for the appendix splitter.
 	normalize := func(text string) string {
-		return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n"))
+		return strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n")
 	}
 	// decisionBrief is preferred; a blank or unusable field falls through to
 	// summary, so blank last strings still permit the fallback.
@@ -402,7 +420,7 @@ func mergeReviewSummary(report string) string {
 		if !field.usable {
 			continue // never decoded as a string: unusable without a valid sibling
 		}
-		if text := normalize(field.text); text != "" {
+		if text := normalize(field.text); strings.TrimSpace(text) != "" {
 			return text
 		}
 	}
@@ -414,7 +432,7 @@ func mergeReviewSummary(report string) string {
 		return emptyReviewSummary
 	}
 	// Valid JSON object without readable fields or review shape: original text.
-	return trimmed
+	return report
 }
 
 // emptyObjectLiteral reports whether candidate is an empty JSON object:

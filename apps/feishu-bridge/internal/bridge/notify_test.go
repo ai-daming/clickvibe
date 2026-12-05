@@ -536,3 +536,49 @@ func TestAttentionCardBrowserFixture(t *testing.T) {
 	}
 	t.Logf("attention card JSON %s", wire)
 }
+
+func TestAttentionAppendixIgnoresFencedExamples(t *testing.T) {
+	const heading = "# B. 技术证据附录"
+	report := strings.Join([]string{
+		"    " + heading,
+		"",
+		"   ````markdown",
+		heading,
+		"```",
+		"~~~",
+		heading,
+		"    ````",
+		"  ```` trailing text",
+		heading,
+		"   `````\t",
+		"",
+		" ~~~~ markdown",
+		heading,
+		"  ~~~",
+		heading,
+		"  ~~~~ ",
+		"",
+		"## Blocking finding after both literal examples",
+		"- **Preserve** the `receipt`.",
+		"",
+		"   ## 技术证据附录 ##\t",
+		"Evidence belongs in the panel.",
+	}, "\n")
+	p := renderReadyToMerge(t, report, prLink)
+	card := p.AttentionCard
+	if strings.Count(card.Core, heading) != 6 ||
+		!strings.Contains(card.Core, "## Blocking finding after both literal examples") ||
+		!strings.Contains(p.Text, "## Blocking finding after both literal examples") ||
+		card.Appendix != "Evidence belongs in the panel." {
+		t.Fatalf("split hid part of the decision brief: core=%q appendix=%q", card.Core, card.Appendix)
+	}
+}
+
+func TestAttentionAppendixFenceRequiresValidOpener(t *testing.T) {
+	for _, line := range []string{"    ```markdown", "```info`string", "\t~~~markdown"} {
+		core, appendix := splitAttentionAppendix(line + "\n# 技术证据附录\nEvidence")
+		if core != strings.TrimSpace(line) || appendix != "Evidence" {
+			t.Fatalf("invalid opener %q suppressed the appendix: core=%q appendix=%q", line, core, appendix)
+		}
+	}
+}

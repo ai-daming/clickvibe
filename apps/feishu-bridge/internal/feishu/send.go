@@ -553,15 +553,19 @@ func dedupeMentions(ids []string) []string {
 	return out
 }
 
+func marshalThreadReply(key, msgType, content string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"msg_type": msgType, "content": content,
+		"reply_in_thread": true, "uuid": idempotencyUUID(key),
+	})
+}
+
 // exchangeThreadReply prepares a single strict, gated thread reply.
 func (c *Client) exchangeThreadReply(ctx context.Context, op, root, key, msgType, content string, beforeDispatch func(context.Context) error) (exchangeResult, error) {
 	if !validMessageID(root) || key == "" {
 		return exchangeResult{}, fmt.Errorf("%s: invalid topic or idempotency key", op)
 	}
-	payload, err := json.Marshal(map[string]any{
-		"msg_type": msgType, "content": content,
-		"reply_in_thread": true, "uuid": idempotencyUUID(key),
-	})
+	payload, err := marshalThreadReply(key, msgType, content)
 	if err != nil {
 		return exchangeResult{}, fmt.Errorf("%s: encode reply", op)
 	}
