@@ -108,6 +108,40 @@ func TestFailureSummaryBoundaries(t *testing.T) {
 	}
 }
 
+func TestFailureSummaryStructuredCredentials(t *testing.T) {
+	for _, tc := range []struct{ name, diagnostic, want string }{
+		{"array followed by JSON field", `{"api_key":["one,two","three"],"code":429}`,
+			`{"api_key":"[REDACTED]","code":429}`},
+		{"escaped delimiters", `{"api_key":["a\"] {[ b\\","] c"],"code":429}`,
+			`{"api_key":"[REDACTED]","code":429}`},
+		{"empty authorization array", `{"Authorization":[],"code":401} retry`,
+			`{"Authorization":"[REDACTED]","code":401} retry`},
+		{"nested object and array", `{"client_secret":{"inner":[{"key":"} ]"}]},"code":401} retry`,
+			`{"client_secret":"[REDACTED]","code":401} retry`},
+		{"multiline array and separate diagnostic", "upstream {\"api_key\"\r\n:\n\t[\n" +
+			`"one,two", {"key":"secret ]"}, "four"` + "\n],\n\"code\":429}\nretry later",
+			`upstream {"api_key" : "[REDACTED]", "code":429} retry later`},
+		{"multiline scalar", "upstream {\"api_key\":\n  \"secret\",\n\"code\":429}\nretry later",
+			`upstream {"api_key": "[REDACTED]", "code":429} retry later`},
+		{"unterminated array", "upstream {\"api_key\":[\"one\",\n\"two,two-suffix\"",
+			`upstream {"api_key":"[REDACTED]"`},
+		{"unterminated array element with escaped quote", `{"api_key":["one","two\"] two-suffix`,
+			`{"api_key":"[REDACTED]"`},
+		{"unmatched nested delimiter", `{"api_key":[{"key":"one"],"two-suffix"]}`,
+			`{"api_key":"[REDACTED]"`},
+		{"fallback inside and outside the array", `{"api_key":["Bearer ghp_inside","two"],"code":429} Bearer outside`,
+			`{"api_key":"[REDACTED]","code":429} Bearer [REDACTED]`},
+		{"long structured secret is redacted before truncation", `{"token":["` + strings.Repeat("界", 300) + `","tail"],"code":429}`,
+			`{"token":"[REDACTED]","code":429}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failureSummary(tc.diagnostic); got != tc.want {
+				t.Errorf("summary = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFailureSummaryLogicalLines(t *testing.T) {
 	for _, sep := range []string{"\r", "\n", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", "\u2028", "\u2029"} {
 		diagnostic := strings.Join([]string{"upstream", "X-Api-Key:\t", "429 Too Many Requests",

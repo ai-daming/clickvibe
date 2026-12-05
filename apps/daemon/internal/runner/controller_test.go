@@ -221,6 +221,8 @@ func newControllerHarnessWithReview(t *testing.T, idle time.Duration, reviewRepo
 		switch v := extra.(type) {
 		case time.Duration:
 			h.c.idleReclaimLimit = v
+		case func(context.Context, store.Actor, bool, []PeerScope) ([]string, []string, error):
+			h.c.config.WorkerChanges = v
 		case func(context.Context) (string, error):
 			h.c.config.DrainMode = v
 		}
@@ -678,11 +680,12 @@ func credentialProbes(label, value string, prefix, suffix int) []secretProbe {
 // partial text: markers must survive into every persisted surface, credential
 // fragments must not leak, and the partial text must be omitted.
 type failureFixture struct {
-	name    string
-	partial string
-	errText string
-	markers []string
-	secrets []secretProbe
+	name                string
+	partial             string
+	errText             string
+	markers             []string
+	secrets             []secretProbe
+	failInWorkerChanges bool
 }
 
 // summarySurface is one persisted summary location compared against the others.
@@ -768,6 +771,14 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 		t.Fatal(err)
 	}
 	req.SetBasicAuth("synthetic-user", "synthetic-password")
+	jsonHeader, err := json.MarshalIndent(http.Header{
+		"Accept":       {"text/plain"},
+		"X-Api-Key":    {`sample-first[bracket]`, `sample-comma,comma-tail`, `sample-quote"]quote-tail`, `sample-slash\{[slash-tail`},
+		"X-Request-Id": {"trace-429"},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	basicHeader := req.Header.Get("Authorization")
 	basicCredential := strings.TrimPrefix(basicHeader, "Basic ")
 	for _, fixture := range []failureFixture{
@@ -907,6 +918,34 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 			secrets: credentialProbes("bearer credential", "deadbeefcafequotaface", 8, 10),
 		},
 		{
+			name:    "JSON header array",
+			partial: "Serializing the upstream request headers for the report.",
+			errText: "401 upstream JSON header\n" + string(jsonHeader) + "\n429 retry cause",
+			markers: []string{
+				"401 upstream JSON header",
+				`{ "Accept": [ "text/plain" ], "X-Api-Key": "[REDACTED]", "X-Request-Id": [ "trace-429" ] }`,
+				"429 retry cause",
+			},
+			secrets: []secretProbe{
+				{"first value prefix", "sample-first"},
+				{"first value bracket", "[bracket]"},
+				{"comma value prefix", "sample-comma"},
+				{"comma value suffix", "comma-tail"},
+				{"quote value prefix", "sample-quote"},
+				{"quote value suffix", "quote-tail"},
+				{"backslash value prefix", "sample-slash"},
+				{"backslash value suffix", "slash-tail"},
+			},
+		},
+		{
+			name:                "WorkerChanges terminal failure",
+			partial:             "Wrapped up the region review and finished the turn.",
+			errText:             "worker changes sync failed: 500 git index lock\nAuthorization: Basic synthetic-worker-credential",
+			markers:             []string{"worker changes sync failed", "git index lock", "Authorization: [REDACTED]"},
+			secrets:             []secretProbe{{"worker changes credential", "synthetic-worker-credential"}},
+			failInWorkerChanges: true,
+		},
+		{
 			name:    "oversized diagnostic",
 			partial: strings.Repeat("Working through the implementation plan. ", 500),
 			errText: "429: rate limited by upstream provider for Bearer sk-live-deadbeefcafe0123456789 quota: " +
@@ -920,14 +959,27 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 		},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
-			h := newControllerHarness(t, 0)
+			var harnessOpts []any
+			if fixture.failInWorkerChanges {
+				harnessOpts = append(harnessOpts, func(_ context.Context, _ store.Actor, success bool, _ []PeerScope) ([]string, []string, error) {
+					if success {
+						return nil, nil, errors.New(fixture.errText)
+					}
+					return nil, nil, nil
+				})
+			}
+			h := newControllerHarness(t, 0, harnessOpts...)
 			lead := nextValue(t, h.ctx, h.lead)
 			nextValue(t, h.ctx, lead.initial)
 			lead.mu.Lock()
 			lead.blockSteer = true // keep the failure mailbox payload pending for inspection
 			lead.mu.Unlock()
 			worker, driver := h.startWorker(t, "provider-regions-review", "a")
-			driver.fail(t, fixture.partial, errors.New(fixture.errText))
+			if fixture.failInWorkerChanges {
+				driver.finish(t, fixture.partial)
+			} else {
+				driver.fail(t, fixture.partial, errors.New(fixture.errText))
+			}
 			h.awaitActor(t, worker.WorkerID, store.ActorFailed)
 
 			turn := h.lastTurn(t, worker.WorkerID)

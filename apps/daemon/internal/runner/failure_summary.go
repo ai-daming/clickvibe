@@ -15,7 +15,7 @@ const (
 )
 
 var (
-	failureField = regexp.MustCompile(`(?i)\b((?:x[-_])?(?:api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|passwords?|passwds?|credentials?|secrets?|tokens?)|(?:proxy-)?authorization)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
+	failureField = regexp.MustCompile(`(?i)\b((?:x[-_])?(?:api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|passwords?|passwds?|credentials?|secrets?|tokens?)|(?:proxy-)?authorization)(["']?)[\p{Zs}\t\r\n]*([:=])[\p{Zs}\t]*`)
 	// Each fallback captures only the sensitive part.
 	failureFallbacks = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bbearer[\p{Zs}\t]+([A-Za-z0-9._~+/=%:-]+)`),
@@ -26,19 +26,12 @@ var (
 
 type failureSpan struct {
 	start, end int
+	jsonValue  bool
 }
 
 func failureSummary(diagnostic string) string {
-	lines := strings.FieldsFunc(diagnostic, func(r rune) bool {
-		switch r {
-		case '\r', '\n', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
-			return true
-		}
-		return false
-	})
-	for i, line := range lines {
-		lines[i] = redactFailureLine(line)
-	}
+	redacted := redactFailureDiagnostic(diagnostic)
+	lines := strings.FieldsFunc(redacted, failureLineBreak)
 	summary := strings.Join(strings.Fields(safeAttentionReport(strings.Join(lines, " "))), " ")
 	if runes := []rune(summary); len(runes) > failureSummaryLimit {
 		return string(runes[:failureSummaryLimit]) + "..."
@@ -46,15 +39,28 @@ func failureSummary(diagnostic string) string {
 	return summary
 }
 
-func redactFailureLine(line string) string {
-	spans := failureFieldSpans(line)
-	for _, pattern := range failureFallbacks {
-		for _, match := range pattern.FindAllStringSubmatchIndex(line, -1) {
-			spans = append(spans, failureSpan{match[2], match[3]})
+func failureLineBreak(r rune) bool {
+	switch r {
+	case '\r', '\n', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
+		return true
+	}
+	return false
+}
+
+func redactFailureDiagnostic(diagnostic string) string {
+	spans := failureFieldSpans(diagnostic)
+	offset := 0
+	for line := range strings.FieldsFuncSeq(diagnostic, failureLineBreak) {
+		offset += strings.Index(diagnostic[offset:], line)
+		for _, pattern := range failureFallbacks {
+			for _, match := range pattern.FindAllStringSubmatchIndex(line, -1) {
+				spans = append(spans, failureSpan{start: offset + match[2], end: offset + match[3]})
+			}
 		}
+		offset += len(line)
 	}
 	if len(spans) == 0 {
-		return line
+		return diagnostic
 	}
 	// Resolve overlaps in the original coordinates before writing any markers.
 	slices.SortFunc(spans, func(a, b failureSpan) int { return cmp.Compare(a.start, b.start) })
@@ -62,52 +68,111 @@ func redactFailureLine(line string) string {
 	end := 0
 	for _, span := range spans {
 		if span.start >= end {
-			redacted.WriteString(line[end:span.start])
-			redacted.WriteString(failureRedactedMarker)
+			redacted.WriteString(diagnostic[end:span.start])
+			if span.jsonValue {
+				redacted.WriteString(`"` + failureRedactedMarker + `"`)
+			} else {
+				redacted.WriteString(failureRedactedMarker)
+			}
 		}
 		end = max(end, span.end)
 	}
-	redacted.WriteString(line[end:])
+	redacted.WriteString(diagnostic[end:])
 	return redacted.String()
 }
 
-// failureFieldSpans returns the sensitive spans for one logical line in
-// original line coordinates.
-func failureFieldSpans(line string) []failureSpan {
+// Field spans use the original diagnostic coordinates. Raw values stay scoped
+// to their line, while JSON containers can cross line breaks.
+func failureFieldSpans(diagnostic string) []failureSpan {
 	var spans []failureSpan
-	for _, match := range failureField.FindAllStringSubmatchIndex(line, -1) {
+	lineEnd := 0
+	for _, match := range failureField.FindAllStringSubmatchIndex(diagnostic, -1) {
 		key, start := match[0], match[1]
-		if start == len(line) || (len(spans) > 0 && key < spans[len(spans)-1].end) {
+		if start == len(diagnostic) || (len(spans) > 0 && key < spans[len(spans)-1].end) {
 			continue
 		}
 		quotedKey := match[4] != match[5]
-		if quotedKey && (key == 0 || line[key-1] != line[match[4]]) {
+		if quotedKey && (key == 0 || diagnostic[key-1] != diagnostic[match[4]]) {
 			continue
 		}
-		header := line[match[6]] == ':'
+		header := diagnostic[match[6]] == ':'
+		if key >= lineEnd {
+			lineEnd = failureLineEnd(diagnostic, key)
+		}
+		if header && quotedKey && diagnostic[key-1] == '"' {
+			value := strings.TrimLeft(diagnostic[start:], " \t\r\n")
+			valueStart := len(diagnostic) - len(value)
+			if len(value) > 0 && (value[0] == '[' || value[0] == '{') {
+				end := valueStart + failureJSONValueEnd(value)
+				spans = append(spans, failureSpan{start: valueStart, end: end, jsonValue: true})
+				continue
+			}
+			if len(value) > 0 && value[0] == '"' {
+				// JSON strings can start on another line but cannot contain
+				// unescaped line breaks.
+				start = valueStart
+				if start >= lineEnd {
+					lineEnd = failureLineEnd(diagnostic, start)
+				}
+			}
+		}
+		if start >= lineEnd {
+			continue
+		}
 		rawHeader := header && !quotedKey
-		inQuery := !header && key > 0 && strings.ContainsRune("?&", rune(line[key-1]))
-		name := strings.ToLower(line[match[2]:match[3]])
+		inQuery := !header && key > 0 && strings.ContainsRune("?&", rune(diagnostic[key-1]))
+		name := strings.ToLower(diagnostic[match[2]:match[3]])
 		authorization := name == "authorization" || name == "proxy-authorization"
-		value := line[start:]
+		value := diagnostic[start:lineEnd]
 		switch {
 		case !rawHeader && (value[0] == '"' || (!inQuery && value[0] == '\'')):
 			end := failureQuotedEnd(value)
 			if end > 1 {
-				spans = append(spans, failureSpan{start + 1, start + end})
+				spans = append(spans, failureSpan{start: start + 1, end: start + end})
 			}
 		case rawHeader || (authorization && !inQuery):
-			// Ambiguous value: mask to end of line, intentionally losing any
-			// same-line text after it.
-			return append(spans, failureSpan{start, len(line)})
+			// Ambiguous value: mask to end of line.
+			spans = append(spans, failureSpan{start: start, end: lineEnd})
 		default:
 			end := failureBareEnd(value, header, quotedKey, inQuery)
 			if end > 0 {
-				spans = append(spans, failureSpan{start, start + end})
+				spans = append(spans, failureSpan{start: start, end: start + end})
 			}
 		}
 	}
 	return spans
+}
+
+func failureLineEnd(diagnostic string, start int) int {
+	if end := strings.IndexFunc(diagnostic[start:], failureLineBreak); end >= 0 {
+		return start + end
+	}
+	return len(diagnostic)
+}
+
+// Scan nested delimiters while ignoring those inside escaped JSON strings.
+// Without a matching close, the rest of the diagnostic may be credential data.
+func failureJSONValueEnd(value string) int {
+	var closing []byte
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '"':
+			i += failureQuotedEnd(value[i:])
+		case '[':
+			closing = append(closing, ']')
+		case '{':
+			closing = append(closing, '}')
+		case ']', '}':
+			if value[i] != closing[len(closing)-1] {
+				return len(value)
+			}
+			closing = closing[:len(closing)-1]
+			if len(closing) == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(value)
 }
 
 // The opening quote belongs to the field syntax. An unterminated value has
