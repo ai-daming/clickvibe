@@ -328,6 +328,11 @@ func attentionComparison(text string) string {
 // by a prefix such as db_, db. or x-. Keep the key and separator readable.
 var reviewConfigAssignKey = regexp.MustCompile(`(?i)\b(?:[\w.-]*[_.-])?(?:password|passwd|secret|(?:api|private|access)[_. -]?key)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
 
+var (
+	reviewBacktickRun     = regexp.MustCompile("`+")
+	reviewYAMLBlockMarker = regexp.MustCompile(`^[|>]([1-9][+-]?|[+-][1-9]?)?(?:[ \t]+(?:#.*)?)?$`)
+)
+
 func reviewConfigSpans(text string) []github.CredentialSpan {
 	var spans []github.CredentialSpan
 	keys := reviewConfigAssignKey.FindAllStringSubmatchIndex(text, -1)
@@ -350,8 +355,24 @@ func reviewConfigSpans(text string) []github.CredentialSpan {
 		}
 
 		value := text[start:]
+		colonAssignment := text[key[4]] == ':'
+		if colonAssignment && (value[0] == '|' || value[0] == '>') {
+			keyStart := key[0]
+			if quotedKey {
+				keyStart--
+			}
+			if block, ok := reviewConfigYAMLBlock(text, keyStart, start); ok {
+				if block.End > block.Start {
+					spans = append(spans, block)
+				}
+				continue
+			}
+		}
+
 		end := len(text)
 		switch value[0] {
+		case '`':
+			start, end = reviewConfigBacktickValue(text, start)
 		case '"', '\'':
 			// Keep the opening quote and mask everything up to the close.
 			// Without a close, the remainder could still be multiline data.
@@ -363,9 +384,8 @@ func reviewConfigSpans(text string) []github.CredentialSpan {
 			end = start + close
 			start++
 		default:
-			flowField := text[key[4]] == ':'
 			if stop := strings.IndexFunc(value, func(r rune) bool {
-				return unicode.IsSpace(r) || r == '`' || (flowField && strings.ContainsRune(",]}", r))
+				return unicode.IsSpace(r) || r == '`' || (colonAssignment && strings.ContainsRune(",]}", r))
 			}); stop >= 0 {
 				end = start + stop
 			}
@@ -375,6 +395,82 @@ func reviewConfigSpans(text string) []github.CredentialSpan {
 		}
 	}
 	return spans
+}
+
+// Match a Markdown code span on the assignment line. A run that closes an
+// existing span, such as an empty assignment shown as code, opens no value.
+func reviewConfigBacktickValue(text string, at int) (start, end int) {
+	lineStart := strings.LastIndexByte(text[:at], '\n') + 1
+	line, _, _ := strings.Cut(text[lineStart:], "\n")
+	offset := at - lineStart
+	var active, opening int
+	for _, run := range reviewBacktickRun.FindAllStringIndex(line, -1) {
+		width := run[1] - run[0]
+		switch {
+		case run[0] < offset:
+			if active == 0 {
+				active = width
+			} else if active == width {
+				active = 0
+			}
+		case run[0] == offset:
+			if active == width {
+				return at, at
+			}
+			opening = width
+			start = lineStart + run[1]
+		case width == opening:
+			return start, lineStart + run[0]
+		case width == active:
+			return at, at
+		}
+	}
+	return at, at
+}
+
+// A block belongs to a recognized mapping key only while its content meets
+// the explicit or inferred indentation. Keep its marker and the whitespace
+// before the first and after the last content line.
+func reviewConfigYAMLBlock(text string, key, marker int) (github.CredentialSpan, bool) {
+	lineStart := strings.LastIndexByte(text[:key], '\n') + 1
+	prefix := text[lineStart:key]
+	trimmed := strings.Trim(prefix, " ")
+	if trimmed != "" && (trimmed != "-" || !strings.HasSuffix(prefix, " ")) {
+		return github.CredentialSpan{}, false
+	}
+	header, rest, _ := strings.Cut(text[marker:], "\n")
+	match := reviewYAMLBlockMarker.FindStringSubmatch(header)
+	if match == nil {
+		return github.CredentialSpan{}, false
+	}
+
+	base := len(prefix)
+	minIndent := base + 1
+	explicit := strings.Trim(match[1], "+-")
+	if explicit != "" {
+		minIndent = base + int(explicit[0]-'0')
+	}
+
+	var span github.CredentialSpan
+	for offset := marker + len(header) + 1; rest != ""; {
+		line, next, _ := strings.Cut(rest, "\n")
+		if content := strings.TrimLeft(line, " "); strings.TrimSpace(content) != "" {
+			indent := len(line) - len(content)
+			if indent < minIndent {
+				break
+			}
+			if span.End == 0 {
+				span.Start = offset + indent
+				if explicit == "" {
+					minIndent = indent
+				}
+			}
+			span.End = offset + len(line)
+		}
+		offset += len(line) + 1
+		rest = next
+	}
+	return span, true
 }
 
 // Redact with visual line breaks and other controls intact so the redactor

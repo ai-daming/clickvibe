@@ -876,3 +876,42 @@ func TestReviewAttentionConfigAssignments(t *testing.T) {
 		t.Fatal("expected config values to be fully masked while preserving the brief, findings, and appendix")
 	}
 }
+
+func TestReviewAttentionDelimitedConfigValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{
+			name: "markdown",
+			input: "DB_PASSWORD=`fixture value` then `verify`.\n" +
+				"PRIVATE_KEY=``fixture ` fragment`` then rotate.\n" +
+				"Inspect ``DB_PASSWORD=`fixture nested` `` before rotate.\n" +
+				"Use `DB_PASSWORD=` and `keep this safety step`.\n" +
+				"Read `DB_PASSWORD=fixture-dotenv` then verify.",
+			want: "DB_PASSWORD=`[REDACTED]` then `verify`.\n" +
+				"PRIVATE_KEY=``[REDACTED]`` then rotate.\n" +
+				"Inspect ``DB_PASSWORD=`[REDACTED]` `` before rotate.\n" +
+				"Use `DB_PASSWORD=` and `keep this safety step`.\n" +
+				"Read `DB_PASSWORD=[REDACTED]` then verify.",
+		},
+		{
+			name: "yaml literal",
+			input: "tls:\n  tls_private_key: |- # rotate\n" +
+				"    fixture-key-head\n\n    fixture-key-tail\n\n" +
+				"  endpoint: primary\nFollow the rollback steps.",
+			want: "tls:\n  tls_private_key: |- # rotate\n    [REDACTED]\n\n" +
+				"  endpoint: primary\nFollow the rollback steps.",
+		},
+		{
+			name:  "yaml folded with explicit indentation",
+			input: `"db_password": >2+\n    fixture-first-line\n  fixture-second-line\nstatus: verify\nnotes: |\n  keep this safety step`,
+			want:  "\"db_password\": >2+\n    [REDACTED]\nstatus: verify\nnotes: |\n  keep this safety step",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeAttentionComponent(tc.input, &store.Task{}); got != tc.want {
+				t.Fatal("expected the full value to be masked and the surrounding context preserved")
+			}
+		})
+	}
+}
