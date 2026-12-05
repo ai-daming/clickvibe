@@ -794,9 +794,76 @@ func queueMergedCardRow(t *testing.T, ctx context.Context, h *harness, card stor
 	return updateKey
 }
 
+// mergedSummaryRow mirrors the native wire shape of the merged summary
+// row: a bare single-line plain_text div, or the same div nested in a
+// zero-padding interactive_container whose open_url behavior makes the
+// whole row clickable.
+type mergedSummaryRow struct {
+	Tag  string `json:"tag"`
+	Text struct {
+		Tag     string `json:"tag"`
+		Content string `json:"content"`
+		Lines   int    `json:"lines"`
+	} `json:"text"`
+	Padding   string            `json:"padding"`
+	Elements  []json.RawMessage `json:"elements"`
+	Behaviors []struct {
+		Type       string `json:"type"`
+		DefaultURL string `json:"default_url"`
+	} `json:"behaviors"`
+}
+
+// mergedRowText asserts one decoded row carries a single-line plain_text
+// and returns its content.
+func mergedRowText(t *testing.T, row mergedSummaryRow, what string) string {
+	t.Helper()
+	if row.Text.Tag != "plain_text" || row.Text.Lines != 1 {
+		t.Fatalf("%s text = (%q, lines:%d), want a single-line plain_text", what, row.Text.Tag, row.Text.Lines)
+	}
+	return row.Text.Content
+}
+
+// assertMergedSummaryRow pins the native summary-row contract: an empty
+// wantLink demands the bare div without any behavior, a nonempty wantLink
+// the compact clickable container with exactly one open_url behavior over
+// the behavior-free div; both must carry a single-line plain_text. It
+// returns the visible row text.
+func assertMergedSummaryRow(t *testing.T, raw json.RawMessage, wantLink string) string {
+	t.Helper()
+	var row mergedSummaryRow
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatalf("merged summary row invalid: %v", err)
+	}
+	if wantLink == "" {
+		if row.Tag != "div" || len(row.Behaviors) != 0 || len(row.Elements) != 0 {
+			t.Fatalf("merged summary row = (tag %q, behaviors:%d, elements:%d), want a bare single-line div",
+				row.Tag, len(row.Behaviors), len(row.Elements))
+		}
+		return mergedRowText(t, row, "bare summary row")
+	}
+	if row.Tag != "interactive_container" || row.Padding != "0px" || len(row.Elements) != 1 {
+		t.Fatalf("merged summary row = (tag %q, padding %q, elements:%d), want the compact clickable container",
+			row.Tag, row.Padding, len(row.Elements))
+	}
+	if len(row.Behaviors) != 1 || row.Behaviors[0].Type != "open_url" || row.Behaviors[0].DefaultURL != wantLink {
+		t.Fatalf("merged summary behaviors = %+v, want exactly open_url → %q", row.Behaviors, wantLink)
+	}
+	var div mergedSummaryRow
+	if err := json.Unmarshal(row.Elements[0], &div); err != nil {
+		t.Fatalf("nested summary div invalid: %v", err)
+	}
+	if div.Tag != "div" || len(div.Behaviors) != 0 || len(div.Elements) != 0 {
+		t.Fatalf("nested summary div = (tag %q, behaviors:%d, elements:%d), want a behavior-free single-line div",
+			div.Tag, len(div.Behaviors), len(div.Elements))
+	}
+	return mergedRowText(t, div, "nested summary div")
+}
+
 // mergedPatchShape decodes the captured PATCH content and asserts the green
-// merged header plus the expected summary line / detail-panel shape.
-func mergedPatchShape(t *testing.T, fx *execCardFixture, wantSummary string, wantPanel bool) {
+// merged header plus the expected summary row / detail-panel shape: the
+// native single-line summary div, clickable through wantLink (a compact
+// open_url interactive_container) when set, a bare div otherwise.
+func mergedPatchShape(t *testing.T, fx *execCardFixture, wantSummary, wantLink string, wantPanel bool) {
 	t.Helper()
 	var patch mergedCardPatchJSON
 	if err := json.Unmarshal([]byte(fx.lastPatchContent()), &patch); err != nil {
@@ -808,24 +875,17 @@ func mergedPatchShape(t *testing.T, fx *execCardFixture, wantSummary string, wan
 	if len(patch.Body.Elements) == 0 {
 		t.Fatal("merged patch rendered an empty body")
 	}
-	var first struct {
-		Tag     string `json:"tag"`
-		Content string `json:"content"`
-	}
-	if err := json.Unmarshal(patch.Body.Elements[0], &first); err != nil {
-		t.Fatalf("merged first block invalid: %v", err)
-	}
-	if first.Tag != "markdown" || first.Content != wantSummary {
-		t.Fatalf("merged summary = (%q, %q), want (%q, %q)", first.Tag, first.Content, "markdown", wantSummary)
+	if text := assertMergedSummaryRow(t, patch.Body.Elements[0], wantLink); text != wantSummary {
+		t.Fatalf("merged summary text = %q, want %q", text, wantSummary)
 	}
 	if !wantPanel {
 		if len(patch.Body.Elements) != 1 {
-			t.Fatalf("merged body elements = %d, want only the summary line", len(patch.Body.Elements))
+			t.Fatalf("merged body elements = %d, want only the summary row", len(patch.Body.Elements))
 		}
 		return
 	}
 	if len(patch.Body.Elements) != 2 {
-		t.Fatalf("merged body elements = %d, want summary line + detail panel", len(patch.Body.Elements))
+		t.Fatalf("merged body elements = %d, want summary row + detail panel", len(patch.Body.Elements))
 	}
 	var panel struct {
 		Tag      string `json:"tag"`
@@ -858,9 +918,9 @@ func requireMergedRowState(t *testing.T, ctx context.Context, h *harness, fx *ex
 }
 
 // TestMergedCardPatchCompactWiring: the merged update row PATCHes exactly
-// once with the compact layout — the green header, one markdown summary
-// line built from the row's issue label and the payload's PR link and
-// bounded title — with the detail default-collapsed when a timeline exists
+// once with the compact layout — the green header, one native single-line
+// summary row built from the row's issue label and the payload's PR link
+// and literal title, whole-row clickable through an open_url behavior — with the detail default-collapsed when a timeline exists
 // and omitted otherwise; blank titles degrade to the issue label alone and
 // legacy payloads without the new fields derive their Issue info from the
 // row metadata.
@@ -871,28 +931,32 @@ func TestMergedCardPatchCompactWiring(t *testing.T) {
 		card        store.IntakeCard
 		issueKey    string
 		wantSummary string
+		wantLink    string
 		wantPanel   bool
 	}{
 		{
-			name: "PR link with escaped bounded title and collapsed timeline",
+			name: "PR link with the literal title and collapsed timeline",
 			card: store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true,
 				PRURL: pr, MergedTitle: "修复 *卡片* 布局", Timeline: []string{"🧑‍✈️ Lead 已开始"}},
 			issueKey:    mergedIssueKey,
-			wantSummary: `✅ [#17：修复 \*卡片\* 布局](` + pr + `)`,
+			wantSummary: `✅ #17：修复 *卡片* 布局`,
+			wantLink:    pr,
 			wantPanel:   true,
 		},
 		{
 			name:        "legacy merged payload derives the issue fallback from the row",
 			card:        store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true},
 			issueKey:    mergedIssueKey,
-			wantSummary: `✅ [#17](` + mergedIssueURL + `)`,
+			wantSummary: `✅ #17`,
+			wantLink:    mergedIssueURL,
 			wantPanel:   false,
 		},
 		{
 			name:        "blank issue key falls back to the execution anchor for URL and number",
 			card:        store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true},
 			issueKey:    "",
-			wantSummary: `✅ [#17](` + mergedIssueURL + `)`,
+			wantSummary: `✅ #17`,
+			wantLink:    mergedIssueURL,
 			wantPanel:   false,
 		},
 		{
@@ -900,14 +964,16 @@ func TestMergedCardPatchCompactWiring(t *testing.T) {
 			card: store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true,
 				PRURL: pr},
 			issueKey:    mergedIssueKey,
-			wantSummary: `✅ [#17](` + pr + `)`,
+			wantSummary: `✅ #17`,
+			wantLink:    pr,
 			wantPanel:   false,
 		},
 		{
 			name:        "resumed legacy anchor keeps the numeric label and URL without the resume suffix",
 			card:        store.IntakeCard{Anchor: execCardAnchor + "/resume/4", CardOnly: true, Phase: "merged", Finished: true},
 			issueKey:    "",
-			wantSummary: `✅ [#17](` + mergedIssueURL + `)`,
+			wantSummary: `✅ #17`,
+			wantLink:    mergedIssueURL,
 			wantPanel:   false,
 		},
 		{
@@ -915,14 +981,16 @@ func TestMergedCardPatchCompactWiring(t *testing.T) {
 			card: store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged",
 				Timeline: []string{"🧑‍✈️ Lead 已开始"}},
 			issueKey:    mergedIssueKey,
-			wantSummary: `✅ [#17](` + mergedIssueURL + `)`,
+			wantSummary: `✅ #17`,
+			wantLink:    mergedIssueURL,
 			wantPanel:   true,
 		},
 		{
-			name:        "malformed anchor with numeric number stays a readable line",
+			name:        "malformed anchor with numeric number stays a bare readable div",
 			card:        store.IntakeCard{Anchor: "execution-card:bad_repo#17/resume/4", CardOnly: true, Phase: "merged", Finished: true},
 			issueKey:    "",
 			wantSummary: "✅ 本次需求已完成合并。",
+			wantLink:    "",
 			wantPanel:   false,
 		},
 	}
@@ -935,17 +1003,18 @@ func TestMergedCardPatchCompactWiring(t *testing.T) {
 
 			h.pollOutbox(t, ctx)
 			requireMergedRowState(t, ctx, h, fx, updateKey)
-			mergedPatchShape(t, fx, tc.wantSummary, tc.wantPanel)
+			mergedPatchShape(t, fx, tc.wantSummary, tc.wantLink, tc.wantPanel)
 		})
 	}
 }
 
-// TestMergedCardPatchBoundsVisibleTitleKeepsStoredTitle pins the review
-// finding end to end: the sender bounds ONLY the visible summary line to
-// the 264px pixel budget (for label "#17" that is exactly 11 CJK runes plus
-// the ellipsis), while the persisted outbox row keeps the full stored title
-// intact for later folds and replays — one PATCH, zero GETs.
-func TestMergedCardPatchBoundsVisibleTitleKeepsStoredTitle(t *testing.T) {
+// TestMergedCardPatchKeepsLiteralTitleEndToEnd pins the issue #240 F1
+// review finding end to end: the full stored title reaches the visible
+// native summary row verbatim — Feishu's single-line row bounds the display
+// natively, so no width estimation trims it — while the persisted outbox
+// row keeps the full stored title for later folds and replays; one PATCH,
+// zero GETs.
+func TestMergedCardPatchKeepsLiteralTitleEndToEnd(t *testing.T) {
 	const pr = "https://github.com/ai-daming/clickvibe/pull/291"
 	const reproTitle = "优化飞书桥接任务合并完成后的进度卡片显示与历史消息兼容并保留执行详情和回退链接"
 	fx := &execCardFixture{patchAccept: mergedCardHeader}
@@ -957,9 +1026,7 @@ func TestMergedCardPatchBoundsVisibleTitleKeepsStoredTitle(t *testing.T) {
 
 	h.pollOutbox(t, ctx)
 	requireMergedRowState(t, ctx, h, fx, updateKey)
-	// 21px prefix + 27px label + 16px separator + 16px ellipsis leave
-	// 184px of text — exactly 11 CJK runes of the 264px line budget.
-	mergedPatchShape(t, fx, `✅ [#17：优化飞书桥接任务合并完…](`+pr+`)`, false)
+	mergedPatchShape(t, fx, "✅ #17："+reproTitle, pr, false)
 
 	item, err := h.db.OutboxItem(ctx, updateKey)
 	if err != nil {

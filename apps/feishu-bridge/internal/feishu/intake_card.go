@@ -24,9 +24,10 @@ type IntakeCardContent struct {
 	// switches the body to the compact merged layout.
 	Phase string
 	// Merged compact-summary inputs (issue #240), all optional: the
-	// "#<number>" issue label, the bounded single-line issue title, and the
-	// clickable PR destination (Issue fallback). Missing pieces degrade to
-	// readable text; they are ignored outside the merged phase.
+	// "#<number>" issue label, the literal single-line issue title
+	// (defensively rune-capped), and the clickable PR destination (Issue
+	// fallback). Missing pieces degrade to readable text; they are ignored
+	// outside the merged phase.
 	MergedIssue, MergedTitle, MergedLink string
 }
 
@@ -137,103 +138,51 @@ func legacyCardElements(card IntakeCardContent) []any {
 	return elements
 }
 
-// markdownTextEscaper backslash-escapes the markdown syntax characters
-// plus the inline-HTML and autolink openers (< > & :), all standard escapes
-// that render as the literal characters, so a raw title stays verbatim.
-var markdownTextEscaper = strings.NewReplacer(
-	`\`, `\\`, "`", "\\`", `*`, `\*`, `_`, `\_`, `[`, `\[`, `]`, `\]`, `~`, `\~`,
-	`<`, `\<`, `>`, `\>`, `&`, `\&`, `:`, `\:`,
-)
-
-// mergedLineBudgetPx estimates the space for a summary at 16px, allowing
-// for 16px of padding on each side of a 300px card.
-const mergedLineBudgetPx = 264
-
 const (
 	mergedStatusPrefix = "✅ "
 	mergedSeparator    = "："
 )
 
-// mergedRunePx estimates one rune's display width in pixels at the default
-// 16px system font, conservatively: non-ASCII runes count as full-width
-// 16px glyphs, spaces as ~5px, the widest ASCII glyphs (M W m w @) as 16px,
-// '*' as 6px and other ASCII as ~9px; zero-width runes (combining marks,
-// joiners, selectors) count 0px.
-func mergedRunePx(r rune) int {
-	if r <= unicode.MaxASCII {
-		switch r {
-		case ' ':
-			return 5
-		case '*':
-			return 6
-		case 'M', 'W', 'm', 'w', '@':
-			return 16
-		}
-		return 9
-	}
-	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r) {
-		return 0
-	}
-	return 16
-}
+// mergedTitleRuneCap is a defensive payload cap on the flattened title,
+// unrelated to rendering: Feishu's native plain_text lines:1 already bounds
+// the visible line, the cap only keeps pathological historical payloads off
+// the wire.
+const mergedTitleRuneCap = 100
 
-// mergedTextPx sums the estimated display width of s in pixels.
-func mergedTextPx(s string) int {
-	width := 0
-	for _, r := range s {
-		width += mergedRunePx(r)
-	}
-	return width
-}
-
-// mergedTitleBudgetPx reserves space for the status prefix, issue label
-// and separator before sizing the title.
-func mergedTitleBudgetPx(label string) int {
-	budget := mergedLineBudgetPx - mergedTextPx(mergedStatusPrefix) - mergedTextPx(label)
-	if label != "" {
-		budget -= mergedTextPx(mergedSeparator)
-	}
-	return budget
-}
-
-// truncateMergedTitle bounds the flattened title to maxPx estimated display
-// pixels, returning "" when not even the ellipsis fits. It truncates before
-// Markdown escaping, and on a cut it trims a trailing space or dangling
-// joiner while keeping combining marks and variation selectors attached to
-// their visible glyph.
-func truncateMergedTitle(title string, maxPx int) string {
-	if mergedTextPx(title) <= maxPx {
+// capMergedTitle bounds the title to mergedTitleRuneCap runes, appending an
+// ellipsis on a cut.
+func capMergedTitle(title string) string {
+	runes := []rune(title)
+	if len(runes) <= mergedTitleRuneCap {
 		return title
 	}
-	const ellipsis = "…"
-	remaining := maxPx - mergedTextPx(ellipsis)
-	if remaining < 0 {
-		return ""
-	}
-	cut := 0
-	for i, r := range title {
-		remaining -= mergedRunePx(r)
-		if remaining < 0 {
-			cut = i
-			break
-		}
-	}
-	return strings.TrimRight(title[:cut], " \u200d") + ellipsis
+	return string(runes[:mergedTitleRuneCap]) + "…"
 }
 
-// Encode delimiters that can change the structure of a Markdown link.
-var markdownLinkProtector = strings.NewReplacer(
-	"(", "%28", ")", "%29", " ", "%20", "\\", "%5C", "<", "%3C", ">", "%3E",
+// destinationEscaper percent-encodes the literal ASCII characters an HTTPS
+// destination must not carry raw: a space and raw angle brackets are
+// invalid URL characters, and Chromium reads a raw path backslash as a
+// separator, silently changing the destination. Valid URL punctuation such
+// as parentheses and existing percent escapes stay verbatim.
+var destinationEscaper = strings.NewReplacer(
+	" ", "%20", `\`, "%5C", "<", "%3C", ">", "%3E",
 )
 
-func safeMarkdownLink(link string) string {
+// safeMergedLink returns a trimmed http(s) URL fit for the native open_url
+// behavior: a parseable URL with an explicit http(s) scheme, a nonempty
+// hostname and no userinfo; control characters and whitespace other than
+// the plain space are refused. The four raw characters an HTTPS destination
+// must not carry (space, backslash, angle brackets) are percent-encoded;
+// valid URL punctuation such as parentheses and existing percent escapes
+// stay verbatim, never double-encoded.
+func safeMergedLink(link string) string {
 	link = strings.TrimSpace(link)
 	if strings.ContainsFunc(link, func(r rune) bool {
 		return unicode.IsControl(r) || (r != ' ' && unicode.IsSpace(r))
 	}) {
 		return ""
 	}
-	link = markdownLinkProtector.Replace(link)
+	link = destinationEscaper.Replace(link)
 	target, err := url.Parse(link)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.User != nil {
 		return ""
@@ -241,32 +190,48 @@ func safeMarkdownLink(link string) string {
 	return link
 }
 
-func mergedSummaryMarkdown(card IntakeCardContent) string {
-	label, title := strings.TrimSpace(card.MergedIssue), strings.Join(strings.Fields(card.MergedTitle), " ")
-	if title != "" {
-		title = truncateMergedTitle(title, mergedTitleBudgetPx(label))
-	}
+// mergedSummaryRow renders the compact merged summary row (issue #240) as
+// native Schema 2.0 wire: one single-line plain_text div carrying the "✅ "
+// status prefix, the "#<number>" issue label and the literal — never
+// escaped — flattened title. When a safe destination exists (the PR link
+// first, the Issue URL second) the div is nested in a zero-padding
+// interactive_container whose single open_url behavior makes the whole row
+// clickable; without one the bare single-line div stays readable text. An
+// empty label and title degrade to the link-only 查看详情 label, or to the
+// readable completion line when no destination is valid either.
+func mergedSummaryRow(card IntakeCardContent) map[string]any {
+	label, title := strings.TrimSpace(card.MergedIssue), capMergedTitle(strings.Join(strings.Fields(card.MergedTitle), " "))
 	switch {
 	case label != "" && title != "":
 		label += mergedSeparator + title
 	case label == "":
 		label = title
 	}
-	text := markdownTextEscaper.Replace(label)
-	link := safeMarkdownLink(card.MergedLink)
+	text := label
+	link := safeMergedLink(card.MergedLink)
 	if link == "" {
-		link = safeMarkdownLink(card.IssueURL)
-	}
-	if link != "" {
-		if text == "" {
-			text = "查看详情"
-		}
-		return mergedStatusPrefix + "[" + text + "](" + link + ")"
+		link = safeMergedLink(card.IssueURL)
 	}
 	if text == "" {
-		text = "本次需求已完成合并。"
+		if link != "" {
+			text = "查看详情"
+		} else {
+			text = "本次需求已完成合并。"
+		}
 	}
-	return mergedStatusPrefix + text
+	div := map[string]any{
+		"tag":  "div",
+		"text": map[string]any{"tag": "plain_text", "content": mergedStatusPrefix + text, "lines": 1},
+	}
+	if link == "" {
+		return div
+	}
+	return map[string]any{
+		"tag":       "interactive_container",
+		"padding":   "0px",
+		"elements":  []any{div},
+		"behaviors": []any{map[string]string{"type": "open_url", "default_url": link}},
+	}
 }
 
 // mergedResultPadding reports whether r is edge filler (whitespace or
@@ -318,7 +283,7 @@ func mergedDetailPanel(card IntakeCardContent) map[string]any {
 }
 
 func mergedCardElements(card IntakeCardContent) []any {
-	elements := []any{map[string]any{"tag": "markdown", "content": mergedSummaryMarkdown(card)}}
+	elements := []any{mergedSummaryRow(card)}
 	if panel := mergedDetailPanel(card); panel != nil {
 		elements = append(elements, panel)
 	}
