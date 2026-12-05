@@ -162,10 +162,10 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 // is the explicit decision command (model bypass); natural text is triaged
 // read-only first so pure questions are answered instead of hijacking the
 // run, and only a clear answer intent reaches the Daemon. /cancel is only
-// honored for queued/waiting_deps (requester/approver) and reconcile
-// (approver), so it is never applied here. A needs_input state without the
-// expected matching open attention gets a stale prompt: no fallback
-// steering and no model call.
+// honored in reconcile (approver with the open attention CAS); queued-phase
+// Feishu cancellation is disabled entirely, so it is never applied here. A
+// needs_input state without the expected matching open attention gets a
+// stale prompt: no fallback steering and no model call.
 func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
@@ -301,29 +301,27 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
 }
 
-// handleQueuedReply supports a task-revision guarded cancellation from the
-// requester or an approver. Natural requests use the same guard after triage.
+// queuedCancelUnavailable is the scoped, read-only guidance for every
+// /cancel attempt in queued/waiting_deps: Feishu cancellation is disabled in
+// these phases, so no alternate route is offered.
+const queuedCancelUnavailable = "排队中的任务暂不支持在话题内取消；任务开始执行或有进展时会在本话题同步。"
+
+// handleQueuedReply keeps queued/waiting_deps topics mutation-free: Feishu
+// cancellation is disabled in these phases, so every /cancel form — any
+// sender, payload, casing or mention/attachment disqualifier — consumes with
+// the same scoped read-only guidance: no model call, no durable plan, no
+// write, no command menu. Other slash attempts get deterministic guidance,
+// and natural text still goes through read-only triage so bound Q&A keeps
+// working.
 func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if isCancelCommand(msg.Text) && !hasGuardDisqualifier(msg) {
-		return s.cancelQueued(ctx, binding, route, msg, client, detail, false)
-	}
-	if _, _, attempt := slashAttempt(msg.Text); attempt {
-		// "/cancel <extra>" and disqualified cancel attempts included:
-		// deterministic guidance with the exact cancellation form.
+	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
+		if cmd == "/cancel" {
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail, queuedCancelUnavailable, "cancel-queued")
+		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
-}
-
-func canCancel(binding *store.Binding, route config.Route, msg Message) bool {
-	return isApprover(route, msg.SenderOpenID) ||
-		(binding.RequesterOpenID != "" && msg.SenderOpenID == binding.RequesterOpenID)
-}
-
-func (s *Service) cancelDenied(ctx context.Context, binding *store.Binding, msg Message) error {
-	return s.enqueueHint(ctx, binding, msg,
-		"只有需求提出人或项目管理员可以取消该任务。", "cancel-denied")
 }
 
 // maxResponderReplyRunes mirrors the responder's own validated reply bound;
@@ -351,7 +349,10 @@ func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
 		}
 		return allowed
 	case stateQueued, stateWaitingDeps:
-		return []string{responder.IntentCancel}
+		// Queued-phase Feishu cancellation is disabled: no action intent is
+		// legal from these phases, so the responder downgrades any classified
+		// action to a read-only clarify.
+		return nil
 	}
 	return nil
 }
@@ -431,7 +432,10 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 	}
 	if !slices.Contains(phaseAllowedActions(detail), intent) {
 		// The responder downgrades ineligible actions already; this guard
-		// keeps the bridge honest even against a misbehaving classifier.
+		// keeps the bridge honest even against a misbehaving classifier. A
+		// cancel classified against a now-stale queued detail also lands
+		// here: the recovery refresh re-reads the task, so a queue→running
+		// interleave can never serve stale queued advice.
 		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
 			triageFailure("模型返回了不可用意图"), "triage-invalid")
 	}
@@ -499,13 +503,13 @@ func (s *Service) applyNaturalApproval(ctx context.Context, binding *store.Bindi
 	return err
 }
 
-// applyCancelIntent applies a model-classified cancel after Go-side gates:
-// in reconcile it is approver-only with the open attention CAS (the Daemon
-// itself checks for unresolved active runs — the bridge adds no
-// pending-effect exclusion); in queued/waiting_deps the
-// requester-or-approver rule applies and the pending effect must be empty,
-// mirroring what the Daemon enforces. Dangerous destructive actions never
-// fire on disqualified (mention/attachment) or question-shaped messages.
+// applyCancelIntent applies a model-classified cancel. Only reconcile is
+// phase-eligible (the only AllowedActions entry for cancel), so the phase
+// gate routes reconcile cancels here: approver-only with the open attention
+// CAS (the Daemon itself checks for unresolved active runs — the bridge adds
+// no pending-effect exclusion). Queued-phase cancellation has no entry point
+// here. Dangerous destructive actions never fire on disqualified
+// (mention/attachment) or question-shaped messages.
 func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if hasGuardDisqualifier(msg) || isQuestionForm(msg.Text) {
@@ -514,39 +518,14 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
 			"为防止误操作，带有 @他人、附件或问号的取消请求未执行。", "cancel-ambiguous")
 	}
-	if detail.State == stateReconcile {
-		if !isApprover(route, msg.SenderOpenID) {
-			return s.enqueueHint(ctx, binding, msg,
-				"对账操作仅限项目管理员。", "not-approver")
-		}
-		if !validAttention(detail.Attention, detail.ID, kindReconcile) {
-			return s.enqueueStaleAttentionHint(ctx, binding, msg)
-		}
-		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actCancel, "")
-		return err
+	if !isApprover(route, msg.SenderOpenID) {
+		return s.enqueueHint(ctx, binding, msg,
+			"对账操作仅限项目管理员。", "not-approver")
 	}
-	return s.cancelQueued(ctx, binding, route, msg, client, detail, true)
-}
-
-func (s *Service) cancelQueued(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail, afterModel bool) error {
-	if !canCancel(binding, route, msg) {
-		return s.cancelDenied(ctx, binding, msg)
+	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
+		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	var reason, tag string
-	switch {
-	case detail.PendingEffect != "":
-		reason, tag = "原请求对应的任务存在未完成的挂起效果，当时暂不能取消。", "cancel-pending-effect"
-	case detail.Revision <= 0:
-		reason, tag = "无法核对排队任务的版本，本次未取消任务。", "cancel-missing-revision"
-	}
-	if tag != "" {
-		if afterModel {
-			return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, reason, tag)
-		}
-		return s.enqueueRecovery(ctx, binding, route, msg, &detail, reason, tag)
-	}
-	_, err := s.dispatchAction(ctx, binding, msg, client, actCancel, daemonclient.Command{Revision: detail.Revision}, "")
+	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actCancel, "")
 	return err
 }
 
@@ -712,18 +691,26 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan,
 			"无法核对原指令的发送记录")
 	}
-	if plan.Kind == actCancel && plan.Command.Revision <= 0 {
-		return false, s.recordActionOutcome(ctx, binding, msg, plan,
-			"无法核对原取消指令的版本，执行结果未确认。请以话题内最新进展为准。")
-	}
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	// Refuse to dispatch ANY still-pending cancel plan without a valid
+	// positive attention id and revision, BEFORE reserving an attempt: no
+	// attempt marker is ever created for a refused plan. Journal-version-1
+	// plans lacking the attention CAS are the old task-revision queued
+	// cancels; valid reconcile cancels always carry the attention CAS. Such
+	// plans stay uncertain, so recovery is the read-only reconcile below.
+	if plan.Kind == actCancel && (plan.Command.AttentionID <= 0 || plan.Command.Revision <= 0) {
+		return false, s.reconcileActionAttempt(ctx, binding, msg, client, plan,
+			"原取消指令缺少有效的对账待办编号或版本，未重新发送")
 	}
 	acquired, err := s.Store.BeginActionAttempt(ctx, plan.Key)
 	if err != nil {
 		return false, err
 	}
 	if !acquired {
+		// A prior attempt is durably recorded: the dispatch outcome is
+		// unknown and must never be re-sent — recover read-only.
 		recorded, err := s.Store.ActionOutcomeRecorded(ctx, plan.Key)
 		if err != nil || recorded {
 			return false, err

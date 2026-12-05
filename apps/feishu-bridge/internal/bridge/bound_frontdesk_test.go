@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -209,10 +208,8 @@ func TestKnownSlashBypassesModel(t *testing.T) {
 			name: "/resume", state: "reconcile", attention: testAttention("reconcile_required", 11, 8),
 			sender: testApprover, text: "/resume", path: "/actions/resume", ack: "已接受恢复指令，任务会继续执行。",
 		},
-		{
-			name: "/cancel", state: "queued", sender: testRequester,
-			text: "/cancel", path: "/actions/cancel", ack: "已接受取消指令，任务已取消。",
-		},
+		// ("/cancel" in queued phases is a deterministic REFUSAL now, not a
+		// dispatch: covered by TestQueuedCancelDisabledForFeishu.)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,6 +400,7 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 		deliver(t, svc, testApprover, "/cancel")
 		calls := daemon.recorded()
 		if len(calls) != 1 || !strings.Contains(calls[0].Path, "/actions/cancel") ||
+			!strings.Contains(calls[0].Body, `"attention_id":11`) ||
 			!strings.Contains(calls[0].Body, `"revision":8`) {
 			t.Fatalf("expected a reconcile cancel with CAS: %+v", calls)
 		}
@@ -427,21 +425,110 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 	})
 }
 
-// A queued cancellation requires the pending effect to be empty.
-func TestQueuedCancelRequiresNoPendingEffect(t *testing.T) {
-	svc, st, daemon := frontDeskHarness(t, "queued", nil)
-	task := testTask("queued")
-	task.PendingEffect = "merge:pr-12" // ignored by the queued cancel path
-	daemon.setTask(task, nil)
+// TestQueuedCancelDisabledForFeishu: queued/waiting_deps Feishu
+// cancellation is disabled at the entry point. Every /cancel form — any
+// sender, payload, casing, pending effect or mention disqualifier —
+// consumes with the same scoped read-only guidance: no model call, no
+// durable plan, no write and no command menu.
+func TestQueuedCancelDisabledForFeishu(t *testing.T) {
+	for _, state := range []string{stateQueued, stateWaitingDeps} {
+		for _, tc := range []struct {
+			name, sender, text string
+			shape              []func(*Message)
+		}{
+			{name: "requester bare", sender: testRequester, text: "/cancel"},
+			{name: "approver bare", sender: testApprover, text: "/cancel"},
+			{name: "denied sender", sender: testOther, text: "/cancel"},
+			{name: "with payload", sender: testRequester, text: "/cancel 明天再说"},
+			{name: "uppercase", sender: testRequester, text: "/CANCEL"},
+			{name: "mention disqualifier", sender: testRequester, text: "/cancel", shape: []func(*Message){mentionOthers}},
+		} {
+			t.Run(state+"/"+tc.name, func(t *testing.T) {
+				svc, st, daemon := frontDeskHarness(t, state, nil)
+				task := testTask(state)
+				task.PendingEffect = "merge:pr-12" // irrelevant: no queued cancel exists
+				daemon.setTask(task, nil)
+				model := stubErr(errors.New("model must never be called for /cancel"))
+				svc.Responder = model
 
-	deliver(t, svc, testRequester, "/cancel")
-	if calls := daemon.recorded(); len(calls) != 0 {
-		t.Fatalf("queued cancellation with a pending effect must not dispatch: %+v", calls)
+				deliver(t, svc, tc.sender, tc.text, tc.shape...)
+				if got := daemon.countMutations("/t1/"); got != 0 {
+					t.Fatalf("queued cancel dispatched a write: %+v", daemon.recorded())
+				}
+				if model.callCount() != 0 {
+					t.Fatalf("queued /cancel reached the model (%d calls)", model.callCount())
+				}
+				text := outboxText(t, st, "hint:"+testIssue+":cancel-queued:"+testMsgID)
+				if !strings.Contains(text, "暂不支持在话题内取消") || strings.Contains(text, "/cancel") {
+					t.Fatalf("scoped guidance must not offer routes: %q", text)
+				}
+				key := store.ActionKey(testBot, testMsgID)
+				if _, err := st.LoadAction(context.Background(), key); !isNotFound(err) {
+					t.Fatalf("queued cancel must not persist an action plan, err=%v", err)
+				}
+			})
+		}
 	}
-	if text := outboxText(t, st, "hint:"+testIssue+":cancel-pending-effect:"+testMsgID); !strings.Contains(text, "暂不能取消") {
-		t.Fatalf("expected phase-specific guidance, got %q", text)
-	}
+}
 
+// TestQueuedNaturalCancelStaysReadOnly: bound natural Q&A keeps working in
+// queued phases, and a model-misclassified cancel intent takes the normal
+// phase-ineligible fallback (triage-invalid, refreshed task facts) — never a
+// queue-only mutation and never stale queued advice. The classifier prompt
+// itself must not advertise any queued action.
+func TestQueuedNaturalCancelStaysReadOnly(t *testing.T) {
+	for _, state := range []string{stateQueued, stateWaitingDeps} {
+		t.Run(state, func(t *testing.T) {
+			svc, st, daemon := frontDeskHarness(t, state, nil)
+			model := stubIntent(responder.IntentCancel, "")
+			svc.Responder = model
+
+			deliver(t, svc, testRequester, "取消这个任务")
+			if got := daemon.countMutations("/t1/"); got != 0 {
+				t.Fatalf("misclassified natural cancel mutated the task: %+v", daemon.recorded())
+			}
+			if model.callCount() != 1 {
+				t.Fatalf("model calls = %d, want 1", model.callCount())
+			}
+			if allowed := model.lastRequest().AllowedActions; len(allowed) != 0 {
+				t.Fatalf("queued AllowedActions must be empty, got %v", allowed)
+			}
+			text := outboxText(t, st, "hint:"+testIssue+":triage-invalid:"+testMsgID)
+			if !strings.Contains(text, "模型返回了不可用意图") ||
+				strings.Contains(text, "/cancel") || strings.Contains(text, "取消") {
+				t.Fatalf("phase-ineligible fallback must offer no routes: %q", text)
+			}
+		})
+	}
+}
+
+// TestQueuedCancelInterleaveNeverServesQueuedAdvice: a cancel classified
+// against a queued snapshot that has since moved to running hits the phase
+// gate with stale facts; the recovery refresh drops the stale detail, so the
+// user never receives queued-phase advice for a running task and nothing is
+// written.
+func TestQueuedCancelInterleaveNeverServesQueuedAdvice(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+	task := testTask(stateQueued)
+	svc.Responder = recoveryResponder(func(_ context.Context, _ responder.Request) (responder.Result, error) {
+		// The task goes queued → running while the classifier is out.
+		task.State = stateRunning
+		task.Revision++
+		daemon.setTask(task, nil)
+		return responder.Result{Intent: responder.IntentCancel}, nil
+	})
+
+	deliver(t, svc, testRequester, "取消这个任务")
+	if got := daemon.countMutations("/t1/"); got != 0 {
+		t.Fatalf("interleaved cancel mutated the task: %+v", daemon.recorded())
+	}
+	text := outboxText(t, st, "hint:"+testIssue+":triage-invalid:"+testMsgID)
+	if strings.Contains(text, "排队") || strings.Contains(text, "/cancel") || strings.Contains(text, "取消") {
+		t.Fatalf("stale queued advice must never be served: %q", text)
+	}
+	if !strings.Contains(text, "模型返回了不可用意图") {
+		t.Fatalf("expected the phase-ineligible fallback notice: %q", text)
+	}
 }
 
 // TestTriageFailureConsumedWithRedactedSafeGuidance: a failing classifier
@@ -486,38 +573,6 @@ func TestNaturalApprovalFreshnessGuard(t *testing.T) {
 	}
 	if countKeys(t, st, "hint:") == 0 {
 		t.Fatalf("expected the re-send-confirmation prompt")
-	}
-}
-
-func TestQueuedCancelRequiresObservedTaskRevision(t *testing.T) {
-	for _, state := range []string{stateQueued, stateWaitingDeps} {
-		for _, text := range []string{"/cancel", "取消这个任务"} {
-			for _, revision := range []int64{0, 37} {
-				t.Run(fmt.Sprintf("%s/%s/%d", state, text, revision), func(t *testing.T) {
-					svc, st, daemon := frontDeskHarness(t, state, nil)
-					task := testTask(state)
-					task.Revision = revision
-					daemon.setTask(task, nil)
-					svc.Responder = stubIntent(responder.IntentCancel, "")
-					deliver(t, svc, testRequester, text)
-					calls := daemon.recorded()
-					if revision == 0 {
-						if len(calls) != 0 {
-							t.Fatalf("missing revision must prevent cancellation: %+v", calls)
-						}
-						hint := outboxText(t, st, "hint:"+testIssue+":cancel-missing-revision:"+testMsgID)
-						if !strings.Contains(hint, "无法核对排队任务的版本") {
-							t.Fatalf("missing revision hint = %q", hint)
-						}
-						return
-					}
-					if len(calls) != 1 || !strings.HasSuffix(calls[0].Path, "/actions/cancel") ||
-						calls[0].Body != `{"revision":37}` {
-						t.Fatalf("cancel must send only the observed task revision: %+v", calls)
-					}
-				})
-			}
-		}
 	}
 }
 

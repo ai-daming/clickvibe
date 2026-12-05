@@ -114,10 +114,10 @@ type RunLifecycle struct {
 
 // Command is the request body for reply / steer / action mutations, matching
 // the contract's ReplyInput and ActionInput schemas (text takes precedence;
-// attention_id selects the exact Attention; revision compares the attention
-// revision for attention actions. For cancel without attention_id, revision
-// instead guards the task revision and restricts cancellation to queued or
-// waiting_deps).
+// attention_id selects the exact Attention and revision compares the
+// attention revision for attention actions). The bridge only sends cancel
+// bound to an open reconcile attention with a positive id and revision:
+// queued-phase cancellation has no Feishu entry point.
 type Command struct {
 	Text        string `json:"text,omitempty"`
 	AttentionID int64  `json:"attention_id,omitempty"`

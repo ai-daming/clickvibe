@@ -139,6 +139,42 @@ func countRecoveryTaskReads(svc *Service, daemon *mockDaemon) *int {
 	return &reads
 }
 
+// TestQueuedRecoveryOffersNoCancel: recovery guidance in queued phases
+// never offers /cancel or any other command — Feishu cancellation is
+// disabled there, so no unavailable alternate route may appear, and
+// failures keep only the redacted single-line cause.
+func TestQueuedRecoveryOffersNoCancel(t *testing.T) {
+	for _, state := range []string{stateQueued, stateWaitingDeps} {
+		for _, tc := range []struct {
+			name, text, tag string
+			model           *stubResponder
+		}{
+			{name: "nil responder", text: "现在什么情况", tag: "triage-unavailable"},
+			{name: "triage failure", text: "现在什么情况", tag: "triage-failed"},
+			{name: "misplaced slash", text: "/reply 继续", tag: "slash-invalid"},
+		} {
+			t.Run(state+"/"+tc.name, func(t *testing.T) {
+				svc, st, daemon := frontDeskHarness(t, state, nil)
+				if tc.tag == "triage-failed" {
+					svc.Responder = stubErr(errors.New("provider unavailable\nGITHUB_TOKEN=ghp_SECRETVALUE123"))
+				} else {
+					svc.Responder = nil
+				}
+				deliver(t, svc, testRequester, tc.text)
+				if got := daemon.recorded(); len(got) != 0 {
+					t.Fatalf("queued recovery made writes: %+v", got)
+				}
+				text := outboxText(t, st, outboxKey("hint", testIssue, tc.tag, testMsgID))
+				for _, banned := range []string{"/cancel", "取消", "/reply", "/steer", "/resume", "ghp_SECRETVALUE123"} {
+					if strings.Contains(text, banned) {
+						t.Fatalf("queued recovery must offer no commands: %q", text)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestLegacyActionWithoutProvenanceDoesNotPostAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

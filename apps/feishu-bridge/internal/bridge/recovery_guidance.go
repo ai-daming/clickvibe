@@ -100,12 +100,10 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 			commands = append(commands, "/cancel")
 		}
 		return commands
-	case stateQueued, stateWaitingDeps:
-		if !hasGuardDisqualifier(*msg) && canCancel(binding, route, *msg) &&
-			detail.PendingEffect == "" && detail.Revision > 0 {
-			return []string{"/cancel"}
-		}
 	}
+	// queued / waiting_deps: Feishu cancellation is disabled in these
+	// phases, so no command menu is ever offered — recovery stays read-only
+	// natural Q&A guidance only.
 	return nil
 }
 

@@ -385,22 +385,22 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "现在怎么样了", wantMutations: 0, wantHintKey: "hint:",
 		},
 
-		// --- queued / waiting_deps ---
+		// --- queued / waiting_deps: cancellation disabled, Q&A read-only ---
 		{
-			name: "queued cancel by requester sends task revision", taskState: "queued",
+			name: "queued /cancel is disabled with scoped guidance", taskState: "queued",
 			sender: testRequester, text: "/cancel",
-			wantMutations: 1, wantPath: "/actions/cancel",
-			wantBodySub: []string{`{"revision":2}`},
-			wantHintKey: testActKey,
+			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":cancel-queued:",
 		},
 		{
-			name: "queued cancel mentioning others is not authoritative", taskState: "queued",
-			sender: testRequester, mentionsOthers: true, text: "/cancel",
-			wantMutations: 0, wantHintKey: "hint:",
+			name: "queued /cancel with payload is disabled too", taskState: "waiting_deps",
+			sender: testApprover, text: "/cancel 明天再说",
+			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":cancel-queued:",
 		},
 		{
-			name: "queued cancel denied for others", taskState: "queued",
-			sender: testOther, text: "/cancel", wantMutations: 0, wantHintKey: "hint:",
+			name: "queued natural cancel misclassification takes the normal phase gate", taskState: "queued",
+			sender: testApprover, text: "取消这个任务",
+			model: stubIntent(responder.IntentCancel, ""), wantModelCalls: 1,
+			wantMutations: 0, wantHintKey: "hint:" + testIssue + ":triage-invalid:",
 		},
 		{
 			name: "queued plain text gets conservative guidance", taskState: "waiting_deps",
@@ -827,7 +827,10 @@ func boolToInt(b bool) int {
 func TestHandleMessageAttemptRecoveryNeverPostsAgain(t *testing.T) {
 	for _, failure := range []string{"caller cancelled after POST", "outbox insert failed"} {
 		t.Run(failure, func(t *testing.T) {
-			svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+			// The reconcile cancel stays a lawful mutation, so it carries the
+			// uncertain-outcome protocol: a committed attempt without a
+			// recorded outcome recovers read-only, never a second POST.
+			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			changeOutbox := func(ctx context.Context, sql string) error {
@@ -866,7 +869,7 @@ func TestHandleMessageAttemptRecoveryNeverPostsAgain(t *testing.T) {
 				}),
 			})
 			msg := Message{Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
-				MessageID: testMsgID, SenderOpenID: testRequester, Text: "/cancel"}
+				MessageID: testMsgID, SenderOpenID: testApprover, Text: "/cancel"}
 			_, err := svc.HandleMessage(ctx, msg)
 			if failure == "caller cancelled after POST" {
 				if !errors.Is(err, context.Canceled) {
@@ -900,55 +903,170 @@ func TestHandleMessageAttemptRecoveryNeverPostsAgain(t *testing.T) {
 	}
 }
 
+// TestHandleMessageCancelPlanRecovery pins the durable cancel-plan rules.
+// ANY still-pending saved cancel plan without a valid positive attention id
+// and revision — including the current journal version carrying the old
+// queued-only task revision — is refused before any attempt marker is
+// created and recovers READ-ONLY (no POST, uncertain outcome). A plan whose
+// attempt was already committed recovers read-only too, a previously
+// recorded finalized outcome is retained and consumed, legacy
+// provenance-less plans never POST again, and a valid reconcile cancel plan
+// keeps replaying its saved endpoint, idempotency key and attention CAS even
+// after the task left its original phase. Every case replays through the
+// inbound bound-message handler (HandleMessage); the actual app inbox has
+// its own HTTP overlay coverage.
 func TestHandleMessageCancelPlanRecovery(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		revision int64
-	}{
-		{name: "legacy bare cancel"},
-		{name: "task CAS cancel", revision: 27},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
-			key := store.ActionKey(testBot, testMsgID)
-			plan := actionPlan{NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
-				Command: daemonclient.Command{Revision: tc.revision}, SourceMessageID: testMsgID}
-			if tc.revision > 0 {
-				plan.JournalVersion = json.RawMessage(actionJournalVersion)
-			}
-			raw, err := json.Marshal(plan)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := st.SaveAction(context.Background(), key, raw); err != nil {
-				t.Fatal(err)
-			}
-			if tc.revision > 0 {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				binding := &store.Binding{Bot: testBot, IssueKey: testIssue, DaemonNodeID: testNode, TaskID: "t1"}
-				msg := Message{Bot: testBot, MessageID: testMsgID}
-				if _, err := svc.runPlan(ctx, binding, msg, daemon.roundTripperClient(), &plan); !errors.Is(err, context.Canceled) {
-					t.Fatalf("run with a cancelled context: %v", err)
-				}
-				if calls := daemon.recorded(); len(calls) != 0 {
-					t.Fatalf("cancelled context dispatched a plan: %+v", calls)
-				}
-			}
-			deliver(t, svc, testRequester, "/cancel")
-			calls := daemon.recorded()
-			if tc.revision == 0 {
-				if len(calls) != 0 || !strings.Contains(outboxText(t, st, testActKey), "无法核对") {
-					t.Fatalf("legacy unguarded cancellation must be consumed without POST: %+v", calls)
-				}
-				return
-			}
-			if len(calls) != 1 || calls[0].Path != "/api/v1/tasks/t1/actions/cancel" ||
-				calls[0].Key != key || calls[0].Body != `{"revision":27}` {
-				t.Fatalf("guarded plan must preserve endpoint, key and revision: %+v", calls)
-			}
-		})
+	seedPlan := func(t *testing.T, st *store.Store, key string, plan actionPlan) {
+		t.Helper()
+		raw, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveAction(context.Background(), key, raw); err != nil {
+			t.Fatal(err)
+		}
 	}
+
+	t.Run("legacy bare cancel recovers read-only", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+		key := store.ActionKey(testBot, testMsgID)
+		seedPlan(t, st, key, actionPlan{NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
+			SourceMessageID: testMsgID})
+		deliver(t, svc, testRequester, "/cancel")
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("legacy unguarded cancellation must be consumed without POST: %+v", calls)
+		}
+		if text := outboxText(t, st, testActKey); !strings.Contains(text, "无法核对") {
+			t.Fatalf("legacy plan outcome = %q", text)
+		}
+	})
+
+	t.Run("current-version cancel missing attention ID recovers read-only", func(t *testing.T) {
+		// Queue-to-running interleave: the plan was saved while the task was
+		// queued; by replay time the task is running. The old queued-only
+		// task revision is never a valid dispatch credential.
+		svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
+		key := store.ActionKey(testBot, testMsgID)
+		plan := actionPlan{JournalVersion: json.RawMessage(actionJournalVersion), NodeID: testNode,
+			TaskID: "t1", Kind: actCancel, Key: key,
+			Command: daemonclient.Command{Revision: 27}, SourceMessageID: testMsgID}
+		// Even a cancelled context must not dispatch or record anything.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		binding := &store.Binding{Bot: testBot, IssueKey: testIssue, DaemonNodeID: testNode, TaskID: "t1"}
+		msg := Message{Bot: testBot, MessageID: testMsgID}
+		if _, err := svc.runPlan(ctx, binding, msg, daemon.roundTripperClient(), &plan); !errors.Is(err, context.Canceled) {
+			t.Fatalf("run with a cancelled context: %v", err)
+		}
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("cancelled context dispatched a plan: %+v", calls)
+		}
+		seedPlan(t, st, key, plan)
+		deliver(t, svc, testRequester, "/cancel")
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("queued-era cancel plan must be refused without any POST: %+v", calls)
+		}
+		text := outboxText(t, st, testActKey)
+		if !strings.Contains(text, "原取消指令缺少有效的对账待办编号或版本，未重新发送") ||
+			!strings.Contains(text, "执行结果未能确认") || strings.Contains(text, "/cancel") {
+			t.Fatalf("refusal must recover read-only without routes: %q", text)
+		}
+		// Redelivery consumes the recorded outcome: still zero POSTs.
+		deliver(t, svc, testRequester, "/cancel")
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("redelivery after refusal must not POST: %+v", calls)
+		}
+	})
+
+	t.Run("missing or negative revision recovers read-only", func(t *testing.T) {
+		for _, cas := range []daemonclient.Command{
+			{AttentionID: 11, Revision: 0},  // missing revision
+			{AttentionID: -3, Revision: -8}, // negative CAS
+		} {
+			svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+			key := store.ActionKey(testBot, testMsgID)
+			seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion),
+				NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
+				Command: cas, SourceMessageID: testMsgID})
+			deliver(t, svc, testApprover, "/cancel")
+			if calls := daemon.recorded(); len(calls) != 0 {
+				t.Fatalf("invalid CAS %+v must be refused without any POST: %+v", cas, calls)
+			}
+			text := outboxText(t, st, testActKey)
+			if !strings.Contains(text, "原取消指令缺少有效的对账待办编号或版本，未重新发送") ||
+				strings.Contains(text, "/cancel") {
+				t.Fatalf("invalid CAS %+v must recover read-only without routes: %q", cas, text)
+			}
+		}
+	})
+
+	t.Run("seeded finalized outcome is retained", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, stateQueued, nil)
+		key := store.ActionKey(testBot, testMsgID)
+		seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion),
+			NodeID: testNode, TaskID: "t1", Kind: actCancel, Key: key,
+			Command: daemonclient.Command{Revision: 5}, SourceMessageID: testMsgID})
+		seeded := "预先记录的最终结果"
+		if err := st.RecordActionOutcome(context.Background(), key, store.Outbox{
+			Key: actionOutcomeKey(testBot, testMsgID), Bot: testBot, ChatID: testChat,
+			ThreadID: "ot_thread_7", RootMessageID: "omroot_7", IssueKey: testIssue,
+			Payload: []byte(`{"text":"` + seeded + `"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		reads := countRecoveryTaskReads(svc, daemon)
+		deliver(t, svc, testRequester, "/cancel")
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("recorded outcome must consume the replay without POST: %+v", calls)
+		}
+		if *reads != 0 {
+			t.Fatalf("recorded outcome must consume before any task read, got %d", *reads)
+		}
+		if text := outboxText(t, st, testActKey); text != seeded {
+			t.Fatalf("previously finalized outcome overwritten: %q", text)
+		}
+	})
+
+	t.Run("attempted valid-CAS cancel plan recovers read-only", func(t *testing.T) {
+		// The attempt-marker branch is only reachable for a cancel plan with
+		// a valid attention CAS (the CAS gate precedes attempt reservation):
+		// a committed attempt without an outcome stays uncertain forever.
+		svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+		key := store.ActionKey(testBot, testMsgID)
+		seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion), NodeID: testNode,
+			TaskID: "t1", Kind: actCancel, Key: key,
+			Command: daemonclient.Command{AttentionID: 11, Revision: 8}, SourceMessageID: testMsgID})
+		if acquired, err := st.BeginActionAttempt(context.Background(), key); err != nil || !acquired {
+			t.Fatalf("seed attempt marker: acquired=%v err=%v", acquired, err)
+		}
+		deliver(t, svc, testApprover, "/cancel")
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("uncertain cancel plan must never be re-sent: %+v", calls)
+		}
+		text := outboxText(t, st, testActKey)
+		if !strings.Contains(text, "执行结果未能确认") || !strings.Contains(text, "已记录发送尝试") {
+			t.Fatalf("prior uncertain plan must recover read-only: %q", text)
+		}
+	})
+
+	t.Run("reconcile cancel plan replays with attention CAS", func(t *testing.T) {
+		svc, st, daemon := frontDeskHarness(t, stateRunning, nil)
+		key := store.ActionKey(testBot, testMsgID)
+		seedPlan(t, st, key, actionPlan{JournalVersion: json.RawMessage(actionJournalVersion), NodeID: testNode,
+			TaskID: "t1", Kind: actCancel, Key: key,
+			Command: daemonclient.Command{AttentionID: 11, Revision: 8}, SourceMessageID: testMsgID})
+		deliver(t, svc, testRequester, "/cancel")
+		calls := daemon.recorded()
+		if len(calls) != 1 || calls[0].Path != "/api/v1/tasks/t1/actions/cancel" ||
+			calls[0].Key != key ||
+			!strings.Contains(calls[0].Body, `"attention_id":11`) ||
+			!strings.Contains(calls[0].Body, `"revision":8`) {
+			t.Fatalf("valid cancel plan must preserve endpoint, key and attention CAS: %+v", calls)
+		}
+		if text := outboxText(t, st, testActKey); !strings.Contains(text, "已接受取消指令") {
+			t.Fatalf("replayed cancel ack = %q", text)
+		}
+	})
 }
 
 func TestHandleMessageConflictPreservesRedactedCodeAndCause(t *testing.T) {
