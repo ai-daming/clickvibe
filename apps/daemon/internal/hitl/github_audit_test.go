@@ -58,12 +58,15 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
 		history     int
+		source      string
+		wantStatus  bool
 	}{
-		{"legacy", historicalReply, 1},
-		{"current", currentReply, 1},
+		{"legacy", historicalReply, 1, "complete", true},
+		{"current", currentReply, 1, "complete", true},
+		{"clipped", currentReply, 1, "truncated", false},
 		// History over cap fails the one pre-write snapshot closed, so even
 		// benign stderr prose is withheld from the post warning.
-		{"overcap", "transient backend outage", 65},
+		{"overcap", "transient backend outage", 65, "complete", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, db, task := fixture(t, store.Reviewing)
@@ -83,13 +86,16 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("TEST_GH_COMMENT_BODIES", bodyPath)
 			t.Setenv("TEST_GH_PRIVATE_REPLY", tc.reply)
+			t.Setenv("TEST_GH_STDERR_SOURCE", tc.source)
 			requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
 case "$4:$5:$6" in
 	user:*) printf '%s\n' daemon-bot ;;
 	*/comments:--method:GET) printf '%s\n' '[[]]' ;;
 	*/comments:-X:POST)
 		printf 'POST\n%s\n' "$8" >> "$TEST_GH_COMMENT_BODIES"
-		printf 'gh: denied HTTP 503: %s\n' "$TEST_GH_PRIVATE_REPLY" >&2
+		printf 'gh: denied (HTTP 503): %s' "$TEST_GH_PRIVATE_REPLY" >&2
+		if [ "$TEST_GH_STDERR_SOURCE" = truncated ]; then printf ' %09000d' 0 >&2; fi
+		printf '\n' >&2
 		exit 1 ;;
 	*) exit 2 ;;
 esac
@@ -97,8 +103,11 @@ esac
 			poller := &Poller{Store: db, GitHub: github.New(repoResolver(true)), Resolve: repoResolver(true)}
 			err = poller.Notify(ctx, attention, task)
 			var raw github.Diagnostic
-			if err == nil || !strings.Contains(err.Error(), "exit=1 stderr=complete class=transient") || errors.As(err, &raw) {
+			if err == nil || !strings.Contains(err.Error(), "exit=1 stderr="+tc.source+" class=transient") || errors.As(err, &raw) {
 				t.Fatalf("warning lacks the safe CLI classification or exposes the underlying diagnostic: %v", err)
+			}
+			if strings.Contains(err.Error(), "HTTP 503") != tc.wantStatus {
+				t.Fatalf("unexpected status attribution: %v", err)
 			}
 			for _, formatted := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
 				if strings.Contains(formatted, tc.reply) || strings.Contains(formatted, "gh: denied") {
@@ -289,5 +298,62 @@ func TestGitHubReplyReservedMarkersDoNotSuppressOrdinaryProse(t *testing.T) {
 	got := firstResponse(attention, repo, "daemon-bot", false, comments)
 	if got == nil || got.Action != "reply" || got.Text != prose {
 		t.Fatalf("unexpected accepted reply: %+v", got)
+	}
+}
+
+func TestReconcileGitHubGETBackoffWarningUsesAuditPrivacy(t *testing.T) {
+	for _, endpoint := range []string{"actor", "comments"} {
+		t.Run(endpoint, func(t *testing.T) {
+			ctx, db, task := fixture(t, store.Reviewing)
+			const historical = "synthetic previously resolved operator evidence"
+			addReconcileReplyHistory(t, ctx, db, task, historical, 1)
+			_, task = openReconcile(t, ctx, db, task, "review paused")
+			dir := t.TempDir()
+			counter := filepath.Join(dir, "calls")
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CLICKVIBE_224_COUNTER", counter)
+			t.Setenv("CLICKVIBE_224_HISTORY", historical)
+			t.Setenv("CLICKVIBE_224_ENDPOINT", endpoint)
+			requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+case "$4:$5:$6" in
+	user:--method:GET)
+		echo actor >> "$CLICKVIBE_224_COUNTER"
+		if [ "$CLICKVIBE_224_ENDPOINT" = comments ]; then printf '%s\n' daemon-bot; exit 0; fi ;;
+	*/comments:--method:GET)
+		echo comments >> "$CLICKVIBE_224_COUNTER" ;;
+	*) echo unexpected >> "$CLICKVIBE_224_COUNTER"; exit 80 ;;
+esac
+printf 'gh: temporary response (HTTP 503), %s\n' "$CLICKVIBE_224_HISTORY" >&2
+exit 1
+`), 0700))
+			poller := &Poller{Store: db, GitHub: github.New(nil), Resolve: repoResolver(true)}
+			readCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+			defer cancel()
+			err := poller.Tick(readCtx)
+			var diagnostic github.Diagnostic
+			operation := "resolve GitHub comment actor"
+			if endpoint == "comments" {
+				operation = "read GitHub issue comments"
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &diagnostic) || !strings.Contains(err.Error(), operation) ||
+				!strings.Contains(err.Error(), "HTTP 503") || !strings.Contains(err.Error(), "cancel=deadline") ||
+				strings.Contains(err.Error(), historical) {
+				t.Fatal("GET backoff warning did not preserve safe evidence and deadline or exposed task-private evidence")
+			}
+			got, err := os.ReadFile(counter)
+			requireReconcileOK(t, err)
+			want := "actor\n"
+			if endpoint == "comments" {
+				want += "comments\n"
+			}
+			if string(got) != want {
+				t.Fatal("GET failure triggered a retry or POST")
+			}
+			stillPaused, err := db.Task(ctx, task.ID)
+			requireReconcileOK(t, err)
+			if stillPaused.State != store.Reconcile {
+				t.Fatal("failed read changed the pause state")
+			}
+		})
 	}
 }

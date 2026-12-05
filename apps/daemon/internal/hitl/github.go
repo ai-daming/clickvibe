@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -86,14 +87,14 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	}
 	bot, err := p.GitHub.Actor(ctx, repo)
 	if err != nil {
-		return nil, err
+		return nil, p.pollError(ctx, attention, task, "resolve GitHub comment actor", err)
 	}
 	if bot == "" {
 		return nil, errors.New("GitHub comment actor is not known")
 	}
 	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
 	if err != nil {
-		return nil, err
+		return nil, p.pollError(ctx, attention, task, "read GitHub issue comments", err)
 	}
 	marker := attentionMarker(attention)
 	var auditMarker string
@@ -204,7 +205,7 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		// The attempt is durable even if GitHub accepted the comment before
 		// the failure. A later poll may bind its marker to resume parsing.
 		if privacy != nil {
-			return safeReconcilePostError(privacy, err)
+			return safeReconcileError("post reconciliation comment", privacy, err)
 		}
 		return err
 	}
@@ -252,16 +253,29 @@ func reconcilePRLink(task store.Task, repo config.Repo) string {
 	return fmt.Sprintf("https://github.com/%s/pull/%d", task.Repo, task.PRNumber)
 }
 
-type reconcilePostError struct {
+type reconcileDiagnosticError struct {
 	diagnostic string
 	contextErr error
 }
 
-func (e reconcilePostError) Error() string { return e.diagnostic }
-func (e reconcilePostError) Unwrap() error { return e.contextErr }
+func (e reconcileDiagnosticError) Error() string { return e.diagnostic }
+func (e reconcileDiagnosticError) Unwrap() error { return e.contextErr }
 
-func safeReconcilePostError(privacy *audit.Privacy, err error) error {
-	safe := reconcilePostError{diagnostic: "post reconciliation comment: " + privacy.Diagnostic(err).String()}
+func (p *Poller) pollError(ctx context.Context, attention store.Attention, task store.Task, operation string, err error) error {
+	if attention.Kind != KindReconcileRequired {
+		return err
+	}
+	// A read can expire during backoff. Give the local privacy lookup a
+	// bounded context of its own so the final diagnostic can retain safe
+	// evidence from the failed attempt.
+	privacyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	privacy, _ := audit.LoadPrivacy(privacyCtx, p.Store, task)
+	return safeReconcileError(operation, privacy, err)
+}
+
+func safeReconcileError(operation string, privacy *audit.Privacy, err error) error {
+	safe := reconcileDiagnosticError{diagnostic: operation + ": " + privacy.Diagnostic(err).String()}
 	switch {
 	case errors.Is(err, context.Canceled):
 		safe.contextErr = context.Canceled

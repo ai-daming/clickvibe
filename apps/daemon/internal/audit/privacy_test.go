@@ -544,3 +544,136 @@ func TestSafeRendering(t *testing.T) {
 		t.Fatalf("withheld label mutated by rendering: %q", label.Markdown())
 	}
 }
+
+// TestTextShortEntryEveryOccurrence pins the short-entry boundary rule:
+// every occurrence of a short private entry is examined, so an embedded
+// (non-token-bounded) first occurrence cannot mask a later whole-token
+// match, while a field with only embedded occurrences stays readable.
+func TestTextShortEntryEveryOccurrence(t *testing.T) {
+	p, err := LoadPrivacy(context.Background(), stubSource{replies: []string{"pin run"}},
+		taskFixture("", []string{"hold deploy"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "hold deploy" (11 runes, short entry) first appears inside a longer
+	// word — rejected — and later whole-token, with adjacent retained prose
+	// around both occurrences. The field must be withheld.
+	quoted := "xhold deployy kept the gate closed; hold deploy again"
+	if got := p.Text(quoted); got.Reason() != reasonPrivate || got.String() != labelPrivate {
+		t.Fatalf("Text = %q/%q, want %q/%q", got.String(), got.Reason(), labelPrivate, reasonPrivate)
+	}
+	// Only an embedded occurrence: no whole-token match, the field survives.
+	clean := "xhold deployy kept the gate closed"
+	if got := p.Text(clean); got.Reason() != "" || got.String() != clean {
+		t.Fatalf("embedded-only occurrence withheld: %q/%q", got.String(), got.Reason())
+	}
+	// Advancing past the entire rejected match would skip the next one.
+	overlap, err := LoadPrivacy(t.Context(), stubSource{}, taskFixture("qx qx", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := overlap.Text("aqx qx qx"); got.Reason() != reasonPrivate {
+		t.Fatal("embedded match hid an overlapping whole-token transcript")
+	}
+	if got := overlap.Text("aqx qxq"); got.Reason() != "" {
+		t.Fatal("embedded-only occurrence withheld")
+	}
+
+	// A short history entry quoted whole-token mid-field is detected too.
+	if got := p.Text("attempt to pin run failed"); got.Reason() != reasonPrivate {
+		t.Fatalf("short history quote reason = %q, want %q", got.Reason(), reasonPrivate)
+	}
+}
+
+// TestDiagnosticFramedStatusAttribution pins the original F17 composition:
+// a COMPLETE typed stderr of the shape `gh: comment rejected (HTTP 502): <task
+// transcript>` keeps the literal HTTP status while withholding the private
+// prose. Attribution is refused when the frame overlaps the quoted
+// transcript, when the envelope is suspect (unreadable or over-cap history),
+// and for incomplete sources; the clean and legacy paths are unchanged.
+func TestDiagnosticFramedStatusAttribution(t *testing.T) {
+	const privateReply = "confidential cutover checklist"
+	p, err := LoadPrivacy(context.Background(), stubSource{replies: []string{privateReply}},
+		taskFixture("", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	framedFixture := func(stderr string) error {
+		return diagnosticFixture(t, fmt.Sprintf("printf '%s\\n' >&2\nexit 1\n", stderr), config.Proxy{})
+	}
+
+	t.Run("framed status kept with transcript withheld", func(t *testing.T) {
+		got := p.Diagnostic(framedFixture("gh: comment rejected (HTTP 502): " + privateReply))
+		if !strings.Contains(got.String(), "(HTTP 502)") || !strings.Contains(got.String(), "stderr=complete") {
+			t.Fatalf("Diagnostic = %q, want fixed metadata with the attributed status", got.String())
+		}
+		if got.Reason() != reasonPrivate {
+			t.Fatalf("reason = %q, want %q", got.Reason(), reasonPrivate)
+		}
+		for _, leaked := range []string{privateReply, "cutover", "comment rejected"} {
+			if strings.Contains(got.String(), leaked) {
+				t.Fatalf("Diagnostic leaked %q: %q", leaked, got.String())
+			}
+		}
+	})
+	t.Run("frame inside the quoted transcript is refused", func(t *testing.T) {
+		over, err := LoadPrivacy(context.Background(), stubSource{replies: []string{
+			"comment rejected (HTTP 503): decoy tail",
+		}}, taskFixture("", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := over.Diagnostic(framedFixture("gh: comment rejected (HTTP 503): decoy tail"))
+		if got.Reason() != reasonPrivate {
+			t.Fatalf("reason = %q, want %q", got.Reason(), reasonPrivate)
+		}
+		if strings.Contains(got.String(), "HTTP 503") {
+			t.Fatalf("status attributed inside private evidence: %q", got.String())
+		}
+	})
+	t.Run("unreadable history never attributes", func(t *testing.T) {
+		suspect, err := LoadPrivacy(context.Background(), stubSource{err: errors.New("disk error")},
+			taskFixture("", nil))
+		if err == nil {
+			t.Fatal("suspect load must fail closed")
+		}
+		got := suspect.Diagnostic(framedFixture("gh: comment rejected (HTTP 502): " + privateReply))
+		if got.Reason() != reasonUnreadable || strings.Contains(got.String(), "HTTP 502") {
+			t.Fatalf("Diagnostic = %q/%q, want metadata only", got.String(), got.Reason())
+		}
+	})
+	t.Run("over-cap history never attributes", func(t *testing.T) {
+		replies := make([]string, maxHistoryReplies+1)
+		for i := range replies {
+			replies[i] = fmt.Sprintf("bulk history reply %d", i)
+		}
+		capped, err := LoadPrivacy(context.Background(), stubSource{replies: replies}, taskFixture("", nil))
+		if err == nil {
+			t.Fatal("over-cap load must fail closed")
+		}
+		got := capped.Diagnostic(framedFixture("gh: comment rejected (HTTP 502): " + privateReply))
+		if got.Reason() != reasonOverCap || strings.Contains(got.String(), "HTTP 502") {
+			t.Fatalf("Diagnostic = %q/%q, want metadata only", got.String(), got.Reason())
+		}
+	})
+	t.Run("truncated source never attributes", func(t *testing.T) {
+		got := p.Diagnostic(framedFixture("gh: comment rejected (HTTP 502): " +
+			privateReply + " " + strings.Repeat("x", 9000)))
+		if !strings.Contains(got.String(), "stderr=truncated") || strings.Contains(got.String(), "HTTP 502") {
+			t.Fatalf("Diagnostic = %q, want truncated metadata only", got.String())
+		}
+	})
+	t.Run("frame may not cross a stderr line", func(t *testing.T) {
+		got := p.Diagnostic(framedFixture("gh: comment rejected\n(HTTP 502): " + privateReply))
+		if got.Reason() != reasonPrivate || strings.Contains(got.String(), "HTTP 502") {
+			t.Fatal("status attributed from a synthesized frame")
+		}
+	})
+
+	t.Run("unframed status stays metadata only", func(t *testing.T) {
+		got := p.Diagnostic(framedFixture("gh: denied HTTP 503: " + privateReply))
+		if got.Reason() != reasonPrivate || strings.Contains(got.String(), "HTTP 503") {
+			t.Fatalf("Diagnostic = %q/%q, want metadata without a loose status", got.String(), got.Reason())
+		}
+	})
+}

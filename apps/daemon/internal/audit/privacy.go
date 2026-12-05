@@ -43,6 +43,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -255,7 +256,8 @@ func (p *Privacy) Text(raw string) Safe {
 //
 //   - github.Diagnostic with a COMPLETE captured stderr: the raw source is
 //     safe to evaluate, so it is folded to one line and judged through the
-//     same field policy; the fixed PersistLabel metadata prefixes it.
+//     same field policy; the fixed PersistLabel metadata prefixes it. When
+//     a private suffix is withheld, a separately framed status can survive.
 //   - github.Diagnostic with an incomplete capture (truncated, mutated or
 //     unavailable): the raw source is never evaluated; the fixed-vocabulary
 //     PersistLabel (mode, attempt, exit, cancel kind, stderr integrity,
@@ -274,10 +276,12 @@ func (p *Privacy) Diagnostic(err error) Safe {
 	if errors.As(err, &d) {
 		label := d.PersistLabel()
 		if source, ok := d.Stderr(); ok {
-			text, reason := p.evaluate(foldLine(source))
+			field := foldLine(source)
+			text, reason := p.evaluate(field)
 			if reason != "" {
-				// The stderr quoted something this envelope cannot prove
-				// safe: keep the fixed metadata and the classification.
+				if status := p.framedHTTPStatus(source, field); status != "" {
+					label += " (" + status + ")"
+				}
 				return Safe{bound(label, maxCauseRunes), reason}
 			}
 			if text != "" {
@@ -359,16 +363,43 @@ func (p *Privacy) evaluate(field string) (string, string) {
 	return text, ""
 }
 
-// quotesTranscript reports whether the field contains a verbatim copy of any
-// private entry. Short entries match only at whole-token boundaries.
+// ghHTTPFrame matches a status in the CLI's diagnostic header, before
+// any echoed payload. A status elsewhere in stderr has no such provenance.
+var ghHTTPFrame = regexp.MustCompile(`^gh: [^():]{1,120} \(HTTP ([1-5][0-9]{2})\)(?:$|[:;,] )`)
+
+func (p *Privacy) framedHTTPStatus(source, field string) string {
+	if p.suspect != "" {
+		return ""
+	}
+	line, _, _ := strings.Cut(source, "\n")
+	frame := ghHTTPFrame.FindStringSubmatchIndex(foldLine(line))
+	if frame == nil || p.quotesTranscriptBefore(field, frame[3]+1) {
+		return ""
+	}
+	return "HTTP " + field[frame[2]:frame[3]]
+}
+
 func (p *Privacy) quotesTranscript(field string) bool {
+	return p.quotesTranscriptBefore(field, len(field))
+}
+
+// quotesTranscriptBefore also detects entries that start before the cutoff
+// and extend past it, so a frame embedded in a private entry stays private.
+func (p *Privacy) quotesTranscriptBefore(field string, cutoff int) bool {
 	for _, t := range p.patterns {
-		loc := t.pattern.FindStringIndex(field)
-		if loc == nil {
-			continue
-		}
-		if !t.boundary || tokenBounded(field, loc[0], loc[1]) {
-			return true
+		for from := 0; from < cutoff; {
+			loc := t.pattern.FindStringIndex(field[from:])
+			if loc == nil || from+loc[0] >= cutoff {
+				break
+			}
+			start, end := from+loc[0], from+loc[1]
+			if !t.boundary || tokenBounded(field, start, end) {
+				return true
+			}
+			// An embedded short match is harmless. Advance one rune to
+			// keep looking, including for an overlapping whole-token match.
+			_, size := utf8.DecodeRuneInString(field[start:])
+			from = start + size
 		}
 	}
 	return false
