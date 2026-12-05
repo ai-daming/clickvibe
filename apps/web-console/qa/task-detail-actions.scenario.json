@@ -92,6 +92,15 @@
       "action": "expect_text",
       "selector": "#m-refresh-failure",
       "text": "refresh failure ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-verdict-review"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-verdict-review",
+      "text": "verdict review ok"
     }
   ]
 }

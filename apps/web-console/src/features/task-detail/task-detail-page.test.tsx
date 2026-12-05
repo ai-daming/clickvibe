@@ -630,6 +630,45 @@ describe('TaskDetailPage composition (desktop >=1024px)', () => {
   })
 })
 
+/** A daemon-persisted verdict: exact ```json LF fence with outer whitespace. */
+const VERDICT_PAYLOAD = {
+  decision: 'APPROVE',
+  baseline: '3f9c2a1b7d4e5a6b8c9d0e1f2a3b4c5d6e7f8091',
+  breakerState: 'NORMAL',
+  scopeAudit: 'COMPLETE',
+  summary: '## Technical appendix\n\n- Scope audit: `COMPLETE`.',
+  decisionBrief: '## Decision\n\n**Approve** at the frozen baseline.',
+}
+const FENCED_VERDICT_REPORT = ['\n```json', JSON.stringify(VERDICT_PAYLOAD, null, 2), '```\n'].join('\n')
+
+describe('TaskDetailPage review report display boundary', () => {
+  it('renders a fenced JSON verdict as decisionBrief then summary Markdown blocks', () => {
+    const html = renderWithDetail({ review_report: FENCED_VERDICT_REPORT })
+    const briefAt = html.indexOf('data-testid="review-report-brief"')
+    const summaryAt = html.indexOf('data-testid="review-report-summary"')
+    expect(briefAt).toBeGreaterThan(-1)
+    expect(summaryAt).toBeGreaterThan(briefAt)
+    const brief = html.slice(briefAt, summaryAt)
+    expect(brief).toContain('## Decision')
+    expect(brief).toContain('**Approve** at the frozen baseline.')
+    expect(html.slice(summaryAt)).toContain('## Technical appendix')
+    // Raw persisted JSON never leaks through a recognized verdict.
+    expect(html).not.toContain('```json')
+    expect(html).not.toContain('scopeAudit')
+  })
+
+  it('falls back to the verbatim report for malformed or unrecognized text', () => {
+    const raw = '{"decision": "APPROVE"}' // JSON, but missing baseline/summary
+    const html = renderWithDetail({ review_report: raw })
+    expect(html).toContain('data-testid="review-report"')
+    expect(html).not.toContain('data-testid="review-report-summary"')
+    expect(html).not.toContain('data-testid="review-report-brief"')
+    // The original text renders byte-for-byte through the fallback (React
+    // escapes the double quotes in text content).
+    expect(html).toContain('{&quot;decision&quot;: &quot;APPROVE&quot;}')
+  })
+})
+
 describe('TaskDetailPage guards', () => {
   it('handles tasks without runs: LogPanel is not mounted and an empty hint shows', () => {
     const cache = makeCache()

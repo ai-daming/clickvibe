@@ -124,6 +124,99 @@ const TASK_REVISION = 11
 export const ATTENTION_ID = 42
 export const REPLY_TEXT = 'Please ship the route behind a lazy chunk.'
 
+// --- Isolated ready_to_merge task (review verdict display coverage) -------
+// A static, read-only fixture task on its OWN id: ready_to_merge with a
+// reviewed_sha, an OPEN matching attention, and no runs/actors. Its
+// review_report is the reviewer's ORIGINAL raw parsed verdict exactly as
+// review.go persists it — the exact ```json LF fence WITH outer whitespace.
+export const MERGE_TASK_ID = 'qa-task-merge'
+export const MERGE_ATTENTION_ID = 87
+export const MERGE_TASK_REVISION = 21
+export const MERGE_REVIEWED_SHA = '3f9c2a1b7d4e5a6b8c9d0e1f2a3b4c5d6e7f8091'
+/** Exact rendered Markdown heading of the verdict decisionBrief block. */
+export const MERGE_DECISION_HEADING = 'Decision'
+/** Exact rendered Markdown heading of the verdict summary (appendix) block. */
+export const MERGE_APPENDIX_HEADING = 'Technical appendix'
+
+const MERGE_VERDICT = {
+  decision: 'APPROVE',
+  baseline: MERGE_REVIEWED_SHA,
+  breakerState: 'NORMAL',
+  scopeAudit: 'COMPLETE',
+  summary: [
+    '## ' + MERGE_APPENDIX_HEADING,
+    '',
+    'The review pass kept every gate green at the reviewed commit.',
+    '',
+    '- Scope audit `COMPLETE`: the diff touches only the task detail feature.',
+    '- Circuit breaker `NORMAL` across the whole review turn.',
+    '- No blocking findings were recorded.',
+    '',
+    'See the [issue contract](https://github.com/ai-daming/clickvibe/blob/main/docs/issue-contract.md).',
+  ].join('\n'),
+  decisionBrief: [
+    '## ' + MERGE_DECISION_HEADING,
+    '',
+    '**Approve** — the candidate satisfies the Done Gate at the frozen baseline.',
+    '',
+    '1. Required checks finished green at the reviewed commit.',
+    '2. The reviewer approved without blocking findings.',
+  ].join('\n'),
+  findings: ['Keep the mobile tabs keyboard-reachable.', 'Bound the log page size.'],
+  structuredFindings: [],
+}
+
+/** The persisted verdict text: exact json LF fence with outer whitespace. */
+export const MERGE_REVIEW_REPORT = ['\n```json', JSON.stringify(MERGE_VERDICT, null, 2), '```\n'].join('\n')
+
+/**
+ * Static task-detail response for the verdict-review viewpoint. The empty
+ * runs/actors keep the flow off the legacy task's logs entirely; the
+ * enabled Approve Merge control is proven by the live attention + reviewed
+ * sha, exactly as the control policy computes it.
+ */
+export function mergeTaskDetail() {
+  return {
+    id: MERGE_TASK_ID,
+    issue_key: 'ai-daming/clickvibe#270',
+    repo: 'ai-daming/clickvibe',
+    issue_number: 270,
+    title: 'Fixture: approved candidate awaiting merge confirmation',
+    state: 'ready_to_merge',
+    depends_on: [],
+    steering: ['Keep the console free of private content'],
+    review_rounds: 1,
+    base_drift_rounds: 0,
+    ci_repair_rounds: 0,
+    consecutive_design_trips: 0,
+    created_at: '2026-02-10T08:00:00Z',
+    updated_at: '2026-02-10T09:40:00Z',
+    revision: MERGE_TASK_REVISION,
+    branch: 'clickvibe/issue-270',
+    pr_number: 299,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/299',
+    reviewed_sha: MERGE_REVIEWED_SHA,
+    review_report: MERGE_REVIEW_REPORT,
+    pending_effect: '',
+    runs: [],
+    attention: {
+      id: MERGE_ATTENTION_ID,
+      task_id: MERGE_TASK_ID,
+      kind: 'ready_to_merge',
+      revision: MERGE_TASK_REVISION,
+      prompt_text: 'The reviewer approved the candidate. Confirm the merge or request rework.',
+      status: 'open',
+      external_refs: {},
+      created_at: '2026-02-10T09:40:00Z',
+    },
+  }
+}
+
+/** fixtureActorsFor projects the shared non-empty actors, so return empty. */
+export function mergeTaskActors() {
+  return { task_id: MERGE_TASK_ID, actors: [], mailbox: [] }
+}
+
 const ZERO_TIME = '0001-01-01T00:00:00Z'
 
 // NDJSON log lines per run (RunLogEntry: ts/type/detail/tokens_in/tokens_out).

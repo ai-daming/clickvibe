@@ -23,7 +23,10 @@ import { createM2Fixture, repoPath, statsSnapshot } from './m2-fixture.mjs'
 import {
   createTaskFixture,
   TOKEN as FIXTURE_TOKEN,
+  MERGE_TASK_ID,
   MISSING_TASK_ID,
+  mergeTaskActors,
+  mergeTaskDetail,
   OTHER_TASK_ID,
   runLogReply,
   TASK_ID,
@@ -212,6 +215,7 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       return
     }
     if (taskId === MISSING_TASK_ID) notFound(res, 'task not found')
+    else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
     else if (taskId !== TASK_ID) notFound(res, 'task not found')
     else sendJSON(res, 200, fixture.taskDetail())
     return
@@ -221,7 +225,8 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
       return
     }
-    if (taskId !== TASK_ID) notFound(res, 'task not found')
+    if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskActors())
+    else if (taskId !== TASK_ID) notFound(res, 'task not found')
     else sendJSON(res, 200, fixture.taskActors())
     return
   }

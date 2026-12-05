@@ -12,12 +12,13 @@
 //   multi-megabyte byte-budget run (Older/Newer ranges, explicit Go-to-live
 //   scans, parked SSE isolation, exact raw NDJSON + download), the active
 //   run default-follow group (one bounded initial GET, then real matching
-//   main-SSE cursors with no click), and the desktop columns;
+//   main-SSE cursors with no click), the Streamdown-rendered legacy review
+//   report, and the desktop columns;
 // - task-detail-actions.scenario.json — the Lead → Worker/Reviewer run
 //   hierarchy with honest counts, plus the action-failure policy (409
 //   conflict, 500 with explicit same-key replay, applied-but-discarded
 //   response with snapshot GET readback, failing refresh) using per-frame
-//   fetch interception so no real 4xx/5xx ever reaches the wire.
+//   fetch interception, and the ready_to_merge verdict rendering check.
 import {
   ACTIVE_RUN_ID,
   ACTIVE_RUN_LINES,
@@ -25,6 +26,9 @@ import {
   HEAVY_RUN_ID,
   HEAVY_RUN_LINE_COUNT,
   heavyRunLineRaw,
+  MERGE_APPENDIX_HEADING,
+  MERGE_DECISION_HEADING,
+  MERGE_TASK_ID,
   MISSING_TASK_ID,
   REPLY_TEXT,
   runLineRaw,
@@ -61,6 +65,7 @@ const $ = (id) => document.getElementById(id)
 const FRAME_390 = $('frame-390')
 const FRAME_360 = $('frame-360')
 const FRAME_DESK = $('frame-desk')
+const FRAME_MERGE = $('frame-merge')
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const encoder = new TextEncoder()
 const HEAVY_ROW_BYTES = Array.from(
@@ -1880,6 +1885,72 @@ async function flowReview() {
   }
 }
 
+// --- Verdict review report on the isolated ready_to_merge fixture ----------
+// Mounts the merge viewpoint on demand: qa-task-merge is a static read-only
+// fixture (ready_to_merge, reviewed_sha, open matching attention, no runs)
+// whose review_report is the daemon-persisted ORIGINAL verdict text — the
+// exact ```json LF fence with outer whitespace. The page must render
+// decisionBrief then summary as real Markdown through the hardened
+// Streamdown, keep Approve Merge enabled, and fail if either block is
+// missing or any raw JSON leaks through. The legacy qa-task-270 review flow
+// above stays untouched.
+async function flowVerdictReview() {
+  try {
+    FRAME_MERGE.src = '/tasks/' + MERGE_TASK_ID
+    await waitFor(() => q(FRAME_MERGE, '[data-testid="task-detail-page"]'), Boolean)
+    const problems = []
+    // Enabled Approve Merge + the matching ready_to_merge attention card
+    // prove the live gating without any extra fixture API fetch.
+    const approve = await waitFor(() => q(FRAME_MERGE, '[data-testid="action-approve_merge"]'), Boolean)
+    if (approve.disabled) problems.push('Approve Merge control is disabled')
+    const attentionCard = q(FRAME_MERGE, '[data-testid="attention-card"]')
+    if (!attentionCard || attentionCard.getAttribute('data-kind') !== 'ready_to_merge')
+      problems.push('no open ready_to_merge attention card')
+    const report = q(FRAME_MERGE, '[data-testid="review-report"]')
+    if (!report) problems.push('missing review report section')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    // Streamdown renders asynchronously (lazy chunk); wait for both blocks.
+    const briefBox = await waitFor(() => q(FRAME_MERGE, '[data-testid="review-report-brief"]'), Boolean)
+    const summaryBox = await waitFor(() => q(FRAME_MERGE, '[data-testid="review-report-summary"]'), Boolean)
+    const hasHeading = (box, text) => [...box.querySelectorAll('h1,h2,h3,h4')].some((el) => el.textContent === text)
+    await waitFor(
+      () => hasHeading(briefBox, MERGE_DECISION_HEADING) && hasHeading(summaryBox, MERGE_APPENDIX_HEADING),
+      Boolean,
+    )
+    // Actual Markdown heading DOM, decisionBrief BEFORE summary.
+    if (!hasHeading(briefBox, MERGE_DECISION_HEADING))
+      problems.push('no rendered ' + MERGE_DECISION_HEADING + ' heading')
+    if (!hasHeading(summaryBox, MERGE_APPENDIX_HEADING))
+      problems.push('no rendered ' + MERGE_APPENDIX_HEADING + ' heading')
+    if (!(briefBox.compareDocumentPosition(summaryBox) & Node.DOCUMENT_POSITION_FOLLOWING))
+      problems.push('decision brief does not precede the technical appendix')
+    // Formatted decision brief body: bold verdict + the ordered rationale.
+    if (
+      ![...briefBox.querySelectorAll('[data-streamdown="strong"], strong')].some((el) => el.textContent === 'Approve')
+    )
+      problems.push('no rendered strong Approve in the decision brief')
+    const briefItems = [...briefBox.querySelectorAll('ol li')].map((el) => el.textContent)
+    if (briefItems.length !== 2 || !briefItems[0].startsWith('Required checks finished green'))
+      problems.push('decision brief ordered rationale missing')
+    // Formatted technical appendix body: list items, inline code and the
+    // absolute link the console's URL transform keeps.
+    if (summaryBox.querySelectorAll('ul li').length !== 3) problems.push('appendix list items missing')
+    const inlineCode = [...summaryBox.querySelectorAll('code')].map((el) => el.textContent)
+    if (!inlineCode.includes('COMPLETE') || !inlineCode.includes('NORMAL'))
+      problems.push('appendix inline code missing')
+    if (![...summaryBox.querySelectorAll('[data-streamdown="link"]')].some((el) => el.textContent === 'issue contract'))
+      problems.push('appendix link missing')
+    // Raw persisted JSON must never leak through a recognized verdict.
+    const reportText = report.textContent
+    if (/```|breakerState|scopeAudit|structuredFindings|decisionBrief|"decision"|"baseline"/.test(reportText))
+      problems.push('raw verdict JSON leaked into the rendered report')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-verdict-review', true, 'verdict review ok')
+  } catch (error) {
+    mark('m-verdict-review', false, 'verdict review FAIL: ' + error.message)
+  }
+}
+
 // --- Desktop breakpoint: three columns at exactly >=1024, tabs at 1023 -----
 async function flowDesktop() {
   try {
@@ -1967,4 +2038,5 @@ $('btn-heavy-history').addEventListener('click', () => void flowHeavyHistory())
 $('btn-heavy-download').addEventListener('click', () => void flowHeavyDownload())
 $('btn-heavy-switch').addEventListener('click', () => void flowHeavySwitch())
 $('btn-review').addEventListener('click', () => void flowReview())
+$('btn-verdict-review').addEventListener('click', () => void flowVerdictReview())
 $('btn-desktop').addEventListener('click', () => void flowDesktop())

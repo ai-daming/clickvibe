@@ -39,6 +39,7 @@ import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { parseReviewReport } from './review-report'
 import { type ActionDrafts, type HeldResolutionView, TaskControls, updateDraft } from './task-controls'
 import { invalidateTaskQueries, taskActorsKey, taskDetailKey, useTaskActors, useTaskDetail } from './task-detail-api'
 import {
@@ -120,9 +121,33 @@ const BADGE_TONES: Record<string, string> = {
  * `task-state-badge`, `task-revision`, `task-tabs`, `panel-logs`,
  * `panel-actors`, `panel-details`, `tab-<id>`, `run-list`, `run-node`,
  * `run-children`, `run-select`, `selected-run`, `review-report`,
- * `attention-card`, `log-panel-container`, `task-retry`,
- * `task-refresh-error`.
+ * `review-report-brief`, `review-report-summary`, `attention-card`,
+ * `log-panel-container`, `task-retry`, `task-refresh-error`.
  */
+
+/**
+ * Display boundary for the persisted review report: verdict-shaped texts
+ * (parseReviewReport) render decisionBrief first, then the summary, as two
+ * SEPARATE Markdown blocks an unclosed construct cannot swallow; anything
+ * else keeps the original text verbatim.
+ */
+function ReviewReportMarkdown({ report, Markdown }: { report: string; Markdown: ComponentType<{ children: string }> }) {
+  const verdict = parseReviewReport(report)
+  if (verdict === null) return <Markdown>{report}</Markdown>
+  return (
+    <>
+      {verdict.decisionBrief !== undefined && (
+        <div data-testid="review-report-brief">
+          <Markdown>{verdict.decisionBrief}</Markdown>
+        </div>
+      )}
+      <div data-testid="review-report-summary">
+        <Markdown>{verdict.summary}</Markdown>
+      </div>
+    </>
+  )
+}
+
 export function TaskDetailPage(props: TaskDetailPageProps) {
   return <TaskDetail key={props.taskId} {...props} />
 }
@@ -603,7 +628,7 @@ function TaskOverview({
             className="rounded-lg border bg-background p-3"
           >
             <h3 className="mb-2 text-sm font-semibold">Review report</h3>
-            <Markdown>{detail.review_report}</Markdown>
+            <ReviewReportMarkdown report={detail.review_report} Markdown={Markdown} />
           </section>
         )}
       </section>
