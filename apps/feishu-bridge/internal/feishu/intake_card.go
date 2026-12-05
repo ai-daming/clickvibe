@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -23,12 +25,28 @@ type IntakeCardContent struct {
 	// unknown values keep the legacy defaults. "merged" additionally
 	// switches the body to the compact merged layout.
 	Phase string
+	// Groups carries the per-actor rolling detail sections (issue #288):
+	// one div per actor, the first line the actor title and the remaining
+	// lines its activities. Callers pass sanitized, bounded text; the
+	// renderer still caps the whole card by exact twice-encoded JSON size.
+	Groups    []IntakeCardGroup
+	Execution bool // Apply the execution-card wire budget to legacy history as well.
 	// Merged compact-summary inputs (issue #240), all optional: the
 	// "#<number>" issue label, the literal single-line issue title
 	// (defensively rune-capped), and the clickable PR destination (Issue
 	// fallback). Missing pieces degrade to readable text; they are ignored
 	// outside the merged phase.
 	MergedIssue, MergedTitle, MergedLink string
+}
+
+// IntakeCardGroup is one actor's rendered section: the title line followed
+// by its activity lines, kept together so a header is never orphaned from
+// its activities and vice versa.
+type IntakeCardGroup struct {
+	Title     string
+	Lines     []string
+	Priority  int // Higher priority groups get space first under wire pressure.
+	UpdatedAt time.Time
 }
 
 // legacyFinishedTitle is the title a finished card had before phases; body
@@ -85,7 +103,121 @@ func cardPlainText(text string) map[string]string {
 	return map[string]string{"tag": "plain_text", "content": text}
 }
 
+// MaxCardWireBytes is Feishu's card JSON size ceiling.
+const MaxCardWireBytes = 30 * 1024
+
+// CardWireHeadroom keeps slack for envelope and parser variance below the
+// ceiling: the enforced budget is the ceiling minus this headroom.
+const CardWireHeadroom = 1024
+
+// CardWireBytes measures the exact twice-encoded PATCH body size of an
+// already-rendered card JSON: the card travels as a JSON string inside
+// {"content": ...}, so the wire form escapes the card JSON a second time
+// and the escaped length is what counts against the ceiling.
+func CardWireBytes(cardJSON string) int {
+	encoded, _ := json.Marshal(cardJSON)
+	return len(`{"content":`) + len(encoded) + len(`}`)
+}
+
 func intakeCardJSON(card IntakeCardContent) string {
+	data := renderIntakeCard(card)
+	limit := MaxCardWireBytes - CardWireHeadroom
+	if (!card.Execution && len(card.Groups) == 0) || CardWireBytes(data) <= limit {
+		return data
+	}
+
+	groups, summary, timeline := card.Groups, card.Summary, card.Timeline
+	card.Groups = make([]IntakeCardGroup, len(groups))
+	card.Summary, card.Timeline = nil, nil
+	order := make([]int, 0, len(groups))
+	for i := len(groups) - 1; i >= 0; i-- {
+		if groupDivElement(groups[i]) != nil {
+			order = append(order, i)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		if groups[a].Priority != groups[b].Priority {
+			if groups[a].Priority > groups[b].Priority {
+				return -1
+			}
+			return 1
+		}
+		return groups[b].UpdatedAt.Compare(groups[a].UpdatedAt)
+	})
+	size := CardWireBytes(renderIntakeCard(card))
+	hasGroup := false
+	for _, i := range order {
+		group := groups[i]
+		last := len(group.Lines) - 1
+		for strings.TrimSpace(group.Lines[last]) == "" {
+			last--
+		}
+		group.Lines = group.Lines[last : last+1]
+		if hasGroup {
+			// After the first div, another group adds only its encoded
+			// bytes and the comma separating the two elements.
+			cost := groupWireBytes(group) + 1
+			if size+cost <= limit {
+				card.Groups[i], size = group, size+cost
+			}
+			continue
+		}
+		card.Groups[i] = group
+		if candidate := CardWireBytes(renderIntakeCard(card)); candidate <= limit {
+			size, hasGroup = candidate, true
+		} else {
+			card.Groups[i] = IntakeCardGroup{}
+		}
+	}
+
+	// The latest activity gets space before optional history and summary.
+	// Restore those sections and trim from their existing omission ends.
+	card.Summary, card.Timeline = summary, timeline
+	data = renderIntakeCard(card)
+	for CardWireBytes(data) > limit {
+		switch {
+		case len(card.Timeline) != 0:
+			card.Timeline = card.Timeline[1:]
+		case len(card.Summary) != 0:
+			card.Summary = card.Summary[:len(card.Summary)-1]
+		default:
+			return data
+		}
+		data = renderIntakeCard(card)
+	}
+	// Use remaining space for older activities in the groups that fit.
+	size = CardWireBytes(data)
+	for _, i := range order {
+		kept := &card.Groups[i]
+		if len(kept.Lines) == 0 {
+			continue
+		}
+		lines := groups[i].Lines
+		last := len(lines) - 1
+		for strings.TrimSpace(lines[last]) == "" {
+			last--
+		}
+		cost := groupWireBytes(*kept)
+		for start := last - 1; start >= 0; start-- {
+			previous := kept.Lines
+			kept.Lines = lines[start : last+1]
+			newCost := groupWireBytes(*kept)
+			if size+newCost-cost > limit {
+				kept.Lines = previous
+				break
+			}
+			size, cost = size+newCost-cost, newCost
+		}
+	}
+	return renderIntakeCard(card)
+}
+
+func groupWireBytes(group IntakeCardGroup) int {
+	div, _ := json.Marshal(groupDivElement(group))
+	return CardWireBytes(string(div)) - CardWireBytes("")
+}
+
+func renderIntakeCard(card IntakeCardContent) string {
 	title, color := intakeCardHeader(card)
 	var elements []any
 	if card.Phase == mergedPhase {
@@ -101,6 +233,48 @@ func intakeCardJSON(card IntakeCardContent) string {
 	return string(data)
 }
 
+// progressElements renders the 处理过程 panel body: one native plain_text
+// div per actor group (issue #288) — the first line the actor title, the
+// remaining lines its activities — followed by the legacy single timeline
+// div so old Workers/ExecutionSteps/Timeline history keeps rendering. A
+// group without any renderable line is dropped whole, never leaving a bare
+// header behind.
+func progressElements(card IntakeCardContent) []any {
+	elements := make([]any, 0, len(card.Groups)+1)
+	for _, group := range card.Groups {
+		if div := groupDivElement(group); div != nil {
+			elements = append(elements, div)
+		}
+	}
+	if len(elements) == 0 || len(card.Timeline) != 0 {
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(strings.Join(card.Timeline, "\n"))})
+	}
+	return elements
+}
+
+// groupDivElement renders one actor group as a single plain_text div: the
+// first line is the title, the remaining lines are the activities. It
+// returns nil — dropping the group whole — when the header is missing (no
+// activity is ever orphaned under a titleless div) or when the group has
+// no activity lines (no bare header is ever rendered).
+func groupDivElement(group IntakeCardGroup) map[string]any {
+	title := strings.TrimSpace(group.Title)
+	if title == "" {
+		return nil
+	}
+	lines := make([]string, 0, len(group.Lines)+1)
+	lines = append(lines, title)
+	for _, line := range group.Lines {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 1 {
+		return nil
+	}
+	return map[string]any{"tag": "div", "text": cardPlainText(strings.Join(lines, "\n"))}
+}
+
 // legacyCardElements is the pre-phase body renderer kept for every non-
 // merged phase (and for empty or unknown phases): visible summary, the
 // progress panel, and — on finished cards — the result block and Issue
@@ -110,10 +284,8 @@ func legacyCardElements(card IntakeCardContent) []any {
 	progress := map[string]any{
 		"tag": "collapsible_panel", "expanded": !card.Finished,
 		"background_color": "grey", "padding": "8px",
-		"header": map[string]any{"title": cardPlainText("处理过程")},
-		"elements": []any{map[string]any{
-			"tag": "div", "text": cardPlainText(strings.Join(card.Timeline, "\n")),
-		}},
+		"header":   map[string]any{"title": cardPlainText("处理过程")},
+		"elements": progressElements(card),
 	}
 	elements := make([]any, 0, 4)
 	if len(card.Summary) > 0 {
@@ -256,10 +428,10 @@ func mergedResultDetail(card IntakeCardContent) string {
 	return card.Result
 }
 
-// mergedDetailPanel folds the worker summaries, meaningful result detail
-// and timeline into one panel, always default-collapsed. Each group is
-// joined and trimmed once; blank groups stay omitted, so neither an empty
-// panel nor blank children ever render.
+// mergedDetailPanel folds the worker summaries, meaningful result detail,
+// the per-actor grouped sections and the timeline into one panel, always
+// default-collapsed. Each group is joined and trimmed once; blank groups
+// stay omitted, so neither an empty panel nor blank children ever render.
 func mergedDetailPanel(card IntakeCardContent) map[string]any {
 	var elements []any
 	if summary := strings.TrimSpace(strings.Join(card.Summary, "\n")); summary != "" {
@@ -267,6 +439,11 @@ func mergedDetailPanel(card IntakeCardContent) map[string]any {
 	}
 	if detail := mergedResultDetail(card); detail != "" {
 		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(clipOutgoing(detail, 0))})
+	}
+	for _, group := range card.Groups {
+		if div := groupDivElement(group); div != nil {
+			elements = append(elements, div)
+		}
 	}
 	if timeline := strings.TrimSpace(strings.Join(card.Timeline, "\n")); timeline != "" {
 		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(timeline)})

@@ -12,8 +12,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 type Entry struct {
@@ -164,22 +168,18 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 			}
 		}
 	}
-	action := entry.Action
-	if action == "" {
-		action = entry.Type
-	}
-	actionLimit := 256
-	if entry.Type == "bash" {
-		actionLimit = 1024
-	}
-	if runes := []rune(action); len(runes) > actionLimit {
-		action = string(runes[:actionLimit])
-	}
+	// The event and stored last_action share the same sanitized action.
+	action := publicAction(entry)
 	payload := map[string]any{
 		"run_id": w.Run.ID, "task_id": w.Run.TaskID, "parent_run_id": w.Run.ParentRunID,
 		"role": w.Run.Role, "label": w.Run.Label, "type": entry.Type, "action": action,
 		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
+	}
+	if entry.Type == "bash" && action == entry.Type {
+		if kind := progressCommandKind(entry.Action); kind != "" {
+			payload["command_kind"] = kind
+		}
 	}
 	// Actor-backed runs (normal and resumed logging alike) enrich progress
 	// with the actor identity and its turn attempt. Legacy runs keep the
@@ -189,7 +189,7 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 		payload["attempt"] = w.Run.Attempt
 	}
 	if entry.Type == "thinking" {
-		summary := []rune(strings.Join(strings.Fields(entry.AnalysisSummary), " "))
+		summary := []rune(sanitizePublic(entry.AnalysisSummary))
 		if len(summary) > 160 {
 			summary = append(summary[:159], '…')
 		}
@@ -313,6 +313,211 @@ func (w *Writer) write(entry Entry) error {
 		return io.ErrShortWrite
 	}
 	return nil
+}
+
+func sanitizePublic(text string) string {
+	fields := strings.FieldsFunc(github.RedactDiagnostic(text), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+	return strings.Join(fields, " ")
+}
+
+func publicAction(entry Entry) string {
+	if entry.Type == "bash" {
+		const limit = 1024
+		// Bridge interprets shell syntax in this action. Folding a line break
+		// or clipping a suffix can turn a script into a different command.
+		if utf8.RuneCountInString(entry.Action) >= limit || strings.ContainsFunc(entry.Action, func(r rune) bool {
+			return r != ' ' && r != '\t' && (unicode.IsSpace(r) || unicode.IsControl(r))
+		}) {
+			return entry.Type
+		}
+		action := github.RedactDiagnostic(entry.Action)
+		if strings.TrimSpace(action) == "" || utf8.RuneCountInString(action) >= limit {
+			return entry.Type
+		}
+		return action
+	}
+	action := sanitizePublic(entry.Action)
+	if action == "" {
+		return entry.Type
+	}
+	// A folded file target must remain a local workspace-relative path.
+	if class, target, ok := strings.Cut(action, " "); ok && (class == "file_read" || class == "file_edit") && !filepath.IsLocal(target) {
+		return class
+	}
+	if runes := []rune(action); len(runes) > 256 {
+		return string(runes[:256])
+	}
+	return action
+}
+
+const maxCommandKindScriptBytes = 64 << 10
+
+var commandWorkspaceValue = regexp.MustCompile(`^[A-Za-z0-9@/._+~-]+$`)
+
+func progressCommandKind(action string) string {
+	script, ok := strings.CutPrefix(action, "bash ")
+	if !ok || len(script) > maxCommandKindScriptBytes {
+		return ""
+	}
+	return scriptCommandKind(script, true)
+}
+
+// Parse the bounded script for shell token boundaries, then classify only its
+// leading call. Only an explicit shell -c operand can be parsed as a script.
+func scriptCommandKind(script string, unwrap bool) string {
+	script = strings.TrimLeft(script, " \t")
+	file, err := syntax.NewParser().Parse(strings.NewReader(script), "")
+	if err != nil || len(file.Stmts) == 0 || file.Stmts[0].Pos().Offset() != 0 {
+		return ""
+	}
+	first := file.Stmts[0]
+	head := first
+	for {
+		if len(head.Redirs) != 0 || head.Negated || head.Background {
+			return ""
+		}
+		binary, ok := head.Cmd.(*syntax.BinaryCmd)
+		if !ok {
+			break
+		}
+		head = binary.X
+	}
+	call, ok := head.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 || len(call.Assigns) != 0 {
+		return ""
+	}
+	args := call.Args[1:]
+	switch call.Args[0].Lit() {
+	case "bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/bash", "/usr/bin/sh", "/usr/bin/zsh":
+		// mvdan treats CR as whitespace and discards NUL. Avoid unwrapping
+		// when the AST may have lost bytes from the command or its operand.
+		if unwrap && head == first && len(file.Stmts) == 1 && !strings.ContainsAny(script, "\r\x00") {
+			if operand := literalShellOperand(args); operand != "" {
+				return scriptCommandKind(operand, false)
+			}
+		}
+	case "go":
+		if len(args) != 0 {
+			switch command := args[0].Lit(); command {
+			case "test", "build", "install":
+				return command
+			}
+		}
+	case "npm", "pnpm", "yarn", "bun":
+		return packageCommandKind(args)
+	case "git":
+		if len(args) > 0 && args[0].Lit() == "--no-pager" {
+			args = args[1:]
+		}
+		if len(args) != 0 {
+			switch args[0].Lit() {
+			case "status", "diff", "log", "show":
+				return "git"
+			}
+		}
+	case "pytest", "vitest":
+		return "test"
+	}
+	return ""
+}
+
+func literalShellOperand(args []*syntax.Word) string {
+	if len(args) == 3 && (args[0].Lit() == "-l" || args[0].Lit() == "--login") && args[1].Lit() == "-c" {
+		args = args[1:]
+	}
+	if len(args) != 2 {
+		return ""
+	}
+	switch args[0].Lit() {
+	case "-c", "-lc", "-cl":
+	default:
+		return ""
+	}
+	// Concatenate only parts that can be decoded by quote removal alone.
+	var operand strings.Builder
+	for _, part := range args[1].Parts {
+		switch part := part.(type) {
+		case *syntax.SglQuoted:
+			if part.Dollar {
+				return ""
+			}
+			operand.WriteString(part.Value)
+		case *syntax.DblQuoted:
+			if part.Dollar {
+				return ""
+			}
+			for _, child := range part.Parts {
+				literal, ok := child.(*syntax.Lit)
+				if !ok || !appendShellLiteral(&operand, literal.Value, true) {
+					return ""
+				}
+			}
+		case *syntax.Lit:
+			if !appendShellLiteral(&operand, part.Value, false) {
+				return ""
+			}
+		default:
+			return ""
+		}
+	}
+	return operand.String()
+}
+
+// mvdan retains escapes in Lit values. Reject unescaped expansion syntax
+// that can also appear in a Lit, including a dollar before a continuation
+// that Bash can join with the following parameter name.
+func appendShellLiteral(operand *strings.Builder, value string, doubleQuoted bool) bool {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b == '\\' {
+			i++
+			if i == len(value) {
+				return false
+			}
+			b = value[i]
+			if b == '\n' {
+				continue
+			}
+			if doubleQuoted && !strings.ContainsRune("\\$`\"", rune(b)) {
+				operand.WriteByte('\\')
+			}
+		} else if b == '$' || (!doubleQuoted && strings.ContainsRune("*?[]{}~", rune(b))) {
+			return false
+		}
+		operand.WriteByte(b)
+	}
+	return true
+}
+
+func packageCommandKind(args []*syntax.Word) string {
+	for len(args) > 0 {
+		flag, value, inline := strings.Cut(args[0].Lit(), "=")
+		if flag != "--dir" && flag != "--prefix" {
+			break
+		}
+		args = args[1:]
+		if !inline && len(args) > 0 {
+			value, args = args[0].Lit(), args[1:]
+		}
+		if strings.HasPrefix(value, "-") || !commandWorkspaceValue.MatchString(value) {
+			return ""
+		}
+	}
+	if len(args) > 0 && args[0].Lit() == "run" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return ""
+	}
+	switch command := args[0].Lit(); command {
+	case "ci":
+		return "install"
+	case "test", "build", "install":
+		return command
+	}
+	return ""
 }
 
 func normalize(entry Entry) Entry {

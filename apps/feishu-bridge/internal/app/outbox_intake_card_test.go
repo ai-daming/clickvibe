@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -58,9 +60,11 @@ type intakeCardFixture struct {
 	failNextText   int    // first N text replies answer 500
 
 	mu          sync.Mutex
+	patchBodies []string // raw JSON per PATCH attempt
 	replyUUIDs  []string // idempotency uuid per text reply attempt
 	replyTo     []string // recipient message id per text reply attempt
 	replyTexts  []string // transmitted text content per text reply attempt
+	replyBodies []string // raw JSON per text reply attempt
 	replyThread []bool   // reply_in_thread flag per text reply attempt
 }
 
@@ -96,7 +100,8 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 			Content       string `json:"content"`
 			ReplyInThread bool   `json:"reply_in_thread"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		wire, err := io.ReadAll(r.Body)
+		if err != nil || json.Unmarshal(wire, &body) != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -114,6 +119,7 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		fx.replyUUIDs = append(fx.replyUUIDs, body.UUID)
 		fx.replyTo = append(fx.replyTo, "om_root1")
 		fx.replyTexts = append(fx.replyTexts, content.Text)
+		fx.replyBodies = append(fx.replyBodies, string(wire))
 		fx.replyThread = append(fx.replyThread, body.ReplyInThread)
 		fx.mu.Unlock()
 		if fx.textFailDue() {
@@ -127,6 +133,14 @@ func newIntakeCardHarness(t *testing.T, fx *intakeCardFixture) *harness {
 		switch r.Method {
 		case http.MethodPatch:
 			fx.patches.Add(1)
+			wire, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fx.mu.Lock()
+			fx.patchBodies = append(fx.patchBodies, string(wire))
+			fx.mu.Unlock()
 			if fx.dropFirstPatch && fx.patches.Load() == 1 {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
@@ -895,5 +909,247 @@ func TestIntakeCardSupersededCompletionStoreFault(t *testing.T) {
 	}
 	if fx.patches.Load() != 0 {
 		t.Fatalf("recovery PATCHed: %d, want 0", fx.patches.Load())
+	}
+}
+
+// TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections pins the
+// issue #288 fallback contract on the production loop: the text-bearing
+// fallback for a definitively refused finished card is built from the same
+// sanitized sections the card carries (worker summary, grouped per-actor
+// detail, legacy timeline — here from an UNSANITIZED legacy persisted
+// payload including groups), redacted before clipping, persisted EXACTLY in
+// the conversion transaction, and delivered as that identical text now and
+// on the retry with no second card PATCH.
+func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a", 30)
+	fx := &intakeCardFixture{
+		patchStatus:  http.StatusForbidden,
+		patchBody:    `{"code":99991672,"msg":"permission denied"}`,
+		failNextText: 1,
+	}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	const anchor = "execution-card:octo/demo#288"
+	queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, CardOnly: true, Phase: "running"})
+	if err := h.db.CompleteOutbox(ctx, anchor, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	progressPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", IntakeCard: &store.IntakeCard{
+		Anchor: anchor, Phase: "reviewing",
+		Workers: []store.ExecutionWorker{{RunID: 9, ActorID: "w-1", Turn: 2,
+			Title: "🛠️ 组件接入（第 2 轮）", Status: "running", Activity: "正在思考", UpdatedAt: at}},
+		Groups: []store.ExecutionGroup{
+			{Role: "worker", ActorID: "w-1", RunID: 9, Title: "🛠️ 组件接入（第 2 轮）", Events: []store.ExecutionStep{
+				{Text: `已派发 "service_API_KEY" : 'groupHead288\' groupTail288' then continued`, At: at},
+				{Text: "运行测试 · go test ./internal/runner", At: at.Add(time.Second)},
+				{Text: "未完成 · token " + secret + " rejected", At: at.Add(2 * time.Second)},
+			}},
+			{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{
+				{Text: strings.Repeat("x", 185) + ` API_KEY = "clipHead288 clipTail288"`, At: at},
+				{Text: "Activity retained after clip", At: at.Add(time.Second)},
+			}},
+		},
+		Timeline: []string{`Lead · legacy "api-key" = "timelineHead288\"` + "\n  " + `timelineTail288" retained`},
+		ExecutionSteps: []store.ExecutionStep{
+			{Text: "🛠️ 组件接入 · 连接重试中（2/5） Bearer " + secret, Since: at, At: at.Add(time.Second), Count: 2},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progressKey := anchor + "/update/state/reviewing/1"
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, progressKey, "om_progress"); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := anchor + "/update/4"
+	queueIntakeCardRow(t, ctx, h, finalKey,
+		"评审完成 · 凭据 "+secret+` 已轮换。 apikey = "finalHead288 finalTail288" safely`,
+		&store.IntakeCard{Anchor: anchor, Phase: "reviewing", Finished: true})
+
+	h.pollOutbox(t, ctx)
+
+	// Exactly one refused PATCH, then the fallback text (its send failed
+	// once and stays pending): the persisted payload text is the exact
+	// rendered fallback and carries no cleartext secret.
+	if fx.patches.Load() != 1 {
+		t.Fatalf("PATCHes=%d, want exactly 1", fx.patches.Load())
+	}
+	if got := len(fx.replyTexts); got != 1 {
+		t.Fatalf("text attempts=%d, want the failed first fallback send only", got)
+	}
+	item, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" {
+		t.Fatalf("converted payload kept card data: %+v", p)
+	}
+	fallback := p.Text
+	for _, want := range []string{
+		"评审完成 · 凭据 [REDACTED] 已轮换。",
+		"Activity retained after clip",
+		`apikey = "[REDACTED]" safely`,
+		`"service_API_KEY" : '[REDACTED]' then continued`,
+		`"api-key" = "[REDACTED]" retained`,
+		"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
+		"🛠️ 组件接入（第 2 轮）",
+		"23:46:14 · 运行测试 · go test ./internal/runner",
+		"23:46:15 · 未完成 · token [REDACTED] rejected",
+		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+	} {
+		if !strings.Contains(fallback, want) {
+			t.Fatalf("durable fallback missing %q in %q", want, fallback)
+		}
+	}
+	if len(fx.patchBodies) != 1 {
+		t.Fatalf("captured PATCHes=%d, want 1", len(fx.patchBodies))
+	}
+	for _, surfaces := range [][]string{fx.patchBodies, fx.replyBodies, {fallback}} {
+		for _, output := range surfaces {
+			for _, forbidden := range []string{secret, "groupHead288", "groupTail288",
+				"timelineHead288", "timelineTail288", "finalHead288", "finalTail288", "clipHead288", "clipTail288"} {
+				if strings.Contains(output, forbidden) {
+					t.Fatalf("delivery output leaked legacy credential fragment %q", forbidden)
+				}
+			}
+		}
+	}
+	for _, want := range []string{"then continued", "retained", "safely"} {
+		if !strings.Contains(fx.patchBodies[0], want) {
+			t.Fatalf("PATCH lost surrounding text %q", want)
+		}
+	}
+	// Every sanitized section fits inside the ordinary outgoing budget, so
+	// the send below never re-clips.
+	if utf8.RuneCountInString(fallback) > feishu.PlainOutgoingBudget(0) {
+		t.Fatalf("fallback exceeded the text budget: %d runes", utf8.RuneCountInString(fallback))
+	}
+	if status, messageID, _ := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxPending || messageID != "" {
+		t.Fatalf("after refused patch and failed text: status=%q receipt=%q", status, messageID)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	// The retry sends the exact same persisted text; the PATCH is never
+	// replayed and the row completes with the stable idempotency UUID.
+	if fx.patches.Load() != 1 {
+		t.Fatalf("retry re-PATCHed: PATCHes=%d", fx.patches.Load())
+	}
+	texts := fx.replyTexts
+	if len(texts) != 2 || texts[0] != texts[1] || texts[1] != fallback {
+		t.Fatalf("retry texts=%q, want the exact persisted fallback twice", texts)
+	}
+	if len(fx.replyBodies) != 2 || fx.replyBodies[0] != fx.replyBodies[1] || fx.reads.Load() != 0 {
+		t.Fatalf("fallback request bodies differ across attempts or made %d GETs", fx.reads.Load())
+	}
+	status, messageID, _ := intakeCardRowState(t, ctx, h, finalKey)
+	if status != store.OutboxSent || messageID != "om_fallback_reply" {
+		t.Fatalf("after text retry: status=%q receipt=%q", status, messageID)
+	}
+}
+
+func TestExecutionCardMissingAnchorSendsSanitizedFallback(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	const anchor = "execution-card:octo/demo#288"
+	const rawSecret = "private-worker-instructions"
+	const shellSecret = "private-shell-payload"
+	queueIntakeCardRow(t, ctx, h, anchor+"/update/288", "评审完成 · Bearer shortSecret",
+		&store.IntakeCard{Anchor: anchor, Finished: true,
+			Workers: []store.ExecutionWorker{{RunID: 1, Title: "Worker #1（Bearer labelSecret）", Status: "done"}},
+			ExecutionSteps: []store.ExecutionStep{
+				{Text: "Lead · bash echo " + shellSecret},
+			},
+			Groups: []store.ExecutionGroup{{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{
+				{Text: "运行测试 · go test ./internal/runner"},
+				{Text: "cv-worker send worker-1\n" + rawSecret},
+			}}},
+		})
+	h.pollOutbox(t, ctx)
+	if fx.patches.Load() != 0 || fx.reads.Load() != 0 || len(fx.replyTexts) != 1 {
+		t.Fatalf("writes with missing anchor: PATCH=%d GET=%d text=%d", fx.patches.Load(), fx.reads.Load(), len(fx.replyTexts))
+	}
+	got := fx.replyTexts[0]
+	for _, forbidden := range []string{rawSecret, shellSecret, "shortSecret", "labelSecret"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("fallback leaked %q: %q", forbidden, got)
+		}
+	}
+	for _, want := range []string{"评审完成 · Bearer [REDACTED]", "运行测试 · go test ./internal/runner", "🧑‍✈️ Lead"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("fallback missing %q: %q", want, got)
+		}
+	}
+}
+
+func TestIntakeCardFinishHistoryReadFailureRecoversWithSafeCause(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	completeIntakeCardAnchor(t, ctx, h)
+	progressKey := intakeCardAnchor + "/update/running/1"
+	queueIntakeCardRow(t, ctx, h, progressKey, "", &store.IntakeCard{
+		Anchor: intakeCardAnchor, Phase: "running", Timeline: []string{"Hydrated history"},
+	})
+	if err := h.db.CompleteOutbox(ctx, progressKey, intakeCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := intakeCardAnchor + "/done"
+	queueIntakeCardRow(t, ctx, h, finalKey, "工作完成", &store.IntakeCard{
+		Anchor: intakeCardAnchor, Phase: "reviewing", Finished: true,
+	})
+	// SQLite permits text in this integer column. Poison only the already
+	// sent progress row so pending-list and anchor reads still succeed.
+	const private = "private-sqlite-scan-value-288"
+	changeProgressTimestamp := func(value any) {
+		t.Helper()
+		if err := h.db.Change(ctx, func(tx *store.Tx) error {
+			_, err := tx.Exec("UPDATE outbox SET created_at=? WHERE key=?", value, progressKey)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changeProgressTimestamp(private)
+	final, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.LatestIntakeCardProgress(ctx, intakeCardAnchor, final.ID); err == nil ||
+		!strings.Contains(err.Error(), private) {
+		t.Fatal("fixture did not inject a private history-read failure")
+	}
+
+	h.pollOutbox(t, ctx)
+
+	requireIntakeCardLog(t, fx,
+		[]string{"hydrate", finalKey, "phase=reviewing", `cause="unknown persistence failure"`},
+		[]string{private, "converting driver.Value"})
+	if fx.auths.Load() != 0 || fx.patches.Load() != 0 || fx.textReplies.Load() != 0 || fx.cardCreates.Load() != 0 {
+		t.Fatal("delivery wrote to Feishu after the history-read failure")
+	}
+	if status, receipt, marker := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxPending ||
+		receipt != "" || marker != "" {
+		t.Fatalf("failed hydration: status=%q receipt=%q marker=%q", status, receipt, marker)
+	}
+
+	changeProgressTimestamp(time.Now().UnixMilli())
+	h.pollOutbox(t, ctx)
+
+	if status, receipt, _ := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxSent || receipt != intakeCardMessage {
+		t.Fatalf("recovered hydration: status=%q receipt=%q", status, receipt)
+	}
+	if len(fx.patchBodies) != 1 || !strings.Contains(fx.patchBodies[0], "Hydrated history") ||
+		fx.reads.Load() != 0 || fx.textReplies.Load() != 0 {
+		t.Fatal("recovered delivery did not PATCH the hydrated final card exactly once")
 	}
 }

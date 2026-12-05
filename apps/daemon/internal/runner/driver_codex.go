@@ -340,9 +340,18 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 		case "agentMessage":
 			traceType = "message"
 			if frame.Method == "item/completed" {
-				turn.parse.text = ev.Item.Text
-				if ev.Item.Phase == "commentary" && strings.TrimSpace(ev.Item.Text) != "" {
-					traceType, summary = "thinking", ev.Item.Text
+				if ev.Item.Phase == "commentary" {
+					// Commentary is public mid-turn narration. It enriches
+					// progress as an analysis summary but never becomes the
+					// turn's final result.
+					if strings.TrimSpace(ev.Item.Text) != "" {
+						traceType, summary = "thinking", ev.Item.Text
+					}
+				} else {
+					// Unphased messages keep legacy final-answer
+					// compatibility; final_answer is the declared terminal
+					// answer.
+					turn.parse.text = ev.Item.Text
 				}
 			}
 		case "commandExecution":
@@ -360,6 +369,8 @@ func (p *codexProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFr
 			}
 		}
 	case "item/agentMessage/delta":
+		// The delta carries no phase, so it can never influence final
+		// result parsing; it only keeps the message timeline alive.
 		traceType = "message"
 	case "thread/tokenUsage/updated":
 		total := Usage{In: ev.TokenUsage.Total.InputTokens, Out: ev.TokenUsage.Total.OutputTokens}

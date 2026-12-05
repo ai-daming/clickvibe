@@ -22,11 +22,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -52,10 +55,11 @@ type execCardFixture struct {
 	auths         atomic.Int32
 	patches       atomic.Int32
 	reads         atomic.Int32
-	dropFirst     bool   // apply the card, then tear the connection
-	failFirstAuth bool   // first tenant-token request answers 503
-	patchStatus   int    // nonzero: respond with this refusal/5xx status
-	patchBody     string // body for patchStatus, or a malformed 200 body
+	textReplies   atomic.Int32 // ordinary text sends on the topic root
+	dropFirst     bool         // apply the card, then tear the connection
+	failFirstAuth bool         // first tenant-token request answers 503
+	patchStatus   int          // nonzero: respond with this refusal/5xx status
+	patchBody     string       // body for patchStatus, or a malformed 200 body
 	// patchAccept is the card header the PATCH handler requires inside the
 	// content (default: the reviewing header); merged compact rows set the
 	// merged header instead. lastPatch captures the last applied content
@@ -63,6 +67,9 @@ type execCardFixture struct {
 	patchAccept string
 	patchMu     sync.Mutex
 	lastPatch   string
+
+	replyMu    sync.Mutex
+	replyTexts []string // transmitted text content per text reply attempt
 }
 
 func (fx *execCardFixture) acceptHeader() string {
@@ -82,6 +89,12 @@ func (fx *execCardFixture) lastPatchContent() string {
 	fx.patchMu.Lock()
 	defer fx.patchMu.Unlock()
 	return fx.lastPatch
+}
+
+func (fx *execCardFixture) texts() []string {
+	fx.replyMu.Lock()
+	defer fx.replyMu.Unlock()
+	return append([]string(nil), fx.replyTexts...)
 }
 
 func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
@@ -141,6 +154,23 @@ func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
 		// Ordinary text sends (the finished rejection fallback path replies
 		// on the topic root through the SDK Reply endpoint).
 		w.Header().Set("Content-Type", "application/json")
+		var body struct {
+			MsgType string `json:"msg_type"`
+			Content string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var text string
+		if body.MsgType != "interactive" {
+			var content struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal([]byte(body.Content), &content)
+			text = content.Text
+			fx.textReplies.Add(1)
+			fx.replyMu.Lock()
+			fx.replyTexts = append(fx.replyTexts, text)
+			fx.replyMu.Unlock()
+		}
 		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"om_root","thread_id":"om_thread"}}`)
 	})
 	srv := httptest.NewServer(mux)
@@ -1070,4 +1100,424 @@ func TestMergedCardPatchRejectionKeepsBehavior(t *testing.T) {
 	requireSafeExecCardLog(t, fx,
 		[]string{mergedUpdateKey, "phase=merged", "status=403", "code=99991672"},
 		mergedRejectionLog)
+}
+
+// --- Issue #288: grouped payloads render on the real PATCH wire, the whole
+// card stays under the twice-encoded 30 KB ceiling by dropping whole
+// groups, ack loss parks without any send, and final cards hydrate missing
+// Groups/Workers/history without overwriting what is present. ---
+
+// queueExecGroupedRow enqueues a completed anchor plus one pending
+// reviewing update row carrying grouped sections, legacy steps, workers and
+// an unsanitized legacy secret, mirroring a persisted pre-#288 payload.
+func queueExecGroupedRow(t *testing.T, ctx context.Context, h *harness, key string, card *store.IntakeCard, text string) {
+	t.Helper()
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: text, IntakeCard: &store.IntakeCard{
+		Anchor: execCardAnchor, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: execCardAnchor, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, execCardAnchor, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	payload, err = json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: text, IntakeCard: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: key, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func groupedTestCard() *store.IntakeCard {
+	secret := "ghp_" + strings.Repeat("a", 30)
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	return &store.IntakeCard{
+		Anchor: execCardAnchor, Phase: "reviewing",
+		Workers: []store.ExecutionWorker{
+			{RunID: 9, ActorID: "w-1", Turn: 2, Title: "🛠️ 组件接入（第 2 轮）", Status: "running", Activity: "正在思考", UpdatedAt: at},
+		},
+		Groups: []store.ExecutionGroup{
+			{Role: "worker", ActorID: "w-1", RunID: 9, Title: "🛠️ 组件接入（第 2 轮）", Events: []store.ExecutionStep{
+				{Text: "已派发", At: at},
+				{Text: "运行测试 · go test ./internal/runner", At: at.Add(time.Second)},
+				{Text: "未完成 · token " + secret + " rejected", At: at.Add(2 * time.Second)},
+			}},
+			{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{
+				{Text: "已开始", At: at},
+			}},
+		},
+		ExecutionSteps: []store.ExecutionStep{
+			{Text: "🛠️ 组件接入 · 连接重试中（2/5） Bearer " + secret, Since: at, At: at.Add(time.Second), Count: 2},
+		},
+	}
+}
+
+func TestExecutionCardPatchRendersGroupedPayload(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, groupedTestCard(), "")
+	h.pollOutbox(t, ctx)
+
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("PATCHes=%d, want exactly 1", got)
+	}
+	if got := fx.textReplies.Load(); got != 0 {
+		t.Fatalf("text sends=%d, want 0 for a card-only progress row", got)
+	}
+	patch := fx.lastPatchContent()
+	// One native plain_text div per actor: first line the title, remaining
+	// lines the activities.
+	for _, want := range []string{
+		"🧑‍✈️ Lead\\n23:46:13 · 已开始",
+		"🛠️ 组件接入（第 2 轮）\\n23:46:13 · 已派发\\n23:46:14 · 运行测试 · go test ./internal/runner\\n23:46:15 · 未完成 · token [REDACTED] rejected",
+		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+		"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
+	} {
+		if !strings.Contains(patch, want) {
+			t.Fatalf("grouped PATCH missing %q in %s", want, patch)
+		}
+	}
+	secret := "ghp_" + strings.Repeat("a", 30)
+	if strings.Contains(patch, secret) {
+		t.Fatal("grouped PATCH leaked the legacy persisted secret")
+	}
+	if size := feishu.CardWireBytes(patch); size >= feishu.MaxCardWireBytes {
+		t.Fatalf("twice-encoded PATCH card size = %d exceeds the ceiling", size)
+	}
+	if status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxSent ||
+		messageID != execCardMessage || marker != execCardMessage {
+		t.Fatalf("acknowledged grouped row: status=%s messageID=%q marker=%q", status, messageID, marker)
+	}
+}
+
+func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	const issue = testRepo + "#288"
+	now := time.Date(2026, 12, 6, 1, 2, 3, 0, time.UTC)
+	task := daemonclient.Task{ID: "t1", Repo: testRepo, IssueKey: issue, IssueNumber: 288,
+		State: "running", Revision: 1, Title: "Grouped progress", UpdatedAt: now}
+	h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(task)
+	})
+	done := make(chan error, 1)
+	go func() { done <- h.app.Bridge.RunNode(ctx, h.app.Nodes[testNodeID]) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	h.daemon.sendTaskUpdated(t, "1", task)
+	seq := 1
+	sendThinking := func(role, actor, label, summary string) {
+		t.Helper()
+		seq++
+		progress := daemonclient.Progress{TaskID: "t1", Role: role, RunID: int64(seq),
+			ActorID: actor, Attempt: 1, Label: label, Type: "thinking", AnalysisSummary: summary,
+			TS: now.Add(time.Duration(seq) * time.Second)}
+		data, err := json.Marshal(progress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: %s\n\n", seq, data)
+	}
+	sendCommand := func(role, actor, fields string) {
+		seq++
+		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: "+
+			`{"task_id":"t1","run_id":%d,"role":%q,"actor_id":%q,"attempt":1,"ts":%q,%s}`+"\n\n",
+			seq, seq, role, actor, now.Add(time.Duration(seq)*time.Second).Format(time.RFC3339), fields)
+	}
+	// The activity was passed as public commentary by an older producer.
+	// Each secret part has a distinct marker to catch partial masking.
+	const liveSummary = `Quiet lead activity · API_KEY = "liveHead288 \"quoted\"` + "\n" + `liveTail288" retained`
+	sendThinking("lead", "lead", "", liveSummary)
+	sendThinking("reviewer", "review", "", "Quiet reviewer activity")
+	// Use the producer's raw JSON fields, including the omitted kind on
+	// the safe action, to exercise SSE decoding and outgoing PATCH text.
+	sendCommand("lead", "lead", `"type":"bash","action":"bash","command_kind":"test"`)
+	sendCommand("reviewer", "review", `"type":"bash","action":"bash","command_kind":"test"`)
+	sendCommand("lead", "lead", `"type":"bash","action":"bash","command_kind":"build"`)
+	sendCommand("reviewer", "review", `"type":"bash","action":"bash go install example.invalid/tool@latest"`)
+	const workers = 16
+	for i := range workers {
+		sendThinking("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i))
+	}
+	waitFor(t, "busy execution SSE cursor", func() bool {
+		cursor, err := h.db.Cursor(ctx, testNodeID)
+		return err == nil && cursor == strconv.Itoa(seq)
+	})
+	item, err := h.db.LatestExecutionCardProgress(ctx, "execution-card:"+issue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted"} {
+		if strings.Contains(string(item.Payload), forbidden) {
+			t.Fatalf("live aggregation persisted %q", forbidden)
+		}
+	}
+	// The first poll delivers the anchor before the queued updates can PATCH it.
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	patch := ""
+	for _, card := range h.feishu.cards {
+		if card.method == http.MethodPatch {
+			patch = card.content
+		}
+	}
+	wire, err := json.Marshal(map[string]string{"content": patch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patch == "" || len(wire) != feishu.CardWireBytes(patch) || len(wire) > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+		t.Fatalf("unexpected PATCH wire size: %d bytes", len(wire))
+	}
+	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted", "运行测试 ·", "运行构建 ·", "go test", "pnpm"} {
+		if strings.Contains(patch, forbidden) {
+			t.Fatalf("live PATCH includes forbidden detail %q", forbidden)
+		}
+	}
+	if got := strings.Count(patch, "运行测试"); got != 2 {
+		t.Fatalf("live PATCH has %d generic testing activities, want 2", got)
+	}
+	for _, want := range []string{"Quiet lead activity", "[REDACTED]", "retained", "Quiet reviewer activity",
+		"运行构建", "安装依赖 · go install example.invalid/tool@latest"} {
+		if !strings.Contains(patch, want) {
+			t.Errorf("rendered card lost %q", want)
+		}
+	}
+	for i := range workers {
+		if want := fmt.Sprintf(`Worker task %02d\n`, i); !strings.Contains(patch, want) {
+			t.Errorf("rendered card lost %q", want)
+		}
+	}
+}
+
+func TestExecutionCardPatchCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	// Twenty three-line groups overflow the wire budget, but all fit with
+	// their latest activity. Keep each event marker ahead of the line cap.
+	var groups []store.ExecutionGroup
+	for i := range 20 {
+		events := make([]store.ExecutionStep, 0, 3)
+		for j := range 3 {
+			events = append(events, store.ExecutionStep{Text: fmt.Sprintf("活动-%02d-%d ", i, j) + strings.Repeat("字", 300), At: at})
+		}
+		groups = append(groups, store.ExecutionGroup{
+			Role: "worker", ActorID: "w-" + strconv.Itoa(i), RunID: int64(i + 1),
+			Title: "🛠️ 大组" + strconv.Itoa(i), Events: events,
+		})
+	}
+	card := groupedTestCard()
+	card.Groups = groups
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, card, "")
+	h.pollOutbox(t, ctx)
+
+	patch := fx.lastPatchContent()
+	size := feishu.CardWireBytes(patch)
+	if size >= feishu.MaxCardWireBytes {
+		t.Fatalf("twice-encoded card size = %d reached the %d ceiling", size, feishu.MaxCardWireBytes)
+	}
+	if size > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
+		t.Fatalf("twice-encoded card size = %d exceeds the enforced budget %d",
+			size, feishu.MaxCardWireBytes-feishu.CardWireHeadroom)
+	}
+	for i := range groups {
+		if want := fmt.Sprintf("活动-%02d-2", i); !strings.Contains(patch, want) {
+			t.Errorf("missing latest group activity %q", want)
+		}
+	}
+	var env struct {
+		Body struct {
+			Elements []json.RawMessage `json:"elements"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(patch), &env); err != nil {
+		t.Fatal(err)
+	}
+	groupDivs, shortened := 0, 0
+	for _, el := range env.Body.Elements {
+		var probe struct {
+			Tag  string `json:"tag"`
+			Text *struct {
+				Content string `json:"content"`
+			} `json:"text"`
+			Elements []json.RawMessage `json:"elements"`
+		}
+		if json.Unmarshal(el, &probe) != nil {
+			continue
+		}
+		if probe.Tag == "collapsible_panel" {
+			for _, inner := range probe.Elements {
+				var div struct {
+					Tag  string `json:"tag"`
+					Text struct {
+						Content string `json:"content"`
+					} `json:"text"`
+				}
+				if json.Unmarshal(inner, &div) != nil || div.Tag != "div" {
+					continue
+				}
+				lines := strings.Split(div.Text.Content, "\n")
+				if len(lines) < 2 || !strings.HasPrefix(lines[0], "🛠️ 大组") {
+					continue
+				}
+				groupDivs++
+				if len(lines) < 4 {
+					shortened++
+				}
+			}
+		}
+	}
+	if groupDivs != len(groups) || shortened == 0 {
+		t.Fatalf("wire pruning rendered %d of %d groups, %d shortened, size=%d", groupDivs, len(groups), shortened, size)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("GETs=%d, want 0", got)
+	}
+}
+
+func TestExecutionCardAckLossGroupedParksWithoutSend(t *testing.T) {
+	fx := &execCardFixture{dropFirst: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecGroupedRow(t, ctx, h, execCardUpdateKey, groupedTestCard(), "")
+	h.pollOutbox(t, ctx)
+
+	// The uncertain outcome parks the grouped row exactly once with its
+	// journaled target: no text send, no readback, no replay.
+	if status, receipt, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxParked ||
+		receipt != "" || marker != execCardMessage {
+		t.Fatalf("ack-lost grouped row: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("PATCHes=%d, want exactly 1", got)
+	}
+	if got := fx.textReplies.Load(); got != 0 {
+		t.Fatalf("text sends=%d, want 0: an uncertain outcome never becomes text", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("GETs=%d, want 0", got)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("parked row re-PATCHed: PATCHes=%d, want exactly 1", got)
+	}
+	if got := fx.textReplies.Load(); got != 0 {
+		t.Fatalf("parked row sent text on retry: %d", got)
+	}
+}
+
+// TestExecutionFinalCardHydratesMissingGroupsWorkersAndHistory pins the
+// final-card hydration: Groups, Workers and legacy history missing from a
+// finished snapshot refill from the latest progress row and render on the
+// real PATCH, while history already present on the final snapshot is never
+// overwritten.
+func TestExecutionFinalCardHydratesMissingGroupsWorkersAndHistory(t *testing.T) {
+	fx := &execCardFixture{patchAccept: "等待合并审批"}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	progressKey := execCardAnchor + "/update/state/reviewing/1"
+	progressPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", IntakeCard: groupedTestCard()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: "",
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: execCardAnchor, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, execCardAnchor, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, progressKey, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("fills missing groups workers and history", func(t *testing.T) {
+		fresh := &execCardFixture{patchAccept: "等待合并审批"}
+		h2 := newExecCardHarness(t, fresh)
+		finalKey := execCardAnchor + "/update/state/ready_to_merge/2"
+		finalPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: "验证结束 · 等待合并审批",
+			IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, Phase: "ready_to_merge", Finished: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h2.db.EnqueueOutbox(ctx, store.Outbox{Key: execCardAnchor, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h2.db.CompleteOutbox(ctx, execCardAnchor, execCardMessage); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h2.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: progressPayload}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h2.db.CompleteOutbox(ctx, progressKey, execCardMessage); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h2.db.EnqueueOutbox(ctx, store.Outbox{Key: finalKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: finalPayload}); err != nil {
+			t.Fatal(err)
+		}
+		h2.pollOutbox(t, ctx)
+
+		patch := fresh.lastPatchContent()
+		for _, want := range []string{
+			"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
+			"🛠️ 组件接入（第 2 轮）\\n23:46:13 · 已派发",
+			"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+		} {
+			if !strings.Contains(patch, want) {
+				t.Fatalf("hydrated PATCH missing %q in %s", want, patch)
+			}
+		}
+		if got := fresh.patches.Load(); got != 1 {
+			t.Fatalf("PATCHes=%d, want exactly 1", got)
+		}
+	})
+
+	t.Run("never overwrites history already present", func(t *testing.T) {
+		finalKey := execCardAnchor + "/update/state/ready_to_merge/2"
+		finalPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: "验证结束 · 等待合并审批",
+			IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, Phase: "ready_to_merge", Finished: true,
+				ExecutionSteps: []store.ExecutionStep{{Text: "Review · 运行测试", At: at.Add(3 * time.Second)}},
+				Workers:        []store.ExecutionWorker{{RunID: 3, Title: "🔍 Review", Status: "completed"}},
+				Groups:         []store.ExecutionGroup{{Role: "reviewer", Title: "Review", Events: []store.ExecutionStep{{Text: "已开始", At: at}}}},
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: finalKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: finalPayload}); err != nil {
+			t.Fatal(err)
+		}
+		h.pollOutbox(t, ctx)
+
+		patch := fx.lastPatchContent()
+		if !strings.Contains(patch, "23:46:16 · 🔍 Review · 运行测试") {
+			t.Fatalf("final's own history was overwritten: %s", patch)
+		}
+		if strings.Contains(patch, "组件接入（第 2 轮）") || strings.Contains(patch, "连接重试中") {
+			t.Fatalf("hydration overwrote present history: %s", patch)
+		}
+		if !strings.Contains(patch, "Review\\n23:46:13 · 已开始") {
+			t.Fatalf("final's own groups missing: %s", patch)
+		}
+	})
 }

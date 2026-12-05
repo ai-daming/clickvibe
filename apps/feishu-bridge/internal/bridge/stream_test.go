@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -679,10 +680,15 @@ func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
 	if item.Key != anchor+"/update/104" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) {
 		t.Fatalf("want one completed row and zero running: %s %+v", item.Key, payload.IntakeCard.Workers)
 	}
-	if got := timelineTexts(payload.IntakeCard); !slices.Equal(got, []string{
-		legacyStep.Text, "已派发 🛠️ 组件接入（第 2 轮）", "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成",
-	}) {
-		t.Fatalf("unexpected round timeline: %q", got)
+	if got := timelineTexts(payload.IntakeCard); !slices.Equal(got, []string{legacyStep.Text}) {
+		t.Fatalf("legacy step must stay untouched: %q", got)
+	}
+	// Issue #288: the fresh round's dispatch and completion roll into the
+	// actor's grouped detail window instead of the shared timeline.
+	group := findExecutionGroup(payload.IntakeCard, "worker", "w-1", 9)
+	if group == nil || group.Title != "🛠️ 组件接入（第 2 轮）" ||
+		!slices.Equal(groupTexts(*group), []string{"已派发", "已完成 · 交付完成"}) {
+		t.Fatalf("round 2 group = %+v", payload.IntakeCard.Groups)
 	}
 }
 
@@ -739,20 +745,42 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	if open.ReplyTo == "" || open.IntakeCard == nil || open.IntakeCard.Anchor != anchor || open.IntakeCard.Finished {
 		t.Fatalf("open card = %+v", open)
 	}
+	// Issue #288: every actor rolls its own detail window; the shared
+	// ExecutionSteps timeline only keeps ungrouped lines (none here yet).
+	if len(open.IntakeCard.ExecutionSteps) != 0 || len(open.IntakeCard.Groups) != 3 {
+		t.Fatalf("grouped card = %+v", open.IntakeCard)
+	}
+	lead := findExecutionGroup(open.IntakeCard, "lead", "", 0)
+	worker8 := findExecutionGroup(open.IntakeCard, "worker", "", 8)
+	worker9 := findExecutionGroup(open.IntakeCard, "worker", "", 9)
+	if lead == nil || worker8 == nil || worker9 == nil ||
+		!slices.Equal(groupTexts(*lead), []string{"已开始"}) {
+		t.Fatalf("lead group = %+v", open.IntakeCard.Groups)
+	}
+	// The rolling window keeps the latest 3 details per group; the build
+	// argument tail never projects, and neither does any arbitrary command.
+	if !slices.Equal(groupTexts(*worker8), []string{"正在思考", "运行构建", "未完成 · 缺少模型凭据"}) {
+		t.Fatalf("worker8 rolling window = %+v", worker8.Events)
+	}
+	if !slices.Equal(groupTexts(*worker9), []string{"已派发", "读取 web/src/FlowBoardPage.tsx",
+		"查找项目文件 · rg -l 'Dialog|Drawer' src/"}) {
+		t.Fatalf("worker9 group = %+v", worker9.Events)
+	}
 	var texts []string
-	for _, step := range open.IntakeCard.ExecutionSteps {
-		texts = append(texts, step.Text)
+	for _, group := range open.IntakeCard.Groups {
+		texts = append(texts, group.Title+" · "+strings.Join(groupTexts(group), " / "))
 	}
 	timeline := strings.Join(texts, "\n")
-	for _, want := range []string{"Lead 已开始", "已派发 🛠️ 组件接入", "🛠️ 组件接入 · 正在分析",
-		"🛠️ 组件接入 · 运行构建", "🛠️ 组件接入 未完成", "🛠️ Flow 迁移 · 读取文件 web/src/FlowBoardPage.tsx",
-		"🛠️ Flow 迁移 · " + search} {
+	for _, want := range []string{"Lead · 已开始", "组件接入 · 正在思考",
+		"运行构建", "未完成 · 缺少模型凭据",
+		"Flow 迁移 · 已派发", "读取 web/src/FlowBoardPage.tsx",
+		"查找项目文件 · rg -l 'Dialog|Drawer' src/"} {
 		if !strings.Contains(timeline, want) {
-			t.Fatalf("timeline missing %q: %s", want, timeline)
+			t.Fatalf("grouped timeline missing %q: %s", want, timeline)
 		}
 	}
-	if strings.Contains(timeline, "secret-argument") || strings.Contains(timeline, "运行命令") {
-		t.Fatalf("unexpected generic or raw command in timeline: %s", timeline)
+	if strings.Contains(timeline, "secret-argument") || strings.Contains(timeline, "运行命令") || strings.Contains(timeline, "cv-worker") {
+		t.Fatalf("unexpected raw command in grouped timeline: %s", timeline)
 	}
 	workers := open.IntakeCard.Workers
 	if len(workers) != 2 || workers[0].RunID != 8 || workers[0].Status != "failed" || workers[0].Activity != "缺少模型凭据" ||
@@ -769,7 +797,8 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	waitForCursor("19")
 	closed := latest()
 	if closed.IntakeCard == nil || !closed.IntakeCard.Finished || closed.Text != "等待补充信息" ||
-		len(closed.IntakeCard.Workers) != 2 || !slices.Equal(closed.IntakeCard.ExecutionSteps, open.IntakeCard.ExecutionSteps) {
+		len(closed.IntakeCard.Workers) != 2 || !slices.Equal(closed.IntakeCard.ExecutionSteps, open.IntakeCard.ExecutionSteps) ||
+		!reflect.DeepEqual(closed.IntakeCard.Groups, open.IntakeCard.Groups) {
 		t.Fatalf("folded card = %+v, progress=%+v", closed, closed.IntakeCard)
 	}
 
@@ -778,7 +807,10 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	waitForCursor("20")
 	background := latest()
 	if background.Text != "等待补充信息" || !background.IntakeCard.Finished ||
-		background.IntakeCard.Workers[1].Activity != "分析摘要 · 先验证组件接口，再迁移页面。" {
+		background.IntakeCard.Workers[1].Activity != "正在思考 · 先验证组件接口，再迁移页面。" ||
+		!slices.Equal(groupTexts(*findExecutionGroup(background.IntakeCard, "worker", "", 9)),
+			[]string{"读取 web/src/FlowBoardPage.tsx", "查找项目文件 · rg -l 'Dialog|Drawer' src/",
+				"正在思考 · 先验证组件接口，再迁移页面。"}) {
 		t.Fatalf("worker activity was lost while waiting for input: %+v", background.IntakeCard)
 	}
 
@@ -798,7 +830,13 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	resumed := decodePayload(t, resumeItem)
 	if resumed.ReplyTo != open.ReplyTo || resumed.IntakeCard.Anchor != resumeItem.Key || resumed.IntakeCard.Finished ||
 		!slices.Equal(resumed.IntakeCard.Workers, background.IntakeCard.Workers[1:]) ||
-		len(resumed.IntakeCard.ExecutionSteps) != 1 || resumed.IntakeCard.ExecutionSteps[0].Text != "已收到回复，继续执行" {
+		len(resumed.IntakeCard.ExecutionSteps) != 1 || resumed.IntakeCard.ExecutionSteps[0].Text != "已收到回复，继续执行" ||
+		// Issue #288: the resumed card keeps the rolling window of the one
+		// still-running worker and rebuilds role groups from the fresh round.
+		len(resumed.IntakeCard.Groups) != 1 || resumed.IntakeCard.Groups[0].RunID != 9 ||
+		!slices.Equal(groupTexts(resumed.IntakeCard.Groups[0]),
+			[]string{"读取 web/src/FlowBoardPage.tsx", "查找项目文件 · rg -l 'Dialog|Drawer' src/",
+				"正在思考 · 先验证组件接口，再迁移页面。"}) {
 		t.Fatalf("new card after reply = %+v", resumed.IntakeCard)
 	}
 	send("23", "task.updated", running) // replay before another run starts
@@ -809,9 +847,12 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := decodePayload(t, update).IntakeCard.ExecutionSteps
+	resumedCard := decodePayload(t, update).IntakeCard
 	if got := countKeys(t, st, resumePrefix); got != 2 || update.Key != resumeItem.Key+"/update/24" ||
-		len(steps) != 2 || steps[1].Text != "Lead 已开始" {
-		t.Fatalf("resumed progress = %+v, keys = %v", steps, pendingKeys(t, st))
+		len(steps) != 1 || steps[0].Text != "已收到回复，继续执行" ||
+		len(resumedCard.Groups) != 2 || findExecutionGroup(resumedCard, "lead", "", 0) == nil ||
+		!slices.Equal(groupTexts(*findExecutionGroup(resumedCard, "lead", "", 0)), []string{"已开始"}) {
+		t.Fatalf("resumed progress = %+v, groups = %+v, keys = %v", steps, resumedCard.Groups, pendingKeys(t, st))
 	}
 	if old := latest(); !old.IntakeCard.WaitingForInput || !slices.Equal(old.IntakeCard.ExecutionSteps, background.IntakeCard.ExecutionSteps) {
 		t.Fatalf("original card lost its history: %+v", old.IntakeCard)
@@ -897,9 +938,14 @@ func TestExecutionCardResumesAfterManualPause(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				steps := decodePayload(t, update).IntakeCard.ExecutionSteps
-				if len(steps) != 2 || steps[1].Text != executionRole(scenario.role, 97, "")+" 已开始" {
-					t.Fatalf("progress after resume = %+v", steps)
+				// Issue #288: the started line rolls into the actor's grouped
+				// window; the shared timeline keeps only the resumed line.
+				card := decodePayload(t, update).IntakeCard
+				steps := card.ExecutionSteps
+				group := findExecutionGroup(card, executionGroupRole(scenario.role), "", 97)
+				if len(steps) != 1 || steps[0].Text != executionResumedText || group == nil ||
+					!slices.Equal(groupTexts(*group), []string{"已开始"}) {
+					t.Fatalf("progress after resume = %+v, groups = %+v", steps, card.Groups)
 				}
 			} else {
 				merged := active
@@ -968,7 +1014,7 @@ func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
 	send("11", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
 	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
 	if _, card := latestCard(); card.Finished || card.Phase != stateRunning || len(card.Workers) != 1 ||
-		len(card.ExecutionSteps) != 2 || card.OmittedSteps != 0 {
+		len(card.ExecutionSteps) != 0 || len(card.Groups) != 2 || card.OmittedSteps != 0 {
 		t.Fatalf("open running card = %+v", card)
 	}
 
@@ -980,7 +1026,7 @@ func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
 	send("13", "task.updated", reviewing)
 	_, reviewingCard := latestCard()
 	if reviewingCard.Finished || reviewingCard.Phase != stateReviewing || len(reviewingCard.Workers) != 1 ||
-		len(reviewingCard.ExecutionSteps) != 2 || reviewingCard.OmittedSteps != 0 ||
+		len(reviewingCard.ExecutionSteps) != 0 || len(reviewingCard.Groups) != 2 || reviewingCard.OmittedSteps != 0 ||
 		reviewingCard.LastExecutionEvent != 12 {
 		t.Fatalf("reviewing card lost its history = %+v", reviewingCard)
 	}
@@ -990,7 +1036,7 @@ func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
 	send("14", "task.updated", merging) // no reviewer progress frames in between
 	mergeItem, mergeCard := latestCard()
 	if mergeCard.Finished || mergeCard.Phase != stateMerging || mergeItem.Key != anchor+"/update/state/merging/"+fmt.Sprint(merging.Revision) ||
-		len(mergeCard.Workers) != 1 || len(mergeCard.ExecutionSteps) != 2 || mergeCard.OmittedSteps != 0 {
+		len(mergeCard.Workers) != 1 || len(mergeCard.ExecutionSteps) != 0 || len(mergeCard.Groups) != 2 || mergeCard.OmittedSteps != 0 {
 		t.Fatalf("merging card = %+v, key = %s", mergeCard, mergeItem.Key)
 	}
 
@@ -1627,10 +1673,14 @@ func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	card := decodePayload(t, item).IntakeCard
-	if card == nil || len(card.Workers) != 1 || len(card.ExecutionSteps) != 1 {
+	if card == nil || len(card.Workers) != 1 || len(card.ExecutionSteps) != 0 || len(card.Groups) != 1 {
 		t.Fatalf("unexpected execution card: %+v", card)
 	}
-	for _, text := range []string{card.ExecutionSteps[0].Text, card.Workers[0].Activity} {
+	group := findExecutionGroup(card, "worker", "", 7)
+	if group == nil || len(group.Events) != 1 {
+		t.Fatalf("missing worker group: %+v", card.Groups)
+	}
+	for _, text := range []string{group.Events[0].Text, card.Workers[0].Activity} {
 		if !strings.Contains(text, "worker disconnected") || strings.ContainsAny(text, "\r\n") ||
 			strings.Contains(text, "synthetic") || strings.Contains(text, "q7short") {
 			t.Fatalf("unsafe diagnostic: %q", text)
@@ -1687,14 +1737,12 @@ func TestTransportNoticeStreamToCardOutbox(t *testing.T) {
 	send("20", "transport_notice", "fallback Bearer private")
 
 	item, after := latestExecutionCard(t, st, anchor)
-	want := []string{
-		"🛠️ 组件接入 · 正在分析",
-		"🛠️ 组件接入 · 连接重试中（2/5）",
-		"🛠️ 组件接入 · 已切换至 HTTPS 传输",
-		"🛠️ 组件接入 · 传输方式降级",
-	}
-	if got := timelineTexts(after.IntakeCard); !slices.Equal(got, want) {
-		t.Fatalf("timeline = %q, want %q", got, want)
+	// Issue #288: transport notices roll into the actor's grouped window
+	// with their fixed safe labels; the shared timeline stays untouched.
+	group := findExecutionGroup(after.IntakeCard, "worker", "w-1", 8)
+	if len(after.IntakeCard.ExecutionSteps) != 0 || group == nil ||
+		!slices.Equal(groupTexts(*group), []string{"连接重试中（2/5）", "已切换至 HTTPS 传输", "传输方式降级"}) {
+		t.Fatalf("notice window = %+v, steps = %+v", after.IntakeCard.Groups, after.IntakeCard.ExecutionSteps)
 	}
 	if !slices.Equal(before.IntakeCard.Workers, after.IntakeCard.Workers) ||
 		after.IntakeCard.Anchor != anchor || after.IntakeCard.Finished {
@@ -1767,22 +1815,21 @@ func TestTransportNoticeCrossWindowGroupsIdenticalNotices(t *testing.T) {
 	if item.Key != anchor+"/update/15" || countKeys(t, st, anchor+"/update/") != 3 {
 		t.Fatalf("unexpected snapshots: %s (%v)", item.Key, pendingKeys(t, st))
 	}
-	if !slices.Equal(timelineTexts(card.IntakeCard), []string{
-		"🛠️ 组件接入 · 正在分析", "🛠️ 组件接入 · 连接重试中（2/5）", "🛠️ 组件接入 · 连接重试中（2/5）",
-	}) {
-		t.Fatalf("timeline texts = %q", timelineTexts(card.IntakeCard))
+	if len(card.IntakeCard.ExecutionSteps) != 0 || len(card.IntakeCard.Groups) != 2 ||
+		card.IntakeCard.Groups[0].ActorID != "w-1" || card.IntakeCard.Groups[1].ActorID != "w-2" {
+		t.Fatalf("notice windows = %+v", card.IntakeCard.Groups)
 	}
-	steps := card.IntakeCard.ExecutionSteps
-	group, other := steps[1], steps[2]
-	if group.Count != 2 || !group.Since.Equal(t0) || !group.At.Equal(t0.Add(5*time.Second)) {
-		t.Fatalf("consecutive group lost its time range and count: %+v", group)
+	// Issue #288: notice counts and time ranges survive inside the actor's
+	// grouped window; the same-label distinct actor keeps its own window.
+	group, other := card.IntakeCard.Groups[0], card.IntakeCard.Groups[1]
+	if !slices.Equal(groupTexts(group), []string{"正在思考", "连接重试中（2/5）"}) ||
+		len(group.Events) != 2 || group.Events[1].Count != 2 ||
+		!group.Events[1].Since.Equal(t0) || !group.Events[1].At.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("consecutive group lost its time range and count: %+v", group.Events)
 	}
-	if group.Notice != (store.ExecutionNotice{TaskID: "t1", ActorID: "w-1"}) {
-		t.Fatalf("group notice identity = %+v", group.Notice)
-	}
-	if other.Count != 0 || !other.Since.IsZero() || !other.At.Equal(t0.Add(5*time.Second)) ||
-		other.Notice != (store.ExecutionNotice{TaskID: "t1", ActorID: "w-2"}) {
-		t.Fatalf("same-label actor must keep its own group: %+v", other)
+	if !slices.Equal(groupTexts(other), []string{"连接重试中（2/5）"}) || other.Events[0].Count != 0 ||
+		!other.Events[0].Since.IsZero() || !other.Events[0].At.Equal(t0.Add(5*time.Second)) {
+		t.Fatalf("same-label actor must keep its own window: %+v", other.Events)
 	}
 }
 
@@ -1816,14 +1863,19 @@ func TestTransportNoticeSuppressionScopeExpiryAndReplay(t *testing.T) {
 	}
 	anchor := executionCardKey(testIssue)
 	item, card := latestExecutionCard(t, st, anchor)
-	if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{
-		"🛠️ 同名 · 连接重试中（1/5）", "🛠️ 同名 · 连接重试中（1/5）",
-		"🛠️ 同名 · 连接重试中（2/5）", "🛠️ 同名 · 连接重试中（2/5）",
-	}) || item.Key != anchor+"/update/25" || len(card.IntakeCard.Workers) != 0 {
-		t.Fatalf("suppression crossed actor or legacy run identities: %s %q", item.Key, got)
+	// Issue #288: notices roll into per-identity windows; the exact legacy
+	// run frame binds to its actor's window (24) while run 9 stays apart.
+	a := findExecutionGroup(card.IntakeCard, "worker", "a", 8)
+	b := findExecutionGroup(card.IntakeCard, "worker", "b", 9)
+	if len(card.IntakeCard.Groups) != 2 || a == nil || b == nil ||
+		!slices.Equal(groupTexts(*a), []string{"连接重试中（1/5）", "连接重试中（2/5）"}) ||
+		!slices.Equal(groupTexts(*b), []string{"连接重试中（1/5）", "连接重试中（2/5）"}) ||
+		item.Key != anchor+"/update/25" || len(card.IntakeCard.Workers) != 0 {
+		t.Fatalf("suppression crossed actor or legacy run identities: %s %+v", item.Key, card.IntakeCard.Groups)
 	}
-	if _, other := latestExecutionCard(t, st, executionCardKey(otherIssue)); len(other.IntakeCard.ExecutionSteps) != 1 {
-		t.Fatalf("suppression crossed tasks: %q", timelineTexts(other.IntakeCard))
+	if _, other := latestExecutionCard(t, st, executionCardKey(otherIssue)); len(other.IntakeCard.ExecutionSteps) != 0 ||
+		len(other.IntakeCard.Groups) != 1 {
+		t.Fatalf("suppression crossed tasks: %+v", other.IntakeCard.Groups)
 	}
 
 	// A cache reset still leaves the durable event-ID guard in place.
@@ -1837,6 +1889,14 @@ func TestTransportNoticeSuppressionScopeExpiryAndReplay(t *testing.T) {
 	send("29", "t1", "a", 8, "reconnect 3/5")
 	if latest, _ := latestExecutionCard(t, st, anchor); latest.Key != anchor+"/update/29" {
 		t.Fatalf("expired window suppressed notice: %s", latest.Key)
+	}
+	_, card = latestExecutionCard(t, st, anchor)
+	bound := findExecutionGroup(card.IntakeCard, "worker", "a", 8)
+	// 28 folded into the identical 2/5 event; 29 joins the still-young window.
+	if bound == nil || len(bound.Events) != 3 || bound.Events[0].Text != "连接重试中（1/5）" ||
+		bound.Events[1].Text != "连接重试中（2/5）" || bound.Events[1].Count != 2 ||
+		bound.Events[2].Text != "连接重试中（3/5）" {
+		t.Fatalf("fold and rolling window = %+v", bound.Events)
 	}
 }
 
@@ -1920,8 +1980,12 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 		if !slices.Equal(card.IntakeCard.Workers, []store.ExecutionWorker{running}) {
 			t.Fatalf("transport changed worker rows: %+v", card.IntakeCard.Workers)
 		}
-		if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{"Lead · 连接重试中（1/5）"}) {
-			t.Fatalf("timeline = %q", got)
+		if len(card.IntakeCard.ExecutionSteps) != 0 {
+			t.Fatalf("notice steps = %+v", card.IntakeCard.ExecutionSteps)
+		}
+		lead := findExecutionGroup(card.IntakeCard, "lead", "", 0)
+		if lead == nil || !slices.Equal(groupTexts(*lead), []string{"连接重试中（1/5）"}) {
+			t.Fatalf("lead notice window = %+v", card.IntakeCard.Groups)
 		}
 	})
 
@@ -1958,8 +2022,12 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 		if !slices.Equal(card.IntakeCard.Workers, workers) {
 			t.Fatalf("transport changed or refolded worker rows: %+v", card.IntakeCard.Workers)
 		}
-		if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{"🛠️ 组件接入 · 连接重试中（1/5）"}) {
-			t.Fatalf("timeline = %q", got)
+		if len(card.IntakeCard.ExecutionSteps) != 0 {
+			t.Fatalf("notice steps = %+v", card.IntakeCard.ExecutionSteps)
+		}
+		liveGroup := findExecutionGroup(card.IntakeCard, "worker", "w-2", 9)
+		if liveGroup == nil || !slices.Equal(groupTexts(*liveGroup), []string{"连接重试中（1/5）"}) {
+			t.Fatalf("live worker notice window = %+v", card.IntakeCard.Groups)
 		}
 		if card.Text != executionWaitingText || !card.IntakeCard.Finished || !card.IntakeCard.WaitingForInput ||
 			card.IntakeCard.Phase != stateNeedsInput {
@@ -1998,9 +2066,13 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 			t.Fatalf("resume rows = %+v, want the running row only", card.Workers)
 		}
 		if got := timelineTexts(card); !slices.Equal(got, []string{
-			executionResumedText, "🛠️ 组件接入 · 已切换至 HTTPS 传输",
+			executionResumedText,
 		}) {
 			t.Fatalf("resume timeline = %q", got)
+		}
+		fresh := findExecutionGroup(card, "worker", "w-3", 10)
+		if fresh == nil || !slices.Equal(groupTexts(*fresh), []string{"已切换至 HTTPS 传输"}) {
+			t.Fatalf("resumed notice window = %+v", card.Groups)
 		}
 	})
 }
