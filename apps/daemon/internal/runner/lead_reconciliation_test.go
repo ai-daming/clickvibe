@@ -107,6 +107,22 @@ func (h *reconHost) UpdatePRBody(context.Context, config.Repo, int, string) erro
 	return errors.New("unexpected UpdatePRBody")
 }
 
+// CloseIssue keeps the reconciliation host fail-closed: a Lead already-merged
+// verdict converges terminally without any Issue write, so a remote close
+// attempt here is always a bug.
+func (h *reconHost) CloseIssue(context.Context, config.Repo, int) error {
+	h.t.Fatal("unexpected source Issue close on a Lead reconciliation path")
+	return errors.New("unexpected CloseIssue")
+}
+
+// GetCommit keeps the reconciliation host fail-closed: exact commit evidence
+// is fetched only by the reviewed merge-delivery proof gate, never on a Lead
+// reconciliation path.
+func (h *reconHost) GetCommit(context.Context, config.Repo, string) (merge.Commit, error) {
+	h.t.Fatal("unexpected merged-commit evidence read on a Lead reconciliation path")
+	return merge.Commit{}, errors.New("unexpected GetCommit")
+}
+
 func (h *reconHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
 	if h.branchSHA == nil {
 		h.t.Fatal("unexpected GetBranchSHA")
@@ -454,7 +470,7 @@ esac
 	if err != nil || readErr != nil || merged || pr.State != "open" {
 		t.Fatalf("lifecycle read: PR=%+v merged=%t err=%v calls=%q (%v)", pr, merged, err, calls, readErr)
 	}
-	want := "pr view 61 --repo testorg/project --json number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository\n"
+	want := "pr view 61 --repo testorg/project --json number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit\n"
 	if string(calls) != want {
 		t.Fatalf("unexpected lifecycle CLI calls: %q", calls)
 	}
@@ -1462,7 +1478,7 @@ func TestRecoverUnrecordedCreationNeverSettlesForeignPR(t *testing.T) {
 
 // TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed proves a legacy
 // persisted resolve_unmerged on a delivery record pauses with the journal
-// preserved. A subsequent read-back still leaves the missing write paused.
+// preserved. A subsequent resume can retry the push once the guards pass.
 func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
 	const cause = "legacy merge authorization cannot recover this delivery operation"
 	ctx := t.Context()
@@ -1497,9 +1513,8 @@ func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
 	if rw.pushes != 0 || rw.prepares != 0 {
 		t.Fatalf("rejection pushed or prepared worktrees: pushes=%d prepares=%d", rw.pushes, rw.prepares)
 	}
-	// The failure pauses with the real prompt carrying the factual cause
-	// (no command, no stale authorization advice); the read-back resume is
-	// the offered continuation and still never replays the push.
+	// The failure pauses with the factual cause and clears the stale
+	// authorization. A fresh resume can recover the recorded push.
 	if err := engine.fail(ctx, task, err); err != nil {
 		t.Fatal(err)
 	}
@@ -1516,11 +1531,16 @@ func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
 	}
 	claimed := claimReconcileResume(t, db, paused)
 	err = engine.runPhase(ctx, &claimed, repo)
-	if err == nil || !strings.Contains(err.Error(), "did not confirm the recorded push completed") {
-		t.Fatalf("read-back resume replayed or lost its cause: %v", err)
+	// The fake still reports the branch absent after the replay, so no PR
+	// can be created until GitHub confirms the exact pushed SHA.
+	if err == nil || !strings.Contains(err.Error(), "did not confirm the pushed branch") {
+		t.Fatalf("resume lost the post-push confirmation failure: %v", err)
 	}
-	if rw.pushes != 0 || rw.prepares != 0 {
-		t.Fatalf("read-back resume wrote: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	if rw.pushes != 1 || rw.prepares != 1 {
+		t.Fatalf("resume did not replay the push once: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	}
+	if claimed.PendingEffect != "push:"+head || claimed.PRNumber != 0 {
+		t.Fatalf("resume lost the unconfirmed push journal: %+v", claimed)
 	}
 }
 

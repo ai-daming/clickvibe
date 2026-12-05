@@ -9,6 +9,8 @@
 //   - The PR's current HEAD SHA must match the reviewed SHA.
 //   - CI checks must be verified green and no conflicts may exist.
 //   - The begin() hook persists intent *before* the mutating remote call.
+//   - After an acknowledged merge PUT, a fresh PR snapshot under the lock
+//     must show merged state at the exact number, reviewed HEAD and base.
 //   - An indeterminate write outcome is reported as ErrUnknownOutcome; no
 //     retries are attempted. The parent may reconcile.
 //   - An already-merged PR whose identity matches is a definitive success.
@@ -18,11 +20,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
+
+// commitOIDPattern matches a full GitHub 40-character lowercase hex OID.
+var commitOIDPattern = regexp.MustCompile(`\A[0-9a-f]{40}\z`)
+
+// ValidCommitOID reports whether s is a full 40-hex Git commit OID. It gates
+// every exact commit GET: malformed identifiers never reach the transport.
+func ValidCommitOID(s string) bool { return commitOIDPattern.MatchString(s) }
 
 // Sentinel errors returned by Guard.Merge.
 var (
@@ -82,6 +92,12 @@ type PullRequest struct {
 	BaseBranch string
 	HeadBranch string
 
+	// MergeCommitOID is the merge commit GitHub reports for a merged PR
+	// (`gh pr view mergeCommit.oid`). The guard itself never consumes it;
+	// the delivery finalization uses it as the authoritative anchor for the
+	// repo-scoped merge-commit proof.
+	MergeCommitOID string
+
 	Conflicting   bool
 	ChecksGreen   bool
 	ChecksPending bool
@@ -100,6 +116,14 @@ type CheckEvidence struct {
 	Status     string `json:"status"`
 	State      string `json:"state"`
 	Conclusion string `json:"conclusion"`
+}
+
+// Commit is the projection of a Git commit used as merge evidence. Parents
+// keeps Git's own order: index 0 is the first parent (the base the merge
+// landed on), index 1 the second (the merged head).
+type Commit struct {
+	SHA     string
+	Parents []string
 }
 
 // Remote abstracts the PR host (e.g. GitHub via gh). Implementations must
@@ -197,10 +221,14 @@ func (g *Guard) acquire(ctx context.Context, key lockKey) (func(), error) {
 // is not re-verified (the merge itself is what advanced it) and no remote
 // merge is issued.
 //
-// On success the returned PullRequest is reported as merged. If the merge
-// command's outcome cannot be determined, ErrUnknownOutcome is returned and
-// the caller must reconcile — Merge never retries and never reports success
-// on failure.
+// After an acknowledged PUT, Merge returns the fresh PR snapshot once it
+// confirms the merge. If confirmation fails, Merge returns ErrUnknownOutcome
+// for reconciliation and wraps the underlying read error when available.
+//
+// The merged-PR snapshot this guard returns is a state readback only. It is
+// not the delivery proof: finalization separately verifies the reported
+// merge commit's identity and ordered parents against the frozen pair
+// before any source-issue side effect.
 func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewedSHA, reviewedBaseSHA string, fetchBase func(context.Context) (string, error), begin func() error) (PullRequest, error) {
 	// Validate configuration and intent before any remote interaction.
 	base := strings.TrimSpace(repo.BaseBranch)
@@ -303,8 +331,25 @@ func (g *Guard) Merge(ctx context.Context, repo config.Repo, number int, reviewe
 		return pr, fmt.Errorf("%w: pr #%d: %v", ErrUnknownOutcome, number, err)
 	}
 
-	pr.State = "merged"
-	return pr, nil
+	// Confirm the merged PR while still holding the lock and using the
+	// caller's context.
+	fresh, err := g.remote.GetPR(ctx, repo, number)
+	if err != nil {
+		return pr, fmt.Errorf("%w: pr #%d: verifying the merged PR failed: %w", ErrUnknownOutcome, number, err)
+	}
+	if fresh.Number != number {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed PR #%d", ErrUnknownOutcome, number, fresh.Number)
+	}
+	if fresh.State != "merged" {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed state %q after the acknowledged merge", ErrUnknownOutcome, number, fresh.State)
+	}
+	if fresh.HeadSHA != reviewedSHA {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed head %q, reviewed %q", ErrUnknownOutcome, number, fresh.HeadSHA, reviewedSHA)
+	}
+	if fresh.BaseBranch != base {
+		return pr, fmt.Errorf("%w: pr #%d: readback observed base %q, want %q", ErrUnknownOutcome, number, fresh.BaseBranch, base)
+	}
+	return fresh, nil
 }
 
 // check validates an open PR under lock: head identity, conflicts and CI.

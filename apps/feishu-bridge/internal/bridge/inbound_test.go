@@ -3,13 +3,14 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func testTask(state string) daemonclient.Task {
@@ -66,16 +67,35 @@ type inboundCase struct {
 	wantPath      string   // mutation path substring
 	wantBodySub   []string // substrings expected in the JSON body
 	wantHintKey   string   // outbox hint/react/notify key prefix
+	wantHintText  string   // exact text for guidance hints
 	wantErr       bool     // transient error must propagate
+}
+
+type taskHandlerTransport struct{ handler http.HandlerFunc }
+
+func (tr taskHandlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response := httptest.NewRecorder()
+	tr.handler.ServeHTTP(response, req)
+	return response.Result(), nil
+}
+
+func newDaemonTaskMock() (*mockDaemon, *daemonclient.Client) {
+	daemon := &mockDaemon{
+		tasks:      make(map[string]daemonclient.Task),
+		attention:  make(map[string]*daemonclient.Attention),
+		failStatus: make(map[string]int),
+	}
+	client := daemonclient.New(testNode, "http://daemon.test", "test-token",
+		&http.Client{Transport: taskHandlerTransport{daemon.handleTask}})
+	return daemon, client
 }
 
 func runInboundCase(t *testing.T, tc inboundCase) {
 	t.Helper()
 	svc, st := newTestService(t, testRoute("compact"))
-	daemon := newMockDaemon()
-	defer daemon.close()
+	daemon, client := newDaemonTaskMock()
 	// Owners contract: lower-case repo -> client (not node id).
-	svc.Owners[testRepo] = daemon.client()
+	svc.Owners[testRepo] = client
 
 	binding := seedBinding(t, st, testIssue, testRequester, "running")
 	if !tc.emptyTaskID {
@@ -136,8 +156,14 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 		}
 	}
 	if tc.wantHintKey != "" {
-		if countKeys(t, st, tc.wantHintKey) == 0 {
+		item, ok := notificationItem(t, st, tc.wantHintKey)
+		if !ok {
 			t.Fatalf("expected outbox key prefix %q, got %v", tc.wantHintKey, pendingKeys(t, st))
+		}
+		if tc.wantHintText != "" {
+			if got := decodePayload(t, item).Text; got != tc.wantHintText {
+				t.Fatalf("hint text = %q, want %q", got, tc.wantHintText)
+			}
 		}
 	}
 }
@@ -255,14 +281,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "批准", wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
-			name: "reconcile resume by approver", taskState: "reconcile",
+			name: "reconcile issue closure resume by approver", taskState: "reconcile", pendingEffect: "close_issue:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
-		},
-		{
-			name: "reconcile resolve-unmerged is explicit only for merge", taskState: "reconcile", pendingEffect: "push:abc123",
-			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
-			text: "/resolve-unmerged", wantMutations: 0, wantHintKey: "hint:",
+			wantBodySub: []string{`"attention_id":11`, `"revision":8`},
 		},
 		{
 			name: "reconcile confirm authorizes push recovery", taskState: "reconcile", pendingEffect: "push:abc123",
@@ -297,9 +319,10 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
 		{
-			name: "reconcile explicit recovery requires a pending effect", taskState: "reconcile",
+			name: "reconcile verify_merge resume by approver", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
-			text: "/resolve-unmerged", wantHintKey: "hint:",
+			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			wantBodySub: []string{"\"attention_id\":11", "\"revision\":8"},
 		},
 		{
 			name: "reconcile malformed journal denies resume", taskState: "reconcile", pendingEffect: "push: ",
@@ -374,20 +397,166 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 	}
 }
 
+func TestReconcileRetryMergeActions(t *testing.T) {
+	// All three accepted spellings dispatch the canonical resolve_unmerged
+	// action, and the actual carried command text is asserted verbatim: the
+	// case-insensitive canonical /retry-merge is normalized to the advertised
+	// alias the daemon validates; /resolve_unmerged passes through as typed.
+	for _, command := range []struct{ text, wantBody string }{
+		{" /Retry-Merge ", `"text":"/resolve-unmerged"`},
+		{"/resolve-unmerged", `"text":"/resolve-unmerged"`},
+		{"/resolve_unmerged", `"text":"/resolve_unmerged"`},
+	} {
+		t.Run(command.text, func(t *testing.T) {
+			runInboundCase(t, inboundCase{
+				taskState: stateReconcile, pendingEffect: "merge:abc123",
+				attention: testAttention(kindReconcile, 11, 8),
+				sender:    testApprover, text: command.text,
+				wantMutations: 1, wantPath: "/actions/resolve_unmerged",
+				wantBodySub: []string{`"attention_id":11`, `"revision":8`, command.wantBody},
+				wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			})
+		})
+	}
+	for _, tc := range []inboundCase{
+		{name: "non-approver", sender: testRequester, wantHintKey: "not-approver"},
+		{name: "mentions others", sender: testApprover, mentionsOthers: true, wantHintKey: "reconcile-hint"},
+		{name: "has attachments", sender: testApprover, hasAttachments: true, wantHintKey: "reconcile-hint"},
+		{name: "daemon rejects stale revision", sender: testApprover, failStatus: http.StatusConflict,
+			wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "stale"},
+		{name: "closed attention", sender: testApprover, wantHintKey: "stale-attention"},
+		{name: "stale timestamp prompts, never authorizes", sender: testApprover,
+			msgAt: staleMsgAt, wantMutations: 0, wantHintKey: "stale-confirm"},
+		{name: "missing timestamp prompts, never authorizes", sender: testApprover,
+			dropTimestamp: true, wantMutations: 0, wantHintKey: "stale-confirm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "closed attention" {
+				tc.attention = closedAttention(kindReconcile, 11, 8)
+			} else {
+				tc.attention = testAttention(kindReconcile, 11, 8)
+			}
+			tc.taskState, tc.pendingEffect, tc.text = stateReconcile, "merge:abc123", "/retry-merge"
+			tc.wantHintKey = "hint:" + testIssue + ":" + tc.wantHintKey + ":"
+			runInboundCase(t, tc)
+		})
+	}
+}
+
+func TestReconcileRetryMergeExactTextOnly(t *testing.T) {
+	// Only the exact /retry-merge spelling (case-insensitive, outer
+	// whitespace tolerated) authorizes merge recovery: questions, quotation
+	// marks, inline code and sentences are never the command. trimEdges must
+	// not normalize them into one; each gets zero POSTs plus the useful
+	// merge-phase guidance.
+	for _, reply := range []string{"/retry-merge?", "「/retry-merge」", "`/retry-merge`", "先 /retry-merge 一下"} {
+		t.Run(reply, func(t *testing.T) {
+			runInboundCase(t, inboundCase{
+				taskState: stateReconcile, pendingEffect: "merge:abc123",
+				attention: testAttention(kindReconcile, 11, 8),
+				sender:    testApprover, text: reply,
+				wantMutations: 0,
+				wantHintKey:   "hint:" + testIssue + ":reconcile-hint:",
+				wantHintText:  "任务正在人工核对中。" + mergeReconcileGuidance,
+			})
+		})
+	}
+}
+
+func TestReconcileDeliveryResumeRequiresCurrentAttention(t *testing.T) {
+	// F2: plain /resume on the journaled delivery writes reuses the explicit
+	// recovery freshness gate — a nonzero trusted message CreatedAt at or
+	// after the open attention's CreatedAt (equality is fresh); strictly
+	// earlier or either-side-missing timestamps prompt with zero POSTs.
+	// Stale prompts must carry the exact production stale-confirm text.
+	const staleConfirmHint = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。"
+	attentionAt := testAttention(kindReconcile, 11, 8).CreatedAt
+	for _, effect := range []string{"push:abc123", "create_pr:abc123", "update_pr_body:abc123"} {
+		t.Run(effect, func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				msgAt         time.Time
+				dropTimestamp bool
+				zeroAttention bool
+				mutations     int
+				hintTag       string
+			}{
+				{name: "fresh dispatches", mutations: 1, hintTag: "resume-accepted"},
+				{name: "equality is fresh", msgAt: attentionAt, mutations: 1, hintTag: "resume-accepted"},
+				{name: "stale message prompts", msgAt: staleMsgAt, hintTag: "stale-confirm"},
+				{name: "missing message timestamp prompts", dropTimestamp: true, hintTag: "stale-confirm"},
+				{name: "missing attention timestamp prompts", zeroAttention: true, hintTag: "stale-confirm"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					attention := testAttention(kindReconcile, 11, 8)
+					if tc.zeroAttention {
+						attention.CreatedAt = time.Time{}
+					}
+					ic := inboundCase{
+						taskState: stateReconcile, pendingEffect: effect,
+						attention: attention, sender: testApprover, text: "/resume",
+						msgAt: tc.msgAt, dropTimestamp: tc.dropTimestamp,
+						wantMutations: tc.mutations,
+						wantHintKey:   "hint:" + testIssue + ":" + tc.hintTag + ":",
+					}
+					if tc.mutations == 1 {
+						ic.wantPath = "/actions/resume"
+						ic.wantBodySub = []string{`"text":"/resume"`, `"attention_id":11`, `"revision":8`}
+					}
+					if tc.hintTag == "stale-confirm" {
+						ic.wantHintText = staleConfirmHint
+					}
+					runInboundCase(t, ic)
+				})
+			}
+		})
+	}
+	// Retained behavior: non-delivery resumes and /cancel stay ungated for
+	// stale messages (close_issue recovery completes a write, it is not
+	// read-only, but its plain /resume is still not freshness-gated).
+	for _, tc := range []inboundCase{
+		{name: "read-only merge resume stays ungated", pendingEffect: "merge:abc123"},
+		{name: "verify_merge resume stays ungated", pendingEffect: "verify_merge:abc123"},
+		{name: "close_issue resume stays ungated", pendingEffect: "close_issue:abc123"},
+		{name: "resume without effect stays ungated", pendingEffect: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.taskState, tc.attention, tc.sender, tc.text = stateReconcile, testAttention(kindReconcile, 11, 8), testApprover, "/resume"
+			tc.msgAt = staleMsgAt
+			tc.wantMutations, tc.wantPath, tc.wantHintKey = 1, "/actions/resume", "hint:"+testIssue+":resume-accepted:"
+			runInboundCase(t, tc)
+		})
+	}
+	t.Run("cancel on delivery stays ungated", func(t *testing.T) {
+		runInboundCase(t, inboundCase{
+			taskState: stateReconcile, pendingEffect: "push:abc123",
+			attention: testAttention(kindReconcile, 11, 8),
+			sender:    testApprover, text: "/cancel", msgAt: staleMsgAt,
+			wantMutations: 1, wantPath: "/actions/cancel",
+		})
+	})
+}
+
 func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 	for _, tc := range []struct {
 		name, pendingEffect string
 		wantResume          bool
-		wantConfirm         bool
-		wantUnmerged        bool
+		wantRetry           bool
+		wantGuidance        string
 	}{
-		{"no pending effect", "", true, false, false},
-		{"unknown effect", "future:abc123", false, false, false},
-		{"missing identity", "create_pr:", false, false, false},
-		{"push", "push:abc123", true, true, false},
-		{"create PR", "create_pr:abc123", true, true, false},
-		{"update PR body", "update_pr_body:abc123", true, true, false},
-		{"merge", "merge:abc123", true, false, true},
+		{"no pending effect", "", true, false, defaultReconcileGuidance},
+		{"unknown effect", "future:abc123", false, false, invalidReconcileGuidance},
+		{"missing identity", "create_pr:", false, false, invalidReconcileGuidance},
+		{"push", "push:abc123", true, false, defaultReconcileGuidance},
+		{"create PR", "create_pr:abc123", true, false, defaultReconcileGuidance},
+		{"update PR body", "update_pr_body:abc123", true, false, defaultReconcileGuidance},
+		// Merge recovery advertises only the canonical /retry-merge; the
+		// historical aliases stay accepted without being shown.
+		{"merge", "merge:abc123", true, true, mergeReconcileGuidance},
+		// Known-merged inspection phases: resume and cancel only, never the
+		// merge-replaying recovery commands or the delivery confirmation.
+		{"verify merge", "verify_merge:abc123", true, false, verifyMergeReconcileGuidance},
+		{"close issue", "close_issue:abc123", true, false, closeIssueReconcileGuidance},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testRoute("compact")
@@ -398,13 +567,13 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 8)}
 			// A command that the journaled operation does not admit is not an
 			// action at all: non-approver senders then get the plain guidance.
-			notApproverTag := "not-approver"
-			if _, _, ok := reconcile.Parse(tc.pendingEffect).Interpret("/resume"); !ok {
-				notApproverTag = "reconcile-hint"
+			notApproverTag, notApproverPrefix := "not-approver", "核对操作仅限项目管理员。"
+			if !tc.wantResume {
+				notApproverTag, notApproverPrefix = "reconcile-hint", "任务正在人工核对中。"
 			}
-			for _, reply := range []struct{ tag, sender, text string }{
-				{"reconcile-hint", testApprover, "现在怎么样了"},
-				{notApproverTag, testOther, "/resume"},
+			for _, reply := range []struct{ tag, sender, text, prefix string }{
+				{"reconcile-hint", testApprover, "现在怎么样了", "任务正在人工核对中。"},
+				{notApproverTag, testOther, "/resume", notApproverPrefix},
 			} {
 				msg := Message{MessageID: reply.tag, SenderOpenID: reply.sender, Text: reply.text}
 				if err := svc.handleReconcileReply(t.Context(), binding, route, msg, nil, detail); err != nil {
@@ -414,9 +583,74 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing %s hint: %v", reply.tag, pendingKeys(t, st))
 				}
-				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
+				got := decodePayload(t, item).Text
+				if want := reply.prefix + tc.wantGuidance; got != want {
+					t.Fatalf("%s hint text = %q, want %q", reply.tag, got, want)
+				}
+				assertReconcileCommands(t, got, tc.wantResume, tc.wantRetry)
+			}
+			if tc.wantRetry {
+				return
+			}
+			for i, alias := range []string{"/retry-merge", "/resolve-unmerged", "/resolve_unmerged"} {
+				msg := Message{MessageID: fmt.Sprintf("alias-%d", i), SenderOpenID: testApprover, Text: alias}
+				if err := svc.handleReconcileReply(t.Context(), binding, route, msg, nil, detail); err != nil {
+					t.Fatal(err)
+				}
+				item, ok := notificationItem(t, st, outboxKey("hint", testIssue, "reconcile-hint", msg.MessageID))
+				if !ok {
+					t.Fatalf("missing reconcile-hint for %s: %v", alias, pendingKeys(t, st))
+				}
+				got := decodePayload(t, item).Text
+				if want := "任务正在人工核对中。" + tc.wantGuidance; got != want {
+					t.Fatalf("%s hint text = %q, want %q", alias, got, want)
+				}
+				assertReconcileCommands(t, got, tc.wantResume, false)
 			}
 		})
+	}
+}
+
+// TestCloseIssueRecoveryOffersResumeAndCancel pins the F3 notification
+// phase: a known-merged closure failure renders the merging-stage note, the
+// phase reason, the daemon's bounded reason and only /resume and the valid
+// /cancel — never /resolve-unmerged or the delivery confirmation.
+func TestCloseIssueRecoveryOffersResumeAndCancel(t *testing.T) {
+	const reason = "Issue closure failed: connection reset"
+	svc, st := newTestService(t, testRoute("compact"))
+	task := testTask(stateReconcile)
+	task.PendingEffect, task.ReconcileReason = "close_issue:abc123", reason
+	attention := testAttention(kindReconcile, 11, 8)
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	item := svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention)
+	body := decodePayload(t, item).Text
+	if !strings.Contains(body, "（合并交付阶段）") || !strings.Contains(body, "PR 已合并，正在核对源 Issue 是否关闭") ||
+		!strings.Contains(body, reason) || !strings.Contains(body, "/resume") ||
+		!strings.Contains(body, "/cancel") || strings.Contains(body, "/resolve-unmerged") ||
+		strings.Contains(body, "/resume --confirm") {
+		t.Fatalf("unexpected issue closure notification: %q", body)
+	}
+}
+
+// TestVerifyMergeRecoveryOffersResumeAndCancel pins the F5 notification
+// phase: a known-merged proof failure renders the merging-stage note, the
+// proof-specific phase reason, the daemon's bounded reason and only /resume
+// and the valid /cancel — never /resolve-unmerged or the delivery
+// confirmation, which are reserved for genuinely unresolved operations.
+func TestVerifyMergeRecoveryOffersResumeAndCancel(t *testing.T) {
+	const reason = "merge proof: read the reported merged commit: fixture GitHub HTTP 503 fetching the exact merge commit"
+	svc, st := newTestService(t, testRoute("compact"))
+	task := testTask(stateReconcile)
+	task.PendingEffect, task.ReconcileReason = "verify_merge:abc123", reason
+	attention := testAttention(kindReconcile, 12, 9)
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	item := svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention)
+	body := decodePayload(t, item).Text
+	if !strings.Contains(body, "（合并交付阶段）") || !strings.Contains(body, mergeVerificationHint) ||
+		!strings.Contains(body, reason) || !strings.Contains(body, "/resume") ||
+		!strings.Contains(body, "/cancel") || strings.Contains(body, "/resolve-unmerged") ||
+		strings.Contains(body, "/resume --confirm") {
+		t.Fatalf("unexpected verify_merge notification: %q", body)
 	}
 }
 
@@ -508,6 +742,72 @@ func TestHandleMessageCrashReplayPreservesPlan(t *testing.T) {
 	}
 	if body["text"] != "蓝色" || body["attention_id"] != float64(7) {
 		t.Fatalf("replay body must keep the original command: %v", body)
+	}
+}
+
+// TestHandleMessageDeliveryResumeReplayKeepsOriginalAttention proves the
+// persisted delivery recovery plan replays its exact endpoint, body and key:
+// after the daemon supersedes the open attention, a redelivered message must
+// still carry the ORIGINAL attention id/revision and never rebind to the
+// newer attention (replaySavedPlan runs ahead of the task re-read). The
+// newer attention's CreatedAt is strictly after the message's, so any
+// freshness-gated reclassification would drop the message with zero POSTs —
+// every recorded mutation therefore proves the saved plan was replayed.
+func TestHandleMessageDeliveryResumeReplayKeepsOriginalAttention(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	defer daemon.close()
+	svc.Owners[testRepo] = daemon.client()
+
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatalf("link task: %v", err)
+	}
+	task := testTask(stateReconcile)
+	task.PendingEffect = "push:abc123"
+	daemon.setTask(task, testAttention(kindReconcile, 11, 8))
+	daemon.setFailure("/t1/", http.StatusServiceUnavailable)
+
+	msg := Message{
+		Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+		MessageID: "om_msg_1", SenderOpenID: testApprover, Text: "/resume", CreatedAt: testMsgAt,
+	}
+	if _, err := svc.HandleMessage(context.Background(), msg); err == nil {
+		t.Fatalf("first delivery should fail with injected 503")
+	}
+	calls := daemon.recorded()
+	if len(calls) != 1 {
+		t.Fatalf("first delivery must record exactly one mutation: %+v", calls)
+	}
+	first := calls[0]
+	if first.Key == "" || !strings.Contains(first.Path, "/actions/resume") ||
+		!strings.Contains(first.Body, `"text":"/resume"`) ||
+		!strings.Contains(first.Body, `"attention_id":11`) ||
+		!strings.Contains(first.Body, `"revision":8`) {
+		t.Fatalf("first delivery must bind the original attention under a nonempty key: %+v", first)
+	}
+
+	// The daemon supersedes the attention (newer id/revision, CreatedAt
+	// strictly after the message) while the bridge was "down": freshness
+	// reclassification would reject the message, so the only acceptable
+	// outcome is the replayed persisted plan.
+	newer := testAttention(kindReconcile, 12, 9)
+	newer.CreatedAt = testMsgAt.Add(time.Minute)
+	daemon.setTask(task, newer)
+	daemon.clearFailure("/t1/")
+
+	if _, err := svc.HandleMessage(context.Background(), msg); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	calls = daemon.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("replay should resend exactly once: %+v", calls)
+	}
+	// mutation is comparable: full identity covers the exact endpoint, the
+	// nonempty original key and the exact body — a body equal to the persisted
+	// plan cannot carry the newer attention (12/9), so no rebind can hide.
+	if replay := calls[1]; replay != first {
+		t.Fatalf("replay must resend the exact persisted plan: first=%+v replay=%+v", first, replay)
 	}
 }
 

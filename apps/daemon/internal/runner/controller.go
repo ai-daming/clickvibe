@@ -15,6 +15,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -207,6 +209,12 @@ func (c *TaskController) Run(ctx context.Context) (_ ControllerResult, runErr er
 			// Attached drivers were already detached without killing the
 			// running processes; the persisted state stays untouched.
 		case ctx.Err() != nil && errors.Is(context.Cause(ctx), ErrHotDetach):
+			// An in-flight SQLite operation can report its own interrupt
+			// instead of the controller's cancellation. Keep both causes
+			// and classify only the operation error, before joining detach errors.
+			if dbErr, ok := errors.AsType[*sqlite.Error](runErr); ok && dbErr.Code() == sqlite3.SQLITE_INTERRUPT {
+				runErr = errors.Join(ctx.Err(), runErr)
+			}
 			runErr = errors.Join(runErr, c.hotDetach(cleanupCtx))
 		case ctx.Err() != nil:
 			runErr = errors.Join(runErr, c.suspend(cleanupCtx, ""))

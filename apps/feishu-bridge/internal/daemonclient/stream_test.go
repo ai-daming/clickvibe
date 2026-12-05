@@ -443,6 +443,62 @@ data: {"run_id":11,"task_id":"t-1","parent_run_id":null,"role":"worker","type":"
 	}
 }
 
+func TestStreamRunPayloadsDecodeActorIdentity(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sse(t, w, `id: 1
+event: run.started
+data: {"run_id":11,"task_id":"t-1","role":"worker","actor_id":"w-1","attempt":2,"label":"组件接入","started_at":"2025-01-02T03:04:05Z"}
+
+`)
+		sse(t, w, `id: 2
+event: run.progress
+data: {"run_id":11,"task_id":"t-1","parent_run_id":null,"role":"worker","actor_id":"w-1","attempt":2,"type":"bash","action":"go test ./...","elapsed_ms":4200}
+
+`)
+		sse(t, w, `id: 3
+event: run.finished
+data: {"run_id":11,"task_id":"t-1","role":"worker","status":"failed","actor_id":"w-1","attempt":2,"result_summary":"boom"}
+
+`)
+		// Legacy daemon frames omit both fields and must decode unchanged.
+		sse(t, w, `id: 4
+event: run.progress
+data: {"run_id":12,"task_id":"t-1","role":"worker","type":"turn","elapsed_ms":1}
+
+`)
+	}))
+	defer srv.Close()
+
+	var progress Progress
+	var lifecycle RunLifecycle
+	var legacy Progress
+	err := New("n", srv.URL, testToken, srv.Client()).
+		Stream(context.Background(), "", func(ev Event) error {
+			switch ev.ID {
+			case "1", "3":
+				return json.Unmarshal(ev.Data, &lifecycle)
+			case "2":
+				return json.Unmarshal(ev.Data, &progress)
+			case "4":
+				return json.Unmarshal(ev.Data, &legacy)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if lifecycle.ActorID != "w-1" || lifecycle.Attempt != 2 || lifecycle.Label != "组件接入" || lifecycle.Status != "failed" {
+		t.Errorf("run lifecycle actor decode = %+v", lifecycle)
+	}
+	if progress.ActorID != "w-1" || progress.Attempt != 2 || progress.Action != "go test ./..." {
+		t.Errorf("run progress actor decode = %+v", progress)
+	}
+	if legacy.ActorID != "" || legacy.Attempt != 0 {
+		t.Errorf("legacy frame must decode without actor identity: %+v", legacy)
+	}
+}
+
 func TestStreamHasNoGlobalDurationTimeout(t *testing.T) {
 	orig := defaultJSONTimeout
 	defaultJSONTimeout = 10 * time.Millisecond

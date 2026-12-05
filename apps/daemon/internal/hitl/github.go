@@ -328,6 +328,8 @@ func commandFor(kind, text, pendingEffect string) string {
 	switch {
 	case text == "/cancel":
 		return reconcile.Cancel
+	case text == reconcile.RetryMergeCommand && kind != KindReconcileRequired:
+		return ""
 	case kind == KindNeedsInput:
 		return "reply"
 	case kind == KindReadyToMerge && (text == "/approve" || text == "/merge"):
@@ -335,9 +337,6 @@ func commandFor(kind, text, pendingEffect string) string {
 	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
 		return "reply"
 	case kind == KindReconcileRequired:
-		// Exact command-to-intent interpretation is centralized in
-		// apps/internal/reconcile: only a command the journaled operation
-		// advertises is an action.
 		if action, _, ok := reconcile.Parse(pendingEffect).Interpret(text); ok {
 			return action
 		}
@@ -345,22 +344,20 @@ func commandFor(kind, text, pendingEffect string) string {
 	return ""
 }
 
-// reconcileInstructions renders the actions the shared policy permits for
-// the durable operation: /resume is always read-back only; the explicit
-// delivery authorization is the literal /resume --confirm; /resolve-unmerged
-// is explicit only for a recorded merge; an invalid record offers only
-// inspection and cancellation.
+// reconcileInstructions renders the actions available for the durable operation.
 func reconcileInstructions(task store.Task) string {
 	stage := reconcileStageLabel(task)
 	effect := reconcile.Parse(task.PendingEffect)
-	confirm := effect.ConfirmCommand()
 	switch {
 	case effect.Allows(reconcile.ResolveUnmerged):
 		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded merge result in the paused " + stage + " stage. " +
-			"After verifying the merge did not land and its target is usable, reply with `" + confirm + "` to explicitly authorize recovery of that merge. You can also reply with `/cancel`."
-	case confirm != "":
-		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded result in the paused " + stage + " stage. " +
-			"After verifying the operation did not complete and its target is usable, reply with `" + confirm + "` (exactly that command) to explicitly authorize recovery of that operation. You can also reply with `/cancel`."
+			"After verifying the merge did not land and the matching PR is still open, reply with `" + reconcile.RetryMergeCommand + "` to retry the merge. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.Push || effect.Kind == reconcile.CreatePR || effect.Kind == reconcile.UpdatePRBody:
+		return "Once prior runs are reconciled, reply with `/resume` to check the recorded result in the paused " + stage + " stage and continue delivery when the checks pass. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):
+		return "The PR was observed merged. Once prior runs are reconciled, reply with `/resume` to verify the merge commit and finish delivery. You can also reply with `/cancel`."
+	case effect.Kind == reconcile.CloseIssue && effect.Allows(reconcile.Resume):
+		return "The PR has already merged. Once prior runs are reconciled, reply with `/resume` to recover the source issue closure and finish delivery. You can also reply with `/cancel`."
 	case effect.Allows(reconcile.Resume):
 		return "Once prior runs are reconciled, reply with `/resume` to continue the paused " + stage + " stage, or `/cancel` to cancel."
 	default:

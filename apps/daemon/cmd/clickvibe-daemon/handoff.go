@@ -288,19 +288,22 @@ func unattachedRunnerMayBeLive(ctx context.Context, meta *shim.Meta) bool {
 }
 
 func (runners unattachedRunners) refresh(ctx context.Context, db *store.Store) {
+	count := 0
 	for taskID, records := range runners {
-		active := false
-		for i := range records {
-			if unattachedRunnerMayBeLive(ctx, &records[i]) {
-				active = true
-				break
+		active := records[:0]
+		for _, meta := range records {
+			if unattachedRunnerMayBeLive(ctx, &meta) {
+				active = append(active, meta)
 			}
 		}
-		if !active {
+		if len(active) == 0 {
 			delete(runners, taskID)
+		} else {
+			runners[taskID] = active
+			count += len(active)
 		}
 	}
-	db.SetUnattachedRunners(len(runners))
+	db.SetUnattachedRunnerCounts(count, len(runners))
 }
 
 func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runner.Engine, root string) ([]scheduler.Adopted, unattachedRunners, error) {

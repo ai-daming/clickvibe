@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ClickVibe Daemon Control API
-  version: 1.2.0
+  version: 1.3.0
   description: |
     Go ClickVibe Daemon 的控制 API，包含 Lead / Worker / Reviewer 执行树、日志与人工反馈。
 servers:
@@ -284,6 +284,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskDetail'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/tasks/{id}/actors:
+    get:
+      tags: [tasks]
+      summary: 获取任务 Actor 与近期邮箱消息
+      operationId: getTaskActors
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+        - name: mailbox_limit
+          in: query
+          required: false
+          description: 近期邮箱消息的最大条数。提供时须为单个范围内的整数。
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+      responses:
+        '200':
+          description: 任务 Actor 与近期邮箱消息的公开视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskActors'
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -612,7 +636,7 @@ components:
 
     NodeInfo:
       type: object
-      required: [node_id, version, healthy, slots, repos, backends, draining, drain_mode, active_runners]
+      required: [node_id, version, healthy, slots, repos, backends, draining, drain_mode, active_runners, unattached_runners]
       properties:
         node_id: { type: string }
         version: { type: string }
@@ -620,6 +644,7 @@ components:
         draining: { type: boolean }
         drain_mode: { type: string, enum: ['', stage, task] }
         active_runners: { type: integer, minimum: 0 }
+        unattached_runners: { type: integer, minimum: 0, description: 等待交接的 Runner 数量，无待交接 Runner 时为 0。 }
         slots:
           type: object
           required: [used, capacity]
@@ -745,6 +770,59 @@ components:
                 - $ref: '#/components/schemas/Attention'
                 - type: 'null'
               description: 无未决 Attention 时为 null
+
+    TaskActors:
+      type: object
+      additionalProperties: false
+      required: [task_id, actors, mailbox]
+      properties:
+        task_id: { type: string }
+        actors:
+          type: array
+          description: 按创建时间、ID 升序排列，无 Actor 时为 []。
+          items: { $ref: '#/components/schemas/TaskActor' }
+        mailbox:
+          type: array
+          description: 跨 pending、delivered、dropped 状态选取 ID 最大的至多 mailbox_limit 条消息，按 ID 升序返回，无消息时为 []。
+          items: { $ref: '#/components/schemas/ActorMailboxMessage' }
+
+    TaskActor:
+      type: object
+      description: 公开 Actor 视图，不包含会话 ID、会话目录、进程 PID 或进程启动时间。
+      additionalProperties: false
+      required: [id, role, label, backend, model, state, worktree_path, base_sha, target_files, changed_files, last_action, last_summary, created_at, updated_at, closed_at]
+      properties:
+        id: { type: string }
+        role: { type: string, enum: [lead, worker, reviewer] }
+        label: { type: string }
+        backend: { type: string }
+        model: { type: string }
+        state: { type: string, enum: [idle, running, failed, closed] }
+        worktree_path: { type: string, description: 脱敏后的工作树相对路径或目录名，无可显示值时为空字符串。 }
+        base_sha: { type: string }
+        target_files: { type: array, items: { type: string }, description: '仓库相对路径，无可显示文件时为 []。' }
+        changed_files: { type: array, items: { type: string }, description: '仓库相对路径，无可显示文件时为 []。' }
+        last_action: { type: string }
+        last_summary: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time, description: 未关闭时为 Go 零值时间 `0001-01-01T00:00:00Z`。 }
+
+    ActorMailboxMessage:
+      type: object
+      description: 邮箱消息元数据，不包含原始消息载荷。
+      additionalProperties: false
+      required: [id, task_id, to_actor_id, from_actor_id, kind, interrupt, status, created_at, delivered_at]
+      properties:
+        id: { type: integer, format: int64 }
+        task_id: { type: string }
+        to_actor_id: { type: string }
+        from_actor_id: { type: string, description: 无发送方 Actor 时为空字符串。 }
+        kind: { type: string }
+        interrupt: { type: boolean }
+        status: { type: string, enum: [pending, delivered, dropped] }
+        created_at: { type: string, format: date-time }
+        delivered_at: { type: string, format: date-time, description: 未投递时为 Go 零值时间 `0001-01-01T00:00:00Z`。 }
 
     Run:
       type: object

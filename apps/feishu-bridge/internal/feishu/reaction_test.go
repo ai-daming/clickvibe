@@ -758,22 +758,53 @@ func TestReactStaticCompatibilityUnchanged(t *testing.T) {
 		t.Fatal("CreateReaction must require a reaction_id acknowledgement")
 	}
 
-	// Semantic + transport legacy wordings.
+	// Semantic + transport wordings: rejections carry the HTTP status and
+	// semantic code; transport failures carry the bounded typed SDK cause
+	// (the SDK maps a refused dial to DialFailedError; its URL-bearing text
+	// is never echoed).
 	sem := newMockFeishu(t)
 	smux := sem.srv.Config.Handler.(*http.ServeMux)
 	smux.HandleFunc("POST /open-apis/im/v1/messages/om_1/reactions", func(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusOK, `{"code":99991668,"msg":"too many requests"}`)
 	})
 	sc := newTestClient(sem.srv.URL, sem.srv.Client())
-	if err := sc.React(context.Background(), "om_1", "THUMBSUP"); err == nil || err.Error() != "feishu react: semantic code=99991668" {
-		t.Fatalf("legacy semantic wording changed: %v", err)
+	if err := sc.React(context.Background(), "om_1", "THUMBSUP"); err == nil || err.Error() != "feishu react: rejected status=200 code=99991668" {
+		t.Fatalf("semantic wording: %v", err)
 	}
 
+	// Transport failures: with the shared credential, a refused auth fetch
+	// fails closed predispatch (no reaction request at all, bounded typed
+	// token cause), and a torn connection at the reaction stage surfaces the
+	// bounded typed cause of the shared SDK error surface.
 	tr := newMockFeishu(t)
 	tc := newTestClient(tr.srv.URL, tr.srv.Client())
 	tr.srv.Close()
-	if err := tc.React(context.Background(), "om_1", "THUMBSUP"); err == nil || err.Error() != "feishu react: transport error" {
-		t.Fatalf("legacy transport wording changed: %v", err)
+	if err := tc.React(context.Background(), "om_1", "THUMBSUP"); err == nil || err.Error() != "feishu react: feishu token: connection refused" {
+		t.Fatalf("predispatch auth wording: %v", err)
+	}
+	tmux := newMockFeishu(t)
+	tmux2 := tmux.srv.Config.Handler.(*http.ServeMux)
+	tmux2.HandleFunc("POST /open-apis/im/v1/messages/om_1/reactions", func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0) // force RST where supported
+		}
+		_ = conn.Close()
+	})
+	trc := newTestClient(tmux.srv.URL, tmux.srv.Client())
+	errTorn := trc.React(context.Background(), "om_1", "THUMBSUP")
+	assertSafeFailure(t, errTorn)
+	switch cause := strings.TrimPrefix(errTorn.Error(), "feishu react: "); cause {
+	case "connection closed", "connection reset":
+	default:
+		t.Fatalf("torn-connection cause: %q", cause)
 	}
 	if hits.Load() != 2 {
 		t.Fatalf("expected two endpoint requests, got %d", hits.Load())

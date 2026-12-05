@@ -26,15 +26,6 @@ func executionRole(role string, id int64, label string) string {
 	switch role {
 	case "lead":
 		return "Lead"
-	case "worker":
-		name := "Worker"
-		if id > 0 {
-			name = fmt.Sprintf("Worker #%d", id)
-		}
-		if label != "" {
-			name += "（" + oneLine(label, 60) + "）"
-		}
-		return name
 	case "reviewer", "review":
 		return "Review"
 	default:
@@ -42,8 +33,92 @@ func executionRole(role string, id int64, label string) string {
 	}
 }
 
+// executionWorkerTitle renders the label-first worker identity shown in the
+// card list and timeline: the run label when known, a readable fallback
+// otherwise, plus the actor's round suffix for subsequent turns. The 🛠️
+// marker is baked into new titles and timeline lines so free-form labels are
+// never mistaken for a role token; legacy "Worker #<id>…" text keeps
+// rendering through the narrowly scoped role-icon compatibility path.
+func executionWorkerTitle(label string, turn int) string {
+	name := oneLine(label, 60)
+	if name == "" {
+		name = "Worker"
+	}
+	title := "🛠️ " + name
+	if turn > 1 {
+		title += fmt.Sprintf("（第 %d 轮）", turn)
+	}
+	return title
+}
+
+// legacyWorkerTitlePattern matches persisted legacy worker titles and the
+// remainder behind them, e.g. "Worker #8（组件接入） · 正在分析".
+var legacyWorkerTitlePattern = regexp.MustCompile(`^Worker #\d+(?:（([^）]*)）)?(.*)$`)
+
+// actorWorkerTitlePattern extracts the label from a current title.
+var actorWorkerTitlePattern = regexp.MustCompile(`^🛠️ (.*?)(?:（第 \d+ 轮）)?$`)
+
+// executionWorkerLabel extracts the label embedded in a persisted worker
+// title so a labelless update keeps the known label, whether it came from a
+// legacy "Worker #<id>（label）" title or the current "🛠️ label（第 N 轮）" form.
+func executionWorkerLabel(title string) string {
+	if match := legacyWorkerTitlePattern.FindStringSubmatch(title); match != nil {
+		return match[1]
+	}
+	if match := actorWorkerTitlePattern.FindStringSubmatch(title); match != nil {
+		return match[1]
+	}
+	return ""
+}
+
+// DisplayWorkerTitle renders a persisted worker title for the card list and
+// timeline: legacy "Worker #<id>（label）" titles lose the misleading global
+// run id and gain the 🛠️ marker; current titles pass through unchanged.
+func DisplayWorkerTitle(title string) string {
+	if match := legacyWorkerTitlePattern.FindStringSubmatch(title); match != nil {
+		label := match[1]
+		if label == "" {
+			label = "Worker"
+		}
+		return "🛠️ " + label + match[2]
+	}
+	if strings.HasPrefix(title, "🛠️ ") {
+		return title // already in the current form
+	}
+	return "🛠️ " + title
+}
+
+// secretFragments matches credentials that execution card text may still
+// carry. Explicit Bearer values need no minimum length.
+var secretFragments = regexp.MustCompile(
+	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
+		`(\bbearer\s+)[^\s"']+|` +
+		`((?:authorization|api[_-]?key|access[_-]?token|token|secret|password)["':= ]{1,3})[^\s"']{8,}|` +
+		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
+
+// RedactCredentials masks credentials while preserving the text's formatting.
+func RedactCredentials(text string) string {
+	return secretFragments.ReplaceAllString(text, "${1}${2}[REDACTED]")
+}
+
+// SanitizeSummary flattens and redacts a summary before bounding it to max
+// runes. The app renderer also calls it for legacy persisted worker summaries.
+func SanitizeSummary(line string, max int) string {
+	flat := strings.Join(strings.Fields(line), " ")
+	return truncateRunes(RedactCredentials(flat), max)
+}
+
+// executionSummary folds a run result summary into one bounded redacted
+// line for both the worker row activity and the timeline.
+func executionSummary(summary string) string {
+	return SanitizeSummary(summary, 120)
+}
+
 func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 	role := executionRole(run.Role, run.RunID, run.Label)
+	if run.Role == "worker" {
+		role = executionWorkerTitle(run.Label, executionActorTurn(run.ActorID, run.Attempt))
+	}
 	if run.Label == "worktree setup" {
 		role = "工作目录初始化"
 	}
@@ -56,19 +131,49 @@ func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 	switch run.Status {
 	case "failed", "interrupted", "cancelled", "stopped", "aborted", "unknown":
 		line := role + " 未完成"
-		if summary := oneLine(run.Summary, 120); summary != "" {
+		if summary := executionSummary(run.Summary); summary != "" {
 			line += " · " + summary
 		}
 		return line
 	case "done", "completed", "succeeded":
 		line := role + " 已完成"
-		if summary := oneLine(run.Summary, 120); run.Role == "worker" && summary != "" {
+		if summary := executionSummary(run.Summary); run.Role == "worker" && summary != "" {
 			line += " · " + summary
 		}
 		return line
 	default:
 		return ""
 	}
+}
+
+// executionActorTurn gates the wire attempt as an actor turn: without an
+// actor id the attempt never claims a turn (legacy frames stay turnless).
+func executionActorTurn(actor string, attempt int64) int {
+	if actor == "" || attempt < 1 {
+		return 0
+	}
+	return int(attempt)
+}
+
+// executionRunUpdate renders the timeline line and aggregated worker row for
+// one run.started/run.finished frame. Worker rows carry the actor identity
+// and its 1-based turn so subsequent turns collapse onto one row per actor.
+func executionRunUpdate(event string, run daemonclient.RunLifecycle) (string, time.Time, *store.ExecutionWorker) {
+	at := run.StartedAt
+	if event == "run.finished" {
+		at = run.FinishedAt
+	}
+	turn := executionActorTurn(run.ActorID, run.Attempt)
+	title := executionRole(run.Role, run.RunID, run.Label)
+	if run.Role == "worker" {
+		title = executionWorkerTitle(run.Label, turn)
+	}
+	status, result := "running", ""
+	if event == "run.finished" {
+		status, result = run.Status, executionSummary(run.Summary)
+	}
+	return executionRunLine(event, run), at,
+		executionWorker(run.Role, run.RunID, run.ActorID, turn, run.Label, title, status, result, at)
 }
 
 var (
@@ -217,32 +322,115 @@ func executionActivity(progress daemonclient.Progress) string {
 	return ""
 }
 
-func executionWorker(role string, id int64, label, status, activity string, at time.Time) *store.ExecutionWorker {
+func executionWorker(role string, id int64, actor string, turn int, label, title, status, activity string, at time.Time) *store.ExecutionWorker {
 	if role != "worker" || id == 0 {
 		return nil
 	}
-	return &store.ExecutionWorker{RunID: id, Title: executionRole(role, id, label), Status: status, Activity: activity, UpdatedAt: at}
+	return &store.ExecutionWorker{RunID: id, ActorID: actor, Turn: turn, Label: label, Title: title,
+		Status: status, Activity: activity, UpdatedAt: at}
 }
 
-func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker) bool {
-	index := slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool { return worker.RunID == update.RunID })
+// workerTurnTerminal reports whether a worker status is a turn outcome a
+// frame can only leave behind through a newer actor turn.
+func workerTurnTerminal(status string) bool {
+	return status != "" && status != "running"
+}
+
+// updateExecutionWorker folds one worker event into the card's aggregated
+// rows and returns the resolved worker title for the timeline line. It
+// reports false when the update leaves the card unchanged and returns an
+// empty title when only the worker row changes. When the actor id
+// is known the row is matched by that identity first, wherever it sits in
+// the slice (a run-only row never wins over an existing actor row), and a
+// run-only row of the very same run is reconciled away so the aggregated
+// counts never double-count; legacy frames fall back to the exact run id
+// only, never carrying identities across distinct legacy runs. A turn
+// restarts from a terminal outcome through a newer attempt or — when either
+// attempt is missing — a newer run of the same actor; late old
+// progress/finish and same-turn running frames after a terminal outcome are
+// rejected, timeline line included. An exact legacy row can still gain its
+// actor identity after completion. A labelless update preserves the known
+// label while the row title keeps the current round suffix.
+func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker) (string, bool) {
+	index := -1
+	if update.ActorID != "" {
+		// The actor identity wins over any run-only row anywhere in the slice.
+		index = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
+			return worker.ActorID == update.ActorID
+		})
+	}
+	if index == -1 {
+		// Legacy fallback: the exact run id only.
+		index = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
+			return worker.RunID == update.RunID
+		})
+	}
 	if index == -1 {
 		card.Workers = append(card.Workers, update)
-		return true
+		return update.Title, true
 	}
 	previous := card.Workers[index]
-	if update.Title == executionRole("worker", update.RunID, "") {
-		update.Title = previous.Title
+	turnKnown := previous.Turn > 0 && update.Turn > 0
+	newTurn := (turnKnown && update.Turn > previous.Turn) || update.RunID > previous.RunID
+	if turnKnown && update.Turn < previous.Turn {
+		return "", false // late frame from an older actor turn
 	}
-	if update.Status == "running" && (previous.Status != "running" ||
-		(update.Activity == "正在分析" && previous.Activity == update.Activity)) {
-		return false
+	if update.RunID < previous.RunID {
+		return "", false // late frame from an already superseded run
 	}
-	if update.UpdatedAt.IsZero() {
-		update.UpdatedAt = previous.UpdatedAt
+	sameRun := previous
+	duplicate := -1
+	if update.ActorID != "" && previous.ActorID != "" {
+		duplicate = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
+			return worker.ActorID == "" && worker.RunID == update.RunID
+		})
+		if duplicate != -1 && (previous.RunID != update.RunID || !workerTurnTerminal(previous.Status)) {
+			sameRun = card.Workers[duplicate]
+		}
 	}
-	card.Workers[index] = update
-	return true
+	keepOutcome := sameRun.RunID == update.RunID && workerTurnTerminal(sameRun.Status) && update.Status == "running"
+	enrichActor := previous.ActorID == "" && update.ActorID != ""
+	heartbeat := !newTurn && update.Status == "running" && previous.Status == "running" &&
+		update.Activity == "正在分析" && previous.Activity == "正在分析"
+	// An unchanged activity still needs a snapshot when it enriches or
+	// reconciles the worker row.
+	if (keepOutcome || heartbeat) && duplicate == -1 && !enrichActor && update.Turn <= previous.Turn {
+		return "", false
+	}
+	applied := previous
+	if enrichActor {
+		applied.ActorID = update.ActorID // enrich, never duplicate
+	}
+	if update.Turn > applied.Turn {
+		applied.Turn = update.Turn
+	}
+	if applied.Label == "" {
+		applied.Label = executionWorkerLabel(previous.Title)
+	}
+	if keepOutcome && sameRun.Label != "" {
+		applied.Label = sameRun.Label
+	}
+	if update.Label != "" {
+		applied.Label = update.Label
+	}
+	applied.Title = executionWorkerTitle(applied.Label, applied.Turn)
+	applied.RunID = update.RunID
+	if keepOutcome {
+		applied.Status, applied.Activity, applied.UpdatedAt = sameRun.Status, sameRun.Activity, sameRun.UpdatedAt
+	} else if !heartbeat {
+		applied.Status, applied.Activity = update.Status, update.Activity
+		if !update.UpdatedAt.IsZero() {
+			applied.UpdatedAt = update.UpdatedAt
+		}
+	}
+	card.Workers[index] = applied
+	if duplicate != -1 {
+		card.Workers = slices.Delete(card.Workers, duplicate, duplicate+1)
+	}
+	if keepOutcome || heartbeat {
+		return "", true
+	}
+	return applied.Title, true
 }
 
 func executionActive(state string) bool {
@@ -305,7 +493,7 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 			line = executionResumedText
 		}
 	}
-	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true}
+	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
 	key := firstAnchor
 	if !first {
 		var previous store.OutboundPayload
@@ -329,7 +517,8 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 					}
 				}
 				appendExecutionStep(&card, executionResumedText, at)
-			case resumeCheck:
+			case resumeCheck && old.Phase == ref.state:
+				// Same active phase already persisted: nothing to update.
 				return nil
 			case final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
@@ -347,8 +536,17 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 		}
 		card.LastExecutionEvent = id
 	}
-	if worker != nil && !updateExecutionWorker(&card, *worker) {
-		return nil
+	if worker != nil {
+		resolved, ok := updateExecutionWorker(&card, *worker)
+		if !ok {
+			return nil
+		}
+		if resolved == "" {
+			line = ""
+		} else if resolved != worker.Title {
+			// Keep the generated line in sync with the row's resolved title.
+			line = strings.Replace(line, worker.Title, resolved, 1)
+		}
 	}
 	if line != "" {
 		appendExecutionStep(&card, line, at)
@@ -381,7 +579,10 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	case stateCancelled:
 		final = "任务已取消"
 	}
-	if final != "" || (executionActive(task.State) && !executionActive(binding.LastNotifiedState)) {
+	// Final states always refresh the card; active states refresh it on
+	// phase changes only — including direct active-to-active transitions —
+	// so same-active replays stay suppressed.
+	if final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
 		ref := boundTaskRef(route, binding, &task)
 		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil); err != nil {
 			return err

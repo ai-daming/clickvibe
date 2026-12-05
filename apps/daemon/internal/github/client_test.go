@@ -305,6 +305,129 @@ esac
 	}
 }
 
+func TestCloseIssueSendsSinglePatchToSourceRepo(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `
+[ "$#" -eq 10 ] &&
+[ "$*" = 'api --hostname github.com repos/Source/Project/issues/113 --method PATCH -f state=closed -f state_reason=completed' ] &&
+[ "$GH_CONFIG_DIR" = /cfg/source ] || { echo 'unexpected GitHub CLI invocation' >&2; exit 31; }
+printf '%s\n' '{"number":113,"state":"closed","state_reason":"completed"}'
+`)
+	repo := config.Repo{Repo: "Source/Project", GHConfigDir: "/cfg/source"}
+	if err := New(nil).CloseIssue(t.Context(), repo, 113); err != nil {
+		t.Fatal(err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("close issue called gh %d times, want 1", calls)
+	}
+}
+
+func TestCloseIssueRejectsInvalidTargets(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, "exit 0\n")
+	client := New(nil)
+	for _, tc := range []struct {
+		name   string
+		repo   string
+		number int
+	}{
+		{"invalid repository", "testorg/..", 113},
+		{"zero issue number", "testorg/project", 0},
+		{"negative issue number", "testorg/project", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := client.CloseIssue(t.Context(), config.Repo{Repo: tc.repo}, tc.number); err == nil {
+				t.Fatal("invalid issue target accepted")
+			}
+		})
+	}
+	if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid targets should never invoke gh, stat error = %v", err)
+	}
+}
+
+func TestCloseIssueNeverRetriesTransientFailure(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: server unavailable (HTTP 503)\nAuthorization: Bearer ghs_CLOSEISSUESECRET\n%0300d\n' 0 >&2
+exit 1
+`)
+	client := New(nil)
+	client.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	err := client.CloseIssue(t.Context(), config.Repo{Repo: "testorg/project"}, 113)
+	var cliErr *commandError
+	if !errors.As(err, &cliErr) || !cliErr.retryable() {
+		t.Fatalf("want a wrapped transient GitHub CLI error, got %v", err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("close issue called gh %d times after transient failure, want 1", calls)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "close issue testorg/project#113") ||
+		!strings.Contains(msg, "server unavailable (HTTP 503) Authorization: Bearer [REDACTED]") {
+		t.Fatalf("error lost issue context or safe diagnostic: %q", msg)
+	}
+	if strings.Contains(msg, "CLOSEISSUESECRET") || strings.ContainsAny(msg, "\r\n\t") {
+		t.Fatalf("error exposed a secret or retained raw whitespace")
+	}
+	if len([]rune(cliErr.detail)) != stderrSummaryLimit+len("...") || !strings.HasSuffix(msg, "...") {
+		t.Fatalf("error diagnostic was not truncated at the summary limit: %q", msg)
+	}
+}
+
+func TestCLIDeadlinePreservesStderr(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, prefix string
+		call                 func(*Client, context.Context, config.Repo) error
+	}{
+		{"close issue", "PATCH", "close issue testorg/project#113", func(c *Client, ctx context.Context, repo config.Repo) error {
+			return c.CloseIssue(ctx, repo, 113)
+		}},
+		{"read actor", "GET", "github: resolve actor for testorg/project", func(c *Client, ctx context.Context, repo config.Repo) error {
+			_, err := c.Actor(ctx, repo)
+			return err
+		}},
+		{"read merged commit", "GET", "read merged commit", func(c *Client, ctx context.Context, repo config.Repo) error {
+			_, err := c.GetCommit(ctx, repo, mergedOID)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("EXPECTED_METHOD", tc.method)
+			countingGH(t, counter, `[ "$5 $6" = "--method $EXPECTED_METHOD" ] || exit 31
+printf 'gh: connection reset while calling %s\nAuthorization: Bearer short-secret\nghp_FIXTURE_TOKEN\nproxy %s\n%0300d\n' "$6" "$HTTPS_PROXY" 0 >&2
+exec sleep 30
+`)
+			c := New(nil)
+			c.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret@proxy.example:7890"}
+			c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+
+			err := tc.call(c, ctx, config.Repo{Repo: "testorg/project"})
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatalf("want context deadline exceeded, got %v", err)
+			}
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("deadline produced %d calls, want 1", calls)
+			}
+			prefix := tc.prefix + ": context deadline exceeded: "
+			detail, ok := strings.CutPrefix(err.Error(), prefix)
+			wantDetail := "gh: connection reset while calling " + tc.method +
+				" Authorization: Bearer [REDACTED] [REDACTED] proxy http://[REDACTED]@proxy.example:7890 "
+			if !ok || !strings.HasPrefix(detail, wantDetail) ||
+				len(detail) != stderrSummaryLimit+len("...") || !strings.HasSuffix(detail, "...") {
+				t.Fatal("deadline error lost its operation or bounded, sanitized CLI diagnostic")
+			}
+			if strings.ContainsAny(detail, "\r\n\t") ||
+				strings.Contains(detail, "short-secret") || strings.Contains(detail, "FIXTURE_TOKEN") ||
+				strings.Contains(detail, "proxy-user") || strings.Contains(detail, "proxy-secret") {
+				t.Fatal("deadline error retained raw whitespace or exposed credentials")
+			}
+		})
+	}
+}
+
 func TestGetIssueWithDependenciesGetsNativeCrossRepoDependencies(t *testing.T) {
 	fakeGH(t, `case "$4" in
   repos/testorg/project/issues/113)
@@ -354,6 +477,134 @@ esac
 	}
 }
 
+const mergedOID = "d1ce5edcd1ce5edcd1ce5edcd1ce5edcd1ce5edc"
+
+func TestGetPRReportsMergedCommitOID(t *testing.T) {
+	repo := config.Repo{Repo: "testorg/project"}
+	mergedSnapshot := fmt.Sprintf(`{"number":17,"url":"https://example.test/pull/17","state":"MERGED","title":"Candidate title","body":"","headRefName":"candidate","headRefOid":"head-sha","baseRefName":"main","baseRefOid":"base-sha","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"mergeCommit":{"oid":"%s"},"statusCheckRollup":[]}`, mergedOID)
+	fakeGH(t, `case "$1 $2" in
+  "pr view")
+    case "$*" in *mergeCommit*) ;; *) exit 32;; esac
+    printf '%s\n' "$MERGED_SNAPSHOT";;
+  "pr checks") printf '%s\n' '[{"bucket":"pass"}]';;
+  *) exit 31;;
+esac
+`)
+	t.Setenv("MERGED_SNAPSHOT", mergedSnapshot)
+	pr, err := New(nil).GetPR(context.Background(), repo, 17)
+	if err != nil || pr.State != "merged" || pr.MergeCommitOID != mergedOID {
+		t.Fatalf("merged PR snapshot = %+v, error = %v", pr, err)
+	}
+	// Open PRs report a null mergeCommit; the OID stays empty.
+	openSnapshot := strings.Replace(mergedSnapshot, `"state":"MERGED"`, `"state":"OPEN"`, 1)
+	openSnapshot = strings.Replace(openSnapshot, `"mergeCommit":{"oid":"`+mergedOID+`"}`, `"mergeCommit":null`, 1)
+	t.Setenv("MERGED_SNAPSHOT", openSnapshot)
+	pr, err = New(nil).GetPR(context.Background(), repo, 17)
+	if err != nil || pr.State != "open" || pr.MergeCommitOID != "" {
+		t.Fatalf("open PR snapshot = %+v, error = %v", pr, err)
+	}
+}
+
+func TestGetCommitReadsExactCommitIdentityAndOrderedParents(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	const baseSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	countingGH(t, counter, `case "$4" in
+  repos/testorg/project/git/commits/$COMMIT_OID)
+    [ "$5 $6" = "--method GET" ] || { echo 'commit read must be a GET' >&2; exit 32; }
+    printf '{"sha":"%s","parents":[{"sha":"%s"},{"sha":"%s"}]}' "$COMMIT_OID" "$COMMIT_BASE" "$COMMIT_HEAD";;
+  *) exit 31;;
+esac
+`)
+	t.Setenv("COMMIT_OID", mergedOID)
+	t.Setenv("COMMIT_BASE", baseSHA)
+	t.Setenv("COMMIT_HEAD", headSHA)
+	commit, err := New(nil).GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, mergedOID)
+	if err != nil || commit.SHA != mergedOID || strings.Join(commit.Parents, ",") != baseSHA+","+headSHA {
+		t.Fatalf("merged commit evidence = %+v, error = %v", commit, err)
+	}
+	if calls := callCount(t, counter); calls != 1 {
+		t.Fatalf("exact commit GET invoked gh %d times, want 1", calls)
+	}
+}
+
+func TestGetCommitRejectsInvalidTargetsAndIdentity(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	const otherOID = "0000000000000000000000000000000000000000"
+	const parentlessOID = "0123456789abcdef0123456789abcdef01234567"
+	const secretOID = "fedcba9876543210fedcba9876543210fedcba98"
+	const secretResponse = "ghp_SECRETcredentialzz"
+	countingGH(t, counter, `case "$*" in
+  *git/commits/$MISMATCH_OID*)
+    printf '{"sha":"%s","parents":[]}' "$OTHER_OID";;
+  *git/commits/$PARENTLESS_OID*)
+    printf '{"sha":"%s","parents":[{"sha":""}]}' "$PARENTLESS_OID";;
+  *git/commits/$SECRET_OID*)
+    printf '{"sha":"%s","parents":[]}' "$SECRET_RESPONSE";;
+  *) exit 31;;
+esac
+`)
+	t.Setenv("MISMATCH_OID", mergedOID)
+	t.Setenv("OTHER_OID", otherOID)
+	t.Setenv("PARENTLESS_OID", parentlessOID)
+	t.Setenv("SECRET_OID", secretOID)
+	t.Setenv("SECRET_RESPONSE", secretResponse)
+	client := New(nil)
+	// Malformed identifiers are refused before any transport call.
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, ""); err == nil ||
+		!strings.Contains(err.Error(), "not a full Git OID") {
+		t.Fatalf("empty merged commit oid accepted: %v", err)
+	}
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, "short"); err == nil ||
+		!strings.Contains(err.Error(), "not a full Git OID") {
+		t.Fatalf("malformed merged commit oid accepted: %v", err)
+	}
+	if _, err := os.Stat(counter); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("malformed oids should never invoke gh, stat error = %v", err)
+	}
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, mergedOID); err == nil ||
+		!strings.Contains(err.Error(), "other than the requested merged commit") {
+		t.Fatalf("different commit identity accepted: %v", err)
+	}
+	if _, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, parentlessOID); err == nil ||
+		!strings.Contains(err.Error(), "malformed parent identifier") {
+		t.Fatalf("empty parent SHA accepted: %v", err)
+	}
+	// A credential-shaped response field must never be echoed back: the wire
+	// integrity failure carries only the safe mismatch context.
+	_, err := client.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, secretOID)
+	if err == nil || !strings.Contains(err.Error(), "other than the requested merged commit") {
+		t.Fatalf("secret-shaped response mishandled: %v", err)
+	}
+	if strings.Contains(err.Error(), secretResponse) {
+		t.Fatal("error echoed an untrusted response credential")
+	}
+}
+
+func TestGetCommitRetriesTransientReadButNeverReplaysPermanent404(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `if [ "$n" -eq 1 ]; then printf 'gh: server error (HTTP 502)\n' >&2; exit 1; fi
+printf 'gh: Not Found (HTTP 404)\n' >&2
+exit 1
+`)
+	c := New(nil)
+	c.retryDelays = &[2]time.Duration{time.Millisecond, time.Millisecond}
+	// A well-formed but nonexistent OID exercises the read path itself.
+	_, err := c.GetCommit(context.Background(), config.Repo{Repo: "testorg/project"}, "0123456789abcdef0123456789abcdef01234567")
+	if err == nil {
+		t.Fatal("missing merged-commit evidence must surface as an error, never as an empty result")
+	}
+	if !strings.Contains(err.Error(), "read merged commit") || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("error lost the operation context or safe diagnostic: %q", err)
+	}
+	// The first attempt fails transiently and is retried; the retry's 404 is
+	// permanent, stops the read-only budget, and still surfaces as an error —
+	// a missing commit never degrades into a success-shaped answer.
+	if calls := callCount(t, counter); calls != 2 {
+		t.Fatalf("commit GET attempts = %d, want 2", calls)
+	}
+}
+
 func TestMergeUsesExactHeadAndRequiresMergedReceipt(t *testing.T) {
 	fakeGH(t, `case "$*" in
   *"repos/testorg/project/pulls/17/merge --method PUT -f sha=exact-head"*)
@@ -395,6 +646,48 @@ esac
 	}
 	if err := c.UpdatePRBody(t.Context(), repo, pr.Number, body); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestGetPRLifecycleUsesNarrowMergeEvidenceRead proves the merging-phase
+// lifecycle read-back stays the upstream narrow projection plus only the
+// reported mergeCommit: no body, no mergeability or gate state and no
+// required-checks query — full CI evidence stays reserved for the live merge
+// guard. A merged snapshot yields the merge-commit evidence the reviewed
+// ordered-parent proof consumes; an open snapshot keeps the OID empty.
+func TestGetPRLifecycleUsesNarrowMergeEvidenceRead(t *testing.T) {
+	repo := config.Repo{Repo: "testorg/project"}
+	mergedSnapshot := fmt.Sprintf(`{"number":17,"url":"https://example.test/pull/17","state":"MERGED","headRefName":"candidate","headRefOid":"head-sha","baseRefName":"main","baseRefOid":"base-sha","isCrossRepository":false,"mergeCommit":{"oid":"%s"}}`, mergedOID)
+	fakeGH(t, `if [ "$1 $2" = "pr view" ]; then
+  case "$*" in
+    *body*|*mergeable*|*mergeStateStatus*|*statusCheckRollup*) echo "lifecycle read must stay narrow: $*" >&2; exit 33;;
+    *number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,mergeCommit*)
+      printf '%s\n' "$LIFECYCLE_SNAPSHOT";;
+    *) echo "unexpected pr view fields: $*" >&2; exit 32;;
+  esac
+  exit 0
+fi
+if [ "$1 $2" = "pr checks" ]; then
+  echo "lifecycle read-back must not query required checks" >&2
+  exit 34
+fi
+echo "unexpected call: $*" >&2
+exit 31
+`)
+	t.Setenv("LIFECYCLE_SNAPSHOT", mergedSnapshot)
+	c := New(nil)
+	pr, err := c.GetPRLifecycle(context.Background(), repo, 17)
+	if err != nil || pr.State != "merged" || pr.MergeCommitOID != mergedOID ||
+		pr.HeadSHA != "head-sha" || pr.BaseBranch != "main" || pr.Body != "" {
+		t.Fatalf("narrow lifecycle merged snapshot = %+v, error = %v", pr, err)
+	}
+	// Open PRs report a null mergeCommit; the OID stays empty.
+	openSnapshot := strings.Replace(mergedSnapshot, `"state":"MERGED"`, `"state":"OPEN"`, 1)
+	openSnapshot = strings.Replace(openSnapshot, `"mergeCommit":{"oid":"`+mergedOID+`"}`, `"mergeCommit":null`, 1)
+	t.Setenv("LIFECYCLE_SNAPSHOT", openSnapshot)
+	pr, err = c.GetPRLifecycle(context.Background(), repo, 17)
+	if err != nil || pr.State != "open" || pr.MergeCommitOID != "" {
+		t.Fatalf("narrow lifecycle open snapshot = %+v, error = %v", pr, err)
 	}
 }
 
@@ -582,8 +875,11 @@ exit 1
 		cancelled <- time.Now()
 	}()
 	_, err := c.Actor(ctx, config.Repo{Repo: "testorg/project"})
-	if !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "gh: server error (HTTP 502)") {
+		t.Fatalf("cancelled wait lost the last CLI diagnostic: %v", err)
 	}
 	select {
 	case at := <-cancelled:
@@ -616,6 +912,8 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 		{"could not resolve host", "curl: (6) Could not resolve host: api.github.com", true},
 		{"folded whitespace still classifies", "gh: server error\t(HTTP\n503)", true},
 		{"http 401 wins over transient keyword", "Bad credentials (HTTP 401) after connection reset", false},
+		{"awaiting-headers timeout stays out of GET classification", `Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, false},
+		{"generic deadline stays out of GET classification", "context deadline exceeded", false},
 		{"http 400", "gh: Unprocessable Entity (HTTP 400)", false},
 		{"http 403", "gh: Forbidden (HTTP 403)", false},
 		{"http 404", "gh: Not Found (HTTP 404)", false},
@@ -1158,6 +1456,43 @@ func TestPersistLabelStaysFixedVocabularyForForeignExecutable(t *testing.T) {
 	}
 	if strings.Contains(label, path) || strings.Contains(label, "secretary") || strings.Contains(label, "gh-weird") {
 		t.Fatalf("persist label emitted free-form material: %q", label)
+	}
+}
+
+func TestPRBodyUpdateClassifiesSingleShotFailures(t *testing.T) {
+	for _, tc := range []struct {
+		stderr    string
+		transient bool
+	}{
+		{"connection reset by peer", true},
+		{"server unavailable (HTTP 499)", true},
+		{"upstream failure (HTTP 520)", true},
+		{`Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, true},
+		{`Post "https://api.github.com/graphql": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`, true},
+		{`Post "https://api.github.com/graphql": net/http: timeout awaiting response headers`, true},
+		{"server unavailable (HTTP 499) with Client.Timeout exceeded while awaiting headers", true},
+		{"deadline without awaiting-headers qualifier: context deadline exceeded", false},
+		{"generic client timeout outside the header phase: Client.Timeout exceeded", false},
+		{"forbidden (HTTP 403) after Client.Timeout exceeded while awaiting headers", false},
+		{"bad credentials (HTTP 401) then context deadline exceeded (Client.Timeout exceeded while awaiting headers)", false},
+		{"forbidden (HTTP 403): connection reset", false},
+		{"not found (HTTP 404)", false},
+		{"unprocessable (HTTP 422)", false},
+		{"rate limited (HTTP 429) after EOF", false},
+	} {
+		t.Run(tc.stderr, func(t *testing.T) {
+			counter := filepath.Join(t.TempDir(), "count")
+			countingGH(t, counter, `printf '%s\n' "$CV_PR_BODY_STDERR" >&2; exit 1
+`)
+			t.Setenv("CV_PR_BODY_STDERR", tc.stderr)
+			err := New(nil).UpdatePRBody(t.Context(), config.Repo{Repo: "testorg/project"}, 17, "body")
+			if err == nil || IsTransientPRBodyUpdate(err) != tc.transient || !strings.Contains(err.Error(), tc.stderr) {
+				t.Fatalf("unexpected classification for %q: %v", tc.stderr, err)
+			}
+			if calls := callCount(t, counter); calls != 1 {
+				t.Fatalf("PR body edit invoked gh %d times, want once", calls)
+			}
+		})
 	}
 }
 

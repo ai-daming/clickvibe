@@ -18,6 +18,12 @@ const (
 	CreatePR     Kind = "create_pr"
 	UpdatePRBody Kind = "update_pr_body"
 	Merge        Kind = "merge"
+	// Known-merged inspection phases journaled after an acknowledged merge:
+	// verifying the exact merged commit (verify_merge) and closing the source
+	// issue (close_issue). They permit resume and cancel only — never the
+	// explicit delivery confirmation or the merge-replaying resolve-unmerged.
+	VerifyMerge Kind = "verify_merge"
+	CloseIssue  Kind = "close_issue"
 )
 
 // Durable action names. Resume and ResolveUnmerged are the wire actions of
@@ -39,6 +45,7 @@ const (
 const (
 	ResumeCommand       = "/resume"
 	ConfirmCommandText  = "/resume --confirm"
+	RetryMergeCommand   = "/retry-merge"
 	ResolveCommand      = "/resolve-unmerged"
 	ResolveCommandAlias = "/resolve_unmerged" // existing deterministic alias
 	CancelCommand       = "/cancel"
@@ -57,7 +64,7 @@ func Parse(record string) Effect {
 	kind, identity, found := strings.Cut(record, ":")
 	if found && strings.TrimSpace(identity) != "" {
 		switch Kind(kind) {
-		case Push, CreatePR, UpdatePRBody, Merge:
+		case Push, CreatePR, UpdatePRBody, Merge, VerifyMerge, CloseIssue:
 			return Effect{Kind: Kind(kind), Identity: identity}
 		}
 	}
@@ -100,6 +107,8 @@ func (e Effect) Allows(action string) bool {
 // authorizes recovery of the journaled operation; "" when the effect has no
 // explicit recovery form. Delivery writes confirm through the literal
 // "/resume --confirm"; a merge confirms through "/resolve-unmerged" only.
+// The known-merged inspection phases (verify_merge, close_issue) have no
+// explicit form: plain /resume replays their inspection-only finalization.
 func (e Effect) ConfirmCommand() string {
 	switch e.Kind {
 	case Push, CreatePR, UpdatePRBody:
@@ -115,7 +124,8 @@ func (e Effect) ConfirmCommand() string {
 // as the internal queued action persisted in the existing reconcile_action
 // field; only the journaled delivery writes bind this way (a merge is
 // explicitly authorized through resolve_unmerged and verified against the
-// reviewed HEAD at execution). Execution re-derives the value from the
+// reviewed HEAD at execution, and the known-merged inspection phases never
+// queue an explicit authorization). Execution re-derives the value from the
 // current journal and compares, so a stale authorization never applies to a
 // different operation.
 func (e Effect) ConfirmAction() string {
@@ -152,9 +162,10 @@ func (e Effect) Interpret(text string) (action string, confirmed bool, ok bool) 
 		if e.Allows(ResumeConfirm) {
 			return Resume, true, true
 		}
-	case ResolveCommand, ResolveCommandAlias:
+	case RetryMergeCommand, ResolveCommand, ResolveCommandAlias:
 		// Explicit recovery is a merge-only operation: delivery records
-		// never accept it on any surface.
+		// never accept it on any surface, and the known-merged inspection
+		// phases recover through plain /resume only.
 		if e.Kind == Merge && e.Allows(ResolveUnmerged) {
 			return ResolveUnmerged, true, true
 		}

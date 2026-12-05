@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -36,17 +37,17 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 		name          string
 		pendingEffect string
 		wantResume    bool
-		wantConfirm   bool
-		wantUnmerged  bool
+		wantRetry     bool
+		wantStage     string
 	}{
-		{"no pending effect", "", true, false, false},
-		{"unknown effect", "future:abc123", false, false, false},
-		{"missing identity", "merge:", false, false, false},
-		{"blank identity", "push: ", false, false, false},
-		{"merge pending effect", "merge:abc123", true, false, true},
-		{"push pending effect", "push:def456", true, true, false},
-		{"create PR pending effect", "create_pr:abc123", true, true, false},
-		{"update PR body pending effect", "update_pr_body:abc123", true, true, false},
+		{"no pending effect", "", true, false, ""},
+		{"unknown effect", "future:abc123", false, false, ""},
+		{"missing identity", "merge:", false, false, ""},
+		{"blank identity", "push: ", false, false, ""},
+		{"merge pending effect", "merge:abc123", true, true, "（合并交付阶段）"},
+		{"push pending effect", "push:def456", true, false, "（开发执行阶段）"},
+		{"create PR pending effect", "create_pr:abc123", true, false, "（开发执行阶段）"},
+		{"update PR body pending effect", "update_pr_body:abc123", true, false, "（开发执行阶段）"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
@@ -74,13 +75,10 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
+			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantRetry)
 			// The notification outbox annotates the correct known stage.
-			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
-				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
-			}
-			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
-				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
+			if tc.wantStage != "" && !strings.Contains(payload.Text, tc.wantStage) {
+				t.Fatalf("reconcile outbox missing the %s stage annotation: %q", tc.wantStage, payload.Text)
 			}
 			if !strings.Contains(payload.Text, "操作结果不明。") {
 				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
@@ -97,27 +95,23 @@ func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 	return w.Result(), nil
 }
 
-func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm, wantUnmerged bool) {
+// assertReconcileCommands pins which recovery commands a reconcile surface
+// advertises: /resume read-back and /cancel where the journal permits, and
+// the canonical /retry-merge only for a recorded merge (#273). The
+// historical /resolve-unmerged, /resolve_unmerged aliases and the delivery
+// /resume --confirm authorization stay accepted inbound but are never
+// advertised on any surface.
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantRetry bool) {
 	t.Helper()
 	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
 		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
 	}
-	if got := strings.Contains(text, "/resolve-unmerged"); got != wantUnmerged {
-		t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, wantUnmerged, text)
+	if got := strings.Contains(text, "/retry-merge"); got != wantRetry {
+		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantRetry, text)
 	}
-	if wantConfirm && !strings.Contains(text, "/resume --confirm") {
-		t.Fatalf("reconcile prompt missing the literal confirm command: %q", text)
-	}
-	// The read-back guidance only ships with a journaled operation; the
-	// no-effect prompt keeps the plain continue/cancel wording.
-	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume 回查已记录操作的结果") {
-		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
-	}
-	if wantUnmerged {
-		for _, phrase := range []string{"核实合并未完成", "/resolve-unmerged 明确授权恢复"} {
-			if !strings.Contains(text, phrase) {
-				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
-			}
+	for _, hidden := range []string{"/resolve-unmerged", "/resolve_unmerged", "/resume --confirm"} {
+		if strings.Contains(text, hidden) {
+			t.Fatalf("reconcile prompt must not advertise %s: %q", hidden, text)
 		}
 	}
 }
@@ -472,6 +466,61 @@ func TestCompactSuppressesProgress(t *testing.T) {
 	}
 }
 
+func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
+	svc, st := newTestService(t)
+	anchor := executionCardKey(testIssue)
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	legacyStep := store.ExecutionStep{Text: "Worker #8（组件接入） · 正在分析", At: at}
+	previous, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+		Anchor: anchor, CardOnly: true, LastExecutionEvent: 100,
+		ExecutionSteps: []store.ExecutionStep{legacyStep},
+		Workers: []store.ExecutionWorker{{RunID: 8, Title: "Worker #8（组件接入）",
+			Status: "running", Activity: "正在分析", UpdatedAt: at}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: previous}); err != nil {
+		t.Fatal(err)
+	}
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+	heartbeat := daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1,
+		Type: "thinking", TS: at.Add(time.Second),
+	}
+	sendRunFrame(t, svc, node, "101", "run.progress", heartbeat)
+	sendRunFrame(t, svc, node, "102", "run.progress", heartbeat)
+	item, payload := latestExecutionCard(t, st, anchor)
+	want := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 1,
+		Label: "组件接入", Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
+	if item.Key != anchor+"/update/101" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) ||
+		!slices.Equal(payload.IntakeCard.ExecutionSteps, []store.ExecutionStep{legacyStep}) {
+		t.Fatalf("heartbeat must persist actor metadata only: %s %+v", item.Key, payload.IntakeCard)
+	}
+
+	round2 := daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2}
+	sendRunFrame(t, svc, node, "103", "run.started", round2)
+	round2.Status, round2.Summary, round2.FinishedAt = "completed", "交付完成", at.Add(2*time.Second)
+	sendRunFrame(t, svc, node, "104", "run.finished", round2)
+	sendRunFrame(t, svc, node, "105", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1,
+		Status: "failed", Summary: "迟到的原因", FinishedAt: at.Add(3 * time.Second),
+	})
+	item, payload = latestExecutionCard(t, st, anchor)
+	want.RunID, want.Turn, want.Title = 9, 2, "🛠️ 组件接入（第 2 轮）"
+	want.Status, want.Activity, want.UpdatedAt = "completed", round2.Summary, round2.FinishedAt
+	if item.Key != anchor+"/update/104" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) {
+		t.Fatalf("want one completed row and zero running: %s %+v", item.Key, payload.IntakeCard.Workers)
+	}
+	if got := timelineTexts(payload.IntakeCard); !slices.Equal(got, []string{
+		legacyStep.Text, "已派发 🛠️ 组件接入（第 2 轮）", "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成",
+	}) {
+		t.Fatalf("unexpected round timeline: %q", got)
+	}
+}
+
 func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	svc, st := newTestService(t, testRoute("compact"))
 	daemon := newMockDaemon()
@@ -530,9 +579,9 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 		texts = append(texts, step.Text)
 	}
 	timeline := strings.Join(texts, "\n")
-	for _, want := range []string{"Lead 已开始", "已派发 Worker #8（组件接入）", "Worker #8（组件接入） · 正在分析",
-		"Worker #8（组件接入） · 运行构建", "Worker #8（组件接入） 未完成", "Worker #9（Flow 迁移） · 读取文件 web/src/FlowBoardPage.tsx",
-		"Worker #9（Flow 迁移） · " + search} {
+	for _, want := range []string{"Lead 已开始", "已派发 🛠️ 组件接入", "🛠️ 组件接入 · 正在分析",
+		"🛠️ 组件接入 · 运行构建", "🛠️ 组件接入 未完成", "🛠️ Flow 迁移 · 读取文件 web/src/FlowBoardPage.tsx",
+		"🛠️ Flow 迁移 · " + search} {
 		if !strings.Contains(timeline, want) {
 			t.Fatalf("timeline missing %q: %s", want, timeline)
 		}
@@ -542,6 +591,7 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 	workers := open.IntakeCard.Workers
 	if len(workers) != 2 || workers[0].RunID != 8 || workers[0].Status != "failed" || workers[0].Activity != "缺少模型凭据" ||
+		workers[0].Title != "🛠️ 组件接入" ||
 		!workers[0].UpdatedAt.Equal(at.Add(time.Second)) ||
 		workers[1].RunID != 9 || workers[1].Activity != search {
 		t.Fatalf("worker inventory = %+v", workers)
@@ -706,6 +756,112 @@ func TestExecutionCardResumesAfterManualPause(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecutionCardPhaseTracksActiveTransitions: state-only active-to-active
+// transitions (reached by SSE/resync via notifyIndexedTask) must refresh the
+// existing card phase promptly without any intermediate progress frames —
+// including entering merging with no reviewer activity — while active-to-
+// same-active replays stay suppressed; waiting and merged snapshots persist
+// their phases and merged stays idempotent.
+func TestExecutionCardPhaseTracksActiveTransitions(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	ctx := context.Background()
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask("running")
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+	send := func(id, kind string, payload any) {
+		t.Helper()
+		if err := daemon.sendEvent(id, kind, payload); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == id
+		}, "SSE cursor "+id)
+	}
+	anchor := executionCardKey(testIssue)
+	latestCard := func() (store.Outbox, store.IntakeCard) {
+		t.Helper()
+		item, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		card := decodePayload(t, item).IntakeCard
+		if card == nil {
+			t.Fatalf("latest card payload has no card: %s", item.Key)
+		}
+		return item, *card
+	}
+	send("11", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
+	if _, card := latestCard(); card.Finished || card.Phase != stateRunning || len(card.Workers) != 1 ||
+		len(card.ExecutionSteps) != 2 || card.OmittedSteps != 0 {
+		t.Fatalf("open running card = %+v", card)
+	}
+
+	// Direct active transitions with no intermediate run activity: the phase
+	// must move promptly on the existing card, retaining its history.
+	reviewing := testTask("reviewing")
+	reviewing.Revision = running.Revision + 1
+	daemon.setTask(reviewing, nil)
+	send("13", "task.updated", reviewing)
+	_, reviewingCard := latestCard()
+	if reviewingCard.Finished || reviewingCard.Phase != stateReviewing || len(reviewingCard.Workers) != 1 ||
+		len(reviewingCard.ExecutionSteps) != 2 || reviewingCard.OmittedSteps != 0 ||
+		reviewingCard.LastExecutionEvent != 12 {
+		t.Fatalf("reviewing card lost its history = %+v", reviewingCard)
+	}
+	merging := testTask("merging")
+	merging.Revision = reviewing.Revision + 1
+	daemon.setTask(merging, nil)
+	send("14", "task.updated", merging) // no reviewer progress frames in between
+	mergeItem, mergeCard := latestCard()
+	if mergeCard.Finished || mergeCard.Phase != stateMerging || mergeItem.Key != anchor+"/update/state/merging/"+fmt.Sprint(merging.Revision) ||
+		len(mergeCard.Workers) != 1 || len(mergeCard.ExecutionSteps) != 2 || mergeCard.OmittedSteps != 0 {
+		t.Fatalf("merging card = %+v, key = %s", mergeCard, mergeItem.Key)
+	}
+
+	// Active-to-same-active revision bump stays suppressed: no new updates.
+	duplicate := testTask("merging")
+	duplicate.Revision = merging.Revision + 1
+	daemon.setTask(duplicate, nil)
+	send("15", "task.updated", duplicate)
+	if item, card := latestCard(); item.ID != mergeItem.ID || card.Phase != stateMerging ||
+		countKeys(t, st, anchor+"/update/") != 3 { // worker start + reviewing + merging, no duplicate
+		t.Fatalf("same-active replay must not update the card: key = %s, card = %+v, keys = %v",
+			item.Key, card, pendingKeys(t, st))
+	}
+
+	// Waiting persists needs_input on the folded card.
+	waiting := testTask("needs_input")
+	waiting.Revision = duplicate.Revision + 1
+	daemon.setTask(waiting, testAttention(kindNeedsInput, 22, waiting.Revision))
+	send("16", "task.updated", waiting)
+	if _, card := latestCard(); !card.Finished || !card.WaitingForInput || card.Phase != stateNeedsInput {
+		t.Fatalf("waiting card = %+v", card)
+	}
+
+	// Merged persists its final phase and replays stay idempotent.
+	merged := testTask("merged")
+	merged.Revision = waiting.Revision + 1
+	daemon.setTask(merged, nil)
+	send("17", "task.updated", merged)
+	mergedItem, mergedCard := latestCard()
+	if !mergedCard.Finished || mergedCard.Phase != stateMerged || mergedItem.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) {
+		t.Fatalf("merged card = %+v, key = %s", mergedCard, mergedItem.Key)
+	}
+	send("18", "task.updated", merged) // same-state replay
+	if item, card := latestCard(); item.ID != mergedItem.ID || card.Phase != stateMerged ||
+		countKeys(t, st, anchor+"/update/state/merged/") != 1 {
+		t.Fatalf("merged replay must stay idempotent: key = %s, keys = %v", item.Key, pendingKeys(t, st))
 	}
 }
 

@@ -44,16 +44,17 @@ func (c *Client) report(ctx context.Context, d Diagnostic) {
 }
 
 type commandError struct {
-	tool      string
-	mode      string
-	attempt   int
-	code      int
-	noChecks  bool
-	notFound  bool
-	detail    string
-	transient bool
-	state     string // stderr source integrity label (Source* constants)
-	source    string // raw bounded stderr; nonempty only when state == SourceComplete
+	tool                  string
+	mode                  string
+	attempt               int
+	code                  int
+	noChecks              bool
+	notFound              bool
+	detail                string
+	transient             bool
+	state                 string // stderr source integrity label (Source* constants)
+	source                string // raw bounded stderr; nonempty only when state == SourceComplete
+	transientPRBodyUpdate bool
 }
 
 func (e *commandError) Error() string {
@@ -65,6 +66,30 @@ func (e *commandError) Error() string {
 
 func (e *commandError) retryable() bool {
 	return e.transient && !e.noChecks && !e.notFound
+}
+
+// IsTransientPRBodyUpdate reports an uncertain write outcome. The caller
+// must reconcile the PR before attempting another update.
+func IsTransientPRBodyUpdate(err error) bool {
+	var exit *commandError
+	return errors.As(err, &exit) && exit.transientPRBodyUpdate
+}
+
+var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([45][0-9]{2})\b`)
+
+// prBodyAwaitingHeadersPattern recognizes HTTP client timeouts that fired
+// while awaiting response headers; uncertain only for PR body reconciliation.
+var prBodyAwaitingHeadersPattern = regexp.MustCompile(`(?i)\bclient\.timeout exceeded while awaiting headers\b|\btimeout awaiting response headers\b`)
+
+func isTransientPRBodyStderr(message string) bool {
+	transientHTTP := false
+	for _, status := range prBodyHTTPStatus.FindAllStringSubmatch(message, -1) {
+		if status[1][0] == '4' && status[1] != "499" {
+			return false
+		}
+		transientHTTP = true
+	}
+	return transientHTTP || prBodyAwaitingHeadersPattern.MatchString(message) || isTransientCLIError(message)
 }
 
 const stderrSummaryLimit = 240
@@ -164,11 +189,12 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 				noChecks: strings.HasSuffix(message, "' branch") &&
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
-				notFound:  strings.Contains(message, "(HTTP 404)"),
-				detail:    sanitizeCLIError(message),
-				transient: isTransientCLIError(message),
-				state:     state,
-				source:    source,
+				notFound:              strings.Contains(message, "(HTTP 404)"),
+				detail:                sanitizeCLIError(message),
+				transient:             isTransientCLIError(message),
+				transientPRBodyUpdate: isTransientPRBodyStderr(strings.Join(strings.Fields(message), " ")),
+				state:                 state,
+				source:                source,
 			}
 			c.report(ctx, failure)
 			return stdout.Bytes(), failure
@@ -211,7 +237,6 @@ func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]b
 // (the initial run plus two retries) with short production backoffs.
 var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
-// runReadOnly executes a gh command that is safe to repeat (pure reads) and
 // runReadOnly executes a gh command that is safe to repeat (pure reads) and
 // retries transient CLI failures within the retry budget. Cancellation in any
 // window — at loop entry, in flight, around command completion, or during the
