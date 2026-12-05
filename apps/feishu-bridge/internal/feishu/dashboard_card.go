@@ -70,11 +70,10 @@ var ErrDashboardCardMissing = errors.New("dashboard card message is missing or r
 // write: the dashboard content or its wire size cannot be rendered safely.
 var ErrDashboardCardInvalid = errors.New("invalid dashboard card")
 
-// ErrDashboardCardRefused reports a definite, not-applied PATCH refusal
-// (Feishu processed and rejected the write). The card stays operable: the
-// app releases the in-flight marker and the next refresh retries from the
-// unchanged fingerprint. It never authorizes a replacement.
-var ErrDashboardCardRefused = errors.New("Feishu refused the dashboard card update")
+// ErrDashboardCardRefused reports a definite, not-applied dashboard write.
+// The app releases the in-flight marker so a later refresh can proceed.
+// This outcome never authorizes a replacement.
+var ErrDashboardCardRefused = errors.New("Feishu refused the dashboard card write")
 
 // ErrDashboardCardExpired reports the structured official response for a
 // PATCH whose target card is outside Feishu's 14-day edit window
@@ -336,13 +335,16 @@ func DashboardContentEqual(a, b string) bool {
 // addressed by the chat locator: one strict gated POST over the shared
 // one-shot exchange, acknowledged by intakeCardCreateAck (success requires
 // an explicit code=0 at HTTP 200 plus a valid card message id; definite
-// refusals wrap ErrIntakeCardRejected; every malformed or ambiguous reply
+// refusals wrap ErrIntakeCardRejected or ErrDashboardCardRefused; every malformed or ambiguous reply
 // stays a bounded not-confirmed failure the caller must quarantine).
 // beforeDispatch is the caller's durable create-claim gate.
 func (c *Client) SendDashboardCard(ctx context.Context, chatID, key, content string, beforeDispatch func(context.Context) error) (SentMessage, error) {
 	const op = "feishu create dashboard card"
 	res, err := c.exchangeThreadCreate(ctx, op, chatID, key, "interactive", content, beforeDispatch)
 	if err != nil {
+		return SentMessage{}, err
+	}
+	if err := c.dashboardAuthRejection(op, "create", res); err != nil {
 		return SentMessage{}, err
 	}
 	return c.intakeCardCreateAck(op, res)
@@ -371,17 +373,26 @@ func (c *Client) PatchDashboardCard(ctx context.Context, messageID, content stri
 	if err != nil {
 		return err
 	}
-	// An explicit auth-invalid code at HTTP 200 means Feishu refused exactly
-	// the credential this PATCH sent without processing the write: drop the
-	// cache entry only if it is still that credential, so the next
-	// independent call refreshes. 5xx (and any ambiguous body) never
-	// invalidates, and the write is never retried here.
-	if res.status == http.StatusOK {
-		if code, ok := probeSemanticCode(res.body, res.truncated); ok && code != nil && authInvalidCode(*code) {
-			c.tokens.invalidateIf(res.usedToken)
-		}
+	if err := c.dashboardAuthRejection(op, "patch", res); err != nil {
+		return err
 	}
 	return dashboardPatchCheck(op, res)
+}
+
+// dashboardAuthRejection handles credential responses before either write's
+// ordinary refusal rules. Feishu's HTTP 200 auth error proves the write
+// was refused only with a valid envelope. Invalidate exactly the sent
+// credential for the next independent call.
+func (c *Client) dashboardAuthRejection(op, action string, res exchangeResult) error {
+	code, ok := probeSemanticCode(res.body, res.truncated)
+	if !ok || code == nil || !authInvalidCode(*code) {
+		return nil
+	}
+	if res.status != http.StatusOK || !validDashboardEnvelope(res) {
+		return fmt.Errorf("%s: %s not confirmed status=%d code=%d", op, action, res.status, *code)
+	}
+	c.tokens.invalidateIf(res.usedToken)
+	return fmt.Errorf("%s: %w (status=%d code=%d)", op, ErrDashboardCardRefused, res.status, *code)
 }
 
 // dashboardPatchCheck classifies one bounded dashboard PATCH result from a

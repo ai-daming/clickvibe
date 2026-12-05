@@ -62,15 +62,37 @@ type dashboardFeishu struct {
 	patches                  []dashboardWrite
 	pins                     []string
 	unpins                   []string
+	gets                     []string
 	operations               []string
 	unpinStatus, unpinCode   int
 	getOutcomes              map[string]patchOutcome
 	createStatus, createCode int // 0 = success
 	createDelay              time.Duration
+	authBarrier              *dashboardRequestBarrier
+	createBarrier            *dashboardRequestBarrier
+	patchBarrier             *dashboardRequestBarrier
 	pinsStatus, pinsCode     int // 0 = success
 	patchOutcomes            map[string]patchOutcome
 	remote                   map[string]string // message id -> current card content
 	srv                      *httptest.Server
+}
+
+type dashboardRequestBarrier struct {
+	reached chan struct{}
+	release chan struct{}
+}
+
+func (b *dashboardRequestBarrier) wait(ctx context.Context) bool {
+	if b == nil {
+		return true
+	}
+	close(b.reached)
+	select {
+	case <-b.release:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func newDashboardFeishu(t *testing.T) *dashboardFeishu {
@@ -78,6 +100,13 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 	f := &dashboardFeishu{patchOutcomes: map[string]patchOutcome{}, remote: map[string]string{}, getOutcomes: map[string]patchOutcome{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		f.mu.Lock()
+		barrier := f.authBarrier
+		f.mu.Unlock()
+		if !barrier.wait(r.Context()) {
+			return
+		}
 		respondDashboardJSON(w, http.StatusOK, `{"code":0,"tenant_access_token":"t-dashboard","expire":7200}`)
 	})
 	mux.HandleFunc("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +127,11 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 		f.operations = append(f.operations, "create")
 		f.creates = append(f.creates, dashboardWrite{uuid: body.UUID, msgType: body.MsgType, content: body.Content})
 		status, code, delay := f.createStatus, f.createCode, f.createDelay
+		barrier := f.createBarrier
 		f.mu.Unlock()
+		if !barrier.wait(r.Context()) {
+			return
+		}
 		if delay > 0 {
 			// Hold the request open so a short caller deadline cuts the
 			// exchange mid-flight (a genuine request timeout).
@@ -128,8 +161,11 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 			f.mu.Lock()
 			f.patches = append(f.patches, dashboardWrite{id: id, content: body.Content})
 			outcome, ok := f.patchOutcomes[id]
-			remote := f.remote[id]
+			barrier := f.patchBarrier
 			f.mu.Unlock()
+			if !barrier.wait(r.Context()) {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if !ok || outcome.status == 0 {
 				f.mu.Lock()
@@ -140,11 +176,11 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 			}
 			// An ambiguous outcome never mutates the remote view: the write
 			// may or may not have landed, and the fixture keeps the old one.
-			_ = remote
 			w.WriteHeader(outcome.status)
 			fmt.Fprintf(w, `{"code":%d,"msg":"private-refusal"}`, outcome.code)
 		case http.MethodGet:
 			f.mu.Lock()
+			f.gets = append(f.gets, id)
 			content, ok := f.remote[id]
 			outcome := f.getOutcomes[id]
 			f.mu.Unlock()
@@ -224,6 +260,12 @@ func (f *dashboardFeishu) recordedPins() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.pins...)
+}
+
+func (f *dashboardFeishu) recordedGets() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.gets...)
 }
 
 func (f *dashboardFeishu) scriptPatch(id string, outcome patchOutcome) {
@@ -357,7 +399,7 @@ func (e *dashboardEnv) failDetail(id string, status int) {
 
 func (e *dashboardEnv) pass(t *testing.T) {
 	t.Helper()
-	e.app.dashboardPass(context.Background(), nil)
+	e.app.dashboardPass(context.Background(), context.Background(), nil)
 }
 
 func (e *dashboardEnv) card(t *testing.T) *store.DashboardCard {
@@ -661,9 +703,8 @@ func TestDashboardCreateQuarantineAcrossRestart(t *testing.T) {
 
 // TestDashboardAmbiguousPatchReconciliation pins the read-only GET
 // reconciliation: a quarantined PATCH is released only on proven remote
-// equality — with the intended content (patch landed) or with the last
-// acknowledged view (patch provably never landed, fresh guarded attempt
-// allowed) — and never on unknown remote content.
+// equality with the intended content. An old or different view cannot
+// rule out a delayed PATCH.
 func TestDashboardAmbiguousPatchReconciliation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -1427,7 +1468,7 @@ func TestDashboardWriteRefusalDoesNotScheduleReadRecovery(t *testing.T) {
 	env.pass(t)
 	env.fe.scriptPatch("om_dash_1", patchOutcome{status: http.StatusForbidden, code: 99991672})
 	env.setTasks(nil, nil)
-	if incomplete := env.app.dashboardPass(context.Background(), nil); len(incomplete) != 0 {
+	if incomplete := env.app.dashboardPass(context.Background(), context.Background(), nil); len(incomplete) != 0 {
 		t.Fatal("a write refusal must not schedule automatic refresh")
 	}
 	if n := len(env.fe.recordedPatches()); n != 1 {
@@ -1451,5 +1492,345 @@ func TestDashboardCandidateOverflowDoesNotStarveRoute(t *testing.T) {
 	if len(creates) != 1 || !strings.Contains(creates[0].content, "另有 3 个候选任务未逐项核对") ||
 		strings.Contains(creates[0].content, "无需人工介入") {
 		t.Fatal("a capped scan must publish its confirmed work with a visible overflow notice")
+	}
+}
+
+func TestDashboardCredentialRefusalReleasesClaim(t *testing.T) {
+	for _, operation := range []string{"create", "replacement", "patch"} {
+		t.Run(operation, func(t *testing.T) {
+			env := newDashboardEnv(t)
+			snapshot, details := dashboardBlockedFixtures()
+			env.setTasks(snapshot, details)
+			var previous *store.DashboardCard
+			if operation != "create" {
+				env.pass(t)
+				previous = env.card(t)
+				env.setTasks(nil, nil)
+			}
+
+			const invalidCredential = 99991663
+			wantCreates, wantPatches := 1, 0
+			switch operation {
+			case "create":
+				env.fe.scriptCreate(http.StatusOK, invalidCredential)
+			case "replacement":
+				wantCreates, wantPatches = 2, 1
+				env.fe.scriptPatch(previous.MessageID, patchOutcome{status: http.StatusBadRequest, code: 230110})
+				env.fe.scriptCreate(http.StatusOK, invalidCredential)
+			case "patch":
+				wantPatches = 1
+				env.fe.scriptPatch(previous.MessageID, patchOutcome{status: http.StatusOK, code: invalidCredential})
+			}
+			env.pass(t)
+			rejected := env.card(t)
+			if rejected.Generation != "" || rejected.PendingHash != "" || rejected.PendingContent != "" {
+				t.Fatalf("refusal left a durable claim: %+v", rejected)
+			}
+			if operation == "patch" {
+				if rejected.State != store.DashboardLive || rejected.MessageID != previous.MessageID || rejected.ContentHash != previous.ContentHash {
+					t.Fatalf("PATCH refusal changed acknowledged card: %+v", rejected)
+				}
+			} else {
+				if rejected.State != store.DashboardAbsent {
+					t.Fatalf("create refusal left card in %s", rejected.State)
+				}
+				if operation == "replacement" && rejected.Cause != store.DashboardReplacedCausePrefix+previous.MessageID {
+					t.Fatalf("replacement lineage = %q", rejected.Cause)
+				}
+			}
+			creates := env.fe.recordedCreates()
+			if len(creates) != wantCreates || len(env.fe.recordedPatches()) != wantPatches {
+				t.Fatal("credential refusal replayed a write inline")
+			}
+
+			env.fe.scriptCreate(0, 0)
+			if previous != nil {
+				env.fe.scriptPatch(previous.MessageID, patchOutcome{})
+			}
+			env.reopen(t)
+			env.pass(t)
+			recovered := env.card(t)
+			if recovered.State != store.DashboardLive || recovered.MessageID == "" {
+				t.Fatalf("independent startup refresh did not recover: %+v", recovered)
+			}
+			if operation == "patch" {
+				if recovered.MessageID != previous.MessageID || recovered.ContentHash == previous.ContentHash ||
+					len(env.fe.recordedPatches()) != 2 || len(env.fe.recordedCreates()) != 1 {
+					t.Fatalf("PATCH recovery did not update the same card: %+v", recovered)
+				}
+			} else {
+				retried := env.fe.recordedCreates()
+				if len(retried) != wantCreates+1 || retried[wantCreates].uuid != creates[wantCreates-1].uuid {
+					t.Fatal("create recovery did not reuse the refused create UUID")
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardDrainWriteAdmission(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		beforeGate bool
+		expire     bool
+	}{
+		{name: "admitted receipt survives and pin stays pending"},
+		{name: "token preparation stops before gate", beforeGate: true},
+		{name: "operation expiry quarantines admitted create", expire: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env := newDashboardEnv(t)
+			snapshot, details := dashboardBlockedFixtures()
+			env.setTasks(snapshot, details)
+			barrier := &dashboardRequestBarrier{reached: make(chan struct{}), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(barrier.release) })
+			defer release()
+			env.fe.mu.Lock()
+			if test.beforeGate {
+				env.fe.authBarrier = barrier
+			} else {
+				env.fe.createBarrier = barrier
+			}
+			env.fe.mu.Unlock()
+
+			drain, stop := context.WithCancel(context.Background())
+			defer stop()
+			operation, expire := context.WithCancelCause(context.Background())
+			defer expire(context.Canceled)
+			done := make(chan error, 1)
+			go func() { done <- env.app.runAttentionDashboard(drain, operation) }()
+			select {
+			case <-barrier.reached:
+			case <-time.After(4 * time.Second):
+				t.Fatal("dashboard did not reach the request barrier")
+			}
+			stop()
+			env.bridge.NotifyDashboardRefresh()
+			if test.expire {
+				expire(context.DeadlineExceeded)
+			} else if !test.beforeGate {
+				release()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("dashboard did not finish draining")
+			}
+
+			if len(env.fe.recordedPins()) != 0 {
+				t.Fatal("draining dashboard dispatched a pin")
+			}
+			if test.beforeGate {
+				row, err := env.db.DashboardCard(context.Background(), "main-bot", dashboardChat)
+				if err != nil || row != nil || len(env.fe.recordedCreates()) != 0 {
+					t.Fatalf("dashboard acquired or dispatched during drain: row=%+v err=%v", row, err)
+				}
+				return
+			}
+			if len(env.fe.recordedCreates()) != 1 {
+				t.Fatal("dashboard did not dispatch exactly the admitted create")
+			}
+			row := env.card(t)
+			if test.expire {
+				if row.State != store.DashboardQuarantined || row.MessageID != "" {
+					t.Fatalf("expired operation lost uncertainty: %+v", row)
+				}
+			} else if row.State != store.DashboardLive || row.MessageID != "om_dash_1" || row.PinState != store.DashboardPinPending {
+				t.Fatalf("admitted receipt did not survive drain: %+v", row)
+			}
+		})
+	}
+}
+
+func TestDashboardIdlePatchReconciliation(t *testing.T) {
+	original := dashboardReadRecovery
+	dashboardReadRecovery = 35 * time.Millisecond
+	t.Cleanup(func() { dashboardReadRecovery = original })
+
+	for _, name := range []string{"same refresh", "startup rehydration", "receipt persistence failure", "desired changed before proof"} {
+		t.Run(name, func(t *testing.T) {
+			env := newDashboardEnv(t)
+			snapshot, details := dashboardBlockedFixtures()
+			env.setTasks(snapshot, details)
+			env.pass(t)
+			initial := env.card(t)
+			env.setTasks(nil, nil)
+
+			if name == "receipt persistence failure" {
+				err := env.db.Change(context.Background(), func(tx *store.Tx) error {
+					_, err := tx.Exec(`CREATE TRIGGER reject_dashboard_patch_receipt
+						BEFORE UPDATE ON dashboard_cards
+						WHEN OLD.state='patching' AND NEW.state='live'
+						BEGIN SELECT RAISE(FAIL, 'offline receipt failure'); END`)
+					return err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				env.fe.scriptPatch(initial.MessageID, patchOutcome{status: http.StatusBadGateway, code: 99991663})
+			}
+			if name == "startup rehydration" {
+				env.pass(t)
+				env.reopen(t)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- env.app.runAttentionDashboard(ctx, ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+
+			if name != "receipt persistence failure" {
+				waitForDashboard(t, func() bool {
+					return len(env.fe.recordedGets()) >= 1
+				}, "idle GET of the old view")
+				parked := env.card(t)
+				if parked.State != store.DashboardQuarantined || parked.ContentHash != initial.ContentHash {
+					t.Fatalf("old view changed the acknowledged card: %+v", parked)
+				}
+				if name == "desired changed before proof" {
+					env.setTasks(snapshot, details)
+					waitForDashboard(t, func() bool { return len(env.fe.recordedGets()) >= 2 }, "another old view after desired state changed")
+					if len(env.fe.recordedPatches()) != 1 {
+						t.Fatal("changed work caused a write before proof")
+					}
+					env.fe.scriptPatch(initial.MessageID, patchOutcome{})
+					env.fe.setRemote(initial.MessageID, parked.PendingContent)
+					waitForDashboard(t, func() bool {
+						row := env.card(t)
+						return len(env.fe.recordedPatches()) == 2 && row.State == store.DashboardLive &&
+							row.MessageID == initial.MessageID && row.ContentHash == initial.ContentHash
+					}, "new desired view to replace the proven update")
+					return
+				}
+				env.fe.setRemote(initial.MessageID, parked.PendingContent)
+			}
+			waitForDashboard(t, func() bool {
+				row := env.card(t)
+				return row.State == store.DashboardLive && row.ContentHash != initial.ContentHash
+			}, "idle reconciliation of the intended PATCH")
+			if row := env.card(t); row.MessageID != initial.MessageID || row.PendingHash != "" {
+				t.Fatalf("idle GET changed message identity or left the claim: %+v", row)
+			}
+			if gets := env.fe.recordedGets(); len(gets) == 0 || (name != "receipt persistence failure" && len(gets) < 2) {
+				t.Fatalf("reconciliation GETs = %v", gets)
+			}
+			if len(env.fe.recordedPatches()) != 1 || len(env.fe.recordedCreates()) != 1 {
+				t.Fatal("idle reconciliation replayed a write")
+			}
+		})
+	}
+}
+
+func TestDashboardIdlePatchBudgetAndGuidance(t *testing.T) {
+	original := dashboardReadRecovery
+	dashboardReadRecovery = 25 * time.Millisecond
+	t.Cleanup(func() { dashboardReadRecovery = original })
+	env := newDashboardEnv(t)
+	snapshot, details := dashboardBlockedFixtures()
+	env.setTasks(snapshot, details)
+	env.pass(t)
+	initial := env.card(t)
+	env.setTasks(nil, nil)
+	env.fe.scriptPatch(initial.MessageID, patchOutcome{status: http.StatusBadGateway, code: 99991663})
+	other := env.cfg.Routes[0]
+	other.ChatID = "oc_other_chat"
+	env.app.Config.Routes = append(env.app.Config.Routes, other)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- env.app.runAttentionDashboard(ctx, ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+
+	waitForDashboard(t, func() bool { return len(env.fe.recordedGets()) >= 1 }, "first read of the old view")
+	// A GET failure with a deletion-looking body must leave the exact card
+	// parked. Changed desired work would create on the unrelated route.
+	env.fe.mu.Lock()
+	env.fe.getOutcomes[initial.MessageID] = patchOutcome{status: http.StatusBadGateway, code: 230110}
+	env.fe.mu.Unlock()
+	env.setTasks(snapshot, details)
+	waitForDashboard(t, func() bool {
+		return len(env.fe.recordedGets()) >= dashboardReconcileAttempts
+	}, "idle GET budget")
+	time.Sleep(3 * dashboardReadRecovery)
+	if gets := env.fe.recordedGets(); len(gets) != dashboardReconcileAttempts {
+		t.Fatalf("GET budget was not bounded: %v", gets)
+	}
+	if row := env.card(t); row.State != store.DashboardQuarantined || row.ContentHash != initial.ContentHash {
+		t.Fatalf("old view or failed GET released the claim: %+v", row)
+	}
+	if len(env.fe.recordedCreates()) != 1 || len(env.fe.recordedPatches()) != 1 || env.daemon.snapshotsGetTotal() != 2 {
+		t.Fatal("idle PATCH recovery scanned tasks, dispatched a write, or refreshed an unrelated route")
+	}
+	logged := env.log.text()
+	for _, want := range []string{"dashboard PATCH quarantined", "ask a chat administrator", "restart the bridge", initial.MessageID, "status=502 code=230110"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("recovery warning missing %q: %s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "private-refusal") {
+		t.Fatal("Feishu response body leaked into recovery warning")
+	}
+}
+
+func TestDashboardDrainDefersAuthorizedReplacement(t *testing.T) {
+	env := newDashboardEnv(t)
+	snapshot, details := dashboardBlockedFixtures()
+	env.setTasks(snapshot, details)
+	env.pass(t)
+	initial := env.card(t)
+	env.setTasks(nil, nil)
+	env.fe.scriptPatch(initial.MessageID, patchOutcome{status: http.StatusBadRequest, code: 230110})
+	barrier := &dashboardRequestBarrier{reached: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(barrier.release) })
+	defer release()
+	env.fe.mu.Lock()
+	env.fe.patchBarrier = barrier
+	env.fe.mu.Unlock()
+
+	drain, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- env.app.runAttentionDashboard(drain, context.Background()) }()
+	select {
+	case <-barrier.reached:
+	case <-time.After(4 * time.Second):
+		t.Fatal("dashboard did not send the PATCH")
+	}
+	stop()
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("dashboard did not drain")
+	}
+	row := env.card(t)
+	if row.State != store.DashboardAbsent || row.Cause != store.DashboardReplacedCausePrefix+initial.MessageID {
+		t.Fatalf("admitted PATCH lost its disappearance receipt: %+v", row)
+	}
+	if len(env.fe.recordedCreates()) != 1 || len(env.fe.recordedPins()) != 1 {
+		t.Fatal("dashboard dispatched the replacement during drain")
+	}
+
+	env.pass(t)
+	replacement := env.card(t)
+	if replacement.State != store.DashboardLive || replacement.MessageID == initial.MessageID || len(env.fe.recordedCreates()) != 2 {
+		t.Fatalf("independent refresh did not use authorized replacement: %+v", replacement)
 	}
 }

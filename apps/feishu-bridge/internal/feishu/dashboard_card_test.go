@@ -18,7 +18,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func dashboardTestContent() DashboardCardContent {
@@ -935,5 +937,87 @@ func TestRenderDashboardCardUnverified(t *testing.T) {
 	}
 	if !strings.Contains(empty, `"template":"green"`) || !strings.Contains(empty, dashboardEmptyLine) {
 		t.Fatalf("zero unverified empty view must stay green: %s", empty)
+	}
+}
+
+func TestDashboardWriteCredentialRefusalExchange(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
+		for _, test := range []struct {
+			name         string
+			status, code int
+			badEnvelope  bool
+			concurrent   bool
+			wantRefusal  bool
+			wantToken    string
+			wantFetches  int32
+		}{
+			{name: "confirmed refusal", status: 200, code: 99991663, wantRefusal: true, wantToken: "token-2", wantFetches: 2},
+			{name: "refusal keeps concurrently refreshed credential", status: 200, code: 99991671, concurrent: true, wantRefusal: true, wantToken: "newer-token", wantFetches: 1},
+			{name: "ambiguous malformed response", status: 200, code: 99991663, badEnvelope: true, wantToken: "token-1", wantFetches: 1},
+			{name: "ambiguous gateway response", status: 502, code: 99991663, wantToken: "token-1", wantFetches: 1},
+			{name: "ambiguous unknown status", status: 401, code: 99991663, wantToken: "token-1", wantFetches: 1},
+			{name: "auth body at a generic refusal status", status: 403, code: 99991663, wantToken: "token-1", wantFetches: 1},
+		} {
+			t.Run(method+"/"+test.name, func(t *testing.T) {
+				var tokenFetches, writes atomic.Int32
+				bearers := make(chan string, 4)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == tokenPath {
+						token := tokenFetches.Add(1)
+						respondJSON(w, 200, fmt.Sprintf(`{"code":0,"tenant_access_token":"token-%d","expire":7200}`, token))
+						return
+					}
+					if r.Method != method {
+						t.Errorf("write method = %s, want %s", r.Method, method)
+					}
+					bearers <- r.Header.Get("Authorization")
+					if writes.Add(1) > 1 {
+						respondJSON(w, 200, `{"code":0,"data":{"message_id":"om_dash_card"}}`)
+						return
+					}
+					msg := `"private-response"`
+					if test.badEnvelope {
+						msg = `{"private-response":"token-1"}`
+					}
+					respondJSON(w, test.status, fmt.Sprintf(`{"code":%d,"msg":%s}`, test.code, msg))
+				}))
+				defer srv.Close()
+				client := New(Options{AppID: "app", AppSecret: "secret", Domain: srv.URL, HTTPClient: srv.Client()})
+				call := func(gate func(context.Context) error) error {
+					if method == http.MethodPost {
+						_, err := client.SendDashboardCard(context.Background(), "oc_dash_chat", "dashboard", `{}`, gate)
+						return err
+					}
+					return client.PatchDashboardCard(context.Background(), "om_dash_card", `{}`, gate)
+				}
+				err := call(func(context.Context) error {
+					if test.concurrent {
+						client.tokens.mu.Lock()
+						client.tokens.token = "newer-token"
+						client.tokens.expireAt = time.Now().Add(time.Hour)
+						client.tokens.mu.Unlock()
+					}
+					return nil
+				})
+				if err == nil || errors.Is(err, ErrDashboardCardRefused) != test.wantRefusal ||
+					errors.Is(err, ErrIntakeCardRejected) || errors.Is(err, ErrDashboardCardMissing) {
+					t.Fatalf("credential classification = %v", err)
+				}
+				if !strings.Contains(err.Error(), fmt.Sprintf("status=%d code=%d", test.status, test.code)) ||
+					strings.Contains(err.Error(), "private-response") || strings.Contains(err.Error(), "token-1") ||
+					strings.Contains(err.Error(), srv.URL) || strings.ContainsAny(err.Error(), "\r\n") {
+					t.Fatalf("unsafe or incomplete diagnostic: %q", err)
+				}
+				if writes.Load() != 1 || tokenFetches.Load() != 1 || <-bearers != "Bearer token-1" {
+					t.Fatal("first write was replayed or used an unexpected credential")
+				}
+				if err := call(nil); err != nil {
+					t.Fatalf("independent write: %v", err)
+				}
+				if writes.Load() != 2 || tokenFetches.Load() != test.wantFetches || <-bearers != "Bearer "+test.wantToken {
+					t.Fatal("independent write used an unexpected credential")
+				}
+			})
+		}
 	}
 }

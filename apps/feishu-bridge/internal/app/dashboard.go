@@ -40,6 +40,7 @@ var (
 
 // dashboardReconcileTimeout bounds one read-only reconciliation GET.
 const dashboardReconcileTimeout = 15 * time.Second
+const dashboardReconcileAttempts = 5
 
 // dashboardMaxDownstreamIDs caps the dependent issue keys rendered per row;
 // the count is always exact and the overflow is disclosed inline.
@@ -66,20 +67,55 @@ func dashboardEnabled(cfg *config.Config) bool {
 // loop that refreshes every enabled route's card. It exits only when the
 // drain context is cancelled; per-pass errors are logged with bounded,
 // redacted single-line causes and never fail the bridge.
-func (a *App) runAttentionDashboard(drain, _ context.Context) error {
+func (a *App) runAttentionDashboard(drain, operation context.Context) error {
 	// Databases already stamped at the current schema version by an earlier
 	// binary never re-run migrate(), so the enabled worker initializes the
 	// dashboard table once at startup; a failure is a supervision error.
 	if err := a.Store.EnsureDashboardSchema(drain); err != nil {
 		return errors.New("dashboard schema: " + store.RootReactionPersistenceCause(err))
 	}
-	// Only routes with incomplete required reads join the recovery cadence.
-	// An ordinary event still refreshes all enabled routes.
-	incomplete := a.dashboardPass(drain, nil)
+	// An event refreshes all routes. Idle recovery only visits routes with
+	// incomplete scans or with a known PATCH still within its GET budget.
+	type patchRecovery struct {
+		generation string
+		remaining  int
+	}
+	recovery := make(map[int]patchRecovery)
+	var results map[int]dashboardRefreshResult
+	refresh := func(only map[int]bool) {
+		next := a.dashboardPass(drain, operation, only)
+		for i, result := range next {
+			patch := recovery[i]
+			switch {
+			case result.pendingPatch == "":
+				delete(recovery, i)
+			case patch.generation != result.pendingPatch:
+				recovery[i] = patchRecovery{result.pendingPatch, dashboardReconcileAttempts}
+			}
+		}
+		for i := range recovery {
+			if _, pending := next[i]; !pending && (only == nil || only[i]) {
+				delete(recovery, i)
+			}
+		}
+		results = next
+	}
+	refresh(nil)
 	for drain.Err() == nil {
+		due := make(map[int]bool)
+		for i, result := range results {
+			if result.incomplete {
+				due[i] = true
+			}
+		}
+		for i, patch := range recovery {
+			if patch.remaining > 0 {
+				due[i] = true
+			}
+		}
 		wait := drain
 		cancel := func() {}
-		if len(incomplete) > 0 {
+		if len(due) > 0 {
 			wait, cancel = context.WithTimeout(drain, dashboardReadRecovery)
 		}
 		err := a.Bridge.DashboardRefresh(wait)
@@ -88,7 +124,14 @@ func (a *App) runAttentionDashboard(drain, _ context.Context) error {
 			return nil
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			incomplete = a.dashboardPass(drain, incomplete)
+			for i := range due {
+				patch := recovery[i]
+				if patch.remaining > 0 {
+					patch.remaining--
+					recovery[i] = patch
+				}
+			}
+			refresh(due)
 			continue
 		}
 		if err != nil {
@@ -102,19 +145,39 @@ func (a *App) runAttentionDashboard(drain, _ context.Context) error {
 		case <-timer.C:
 		}
 		a.Bridge.CoalesceDashboardRefresh()
-		incomplete = a.dashboardPass(drain, nil)
+		refresh(nil)
 	}
 	return nil
 }
 
-// dashboardPass shares one snapshot fanout and returns the routes with
-// incomplete required reads. Pass nil to refresh every enabled route.
-func (a *App) dashboardPass(ctx context.Context, only map[int]bool) map[int]bool {
-	incomplete := make(map[int]bool)
+type dashboardRefreshResult struct {
+	incomplete   bool
+	pendingPatch string // owning generation of a PATCH awaiting evidence
+}
+
+// dashboardPass shares one lazy snapshot fanout. A parked route can first
+// check the exact message without scanning tasks. Pass nil for all routes.
+func (a *App) dashboardPass(ctx, operation context.Context, only map[int]bool) map[int]dashboardRefreshResult {
+	results := make(map[int]dashboardRefreshResult)
 	var (
 		snapshots     *digestSnapshots
 		downstreamIDs map[string][]string
 	)
+	snapshot := func() (*digestSnapshots, map[string][]string) {
+		if snapshots == nil {
+			snapshots = a.digestNodeSnapshots(ctx)
+			for _, snapshot := range snapshots.byNode {
+				if !dashboardSnapshotComplete(snapshot) {
+					snapshots.failed = append(snapshots.failed, snapshot.nodeID)
+					a.logger().Warn("dashboard snapshot incomplete; keeping the last good view", "node", snapshot.nodeID)
+				}
+			}
+			if !snapshots.partial() {
+				downstreamIDs = digestDownstreamIDs(snapshots)
+			}
+		}
+		return snapshots, downstreamIDs
+	}
 	for i, route := range a.Config.Routes {
 		if ctx.Err() != nil {
 			break
@@ -128,23 +191,12 @@ func (a *App) dashboardPass(ctx context.Context, only map[int]bool) map[int]bool
 			a.logger().Warn("dashboard route lacks a daemon owner or bot", "repo", route.Repo, "bot", route.Bot)
 			continue
 		}
-		if snapshots == nil {
-			snapshots = a.digestNodeSnapshots(ctx)
-			for _, snapshot := range snapshots.byNode {
-				if !dashboardSnapshotComplete(snapshot) {
-					snapshots.failed = append(snapshots.failed, snapshot.nodeID)
-					a.logger().Warn("dashboard snapshot incomplete; keeping the last good view", "node", snapshot.nodeID)
-				}
-			}
-			if !snapshots.partial() {
-				downstreamIDs = digestDownstreamIDs(snapshots)
-			}
-		}
-		if a.dashboardRouteRefresh(ctx, bot, route, client, snapshots, downstreamIDs) {
-			incomplete[i] = true
+		result := a.dashboardRouteRefresh(ctx, operation, bot, route, client, snapshot)
+		if result.incomplete || result.pendingPatch != "" {
+			results[i] = result
 		}
 	}
-	return incomplete
+	return results
 }
 
 func dashboardSnapshotComplete(snapshot *digestSnapshot) bool {
@@ -394,13 +446,13 @@ func dashboardUUIDKey(bot, chatID, cause string) string {
 // dashboardRouteRefresh brings one route's durable card in line with the
 // route's live state: restart-safety quarantine, optional read-only
 // reconciliation, the bounded scan, and the guarded create/PATCH dispatch.
-func (a *App) dashboardRouteRefresh(ctx context.Context, bot *feishu.Client, route config.Route,
-	client *daemonclient.Client, snapshots *digestSnapshots, downstreamIDs map[string][]string) bool {
+func (a *App) dashboardRouteRefresh(ctx, operation context.Context, bot *feishu.Client, route config.Route,
+	client *daemonclient.Client, snapshot func() (*digestSnapshots, map[string][]string)) dashboardRefreshResult {
 	card, err := a.Store.DashboardCard(ctx, route.Bot, route.ChatID)
 	if err != nil {
 		a.logger().Warn("dashboard card lookup failed", "repo", route.Repo,
 			"cause", store.RootReactionPersistenceCause(err))
-		return false
+		return dashboardRefreshResult{}
 	}
 	if card != nil {
 		switch card.State {
@@ -411,50 +463,58 @@ func (a *App) dashboardRouteRefresh(ctx context.Context, bot *feishu.Client, rou
 				"in-flight write from a previous run"); err != nil {
 				a.logger().Warn("dashboard leftover quarantine failed", "repo", route.Repo,
 					"cause", store.RootReactionPersistenceCause(err))
-				return false
+				if card.State == store.DashboardPatching {
+					return dashboardRefreshResult{pendingPatch: card.Generation}
+				}
+				return dashboardRefreshResult{}
 			}
 			card.State = store.DashboardQuarantined
 			fallthrough
 		case store.DashboardQuarantined, store.DashboardUnpinning:
-			var readIncomplete bool
-			card, readIncomplete = a.dashboardReconcile(ctx, bot, route, card)
+			generation := card.Generation
+			var pending bool
+			card, pending = a.dashboardReconcile(ctx, bot, route, card)
 			if card == nil {
-				return readIncomplete
+				if pending {
+					return dashboardRefreshResult{pendingPatch: generation}
+				}
+				return dashboardRefreshResult{}
 			}
 		}
 	}
 
+	snapshots, downstreamIDs := snapshot()
 	items, unverified, complete := a.dashboardRouteItems(ctx, client, route, snapshots, downstreamIDs)
 	if !complete {
 		a.logger().Warn("dashboard reads incomplete; keeping the last good view", "repo", route.Repo)
-		return true
+		return dashboardRefreshResult{incomplete: true}
 	}
 	rendered, err := feishu.RenderDashboardCard(dashboardCardContent(items, unverified))
 	if err != nil {
 		a.logger().Warn("dashboard render failed; keeping the last good view", "repo", route.Repo, "cause", err.Error())
-		return false
+		return dashboardRefreshResult{}
 	}
 	hash := dashboardFingerprint(rendered)
 	if card != nil && card.State == store.DashboardRetiring {
-		if !a.dashboardRetire(ctx, bot, route, card) {
-			return false
+		if !a.dashboardRetire(ctx, operation, bot, route, card) {
+			return dashboardRefreshResult{}
 		}
 		card = dashboardReplacement(card)
 	}
 	switch {
 	case card == nil || card.State == store.DashboardAbsent:
 		if len(items) == 0 && (card == nil || !strings.HasPrefix(card.Cause, store.DashboardReplacedCausePrefix)) {
-			return false // A new route needs confirmed actionable work to create.
+			return dashboardRefreshResult{} // A new route needs confirmed actionable work to create.
 		}
-		a.dashboardDispatchCreate(ctx, bot, route, card, rendered, hash)
+		a.dashboardDispatchCreate(ctx, operation, bot, route, card, rendered, hash)
 	case card.State == store.DashboardLive:
 		if card.ContentHash != hash {
-			a.dashboardDispatchPatch(ctx, bot, route, card, rendered, hash)
+			return dashboardRefreshResult{pendingPatch: a.dashboardDispatchPatch(ctx, operation, bot, route, card, rendered, hash)}
 		} else if card.PinState == store.DashboardPinPending {
-			a.dashboardDispatchPin(ctx, bot, route, card.MessageID)
+			a.dashboardDispatchPin(ctx, operation, bot, route, card.MessageID)
 		}
 	}
-	return false
+	return dashboardRefreshResult{}
 }
 
 func dashboardReplacement(card *store.DashboardCard) *store.DashboardCard {
@@ -474,9 +534,12 @@ func (a *App) dashboardReconcile(ctx context.Context, bot *feishu.Client, route 
 	cancel()
 	if errors.Is(err, feishu.ErrDashboardCardMissing) {
 		if err := a.Store.ReleaseDashboardReplacement(ctx, route.Bot, route.ChatID, card.Generation, card.MessageID); err != nil {
-			a.logger().Warn("dashboard disappearance receipt could not be saved", "repo", route.Repo,
-				"cause", store.RootReactionPersistenceCause(err))
-			return nil, false
+			if card.State == store.DashboardUnpinning {
+				a.logDashboardRetirement(route, card.MessageID, errors.New(store.RootReactionPersistenceCause(err)))
+				return nil, false
+			}
+			a.logDashboardPatchQuarantine(route, card.MessageID, "disappearance receipt could not be saved: "+store.RootReactionPersistenceCause(err))
+			return nil, true
 		}
 		return dashboardReplacement(card), false
 	}
@@ -485,38 +548,50 @@ func (a *App) dashboardReconcile(ctx context.Context, bot *feishu.Client, route 
 		return nil, false
 	}
 	if err != nil {
-		a.logger().Warn("dashboard reconciliation read failed; quarantine kept",
-			"repo", route.Repo, "cause", err.Error())
+		a.logDashboardPatchQuarantine(route, card.MessageID, err.Error())
 		return nil, true
 	}
 	if !feishu.DashboardContentEqual(remote, card.PendingContent) {
-		a.logger().Warn("dashboard reconciliation found a different remote view; quarantine kept", "repo", route.Repo)
-		return nil, false
+		a.logDashboardPatchQuarantine(route, card.MessageID, "remote view differs from the intended update")
+		return nil, true
 	}
 	if err := a.Store.ReleaseDashboardQuarantine(ctx, route.Bot, route.ChatID, card.Generation, card.PendingHash, card.PendingContent); err != nil {
-		a.logger().Warn("dashboard reconciliation release failed; quarantine kept", "repo", route.Repo,
-			"cause", store.RootReactionPersistenceCause(err))
-		return nil, false
+		a.logDashboardPatchQuarantine(route, card.MessageID, "reconciliation receipt could not be saved: "+store.RootReactionPersistenceCause(err))
+		return nil, true
 	}
 	card.State = store.DashboardLive
 	card.Content, card.ContentHash = card.PendingContent, card.PendingHash
 	return card, false
 }
 
+func (a *App) logDashboardPatchQuarantine(route config.Route, messageID, cause string) {
+	a.logger().Warn("dashboard PATCH quarantined; if permitted, ask a chat administrator to recall this exact dashboard message, then restart the bridge to verify its disappearance",
+		"repo", route.Repo, "message_id", messageID, "cause", cause)
+}
+
 // dashboardRetire only releases an expired card after a confirmed unpin or
 // when the durable pin outcome proves the bridge never pinned this message.
-func (a *App) dashboardRetire(ctx context.Context, bot *feishu.Client, route config.Route, card *store.DashboardCard) bool {
+func (a *App) dashboardRetire(ctx, operation context.Context, bot *feishu.Client, route config.Route, card *store.DashboardCard) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if card.PinState != store.DashboardPinPending && card.PinState != store.DashboardPinRefused {
-		unpinCtx, cancel := context.WithTimeout(ctx, sendTimeout)
-		err := bot.UnpinDashboardCard(unpinCtx, card.MessageID, func(gateCtx context.Context) error {
+		claimed := false
+		unpinCtx, cancel, gate := dashboardWriteContext(ctx, operation, func(gateCtx context.Context) error {
 			if err := a.Store.BeginDashboardUnpin(gateCtx, route.Bot, route.ChatID, card.Generation, card.MessageID); err != nil {
 				return errors.New("dashboard unpin claim: " + store.RootReactionPersistenceCause(err))
 			}
+			claimed = true
 			return nil
 		})
+		err := bot.UnpinDashboardCard(unpinCtx, card.MessageID, gate)
 		cancel()
 		if err != nil {
-			a.logDashboardRetirement(route, card.MessageID, err)
+			if claimed {
+				a.logDashboardRetirement(route, card.MessageID, err)
+			} else if ctx.Err() == nil {
+				a.logger().Warn("dashboard unpin blocked before dispatch", "repo", route.Repo, "cause", err.Error())
+			}
 			return false
 		}
 	}
@@ -527,6 +602,34 @@ func (a *App) dashboardRetire(ctx context.Context, bot *feishu.Client, route con
 		return false
 	}
 	return true
+}
+
+// dashboardWriteContext stops preparation on drain, then gives the durable
+// claim both cancellation signals. A committed claim owns the send, which
+// thereafter only observes the operation context and the transport timeout.
+func dashboardWriteContext(drain, operation context.Context, claim func(context.Context) error) (
+	context.Context, context.CancelFunc, func(context.Context) error,
+) {
+	request, cancel := context.WithTimeout(operation, sendTimeout)
+	stopDrain := context.AfterFunc(drain, cancel)
+	if drain.Err() != nil {
+		cancel()
+	}
+	gate := func(requestCtx context.Context) error {
+		stopDrain()
+		if err := drain.Err(); err != nil {
+			return err
+		}
+		if err := requestCtx.Err(); err != nil {
+			return err
+		}
+		claimCtx, cancelClaim := context.WithCancel(drain)
+		stopRequest := context.AfterFunc(requestCtx, cancelClaim)
+		defer stopRequest()
+		defer cancelClaim()
+		return claim(claimCtx)
+	}
+	return request, func() { stopDrain(); cancel() }, gate
 }
 
 func (a *App) logDashboardRetirement(route config.Route, messageID string, err error) {
@@ -542,15 +645,18 @@ func (a *App) logDashboardRetirement(route config.Route, messageID string, err e
 // claim in the transport's beforeDispatch gate (after token + request
 // preparation, immediately before the one POST), commits the message id and
 // successful content hash on receipt, and classifies every outcome.
-func (a *App) dashboardDispatchCreate(ctx context.Context, bot *feishu.Client, route config.Route,
+func (a *App) dashboardDispatchCreate(ctx, operation context.Context, bot *feishu.Client, route config.Route,
 	card *store.DashboardCard, rendered, hash string) {
+	if ctx.Err() != nil {
+		return
+	}
 	cause := ""
 	if card != nil {
 		cause = card.Cause
 	}
 	generation := ""
 	claimed := false
-	gate := func(gateCtx context.Context) error {
+	sendCtx, cancel, gate := dashboardWriteContext(ctx, operation, func(gateCtx context.Context) error {
 		gen, acquired, err := a.Store.BeginDashboardCreate(gateCtx, route.Bot, route.ChatID, hash, rendered)
 		if err != nil {
 			return errors.New("dashboard create claim: " + store.RootReactionPersistenceCause(err))
@@ -561,8 +667,7 @@ func (a *App) dashboardDispatchCreate(ctx context.Context, bot *feishu.Client, r
 		generation = gen
 		claimed = true
 		return nil
-	}
-	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	})
 	defer cancel()
 	sent, err := bot.SendDashboardCard(sendCtx, route.ChatID, dashboardUUIDKey(route.Bot, route.ChatID, cause), rendered, gate)
 	// Finalize persists run on a detached grace context: a cancelled or
@@ -579,12 +684,12 @@ func (a *App) dashboardDispatchCreate(ctx context.Context, bot *feishu.Client, r
 		if perr := persist(func(persistCtx context.Context) error {
 			return a.Store.CompleteDashboardCreate(persistCtx, route.Bot, route.ChatID, generation, sent.MessageID)
 		}); perr != nil {
-			a.quarantineDashboard(ctx, route, generation,
+			a.quarantineDashboard(route, generation, "",
 				"create receipt persist failed: "+store.RootReactionPersistenceCause(perr))
 			return
 		}
 		a.logger().Info("dashboard card created", "repo", route.Repo)
-		a.dashboardDispatchPin(ctx, bot, route, sent.MessageID)
+		a.dashboardDispatchPin(ctx, operation, bot, route, sent.MessageID)
 	case errors.Is(err, errDashboardClaimBlocked):
 		a.logger().Warn("dashboard create blocked; claimed elsewhere", "repo", route.Repo)
 	case !claimed:
@@ -592,7 +697,7 @@ func (a *App) dashboardDispatchCreate(ctx context.Context, bot *feishu.Client, r
 		// next pass retries from scratch.
 		a.logger().Warn("dashboard create blocked before dispatch; kept unclaimed",
 			"repo", route.Repo, "cause", err.Error())
-	case errors.Is(err, feishu.ErrIntakeCardRejected):
+	case errors.Is(err, feishu.ErrIntakeCardRejected), errors.Is(err, feishu.ErrDashboardCardRefused):
 		// Definite refusal: Feishu processed and refused the create, so
 		// nothing exists remotely; release for a clean retry.
 		a.logger().Warn("dashboard create refused; released for retry", "repo", route.Repo, "cause", err.Error())
@@ -604,7 +709,7 @@ func (a *App) dashboardDispatchCreate(ctx context.Context, bot *feishu.Client, r
 		}
 	default:
 		// Uncertain: the POST may or may not have created the card.
-		a.quarantineDashboard(ctx, route, generation, "dashboard create outcome unknown: "+err.Error())
+		a.quarantineDashboard(route, generation, "", "dashboard create outcome unknown: "+err.Error())
 	}
 }
 
@@ -614,11 +719,14 @@ func (a *App) dashboardDispatchCreate(ctx context.Context, bot *feishu.Client, r
 // fingerprint. Definite refusals release the old view (card operable); the
 // exact documented missing/recalled response authorizes the replacement;
 // everything ambiguous quarantines for read-only reconciliation.
-func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, route config.Route,
-	card *store.DashboardCard, rendered, hash string) {
+func (a *App) dashboardDispatchPatch(ctx, operation context.Context, bot *feishu.Client, route config.Route,
+	card *store.DashboardCard, rendered, hash string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
 	generation := ""
 	claimed := false
-	gate := func(gateCtx context.Context) error {
+	sendCtx, cancel, gate := dashboardWriteContext(ctx, operation, func(gateCtx context.Context) error {
 		gen, acquired, err := a.Store.BeginDashboardPatch(gateCtx, route.Bot, route.ChatID, card.MessageID, card.ContentHash, hash, rendered)
 		if err != nil {
 			return errors.New("dashboard patch claim: " + store.RootReactionPersistenceCause(err))
@@ -629,8 +737,7 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 		generation = gen
 		claimed = true
 		return nil
-	}
-	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	})
 	defer cancel()
 	err := bot.PatchDashboardCard(sendCtx, card.MessageID, rendered, gate)
 	persist := func(fn func(persistCtx context.Context) error) error {
@@ -641,13 +748,13 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 		if perr := persist(func(persistCtx context.Context) error {
 			return a.Store.CompleteDashboardPatch(persistCtx, route.Bot, route.ChatID, generation)
 		}); perr != nil {
-			a.quarantineDashboard(ctx, route, generation,
+			a.quarantineDashboard(route, generation, card.MessageID,
 				"patch receipt persist failed: "+store.RootReactionPersistenceCause(perr))
-			return
+			return generation
 		}
 		a.logger().Info("dashboard card updated", "repo", route.Repo)
 		if card.PinState == store.DashboardPinPending {
-			a.dashboardDispatchPin(ctx, bot, route, card.MessageID)
+			a.dashboardDispatchPin(ctx, operation, bot, route, card.MessageID)
 		}
 	case errors.Is(err, errDashboardClaimBlocked):
 		a.logger().Warn("dashboard patch blocked; claimed elsewhere", "repo", route.Repo)
@@ -666,21 +773,21 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 		}); rerr != nil {
 			a.logger().Error("dashboard replacement persist failed", "repo", route.Repo,
 				"cause", store.RootReactionPersistenceCause(rerr))
-			return
+			return ""
 		}
-		a.dashboardDispatchCreate(ctx, bot, route, dashboardReplacement(card), rendered, hash)
+		a.dashboardDispatchCreate(ctx, operation, bot, route, dashboardReplacement(card), rendered, hash)
 	case errors.Is(err, feishu.ErrDashboardCardExpired):
 		if rerr := persist(func(persistCtx context.Context) error {
 			return a.Store.MarkDashboardRetiring(persistCtx, route.Bot, route.ChatID, generation, card.MessageID)
 		}); rerr != nil {
 			a.logger().Warn("dashboard expiration persist failed", "repo", route.Repo,
 				"cause", store.RootReactionPersistenceCause(rerr))
-			return
+			return ""
 		}
 		retiring := *card
 		retiring.Generation = generation
-		if a.dashboardRetire(ctx, bot, route, &retiring) {
-			a.dashboardDispatchCreate(ctx, bot, route, dashboardReplacement(card), rendered, hash)
+		if a.dashboardRetire(ctx, operation, bot, route, &retiring) {
+			a.dashboardDispatchCreate(ctx, operation, bot, route, dashboardReplacement(card), rendered, hash)
 		}
 	case errors.Is(err, feishu.ErrDashboardCardRefused):
 		// Definite not-applied refusal: the card stays operable with its
@@ -696,8 +803,10 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 	default:
 		// Ambiguous: durable quarantine, later released only through the
 		// read-only GET reconciliation with proven remote equality.
-		a.quarantineDashboard(ctx, route, generation, "dashboard patch outcome unknown: "+err.Error())
+		a.quarantineDashboard(route, generation, card.MessageID, "dashboard patch outcome unknown: "+err.Error())
+		return generation
 	}
+	return ""
 }
 
 // dashboardDispatchPin performs the best-effort one-shot pin. The durable
@@ -707,9 +816,12 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 // attempted again: no retry of the same pin, and a pinning marker left
 // behind by a crashed process stays terminal. Failures log bounded redacted
 // warnings while the card remains operable.
-func (a *App) dashboardDispatchPin(ctx context.Context, bot *feishu.Client, route config.Route, messageID string) {
+func (a *App) dashboardDispatchPin(ctx, operation context.Context, bot *feishu.Client, route config.Route, messageID string) {
+	if ctx.Err() != nil {
+		return
+	}
 	claimed := false
-	gate := func(gateCtx context.Context) error {
+	pinCtx, cancel, gate := dashboardWriteContext(ctx, operation, func(gateCtx context.Context) error {
 		acquired, err := a.Store.BeginDashboardPin(gateCtx, route.Bot, route.ChatID, messageID)
 		if err != nil {
 			return errors.New("dashboard pin claim: " + store.RootReactionPersistenceCause(err))
@@ -719,8 +831,7 @@ func (a *App) dashboardDispatchPin(ctx context.Context, bot *feishu.Client, rout
 		}
 		claimed = true
 		return nil
-	}
-	pinCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	})
 	err := bot.PinDashboardCard(pinCtx, messageID, gate)
 	cancel()
 	switch {
@@ -754,13 +865,17 @@ func (a *App) dashboardDispatchPin(ctx context.Context, bot *feishu.Client, rout
 // recording the uncertain outcome. If even the quarantine persist fails,
 // the row stays in-flight and the next pass's restart-safety check
 // quarantines it.
-func (a *App) quarantineDashboard(ctx context.Context, route config.Route, generation, cause string) {
+func (a *App) quarantineDashboard(route config.Route, generation, messageID, cause string) {
 	err := a.persistRootReactionOutcome(func(persistCtx context.Context) error {
 		return a.Store.QuarantineDashboard(persistCtx, route.Bot, route.ChatID, generation, cause)
 	})
 	if err != nil {
 		a.logger().Error("dashboard quarantine persist failed", "repo", route.Repo,
 			"cause", cause, "persist_cause", store.RootReactionPersistenceCause(err))
+		return
+	}
+	if messageID != "" {
+		a.logDashboardPatchQuarantine(route, messageID, cause)
 		return
 	}
 	a.logger().Warn("dashboard card quarantined", "repo", route.Repo, "cause", cause)
