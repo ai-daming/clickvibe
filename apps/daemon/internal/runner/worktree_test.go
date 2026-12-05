@@ -449,3 +449,27 @@ func TestManagedReviewCleanupRejectsRedirectedIssueAncestor(t *testing.T) {
 		t.Fatalf("review cleanup entered redirected issue: %v", err)
 	}
 }
+
+// TestRemoveReviewManagedTempValidatesIdentity covers the scoped helper's
+// refusals on real managed paths: a review leaf that passes the pathname
+// shape check but violates the managed review identity, and a non-review
+// checkout, must be refused exactly like CleanupReview before any managed
+// state is touched. The removal scope, interrupted real Git removal,
+// sibling/task survival and no-StateDir behavior are exercised at the
+// committed recovery level.
+func TestRemoveReviewManagedTempValidatesIdentity(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 9)
+	first := prepareManagedReview(t, w, lead)
+	// A review leaf that passes the pathname shape check but violates the
+	// managed review identity (no numeric suffix) must be refused.
+	foreign := Workspace{Dir: filepath.Join(filepath.Dir(first.Dir), "issue-9-unmanaged")}
+	err := w.removeReviewManagedTemp(t.Context(), lead, foreign)
+	if err == nil || !strings.Contains(err.Error(), "invalid managed checkout identity") {
+		t.Fatalf("accepted an unmanaged review checkout: %v", err)
+	}
+	if err := w.removeReviewManagedTemp(t.Context(), lead, lead); err == nil ||
+		!strings.Contains(err.Error(), "non-review worktree") {
+		t.Fatalf("accepted a non-review checkout: %v", err)
+	}
+}
