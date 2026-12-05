@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -281,6 +282,233 @@ func TestActorTurnSharesPublicLogReaderAndRunEvents(t *testing.T) {
 	}
 	if len(got) != 4 || got[0] != "run.started" || got[1] != "run.progress" || got[2] != "run.progress" || got[3] != "run.finished" {
 		t.Fatalf("unexpected actor event order: %v", got)
+	}
+}
+
+// TestTraceRedactsPublicActionsAndSummaries pins the publication boundary:
+// the action and analysis summary that ride the SSE run.progress payload and
+// the stored last_action copies are credential-redacted BEFORE folding or
+// clipping, while the raw NDJSON keeps the native evidence.
+func TestTraceRedactsPublicActionsAndSummaries(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+	w, err := Open(ctx, db, root, task, store.Run{TaskID: task.ID, Role: "worker"}, "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	run := w.Run
+	const user, password = "deploy-bot", "s3cret-Password42"
+	const host = "example.invalid"
+	clone := "git clone https://" + user + ":" + password + "@" + host + "/repo.git"
+	// A multiline long command pushes the clone URL across the 1024 bash
+	// action limit, so the clip boundary lands inside the credential value.
+	// Redact and fold run first: the published window then shows the
+	// complete [REDACTED] marker, never a cut of the user or password.
+	bashAction := "bash " + strings.Repeat("x", 985) + " &&\n" + clone
+	if len(bashAction) <= 1024 {
+		t.Fatalf("fixture must exceed the bash action limit: %d", len(bashAction))
+	}
+	// A non-bash action is clipped at 256 runes; place the credential so the
+	// boundary falls inside the password while the redacted form still fits
+	// its marker. The padding is separated by a space so the URL is matched
+	// as a standalone word.
+	messageAction := strings.Repeat("y", 236) + " https://" + user + ":" + password + "@" + host
+	if err := w.Trace(ctx, Entry{Type: "message", Action: messageAction,
+		Detail: map[string]string{"raw": messageAction}}); err != nil {
+		t.Fatalf("trace message: %v", err)
+	}
+	// The public summary folds whitespace and clips at 160 runes; the
+	// credential is redacted before that fold.
+	const token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+	if err := w.Trace(ctx, Entry{Type: "thinking", Action: "reasoning",
+		AnalysisSummary: "Deploy\vBearer\n" + token + "\x00\u2028then " + strings.Repeat("context ", 40),
+		Detail:          map[string]string{"native": "private reasoning " + token}}); err != nil {
+		t.Fatalf("trace thinking: %v", err)
+	}
+	// Folded file targets must stay local workspace-relative paths; the
+	// native target still lands in the raw log detail.
+	if err := w.Trace(ctx, Entry{Type: "file_edit", Action: "file_edit ../../outside/secret.txt",
+		Detail: map[string]string{"path": "../../outside/secret.txt"}}); err != nil {
+		t.Fatalf("trace escaping file_edit: %v", err)
+	}
+	if err := w.Trace(ctx, Entry{Type: "file_edit", Action: "file_edit apps/web/src/app.go",
+		Detail: map[string]string{"path": "apps/web/src/app.go"}}); err != nil {
+		t.Fatalf("trace local file_edit: %v", err)
+	}
+	// Traced last so the stored run row keeps the bash action in last_action.
+	if err := w.Trace(ctx, Entry{Type: "bash", Action: bashAction,
+		Detail: map[string]string{"command": clone}}); err != nil {
+		t.Fatalf("trace bash: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bashPayload, messagePayload, summaryPayload string
+	var fileActions []string
+	for _, event := range events {
+		if event.Type != "run.progress" || event.RunID == nil || *event.RunID != run.ID {
+			continue
+		}
+		var payload struct {
+			Type            string `json:"type"`
+			Action          string `json:"action"`
+			AnalysisSummary string `json:"analysis_summary"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("SSE payload %s: %v", event.Payload, err)
+		}
+		for _, fragment := range []string{user, password, "ghp_"} {
+			if strings.Contains(string(event.Payload), fragment) {
+				t.Fatalf("SSE payload leaks %q: %s", fragment, event.Payload)
+			}
+		}
+		switch payload.Type {
+		case "bash":
+			bashPayload = payload.Action
+			// The clip boundary falls inside the credential value, so a
+			// clip-then-redact order would leak a partial user:password
+			// fragment here. Redaction ran first: the marker and the @
+			// survive the window, folded to a single line.
+			if strings.ContainsRune(bashPayload, '\n') || !strings.Contains(bashPayload, "https://[REDACTED]@") {
+				t.Fatalf("bash action lost the folded redacted credential span: %q", bashPayload)
+			}
+			if runes := []rune(bashPayload); len(runes) > 1024 {
+				t.Fatalf("bash action exceeded 1024 runes: %d", len(runes))
+			}
+		case "file_edit":
+			fileActions = append(fileActions, payload.Action)
+		case "message":
+			messagePayload = payload.Action
+			// A clip-then-redact order would show the user name (and part
+			// of the password) at this boundary; the redacted form survives.
+			if !strings.Contains(messagePayload, "https://[REDACTED]@") {
+				t.Fatalf("message action lost the redacted credential span: %q", messagePayload)
+			}
+			if runes := []rune(messagePayload); len(runes) > 256 {
+				t.Fatalf("message action exceeded 256 runes: %d", len(runes))
+			}
+		case "thinking":
+			summaryPayload = payload.AnalysisSummary
+			if !strings.HasPrefix(summaryPayload, "Deploy Bearer [REDACTED] then ") {
+				t.Fatalf("summary lost the redacted credential span: %q", summaryPayload)
+			}
+			if !strings.HasSuffix(summaryPayload, "…") || len([]rune(summaryPayload)) != 160 {
+				t.Fatalf("summary was not folded and clipped to 160: %q", summaryPayload)
+			}
+		default:
+			t.Fatalf("unexpected progress type %q", payload.Type)
+		}
+	}
+	if bashPayload == "" || messagePayload == "" || summaryPayload == "" {
+		t.Fatalf("missing progress payloads: bash=%q message=%q summary=%q", bashPayload, messagePayload, summaryPayload)
+	}
+	// A folded escaping file target is dropped; a local one is preserved.
+	if !slices.Equal(fileActions, []string{"file_edit", "file_edit apps/web/src/app.go"}) {
+		t.Fatalf("file_edit actions = %v", fileActions)
+	}
+	// The same sanitized action is stored on the legacy run row.
+	stored, err := db.Run(ctx, task.ID, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.LastAction != bashPayload {
+		t.Fatalf("stored last_action %q differs from the published action %q", stored.LastAction, bashPayload)
+	}
+	// Raw NDJSON keeps the native evidence: credentials, private reasoning,
+	// and the raw escaping file target.
+	page, err := Read(root, run, 0, 100)
+	if err != nil || len(page.Entries) != 5 {
+		t.Fatalf("raw entries = %d, %v", len(page.Entries), err)
+	}
+	rawLog := strings.Builder{}
+	for _, entry := range page.Entries {
+		rawLog.Write(entry)
+		rawLog.WriteByte('\n')
+	}
+	raw := rawLog.String()
+	for _, fragment := range []string{user + ":" + password, "private reasoning " + token, "../../outside/secret.txt"} {
+		if !strings.Contains(raw, fragment) {
+			t.Fatalf("raw log lost native evidence %q", fragment)
+		}
+	}
+	if strings.Contains(raw, "[REDACTED]") {
+		t.Fatal("raw log must keep native evidence unredacted")
+	}
+}
+
+// TestActorTraceStoresSameSanitizedAction pins the actor path: the SSE
+// payload action, the actor turn row and the actor row all store the same
+// sanitized action string.
+func TestActorTraceStoresSameSanitizedAction(t *testing.T) {
+	ctx := context.Background()
+	db, task := newTestStore(t)
+	root := t.TempDir()
+	actor := store.Actor{ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead", Backend: "codex"}
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	var log *ActorLog
+	defer func() { _ = log.Close() }()
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(created *store.ActorTurn) error {
+			var err error
+			log, err = PrepareActorLog(root, task, actor, created, "deploy")
+			return err
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	command := "git push https://deploy-bot:s3cret-Password42@example.invalid/repo.git"
+	if err := log.Trace(ctx, db, Entry{Type: "bash", Action: "bash " + command}); err != nil {
+		t.Fatalf("trace: %v", err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	events, _, _, err := db.Events(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := ""
+	for _, event := range events {
+		if event.Type != "run.progress" || event.RunID == nil || *event.RunID != turn.ID {
+			continue
+		}
+		var payload struct {
+			Action string `json:"action"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(payload.Action, "deploy-bot") || strings.Contains(payload.Action, "s3cret-Password42") {
+			t.Fatalf("published action leaked credentials: %q", payload.Action)
+		}
+		if !strings.Contains(payload.Action, "git push https://[REDACTED]@") {
+			t.Fatalf("published action lost the redacted span: %q", payload.Action)
+		}
+		published = payload.Action
+	}
+	if published == "" {
+		t.Fatal("run.progress event missing")
+	}
+	storedTurn, err := db.ActorTurns(ctx, task.ID, actor.ID)
+	if err != nil || len(storedTurn) != 1 {
+		t.Fatalf("actor turns: %v, %v", storedTurn, err)
+	}
+	storedActor, err := db.Actor(ctx, task.ID, actor.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedTurn[0].LastAction != published || storedActor.LastAction != published {
+		t.Fatalf("stored copies diverge: turn=%q actor=%q published=%q",
+			storedTurn[0].LastAction, storedActor.LastAction, published)
 	}
 }
 

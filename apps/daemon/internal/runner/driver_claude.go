@@ -120,7 +120,20 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 			var inner cliEvent
 			if json.Unmarshal(stream.Event, &inner) == nil {
 				traceType, action = classify("claude", inner), inner.Type
+				if extracted := claudeToolAction(&turn.parse, traceType, inner.ContentBlock.Input); extracted != "" {
+					action = extracted
+				}
 			}
+		}
+	} else if ev.Type == "assistant" {
+		for _, part := range ev.Message.Content {
+			if part.Type != "tool_use" {
+				continue
+			}
+			if extracted := claudeToolAction(&turn.parse, traceType, part.Input); extracted != "" {
+				action = extracted
+			}
+			break
 		}
 	}
 	if frame.Type == "result" {
@@ -170,6 +183,35 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 	}
 	d.activity(turn, traceType, action, raw, "")
 	p.finishIfIdle(d, turn)
+}
+
+// claudeToolAction extracts the published action from one tool_use input:
+// only the command and file path fields are read, and the raw provider
+// input is decoded leniently so malformed or unrelated tools keep the
+// plain event name. The first local file path wins.
+func claudeToolAction(s *parseState, class string, input json.RawMessage) string {
+	var fields struct {
+		Command      string `json:"command"`
+		FilePath     string `json:"file_path"`
+		Path         string `json:"path"`
+		NotebookPath string `json:"notebook_path"`
+	}
+	if json.Unmarshal(input, &fields) != nil {
+		return ""
+	}
+	switch class {
+	case "bash":
+		if fields.Command != "" {
+			return "bash " + fields.Command
+		}
+	case "file_read", "file_edit":
+		for _, path := range []string{fields.FilePath, fields.Path, fields.NotebookPath} {
+			if local := s.activityPath(path); local != "" {
+				return class + " " + local
+			}
+		}
+	}
+	return ""
 }
 
 func (p *claudeProtocol) finishIfIdle(d *stdioDriver, turn *driverTurn) {

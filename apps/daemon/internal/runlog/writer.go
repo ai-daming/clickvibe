@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -164,9 +166,15 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 			}
 		}
 	}
-	action := entry.Action
+	// Redact and fold progress text before clipping. The event and stored
+	// last_action share the same sanitized action.
+	action := sanitizePublic(entry.Action)
 	if action == "" {
 		action = entry.Type
+	}
+	// A folded file target must remain a local workspace-relative path.
+	if class, target, ok := strings.Cut(action, " "); ok && (class == "file_read" || class == "file_edit") && !filepath.IsLocal(target) {
+		action = class
 	}
 	actionLimit := 256
 	if entry.Type == "bash" {
@@ -189,7 +197,7 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 		payload["attempt"] = w.Run.Attempt
 	}
 	if entry.Type == "thinking" {
-		summary := []rune(strings.Join(strings.Fields(entry.AnalysisSummary), " "))
+		summary := []rune(sanitizePublic(entry.AnalysisSummary))
 		if len(summary) > 160 {
 			summary = append(summary[:159], '…')
 		}
@@ -313,6 +321,13 @@ func (w *Writer) write(entry Entry) error {
 		return io.ErrShortWrite
 	}
 	return nil
+}
+
+func sanitizePublic(text string) string {
+	fields := strings.FieldsFunc(github.RedactDiagnostic(text), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+	return strings.Join(fields, " ")
 }
 
 func normalize(entry Entry) Entry {

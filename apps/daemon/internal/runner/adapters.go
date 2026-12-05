@@ -40,9 +40,10 @@ type parseState struct {
 }
 
 type content struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-	Name string `json:"name"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
 }
 
 type eventUsage struct {
@@ -95,8 +96,9 @@ type cliEvent struct {
 		} `json:"changes"`
 	} `json:"item"`
 	ContentBlock struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
+		Type  string          `json:"type"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
 	} `json:"content_block"`
 	Usage   eventUsage      `json:"usage"`
 	Message eventMessage    `json:"message"`
