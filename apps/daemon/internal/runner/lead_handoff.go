@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
@@ -205,7 +204,7 @@ func (e *Engine) ResumeActors(ctx context.Context, task store.Task, metas []shim
 		notify(err)
 		return err
 	}
-	if err := e.controlLead(ctx, &task, repo, discovery.Issue{}, ck.Workspace, ck.Before,
+	if err := e.controlLead(ctx, &task, repo, nil, ck.Workspace, ck.Before,
 		e.Detached, adopted, ready, ckPath, !clean); err != nil {
 		// A parked outcome is a normal terminal state at this boundary: the
 		// task stays parked for the queue and the remaining phases run on

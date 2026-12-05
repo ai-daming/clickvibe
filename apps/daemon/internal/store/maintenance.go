@@ -6,6 +6,13 @@ import (
 )
 
 func (s *Store) TerminalResources(ctx context.Context) ([]Task, error) {
+	// The holds mutex spans the query so a task whose synchronized scheduling
+	// hold is being registered or released concurrently is never half-seen:
+	// terminal maintenance must not delete the cancelled task's workspace and
+	// journal while its committed Reviewer CI handoff still owes a verified
+	// cleanup under that hold.
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskFields+
 		` FROM tasks WHERE (state='cancelled' AND worktree_cleaned=0) OR
 		(state='merged' AND NOT EXISTS (SELECT 1 FROM run_history WHERE task_id=tasks.id AND status IN ('starting','running'))
@@ -14,7 +21,18 @@ func (s *Store) TerminalResources(ctx context.Context) ([]Task, error) {
 	if err != nil {
 		return nil, err
 	}
-	return collectTasks(rows)
+	tasks, err := collectTasks(rows)
+	if err != nil || len(s.holds) == 0 {
+		return tasks, err
+	}
+	kept := make([]Task, 0, len(tasks))
+	for _, task := range tasks {
+		if _, held := s.holds[task.ID]; held {
+			continue
+		}
+		kept = append(kept, task)
+	}
+	return kept, nil
 }
 
 func (s *Store) MarkTerminalResourcesCleaned(ctx context.Context, task Task) error {

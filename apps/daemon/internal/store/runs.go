@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -320,4 +321,32 @@ func readRun(row rowScanner) (Run, error) {
 		run.FinishedAt = &instant
 	}
 	return run, nil
+}
+
+// LatestDetachedReviewerRun identifies the only run eligible for legacy evidence
+// that predates exact reviewer handoff correlations.
+func (s *Store) LatestDetachedReviewerRun(ctx context.Context, taskID string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM task_runs
+		WHERE task_id=? AND role='reviewer' ORDER BY id DESC LIMIT 1`, taskID).Scan(&id)
+	return id, ifMissing(err)
+}
+
+// ReviewerCIRepairHandoff finds an exact detached CI handoff even after mailbox delivery.
+func (s *Store) ReviewerCIRepairHandoff(ctx context.Context, taskID, handoff string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM actor_mailbox
+		WHERE task_id=? AND to_actor_id=? AND kind=? AND json_extract(payload_json, '$.reviewer_handoff')=?`,
+		taskID, LeadActorID(taskID), MailboxCIChecksFailed, handoff).Scan(&count)
+	return count == 1, err
+}
+
+// LatestCIRepairHandoff supplies the historical mailbox evidence for a legacy continuation.
+func (s *Store) LatestCIRepairHandoff(ctx context.Context, taskID string) (json.RawMessage, time.Time, error) {
+	var data string
+	var createdAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json,created_at FROM actor_mailbox
+		WHERE task_id=? AND to_actor_id=? AND kind=? ORDER BY id DESC LIMIT 1`,
+		taskID, LeadActorID(taskID), MailboxCIChecksFailed).Scan(&data, &createdAt)
+	return json.RawMessage(data), fromNS(createdAt), ifMissing(err)
 }

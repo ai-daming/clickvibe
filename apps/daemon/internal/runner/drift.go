@@ -110,7 +110,11 @@ func (e *Engine) handleBaseDrift(ctx context.Context, task *store.Task, repo con
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
-		if err := enqueueLeadBaseDrift(tx, current, repo, ws, event); err != nil {
+		data, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		if err := enqueueLeadReviewEvent(tx, current, repo, ws, store.MailboxBaseBranchStale, data); err != nil {
 			return err
 		}
 		if attention != "" {
@@ -127,14 +131,9 @@ func (e *Engine) handleBaseDrift(ctx context.Context, task *store.Task, repo con
 	return err
 }
 
-// enqueueLeadBaseDrift queues the stale event for the Lead actor inside the
-// same transaction as the drift transition. Legacy v3-era rows can predate
-// actor bookkeeping, so a missing Lead is created here with the same identity
-// and session layout the controller uses; a fresh Lead is then woken with the
-// exact stale-base event instead of silently skipping the required sync.
-// An unexpectedly closed Lead has no verified reopening route, so the
-// transition fails safely and leaves reconciliation to the recovery path.
-func enqueueLeadBaseDrift(tx *store.Tx, task store.Task, repo config.Repo, ws Workspace, event baseDriftEvent) error {
+// enqueueLeadReviewEvent uses the controller's actor and session layout
+// for legacy tasks that predate Lead actor bookkeeping.
+func enqueueLeadReviewEvent(tx *store.Tx, task store.Task, repo config.Repo, ws Workspace, kind string, data []byte) error {
 	lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -147,14 +146,10 @@ func enqueueLeadBaseDrift(tx *store.Tx, task store.Task, repo config.Repo, ws Wo
 	case err != nil:
 		return err
 	case lead.State == store.ActorClosed:
-		return fmt.Errorf("runner: lead actor closed while a required base_branch_stale event is pending; reconciliation required")
-	}
-	data, err := json.Marshal(event)
-	if err != nil {
-		return err
+		return fmt.Errorf("runner: lead actor closed while a required %s event is pending; reconciliation required", kind)
 	}
 	_, err = tx.EnqueueActorMessage(store.ActorMessage{
-		TaskID: task.ID, ToActorID: lead.ID, Kind: store.MailboxBaseBranchStale, Payload: data,
+		TaskID: task.ID, ToActorID: lead.ID, Kind: kind, Payload: data,
 	})
 	return err
 }
