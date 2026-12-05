@@ -132,9 +132,12 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 			return nil
 		}
 		if task.PendingEffect != "" {
-			if strings.HasPrefix(task.PendingEffect, "close_issue:") {
+			switch {
+			case strings.HasPrefix(task.PendingEffect, "close_issue:"):
 				reason += " " + issueClosureResume("Only after resolving the process blocker, use /resume to finish recovery")
-			} else {
+			case strings.HasPrefix(task.PendingEffect, "verify_merge:"):
+				reason += " " + verifyMergeResume("Only after resolving the process blocker, use /resume to finish recovery")
+			default:
 				reason += fmt.Sprintf(" Verify the result of %s on GitHub.", task.PendingEffect)
 			}
 		}
@@ -154,6 +157,8 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 			switch {
 			case strings.HasPrefix(task.PendingEffect, "merge:"):
 				prompt += " Verify the remote result before resolving this task. If the merge did not land, use resolve_unmerged."
+			case strings.HasPrefix(task.PendingEffect, "verify_merge:"):
+				prompt += " " + verifyMergeResume("Use /resume to finish recovery")
 			case strings.HasPrefix(task.PendingEffect, "close_issue:"):
 				prompt += " " + issueClosureResume("Use /resume to finish recovery")
 			default:
@@ -174,6 +179,13 @@ func settleTask(ctx context.Context, db *store.Store, task store.Task, protected
 // used; /resume itself reads the source Issue back before finishing.
 func issueClosureResume(lead string) string {
 	return "The PR has merged. Source Issue closure is incomplete. " + lead + ". If the source Issue is already closed, the daemon finishes the local task. If it is still open, the daemon closes it and confirms closure."
+}
+
+// verifyMergeResume renders the recovery guidance for an interrupted
+// verify_merge:<sha> effect: /resume is the only recovery action; a later
+// non-merged PR read keeps the marker and stays paused for inspection.
+func verifyMergeResume(lead string) string {
+	return "The PR has merged. The merge-commit proof and delivery finalization are pending. " + lead + ". If the PR no longer reads merged at the reviewed head, the daemon keeps the verification marker and stays paused for inspection."
 }
 
 // requeueTask requeues a dead, side-effect-free task preserving its resume

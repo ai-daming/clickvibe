@@ -265,6 +265,22 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
 		{
+			name: "reconcile verify_merge resume by approver", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+			wantBodySub: []string{"\"attention_id\":11", "\"revision\":8"},
+		},
+		{
+			name: "reconcile verify_merge rejects hyphenated resolve-unmerged", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve-unmerged", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile verify_merge rejects underscored resolve_unmerged", taskState: "reconcile", pendingEffect: "verify_merge:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve_unmerged", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
 			name: "explicit legacy resolve-unmerged still dispatches", taskState: "reconcile", pendingEffect: "push:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged",
@@ -349,6 +365,14 @@ func TestHandleReconcileRecoveryGuidance(t *testing.T) {
 			"任务正在人工核对中，管理员可回复 /resume 或 /cancel。"},
 		{"close issue authorization", "close_issue:abc123", testOther, "/resume", "not-approver",
 			"对账操作仅限项目管理员：请由管理员回复 /resume 或 /cancel。"},
+		{"verify merge rejects hyphenated action", "verify_merge:abc123", testApprover, "/resolve-unmerged", "reconcile-hint",
+			"PR 已合并，正在核对合并提交。管理员可回复 /resume 或 /cancel。"},
+		{"verify merge rejects underscored action", "verify_merge:abc123", testApprover, "/resolve_unmerged", "reconcile-hint",
+			"PR 已合并，正在核对合并提交。管理员可回复 /resume 或 /cancel。"},
+		{"verify merge fallback", "verify_merge:abc123", testApprover, "现在怎么样了", "reconcile-hint",
+			"PR 已合并，正在核对合并提交。管理员可回复 /resume 或 /cancel。"},
+		{"verify merge authorization", "verify_merge:abc123", testOther, "/resume", "not-approver",
+			"对账操作仅限项目管理员：请由管理员回复 /resume 或 /cancel。"},
 		{"merge fallback", "merge:abc123", testApprover, "现在怎么样了", "reconcile-hint",
 			"任务正在人工核对中，管理员可回复 /resume、/resolve-unmerged 或 /cancel。"},
 		{"merge authorization", "merge:abc123", testOther, "/resolve-unmerged", "not-approver",
@@ -389,6 +413,25 @@ func TestCloseIssueRecoveryOffersResumeAndCancel(t *testing.T) {
 	if !strings.Contains(body, reason) || !strings.Contains(body, "/resume 或 /cancel") ||
 		strings.Contains(body, "/resolve-unmerged") {
 		t.Fatalf("unexpected issue closure notification: %q", body)
+	}
+}
+
+// TestVerifyMergeRecoveryOffersResumeAndCancel pins the F5 notification
+// phase: a known-merged proof failure renders the proof-specific header, the
+// daemon's bounded reason and only /resume and the valid /cancel — never
+// /resolve-unmerged, which is reserved for genuinely unresolved merges.
+func TestVerifyMergeRecoveryOffersResumeAndCancel(t *testing.T) {
+	const reason = "merge proof: read the reported merged commit: fixture GitHub HTTP 503 fetching the exact merge commit"
+	svc, st := newTestService(t, testRoute("compact"))
+	task := testTask(stateReconcile)
+	task.PendingEffect, task.ReconcileReason = "verify_merge:abc123", reason
+	attention := testAttention(kindReconcile, 12, 9)
+	binding := seedBinding(t, st, testIssue, testRequester, stateRunning)
+	item := svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention)
+	body := decodePayload(t, item).Text
+	if !strings.HasPrefix(body, "⚠️ PR 已合并，正在核对合并提交。") || !strings.Contains(body, reason) ||
+		!strings.Contains(body, "管理员可回复 /resume 或 /cancel") || strings.Contains(body, "/resolve-unmerged") {
+		t.Fatalf("unexpected verify_merge notification: %q", body)
 	}
 }
 

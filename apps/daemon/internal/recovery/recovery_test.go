@@ -621,6 +621,132 @@ func TestStartupLiveActorWithoutMarkerFailsClosed(t *testing.T) {
 	}
 }
 
+// TestStartupVerifyMergeReconcilesWithResumeGuidance pins F5 for an
+// interrupted verify_merge:<head> effect of active merging: Startup
+// reconciles with the exact marker preserved and a persisted reason plus
+// open attention stating the PR has merged, that only the merge-commit
+// proof and finalization remain, and that /resume finishes recovery — with
+// no resolve_unmerged offer. If the PR later reads open, moved or missing,
+// the daemon keeps the marker and stays paused for inspection. A live prior
+// process keeps the concrete process warning first, keeps its run intact,
+// and CheckTask stays conflicted until the process is proved gone.
+func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
+	for _, tc := range []struct{ live bool }{{}, {live: true}} {
+		name := map[bool]string{false: "interrupted", true: "live-process"}[tc.live]
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			const repo = "fixture/verify-merge"
+			const effect = "verify_merge:head123"
+			task := fixtureTask(t, ctx, db, repo)
+			if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+				task.Branch = "issue-1"
+				task.State, task.ResumeState = store.Merging, store.Merging
+				task.PendingEffect, task.ReviewedSHA, task.PRNumber = effect, "head123", 17
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "merger", Stage: "merge"}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := tc.live
+			previous := processState
+			processState = func(context.Context, int, string) (bool, bool) { return live, false }
+			defer func() { processState = previous }()
+			if err := Startup(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			current, err := db.Task(ctx, task.ID)
+			if err != nil || current.State != store.Reconcile || current.PendingEffect != effect {
+				t.Fatalf("verify_merge must reconcile with the exact marker: %+v (%v)", current, err)
+			}
+			if current.ResumeState != store.Merging {
+				t.Fatalf("reconcile must preserve the merging resume state: %+v", current)
+			}
+			reason := current.ReconcileReason
+			for _, want := range []string{
+				"The PR has merged",
+				"merge-commit proof",
+				"/resume to finish recovery",
+				"keeps the verification marker and stays paused for inspection",
+			} {
+				if !strings.Contains(reason, want) {
+					t.Fatalf("reconcile reason must mention %q: %q", want, reason)
+				}
+			}
+			for _, banned := range []string{"resolve_unmerged", "/resolve-unmerged", "merge did not land"} {
+				if strings.Contains(reason, banned) {
+					t.Fatalf("reconcile reason must not contain %q: %q", banned, reason)
+				}
+			}
+			attention, err := db.OpenAttention(ctx, task.ID)
+			if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Prompt != reason {
+				t.Fatalf("stored reconcile attention: %+v (%v) reason=%q", attention, err, reason)
+			}
+			check := func() error {
+				return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
+			}
+			if !tc.live {
+				if !strings.Contains(reason, "The daemon stopped during the merging stage while "+effect+" was in flight") {
+					t.Fatalf("interrupted reason must name the stage and effect: %q", reason)
+				}
+				if finished, err := db.Run(ctx, task.ID, run.ID); err != nil || finished.Status != "interrupted" {
+					t.Fatalf("dead merge run must be marked interrupted: %+v (%v)", finished, err)
+				}
+				if err := check(); err != nil {
+					t.Fatalf("dead process must not block the check: %v", err)
+				}
+				// resolve_unmerged stays rejected for the known-merged marker
+				// while the reconcile attention is still open.
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, task.ID, "resolve_unmerged", hitl.ChannelControlAPI, nil)
+					return err
+				}); !errors.Is(err, hitl.ErrInvalid) {
+					t.Fatalf("verify_merge accepted resolve_unmerged: %v", err)
+				}
+				// resume is admitted for the marker and routes back to merging.
+				if err := db.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelControlAPI, nil)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if admitted, ok, err := db.Claim(ctx, 1, []string{repo}); err != nil || !ok ||
+					admitted.State != store.Merging || admitted.PendingEffect != effect ||
+					admitted.ReconcileAction != "resume" {
+					t.Fatalf("resume did not re-admit the verification: %+v ok=%t (%v)", admitted, ok, err)
+				}
+				return
+			}
+			warning := "from merger is still running"
+			if !strings.Contains(reason, warning) || strings.Index(reason, warning) > strings.Index(reason, "/resume") {
+				t.Fatalf("protected reason must keep the process warning first: %q", reason)
+			}
+			if got, err := db.Run(ctx, task.ID, run.ID); err != nil || got.Status != "starting" {
+				t.Fatalf("live merge run must stay unfinalized: %+v (%v)", got, err)
+			}
+			if err := check(); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("recovery must stay gated on the live process: %v", err)
+			}
+			if current, err = db.Task(ctx, task.ID); err != nil || current.State != store.Reconcile || current.PendingEffect != effect {
+				t.Fatalf("blocked check must leave the reconcile intact: %+v (%v)", current, err)
+			}
+			if got, err := db.Run(ctx, task.ID, run.ID); err != nil || got.Status != "starting" {
+				t.Fatalf("blocked check must not finalize the live run: %+v (%v)", got, err)
+			}
+			if _, err := db.OpenAttention(ctx, task.ID); err != nil {
+				t.Fatalf("blocked check must keep the attention open: %v", err)
+			}
+		})
+	}
+}
+
 // TestStartupIssueClosureReconcilesWithResumeGuidance pins F3 for an
 // interrupted close_issue:<head> effect of active merging: Startup
 // reconciles with the exact pending effect preserved and a persisted

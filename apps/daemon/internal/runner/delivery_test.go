@@ -829,6 +829,7 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 	const frozenBase = "beefbac0beefbac0beefbac0beefbac0beefbac0"
 	const mergeOID = "d1ce5edcd1ce5edcd1ce5edcd1ce5edcd1ce5edc"
 	const mergeIntent = "merge:" + head
+	const verifyIntent = "verify_merge:" + head
 	const closeIntent = "close_issue:" + head
 	const inspect = "inspect source issue before closure"
 	const readBack = "read back source issue after closure"
@@ -911,6 +912,33 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 			if action == "" {
 				action = "resume"
 			}
+			// parkedEffect names the durable intent a failure parks with: any
+			// call trace that reached the Issue already recorded the closure
+			// intent after a passing proof; a trace that reached finalize's
+			// proof gate parks the F5 verify_merge marker persisted before the
+			// read; only refusals that fire before finalizeMerge (identity
+			// validation, a PR that no longer reads merged) keep the seeded
+			// outcome-unknown merge intent.
+			parkedEffect := pending
+			if strings.Contains(tc.wantCalls, "issue") {
+				parkedEffect = closeIntent
+			} else if pending == mergeIntent && tc.wantFailure != "" &&
+				!strings.Contains(tc.wantFailure, "reviewed PR was merged") &&
+				!strings.Contains(tc.wantFailure, "recorded merge completed") {
+				parkedEffect = verifyIntent
+			}
+			// verifiedOperation names the row content expected at the first
+			// (pre-closure) Issue read of a pass, i.e. after persistVerifyMerge
+			// switched or preserved the pass's seeded intent.
+			verifiedOperation := func(seeded string) (string, string) {
+				if seeded == closeIntent {
+					return closeIntent, "resume"
+				}
+				return verifyIntent, ""
+			}
+			// passSeed is the intent the current engine pass started from; the
+			// resume pass re-enters from the parked effect.
+			passSeed := pending
 			task, err := db.UpdateTask(ctx, seeded[0].ID, store.Merging, func(task *store.Task) error {
 				task.Branch = "cv/issue-9"
 				task.PRNumber, task.ReviewedSHA = 17, head
@@ -996,7 +1024,10 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 						assertOperation(effectCtx, closeIntent, "")
 					} else {
 						calls = append(calls, "issue")
-						assertOperation(effectCtx, pending, action)
+						// F5: the proof GET only runs after the verify marker
+						// replaced or confirmed the seeded intent.
+						wantEffect, wantAction := verifiedOperation(passSeed)
+						assertOperation(effectCtx, wantEffect, wantAction)
 					}
 					if gotRepo.Repo != repo.Repo || key != "9" {
 						t.Fatalf("read wrong source issue %s %s", gotRepo.Repo, key)
@@ -1043,9 +1074,14 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 					t.Fatalf("operation conflict lost its cause: %v", err)
 				}
 				stored := readTask(ctx)
-				wantEffect := pending
-				if tc.changeTaskOnRead == 2 {
+				wantEffect := parkedEffect
+				switch {
+				case tc.changeTaskOnRead == 2:
 					wantEffect = closeIntent
+				case tc.changeTaskOnRead == 1 && parkedEffect == closeIntent:
+					// The conflict fired before any closure intent was recorded:
+					// only the F5 marker persisted.
+					wantEffect = verifyIntent
 				}
 				if stored.State != store.Merging || stored.PendingEffect != wantEffect || stored.Branch != "changed-branch" {
 					t.Fatalf("stale operation changed the stored task: %+v", stored)
@@ -1063,13 +1099,10 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 			}
 			stored := readTask(ctx)
 			if tc.wantFailure != "" {
-				if strings.Contains(tc.wantCalls, "issue") {
-					pending = closeIntent
-				}
 				attention, err := db.OpenAttention(ctx, task.ID)
 				if err != nil || attention.Kind != hitl.KindReconcileRequired ||
 					stored.State != store.Reconcile || stored.ResumeState != store.Merging ||
-					stored.PendingEffect != pending || stored.ReconcileAction != "" ||
+					stored.PendingEffect != parkedEffect || stored.ReconcileAction != "" ||
 					!strings.Contains(attention.Prompt, tc.wantFailure) {
 					t.Fatalf("wrong reconciliation: task=%+v attention=%+v (%v)", stored, attention, err)
 				}
@@ -1094,10 +1127,11 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 				}
 				admitted, ok, err := db.Claim(ctx, 1, []string{repo.Repo})
 				if err != nil || !ok || admitted.State != store.Merging ||
-					admitted.PendingEffect != pending || admitted.ReconcileAction != "resume" {
+					admitted.PendingEffect != parkedEffect || admitted.ReconcileAction != "resume" {
 					t.Fatalf("resume did not admit issue reconciliation: %+v (%v, %v)", admitted, ok, err)
 				}
 				calls, resumed, patched = nil, true, false
+				passSeed = parkedEffect
 				if tc.prMovesOnResume {
 					pr.HeadSHA = "moved"
 				}
@@ -1120,8 +1154,8 @@ func TestMergeFinalizationRecovery(t *testing.T) {
 				stored.ReconcileReason != "" || stored.ReconcileAction != "" || stored.BaseDriftRounds != 0 {
 				t.Fatalf("merged task retained stale bookkeeping: %+v", stored)
 			}
-			if tc.wantCalls == "pr commit issue" && tc.wantFailure == "" && stored.Revision != task.Revision+1 {
-				t.Fatalf("closed issue took %d task updates, want one atomic finalization", stored.Revision-task.Revision)
+			if tc.wantCalls == "pr commit issue" && tc.wantFailure == "" && stored.Revision != task.Revision+2 {
+				t.Fatalf("closed issue took %d task updates, want the verify marker plus one atomic finalization", stored.Revision-task.Revision)
 			}
 			lead, err := db.Actor(ctx, task.ID, leadID)
 			if err != nil || lead.State != store.ActorClosed {

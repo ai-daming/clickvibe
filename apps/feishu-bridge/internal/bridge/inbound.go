@@ -245,6 +245,10 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 		}
 	}
 	if command == "" {
+		if verifyingMerge(detail.PendingEffect) {
+			return s.enqueueHint(ctx, binding, msg,
+				mergeVerificationHint+"管理员可回复 "+reconcileCommands(detail.PendingEffect)+"。", "reconcile-hint")
+		}
 		return s.enqueueHint(ctx, binding, msg,
 			"任务正在人工核对中，管理员可回复 "+reconcileCommands(detail.PendingEffect)+"。", "reconcile-hint")
 	}
@@ -252,9 +256,10 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 		return s.enqueueHint(ctx, binding, msg,
 			"对账操作仅限项目管理员：请由管理员回复 "+reconcileCommands(detail.PendingEffect)+"。", "not-approver")
 	}
-	if command == actResolveUnmerged && strings.HasPrefix(detail.PendingEffect, "close_issue:") {
+	// Daemon stays authoritative; the guard only avoids a doomed write.
+	if command == actResolveUnmerged && mergedProofPending(detail.PendingEffect) {
 		return s.enqueueHint(ctx, binding, msg,
-			"PR 已合并，正在核对 Issue 是否关闭。管理员可回复 "+reconcileCommands(detail.PendingEffect)+"。", "reconcile-hint")
+			mergedProofHint(detail.PendingEffect)+"管理员可回复 "+reconcileCommands(detail.PendingEffect)+"。", "reconcile-hint")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
@@ -288,6 +293,25 @@ func (s *Service) canCancel(binding *store.Binding, route config.Route, msg Mess
 func (s *Service) cancelDenied(ctx context.Context, binding *store.Binding, msg Message) error {
 	return s.enqueueHint(ctx, binding, msg,
 		"只有需求提出人或项目管理员可以取消该任务。", "cancel-denied")
+}
+
+const mergeVerificationHint = "PR 已合并，正在核对合并提交。"
+
+func verifyingMerge(pendingEffect string) bool {
+	return strings.HasPrefix(pendingEffect, "verify_merge:")
+}
+
+func mergedProofPending(pendingEffect string) bool {
+	return strings.HasPrefix(pendingEffect, "close_issue:") || verifyingMerge(pendingEffect)
+}
+
+// mergedProofHint renders the phase-specific reason a known-merged phase
+// refuses resolve-unmerged.
+func mergedProofHint(pendingEffect string) string {
+	if verifyingMerge(pendingEffect) {
+		return mergeVerificationHint
+	}
+	return "PR 已合并，正在核对 Issue 是否关闭。"
 }
 
 // hasGuardDisqualifier reports whether the message context disqualifies

@@ -218,6 +218,7 @@ func TestGitHubReconcileCommentGuidance(t *testing.T) {
 		wantUnmerged bool
 	}{
 		{"close_issue:expected-head", false},
+		{"verify_merge:expected-head", false},
 		{"merge:expected-head", true},
 		{"push:expected-head", false},
 	} {
@@ -257,7 +258,7 @@ func TestGitHubReconcileCommentGuidance(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantAction := "resolve_unmerged"
-			if strings.HasPrefix(tc.effect, "close_issue:") {
+			if strings.HasPrefix(tc.effect, "close_issue:") || strings.HasPrefix(tc.effect, "verify_merge:") {
 				wantAction = "resume"
 			}
 			got, err := db.Task(ctx, task.ID)
@@ -270,45 +271,49 @@ func TestGitHubReconcileCommentGuidance(t *testing.T) {
 
 func TestResolveUnmergedRejectsPendingIssueClosure(t *testing.T) {
 	const prompt = "Issue closure failed: connection reset"
-	ctx, db, task := fixture(t, store.Merging)
-	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
-		task.PendingEffect = "close_issue:expected-head"
-		task.BaseDriftRounds = 2
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
-		t.Fatal(err)
-	}
-	before, err := db.Task(ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	attention, err := db.OpenAttention(ctx, task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var actionErr error
-	if err := db.Change(ctx, func(tx *store.Tx) error {
-		_, actionErr = Apply(ctx, tx, task.ID, "resolve_unmerged", ChannelControlAPI, nil)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !errors.Is(actionErr, ErrInvalid) || !strings.Contains(actionErr.Error(), "/resume") {
-		t.Fatalf("resolve_unmerged error = %v", actionErr)
-	}
-	got, err := db.Task(ctx, task.ID)
-	if err != nil || got.State != store.Reconcile || got.Revision != before.Revision ||
-		got.PendingEffect != before.PendingEffect || got.ReconcileReason != prompt ||
-		got.ReconcileAction != "" || got.BaseDriftRounds != before.BaseDriftRounds {
-		t.Fatalf("invalid action changed task: %+v, %v", got, err)
-	}
-	open, err := db.OpenAttention(ctx, task.ID)
-	if err != nil || open.ID != attention.ID || open.Revision != attention.Revision {
-		t.Fatalf("invalid action changed attention: %+v, %v", open, err)
+	for _, effect := range []string{"close_issue:expected-head", "verify_merge:expected-head"} {
+		t.Run(effect, func(t *testing.T) {
+			ctx, db, task := fixture(t, store.Merging)
+			task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+				task.PendingEffect = effect
+				task.BaseDriftRounds = 2
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (ControlAPI{Store: db}).Notify(ctx, store.Attention{Kind: KindReconcileRequired, Prompt: prompt}, task); err != nil {
+				t.Fatal(err)
+			}
+			before, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attention, err := db.OpenAttention(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var actionErr error
+			if err := db.Change(ctx, func(tx *store.Tx) error {
+				_, actionErr = Apply(ctx, tx, task.ID, "resolve_unmerged", ChannelControlAPI, nil)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(actionErr, ErrInvalid) || !strings.Contains(actionErr.Error(), "/resume") {
+				t.Fatalf("resolve_unmerged error = %v", actionErr)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil || got.State != store.Reconcile || got.Revision != before.Revision ||
+				got.PendingEffect != before.PendingEffect || got.ReconcileReason != prompt ||
+				got.ReconcileAction != "" || got.BaseDriftRounds != before.BaseDriftRounds {
+				t.Fatalf("invalid action changed task: %+v, %v", got, err)
+			}
+			open, err := db.OpenAttention(ctx, task.ID)
+			if err != nil || open.ID != attention.ID || open.Revision != attention.Revision {
+				t.Fatalf("invalid action changed attention: %+v, %v", open, err)
+			}
+		})
 	}
 }
 
@@ -319,6 +324,7 @@ func TestRecoveryRetainsIndeterminateWriteForReconciliation(t *testing.T) {
 	}{
 		{"resume", "merge:expected-head", store.Merging},
 		{"resolve_unmerged", "merge:expected-head", store.Merging},
+		{"resume", "verify_merge:expected-head", store.Merging},
 		{"resume", "close_issue:expected-head", store.Merging},
 		{"resolve_unmerged", "push:expected-head", store.Running},
 		{"resolve_unmerged", "create_pr:expected-head", store.Running},

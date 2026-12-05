@@ -155,8 +155,11 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
 		instructions = "After checking the result, reply with `/resume`."
-		if strings.HasPrefix(task.PendingEffect, "merge:") {
+		switch {
+		case strings.HasPrefix(task.PendingEffect, "merge:"):
 			instructions = "After checking the result, reply with `/resume` or `/resolve-unmerged`."
+		case strings.HasPrefix(task.PendingEffect, "verify_merge:"):
+			instructions = "The PR was observed merged. Reply with `/resume` to verify the merge commit and finish delivery."
 		}
 	}
 	body := attention.Prompt
@@ -183,8 +186,8 @@ func firstResponse(attention store.Attention, pendingEffect string, repo config.
 			continue
 		}
 		action := commandFor(attention.Kind, text)
-		if action == "resolve_unmerged" && strings.HasPrefix(pendingEffect, "close_issue:") {
-			continue
+		if action == "resolve_unmerged" && mergedEffectPending(pendingEffect) {
+			continue // known-merged: ignore without hiding a later /resume
 		}
 		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,

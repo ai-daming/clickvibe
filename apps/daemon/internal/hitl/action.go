@@ -110,8 +110,11 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		if task.State != store.Reconcile {
 			return store.Task{}, store.ErrConflict
 		}
-		if action == "resolve_unmerged" && strings.HasPrefix(task.PendingEffect, "close_issue:") {
-			return store.Task{}, fmt.Errorf("%w: the PR has already merged; use /resume to recover issue closure", ErrInvalid)
+		if action == "resolve_unmerged" && mergedEffectPending(task.PendingEffect) {
+			if strings.HasPrefix(task.PendingEffect, "close_issue:") {
+				return store.Task{}, fmt.Errorf("%w: the PR has already merged; use /resume to recover issue closure", ErrInvalid)
+			}
+			return store.Task{}, fmt.Errorf("%w: use /resume to verify the merge commit for the merged PR", ErrInvalid)
 		}
 		attentionKind = KindReconcileRequired
 		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
@@ -188,9 +191,17 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 	return task, nil
 }
 
+// mergedEffectPending reports whether the pending effect is a known-merged
+// phase (close_issue:/verify_merge:): inspection-only, so the merge-replaying
+// resolve_unmerged never applies.
+func mergedEffectPending(pendingEffect string) bool {
+	return strings.HasPrefix(pendingEffect, "close_issue:") || strings.HasPrefix(pendingEffect, "verify_merge:")
+}
+
 func recoveryStage(task store.Task) string {
 	switch {
-	case strings.HasPrefix(task.PendingEffect, "merge:"), strings.HasPrefix(task.PendingEffect, "close_issue:"):
+	case strings.HasPrefix(task.PendingEffect, "merge:"), strings.HasPrefix(task.PendingEffect, "verify_merge:"),
+		strings.HasPrefix(task.PendingEffect, "close_issue:"):
 		return store.Merging
 	case strings.HasPrefix(task.PendingEffect, "push:"), strings.HasPrefix(task.PendingEffect, "create_pr:"),
 		strings.HasPrefix(task.PendingEffect, "update_pr_body:"):

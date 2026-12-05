@@ -168,6 +168,23 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			return fmt.Errorf("verify merged PR before resuming issue closure: %w", err)
 		}
 		return e.finalizeMerge(ctx, task, repo, pr)
+	case "verify_merge":
+		// The known-merged marker is inspection-only: resume re-runs the proof
+		// gate alone; a later open/moved/missing snapshot keeps the marker and
+		// parks again (no merge replay, no Issue I/O). Only /resume (or the
+		// valid /cancel) applies; resolve_unmerged is refused.
+		if task.State != store.Merging || task.ReconcileAction != "resume" ||
+			task.ReviewedSHA != head || task.PRNumber <= 0 {
+			return store.ErrConflict
+		}
+		pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
+		if err != nil {
+			return fmt.Errorf("re-verify the recorded merged PR: %w", err)
+		}
+		if pr.State == "merged" && matchesTaskPR(task, repo, pr, head) {
+			return e.finalizeMerge(ctx, task, repo, pr)
+		}
+		return fmt.Errorf("GitHub did not confirm the recorded merge completed for the reviewed PR. Merge-commit verification is still pending")
 	default:
 		return fmt.Errorf("unknown durable GitHub operation")
 	}
@@ -372,12 +389,16 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 		return err
 	}
 	defer leave()
+	// Durable marker before the proof read: the merged identity was just
+	// observed, so the row switches to inspection-only verification before
+	// any evidence is fetched and no later admission can replay the merge.
+	if err := e.persistVerifyMerge(ctx, task); err != nil {
+		return fmt.Errorf("record merge verification phase: %w", err)
+	}
 	if err := e.proveMergedCommit(ctx, task, repo, pr); err != nil {
-		err = fmt.Errorf("merge proof: %w", err)
-		if journalErr := e.journalUnprovenMerge(ctx, task); journalErr != nil {
-			return fmt.Errorf("%w (persist the merge intent for verification-only recovery: %w)", err, journalErr)
-		}
-		return err
+		// The verify_merge marker is already durable, so reconciliation can
+		// only resume the proof (or cancel): no re-merge, no Issue I/O.
+		return fmt.Errorf("merge proof: %w", err)
 	}
 	// Staleness gate before the first Issue GET: the persisted row must still
 	// describe the exact operation this engine just proved, or another
@@ -452,22 +473,27 @@ func (e *Engine) proveMergedCommit(ctx context.Context, task *store.Task, repo c
 	return nil
 }
 
-// journalUnprovenMerge keeps reconciliation verification-only: an
-// already-merged admission never ran the guard's begin hook, so its merge
-// intent may still be missing exactly when the proof gate fails. Persisting
-// merge:<reviewed sha> here forces every resume to re-enter recoverEffect
-// and re-run only the proof gate (the PR is already merged, so no new merge
-// PUT can be issued). An existing intent — merge:<sha> from begin or
-// close_issue:<sha> from closure — is preserved untouched.
-func (e *Engine) journalUnprovenMerge(ctx context.Context, task *store.Task) error {
-	if task.PendingEffect != "" {
-		return nil
-	}
+// persistVerifyMerge durably switches the row to the known-merged
+// verify_merge:<sha> intent after finalizeMerge validated the merged PR
+// identity (inside beginEffect, before the proof GET). The sameMergeOperation
+// compare-and-set accepts an empty or matching merge:<sha> intent — dropping
+// any stale resolve_unmerged authorization with it — and preserves
+// close_issue:<sha> or an existing marker untouched; anything else fails
+// closed.
+func (e *Engine) persistVerifyMerge(ctx context.Context, task *store.Task) error {
 	updated, err := e.Store.UpdateTask(ctx, task.ID, store.Merging, func(current *store.Task) error {
 		if !sameMergeOperation(current, task) {
 			return store.ErrConflict
 		}
-		current.PendingEffect = "merge:" + task.ReviewedSHA
+		switch current.PendingEffect {
+		case "", "merge:" + task.ReviewedSHA:
+			current.PendingEffect, current.ReconcileAction = "verify_merge:"+task.ReviewedSHA, ""
+		case "verify_merge:" + task.ReviewedSHA:
+			current.ReconcileAction = ""
+		case "close_issue:" + task.ReviewedSHA:
+		default:
+			return store.ErrConflict
+		}
 		return nil
 	})
 	if err == nil {

@@ -198,7 +198,11 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
+		if verifyingMerge(detail.PendingEffect) {
+			body = "⚠️ " + mergeVerificationHint + "\n" + strings.TrimSpace(detail.ReconcileReason)
+		} else {
+			body = "⚠️ 任务执行异常，需要人工核对：" + strings.TrimSpace(detail.ReconcileReason)
+		}
 		body += "\n管理员可回复 " + reconcileCommands(detail.PendingEffect) + "。"
 		link = issueURL(detail.Task)
 	}
@@ -208,6 +212,8 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 
 func reconcileCommands(pendingEffect string) string {
 	if strings.HasPrefix(pendingEffect, "merge:") {
+		// Outcome-unknown intents may still resolve unmerged; known-merged
+		// phases are inspection-only (/resume + /cancel only).
 		return "/resume、/resolve-unmerged 或 /cancel"
 	}
 	return "/resume 或 /cancel"

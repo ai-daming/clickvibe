@@ -1,13 +1,18 @@
 package runner
 
-// F4 merge proof at finalization (docs/issue-contract.md §5 CLOSE 门禁):
+// F4+F5 merge proof at finalization (docs/issue-contract.md §5 CLOSE 门禁):
 // before any source-issue I/O, close_issue intent or merged transition, the
 // engine must prove that GitHub's reported merged commit — read back through
 // the phase-local repo-scoped exact commit GET — carries the frozen
 // ReviewedBaseSHA and ReviewedSHA as its first and second parent, in that
-// order. An unprovable merge fails into an actionable redacted reconcile
-// that preserves (or journals) the merge:<sha> intent, so resume stays
-// verification-only: no new merge PUT, no fallback evidence, no Issue I/O.
+// order. An unprovable merge fails into an actionable redacted reconcile.
+// F5 additionally distinguishes the outcome-unknown merge:<sha> intent from
+// the known-merged verify_merge:<sha> marker: finalizeMerge persists the
+// marker transactionally (inside beginEffect, before the proof GET) the
+// moment the exact task PR identity was observed merged, so every later
+// admission is inspection-only — the proof gate alone on resume, no merge
+// replay, no Issue I/O — while a genuinely unresolved merge:<sha> keeps the
+// existing resolve_unmerged handling.
 //
 // This suite drives the real Engine over a real local Git origin and a real
 // SQLite store. strictPRHost.MergePR materializes GitHub's merge result as a
@@ -19,9 +24,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -107,6 +116,25 @@ func requireProofReconcile(t *testing.T, f *strictFixture, stored store.Task, wa
 	if f.agentRuns != 0 || f.host.bodyEdits != 0 {
 		t.Fatalf("an agent or PR edit ran on the unproven merge path: agents=%d edits=%d", f.agentRuns, f.host.bodyEdits)
 	}
+}
+
+// proofCommentHost captures the GitHub comment notification the HITL poller
+// posts for a reconcile attention.
+type proofCommentHost struct {
+	body string
+}
+
+func (*proofCommentHost) Actor(context.Context, config.Repo) (string, error) {
+	return "fixture-bot", nil
+}
+
+func (*proofCommentHost) Comments(context.Context, config.Repo, int) ([]github.Comment, error) {
+	return nil, nil
+}
+
+func (h *proofCommentHost) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	h.body = body
+	return github.Comment{ID: 42}, nil
 }
 
 // TestMergeProofGateGuardedSuccess covers the matching-parents controls: a
@@ -201,9 +229,9 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if base == frozen {
 			t.Fatalf("fixture did not really drift the merge base: %s", base)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base and head in order")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base and head in order")
 		// Verification-only resume: the proof fails again without any new
-		// merge PUT or Issue I/O.
+		// merge PUT or Issue I/O, and the marker survives the second park.
 		f.host.mergeCalls, f.host.commitReads = 0, 0
 		resumed := resumeProofTask(t, f)
 		if err := f.engine.Run(f.ctx, resumed); err != nil {
@@ -216,7 +244,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if f.host.mergeCalls != 0 {
 			t.Fatalf("resume issued %d new merge PUTs, want 0", f.host.mergeCalls)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base")
 	})
 	t.Run("already-merged-admission-with-drifted-base", func(t *testing.T) {
 		f, head, frozen := newProofFixture(t)
@@ -236,8 +264,9 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if f.host.mergeCalls != 0 {
 			t.Fatalf("an already-merged admission re-issued the merge PUT %d times", f.host.mergeCalls)
 		}
-		// The missing intent is journaled so resume stays verification-only.
-		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base and head in order")
+		// The F5 marker was persisted from the empty intent before the proof
+		// read, so resume stays inspection-only.
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base and head in order")
 		resumed := resumeProofTask(t, f)
 		if err := f.engine.Run(f.ctx, resumed); err != nil {
 			t.Fatalf("resume run: %v", err)
@@ -249,7 +278,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if f.host.mergeCalls != 0 || f.host.issueReads != 0 {
 			t.Fatalf("resume of an already-merged PR was not verification-only: PUTs=%d issue reads=%d", f.host.mergeCalls, f.host.issueReads)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base")
 	})
 	t.Run("merge-resume-proves-acknowledged-merge", func(t *testing.T) {
 		f, head, frozen := newProofFixture(t)
@@ -352,7 +381,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 			t.Fatalf("the drifted merge resume was not proof-only: GETs=%d PUTs=%d reads=%d closes=%d",
 				f.host.commitReads, f.host.mergeCalls, f.host.issueReads, f.host.issueCloseCalls)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base and head in order")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base and head in order")
 	})
 	t.Run("close-issue-resume-stays-verification-only", func(t *testing.T) {
 		f, head, frozen := newProofFixture(t)
@@ -411,9 +440,10 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The proof passed, so nothing was journaled here: the empty intent
-		// of the already-merged admission stays untouched for the new owner.
-		if stored.State != store.Merging || stored.PendingEffect != "" || stored.ReconcileAction != "" {
+		// The proof passed, so only the F5 marker was persisted before the
+		// evidence read: the re-based row now carries verify_merge:<head> for
+		// the new owner (inspection-only, no replay authorization).
+		if stored.State != store.Merging || stored.PendingEffect != "verify_merge:"+head || stored.ReconcileAction != "" {
 			t.Fatalf("stale finalization disturbed the operation: %+v", stored)
 		}
 		if stored.ReviewedSHA != head || stored.ReviewedBaseSHA != "1111111111111111111111111111111111111111" {
@@ -440,10 +470,11 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "do not match the frozen reviewed base and head in order")
-		// GitHub "reopens" the PR: the journaled already-merged failure is
-		// resumed against an open snapshot. The recovery must refuse without
-		// replaying the merge and keep the intent for a fresh reconcile.
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "do not match the frozen reviewed base and head in order")
+		// GitHub "reopens" the PR: the journaled known-merged failure is
+		// resumed against an open snapshot. The verify_merge recovery must
+		// refuse inspection-only — no merge replay, no evidence read, no Issue
+		// call — keep the marker and park a fresh reconcile.
 		f.host.pr.State, f.host.pr.MergeCommitOID = "open", ""
 		f.host.mergeCalls, f.host.commitReads, f.host.issueReads = 0, 0, 0
 		resumed := resumeProofTask(t, f)
@@ -458,7 +489,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 			t.Fatalf("an open-snapshot resume replayed remote work: PUTs=%d reads=%d commit GETs=%d",
 				f.host.mergeCalls, f.host.issueReads, f.host.commitReads)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "recorded merge completed")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "recorded merge completed")
 	})
 	t.Run("missing-frozen-baseline-fails-closed", func(t *testing.T) {
 		f, head, _ := newProofFixture(t)
@@ -480,7 +511,7 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 			t.Fatalf("an unfrozen row reached remote evidence: GETs=%d reads=%d PUTs=%d",
 				f.host.commitReads, f.host.issueReads, f.host.mergeCalls)
 		}
-		requireProofReconcile(t, f, stored, "merge:"+head, "requires the frozen reviewed base and head")
+		requireProofReconcile(t, f, stored, "verify_merge:"+head, "requires the frozen reviewed base and head")
 	})
 	for _, tc := range []struct {
 		name            string
@@ -533,7 +564,9 @@ func TestMergeProofGateRejectsUnprovenMerge(t *testing.T) {
 			if f.host.commitReads != tc.wantCommitReads {
 				t.Fatalf("the proof gate fetched the merged commit %d times, want exactly %d", f.host.commitReads, tc.wantCommitReads)
 			}
-			requireProofReconcile(t, f, stored, "merge:"+head, tc.cause)
+			// F5: the known-merged marker replaced the (empty) merge intent
+			// before the sabotaged evidence read; it is what parks here.
+			requireProofReconcile(t, f, stored, "verify_merge:"+head, tc.cause)
 			if tc.name == "merged-commit-read-unavailable" && strings.Contains(stored.ReconcileReason, "[REDACTED]") {
 				t.Logf("unavailable evidence kept its redacted diagnostic: %.160s", stored.ReconcileReason)
 			}
@@ -574,5 +607,355 @@ func TestMergeProofGateMovingTargetAfterMerge(t *testing.T) {
 	attention, err := f.db.OpenAttention(f.ctx, stored.ID)
 	if err != nil || !strings.Contains(attention.Prompt, "already merged with head") {
 		t.Fatalf("reconcile prompt lacks the moving-target cause: %+v (%v)", attention, err)
+	}
+}
+
+// TestVerifyMergeMarkerGatesKnownMergedRecovery ports the reviewer's F5
+// regression (PR 277 recovery-guidance overlay): once the exact task PR
+// identity was observed merged, a proof outage parks the task with the
+// durable verify_merge marker that was persisted before the evidence read.
+// The outage is production-shaped: the proof GET runs through the real
+// github.New(nil).GetCommit against a fake gh on PATH that answers the exact
+// git/commits/<OID> endpoint with a multiline HTTP 503 carrying a fake
+// Authorization token beyond the 240-rune summary budget. The GitHub comment
+// renders the bounded redacted cause with only /resume (never
+// /resolve-unmerged), the daemon refuses resolve_unmerged while preserving
+// the attention, and a later /resume finishes the delivery once the strict
+// host serves legitimate evidence — with the same single merge PUT across
+// every recheck.
+func TestVerifyMergeMarkerGatesKnownMergedRecovery(t *testing.T) {
+	f, head, frozen := newProofFixture(t)
+	// Fake gh: only the exact merged-commit GET is served; every attempt is
+	// recorded and answered with a multiline redactable 503.
+	attemptLog := filepath.Join(t.TempDir(), "gh-attempts.log")
+	ghDir := t.TempDir()
+	script := fmt.Sprintf(`case "$1:$2:$3:$4:$5:$6:$#" in
+  api:--hostname:github.com:repos/testorg/project/git/commits/*:--method:GET:6)
+    echo "$4" >> %q
+    printf 'GitHub API error: HTTP 503 Service Unavailable\nAuthorization: Bearer ghs_faketoken0123456789abcdef\n' >&2
+    i=0
+    while [ "$i" -lt 6 ]; do
+      echo 'the exact merged-commit GET is temporarily unavailable, please retry after the backend recovers' >&2
+      i=$((i+1))
+    done
+    exit 1;;
+  *)
+    printf 'unexpected gh invocation: %%s\n' "$*" >&2
+    exit 64;;
+esac
+`, attemptLog)
+	if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", ghDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// OPEN PR: the first Engine run issues and observes exactly one real
+	// fixture merge PUT before the proof gate fails on the outage.
+	seedProofAdmission(f, head, frozen, "", "")
+	// The delegating host snapshots the SQLite marker and then exercises the
+	// real GitHub client, so the proof outage is the production error path.
+	realGitHub := github.New(nil)
+	var markerDuringRead string
+	f.engine.GitHub = finalizationHost{
+		GitHub:     f.host,
+		getPR:      f.host.GetPR,
+		getIssue:   f.host.GetIssue,
+		closeIssue: f.host.CloseIssue,
+		getCommit: func(ctx context.Context, repo config.Repo, oid string) (merge.Commit, error) {
+			current, err := f.db.Task(ctx, f.taskID)
+			if err != nil {
+				t.Errorf("read task during the proof GET: %v", err)
+			} else {
+				markerDuringRead = current.PendingEffect
+			}
+			return realGitHub.GetCommit(ctx, repo, oid)
+		},
+	}
+	task := f.claimMerging()
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("engine run: %v", err)
+	}
+	if markerDuringRead != "verify_merge:"+head {
+		t.Fatalf("the proof GET ran before the durable marker: %q", markerDuringRead)
+	}
+	if f.host.mergeCalls != 1 || f.host.merged != 1 {
+		t.Fatalf("the open admission did not issue and observe exactly one merge PUT: calls=%d confirmed=%d",
+			f.host.mergeCalls, f.host.merged)
+	}
+	stored, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
+	// The parked cause is a folded single line: redacted, bounded to the
+	// 240-rune CLI summary and closed by its truncation ellipsis.
+	reason := stored.ReconcileReason
+	_, summary, ok := strings.Cut(reason, "GitHub CLI exited with status 1: ")
+	if !ok {
+		t.Fatalf("reconcile reason lost the proof cause: %q", reason)
+	}
+	if strings.ContainsAny(reason, "\r\n") || !strings.Contains(summary, "HTTP 503") ||
+		!strings.Contains(summary, "[REDACTED]") || !strings.HasSuffix(summary, "...") ||
+		strings.Contains(reason, "ghs_") || strings.Contains(reason, "faketoken") ||
+		len([]rune(summary)) > 243 {
+		t.Fatalf("the outage cause was not folded, redacted and bounded: %q", reason)
+	}
+	// Only the exact merged-commit endpoint was ever requested, with the
+	// bounded read-retry budget (initial + two retries) for one proof GET.
+	oid := f.host.pr.MergeCommitOID
+	attempts, readAttempts := 0, func() []string {
+		raw, err := os.ReadFile(attemptLog)
+		if err != nil {
+			t.Fatalf("read gh attempt log: %v", err)
+		}
+		return strings.Split(strings.TrimSpace(string(raw)), "\n")
+	}
+	for _, attempt := range readAttempts() {
+		attempts++
+		if attempt != "repos/testorg/project/git/commits/"+oid {
+			t.Fatalf("the proof outage requested %q", attempt)
+		}
+	}
+	if attempts != 3 {
+		t.Fatalf("the exact merged-commit GET attempted %d times, want the bounded 3", attempts)
+	}
+
+	// The GitHub comment renders the bounded redacted cause and only /resume.
+	repo := f.repo
+	repo.Enabled, repo.GitHubCommentFeedback = true, true
+	comments := &proofCommentHost{}
+	poller := &hitl.Poller{Store: f.db, GitHub: comments, Resolve: func(context.Context, string) (config.Repo, error) {
+		return repo, nil
+	}}
+	if err := poller.Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(comments.body, "HTTP 503") || !strings.Contains(comments.body, "/resume") ||
+		strings.Contains(comments.body, "/resolve-unmerged") {
+		t.Fatalf("known-merged comment guidance = %q", comments.body)
+	}
+
+	// The daemon authoritatively refuses resolve_unmerged and preserves the
+	// open attention.
+	attention, err := f.db.OpenAttention(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(f.ctx, tx, f.taskID, "resolve_unmerged", hitl.ChannelControlAPI, nil)
+		return err
+	}); !errors.Is(err, hitl.ErrInvalid) || !strings.Contains(err.Error(), "/resume") {
+		t.Fatalf("known-merged proof accepted resolve_unmerged: %v", err)
+	}
+	if open, err := f.db.OpenAttention(f.ctx, f.taskID); err != nil || open.ID != attention.ID || open.Revision != attention.Revision {
+		t.Fatalf("the refused action disturbed the attention: %+v (%v)", open, err)
+	}
+
+	// The /resume recheck stays under the outage: inspection-only, the same
+	// single PUT, no Issue I/O and no extra merge attempts beyond the proof.
+	resumed := resumeProofTask(t, f)
+	if err := f.engine.Run(f.ctx, resumed); err != nil {
+		t.Fatalf("resume run: %v", err)
+	}
+	stored, err = f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.host.mergeCalls != 1 || f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
+		t.Fatalf("the outage recheck was not inspection-only: PUTs=%d reads=%d closes=%d",
+			f.host.mergeCalls, f.host.issueReads, f.host.issueCloseCalls)
+	}
+	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
+	attempts = 0
+	for range readAttempts() {
+		attempts++
+	}
+	if attempts != 6 {
+		t.Fatalf("two outage proofs attempted %d times, want the bounded 6", attempts)
+	}
+
+	// Restore the strict host so legitimate evidence flows, and the plain
+	// /resume finishes the delivery without any further merge PUT.
+	f.engine.GitHub = f.host
+	resumed = resumeProofTask(t, f)
+	if err := f.engine.Run(f.ctx, resumed); err != nil {
+		t.Fatalf("final resume run: %v", err)
+	}
+	stored, err = f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Merged || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+		f.host.mergeCalls != 1 || f.host.issueCloseCalls != 1 {
+		t.Fatalf("the verified delivery did not finalize: %+v PUTs=%d closes=%d",
+			stored, f.host.mergeCalls, f.host.issueCloseCalls)
+	}
+}
+
+// TestVerifyMergeRecoveryAcceptsCancel pins the other valid resolution for a
+// parked known-merged proof failure: an explicit /cancel resolves the
+// attention and cancels the task while the durable verify_merge marker stays
+// on the row as evidence.
+func TestVerifyMergeRecoveryAcceptsCancel(t *testing.T) {
+	f, head, frozen := newProofFixture(t)
+	materializeMerge(t, f, head)
+	f.host.commitErr = errors.New("fixture GitHub HTTP 503 fetching the exact merge commit")
+	seedProofAdmission(f, head, frozen, "", "")
+	task := f.claimMerging()
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("engine run: %v", err)
+	}
+	stored, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
+	attention, err := f.db.OpenAttention(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := fmt.Appendf(nil, `{"text":"/cancel","attention_id":%d,"revision":%d}`, attention.ID, attention.Revision)
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(f.ctx, tx, f.taskID, "cancel", hitl.ChannelGitHubComment, response)
+		return err
+	}); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	stored, err = f.db.Task(f.ctx, f.taskID)
+	if err != nil || stored.State != store.Cancelled || stored.ReconcileAction != "" ||
+		stored.PendingEffect != "verify_merge:"+head {
+		t.Fatalf("cancel did not resolve the parked verification: %+v (%v)", stored, err)
+	}
+	if _, err := f.db.OpenAttention(f.ctx, f.taskID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cancelled attention is still open: %v", err)
+	}
+}
+
+// TestUnresolvedMergeIntentResolveUnmergedStillMerges is the F5 control for
+// the outcome-unknown merge:<head> intent: parked against an open PR, the
+// existing resolve_unmerged handling deliberately re-issues exactly one
+// merge PUT and finalizes normally.
+func TestUnresolvedMergeIntentResolveUnmergedStillMerges(t *testing.T) {
+	f, head, frozen := newProofFixture(t)
+	seedProofAdmission(f, head, frozen, "merge:"+head, "resume")
+	task := f.claimMerging()
+	if err := f.engine.Run(f.ctx, task); err != nil {
+		t.Fatalf("engine run: %v", err)
+	}
+	stored, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The open snapshot keeps the outcome-unknown intent and F4's cause.
+	requireProofReconcile(t, f, stored, "merge:"+head, "recorded merge completed")
+
+	// The valid human action deliberately re-merges.
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(f.ctx, tx, f.taskID, "resolve_unmerged", hitl.ChannelControlAPI, nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resumed := f.claimMerging()
+	if resumed.ReconcileAction != "resolve_unmerged" || resumed.PendingEffect != "merge:"+head {
+		t.Fatalf("resolve_unmerged did not re-admit the merge: %+v", resumed)
+	}
+	if err := f.engine.Run(f.ctx, resumed); err != nil {
+		t.Fatalf("resolve run: %v", err)
+	}
+	stored, err = f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Merged || stored.PendingEffect != "" || stored.ReconcileAction != "" ||
+		f.host.mergeCalls != 1 || f.host.merged != 1 || f.host.issueCloseCalls != 1 || f.host.commitReads != 1 {
+		t.Fatalf("the deliberate resolve_unmerged merge did not finalize: %+v PUTs=%d confirmed=%d closes=%d GETs=%d",
+			stored, f.host.mergeCalls, f.host.merged, f.host.issueCloseCalls, f.host.commitReads)
+	}
+}
+
+// TestVerifyMergeRecoveryStaysInspectionOnly covers the F5 marker against
+// every later non-merged PR snapshot: open, moved to a different head and an
+// unavailable PR read. Each refusal keeps the marker, parks a fresh
+// inspection-only reconcile and issues no merge PUT, no evidence GET and no
+// Issue call; a final merged snapshot finalizes through /resume alone.
+func TestVerifyMergeRecoveryStaysInspectionOnly(t *testing.T) {
+	readOutage := errors.New("fixture PR read outage: token [REDACTED]")
+	for _, tc := range []struct {
+		name, cause       string
+		snapshot, restore func(t *testing.T, f *strictFixture, head string)
+	}{
+		{name: "open-snapshot", cause: "recorded merge completed",
+			snapshot: func(_ *testing.T, f *strictFixture, _ string) { f.host.pr.State = "open" },
+			restore:  func(_ *testing.T, f *strictFixture, _ string) { f.host.pr.State = "merged" }},
+		{name: "different-head-snapshot", cause: "for the reviewed PR",
+			snapshot: func(t *testing.T, f *strictFixture, head string) {
+				// A maintainer push moved the PR branch after the merge was
+				// observed: the snapshot still reads merged at another head.
+				if moved := f.commitCandidate("moved-after-merge"); moved == head {
+					t.Fatal("fixture did not move the branch")
+				}
+			},
+			restore: func(_ *testing.T, f *strictFixture, head string) {
+				f.git(f.origin, "update-ref", "refs/heads/"+strictIssueBranch, head)
+			}},
+		{name: "unavailable-snapshot", cause: "re-verify the recorded merged PR",
+			snapshot: func(_ *testing.T, f *strictFixture, _ string) { f.host.readErrAfterMerge = readOutage },
+			restore:  func(_ *testing.T, f *strictFixture, _ string) { f.host.readErrAfterMerge = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, head, frozen := newProofFixture(t)
+			materializeMerge(t, f, head)
+			// Park the known-merged failure first: the proof outage persists
+			// the marker before the evidence read.
+			f.host.commitErr = errors.New("fixture GitHub HTTP 503 fetching the exact merge commit")
+			seedProofAdmission(f, head, frozen, "", "")
+			task := f.claimMerging()
+			if err := f.engine.Run(f.ctx, task); err != nil {
+				t.Fatalf("engine run: %v", err)
+			}
+			stored, err := f.db.Task(f.ctx, f.taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireProofReconcile(t, f, stored, "verify_merge:"+head, "HTTP 503")
+
+			// The next snapshot contradicts the marker: refuse without any
+			// remote write, evidence fetch or Issue call.
+			f.host.commitErr = nil
+			tc.snapshot(t, f, head)
+			f.host.mergeCalls, f.host.commitReads, f.host.issueReads = 0, 0, 0
+			resumed := resumeProofTask(t, f)
+			if err := f.engine.Run(f.ctx, resumed); err != nil {
+				t.Fatalf("resume run: %v", err)
+			}
+			stored, err = f.db.Task(f.ctx, f.taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.host.mergeCalls != 0 || f.host.commitReads != 0 || f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
+				t.Fatalf("a contradicted marker was not inspection-only: PUTs=%d GETs=%d reads=%d closes=%d",
+					f.host.mergeCalls, f.host.commitReads, f.host.issueReads, f.host.issueCloseCalls)
+			}
+			requireProofReconcile(t, f, stored, "verify_merge:"+head, tc.cause)
+
+			// Restoring the merged snapshot finishes the delivery by /resume
+			// alone — the marker never authorizes a merge replay.
+			tc.restore(t, f, head)
+			f.host.mergeCalls, f.host.commitReads, f.host.issueReads = 0, 0, 0
+			resumed = resumeProofTask(t, f)
+			if err := f.engine.Run(f.ctx, resumed); err != nil {
+				t.Fatalf("final resume run: %v", err)
+			}
+			stored, err = f.db.Task(f.ctx, f.taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.State != store.Merged || stored.PendingEffect != "" ||
+				f.host.mergeCalls != 0 || f.host.issueCloseCalls != 1 {
+				t.Fatalf("the verified delivery did not finalize after inspection: %+v PUTs=%d closes=%d",
+					stored, f.host.mergeCalls, f.host.issueCloseCalls)
+			}
+		})
 	}
 }
