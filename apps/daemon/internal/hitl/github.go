@@ -185,16 +185,15 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
+		// One pre-write snapshot (after the durable claim, before the POST) judges both the rendered cause and any post warning.
+		privacy, _ = audit.LoadPrivacy(ctx, p.Store, task)
 		body = strings.TrimRight(audit.RenderReconcile(audit.ReconcilePhase(task),
-			audit.ReconcileCause(ctx, p.Store, task, errors.New(attention.Prompt))), "\n")
+			privacy.Diagnostic(errors.New(attention.Prompt))), "\n")
 		link = reconcilePRLink(task, repo)
 		instructions = "After checking the result, reply with `/resume`."
 		if canResolveUnmerged(task) {
 			instructions = "After checking the result, reply with `/resume`, or use `/resolve-unmerged` if you confirmed the pull request is unmerged."
 		}
-		// Capture the reply history before the write so cancellation can
-		// still be diagnosed using the same outbound privacy policy.
-		privacy, _ = audit.LoadPrivacy(ctx, p.Store, task)
 	}
 	if link != "" {
 		body += "\n\n" + link

@@ -55,8 +55,17 @@ func addReconcileReplyHistory(t *testing.T, ctx context.Context, db *store.Store
 func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 	const historicalReply = "legacy reply with confidential release instructions"
 	const currentReply = "current reply with private validation instructions"
-	for _, reply := range []string{historicalReply, currentReply} {
-		t.Run(reply[:strings.IndexByte(reply, ' ')], func(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		history     int
+	}{
+		{"legacy", historicalReply, 1},
+		{"current", currentReply, 1},
+		// History over cap fails the one pre-write snapshot closed, so even
+		// benign stderr prose is withheld from the post warning.
+		{"overcap", "transient backend outage", 65},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, db, task := fixture(t, store.Reviewing)
 			task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
 				task.ReplyText = currentReply
@@ -66,14 +75,14 @@ func TestReconcileGitHubPostWarningUsesAuditPrivacy(t *testing.T) {
 				return nil
 			})
 			requireReconcileOK(t, err)
-			addReconcileReplyHistory(t, ctx, db, task, historicalReply, 1)
-			attention, task := openReconcile(t, ctx, db, task, "untrusted phase Merging: "+reply+" (HTTP 502)")
+			addReconcileReplyHistory(t, ctx, db, task, historicalReply, tc.history)
+			attention, task := openReconcile(t, ctx, db, task, "untrusted phase Merging: "+tc.reply+" (HTTP 502)")
 
 			dir := t.TempDir()
 			bodyPath := filepath.Join(dir, "bodies")
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("TEST_GH_COMMENT_BODIES", bodyPath)
-			t.Setenv("TEST_GH_PRIVATE_REPLY", reply)
+			t.Setenv("TEST_GH_PRIVATE_REPLY", tc.reply)
 			requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
 case "$4:$5:$6" in
 	user:*) printf '%s\n' daemon-bot ;;
@@ -92,7 +101,7 @@ esac
 				t.Fatalf("warning lacks the safe CLI classification or exposes the underlying diagnostic: %v", err)
 			}
 			for _, formatted := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
-				if strings.Contains(formatted, reply) || strings.Contains(formatted, "gh: denied") {
+				if strings.Contains(formatted, tc.reply) || strings.Contains(formatted, "gh: denied") {
 					t.Fatalf("private stderr in warning: %s", formatted)
 				}
 			}
@@ -110,7 +119,7 @@ esac
 					t.Errorf("prompt missing %q: %s", want, body)
 				}
 			}
-			for _, unwanted := range []string{reply, "untrusted phase", task.PRURL, "/resolve-unmerged"} {
+			for _, unwanted := range []string{tc.reply, "untrusted phase", task.PRURL, "/resolve-unmerged"} {
 				if strings.Contains(body, unwanted) {
 					t.Errorf("prompt contains %q: %s", unwanted, body)
 				}
