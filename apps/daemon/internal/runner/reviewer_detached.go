@@ -425,7 +425,7 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		notify()
 	}
 	if err := e.completeReview(ctx, task, repo, ws, binding.CandidateHEAD, binding.FrozenBase,
-		binding.PRDigest, verdict, result.Text); err != nil {
+		binding.PRDigest, verdict, result.Text, run.ID); err != nil {
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, nil) {
 			return ErrHotDetach
 		}
@@ -761,6 +761,9 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 		return e.settleReviewerCIHandoff(ctx, old, ws, scratch, session, writer, notify)
 	}
 	if applied {
+		// The legacy replay entry: repairs a review milestone whose verdict
+		// landed without its outbox row; queued or claimed markers stay skipped.
+		e.enqueueReview(ctx, task, run.ID, run.Attempt, binding.CandidateHEAD, *parsed)
 		return e.resumeAppliedReviewer(ctx, task, run, binding, ws, scratch, session, writer, notify)
 	}
 	if !offline {

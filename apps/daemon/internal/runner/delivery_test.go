@@ -1,10 +1,13 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -1985,4 +1989,252 @@ func TestPRBodyWriteReconciliation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCommitMergedTaskDurablyEnqueuesMergedMilestone pins the issue #224
+// durable merged milestone: the CAS-checked terminal write and its validated
+// metadata-only milestone commit in ONE SQLite transaction — a deferred
+// foreign key to the outbox row fails the terminal commit of any
+// two-transaction producer — the pair is durable across reopens, the
+// reopened drain POSTs at most once (including an outbound failure) with the
+// durable claim suppressing re-enqueue, a local audit failure keeps the task
+// progress, and a CAS conflict rolls both back.
+func TestCommitMergedTaskDurablyEnqueuesMergedMilestone(t *testing.T) {
+	const head = "8f2c41aa8f2c41aa8f2c41aa8f2c41aa8f2c41aa"
+	pr := merge.PullRequest{Number: 17, URL: "https://github.com/testorg/project/pull/17", HeadSHA: head}
+	mergeKey := fmt.Sprintf("merge/pr=%d:head=%s", pr.Number, head)
+	seed := func(t *testing.T, db *store.Store) store.Task {
+		t.Helper()
+		task := newReconTask(t, db, strictIssueBranch, nil)
+		if _, err := db.UpdateTask(t.Context(), task.ID, store.Running, func(current *store.Task) error {
+			current.PRNumber = pr.Number
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		latest, err := db.Task(t.Context(), task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return latest
+	}
+	// The deferred foreign key requires the expected marker at the terminal commit.
+	requireMergedAudit := func(t *testing.T, db *store.Store) {
+		t.Helper()
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			if _, err := tx.Exec(`CREATE TABLE merge_commit_probe (
+				task_id TEXT, marker_key TEXT,
+				FOREIGN KEY(task_id, marker_key) REFERENCES audit_events(task_id, marker_key)
+				DEFERRABLE INITIALLY DEFERRED)`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`CREATE TRIGGER require_merge_audit_at_commit
+				AFTER UPDATE OF state ON tasks WHEN NEW.state = 'merged'
+				BEGIN INSERT INTO merge_commit_probe VALUES (NEW.id, '` + mergeKey + `'); END`)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropMergedAudit := func(t *testing.T, db *store.Store) {
+		t.Helper()
+		if err := db.Change(t.Context(), func(tx *store.Tx) error {
+			if _, err := tx.Exec(`DROP TRIGGER require_merge_audit_at_commit`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`DROP TABLE merge_commit_probe`)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("reopened-drain-posts-at-most-once", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			failPost bool
+			attached bool
+		}{{name: "post-success", attached: true}, {name: "post-failure", failPost: true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "state.sqlite")
+				db, err := store.Open(path, 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if db != nil {
+						_ = db.Close()
+					}
+				}()
+				task := seed(t, db)
+				requireMergedAudit(t, db)
+				// post-failure also commits without any attached Publisher:
+				// persistence depends only on SQLite and the post-commit wake
+				// guard stays nil-safe.
+				engine := &Engine{Store: db}
+				if tc.attached {
+					engine.Publisher = audit.NewPublisher(db, nil, nil, nil)
+				}
+				if err := engine.commitMergedTask(t.Context(), &task, pr); err != nil {
+					t.Fatalf("terminal commit with deferred outbox reference: %v", err)
+				}
+				if task.State != store.Merged || task.PRNumber != pr.Number || task.PRURL != pr.URL || task.PendingEffect != "" {
+					t.Fatalf("terminal task on commit return = %+v", task)
+				}
+				events, err := db.AuditEvents(t.Context(), 10)
+				if err != nil || len(events) != 1 || events[0].Kind != store.AuditMerge || events[0].Key != mergeKey ||
+					events[0].PRNumber != pr.Number || events[0].HeadSHA != head ||
+					events[0].Version != store.AuditEventVersion || events[0].Evidence != "{}" {
+					t.Fatalf("outbox on commit return = %+v, %v", events, err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err = store.Open(path, 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, err := db.Task(t.Context(), task.ID)
+				if err != nil || saved.State != store.Merged || saved.PRNumber != pr.Number || saved.PRURL != pr.URL ||
+					saved.PendingEffect != "" {
+					t.Fatalf("reopened terminal task = %+v, %v", saved, err)
+				}
+				if events, err = db.AuditEvents(t.Context(), 10); err != nil || len(events) != 1 {
+					t.Fatalf("outbox after reopen = %+v, %v", events, err)
+				}
+				dropMergedAudit(t, db)
+				// Synchronous bounded drain: the fake POST cancels the ctx, and
+				// the claim already retired the row before that POST ran.
+				attempts, posted := 0, ""
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				drain := audit.NewPublisher(db, auditCommentEndpoint(func(_ context.Context, got config.Repo, issue int, body string) (github.Comment, error) {
+					attempts++
+					posted = body
+					if got.Repo != task.Repo || issue != task.IssueNumber {
+						t.Errorf("reopened POST target = %s#%d", got.Repo, issue)
+					}
+					cancel()
+					if tc.failPost {
+						return github.Comment{}, errors.New("synthetic outbound failure")
+					}
+					return github.Comment{ID: 42}, nil
+				}), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+				drain.Run(ctx)
+				cancel()
+				if attempts != 1 {
+					t.Fatalf("reopened drain made %d POST attempts, want exactly one", attempts)
+				}
+				if !strings.HasSuffix(strings.TrimSpace(posted), audit.MarkerLine(task.ID, store.AuditMerge, mergeKey)) {
+					t.Fatalf("reopened POST did not carry the merge marker: %q", posted)
+				}
+				if rows, err := db.AuditEvents(t.Context(), 10); err != nil || len(rows) != 0 {
+					t.Fatalf("outbox after the single POST = %+v, %v", rows, err)
+				}
+				// The durable claim suppresses re-enqueue after a further reopen.
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err = store.Open(path, 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Change(t.Context(), func(tx *store.Tx) error {
+					return tx.EnqueueAuditEvent(store.AuditEvent{TaskID: task.ID, Kind: store.AuditMerge,
+						Key: mergeKey, PRNumber: pr.Number, HeadSHA: head, Evidence: "{}", Version: store.AuditEventVersion})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if rows, err := db.AuditEvents(t.Context(), 10); err != nil || len(rows) != 0 {
+					t.Fatalf("re-enqueued attempted identity = %+v, %v", rows, err)
+				}
+			})
+		}
+	})
+
+	t.Run("best-effort-audit-failure-keeps-task-progress", func(t *testing.T) {
+		const secret = "syntheticMergeAuditCredential"
+		for _, tc := range []struct {
+			name      string
+			fixture   string
+			head      string
+			wantCause string
+		}{
+			{name: "invalid-head", head: "not-a-valid-head", wantCause: "invalid audit merge metadata"},
+			{name: "failed-insert", head: head, wantCause: "fixture insert rejected",
+				fixture: "CREATE TRIGGER reject_merge_audit AFTER INSERT ON audit_events " +
+					"BEGIN SELECT RAISE(FAIL, 'fixture insert rejected Authorization: Bearer " + secret + "'); END"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				task := seed(t, db)
+				if tc.fixture != "" {
+					if err := db.Change(t.Context(), func(tx *store.Tx) error {
+						_, err := tx.Exec(tc.fixture)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var logs bytes.Buffer
+				previous := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+				t.Cleanup(func() { slog.SetDefault(previous) })
+				engine := &Engine{Store: db}
+				failing := pr
+				failing.HeadSHA = tc.head
+				if err := engine.commitMergedTask(t.Context(), &task, failing); err != nil {
+					t.Fatalf("a local audit failure must not fail the merge: %v", err)
+				}
+				if task.State != store.Merged || task.PendingEffect != "" {
+					t.Fatalf("merge did not stay durable: %+v", task)
+				}
+				if rows, err := db.AuditEvents(t.Context(), 10); err != nil || len(rows) != 0 {
+					t.Fatalf("failed audit left partial outbox rows: %+v, %v", rows, err)
+				}
+				out := logs.String()
+				if !strings.Contains(out, "audit enqueue failed") || !strings.Contains(out, "milestone=merge") ||
+					!strings.Contains(out, tc.wantCause) || strings.Contains(out, secret) {
+					t.Fatal("enqueue warning lost the safe cause or leaked the fixture credential")
+				}
+			})
+		}
+	})
+
+	t.Run("cas-conflict-rolls-back-merge-and-audit", func(t *testing.T) {
+		db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		stale := seed(t, db)
+		attempts := make(chan struct{}, 4)
+		engine := &Engine{Store: db, Publisher: audit.NewPublisher(db,
+			auditCommentEndpoint(func(context.Context, config.Repo, int, string) (github.Comment, error) {
+				attempts <- struct{}{}
+				return github.Comment{ID: 44}, nil
+			}), nil, nil)}
+		if _, err := db.UpdateTask(t.Context(), stale.ID, store.Running, func(current *store.Task) error {
+			current.ReconcileReason = "重新入队后再核对"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.commitMergedTask(t.Context(), &stale, pr); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("stale snapshot must fail the CAS, got %v", err)
+		}
+		current, err := db.Task(t.Context(), stale.ID)
+		if err != nil || current.State != store.Running || current.PendingEffect != "" {
+			t.Fatalf("conflicting task must stay untouched: %+v, %v", current, err)
+		}
+		if rows, err := db.AuditEvents(t.Context(), 10); err != nil || len(rows) != 0 {
+			t.Fatalf("conflicting transition must not enqueue: %+v, %v", rows, err)
+		}
+		if len(attempts) != 0 {
+			t.Fatal("conflicting transition must not reach the transport")
+		}
+	})
 }

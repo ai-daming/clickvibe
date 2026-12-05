@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
@@ -132,11 +135,94 @@ func stageDisplay(state string) string {
 	return state
 }
 
+// processFactShape recognizes only the daemon's own anchored process-fact
+// sentences — the run inspection wording in this file and the actor
+// restoration wording in actors.go. The pid and the trailing status phrase
+// are author-generated daemon vocabulary with a fixed anchored format; the
+// middle label is captured only to be classified, never echoed.
+var processFactShape = regexp.MustCompile(
+	`(?s)\AProcess ([0-9]{1,9}) (from|for actor) (.*) (is still running|could not be verified)\.(?: Wait for it to exit before resolving this task\.| Inspect it manually before resolving this task\.)?\z`)
+
+// knownRunLabels is the closed vocabulary of legacy role and stage labels
+// the daemon itself writes into run records. Only an exact match renders in
+// the outbound blocker, mapped to its fixed literal; every other stored
+// label — actor IDs, unknown or identifier-shaped legacy roles, paths,
+// multiline text — falls back to the generic wording with the pid and the
+// actual liveness/ambiguity fact kept.
+var knownRunLabels = map[string]string{
+	"lead":     "lead",
+	"worker":   "worker",
+	"reviewer": "reviewer",
+	"review":   "reviewer",
+	"merge":    "merger",
+	"merger":   "merger",
+}
+
+// outboundBlocker projects one local process blocker onto the fixed
+// outbound vocabulary: the daemon-authored pid and status phrase, plus a
+// label that is either an exact known legacy role/stage literal or the
+// generic "a prior process" fallback. Actor IDs are discarded outright, and
+// no captured text is ever echoed, so arbitrary historical role, stage,
+// path or multiline strings cannot ride a comment to GitHub while the
+// actual pid and liveness/ambiguity fact stay outbound. Text that is not
+// one of the daemon's own fact sentences never renders outbound at all
+// (the blocker stays local-only).
+func outboundBlocker(reason string) string {
+	m := processFactShape.FindStringSubmatch(strings.TrimSpace(reason))
+	if m == nil {
+		return ""
+	}
+	if m[2] == "from" {
+		if known, ok := knownRunLabels[m[3]]; ok {
+			return "Process " + m[1] + " from " + known + " " + m[4] + "."
+		}
+	}
+	return "Prior process " + m[1] + " " + m[4] + "."
+}
+
+// outboundStageLabel names the paused execution stage for outbound
+// rendering: fixed human vocabulary only. A state outside the known
+// execution stages falls back to the generic execution label instead of
+// echoing an unknown raw state token.
+func outboundStageLabel(state string) string {
+	switch state {
+	case store.Running:
+		return "development"
+	case store.Reviewing:
+		return "review"
+	case store.Merging:
+		return "merge delivery"
+	}
+	return "execution"
+}
+
+// startupCauseText assembles the fresh startup pause facts for the outbound
+// envelope: the daemon restart, the pending durable-operation fact, and the
+// allowlisted live process blocker where one exists. Every dynamic value
+// passes an explicit allowlist; the local prompt keeps its richer,
+// diagnostic-only wording (including the raw state token for ops
+// correlation) and never renders outbound itself.
+func startupCauseText(task store.Task, blocker string) string {
+	text := "The daemon stopped during the " + outboundStageLabel(task.State) + " stage."
+	if task.PendingEffect != "" {
+		text += " A durable operation was still pending."
+	}
+	if blocker != "" {
+		text += " " + blocker
+	}
+	return text
+}
+
 // settleTask finalizes recovery for one unattached task after process
 // inspection.
 func settleTask(ctx context.Context, db *store.Store, task store.Task, protected map[string]string) error {
 	reason, isProtected := protected[task.ID]
-	channel := hitl.ControlAPI{Store: db}
+	// The fresh startup producer binds the sanitized outbound facts to the
+	// reserved versioned ref inside the pause transaction (explicit fresh
+	// provenance, judged through the audit privacy envelope); the local
+	// prompt stays diagnostic-only and never renders outbound.
+	channel := hitl.ControlAPI{Store: db, ProduceReconcileEvidence: hitl.ReconcileCauseEvidence(
+		audit.FreshCause{Detail: startupCauseText(task, outboundBlocker(reason))})}
 	prompt := fmt.Sprintf("The daemon stopped during the %s stage.", stageDisplay(task.State))
 	if task.PendingEffect != "" {
 		prompt += " A durable operation was still pending."

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -1060,4 +1061,71 @@ func TestResumeReviewerOfflineTurnFailureFinishesRunBeforeFail(t *testing.T) {
 
 func runlogEntryForTest(kind string, seq uint64, index uint32) runlog.Entry {
 	return runlog.Entry{Type: kind, SourceSeq: seq, SourceIndex: index}
+}
+
+// TestDetachedReviewerChangesRequiredMilestoneSurvivesReopen pins the
+// ordinary changes-required interruption window (issue #224): the Running
+// verdict and its review milestone commit together and the milestone
+// persists across a hard store reopen independently of any shim resume;
+// the legacy admission still refuses a shim whose task already left the
+// reviewing phase, and the refusal leaves the accepted milestone untouched.
+func TestDetachedReviewerChangesRequiredMilestoneSurvivesReopen(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := changesVerdictText("missing test")
+	binding.Result = &reviewerTurnResult{Text: raw, SessionID: "sess-1"}
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	verdict, err := review.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.Publisher = audit.NewPublisher(engine.Store, nil, engine.ResolveRepo, nil)
+	if err := engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, raw, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("review/run=%d", run.ID)
+	if err := engine.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(filepath.Join(wsDir, "..", "..", "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	engine.Store = reopened
+	task, err = reopened.Task(t.Context(), task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State != store.Running || task.ReviewRounds != 1 {
+		t.Fatalf("reopened task = %s rounds=%d", task.State, task.ReviewRounds)
+	}
+	events, err := engine.Store.AuditEvents(t.Context(), 10)
+	if err != nil || len(events) != 1 || events[0].Key != key {
+		t.Fatalf("reopened review outbox = %+v, %v (want exactly %s)", events, err, key)
+	}
+	engine.Detached.Attach = func(context.Context, SessionConfig, shim.Meta, string) (DetachableSession, error) {
+		return &fakeDetachable{events: make(chan SessionEvent), sessionID: "sess-1"}, nil
+	}
+	meta := shim.Meta{ShimID: "s1", Role: roleReview, TaskID: task.ID, Kind: shim.KindDuplex,
+		RunID: fmt.Sprint(run.ID), ChildPID: 42, ChildStartTime: "start-42", Dir: t.TempDir()}
+	probe := resumeProbe{}
+	if err := engine.ResumeReviewer(t.Context(), task, meta, probe.ready); err == nil ||
+		!strings.Contains(err.Error(), "does not belong to the reviewing task") {
+		t.Fatalf("Running shim resume err = %v, want the legacy admission refusal", err)
+	}
+	if probe.calls != 1 || probe.err == nil {
+		t.Fatalf("ready calls=%d err=%v, want once with the refusal", probe.calls, probe.err)
+	}
+	if events, err = engine.Store.AuditEvents(t.Context(), 10); err != nil || len(events) != 1 || events[0].Key != key {
+		t.Fatalf("refusal disturbed the accepted milestone: %+v, %v", events, err)
+	}
 }

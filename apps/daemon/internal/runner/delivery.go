@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -964,8 +965,12 @@ func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr me
 
 // commitMergedTask is the common durable terminal transaction shared by the
 // Running-phase Lead entry and the reviewed merge-delivery finalization.
+// The terminal state and validated merge milestone commit together. An
+// isolated audit failure leaves the state transition intact and is logged
+// after commit. The publisher wakes after the outbox write commits.
 func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
 	var merged store.Task
+	var auditErr error
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
@@ -987,15 +992,23 @@ func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merg
 			return err
 		}
 		merged = current
+		auditErr = audit.EnqueueMergeTx(tx, current, pr.Number, pr.HeadSHA)
 		return nil
 	})
-	if err == nil {
-		*task = merged
+	if err != nil {
+		return err
 	}
-	return err
+	*task = merged
+	e.settleAuditTx("merge", merged.ID, auditErr)
+	return nil
+}
+
+// readyToMergePrompt is the manual approval prompt shared by the verdict
+// transaction and the readyForApproval entry.
+func readyToMergePrompt(task *store.Task) string {
+	return "审查已通过，请确认是否合并 " + task.PRURL + "。"
 }
 
 func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task)) error {
-	return e.setAttention(ctx, task, store.ReadyToMerge, "ready_to_merge",
-		"审查已通过，请确认是否合并 "+task.PRURL+"。", update)
+	return e.setAttention(ctx, task, store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task), update)
 }

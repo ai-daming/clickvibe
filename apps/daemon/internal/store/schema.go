@@ -13,7 +13,7 @@ import (
 // single authority for the migration boundary: prepareMigration uses it to
 // reject databases from a newer binary and to skip the pre-migration
 // snapshot for databases already at the current version.
-const schemaVersion = 9
+const schemaVersion = 10
 
 // prepareMigration snapshots the database before an ascending migration
 // (hot-upgrade.md §3.7, §9.1). Called from Open with the instance flock held
@@ -311,11 +311,216 @@ CREATE TABLE IF NOT EXISTS shim_progress (
 PRAGMA user_version = 8;
 `
 
+// migrationV9 is the upstream v9 step: the consecutive CI-repair counter
+// behind the reviewer recovery budget. migrateV9 runs it only for databases
+// whose tasks table lacks the column; it always ends with the version stamp.
 const migrationV9 = `
 ALTER TABLE tasks ADD COLUMN ci_repair_rounds INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 9;
 `
 
+// taskColumnMissing reports whether one tasks column is absent. The shared
+// probe lets the v9 step and the v10 convergence add a counter only where a
+// lineage reached that version without it; existing columns keep their
+// stored values.
+func taskColumnMissing(tx *Tx, name string) (bool, error) {
+	var columns int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks')
+		WHERE name=?`, name).Scan(&columns); err != nil {
+		return false, err
+	}
+	return columns == 0, nil
+}
+
+// migrateV9 stamps version 9, running the upstream ci_repair_rounds step
+// only when the probe finds the column missing (mixed-shape databases can
+// already carry it at earlier versions).
+func migrateV9(tx *Tx) error {
+	missing, err := taskColumnMissing(tx, "ci_repair_rounds")
+	if err != nil {
+		return err
+	}
+	if missing {
+		if _, err := tx.Exec(migrationV9); err != nil {
+			return err
+		}
+		return nil
+	}
+	_, err = tx.Exec("PRAGMA user_version = 9")
+	return err
+}
+
+// migrationV10 converges every pre-10 lineage onto the durable audit
+// enforcement boundary (issue #224 design reset). Every statement is
+// additive: the ensures create what a lineage lacks and are no-ops where the
+// boundary already exists, and the streak-counter probes in migrateV10 add
+// missing columns without resetting stored values. audit_comments keeps the
+// legacy journal shape (task_id, marker_key, claimed_at) so attempts
+// journaled by earlier binaries still gate delivery, with identities
+// review/run=N, merge/pr=N:head=SHA, reconcile/rev=N. audit_events is the
+// metadata-only outbox: milestone identity plus an optional versioned,
+// already-sanitized evidence document — never rendered Markdown or raw
+// verdict text, and legacy bodies never transfer into it
+// (migrateLegacyAuditPending below).
+const migrationV10 = `
+CREATE TABLE IF NOT EXISTS node_overrides (
+	node TEXT PRIMARY KEY,
+	config_json TEXT NOT NULL,
+	etag TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shim_progress (
+	run_id INTEGER PRIMARY KEY,
+	seq INTEGER NOT NULL,
+	frame_index INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_comments (
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	marker_key TEXT NOT NULL,
+	claimed_at INTEGER NOT NULL,
+	PRIMARY KEY (task_id, marker_key)
+);
+CREATE TABLE IF NOT EXISTS audit_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL REFERENCES tasks(id),
+	marker_key TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	pr_number INTEGER NOT NULL DEFAULT 0,
+	head_sha TEXT NOT NULL DEFAULT '',
+	round INTEGER NOT NULL DEFAULT 0,
+	decision TEXT NOT NULL DEFAULT '',
+	evidence_json TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	UNIQUE (task_id, marker_key)
+);
+`
+
+// migrateV10 converges the pre-10 lineages inside the caller's transaction.
+// The audit_events probe runs before the ensures: its presence marks a
+// completed audit migration, and stale reconcile identities can be retired
+// with no journal claim (ClaimReconcileAuditMarker), so the legacy archive
+// import must never run again over such a database — the claim/event dedupe
+// below would reimport those validly retired rows. Otherwise it ensures the
+// audit boundary, adds missing streak counters without resetting stored
+// values, imports legacy pending rows, and closes with one version bump.
+func migrateV10(tx *Tx) error {
+	var auditMigrated bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master
+		WHERE type='table' AND name='audit_events')`).Scan(&auditMigrated); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(migrationV10); err != nil {
+		return err
+	}
+	for _, counter := range []struct{ name, ddl string }{
+		{"consecutive_design_trips", `ALTER TABLE tasks ADD COLUMN
+			consecutive_design_trips INTEGER NOT NULL DEFAULT 0`},
+		{"ci_repair_rounds", `ALTER TABLE tasks ADD COLUMN
+			ci_repair_rounds INTEGER NOT NULL DEFAULT 0`},
+	} {
+		missing, err := taskColumnMissing(tx, counter.name)
+		if err != nil {
+			return err
+		}
+		if missing {
+			if _, err := tx.Exec(counter.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	if !auditMigrated {
+		if err := migrateLegacyAuditPending(tx); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec("PRAGMA user_version = 10")
+	return err
+}
+
+// legacyAuditKinds maps the removed #224 dispatcher's milestone kinds onto
+// the current vocabulary. "merged" was the pre-reset name of the merge
+// milestone; anything else has no trusted identity and is never migrated.
+var legacyAuditKinds = map[string]string{
+	"review":    AuditReview,
+	"merged":    AuditMerge,
+	"reconcile": AuditReconcile,
+}
+
+// migrateLegacyAuditPending retires the legacy pending outbox into
+// metadata-only refs, probing for the archive table so lineages without one
+// pay nothing. Frozen invariant: a legacy body was rendered by an untrusted
+// path and carries no provenance, so it never transfers — not into the
+// outbox, not into evidence. A surviving row contributes only its bounded
+// identity (task, marker key, mapped kind, safe numeric fields derived from
+// the marker) at version 0, which renderers treat as static-only; the
+// archive itself stays untouched and nothing reads it for delivery.
+// Identities already attempted in the shared journal are skipped entirely:
+// migration must never enqueue a stale attempted key.
+func migrateLegacyAuditPending(tx *Tx) error {
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master
+		WHERE type='table' AND name='audit_pending')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		return nil
+	}
+	rows, err := tx.Query(`SELECT task_id, marker_key, kind, created_at FROM audit_pending`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type legacyRow struct {
+		taskID, markerKey, kind string
+		createdAt               int64
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var row legacyRow
+		if err := rows.Scan(&row.taskID, &row.markerKey, &row.kind, &row.createdAt); err != nil {
+			return err
+		}
+		legacy = append(legacy, row)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, row := range legacy {
+		kind, ok := legacyAuditKinds[row.kind]
+		if !ok {
+			continue
+		}
+		markerKind, round, pr, head, ok := parseAuditMarker(row.markerKey)
+		if !ok || markerKind != kind {
+			continue
+		}
+		attempted, err := tx.AuditAttempted(row.taskID, row.markerKey)
+		if err != nil {
+			return err
+		}
+		if attempted {
+			continue
+		}
+		var tasks int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM tasks WHERE id=?`, row.taskID).Scan(&tasks); err != nil {
+			return err
+		}
+		if tasks == 0 {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO audit_events
+			(task_id,marker_key,kind,pr_number,head_sha,round,decision,evidence_json,version,created_at)
+			VALUES (?,?,?,?,?,?,'','',0,?)`,
+			row.taskID, row.markerKey, kind, pr, head, round, row.createdAt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 func (s *Store) migrate() error {
 	return s.Change(context.Background(), func(tx *Tx) error {
 		var version int
@@ -375,8 +580,15 @@ func (s *Store) migrate() error {
 			}
 			fallthrough
 		case 8:
-			_, err := tx.Exec(migrationV9)
-			return err
+			if err := migrateV9(tx); err != nil {
+				return err
+			}
+			fallthrough
+		case 9:
+			if err := migrateV10(tx); err != nil {
+				return err
+			}
+			fallthrough
 		case schemaVersion:
 			return nil
 		default:

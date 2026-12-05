@@ -7,10 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
@@ -264,5 +268,77 @@ func TestUnboundCancelledReviewerKeepsClaimsPaused(t *testing.T) {
 	}
 	if _, claimed, err := db.Claim(ctx, 4, []string{repo}); err != nil || claimed {
 		t.Fatalf("claimed while an unverified process was live: claimed=%t err=%v", claimed, err)
+	}
+}
+
+// TestMarkAttachFailureBindsFreshPauseCause covers the fresh pause in the
+// handoff route: a runner attach failure moves the task to Reconcile inside
+// one transaction that also binds the sanitized cause to the reserved
+// versioned attention ref — the actionable typed CLI diagnosis survives,
+// the credential is withheld, and the untrusted prompt prose never renders.
+// The pause evidence stays readable from SQLite alone, so a restarted
+// daemon's HITL channel renders exactly what the producer bound.
+func TestMarkAttachFailureBindsFreshPauseCause(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	const repo = "fixture/handoff"
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{
+		{IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, Title: "fixture", State: store.Reviewing},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{State: store.Reviewing})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("seed reviewing task: %v (%d)", err, len(tasks))
+	}
+	task := tasks[0]
+
+	// A real gh failure keeps the actionable DNS diagnosis and drops the
+	// credential into the typed redaction path.
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+printf 'gh: could not resolve host github.com (HTTP 502), Authorization: SynthAttachCredential\n' >&2
+exit 1
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, cause := github.New(nil).Command(ctx, config.Repo{Repo: repo}, "gh", "fixture")
+	if cause == nil || !strings.Contains(cause.Error(), "could not resolve host") ||
+		strings.Contains(cause.Error(), "SynthAttachCredential") {
+		t.Fatalf("CLI control: %v", cause)
+	}
+
+	if err := markAttachFailure(ctx, db, task, cause); err != nil {
+		t.Fatalf("markAttachFailure: %v", err)
+	}
+	fresh, err := db.Task(ctx, task.ID)
+	if err != nil || fresh.State != store.Reconcile || fresh.ResumeState != store.Reviewing {
+		t.Fatalf("state=%s resume=%s err=%v", fresh.State, fresh.ResumeState, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != hitl.KindReconcileRequired {
+		t.Fatalf("attention = %+v, %v", attention, err)
+	}
+	phase, bound, ok := audit.PauseEvidence(attention)
+	if !ok || phase != store.Reviewing {
+		t.Fatalf("PauseEvidence ok=%v phase=%q: handoff cause did not cross SQLite atomically", ok, phase)
+	}
+	if !strings.Contains(bound.String(), "could not resolve host github.com (HTTP 502)") ||
+		strings.Contains(bound.String(), "SynthAttachCredential") {
+		t.Fatalf("bound evidence = %q, want the actionable redacted diagnosis", bound.String())
+	}
+	// The rendered pause carries the durable evidence, never the prompt.
+	body := audit.RenderReconcile(phase, bound)
+	if !strings.Contains(body, "Cause: ") || strings.Contains(body, runner.HandoffFailure(store.Reviewing, cause)) {
+		t.Fatalf("rendered pause = %q", body)
 	}
 }

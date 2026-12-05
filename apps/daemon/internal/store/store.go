@@ -14,7 +14,8 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -134,20 +135,37 @@ func (s *Store) Close() error {
 func (s *Store) Change(ctx context.Context, fn func(*Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return changeError(ctx, err)
 	}
 	defer tx.Rollback()
 	change := &Tx{Tx: tx, context: ctx, retention: s.retention}
 	if err := fn(change); err != nil {
-		return err
+		return changeError(ctx, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return changeError(ctx, err)
 	}
 	if len(change.changedTasks) > 0 {
 		s.signalTasks(change.changedTasks)
 	}
 	return nil
+}
+
+func changeError(ctx context.Context, err error) error {
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return err
+	}
+	// database/sql can roll back a canceled transaction before the next
+	// operation observes cancellation, causing it to return ErrTxDone.
+	if err == sql.ErrTxDone {
+		return ctxErr
+	}
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_INTERRUPT {
+		return errors.Join(ctxErr, err)
+	}
+	return err
 }
 
 type Tx struct {

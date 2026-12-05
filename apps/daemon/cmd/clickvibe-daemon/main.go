@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/api"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -195,8 +196,21 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
+	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
+	// Admission and execution stop first. Cancel any in-flight audit POST
+	// and join its owner before serve returns and run closes the database.
+	publishCtx, stopPublisher := context.WithCancel(context.Background())
+	publisherDone := make(chan struct{})
+	go func() {
+		defer close(publisherDone)
+		publisher.Run(publishCtx)
+	}()
+	defer func() {
+		stopPublisher()
+		<-publisherDone
+	}()
 	engine := &runner.Engine{
-		Store: db, GitHub: client, Worktrees: worktrees, Agent: agent,
+		Store: db, Publisher: publisher, GitHub: client, Worktrees: worktrees, Agent: agent,
 		Guard: merge.New(client), SkillsDir: cfg.SkillsDir, LogRoot: cfg.LogRoot, ResolveRepo: repos.Resolve,
 		TaskEnvironment: manager.TaskEnvironment,
 		Detached:        runner.NewDetachedSessions(*agent, shimRoot, binary),
@@ -205,7 +219,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		},
 	}
 	poller := &hitl.Poller{
-		Store: db, GitHub: client, Resolve: repos.Resolve,
+		Store: db, GitHub: client, Resolve: repos.Resolve, Publisher: publisher,
 		BeforeResolve: recovery.CheckTask,
 	}
 	runtime := service.NewRuntime(repos)

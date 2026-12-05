@@ -12,6 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func openTestStore(t *testing.T, retention int) *Store {
@@ -42,6 +45,162 @@ func seedTasks(t *testing.T, db *Store, repo, firstState string) {
 	if err := db.CommitDiscovery(ctx, repo, now.Add(time.Second), tasks, nil); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestChangeCanceledAfterSQLRollback(t *testing.T) {
+	for _, stage := range []string{"query", "commit"} {
+		t.Run(stage, func(t *testing.T) {
+			db := openTestStore(t, 25)
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			watch, unsubscribe := db.WatchTask("test-task")
+			defer unsubscribe()
+
+			err := db.Change(ctx, func(tx *Tx) error {
+				if _, err := tx.Exec("CREATE TABLE rollback_test (id INTEGER)"); err != nil {
+					t.Fatal(err)
+				}
+				tx.signalTask("test-task")
+				cancel(errors.New("hot detach"))
+
+				// The pool has one connection. Its release proves that
+				// database/sql finished the automatic rollback.
+				readCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+				defer stop()
+				var tables int
+				if err := db.db.QueryRowContext(readCtx, "SELECT count(*) FROM sqlite_schema WHERE name = 'rollback_test'").Scan(&tables); err != nil {
+					t.Fatal(err)
+				}
+				if tables != 0 {
+					t.Fatal("canceled transaction persisted its table")
+				}
+				if stage == "query" {
+					// A live query context lets database/sql reach its
+					// transaction state check after the rollback.
+					var value int
+					err := tx.QueryRowContext(readCtx, "SELECT 1").Scan(&value)
+					if err != sql.ErrTxDone {
+						t.Fatalf("query after rollback = %v, want sql.ErrTxDone", err)
+					}
+					return err
+				}
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Change() = %v, want context.Canceled", err)
+			}
+			select {
+			case <-watch:
+				t.Fatal("canceled transaction notified task watcher")
+			default:
+			}
+		})
+	}
+}
+
+func TestChangePreservesErrors(t *testing.T) {
+	db := openTestStore(t, 25)
+	t.Run("database error during cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var queryErr error
+		err := db.Change(ctx, func(tx *Tx) error {
+			_, queryErr = tx.Exec("SELECT * FROM missing_table")
+			cancel()
+			return queryErr
+		})
+		if queryErr == nil || err != queryErr {
+			t.Fatalf("Change() = %v, want SQLite error %v", err, queryErr)
+		}
+	})
+	t.Run("wrapped cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		want := fmt.Errorf("callback stopped: %w", context.Canceled)
+		err := db.Change(ctx, func(*Tx) error {
+			cancel()
+			return want
+		})
+		if err != want {
+			t.Fatalf("Change() = %v, want %v", err, want)
+		}
+	})
+	t.Run("explicit rollback with live context", func(t *testing.T) {
+		err := db.Change(t.Context(), func(tx *Tx) error {
+			return tx.Rollback()
+		})
+		if err != sql.ErrTxDone {
+			t.Fatalf("Change() = %v, want sql.ErrTxDone", err)
+		}
+	})
+}
+
+func TestChangeErrorPreservesDeadlineIdentity(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := changeError(ctx, sql.ErrTxDone); err != context.DeadlineExceeded {
+		t.Fatalf("changeError() = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestChangeInterrupted(t *testing.T) {
+	db := openTestStore(t, 25)
+	var interrupted *sqlite.Error
+	err := db.Change(t.Context(), func(tx *Tx) error {
+		// Keep a read statement active on the same connection so SQLite's
+		// interrupt remains pending after the canceled statement returns.
+		rows, err := tx.Query("SELECT 1 UNION ALL SELECT 2")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatalf("expected first row: %v", rows.Err())
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err = tx.ExecContext(ctx, `WITH RECURSIVE count(n) AS (
+			SELECT 1 UNION ALL SELECT n+1 FROM count WHERE n < 1000000000
+		) SELECT sum(n) FROM count`)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("long statement = %v, want context.DeadlineExceeded", err)
+		}
+		if rows.Next() {
+			t.Fatal("interrupted query returned a row")
+		}
+		return rows.Err()
+	})
+	if !errors.As(err, &interrupted) || interrupted.Code() != sqlite3.SQLITE_INTERRUPT {
+		t.Fatalf("Change() with a live context = %v, want SQLite interrupt", err)
+	}
+	if err != interrupted {
+		t.Fatalf("Change() with a live context returned %v, want original error %v", err, interrupted)
+	}
+	queryErr := fmt.Errorf("read interrupted: %w", interrupted)
+
+	t.Run("canceled callback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := db.Change(ctx, func(*Tx) error {
+			cancel()
+			return queryErr
+		})
+		var diagnostic *sqlite.Error
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, queryErr) ||
+			!errors.As(err, &diagnostic) || diagnostic != interrupted {
+			t.Fatalf("Change() = %v, want context.Canceled and the original SQLite interrupt", err)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		err := changeError(ctx, queryErr)
+		var diagnostic *sqlite.Error
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, queryErr) ||
+			!errors.As(err, &diagnostic) || diagnostic != interrupted {
+			t.Fatalf("changeError() = %v, want context.DeadlineExceeded and the original SQLite interrupt", err)
+		}
+	})
 }
 
 func TestIsTaskMergedUsesCanonicalIssueKey(t *testing.T) {
