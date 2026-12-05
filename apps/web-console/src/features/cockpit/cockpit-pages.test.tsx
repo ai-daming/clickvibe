@@ -78,6 +78,50 @@ beforeEach(() => {
 })
 
 describe('TasksPage markup', () => {
+  /** Extract the class attribute of the element carrying `testId`. */
+  function classAttr(markup: string, testId: string): string {
+    const marker = `data-testid="${testId}"`
+    const at = markup.indexOf(marker)
+    if (at === -1) return ''
+    // React renders attributes in JSX order; the class sits on either side
+    // of the test id within the same tag (no '>' in between).
+    const before = /class="([^"]*)"[^<>]*$/.exec(markup.slice(0, at))?.[1]
+    const after = /^ class="([^"]*)"/.exec(markup.slice(at + marker.length))?.[1]
+    return after ?? before ?? ''
+  }
+
+  it('contains the filter bar in a horizontally scrollable mobile row (F3)', () => {
+    seed([task({ id: 't-run', state: 'running' })])
+    const markup = render(<TasksPage />)
+
+    // Stable selector on the row that contains search, state filter and view.
+    expect(markup).toContain('data-testid="tasks-controls"')
+    const controls = classAttr(markup, 'tasks-controls')
+    // Below sm: contained horizontal scrolling instead of wrapping, with
+    // vertical padding so focus rings are never clipped by the scroller.
+    expect(controls).toContain('overflow-x-auto')
+    expect(controls).toContain('py-1')
+    expect(controls).not.toMatch(/(^|\s)flex-wrap(\s|$)/)
+    // At sm and up the previous wrapping behavior is preserved exactly.
+    expect(controls).toContain('sm:flex-wrap')
+    expect(controls).toContain('sm:overflow-x-visible')
+
+    // Controls stay visible, 40px tall and unshrunk inside the scroller.
+    const search = classAttr(markup, 'tasks-search')
+    expect(search).toContain('h-10')
+    expect(search).toContain('min-w-48')
+    expect(search).toContain('shrink-0')
+    expect(search).toContain('focus-visible:ring-3')
+    const filter = classAttr(markup, 'tasks-state-filter')
+    expect(filter).toContain('h-10')
+    expect(filter).toContain('shrink-0')
+    expect(filter).toContain('focus-visible:ring-3')
+    const board = classAttr(markup, 'tasks-view-board')
+    expect(board).toContain('h-10')
+    const list = classAttr(markup, 'tasks-view-list')
+    expect(list).toContain('h-10')
+  })
+
   it('renders the attention queue first, then filterable board content', () => {
     seed([
       task({ id: 't-old', state: 'ready_to_merge', updated_at: '2026-02-10T09:00:00Z' }),

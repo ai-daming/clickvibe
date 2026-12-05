@@ -10,10 +10,29 @@ import {
   ingestStreamEvent,
   mergeTasksData,
   needsAttention,
+  setAttentionRecoveryHooks,
   useCockpitStore,
 } from '@/features/cockpit/event-cache'
 import { createTasksQueryFn } from '@/features/cockpit/use-tasks'
 import { useSessionStore } from '@/session/store'
+
+/** Recovery default between tests: bounded, fast, writes nothing. */
+const notFoundFetch: typeof fetch = async () =>
+  new Response(JSON.stringify({ error: { code: 'not_found', message: 'task not found' } }), { status: 404 })
+const instantSleep = async (): Promise<void> => {}
+
+/** Drain pending microtasks/timers (recovery chains are microtask-based). */
+async function flush(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
 
 function readySession(): number {
   const sessionId = useSessionStore.getState().sessionId + 1
@@ -95,6 +114,7 @@ const NODE: NodeInfo = {
 beforeEach(() => {
   queryClient.clear()
   readySession()
+  setAttentionRecoveryHooks({ fetchImpl: notFoundFetch, sleep: instantSleep })
 })
 
 describe('snapshot commit and live updates', () => {
@@ -186,13 +206,80 @@ describe('snapshot commit and live updates', () => {
 
     expect(beginTasksResync('77')).toBe(true)
     expect(getTaskAttention('t-abc')).toBeUndefined()
-    // Post-resync the cache era is suspended: events buffer only.
-    ingestStreamEvent(event('8', 'task.updated', task({ revision: 2, state: 'running' })))
+    // Pre-gap stale frames below the resync floor can never reappear...
+    ingestStreamEvent(
+      event('70', 'attention.changed', {
+        id: 1,
+        task_id: 't-abc',
+        kind: 'needs_input',
+        status: 'open',
+        prompt_text: 'stale replay',
+        revision: 5,
+      }),
+    )
+    ingestStreamEvent(event('76', 'task.updated', task({ revision: 9, state: 'running' })))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    expect(cachedTasks()[0]).toMatchObject({ state: 'needs_input', revision: 5 })
+    // ...while post-gap frames above the floor buffer only (suspended era).
+    ingestStreamEvent(event('78', 'task.updated', task({ revision: 2, state: 'running' })))
     expect(cachedTasks()[0]).toMatchObject({ state: 'needs_input' })
 
-    commitSnapshot({ tasks: [task({ revision: 2, state: 'running' })], streamCursor: '9' })
+    commitSnapshot({ tasks: [task({ revision: 2, state: 'running' })], streamCursor: '79' })
     expect(cachedTasks()[0]).toMatchObject({ revision: 2, state: 'running' })
     expect(useCockpitStore.getState().tasksResyncPending).toBe(false)
+  })
+
+  it('blocks lower replays of any kind behind the highest seen SSE id', () => {
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    // A higher task frame raises the global ordered-stream floor without
+    // changing the row (same revision)...
+    ingestStreamEvent(event('100', 'task.updated', task({ revision: 5, title: 'floor bump' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 5, title: 'Task cockpit' })
+    // ...so a lower attention replay stays blocked even though the task row
+    // would match it and the list cursor does not reach this high.
+    ingestStreamEvent(
+      event('90', 'attention.changed', {
+        id: 1,
+        task_id: 't-abc',
+        kind: 'needs_input',
+        status: 'open',
+        prompt_text: 'replay',
+        revision: 5,
+      }),
+    )
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    // Heartbeats and unknown frames raise the floor equally.
+    ingestStreamEvent(
+      event('130', 'node.heartbeat', {
+        node_id: 'qa-node',
+        healthy: true,
+        ts: new Date().toISOString(),
+      }),
+    )
+    ingestStreamEvent({ id: '120', event: 'run.updated', data: '{"x":1}' })
+    ingestStreamEvent(
+      event('110', 'attention.changed', {
+        id: 2,
+        task_id: 't-abc',
+        kind: 'needs_input',
+        status: 'open',
+        prompt_text: 'replay',
+        revision: 5,
+      }),
+    )
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    // Frames above the floor fold normally.
+    ingestStreamEvent(
+      event('131', 'attention.changed', {
+        id: 3,
+        task_id: 't-abc',
+        kind: 'needs_input',
+        status: 'open',
+        prompt_text: 'live',
+        revision: 5,
+      }),
+    )
+    expect(getTaskAttention('t-abc')?.prompt_text).toBe('live')
   })
 
   it('buffers events before the first snapshot and folds the exact-cursor suffix at commit', () => {
@@ -444,5 +531,510 @@ describe('session guards', () => {
     const aborted = createTasksQueryFn('tok', stillReady, unauthorizedFetch)
     await expect(aborted({ signal: abortedController.signal })).rejects.toMatchObject({ name: 'AbortError' })
     expect(useSessionStore.getState().phase).toBe('ready')
+  })
+})
+
+describe('attention prompts survive the snapshot handoff (snapshot cursor covers task rows only)', () => {
+  const openPrompt = {
+    id: 1,
+    task_id: 't-abc',
+    kind: 'needs_input',
+    status: 'open',
+    prompt_text: 'Choose the target branch',
+    revision: 5,
+  }
+
+  it('replays a buffered attention frame covered by the snapshot cursor at commit', () => {
+    // SSE first: the frame arrives while the cache era is suspended...
+    ingestStreamEvent(event('42', 'attention.changed', openPrompt))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    // ...then a snapshot whose cursor covers event 42 commits. The cursor
+    // covers task rows only, so the buffered attention frame still replays.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '42' })
+    expect(getTaskAttention('t-abc')?.prompt_text).toBe('Choose the target branch')
+    // A re-delivery of the exact same frame id is a no-op, not a duplicate.
+    ingestStreamEvent(event('42', 'attention.changed', openPrompt))
+    expect(Object.keys(cachedData()?.attentions ?? {})).toEqual(['t-abc'])
+  })
+
+  it('folds an attention frame that arrives after a snapshot already covered it', () => {
+    // Snapshot first, SSE replay after: the frame sits below the snapshot
+    // cursor yet was never part of the fetched rows, so it must still apply.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '42' })
+    ingestStreamEvent(event('42', 'attention.changed', openPrompt))
+    expect(getTaskAttention('t-abc')?.prompt_text).toBe('Choose the target branch')
+
+    // Malformed and unknown frames never poison the attention cursor.
+    ingestStreamEvent({ id: '43', event: 'attention.changed', data: '{oops' })
+    ingestStreamEvent({ id: '44', event: 'run.updated', data: '{"x":1}' })
+    ingestStreamEvent(event('45', 'attention.changed', { ...openPrompt, id: 2, prompt_text: 'newer prompt' }))
+    expect(cachedData()?.attentions['t-abc']).toMatchObject({ id: 2, status: 'open' })
+    // Stale revisions stay rejected: monotonic task rows gate the overlay.
+    ingestStreamEvent(event('46', 'attention.changed', { ...openPrompt, id: 3, revision: 4 }))
+    expect(cachedData()?.attentions['t-abc']).toMatchObject({ id: 2 })
+  })
+
+  it('replays ordered open→resolve history under the snapshot cursor into a tombstone', () => {
+    // Both frames land below the eventual snapshot cursor while suspended;
+    // the buffer keeps only the superseding newest (resolved) per task.
+    ingestStreamEvent(event('40', 'attention.changed', openPrompt))
+    ingestStreamEvent(event('41', 'attention.changed', { ...openPrompt, status: 'resolved' }))
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '41' })
+    expect(cachedData()?.attentions['t-abc']).toMatchObject({ id: 1, status: 'resolved' })
+    expect(needsAttention(cachedTasks()[0]!, cachedData()?.attentions)).toBe(false)
+    // A late replay of the older open frame can never resurrect the queue.
+    ingestStreamEvent(event('39', 'attention.changed', openPrompt))
+    expect(cachedData()?.attentions['t-abc']).toMatchObject({ id: 1, status: 'resolved' })
+  })
+
+  it('resolves live frames into tombstones that survive later snapshot commits', () => {
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '30' })
+    ingestStreamEvent(event('31', 'attention.changed', openPrompt))
+    ingestStreamEvent(event('32', 'attention.changed', { ...openPrompt, status: 'resolved' }))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    // The next commit replays the buffered pair (idempotent) and the
+    // tombstone still blocks resurrection.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '40' })
+    expect(cachedData()?.attentions['t-abc']).toMatchObject({ id: 1, status: 'resolved' })
+    expect(needsAttention(cachedTasks()[0]!, cachedData()?.attentions)).toBe(false)
+  })
+
+  it('keeps the real query pipeline (queryFn → structuralSharing) handoff-safe', async () => {
+    const sessionId = useSessionStore.getState().sessionId
+    const observer = new QueryObserver(queryClient, {
+      queryKey: TASKS_KEY,
+      queryFn: createTasksQueryFn('tok', sessionId, async () =>
+        Response.json({ tasks: [task({ state: 'needs_input', revision: 5 })], stream_cursor: '42' }),
+      ),
+      structuralSharing: (oldData: unknown, newData: unknown): TasksCacheData =>
+        mergeTasksData(oldData as TasksCacheData | undefined, newData as TasksCacheData),
+    })
+    const unsubscribe = observer.subscribe(() => {})
+    try {
+      await observer.refetch()
+      expect(cachedTasks()[0]).toMatchObject({ state: 'needs_input' })
+      // The snapshot covered event 42; its replay still restores the prompt.
+      ingestStreamEvent(event('42', 'attention.changed', openPrompt))
+      expect(getTaskAttention('t-abc')?.prompt_text).toBe('Choose the target branch')
+    } finally {
+      unsubscribe()
+    }
+  })
+})
+
+describe('scoped attention recovery via GET /api/v1/tasks/{id}', () => {
+  const openPrompt = {
+    id: 1,
+    task_id: 't-abc',
+    kind: 'needs_input',
+    status: 'open',
+    prompt_text: 'Choose the target branch',
+    revision: 5,
+  }
+
+  function detailBody(id: string, state: string, attention: unknown): unknown {
+    return { ...task({ id, state }), attention }
+  }
+
+  function promptFor(id: string, state: string): Record<string, unknown> {
+    const kind =
+      state === 'ready_to_merge' ? 'ready_to_merge' : state === 'reconcile' ? 'reconcile_required' : 'needs_input'
+    return { id: 9, task_id: id, kind, status: 'open', prompt_text: `prompt-${id}`, revision: 5 }
+  }
+
+  it('recovers unknown prompts after the initial load snapshot, two at a time', async () => {
+    const requested: string[] = []
+    let inFlight = 0
+    let maxInFlight = 0
+    const gates: Array<() => void> = []
+    const states: Record<string, string> = {
+      't-a': 'needs_input',
+      't-b': 'ready_to_merge',
+      't-c': 'reconcile',
+    }
+    const recoveryFetch: typeof fetch = (input) => {
+      const id = decodeURIComponent(String(input).split('/').pop() ?? '')
+      requested.push(id)
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      return new Promise<Response>((resolve) => {
+        gates.push(() => {
+          inFlight -= 1
+          resolve(
+            new Response(
+              JSON.stringify(detailBody(id, states[id] ?? 'needs_input', promptFor(id, states[id] ?? 'needs_input'))),
+              { status: 200 },
+            ),
+          )
+        })
+      })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: recoveryFetch, sleep: instantSleep })
+    commitSnapshot({
+      tasks: [
+        task({ id: 't-a', state: 'needs_input' }),
+        task({ id: 't-b', state: 'ready_to_merge', updated_at: '2026-02-10T09:00:00Z' }),
+        task({ id: 't-c', state: 'reconcile', updated_at: '2026-02-10T08:00:00Z' }),
+        task({ id: 't-run', state: 'running' }),
+      ],
+      streamCursor: '10',
+    })
+    // Only the attention-state tasks lacking a prompt are fetched, at most
+    // two at a time; the running task is never touched.
+    await vi.waitFor(() => expect(requested).toHaveLength(2))
+    expect(maxInFlight).toBe(2)
+    expect(requested.every((id) => Object.hasOwn(states, id))).toBe(true)
+    gates.splice(0).forEach((release) => {
+      release()
+    })
+    await vi.waitFor(() => expect(requested).toHaveLength(3))
+    gates.splice(0).forEach((release) => {
+      release()
+    })
+    await vi.waitFor(() => {
+      expect(getTaskAttention('t-a')?.prompt_text).toBe('prompt-t-a')
+      expect(getTaskAttention('t-b')?.prompt_text).toBe('prompt-t-b')
+      expect(getTaskAttention('t-c')?.prompt_text).toBe('prompt-t-c')
+    })
+    expect(requested).not.toContain('t-run')
+  })
+
+  it('recovers the prompt lost to a genuine retention gap after resync', async () => {
+    const recoveryFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify(
+          detailBody('t-abc', 'needs_input', {
+            id: 1,
+            task_id: 't-abc',
+            kind: 'needs_input',
+            status: 'open',
+            prompt_text: 'Choose the target branch',
+            revision: 5,
+          }),
+        ),
+        { status: 200 },
+      )
+    let detailCalls = 0
+    const countingFetch: typeof fetch = async (input) => {
+      detailCalls += 1
+      return recoveryFetch(input)
+    }
+    setAttentionRecoveryHooks({ fetchImpl: countingFetch, sleep: instantSleep })
+
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    ingestStreamEvent(
+      event('6', 'attention.changed', {
+        id: 1,
+        task_id: 't-abc',
+        kind: 'needs_input',
+        status: 'open',
+        prompt_text: 'Choose the target branch',
+        revision: 5,
+      }),
+    )
+    expect(getTaskAttention('t-abc')).toBeDefined()
+
+    // Retention gap: events after 6 are gone for good, the resync clears the
+    // overlay, and the fresh snapshot alone cannot carry the prompt.
+    expect(beginTasksResync('100')).toBe(true)
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '100' })
+    await vi.waitFor(() => expect(getTaskAttention('t-abc')?.prompt_text).toBe('Choose the target branch'))
+    expect(useCockpitStore.getState().tasksResyncPending).toBe(false)
+
+    // The prompt is known now: further commits fetch nothing.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '101' })
+    await flush()
+    expect(detailCalls).toBe(1)
+  })
+
+  it('keeps a slow recovered detail from racing the stream or resurrecting resolved prompts', async () => {
+    const gate = deferred<Response>()
+    const signals: Array<AbortSignal | null | undefined> = []
+    const slowFetch: typeof fetch = (_input, init) => {
+      signals.push(init?.signal)
+      return gate.promise
+    }
+    setAttentionRecoveryHooks({ fetchImpl: slowFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+
+    // While the detail GET is in flight the stream resolves the attention and
+    // advances the task (revision 6, reviewing).
+    ingestStreamEvent(event('6', 'attention.changed', openPrompt))
+    ingestStreamEvent(event('7', 'attention.changed', { ...openPrompt, status: 'resolved' }))
+    ingestStreamEvent(
+      event('8', 'task.updated', task({ revision: 6, state: 'reviewing', updated_at: '2026-02-10T12:00:00Z' })),
+    )
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, state: 'reviewing' })
+
+    // The stale authoritative pair (revision 5, still open) lands last...
+    gate.resolve(new Response(JSON.stringify(detailBody('t-abc', 'needs_input', openPrompt)), { status: 200 }))
+    await flush()
+    // ...and must change nothing: the row stays revision 6 and the resolved
+    // prompt never comes back.
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, state: 'reviewing' })
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    expect(needsAttention(cachedTasks()[0]!, cachedData()?.attentions)).toBe(false)
+  })
+
+  it('rechecks pending revision/state before the queued attempt and skips stale work', async () => {
+    let calls = 0
+    const countingFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(JSON.stringify(detailBody('t-abc', 'needs_input', openPrompt)), { status: 200 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: countingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    // The task advances before the queued attempt starts (microtask): the
+    // recheck voids it and no GET is issued.
+    ingestStreamEvent(event('6', 'task.updated', task({ revision: 6, state: 'reviewing' })))
+    await flush()
+    expect(calls).toBe(0)
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, state: 'reviewing' })
+  })
+
+  it('rechecks pending work before retries and voids attempts that raced the stream', async () => {
+    let calls = 0
+    const failingThenHanging: typeof fetch = async () => {
+      calls += 1
+      if (calls === 1) throw new TypeError('fetch failed')
+      return new Promise<Response>(() => {}) // never settles; must never be reached
+    }
+    setAttentionRecoveryHooks({
+      fetchImpl: failingThenHanging,
+      sleep: async () => {
+        // While the abortable backoff runs, the stream advances the task.
+        ingestStreamEvent(event('6', 'task.updated', task({ revision: 6, state: 'reviewing' })))
+      },
+    })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await flush()
+    // The retry recheck sees the advanced task and stops without a second
+    // GET or any stale apply.
+    expect(calls).toBe(1)
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, state: 'reviewing' })
+  })
+
+  it('discards a detail answered after a newer snapshot and lets the rerun re-ask', async () => {
+    let calls = 0
+    const gate = deferred<Response>()
+    const firstGated: typeof fetch = async () => {
+      calls += 1
+      if (calls === 1) return gate.promise
+      return new Response(JSON.stringify(detailBody('t-abc', 'needs_input', openPrompt)), { status: 200 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: firstGated, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(1))
+    // A newer snapshot commits while the stale GET is in flight; the rerun
+    // pass it schedules must issue the fresh authoritative request.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '9' })
+    gate.resolve(new Response(JSON.stringify(detailBody('t-abc', 'needs_input', null)), { status: 200 }))
+    await vi.waitFor(() => expect(calls).toBe(2))
+    await vi.waitFor(() => expect(getTaskAttention('t-abc')?.prompt_text).toBe('Choose the target branch'))
+  })
+
+  it('discards a detail that raced a stream answer and keeps the stream result', async () => {
+    const gate = deferred<Response>()
+    const signals: Array<AbortSignal | null | undefined> = []
+    const slowFetch: typeof fetch = (_input, init) => {
+      signals.push(init?.signal)
+      return gate.promise
+    }
+    setAttentionRecoveryHooks({ fetchImpl: slowFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+    // The stream delivers the prompt while the detail GET is in flight.
+    ingestStreamEvent(event('6', 'attention.changed', { ...openPrompt, id: 7, prompt_text: 'from stream' }))
+    // The (newer-id) detail answer lands last and must be voided by the
+    // arrived attention — not overwrite the stream result via supersedes.
+    gate.resolve(
+      new Response(
+        JSON.stringify(detailBody('t-abc', 'needs_input', { ...openPrompt, id: 9, prompt_text: 'from detail' })),
+        { status: 200 },
+      ),
+    )
+    await flush()
+    expect(getTaskAttention('t-abc')?.prompt_text).toBe('from stream')
+    expect(cachedData()?.attentions['t-abc']).toMatchObject({ id: 7 })
+  })
+
+  it('records an authoritative null verdict and blocks only subsumed historical replays', async () => {
+    let calls = 0
+    const nullFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(JSON.stringify(detailBody('t-abc', 'needs_input', null)), { status: 200 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: nullFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '50' })
+    await vi.waitFor(() => expect(calls).toBe(1))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+
+    // A historical open replay covered by the captured list cursor (id ≤ 50)
+    // can never overwrite the authoritative null...
+    ingestStreamEvent(event('30', 'attention.changed', { ...openPrompt, prompt_text: 'historical' }))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    // ...and the verdict answers the still-missing prompt: re-asking the
+    // same cursor commits nothing.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '50' })
+    await flush()
+    expect(calls).toBe(1)
+
+    // A genuinely newer stream event still applies normally.
+    ingestStreamEvent(event('60', 'attention.changed', { ...openPrompt, id: 2, prompt_text: 'fresh' }))
+    expect(getTaskAttention('t-abc')?.prompt_text).toBe('fresh')
+  })
+
+  it('never fabricates prompts from authoritative null or 404 details', async () => {
+    let calls = 0
+    const failingFetch: typeof fetch = async () => {
+      calls += 1
+      if (calls === 1) return new Response(JSON.stringify(detailBody('t-abc', 'needs_input', null)), { status: 200 })
+      return new Response(JSON.stringify({ error: { code: 'not_found', message: 'task not found' } }), { status: 404 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: failingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(1))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+
+    // The still-missing prompt retries on the next snapshot commit; the 404
+    // is final (no retry storm) and the session stays alive.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '6' })
+    await vi.waitFor(() => expect(calls).toBe(2))
+    await flush()
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    expect(useSessionStore.getState().phase).toBe('ready')
+  })
+
+  it('retries transient failures with backoff and succeeds', async () => {
+    const delays: number[] = []
+    let calls = 0
+    const flakyFetch: typeof fetch = async () => {
+      calls += 1
+      if (calls < 3) throw new TypeError('fetch failed')
+      return new Response(
+        JSON.stringify(
+          detailBody('t-abc', 'needs_input', {
+            id: 1,
+            task_id: 't-abc',
+            kind: 'needs_input',
+            status: 'open',
+            prompt_text: 'Choose the target branch',
+            revision: 5,
+          }),
+        ),
+        { status: 200 },
+      )
+    }
+    setAttentionRecoveryHooks({
+      fetchImpl: flakyFetch,
+      sleep: async (ms) => {
+        delays.push(ms)
+      },
+    })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(getTaskAttention('t-abc')?.prompt_text).toBe('Choose the target branch'))
+    expect(calls).toBe(3)
+    expect(delays).toEqual([250, 250])
+  })
+
+  it('gives up after three attempts on a persistent 500 and reruns on the next commit', async () => {
+    let calls = 0
+    const failingFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: { code: 'internal_error', message: 'boom' } }), { status: 500 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: failingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(3))
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+
+    // The next snapshot commit starts a fresh bounded pass (3 more tries).
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '6' })
+    await vi.waitFor(() => expect(calls).toBe(6))
+    expect(useSessionStore.getState().phase).toBe('ready')
+  })
+
+  it('expires the session on a detail 401 and stops without retrying', async () => {
+    let calls = 0
+    const unauthorizedFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'bad token' } }), { status: 401 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: unauthorizedFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(useSessionStore.getState().phase).toBe('anonymous'))
+    expect(calls).toBe(1)
+  })
+
+  it('aborts in-flight detail fetches when the session changes and ignores late responses', async () => {
+    const gate = deferred<Response>()
+    const signals: Array<AbortSignal | null | undefined> = []
+    const hangingFetch: typeof fetch = (_input, init) => {
+      signals.push(init?.signal)
+      return gate.promise
+    }
+    setAttentionRecoveryHooks({ fetchImpl: hangingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(signals).toHaveLength(1))
+
+    useSessionStore.getState().logout()
+    // Production closeSession always moves the session id (internal ++sequence);
+    // the fixture's synthetic sessionId would collide with it, so mirror the
+    // teardown's id change to fire the cockpit session-change listener.
+    useSessionStore.setState({ sessionId: useSessionStore.getState().sessionId + 1 })
+    expect(signals[0]?.aborted).toBe(true)
+    gate.resolve(
+      new Response(
+        JSON.stringify(
+          detailBody('t-abc', 'needs_input', {
+            id: 1,
+            task_id: 't-abc',
+            kind: 'needs_input',
+            status: 'open',
+            prompt_text: 'late prompt',
+            revision: 5,
+          }),
+        ),
+        { status: 200 },
+      ),
+    )
+    await flush()
+    // The logout cleared the cache; the late authoritative pair must not
+    // resurrect anything and must not throw.
+    expect(queryClient.getQueryData(TASKS_KEY)).toBeUndefined()
+  })
+
+  it('fetches nothing for known prompts, heartbeats or unrelated frames', async () => {
+    let calls = 0
+    const countingFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(
+        JSON.stringify(
+          detailBody('t-abc', 'needs_input', {
+            id: 1,
+            task_id: 't-abc',
+            kind: 'needs_input',
+            status: 'open',
+            prompt_text: 'Choose the target branch',
+            revision: 5,
+          }),
+        ),
+        { status: 200 },
+      )
+    }
+    setAttentionRecoveryHooks({ fetchImpl: countingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(1))
+    await vi.waitFor(() => expect(getTaskAttention('t-abc')).toBeDefined())
+
+    // Heartbeats, unrelated frames and refresh commits trigger no details.
+    ingestStreamEvent(event('6', 'node.heartbeat', { node_id: 'qa-node', healthy: true, ts: new Date().toISOString() }))
+    ingestStreamEvent({ id: '7', event: 'run.updated', data: '{"x":1}' })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '8' })
+    await flush()
+    expect(calls).toBe(1)
   })
 })

@@ -4,15 +4,18 @@ import { queryClient } from '@/api/query-client'
 import {
   type AttentionRecord,
   compareCursors,
+  fetchTaskDetail,
   isAttentionRecord,
   isAttentionState,
   isCursorString,
   maxCursor,
   parseTaskRecord,
   TASKS_KEY,
+  type TaskDetail,
   type TaskRecord,
   type TasksCacheData,
 } from '@/api/tasks'
+import { asApiFailure, describeSessionFailure, isRetryable } from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { useSessionStore } from '@/session/store'
 
@@ -43,8 +46,19 @@ interface BufferedEvent {
 
 interface Timeline {
   epoch: number
-  /** Highest event id folded into the current cache content ('' = none). */
-  appliedCursor: string
+  /**
+   * Highest actual SSE frame id ingested, any kind ('' = none). One global
+   * ordered-stream floor: a higher task/heartbeat/unknown frame blocks lower
+   * replays of every kind. It initializes at the supplied resync cursor and
+   * clears on session change; the list snapshot never raises it.
+   */
+  sseCursor: string
+  /**
+   * Latest list snapshot cursor whose fetched rows cover task.updated
+   * frames. It covers task rows only — the list cursor alone must never
+   * block attention frames, which the SSE floor guards instead.
+   */
+  taskCursor: string
   /** Epoch of the snapshot the cache content was built from (-1 = none). */
   cacheEpoch: number
   buffer: Map<string, BufferedEvent>
@@ -52,7 +66,21 @@ interface Timeline {
 
 const NODE_REFRESH_THROTTLE_MS = 10_000
 
-const timeline: Timeline = { epoch: 0, appliedCursor: '', cacheEpoch: -1, buffer: new Map() }
+const timeline: Timeline = { epoch: 0, sseCursor: '', taskCursor: '', cacheEpoch: -1, buffer: new Map() }
+
+/**
+ * Authoritative "no open attention" verdicts from the detail endpoint, by
+ * task and the list cursor each verdict was captured at. Open frames at or
+ * below the verdict cursor are subsumed history and can never recreate the
+ * entry; genuinely newer stream events fold normally. Cleared on resync and
+ * session change.
+ */
+const nullAttentionCursor = new Map<string, string>()
+
+function openAttentionSubsumed(taskId: string, eventId: string): boolean {
+  const verdict = nullAttentionCursor.get(taskId)
+  return verdict !== undefined && compareCursors(eventId, verdict) <= 0
+}
 
 let recoveryActive = false
 let lastResyncCursor = ''
@@ -270,8 +298,9 @@ function applyHeartbeat(payload: HeartbeatPayload): void {
 // Stream ingest.
 // ---------------------------------------------------------------------------
 
-function advanceAppliedCursor(id: string): void {
-  timeline.appliedCursor = maxCursor(timeline.appliedCursor, id)
+/** Already-seen task frame: the fetched rows cover ids up to the list cursor. */
+function taskCoveredByList(id: string): boolean {
+  return timeline.taskCursor !== '' && compareCursors(id, timeline.taskCursor) <= 0
 }
 
 function rememberEvent(event: BufferedEvent): void {
@@ -289,15 +318,6 @@ function rememberEvent(event: BufferedEvent): void {
       return
   }
   timeline.buffer.set(key, event)
-}
-
-function isStreamKind(event: string): event is StreamKind {
-  return event === 'task.updated' || event === 'attention.changed' || event === 'node.heartbeat'
-}
-
-function isKindPayload(kind: Exclude<StreamKind, 'task.updated'>, payload: unknown): boolean {
-  if (kind === 'attention.changed') return isAttentionRecord(payload)
-  return isHeartbeatPayload(payload)
 }
 
 /** Apply a validated task/attention frame to the current cache content. */
@@ -319,34 +339,48 @@ function applyLive(kind: StreamKind, payload: TaskRecord | AttentionRecord): voi
   }
 }
 
-/** Ingest one SSE frame into the caches. Never throws on bad frames. */
+/**
+ * Ingest one SSE frame into the caches. Never throws on bad frames.
+ *
+ * Every actual frame (task, attention, heartbeat, unknown, malformed) raises
+ * one global ordered-stream floor before any payload work: a higher frame of
+ * any kind blocks lower replays of every kind. The list snapshot cursor
+ * covers task rows only — it never touches this floor, so attention frames
+ * at or below it stay ingestible.
+ */
 export function ingestStreamEvent(message: SSEMessage): void {
   ensureCockpitListeners()
   if (useSessionStore.getState().phase !== 'ready') return
   if (!isCursorString(message.id)) return
+  if (timeline.sseCursor !== '' && compareCursors(message.id, timeline.sseCursor) <= 0) return
+  timeline.sseCursor = maxCursor(timeline.sseCursor, message.id)
   const kind = message.event
-  if (!isStreamKind(kind)) {
-    advanceAppliedCursor(message.id)
+  if (kind === 'node.heartbeat') {
+    try {
+      const heartbeat: unknown = JSON.parse(message.data) as unknown
+      if (isHeartbeatPayload(heartbeat)) applyHeartbeat(heartbeat)
+    } catch {
+      // Malformed frames are dropped; the floor already advanced.
+    }
     return
   }
+  if (kind !== 'task.updated' && kind !== 'attention.changed') return
   let payload: unknown
   try {
     payload = JSON.parse(message.data) as unknown
   } catch {
-    advanceAppliedCursor(message.id)
     return
   }
-  if (kind === 'task.updated') payload = parseTaskRecord(payload)
-  if (kind === 'task.updated' ? payload === undefined : !isKindPayload(kind, payload)) {
-    advanceAppliedCursor(message.id)
-    return
-  }
-  // Already folded (e.g. replayed by a snapshot) — exact cursor compare.
-  if (timeline.appliedCursor !== '' && compareCursors(message.id, timeline.appliedCursor) <= 0) return
-  advanceAppliedCursor(message.id)
-  if (kind === 'node.heartbeat') {
-    applyHeartbeat(payload as HeartbeatPayload)
-    return
+  if (kind === 'task.updated') {
+    const task = parseTaskRecord(payload)
+    if (task === undefined || taskCoveredByList(message.id)) return
+    payload = task
+  } else {
+    if (!isAttentionRecord(payload)) return
+    // A historical open replay subsumed by an authoritative null verdict
+    // (frame id ≤ the verdict's captured list cursor) can never recreate the
+    // entry; genuinely newer stream events fold normally.
+    if (payload.status === 'open' && openAttentionSubsumed(payload.task_id, message.id)) return
   }
   const event: BufferedEvent = { id: message.id, kind, payload: payload as BufferedEvent['payload'] }
   rememberEvent(event)
@@ -368,6 +402,13 @@ export function ingestStreamEvent(message: SSEMessage): void {
  * available at the authoritative commit — it is merged (revision guards,
  * exact-cursor suffix replay) and the marker cleared. Live event patches
  * already carry merged data and pass through untouched.
+ *
+ * The snapshot cursor covers task rows only: buffered task frames at or
+ * below it are covered by the fetched rows and dropped, while buffered
+ * attention frames replay regardless of age (the list snapshot carries no
+ * attention overlay). After the fold every attention candidate leaves the
+ * buffer — replayed frames are already folded and the overlay is
+ * authoritative — so later commits never re-replay old attention history.
  */
 export function mergeTasksData(oldData: TasksCacheData | undefined, newData: TasksCacheData): TasksCacheData {
   if (newData.snapshot !== true) return newData
@@ -380,33 +421,39 @@ export function mergeTasksData(oldData: TasksCacheData | undefined, newData: Tas
     // Same-era stale duplicate GET: keep the cache.
     return base
   }
-  // Authoritative commit: fold the exact-cursor suffix from the in-flight
-  // buffer (id > snapshot cursor). Keep the suffix until a snapshot covers it.
-  const suffix = [...timeline.buffer.values()]
-    .filter((event) => compareCursors(event.id, newData.cursor) > 0)
-    .sort((a, b) => compareCursors(a.id, b.id))
-  for (const [key, event] of timeline.buffer) {
-    if (compareCursors(event.id, newData.cursor) <= 0) timeline.buffer.delete(key)
-  }
+  const coveredBySnapshot = (event: BufferedEvent): boolean =>
+    event.kind === 'task.updated' && compareCursors(event.id, newData.cursor) <= 0
+  // Authoritative commit: fold the uncovered suffix from the in-flight
+  // buffer. Keep covered task frames until the fold settles; attention
+  // frames are all cleared once they have replayed.
+  const suffix = [...timeline.buffer.values()].filter((event) => !coveredBySnapshot(event))
+  suffix.sort((a, b) => compareCursors(a.id, b.id))
   let tasks = mergeSnapshotTasks(base?.tasks, newData.tasks)
   let attentions: Record<string, AttentionRecord> = { ...(base?.attentions ?? newData.attentions) }
-  let lastFoldedId = newData.cursor
+  let lastFoldedTaskId = newData.cursor
   for (const bufferedEvent of suffix) {
-    lastFoldedId = bufferedEvent.id
     if (bufferedEvent.kind === 'task.updated') {
       const task = bufferedEvent.payload as TaskRecord
       const merged = foldSseTask(tasks, task)
       if (merged !== tasks) attentions = pruneAttentionForTask(attentions, task)
       tasks = merged
+      lastFoldedTaskId = bufferedEvent.id
     } else {
       attentions = applyAttentionToOverlay(attentions, tasks, bufferedEvent.payload as AttentionRecord)
     }
   }
-  timeline.appliedCursor = maxCursor(maxCursor(timeline.appliedCursor, newData.cursor), lastFoldedId)
+  timeline.taskCursor = maxCursor(timeline.taskCursor, lastFoldedTaskId)
+  for (const [key, event] of timeline.buffer) {
+    if (event.kind === 'attention.changed' || coveredBySnapshot(event)) timeline.buffer.delete(key)
+  }
   timeline.cacheEpoch = newData.epoch
   attentions = pruneAttentionForSnapshot(attentions, tasks)
   recoveryActive = false
   setTasksResyncPending(false)
+  // The commit is the only recovery trigger: resync, initial load or a
+  // refresh that still finds prompts unknown to the overlay. Deferred one
+  // microtask so the scan reads the cache this commit actually wrote.
+  queueMicrotask(scheduleAttentionRecovery)
   return { tasks, cursor: newData.cursor, epoch: newData.epoch, snapshot: false, attentions }
 }
 
@@ -430,13 +477,22 @@ export function beginTasksResync(resyncCursor: string): boolean {
   ensureCockpitListeners()
   const session = useSessionStore.getState()
   if (session.phase !== 'ready') return false
+  if (!isCursorString(resyncCursor)) return false
   if (recoveryActive && resyncCursor === lastResyncCursor) return false
   lastResyncCursor = resyncCursor
   recoveryActive = true
   timeline.epoch += 1
-  timeline.appliedCursor = ''
+  // The reconnect resumes at the supplied latest cursor: initialize the SSE
+  // floor there so pre-gap stale frames can never reappear.
+  timeline.sseCursor = resyncCursor
+  timeline.taskCursor = ''
   timeline.cacheEpoch = -1
   timeline.buffer.clear()
+  // Events between the old cursor and the resync cursor are gone for good
+  // (retention gap): any prompt they carried is recovered from the detail
+  // endpoint after the fresh snapshot commits, never from the stream.
+  nullAttentionCursor.clear()
+  stopAttentionRecovery()
   setTasksResyncPending(true)
   // Old-timeline attention overlays cannot survive the epoch reset.
   const cache = currentTasks()
@@ -469,12 +525,236 @@ function ensureCockpitListeners(): void {
 /** Session change: drop every timeline artifact (in-flight tickets go stale). */
 function resetCockpitTimeline(): void {
   timeline.epoch += 1
-  timeline.appliedCursor = ''
+  timeline.sseCursor = ''
+  timeline.taskCursor = ''
   timeline.cacheEpoch = -1
   timeline.buffer.clear()
+  nullAttentionCursor.clear()
   recoveryActive = false
   lastResyncCursor = ''
   lastNodeRefreshMs = 0
   lastAppliedHeartbeatMs = 0
+  stopAttentionRecovery()
   setTasksResyncPending(false)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped attention recovery via GET /api/v1/tasks/{id}.
+//
+// The list snapshot covers task rows only, and a genuine retention gap
+// reconnects at the daemon's latest cursor, so prompts carried by events the
+// console never saw (initial load, post-resync) cannot be streamed back.
+// After every authoritative snapshot commit, tasks that sit in an attention
+// state without a known overlay prompt recover the authoritative flattened
+// task + attention|null pair — read-only, low concurrency, bounded transient
+// retries, sanitized failures, and aborts on resync or session change.
+// ---------------------------------------------------------------------------
+
+const RECOVERY_CONCURRENCY = 2
+const RECOVERY_ATTEMPTS = 3
+const RECOVERY_BACKOFF_MS = 250
+
+interface RecoveryHooks {
+  fetchImpl?: typeof fetch | undefined
+  sleep?(ms: number): Promise<void>
+}
+
+let recoveryHooks: RecoveryHooks = {}
+
+/** Test seam: inject the detail transport and the retry delay. */
+export function setAttentionRecoveryHooks(hooks: RecoveryHooks): void {
+  recoveryHooks = hooks
+}
+
+let recoveryController: AbortController | undefined
+let recoveryRunning = false
+let recoveryRerun = false
+
+function stopAttentionRecovery(): void {
+  recoveryRerun = false
+  recoveryController?.abort()
+  recoveryController = undefined
+}
+
+/** True while this run may continue: ready session, same id, not aborted. */
+function recoveryAlive(sessionId: number, controller: AbortController): boolean {
+  const session = useSessionStore.getState()
+  return session.phase === 'ready' && session.sessionId === sessionId && !controller.signal.aborted
+}
+
+/** A task waiting for its authoritative prompt, pinned to revision/state. */
+interface PendingPrompt {
+  id: string
+  revision: number
+  state: string
+}
+
+/** The request context captured at the actual GET start. */
+interface CapturedRequest {
+  /** Latest committed list cursor; results cannot outlive it. */
+  cursor: string
+  /** The pending task row exactly as captured. */
+  task: TaskRecord
+}
+
+/** Attention-state tasks whose open prompt is still unknown to the overlay. */
+function pendingPrompts(): PendingPrompt[] {
+  const cache = currentTasks()
+  if (cache === undefined || timeline.cacheEpoch !== timeline.epoch) return []
+  return cache.tasks.flatMap((task) => {
+    if (!isAttentionState(task.state)) return []
+    if (attentionForTask(cache.attentions, task) !== undefined) return []
+    // A null verdict covering the current list cursor is a known answer.
+    const verdict = nullAttentionCursor.get(task.id)
+    if (verdict !== undefined && compareCursors(cache.cursor, verdict) <= 0) return []
+    return [{ id: task.id, revision: task.revision, state: task.state }]
+  })
+}
+
+/**
+ * Recheck before every queued attempt (fresh or retried): the task must
+ * still be the exact pending revision/state and still lack a prompt. On a
+ * match, capture the latest committed list cursor and task at the actual
+ * request start for the result's discard validation.
+ */
+function capturePendingRequest(pending: PendingPrompt): CapturedRequest | undefined {
+  const cache = currentTasks()
+  if (cache === undefined || timeline.cacheEpoch !== timeline.epoch) return undefined
+  const task = cache.tasks.find((item) => item.id === pending.id)
+  if (task === undefined || task.revision !== pending.revision || task.state !== pending.state) return undefined
+  if (attentionForTask(cache.attentions, task) !== undefined) return undefined
+  return { cursor: cache.cursor, task }
+}
+
+/** Snapshot commits are the only trigger; concurrent commits coalesce. */
+function scheduleAttentionRecovery(): void {
+  if (useSessionStore.getState().phase !== 'ready') return
+  if (recoveryRunning) {
+    recoveryRerun = true
+    return
+  }
+  recoveryRunning = true
+  void runAttentionRecovery().finally(() => {
+    recoveryRunning = false
+    if (recoveryRerun) {
+      recoveryRerun = false
+      scheduleAttentionRecovery()
+    }
+  })
+}
+
+async function runAttentionRecovery(): Promise<void> {
+  const controller = new AbortController()
+  recoveryController = controller
+  const sessionId = useSessionStore.getState().sessionId
+  const epoch = timeline.epoch
+  const pending = pendingPrompts()
+  if (pending.length === 0) return
+  let next = 0
+  const worker = async (): Promise<void> => {
+    while (next < pending.length && timeline.epoch === epoch && recoveryAlive(sessionId, controller)) {
+      await recoverTaskAttention(pending[next++]!, sessionId, epoch, controller)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(RECOVERY_CONCURRENCY, pending.length) }, worker))
+}
+
+function recoverySleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  if (recoveryHooks.sleep !== undefined) return recoveryHooks.sleep(ms)
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+/**
+ * One task's bounded recovery: up to `RECOVERY_ATTEMPTS` attempts, retrying
+ * only transient read failures (network / 5xx) after a short abortable
+ * backoff. Every attempt rechecks the pending work before the GET. 401
+ * expires the session; 404, malformed payloads and other 4xx wait for the
+ * next snapshot commit.
+ */
+async function recoverTaskAttention(
+  pending: PendingPrompt,
+  sessionId: number,
+  epoch: number,
+  controller: AbortController,
+): Promise<void> {
+  const token = useSessionStore.getState().token ?? ''
+  for (let attempt = 1; attempt <= RECOVERY_ATTEMPTS; attempt++) {
+    if (attempt > 1) {
+      await recoverySleep(RECOVERY_BACKOFF_MS, controller.signal)
+      if (timeline.epoch !== epoch || !recoveryAlive(sessionId, controller)) return
+    }
+    const captured = capturePendingRequest(pending)
+    if (captured === undefined) return // task moved on; the next commit re-evaluates
+    let detail: TaskDetail
+    try {
+      detail = await fetchTaskDetail(token, pending.id, recoveryHooks.fetchImpl, controller.signal)
+    } catch (cause: unknown) {
+      if (controller.signal.aborted || timeline.epoch !== epoch) return
+      const session = useSessionStore.getState()
+      if (session.sessionId !== sessionId) return
+      const failure = asApiFailure(cause, token)
+      if (failure.kind === 'unauthorized') {
+        session.expire(describeSessionFailure(failure))
+        return
+      }
+      if (!isRetryable(failure) || attempt === RECOVERY_ATTEMPTS) return
+      continue
+    }
+    if (timeline.epoch !== epoch || !recoveryAlive(sessionId, controller)) return
+    applyRecoveredDetail(sessionId, epoch, captured, detail)
+    return
+  }
+}
+
+/**
+ * Fold one recovered authoritative detail into the live cache, discarding
+ * results that raced newer content: a snapshot commit past the captured
+ * list cursor re-subsumes the request (its own pass re-evaluates), and a
+ * newer task row or any stream attention answer for the task voids the
+ * result. On a match the row folds only strictly newer and never
+ * resurrects a row a newer snapshot removed, and the attention overlay
+ * applies through the same state/revision/supersedes guards as the stream —
+ * resolved prompts can never come back. An authoritative null records the
+ * verdict at the captured cursor: subsumed historical open replays stay
+ * blocked while genuinely newer stream events still apply.
+ */
+function applyRecoveredDetail(sessionId: number, epoch: number, captured: CapturedRequest, detail: TaskDetail): void {
+  const session = useSessionStore.getState()
+  if (session.phase !== 'ready' || session.sessionId !== sessionId) return
+  if (epoch !== timeline.epoch || timeline.cacheEpoch !== timeline.epoch) return
+  const cache = currentTasks()
+  if (cache === undefined || cache.epoch !== epoch) return
+  if (compareCursors(cache.cursor, captured.cursor) > 0) return // newer snapshot re-subsumed this
+  const index = cache.tasks.findIndex((item) => item.id === captured.task.id)
+  if (index === -1) return // a newer snapshot removed the task
+  const live = cache.tasks[index]!
+  if (live.revision !== captured.task.revision || live.state !== captured.task.state) return
+  if (detail.task.revision < live.revision) return
+  if (attentionForTask(cache.attentions, live) !== undefined) return // the stream already answered
+  let tasks = cache.tasks
+  let attentions = cache.attentions
+  if (live.revision < detail.task.revision) {
+    tasks = cache.tasks.slice()
+    tasks[index] = detail.task
+    attentions = pruneAttentionForTask(attentions, detail.task)
+  }
+  if (detail.attention === null) {
+    if (captured.cursor !== '') nullAttentionCursor.set(captured.task.id, captured.cursor)
+  } else {
+    // A newer authoritative open supersedes any earlier null verdict.
+    nullAttentionCursor.delete(captured.task.id)
+    attentions = applyAttentionToOverlay(attentions, tasks, detail.attention)
+  }
+  if (tasks !== cache.tasks || attentions !== cache.attentions) {
+    queryClient.setQueryData(TASKS_KEY, { ...cache, tasks, attentions, snapshot: false })
+  }
 }

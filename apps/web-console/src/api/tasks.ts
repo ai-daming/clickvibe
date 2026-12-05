@@ -165,6 +165,58 @@ function malformed(message: string): ApiFailure {
   return { kind: 'malformed', status: 200, message }
 }
 
+/** `GET /api/v1/tasks/{id}` path; task ids are opaque hex, but escape anyway. */
+export function taskDetailPath(id: string): string {
+  return `${TASKS_PATH}/${encodeURIComponent(id)}`
+}
+
+/**
+ * Flattened `GET /api/v1/tasks/{id}` payload: the task fields inline plus the
+ * open attention read in the same store transaction — the authoritative pair
+ * for recovery. `attention` is null when the task has no open attention.
+ */
+export interface TaskDetail {
+  task: TaskRecord
+  attention: AttentionRecord | null
+}
+
+export function parseTaskDetail(body: unknown): TaskDetail {
+  const task = parseTaskRecord(body)
+  if (task === undefined) throw malformed('Expected a flattened task detail payload.')
+  // The daemon always marshals the open attention field: present and null,
+  // or present and open — a missing field is a malformed payload, not "none".
+  if (!('attention' in (body as Record<string, unknown>))) {
+    throw malformed('The task detail was missing its attention field.')
+  }
+  const attention = (body as { attention?: unknown }).attention
+  if (attention === null) return { task, attention: null }
+  if (
+    !isAttentionRecord(attention) ||
+    attention.status !== 'open' ||
+    attention.task_id !== task.id ||
+    attention.revision > task.revision
+  ) {
+    throw malformed('The task detail carried an invalid attention payload.')
+  }
+  return { task, attention }
+}
+
+/**
+ * GET /api/v1/tasks/{id}. Read-only and idempotent; used for the scoped
+ * post-snapshot attention recovery (never on render or heartbeat paths).
+ */
+export async function fetchTaskDetail(
+  token: string,
+  id: string,
+  fetchImpl?: typeof fetch | undefined,
+  signal?: AbortSignal | undefined,
+): Promise<TaskDetail> {
+  const body = await getJson<unknown>({ token, path: taskDetailPath(id), fetchImpl, signal })
+  const detail = parseTaskDetail(body)
+  if (detail.task.id !== id) throw malformed('The task detail returned a different task.')
+  return detail
+}
+
 export function parseTasksSnapshot(body: unknown): TasksSnapshot {
   if (typeof body !== 'object' || body === null) throw malformed('Expected a JSON task snapshot.')
   const raw = body as { tasks?: unknown; stream_cursor?: unknown }

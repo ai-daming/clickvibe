@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { compareCursors, fetchTasks, isCursorString, maxCursor, parseTasksSnapshot } from './tasks'
+import {
+  compareCursors,
+  fetchTaskDetail,
+  fetchTasks,
+  isCursorString,
+  maxCursor,
+  parseTaskDetail,
+  parseTasksSnapshot,
+  taskDetailPath,
+} from './tasks'
 
 const TASK = {
   id: 't-abc',
@@ -15,6 +24,15 @@ const TASK = {
   revision: 12,
   created_at: '2026-02-10T10:00:00Z',
   updated_at: '2026-02-10T11:30:00Z',
+}
+
+const ATTENTION = {
+  id: 3,
+  task_id: TASK.id,
+  kind: 'needs_input',
+  status: 'open',
+  prompt_text: 'Choose the target branch',
+  revision: 12,
 }
 
 function okFetch(body: unknown): typeof fetch {
@@ -123,5 +141,74 @@ describe('fetchTasks', () => {
     await expect(fetchTasks('tok', okFetch({ tasks: 'nope', stream_cursor: '1' }))).rejects.toMatchObject({
       kind: 'malformed',
     })
+  })
+})
+
+describe('flattened task detail (attention recovery source)', () => {
+  it('parses task fields plus the open attention and escapes the path', async () => {
+    let seenPath = ''
+    let seenAuth = ''
+    const fetchImpl: typeof fetch = async (input, init) => {
+      seenPath = String(input)
+      seenAuth = new Headers(init?.headers).get('Authorization') ?? ''
+      return new Response(JSON.stringify({ ...TASK, runs: [], run_tree: [], attention: ATTENTION }), { status: 200 })
+    }
+    const detail = await fetchTaskDetail('tok', 't-abc', fetchImpl)
+    expect(seenPath).toBe('/api/v1/tasks/t-abc')
+    expect(seenAuth).toBe('Bearer tok')
+    expect(detail.task).toMatchObject({ id: 't-abc', state: 'needs_input', revision: 12 })
+    expect(detail.attention).toMatchObject({ id: 3, status: 'open', prompt_text: 'Choose the target branch' })
+    expect(taskDetailPath('t/x y')).toBe('/api/v1/tasks/t%2Fx%20y')
+  })
+
+  it('treats an explicit null attention as none and rejects malformed payloads', () => {
+    expect(parseTaskDetail({ ...TASK, attention: null })).toEqual({ task: expect.any(Object), attention: null })
+    // A missing attention field is malformed, not "no attention".
+    for (const body of [{}, { id: 't-abc' }, { ...TASK }]) {
+      expect(thrown(() => parseTaskDetail(body))).toMatchObject({ kind: 'malformed' })
+    }
+  })
+
+  it('rejects non-open, mismatched or future-revision attention payloads', () => {
+    for (const attention of [
+      { ...ATTENTION, status: 'resolved' },
+      { ...ATTENTION, task_id: 't-other' },
+      { ...ATTENTION, revision: 13 },
+      'open',
+    ]) {
+      expect(thrown(() => parseTaskDetail({ ...TASK, attention }))).toMatchObject({ kind: 'malformed' })
+    }
+    // Same-revision open attention is the valid authoritative pair.
+    expect(parseTaskDetail({ ...TASK, attention: ATTENTION }).attention).toMatchObject({ status: 'open' })
+  })
+
+  it('maps detail failures through the shared failure pipeline', async () => {
+    const unauthorized: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'bad token' } }), { status: 401 })
+    await expect(fetchTaskDetail('tok', 't-abc', unauthorized)).rejects.toMatchObject({ kind: 'unauthorized' })
+    const missing: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { code: 'not_found', message: 'task not found' } }), { status: 404 })
+    await expect(fetchTaskDetail('tok', 't-abc', missing)).rejects.toMatchObject({
+      kind: 'server',
+      status: 404,
+      code: 'not_found',
+    })
+    const unavailable: typeof fetch = async () =>
+      Response.json(
+        { error: { code: 'server_error', message: 'Backend offline\nAuthorization: Bearer fixture-secret' } },
+        {
+          status: 503,
+        },
+      )
+    await expect(fetchTaskDetail('fixture-secret', 't-abc', unavailable)).rejects.toMatchObject({
+      kind: 'server',
+      status: 503,
+      message: 'Backend offline Authorization: Bearer ***',
+    })
+  })
+
+  it('rejects a valid detail returned for a different task', async () => {
+    const fetchImpl: typeof fetch = async () => Response.json({ ...TASK, attention: null })
+    await expect(fetchTaskDetail('tok', 't-other', fetchImpl)).rejects.toMatchObject({ kind: 'malformed' })
   })
 })

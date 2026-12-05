@@ -80,7 +80,10 @@ export function TasksPage() {
             )}
           </section>
 
-          <div className="mb-4 flex min-w-0 flex-wrap items-center gap-2">
+          <div
+            className="-mx-1 mb-4 flex min-w-0 items-center gap-2 overflow-x-auto px-1 py-1 sm:mx-0 sm:flex-wrap sm:overflow-x-visible sm:px-0"
+            data-testid="tasks-controls"
+          >
             <input
               type="search"
               value={search}
@@ -88,7 +91,7 @@ export function TasksPage() {
               placeholder="Search title, repo, branch…"
               aria-label="Search tasks"
               data-testid="tasks-search"
-              className="h-10 min-w-0 flex-1 basis-56 rounded-lg border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3"
+              className="h-10 min-w-48 shrink-0 grow basis-56 rounded-lg border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3 sm:min-w-0 sm:shrink"
             />
             <select
               value={stateFilter}
