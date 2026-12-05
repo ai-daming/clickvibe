@@ -74,6 +74,10 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			}
 			payload := decodePayload(t, item)
 			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
+			if payload.AttentionCard == nil || payload.AttentionCard.Phase != kindReconcile {
+				t.Fatal("reconcile card missing from stored notification")
+			}
+			assertReconcileCommands(t, payload.AttentionCard.Instructions, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
 			// The notification outbox annotates the correct known stage.
 			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
 				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
@@ -81,8 +85,8 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
 				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
 			}
-			if !strings.Contains(payload.Text, "操作结果不明。") || !strings.HasSuffix(payload.Text, "\n"+issueLink) {
-				t.Fatalf("reconcile prompt lost the cause or issue link: %q", payload.Text)
+			if !strings.Contains(payload.Text, "操作结果不明。") || !strings.HasSuffix(payload.Text, "\n"+prLink) {
+				t.Fatalf("reconcile prompt lost the cause or PR link: %q", payload.Text)
 			}
 		})
 	}
@@ -1352,6 +1356,7 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 				}
 			}
 			eventTask := testTask(stateReconcile)
+			eventTask.PRURL = ""
 			eventAttention := testAttention(kindReconcile, 10, 2)
 			liveTask, liveAttention := eventTask, *eventAttention
 			liveTask.PendingEffect = "merge:pr/12"
@@ -1395,14 +1400,18 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 			if tc.source == "root" && !item.Root {
 				t.Fatal("detached reconcile notice did not become the root")
 			}
-			body := decodePayload(t, item).Text
+			payload := decodePayload(t, item)
+			if payload.AttentionCard == nil || payload.AttentionCard.Link != issueLink {
+				t.Fatal("reconcile card lost its issue link")
+			}
+			body := payload.Text
 			cause, _, _ := strings.Cut(body, "\n")
 			if !strings.Contains(cause, "人工核对") || !strings.Contains(cause, "review request failed") ||
 				strings.ContainsRune(cause, '\r') || !strings.HasSuffix(body, "\n"+issueLink) {
 				t.Fatalf("unexpected diagnostic or issue link: %.200q", body)
 			}
 			for _, secret := range []string{"synthetic pass phrase", "secret-token", "synthetic-bearer", daemonSecret, botSecret, "BUDGET-END"} {
-				if strings.Contains(body, secret) {
+				if strings.Contains(body, secret) || strings.Contains(payload.AttentionCard.Core, secret) {
 					t.Fatalf("notification retained %q", secret)
 				}
 			}

@@ -12,11 +12,13 @@ package bridge
 // stream tests; these exercise attentionOutbox directly.
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -111,6 +113,7 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 			detail := daemonclient.TaskDetail{
 				Task: testTask(stateReconcile), Runs: tc.runs, Attention: testAttention(kindReconcile, 7, tc.attentionRev),
 			}
+			detail.PRURL = ""
 			detail.ReconcileReason = cause
 			detail.PendingEffect = tc.pending
 			payload := decodePayload(t, svc.attentionOutbox(binding, detail, *detail.Attention))
@@ -127,6 +130,19 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 			line, cmds, hasCmds := strings.Cut(body, "\n项目管理员可回复 ")
 			if hasCmds != tc.wantGuidance {
 				t.Fatalf("admin command guidance presence = %t, want %t: %q", hasCmds, tc.wantGuidance, payload.Text)
+			}
+			if payload.AttentionCard == nil {
+				t.Fatal("reconcile card missing from stored notification")
+			}
+			card := payload.AttentionCard
+			if hasPlainResume(card.Instructions) != tc.wantPlainResume ||
+				strings.Contains(card.Instructions, "/resume --confirm") != tc.wantConfirm ||
+				strings.Contains(card.Instructions, "/retry-merge") != tc.wantUnmerged ||
+				strings.Contains(card.Instructions, "/resolve-unmerged") {
+				t.Fatalf("unexpected card reconcile guidance: %q", card.Instructions)
+			}
+			if strings.Contains(card.Instructions, "/cancel") != tc.wantCancel {
+				t.Fatalf("unexpected card cancellation guidance: %q", card.Instructions)
 			}
 			if !hasCmds {
 				// Unsettled run history suppresses the whole menu; the cause
@@ -174,6 +190,7 @@ func TestReconcileOutboxGuidance(t *testing.T) {
 	} {
 		t.Run(tc.effect, func(t *testing.T) {
 			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile), Attention: attention, Runs: []daemonclient.TaskRun{}}
+			detail.PRURL = ""
 			detail.PendingEffect = tc.effect
 			detail.ReconcileReason = cause + " If the remote write did not happen, use resume."
 			if tc.wantRetry {
@@ -581,5 +598,146 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 				t.Fatalf("approval prompt must carry the rework affordance: %q", text)
 			}
 		})
+	}
+}
+
+func TestAttentionCardProducer(t *testing.T) {
+	for _, kind := range []string{kindNeedsInput, kindReadyToMerge, kindReconcile} {
+		for _, link := range []string{prLink, "", "https://github.com/owner/repo/pull/12)\n[forged](https://example.test)", "https://github.com/owner/../pull/12", issueLink} {
+			t.Run(kind+"/"+link, func(t *testing.T) {
+				detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+				detail.PRURL = link
+				detail.PendingEffect = "push:sha"
+				detail.ReconcileReason = "连接中止 /resolve-unmerged /retry-merge " + strings.Repeat("界🙂", 2500)
+				detail.ReviewReport = "## Core\n- **Finding** with `receipt`\n" + strings.Repeat("界🙂", 2500) +
+					"\n## B. 技术证据附录\nAppendix begins\n" + strings.Repeat("証🙂", 2500)
+				attention := daemonclient.Attention{ID: 12, Kind: kind, PromptText: detail.ReviewReport}
+				binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+				p := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention))
+				wantLink := issueLink
+				if link == prLink {
+					wantLink = prLink
+				}
+				card := p.AttentionCard
+				if card == nil || card.Phase != kind || card.Link != wantLink || !strings.HasSuffix(p.Text, "\n"+wantLink) {
+					t.Fatalf("card or text lost its phase/link, card=%v", card != nil)
+				}
+				if n := utf8.RuneCountInString(p.Text); n > maxFeishuText-64 || !utf8.ValidString(p.Text) {
+					t.Fatalf("fallback exceeds mention-safe budget or cuts a rune: %d", n)
+				}
+				if !strings.Contains(p.Text, card.Instructions) || strings.Contains(p.Text, "Appendix begins") {
+					t.Fatal("fallback lost the instructions or included the appendix")
+				}
+				if kind == kindReconcile {
+					if strings.ContainsAny(card.Core, "<>") || strings.Contains(p.Text, "/resolve-unmerged") ||
+						strings.Contains(p.Text, "/retry-merge") || card.Instructions != "" {
+						t.Fatal("reconcile displayed invalid commands")
+					}
+					return
+				}
+				if !strings.Contains(card.Core, "## Core\n- **Finding** with `receipt`") ||
+					strings.Contains(card.Core, "Appendix begins") ||
+					!strings.HasPrefix(card.Appendix, "Appendix begins") ||
+					utf8.RuneCountInString(card.Appendix) != feishu.AttentionAppendixRunes {
+					t.Fatal("core and appendix did not retain their independent bounds or Markdown")
+				}
+				if kind == kindReadyToMerge && !strings.Contains(card.Instructions, "/approve") {
+					t.Fatal("approval instruction missing")
+				}
+			})
+		}
+	}
+}
+
+func TestAttentionAppendixHeadings(t *testing.T) {
+	for _, heading := range []string{"# B. 技术证据附录", "## B. 技术证据附录", "# 技术证据附录", "## 技术证据附录"} {
+		core, appendix := splitAttentionAppendix("## Finding\n- Fix receipt\r\n" + heading + "\r\n## B1. Evidence")
+		if core != "## Finding\n- Fix receipt" || appendix != "## B1. Evidence" {
+			t.Fatalf("split %q: %q | %q", heading, core, appendix)
+		}
+	}
+}
+
+func TestAttentionCardBrowserFixture(t *testing.T) {
+	// Marshal the actual two-layer verdict the daemon persists for the
+	// existing scenario: the decision brief carries the visible core, the
+	// summary carries the B appendix, and the PR link stays the footer.
+	report, err := json.Marshal(map[string]string{
+		"decision":      "APPROVE",
+		"baseline":      "abc123def",
+		"breakerState":  "NORMAL",
+		"scopeAudit":    "COMPLETE",
+		"decisionBrief": "## Review findings\n\n- **Core finding** preserves the `receipt`.",
+		"summary":       "# B. 技术证据附录\n\nAppendix evidence",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const link = "https://github.com/ai-daming/clickvibe/pull/238"
+	p := renderReadyToMerge(t, string(report), link)
+	card := p.AttentionCard
+	if card == nil || !strings.Contains(card.Core, "## Review findings") ||
+		!strings.Contains(card.Core, "- **Core finding** preserves the `receipt`.") ||
+		card.Appendix != "Appendix evidence" || card.Link != link {
+		t.Fatalf("two-layer fixture card lost its exact visible layers: %+v", card)
+	}
+	if strings.Contains(p.Text, "Appendix evidence") {
+		t.Fatalf("text fallback must keep the appendix out: %q", p.Text)
+	}
+	wire, err := feishu.RenderAttentionCard(feishu.AttentionCardContent(*card), p.MentionOpenIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, visible := range []string{"- **Core finding** preserves the `receipt`.", "Appendix evidence", "[查看 PR](" + link + ")"} {
+		if !strings.Contains(wire, visible) {
+			t.Fatalf("rendered fixture lost visible %q", visible)
+		}
+	}
+	t.Logf("attention card JSON %s", wire)
+}
+
+func TestAttentionAppendixIgnoresFencedExamples(t *testing.T) {
+	const heading = "# B. 技术证据附录"
+	report := strings.Join([]string{
+		"    " + heading,
+		"",
+		"   ````markdown",
+		heading,
+		"```",
+		"~~~",
+		heading,
+		"    ````",
+		"  ```` trailing text",
+		heading,
+		"   `````\t",
+		"",
+		" ~~~~ markdown",
+		heading,
+		"  ~~~",
+		heading,
+		"  ~~~~ ",
+		"",
+		"## Blocking finding after both literal examples",
+		"- **Preserve** the `receipt`.",
+		"",
+		"   ## 技术证据附录 ##\t",
+		"Evidence belongs in the panel.",
+	}, "\n")
+	p := renderReadyToMerge(t, report, prLink)
+	card := p.AttentionCard
+	if strings.Count(card.Core, heading) != 6 ||
+		!strings.Contains(card.Core, "## Blocking finding after both literal examples") ||
+		!strings.Contains(p.Text, "## Blocking finding after both literal examples") ||
+		card.Appendix != "Evidence belongs in the panel." {
+		t.Fatalf("split hid part of the decision brief: core=%q appendix=%q", card.Core, card.Appendix)
+	}
+}
+
+func TestAttentionAppendixFenceRequiresValidOpener(t *testing.T) {
+	for _, line := range []string{"    ```markdown", "```info`string", "\t~~~markdown"} {
+		core, appendix := splitAttentionAppendix(line + "\n# 技术证据附录\nEvidence")
+		if core != strings.TrimSpace(line) || appendix != "Evidence" {
+			t.Fatalf("invalid opener %q suppressed the appendix: core=%q appendix=%q", line, core, appendix)
+		}
 	}
 }

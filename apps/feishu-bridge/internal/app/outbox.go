@@ -73,6 +73,10 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			return
 		}
 	}
+	if p.AttentionCard != nil && p.AttentionDelivery.Dispatching() {
+		a.parkAttentionDelivery(item, p.AttentionDelivery, p.AttentionNotBeforeMS, "dispatch checkpoint from a previous delivery attempt")
+		return
+	}
 	// A journaled dispatch checkpoint (written by a prior process or
 	// version) makes the row ambiguous: park it locally against its durable
 	// target — before any Feishu call, route decision or attempt clock —
@@ -116,6 +120,10 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			a.logger().Warn("oversized preflight proof parked before attempt; kept for operator",
 				"key", item.Key, "phase", "preflight:text")
 		}
+		return
+	}
+	if p.AttentionCard != nil {
+		a.deliverAttention(ctx, item, client, p)
 		return
 	}
 	if p.IntakeCard != nil && a.deliverIntakeCard(ctx, item, client, p) {

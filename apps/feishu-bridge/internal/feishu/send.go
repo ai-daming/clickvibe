@@ -237,10 +237,11 @@ type exchangeEnvelope struct {
 // tenant credential that was sent; card callers use it to invalidate the
 // cache only when this exact credential was explicitly refused.
 type exchangeResult struct {
-	status    int
-	body      []byte
-	truncated bool   // body exceeded maxReactionAckBytes
-	usedToken string // credential on this exchange's Authorization header
+	status         int
+	rateLimitReset string // x-ogw-ratelimit-reset, interpreted only for attention throttles
+	body           []byte
+	truncated      bool   // body exceeded maxReactionAckBytes
+	usedToken      string // credential on this exchange's Authorization header
 }
 
 // decodeExchangeAck strictly decodes one endpoint response into the Feishu
@@ -414,7 +415,7 @@ func (c *Client) exchange(ctx context.Context, op, method, path string, body []b
 		return exchangeResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
-	res := exchangeResult{status: resp.StatusCode}
+	res := exchangeResult{status: resp.StatusCode, rateLimitReset: resp.Header.Get("x-ogw-ratelimit-reset")}
 	res.body, err = io.ReadAll(io.LimitReader(resp.Body, maxReactionAckBytes+1))
 	if err != nil {
 		// A response arrived, so the known status must survive the read
@@ -565,6 +566,61 @@ func dedupeMentions(ids []string) []string {
 	return out
 }
 
+func marshalThreadReply(key, msgType, content string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"msg_type": msgType, "content": content,
+		"reply_in_thread": true, "uuid": idempotencyUUID(key),
+	})
+}
+
+// exchangeThreadReply prepares a single strict, gated thread reply.
+func (c *Client) exchangeThreadReply(ctx context.Context, op, root, key, msgType, content string, beforeDispatch func(context.Context) error) (exchangeResult, error) {
+	if !validMessageID(root) || key == "" {
+		return exchangeResult{}, fmt.Errorf("%s: invalid topic or idempotency key", op)
+	}
+	payload, err := marshalThreadReply(key, msgType, content)
+	if err != nil {
+		return exchangeResult{}, fmt.Errorf("%s: encode reply", op)
+	}
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(root) + "/reply"
+	return c.exchange(ctx, op, http.MethodPost, path, payload, beforeDispatch)
+}
+
+// marshalThreadCreate builds the create-message body addressed to a chat.
+// The create receipt's message_id identifies the new root, and its optional
+// thread_id identifies the topic.
+func marshalThreadCreate(chatID, key, msgType, content string) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"receive_id": chatID, "msg_type": msgType, "content": content,
+		"uuid": idempotencyUUID(key),
+	})
+}
+
+// exchangeThreadCreate prepares a single strict, gated create of a new topic
+// root addressed by the chat locator (receive_id_type=chat_id). Same
+// one-request semantics as exchangeThreadReply, on the root endpoint.
+func (c *Client) exchangeThreadCreate(ctx context.Context, op, chatID, key, msgType, content string, beforeDispatch func(context.Context) error) (exchangeResult, error) {
+	if chatID == "" || key == "" {
+		return exchangeResult{}, fmt.Errorf("%s: invalid chat id or idempotency key", op)
+	}
+	payload, err := marshalThreadCreate(chatID, key, msgType, content)
+	if err != nil {
+		return exchangeResult{}, fmt.Errorf("%s: encode create", op)
+	}
+	query := url.Values{"receive_id_type": []string{"chat_id"}}.Encode()
+	return c.exchange(ctx, op, http.MethodPost, "/open-apis/im/v1/messages?"+query, payload, beforeDispatch)
+}
+
+func textWithMentions(text string, mentionOpenIDs []string) string {
+	trusted := dedupeMentions(mentionOpenIDs)
+	content := escapeAtMarkup(clipOutgoing(text, len(trusted)))
+	var tags []string
+	for _, id := range trusted {
+		tags = append(tags, fmt.Sprintf("\n<at user_id=%q></at>", id))
+	}
+	return content + strings.Join(tags, "")
+}
+
 // SendText sends text to a group, or replies in-thread when rootMessageID is
 // non-empty (reply_in_thread=true), with no mentions.
 func (c *Client) SendText(ctx context.Context, chatID, rootMessageID, text, key string) (SentMessage, error) {
@@ -590,18 +646,7 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 		return SentMessage{}, fmt.Errorf("%s: invalid reply message id", op)
 	}
 
-	// Trusted mention tags are appended after clipping, so they are never
-	// truncated away and the total stays within maxOutgoingRunes.
-	trusted := dedupeMentions(mentionOpenIDs)
-	content := escapeAtMarkup(clipOutgoing(text, len(trusted)))
-	// Trusted mentions only: each must match the exact Feishu open_id format.
-	var tags []string
-	for _, id := range trusted {
-		tags = append(tags, fmt.Sprintf("\n<at user_id=%q></at>", id))
-	}
-	full := content + strings.Join(tags, "")
-
-	payload, err := json.Marshal(map[string]string{"text": full})
+	payload, err := json.Marshal(map[string]string{"text": textWithMentions(text, mentionOpenIDs)})
 	if err != nil {
 		return SentMessage{}, fmt.Errorf("%s: encode content", op)
 	}
