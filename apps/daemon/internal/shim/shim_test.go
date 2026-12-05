@@ -561,8 +561,18 @@ func TestFastExitTTLOfflineReplay(t *testing.T) {
 	// The exit TTL reaches the spawned test-binary shim through the
 	// private launch pipe via launchForTest, never the environment:
 	// Launch deliberately empties the shim's env.
+	// The child is a fast-exiting process that still emits a small,
+	// deterministic stdout payload (sh builtin printf, no sleeps, no
+	// external binaries): the pipe bytes outlive the writer and the
+	// shim drains the output pumps before recording exit, so offline
+	// replay always contains the payload. The asynchronous oneshot
+	// stdin frames, by contrast, race with setExit on a child this
+	// fast and may be refused entirely — they are tolerated but never
+	// relied upon.
+	const payload = "fast-exit-ok"
 	meta, err := launchForTest(ctx, os.Args[0], runtime, LaunchSpec{
-		ShimID: "fast-exit", Kind: KindOneshot, Path: "/usr/bin/true", Env: []string{"PATH=/usr/bin:/bin"},
+		ShimID: "fast-exit", Kind: KindOneshot,
+		Path: "/bin/sh", Args: []string{"-c", "printf " + payload}, Env: []string{"PATH=/usr/bin:/bin"},
 	}, 700*time.Millisecond)
 	if err != nil {
 		t.Fatalf("Launch: %v", err)
@@ -582,12 +592,25 @@ func TestFastExitTTLOfflineReplay(t *testing.T) {
 	if _, err := os.Lstat(meta.SocketPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket still present after TTL: %v", err)
 	}
-	var frames int
-	if err := Replay(ctx, meta.Dir, 0, func(Frame) error { frames++; return nil }); err != nil {
+	// Offline replay includes the exact stdout payload; stdout may be
+	// split across read chunks, and stdin frames may or may not have
+	// won the race against the exit record.
+	var stdout bytes.Buffer
+	frames := 0
+	if err := Replay(ctx, meta.Dir, 0, func(f Frame) error {
+		frames++
+		if f.Stream == streamStdout {
+			stdout.Write(f.Data)
+		}
+		return nil
+	}); err != nil {
 		t.Fatalf("offline Replay: %v", err)
 	}
 	if frames == 0 {
 		t.Fatal("no frames replayed")
+	}
+	if got := stdout.String(); got != payload {
+		t.Fatalf("replayed stdout = %q, want %q", got, payload)
 	}
 }
 

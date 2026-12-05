@@ -90,6 +90,10 @@ func waitReady(ctx context.Context, p *localProcess, portFile, path string) (str
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()
+	return waitReadyWithClient(ctx, p, portFile, path, client)
+}
+
+func waitReadyWithClient(ctx context.Context, p *localProcess, portFile, path string, client *http.Client) (string, error) {
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	last := "service has not published a local port"
@@ -111,7 +115,7 @@ func waitReady(ctx context.Context, p *localProcess, portFile, path string) (str
 			}
 			if err == nil {
 				last = fmt.Sprintf("health endpoint returned HTTP %d", resp)
-			} else {
+			} else if !errors.Is(err, ctx.Err()) && !errors.Is(err, context.Cause(ctx)) {
 				last = diagnostic(err.Error())
 			}
 		} else if !errors.Is(readErr, os.ErrNotExist) {
