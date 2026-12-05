@@ -10,7 +10,6 @@ import {
   describeRun,
   effectAllowsResolveUnmerged,
   effectAllowsResume,
-  effectAllowsResumeConfirm,
   formatDuration,
   formatTimestamp,
   formatTokenCount,
@@ -23,7 +22,6 @@ import {
   type PlannedAction,
   parsePendingEffect,
   planTaskActions,
-  RESUME_CONFIRM_COMMAND,
   resolveAttempt,
   retryGuardFromSnapshot,
   selectRunId,
@@ -119,19 +117,6 @@ describe('effect capability helpers (mirrors reconcile.Effect)', () => {
     ['invalid', false],
   ])('resume allowed for %j → %j', (record, allowed) => {
     expect(effectAllowsResume(parsePendingEffect(record))).toBe(allowed)
-  })
-
-  it.each([
-    ['push:x', true],
-    ['create_pr:x', true],
-    ['update_pr_body:x', true],
-    ['merge:x', false],
-    ['verify_merge:x', false],
-    ['close_issue:x', false],
-    ['', false],
-    ['invalid', false],
-  ])('resume confirm only for delivery writes: %j → %j', (record, allowed) => {
-    expect(effectAllowsResumeConfirm(parsePendingEffect(record))).toBe(allowed)
   })
 
   it.each([
@@ -237,8 +222,6 @@ describe('planTaskActions state/effect table', () => {
 
   interface ReconcileExpectation {
     resume: boolean
-    confirmPresent?: boolean
-    confirm: boolean
     /** true/false = present and enabled/disabled; 'absent' = control not rendered at all. */
     resolve: boolean | 'absent'
     cancel: boolean
@@ -248,91 +231,77 @@ describe('planTaskActions state/effect table', () => {
     [string, NonNullable<ControlSnapshot['attention']> | null, 0 | 1, ReconcileExpectation]
   > = [
     // effect, attention, activeRuns, expectations
-    ['', attention('reconcile_required'), 0, { resume: true, confirm: false, resolve: 'absent', cancel: true }],
-    [
-      'push:abc',
-      attention('reconcile_required'),
-      0,
-      { resume: true, confirmPresent: true, confirm: true, resolve: 'absent', cancel: true },
-    ],
-    [
-      'push:abc',
-      attention('reconcile_required', 8),
-      0,
-      { resume: true, confirmPresent: true, confirm: false, resolve: 'absent', cancel: true },
-    ],
-    [
-      'create_pr:abc',
-      attention('reconcile_required'),
-      0,
-      { resume: true, confirmPresent: true, confirm: true, resolve: 'absent', cancel: true },
-    ],
-    [
-      'update_pr_body:abc',
-      attention('reconcile_required'),
-      0,
-      { resume: true, confirmPresent: true, confirm: true, resolve: 'absent', cancel: true },
-    ],
-    ['merge:abc', attention('reconcile_required'), 0, { resume: true, confirm: false, resolve: true, cancel: true }],
-    [
-      'merge:abc',
-      attention('reconcile_required', 99),
-      0,
-      { resume: true, confirm: false, resolve: true, cancel: true },
-    ],
-    [
-      'verify_merge:abc',
-      attention('reconcile_required'),
-      0,
-      { resume: true, confirm: false, resolve: 'absent', cancel: true },
-    ],
-    [
-      'close_issue:abc',
-      attention('reconcile_required'),
-      0,
-      { resume: true, confirm: false, resolve: 'absent', cancel: true },
-    ],
-    [
-      'bogus:abc',
-      attention('reconcile_required'),
-      0,
-      { resume: false, confirm: false, resolve: 'absent', cancel: true },
-    ],
-    ['push:abc', null, 0, { resume: false, confirmPresent: true, confirm: false, resolve: 'absent', cancel: false }],
-    [
-      'push:abc',
-      attention('needs_input'),
-      0,
-      { resume: false, confirmPresent: true, confirm: false, resolve: 'absent', cancel: false },
-    ],
-    [
-      'push:abc',
-      attention('reconcile_required'),
-      1,
-      { resume: false, confirmPresent: true, confirm: false, resolve: 'absent', cancel: false },
-    ],
-    ['merge:abc', attention('reconcile_required'), 1, { resume: false, confirm: false, resolve: false, cancel: false }],
+    ['', attention('reconcile_required'), 0, { resume: true, resolve: 'absent', cancel: true }],
+    ['push:abc', attention('reconcile_required'), 0, { resume: true, resolve: 'absent', cancel: true }],
+    ['create_pr:abc', attention('reconcile_required'), 0, { resume: true, resolve: 'absent', cancel: true }],
+    ['update_pr_body:abc', attention('reconcile_required'), 0, { resume: true, resolve: 'absent', cancel: true }],
+    ['merge:abc', attention('reconcile_required'), 0, { resume: true, resolve: true, cancel: true }],
+    ['merge:abc', attention('reconcile_required', 99), 0, { resume: true, resolve: true, cancel: true }],
+    ['verify_merge:abc', attention('reconcile_required'), 0, { resume: true, resolve: 'absent', cancel: true }],
+    ['close_issue:abc', attention('reconcile_required'), 0, { resume: true, resolve: 'absent', cancel: true }],
+    ['bogus:abc', attention('reconcile_required'), 0, { resume: false, resolve: 'absent', cancel: true }],
+    ['push:abc', null, 0, { resume: false, resolve: 'absent', cancel: false }],
+    ['push:abc', attention('needs_input'), 0, { resume: false, resolve: 'absent', cancel: false }],
+    ['push:abc', attention('reconcile_required'), 1, { resume: false, resolve: 'absent', cancel: false }],
+    ['merge:abc', attention('reconcile_required'), 1, { resume: false, resolve: false, cancel: false }],
   ]
 
   it.each(RECONCILE_TABLE)('reconcile %j attention=%j runs=%j', (effect, att, activeRuns, expected) => {
     const state = withTask({ state: 'reconcile', pending_effect: effect }, withAttention(att, snapshot({ activeRuns })))
     const plan = planMap(state)
     const resume = plan.get('resume')
-    const confirm = plan.get('resume_confirm')
     const resolve = plan.get('resolve_unmerged')
     const cancel = plan.get('cancel')
     expect(resume?.enabled).toBe(expected.resume)
-    expect(confirm === undefined).toBe(expected.confirmPresent !== true)
-    if (confirm !== undefined) {
-      expect(confirm.enabled).toBe(expected.confirm)
-      expect(confirm.exactText).toBe(RESUME_CONFIRM_COMMAND)
-      expect(confirm.requiresText).toBe(true)
-    }
+    // No confirm variant is ever planned: plain resume verifies and, for the
+    // journaled delivery writes, continues delivery itself.
+    expect(plan.has('resume_confirm')).toBe(false)
     expect(resolve === undefined).toBe(expected.resolve === 'absent')
     if (resolve !== undefined) expect(resolve.enabled).toBe(expected.resolve)
     expect(cancel?.enabled).toBe(expected.cancel)
-    for (const action of [resume, confirm, resolve, cancel]) {
+    for (const action of [resume, resolve, cancel]) {
       if (action !== undefined) expect(action.binding).toBe(true)
+    }
+  })
+
+  it('resume hints mirror the daemon contract per journaled kind', () => {
+    const planFor = (effect: string) =>
+      planMap(withTask({ state: 'reconcile', pending_effect: effect }, withAttention(attention('reconcile_required'))))
+    for (const delivery of ['push:x', 'create_pr:x', 'update_pr_body:x']) {
+      expect(planFor(delivery).get('resume')?.hint).toBe(
+        'Checks the recorded result and continues delivery when the checks pass.',
+      )
+    }
+    expect(planFor('merge:x').get('resume')?.hint).toBe('Verifies the recorded merge result on GitHub.')
+    expect(planFor('merge:x').get('resume')?.hint).not.toContain('replays')
+    expect(planFor('verify_merge:x').get('resume')?.hint).toContain('finishes delivery')
+    expect(planFor('close_issue:x').get('resume')?.hint).toContain('source-issue closure')
+    // No hint anywhere advertises the retired confirm literal or a read-only
+    // resume: plain resume verifies and continues delivery itself.
+    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'merge:x', 'verify_merge:x', 'close_issue:x']) {
+      const plan = planFor(effect)
+      for (const action of plan.values()) {
+        expect(action.hint).not.toContain('--confirm')
+        expect(action.hint).not.toContain('read-back')
+      }
+    }
+  })
+
+  it('resolve_unmerged renders on merge journals only with the still-open + unlanded-merge hint', () => {
+    const resolve = planMap(
+      withTask({ state: 'reconcile', pending_effect: 'merge:x' }, withAttention(attention('reconcile_required'))),
+    ).get('resolve_unmerged')!
+    expect(resolve.hint).toContain('matching PR is still open')
+    expect(resolve.hint).toContain('merge did not land')
+    // The daemon checks the merge outcome itself: the hint never claims a
+    // prior plain resume is required.
+    expect(resolve.hint).not.toContain('resume')
+    // Delivery and inspection journals never render the control at all.
+    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'verify_merge:x', 'close_issue:x', '']) {
+      const plan = planMap(
+        withTask({ state: 'reconcile', pending_effect: effect }, withAttention(attention('reconcile_required'))),
+      )
+      expect(plan.has('resolve_unmerged')).toBe(false)
     }
   })
 
@@ -407,15 +376,15 @@ describe('buildActionRequest', () => {
     expect(JSON.parse(request.body)).toEqual({ attention_id: 5, revision: 3 })
   })
 
-  it('resume confirm sends the exact literal command plus the binding', () => {
+  it('delivery-write plain resume also binds to the attention without any text', () => {
     const state = withTask(
       { state: 'reconcile', pending_effect: 'push:x' },
       withAttention(attention('reconcile_required', 7, 5)),
     )
-    const confirm = planMap(state).get('resume_confirm')!
-    const request = buildActionRequest(confirm, state, ` ${RESUME_CONFIRM_COMMAND} `)
+    const resume = planMap(state).get('resume')!
+    const request = buildActionRequest(resume, state, '  ')
     expect(request.endpoint).toBe('resume')
-    expect(JSON.parse(request.body)).toEqual({ attention_id: 5, revision: 7, text: RESUME_CONFIRM_COMMAND })
+    expect(JSON.parse(request.body)).toEqual({ attention_id: 5, revision: 7 })
   })
 
   it('resolve_unmerged binds without text', () => {
@@ -446,12 +415,6 @@ describe('buildActionRequest', () => {
   it('rejects invalid text before anything reaches the wire', () => {
     const reply = planMap(needsInput).get('reply')!
     expect(() => buildActionRequest(reply, needsInput, '   ')).toThrow()
-    const confirmState = withTask(
-      { state: 'reconcile', pending_effect: 'push:x' },
-      withAttention(attention('reconcile_required')),
-    )
-    const confirm = planMap(confirmState).get('resume_confirm')!
-    expect(() => buildActionRequest(confirm, confirmState, '/resume')).toThrow()
   })
 })
 
@@ -460,16 +423,6 @@ describe('validateActionText', () => {
     const steer = planMap(withTask({ state: 'running' })).get('steer')!
     expect(validateActionText(steer, '   ')).toEqual({ ok: false, reason: expect.stringContaining('non-empty') })
     expect(validateActionText(steer, ' hi ')).toEqual({ ok: true, value: 'hi' })
-  })
-
-  it('requires the exact literal for the confirm action', () => {
-    const state = withTask(
-      { state: 'reconcile', pending_effect: 'push:x' },
-      withAttention(attention('reconcile_required')),
-    )
-    const confirm = planMap(state).get('resume_confirm')!
-    expect(validateActionText(confirm, '/resume')).toMatchObject({ ok: false })
-    expect(validateActionText(confirm, ' /resume --confirm ')).toEqual({ ok: true, value: RESUME_CONFIRM_COMMAND })
   })
 
   it('ignores text on immediate actions', () => {
@@ -818,21 +771,12 @@ describe('resolveAttempt', () => {
     withAttention(attention('reconcile_required', 7, 5)),
   )
   const resume = planMap(heldSnapshot).get('resume')!
-  const confirm = planMap(heldSnapshot).get('resume_confirm')!
   const holdBody = buildActionRequest(resume, heldSnapshot, '').body
   const heldResume = {
     key: 'held-key',
     endpoint: 'resume' as const,
     body: holdBody,
     text: '',
-    guard: retryGuardFromSnapshot(heldSnapshot),
-  }
-  const confirmBody = buildActionRequest(confirm, heldSnapshot, RESUME_CONFIRM_COMMAND).body
-  const heldConfirm = {
-    key: 'confirm-key',
-    endpoint: 'resume' as const,
-    body: confirmBody,
-    text: RESUME_CONFIRM_COMMAND,
     guard: retryGuardFromSnapshot(heldSnapshot),
   }
 
@@ -843,13 +787,6 @@ describe('resolveAttempt', () => {
   it('reuses the held key and byte-exact body for the same intent on an unchanged snapshot', () => {
     const resolution = resolveAttempt(heldResume, resume, heldSnapshot, '')
     expect(resolution).toEqual({ kind: 'reuse', key: 'held-key', body: holdBody })
-  })
-
-  it('treats an edited draft as a new explicit submission with a fresh key/body', () => {
-    // Plain resume (empty text) held; confirm text typed → different intent.
-    expect(resolveAttempt(heldResume, confirm, heldSnapshot, RESUME_CONFIRM_COMMAND)).toEqual({ kind: 'fresh' })
-    // Confirm held; plain resume clicked → different intent.
-    expect(resolveAttempt(heldConfirm, resume, heldSnapshot, '')).toEqual({ kind: 'fresh' })
   })
 
   it('blocks the same intent with contextual feedback when the guarded snapshot moved', () => {
@@ -874,13 +811,6 @@ describe('resolveAttempt', () => {
   it('blocks when the pending effect changed', () => {
     const moved = withTask({ pending_effect: 'merge:x' }, heldSnapshot)
     expect(resolveAttempt(heldResume, resume, moved, '').kind).toBe('blocked')
-  })
-
-  it('distinguishes resume from confirm holds even though both share the endpoint', () => {
-    // Held plain resume; user submits the confirm command: new intent, fresh.
-    expect(resolveAttempt(heldResume, confirm, heldSnapshot, RESUME_CONFIRM_COMMAND).kind).toBe('fresh')
-    // Held confirm; user submits plain resume: new intent, fresh.
-    expect(resolveAttempt(heldConfirm, resume, heldSnapshot, '').kind).toBe('fresh')
   })
 
   it('normalizes text before comparing intents (trim)', () => {
@@ -926,10 +856,25 @@ describe('stripLegacyDiagnostic', () => {
     )
   })
 
+  it('strips both suffixes from raw attention prompts, keeping the actual question', () => {
+    const prompt =
+      'The daemon stopped during the merging stage while merge:abc was in flight. ' +
+      'Verify the remote result before resolving this task. If the merge did not land, use resolve_unmerged.'
+    expect(stripLegacyDiagnostic(prompt)).toBe(
+      'The daemon stopped during the merging stage while merge:abc was in flight. ' +
+        'Verify the remote result before resolving this task.',
+    )
+    const question = 'Where should the retry button live? If the remote write did not happen, use resume.'
+    expect(stripLegacyDiagnostic(question)).toBe('Where should the retry button live?')
+  })
+
   it('leaves reasons without the exact suffixes untouched', () => {
     expect(stripLegacyDiagnostic('base branch drifted past the frozen baseline')).toBe(
       'base branch drifted past the frozen baseline',
     )
     expect(stripLegacyDiagnostic('use resolve_unmerged if needed')).toBe('use resolve_unmerged if needed')
+    expect(stripLegacyDiagnostic('Does the steering note also apply to /resume?')).toBe(
+      'Does the steering note also apply to /resume?',
+    )
   })
 })

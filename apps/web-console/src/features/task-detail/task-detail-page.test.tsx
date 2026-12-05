@@ -238,6 +238,13 @@ function renderPage(cache: QueryClient = makeCache()): string {
   )
 }
 
+/** Render with a partially overridden task detail payload. */
+function renderWithDetail(overrides: Partial<TaskDetailData>): string {
+  const cache = makeCache()
+  cache.setQueryData(taskDetailKey('t-abc'), { ...DETAIL, ...overrides })
+  return renderPage(cache)
+}
+
 /** renderToString splits adjacent text nodes with comments; strip for text assertions. */
 const textOf = (html: string): string => html.replaceAll('<!-- -->', '')
 
@@ -408,6 +415,63 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toContain('data-testid="attention-card"')
     expect(textOf(html)).toContain('attention #42')
     expect(html).toContain('Where should the retry button live?')
+  })
+
+  it('strips legacy daemon guidance from a reconcile_required attention in reconcile state', () => {
+    const html = renderWithDetail({
+      state: 'reconcile',
+      reconcile_reason: 'merge indeterminate.',
+      pending_effect: 'merge:abc',
+      attention: {
+        ...DETAIL.attention!,
+        kind: 'reconcile_required',
+        prompt_text:
+          'The daemon stopped during the merging stage while merge:abc was in flight. ' +
+          'Verify the remote result before resolving this task. If the merge did not land, use resolve_unmerged.',
+      },
+    })
+    expect(textOf(html)).toContain('Verify the remote result before resolving this task.')
+    expect(textOf(html)).not.toContain('use resolve_unmerged')
+  })
+
+  it('preserves a needs_input question verbatim even when it ends with the exact legacy suffix', () => {
+    const prompt = 'Did the earlier push reach GitHub? If the merge did not land, use resolve_unmerged.'
+    const html = renderWithDetail({ attention: { ...DETAIL.attention!, prompt_text: prompt } })
+    expect(textOf(html)).toContain(prompt)
+  })
+
+  it('renders a plain user-question prompt verbatim (no legacy suffix)', () => {
+    const html = renderWithDetail({
+      attention: { ...DETAIL.attention!, prompt_text: 'Should the worker also update the changelog?' },
+    })
+    expect(textOf(html)).toContain('Should the worker also update the changelog?')
+  })
+
+  it('renders only plain resume + cancel for a delivery effect in reconcile, with no confirm UI', () => {
+    const html = renderWithDetail({
+      state: 'reconcile',
+      reconcile_reason: 'push outcome unknown.',
+      pending_effect: 'push:abc',
+      attention: { ...DETAIL.attention!, kind: 'reconcile_required' },
+    })
+    expect(html).toContain('data-testid="action-resume"')
+    expect(html).toContain('data-testid="action-cancel"')
+    expect(html).not.toContain('data-testid="action-resume_confirm"')
+    expect(textOf(html)).toContain('continues delivery when the checks pass')
+    expect(html).not.toContain('Resolve unmerged')
+  })
+
+  it('renders Resolve unmerged only for a merge effect with the still-open, unlanded-merge hint', () => {
+    const html = renderWithDetail({
+      state: 'reconcile',
+      reconcile_reason: 'merge indeterminate.',
+      pending_effect: 'merge:abc',
+      attention: { ...DETAIL.attention!, kind: 'reconcile_required' },
+    })
+    expect(html).toContain('data-testid="action-resolve_unmerged"')
+    expect(textOf(html)).toContain('matching PR is still open')
+    expect(textOf(html)).toContain('merge did not land')
+    expect(html).toContain('data-testid="action-cancel"')
   })
 
   it('renders review_report through the injected Markdown component', () => {

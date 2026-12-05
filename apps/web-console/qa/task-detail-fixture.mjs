@@ -19,6 +19,13 @@ const ACTOR_ID = 'actor-worker-1'
 export const TOKEN = 'fixture-valid-token'
 export const TOKEN_KEY = 'clickvibe.console.token'
 
+/**
+ * Shared QA constant: exact NDJSON entry count of the soak run (run 18) that
+ * the M3 flowVirtual browser group drives. The harness imports this value
+ * for its paging, cursor and tail assertions — never a second literal.
+ */
+export const SOAK_RUN_LINES = 10_000
+
 const TASK_REVISION = 11
 export const ATTENTION_ID = 42
 export const REPLY_TEXT = 'Please ship the route behind a lazy chunk.'
@@ -26,18 +33,26 @@ export const REPLY_TEXT = 'Please ship the route behind a lazy chunk.'
 const ZERO_TIME = '0001-01-01T00:00:00Z'
 
 // NDJSON log lines per run (RunLogEntry: ts/type/detail/tokens_in/tokens_out).
-// Run 18 is the many-line soak run: 600 entries force real NDJSON paging
-// (three 200-line pages) inside the virtualized log.
-const SOAK_RUN_LINES = Array.from({ length: 600 }, (_, index) => ({
-  ts: `2026-02-10T06:${String(Math.floor(index / 60)).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}Z`,
+// Run 18 is the many-line soak run: exactly SOAK_RUN_LINES (10,000) entries
+// force real NDJSON paging (fifty 200-line pages) inside the virtualized log.
+// Timestamps stay valid RFC3339 and strictly monotonic: one second per line
+// from 06:00:00Z (06:00:00 + 9999s → 08:46:39Z, still the same day).
+const SOAK_START_HOUR = 6
+const soakTimestamp = (index) => {
+  const total = SOAK_START_HOUR * 3600 + index
+  const pad = (value) => String(value).padStart(2, '0')
+  return `2026-02-10T${pad(Math.floor(total / 3600))}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}Z`
+}
+const SOAK_RUN_LINES_DATA = Array.from({ length: SOAK_RUN_LINES }, (_, index) => ({
+  ts: soakTimestamp(index),
   type: 'message',
-  detail: `Soak output line ${index + 1} of 600.`,
+  detail: `Soak output line ${index + 1} of ${SOAK_RUN_LINES}.`,
   tokens_in: 10 + (index % 7),
   tokens_out: index % 5,
 }))
 
 const LOG_LINES = {
-  18: SOAK_RUN_LINES,
+  18: SOAK_RUN_LINES_DATA,
   3: [
     { ts: '2026-02-10T08:01:05Z', type: 'turn', detail: { status: 'started' }, tokens_in: 0, tokens_out: 0 },
     {
@@ -205,9 +220,10 @@ const RUNS = [
     role: 'worker',
   },
   {
-    // Many-line soak run (600 NDJSON rows, three pages), reached only via
-    // the legacy selector; its ID stays below run 20 so the default
-    // selection is unchanged.
+    // Many-line soak run (exactly SOAK_RUN_LINES NDJSON rows, fifty pages),
+    // reached only via the legacy selector; its ID stays below run 20 so the
+    // default selection is unchanged. The log window below matches the
+    // per-line soak timestamps (06:00:00Z + one second per line).
     id: 18,
     task_id: TASK_ID,
     status: 'done',
@@ -218,11 +234,11 @@ const RUNS = [
     attempt: 1,
     target_files: [],
     changed_files: [],
-    tokens_in: 6000,
-    tokens_out: 1200,
-    duration_ms: 600000,
-    started_at: '2026-02-10T07:00:00Z',
-    finished_at: '2026-02-10T07:10:00Z',
+    tokens_in: 120_000,
+    tokens_out: 20_000,
+    duration_ms: 10_000_000,
+    started_at: '2026-02-10T06:00:00Z',
+    finished_at: '2026-02-10T08:46:40Z',
     actor_id: '',
     trigger_kind: 'task',
     role: 'worker',

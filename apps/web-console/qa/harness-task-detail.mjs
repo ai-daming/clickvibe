@@ -5,7 +5,15 @@
 // committed fixture state in ./task-detail-fixture.mjs. Every button runs a
 // self-contained assertion group and publishes a "… ok" status string that
 // the scenario asserts verbatim (grouped statuses, like harness-shell).
-import { MISSING_TASK_ID, REPLY_TEXT, TASK_ID, TOKEN, TOKEN_KEY } from './task-detail-fixture.mjs'
+import { MISSING_TASK_ID, REPLY_TEXT, SOAK_RUN_LINES, TASK_ID, TOKEN, TOKEN_KEY } from './task-detail-fixture.mjs'
+
+// The console's run-log page size (run-log-api.ts PAGE_SIZE): every log page
+// fetch is offset=N&limit=200, so the committed soak run spans exactly
+// SOAK_RUN_LINES / LOG_PAGE_SIZE pages.
+const LOG_PAGE_SIZE = 200
+const LAST_SOAK_PAGE_OFFSET = SOAK_RUN_LINES - LOG_PAGE_SIZE
+// Detail text of the progress line the fixture appends per /qa/emit progress.
+const APPENDED_PROGRESS_TEXT = 'Streaming output appended after run progress.'
 
 const $ = (id) => document.getElementById(id)
 const FRAME_390 = $('frame-390')
@@ -555,32 +563,62 @@ async function flowVirtual() {
       const el = scrollEl()
       return el.scrollTop + el.clientHeight >= el.scrollHeight - 4
     }
+    const rowVisible = (index, text) =>
+      qa(FRAME_DESK, '[data-testid="run-log-row"]').some(
+        (row) => row.getAttribute('data-index') === String(index) && row.textContent.includes(text),
+      )
 
-    // The 600-row soak run arrives via the legacy selector and spans three
-    // NDJSON pages (offset 0 → 200 → 400).
+    // The committed 10,000-entry soak run arrives via the legacy selector and
+    // spans fifty 200-line NDJSON pages (offsets 0 → 200 → … → 9800).
     selectOption(FRAME_DESK, '[data-testid="run-select"]', '18')
     await waitFor(
-      async () => (await requests()).some((entry) => entry.path.includes('/runs/18/logs?offset=400')),
+      async () =>
+        (await requests()).some((entry) => entry.path.includes(`/runs/18/logs?offset=${LAST_SOAK_PAGE_OFFSET}`)),
       Boolean,
     )
     await waitFor(
-      () => textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes('Soak output line 600 of 600.'),
+      () =>
+        textOf(FRAME_DESK, '[data-testid="run-log-panel"]').includes(
+          `Soak output line ${SOAK_RUN_LINES} of ${SOAK_RUN_LINES}.`,
+        ),
       Boolean,
     )
-    // Virtualization keeps the DOM bounded even with 600 logical rows.
+    // Final historical cursor: the initial load fetched exactly the fifty
+    // full pages, in order (offsets 0 → 200 → … → 9800) and never paged past
+    // the committed tail.
+    const historicalSoakOffsets = [
+      ...new Set(
+        (await requests())
+          .filter((entry) => entry.path.includes('/runs/18/logs?') && entry.path.includes('offset='))
+          .map((entry) => Number(/offset=(\d+)/.exec(entry.path)?.[1] ?? -1)),
+      ),
+    ]
+    const expectedPages = Array.from({ length: SOAK_RUN_LINES / LOG_PAGE_SIZE }, (_, page) => page * LOG_PAGE_SIZE)
+    if (JSON.stringify(historicalSoakOffsets) !== JSON.stringify(expectedPages)) {
+      throw new Error('historical offsets ' + JSON.stringify(historicalSoakOffsets))
+    }
+    // Virtualization keeps the DOM bounded even with 10,000 logical rows.
     const domRows = qa(FRAME_DESK, '[data-testid="run-log-row"]').length
     if (domRows < 1 || domRows > 60) throw new Error('unbounded row DOM count: ' + domRows)
     await waitFor(isPinned, Boolean)
 
-    // Pinned append: a progress event grows the log and the view stays at end.
+    // Pinned append: a progress event grows the log and the view stays at
+    // end. The append fetch must start exactly at the final historical
+    // cursor (offset = 10,000): history ended precisely at the committed tail.
     const heightBefore = rowsHeight()
     await emit('progress', 18)
     await waitFor(
-      async () => (await requests()).some((entry) => entry.path.includes('/runs/18/logs?offset=600')),
+      async () =>
+        (await requests()).some((entry) =>
+          entry.path.endsWith(`/runs/18/logs?offset=${SOAK_RUN_LINES}&limit=${LOG_PAGE_SIZE}`),
+        ),
       Boolean,
     )
     await waitFor(() => rowsHeight() > heightBefore, Boolean)
     await waitFor(isPinned, Boolean)
+    // Back at the pinned tail the appended row itself is rendered: virtual
+    // row index SOAK_RUN_LINES carries the appended progress line.
+    await waitFor(() => rowVisible(SOAK_RUN_LINES, APPENDED_PROGRESS_TEXT), Boolean)
 
     // Reading history mid-log: an append must not move the reading position.
     // The virtualizer end-anchors rows, so it compensates scrollTop by the
@@ -599,11 +637,19 @@ async function flowVirtual() {
           .find((row) => row.top > panelTop + 40),
       (row) => row !== undefined,
     )
+    const heightBeforeSecondAppend = rowsHeight()
     await emit('progress', 18)
     await waitFor(
-      async () => (await requests()).some((entry) => entry.path.includes('/runs/18/logs?offset=601')),
+      async () =>
+        (await requests()).some((entry) =>
+          entry.path.endsWith(`/runs/18/logs?offset=${SOAK_RUN_LINES + 1}&limit=${LOG_PAGE_SIZE}`),
+        ),
       Boolean,
     )
+    // The append is applied (the rows container grew) before the no-jump
+    // check, so the stable-anchor assertion observes a real rendered append,
+    // not merely its fetch.
+    await waitFor(() => rowsHeight() > heightBeforeSecondAppend, Boolean)
     // The virtualizer settles its end-anchor compensation over a few frames
     // (estimate → measured size); wait until the row position is stable.
     let lastTop = null
@@ -636,6 +682,9 @@ async function flowVirtual() {
     if (!jump) throw new Error('Jump to latest missing after history scroll')
     jump.click()
     await waitFor(isPinned, Boolean)
+    // At the tail again, the newest appended row (index SOAK_RUN_LINES + 1)
+    // is rendered with its progress text.
+    await waitFor(() => rowVisible(SOAK_RUN_LINES + 1, APPENDED_PROGRESS_TEXT), Boolean)
     mark('m-virtual', true, 'virtual log ok')
   } catch (error) {
     mark('m-virtual', false, 'virtual FAIL: ' + error.message)

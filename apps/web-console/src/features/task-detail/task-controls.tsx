@@ -137,10 +137,9 @@ export function TaskControls({
             const disabled = !action.enabled || globalReason !== null
             const reason = action.disabledReason ?? globalReason ?? ''
             const draft = drafts[action.id] ?? ''
-            const validation =
-              action.requiresText || action.exactText !== null
-                ? validateActionText(action, draft)
-                : { ok: true as const, value: '' }
+            const validation = action.requiresText
+              ? validateActionText(action, draft)
+              : { ok: true as const, value: '' }
             const textBlocker = !disabled && !validation.ok ? validation.reason : null
             const finalDisabled = disabled || textBlocker !== null
             const title = finalDisabled ? reason || textBlocker || '' : action.hint
@@ -151,15 +150,15 @@ export function TaskControls({
                     className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground"
                     htmlFor={`action-input-${action.id}`}
                   >
-                    {action.exactText !== null ? `Confirmation command (${action.exactText})` : 'Message'}
+                    Message
                     <textarea
                       id={`action-input-${action.id}`}
                       data-testid={`action-text-${action.id}`}
                       value={draft}
                       onChange={(event) => onDraftChange(action.id, event.target.value)}
-                      rows={action.exactText !== null ? 2 : 3}
+                      rows={3}
                       disabled={busyAction !== null}
-                      placeholder={action.exactText !== null ? action.exactText : 'Type your message for the task…'}
+                      placeholder="Type your message for the task…"
                       className="wrap-anywhere min-h-16 w-full resize-y rounded-md border border-input bg-background px-2 py-1.5 text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/40 disabled:opacity-50"
                     />
                     {textBlocker !== null && (

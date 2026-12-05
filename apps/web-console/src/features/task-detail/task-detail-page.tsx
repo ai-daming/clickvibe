@@ -666,7 +666,15 @@ function TaskOverview({
             <p className="text-xs font-medium text-amber-800">
               Open attention #{detail.attention.id} · {detail.attention.kind} · rev {detail.attention.revision}
             </p>
-            <p className="wrap-anywhere mt-1 text-xs text-amber-900">{detail.attention.prompt_text}</p>
+            {/* Legacy daemon-appended guidance is stripped only from a
+                reconcile_required prompt in the reconcile state; any other
+                attention prompt (e.g. an agent-authored needs_input question)
+                renders verbatim. */}
+            <p className="wrap-anywhere mt-1 text-xs text-amber-900">
+              {detail.state === 'reconcile' && detail.attention.kind === 'reconcile_required'
+                ? stripLegacyDiagnostic(detail.attention.prompt_text)
+                : detail.attention.prompt_text}
+            </p>
           </div>
         )}
         {detail.review_report !== undefined && detail.review_report !== '' && (

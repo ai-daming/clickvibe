@@ -144,21 +144,38 @@ export function describePendingEffect(effect: PendingEffect): string {
   return `${label} pending: ${effect.identity}`
 }
 
-/** The exact literal reply command that explicitly authorizes recovery. */
-export const RESUME_CONFIRM_COMMAND = '/resume --confirm'
-
 export function effectAllowsResume(effect: PendingEffect): boolean {
   return effect.kind !== 'invalid'
-}
-
-/** Explicit delivery confirmation exists only for the journaled delivery writes. */
-export function effectAllowsResumeConfirm(effect: PendingEffect): boolean {
-  return effect.kind === 'push' || effect.kind === 'create_pr' || effect.kind === 'update_pr_body'
 }
 
 /** Merge-replaying resolution is explicit only for a merge journal. */
 export function effectAllowsResolveUnmerged(effect: PendingEffect): boolean {
   return effect.kind === 'merge'
+}
+
+/**
+ * Phase-accurate Resume guidance, mirroring the daemon's
+ * `reconcileInstructions` (apps/daemon/internal/hitl/github.go): plain resume
+ * verifies the recorded result — for the journaled delivery writes it also
+ * continues delivery when the checks pass — and no surface advertises a
+ * separate confirm command anymore. A merge resume never replays the merge
+ * write; only the explicit resolve-unmerged does.
+ */
+function resumeHint(effect: PendingEffect): string {
+  switch (effect.kind) {
+    case 'push':
+    case 'create_pr':
+    case 'update_pr_body':
+      return 'Checks the recorded result and continues delivery when the checks pass.'
+    case 'merge':
+      return 'Verifies the recorded merge result on GitHub.'
+    case 'verify_merge':
+      return 'Verifies the recorded merge commit and finishes delivery.'
+    case 'close_issue':
+      return 'Verifies the merged PR and finishes the source-issue closure.'
+    default:
+      return 'Continues the paused stage.'
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -314,14 +331,7 @@ export function toControlSnapshot(detail: {
 // Control policy (mirrors hitl.Apply's action switch)
 // ---------------------------------------------------------------------------
 
-export type TaskActionId =
-  | 'reply'
-  | 'steer'
-  | 'approve_merge'
-  | 'resume'
-  | 'resume_confirm'
-  | 'resolve_unmerged'
-  | 'cancel'
+export type TaskActionId = 'reply' | 'steer' | 'approve_merge' | 'resume' | 'resolve_unmerged' | 'cancel'
 
 /** Wire endpoint segment: reply/steer are direct, everything else /actions/. */
 export type ActionEndpoint = 'reply' | 'steer' | 'approve_merge' | 'resume' | 'resolve_unmerged' | 'cancel'
@@ -333,8 +343,6 @@ export interface PlannedAction {
   hint: string
   /** Requires non-empty free text (reply/steer). */
   requiresText: boolean
-  /** The text must equal this exact literal (resume_confirm). */
-  exactText: string | null
   /** Sends the live open attention id + attention revision. */
   binding: boolean
   enabled: boolean
@@ -382,13 +390,11 @@ function attentionReason(snapshot: ControlSnapshot): string {
  * daemon would reject it. Terminal and unsupported states produce no writes.
  */
 export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
-  const { task, attention } = snapshot
+  const { task } = snapshot
   const effect = parsePendingEffect(task.pending_effect ?? '')
   const noActiveRuns = snapshot.activeRuns === 0
   const PRIOR_RUNS = 'Prior runs have not been reconciled; wait for them to exit'
   const PENDING = 'A journaled operation is pending; reconcile the task first'
-  const ATTENTION_REVISION =
-    'The open attention revision differs from the task revision; refresh and review before confirming'
 
   switch (task.state as TaskState) {
     case 'needs_input': {
@@ -401,7 +407,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Send reply',
           hint: 'Answers the open request and resumes the task.',
           requiresText: true,
-          exactText: null,
           binding: true,
           enabled: reason === null,
           disabledReason: reason,
@@ -412,7 +417,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Cancel task',
           hint: 'Resolves the open request and cancels the task.',
           requiresText: false,
-          exactText: null,
           binding: true,
           enabled: reason === null,
           disabledReason: reason,
@@ -431,7 +435,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Request rework',
           hint: 'Sends the task back to the Lead for rework with your note.',
           requiresText: true,
-          exactText: null,
           binding: true,
           enabled: reason === null,
           disabledReason: reason,
@@ -442,7 +445,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Approve merge',
           hint: 'Queues the merge at the reviewed commit.',
           requiresText: false,
-          exactText: null,
           binding: true,
           enabled: approveReason === null,
           disabledReason: approveReason,
@@ -453,7 +455,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Cancel task',
           hint: 'Closes the merge approval and cancels the task.',
           requiresText: false,
-          exactText: null,
           binding: true,
           enabled: reason === null,
           disabledReason: reason,
@@ -469,7 +470,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Send steering',
           hint: 'Delivers new guidance to the running task.',
           requiresText: true,
-          exactText: null,
           binding: false,
           enabled: true,
           disabledReason: null,
@@ -485,7 +485,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Cancel task',
           hint: 'Stops the task; sent without attention binding.',
           requiresText: false,
-          exactText: null,
           binding: false,
           enabled: cancelReason === null,
           disabledReason: cancelReason,
@@ -503,7 +502,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           label: 'Cancel task',
           hint: 'Cancels the queued task.',
           requiresText: false,
-          exactText: null,
           binding: false,
           enabled: cancelReason === null,
           disabledReason: cancelReason,
@@ -516,34 +514,18 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
       const baseReason = bindReason ?? (noActiveRuns ? null : PRIOR_RUNS)
       const resumeReason =
         baseReason ?? (effectAllowsResume(effect) ? null : 'Unknown pending operation; only cancel is available')
-      const confirmReason =
-        resumeReason ?? (attention !== null && attention.revision === task.revision ? null : ATTENTION_REVISION)
       const plan: PlannedAction[] = [
         {
           id: 'resume',
           endpoint: 'resume',
           label: 'Resume',
-          hint: 'Replays the recorded operation.',
+          hint: resumeHint(effect),
           requiresText: false,
-          exactText: null,
           binding: true,
           enabled: resumeReason === null,
           disabledReason: resumeReason,
         },
       ]
-      if (effectAllowsResumeConfirm(effect)) {
-        plan.push({
-          id: 'resume_confirm',
-          endpoint: 'resume',
-          label: 'Confirm recovery',
-          hint: `Explicitly authorizes the recorded delivery with ${RESUME_CONFIRM_COMMAND}.`,
-          requiresText: true,
-          exactText: RESUME_CONFIRM_COMMAND,
-          binding: true,
-          enabled: confirmReason === null,
-          disabledReason: confirmReason,
-        })
-      }
       // resolve_unmerged exists only for a recorded merge; other journal kinds
       // never render the control (no disabled placeholder, no hint).
       if (effectAllowsResolveUnmerged(effect)) {
@@ -551,9 +533,8 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
           id: 'resolve_unmerged',
           endpoint: 'resolve_unmerged',
           label: 'Resolve unmerged',
-          hint: 'Confirms the merge did not land and replays delivery from the reviewed commit.',
+          hint: 'Retries the merge if the recorded merge did not land and the matching PR is still open.',
           requiresText: false,
-          exactText: null,
           binding: true,
           enabled: baseReason === null,
           disabledReason: baseReason,
@@ -565,7 +546,6 @@ export function planTaskActions(snapshot: ControlSnapshot): PlannedAction[] {
         label: 'Cancel task',
         hint: 'Resolves the reconciliation and cancels the task.',
         requiresText: false,
-        exactText: null,
         binding: true,
         enabled: baseReason === null,
         disabledReason: baseReason,
@@ -587,9 +567,6 @@ export function validateActionText(
   raw: string,
 ): { ok: true; value: string } | { ok: false; reason: string } {
   const value = raw.trim()
-  if (plan.exactText !== null) {
-    return value === plan.exactText ? { ok: true, value } : { ok: false, reason: `Enter exactly ${plan.exactText}` }
-  }
   if (plan.requiresText) {
     return value !== '' ? { ok: true, value } : { ok: false, reason: 'Enter a non-empty message' }
   }
@@ -619,8 +596,6 @@ export function buildActionRequest(
   if (plan.id === 'reply' || plan.id === 'steer') {
     // Reply carries text first; steer sends the task revision as a hint.
     body = { ...body, ...(plan.id === 'reply' ? { text } : { text, revision: snapshot.task.revision }) }
-  } else if (plan.id === 'resume_confirm') {
-    body = { ...body, text: RESUME_CONFIRM_COMMAND }
   }
   return { endpoint: plan.endpoint, body: JSON.stringify(body) }
 }
@@ -914,7 +889,12 @@ export function describeStaleAttempt(actionLabel: string, held: HeldActionRetry,
 // Legacy reconcile diagnostic suffixes
 // ---------------------------------------------------------------------------
 
-/** Exact suffixes older daemons appended to reconcile reasons (reconcile.Diagnostic). */
+/**
+ * Exact suffixes older daemons appended to reconcile reasons and raw
+ * attention prompts (reconcile.Diagnostic). Applied to both the displayed
+ * reason and the raw attention prompt so stale command guidance disappears
+ * while actual user questions and any other meaningful text are kept.
+ */
 const LEGACY_DIAGNOSTIC_SUFFIXES = [
   ' If the merge did not land, use resolve_unmerged.',
   ' If the remote write did not happen, use resume.',
@@ -922,7 +902,8 @@ const LEGACY_DIAGNOSTIC_SUFFIXES = [
 
 /**
  * Strip the exact legacy reconcile diagnostic suffixes for display, in the
- * same order as the daemon's `reconcile.Diagnostic`; other text is kept.
+ * same order as the daemon's `reconcile.Diagnostic`; any other text —
+ * including actual user questions — is kept untouched.
  */
 export function stripLegacyDiagnostic(text: string): string {
   let out = text

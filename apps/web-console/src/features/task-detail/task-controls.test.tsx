@@ -5,9 +5,7 @@ import { type ActionDrafts, type ActionFailureView, TaskControls, updateDraft } 
 import {
   type ControlSnapshot,
   describeActionFailure,
-  parsePendingEffect,
   planTaskActions,
-  RESUME_CONFIRM_COMMAND,
   type TaskActionId,
   type TaskState,
 } from './task-detail-model'
@@ -111,34 +109,42 @@ describe('TaskControls rendering', () => {
     expect(html).toContain('data-testid="action-resolve_unmerged"')
     expect(html).toContain('data-testid="action-cancel"')
     expect(html).not.toContain('data-testid="action-resume_confirm"')
+    // Merge resume is plain verification; the resolve control carries the
+    // still-open + unlanded-merge retry hint; no read-only or confirm-literal
+    // text anywhere.
+    expect(html).toContain('Verifies the recorded merge result on GitHub.')
+    expect(html).toContain('matching PR is still open')
+    expect(html).toContain('merge did not land')
+    expect(html).not.toContain('--confirm')
+    expect(html).not.toContain('read-back')
   })
 
-  it('offers the confirm action for a delivery effect with matching attention revision, gated on the exact literal', () => {
+  it('offers only plain resume + cancel for a delivery effect: no confirm UI, no exact-literal input', () => {
     const state = snapshot({
       task: { id: 't-1', state: 'reconcile', revision: 7, pending_effect: 'push:abc', reviewed_sha: '' },
       attention: attention('reconcile_required', 7),
     })
     const html = renderControls(state)
-    expect(html).toContain('data-testid="action-resume_confirm"')
-    expect(html).toContain(RESUME_CONFIRM_COMMAND)
-    // Empty draft fails the exact-literal validation, so the control waits.
-    const button = /<button[^>]*data-testid="action-resume_confirm"[^>]*>/.exec(html)?.[0] ?? ''
-    expect(button).toContain('disabled')
-    expect(html).toContain(`Enter exactly ${RESUME_CONFIRM_COMMAND}`)
+    expect(html).toContain('data-testid="action-resume"')
+    expect(html).not.toContain('data-testid="action-resume_confirm"')
+    expect(html).not.toContain('Confirmation command')
+    expect(html).not.toContain('Enter exactly')
+    // Plain resume verifies and continues delivery when the checks pass.
+    expect(html).toContain('continues delivery when the checks pass')
+    const resume = /<button[^>]*data-testid="action-resume"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(resume).not.toContain(' disabled=""')
   })
 
-  it('explains the attention-revision equality requirement for a stale confirm', () => {
+  it('keeps plain resume available regardless of the attention revision (no confirm gate anymore)', () => {
     const state = snapshot({
       task: { id: 't-1', state: 'reconcile', revision: 9, pending_effect: 'push:abc', reviewed_sha: '' },
       attention: attention('reconcile_required', 7),
     })
     const html = renderControls(state)
-    expect(html).toContain('differs from the task revision')
-    const confirm = /<button[^>]*data-testid="action-resume_confirm"[^>]*>/.exec(html)?.[0] ?? ''
-    expect(confirm).toContain(' disabled=""')
-    // Plain resume does not require the equality and stays available.
+    expect(html).not.toContain('differs from the task revision')
     const resume = /<button[^>]*data-testid="action-resume"[^>]*>/.exec(html)?.[0] ?? ''
     expect(resume).not.toContain(' disabled=""')
+    expect(html).toContain('data-testid="action-cancel"')
   })
 
   it('shows a terminal state with no writes', () => {
@@ -253,17 +259,16 @@ describe('updateDraft', () => {
 })
 
 describe('TaskControls policy parity', () => {
-  it('mirrors the daemon: only the reconcile delivery effect exposes the confirm literal', () => {
-    const push = parsePendingEffect('push:x')
-    expect(push.kind).toBe('push')
-    const state = {
-      ...snapshot({
-        task: { id: 't-1', state: 'reconcile', revision: 7, pending_effect: 'push:x', reviewed_sha: '' },
+  it('mirrors the daemon: no surface ever renders the retired confirm literal', () => {
+    for (const effect of ['push:x', 'create_pr:x', 'update_pr_body:x', 'merge:x', 'verify_merge:x', 'close_issue:x']) {
+      const state = snapshot({
+        task: { id: 't-1', state: 'reconcile', revision: 7, pending_effect: effect, reviewed_sha: '' },
         attention: attention('reconcile_required', 7),
-      }),
+      })
+      const html = renderControls(state)
+      expect(html).not.toContain('/resume --confirm')
+      expect(html).not.toContain('Confirm recovery')
     }
-    const html = renderControls(state)
-    expect(html).toContain(RESUME_CONFIRM_COMMAND)
   })
 })
 
@@ -274,7 +279,8 @@ describe('TaskControls resolve_unmerged visibility', () => {
       attention: attention('reconcile_required', 7),
     })
     const html = renderControls(state)
-    expect(html).toContain('data-testid="action-resume_confirm"')
+    expect(html).toContain('data-testid="action-resume"')
+    expect(html).not.toContain('data-testid="action-resume_confirm"')
     expect(html).not.toContain('data-testid="action-resolve_unmerged"')
     expect(html).not.toContain('Resolve unmerged')
   })
