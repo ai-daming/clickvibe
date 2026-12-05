@@ -1,0 +1,4 @@
+# Standalone package settings for pnpm v10+ (no workspace members).
+allowBuilds:
+  # esbuild's postinstall installs the platform binary used by Vite.
+  esbuild: true

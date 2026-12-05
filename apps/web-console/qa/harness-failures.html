@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClickVibe QA — Failure Fixtures Harness</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 0; padding: 12px; background: #f4f4f6; }
+  .panel { background: #fff; border: 1px solid #ccc; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+  button { min-height: 40px; min-width: 120px; margin: 2px 4px 2px 0; }
+  iframe { border: 1px solid #999; background: #fff; display: block; }
+  .ok { color: #0a7d38; font-weight: 600; }
+  .fail { color: #b42318; font-weight: 600; }
+  pre { white-space: pre-wrap; margin: 4px 0; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <strong>Failure fixtures harness</strong>
+  <span id="harness-ready">booting…</span>
+  <div>
+    <button id="btn-401">login 401</button>
+    <button id="btn-500">login 500</button>
+    <button id="btn-malformed">login malformed</button>
+    <button id="btn-network">login network</button>
+    <button id="btn-redact">redaction</button>
+    <button id="btn-expiry">stream 401 expiry</button>
+    <button id="btn-resync">resync cursor</button>
+    <button id="btn-reconnect">reconnect backoff</button>
+  </div>
+</div>
+<div class="panel">
+  <div id="m-401">pending</div>
+  <div id="m-500">pending</div>
+  <div id="m-malformed">pending</div>
+  <div id="m-network">pending</div>
+  <div id="m-redact">pending</div>
+  <div id="m-expiry">pending</div>
+  <div id="m-resync">pending</div>
+  <div id="m-reconnect">pending</div>
+  <pre id="detail"></pre>
+</div>
+<iframe id="frame" width="390" height="520" src="/"></iframe>
+<script type="module" src="/qa/harness-failures.mjs"></script>
+</body>
+</html>

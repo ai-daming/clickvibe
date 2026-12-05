@@ -1,0 +1,83 @@
+/*
+ * shadcn/ui Base UI component styles (vendored).
+ *
+ * Adapted from the shadcn registry "Base" style sheet (style-nova). The only
+ * change: default control heights are 40px (`h-10`) instead of upstream's
+ * 32px so every touch target in the console satisfies the >= 40px mobile
+ * usability requirement.
+ */
+@reference '../../styles.css';
+
+@layer components {
+  /* MARK: Button */
+  .cn-button {
+    @apply rounded-lg border border-transparent bg-clip-padding text-sm font-medium transition-all outline-none select-none;
+    @apply focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 aria-invalid:border-destructive aria-invalid:ring-3;
+    @apply active:not-aria-[haspopup]:translate-y-px [&_svg:not([class*='size-'])]:size-4;
+  }
+
+  .cn-button-variant-default {
+    @apply bg-primary text-primary-foreground hover:bg-primary/90;
+  }
+
+  .cn-button-variant-outline {
+    @apply border-border bg-background hover:bg-muted hover:text-foreground;
+  }
+
+  .cn-button-variant-secondary {
+    @apply bg-secondary text-secondary-foreground hover:bg-secondary/80;
+  }
+
+  .cn-button-variant-ghost {
+    @apply hover:bg-muted hover:text-foreground;
+  }
+
+  .cn-button-variant-destructive {
+    @apply bg-destructive text-destructive-foreground hover:bg-destructive/90;
+  }
+
+  .cn-button-variant-link {
+    @apply text-primary underline-offset-4 hover:underline;
+  }
+
+  .cn-button-size-xs {
+    @apply h-8 gap-1 rounded-md px-2 text-xs [&_svg:not([class*='size-'])]:size-3.5;
+  }
+
+  .cn-button-size-sm {
+    @apply h-9 gap-1.5 rounded-md px-3 text-sm;
+  }
+
+  .cn-button-size-default {
+    @apply h-10 gap-2 px-4;
+  }
+
+  .cn-button-size-lg {
+    @apply h-11 gap-2 rounded-md px-6;
+  }
+
+  .cn-button-size-icon-xs {
+    @apply size-8 rounded-md;
+  }
+
+  .cn-button-size-icon-sm {
+    @apply size-9 rounded-md;
+  }
+
+  .cn-button-size-icon {
+    @apply size-10;
+  }
+
+  .cn-button-size-icon-lg {
+    @apply size-11;
+  }
+
+  /* MARK: Input */
+  .cn-input {
+    @apply h-10 w-full min-w-0 rounded-lg border border-input bg-transparent px-3 py-1 text-sm transition-colors outline-none;
+    @apply placeholder:text-muted-foreground file:inline-flex file:border-0 file:bg-transparent file:text-sm file:font-medium;
+    @apply focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3;
+    @apply aria-invalid:ring-destructive/20 aria-invalid:border-destructive aria-invalid:ring-3;
+    @apply disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 disabled:bg-input/50;
+  }
+}

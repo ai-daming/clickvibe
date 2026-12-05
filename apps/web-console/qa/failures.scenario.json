@@ -1,0 +1,88 @@
+{
+  "path": "/qa/harness-failures.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "expect_visible",
+      "selector": "#harness-ready"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-401"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-401",
+      "text": "401 ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-500"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-500",
+      "text": "500 ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-malformed"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-malformed",
+      "text": "malformed ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-network"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-network",
+      "text": "network ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-redact"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-redact",
+      "text": "redact ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-expiry"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-expiry",
+      "text": "expiry ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-resync"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-resync",
+      "text": "resync ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-reconnect"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-reconnect",
+      "text": "reconnect ok"
+    }
+  ]
+}
