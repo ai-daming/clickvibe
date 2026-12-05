@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -186,21 +189,20 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 	}
 	round := task.ReviewRounds + 1
 	var state, kind, prompt, resume string
+	// A Markdown blank line with a space distinguishes synthesized prompts
+	// from the legacy exact match, which can reinsert raw verdict fields.
+	const reviewPauseSeparator = "\n \n"
 	switch {
 	case verdict.Decision == review.Wait:
-		brief := strings.TrimSpace(verdict.DecisionBrief)
-		if brief == "" {
-			brief = verdict.Summary
-		}
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			"审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n"+safeAttentionReport(brief), store.Reviewing
+			"审查遇到需要人工处理的阻断。处理后回复即可重新审查。"+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Reviewing
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
 		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:
 		state = task.State
 	case round >= repo.MaxReviewRounds:
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			"达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n"+safeAttentionReport(verdict.Summary), store.Running
+			"达到配置的审查轮次上限。请确认如何处理以下审查发现。"+reviewPauseSeparator+reviewAttentionContent(verdict, task), store.Running
 	// A zero limit disables early escalation.
 	case repo.MaxConsecutiveDesignTrips > 0 && designTrip &&
 		task.ConsecutiveDesignTrips+1 >= repo.MaxConsecutiveDesignTrips:
@@ -247,28 +249,337 @@ func (e *Engine) enqueueReview(ctx context.Context, task store.Task, runID int64
 
 const designTripSummaryLimit = 600
 
-// Omit a component that quotes private input, so overlapping quotations
-// cannot leave fragments exposed through sequential replacement.
-func sanitizeVerdictComponent(text string, task *store.Task) string {
-	normalized := safeAttentionReport(text)
-	if normalized == "" {
-		return ""
-	}
+// suppressPrivateComponent reports whether normalized text quotes the
+// current task reply or steering verbatim; whole-component suppression keeps
+// overlapping quotations from leaving fragments exposed. Both sides use the
+// caller's normalization.
+func suppressPrivateComponent(normalized string, task *store.Task, normalize func(string) string) bool {
 	private := make([]string, 0, len(task.Steering)+1)
-	if reply := safeAttentionReport(task.ReplyText); reply != "" {
+	if reply := normalize(task.ReplyText); reply != "" {
 		private = append(private, reply)
 	}
 	for _, entry := range task.Steering {
-		if trimmed := safeAttentionReport(entry); trimmed != "" {
+		if trimmed := normalize(entry); trimmed != "" {
 			private = append(private, trimmed)
 		}
 	}
 	for _, entry := range private {
 		if strings.Contains(normalized, entry) {
-			return ""
+			return true
 		}
 	}
+	return false
+}
+
+// Omit a component that quotes private input, so overlapping quotations
+// cannot leave fragments exposed through sequential replacement.
+func sanitizeVerdictComponent(text string, task *store.Task) string {
+	normalized := safeAttentionReport(text)
+	if normalized == "" || suppressPrivateComponent(normalized, task, safeAttentionReport) {
+		return ""
+	}
 	return summarizeExecutionError(normalized)
+}
+
+// Bounds for the shared review needs_input content (#233), strict with the
+// ellipsis included, so the full prompt fits Feishu's 2600-rune main block:
+// separate space for the brief and findings keeps room for blocking details.
+const (
+	reviewBriefLimit    = 800
+	reviewFindingLimit  = 400
+	reviewFindingsLimit = 1600
+	reviewSummaryLimit  = 1800
+	reviewAppendixLimit = 1800
+	// Shortest useful partial entry kept when the findings budget is full.
+	reviewFindingPartialMin = 16
+	// Priority bit a brief reference adds; entries at or above it are cited
+	// findings and claim the findings budget before anything else.
+	reviewCitedPriority = 2
+	// Practical reservation floor for one cited finding: its label plus a
+	// readable fragment of text even when the findings budget is tight.
+	reviewCitedFindingMin = 48
+)
+
+// reviewAttentionFallback keeps the needs_input prompt informative when the
+// verdict carries no usable detail.
+const reviewAttentionFallback = "审查结论未提供可用的明细内容，请回复本轮审查的处理决定。"
+
+// clampMarkdownText bounds sanitized text on rune boundaries, including the ellipsis.
+func clampMarkdownText(text string, limit int) string {
+	if runes := []rune(text); len(runes) > limit {
+		return string(runes[:limit-1]) + "…"
+	}
+	return text
+}
+
+// attentionNewlines mirrors the bridge's visualReviewNewlines and gives
+// actual LF and CRLF the same display form.
+func attentionNewlines(text string) string {
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n")
+	return strings.ReplaceAll(text, "\r\n", "\n")
+}
+
+func attentionComparison(text string) string {
+	return strings.TrimSpace(safeAttentionReport(attentionNewlines(text)))
+}
+
+// Redact with visual line breaks and other controls intact so the redactor
+// can recognize cross-line and control-obscured credentials. Callers split
+// and bound the full sanitized component.
+func sanitizeAttentionComponent(text string, task *store.Task) string {
+	text = attentionNewlines(text)
+	normalized := strings.TrimSpace(safeAttentionReport(text))
+	if normalized == "" || suppressPrivateComponent(normalized, task, attentionComparison) {
+		return ""
+	}
+	return strings.TrimSpace(safeAttentionReport(github.RedactDiagnostic(text)))
+}
+
+// The Feishu bridge splits needs_input bodies at this exact headed appendix
+// marker (optional B. part) outside code fences.
+var (
+	attentionAppendixHeading = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(?:B\.[ \t]*)?技术证据附录(?:[ \t]+#+)?[ \t]*$`)
+	attentionCodeFence       = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+)
+
+// scanReviewMarkdown locates an appendix heading or the final unclosed fence.
+func scanReviewMarkdown(text string) (heading, opener int, fence string) {
+	for rest := text; rest != ""; {
+		line, next, _ := strings.Cut(rest, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		marker := attentionCodeFence.FindStringSubmatch(line)
+		offset := len(text) - len(rest)
+		switch {
+		case fence != "":
+			if marker != nil && strings.HasPrefix(marker[1], fence) && strings.Trim(marker[2], " \t") == "" {
+				fence = ""
+			}
+		case marker != nil:
+			// Backtick info strings cannot contain backticks.
+			if marker[1][0] == '~' || !strings.ContainsRune(marker[2], '`') {
+				fence, opener = marker[1], offset
+			}
+		case attentionAppendixHeading.MatchString(line):
+			return offset, 0, ""
+		}
+		rest = next
+	}
+	return -1, opener, fence
+}
+
+func splitReviewAppendix(text string) (string, string) {
+	heading, _, _ := scanReviewMarkdown(text)
+	if heading < 0 {
+		return strings.TrimSpace(text), ""
+	}
+	_, appendix, _ := strings.Cut(text[heading:], "\n")
+	return strings.TrimSpace(text[:heading]), strings.TrimSpace(appendix)
+}
+
+// boundReviewMarkdown leaves room for a closing fence, so the next section
+// remains visible to both Markdown renderers and the bridge's heading scan.
+func boundReviewMarkdown(text string, limit int) string {
+	text = clampMarkdownText(text, limit)
+	_, opener, fence := scanReviewMarkdown(text)
+	if fence == "" {
+		return text
+	}
+	closing := "\n" + fence
+	room := limit - len(closing)
+	openingLine, _, _ := strings.Cut(text[opener:], "\n")
+	if room <= utf8.RuneCountInString(text[:opener])+utf8.RuneCountInString(openingLine) {
+		return strings.TrimSpace(text[:opener]) + "…"
+	}
+	return clampMarkdownText(text, room) + closing
+}
+
+func reviewAttentionEvidence(brief, summary string) string {
+	switch {
+	case strings.Contains(brief, summary):
+		return boundReviewMarkdown(brief, reviewAppendixLimit)
+	case strings.Contains(summary, brief):
+		return boundReviewMarkdown(summary, reviewAppendixLimit)
+	default:
+		budget := reviewAppendixLimit - 2 // blank line between distinct sources
+		briefLimit := min(utf8.RuneCountInString(brief), max(budget/2, budget-utf8.RuneCountInString(summary)))
+		return boundReviewMarkdown(brief, briefLimit) + "\n\n" + boundReviewMarkdown(summary, budget-briefLimit)
+	}
+}
+
+// findingEntry is one sanitized Markdown list line with the stable priority
+// grouping: brief references take precedence, blockers first within a group.
+type findingEntry struct {
+	text     string
+	priority int
+}
+
+var (
+	reviewFindingReference = regexp.MustCompile(`\bF[0-9]+\b`)
+	reviewFindingLabel     = regexp.MustCompile(`^F[0-9]+\b`)
+)
+
+// A leading label identifies the entry. An ID mentioned later in its prose
+// may refer to a different finding.
+func reviewFindingID(text string) string {
+	return reviewFindingLabel.FindString(strings.TrimLeft(text, " \t#*-+_[`("))
+}
+
+func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief string) string {
+	refs := make(map[string]bool)
+	for _, id := range reviewFindingReference.FindAllString(brief, -1) {
+		refs[id] = true
+	}
+
+	var entries []findingEntry
+	seen := make(map[string]bool)
+	add := func(text, id string, blocking bool) {
+		// References take precedence, with blockers first within each group.
+		priority := 0
+		if refs[id] {
+			priority += reviewCitedPriority
+		}
+		if blocking {
+			priority++
+		}
+		entries = append(entries, findingEntry{text: "- " + clampMarkdownText(text, reviewFindingLimit), priority: priority})
+		seen[id] = true
+	}
+
+	for _, finding := range verdict.StructuredFindings {
+		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" {
+			blocking := finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL")
+			add(text, reviewFindingID(text), blocking)
+		}
+	}
+	// Keep the full legacy list when structured text is unavailable. Otherwise
+	// only supplement referenced IDs that have no usable structured entry.
+	hasStructured := len(entries) > 0
+	for _, finding := range verdict.Findings {
+		text := sanitizeAttentionComponent(finding, task)
+		if text == "" {
+			continue
+		}
+		id := reviewFindingID(text)
+		if !hasStructured || (refs[id] && !seen[id]) {
+			add(text, id, false)
+		}
+	}
+
+	slices.SortStableFunc(entries, func(a, b findingEntry) int {
+		return b.priority - a.priority
+	})
+	return boundFindingsList(entries, reviewFindingsLimit)
+}
+
+// boundFindingsList reserves space for every cited finding before dividing
+// the remaining runes among them. Stable priority puts cited blockers first
+// if there is too little room for the minimum reservations.
+func boundFindingsList(entries []findingEntry, limit int) string {
+	var lengths, sizes []int
+	// Charge one separator per line and give the first one back.
+	available := limit + 1
+	for _, entry := range entries {
+		if entry.priority < reviewCitedPriority {
+			break
+		}
+		full := utf8.RuneCountInString(entry.text)
+		size := min(full, reviewCitedFindingMin)
+		lengths, sizes = append(lengths, full), append(sizes, size)
+		available -= size + 1
+	}
+
+	cited := len(sizes)
+	kept, omission := cited, ""
+	if available < 0 {
+		for kept > 0 {
+			kept--
+			available += sizes[kept] + 1
+			omission = fmt.Sprintf("…（另有 %d 条引用发现因篇幅省略）", cited-kept)
+			if cost := utf8.RuneCountInString(omission) + 1; cost <= available {
+				available -= cost
+				break
+			}
+		}
+		if kept == 0 {
+			return clampMarkdownText(omission, limit)
+		}
+	}
+
+	// Give each truncated citation one rune at a time. Short entries stay
+	// complete and their unused share is available to the longer entries.
+	for available > 0 {
+		before := available
+		for i := range kept {
+			if sizes[i] < lengths[i] {
+				sizes[i]++
+				available--
+				if available == 0 {
+					break
+				}
+			}
+		}
+		if before == available {
+			break
+		}
+	}
+
+	lines := make([]string, 0, len(entries))
+	for i := range kept {
+		lines = append(lines, boundReviewMarkdown(entries[i].text, sizes[i]))
+	}
+	if omission != "" {
+		return strings.Join(append(lines, omission), "\n")
+	}
+
+	// Fill any remaining space in the existing order for uncited findings.
+	for _, entry := range entries[cited:] {
+		full := utf8.RuneCountInString(entry.text)
+		size := min(full, available-1)
+		if size < full && size < reviewFindingPartialMin {
+			if available >= 2 {
+				lines = append(lines, "…")
+			}
+			break
+		}
+		lines = append(lines, boundReviewMarkdown(entry.text, size))
+		available -= size + 1
+		if size < full {
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// reviewAttentionContent builds a bounded core for both review pauses, then
+// appends permitted evidence under the bridge's collapsible appendix heading.
+func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
+	mainBrief, briefEvidence := splitReviewAppendix(sanitizeAttentionComponent(verdict.DecisionBrief, task))
+	summary := sanitizeAttentionComponent(verdict.Summary, task)
+	mainSummary, summaryEvidence := splitReviewAppendix(summary)
+
+	var sections []string
+	if mainBrief != "" {
+		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
+	}
+	if findings := reviewFindingsSection(verdict, task, mainBrief); findings != "" {
+		sections = append(sections, findings)
+	}
+	if len(sections) == 0 {
+		if mainSummary != "" {
+			sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
+		} else {
+			sections = append(sections, reviewAttentionFallback)
+		}
+	}
+	core := strings.Join(sections, "\n\n")
+	if verdict.Decision == review.Wait && mainBrief != "" && briefEvidence == "" && summaryEvidence == "" &&
+		mainSummary == summary && !strings.Contains(mainBrief, summary) && !strings.Contains(core, summary) {
+		summaryEvidence = summary
+	}
+	if evidence := reviewAttentionEvidence(briefEvidence, summaryEvidence); evidence != "" {
+		return core + "\n\n## B. 技术证据附录\n\n" + evidence
+	}
+	return core
 }
 
 func designTripDigest(verdict *review.Verdict, task *store.Task) string {

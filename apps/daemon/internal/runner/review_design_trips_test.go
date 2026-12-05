@@ -13,6 +13,13 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
+// structuredFindingStep is one scripted structuredFindings entry.
+type structuredFindingStep struct {
+	severity string
+	summary  string
+	blocking bool
+}
+
 // reviewVerdictStep is one scripted reviewer verdict.
 type reviewVerdictStep struct {
 	decision      string
@@ -20,6 +27,7 @@ type reviewVerdictStep struct {
 	summary       string
 	decisionBrief string
 	findings      []string
+	structured    []structuredFindingStep
 }
 
 // scriptedReviewer replaces only the fixture's reviewer role; Lead turns and
@@ -29,6 +37,9 @@ type scriptedReviewer struct {
 	steps   []reviewVerdictStep
 	stepIdx int // index into the current steps script; reset by setSteps
 	streaks []int
+	// lastRaw keeps the exact verdict JSON of the latest reviewer call so
+	// tests can pin the unsanitized persisted ReviewReport against it.
+	lastRaw string
 }
 
 // playVerdicts wraps the fixture Agent with the scripted reviewer. The last
@@ -71,15 +82,25 @@ func (s *scriptedReviewer) verdict(req AgentRequest) (Result, error) {
 	if findings == nil {
 		findings = []string{}
 	}
-	data, err := json.Marshal(map[string]any{
+	verdict := map[string]any{
 		"decision": step.decision, "baseline": head, "breakerState": step.breakerState,
 		"scopeAudit": "COMPLETE", "summary": step.summary, "decisionBrief": step.decisionBrief,
 		"findings": findings,
-	})
+	}
+	if len(step.structured) > 0 {
+		structured := make([]map[string]any, 0, len(step.structured))
+		for _, finding := range step.structured {
+			structured = append(structured, map[string]any{"severity": finding.severity,
+				"summary": finding.summary, "blocking": finding.blocking})
+		}
+		verdict["structuredFindings"] = structured
+	}
+	data, err := json.Marshal(verdict)
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Text: string(data)}, nil
+	s.lastRaw = string(data)
+	return Result{Text: s.lastRaw}, nil
 }
 
 func openPrompt(t *testing.T, f *strictFixture, id string) string {
@@ -130,8 +151,10 @@ func TestReviewDesignTripHardLimitKeepsPrecedence(t *testing.T) {
 	if strings.Contains(prompt, "提前暂停") {
 		t.Fatalf("design escalation fired although the review budget was exhausted first: %.400q", prompt)
 	}
-	if !strings.Contains(prompt, "design summary three") {
-		t.Fatalf("hard-limit attention lost the final verdict summary: %.400q", prompt)
+	// The exhausted budget shows the final verdict's DecisionBrief (#233) and
+	// suppresses the plain Summary when the brief carries useful content.
+	if !strings.Contains(prompt, "brief three") || strings.Contains(prompt, "design summary three") {
+		t.Fatalf("hard-limit attention lost the final DecisionBrief: %.400q", prompt)
 	}
 }
 
