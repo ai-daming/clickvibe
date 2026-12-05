@@ -1,0 +1,268 @@
+package bridge
+
+import (
+	"context"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
+)
+
+const (
+	recoveryReadTimeout  = 2 * time.Second
+	recoveryCauseBudget  = 240
+	reconcileCauseBudget = 3000
+)
+
+func taskMatchesBinding(task *daemonclient.Task, binding *store.Binding, route config.Route, node string) bool {
+	return node != "" && node == binding.DaemonNodeID && validTask(task) &&
+		task.ID == binding.TaskID && sameIssueKey(task.IssueKey, binding.IssueKey) &&
+		strings.EqualFold(task.Repo, strings.TrimSpace(route.Repo))
+}
+
+// refreshedRecoveryTask checks the exact scope used for triage, then uses
+// the new detail for all eligibility facts, including same-phase changes.
+// A failed refresh GET returns the error so the fail-closed guidance can
+// keep its bounded redacted cause; policy mismatches below fail closed
+// silently (fresh facts forbid advice, but nothing malfunctioned).
+func (s *Service) refreshedRecoveryTask(ctx context.Context, client *daemonclient.Client,
+	binding *store.Binding, route config.Route, previous daemonclient.TaskDetail) (*daemonclient.TaskDetail, error) {
+	ctx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
+	defer cancel()
+	current, err := client.Task(ctx, binding.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	if !taskMatchesBinding(&current.Task, binding, route, client.ID()) ||
+		current.Revision < previous.Revision || current.State != previous.State {
+		return nil, nil
+	}
+	live, err := s.Store.BindingByThread(ctx, binding.Bot, binding.ChatID, binding.RootMessageID, binding.ThreadID)
+	if err != nil || !taskMatchesBinding(&current.Task, live, route, client.ID()) ||
+		live.RootMessageID != binding.RootMessageID || live.ThreadID != binding.ThreadID ||
+		live.RequesterOpenID != binding.RequesterOpenID {
+		return nil, nil
+	}
+	if kind := attentionKindFor(current.State); kind != "" {
+		if !validAttention(previous.Attention, previous.ID, kind) ||
+			!sameOpenAttention(current.Attention, previous.Attention) {
+			return nil, nil
+		}
+	}
+	return &current, nil
+}
+
+func sameOpenAttention(current, expected *daemonclient.Attention) bool {
+	return expected != nil && validAttention(current, expected.TaskID, expected.Kind) &&
+		current.ID == expected.ID && current.Revision == expected.Revision
+}
+
+// recoveryCommands accepts validated task detail. A nil message addresses
+// configured merge approvers in a broadcast. Interactive command guards
+// use the sender and message shape from the original request.
+func recoveryCommands(route config.Route, binding *store.Binding, detail *daemonclient.TaskDetail, msg *Message) []string {
+	if detail == nil {
+		return nil
+	}
+	if kind := attentionKindFor(detail.State); kind != "" && !validAttention(detail.Attention, detail.ID, kind) {
+		return nil
+	}
+	if msg == nil && detail.State != stateReconcile {
+		return nil
+	}
+	privileged := len(route.MergeApprovers) > 0
+	if msg != nil {
+		if msg.SenderOpenID == "" {
+			return nil
+		}
+		privileged = !hasGuardDisqualifier(*msg) && isApprover(route, msg.SenderOpenID)
+	}
+	switch detail.State {
+	case stateRunning, stateReviewing:
+		return []string{"/steer <修改意见>"}
+	case stateNeedsInput:
+		return []string{"/reply <答复内容>"}
+	case stateReadyMerge:
+		commands := []string{"/reply <返工意见>"}
+		if privileged && !isQuestionForm(msg.Text) && !approvalStale(*msg, detail.Attention) {
+			commands = append(commands, "「批准」或 /approve")
+		}
+		return commands
+	case stateReconcile:
+		// Every suggestion needs known terminal run history: the controller
+		// refuses recovery while a run is unsettled.
+		if !privileged || !reconcileRunsSettled(*detail) {
+			return nil
+		}
+		// Advertise the effect policy using the Feishu spelling for merge retry.
+		effect := reconcile.Parse(detail.PendingEffect)
+		var commands []string
+		hasAttentionTime := !detail.Attention.CreatedAt.IsZero()
+		if effect.Allows(reconcile.Resume) && (hasAttentionTime || !effect.Allows(reconcile.ResumeConfirm)) {
+			switch effect.Kind {
+			case reconcile.None:
+				commands = append(commands, reconcile.ResumeCommand+" 继续暂停的阶段")
+			case reconcile.Merge:
+				commands = append(commands, reconcile.ResumeCommand+"（核对是否已合并）")
+			case reconcile.VerifyMerge:
+				commands = append(commands, reconcile.ResumeCommand+" 核对合并提交并完成交付")
+			case reconcile.CloseIssue:
+				commands = append(commands, reconcile.ResumeCommand+" 恢复源 Issue 关闭核对并完成交付")
+			default:
+				commands = append(commands, reconcile.ResumeCommand+"（核对远端状态，可安全继续时推进交付）")
+			}
+		}
+		switch confirm := effect.ConfirmCommand(); confirm {
+		case reconcile.ResolveCommand:
+			if hasAttentionTime {
+				commands = append(commands, reconcile.RetryMergeCommand+"（确认未合并并重试合并）")
+			}
+		case reconcile.ConfirmCommandText:
+			// Revision equality gates only the delivery confirm: the daemon
+			// binds that authorization to the live attention, so stale
+			// attentions are never advised to confirm.
+			if hasAttentionTime && detail.Attention.Revision == detail.Revision {
+				commands = append(commands, "核实操作未完成且目标可用后，回复 "+confirm+" （原样回复该命令）明确授权恢复该操作")
+			}
+		}
+		if effect.Allows(reconcile.Cancel) {
+			commands = append(commands, reconcile.CancelCommand+" 取消任务")
+		}
+		return commands
+	}
+	// queued / waiting_deps: Feishu cancellation is disabled in these
+	// phases, so no command menu is ever offered — recovery stays read-only
+	// natural Q&A guidance only.
+	return nil
+}
+
+// reconcileRunsSettled reports whether the run history is known terminal:
+// an explicit empty history settles, while absent, null or unknown statuses
+// close advice.
+func reconcileRunsSettled(detail daemonclient.TaskDetail) bool {
+	if detail.Runs == nil {
+		return false
+	}
+	for _, run := range detail.Runs {
+		switch run.Status {
+		case "done", "completed", "succeeded", "finished", "failed", "interrupted", "cancelled", "stopped", "aborted":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func recoveryNotice(text string, route config.Route, binding *store.Binding, detail *daemonclient.TaskDetail, msg *Message) string {
+	if detail != nil && detail.State == stateReconcile {
+		switch reconcile.Parse(detail.PendingEffect).Kind {
+		case reconcile.VerifyMerge:
+			text += " " + mergeVerificationHint
+		case reconcile.CloseIssue:
+			text += " PR 已合并，正在核对源 Issue 是否关闭。"
+		case reconcile.Invalid:
+			text += " 待确认的操作记录无效，请人工检查。"
+		}
+	}
+	commands := recoveryCommands(route, binding, detail, msg)
+	if len(commands) == 0 {
+		return text
+	}
+	prefix := "当前可用指令："
+	if msg == nil {
+		prefix = "\n项目管理员可回复 "
+	}
+	return text + prefix + strings.Join(commands, "、") + "。"
+}
+
+const slashRejection = "该指令在当前阶段不可用或格式有误。"
+
+func triageFailure(cause string) string {
+	if cause == "" {
+		return "暂时无法处理这条消息。"
+	}
+	return "暂时无法处理这条消息（" + cause + "）。"
+}
+
+func (s *Service) enqueueRecovery(ctx context.Context, binding *store.Binding, route config.Route,
+	msg Message, detail *daemonclient.TaskDetail, text, tag string) error {
+	return s.enqueueHint(ctx, binding, msg, recoveryNotice(text, route, binding, detail, &msg), tag)
+}
+
+func (s *Service) enqueueModelRecovery(ctx context.Context, binding *store.Binding, route config.Route,
+	msg Message, client *daemonclient.Client, previous daemonclient.TaskDetail, text, tag string) error {
+	detail, refreshErr := s.refreshedRecoveryTask(ctx, client, binding, route, previous)
+	if refreshErr != nil {
+		cause := reconcileDiagnostic(s.recoveryDiagnostic(client.ErrorSummary(refreshErr), recoveryCauseBudget))
+		text += "任务核对失败（" + cause + "）。"
+	}
+	return s.enqueueRecovery(ctx, binding, route, msg, detail, text, tag)
+}
+
+var (
+	recoveryEscape         = regexp.MustCompile("\\x1b\\[[0-?]*[ -/]*[@-~]")
+	recoveryAuthorization  = regexp.MustCompile(`(?i)\b(?:bearer|basic)[\s:=]+[a-z0-9._~+/=-]+`)
+	recoveryAssignment     = regexp.MustCompile(`(?i)\b(?:authorization|cookie|[a-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key))["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&}]+)`)
+	recoveryURLCredentials = regexp.MustCompile(`(?i)(://)[^\s/@]+:[^\s/@]+@`)
+	recoveryRunAssignment  = regexp.MustCompile(`(?i)(\b(?:authorization\s*[:=]\s*)?(?:bearer|basic)[\s:=]+)(?:\[REDACTED\]|[a-z0-9._~+/=-]+)|` + recoveryAssignment.String())
+	recoveryAPIKey         = regexp.MustCompile(`\b(?:sk-[a-zA-Z0-9_-]{16,}|AKIA[A-Z0-9]{16}|xox[a-z]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{30,})\b`)
+)
+
+func (s *Service) redactConfiguredRecoverySecrets(text string) string {
+	text = recoveryEscape.ReplaceAllString(text, "")
+	redact := func(secret string) {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[REDACTED]")
+		}
+	}
+	if s.Config != nil {
+		for _, node := range s.Config.Daemons {
+			redact(node.Token)
+		}
+		for _, bot := range s.Config.Bots {
+			redact(bot.AppSecret)
+		}
+	}
+	for _, name := range intake.FrontDeskPassEnv {
+		upper := strings.ToUpper(name)
+		for _, credential := range []string{"KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"} {
+			if strings.Contains(upper, credential) {
+				redact(os.Getenv(name))
+				break
+			}
+		}
+	}
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
+	return text
+}
+
+// recoveryDiagnostic redacts credentials before flattening and bounding notices.
+func (s *Service) recoveryDiagnostic(text string, budget int) string {
+	text = s.redactConfiguredRecoverySecrets(text)
+	text = recoveryURLCredentials.ReplaceAllString(text, "${1}[REDACTED]@")
+	text = recoveryAuthorization.ReplaceAllString(text, "[REDACTED]")
+	text = recoveryAssignment.ReplaceAllString(text, "[REDACTED]")
+	text = recoveryAPIKey.ReplaceAllString(text, "[REDACTED]")
+	return oneLine(intake.SanitizeSecretsKeepLinks(text), budget)
+}
+
+// recoveryRunSummary also masks short assignments while keeping the
+// authorization scheme that the execution projection shows to operators.
+func (s *Service) recoveryRunSummary(text string) string {
+	text = s.redactConfiguredRecoverySecrets(text)
+	text = recoveryRunAssignment.ReplaceAllString(text, "${1}[REDACTED]")
+	text = recoveryAPIKey.ReplaceAllString(text, "[REDACTED]")
+	return RedactCredentials(text)
+}

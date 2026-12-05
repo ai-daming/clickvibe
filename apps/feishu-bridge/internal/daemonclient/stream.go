@@ -64,7 +64,7 @@ func (c *Client) Stream(ctx context.Context, cursor string, handle func(Event) e
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		return decodeErrorResponse(resp.StatusCode, body)
+		return c.decodeErrorResponse(resp.StatusCode, body)
 	}
 	if ct := resp.Header.Get("Content-Type"); !isEventStreamContentType(ct) {
 		return fmt.Errorf("daemonclient: node %q: unexpected stream content type %q", c.nodeID, ct)

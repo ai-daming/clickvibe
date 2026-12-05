@@ -639,8 +639,8 @@ func TestNonJSONErrorBodyIsBounded(t *testing.T) {
 	if apiErr.Status != http.StatusBadGateway || apiErr.Code != "http_error" {
 		t.Errorf("apiErr = %+v", apiErr)
 	}
-	if len(apiErr.Message) > maxErrorSnippet {
-		t.Errorf("message length %d not bounded", len(apiErr.Message))
+	if len([]rune(apiErr.Message)) > maxErrorSnippet {
+		t.Errorf("message length %d not bounded", len([]rune(apiErr.Message)))
 	}
 }
 
@@ -734,6 +734,144 @@ func TestSameOriginRedirectKeepsAuth(t *testing.T) {
 	}
 	if redirectedAuth != "Bearer "+testToken {
 		t.Errorf("redirected Authorization = %q", redirectedAuth)
+	}
+}
+
+// Reads keep the documented same-origin redirect behavior even for 307/308:
+// keyless GETs are followed and keep auth; only mutations are no-follow.
+func TestReadFollowsSameOrigin308(t *testing.T) {
+	var redirectedAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/node/info" {
+			requireBearer(t, r)
+			http.Redirect(w, r, "/api/v1/node/info2", http.StatusPermanentRedirect)
+			return
+		}
+		redirectedAuth = r.Header.Get("Authorization")
+		fmt.Fprint(w, `{"node_id":"node-a","version":"1","healthy":true,"slots":{"used":0,"capacity":1},"repos":[],"backends":{}}`)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	if _, err := c.NodeInfo(context.Background()); err != nil {
+		t.Fatalf("NodeInfo with same-origin 308: %v", err)
+	}
+	if redirectedAuth != "Bearer "+testToken {
+		t.Errorf("redirected Authorization = %q", redirectedAuth)
+	}
+}
+
+// Mutations never follow redirects: a 307/308 (same- or cross-origin) is
+// surfaced as a typed error and exactly one request is sent — following a
+// redirect could apply the same mutation twice.
+func TestMutationRedirectNotFollowed(t *testing.T) {
+	cases := []struct {
+		name     string
+		code     int
+		location string
+	}{
+		{"307 same-origin", http.StatusTemporaryRedirect, "/api/v1/tasks/t-1/moved"},
+		{"308 same-origin", http.StatusPermanentRedirect, "/api/v1/tasks/t-1/moved"},
+		{"307 cross-origin", http.StatusTemporaryRedirect, "EVIL/steal"},
+		{"308 cross-origin", http.StatusPermanentRedirect, "EVIL/steal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var evilMu sync.Mutex
+			var evilHits int
+			var evilAuth string
+			evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				evilMu.Lock()
+				evilHits++
+				evilAuth = r.Header.Get("Authorization")
+				evilMu.Unlock()
+			}))
+			defer evil.Close()
+
+			var hits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				requireBearer(t, r)
+				http.Redirect(w, r, strings.ReplaceAll(tc.location, "EVIL", evil.URL), tc.code)
+			}))
+			defer srv.Close()
+
+			c := newNodeClient(t, srv)
+			err := c.Reply(context.Background(), "t-1", "k-redir", Command{Text: "x"})
+			errMustNotLeakToken(t, err)
+			var apiErr *Error
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %v (%T), want *Error", err, err)
+			}
+			if apiErr.Status != tc.code || apiErr.Code != "redirect_not_followed" {
+				t.Errorf("apiErr = %+v, want status %d code redirect_not_followed", apiErr, tc.code)
+			}
+			if hits != 1 {
+				t.Errorf("origin hits = %d, want exactly 1 (redirect must not be followed)", hits)
+			}
+			evilMu.Lock()
+			defer evilMu.Unlock()
+			if evilHits != 0 {
+				t.Errorf("redirect target saw %d requests (Authorization %q), want 0", evilHits, evilAuth)
+			}
+		})
+	}
+}
+
+// transportCapture records the wire facts the no-replay contract hinges on:
+// whether the request body was rewindable (GetBody) and which idempotency
+// key travelled with it.
+type transportCapture struct {
+	mu      sync.Mutex
+	method  string
+	getBody bool
+	key     string
+}
+
+func (tc *transportCapture) RoundTrip(req *http.Request) (*http.Response, error) {
+	tc.mu.Lock()
+	tc.method, tc.getBody, tc.key = req.Method, req.GetBody != nil, req.Header.Get("Idempotency-Key")
+	tc.mu.Unlock()
+	body := `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+		"issue_number":1,"state":"running","depends_on":[],"steering":[],
+		"review_rounds":0,"revision":8,
+		"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T03:04:05Z"}}`
+	if req.URL.Path == "/api/v1/node/info" {
+		body = `{"node_id":"node-a","version":"1","healthy":true,"repos":[],"slots":{"used":0,"capacity":1},"backends":{}}`
+	}
+	return &http.Response{
+		Status:     "200 OK",
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+// Mutations keep the stable Idempotency-Key for daemon-side journaling but
+// drop the rewindable body: net/http's transport would otherwise classify the
+// request as replayable and silently re-POST it on a reused connection.
+func TestMutationKeepsKeyButBodyNotRewindable(t *testing.T) {
+	tc := &transportCapture{}
+	c := New("node-a", "http://node.test", testToken, &http.Client{Transport: tc})
+
+	task, err := c.ReplyTask(context.Background(), "t-1", "k-stable", Command{Text: "x"})
+	if err != nil {
+		t.Fatalf("ReplyTask: %v", err)
+	}
+	if task.ID != "t-1" {
+		t.Errorf("task = %+v", task)
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.method != http.MethodPost {
+		t.Errorf("method = %q, want POST", tc.method)
+	}
+	if tc.key != "k-stable" {
+		t.Errorf("Idempotency-Key = %q, want the stable key retained for daemon semantics", tc.key)
+	}
+	if tc.getBody {
+		t.Error("GetBody set on mutation request: net/http could rewind and replay it on a reused connection")
 	}
 }
 
@@ -893,6 +1031,382 @@ func TestDiscoverNilClientAndEmptyMap(t *testing.T) {
 	}
 }
 
+// --- task envelope mutations (ReplyTask / SteerTask / ActionTask) ------------
+
+// The *Task variants decode the daemon's {task: ...} success envelope with
+// exactly one POST: no retry, no follow-up GET back-fill.
+func TestReplySteerActionTaskDecodeEnvelope(t *testing.T) {
+	envelope := `{"task":{"id":"t-1","issue_key":"o/r#1","repo":"o/r","title":"x",
+		"issue_number":1,"state":"queued","depends_on":[],"steering":[],
+		"review_rounds":1,"revision":12,
+		"created_at":"2025-01-02T03:04:05Z","updated_at":"2025-01-02T04:05:06Z"}}`
+	cases := []struct {
+		name     string
+		call     func(c *Client) (Task, error)
+		wantPath string
+	}{
+		{
+			name: "reply task",
+			call: func(c *Client) (Task, error) {
+				return c.ReplyTask(context.Background(), "t-1", "k-reply", Command{Text: "done"})
+			},
+			wantPath: "/api/v1/tasks/t-1/reply",
+		},
+		{
+			name: "steer task",
+			call: func(c *Client) (Task, error) {
+				return c.SteerTask(context.Background(), "t-1", "k-steer", Command{Text: "go"})
+			},
+			wantPath: "/api/v1/tasks/t-1/steer",
+		},
+		{
+			name: "action task approve_merge",
+			call: func(c *Client) (Task, error) {
+				return c.ActionTask(context.Background(), "t-1", "approve_merge", "k-merge", Command{AttentionID: 9, Revision: 7})
+			},
+			wantPath: "/api/v1/tasks/t-1/actions/approve_merge",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits int
+			var gotMethod, gotPath, gotKey string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				gotMethod, gotPath = r.Method, r.URL.Path
+				gotKey = r.Header.Get("Idempotency-Key")
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, envelope)
+			}))
+			defer srv.Close()
+
+			task, err := tc.call(newNodeClient(t, srv))
+			if err != nil {
+				t.Fatalf("call: %v", err)
+			}
+			if hits != 1 {
+				t.Errorf("hits = %d, want exactly 1 POST", hits)
+			}
+			if gotMethod != http.MethodPost || gotPath != tc.wantPath {
+				t.Errorf("request = %s %s, want POST %s", gotMethod, gotPath, tc.wantPath)
+			}
+			if gotKey == "" {
+				t.Error("Idempotency-Key header missing")
+			}
+			if task.ID != "t-1" || task.State != "queued" || task.Repo != "o/r" || task.Revision != 12 {
+				t.Errorf("decoded task = %+v", task)
+			}
+			if task.IssueNumber != 1 || task.ReviewRounds != 1 {
+				t.Errorf("decoded task numbers = %+v", task)
+			}
+		})
+	}
+}
+
+// Empty successful responses (and envelopes without a task object) must
+// yield the zero Task and nil error — never a decode failure: the mutation
+// itself already succeeded and is journalled server-side.
+func TestTaskMethodsTolerateEmptySuccessResponses(t *testing.T) {
+	responses := []string{"", "   ", "{}", `{"task":null}`}
+	for _, body := range responses {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, body)
+		}))
+		c := newNodeClient(t, srv)
+		task, err := c.ReplyTask(context.Background(), "t-1", "k", Command{Text: "x"})
+		if err != nil || task.ID != "" || task.State != "" {
+			t.Errorf("ReplyTask body %q: task = %+v, err = %v; want zero Task, nil", body, task, err)
+		}
+		task, err = c.SteerTask(context.Background(), "t-1", "k", Command{Text: "x"})
+		if err != nil || task.ID != "" {
+			t.Errorf("SteerTask body %q: task = %+v, err = %v; want zero Task, nil", body, task, err)
+		}
+		task, err = c.ActionTask(context.Background(), "t-1", "resume", "k", Command{})
+		if err != nil || task.ID != "" {
+			t.Errorf("ActionTask body %q: task = %+v, err = %v; want zero Task, nil", body, task, err)
+		}
+		srv.Close()
+	}
+}
+
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Failures stay typed single-POST failures: exactly one request, no retry,
+// no follow-up GET; client-side validation never hits the wire.
+func TestTaskMethodsFailWithSingleRequest(t *testing.T) {
+	var hits int
+	c := New("node-a", "http://node.test", testToken, &http.Client{
+		Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+			hits++
+			if r.Method != http.MethodPost {
+				t.Fatalf("unexpected method %q", r.Method)
+			}
+			_ = r.Body.Close()
+			return &http.Response{
+				StatusCode: http.StatusConflict,
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"conflict","message":"state changed"}}`)),
+			}, nil
+		}),
+	})
+	_, err := c.ReplyTask(context.Background(), "t-1", "k", Command{Text: "x"})
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("ReplyTask err = %v, want typed 409", err)
+	}
+	_, err = c.ActionTask(context.Background(), "t-1", "resume", "k", Command{})
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("ActionTask err = %v, want typed 409", err)
+	}
+	if hits != 2 {
+		t.Errorf("hits = %d, want exactly one request per failed call", hits)
+	}
+
+	// Client-side rejections: no request at all.
+	before := hits
+	if _, err := c.ActionTask(context.Background(), "t-1", "restart", "k", Command{}); !errors.Is(err, ErrUnsupportedAction) {
+		t.Errorf("ActionTask bad action err = %v, want ErrUnsupportedAction", err)
+	}
+	if _, err := c.ReplyTask(context.Background(), "", "k", Command{}); !errors.Is(err, ErrInvalidArgument) {
+		t.Errorf("ReplyTask empty id err = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := c.SteerTask(context.Background(), "t-1", "", Command{}); !errors.Is(err, ErrMissingKey) {
+		t.Errorf("SteerTask empty key err = %v, want ErrMissingKey", err)
+	}
+	if hits != before {
+		t.Errorf("hits = %d, want unchanged (client-side rejections only)", hits)
+	}
+}
+
+// --- NodeInfo optional slot metadata -----------------------------------------
+
+// Slots and Draining decode when present; absent fields stay nil so callers
+// can reserve unknown from zero.
+func TestNodeInfoSlotsAndDrainingDecoded(t *testing.T) {
+	cases := []struct {
+		name         string
+		payload      string
+		wantSlots    bool
+		wantUsed     int
+		wantCapacity int
+		wantDraining bool // tri-state below
+		drainingSet  bool
+	}{
+		{
+			name: "full contract payload",
+			payload: `{"node_id":"n","version":"1","healthy":true,
+				"slots":{"used":2,"capacity":8},"draining":false,"repos":[],"backends":{}}`,
+			wantSlots: true, wantUsed: 2, wantCapacity: 8, drainingSet: true,
+		},
+		{
+			name: "draining node reports zero capacity",
+			payload: `{"node_id":"n","version":"1","healthy":true,
+				"slots":{"used":0,"capacity":0},"draining":true,"repos":[],"backends":{}}`,
+			wantSlots: true, wantUsed: 0, wantCapacity: 0, wantDraining: true, drainingSet: true,
+		},
+		{
+			name:    "older daemon without slots or draining",
+			payload: `{"node_id":"n","version":"1","healthy":true,"repos":[],"backends":{}}`,
+		},
+		{
+			payload:      `{"node_id":"n","version":"1","healthy":true,"slots":{"used":3},"repos":[],"backends":{}}`,
+			name:         "partial slots object",
+			wantSlots:    true,
+			wantUsed:     3,
+			wantCapacity: -1, // absent → unknown (nil), not zero
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, tc.payload)
+			}))
+			defer srv.Close()
+
+			info, err := newNodeClient(t, srv).NodeInfo(context.Background())
+			if err != nil {
+				t.Fatalf("NodeInfo: %v", err)
+			}
+			if tc.wantSlots {
+				if info.Slots == nil {
+					t.Fatal("Slots = nil, want decoded")
+				}
+				if info.Slots.Used == nil || *info.Slots.Used != tc.wantUsed {
+					t.Errorf("Slots.Used = %v, want %d", info.Slots.Used, tc.wantUsed)
+				}
+				if tc.wantCapacity == -1 {
+					if info.Slots.Capacity != nil {
+						t.Errorf("Slots.Capacity = %d, want nil (unknown, not zero)", *info.Slots.Capacity)
+					}
+				} else if info.Slots.Capacity == nil || *info.Slots.Capacity != tc.wantCapacity {
+					t.Errorf("Slots.Capacity = %v, want %d", info.Slots.Capacity, tc.wantCapacity)
+				}
+			} else if info.Slots != nil {
+				t.Errorf("Slots = %+v, want nil (unknown)", info.Slots)
+			}
+			if !tc.drainingSet {
+				if info.Draining != nil {
+					t.Errorf("Draining = %v, want nil (unknown)", *info.Draining)
+				}
+			} else if info.Draining == nil || *info.Draining != tc.wantDraining {
+				t.Errorf("Draining = %v, want %v", info.Draining, tc.wantDraining)
+			}
+		})
+	}
+}
+
+// --- error surface: single-line, bounded, redacted ---------------------------
+
+// Daemon JSON error messages are surfaced single-line, bounded and with the
+// configured token plus common credential formats redacted.
+func TestJSONErrorMessageSanitized(t *testing.T) {
+	message := "boom\n" + testToken + " leaked\nbearer  abc.def-ghi_jkl\npat ghp_4wkR9v2zzAa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii done\n" + strings.Repeat("pad ", 400)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"error":{"code":"internal_error","message":%s}}`, mustJSON(t, message))
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.Snapshot(context.Background())
+	errMustNotLeakToken(t, err)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+		t.Fatalf("err = %v, want typed 500", err)
+	}
+	msg := apiErr.Message
+	if strings.ContainsAny(msg, "\n\r\t") {
+		t.Errorf("message is not single-line: %q", msg)
+	}
+	if len([]rune(msg)) > maxErrorMessage {
+		t.Errorf("message length %d exceeds bound %d", len([]rune(msg)), maxErrorMessage)
+	}
+	if strings.Contains(msg, "ghp_") {
+		t.Errorf("GitHub PAT not redacted: %q", msg)
+	}
+	if !strings.Contains(msg, "Bearer "+"[REDACTED]") {
+		t.Errorf("bearer credential not redacted: %q", msg)
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Errorf("expected at least one [REDACTED] marker: %q", msg)
+	}
+}
+
+// Non-JSON error snippets go through the same sanitization gate.
+func TestNonJSONErrorSnippetSanitized(t *testing.T) {
+	html := "<html>\n" + testToken + "\nkey=AKIAIOSFODNN7EXAMPLE\npassword=hunter2\n" + strings.Repeat("x", 4096) + "</html>"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadGateway)
+		fmt.Fprint(w, html)
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.Snapshot(context.Background())
+	errMustNotLeakToken(t, err)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %T, want *Error", err)
+	}
+	msg := apiErr.Message
+	if strings.ContainsAny(msg, "\n\r") {
+		t.Errorf("snippet is not single-line: %q", msg)
+	}
+	if len([]rune(msg)) > maxErrorSnippet {
+		t.Errorf("snippet length %d exceeds bound %d", len([]rune(msg)), maxErrorSnippet)
+	}
+	if strings.Contains(msg, testToken) || strings.Contains(msg, "AKIAIOSFODNN7EXAMPLE") || strings.Contains(msg, "hunter2") {
+		t.Errorf("credentials not redacted: %q", msg)
+	}
+	if !strings.Contains(msg, "password="+"[REDACTED]") {
+		t.Errorf("password= pair not redacted: %q", msg)
+	}
+}
+
+// The daemon-provided error code goes through the same sanitization gate as
+// the message: bounded, single-line, credentials redacted, with truncation
+// keeping an ellipsis so cut diagnostics stay recognizable.
+func TestErrorCodeBoundedAndSanitized(t *testing.T) {
+	code := "internal\nerror " + testToken + " bearer abcdef123456ghi " + strings.Repeat("c", 200)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"error":{"code":%s,"message":"boom"}}`, mustJSON(t, code))
+	}))
+	defer srv.Close()
+
+	c := newNodeClient(t, srv)
+	_, err := c.Snapshot(context.Background())
+	errMustNotLeakToken(t, err)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusInternalServerError {
+		t.Fatalf("err = %v, want typed 500", err)
+	}
+	if len([]rune(apiErr.Code)) > maxErrorCode {
+		t.Errorf("code length %d exceeds bound %d", len([]rune(apiErr.Code)), maxErrorCode)
+	}
+	if strings.ContainsAny(apiErr.Code, "\n\r\t") {
+		t.Errorf("code is not single-line: %q", apiErr.Code)
+	}
+	if strings.Contains(apiErr.Code, testToken) || strings.Contains(apiErr.Code, "abcdef123456ghi") {
+		t.Errorf("credentials not redacted from code: %q", apiErr.Code)
+	}
+	if !strings.HasPrefix(apiErr.Code, "internal error") {
+		t.Errorf("diagnostic prefix dropped from code: %q", apiErr.Code)
+	}
+	if !strings.HasSuffix(apiErr.Code, "…") {
+		t.Errorf("truncated code lost its ellipsis: %q", apiErr.Code)
+	}
+	if apiErr.Message != "boom" {
+		t.Errorf("message = %q, want daemon message kept", apiErr.Message)
+	}
+}
+
+// Overlapping credential renderings ("Authorization: Bearer ...", compact
+// "Bearer:..."/"Bearer=..." forms, JSON-quoted headers, and bearer values
+// nested inside key=value pairs) must all redact the token value: the bearer
+// rule consumes the credential before the key=value rule can match it only
+// partially and leak the remainder.
+func TestBearerOverlapFormatsRedacted(t *testing.T) {
+	secret := "abc.defGHI123456"
+	snippets := []string{
+		"Authorization: Bearer " + secret,
+		"authorization: bearer " + secret,
+		"Authorization:Bearer " + secret,
+		"AUTHORIZATION: BEARER " + secret,
+		`"Authorization": "Bearer ` + secret + `"`,
+		"Authorization: Bearer\t" + secret,
+		"Bearer:" + secret,
+		"bearer=" + secret,
+		"token=Bearer " + secret,
+		"key='Bearer " + secret + "'",
+	}
+	for _, s := range snippets {
+		got := sanitizeErrorText("", s, maxErrorMessage)
+		if strings.Contains(got, secret) {
+			t.Errorf("credential leaked for %q → %q", s, got)
+		}
+		if !strings.Contains(got, redactedPlaceholder) {
+			t.Errorf("no redaction marker for %q → %q", s, got)
+		}
+	}
+}
+
+// mustJSON encodes v as a compact JSON string for embedding in a payload.
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return string(data)
+}
+
 func TestValidCursorForms(t *testing.T) {
 	valid := []string{"0", "1", "42", "9223372036854775807"}
 	invalid := []string{"", "-1", "+5", "1.0", "12x", " 7", "99999999999999999999"}
@@ -905,5 +1419,29 @@ func TestValidCursorForms(t *testing.T) {
 		if validCursor(s) {
 			t.Errorf("validCursor(%q) = true, want false", s)
 		}
+	}
+}
+
+func TestActionConflictSummaryRedactsAndDistinguishesKeyReuse(t *testing.T) {
+	client := New("node-a", "http://node.test", testToken, nil)
+	for _, code := range []string{"conflict", "idempotency_key_conflict"} {
+		t.Run(code, func(t *testing.T) {
+			reason := "state mismatch\n" + testToken + " " + strings.Repeat("x", 800)
+			body := []byte(fmt.Sprintf(`{"error":{"code":%q,"message":%q}}`, code, reason))
+			err := client.decodeErrorResponse(http.StatusConflict, body)
+			var apiErr *Error
+			if !errors.As(err, &apiErr) || apiErr.IsIdempotencyConflict() != (code == "idempotency_key_conflict") {
+				t.Fatalf("unexpected conflict classification: %v", err)
+			}
+			summary := client.ErrorSummary(err)
+			if apiErr.Code != code || !strings.Contains(summary, "state mismatch [REDACTED]") ||
+				strings.ContainsAny(summary, "\n\r") || strings.Contains(summary, testToken) ||
+				len([]rune(apiErr.Message)) != maxErrorMessage || !strings.HasSuffix(apiErr.Message, "…") {
+				t.Fatalf("unexpected redacted conflict summary: %q", summary)
+			}
+		})
+	}
+	if summary := client.ErrorSummary(errors.New("transport lost response\n" + testToken)); summary != "transport lost response [REDACTED]" {
+		t.Fatalf("transport error summary = %q", summary)
 	}
 }

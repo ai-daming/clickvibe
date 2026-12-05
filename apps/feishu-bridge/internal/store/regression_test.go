@@ -342,3 +342,59 @@ func TestIssueKeyNumberCanonicalization(t *testing.T) {
 		t.Fatalf("canonical suffix: %s", binding.IssueKey)
 	}
 }
+
+func TestActionAttemptAndOutcomeFirstWriterAndAtomicCleanup(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	const bot, other, messageID = "main-bot", "other-bot", "om_same"
+	for _, b := range []string{bot, other} {
+		in := Inbound{Bot: b, EventID: "event", MessageID: messageID, Payload: []byte("inbound")}
+		if admitted, err := db.AdmitInbound(ctx, in); err != nil || !admitted {
+			t.Fatalf("admit %s: %v %v", b, admitted, err)
+		}
+		if err := db.SaveAction(ctx, ActionKey(b, messageID), []byte("plan")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := ActionKey(bot, messageID)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if acquired, err := db.BeginActionAttempt(cancelled, key); acquired || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled attempt: %v %v", acquired, err)
+	}
+	for _, b := range []string{bot, other} {
+		for _, want := range []bool{true, false} {
+			if acquired, err := db.BeginActionAttempt(ctx, ActionKey(b, messageID)); acquired != want || err != nil {
+				t.Fatalf("attempt %s: acquired=%v want=%v err=%v", b, acquired, want, err)
+			}
+		}
+	}
+	item := Outbox{Key: "notice", Bot: bot, ChatID: "group", Payload: []byte("first")}
+	if err := db.RecordActionOutcome(ctx, key, item); err != nil {
+		t.Fatal(err)
+	}
+	item.Key = "second-notice"
+	if err := db.RecordActionOutcome(ctx, key, item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.OutboxItem(ctx, item.Key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("outcome should be first-writer-wins, second notice error = %v", err)
+	}
+	if err := db.CompleteInbound(ctx, bot, "event"); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []string{key, key + actionAttemptSuffix, key + actionOutcomeSuffix} {
+		if _, err := db.LoadAction(ctx, record); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("completed record %s not erased: %v", record, err)
+		}
+	}
+	if _, err := db.LoadAction(ctx, ActionKey(other, messageID)+actionAttemptSuffix); err != nil {
+		t.Fatalf("another bot's attempt was lost: %v", err)
+	}
+	if saved, err := db.OutboxItem(ctx, "notice"); err != nil || string(saved.Payload) != "first" {
+		t.Fatalf("outcome delivery must survive cleanup: %+v %v", saved, err)
+	}
+	if acquired, err := db.BeginActionAttempt(ctx, key); acquired || err != nil {
+		t.Fatalf("deleted plan must not acquire a new attempt: %v %v", acquired, err)
+	}
+}
