@@ -978,3 +978,526 @@ func TestBeginExecutionCardPatchSupersededAcrossRestart(t *testing.T) {
 		t.Fatalf("receipt evidence after reopen: %v", err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// F5 recovery: an ambiguous journaled claimed preflight evidence final PATCH
+// parks the original (journaled target kept, remote receipt empty) and
+// stages ONE distinct plain-text recovery row in the separate exact
+// recovery namespace, atomically. Legacy parked rows lazily stage the same
+// recovery idempotently; only a recovery completed with a nonempty genuine
+// remote id commits its matching handled internal receipt.
+
+const recoveryTestIntake = "in_f5_store"
+
+// seedPreflightNoticeRow enqueues one pending preflight notice row exactly
+// as enqueuePreflightNotice persists it: finished Intake card on the
+// expected same-batch anchor, nonempty trusted text, same-topic reply.
+func seedPreflightNoticeRow(t *testing.T, db *Store, intakeID, through, root string) string {
+	t.Helper()
+	noticeKey := PreflightNoticeKey(intakeID, through)
+	payload, err := json.Marshal(OutboundPayload{
+		Text:    "点点核对了当前分支，发现已有对应功能。\n核对到的依据：\n- web/src/export.ts：导出入口已实装\n如果不需要再建 Issue，请回复确认关闭。",
+		ReplyTo: root,
+		IntakeCard: &IntakeCard{
+			Anchor:   PreflightNoticeCardAnchor(noticeKey),
+			Finished: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := db.EnqueueOutbox(context.Background(), Outbox{
+		Key: noticeKey, Bot: "main-bot", ChatID: "oc_group",
+		ThreadID: root, RootMessageID: root, Payload: payload,
+	})
+	if err != nil || !queued {
+		t.Fatalf("seed notice %s: queued=%v err=%v", noticeKey, queued, err)
+	}
+	return noticeKey
+}
+
+// recoveryPayload decodes a row's payload for assertions.
+func recoveryPayload(t *testing.T, db *Store, key string) (Outbox, OutboundPayload) {
+	t.Helper()
+	item, err := db.OutboxItem(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	return item, p
+}
+
+func TestPreflightRecoveryKeyNamespaceIsSeparateAndExact(t *testing.T) {
+	notice := PreflightNoticeKey("in_x", "om_1")
+	recovery := PreflightRecoveryKey("in_x", "om_1")
+	if IsPreflightNoticeKey(recovery) || IsPreflightRecoveryKey(notice) {
+		t.Fatalf("namespaces collide: notice=%s recovery=%s", notice, recovery)
+	}
+	if strings.HasPrefix(recovery, notice) {
+		t.Fatalf("recovery key %s must never extend the notice key %s", recovery, notice)
+	}
+	if got := PreflightNoticeCardAnchor(notice); got != "notice:intake:in_x:card:om_1" {
+		t.Fatalf("anchor derivation = %q", got)
+	}
+	if got := PreflightNoticeCardAnchor(recovery); got != "" {
+		t.Fatalf("recovery key must derive no notice anchor, got %q", got)
+	}
+	if !IsPreflightNoticeKey(notice) || !IsPreflightRecoveryKey(recovery) {
+		t.Fatal("own-namespace parses must hold")
+	}
+}
+
+func TestParkPreflightNoticeWithRecoveryStagesPlainRecoveryAtomically(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	noticeKey := seedPreflightNoticeRow(t, db, recoveryTestIntake, through, root)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, noticeKey, target); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, target); err != nil {
+		t.Fatalf("park with recovery: %v", err)
+	}
+	item, err := db.OutboxItem(ctx, noticeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Original stays parked with the journaled target and an empty receipt.
+	if item.Status != OutboxParked || item.MessageID != "" ||
+		claimedMarker(t, db, noticeKey) != target {
+		t.Fatalf("parked notice = %+v marker=%s", item, claimedMarker(t, db, noticeKey))
+	}
+	// Exactly one plain-text recovery row, in the separate exact namespace.
+	recoveryKey := PreflightRecoveryKey(recoveryTestIntake, through)
+	rec, rp := recoveryPayload(t, db, recoveryKey)
+	if rec.Status != OutboxPending || rec.MessageID != "" {
+		t.Fatalf("recovery row = %+v, want pending without receipt", rec)
+	}
+	if rp.IntakeCard != nil || rp.ExecutionCardPatchMessageID != "" || rp.Reaction != "" {
+		t.Fatalf("recovery payload must be plain text, got %+v", rp)
+	}
+	if rp.Text != "点点核对了当前分支，发现已有对应功能。\n核对到的依据：\n- web/src/export.ts：导出入口已实装\n如果不需要再建 Issue，请回复确认关闭。" {
+		t.Fatalf("recovery text must be the original evidence/question byte-exact (no prefix): %q", rp.Text)
+	}
+	if rp.ReplyTo != root {
+		t.Fatalf("recovery topic = %q, want %q", rp.ReplyTo, root)
+	}
+	// Route/recipient/thread guards ride the copied original routing.
+	if rec.Bot != "main-bot" || rec.ChatID != "oc_group" || rec.ThreadID != root || rec.RootMessageID != root {
+		t.Fatalf("recovery routing = %+v", rec)
+	}
+
+	// Re-parking the parked row with the same target re-stages idempotently.
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, target); err != nil {
+		t.Fatalf("idempotent park: %v", err)
+	}
+	parked, err := db.ListParkedOutbox(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parked) != 1 || parked[0].Key != noticeKey {
+		t.Fatalf("parked listing = %+v", parked)
+	}
+
+	// Refusals never mutate: a stale target on the parked row is conflict.
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, "om_other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale target = %v, want ErrConflict", err)
+	}
+	if item, _ = db.OutboxItem(ctx, noticeKey); item.Status != OutboxParked || item.MessageID != "" {
+		t.Fatalf("refusal disturbed the parked row: %+v", item)
+	}
+}
+
+func TestParkPreflightNoticeWithRecoveryNarrowPredicate(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	noticeKey := seedPreflightNoticeRow(t, db, recoveryTestIntake, through, root)
+
+	// Non-notice card rows park exactly like ParkExecutionCardPatch, with
+	// no recovery staged for anything.
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("execution claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil {
+		t.Fatalf("execution plain park: %v", err)
+	}
+	if item, _ := db.OutboxItem(ctx, executionTestUpdateKey); item.Status != OutboxParked {
+		t.Fatalf("execution row = %+v, want plain parked", item)
+	}
+
+	// Unfinished, card-only and text-less notice shapes stay plain parks
+	// without a recovery row.
+	pristine, err := db.OutboxItem(ctx, noticeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(f func(p *OutboundPayload)) {
+		t.Helper()
+		var p OutboundPayload
+		if err := json.Unmarshal(pristine.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		f(&p)
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reset to a fresh unclaimed pending row with the mutated payload.
+		stripped, err := removePayloadKeys(encoded, executionCardPatchMarker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *Tx) error {
+			_, err := tx.Exec("UPDATE outbox SET payload=?, status='pending' WHERE key=?", stripped, noticeKey)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if claimed, err := db.BeginExecutionCardPatch(ctx, noticeKey, target); err != nil || !claimed {
+			t.Fatalf("re-claim mutated row: claimed=%v err=%v", claimed, err)
+		}
+		if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, target); err != nil {
+			t.Fatalf("plain park of non-qualifying notice: %v", err)
+		}
+		if parked, err := db.OutboxItem(ctx, noticeKey); err != nil || parked.Status != OutboxParked {
+			t.Fatalf("non-qualifying notice = %+v (err=%v), want plain parked", parked, err)
+		}
+		if _, err := db.OutboxItem(ctx, PreflightRecoveryKey(recoveryTestIntake, through)); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("recovery staged for a non-qualifying notice: %v", err)
+		}
+	}
+	mutate(func(p *OutboundPayload) { p.IntakeCard.Finished = false })
+	mutate(func(p *OutboundPayload) { p.IntakeCard.CardOnly = true })
+	mutate(func(p *OutboundPayload) { p.Text = "   " })
+	mutate(func(p *OutboundPayload) {
+		p.IntakeCard.Anchor = PreflightNoticeCardAnchor(PreflightNoticeKey(recoveryTestIntake, "om_other_batch"))
+	})
+	mutate(func(p *OutboundPayload) { p.ReplyTo = "om_other_topic" })
+
+	// A sent (receipted) notice row never parks nor stages.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_sent"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("completing a parked row must refuse: %v", err)
+	}
+}
+
+func TestStagePreflightRecoveryLegacyParkedRowIdempotent(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	noticeKey := seedPreflightNoticeRow(t, db, recoveryTestIntake, through, root)
+
+	// Legacy park (old code path): parked without any recovery row.
+	if claimed, err := db.BeginExecutionCardPatch(ctx, noticeKey, target); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, noticeKey, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.OutboxItem(ctx, PreflightRecoveryKey(recoveryTestIntake, through)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("legacy park must not stage: %v", err)
+	}
+
+	if item, err := db.OutboxItem(ctx, noticeKey); err != nil {
+		t.Fatalf("parked notice row: %v", err)
+	} else if !item.CanStagePreflightRecovery() {
+		t.Fatal("qualifying parked notice must report CanStagePreflightRecovery")
+	}
+	// Lazy staging on a later intake turn: staged once, then idempotent.
+	staged, err := db.StagePreflightRecovery(ctx, noticeKey)
+	if err != nil || !staged {
+		t.Fatalf("lazy staging: staged=%v err=%v", staged, err)
+	}
+	staged, err = db.StagePreflightRecovery(ctx, noticeKey)
+	if err != nil || staged {
+		t.Fatalf("re-staging must dedupe: staged=%v err=%v", staged, err)
+	}
+	if _, err := db.OutboxItem(ctx, PreflightRecoveryKey(recoveryTestIntake, through)); err != nil {
+		t.Fatalf("recovery row: %v", err)
+	}
+
+	// Narrow shapes: pending rows and missing rows never stage.
+	noticeKey2 := seedPreflightNoticeRow(t, db, recoveryTestIntake, "om_m2", root)
+	if item2, err := db.OutboxItem(ctx, noticeKey2); err != nil || item2.CanStagePreflightRecovery() {
+		t.Fatalf("pending notice = %+v (err=%v), must not report stageable", item2, err)
+	}
+	if _, err := db.StagePreflightRecovery(ctx, noticeKey2); !errors.Is(err, ErrConflict) {
+		t.Fatalf("pending row staging = %v, want ErrConflict", err)
+	}
+	if _, err := db.StagePreflightRecovery(ctx, PreflightNoticeKey(recoveryTestIntake, "om_missing")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing row staging = %v, want ErrNotFound", err)
+	}
+	// A parked non-notice row is never a recovery source.
+	seedOutboxRow(t, db, executionTestUpdateKey, nil)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("execution claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+	if execItem, err := db.OutboxItem(ctx, executionTestUpdateKey); err != nil || execItem.CanStagePreflightRecovery() {
+		t.Fatalf("parked non-notice row = %+v (err=%v), must not report stageable", execItem, err)
+	}
+	if _, err := db.StagePreflightRecovery(ctx, executionTestUpdateKey); !errors.Is(err, ErrConflict) {
+		t.Fatalf("non-notice parked row staging = %v, want ErrConflict", err)
+	}
+}
+
+// TestParkPreflightNoticeWithRecoveryRollbackRecovers proves the atomic
+// contract on the real method: a staging failure (injected via a SQLite
+// trigger refusing exactly the recovery-key INSERT) rolls the park back, so
+// the row stays pending under its journal checkpoint; dropping the trigger
+// lets the next park+stage succeed — the journal checkpoint recovers.
+func TestParkPreflightNoticeWithRecoveryRollbackRecovers(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	noticeKey := seedPreflightNoticeRow(t, db, recoveryTestIntake, through, root)
+	recoveryKey := PreflightRecoveryKey(recoveryTestIntake, through)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, noticeKey, target); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if _, err := db.db.ExecContext(ctx,
+		"CREATE TRIGGER block_recovery_insert BEFORE INSERT ON outbox"+
+			" WHEN NEW.key = '"+recoveryKey+"' BEGIN SELECT RAISE(ABORT, 'injected staging failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, target); err == nil {
+		t.Fatal("staging failure must abort the whole park")
+	}
+	item, err := db.OutboxItem(ctx, noticeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rolled back: still pending under the journal checkpoint, receiptless.
+	if item.Status != OutboxPending || item.MessageID != "" ||
+		claimedMarker(t, db, noticeKey) != target {
+		t.Fatalf("post-rollback row = %+v marker=%s", item, claimedMarker(t, db, noticeKey))
+	}
+	if _, err := db.OutboxItem(ctx, recoveryKey); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("staging failure must not leave the recovery row: %v", err)
+	}
+
+	// The journaled checkpoint recovers: without the trigger the same call
+	// parks AND stages in one transaction.
+	if _, err := db.db.ExecContext(ctx, "DROP TRIGGER block_recovery_insert"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, target); err != nil {
+		t.Fatalf("recovery after rollback: %v", err)
+	}
+	if item, err = db.OutboxItem(ctx, noticeKey); err != nil || item.Status != OutboxParked || item.MessageID != "" {
+		t.Fatalf("recovered park = %+v (err=%v)", item, err)
+	}
+	if rec, err := db.OutboxItem(ctx, recoveryKey); err != nil || rec.Status != OutboxPending {
+		t.Fatalf("recovered staging = %+v (err=%v)", rec, err)
+	}
+}
+
+// TestCompleteOutboxPreflightRecoveryReceipt pins the hardened recovery
+// completion contract: only a nonblank genuine remote id, distinct from the
+// original journal target, completes the EXACT derived recovery row of a
+// qualifying PARKED original — atomically writing ITS matching handled
+// internal receipt. Blank ids, journal-target ids, fabricated recovery rows
+// and missing originals are refused without touching any row; a receipt
+// write failure rolls the whole completion back.
+func TestCompleteOutboxPreflightRecoveryReceipt(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, recoveryTestIntake, "om_root_f5")
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	noticeKey := seedPreflightNoticeRow(t, db, recoveryTestIntake, through, root)
+	if claimed, err := db.BeginExecutionCardPatch(ctx, noticeKey, target); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, noticeKey, target); err != nil {
+		t.Fatal(err)
+	}
+	recoveryKey := PreflightRecoveryKey(recoveryTestIntake, through)
+	recItem, _ := recoveryPayload(t, db, recoveryKey)
+
+	// A blank remote id never completes a recovery row.
+	if err := db.CompleteOutbox(ctx, recoveryKey, "  "); !errors.Is(err, ErrConflict) {
+		t.Fatalf("blank-id completion = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, recoveryKey); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("blank-id completion mutated the row: %+v", item)
+	}
+	// A remote id equal to the original journal target is refused.
+	if err := db.CompleteOutbox(ctx, recoveryKey, target); !errors.Is(err, ErrConflict) {
+		t.Fatalf("journal-target id completion = %v, want ErrConflict", err)
+	}
+
+	// A fabricated recovery-shaped row (arbitrary text) is rejected: no
+	// sent state, no receipt.
+	fabricated := PreflightRecoveryKey(recoveryTestIntake, "om_fake")
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: fabricated, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"fabricated text"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, fabricated, "om_fake_post"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("fabricated recovery completion = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, fabricated); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("fabricated recovery mutated: %+v", item)
+	}
+	// An existing original does not validate arbitrary routing or text.
+	if _, err := db.db.ExecContext(ctx, "UPDATE outbox SET chat_id=? WHERE key=?", "oc_other", recoveryKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, recoveryKey, "om_route_post"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("routing-mismatch completion = %v, want ErrConflict", err)
+	}
+	if _, err := db.db.ExecContext(ctx, "UPDATE outbox SET chat_id=?, payload=? WHERE key=?",
+		recItem.ChatID, []byte(`{"text":"other evidence"}`), recoveryKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, recoveryKey, "om_other_post"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("payload-mismatch completion = %v, want ErrConflict", err)
+	}
+	if _, err := db.db.ExecContext(ctx, "UPDATE outbox SET payload=? WHERE key=?", recItem.Payload, recoveryKey); err != nil {
+		t.Fatal(err)
+	}
+	if n := countReceiptRows(t, db, recoveryTestIntake); n != 0 {
+		t.Fatalf("refusals wrote %d receipts, want 0", n)
+	}
+
+	// A receipt write failure fails the WHOLE completion atomically: the
+	// recovery row stays pending and nothing is marked sent.
+	receiptID := PreflightReceiptMessageID(recoveryKey)
+	if _, err := db.db.ExecContext(ctx,
+		"CREATE TRIGGER block_recovery_receipt BEFORE INSERT ON intake_messages"+
+			" WHEN NEW.message_id = '"+receiptID+"' BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, recoveryKey, "om_recovery_post"); err == nil {
+		t.Fatal("receipt failure must abort the whole recovery completion")
+	}
+	if item, _ := db.OutboxItem(ctx, recoveryKey); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("failed receipt rolled back, got %+v", item)
+	}
+	if _, err := db.db.ExecContext(ctx, "DROP TRIGGER block_recovery_receipt"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The genuine recovery with a real POST remote id: sent + its own
+	// matching receipt in the same transaction.
+	if err := db.CompleteOutbox(ctx, recoveryKey, "om_recovery_post"); err != nil {
+		t.Fatalf("recovery completion: %v", err)
+	}
+	if item, _ := db.OutboxItem(ctx, recoveryKey); item.Status != OutboxSent || item.MessageID != "om_recovery_post" {
+		t.Fatalf("completed recovery = %+v", item)
+	}
+	rows, err := db.Messages(ctx, recoveryTestIntake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, r := range rows {
+		if r.Intent == PreflightReceiptIntent {
+			found++
+			if r.MessageID != receiptID || !r.Handled || r.Role != RoleAssistant {
+				t.Fatalf("receipt row = %+v, want handled assistant %s", r, receiptID)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("receipt rows = %d, want exactly the recovery receipt", found)
+	}
+	if err := db.CompleteOutbox(ctx, recoveryKey, "om_other_id"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflicting replay completion = %v, want ErrConflict", err)
+	}
+}
+
+// Oversized persisted proof fails closed everywhere: completion of the
+// original notice is refused while pending AND on the legacy already-sent
+// path, oversized originals never stage a recovery, and fabricated
+// recovery-shaped rows with oversized text are refused without receipts.
+func TestCompleteOutboxRefusesOversizedPreflightProof(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, recoveryTestIntake, "om_root_f5")
+	const through, root, target = "om_m1", "om_root_f5", "om_card_target"
+	oversized := strings.Repeat("预检", 2000) // 4000 runes > budget
+	noticeKey := PreflightNoticeKey(recoveryTestIntake, through)
+	payload, err := json.Marshal(OutboundPayload{Text: oversized, ReplyTo: root,
+		IntakeCard: &IntakeCard{Anchor: PreflightNoticeCardAnchor(noticeKey), Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: noticeKey, Bot: "main-bot", ChatID: "oc_group",
+		ThreadID: root, RootMessageID: root, Payload: payload}); err != nil || !queued {
+		t.Fatalf("seed oversized notice: queued=%v err=%v", queued, err)
+	}
+
+	// Pending completion refused; the row is untouched.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_x"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("oversized completion = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, noticeKey); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("refusal mutated the row: %+v", item)
+	}
+
+	// The legacy already-sent path is refused too: no replay or upgrade can
+	// record clipped proof as delivered.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE outbox SET status='sent', message_id='om_legacy' WHERE key=?", noticeKey)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_legacy"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("already-sent oversized proof replay = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, noticeKey); item.Status != OutboxSent || item.MessageID != "om_legacy" {
+		t.Fatalf("replay refusal mutated the row: %+v", item)
+	}
+
+	// An oversized original never stages a recovery: the qualifying
+	// predicate refuses, so the row parks plain under its journal (fresh
+	// pending row: the first one is already sent above).
+	pendingKey := PreflightNoticeKey(recoveryTestIntake, "om_m2")
+	payload2, err := json.Marshal(OutboundPayload{Text: oversized, ReplyTo: root,
+		IntakeCard: &IntakeCard{Anchor: PreflightNoticeCardAnchor(pendingKey), Finished: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: pendingKey, Bot: "main-bot", ChatID: "oc_group",
+		ThreadID: root, RootMessageID: root, Payload: payload2}); err != nil || !queued {
+		t.Fatalf("seed second oversized notice: queued=%v err=%v", queued, err)
+	}
+	if claimed, err := db.BeginExecutionCardPatch(ctx, pendingKey, target); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := db.ParkPreflightNoticeWithRecovery(ctx, pendingKey, target); err != nil {
+		t.Fatalf("plain park of oversized original: %v", err)
+	}
+	if item, _ := db.OutboxItem(ctx, pendingKey); item.Status != OutboxParked || item.MessageID != "" {
+		t.Fatalf("oversized original = %+v, want plain parked", item)
+	}
+	if _, err := db.OutboxItem(ctx, PreflightRecoveryKey(recoveryTestIntake, "om_m2")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("recovery staged for an oversized original: %v", err)
+	}
+
+	// A fabricated recovery-shaped row with oversized text is refused.
+	fake := PreflightRecoveryKey(recoveryTestIntake, through)
+	if queued, err := db.EnqueueOutbox(ctx, Outbox{Key: fake, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"` + oversized + `"}`)}); err != nil || !queued {
+		t.Fatalf("seed fabricated recovery: queued=%v err=%v", queued, err)
+	}
+	if err := db.CompleteOutbox(ctx, fake, "om_rec"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("oversized recovery completion = %v, want ErrConflict", err)
+	}
+	if item, _ := db.OutboxItem(ctx, fake); item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("fabricated recovery mutated: %+v", item)
+	}
+	if n := countReceiptRows(t, db, recoveryTestIntake); n != 0 {
+		t.Fatalf("oversized proofs produced %d receipts, want 0", n)
+	}
+}

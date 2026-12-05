@@ -1,0 +1,205 @@
+import { ListTodo } from 'lucide-react'
+import { useState } from 'react'
+import { type AttentionRecord, TASK_STATES, type TaskRecord } from '@/api/tasks'
+import { NodeStatusCard } from '@/components/node-status-card'
+import { needsAttention, retryAttentionRecovery, useCockpitStore } from '@/features/cockpit/event-cache'
+import {
+  AttentionRecoveryNotice,
+  byRecentUpdate,
+  failureMessage,
+  STATE_LABELS,
+  TaskList,
+  TasksErrorCard,
+} from '@/features/cockpit/task-bits'
+import { useTasks } from '@/features/cockpit/use-tasks'
+
+const BOARD_GROUPS: ReadonlyArray<{ key: string; heading: string; states: readonly string[] }> = [
+  { key: 'attention', heading: 'Needs attention', states: ['needs_input', 'ready_to_merge', 'reconcile'] },
+  {
+    key: 'active',
+    heading: 'In flight',
+    states: ['waiting_deps', 'queued', 'running', 'reviewing', 'merging'],
+  },
+  { key: 'closed', heading: 'Closed', states: ['merged', 'cancelled'] },
+]
+
+function matchesSearch(task: TaskRecord, needle: string): boolean {
+  const haystack = `${task.title} ${task.repo} ${task.issue_key} ${task.id} ${task.branch}`.toLowerCase()
+  return haystack.includes(needle)
+}
+
+/**
+ * `/tasks` cockpit: the attention queue leads, the filterable board/list
+ * follows, and the compact node status card stays reachable below the task
+ * content (the M1 node card keeps its test ids and recovery badges).
+ */
+export function TasksPage() {
+  const query = useTasks()
+  const resyncPending = useCockpitStore((state) => state.tasksResyncPending)
+  const recoveryFailures = useCockpitStore((state) => state.attentionRecoveryFailures)
+  const recoveryBusy = useCockpitStore((state) => state.attentionRecoveryBusy)
+  const [search, setSearch] = useState('')
+  const [stateFilter, setStateFilter] = useState('all')
+  const [view, setView] = useState<'board' | 'list'>('board')
+
+  const tasks: TaskRecord[] = query.data?.tasks ?? []
+  const attentions = query.data?.attentions
+  const attention = tasks.filter((task) => needsAttention(task, attentions)).sort(byRecentUpdate)
+
+  const needle = search.trim().toLowerCase()
+  const filtered = tasks.filter(
+    (task) => (stateFilter === 'all' || task.state === stateFilter) && (needle === '' || matchesSearch(task, needle)),
+  )
+
+  return (
+    <div className="mx-auto w-full max-w-3xl p-4 sm:p-6" data-testid="tasks-page">
+      <div className="mb-4 flex min-w-0 flex-wrap items-center gap-2">
+        <ListTodo aria-hidden className="size-5 shrink-0 text-primary" />
+        <h1 className="text-lg font-semibold">Tasks</h1>
+        {resyncPending && query.error === null && (
+          <span
+            role="status"
+            aria-live="polite"
+            data-testid="tasks-resync"
+            className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-xs font-medium text-amber-800"
+          >
+            Refreshing task snapshot…
+          </span>
+        )}
+      </div>
+
+      {query.isPending && query.error === null ? (
+        <p className="mb-4 text-sm text-muted-foreground" data-testid="tasks-loading">
+          Loading tasks…
+        </p>
+      ) : query.error !== null ? (
+        <TasksErrorCard message={failureMessage(query.error)} onRetry={() => void query.refetch()} />
+      ) : (
+        <>
+          <section aria-labelledby="tasks-attention-heading" className="mb-6" data-testid="attention-queue">
+            <h2 id="tasks-attention-heading" className="mb-2 text-sm font-semibold text-amber-800">
+              Needs your attention
+            </h2>
+            {attention.length === 0 ? (
+              <p className="text-sm text-muted-foreground" data-testid="attention-empty">
+                Nothing is waiting on a human decision right now.
+              </p>
+            ) : (
+              <TaskList tasks={attention} attentions={attentions} />
+            )}
+            <AttentionRecoveryNotice
+              failures={recoveryFailures}
+              busy={recoveryBusy}
+              onRetry={() => retryAttentionRecovery()}
+            />
+          </section>
+
+          <div
+            className="-mx-1 mb-4 flex min-w-0 items-center gap-2 overflow-x-auto px-1 py-1 sm:mx-0 sm:flex-wrap sm:overflow-x-visible sm:px-0"
+            data-testid="tasks-controls"
+          >
+            <input
+              type="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search title, repo, branch…"
+              aria-label="Search tasks"
+              data-testid="tasks-search"
+              className="h-10 min-w-48 shrink-0 grow basis-56 rounded-lg border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3 sm:min-w-0 sm:shrink"
+            />
+            <select
+              value={stateFilter}
+              onChange={(event) => setStateFilter(event.target.value)}
+              aria-label="Filter by state"
+              data-testid="tasks-state-filter"
+              className="h-10 min-w-0 shrink-0 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-3"
+            >
+              <option value="all">All states</option>
+              {TASK_STATES.map((state) => (
+                <option key={state} value={state}>
+                  {STATE_LABELS[state] ?? state}
+                </option>
+              ))}
+            </select>
+            <div className="flex min-w-0 shrink-0 items-center gap-1" role="group" aria-label="View">
+              <button
+                type="button"
+                aria-pressed={view === 'board'}
+                onClick={() => setView('board')}
+                data-testid="tasks-view-board"
+                className="flex h-10 items-center rounded-lg border px-3 text-sm font-medium hover:bg-accent/40 aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+              >
+                Board
+              </button>
+              <button
+                type="button"
+                aria-pressed={view === 'list'}
+                onClick={() => setView('list')}
+                data-testid="tasks-view-list"
+                className="flex h-10 items-center rounded-lg border px-3 text-sm font-medium hover:bg-accent/40 aria-pressed:bg-primary aria-pressed:text-primary-foreground"
+              >
+                List
+              </button>
+            </div>
+          </div>
+
+          {tasks.length === 0 ? (
+            <p className="text-sm text-muted-foreground" data-testid="tasks-empty">
+              No tasks yet. Intake arrives through the Feishu bridge and GitHub issues.
+            </p>
+          ) : filtered.length === 0 ? (
+            <p className="text-sm text-muted-foreground" data-testid="tasks-filtered-empty">
+              No tasks match the current filters.
+            </p>
+          ) : view === 'list' ? (
+            <TaskList tasks={filtered} attentions={attentions} />
+          ) : (
+            <Board tasks={filtered} attentions={attentions} />
+          )}
+        </>
+      )}
+
+      <div className="mt-6">
+        <NodeStatusCard />
+      </div>
+    </div>
+  )
+}
+
+/** Accessible three-column board (single column below 640px). */
+function Board({
+  tasks,
+  attentions,
+}: {
+  tasks: TaskRecord[]
+  attentions: Record<string, AttentionRecord> | undefined
+}) {
+  const grouped = BOARD_GROUPS.map((group) => ({
+    ...group,
+    items: tasks.filter((task) => group.states.includes(task.state)),
+  }))
+  const coveredStates = new Set(BOARD_GROUPS.flatMap((group) => [...group.states]))
+  const other = tasks.filter((task) => !coveredStates.has(task.state))
+  const columns = other.length > 0 ? [...grouped, { key: 'other', heading: 'Other', items: other }] : grouped
+
+  return (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="tasks-board">
+      {columns.map((column) => (
+        <section key={column.key} aria-labelledby={`board-${column.key}`} className="min-w-0">
+          <h3
+            id={`board-${column.key}`}
+            className="mb-2 flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase"
+          >
+            {column.heading}
+            <span className="tabular-nums">({column.items.length})</span>
+          </h3>
+          {column.items.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Empty</p>
+          ) : (
+            <TaskList tasks={column.items} attentions={attentions} />
+          )}
+        </section>
+      ))}
+    </div>
+  )
+}

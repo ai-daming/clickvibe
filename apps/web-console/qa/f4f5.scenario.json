@@ -1,0 +1,22 @@
+{
+  "path": "/qa/harness-f4f5.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs",
+      "m2"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    { "action": "click", "selector": "#run" },
+    { "action": "expect_text", "selector": "#tasks-failure", "text": "PASS tasks failure" },
+    { "action": "expect_text", "selector": "#attention-failure", "text": "PASS attention failure" },
+    { "action": "expect_text", "selector": "#in-place-retry", "text": "PASS in-place retry" },
+    { "action": "expect_text", "selector": "#capacity-save-held", "text": "PASS capacity save held" },
+    { "action": "expect_text", "selector": "#capacity-failure-notice", "text": "PASS capacity failure notice" },
+    { "action": "expect_text", "selector": "#draining-check", "text": "PASS draining check" },
+    { "action": "expect_text", "selector": "#recovery-check", "text": "PASS recovery check" },
+    { "action": "expect_text", "selector": "#request-audit", "text": "PASS request audit" }
+  ]
+}

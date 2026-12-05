@@ -2,7 +2,9 @@ import { MousePointerClick } from 'lucide-react'
 import { Navigate, Route, Routes } from 'react-router'
 
 import { AppShell } from '@/components/app-shell'
-import { AttentionPage, SettingsPage, StatsPage, TasksPage } from '@/routes/pages'
+import { AttentionPage, TaskDetailPage, TasksPage } from '@/features/cockpit'
+import { SettingsPage } from '@/features/settings/settings-page'
+import { StatsPage } from '@/features/stats/stats-page'
 
 function NotFound() {
   return (
@@ -29,6 +31,7 @@ export function AppRoutes() {
       <Route element={<AppShell />}>
         <Route index element={<Navigate to="/tasks" replace />} />
         <Route path="tasks" element={<TasksPage />} />
+        <Route path="tasks/:id" element={<TaskDetailPage />} />
         <Route path="attention" element={<AttentionPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="stats" element={<StatsPage />} />

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -738,5 +739,66 @@ func TestDisplayWorkerTitleDropsLegacyRunID(t *testing.T) {
 		if got := DisplayWorkerTitle(tc.in); got != tc.want {
 			t.Errorf("DisplayWorkerTitle(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+// --- Issue #240: merged terminal snapshots carry the compact-summary
+// metadata (bounded single-line title and delivered PR URL). ---
+
+// TestExecutionMergedSnapshotCarriesCompactSummary drives the full SSE path
+// (notifyIndexedTask → recordExecutionLine): the merged terminal snapshot
+// persists the task's PR URL and bounded title next to its folded history,
+// and a same-state replay stays idempotent.
+func TestExecutionMergedSnapshotCarriesCompactSummary(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	ctx := context.Background()
+	seedBinding(t, st, testIssue, testRequester, "running")
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask("running")
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+	send := func(id, kind string, payload any) {
+		t.Helper()
+		if err := daemon.sendEvent(id, kind, payload); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == id
+		}, "SSE cursor "+id)
+	}
+	anchor := executionCardKey(testIssue)
+
+	send("11", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "lead"})
+	send("12", "run.started", daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 8, Label: "组件接入"})
+	merged := testTask("merged")
+	merged.Revision = running.Revision + 1
+	// A long multi-line title must persist as one bounded line (issue #240).
+	merged.Title = "首页优化，含标点！\t\n第二行 " + strings.Repeat("字", 130)
+	daemon.setTask(merged, nil)
+	send("13", "task.updated", merged)
+
+	item, err := st.LatestIntakeCardProgress(ctx, anchor, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card := decodePayload(t, item).IntakeCard
+	wantTitle := "首页优化，含标点！ 第二行 " + strings.Repeat("字", 106) + "…"
+	if card == nil || !card.Finished || card.Phase != stateMerged ||
+		card.PRURL != "https://github.com/1b-coach/mr-1b/pull/12" || card.MergedTitle != wantTitle ||
+		item.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) ||
+		len(card.ExecutionSteps) != 2 || len(card.Workers) != 1 {
+		t.Fatalf("merged snapshot = key %s card %+v", item.Key, card)
+	}
+
+	// Same-state replay: no new update row, metadata unchanged.
+	send("14", "task.updated", merged)
+	if item, _ := latestExecutionCard(t, st, anchor); item.Key != anchor+"/update/state/merged/"+fmt.Sprint(merged.Revision) ||
+		countKeys(t, st, anchor+"/update/state/merged/") != 1 {
+		t.Fatalf("merged replay must stay idempotent: key=%s keys=%v", item.Key, pendingKeys(t, st))
 	}
 }
