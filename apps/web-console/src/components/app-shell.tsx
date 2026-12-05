@@ -1,10 +1,11 @@
-import { Activity, BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
-import type { ComponentType, ReactNode } from 'react'
+import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
+import type { ComponentType } from 'react'
 import { NavLink, Outlet } from 'react-router'
 import { useNodeInfo } from '@/api/use-node-info'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { StreamStatusPill } from '@/components/stream-status-pill'
 import { Button } from '@/components/ui/button'
+import { NodeToolbar } from '@/features/node/node-toolbar'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { useEventStream } from '@/stream/use-event-stream'
@@ -113,6 +114,8 @@ export function AppShell() {
           </span>
         </header>
 
+        <NodeToolbar />
+
         {(status.state === 'reconnecting' || status.state === 'disconnected') && (
           <div className="flex min-w-0 shrink-0 items-center gap-2 border-b bg-card px-3 py-1.5 text-xs text-muted-foreground sm:px-4">
             <p role="status" className="min-w-0 flex-1 wrap-anywhere" data-testid="stream-reason">
@@ -189,7 +192,7 @@ function NodeIdentity() {
   )
 }
 
-/** Slot usage + health summary in the desktop top bar. */
+/** Node identity and recovery marker in the desktop top bar. */
 function DesktopNodeStatus() {
   const { data } = useNodeInfo()
   if (!data) return null
@@ -203,43 +206,7 @@ function DesktopNodeStatus() {
         <span className="truncate font-medium">{data.node_id}</span>
         <span className="max-w-24 truncate text-xs text-muted-foreground">v{data.version}</span>
       </span>
-      <span className="hidden items-center gap-1 text-xs text-muted-foreground lg:flex" data-testid="header-slots">
-        <Activity aria-hidden className="size-3.5" />
-        <span className="tabular-nums">
-          {data.slots.used}/{data.slots.capacity} slots
-        </span>
-        {data.draining && (
-          <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px font-medium text-amber-800">
-            draining
-          </span>
-        )}
-      </span>
       <ResyncRecoveryBadge />
     </span>
-  )
-}
-
-export function Placeholder({
-  icon: Icon,
-  title,
-  description,
-  testId,
-  children,
-}: {
-  icon: ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>
-  title: string
-  description: string
-  testId: string
-  children?: ReactNode
-}) {
-  return (
-    <div className="mx-auto w-full max-w-3xl p-4 sm:p-6" data-testid={testId}>
-      <div className="mb-4 flex items-center gap-2">
-        <Icon aria-hidden className="size-5 text-primary" />
-        <h1 className="text-lg font-semibold">{title}</h1>
-      </div>
-      <p className="mb-4 max-w-prose text-sm text-muted-foreground">{description}</p>
-      {children}
-    </div>
   )
 }

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <title>ClickVibe M2 Browser QA</title>
+  <style>
+    body { font: 15px system-ui; margin: 12px; }
+    #results { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 12px; margin: 12px 0; }
+    output { color: #166534; }
+    output[data-failed] { color: #991b1b; }
+    iframe { display: block; border: 1px solid #94a3b8; height: 800px; }
+  </style>
+  <h1>M2 Web Console</h1>
+  <button id="run">Run desktop and mobile acceptance</button>
+  <div id="results" aria-live="polite"></div>
+  <div id="previews"></div>
+  <script type="module" src="/qa/harness-m2.mjs"></script>
+</html>

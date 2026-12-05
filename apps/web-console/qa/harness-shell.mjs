@@ -267,15 +267,25 @@ async function flowRequests() {
   try {
     const recorded = await fetch('/qa/requests').then((r) => r.json())
     const realRequests = recorded.requests.filter((entry) => entry.path.startsWith('/api/v1/'))
+    // Every section the tabs visit must have issued its authenticated GET:
+    // node snapshot, live tasks snapshot, the default stats window and the
+    // selected repository's hot-override config.
+    const required = [
+      '/api/v1/node/info',
+      '/api/v1/tasks',
+      '/api/v1/stats?range=7d',
+      '/api/v1/repos/ai-daming/clickvibe/config',
+    ]
     const problems = []
-    if (realRequests.length < 1) problems.push('expected real node info calls, got ' + realRequests.length)
     for (const entry of realRequests) {
       if (entry.method !== 'GET') problems.push('non-GET ' + entry.method + ' ' + entry.path)
       if (entry.authorization !== 'Bearer ' + TOKEN) problems.push('bad authorization on ' + entry.path)
-      if (!['/api/v1/node/info', '/api/v1/events/stream'].includes(entry.path)) problems.push('unexpected API path')
+      if (!required.includes(entry.path) && entry.path !== '/api/v1/events/stream')
+        problems.push('unexpected API path ' + entry.path)
     }
-    const paths = realRequests.map((entry) => entry.path.split('?')[0])
-    if (!paths.includes('/api/v1/node/info')) problems.push('missing real /api/v1/node/info')
+    for (const path of required) {
+      if (!realRequests.some((entry) => entry.path === path)) problems.push('missing authenticated GET ' + path)
+    }
     // The stream travels through the in-page fixture; assert its exact
     // request shape as observed by the wrapper.
     if (streamWrapperRecord.length < 1) problems.push('stream was not requested')
@@ -296,13 +306,21 @@ async function flowRequests() {
 
 const routes = ['tasks', 'attention', 'settings', 'stats']
 
+const ROUTE_ASSERTS = {
+  tasks: { testid: 'tasks-page', heading: 'Tasks', ready: 'tasks-empty' },
+  attention: { testid: 'attention-page', heading: 'Attention', ready: 'attention-empty' },
+  settings: { testid: 'settings-page', heading: 'Settings', ready: 'repo-config-editor' },
+  stats: { testid: 'stats-page', heading: 'Stats', ready: 'stats-tokens-total' },
+}
+
 async function assertRoute(route) {
-  const selector = '[data-testid="placeholder-' + route + '"] h1'
-  const heading = route[0].toUpperCase() + route.slice(1)
+  const expected = ROUTE_ASSERTS[route]
+  const selector = '[data-testid="' + expected.testid + '"] h1'
   await waitFor(
     () =>
       win(FRAME_390).location.pathname === '/' + route &&
-      q(FRAME_390, selector)?.textContent === heading &&
+      q(FRAME_390, selector)?.textContent === expected.heading &&
+      q(FRAME_390, '[data-testid="' + expected.ready + '"]') &&
       q(FRAME_390, 'nav[data-testid="bottom-tabs"] a[aria-current="page"]')?.pathname === '/' + route,
     Boolean,
   )

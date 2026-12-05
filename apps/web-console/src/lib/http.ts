@@ -1,7 +1,7 @@
 import { type ApiFailure, knownStatusBodyFailure, networkFailure, parseDaemonError } from './api-error'
 
 /**
- * Minimal relative-path JSON GET client for the daemon control API.
+ * Relative-path JSON client for the daemon control API.
  *
  * Invariants:
  * - Only absolute-path URLs (`/api/v1/...`) are sent: the same bundle works
@@ -25,6 +25,20 @@ export interface JsonGetOptions {
   path: string
   fetchImpl?: typeof fetch | undefined
   signal?: AbortSignal | undefined
+}
+
+interface JsonWriteOptions extends JsonGetOptions {
+  method: 'POST' | 'PUT'
+  body?: unknown
+  ifMatch?: string
+}
+
+type JsonRequestOptions = (JsonGetOptions & { method?: 'GET'; body?: never; ifMatch?: never }) | JsonWriteOptions
+
+interface JsonResponse<T> {
+  data: T
+  etag: string | null
+  status: number
 }
 
 /**
@@ -92,7 +106,34 @@ export function raceWithDeadline<T>(promise: Promise<T>, deadline: RequestDeadli
 }
 
 /** GET a JSON resource; maps every failure mode onto a bounded ApiFailure. */
-export async function getJson<T>({ token, path, fetchImpl = fetch, signal }: JsonGetOptions): Promise<T> {
+export async function getJson<T>(options: JsonGetOptions): Promise<T> {
+  return (await getJsonResponse<T>(options)).data
+}
+
+export function getJsonResponse<T>(options: JsonGetOptions): Promise<JsonResponse<T>> {
+  return requestJson<T>(options)
+}
+
+export function writeJson<T>(options: JsonWriteOptions): Promise<JsonResponse<T>> {
+  return requestJson<T>(options)
+}
+
+function idempotencyKey(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  // Web Crypto still exposes getRandomValues on non-secure HTTP origins.
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
+}
+
+async function requestJson<T>({
+  token,
+  path,
+  fetchImpl = fetch,
+  signal,
+  method = 'GET',
+  body: payload,
+  ifMatch,
+}: JsonRequestOptions): Promise<JsonResponse<T>> {
   // An already-aborted caller must not reach the network at all.
   if (signal?.aborted) throw signal.reason
   const deadline = createRequestDeadline(NODE_INFO_TIMEOUT_MS, signal)
@@ -102,9 +143,17 @@ export async function getJson<T>({ token, path, fetchImpl = fetch, signal }: Jso
     try {
       // The race reaps injected fetches that ignore abort signals, so even a
       // hung implementation cannot stall past the single overall deadline.
+      const headers = authorizationHeaders(token)
+      const body = payload === undefined ? undefined : JSON.stringify(payload)
+      if (method !== 'GET') {
+        headers['Idempotency-Key'] = idempotencyKey()
+        if (ifMatch !== undefined) headers['If-Match'] = ifMatch
+        if (body !== undefined) headers['Content-Type'] = 'application/json'
+      }
       pending = fetchImpl(path, {
-        method: 'GET',
-        headers: authorizationHeaders(token),
+        method,
+        headers,
+        ...(body === undefined ? {} : { body }),
         signal: deadline.signal,
         credentials: 'omit',
         cache: 'no-store',
@@ -131,12 +180,13 @@ export async function getJson<T>({ token, path, fetchImpl = fetch, signal }: Jso
       throw parseDaemonError(response.status, bodyText, token)
     }
     try {
-      return JSON.parse(bodyText) as T
+      return { data: JSON.parse(bodyText) as T, etag: response.headers.get('ETag'), status: response.status }
     } catch {
       throw {
         kind: 'malformed',
         status: response.status,
-        message: 'Expected a JSON node snapshot.',
+        message:
+          path === NODE_INFO_PATH ? 'Expected a JSON node snapshot.' : 'Expected a JSON response from the daemon.',
       } satisfies ApiFailure
     }
   } finally {
