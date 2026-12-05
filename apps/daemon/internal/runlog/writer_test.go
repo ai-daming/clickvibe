@@ -594,25 +594,104 @@ func TestReopenRejectsUnsafeOrMovedLogs(t *testing.T) {
 	}
 }
 
-func TestSuppressedProgressCommandKindRequiresLiteralHead(t *testing.T) {
-	for _, tc := range []struct{ action, want string }{
-		{"bash go test ./pkg\ngo test ./other", "test"},
-		{"bash go\tbuild ./cmd | head\n", "build"},
-		{"bash pnpm install\n", "install"},
-		{"bash git --no-pager diff\n", "git"},
-		{"bash go test ./pkg -run " + strings.Repeat("x", 1024), "test"},
-		{"bash go test \"private argument\"\necho details", "test"},
-		{"bash printf 'go test ./pkg\n'", ""},
-		{"bash go \"test\"\necho details", ""},
-		{"bash go test${suffix}\necho details", ""},
-		{"bash go\ntest ./pkg", ""},
-		{"bash go\u00a0test ./pkg\n", ""},
-		{"bash cat <<EOF\ngo test ./pkg\nEOF", ""},
-		{"bash TOKEN=private\ngo test ./pkg", ""},
-		{"bash # go test ./pkg\ngo test ./pkg", ""},
+func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, kind string
+		detailed           bool
+	}{
+		{name: "direct multiline test", script: "go test ./pkg\ngo test ./other", kind: "test"},
+		{name: "direct oversized test", script: "go test ./pkg -run " + strings.Repeat("private", 190), kind: "test"},
+		{name: "workspace directory build", script: "pnpm --dir apps/web-console build\npnpm --dir apps/web-console test", kind: "build"},
+		{name: "workspace prefix and run", script: "npm --prefix apps/web-console run test\ntrue", kind: "test"},
+		{name: "workspace inline directory and run", script: "pnpm --dir=apps/web-console run build\ntrue", kind: "build"},
+		{name: "workspace inline prefix", script: "npm --prefix=apps/web-console ci\ntrue", kind: "install"},
+		{name: "workspace value is not a subcommand", script: "pnpm --dir build run test\ntrue", kind: "test"},
+		{name: "Codex shell", script: "/bin/bash -lc 'go test ./pkg\ngo test ./other'", kind: "test"},
+		{name: "plain shell", script: "sh -c 'pnpm --dir apps/web-console build\ntrue'", kind: "build"},
+		{name: "double quoted shell", script: "/usr/bin/zsh -cl \"go test ./pkg\ntrue\"", kind: "test"},
+		{name: "split login flags", script: "bash -l -c 'go test ./pkg\ntrue'", kind: "test"},
+		{name: "explicit login option", script: "bash --login -c 'go test ./pkg\ntrue'", kind: "test"},
+		{name: "oversized shell", script: "bash -c 'pnpm --dir=apps/web-console build " + strings.Repeat("private", 190) + "'", kind: "build"},
+		{name: "build before pipeline", script: "go\tbuild ./cmd | head\n", kind: "build"},
+		{name: "install kind", script: "pnpm install\n", kind: "install"},
+		{name: "git kind", script: "git --no-pager diff\n", kind: "git"},
+		{name: "quoted argument is ignored", script: "go test \"private argument\"\necho details", kind: "test"},
+		{name: "safe single line build", script: "pnpm --dir apps/web-console build", detailed: true},
+		{name: "safe single line install", script: "go install example.invalid/tool@latest", detailed: true},
+		{name: "quoted payload", script: "printf 'go test ./pkg\n'"},
+		{name: "quoted subcommand", script: "go \"test\"\necho details"},
+		{name: "dynamic subcommand", script: "go test${suffix}\necho details"},
+		{name: "newline token boundary", script: "go\ntest ./pkg"},
+		{name: "Unicode token boundary", script: "go\u00a0test ./pkg\n"},
+		{name: "heredoc payload", script: "cat <<EOF\ngo test ./pkg\nEOF"},
+		{name: "leading assignment", script: "TOKEN=private\ngo test ./pkg"},
+		{name: "leading comment", script: "# go test ./pkg\ngo test ./pkg"},
+		{name: "later unrelated statement", script: "echo private\ngo test ./pkg"},
+		{name: "later unrelated pipeline stage", script: "echo private | go test ./pkg\n"},
+		{name: "shell command substitution", script: "printf \"$(go test ./pkg\n)\""},
+		{name: "shell script path", script: "bash ./private.sh\ngo test ./pkg"},
+		{name: "wrapper with dynamic code", script: "bash -c \"go test $TARGET\ntrue\""},
+		{name: "wrapper with dynamic binary", script: "$SHELL -c 'go test ./pkg\ntrue'"},
+		{name: "wrapper with unknown binary", script: "/tmp/bash -c 'go test ./pkg\ntrue'"},
+		{name: "wrapper with extra arg", script: "bash -c 'go test ./pkg\ntrue' private"},
+		{name: "wrapper with redirected payload", script: "bash -c 'go test ./pkg\ntrue' < private"},
+		{name: "malformed outer wrapper", script: "bash -c 'go test ./pkg\ntrue"},
+		{name: "malformed inner script", script: "bash -c 'go test ./pkg\necho \"private'"},
+		{name: "nested wrapper", script: "bash -c 'bash -c \"go test ./pkg\ntrue\"'"},
+		{name: "unrelated shell payload", script: "bash -c 'echo private\ngo test ./pkg'"},
+		{name: "package option consumes the sole match", script: "pnpm --dir build\ntrue"},
+		{name: "package option is dynamic", script: "pnpm --dir=$WORKSPACE build\ntrue"},
+		{name: "package option has no value", script: "pnpm --dir= build\ntrue"},
+		{name: "package option ends before subcommand", script: "pnpm -- build\ntrue"},
+		{name: "oversized beyond parser bound", script: "go test ./pkg " + strings.Repeat("private", 10000)},
 	} {
-		if got := progressCommandKind(tc.action); got != tc.want {
-			t.Errorf("kind for %.80q = %q, want %q", tc.action, got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, task := newTestStore(t)
+			writer, err := Open(ctx, db, t.TempDir(), task, store.Run{TaskID: task.ID, Role: "worker"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = writer.Close() })
+			action := "bash " + tc.script
+			if err := writer.Trace(ctx, Entry{Type: "bash", Action: action}); err != nil {
+				t.Fatal(err)
+			}
+			events, _, _, err := db.Events(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantAction := "bash"
+			if tc.detailed {
+				wantAction = action
+			}
+			var count int
+			for _, event := range events {
+				if event.Type != "run.progress" {
+					continue
+				}
+				count++
+				var payload map[string]any
+				if err := json.Unmarshal(event.Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload["type"] != "bash" || payload["action"] != wantAction {
+					t.Fatalf("action/type = %q/%q, want %q/bash", payload["action"], payload["type"], wantAction)
+				}
+				if got, present := payload["command_kind"]; (tc.kind == "" && present) || (tc.kind != "" && got != tc.kind) {
+					t.Fatalf("command_kind = %v (present=%t), want %q, omitted when empty", got, present, tc.kind)
+				}
+				if !tc.detailed {
+					for _, forbidden := range []string{"private", "./pkg", "apps/web-console"} {
+						if strings.Contains(string(event.Payload), forbidden) {
+							t.Fatalf("suppressed run.progress contains %q: %s", forbidden, event.Payload)
+						}
+					}
+				}
+			}
+			if count != 1 {
+				t.Fatalf("published %d run.progress events, want 1", count)
+			}
+		})
 	}
 }

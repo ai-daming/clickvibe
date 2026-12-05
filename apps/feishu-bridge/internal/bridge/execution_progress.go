@@ -536,7 +536,7 @@ func executionActivity(progress daemonclient.Progress) string {
 			}
 		}
 		// Issue #288: only recognized, conservatively shaped calls (go
-		// test/build, package build/test/install, lint tools and git checks)
+		// test/build/install, package build/test/install, lint tools and git checks)
 		// project their concrete redacted detail through the shell AST.
 		// Arbitrary commands, compound unrelated segments, "--"/"-" tails,
 		// assignments, redirection, heredocs and substitutions never project
@@ -599,12 +599,12 @@ func executionActivity(progress daemonclient.Progress) string {
 }
 
 // recognizedProjectableCommand reports whether the call's binary and
-// subcommand belong to the safe projection set: go test/build, lint and
+// subcommand belong to the safe projection set: go test/build/install, lint and
 // test tools, package build/test/install and git status/diff/log/show.
 func recognizedProjectableCommand(words []string) bool {
 	switch filepath.Base(strings.ToLower(words[0])) {
 	case "go":
-		return len(words) > 1 && (words[1] == "test" || words[1] == "build")
+		return len(words) > 1 && slices.Contains([]string{"test", "build", "install"}, words[1])
 	case "tsc", "eslint", "vitest", "pytest":
 		return true
 	case "npm", "pnpm", "yarn", "bun":
@@ -650,6 +650,8 @@ func executionCommandVerb(words []string) string {
 				return "运行测试"
 			case "build":
 				return "运行构建"
+			case "install":
+				return "安装依赖"
 			}
 		}
 	case "tsc":

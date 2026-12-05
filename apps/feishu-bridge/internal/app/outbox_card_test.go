@@ -1214,33 +1214,38 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	}()
 	h.daemon.sendTaskUpdated(t, "1", task)
 	seq := 1
-	send := func(role, actor, label, summary, commandKind string) {
+	sendThinking := func(role, actor, label, summary string) {
 		t.Helper()
 		seq++
 		progress := daemonclient.Progress{TaskID: "t1", Role: role, RunID: int64(seq),
 			ActorID: actor, Attempt: 1, Label: label, Type: "thinking", AnalysisSummary: summary,
 			TS: now.Add(time.Duration(seq) * time.Second)}
-		if commandKind != "" {
-			progress.Type, progress.Action, progress.CommandKind = "bash", "bash", commandKind
-		}
 		data, err := json.Marshal(progress)
 		if err != nil {
 			t.Fatal(err)
 		}
 		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: %s\n\n", seq, data)
 	}
+	sendCommand := func(role, actor, fields string) {
+		seq++
+		h.daemon.sse <- fmt.Sprintf("id: %d\nevent: run.progress\ndata: "+
+			`{"task_id":"t1","run_id":%d,"role":%q,"actor_id":%q,"attempt":1,"ts":%q,%s}`+"\n\n",
+			seq, seq, role, actor, now.Add(time.Duration(seq)*time.Second).Format(time.RFC3339), fields)
+	}
 	// The activity was passed as public commentary by an older producer.
 	// Each secret part has a distinct marker to catch partial masking.
 	const liveSummary = `Quiet lead activity · API_KEY = "liveHead288 \"quoted\"` + "\n" + `liveTail288" retained`
-	send("lead", "lead", "", liveSummary, "")
-	send("reviewer", "review", "", "Quiet reviewer activity", "")
-	// A multiline and an oversized command arrive in the same wire shape
-	// after the producer suppresses their detail.
-	send("lead", "lead", "", "", "test")
-	send("reviewer", "review", "", "", "test")
+	sendThinking("lead", "lead", "", liveSummary)
+	sendThinking("reviewer", "review", "", "Quiet reviewer activity")
+	// Use the producer's raw JSON fields, including the omitted kind on
+	// the safe action, to exercise SSE decoding and outgoing PATCH text.
+	sendCommand("lead", "lead", `"type":"bash","action":"bash","command_kind":"test"`)
+	sendCommand("reviewer", "review", `"type":"bash","action":"bash","command_kind":"test"`)
+	sendCommand("lead", "lead", `"type":"bash","action":"bash","command_kind":"build"`)
+	sendCommand("reviewer", "review", `"type":"bash","action":"bash go install example.invalid/tool@latest"`)
 	const workers = 16
 	for i := range workers {
-		send("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i), "")
+		sendThinking("worker", fmt.Sprintf("w-%d", i), fmt.Sprintf("Worker task %02d", i), fmt.Sprintf("Worker detail %02d", i))
 	}
 	waitFor(t, "busy execution SSE cursor", func() bool {
 		cursor, err := h.db.Cursor(ctx, testNodeID)
@@ -1273,7 +1278,7 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	if patch == "" || len(wire) != feishu.CardWireBytes(patch) || len(wire) > feishu.MaxCardWireBytes-feishu.CardWireHeadroom {
 		t.Fatalf("unexpected PATCH wire size: %d bytes", len(wire))
 	}
-	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted", "go test"} {
+	for _, forbidden := range []string{"liveHead288", "liveTail288", "quoted", "运行测试 ·", "运行构建 ·", "go test", "pnpm"} {
 		if strings.Contains(patch, forbidden) {
 			t.Fatalf("live PATCH includes forbidden detail %q", forbidden)
 		}
@@ -1281,7 +1286,8 @@ func TestExecutionCardBusyWorkersKeepQuietRoleWindows(t *testing.T) {
 	if got := strings.Count(patch, "运行测试"); got != 2 {
 		t.Fatalf("live PATCH has %d generic testing activities, want 2", got)
 	}
-	for _, want := range []string{"Quiet lead activity", "[REDACTED]", "retained", "Quiet reviewer activity"} {
+	for _, want := range []string{"Quiet lead activity", "[REDACTED]", "retained", "Quiet reviewer activity",
+		"运行构建", "安装依赖 · go install example.invalid/tool@latest"} {
 		if !strings.Contains(patch, want) {
 			t.Errorf("rendered card lost %q", want)
 		}

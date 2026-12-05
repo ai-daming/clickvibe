@@ -17,6 +17,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 type Entry struct {
@@ -351,36 +352,130 @@ func publicAction(entry Entry) string {
 	return action
 }
 
-// Match only literal command words at the beginning of the script, up to
-// shell token boundaries. Quoted text, expansions, assignments and later
-// statements cannot supply the command kind.
-var suppressedCommandHead = regexp.MustCompile(`^[ \t]*(?:` +
-	`go[ \t]+(test|build|install)|` +
-	`(?:npm|pnpm|yarn|bun)[ \t]+(?:run[ \t]+)?(test|build|install|ci)|` +
-	`(git)[ \t]+(?:--no-pager[ \t]+)?(?:status|diff|log|show)|` +
-	`pytest|vitest)(?:[ \t\n;&|<>]|$)`)
+const maxCommandKindScriptBytes = 64 << 10
+
+var commandWorkspaceValue = regexp.MustCompile(`^[A-Za-z0-9@/._+~-]+$`)
 
 func progressCommandKind(action string) string {
 	script, ok := strings.CutPrefix(action, "bash ")
-	if !ok {
+	if !ok || len(script) > maxCommandKindScriptBytes {
 		return ""
 	}
-	match := suppressedCommandHead.FindStringSubmatch(script)
-	if match == nil {
+	return scriptCommandKind(script, true)
+}
+
+// Parse the bounded script for shell token boundaries, then classify only its
+// leading call. Only an explicit shell -c operand can be parsed as a script.
+func scriptCommandKind(script string, unwrap bool) string {
+	script = strings.TrimLeft(script, " \t")
+	file, err := syntax.NewParser().Parse(strings.NewReader(script), "")
+	if err != nil || len(file.Stmts) == 0 || file.Stmts[0].Pos().Offset() != 0 {
 		return ""
 	}
-	switch {
-	case match[1] != "":
-		return match[1]
-	case match[2] == "ci":
-		return "install"
-	case match[2] != "":
-		return match[2]
-	case match[3] != "":
-		return "git"
-	default:
+	first := file.Stmts[0]
+	head := first
+	for {
+		if len(head.Redirs) != 0 || head.Negated || head.Background {
+			return ""
+		}
+		binary, ok := head.Cmd.(*syntax.BinaryCmd)
+		if !ok {
+			break
+		}
+		head = binary.X
+	}
+	call, ok := head.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 || len(call.Assigns) != 0 {
+		return ""
+	}
+	args := call.Args[1:]
+	switch call.Args[0].Lit() {
+	case "bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/bash", "/usr/bin/sh", "/usr/bin/zsh":
+		if unwrap && head == first && len(file.Stmts) == 1 {
+			if operand := literalShellOperand(args); operand != "" {
+				return scriptCommandKind(operand, false)
+			}
+		}
+	case "go":
+		if len(args) != 0 {
+			switch command := args[0].Lit(); command {
+			case "test", "build", "install":
+				return command
+			}
+		}
+	case "npm", "pnpm", "yarn", "bun":
+		return packageCommandKind(args)
+	case "git":
+		if len(args) > 0 && args[0].Lit() == "--no-pager" {
+			args = args[1:]
+		}
+		if len(args) != 0 {
+			switch args[0].Lit() {
+			case "status", "diff", "log", "show":
+				return "git"
+			}
+		}
+	case "pytest", "vitest":
 		return "test"
 	}
+	return ""
+}
+
+func literalShellOperand(args []*syntax.Word) string {
+	if len(args) == 3 && (args[0].Lit() == "-l" || args[0].Lit() == "--login") && args[1].Lit() == "-c" {
+		args = args[1:]
+	}
+	if len(args) != 2 || len(args[1].Parts) != 1 {
+		return ""
+	}
+	switch args[0].Lit() {
+	case "-c", "-lc", "-cl":
+	default:
+		return ""
+	}
+	switch quoted := args[1].Parts[0].(type) {
+	case *syntax.SglQuoted:
+		if !quoted.Dollar {
+			return quoted.Value
+		}
+	case *syntax.DblQuoted:
+		if !quoted.Dollar && len(quoted.Parts) == 1 {
+			// Escape processing can change the script handed to the inner shell.
+			if literal, ok := quoted.Parts[0].(*syntax.Lit); ok && !strings.Contains(literal.Value, "\\") {
+				return literal.Value
+			}
+		}
+	}
+	return ""
+}
+
+func packageCommandKind(args []*syntax.Word) string {
+	for len(args) > 0 {
+		flag, value, inline := strings.Cut(args[0].Lit(), "=")
+		if flag != "--dir" && flag != "--prefix" {
+			break
+		}
+		args = args[1:]
+		if !inline && len(args) > 0 {
+			value, args = args[0].Lit(), args[1:]
+		}
+		if strings.HasPrefix(value, "-") || !commandWorkspaceValue.MatchString(value) {
+			return ""
+		}
+	}
+	if len(args) > 0 && args[0].Lit() == "run" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return ""
+	}
+	switch command := args[0].Lit(); command {
+	case "ci":
+		return "install"
+	case "test", "build", "install":
+		return command
+	}
+	return ""
 }
 
 func normalize(entry Entry) Entry {
