@@ -7,17 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
+
+// ErrUnverifiedReviewerAttachment leaves the runner in startup's unknown
+// execution accounting when its live session cannot be authenticated.
+var ErrUnverifiedReviewerAttachment = errors.New("unverified detached Reviewer attachment")
 
 func (b reviewContinuation) ciHandoffKey() string {
 	// The continuation consists of JSON strings, numbers and structs.
@@ -255,15 +262,11 @@ func verifyClosedReviewer(ctx context.Context, meta shim.Meta) error {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		shimLive, err := sysproc.ProcessMatches(cctx, meta.ShimPID, meta.ShimStartTime)
+		exited, err := reviewerProcessesExited(cctx, meta)
 		if err != nil {
 			return err
 		}
-		childLive, err := sysproc.ProcessMatches(cctx, meta.ChildPID, meta.ChildStartTime)
-		if err != nil {
-			return err
-		}
-		if !shimLive && !childLive {
+		if exited {
 			return nil
 		}
 		select {
@@ -274,17 +277,39 @@ func verifyClosedReviewer(ctx context.Context, meta shim.Meta) error {
 	}
 }
 
-// deferCommittedCleanup tags a committed-route settle failure with the
+func reviewerProcessesExited(ctx context.Context, meta shim.Meta) (bool, error) {
+	if meta.ShimPID <= 0 || meta.ShimStartTime == "" || meta.ChildPID <= 0 || meta.ChildStartTime == "" {
+		return false, fmt.Errorf("runner: incomplete process identities for shim %s", meta.ShimID)
+	}
+	shimLive, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
+	if err != nil || shimLive {
+		return false, err
+	}
+	childLive, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime)
+	return !childLive && err == nil, err
+}
+
+// deferReviewerCleanup tags a committed-route settle failure with the
 // shared store.ErrDeferredReviewerCleanup sentinel — the route, sidecar,
 // scratch and recovery run are already committed, so Engine.fail passes the
 // actual error to the scheduler without a failure write and only the restart
 // settle path recovers — while keeping its cause. Only an actual ErrHotDetach
 // passes through unchanged.
-func deferCommittedCleanup(err error) error {
+func (e *Engine) deferReviewerCleanup(taskID string, err error) error {
 	if errors.Is(err, ErrHotDetach) {
 		return ErrHotDetach
 	}
-	return fmt.Errorf("%w: %w", store.ErrDeferredReviewerCleanup, err)
+	deferred := fmt.Errorf("%w: %w", store.ErrDeferredReviewerCleanup, err)
+	e.holdReviewerCIHandoff(taskID, deferred)
+	return deferred
+}
+
+// holdReviewerCIHandoff records the common Store hold under the redacted,
+// bounded, single-line local cause. It runs before the route commit can
+// expose a reply successor and stays across every failure and ErrHotDetach
+// until the verified cleanup releases it.
+func (e *Engine) holdReviewerCIHandoff(taskID string, cause error) {
+	e.Store.HoldTask(taskID, github.SummarizeDiagnostic(cause.Error()))
 }
 
 // closeAndCleanupReviewerCIHandoff is the exact committed-CI teardown shared
@@ -297,7 +322,11 @@ func deferCommittedCleanup(err error) error {
 // injected drivers own their definite Close contract and skip the process
 // proof. Any failure before the scratch cleanup preserves the frozen
 // sidecar, scratch and recovery run, and the returned error stops successor
-// and Lead progression.
+// and Lead progression. An already removed scratch — a previous pass removed
+// it but failed at the sidecar — is tolerated so the cleanup stays
+// idempotent. The caller releases the Store hold only after it captured the
+// post-cleanup task row, so a direct Claim can never start a second
+// execution between the release and reading the queued reply.
 func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *reviewerSession,
 	ws, scratch Workspace, run store.Run,
 ) error {
@@ -325,14 +354,51 @@ func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *
 			return err
 		}
 	}
-	if err := e.cleanupDetachedReview(ctx, ws, scratch); err != nil {
-		return err
+	return e.cleanupReviewerCIHandoffFiles(ctx, ws, scratch, run)
+}
+
+func (e *Engine) cleanupReviewerCIHandoffFiles(ctx context.Context, ws, scratch Workspace, run store.Run) error {
+	_, err := os.Lstat(scratch.Dir)
+	present := err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		// A previous pass can remove the scratch and fail to unlink the
+		// continuation. Check for any remaining registration before skipping
+		// the worktree removal. The caller has already proved the binding.
+		if wt, ok := e.Worktrees.(*Worktrees); ok {
+			listing, err := wt.git(ctx, nil, ws.Dir, "worktree", "list", "--porcelain", "-z")
+			if err != nil {
+				return err
+			}
+			if slices.Contains(strings.Split(listing, "\x00"), "worktree "+scratch.Dir) {
+				return errors.New("runner: missing review scratch still has a Git worktree registration")
+			}
+		}
+	} else if err != nil {
+		return fmt.Errorf("inspect detached review scratch: %w", err)
 	}
-	if err := os.Remove(continuationPath(run)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove detached Reviewer continuation: %w", err)
+	if present {
+		if err := e.cleanupDetachedReview(ctx, ws, scratch); err != nil {
+			return reviewerResourceError{err: err, path: scratch.Dir}
+		}
+	}
+	path := continuationPath(run)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove detached Reviewer continuation: %w", reviewerResourceError{err: err, path: path})
 	}
 	return nil
 }
+
+// Bound the path's contribution so startup diagnostics retain the cause.
+type reviewerResourceError struct {
+	err  error
+	path string
+}
+
+func (e reviewerResourceError) Error() string {
+	return strings.ReplaceAll(e.err.Error(), e.path, filepath.Base(e.path))
+}
+
+func (e reviewerResourceError) Unwrap() error { return e.err }
 
 func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecution,
 	ws, scratch Workspace, session *reviewerSession, writer *runlog.Writer, notify func(),
@@ -346,17 +412,23 @@ func (e *Engine) settleReviewerCIHandoff(ctx context.Context, old reviewerExecut
 		if err := e.finishCIRouteRun(ctx, writer, run, b.CIRoute.Summary); err != nil {
 			// The committed route owns the durable state: a failed finish
 			// defers the cleanup instead of surfacing as a task failure.
-			return deferCommittedCleanup(err)
+			return e.deferReviewerCleanup(old.task.ID, err)
 		}
 	}
-	if err := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run); err != nil {
-		return deferCommittedCleanup(err)
+	var cleanupErr error
+	if session == nil {
+		cleanupErr = e.cleanupReviewerCIHandoffFiles(ctx, ws, scratch, run)
+	} else {
+		cleanupErr = e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run)
 	}
-	notify()
+	if cleanupErr != nil {
+		return e.deferReviewerCleanup(old.task.ID, cleanupErr)
+	}
 
-	// An active Lead can have retained the slot when a reply arrived.
-	// A later cancellation or another phase owns its state independently.
+	// Capture the successor while it is still fenced from direct claims.
 	current, err := e.Store.Task(ctx, old.task.ID)
+	e.Store.ReleaseTaskHold(old.task.ID)
+	notify()
 	if err != nil || current.State != store.Running || current.PendingEffect != "" ||
 		current.ReviewRounds != b.CIRoute.ReviewRounds || current.CIRepairRounds != b.CIRoute.CIRepairRounds ||
 		current.PRNumber != b.PRNumber || current.Branch != old.task.Branch {

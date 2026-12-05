@@ -409,6 +409,52 @@ func TestReviewerCIHandoffCommittedFinishFailureDefersCleanup(t *testing.T) {
 	}
 }
 
+func TestReviewerCIHandoffRuntimeSuccessReleasesHold(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	repo.MaxCIRepairRounds = 1
+	session := &fakeDetachable{pid: 42, marker: "start-42", sessionID: "sess-1"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	verdictText := approveVerdictText()
+	task, err := engine.Store.UpdateTask(ctx, task.ID, store.Reviewing, func(current *store.Task) error {
+		current.ReviewReport = verdictText
+		current.ReviewRounds, current.ReviewedBaseSHA = 1, reviewFrozenBase
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := engine.GitHub.(*fakeReviewGitHub)
+	host.pr.ChecksGreen = false
+	host.pr.Checks = []merge.CheckEvidence{{Name: "compile", Conclusion: "FAILURE"}}
+	writer, err := runlog.Reopen(ctx, engine.Store, engine.LogRoot, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	verdict, err := review.Parse(verdictText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := Workspace{Dir: wsDir, BaseSHA: reviewFrozenBase, Branch: task.Branch}
+	scratch := Workspace{Dir: binding.ScratchWorkspace, BaseSHA: reviewFrozenBase}
+	result := &reviewerTurnResult{Text: verdictText, SessionID: "sess-1"}
+	if err := engine.applyDetachedOutcome(ctx, &task, repo, &run, &binding, ws, scratch,
+		&reviewerSession{DetachableSession: session}, writer, verdict, result, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if task.State != store.Running || task.CIRepairRounds != 1 || worktrees.cleanups != 1 {
+		t.Fatalf("committed handoff did not complete: %+v, cleanups=%d", task, worktrees.cleanups)
+	}
+	if reason, held := engine.Store.TaskHold(task.ID); held {
+		t.Fatalf("verified runtime cleanup left a hold: %s", reason)
+	}
+}
+
 // seedReviewerQueueTask inserts one ordinary queued task so the dispatch has
 // unrelated FIFO work besides the committed Reviewer CI handoff.
 func seedReviewerQueueTask(t *testing.T, db *store.Store, repoKey string, number int,
@@ -668,6 +714,21 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 				if committed.State != store.Running || committed.ResumeState != "" || committed.CIRepairRounds != 1 {
 					t.Fatalf("the auto-repair successor was not committed durably: %+v", committed)
 				}
+				// The common hold is registered before the commit exposes the
+				// route, and HITL steering stays accepted while it is held.
+				if _, held := engine.Store.TaskHold(task.ID); !held {
+					t.Fatal("the committed route must register the hold before the gated close")
+				}
+				if err := engine.Store.Change(ctx, func(tx *store.Tx) error {
+					_, err := hitl.Apply(ctx, tx, task.ID, "steer", hitl.ChannelControlAPI, []byte(`{"text":"prefer the smaller diff"}`))
+					return err
+				}); err != nil {
+					t.Fatalf("the accepted steer must stay accepted while the committed handoff is held: %v", err)
+				}
+				steered, serr := engine.Store.Task(ctx, task.ID)
+				if serr != nil || len(steered.Steering) != 1 || steered.Steering[0] != "prefer the smaller diff" || steered.State != store.Running {
+					t.Fatalf("the accepted steer was not durably appended: %+v (%v)", steered, serr)
+				}
 			} else {
 				if committed.State != store.NeedsInput || committed.ResumeState != store.Running {
 					t.Fatalf("the needs_input successor was not committed durably: %+v", committed)
@@ -714,6 +775,11 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 				if cerr != nil || current.State != store.Queued || current.ResumeState != store.Running ||
 					current.ReplyText != "please continue with the fix" {
 					t.Fatalf("the reply did not queue the correlated successor: %+v (%v)", current, cerr)
+				}
+				// A direct Claim — no caller exclusions at all — must also stay
+				// fenced off the queued reply through the common hold.
+				if direct, directClaimed, derr := engine.Store.Claim(ctx, 1, []string{repo.Repo}); derr != nil || directClaimed {
+					t.Fatalf("direct Claim must not consume the queued reply while the old execution owns it: %+v claimed=%t %v", direct, directClaimed, derr)
 				}
 				unrelated = seedReviewerQueueTask(t, engine.Store, repo.Repo, 8, time.Now().Add(time.Second))
 				// The successor row must stay queued while the unrelated FIFO

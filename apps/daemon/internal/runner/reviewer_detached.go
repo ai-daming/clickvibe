@@ -19,7 +19,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 // continuationVersion is the schema version of the frozen reviewer
@@ -216,26 +215,47 @@ func (e *Engine) teardownDetachedReviewer(ctx context.Context, session *reviewer
 // worktree of the same Git repository at the frozen candidate HEAD and the
 // scratch is the original detached review checkout at the same exact HEAD.
 func (e *Engine) proveReviewWorkspaces(ctx context.Context, repo config.Repo, ws, scratch Workspace, b reviewContinuation) error {
-	if filepath.Clean(ws.Dir) != filepath.Clean(b.TaskWorkspace) ||
-		filepath.Clean(scratch.Dir) != filepath.Clean(b.ScratchWorkspace) {
+	if filepath.Clean(scratch.Dir) != filepath.Clean(b.ScratchWorkspace) {
 		return errors.New("runner: frozen reviewer continuation does not match the resolved workspaces")
+	}
+	if err := e.proveReviewWorkspace(ctx, repo, ws, b); err != nil {
+		return err
 	}
 	if err := validateReviewLayout(b.TaskWorkspace, b.ScratchWorkspace); err != nil {
 		return err
 	}
-	// Reuse the existing managed-worktree validation instead of a duplicate
-	// prover: the workspace must sit in this repo's managed cache with a
-	// matching Git common dir and the preserved task branch identity, and
-	// the scratch must be a real detached checkout.
+	// The scratch sits beneath the task workspace's .reviews directory
+	// which itself lives under the managed worktrees cache, so the same
+	// managed validation applies and binds its git common dir to the
+	// task workspace's repo.
 	if wt, ok := e.Worktrees.(*Worktrees); ok {
-		if err := wt.validateWorkspace(ctx, &repo, ws); err != nil {
+		if err := wt.validateWorkspace(ctx, &repo, scratch); err != nil {
 			return err
 		}
-		// The scratch sits beneath the task workspace's .reviews directory
-		// which itself lives under the managed worktrees cache, so the same
-		// managed validation applies and binds its git common dir to the
-		// task workspace's repo.
-		if err := wt.validateWorkspace(ctx, &repo, scratch); err != nil {
+	}
+	head, err := e.Worktrees.Head(ctx, scratch)
+	if err != nil {
+		return fmt.Errorf("runner: review scratch is not a live worktree: %w", err)
+	}
+	if head != b.CandidateHEAD {
+		return fmt.Errorf("runner: review scratch HEAD %s does not match the frozen candidate %s", head, b.CandidateHEAD)
+	}
+	return nil
+}
+
+// proveReviewWorkspace proves only the task workspace half of the detached
+// review topology: the managed layout, the preserved task branch identity
+// and the frozen candidate HEAD. The scratch half is skipped exactly when a
+// previous verified cleanup pass already removed it.
+func (e *Engine) proveReviewWorkspace(ctx context.Context, repo config.Repo, ws Workspace, b reviewContinuation) error {
+	if filepath.Clean(ws.Dir) != filepath.Clean(b.TaskWorkspace) {
+		return errors.New("runner: frozen reviewer continuation does not match the resolved workspaces")
+	}
+	// Reuse the existing managed-worktree validation instead of a duplicate
+	// prover: the workspace must sit in this repo's managed cache with a
+	// matching Git common dir and the preserved task branch identity.
+	if wt, ok := e.Worktrees.(*Worktrees); ok {
+		if err := wt.validateWorkspace(ctx, &repo, ws); err != nil {
 			return err
 		}
 	}
@@ -245,13 +265,6 @@ func (e *Engine) proveReviewWorkspaces(ctx context.Context, repo config.Repo, ws
 	}
 	if head != b.CandidateHEAD {
 		return fmt.Errorf("runner: task workspace HEAD %s does not match the frozen candidate %s", head, b.CandidateHEAD)
-	}
-	scratchHead, err := e.Worktrees.Head(ctx, scratch)
-	if err != nil {
-		return fmt.Errorf("runner: review scratch is not a live worktree: %w", err)
-	}
-	if scratchHead != b.CandidateHEAD {
-		return fmt.Errorf("runner: review scratch HEAD %s does not match the frozen candidate %s", scratchHead, b.CandidateHEAD)
 	}
 	return nil
 }
@@ -420,8 +433,16 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 		if saveErr != nil {
 			return saveErr
 		}
+		if handoff != "" {
+			// Register the common hold before the commit can expose a reply
+			// successor, so no admission window opens around the commit.
+			e.holdReviewerCIHandoff(task.ID, err)
+		}
 		routeErr := e.commitReviewCIHandoff(ctx, task, repo, err, handoff)
 		if routeErr != nil {
+			if handoff != "" {
+				e.Store.ReleaseTaskHold(task.ID)
+			}
 			if ferr := e.fail(ctx, *task, routeErr); ferr != nil {
 				return errors.Join(err, ferr)
 			}
@@ -439,7 +460,7 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 				if committed {
 					// The committed route already owns the durable state:
 					// defer the cleanup instead of a task failure.
-					return deferCommittedCleanup(errors.Join(err, ferr))
+					return e.deferReviewerCleanup(task.ID, errors.Join(err, ferr))
 				}
 				return errors.Join(err, ferr)
 			}
@@ -451,11 +472,12 @@ func (e *Engine) applyDetachedOutcome(ctx context.Context, task *store.Task, rep
 			// and the finished recovery run, and Engine.fail passes the
 			// wrapped error to the scheduler without a failure write.
 			if teardownErr := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, *run); teardownErr != nil {
-				return deferCommittedCleanup(teardownErr)
+				return e.deferReviewerCleanup(task.ID, teardownErr)
 			}
 			// A reply, steer or cancel can arrive while the old execution
 			// closes. Give the pipeline the task as it stands after cleanup.
 			current, ferr := e.Store.Task(ctx, task.ID)
+			e.Store.ReleaseTaskHold(task.ID)
 			if ferr != nil {
 				return ferr
 			}
@@ -635,6 +657,23 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	}
 	ws := Workspace{Dir: binding.TaskWorkspace, BaseSHA: binding.FrozenBase, Branch: task.Branch}
 	scratch := Workspace{Dir: binding.ScratchWorkspace, BaseSHA: binding.FrozenBase}
+	// A committed CI handoff whose scratch is already gone — a previous
+	// verified pass removed it but failed at the frozen sidecar — must still
+	// settle idempotently instead of failing forever on the missing path.
+	// The shortcut is gated on the exact committed proof above plus a
+	// durably finished run with a frozen result: a still-active turn without
+	// its scratch workdir is a conflict the resume refuses.
+	settledScratch := false
+	if ciRouted {
+		if _, statErr := os.Lstat(scratch.Dir); errors.Is(statErr, os.ErrNotExist) {
+			if run.Status == "starting" || run.Status == "running" || binding.Result == nil {
+				return fmt.Errorf("runner: committed CI handoff for run %d owes a scratch cleanup but the scratch %s is already gone", run.ID, scratch.Dir)
+			}
+			settledScratch = true
+		} else if statErr != nil {
+			return fmt.Errorf("runner: inspect detached review scratch: %w", statErr)
+		}
+	}
 	// Parse the stored typed result up front. A stored result that fails
 	// validation is never silently replayed: fail closed.
 	parsed, perr := parseStoredReviewerResult(binding)
@@ -654,31 +693,46 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	if err != nil {
 		return err
 	}
-	if err := e.proveReviewWorkspaces(ctx, repo, ws, scratch, binding); err != nil {
+	if settledScratch {
+		// The scratch is already removed: prove only the task workspace so
+		// the idempotent settle can finish the retained sidecar without
+		// demanding a live review checkout that no longer exists.
+		if err := e.proveReviewWorkspace(ctx, repo, ws, binding); err != nil {
+			return err
+		}
+	} else if err := e.proveReviewWorkspaces(ctx, repo, ws, scratch, binding); err != nil {
 		return err
 	}
 	cfg := SessionConfig{Role: resumeReviewerRole(repo, run), WorkDir: scratch.Dir, SessionID: run.SessionID}
 	if ciRouted && cfg.SessionID == "" {
 		cfg.SessionID = binding.Result.SessionID
 	}
-	attached, attachErr := e.Detached.Attach(ctx, cfg, meta, strconv.FormatInt(run.ID, 10))
+	turnID := strconv.FormatInt(run.ID, 10)
+	attached, attachErr := e.Detached.Attach(ctx, cfg, meta, turnID)
+	var session *reviewerSession
 	if attachErr != nil {
-		// The shim was never adopted: no Detach and no Close signal.
-		return fmt.Errorf("runner: attach detached reviewer %s: %w", meta.ShimID, attachErr)
-	}
-	session := &reviewerSession{DetachableSession: attached}
-	// The reattached handle is released unconditionally on every return
-	// path: Detach is a signal-free no-op after a successful Close and
-	// preserves the shim on hot detaches.
-	defer session.release()
-	if driver, ok := attached.(*stdioDriver); ciRouted && ok && driver.transport.client == nil {
-		for _, proc := range []struct {
-			pid    int
-			marker string
-		}{{meta.ChildPID, meta.ChildStartTime}, {meta.ShimPID, meta.ShimStartTime}} {
-			live, err := sysproc.ProcessMatches(ctx, proc.pid, proc.marker)
-			if err != nil || live {
-				return errors.Join(errors.New("runner: offline Reviewer journal has a live unverified process"), err)
+		cause := fmt.Errorf("runner: attach detached reviewer %s: %w", meta.ShimID, attachErr)
+		if !ciRouted {
+			return cause
+		}
+		_, exitErr := shim.ReadExit(meta.Dir)
+		if !errors.Is(exitErr, os.ErrNotExist) {
+			return errors.Join(ErrUnverifiedReviewerAttachment, cause)
+		}
+		// The durable route and anchored result exist even if the dead Shim
+		// never published an exit journal. No session is signalled in this case.
+		if _, err := replayFloor(meta, turnID); err != nil {
+			return errors.Join(ErrUnverifiedReviewerAttachment, cause, err)
+		}
+		if exited, err := reviewerProcessesExited(ctx, meta); err != nil || !exited {
+			return errors.Join(ErrUnverifiedReviewerAttachment, cause, err)
+		}
+	} else {
+		session = &reviewerSession{DetachableSession: attached}
+		defer session.release()
+		if driver, ok := attached.(*stdioDriver); ciRouted && ok && driver.transport.client == nil {
+			if exited, err := reviewerProcessesExited(ctx, meta); err != nil || !exited {
+				return errors.Join(ErrUnverifiedReviewerAttachment, errors.New("runner: offline Reviewer journal has a live or unverified process"), err)
 			}
 		}
 	}
@@ -914,7 +968,15 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 		if err != nil {
 			return err
 		}
+		if handoff != "" {
+			// Register the common hold before the commit can expose a reply
+			// successor, so no admission window opens around the commit.
+			e.holdReviewerCIHandoff(task.ID, cause)
+		}
 		if err := e.commitReviewCIHandoff(ctx, &task, repo, cause, handoff); err != nil {
+			if handoff != "" {
+				e.Store.ReleaseTaskHold(task.ID)
+			}
 			if hotDetach(ctx, err) {
 				return ErrHotDetach
 			}
@@ -927,7 +989,7 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 	// cleanup ordering stays untouched.
 	if handoff != "" {
 		if err := e.closeAndCleanupReviewerCIHandoff(ctx, session, ws, scratch, run); err != nil {
-			return deferCommittedCleanup(err)
+			return e.deferReviewerCleanup(task.ID, err)
 		}
 	} else {
 		if err := e.cleanupDetachedReview(context.WithoutCancel(ctx), ws, scratch); err != nil {
@@ -938,12 +1000,15 @@ func (e *Engine) resumeAppliedReviewer(ctx context.Context, task store.Task, run
 			slog.Warn("runner: reviewer continuation removal failed", "error", safeAttentionReport(err.Error()))
 		}
 	}
-	task, err := e.Store.Task(ctx, task.ID)
+	current, err := e.Store.Task(ctx, task.ID)
+	if handoff != "" {
+		e.Store.ReleaseTaskHold(task.ID)
+	}
 	if err != nil {
 		return err
 	}
-	if store.IsActive(task.State) {
-		return e.Run(ctx, task)
+	if store.IsActive(current.State) {
+		return e.Run(ctx, current)
 	}
 	return nil
 }

@@ -94,6 +94,34 @@ func (s *Store) SetUnattachedRunners(count int) {
 	s.unattachedRunners.Store(int64(count))
 }
 
+// HoldTask excludes a task from admission and slot accounting. Startup
+// rebuilds the process-local hold from the committed Reviewer CI handoff.
+// Callers supply a redacted, bounded reason. Holding a task again updates it.
+func (s *Store) HoldTask(id, reason string) {
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	if s.holds == nil {
+		s.holds = make(map[string]string)
+	}
+	s.holds[id] = reason
+}
+
+// ReleaseTaskHold clears the hold after verified cleanup or a failed route
+// commit. Process exit alone never clears a hold.
+func (s *Store) ReleaseTaskHold(id string) {
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	delete(s.holds, id)
+}
+
+// TaskHold returns the retained redacted reason for a held task.
+func (s *Store) TaskHold(id string) (string, bool) {
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	reason, held := s.holds[id]
+	return reason, held
+}
+
 // Claim admits one queued task from the enabled repos under the effective
 // node capacity: the persisted max_concurrent_tasks override when set, the
 // caller's fallback otherwise. While the node is draining (hot-upgrade.md
@@ -113,10 +141,29 @@ func (s *Store) Claim(ctx context.Context, capacity int, enabledRepos []string) 
 // exclusion's tasks out of the same serialized transaction: deferred IDs
 // are absent from the candidate, merge-priority, slot-total and per-repo
 // fairness selections, and a tracked task's queued correlated CI reply is
-// not admitted while the old execution is still tracked. An empty exclusion
-// behaves exactly like Claim.
+// not admitted while the old execution is still tracked. The Store's
+// synchronized task holds (HoldTask) are always merged into the deferred
+// set, so a committed Reviewer CI handoff with an owed verified cleanup is
+// excluded from Claim and ClaimExcluding alike. An empty exclusion behaves
+// exactly like Claim.
 func (s *Store) ClaimExcluding(ctx context.Context, capacity int, enabledRepos []string,
 	exclude ClaimExclusion) (Task, bool, error) {
+	// The holds mutex spans the whole admission transaction, so a concurrent
+	// HoldTask or ReleaseTaskHold can never slip between the exclusion and
+	// the serialized claim. The caller's own Deferred entries are preserved
+	// verbatim — including explicit false values, which stay admittable.
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	if len(s.holds) != 0 {
+		merged := make(map[string]bool, len(exclude.Deferred)+len(s.holds))
+		for id, excluded := range exclude.Deferred {
+			merged[id] = excluded
+		}
+		for id := range s.holds {
+			merged[id] = true
+		}
+		exclude.Deferred = merged
+	}
 	var selected Task
 	err := s.Change(ctx, func(tx *Tx) error {
 		settings, err := tx.NodeOverride()

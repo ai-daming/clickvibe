@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -155,5 +156,114 @@ func TestClaimExcludingSkipsDeferredMergePriority(t *testing.T) {
 		ClaimExclusion{Deferred: map[string]bool{deferredRunning.ID: true}})
 	if err != nil || !claimed || task.ID != mergeHandoff.ID || task.State != Merging || task.ResumeState != "" {
 		t.Fatalf("the admitted merge hand-off lost its priority: %+v claimed=%t %v", task, claimed, err)
+	}
+}
+
+// TestClaimHonorsStoreTaskHold is the focused regression for the Store-owned
+// synchronized task hold: a committed detached Reviewer CI handoff with an
+// owed verified cleanup holds exactly its own task out of every admission —
+// plain Claim and ClaimExcluding alike, including slot counts and the queued
+// merge priority — irrespective of process liveness, while unrelated tasks
+// stay claimable. Releasing the hold after the verified cleanup restores the
+// ordinary admission, and the retained reason stays a redacted single line.
+func TestClaimHonorsStoreTaskHold(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	repo := "org/hold"
+	heldRunning := seedClaimTask(t, db, repo, 1, now)
+	heldReply := seedClaimTask(t, db, repo, 2, now.Add(time.Second))
+	heldMerge := seedClaimTask(t, db, repo, 3, now.Add(2*time.Second))
+	ordinary := seedClaimTask(t, db, repo, 4, now.Add(3*time.Second))
+	if _, err := db.UpdateTask(ctx, heldRunning.ID, Queued, func(t *Task) error { t.State = Running; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpdateTask(ctx, heldReply.ID, Queued, func(t *Task) error { t.ResumeState = Running; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpdateTask(ctx, heldMerge.ID, Queued, func(t *Task) error { t.ResumeState = Merging; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	const cause = "committed detached Reviewer CI handoff cleanup deferred: shim close refused: [REDACTED]"
+	db.HoldTask(heldRunning.ID, cause)
+	db.HoldTask(heldReply.ID, cause)
+	db.HoldTask(heldMerge.ID, cause)
+	// The hold is synchronized store state: the retained reason stays the
+	// caller-redacted bounded single-line diagnostic with credentials
+	// suppressed, and re-holding refreshes it.
+	db.HoldTask(heldReply.ID, cause+" refreshed")
+	for id, want := range map[string]string{
+		heldRunning.ID: cause, heldReply.ID: cause + " refreshed", heldMerge.ID: cause,
+	} {
+		retained, held := db.TaskHold(id)
+		if !held || retained != want || strings.ContainsAny(retained, "\n\r") || len(retained) > 300 {
+			t.Fatalf("the retained hold reason must stay the redacted bounded single line: %q held=%t", retained, held)
+		}
+	}
+	// Capacity one: the held running successor must keep no slot, the held
+	// queued reply no candidate and the held merge hand-off no priority, so
+	// the unrelated FIFO task is admitted — through plain Claim.
+	task, claimed, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !claimed || task.ID != ordinary.ID {
+		t.Fatalf("the held rows must keep unrelated work claimable via Claim: %+v claimed=%t %v", task, claimed, err)
+	}
+	if _, err := db.UpdateTask(ctx, ordinary.ID, Running, func(t *Task) error { t.State = Merged; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// ClaimExcluding merges the hold into its deferred set inside the same
+	// transaction lock. The caller's own entries are preserved verbatim: a
+	// held task stays fenced even against an explicit false entry, and once
+	// released the same false entry keeps it admittable instead of becoming
+	// an exclusion.
+	task, claimed, err = db.ClaimExcluding(ctx, 1, []string{repo},
+		ClaimExclusion{Deferred: map[string]bool{heldReply.ID: false}})
+	if err != nil || claimed {
+		t.Fatalf("the hold must fence the reply against the caller's explicit false: %+v claimed=%t %v", task, claimed, err)
+	}
+	db.ReleaseTaskHold(heldReply.ID)
+	if _, held := db.TaskHold(heldReply.ID); held {
+		t.Fatal("the released hold must be gone")
+	}
+	task, claimed, err = db.ClaimExcluding(ctx, 1, []string{repo},
+		ClaimExclusion{Deferred: map[string]bool{heldReply.ID: false}})
+	if err != nil || !claimed || task.ID != heldReply.ID || task.State != Running || task.ResumeState != "" {
+		t.Fatalf("the caller's explicit false must survive the hold merge verbatim: %+v claimed=%t %v", task, claimed, err)
+	}
+	if _, err := db.UpdateTask(ctx, heldReply.ID, Running, func(t *Task) error { t.State = Merged; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Only the verified cleanup of the merge hand-off itself restores its
+	// priority; the still-held running successor keeps blocking nothing.
+	db.ReleaseTaskHold(heldMerge.ID)
+	task, claimed, err = db.ClaimExcluding(ctx, 1, []string{repo}, ClaimExclusion{})
+	if err != nil || !claimed || task.ID != heldMerge.ID || task.State != Merging || task.ResumeState != "" {
+		t.Fatalf("the released merge hand-off must regain its priority: %+v claimed=%t %v", task, claimed, err)
+	}
+	db.ReleaseTaskHold(heldRunning.ID)
+	db.ReleaseTaskHold(heldMerge.ID)
+	if _, held := db.TaskHold(heldRunning.ID); held {
+		t.Fatal("the released hold must be gone")
+	}
+}
+
+func TestTerminalResourcesSkipsTasksWithReviewerCleanupOwed(t *testing.T) {
+	db := openTestStore(t, 100)
+	ctx := t.Context()
+	task := seedClaimTask(t, db, "fixture/repo", 1, time.Now().UTC())
+	if _, err := db.UpdateTask(ctx, task.ID, Queued, func(current *Task) error {
+		current.State = Cancelled
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	db.HoldTask(task.ID, "Reviewer cleanup pending")
+	if tasks, err := db.TerminalResources(ctx); err != nil || len(tasks) != 0 {
+		t.Fatalf("terminal maintenance can see a held task: %v (%v)", tasks, err)
+	}
+
+	db.ReleaseTaskHold(task.ID)
+	if tasks, err := db.TerminalResources(ctx); err != nil || len(tasks) != 1 || tasks[0].ID != task.ID {
+		t.Fatalf("terminal maintenance cannot see the released task: %v (%v)", tasks, err)
 	}
 }

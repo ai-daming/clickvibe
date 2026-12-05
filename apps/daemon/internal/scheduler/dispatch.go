@@ -55,12 +55,13 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 	var sessionsMu sync.Mutex
 	sessions := make(map[string]bool)
 	// tracked maps every task with a live execution to the task revision
-	// observed when the dispatch began tracking it; deferred holds the task
-	// IDs whose committed Reviewer CI handoff deferred its teardown. Both are
-	// only touched under sessionsMu, which the finalization shares with the
-	// claim loop so no admission pass observes a torn state.
+	// observed when the dispatch began tracking it. It is only touched under
+	// sessionsMu, which the finalization shares with the claim loop so no
+	// admission pass observes a torn state. A deferred committed Reviewer CI
+	// handoff keeps its exclusion through the Store-owned synchronized task
+	// hold instead, so the hold also covers startup recovery and outlives
+	// this dispatch lifetime's session map.
 	tracked := make(map[string]int64)
-	deferred := make(map[string]bool)
 	track := func(task store.Task, run func() error) {
 		running.Add(1)
 		go func() {
@@ -68,10 +69,10 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 			err := run()
 			sessionsMu.Lock()
 			// A parked controller normally consumes the re-claim itself.
-			// Finalization must share the Claim lock, and the deferred
-			// marker recorded here outlives the session for the rest of the
-			// dispatch lifetime so a durable successor never strands a slot.
-			finishTask(admissionCtx, db, task, err, sessions[task.ID], deferred)
+			// Finalization must share the Claim lock, and the hold recorded
+			// on the Store during finalization is observed by every later
+			// admission pass, so a durable successor never strands a slot.
+			finishTask(admissionCtx, db, task, err, sessions[task.ID])
 			delete(sessions, task.ID)
 			delete(tracked, task.ID)
 			sessionsMu.Unlock()
@@ -96,8 +97,7 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 				var claimed bool
 				sessionsMu.Lock()
 				task, claimed, err = db.ClaimExcluding(admissionCtx, capacity, repos, store.ClaimExclusion{
-					Deferred: deferred,
-					Tracked:  tracked,
+					Tracked: tracked,
 				})
 				if err != nil || !claimed {
 					sessionsMu.Unlock()
@@ -127,17 +127,18 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 	}
 }
 
-func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool,
-	deferred map[string]bool) {
+func finishTask(ctx context.Context, db *store.Store, task store.Task, err error, reclaimed bool) {
 	if errors.Is(err, store.ErrDeferredReviewerCleanup) {
 		// A committed detached Reviewer CI handoff deferred its verified
 		// teardown: the route, sidecar, scratch and recovery run stay
-		// committed, so the row is preserved untouched and the task is kept
-		// out of this dispatch lifetime's admissions; only the restart
-		// settle path recovers it.
-		deferred[task.ID] = true
+		// committed, so the row is preserved untouched and the Store-owned
+		// synchronized task hold keeps exactly this task out of admissions
+		// (including slot counts and merge priority) until the restart settle
+		// path verifies the cleanup. Unrelated tasks stay claimable.
+		cause := github.SummarizeDiagnostic(err.Error())
+		db.HoldTask(task.ID, cause)
 		log.Printf("task %s: %s. To recover the committed Reviewer CI handoff, restart the daemon to settle the deferred teardown.",
-			task.ID, github.SummarizeDiagnostic(err.Error()))
+			task.ID, cause)
 		return
 	}
 	if ctx.Err() != nil {

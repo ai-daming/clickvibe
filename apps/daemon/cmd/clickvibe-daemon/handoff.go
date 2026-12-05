@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
@@ -96,9 +97,12 @@ func eligibleRunners(ctx context.Context, db *store.Store, task store.Task, reco
 			return taskAdoption{task: task, reviewerCI: true}, err
 		}
 		if available {
-			selected := meta
-			plan.reviewer, plan.reviewerCI = &selected, true
+			if err := authenticateReviewerRunner(ctx, meta); err != nil {
+				return taskAdoption{task: task, reviewerCI: true}, err
+			}
 		}
+		selected := meta
+		plan.reviewer, plan.reviewerCI = &selected, true
 	}
 	if plan.reviewerCI {
 		return plan, nil
@@ -236,29 +240,58 @@ func runnerAvailable(ctx context.Context, meta shim.Meta) (bool, error) {
 	return false, nil
 }
 
+// Authenticate before attaching the execution. Opening a new Shim lease
+// after adoption would invalidate the adopted driver's lease.
+func authenticateReviewerRunner(ctx context.Context, meta shim.Meta) error {
+	shimLive, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
+	if err != nil {
+		return err
+	}
+	if !shimLive {
+		childLive, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime)
+		if err != nil {
+			return err
+		}
+		if childLive {
+			return fmt.Errorf("previous child of shim %s is still running and its Shim is unavailable", meta.ShimID)
+		}
+		return nil
+	}
+	client, err := shim.Attach(ctx, meta)
+	if err != nil {
+		return fmt.Errorf("authenticate live Shim %s: %w", meta.ShimID, err)
+	}
+	return client.Close()
+}
+
 type unattachedRunners map[string][]shim.Meta
+
+// Unattached liveness accounts for unknown executions. It cannot prove
+// that a committed Reviewer handoff finished cleaning up its resources.
+func unattachedRunnerMayBeLive(ctx context.Context, meta *shim.Meta) bool {
+	if exit, err := shim.ReadExit(meta.Dir); err == nil && !exit.FinishedAt.IsZero() &&
+		!recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) {
+		return false
+	}
+	if meta.ChildPID <= 0 {
+		latest, err := shim.ReadMeta(meta.Dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		if err != nil || latest.ShimID != meta.ShimID || latest.TaskID != meta.TaskID {
+			return true
+		}
+		*meta = latest
+	}
+	return recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) ||
+		recovery.ProcessMayBeLive(ctx, meta.ShimPID, meta.ShimStartTime)
+}
 
 func (runners unattachedRunners) refresh(ctx context.Context, db *store.Store) {
 	for taskID, records := range runners {
 		active := false
-		for i, meta := range records {
-			if exit, err := shim.ReadExit(meta.Dir); err == nil && !exit.FinishedAt.IsZero() &&
-				!recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) {
-				continue
-			}
-			if meta.ChildPID <= 0 {
-				latest, err := shim.ReadMeta(meta.Dir)
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				if err != nil || latest.ShimID != meta.ShimID || latest.TaskID != taskID {
-					active = true
-					break
-				}
-				meta, records[i] = latest, latest
-			}
-			if recovery.ProcessMayBeLive(ctx, meta.ChildPID, meta.ChildStartTime) ||
-				recovery.ProcessMayBeLive(ctx, meta.ShimPID, meta.ShimStartTime) {
+		for i := range records {
+			if unattachedRunnerMayBeLive(ctx, &records[i]) {
 				active = true
 				break
 			}
@@ -293,7 +326,10 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 		plan, err := eligibleRunners(ctx, db, task, metas)
 		if err != nil {
 			if plan.reviewerCI {
-				log.Printf("select detached Reviewer CI handoff for %s: %v", task.IssueKey, err)
+				cause := github.SummarizeDiagnostic(err.Error())
+				db.HoldTask(taskID, cause)
+				log.Printf("select detached Reviewer CI handoff for %s: %s. Inspect the runner records before restarting the daemon.",
+					task.IssueKey, cause)
 			} else if err := markAttachFailure(ctx, db, task, err); err != nil {
 				return nil, nil, err
 			}
@@ -301,8 +337,24 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 			continue
 		}
 		if plan.reviewer != nil || len(plan.actors) != 0 {
-			plans = append(plans, plan)
 			skip[taskID] = true
+			if plan.reviewerCI {
+				// Only the verified Reviewer record can leave the global guard.
+				siblings := slices.DeleteFunc(metas, func(meta shim.Meta) bool {
+					return meta.ShimID == plan.reviewer.ShimID
+				})
+				unattached[taskID] = siblings
+				if slices.ContainsFunc(siblings, func(sibling shim.Meta) bool {
+					return unattachedRunnerMayBeLive(ctx, &sibling)
+				}) {
+					const cause = "another runner for the same task may still be live"
+					db.HoldTask(taskID, cause)
+					log.Printf("select detached Reviewer CI handoff for %s: %s. Inspect the runner records before restarting the daemon.", task.IssueKey, cause)
+					continue
+				}
+				db.HoldTask(taskID, "committed detached Reviewer CI handoff cleanup pending startup settlement")
+			}
+			plans = append(plans, plan)
 		}
 	}
 	if err := recovery.Startup(ctx, db, skip); err != nil {
@@ -354,6 +406,7 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 					if store.IsActive(current.State) {
 						executions = append(executions, plan.execution)
 					}
+					continue
 				}
 				unattached[taskID] = slices.DeleteFunc(unattached[taskID], func(meta shim.Meta) bool {
 					if plan.plan.reviewer != nil && meta.ShimID == plan.plan.reviewer.ShimID {
@@ -366,7 +419,13 @@ func adoptRunners(ctx, runCtx context.Context, rt *service.Runtime, engine *runn
 				continue
 			}
 			if plan.plan.reviewerCI {
-				log.Printf("clean up detached Reviewer CI handoff for %s: %v", plan.execution.Task.IssueKey, err)
+				if errors.Is(err, runner.ErrUnverifiedReviewerAttachment) {
+					unattached[taskID] = append(unattached[taskID], *plan.plan.reviewer)
+				}
+				cause := github.SummarizeDiagnostic(err.Error())
+				db.HoldTask(taskID, cause)
+				log.Printf("clean up detached Reviewer CI handoff for %s: %s. To recover, restart the daemon after the local cleanup blocker is cleared.",
+					plan.execution.Task.IssueKey, cause)
 				continue
 			}
 			if err := markAttachFailure(ctx, db, plan.execution.Task, err); err != nil {

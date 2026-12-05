@@ -341,6 +341,10 @@ macOS 使用 [launchd 模板](../../apps/daemon/deploy/com.clickvibe.daemon.plis
 EnvironmentFile=-%h/.config/clickvibe/proxy.env
 ```
 
+Reviewer 的 CI handoff 已提交、但本地清理尚未完成时，Store 暂停该任务的领单并将它排除在槽位、公平分配和合并优先级计数之外。运行期在提交路由前登记 hold，重启后用 SQLite 中的精确关联与冻结 continuation 重建。只有身份可验证的唯一 Reviewer 记录适用任务级 hold。未知、重复或冲突的存活记录继续暂停全局领单，同一任务存在未验证的存活 runner 时暂缓清理和后继执行。
+
+进程退出后，hold 仍保留到 scratch 清理及 continuation 移除都完成。此前终态维护保留该任务的工作树和 Shim journal。清理失败会记录单行、限长、脱敏的本地原因，后续启动重新核验并清理。
+
 ---
 
 ## 10. 迭代升级清单与验收标准（面向 Coding Agent）
