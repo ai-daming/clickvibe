@@ -640,14 +640,13 @@ func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review
 	}
 }
 
-// resumeReviewerRole keeps the frozen launch model and same-backend settings.
+// resumeReviewerRole reuses the repo role when its backend and model match
+// the frozen launch configuration.
 func resumeReviewerRole(repo config.Repo, binding reviewContinuation) config.Role {
-	role := repo.Roles.Reviewer
-	if role.Backend != binding.Backend {
-		role = config.Role{Backend: binding.Backend}
+	if repo.Roles.Reviewer.Backend == binding.Backend && repo.Roles.Reviewer.Model == binding.ConfiguredModel {
+		return repo.Roles.Reviewer
 	}
-	role.Model = binding.ConfiguredModel
-	return role
+	return config.Role{Backend: binding.Backend, Model: binding.ConfiguredModel}
 }
 
 // ResumeReviewer reattaches the exact detached Reviewer run. Both live and

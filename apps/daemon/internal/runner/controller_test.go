@@ -542,7 +542,10 @@ func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
 	lead := nextValue(t, h.ctx, h.lead)
 	nextValue(t, h.ctx, lead.initial)
 	worker, initial := h.startWorker(t, "resumable", "b")
-	initial.finish(t, "first turn")
+	if model := sessionModel(nextValue(t, h.ctx, initial.starts)); model != "" {
+		t.Fatalf("backend-default worker start carried a model override: %q", model)
+	}
+	initial.settle(t, SessionEvent{Text: "first turn", Usage: Usage{In: 12, Out: 3}, Model: "reported-worker-model"})
 	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
 	nextValue(t, h.ctx, initial.exited)
 
@@ -554,6 +557,9 @@ func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
 	cfg := nextValue(t, h.ctx, resumed.starts)
 	if !cfg.Resume || cfg.WorkDir != worker.WorktreePath || cfg.SessionID != "mock-thread" {
 		t.Fatalf("reclaimed actor did not reopen its original session/worktree: %+v", cfg)
+	}
+	if model := sessionModel(cfg); model != "reported-worker-model" {
+		t.Fatalf("resumed start did not reuse the first turn's reported model: %q", model)
 	}
 	if prompt := nextValue(t, h.ctx, resumed.initial); prompt != "new assignment" {
 		t.Fatalf("lost resumed prompt: %s", prompt)
@@ -1218,17 +1224,25 @@ func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
 	}
 
 	workerRT := &controllerActor{actor: store.Actor{
-		ID: "w-1", Role: "worker", Backend: config.BackendCodex, Model: "resolved-worker-model", WorktreePath: "/tmp/w1",
+		ID: "w-1", Role: "worker", Backend: config.BackendCodex, Model: "legacy-worker-model", WorktreePath: "/tmp/w1",
 	}}
 	workerCfg := c.sessionConfig(workerRT)
-	if model := sessionModel(workerCfg); model != "" {
-		t.Fatalf("recorded worker model unexpectedly became an override: %q", model)
+	if model := sessionModel(workerCfg); model != "legacy-worker-model" {
+		t.Fatalf("explicit legacy worker model not preserved over repo default: %q", model)
 	}
 	if workerCfg.Role.Sandbox != config.SandboxDangerFullAccess {
 		t.Fatalf("worker sessionConfig sandbox = %q, want %q", workerCfg.Role.Sandbox, config.SandboxDangerFullAccess)
 	}
 	if workerCfg.Role.DelegatePi == nil || workerCfg.Role.DelegatePi.Model != "glm-5.3-flash" {
 		t.Fatalf("worker sessionConfig DelegatePi = %+v, want preserved delegate_pi", workerCfg.Role.DelegatePi)
+	}
+
+	// An unresolved stored actor model keeps the repo default: no override.
+	defaultWorkerRT := &controllerActor{actor: store.Actor{
+		ID: "w-2", Role: "worker", Backend: config.BackendCodex, Model: "default", WorktreePath: "/tmp/w2",
+	}}
+	if model := sessionModel(c.sessionConfig(defaultWorkerRT)); model != "" {
+		t.Fatalf("unresolved default worker model unexpectedly became an override: %q", model)
 	}
 
 	var driverRoles []config.Role

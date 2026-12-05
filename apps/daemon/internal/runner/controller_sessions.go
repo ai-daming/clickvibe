@@ -45,8 +45,9 @@ type actorUpdate struct {
 	err       error
 }
 
-// actorRole preserves actor overrides and applies same-backend settings.
-// A resolved default in actor history must not become a command override.
+// actorRole builds the runtime Role for a Lead or Worker actor, keeping its
+// persisted backend/model while preserving configured execution settings such
+// as Sandbox and DelegatePi when the backend still matches the repo role.
 func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	role := config.Role{Backend: actor.Backend, Model: actor.Model}
 	var configured config.Role
@@ -61,9 +62,6 @@ func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	if configured.Backend == "" || configured.Backend == actor.Backend {
 		role.Sandbox = configured.Sandbox
 		role.DelegatePi = configured.DelegatePi
-	}
-	if configured.Backend == actor.Backend && store.ModelUnresolved(configured.Model) {
-		role.Model = configured.Model
 	}
 	return role
 }

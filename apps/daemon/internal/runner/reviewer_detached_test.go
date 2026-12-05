@@ -367,6 +367,17 @@ func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
 	}
 }
 
+func TestResumeReviewerRoleIgnoresResolvedRunModelMatch(t *testing.T) {
+	repo := config.Repo{Roles: config.Roles{Reviewer: config.Role{
+		Backend: "pi", Model: "pi-actual", Sandbox: config.SandboxReadOnly,
+	}}}
+	binding := reviewContinuation{Backend: "pi", ConfiguredModel: "default", Model: "pi-actual"}
+	want := config.Role{Backend: "pi", Model: "default"}
+	if got := resumeReviewerRole(repo, binding); got != want {
+		t.Fatalf("resumed role = %+v, want %+v", got, want)
+	}
+}
+
 func TestDetachedReviewerOfflineGapExitResume(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
 	repo.Roles.Reviewer.Model = ""
