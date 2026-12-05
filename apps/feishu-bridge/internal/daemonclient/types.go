@@ -87,6 +87,15 @@ type TaskRun struct {
 // Progress is the typed payload of run.progress events. ActorID/Attempt
 // identify the persistent worker actor and its 1-based turn index; legacy
 // daemons omit both, so zero values mean unknown.
+//
+// Type/Action keep the daemon producer's wire vocabulary so no new wire
+// fields are needed: known Type values are "turn", "message", "thinking",
+// "bash", "file_edit", "file_read", "transport_notice" and "result";
+// Action embeds the concrete target — the full shell command after
+// "bash ", the relative path after "file_edit "/"file_read ", the fixed
+// transport forms ("reconnect n/m", "fallback", "fallback https") — and
+// thinking frames may carry the explicitly public AnalysisSummary (model
+// commentary or provider reasoning summary, never raw private reasoning).
 type Progress struct {
 	RunID           int64     `json:"run_id"`
 	TaskID          string    `json:"task_id"`

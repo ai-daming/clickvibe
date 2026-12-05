@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
@@ -895,5 +896,154 @@ func TestIntakeCardSupersededCompletionStoreFault(t *testing.T) {
 	}
 	if fx.patches.Load() != 0 {
 		t.Fatalf("recovery PATCHed: %d, want 0", fx.patches.Load())
+	}
+}
+
+// TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections pins the
+// issue #288 fallback contract on the production loop: the text-bearing
+// fallback for a definitively refused finished card is built from the same
+// sanitized sections the card carries (worker summary, grouped per-actor
+// detail, legacy timeline — here from an UNSANITIZED legacy persisted
+// payload including groups), redacted before clipping, persisted EXACTLY in
+// the conversion transaction, and delivered as that identical text now and
+// on the retry with no second card PATCH.
+func TestIntakeCardPatchRejectionFallbackCarriesSanitizedSections(t *testing.T) {
+	secret := "ghp_" + strings.Repeat("a", 30)
+	fx := &intakeCardFixture{
+		patchStatus:  http.StatusForbidden,
+		patchBody:    `{"code":99991672,"msg":"permission denied"}`,
+		failNextText: 1,
+	}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	completeIntakeCardAnchor(t, ctx, h)
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	progressPayload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", IntakeCard: &store.IntakeCard{
+		Anchor: intakeCardAnchor, Phase: "reviewing",
+		Workers: []store.ExecutionWorker{{RunID: 9, ActorID: "w-1", Turn: 2,
+			Title: "🛠️ 组件接入（第 2 轮）", Status: "running", Activity: "正在思考", UpdatedAt: at}},
+		Groups: []store.ExecutionGroup{
+			{Role: "worker", ActorID: "w-1", RunID: 9, Title: "🛠️ 组件接入（第 2 轮）", Events: []store.ExecutionStep{
+				{Text: "已派发", At: at},
+				{Text: "运行测试 · go test ./internal/runner", At: at.Add(time.Second)},
+				{Text: "未完成 · token " + secret + " rejected", At: at.Add(2 * time.Second)},
+			}},
+			{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{{Text: "已开始", At: at}}},
+		},
+		ExecutionSteps: []store.ExecutionStep{
+			{Text: "🛠️ 组件接入 · 连接重试中（2/5） Bearer " + secret, Since: at, At: at.Add(time.Second), Count: 2},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progressKey := intakeCardAnchor + "/update/state/reviewing/1"
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: progressKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: progressPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, progressKey, "om_progress"); err != nil {
+		t.Fatal(err)
+	}
+	finalKey := intakeCardAnchor + "/done"
+	queueIntakeCardRow(t, ctx, h, finalKey,
+		"评审完成 · 凭据 "+secret+" 已轮换。",
+		&store.IntakeCard{Anchor: intakeCardAnchor, Phase: "reviewing", Finished: true})
+
+	h.pollOutbox(t, ctx)
+
+	// Exactly one refused PATCH, then the fallback text (its send failed
+	// once and stays pending): the persisted payload text is the exact
+	// rendered fallback and carries no cleartext secret.
+	if fx.patches.Load() != 1 {
+		t.Fatalf("PATCHes=%d, want exactly 1", fx.patches.Load())
+	}
+	if got := len(fx.replyTexts); got != 1 {
+		t.Fatalf("text attempts=%d, want the failed first fallback send only", got)
+	}
+	item, err := h.db.OutboxItem(ctx, finalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p store.OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" {
+		t.Fatalf("converted payload kept card data: %+v", p)
+	}
+	fallback := p.Text
+	for _, want := range []string{
+		"评审完成 · 凭据 [REDACTED] 已轮换。",
+		"本轮已派发 1 个 Worker · 执行中 1 · 已完成 0 · 未完成 0",
+		"🛠️ 组件接入（第 2 轮）",
+		"23:46:14 · 运行测试 · go test ./internal/runner",
+		"23:46:15 · 未完成 · token [REDACTED] rejected",
+		"23:46:13–23:46:14 · 🛠️ 组件接入 · 连接重试中（2/5） Bearer [REDACTED] ×2",
+	} {
+		if !strings.Contains(fallback, want) {
+			t.Fatalf("durable fallback missing %q in %q", want, fallback)
+		}
+	}
+	if strings.Contains(fallback, secret) {
+		t.Fatalf("durable fallback leaked the legacy secret: %q", fallback)
+	}
+	// Every sanitized section fits inside the ordinary outgoing budget, so
+	// the send below never re-clips.
+	if utf8.RuneCountInString(fallback) > feishu.PlainOutgoingBudget(0) {
+		t.Fatalf("fallback exceeded the text budget: %d runes", utf8.RuneCountInString(fallback))
+	}
+	if status, messageID, _ := intakeCardRowState(t, ctx, h, finalKey); status != store.OutboxPending || messageID != "" {
+		t.Fatalf("after refused patch and failed text: status=%q receipt=%q", status, messageID)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	// The retry sends the exact same persisted text; the PATCH is never
+	// replayed and the row completes with the stable idempotency UUID.
+	if fx.patches.Load() != 1 {
+		t.Fatalf("retry re-PATCHed: PATCHes=%d", fx.patches.Load())
+	}
+	texts := fx.replyTexts
+	if len(texts) != 2 || texts[0] != texts[1] || texts[1] != fallback {
+		t.Fatalf("retry texts=%q, want the exact persisted fallback twice", texts)
+	}
+	status, messageID, _ := intakeCardRowState(t, ctx, h, finalKey)
+	if status != store.OutboxSent || messageID != "om_fallback_reply" {
+		t.Fatalf("after text retry: status=%q receipt=%q", status, messageID)
+	}
+}
+
+func TestExecutionCardMissingAnchorSendsSanitizedFallback(t *testing.T) {
+	fx := &intakeCardFixture{}
+	h := newIntakeCardHarness(t, fx)
+	ctx := t.Context()
+	const anchor = "execution-card:octo/demo#288"
+	const rawSecret = "private-worker-instructions"
+	const shellSecret = "private-shell-payload"
+	queueIntakeCardRow(t, ctx, h, anchor+"/update/288", "评审完成 · Bearer shortSecret",
+		&store.IntakeCard{Anchor: anchor, Finished: true,
+			Workers: []store.ExecutionWorker{{RunID: 1, Title: "Worker #1（Bearer labelSecret）", Status: "done"}},
+			ExecutionSteps: []store.ExecutionStep{
+				{Text: "Lead · bash echo " + shellSecret},
+			},
+			Groups: []store.ExecutionGroup{{Role: "lead", Title: "Lead", Events: []store.ExecutionStep{
+				{Text: "运行测试 · go test ./internal/runner"},
+				{Text: "cv-worker send worker-1\n" + rawSecret},
+			}}},
+		})
+	h.pollOutbox(t, ctx)
+	if fx.patches.Load() != 0 || fx.reads.Load() != 0 || len(fx.replyTexts) != 1 {
+		t.Fatalf("writes with missing anchor: PATCH=%d GET=%d text=%d", fx.patches.Load(), fx.reads.Load(), len(fx.replyTexts))
+	}
+	got := fx.replyTexts[0]
+	for _, forbidden := range []string{rawSecret, shellSecret, "shortSecret", "labelSecret"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("fallback leaked %q: %q", forbidden, got)
+		}
+	}
+	for _, want := range []string{"评审完成 · Bearer [REDACTED]", "运行测试 · go test ./internal/runner", "🧑‍✈️ Lead"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("fallback missing %q: %q", want, got)
+		}
 	}
 }

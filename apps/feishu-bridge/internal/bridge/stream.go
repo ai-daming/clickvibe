@@ -340,10 +340,14 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		}
 		line := actor + " · " + activity
 		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
-		if kind != transportUnknown {
-			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker)
+		detail := &executionDetail{
+			role: executionGroupRole(progress.Role), actorID: progress.ActorID,
+			runID: progress.RunID, title: actor, text: activity,
 		}
-		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, line, "", progress.TS, worker)
+		if kind != transportUnknown {
+			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker, detail)
+		}
+		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, line, "", progress.TS, worker, detail)
 	case "run.started", "run.finished":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
@@ -357,8 +361,8 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 		if ev.Type == "run.finished" {
 			run.Summary = s.recoveryRunSummary(run.Summary)
 		}
-		line, at, worker := executionRunUpdate(ev.Type, run)
-		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, line, "", at, worker)
+		line, at, worker, detail := executionRunUpdate(ev.Type, run)
+		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, line, "", at, worker, detail)
 	default:
 		return nil // heartbeat, wave and unknown frames carry no notification
 	}
@@ -694,7 +698,7 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 		final = "本轮执行暂停 · 等待人工核对"
 	}
 	ref := boundTaskRef(route, binding, &detail.Task)
-	if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final, detail.UpdatedAt, nil); err != nil {
+	if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final, detail.UpdatedAt, nil, nil); err != nil {
 		return err
 	}
 	s.indexTask(st, route, binding, &detail.Task)
@@ -811,7 +815,7 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 	return nil
 }
 
-func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker) error {
+func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker, detail *executionDetail) error {
 	notice := executionNoticeIdentity(progress.TaskID, progress.ActorID, progress.Role, progress.RunID)
 	key := transportNoticeKey{notice: notice, kind: kind}
 	now := s.now()
@@ -820,7 +824,9 @@ func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, even
 			return nil
 		}
 	}
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, notice)
+	// Issue #288: the notice text is the actor's next rolling detail; the
+	// throttle and terminal gates above are untouched.
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, detail, notice)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)

@@ -125,6 +125,10 @@ const (
 	// intakeCardMarker is the OutboundPayload JSON key of IntakeCard; keep
 	// it in sync with the struct tag.
 	intakeCardMarker = "intake_card"
+
+	// textMarker is the OutboundPayload JSON key of Text; keep it in sync
+	// with the struct tag.
+	textMarker = "text"
 )
 
 // IntakeCard references the first message for a single batch of chat turns.
@@ -153,6 +157,12 @@ type IntakeCard struct {
 	// absent.
 	PRURL       string `json:"pr_url,omitempty"`
 	MergedTitle string `json:"merged_title,omitempty"`
+	// Groups carries the per-actor rolling detail windows of issue #288:
+	// Lead, every worker and the reviewer each keep their own bounded list
+	// of detailed activities instead of interleaving in ExecutionSteps.
+	// Optional with omitempty so legacy persisted payloads (only Workers /
+	// ExecutionSteps) decode unchanged and keep rendering their history.
+	Groups []ExecutionGroup `json:"activity_groups,omitempty"`
 }
 
 type ExecutionStep struct {
@@ -179,6 +189,29 @@ type ExecutionNotice struct {
 }
 
 const ExecutionHistoryLimit = 16
+
+// ExecutionGroupDetailLimit bounds one actor group's rolling detail window
+// (issue #288): each Lead, worker and reviewer group shows only its latest
+// detailed activities; older events roll off.
+const ExecutionGroupDetailLimit = 3
+
+// ExecutionGroupLimit bounds the card's total group count so many
+// concurrent actors cannot blow the card budget; the group whose latest
+// event is oldest rolls off first.
+const ExecutionGroupLimit = 12
+
+// ExecutionGroup is one actor's rolling window of detailed execution
+// activity (issue #288). Worker groups are identified by the persistent
+// actor id with the legacy run id as fallback; Lead and Reviewer keep
+// stable role groups. Events holds at most ExecutionGroupDetailLimit
+// steps, oldest first; every text is already sanitized when persisted.
+type ExecutionGroup struct {
+	Role    string          `json:"role,omitempty"` // lead | worker | reviewer
+	ActorID string          `json:"actor_id,omitempty"`
+	RunID   int64           `json:"run_id,omitempty"`
+	Title   string          `json:"title"`
+	Events  []ExecutionStep `json:"events,omitempty"`
+}
 
 type ExecutionWorker struct {
 	RunID int64 `json:"run_id"`
@@ -570,6 +603,22 @@ func removePayloadKeys(payload []byte, keys ...string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// replacePayloadText sets the top-level text key to text, preserving every
+// other key byte-exact: nested values stay json.RawMessage, so unknown keys
+// and number literals from older producers survive.
+func replacePayloadText(payload []byte, text string) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return nil, err
+	}
+	quoted, err := json.Marshal(text)
+	if err != nil {
+		return nil, err
+	}
+	fields[textMarker] = quoted
+	return json.Marshal(fields)
+}
+
 // recognizedIntakeAnchor reports whether anchor matches the production
 // Intake anchor shape notice:intake:<id>:card:<through> written by
 // intakeCardKey in internal/intake/runner.go, with non-empty components.
@@ -635,8 +684,11 @@ func decodeCardPatchUpdate(item Outbox, key string) (OutboundPayload, error) {
 // payload marker to the target. Only the first claim returns true; the same
 // target re-verifies read-only false; a mismatched target or any missing,
 // undecodable, non-card or non-pending row errors out. Status and receipts
-// stay untouched; callers must not touch Feishu before this commit.
-func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string) (bool, error) {
+// stay untouched; callers must not touch Feishu before this commit. An
+// optional non-empty fallback text replaces the payload text inside the
+// same conversion transaction, so the exact rendered fallback (final text
+// plus sanitized sections) is what a later ordinary send delivers.
+func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID string, fallbackText ...string) (bool, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return false, errors.New("execution card patch requires the target feishu message id")
 	}
@@ -673,7 +725,7 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 					// re-enter this PATCH/claim path. A failed conversion
 					// aborts the transaction and surfaces as a storage
 					// failure — never the sentinel.
-					if err := convertCardPatchToTextTx(tx, item); err != nil {
+					if err := convertCardPatchToTextTx(tx, item, fallbackText...); err != nil {
 						return err
 					}
 				}
@@ -720,9 +772,18 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 }
 
 // convertCardPatchToTextTx leaves the row key and text delivery data intact
-// so subsequent polls use the existing UUID reconciliation.
-func convertCardPatchToTextTx(tx *Tx, item Outbox) error {
-	encoded, err := removePayloadKeys(item.Payload, intakeCardMarker, executionCardPatchMarker)
+// so subsequent polls use the existing UUID reconciliation. An optional
+// non-empty text replaces the payload text byte-exactly first.
+func convertCardPatchToTextTx(tx *Tx, item Outbox, text ...string) error {
+	payload := item.Payload
+	if len(text) > 0 && strings.TrimSpace(text[0]) != "" {
+		encoded, err := replacePayloadText(payload, text[0])
+		if err != nil {
+			return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
+		}
+		payload = encoded
+	}
+	encoded, err := removePayloadKeys(payload, intakeCardMarker, executionCardPatchMarker)
 	if err != nil {
 		return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
 	}
@@ -979,16 +1040,20 @@ func (o Outbox) CanStagePreflightRecovery() bool {
 // messageID exactly (the same target BeginExecutionCardPatch journaled),
 // and whose card is finished, not CardOnly and carries nonempty text — the
 // app's exact fallback precondition — then removes ONLY the intake_card and
-// execution_card_patch_message_id keys from the payload. Text, routing,
-// reaction and unknown fields survive byte-exact and the row key (the
-// Feishu client UUID) is untouched, so the next poll delivers an ordinary
-// retryable text send with the existing outbox semantics: no second card
-// PATCH can be attempted and the durable final text cannot be lost. Status
-// transitions and receipts are never touched. A missing row is ErrNotFound;
-// any other row — unfinished, CardOnly, text-less, unclaimed,
-// different-target, non-update, anchor-keyed, already parked or sent — is
-// ErrConflict and is left untouched.
-func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string) error {
+// execution_card_patch_message_id keys from the payload. An optional
+// non-empty fallback text replaces the payload text in that same
+// transaction: the app passes the exact rendered fallback (final text plus
+// sanitized sections) so the send now and on every retry delivers that
+// identical text. Text, routing, reaction and unknown fields otherwise
+// survive byte-exact and the row key (the Feishu client UUID) is untouched,
+// so the next poll delivers an ordinary retryable text send with the
+// existing outbox semantics: no second card PATCH can be attempted and the
+// durable final text cannot be lost. Status transitions and receipts are
+// never touched. A missing row is ErrNotFound; any other row — unfinished,
+// CardOnly, text-less, unclaimed, different-target, non-update,
+// anchor-keyed, already parked or sent — is ErrConflict and is left
+// untouched.
+func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID string, fallbackText ...string) error {
 	if strings.TrimSpace(messageID) == "" {
 		return errors.New("card patch text fallback requires the claimed feishu message id")
 	}
@@ -1014,7 +1079,7 @@ func (s *Store) PrepareCardPatchTextFallback(ctx context.Context, key, messageID
 		case !card.Finished || card.CardOnly || p.Text == "":
 			return fmt.Errorf("%w: card patch text fallback %s refused: not a finished text-bearing card", ErrConflict, key)
 		}
-		return convertCardPatchToTextTx(tx, item)
+		return convertCardPatchToTextTx(tx, item, fallbackText...)
 	})
 }
 

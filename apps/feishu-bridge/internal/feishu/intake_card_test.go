@@ -1604,3 +1604,199 @@ func TestReplyIntakeCardCreateSingleWriteStableUUID(t *testing.T) {
 		}
 	})
 }
+
+// --- Issue #288: per-actor grouped sections render as native plain_text
+// divs (first line the actor title, remaining lines its activities) inside
+// the existing progress fold — legacy layout included — and the whole card
+// is capped by the exact twice-encoded JSON size with headroom under the
+// 30 KB ceiling, dropping whole groups only. ---
+
+// panelElements decodes the 处理过程 collapsible_panel children.
+func panelElements(t *testing.T, env cardEnvelopeJSON) []json.RawMessage {
+	t.Helper()
+	var raw []byte
+	for _, el := range env.Body.Elements {
+		var probe struct {
+			Tag string `json:"tag"`
+		}
+		if json.Unmarshal(el, &probe) != nil || probe.Tag != "collapsible_panel" {
+			continue
+		}
+		raw = el
+		break
+	}
+	if raw == nil {
+		t.Fatalf("card carries no collapsible_panel: %s", joinedElements(env))
+	}
+	var panel struct {
+		Elements []json.RawMessage `json:"elements"`
+	}
+	if err := json.Unmarshal(raw, &panel); err != nil {
+		t.Fatalf("decode panel: %v", err)
+	}
+	return panel.Elements
+}
+
+// divLines decodes one plain_text div into its text lines.
+func divLines(t *testing.T, raw json.RawMessage) []string {
+	t.Helper()
+	var div struct {
+		Tag   string        `json:"tag"`
+		Text  plainTextJSON `json:"text"`
+		Lines []string      `json:"-"`
+	}
+	if err := json.Unmarshal(raw, &div); err != nil {
+		t.Fatalf("decode div: %v", err)
+	}
+	if div.Tag != "div" || div.Text.Tag != "plain_text" {
+		t.Fatalf("element is not a plain_text div: %s", string(raw))
+	}
+	return strings.Split(div.Text.Content, "\n")
+}
+
+func TestIntakeCardRendersGroupDivs(t *testing.T) {
+	card := IntakeCardContent{
+		Groups: []IntakeCardGroup{
+			{Title: "🧑‍✈️ Lead", Lines: []string{"12:00:01 · 正在思考", "12:00:02 · 运行测试 · go test ./..."}},
+			{Title: "🛠️ 组件接入", Lines: []string{"12:00:03 · 已派发"}},
+			{Title: "   ", Lines: []string{"12:00:04 · 无标题的活动"}},
+			{Title: "🛠️ 空窗口", Lines: nil},
+			{Title: "🛠️ 空行组", Lines: []string{"  ", ""}},
+		},
+		Timeline: []string{"Lead · 连接重试中（2/5）"},
+	}
+	env := decodeCard(t, card)
+	elements := panelElements(t, env)
+	if len(elements) != 3 {
+		t.Fatalf("panel elements = %d, want 2 groups + legacy timeline: %s", len(elements), joinedElements(env))
+	}
+	lead := divLines(t, elements[0])
+	if len(lead) != 3 || lead[0] != "🧑‍✈️ Lead" || lead[1] != "12:00:01 · 正在思考" ||
+		lead[2] != "12:00:02 · 运行测试 · go test ./..." {
+		t.Fatalf("lead group div lines = %q", lead)
+	}
+	worker := divLines(t, elements[1])
+	if len(worker) != 2 || worker[0] != "🛠️ 组件接入" || worker[1] != "12:00:03 · 已派发" {
+		t.Fatalf("worker group div lines = %q", worker)
+	}
+	// The legacy timeline div still renders after the groups.
+	timeline := divLines(t, elements[2])
+	if len(timeline) != 1 || timeline[0] != "Lead · 连接重试中（2/5）" {
+		t.Fatalf("legacy timeline div = %q", timeline)
+	}
+	// Blank-header and activity-less groups are dropped whole: neither the
+	// headerless activity nor the bare 空窗口 header may appear anywhere.
+	for _, orphan := range []string{"无标题的活动", "空窗口", "空行组"} {
+		if strings.Contains(joinedElements(env), orphan) {
+			t.Fatalf("orphaned group content %q rendered: %s", orphan, joinedElements(env))
+		}
+	}
+}
+
+func TestMergedDetailPanelIncludesGroups(t *testing.T) {
+	panel := mergedDetailPanel(IntakeCardContent{
+		Summary:  []string{"本轮已派发 1 个 Worker"},
+		Result:   "交付完成，可验收。",
+		Groups:   []IntakeCardGroup{{Title: "🛠️ 组件接入", Lines: []string{"12:00:03 · 已完成 · 交付"}}},
+		Timeline: []string{"Lead · 连接重试中（2/5）"},
+	})
+	if panel == nil {
+		t.Fatal("merged detail panel = nil")
+	}
+	var divs []string
+	var panelTag string
+	if err := json.Unmarshal(mustJSON(panel), &struct {
+		Tag *string `json:"tag"`
+	}{&panelTag}); err != nil || panelTag != "collapsible_panel" {
+		t.Fatalf("merged panel tag = %q err=%v", panelTag, err)
+	}
+	data, _ := json.Marshal(panel)
+	_ = data
+	// Order: summary, result detail, groups, legacy timeline.
+	var elements struct {
+		Elements []json.RawMessage `json:"elements"`
+	}
+	if err := json.Unmarshal(mustJSON(panel), &elements); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range elements.Elements {
+		lines := divLines(t, raw)
+		divs = append(divs, strings.Join(lines, "\n"))
+	}
+	want := []string{
+		"本轮已派发 1 个 Worker",
+		"交付完成，可验收。",
+		"🛠️ 组件接入\n12:00:03 · 已完成 · 交付",
+		"Lead · 连接重试中（2/5）",
+	}
+	if len(divs) != len(want) {
+		t.Fatalf("merged panel divs = %q, want %q", divs, want)
+	}
+	for i := range want {
+		if divs[i] != want[i] {
+			t.Fatalf("merged panel div %d = %q, want %q", i, divs[i], want[i])
+		}
+	}
+}
+
+func mustJSON(v any) []byte {
+	data, _ := json.Marshal(v)
+	return data
+}
+
+func TestIntakeCardJSONCapsGroupsUnder30KBDoublyEncoded(t *testing.T) {
+	bigLine := "运行测试 · go test ./internal/runner -run " + strings.Repeat("字", 300)
+	var groups []IntakeCardGroup
+	for i := range 12 {
+		lines := make([]string, 0, 3)
+		for j := range 3 {
+			lines = append(lines, bigLine+" "+strconv.Itoa(i)+strconv.Itoa(j))
+		}
+		groups = append(groups, IntakeCardGroup{Title: "🛠️ 大组" + strconv.Itoa(i), Lines: lines})
+	}
+	card := IntakeCardContent{Groups: groups, Phase: "running"}
+	out := intakeCardJSON(card)
+	size := CardWireBytes(out)
+	if size > MaxCardWireBytes {
+		t.Fatalf("twice-encoded card size = %d exceeds the %d ceiling", size, MaxCardWireBytes)
+	}
+	if size > MaxCardWireBytes-CardWireHeadroom {
+		t.Fatalf("twice-encoded card size = %d exceeds the enforced budget %d",
+			size, MaxCardWireBytes-CardWireHeadroom)
+	}
+	env := decodeCard(t, card)
+	elements := panelElements(t, env)
+	// The cap engaged: not all 12 groups fit, so the oldest rolled off.
+	if len(elements) < 2 || len(elements) > 12+1 {
+		t.Fatalf("panel elements = %d", len(elements))
+	}
+	rendered := 0
+	for _, raw := range elements[:len(elements)-1] {
+		lines := divLines(t, raw)
+		if len(lines) < 2 {
+			t.Fatalf("group div lost its header or activities: %q", lines)
+		}
+		rendered++
+	}
+	if rendered == 12 || rendered == 0 {
+		t.Fatalf("group cap did not engage: %d of 12 groups rendered", rendered)
+	}
+	// Oldest groups roll off first: the newest survives, the oldest does
+	// not (the \n after a JSON-escaped title is the escaped form).
+	if !strings.Contains(out, "🛠️ 大组11") || strings.Contains(out, `🛠️ 大组0\n`) {
+		t.Fatalf("cap must keep the newest groups: rendered=%d size=%d", rendered, size)
+	}
+}
+
+func TestIntakeCardJSONWithoutGroupsKeepsLegacyLayout(t *testing.T) {
+	card := IntakeCardContent{Timeline: []string{"步骤一", "步骤二"}, Phase: "running"}
+	env := decodeCard(t, card)
+	elements := panelElements(t, env)
+	if len(elements) != 1 {
+		t.Fatalf("legacy panel elements = %d, want the single timeline div", len(elements))
+	}
+	lines := divLines(t, elements[0])
+	if len(lines) != 2 || lines[0] != "步骤一" || lines[1] != "步骤二" {
+		t.Fatalf("legacy timeline div = %q", lines)
+	}
+}
