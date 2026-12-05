@@ -72,6 +72,179 @@ func TestManagedPathsCanonicalStateAndFreshness(t *testing.T) {
 	}
 }
 
+func TestManagedPathsWorkRootAlias(t *testing.T) {
+	w := newManagedWorktrees(t)
+	moved, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, w.Root); err != nil {
+		t.Fatal(err)
+	}
+	cli := CLI{StateDir: w.StateDir}
+	if err := os.MkdirAll(filepath.Join(w.Root, "octo__demo", "worktrees"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Identity still applies beneath the resolved work root alias; only the
+	// alias itself is resolved, never candidate checkout components.
+	base := filepath.Join(moved, "octo__demo", "worktrees")
+	for _, dir := range []string{
+		filepath.Join(base, "issue-0"),
+		filepath.Join(moved, "octo__demo", "repo.git"),
+		filepath.Join(moved, "issue-7"),
+		filepath.Join(moved, "octo__demo", "issue-7"),
+		filepath.Join(moved, "octo_bad__demo", "worktrees", "issue-7"),
+	} {
+		if _, _, err := cli.prepareManagedPaths(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "checkout identity") {
+			t.Errorf("invalid alias checkout %q: %v", dir, err)
+		}
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(base, "issue-8")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cli.prepareManagedPaths(t.Context(), filepath.Join(base, "issue-8")); err == nil || !strings.Contains(err.Error(), "reject symlink") {
+		t.Fatalf("redirected alias checkout: %v", err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("opened through the checkout symlink: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(filepath.Join(w.StateDir, "agent-tmp")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid checkouts prepared temp state: %v", err)
+	}
+	// A real checkout that Prepare returned under the canonical work root
+	// launches with storage confined to the canonical state directory.
+	lead := mustPrepare(t, w, 7)
+	if !within(moved, lead.Dir) {
+		t.Fatalf("Prepare did not use the canonical Git work root: %s", lead.Dir)
+	}
+	paths, dir, err := cli.prepareManagedPaths(t.Context(), lead.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != lead.Dir || paths.goCache != filepath.Join(w.StateDir, "cache", "go-build") ||
+		paths.tempDir != filepath.Join(w.StateDir, "agent-tmp", "octo__demo", "issue-7", "task") {
+		t.Fatalf("checkout or managed paths are noncanonical: %s, %+v", dir, paths)
+	}
+	if got := gitT(t, lead.Dir, "status", "--porcelain"); got != "" {
+		t.Fatalf("managed temp changed Git status: %q", got)
+	}
+}
+
+func TestManagedPathsAliasSpellingsShareTemp(t *testing.T) {
+	w := newManagedWorktrees(t)
+	moved, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, w.Root); err != nil {
+		t.Fatal(err)
+	}
+	lead := mustPrepare(t, w, 7)
+	t.Chdir(t.TempDir())
+	if err := os.Symlink(w.StateDir, "state-link"); err != nil {
+		t.Fatal(err)
+	}
+	cli := CLI{StateDir: "state-link"}
+	spellings := []string{
+		lead.Dir,
+		filepath.Join("state-link", "worktrees", "octo__demo", "worktrees", "issue-7"),
+		filepath.Join(w.StateDir, "worktrees", "octo__demo", "worktrees", "issue-7"),
+	}
+	var want managedPaths
+	for i, dir := range spellings {
+		paths, checked, err := cli.prepareManagedPaths(t.Context(), dir)
+		if err != nil {
+			t.Fatalf("spelling %d %q: %v", i, dir, err)
+		}
+		if checked != lead.Dir {
+			t.Fatalf("spelling %d identified %q, want %q", i, checked, lead.Dir)
+		}
+		if i == 0 {
+			want = paths
+			if want.tempDir != filepath.Join(w.StateDir, "agent-tmp", "octo__demo", "issue-7", "task") {
+				t.Fatalf("temp left the canonical state directory: %+v", want)
+			}
+			continue
+		}
+		if paths != want {
+			t.Fatalf("spelling %d %q moved managed paths: %+v, want %+v", i, dir, paths, want)
+		}
+	}
+}
+
+func TestManagedPathsMissingReviewUnderAlias(t *testing.T) {
+	w := newManagedWorktrees(t)
+	moved, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, w.Root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(moved, "octo__demo", "worktrees", ".reviews"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	review := filepath.Join(moved, "octo__demo", "worktrees", ".reviews", "issue-9-123")
+	state, err := openManagedState(w.StateDir, config.Proxy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	checkout, dir, err := identifyManagedCheckout(state, w.StateDir, review)
+	if err != nil {
+		t.Fatalf("valid missing review did not identify: %v", err)
+	}
+	if checkout.repoKey != "octo__demo" || checkout.issue != "issue-9" || checkout.temp != "issue-9-123" || dir != review {
+		t.Fatalf("unexpected missing review identity: %+v at %s", checkout, dir)
+	}
+	if _, _, err := (CLI{StateDir: w.StateDir}).prepareManagedPaths(t.Context(), review); err == nil ||
+		!strings.Contains(err.Error(), "open agent checkout") || !strings.Contains(err.Error(), "file does not exist") {
+		t.Fatalf("missing review was not rejected: %v", err)
+	}
+	for _, stored := range []string{"agent-tmp", "cache"} {
+		if _, err := os.Stat(filepath.Join(w.StateDir, stored)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected review prepared %s storage: %v", stored, err)
+		}
+	}
+}
+
+func TestManagedPathsWorkRootResolutionFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause string
+		link  bool
+	}{
+		{"dangling alias", "no such file or directory", true},
+		{"alias link loop", "too many links", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newManagedWorktrees(t)
+			if tc.link {
+				if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), w.Root); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Symlink(w.Root, w.Root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cli := CLI{StateDir: w.StateDir}
+			alias := filepath.Join(w.Root, "octo__demo", "worktrees", "issue-7")
+			if _, _, err := cli.prepareManagedPaths(t.Context(), alias); err == nil ||
+				!strings.Contains(err.Error(), "resolve managed worktrees root") ||
+				!strings.Contains(err.Error(), tc.cause) {
+				t.Fatalf("expected resolved alias failure, got %v", err)
+			}
+			for _, stored := range []string{"agent-tmp", "cache"} {
+				if _, err := os.Stat(filepath.Join(w.StateDir, stored)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed resolution prepared %s storage: %v", stored, err)
+				}
+			}
+		})
+	}
+}
+
 func TestManagedPathsRejectInvalidCheckoutIdentity(t *testing.T) {
 	w := newManagedWorktrees(t)
 	base := filepath.Join(w.Root, "octo__demo", "worktrees")

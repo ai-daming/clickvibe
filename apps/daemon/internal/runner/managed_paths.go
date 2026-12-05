@@ -36,6 +36,14 @@ type managedCheckout struct {
 	repoKey string
 	issue   string
 	temp    string
+	// workRoot is the single work root selected for this checkout and rel
+	// the validated checkout suffix below it, so the traversal walks exactly
+	// what identity validated. When the configured worktrees root is a
+	// symlink the walk opens workRoot at its canonical target; ordinary and
+	// missing roots are walked beneath the pinned state root.
+	workRoot  string
+	rel       string
+	symlinked bool
 }
 
 func managedRepoKey(repo config.Repo) (string, error) {
@@ -58,8 +66,36 @@ func managedIssueNumber(number string) (int, bool) {
 	return n, err == nil && n > 0 && strconv.Itoa(n) == number
 }
 
+// resolveManagedWorkRoot selects the single canonical work root that
+// Worktrees.Prepare accepts: the worktrees directory below the canonical
+// state directory, resolved once per launch. An ordinary or missing root is
+// reached through the pinned state root; a configured symlink root is
+// resolved to its canonical target here. Unexpected Lstat and resolution
+// failures (dangling alias, links beyond the limit) are surfaced instead of
+// silently falling back to the unresolved location.
+func resolveManagedWorkRoot(state *os.Root) (string, bool, error) {
+	joined := filepath.Join(state.Name(), "worktrees")
+	info, err := state.Lstat("worktrees")
+	if errors.Is(err, os.ErrNotExist) {
+		return joined, false, nil
+	}
+	if err != nil {
+		return "", false, managedPathError(config.Proxy{}, "inspect managed worktrees root", joined, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return joined, false, nil
+	}
+	canonical, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", false, managedPathError(config.Proxy{}, "resolve managed worktrees root", joined, err)
+	}
+	return canonical, true, nil
+}
+
 // The persisted Lead, Worker and Reviewer paths all come from Worktrees.
-// Resolve only the configured state alias, never links below worktrees.
+// Match them against the single canonical work root, lexically rebasing the
+// configured state and worktrees alias spellings onto it. Only the state and
+// worktrees aliases are resolved, never candidate checkout components.
 func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedCheckout, string, error) {
 	invalid := errors.New("invalid managed agent checkout identity")
 	if workDir == "" {
@@ -76,32 +112,42 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 		}
 		abs = filepath.Join(state.Name(), rel)
 	}
-	rel, err := filepath.Rel(state.Name(), abs)
+	workRoot, symlinked, err := resolveManagedWorkRoot(state)
 	if err != nil {
 		return managedCheckout{}, "", err
 	}
-	parts := strings.Split(rel, string(filepath.Separator))
-	if len(parts) < 4 || len(parts) > 5 || parts[0] != "worktrees" || parts[2] != "worktrees" {
+	rel := ""
+	if within(filepath.Join(state.Name(), "worktrees"), abs) {
+		rel, err = filepath.Rel(filepath.Join(state.Name(), "worktrees"), abs)
+	} else {
+		rel, err = filepath.Rel(workRoot, abs)
+	}
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return managedCheckout{}, "", invalid
 	}
-	key := parts[1]
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) < 3 || len(parts) > 4 || parts[1] != "worktrees" {
+		return managedCheckout{}, "", invalid
+	}
+	key := parts[0]
 	if _, ok := managedRepoFromKey(key); !ok {
 		return managedCheckout{}, "", invalid
 	}
 	var number string
 	temp := taskTempName
+	leaf := parts[len(parts)-1]
 	switch {
-	case len(parts) == 5 && parts[3] == ".reviews":
-		match := reviewPathPattern.FindStringSubmatch(parts[4])
+	case len(parts) == 4 && parts[2] == ".reviews":
+		match := reviewPathPattern.FindStringSubmatch(leaf)
 		if match == nil {
 			return managedCheckout{}, "", invalid
 		}
-		number, temp = match[1], parts[4]
-	case len(parts) == 4:
+		number, temp = match[1], leaf
+	case len(parts) == 3:
 		var ok bool
-		if number, ok = strings.CutPrefix(parts[3], "issue-"); !ok {
+		if number, ok = strings.CutPrefix(leaf, "issue-"); !ok {
 			var id string
-			number, id, ok = strings.Cut(parts[3], "-sub-")
+			number, id, ok = strings.Cut(leaf, "-sub-")
 			if !ok || !subtaskRe.MatchString(id) {
 				return managedCheckout{}, "", invalid
 			}
@@ -112,7 +158,10 @@ func identifyManagedCheckout(state *os.Root, stateDir, workDir string) (managedC
 	if _, ok := managedIssueNumber(number); !ok {
 		return managedCheckout{}, "", invalid
 	}
-	return managedCheckout{repoKey: key, issue: "issue-" + number, temp: temp}, abs, nil
+	return managedCheckout{
+		repoKey: key, issue: "issue-" + number, temp: temp,
+		workRoot: workRoot, rel: rel, symlinked: symlinked,
+	}, filepath.Join(workRoot, rel), nil
 }
 
 func managedPathError(proxy config.Proxy, action, target string, err error) error {
@@ -221,12 +270,18 @@ func (cli CLI) prepareManagedPaths(ctx context.Context, workDir string) (managed
 	if err != nil {
 		return managedPaths{}, "", managedPathError(cli.Proxy, "identify agent checkout", workDir, err)
 	}
-	parent := state
-	rel, err := filepath.Rel(state.Name(), dir)
-	if err != nil {
-		return managedPaths{}, "", managedPathError(cli.Proxy, "locate agent checkout", dir, err)
+	// Walk the exact root and suffix identity validated; the configured
+	// root is never resolved twice.
+	parent, walk := state, filepath.Join("worktrees", checkout.rel)
+	if checkout.symlinked {
+		work, err := os.OpenRoot(checkout.workRoot)
+		if err != nil {
+			return managedPaths{}, "", managedPathError(cli.Proxy, "open managed worktrees root", checkout.workRoot, err)
+		}
+		defer work.Close()
+		parent, walk = work, checkout.rel
 	}
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+	for _, part := range strings.Split(walk, string(filepath.Separator)) {
 		child, err := openManagedDir(parent, part, false, cli.Proxy)
 		if err != nil {
 			return managedPaths{}, "", err
