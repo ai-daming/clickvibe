@@ -193,12 +193,22 @@ const needsInputIntro = "任务想跟你确认几个问题："
 // attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
+	// Bound replies and external roots both carry the destination bot and
+	// chat in the binding. Resolve its current route before selecting mentions.
+	var route config.Route
+	var scoped bool
+	if s.Config != nil {
+		route, scoped = s.Config.Route(binding.Bot, binding.ChatID)
+		scoped = scoped && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID)
+	}
 	var prefix, instructions string
 	var mentions []string
+	if scoped {
+		mentions = attentionMentions(attention.Kind, binding.RequesterOpenID, route.MergeApprovers)
+	}
 	var core, appendix string
 	switch attention.Kind {
 	case kindNeedsInput:
-		mentions = mentionList(binding.RequesterOpenID)
 		prefix = needsInputIntro
 		instructions = "请在此话题回复。"
 		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
@@ -207,7 +217,6 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		instructions = mergeReadyPrompt
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 	case kindReconcile:
-		mentions = mentionList(binding.RequesterOpenID)
 		prefix = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect)
 		// Split before redacting and flattening the diagnostic, so each block
 		// stays bounded and the appendix heading can still be recognized.
@@ -220,12 +229,8 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		if core == "" && appendix == "" {
 			core, appendix = diagnosticLayers(attention.PromptText)
 		}
-		if s.Config != nil {
-			route, ok := s.Config.Route(binding.Bot, binding.ChatID)
-			if ok && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID) &&
-				sameOpenAttention(detail.Attention, &attention) {
-				instructions = recoveryNotice("", route, binding, &detail, nil)
-			}
+		if scoped && sameOpenAttention(detail.Attention, &attention) {
+			instructions = recoveryNotice("", route, binding, &detail, nil)
 		}
 	}
 	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
@@ -402,6 +407,38 @@ func mentionList(ids ...string) []string {
 		return nil
 	}
 	return out
+}
+
+// feishuOpenIDRe mirrors feishu.openIDRe. The card parity test checks that
+// the bridge and sender accept the same IDs without normalization.
+var feishuOpenIDRe = regexp.MustCompile(`^ou_[0-9a-zA-Z]{32}$`)
+
+// trustedMentionIDs stably filters and dedupes candidate mention ids to
+// sender-trusted open_ids, preserving first-seen order.
+func trustedMentionIDs(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	var out []string
+	for _, id := range ids {
+		if !feishuOpenIDRe.MatchString(id) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func attentionMentions(kind, requester string, approvers []string) []string {
+	switch kind {
+	case kindNeedsInput, kindReconcile:
+		if feishuOpenIDRe.MatchString(requester) {
+			return []string{requester}
+		}
+	case kindReadyToMerge:
+	default:
+		return nil
+	}
+	return trustedMentionIDs(approvers)
 }
 
 // decodeEventPayload strictly decodes a typed SSE payload; malformed frames

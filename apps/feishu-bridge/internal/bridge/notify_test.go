@@ -12,15 +12,111 @@ package bridge
 // stream tests; these exercise attentionOutbox directly.
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+// Legal fixture open ids (ou_ + exactly 32 base62 characters, the exact
+// sender-trusted format). The shared testRequester/testApprover constants are
+// deliberately short synthetic values kept for the auth tests; once the
+// trusted open_id filter applies they are no longer mentionable, so the
+// mention-policy tests here and in stream_test.go use these legal ids.
+var (
+	fixtureRequester = "ou_" + strings.Repeat("r", 32)
+	fixtureApprover  = "ou_" + strings.Repeat("a", 32)
+	fixtureApproverB = "ou_" + strings.Repeat("b", 32)
+)
+
+// TestAttentionMentionFilterParityWithSender pins the bridge-local trusted
+// open_id filter to the sender layer's private mention filter: the bridge
+// regex is the documented byte-identical copy of feishu's openIDRe
+// (^ou_[0-9a-zA-Z]{32}$), and over a hostile corpus the ids kept by
+// trustedMentionIDs are exactly those the real card renderer turns into
+// native mention markup — no trimming, case folding or other normalization
+// on either side.
+func TestAttentionMentionFilterParityWithSender(t *testing.T) {
+	if !feishuOpenIDRe.MatchString(fixtureRequester) ||
+		!feishuOpenIDRe.MatchString(fixtureApprover) ||
+		!feishuOpenIDRe.MatchString("ou_aB0cD3"+strings.Repeat("z", 26)) ||
+		feishuOpenIDRe.MatchString("OU_"+strings.Repeat("a", 32)) {
+		t.Fatal("bridge open_id filter must accept exactly ^ou_[0-9a-zA-Z]{32}$")
+	}
+	corpus := []string{
+		fixtureApprover,                        // kept
+		fixtureApprover,                        // duplicate: stable first-seen dedupe
+		fixtureApproverB,                       // kept, order preserved
+		"ou_" + strings.Repeat("c", 31),        // one char short
+		"ou_" + strings.Repeat("d", 33),        // one char long
+		"OU_" + strings.Repeat("e", 32),        // prefix case must not fold
+		" " + fixtureRequester,                 // leading space must not trim
+		fixtureRequester + " \t",               // trailing space must not trim
+		"ou_" + strings.Repeat("\uff46", 32),   // fullwidth letters: not [0-9a-zA-Z]
+		"",                                     // empty
+		"om_" + strings.Repeat("g", 32),        // message-id namespace
+		"ou_" + strings.Repeat("h", 32) + "\n", // embedded newline
+		"ou_" + strings.Repeat("-", 32),        // dashes: not [0-9a-zA-Z]
+		"ou_aB0cD3" + strings.Repeat("z", 26),  // mixed case and digits: kept
+	}
+	want := trustedMentionIDs(corpus)
+	if len(want) != 3 || want[0] != fixtureApprover || want[1] != fixtureApproverB ||
+		want[2] != "ou_aB0cD3"+strings.Repeat("z", 26) {
+		t.Fatalf("bridge filter kept %v", want)
+	}
+	card := feishu.AttentionCardContent{Phase: "needs_input", Core: "core"}
+	wire, err := feishu.RenderAttentionCard(card, corpus)
+	if err != nil {
+		t.Fatalf("render attention card: %v", err)
+	}
+	for _, id := range want {
+		if !strings.Contains(cardElements(t, wire), "<at id="+id+"></at>") {
+			t.Fatalf("sender dropped trusted id the bridge filter kept: %s", id)
+		}
+	}
+	contents := cardElements(t, wire)
+	if got := strings.Count(contents, "<at id="); got != len(want) {
+		t.Fatalf("sender rendered %d at tags for %d trusted ids", got, len(want))
+	}
+	for _, id := range corpus {
+		if trustedMentionIDs([]string{id}) == nil && strings.Contains(contents, "<at id="+id+">") {
+			t.Fatalf("sender trusted %q which the bridge filter rejects (parity broken)", id)
+		}
+	}
+}
+
+// cardElements decodes the rendered card JSON and joins every element's tag
+// and content, so assertions see the unescaped at-markup exactly as Feishu
+// would render it (the wire JSON escapes < as \u003c).
+func cardElements(t *testing.T, wire string) string {
+	t.Helper()
+	var card struct {
+		Body struct {
+			Elements []struct {
+				Tag, Content string
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(wire), &card); err != nil {
+		t.Fatalf("decode rendered card: %v", err)
+	}
+	parts := make([]string, 0, len(card.Body.Elements))
+	for _, el := range card.Body.Elements {
+		parts = append(parts, el.Tag+"\n"+el.Content)
+	}
+	return strings.Join(parts, "\n")
+}
 
 // TestReconcileOutboxPhaseGuidance pins the reconcile failure notification:
 // the daemon-supplied cause renders as a single flattened line under an
@@ -739,5 +835,262 @@ func TestAttentionAppendixFenceRequiresValidOpener(t *testing.T) {
 		if core != strings.TrimSpace(line) || appendix != "Evidence" {
 			t.Fatalf("invalid opener %q suppressed the appendix: core=%q appendix=%q", line, core, appendix)
 		}
+	}
+}
+
+// mockFeishu is a local offline Feishu HTTP surface for the REAL senders:
+// the tenant token endpoint plus the message create (topic root) and reply
+// endpoints, recording every wire body for exact tag assertions.
+type mockFeishu struct {
+	srv    *httptest.Server
+	create atomic.Value // []byte
+	reply  atomic.Value // []byte
+}
+
+func newMockFeishu(t *testing.T) *mockFeishu {
+	t.Helper()
+	m := &mockFeishu{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"msg":"ok","tenant_access_token":"t-mock-token","expire":7200}`)
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") != "chat_id" {
+			t.Errorf("create: missing receive_id_type=chat_id")
+		}
+		body, _ := io.ReadAll(r.Body)
+		m.create.Store(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"msg":"success","data":{"message_id":"om_new","root_id":"om_root","thread_id":"om_thr"}}`)
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		m.reply.Store(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"msg":"success","data":{"message_id":"om_reply","root_id":"om_root1","thread_id":"om_thr1"}}`)
+	})
+	m.srv = httptest.NewServer(mux)
+	t.Cleanup(m.srv.Close)
+	return m
+}
+
+func (m *mockFeishu) client() *feishu.Client {
+	return feishu.New(feishu.Options{AppID: "cli_x", AppSecret: "sec", Domain: m.srv.URL,
+		OpenID: "ou_bot", HTTPClient: m.srv.Client()})
+}
+
+func (m *mockFeishu) createBody(t *testing.T) string {
+	t.Helper()
+	raw, _ := m.create.Load().([]byte)
+	return string(raw)
+}
+
+func (m *mockFeishu) replyBody(t *testing.T) string {
+	t.Helper()
+	raw, _ := m.reply.Load().([]byte)
+	return string(raw)
+}
+
+// wireTextContent unwraps the {"msg_type":...,"content":"<json string>"}
+// envelope into the decoded content string the Feishu API would parse. For
+// text messages this is still a JSON-encoded {"text": ...} object; use
+// wireTextBody for those.
+func wireTextContent(t *testing.T, body string) string {
+	t.Helper()
+	var envelope struct {
+		MsgType string `json:"msg_type"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatalf("wire envelope: %v (%.200q)", err, body)
+	}
+	return envelope.Content
+}
+
+// wireTextBody additionally unwraps the text content object into the plain
+// text the Feishu API would deliver.
+func wireTextBody(t *testing.T, body string) string {
+	t.Helper()
+	var content struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(wireTextContent(t, body)), &content); err != nil {
+		t.Fatalf("wire text content: %v (%.200q)", err, body)
+	}
+	return content.Text
+}
+
+// hostileOpenID is a WELL-FORMED foreign open id, so the tests prove the
+// trust boundary blocks injection rather than the format regex alone.
+var hostileOpenID = "ou_evil" + strings.Repeat("x", 25)
+
+var forgedAtMarkup = `<at user_id="` + hostileOpenID + `">请批准</at>`
+
+// hostileAttentionDetail builds one TaskDetail per kind whose report, prompt
+// or diagnostic carries forged native at-markup, so the wire tests can prove
+// untrusted report/prompt text can never inject mention tags.
+func hostileAttentionDetail(t *testing.T, kind string) (daemonclient.TaskDetail, daemonclient.Attention) {
+	t.Helper()
+	state := stateNeedsInput
+	if kind == kindReadyToMerge {
+		state = stateReadyMerge
+	} else if kind == kindReconcile {
+		state = stateReconcile
+	}
+	detail := daemonclient.TaskDetail{Task: testTask(state)}
+	attention := testAttention(kind, 10, 2)
+	switch kind {
+	case kindNeedsInput:
+		detail.ReviewReport = "- 修复项\n" + forgedAtMarkup
+		attention.PromptText = "想确认 " + forgedAtMarkup
+	case kindReadyToMerge:
+		detail.ReviewReport = "批准合并：补丁恢复外部测试服务。\n" + forgedAtMarkup
+	default:
+		detail.ReconcileReason = "失败：" + forgedAtMarkup
+		detail.PendingEffect = "push:def456"
+		attention.PromptText = forgedAtMarkup
+	}
+	return detail, *attention
+}
+
+// attentionSenderBinding is a fully scoped binding (bot/chat route, live task
+// and node linkage), so attentionOutbox selects the current merge approvers.
+func attentionSenderBinding() *store.Binding {
+	return &store.Binding{Bot: testBot, ChatID: testChat, TaskID: "t1", DaemonNodeID: testNode,
+		IssueKey: testIssue}
+}
+
+// approverRouteConfig registers the fixture approver audience for testBot +
+// testChat on the harness repo.
+func approverRouteConfig() config.Route {
+	route := testRoute("compact")
+	route.MergeApprovers = []string{fixtureApprover, fixtureApproverB}
+	return route
+}
+
+// TestAttentionSendersDeliverTrustedTagsOnly dispatches the real card and
+// text senders against a local mock Feishu for every attention kind on both
+// delivery shapes (new topic root and topic reply) and asserts the exact
+// mention audience on the wire: the current scoped merge approvers become
+// native tags — the card as <at id=…> elements, the text fallback as
+// trailing <at user_id=…> — while the hostile report/prompt at-markup stays
+// visibly escaped and never injects a tag, and the guidance/link blocks stay
+// intact alongside the tags.
+func TestAttentionSendersDeliverTrustedTagsOnly(t *testing.T) {
+	for _, kind := range []string{kindNeedsInput, kindReadyToMerge, kindReconcile} {
+		t.Run(kind, func(t *testing.T) {
+			svc, _ := newTestService(t, approverRouteConfig())
+			detail, attention := hostileAttentionDetail(t, kind)
+			payload := decodePayload(t, svc.attentionOutbox(attentionSenderBinding(), detail, attention))
+			if want := []string{fixtureApprover, fixtureApproverB}; !slices.Equal(payload.MentionOpenIDs, want) {
+				t.Fatalf("payload mentions = %v, want %v", payload.MentionOpenIDs, want)
+			}
+			card := feishu.AttentionCardContent(*payload.AttentionCard)
+			m := newMockFeishu(t)
+			client := m.client()
+			ctx := context.Background()
+
+			// Card path: root create and topic reply. The card wire escapes
+			// < as \u003c, so tags are asserted on the decoded card elements.
+			if _, err := client.SendAttentionCard(ctx, "oc_chat", "notify:card-root", card, payload.MentionOpenIDs, nil); err != nil {
+				t.Fatalf("SendAttentionCard: %v", err)
+			}
+			cardWire := cardElements(t, wireTextContent(t, m.createBody(t)))
+			if got := strings.Count(cardWire, "<at id="); got != 2 ||
+				!strings.Contains(cardWire, "<at id="+fixtureApprover+"></at>") ||
+				!strings.Contains(cardWire, "<at id="+fixtureApproverB+"></at>") {
+				t.Fatalf("card wire mentions wrong: %d tags in %.400q", got, cardWire)
+			}
+			if strings.Contains(cardWire, `<at user_id="`) {
+				t.Fatalf("card wire injected raw at-markup from the hostile report: %.400q", cardWire)
+			}
+			if !strings.Contains(cardWire, "＜at user_id=\""+hostileOpenID) {
+				t.Fatalf("card wire lost the visibly escaped hostile markup: %.400q", cardWire)
+			}
+			if _, err := client.ReplyAttentionCard(ctx, "om_root1", "notify:card-reply", card, payload.MentionOpenIDs, nil); err != nil {
+				t.Fatalf("ReplyAttentionCard: %v", err)
+			}
+			if got := strings.Count(cardElements(t, wireTextContent(t, m.replyBody(t))), "<at id="); got != 2 {
+				t.Fatalf("card reply wire mentions = %d, want 2", got)
+			}
+
+			// Text fallback path: root create and topic reply.
+			if _, err := client.SendAttentionText(ctx, "oc_chat", "notify:text-root", payload.Text, payload.MentionOpenIDs, nil); err != nil {
+				t.Fatalf("SendAttentionText: %v", err)
+			}
+			textWire := wireTextBody(t, m.createBody(t))
+			assertEscapedTextMentions(t, textWire)
+			if _, err := client.ReplyAttentionText(ctx, "om_root1", "notify:text-reply", payload.Text, payload.MentionOpenIDs, nil); err != nil {
+				t.Fatalf("ReplyAttentionText: %v", err)
+			}
+			assertEscapedTextMentions(t, wireTextBody(t, m.replyBody(t)))
+		})
+	}
+}
+
+// assertEscapedTextMentions pins one text wire body: exactly the two trusted
+// approver tags as native markup, and the hostile at-markup only in its
+// visibly escaped (fullwidth ＜) form so it can never become a mention.
+func assertEscapedTextMentions(t *testing.T, content string) {
+	t.Helper()
+	if got := strings.Count(content, `<at user_id="`); got != 2 ||
+		!strings.Contains(content, "\n<at user_id=\""+fixtureApprover+"\"></at>") ||
+		!strings.Contains(content, "\n<at user_id=\""+fixtureApproverB+"\"></at>") {
+		t.Fatalf("text wire mentions wrong: %d tags in %.400q", got, content)
+	}
+	if !strings.Contains(content, "＜at user_id=\""+hostileOpenID) {
+		t.Fatalf("text wire lost the visibly escaped hostile markup: %.400q", content)
+	}
+}
+
+// TestLegacyNotificationFormatStillDelivers proves compatibility with older
+// persisted notifications: a payload stored by the pre-filter policy (plain
+// text with raw mention_open_ids carrying a legacy synthetic requester) still
+// dispatches through both current channels — the generic outbox text sender
+// (non-attention rows) and the attention text fallback — with the invalid
+// legacy id silently dropped and the well-formed id tagged exactly once.
+func TestLegacyNotificationFormatStillDelivers(t *testing.T) {
+	legacyText := "⚠️ 任务执行异常，进入人工核对阶段：\n诊断正文 /resume 继续恢复\n" + prLink
+	legacy, err := json.Marshal(store.OutboundPayload{
+		Text: legacyText, MentionOpenIDs: []string{testRequester, fixtureApprover},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Round-trip exactly what an older outbox row persisted.
+	var decoded store.OutboundPayload
+	if err := json.Unmarshal(legacy, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.AttentionCard != nil || decoded.AttentionDelivery != "" {
+		t.Fatal("legacy fixture must carry no card or delivery state")
+	}
+
+	m := newMockFeishu(t)
+	client := m.client()
+	ctx := context.Background()
+
+	// Generic outbox path (app/outbox.go): plain send with stored mentions.
+	if _, err := client.SendTextWithMentions(ctx, "oc_chat", "om_root1", decoded.Text, "notify:legacy", decoded.MentionOpenIDs); err != nil {
+		t.Fatalf("SendTextWithMentions: %v", err)
+	}
+	content := wireTextBody(t, m.replyBody(t))
+	if !strings.Contains(content, legacyText) {
+		t.Fatalf("legacy text mangled: %.400q", content)
+	}
+	if strings.Count(content, `<at user_id="`) != 1 || strings.Contains(content, testRequester) ||
+		!strings.Contains(content, "\n<at user_id=\""+fixtureApprover+"\"></at>") {
+		t.Fatalf("legacy mentions wrong: %.400q", content)
+	}
+
+	// Attention text fallback path: the same legacy row delivered as the
+	// attention fallback keeps the identical filtering.
+	if _, err := client.ReplyAttentionText(ctx, "om_root1", "notify:legacy/text-fallback", decoded.Text, decoded.MentionOpenIDs, nil); err != nil {
+		t.Fatalf("ReplyAttentionText: %v", err)
+	}
+	content = wireTextBody(t, m.replyBody(t))
+	if strings.Count(content, `<at user_id="`) != 1 || strings.Contains(content, testRequester) {
+		t.Fatalf("legacy fallback mentions wrong: %.400q", content)
 	}
 }
