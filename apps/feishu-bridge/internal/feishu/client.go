@@ -84,8 +84,9 @@ type Client struct {
 	domain     string
 	openID     string
 	httpClient *http.Client
+	// Card writes use the one-shot exchange with the same credential cache.
 	// api is the single im/v1 service for every SDK-backed Feishu IM call
-	// (text create/reply, SDK reactions, card reply), built with the SDK
+	// (text create/reply, SDK reactions), built with the SDK
 	// token cache disabled: each call receives the shared per-Client tenant
 	// credential explicitly via larkcore.WithTenantAccessToken, so there is
 	// exactly one credential source (tokens) for all IM calls — no second

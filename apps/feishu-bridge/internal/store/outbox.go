@@ -48,19 +48,46 @@ type OutboundPayload struct {
 }
 
 // ErrOutboxSuperseded reports that a newer snapshot of the same anchored
-// card already reached the same recipient and target message (a newer
-// scoped confirmed receipt or a newer journaled dispatch checkpoint), so an
-// older recovered snapshot must never PATCH over it. It is distinct from a
-// storage error and from "already claimed" so callers can resolve a
+// card already reached the same recipient, topic root and target message (a
+// newer scoped confirmed receipt or a newer journaled dispatch checkpoint),
+// so an older recovered snapshot must never PATCH over it. It is distinct
+// from a storage error and from "already claimed" so callers can resolve a
 // superseded row locally — never by replaying a write.
 var ErrOutboxSuperseded = errors.New("outbox card patch superseded by a newer delivered snapshot")
 
-// Evidence kinds reported with ErrOutboxSuperseded and by
-// OutboxCardPatchSuperseded. Both are bounded, secret-free diagnostics.
+// Evidence kinds reported with ErrOutboxSuperseded. Both are bounded,
+// secret-free diagnostics.
 const (
 	supersededByReceipt = "newer confirmed receipt"
 	supersededByJournal = "newer journaled dispatch checkpoint"
 )
+
+// EffectiveCardPatchRoot mirrors the card sender's topic rule: an ordinary
+// row's topic is its payload reply; an execution row falls back to its root
+// message id — raw, else the binding root when the raw root is blank.
+func EffectiveCardPatchRoot(p OutboundPayload, rawRoot, bindRoot string) string {
+	if p.ReplyTo != "" {
+		return p.ReplyTo
+	}
+	if p.IntakeCard != nil && strings.HasPrefix(p.IntakeCard.Anchor, executionCardAnchorPrefix) {
+		if rawRoot != "" {
+			return rawRoot
+		}
+		return bindRoot
+	}
+	return ""
+}
+
+// CardPatchRootEligible reports whether a row with effective topic root may
+// act on an anchor row: the anchor's durable raw root must equal it, with
+// the execution exception for an explicitly blank anchor root on the same
+// issue (the root lands with the topic creation receipt).
+func CardPatchRootEligible(anchor Outbox, root string, execution bool, issueKey string) bool {
+	if anchor.RootMessageID == root {
+		return true
+	}
+	return execution && anchor.RootMessageID == "" && anchor.IssueKey == issueKey
+}
 
 // Execution-card dispatch markers: anchors carry executionCardAnchorPrefix
 // and their update rows key as <anchor>/update/<event id>.
@@ -167,45 +194,67 @@ func (s *Store) LatestExecutionCardProgress(ctx context.Context, firstAnchor str
 		firstAnchor, firstAnchor+"/", firstAnchor+"0"))
 }
 
-// effectiveOutboxScopeTx resolves a row's effective recipient inside the
-// transaction with the PendingOutbox rule: a non-empty binding for the row's
-// issue wins over the raw columns.
-func effectiveOutboxScopeTx(tx *Tx, item Outbox) (bot, chat string, err error) {
+// effectiveOutboxScopeTx resolves a row's effective recipient and binding
+// root inside the transaction. The recipient follows the PendingOutbox rule
+// (a non-empty binding for the row's issue wins over the raw columns);
+// storage errors propagate.
+func effectiveOutboxScopeTx(tx *Tx, item Outbox) (bot, chat, bindRoot string, err error) {
+	bot, chat = item.Bot, item.ChatID
 	if item.IssueKey != "" {
 		binding, err := readBindingTx(tx, item.IssueKey)
 		if err != nil && !errors.Is(err, ErrNotFound) {
-			return "", "", err
+			return "", "", "", err
 		}
 		if binding.Bot != "" {
-			return binding.Bot, binding.ChatID, nil
+			return binding.Bot, binding.ChatID, binding.RootMessageID, nil
 		}
 	}
-	return item.Bot, item.ChatID, nil
+	return bot, chat, "", nil
 }
 
 const newerOutboxInRecipient = " FROM outbox o LEFT JOIN thread_bindings b ON b.issue_key = o.issue_key" +
 	" WHERE o.id > ? AND COALESCE(NULLIF(b.bot,''),o.bot) = ?" +
 	" AND (CASE WHEN COALESCE(b.bot,'') != '' THEN b.chat_id ELSE o.chat_id END) = ?"
 
+// These queries use the same binding root and admission rules as PendingOutbox.
+const cardCandidateTopic = ", o.root_message_id, o.issue_key" +
+	", CASE WHEN b.bot != '' THEN COALESCE(b.root_message_id,'') ELSE '' END"
+const pendingOutboxSelectable = "(o.root = 1 OR o.issue_key = ''" +
+	" OR ((o.root_message_id != '' OR b.root_message_id != '')" +
+	" AND ((o.bot = '' AND o.chat_id = '') OR (b.bot != '' AND b.chat_id != ''))))"
+
 // HasNewerExecutionCardUpdate checks for a newer snapshot eligible for
-// coalescing. item carries the effective recipient from PendingOutbox.
-func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, anchor string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT o.key, o.payload"+newerOutboxInRecipient+
-		" AND o.key >= ? AND o.key < ?",
-		item.ID, item.Bot, item.ChatID, anchor+executionCardUpdateInfix, anchor+"/update0")
+// coalescing. item carries the effective recipient from PendingOutbox; the
+// effective recipient scope is enforced in SQL, so pending candidates with
+// blank stored bot/chat inherit their binding. A candidate must decode to a
+// valid update row of the same anchor, be deliverable per PendingOutbox
+// while pending, and satisfy the anchor row's root eligibility and the
+// current row's effective topic root.
+func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, anchor Outbox, currentRoot string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT o.key, o.payload"+cardCandidateTopic+newerOutboxInRecipient+
+		" AND o.key >= ? AND o.key < ?"+
+		" AND (o.status != ? OR "+pendingOutboxSelectable+")",
+		item.ID, item.Bot, item.ChatID, anchor.Key+executionCardUpdateInfix, anchor.Key+"/update0", OutboxPending)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var candidate Outbox
-		if err := rows.Scan(&candidate.Key, &candidate.Payload); err != nil {
+		var bindRoot string
+		if err := rows.Scan(&candidate.Key, &candidate.Payload, &candidate.RootMessageID,
+			&candidate.IssueKey, &bindRoot); err != nil {
 			return false, err
 		}
 		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
-		if err == nil && p.IntakeCard.Anchor == anchor {
-			return true, nil
+		if err != nil || p.IntakeCard.Anchor != anchor.Key {
+			continue
 		}
+		candRoot := EffectiveCardPatchRoot(p, candidate.RootMessageID, bindRoot)
+		if candRoot != currentRoot || !CardPatchRootEligible(anchor, candRoot, true, candidate.IssueKey) {
+			continue
+		}
+		return true, nil
 	}
 	return false, rows.Err()
 }
@@ -218,13 +267,15 @@ func (s *Store) HasNewerExecutionCardUpdate(ctx context.Context, item Outbox, an
 // message_id = target) or a journaled checkpoint (pending/parked with the
 // decoded marker = target). A sent row with an empty receipt — a definite
 // rejection kept its old marker — is never evidence. Candidates are narrowed
-// by id, recipient, and the receipt or marker name. Decoding the candidate
-// verifies its update shape and anchor, including legacy final keys.
-func supersedingCardEvidence(tx *Tx, item Outbox, anchor, target string) (string, bool, error) {
+// by id, recipient, and the receipt or marker name, must share the current
+// row's effective topic root, and — when the durable anchor row exists —
+// must also satisfy its root eligibility, including the same-issue
+// exception for an execution anchor with a blank root.
+func supersedingCardEvidence(tx *Tx, item Outbox, p OutboundPayload, anchor, target string) (string, bool, error) {
 	if anchor == "" || strings.TrimSpace(target) == "" {
 		return "", false, nil
 	}
-	effBot, effChat, err := effectiveOutboxScopeTx(tx, item)
+	effBot, effChat, bindRoot, err := effectiveOutboxScopeTx(tx, item)
 	if err != nil {
 		return "", false, err
 	}
@@ -233,8 +284,15 @@ func supersedingCardEvidence(tx *Tx, item Outbox, anchor, target string) (string
 		// a wildcard would be unsound.
 		return "", false, nil
 	}
+	currentRoot := EffectiveCardPatchRoot(p, item.RootMessageID, bindRoot)
+	execution := strings.HasPrefix(anchor, executionCardAnchorPrefix)
+	anchorRow, err := readOutboxTx(tx, anchor)
+	anchorFound := err == nil
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return "", false, err
+	}
 	rows, err := tx.Query(
-		"SELECT o.key, o.status, o.payload"+newerOutboxInRecipient+
+		"SELECT o.key, o.status, o.payload"+cardCandidateTopic+newerOutboxInRecipient+
 			" AND ((o.status=? AND o.message_id=?)"+
 			" OR (o.status IN (?,?) AND instr(CAST(o.payload AS TEXT), ?) > 0))",
 		item.ID, effBot, effChat, OutboxSent, target, OutboxPending, OutboxParked,
@@ -245,17 +303,26 @@ func supersedingCardEvidence(tx *Tx, item Outbox, anchor, target string) (string
 	defer rows.Close()
 	for rows.Next() {
 		var candidate Outbox
-		if err := rows.Scan(&candidate.Key, &candidate.Status, &candidate.Payload); err != nil {
+		var candBindRoot string
+		if err := rows.Scan(&candidate.Key, &candidate.Status, &candidate.Payload,
+			&candidate.RootMessageID, &candidate.IssueKey, &candBindRoot); err != nil {
 			return "", false, err
 		}
-		p, err := decodeCardPatchUpdate(candidate, candidate.Key)
-		if err != nil || p.IntakeCard.Anchor != anchor {
+		cp, err := decodeCardPatchUpdate(candidate, candidate.Key)
+		if err != nil || cp.IntakeCard.Anchor != anchor {
+			continue
+		}
+		candRoot := EffectiveCardPatchRoot(cp, candidate.RootMessageID, candBindRoot)
+		if candRoot != currentRoot {
+			continue
+		}
+		if anchorFound && !CardPatchRootEligible(anchorRow, candRoot, execution, candidate.IssueKey) {
 			continue
 		}
 		if candidate.Status == OutboxSent {
 			return supersededByReceipt, true, nil
 		}
-		if p.ExecutionCardPatchMessageID == target {
+		if cp.ExecutionCardPatchMessageID == target {
 			return supersededByJournal, true, nil
 		}
 	}
@@ -346,10 +413,7 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 		"SELECT "+outboxPrefix("o.", outboxColumns)+", b.bot, b.chat_id, b.root_message_id, b.thread_id"+
 			" FROM outbox o LEFT JOIN thread_bindings b ON b.issue_key = o.issue_key"+
 			" WHERE o.status = ?"+
-			" AND (o.root = 1"+
-			"      OR o.issue_key = ''"+
-			"      OR ((o.root_message_id != '' OR b.root_message_id != '')"+
-			"          AND ((o.bot = '' AND o.chat_id = '') OR (b.bot != '' AND b.chat_id != ''))))"+
+			" AND "+pendingOutboxSelectable+
 			" ORDER BY o.id LIMIT ?",
 		OutboxPending, limit)
 	if err != nil {
@@ -542,7 +606,7 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 			// anchored card already confirmed or possibly dispatched to the
 			// same effective recipient and target — supersession is distinct
 			// from an already-claimed re-verify and from any storage error.
-			evidence, hit, err := supersedingCardEvidence(tx, item, p.IntakeCard.Anchor, messageID)
+			evidence, hit, err := supersedingCardEvidence(tx, item, p, p.IntakeCard.Anchor, messageID)
 			if err != nil {
 				return err
 			}

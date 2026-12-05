@@ -190,6 +190,56 @@ func TestExecutionCardCoalescingKeepsRecipientScope(t *testing.T) {
 	}
 }
 
+// TestExecutionCardCoalescingKeepsTopicScope pins the root-scope rule
+// adjacent to the recipient-scope test above: a strictly newer update row of
+// the same anchor in the same bot/chat but a DIFFERENT topic (payload reply)
+// must not coalesce the older same-topic row — the wrong-topic row can never
+// patch (its own anchor eligibility fails), so coalescing on it would lose
+// the update entirely.
+func TestExecutionCardCoalescingKeepsTopicScope(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	sameTopic := execCardAnchor + "/update/3"
+	foreignTopic := execCardAnchor + "/update/4"
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	queueExecCardRow(t, ctx, h, sameTopic, "", true)
+	snapshot, err := h.db.OutboxItem(ctx, sameTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sp store.OutboundPayload
+	if err := json.Unmarshal(snapshot.Payload, &sp); err != nil {
+		t.Fatal(err)
+	}
+	sp.ReplyTo = "om_other_topic"
+	wrongTopic, err := json.Marshal(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: foreignTopic, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_other_topic", Payload: wrongTopic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+	// The oldest same-topic row coalesces into its newer same-topic
+	// sibling; the wrong-topic row coalesces nothing and cannot patch.
+	if status, receipt, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("oldest same-topic row coalesced: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, sameTopic); status != store.OutboxSent || receipt != execCardMessage {
+		t.Fatalf("same-topic newest row: status=%s receipt=%q", status, receipt)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, foreignTopic); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("wrong-topic row: status=%s receipt=%q, want completed without receipt", status, receipt)
+	}
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 {
+		t.Fatalf("PATCH=%d GET=%d, want exactly the same-topic PATCH", fx.patches.Load(), fx.reads.Load())
+	}
+}
+
 // execCardFaultMarker is the RAISE(ABORT) message of the injected trigger.
 // It models exactly the private driver/trigger content a raw SQLite error
 // can carry: no log line may ever echo it.

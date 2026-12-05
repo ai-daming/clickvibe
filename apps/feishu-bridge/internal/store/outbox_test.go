@@ -761,6 +761,24 @@ func TestBeginExecutionCardPatchSupersededEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"newer wrong-topic row same recipient", func(db *Store) {
+			// Same bot/chat, but the newer row's topic (payload reply) is a
+			// different thread: its receipt must never suppress a snapshot
+			// recovered for the original topic.
+			payload, err := json.Marshal(OutboundPayload{ReplyTo: "om_other_topic",
+				IntakeCard: &IntakeCard{Anchor: executionTestAnchor, CardOnly: true, Phase: "reviewing"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			queued, err := db.EnqueueOutbox(ctx, Outbox{Key: executionTestAnchor + "/update/900",
+				Bot: "main-bot", ChatID: "oc_group", RootMessageID: "om_other_topic", Payload: payload})
+			if err != nil || !queued {
+				t.Fatalf("seed wrong-topic evidence: queued=%v err=%v", queued, err)
+			}
+			if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"LIKE-adjacent marker never matches", func(db *Store) {
 			// The journaled marker differs only where the target carries an
 			// underscore; an unescaped LIKE would treat `_` as a wildcard and
@@ -796,6 +814,99 @@ func TestBeginExecutionCardPatchSupersededEvidence(t *testing.T) {
 				t.Fatalf("claim marker: %s", marker)
 			}
 		})
+	}
+
+	// Positive control for the wrong-topic regression above: the same
+	// receipt delivered under the SAME topic is evidence and refuses the
+	// claim.
+	t.Run("same-topic receipt is evidence (positive control)", func(t *testing.T) {
+		db := openTestStore(t)
+		seedOutboxRow(t, db, executionTestUpdateKey, nil)
+		outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+		if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrOutboxSuperseded) {
+			t.Fatalf("same-topic receipt: %v, want ErrOutboxSuperseded", err)
+		}
+	})
+}
+
+// TestCardPatchRootScoping pins the shared root rules: the effective topic
+// (ordinary payload reply, execution raw-then-binding fallback), the anchor
+// eligibility (durable raw root equality, or the execution blank-anchor-root
+// same-issue exception), and blank-root binding support in the evidence
+// probe — an execution row whose topic only exists in the binding is
+// superseded by evidence carrying the same binding root, not by evidence
+// from another topic.
+func TestCardPatchRootScoping(t *testing.T) {
+	ctx := context.Background()
+	card := func(replyTo, anchor string) OutboundPayload {
+		return OutboundPayload{ReplyTo: replyTo, IntakeCard: &IntakeCard{Anchor: anchor}}
+	}
+	if got := EffectiveCardPatchRoot(card("om_r", executionTestAnchor), "om_raw", "om_bind"); got != "om_r" {
+		t.Fatalf("ordinary effective root: %q", got)
+	}
+	if got := EffectiveCardPatchRoot(card("", executionTestAnchor), "om_raw", "om_bind"); got != "om_raw" {
+		t.Fatalf("execution raw root fallback: %q", got)
+	}
+	if got := EffectiveCardPatchRoot(card("", executionTestAnchor), "", "om_bind"); got != "om_bind" {
+		t.Fatalf("execution binding root fallback: %q", got)
+	}
+	if got := EffectiveCardPatchRoot(card("", intakeTestAnchor), "", "om_bind"); got != "" {
+		t.Fatalf("ordinary blank reply stays blank: %q", got)
+	}
+	anchor := Outbox{RootMessageID: "om_root", IssueKey: "r#1"}
+	if !CardPatchRootEligible(anchor, "om_root", false, "r#1") {
+		t.Fatal("raw root equality must be eligible")
+	}
+	if CardPatchRootEligible(anchor, "om_other", true, "r#1") {
+		t.Fatal("different root must not be eligible")
+	}
+	blank := Outbox{RootMessageID: "", IssueKey: "r#1"}
+	if !CardPatchRootEligible(blank, "om_any", true, "r#1") {
+		t.Fatal("execution blank-anchor same-issue exception must be eligible")
+	}
+	if CardPatchRootEligible(blank, "om_any", true, "r#2") {
+		t.Fatal("different issue must not use the exception")
+	}
+	if CardPatchRootEligible(blank, "om_any", false, "r#1") {
+		t.Fatal("ordinary rows never use the exception")
+	}
+
+	// Blank-root binding support in the evidence probe.
+	db := openTestStore(t)
+	blankRoot, err := json.Marshal(OutboundPayload{IntakeCard: &IntakeCard{
+		Anchor: executionTestAnchor, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOutboxRow(t, db, executionTestUpdateKey, blankRoot)
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec("UPDATE outbox SET root_message_id='' WHERE key=?", executionTestUpdateKey); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO thread_bindings(issue_key,bot,chat_id,root_message_id,created_at,updated_at)" +
+			" VALUES ('1b-coach/mr-1b#23','main-bot','oc_group','om_bound_root',1,1)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := json.Marshal(OutboundPayload{IntakeCard: &IntakeCard{
+		Anchor: executionTestAnchor, CardOnly: true, Phase: "reviewing"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := db.EnqueueOutbox(ctx, Outbox{Key: executionTestAnchor + "/update/900",
+		IssueKey: "1b-coach/mr-1b#23", Payload: bound})
+	if err != nil || !queued {
+		t.Fatalf("seed bound candidate: queued=%v err=%v", queued, err)
+	}
+	if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); !errors.Is(err, ErrOutboxSuperseded) {
+		t.Fatalf("binding blank-root evidence: %v, want ErrOutboxSuperseded", err)
 	}
 }
 

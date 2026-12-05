@@ -183,11 +183,10 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, "execution-card:")
 	phrases := cardPatchWording(execution)
-	root := p.ReplyTo
-	if execution && root == "" {
-		// The external issue can begin before its topic root is sent.
-		root = item.RootMessageID
-	}
+	// Shared topic rule: an ordinary row's topic is its payload reply; an
+	// execution row falls back to its effective root (PendingOutbox filled a
+	// blank raw root from the binding).
+	root := store.EffectiveCardPatchRoot(p, item.RootMessageID, "")
 	complete := func(messageID string) {
 		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
 			a.logger().Error("complete intake card outbox failed", "key", item.Key,
@@ -235,8 +234,8 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	if anchor.Status == store.OutboxPending {
 		return true
 	}
-	sameRoot := anchor.RootMessageID == root || (execution && anchor.RootMessageID == "" && anchor.IssueKey == item.IssueKey)
-	if anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID || !sameRoot {
+	if !store.CardPatchRootEligible(anchor, root, execution, item.IssueKey) ||
+		anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID {
 		if cardPatchTextBearing(card, p) {
 			return false
 		}
@@ -244,7 +243,7 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		return true
 	}
 	if execution {
-		newer, err := a.Store.HasNewerExecutionCardUpdate(ctx, item, card.Anchor)
+		newer, err := a.Store.HasNewerExecutionCardUpdate(ctx, item, anchor, root)
 		if err != nil {
 			a.logger().Warn("execution card coalescing lookup failed; kept pending",
 				"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
