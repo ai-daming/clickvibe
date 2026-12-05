@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/webui"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/worker"
 )
 
@@ -335,6 +337,25 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("control API: %w", err)
 	}
+	server := &controlHTTP{Server: &http.Server{
+		Handler:           newControlHandler(cfg, repos, runtime, requestShutdown),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}, idle: make(map[net.Conn]struct{})}
+	server.ConnState = server.trackConnection
+	listening := make(chan error, 1)
+	go func() {
+		err := server.Serve(listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		listening <- err
+	}()
+	return server, listening, nil
+}
+
+func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) http.Handler {
 	handler := api.New(api.Options{
 		Store: repos.Store, Token: cfg.ControlToken, NodeID: cfg.NodeID, Version: version, LogRoot: cfg.LogRoot,
 		MaxConcurrentTasks: cfg.MaxConcurrentTasks, Backends: runner.Available,
@@ -372,18 +393,16 @@ func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, 
 			return repos.Store.Statistics(ctx, time.Now().UTC().Add(-window))
 		},
 	})
-	server := &controlHTTP{Server: &http.Server{
-		Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}, idle: make(map[net.Conn]struct{})}
-	server.ConnState = server.trackConnection
-	listening := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
+	return controlHandler(handler)
+}
+
+func controlHandler(apiHandler http.Handler) http.Handler {
+	ui := webui.New()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			apiHandler.ServeHTTP(w, r)
+			return
 		}
-		listening <- err
-	}()
-	return server, listening, nil
+		ui.ServeHTTP(w, r)
+	})
 }

@@ -42,7 +42,7 @@ type Store struct {
 	retention         int
 	watchMu           sync.Mutex
 	watches           map[string]map[chan struct{}]struct{}
-	unattachedRunners atomic.Int64
+	unattachedRunners atomic.Pointer[unattachedRunnerCounts]
 	holdsMu           sync.Mutex
 	holds             map[string]string
 }

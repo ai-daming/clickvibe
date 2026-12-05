@@ -46,7 +46,7 @@ func runScenario(ctx context.Context, d driver, spec scenario, cwd, run string) 
 		if detail != "" {
 			return browserResult{}, fmt.Errorf("Browser QA service readiness: %w; stderr: %s", err, detail)
 		}
-		return browserResult{}, commandError("Browser QA service readiness", err, "")
+		return browserResult{}, fmt.Errorf("Browser QA service readiness: %w", err)
 	}
 	call.URL = origin + spec.Path
 	browserCtx, cancel := context.WithCancelCause(ctx)
@@ -115,7 +115,10 @@ func waitReadyWithClient(ctx context.Context, p *localProcess, portFile, path st
 			}
 			if err == nil {
 				last = fmt.Sprintf("health endpoint returned HTTP %d", resp)
-			} else if !errors.Is(err, ctx.Err()) && !errors.Is(err, context.Cause(ctx)) {
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				// Cancellation can interrupt the probe or stop the service mid-request.
+				return "", fmt.Errorf("%w, last check: %s", ctxErr, last)
+			} else {
 				last = diagnostic(err.Error())
 			}
 		} else if !errors.Is(readErr, os.ErrNotExist) {

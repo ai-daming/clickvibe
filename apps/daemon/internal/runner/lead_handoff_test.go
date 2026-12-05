@@ -2,12 +2,16 @@ package runner
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +20,9 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"modernc.org/libc"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // fakeWorktrees implements WorktreeManager for resume tests. Every remote or
@@ -342,6 +349,32 @@ func TestResumeActorsDefersLeadSessionRotation(t *testing.T) {
 	})
 }
 
+// Seed a worker with an active, logged turn so the controller can adopt it.
+func seedResumedWorker(t *testing.T, ctx context.Context, db *store.Store, task store.Task, root, logs, head string) store.ActorTurn {
+	t.Helper()
+	var turn store.ActorTurn
+	err := db.Change(ctx, func(tx *store.Tx) error {
+		worker := store.Actor{ID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Label: "w1",
+			Backend: "pi", SessionDir: filepath.Join(root, "worker-sessions"),
+			WorktreePath: filepath.Join(root, "worker-wt"), BaseSHA: head}
+		if err := tx.CreateActor(&worker); err != nil {
+			return err
+		}
+		turn = store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "fixture"}
+		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+			log, err := runlog.PrepareActorLog(logs, task, worker, active, "worker prompt")
+			if err != nil {
+				return err
+			}
+			return log.Close()
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed worker: %v", err)
+	}
+	return turn
+}
+
 func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshold int, usage ...string) {
 	t.Helper()
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
@@ -396,28 +429,7 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 		task = h.task
 	}
 
-	// Seed a live worker actor with an active persisted turn and a raw log
-	// under the shared log root, so the resumed controller can adopt it.
-	var turn store.ActorTurn
-	err = db.Change(ctx, func(tx *store.Tx) error {
-		worker := store.Actor{ID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Label: "w1",
-			Backend: "pi", SessionDir: filepath.Join(root, "worker-sessions"),
-			WorktreePath: filepath.Join(root, "worker-wt"), BaseSHA: head}
-		if err := tx.CreateActor(&worker); err != nil {
-			return err
-		}
-		turn = store.ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "fixture"}
-		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
-			log, err := runlog.PrepareActorLog(logs, task, worker, active, "worker prompt")
-			if err != nil {
-				return err
-			}
-			return log.Close()
-		})
-	})
-	if err != nil {
-		t.Fatalf("seed worker: %v", err)
-	}
+	turn := seedResumedWorker(t, ctx, db, task, root, logs, head)
 
 	var adoptedLead, adoptedWorker atomic.Pointer[shim.Meta]
 	leadDriver := &resumeLeadDriver{mockDetached: newMockDetached(), release: make(chan struct{})}
@@ -531,6 +543,183 @@ func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshol
 	// adopted controller keeps refusing delivery to the known-closed PR.
 	if path != ckPath || ck.Workspace != ws || ck.Before != head || !ck.CleanDetach || ck.StartupClosedPR != 51 {
 		t.Fatalf("unexpected clean detach checkpoint at %s: %+v", path, ck)
+	}
+}
+
+var resumeInterruptCancel atomic.Pointer[context.CancelCauseFunc]
+
+var registerResumeInterrupt = sync.OnceValue(func() error {
+	return sqlite.RegisterFunction("test_resume_interrupt", &sqlite.FunctionImpl{
+		NArgs: 0,
+		MakeAggregate: func(ctx sqlite.FunctionContext) (sqlite.AggregateFunction, error) {
+			// modernc exposes the native function context to aggregate factories
+			// but has no public accessor for its sqlite3_context pointer. With
+			// no input rows, the factory receives the context used by Final.
+			native := reflect.ValueOf(ctx).FieldByName("ctx")
+			if !native.IsValid() || native.Kind() != reflect.Uintptr || native.Uint() == 0 {
+				return nil, errors.New("SQLite aggregate has no native context")
+			}
+			return resumeInterrupt{native: uintptr(native.Uint())}, nil
+		},
+	})
+})
+
+type resumeInterrupt struct{ native uintptr }
+
+func (f resumeInterrupt) Final(*sqlite.FunctionContext) {
+	cancel := resumeInterruptCancel.Load()
+	tls := libc.NewTLS()
+	defer tls.Close()
+	if cancel == nil {
+		sqlite3.Xsqlite3_result_error_code(tls, f.native, sqlite3.SQLITE_MISUSE)
+		return
+	}
+	// Cancel inside the mailbox query, then return SQLITE_INTERRUPT
+	// through SQLite's native result API.
+	(*cancel)(ErrHotDetach)
+	sqlite3.Xsqlite3_result_error_code(tls, f.native, sqlite3.SQLITE_INTERRUPT)
+}
+
+func (resumeInterrupt) Step(*sqlite.FunctionContext, []driver.Value) error          { return nil }
+func (resumeInterrupt) WindowInverse(*sqlite.FunctionContext, []driver.Value) error { return nil }
+func (resumeInterrupt) WindowValue(*sqlite.FunctionContext) (driver.Value, error)   { return nil, nil }
+
+func TestResumeActorsPreservesSQLiteInterrupt(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(ErrHotDetach)
+	if err := registerResumeInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	resumeInterruptCancel.Store(&cancel)
+	defer resumeInterruptCancel.Store(nil)
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repoName = "testorg/project"
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
+	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
+	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
+	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := config.Repo{Repo: repoName, BaseBranch: "main",
+		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}}}
+
+	turn := seedResumedWorker(t, ctx, db, task, root, logs, head)
+	var adoptedLead, adoptedWorker atomic.Pointer[shim.Meta]
+	leadDriver := newMockDetached()
+	workerDriver := newMockDetached()
+	engine := &Engine{Store: db, LogRoot: logs, GitHub: nil,
+		Worktrees:   &fakeWorktrees{t: t},
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{
+			New: func(id ShimIdentity) DetachableSession {
+				adoptedLead.Store(&shim.Meta{ActorID: id.ActorID, TaskID: id.TaskID, Role: id.Role})
+				return leadDriver
+			},
+			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+				if anchor != turnAnchor(&turn) || cfg.WorkDir != filepath.Join(root, "worker-wt") {
+					return nil, errors.New("unexpected worker attach configuration")
+				}
+				adoptedWorker.Store(&meta)
+				return workerDriver, nil
+			},
+		}}
+	var calls int
+	var readyErr error
+	exit := make(chan error, 1)
+	go func() {
+		exit <- engine.ResumeActors(ctx, task, []shim.Meta{
+			{ActorID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Dir: root, ShimPID: 4242},
+		}, func(err error) {
+			calls++
+			readyErr = err
+		})
+		close(exit)
+	}()
+	defer func() {
+		cancel(ErrHotDetach)
+		<-exit
+	}()
+	readCtx := context.WithoutCancel(ctx)
+	exitCtx, stopWait := context.WithTimeout(readCtx, 5*time.Second)
+	defer stopWait()
+	// The fresh lead receives its prompt after Ready. Queue two worker
+	// messages to wake the controller and interrupt its mailbox read.
+	nextValue(t, exitCtx, leadDriver.initial)
+	err = db.Change(ctx, func(tx *store.Tx) error {
+		message := store.ActorMessage{TaskID: task.ID, ToActorID: turn.ActorID,
+			Kind: "fixture", Payload: []byte(`{}`)}
+		if _, err := tx.EnqueueActorMessage(message); err != nil {
+			return err
+		}
+		second, err := tx.EnqueueActorMessage(message)
+		if err != nil {
+			return err
+		}
+		// QueryContext steps to the first row and ends its interrupt watcher.
+		// Raise the interrupt during Rows.Next on the second row so the driver
+		// reports SQLite's error through the production mailbox read.
+		_, err = tx.Exec(fmt.Sprintf(`CREATE TEMP VIEW actor_mailbox AS
+			SELECT id, task_id, to_actor_id, from_actor_id, kind, interrupt,
+				CASE WHEN id = %d THEN (SELECT test_resume_interrupt() WHERE 0)
+					ELSE payload_json END AS payload_json,
+				status, created_at, delivered_at
+			FROM main.actor_mailbox INDEXED BY idx_mailbox_pending`, second.ID))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed interrupting worker mailbox: %v", err)
+	}
+	err = nextValue(t, exitCtx, exit)
+	if calls != 1 || readyErr != nil {
+		t.Fatalf("ready fired %d times with error %v, want one successful call", calls, readyErr)
+	}
+	if m := adoptedWorker.Load(); m == nil || m.ActorID != task.ID+"-w1" || m.Role != "worker" {
+		t.Fatalf("worker driver was not adopted: %+v", m)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("hot detach resume error %v, want context canceled", err)
+	}
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_INTERRUPT {
+		t.Fatalf("hot detach resume error %v, want SQLite cause SQLITE_INTERRUPT", err)
+	}
+	if m := adoptedLead.Load(); m == nil || m.Role != "lead" || m.TaskID != task.ID ||
+		m.ActorID != store.LeadActorID(task.ID) {
+		t.Fatalf("fresh lead endpoint was not re-registered: %+v", m)
+	}
+	// The same checkpointed workspace was reused, no remote issue read or
+	// worktree preparation happened, and the hot detach preserves the task
+	// and checkpoint for the next daemon.
+	stored, err := db.Task(readCtx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Running {
+		t.Fatalf("hot detach must not rewrite the task state: %s", stored.State)
+	}
+	actor, err := db.Actor(readCtx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || actor.WorktreePath != wsDir {
+		t.Fatalf("lead actor workspace %s (%v), want %s", actor.WorktreePath, err, wsDir)
+	}
+	if _, detached, closed := leadDriver.snapshot(); !detached || closed {
+		t.Fatalf("hot detach must detach (not close) the lead driver: detached=%v closed=%v", detached, closed)
+	}
+	if _, detached, closed := workerDriver.snapshot(); !detached || closed {
+		t.Fatalf("hot detach must detach (not close) the adopted worker: detached=%v closed=%v", detached, closed)
+	}
+	active, err := db.ActiveActorTurn(readCtx, task.ID, turn.ActorID)
+	if err != nil || active.ID != turn.ID {
+		t.Fatalf("active worker turn after hot detach = %+v (%v), want turn %d", active, err, turn.ID)
+	}
+	checkpoint, path, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil || path != ckPath || checkpoint.Workspace != ws || checkpoint.Before != head || checkpoint.CleanDetach {
+		t.Fatalf("checkpoint after unquiesced hot detach = %+v (%s, %v), want unclean checkpoint for %+v", checkpoint, path, err, ws)
 	}
 }
 

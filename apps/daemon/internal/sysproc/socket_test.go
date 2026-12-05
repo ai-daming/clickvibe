@@ -24,10 +24,37 @@ func shortRoot(t *testing.T) string {
 	return root
 }
 
-func cleanupFallbackRoot(t *testing.T) {
+// fallbackRoot is the shared per-UID fallback socket root. Overlapping
+// test binaries may host live worker sockets under sibling buckets of
+// this root, so tests must never remove the root itself.
+func fallbackRoot() string {
+	return filepath.Join("/tmp", fmt.Sprintf("clickvibe-%d", os.Getuid()))
+}
+
+// fallbackSocketPath resolves the fallback socket path for a unique
+// runtimeDir made from t.TempDir and immediately registers bucket-only
+// cleanup: it verifies the path's parent-of-bucket is exactly the
+// shared per-UID fallback root, then takes ownership of that single
+// bucket, reporting any cleanup error. The shared root and every
+// sibling bucket (potentially serving a live socket for another
+// concurrently running test binary) are left untouched.
+func fallbackSocketPath(t *testing.T, runtimeDir string) string {
 	t.Helper()
-	root := filepath.Join("/tmp", fmt.Sprintf("clickvibe-%d", os.Getuid()))
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	path, err := SocketPath(runtimeDir, "shims", "task-789")
+	if err != nil {
+		t.Fatalf("SocketPath fallback: %v", err)
+	}
+	root := fallbackRoot()
+	if got := filepath.Dir(filepath.Dir(path)); got != root {
+		t.Fatalf("fallback bucket parent = %s, want exactly %s", got, root)
+	}
+	bucket := filepath.Dir(path)
+	t.Cleanup(func() {
+		if err := os.RemoveAll(bucket); err != nil {
+			t.Errorf("remove owned fallback bucket %s: %v", bucket, err)
+		}
+	})
+	return path
 }
 
 func TestSocketPathShortAndDeterministic(t *testing.T) {
@@ -69,37 +96,60 @@ func TestSocketPathShortAndDeterministic(t *testing.T) {
 }
 
 func TestSocketPathTooLongFallsBack(t *testing.T) {
-	cleanupFallbackRoot(t)
-	long := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
-	path, err := SocketPath(long, "shims", "task-789")
+	root := fallbackRoot()
+	// A distinct temp runtimeDir owned by this parent fixture yields the
+	// sibling bucket; bind a live socket there like an overlapping test
+	// binary's worker control socket would. Its cleanup stays with the
+	// parent so it outlives the child subtest below.
+	sibling := fallbackSocketPath(t, filepath.Join(t.TempDir(), strings.Repeat("e", 120)))
+	listener, err := ListenUnix(sibling)
 	if err != nil {
-		t.Fatalf("SocketPath fallback: %v", err)
+		t.Fatalf("listen live sibling socket: %v", err)
 	}
-	if len(path) > socketPathLimit {
-		t.Fatalf("fallback path %q exceeds limit %d", path, socketPathLimit)
-	}
-	if !strings.HasPrefix(path, fmt.Sprintf("/tmp/clickvibe-%d", os.Getuid())) {
-		t.Fatalf("fallback path %q not under private /tmp root", path)
-	}
-	// Deterministic short fallback for the same absolute runtime dir.
-	again, err := SocketPath(long, "shims", "task-789")
-	if err != nil || again != path {
-		t.Fatalf("fallback not deterministic: %q vs %q (%v)", path, again, err)
-	}
-	// A different runtime dir must not collide.
-	other, err := SocketPath(filepath.Join(t.TempDir(), strings.Repeat("e", 120)), "shims", "task-789")
-	if err != nil || other == path {
-		t.Fatalf("different runtime dir must not reuse fallback path: %q vs %q (%v)", path, other, err)
-	}
-	for _, dir := range []string{filepath.Dir(path), filepath.Dir(filepath.Dir(path))} {
-		info, err := os.Lstat(dir)
-		if err != nil {
-			t.Fatalf("lstat %s: %v", dir, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	var first string
+	t.Run("first path lives in an owned fallback bucket", func(t *testing.T) {
+		long := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
+		first = fallbackSocketPath(t, long)
+		if len(first) > socketPathLimit {
+			t.Fatalf("fallback path %q exceeds limit %d", first, socketPathLimit)
 		}
-		if !info.Mode().IsDir() || info.Mode().Perm() != 0700 {
-			t.Fatalf("%s mode = %v, want dir 0700", dir, info.Mode())
+		// Deterministic short fallback for the same absolute runtime dir.
+		again, err := SocketPath(long, "shims", "task-789")
+		if err != nil || again != first {
+			t.Fatalf("fallback not deterministic: %q vs %q (%v)", first, again, err)
 		}
+		// A different runtime dir must not collide.
+		if sibling == first {
+			t.Fatal("different runtime dir must not reuse fallback path")
+		}
+		// Both the bucket and the shared root stay private to this user.
+		for _, dir := range []string{filepath.Dir(first), filepath.Dir(filepath.Dir(first))} {
+			info, err := os.Lstat(dir)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", dir, err)
+			}
+			if !info.Mode().IsDir() || info.Mode().Perm() != 0700 {
+				t.Fatalf("%s mode = %v, want dir 0700", dir, info.Mode())
+			}
+		}
+	})
+
+	// The child's cleanup has run: its own bucket is gone while the
+	// shared root and the live sibling socket survive untouched.
+	firstBucket := filepath.Dir(first)
+	if _, err := os.Lstat(firstBucket); !os.IsNotExist(err) {
+		t.Fatalf("first bucket still present after child cleanup: %v", err)
 	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		t.Fatalf("shared fallback root must survive the child cleanup: %v", err)
+	}
+	conn, err := net.Dial("unix", sibling)
+	if err != nil {
+		t.Fatalf("live sibling socket no longer dialable after child cleanup: %v", err)
+	}
+	_ = conn.Close()
 }
 
 func TestSocketPathRejectsUnsafeDirectories(t *testing.T) {

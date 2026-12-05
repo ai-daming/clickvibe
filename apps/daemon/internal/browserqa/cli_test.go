@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -94,6 +95,39 @@ func TestInvalidBrowserScenarios(t *testing.T) {
 			t.Errorf("invalid scenario accepted: %+v", spec)
 		}
 	}
+}
+
+func TestServiceReadinessRetainsHTTPStatusWhenFinalProbeHitsDeadline(t *testing.T) {
+	portFile := filepath.Join(t.TempDir(), "port")
+	if err := os.WriteFile(portFile, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		probes := 0
+		client := &http.Client{Transport: readinessTransport(func(req *http.Request) (*http.Response, error) {
+			probes++
+			if probes == 1 {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		app := &localProcess{done: make(chan struct{})}
+
+		_, err := waitReadyWithClient(ctx, app, portFile, "/healthz", client)
+		if probes < 2 || !errors.Is(err, context.DeadlineExceeded) ||
+			!strings.HasSuffix(err.Error(), "last check: health endpoint returned HTTP 503") {
+			t.Fatalf("readiness returned %v after %d probes", err, probes)
+		}
+	})
+}
+
+type readinessTransport func(*http.Request) (*http.Response, error)
+
+func (transport readinessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
 }
 
 func TestServiceReadinessFailureIncludesBoundedRootCause(t *testing.T) {

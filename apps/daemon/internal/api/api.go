@@ -58,25 +58,44 @@ func New(opts Options) http.Handler {
 	s := &server{opts: opts, store: opts.Store}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/node/info", s.auth(s.handleNodeInfo))
-	mux.HandleFunc("PUT /api/v1/node/config", s.auth(s.handlePutNodeConfig))
-	mux.HandleFunc("POST /api/v1/node/drain", s.auth(s.handleNodeDrain))
-	mux.HandleFunc("POST /api/v1/node/undrain", s.auth(s.handleNodeUndrain))
-	mux.HandleFunc("POST /api/v1/node/shutdown", s.auth(s.handleNodeShutdown))
-	mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/config", s.auth(s.handleGetRepoConfig))
-	mux.HandleFunc("PUT /api/v1/repos/{owner}/{repo}/config", s.auth(s.handlePutRepoConfig))
-	mux.HandleFunc("POST /api/v1/discovery/scan", s.auth(s.handleDiscoveryScan))
-	mux.HandleFunc("GET /api/v1/tasks", s.auth(s.handleListTasks))
-	mux.HandleFunc("GET /api/v1/tasks/{id}", s.auth(s.handleGetTask))
-	mux.HandleFunc("GET /api/v1/tasks/{id}/runs", s.auth(s.handleGetTaskRuns))
-	mux.HandleFunc("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.auth(s.handleRunLogs))
-	mux.HandleFunc("POST /api/v1/tasks/{id}/reply", s.auth(s.taskAction("reply")))
-	mux.HandleFunc("POST /api/v1/tasks/{id}/steer", s.auth(s.taskAction("steer")))
-	mux.HandleFunc("POST /api/v1/tasks/{id}/actions/{action}", s.auth(s.handleTaskAction))
-	mux.HandleFunc("GET /api/v1/events/stream", s.auth(s.handleEventsStream))
-	mux.HandleFunc("GET /api/v1/stats", s.auth(s.handleStats))
+	paths := http.NewServeMux()
+	registeredPaths := make(map[string]struct{})
+	register := func(pattern string, handler http.HandlerFunc) {
+		mux.HandleFunc(pattern, s.auth(handler))
+		_, path, _ := strings.Cut(pattern, " ")
+		if _, exists := registeredPaths[path]; !exists {
+			paths.HandleFunc(path, http.NotFound)
+			registeredPaths[path] = struct{}{}
+		}
+	}
+	register("GET /api/v1/node/info", s.handleNodeInfo)
+	register("PUT /api/v1/node/config", s.handlePutNodeConfig)
+	register("POST /api/v1/node/drain", s.handleNodeDrain)
+	register("POST /api/v1/node/undrain", s.handleNodeUndrain)
+	register("POST /api/v1/node/shutdown", s.handleNodeShutdown)
+	register("GET /api/v1/repos/{owner}/{repo}/config", s.handleGetRepoConfig)
+	register("PUT /api/v1/repos/{owner}/{repo}/config", s.handlePutRepoConfig)
+	register("POST /api/v1/discovery/scan", s.handleDiscoveryScan)
+	register("GET /api/v1/tasks", s.handleListTasks)
+	register("GET /api/v1/tasks/{id}", s.handleGetTask)
+	register("GET /api/v1/tasks/{id}/actors", s.handleTaskActors)
+	register("GET /api/v1/tasks/{id}/runs", s.handleGetTaskRuns)
+	register("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.handleRunLogs)
+	register("POST /api/v1/tasks/{id}/reply", s.taskAction("reply"))
+	register("POST /api/v1/tasks/{id}/steer", s.taskAction("steer"))
+	register("POST /api/v1/tasks/{id}/actions/{action}", s.handleTaskAction)
+	register("GET /api/v1/events/stream", s.handleEventsStream)
+	register("GET /api/v1/stats", s.handleStats)
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The path-only lookup distinguishes unknown paths from method
+		// mismatches. The main mux still owns dispatch, Allow headers and HEAD.
+		if _, pattern := paths.Handler(r); pattern == "" {
+			writeError(w, http.StatusNotFound, "not_found", "resource not found")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // auth enforces bearer-token authentication with constant-time comparison.
