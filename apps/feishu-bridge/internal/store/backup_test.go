@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -224,7 +225,10 @@ func TestBridgeOpenRejectsNewerVersionWithoutBackupOrWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.Exec("PRAGMA user_version = 2"); err != nil {
+	// A version beyond this binary's schemaVersion simulates a newer bridge;
+	// never hardcode the current constant, which advances with migrations.
+	newer := schemaVersion + 1
+	if _, err := raw.Exec(fmt.Sprintf("PRAGMA user_version = %d", newer)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -237,8 +241,8 @@ func TestBridgeOpenRejectsNewerVersionWithoutBackupOrWrites(t *testing.T) {
 		t.Fatalf("rejected database was backed up: %v", snapshots)
 	}
 	var version int
-	if err := raw.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
-		t.Fatalf("user_version = %d (%v), want untouched 2", version, err)
+	if err := raw.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != newer {
+		t.Fatalf("user_version = %d (%v), want untouched %d", version, err, newer)
 	}
 	var count int
 	if err := raw.QueryRow(`SELECT COUNT(*) FROM intakes WHERE id='intake-x'`).Scan(&count); err != nil || count != 1 {

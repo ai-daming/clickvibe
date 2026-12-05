@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -115,7 +116,6 @@ func TestLoadValidationErrors(t *testing.T) {
 		"bad notify mode": strings.Replace(fill, `"allow_intake": true`, `"allow_intake": true, "notify_mode": "loud"`, 1),
 		"bad daemon url":  strings.Replace(fill, `"base_url": "http://127.0.0.1:7857"`, `"base_url": "127.0.0.1:7857"`, 1),
 		"bad env name":    strings.Replace(fill, `"token_env": "TEST_DAEMON_TOKEN"`, `"token_env": "9BAD ENV"`, 1),
-		"empty approver":  strings.Replace(fill, `"merge_approvers": ["ou_admin"]`, `"merge_approvers": ["ou_admin", ""]`, 1),
 		"negative number": strings.Replace(fill, `"gh_config_dir": "/etc/clickvibe/gh-1b"`, `"gh_config_dir": "/etc/clickvibe/gh-1b", "max_attachment_mb": -1`, 1),
 		"duplicate bot/chat": strings.Replace(fill,
 			`"merge_approvers": ["ou_admin"]`,
@@ -152,6 +152,75 @@ func TestDaemonAndBotIdentityUniqueness(t *testing.T) {
 		t.Fatal("duplicate bot identities must fail")
 	}
 	_ = bot
+}
+
+// ---------- merge_approvers normalization ----------
+
+// Fixture open ids: validApprover is genuinely Feishu-valid (ou_ plus 32
+// alphanumerics); paddedApprover is a different otherwise-valid id wrapped
+// in whitespace — malformed for the mention filter, yet retained exactly.
+var (
+	validApprover     = "ou_" + strings.Repeat("a", 32)
+	paddedApprover    = " " + "ou_" + strings.Repeat("b", 32) + "\t"
+	malformedApprover = "not-an-open-id"
+)
+
+// TestMergeApproversDropBlankKeepExactValues covers Parse: whitespace-only
+// merge_approvers values (empty, spaces, newline/tab, fullwidth space) are
+// ignored, while every nonblank string is retained verbatim — including the
+// malformed id and the padded otherwise-valid id, which the shared Feishu
+// mention validation gates at render time instead of at config load.
+func TestMergeApproversDropBlankKeepExactValues(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	withValues := strings.Replace(fill, `"merge_approvers": ["ou_admin"]`,
+		`"merge_approvers": [`+strconv.Quote(validApprover)+`, "", "   ", "\n\t\u3000", `+
+			strconv.Quote(malformedApprover)+`, `+strconv.Quote(paddedApprover)+`]`, 1)
+	cfg, err := Parse([]byte(withValues))
+	if err != nil {
+		t.Fatalf("blank and malformed approvers must parse: %v", err)
+	}
+	want := []string{validApprover, malformedApprover, paddedApprover}
+	if got := cfg.Routes[0].MergeApprovers; !slices.Equal(got, want) {
+		t.Fatalf("merge_approvers = %q, want exact nonblank values %q", got, want)
+	}
+}
+
+// TestMergeApproversAllBlankKeepsRouteUsable covers Parse with no usable
+// approver at all: every whitespace-only value is dropped, the route stays
+// valid, and no entry survives.
+func TestMergeApproversAllBlankKeepsRouteUsable(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	for name, raw := range map[string]string{
+		"empty only":     `"merge_approvers": [""]`,
+		"all whitespace": `"merge_approvers": ["", " ", "\t\n\u3000"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Parse([]byte(strings.Replace(fill, `"merge_approvers": ["ou_admin"]`, raw, 1)))
+			if err != nil {
+				t.Fatalf("%s must parse without a usable approver: %v", name, err)
+			}
+			if got := cfg.Routes[0].MergeApprovers; len(got) != 0 {
+				t.Fatalf("merge_approvers = %q, want no entries", got)
+			}
+		})
+	}
+}
+
+// TestLoadIgnoresBlankMergeApprovers covers the Load path end to end:
+// blank values are dropped, the Feishu-valid id survives, and the padded
+// otherwise-valid id is retained exactly — spaces and all — so the mention
+// filter stays the single gatekeeper.
+func TestLoadIgnoresBlankMergeApprovers(t *testing.T) {
+	source := strings.Replace(baseConfigJSON, `"merge_approvers": ["ou_admin"]`,
+		`"merge_approvers": ["", `+strconv.Quote(validApprover)+`, "\t", `+strconv.Quote(paddedApprover)+`]`, 1)
+	cfg, err := Load(writeTempConfig(t, strings.ReplaceAll(source, "`DB`", filepath.ToSlash(filepath.Join(t.TempDir(), "bridge.sqlite")))))
+	if err != nil {
+		t.Fatalf("Load must ignore blank approvers: %v", err)
+	}
+	want := []string{validApprover, paddedApprover}
+	if got := cfg.Routes[0].MergeApprovers; !slices.Equal(got, want) {
+		t.Fatalf("merge_approvers = %q, want exact retention of %q", got, want)
+	}
 }
 
 func TestRouteLookup(t *testing.T) {
@@ -361,5 +430,172 @@ func TestFrontDeskReportDirsCloneIsDeep(t *testing.T) {
 	resolved.FrontDeskReportDirs[0] = "/mutated"
 	if cfg.FrontDeskReportDirs[0] != "/var/reports" {
 		t.Fatal("ResolveSecrets must deep-copy front_desk_report_dirs")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// attention_reminder (issue #242): optional top-level digest policy, off by
+// default; strict validation of the IANA timezone, ISO workdays, working
+// window and trigger times whenever the policy is enabled.
+// ---------------------------------------------------------------------------
+
+// reminderConfig injects an attention_reminder JSON object literal into the
+// base config document (before the bots section).
+func reminderConfig(reminder string) string {
+	base := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/cfg/bridge.sqlite")
+	if reminder == "" {
+		return base
+	}
+	marker := "],\n\t\"bots\""
+	if !strings.Contains(base, marker) {
+		panic("baseConfigJSON marker moved; fix reminderConfig")
+	}
+	return strings.Replace(base, marker,
+		"],\n\t\"attention_reminder\": "+reminder+",\n\t\"bots\"", 1)
+}
+
+func parseReminder(t *testing.T, reminder string) (Config, error) {
+	t.Helper()
+	return Parse([]byte(reminderConfig(reminder)))
+}
+
+func TestAttentionReminderAbsentIsOff(t *testing.T) {
+	cfg, err := parseReminder(t, "")
+	if err != nil {
+		t.Fatalf("config without attention_reminder must load: %v", err)
+	}
+	if cfg.AttentionReminder != nil {
+		t.Fatalf("absent reminder must stay nil, got %+v", cfg.AttentionReminder)
+	}
+}
+
+func TestAttentionReminderDisabledInert(t *testing.T) {
+	// A disabled policy is inert: its fields are ignored, no defaults are
+	// invented, and the digest never schedules.
+	cfg, err := parseReminder(t, `{"enabled": false}`)
+	if err != nil {
+		t.Fatalf("disabled reminder must load: %v", err)
+	}
+	if cfg.AttentionReminder == nil || cfg.AttentionReminder.Enabled {
+		t.Fatalf("reminder=%+v", cfg.AttentionReminder)
+	}
+	if cfg.AttentionReminder.Workdays != nil || cfg.AttentionReminder.TriggerTimes != nil ||
+		cfg.AttentionReminder.WindowStart != "" || cfg.AttentionReminder.MinAgeMinutes != 0 {
+		t.Fatalf("disabled policy must stay untouched, got %+v", *cfg.AttentionReminder)
+	}
+}
+
+func TestAttentionReminderDefaults(t *testing.T) {
+	cfg, err := parseReminder(t, `{"enabled": true, "timezone": "Asia/Shanghai"}`)
+	if err != nil {
+		t.Fatalf("enabled minimal reminder must load: %v", err)
+	}
+	r := *cfg.AttentionReminder
+	if !r.Enabled || r.Timezone != "Asia/Shanghai" {
+		t.Fatalf("reminder=%+v", r)
+	}
+	if fmtWeekdays(r.Workdays) != "1,2,3,4,5" {
+		t.Errorf("workdays default: %v", r.Workdays)
+	}
+	if r.WindowStart != DefaultReminderWindowStart || r.WindowEnd != DefaultReminderWindowEnd {
+		t.Errorf("window default: %s…%s", r.WindowStart, r.WindowEnd)
+	}
+	if len(r.TriggerTimes) != 2 || r.TriggerTimes[0] != "10:00" || r.TriggerTimes[1] != "16:00" {
+		t.Errorf("trigger default: %v", r.TriggerTimes)
+	}
+	if r.MinAgeMinutes != DefaultReminderMinAge {
+		t.Errorf("min age default: %d", r.MinAgeMinutes)
+	}
+	// ResolveSecrets must not lose the reminder (deep copy preserved).
+	t.Setenv("TEST_DAEMON_TOKEN", "tok")
+	t.Setenv("TEST_BOT_SECRET", "sec")
+	resolved, err := cfg.ResolveSecrets()
+	if err != nil || resolved.AttentionReminder == nil || !resolved.AttentionReminder.Enabled {
+		t.Fatalf("resolve secrets lost reminder: %+v err=%v", resolved.AttentionReminder, err)
+	}
+	resolved.AttentionReminder.Workdays[0] = 7
+	if cfg.AttentionReminder.Workdays[0] != 1 {
+		t.Fatal("reminder must be deep-copied by ResolveSecrets")
+	}
+}
+
+func fmtWeekdays(days []int) string {
+	out := make([]string, 0, len(days))
+	for _, d := range days {
+		out = append(out, strconv.Itoa(d))
+	}
+	return strings.Join(out, ",")
+}
+
+func TestAttentionReminderValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, reminder, want string
+	}{
+		{"missing timezone", `{"enabled": true}`, "timezone is required"},
+		{"bad timezone", `{"enabled": true, "timezone": "Mars/Olympus"}`, "not a valid IANA timezone"},
+		{"bad workday", `{"enabled": true, "timezone": "UTC", "workdays": [1, 8]}`, "ISO weekday"},
+		{"dup workday", `{"enabled": true, "timezone": "UTC", "workdays": [3, 3]}`, "duplicated"},
+		{"overnight window", `{"enabled": true, "timezone": "UTC", "window_start": "20:00", "window_end": "08:00"}`, "strictly before"},
+		{"equal window", `{"enabled": true, "timezone": "UTC", "window_start": "09:00", "window_end": "09:00"}`, "strictly before"},
+		{"loose clock", `{"enabled": true, "timezone": "UTC", "window_start": "9:00"}`, "strict HH:MM"},
+		{"24h clock", `{"enabled": true, "timezone": "UTC", "window_end": "24:00"}`, "strict HH:MM"},
+		{"trigger out of window", `{"enabled": true, "timezone": "UTC", "trigger_times": ["08:00"]}`, "inside the working window"},
+		{"trigger at window end", `{"enabled": true, "timezone": "UTC", "trigger_times": ["19:00"]}`, "inside the working window"},
+		{"trigger loose clock", `{"enabled": true, "timezone": "UTC", "trigger_times": ["10:00x"]}`, "strict HH:MM"},
+		{"negative min age", `{"enabled": true, "timezone": "UTC", "min_age_minutes": -5}`, "must not be negative"},
+		{"over cap min age", `{"enabled": true, "timezone": "UTC", "min_age_minutes": 5256001}`, "must not exceed"},
+		{"local timezone", `{"enabled": true, "timezone": "Local"}`, "not Local"},
+		{"local timezone mixed case", `{"enabled": true, "timezone": "LOCAL"}`, "not Local"},
+		{"unknown field", `{"enabled": true, "timezone": "UTC", "trigger_delay": 1}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseReminder(t, tc.reminder)
+			if err == nil {
+				t.Fatalf("reminder %s must be rejected", tc.reminder)
+			}
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q must mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAttentionReminderAcceptsValidExplicitValues(t *testing.T) {
+	cfg, err := parseReminder(t, `{
+		"enabled": true, "timezone": "Australia/Sydney",
+		"workdays": [2, 4, 6],
+		"window_start": "09:30", "window_end": "18:00",
+		"trigger_times": ["14:00", "09:45"],
+		"min_age_minutes": 30
+	}`)
+	if err != nil {
+		t.Fatalf("valid explicit reminder rejected: %v", err)
+	}
+	r := *cfg.AttentionReminder
+	if fmtWeekdays(r.Workdays) != "2,4,6" || r.WindowStart != "09:30" || r.WindowEnd != "18:00" {
+		t.Fatalf("explicit values not preserved: %+v", r)
+	}
+	if r.TriggerTimes[0] != "14:00" || r.TriggerTimes[1] != "09:45" {
+		t.Fatalf("explicit triggers not preserved: %v", r.TriggerTimes)
+	}
+	if r.MinAgeMinutes != 30 {
+		t.Fatalf("explicit min age not preserved: %d", r.MinAgeMinutes)
+	}
+}
+
+func TestReminderClockGrammar(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		ok   bool
+		want int
+	}{
+		{"00:00", true, 0}, {"09:30", true, 570}, {"23:59", true, 1439},
+		{"24:00", false, 0}, {"9:30", false, 0}, {"09:60", false, 0},
+		{"", false, 0}, {"09:30:00", false, 0}, {" 09:30", false, 0},
+	} {
+		got, ok := ReminderClock(tc.in)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("ReminderClock(%q) = %d,%v want %d,%v", tc.in, got, ok, tc.want, tc.ok)
+		}
 	}
 }

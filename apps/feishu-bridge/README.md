@@ -13,7 +13,8 @@ ClickVibe 的飞书需求入口与人机反馈桥接：一个独立运行的 Go 
 - **下游反馈通路**：订阅 Daemon SSE（`Last-Event-ID` 断点续传），按 quiet/compact/verbose 三档把进展推回话题，并把话题内回复翻译为 Daemon Control API（reply/steer/actions），短审批词精确匹配防误伤。
 - **话题内只读前台助手**：绑定话题的自然语言消息先经只读模型分诊——提问直接回答，明确指令才落到 Daemon；已知指令的畸形/误置形式与问句形式绝不改写为动作，特权动作（批准/恢复/收尾/取消）要求发信人授权且消息不带 @他人/附件。分诊读取任务报告引用的本地文件默认关闭：按需配置顶层 `front_desk_report_dirs` 白名单目录（绝对路径或 `~/` 开头，禁止相对与穿越路径）后开启，目录外的文件永不读取。
 - **话题内取消**：排队或等待依赖时，`/cancel` 只提供进展提示，自然语言仍可查询任务。对账阶段由项目管理员使用有效的 attention ID 和版本执行取消，Daemon 核对未收尾的执行进程。
-- **发送幂等 outbox**：所有飞书发送走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
+- **发送幂等 outbox**：事件驱动的飞书通知走 outbox 表 + 稳定语义键 + 客户端生成 UUID；超过 **55 分钟** 未确认自动 park，绝不重复刷屏。parked 的条目不阻塞其他话题的投递。
+- **工作时段注意力汇总（可选，默认关闭）**：按顶层可选 `attention_reminder` 策略，在每个触发窗口内只读扫描各 route 对应 daemon 的未关闭 open attention，仅当存在超过最小滞留时长的阻塞任务时，在该 route 的群会话发送 **一张** Schema 2.0 汇总卡片（含任务标识、人工阶段、滞留时长、同仓库安全 GitHub Issue/PR 双链接、恒展示的下游 `waiting_deps` 阻塞计数、独立的部分可见性告知与溢出计数、收尾指路行；无任何变更指令，无空日报）。详见下文 [工作时段注意力汇总](#工作时段注意力汇总attention_reminder)。
 
 ## 运行环境
 
@@ -109,3 +110,49 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu
 ```
 
 本地离线测试（`go test`）只验证行为，不访问外部网络。
+
+## 工作时段注意力汇总（attention_reminder）
+
+`attention_reminder` 是可选的顶层配置。省略、设为 `null` 或保持 `enabled: false` 都会关闭汇总，旧配置可直接使用。下面的对象展示启用方式和各调度字段的默认值。将该字段加入现有配置。
+
+```json
+{
+  "attention_reminder": {
+    "enabled": true,
+    "timezone": "Asia/Shanghai",
+    "workdays": [1, 2, 3, 4, 5],
+    "window_start": "09:00",
+    "window_end": "19:00",
+    "trigger_times": ["10:00", "16:00"],
+    "min_age_minutes": 60
+  }
+}
+```
+
+| 字段 | 默认值与约束 |
+| --- | --- |
+| `enabled` | 默认 `false`。关闭时忽略其他字段的调度值。 |
+| `timezone` | 启用时必填。使用 IANA 时区名称，例如 `Asia/Shanghai` 或 `UTC`。 |
+| `workdays` | 省略或为空时使用周一至周五。ISO 编号从周一的 1 到周日的 7，不得重复。 |
+| `window_start` / `window_end` | 默认 `09:00` 和 `19:00`。使用本地 `HH:MM`，同一天内起点须早于终点。 |
+| `trigger_times` | 省略或为空时使用 `["10:00", "16:00"]`。接受 1 到 48 个本地 `HH:MM`，重复时刻合并。触发时刻须在工作窗口内，包含起点，排除终点。 |
+| `min_age_minutes` | 省略或为 0 时使用 60。有效正值为 1 到 5,256,000。滞留时长从仍开放的 `attention.CreatedAt` 起算。 |
+
+启用时，汇总阶段在启动后立即检查一次，之后每 30 秒检查。每个触发窗口从该触发时刻开始，到下一个触发时刻或当天的 `window_end` 结束，终点不含在内。非工作日、第一个触发之前和窗口之外均为静默时段。只有达到滞留阈值的任务才会进入汇总。
+
+春季跳时后，如果第一个实际存在的本地分钟仍属于某个触发窗口，该窗口即可派发。完全被跳过的窗口保持静默。秋季重复的本地时段共用同一个窗口身份，由本地日期和触发时刻确定。
+
+- **派发**。每个 bot、群、仓库和窗口组合最多派发一份非空汇总。派发前写入 SQLite claim，并在 HTTP POST 前再次确认仍在该窗口。飞书明确拒收卡片时，允许在同一窗口内以独立 UUID 尝试一次文本回退。每种格式使用确定性的 Feishu UUID。claim 写入后，限流、结果不明或进程中断都会结束该窗口的派发尝试。
+- **只读扫描**。各节点并行读取任务快照，各 route 独立核对所属节点的明细。明细读取有请求超时、60 秒总时限和 200 项上限。daemon 失败会记录单行脱敏日志。部分节点不可见时，下游数量按可见节点统计。任务明细不完整时另行标注。
+- **展示与提及**。每行包含任务编号、人工阶段、滞留时长、可用的 GitHub Issue 和同仓 PR 链接，以及直接依赖该任务的不同 `waiting_deps` 任务数，含 0。跨仓任务按快照中的规范 `DependsOn` 键匹配。审批项提及 route 的合法审批人。其他项提及匹配当前 bot、群、仓库及已绑定的任务和节点的 requester，缺少有效 requester 时按项使用审批人。两种格式都按预算整行取舍，遗漏的任务或提及人数单独标注。处理请进入对应任务话题。
+- **数据库兼容性**。SQLite schema v2 增量创建 `digest_claims`。升级前自动生成数据库快照。旧版二进制会拒绝打开较新的 schema。
+
+### 本地 QA
+
+从 `apps/feishu-bridge` 运行以下命令，从离线测试导出实际生成的 Schema 2.0 卡片内容到 Git 之外的目录。
+
+```sh
+digest_qa_dir=$(mktemp -d)
+CLICKVIBE_DIGEST_EXPORT_DIR="$digest_qa_dir" go test -count=1 -v ./internal/feishu -run '^TestDigestCardQAExport$'
+python3 -m json.tool "$digest_qa_dir/attention-digest-card.schema2.json"
+```
