@@ -114,7 +114,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		return
 	}
 	if !eligible {
-		// Parked past the retry deadline or not pending anymore.
+		// Parked past the retry deadline, quarantined as oversized preflight
+		// proof, or not pending anymore.
+		if item.PreflightProofOversized() {
+			a.logger().Warn("oversized preflight proof parked before attempt; kept for operator",
+				"key", item.Key, "phase", "preflight:text")
+		}
 		return
 	}
 	if p.AttentionCard != nil {
@@ -137,6 +142,10 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 
+	log := a.logger()
+	if store.IsPreflightRecoveryKey(item.Key) {
+		log = log.With("phase", "preflight:recovery-text")
+	}
 	var sent feishu.SentMessage
 	if item.Root {
 		// Root items create the topic; the root message id is only known
@@ -160,14 +169,14 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			// contract (typed transport causes, status and semantic codes —
 			// never URLs, bodies or credentials), so the cause is safe to log
 			// beside the key.
-			a.logger().Error("feishu send failed; kept pending", "key", item.Key,
+			log.Error("feishu send failed; kept pending", "key", item.Key,
 				"cause", err.Error())
 		}
 		return
 	}
 
 	if err := a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID); err != nil {
-		a.logger().Error("complete outbox failed", "key", item.Key,
+		log.Error("complete outbox failed", "key", item.Key,
 			"cause", store.RootReactionPersistenceCause(err))
 		return
 	}
@@ -496,14 +505,24 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 // parkCardPatch parks a claimed progress-card row against its journaled
 // target for local human verification, on a short detached context (the
 // shared persistence window of persistRootReactionOutcome) so an app
-// shutdown cannot lose the park. ParkExecutionCardPatch re-verifies the
-// stored target in the parking transaction itself. If the park cannot
-// persist, the marker still blocks every future PATCH and the next poll or
-// restart parks the row locally before any Feishu call. A failed park keeps
-// the remote failure cause alongside the typed bounded persist category;
-// neither ever echoes raw driver or trigger text.
+// shutdown cannot lose the park. The store re-verifies the stored target in
+// the parking transaction itself. A qualifying preflight notice row parks
+// and stages its plain-text recovery in that one transaction
+// (ParkPreflightNoticeWithRecovery); every other row parks exactly as
+// before (ParkExecutionCardPatch). If the park cannot persist, the marker
+// still blocks every future PATCH and the next poll or restart parks the
+// row locally before any Feishu call. A failed park keeps the remote
+// failure cause alongside the typed bounded persist category; neither ever
+// echoes raw driver or trigger text.
 func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phrases cardPatchPhrases) {
+	preflight := store.IsPreflightNoticeKey(item.Key)
+	if phase == "" && preflight {
+		phase = "preflight:card-patch"
+	}
 	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
+		if preflight {
+			return a.Store.ParkPreflightNoticeWithRecovery(ctx, item.Key, target)
+		}
 		return a.Store.ParkExecutionCardPatch(ctx, item.Key, target)
 	})
 	log := a.logger()

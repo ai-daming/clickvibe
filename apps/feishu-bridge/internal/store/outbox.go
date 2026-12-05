@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -8,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 )
 
 // Outbox is one idempotent Feishu send: replies, notifications, root topic
@@ -58,6 +61,22 @@ type OutboundPayload struct {
 // from a storage error and from "already claimed" so callers can resolve a
 // superseded row locally — never by replaying a write.
 var ErrOutboxSuperseded = errors.New("outbox card patch superseded by a newer delivered snapshot")
+
+// PreflightProofOversized reports whether this row is a durable preflight
+// proof (exact notice or recovery key namespace) whose text exceeds the
+// transport's no-mention budget: it can never reach the requester unclipped
+// and must never be dispatched or recorded as delivered. The key is checked
+// before the payload is decoded; other rows are never oversized.
+func (o Outbox) PreflightProofOversized() bool {
+	if !IsPreflightNoticeKey(o.Key) && !IsPreflightRecoveryKey(o.Key) {
+		return false
+	}
+	var p OutboundPayload
+	if json.Unmarshal(o.Payload, &p) != nil || p.Text == "" {
+		return false
+	}
+	return !feishu.FitsPlainOutgoingBudget(p.Text)
+}
 
 // Evidence kinds reported with ErrOutboxSuperseded. Both are bounded,
 // secret-free diagnostics.
@@ -485,8 +504,8 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 
 // BeginOutbox durably marks the start of a Feishu send attempt for the
 // item's first attempt and reports eligibility. It returns false when the
-// item is not pending or when its retry age reached the deadline, in which
-// case the item is parked instead of risking a duplicate send.
+// item is not pending. Expired attempts and oversized preflight proof park
+// locally without another Feishu write.
 func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 	eligible := false
 	err := s.Change(ctx, func(tx *Tx) error {
@@ -501,22 +520,19 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 			return nil
 		}
 		now := s.now()
+		expired := !item.FirstAttemptAt.IsZero() && now.Sub(item.FirstAttemptAt) >= outboxRetryDeadline
+		if expired || item.PreflightProofOversized() {
+			_, err := tx.Exec(
+				"UPDATE outbox SET status=? WHERE key=? AND status=?",
+				OutboxParked, key, OutboxPending)
+			return err
+		}
 		if item.FirstAttemptAt.IsZero() {
 			if _, err := tx.Exec(
 				"UPDATE outbox SET first_attempt_at=? WHERE key=? AND status=?",
 				ms(now), key, OutboxPending); err != nil {
 				return err
 			}
-			eligible = true
-			return nil
-		}
-		if now.Sub(item.FirstAttemptAt) >= outboxRetryDeadline {
-			if _, err := tx.Exec(
-				"UPDATE outbox SET status=? WHERE key=? AND status=?",
-				OutboxParked, key, OutboxPending); err != nil {
-				return err
-			}
-			return nil
 		}
 		eligible = true
 		return nil
@@ -747,37 +763,211 @@ func (s *Store) ParkExecutionCardPatch(ctx context.Context, key, messageID strin
 		if err != nil {
 			return err
 		}
-		p, err := decodeCardPatchUpdate(item, key)
+		return parkExecutionCardPatchTx(tx, item, key, messageID)
+	})
+}
+
+// parkExecutionCardPatchTx is the shared parking body of
+// ParkExecutionCardPatch and ParkPreflightNoticeWithRecovery: the exact
+// status guard (pending -> parked, already-parked idempotent no-op) and the
+// exact-target re-verification inside the caller's transaction.
+func parkExecutionCardPatchTx(tx *Tx, item Outbox, key, messageID string) error {
+	p, err := decodeCardPatchUpdate(item, key)
+	if err != nil {
+		return err
+	}
+	switch p.ExecutionCardPatchMessageID {
+	case messageID:
+		if item.Status == OutboxParked {
+			// Already parked for the same target: idempotent no-op.
+			return nil
+		}
+		if item.Status != OutboxPending {
+			return fmt.Errorf("%w: execution card patch %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
+			OutboxParked, key, OutboxPending)
 		if err != nil {
 			return err
 		}
-		switch p.ExecutionCardPatchMessageID {
-		case messageID:
-			if item.Status == OutboxParked {
-				// Already parked for the same target: idempotent no-op.
-				return nil
-			}
-			if item.Status != OutboxPending {
-				return fmt.Errorf("%w: execution card patch %s refused: status %s", ErrConflict, key, item.Status)
-			}
-			result, err := tx.Exec("UPDATE outbox SET status=? WHERE key=? AND status=?",
-				OutboxParked, key, OutboxPending)
-			if err != nil {
-				return err
-			}
-			if affected, err := result.RowsAffected(); err != nil {
-				return err
-			} else if affected != 1 {
-				return fmt.Errorf("%w: execution card patch %s changed concurrently", ErrConflict, key)
-			}
-			return nil
-		case "":
-			return fmt.Errorf("%w: execution card patch %s refused: no claimed target to park", ErrConflict, key)
-		default:
-			return fmt.Errorf("%w: execution card patch %s claimed for %s, not %s",
-				ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
+		if affected, err := result.RowsAffected(); err != nil {
+			return err
+		} else if affected != 1 {
+			return fmt.Errorf("%w: execution card patch %s changed concurrently", ErrConflict, key)
 		}
+		return nil
+	case "":
+		return fmt.Errorf("%w: execution card patch %s refused: no claimed target to park", ErrConflict, key)
+	default:
+		return fmt.Errorf("%w: execution card patch %s claimed for %s, not %s",
+			ErrConflict, key, p.ExecutionCardPatchMessageID, messageID)
+	}
+}
+
+// preflightRecoverySource reports whether item is EXACTLY an ambiguous,
+// claimed durable preflight notice row whose plain-text recovery may be
+// staged: the exact original preflight notice key namespace, the expected
+// Intake progress card anchor for the same intake and batch, a finished
+// card (never CardOnly) carrying the nonempty trusted original notice
+// text, the exact journaled dispatch target, an empty remote receipt, a
+// valid same-topic reply, and a resolved recipient. Every other row never
+// stages a recovery, so generic and execution-card rows keep their
+// plain-park behavior byte-exact.
+func preflightRecoverySource(item Outbox, target string) (OutboundPayload, bool) {
+	if item.Root || strings.TrimSpace(target) == "" || item.MessageID != "" {
+		return OutboundPayload{}, false // journal target required; receipt must be empty
+	}
+	if item.Status != OutboxPending && item.Status != OutboxParked {
+		return OutboundPayload{}, false
+	}
+	if item.Bot == "" || item.ChatID == "" {
+		return OutboundPayload{}, false // recipient guard
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil || p.IntakeCard == nil {
+		return OutboundPayload{}, false
+	}
+	card := p.IntakeCard
+	anchor := PreflightNoticeCardAnchor(item.Key)
+	switch {
+	case !IsPreflightNoticeKey(item.Key): // exact original preflight key
+	case anchor == "" || card.Anchor != anchor: // expected anchor, same intake/batch
+	case !card.Finished || card.CardOnly: // final evidence/question snapshot only
+	case strings.TrimSpace(p.Text) == "": // nonempty trusted original text
+	case !feishu.FitsPlainOutgoingBudget(p.Text): // oversized originals never stage
+	case p.ExecutionCardPatchMessageID != target: // exact journaled dispatch target
+	case p.ReplyTo == "" || p.ReplyTo != item.RootMessageID: // valid topic reply
+	default:
+		return p, true
+	}
+	return OutboundPayload{}, false
+}
+
+// derivePreflightRecoveryRow is the ONE recovery-row derivation shared by
+// staging and completion validation: from a qualifying notice row it builds
+// the exact expected recovery row — key in the separate exact namespace,
+// routing copied verbatim, plain-text payload carrying the original notice
+// text byte-exact (no prefix, so the shared 3500-rune cap is not eaten) on
+// the same topic. ok is false for keys outside the notice namespace.
+func derivePreflightRecoveryRow(item Outbox, p OutboundPayload) (Outbox, bool) {
+	key := PreflightRecoveryKeyForNotice(item.Key)
+	if key == "" {
+		return Outbox{}, false
+	}
+	payload, err := json.Marshal(OutboundPayload{Text: p.Text, ReplyTo: p.ReplyTo})
+	if err != nil {
+		return Outbox{}, false
+	}
+	return Outbox{
+		Key:           key,
+		Bot:           item.Bot,
+		ChatID:        item.ChatID,
+		ThreadID:      item.ThreadID,
+		RootMessageID: item.RootMessageID,
+		IssueKey:      item.IssueKey,
+		Payload:       payload,
+	}, true
+}
+
+// stagePreflightRecoveryTx enqueues the derived recovery row inside the
+// caller's transaction and reports whether a new row was inserted;
+// enqueueOutboxTx dedupes by the stable recovery key, so re-staging is
+// idempotent.
+func stagePreflightRecoveryTx(tx *Tx, item Outbox, p OutboundPayload, now time.Time) (bool, error) {
+	recovery, ok := derivePreflightRecoveryRow(item, p)
+	if !ok {
+		return false, fmt.Errorf("%w: preflight recovery %s refused: not a preflight notice key", ErrConflict, item.Key)
+	}
+	return enqueueOutboxTx(tx, recovery, now)
+}
+
+// ParkPreflightNoticeWithRecovery handles one ambiguous claimed preflight
+// notice row (the final evidence/question PATCH whose dispatch outcome is
+// unknown): in ONE transaction it parks the original — pending -> parked
+// with the journaled target kept and the remote receipt left empty, exactly
+// like ParkExecutionCardPatch — and stages the durable plain-text recovery
+// row in the separate exact recovery namespace. A staging failure rolls the
+// whole transaction back, so a park never commits without its recovery
+// attempt; the journaled marker still blocks every future PATCH and a later
+// poll or intake turn retries the park+stage.
+//
+// Rows outside the narrow recovery predicate park exactly like
+// ParkExecutionCardPatch (generic and execution-card behavior is
+// unchanged), and parking an already-parked qualifying row re-stages
+// idempotently. A missing row is ErrNotFound; stale targets and non-update
+// shapes stay ErrConflict.
+func (s *Store) ParkPreflightNoticeWithRecovery(ctx context.Context, key, messageID string) error {
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("preflight notice parking requires the claimed feishu message id")
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if p, ok := preflightRecoverySource(item, messageID); ok {
+			if err := parkExecutionCardPatchTx(tx, item, key, messageID); err != nil {
+				return err
+			}
+			// Same transaction: a failed staging aborts the park too.
+			_, err := stagePreflightRecoveryTx(tx, item, p, s.now())
+			return err
+		}
+		return parkExecutionCardPatchTx(tx, item, key, messageID)
 	})
+}
+
+// StagePreflightRecovery stages the plain-text recovery for an ALREADY
+// parked preflight notice row — a legacy row parked before recovery
+// staging existed, or a park whose atomic staging rolled back — on the
+// next intake turn. The same narrow predicate applies (exact preflight
+// notice key, expected same-batch anchor, finished card with nonempty
+// trusted original text, journaled target, empty receipt, valid topic
+// reply, resolved recipient), plus the parked status; the recovery row
+// dedupes by its stable key, so repeated staging is idempotent. It reports
+// whether a new recovery row was inserted. A missing row is ErrNotFound;
+// pending rows and any other non-qualifying shape are ErrConflict and are
+// left untouched.
+func (s *Store) StagePreflightRecovery(ctx context.Context, key string) (bool, error) {
+	staged := false
+	err := s.Change(ctx, func(tx *Tx) error {
+		item, err := readOutboxTx(tx, key)
+		if err != nil {
+			return err
+		}
+		if item.Status != OutboxParked {
+			return fmt.Errorf("%w: preflight recovery %s refused: status %s", ErrConflict, key, item.Status)
+		}
+		p, ok := parkedRecoveryPayload(item)
+		if !ok {
+			return fmt.Errorf("%w: preflight recovery %s refused: not a qualifying parked notice", ErrConflict, key)
+		}
+		inserted, err := stagePreflightRecoveryTx(tx, item, p, s.now())
+		staged = inserted
+		return err
+	})
+	return staged, err
+}
+
+// parkedRecoveryPayload extracts the claimed target and applies the shared
+// recovery predicate. The caller checks the parked status.
+func parkedRecoveryPayload(item Outbox) (OutboundPayload, bool) {
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil || p.IntakeCard == nil {
+		return OutboundPayload{}, false
+	}
+	return preflightRecoverySource(item, p.ExecutionCardPatchMessageID)
+}
+
+// CanStagePreflightRecovery reports whether this snapshot of a parked
+// notice qualifies for recovery. StagePreflightRecovery checks the current
+// row again inside its write transaction.
+func (o Outbox) CanStagePreflightRecovery() bool {
+	if o.Status != OutboxParked {
+		return false
+	}
+	_, ok := parkedRecoveryPayload(o)
+	return ok
 }
 
 // PrepareCardPatchTextFallback durably converts a claimed progress-card
@@ -853,15 +1043,51 @@ func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
 // thread_id (threadID when given, else messageID). Action or reaction
 // completions may omit the message id. Repeated completion with the same
 // message id is idempotent; a conflicting id is ErrConflict.
+//
+// Completing a durable preflight notice with a nonempty remote id also
+// atomically records the handled internal assistant delivery receipt keyed
+// to that item: the position barrier the intake runner uses to admit only
+// turns that arrived after the requester could actually have seen the
+// notice. Empty (or whitespace-only) acknowledgements never commit a
+// receipt; upgrading a previously sent-empty notice to the real remote id
+// commits the receipt in that same transaction.
+//
+// A recovery row completes only under the same one-transaction proof: a
+// nonblank remote id distinct from the original journal target, and an
+// exact match against the recovery derived from the PARKED original (same
+// derivation as staging) — route/thread, qualifying original and
+// byte-exact plain-text payload. A fabricated recovery-shaped row is
+// refused without ever being marked sent, and a sent-empty recovery state
+// can never exist or be upgraded.
 func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
 	thread := ""
 	if len(threadID) > 0 {
 		thread = threadID[0]
 	}
+	// Only a real, non-blank remote id proves delivery; whitespace-only
+	// ids are ignored for the preflight receipt.
+	confirmedID := strings.TrimSpace(messageID)
+	recoveryKey := IsPreflightRecoveryKey(key)
+	if recoveryKey && confirmedID == "" {
+		return fmt.Errorf("%w: recovery outbox %s requires a nonblank feishu message id", ErrConflict, key)
+	}
 	return s.Change(ctx, func(tx *Tx) error {
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
 			return err
+		}
+		if item.PreflightProofOversized() {
+			// Fail closed on oversized proof: such text can never reach the
+			// requester unclipped, so no completion — pending, sent replay
+			// or upgrade — may ever record it as delivered.
+			return fmt.Errorf("%w: preflight proof %s exceeds the outgoing budget and is refused", ErrConflict, key)
+		}
+		if recoveryKey && item.Status == OutboxPending {
+			// Recovery proof only: validate the exact derived recovery against
+			// the parked original BEFORE any state change.
+			if err := validatePreflightRecoveryCompletionTx(tx, item, key, confirmedID); err != nil {
+				return err
+			}
 		}
 		switch item.Status {
 		case OutboxSent:
@@ -869,8 +1095,22 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 				return fmt.Errorf("%w: outbox %s already sent as %s", ErrConflict, key, item.MessageID)
 			}
 			if messageID != "" && item.MessageID == "" {
+				if recoveryKey {
+					// A recovery row can never sit sent-empty: the completion
+					// above always carries a validated nonblank id, so an
+					// upgrade path would only fabricate history.
+					return fmt.Errorf("%w: recovery outbox %s cannot be upgraded from an empty acknowledgement", ErrConflict, key)
+				}
 				if _, err := tx.Exec("UPDATE outbox SET message_id=? WHERE key=?", messageID, key); err != nil {
 					return err
+				}
+				// Upgrading a previously empty acknowledgement to the real
+				// remote id is the same confirmed delivery: commit the preflight
+				// receipt in this same transaction.
+				if confirmedID != "" && isPreflightDeliveryKey(item.Key) {
+					if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
@@ -927,8 +1167,69 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 				return err
 			}
 		}
+		// Confirmed delivery of a specific preflight notice or recovery: the
+		// atomic handled internal receipt. A receipt write failure fails the
+		// whole completion, so "sent" and "provably delivered" stay one durable
+		// fact; the item stays pending and Feishu's client-UUID dedupe keeps
+		// the eventual retry from double-sending.
+		if confirmedID != "" && isPreflightDeliveryKey(item.Key) {
+			if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
+}
+
+// isPreflightDeliveryKey reports whether a confirmed-delivery receipt is
+// keyed to the row: exact preflight notice keys and exact preflight
+// recovery keys only. Progress and reply keys never commit a receipt.
+func isPreflightDeliveryKey(key string) bool {
+	return IsPreflightNoticeKey(key) || IsPreflightRecoveryKey(key)
+}
+
+// validatePreflightRecoveryCompletionTx proves, inside the caller's
+// transaction, that the completing row IS the recovery derived from the
+// parked original: the original notice row (exact intake/through) must
+// exist, be parked and pass the full qualifying predicate, and the
+// completing row's routing and plain-text payload must match the derived
+// recovery exactly. The remote id must also differ from the original's
+// journaled dispatch target. Any mismatch is ErrConflict and leaves every
+// row untouched, so fabricated recovery-shaped text can never produce a
+// receipt.
+func validatePreflightRecoveryCompletionTx(tx *Tx, recovery Outbox, key, remoteID string) error {
+	intakeID, through, ok := preflightRecoveryComponents(key)
+	if !ok {
+		return fmt.Errorf("%w: recovery outbox %s does not name an intake", ErrConflict, key)
+	}
+	original, err := readOutboxTx(tx, PreflightNoticeKey(intakeID, through))
+	if err != nil {
+		return fmt.Errorf("%w: recovery outbox %s refused: no parked original notice (%v)", ErrConflict, key, err)
+	}
+	var op OutboundPayload
+	if err := json.Unmarshal(original.Payload, &op); err != nil {
+		return fmt.Errorf("%w: recovery outbox %s refused: undecodable original", ErrConflict, key)
+	}
+	p, qualified := preflightRecoverySource(original, op.ExecutionCardPatchMessageID)
+	if !qualified || original.Status != OutboxParked {
+		return fmt.Errorf("%w: recovery outbox %s refused: original is not a qualifying parked notice", ErrConflict, key)
+	}
+	if remoteID == p.ExecutionCardPatchMessageID {
+		return fmt.Errorf("%w: recovery outbox %s refused: remote id matches the original journal target", ErrConflict, key)
+	}
+	expected, ok := derivePreflightRecoveryRow(original, p)
+	if !ok {
+		return fmt.Errorf("%w: recovery outbox %s refused: undecodable original", ErrConflict, key)
+	}
+	if recovery.Root || recovery.Bot != expected.Bot || recovery.ChatID != expected.ChatID ||
+		recovery.ThreadID != expected.ThreadID || recovery.RootMessageID != expected.RootMessageID ||
+		recovery.IssueKey != expected.IssueKey {
+		return fmt.Errorf("%w: recovery outbox %s refused: routing does not match the parked original", ErrConflict, key)
+	}
+	if !bytes.Equal(recovery.Payload, expected.Payload) {
+		return fmt.Errorf("%w: recovery outbox %s refused: payload does not match the parked original", ErrConflict, key)
+	}
+	return nil
 }
 
 // outboxPrefix prefixes each column of a comma-separated column list.

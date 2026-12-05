@@ -863,6 +863,159 @@ func TestOutboxRootCompletionFillsBinding(t *testing.T) {
 	}
 }
 
+// TestCompleteOutboxPreflightReceipt: confirmed delivery of a specific
+// preflight notice (nonempty remote id) atomically records exactly one
+// handled internal assistant receipt keyed to the outbox item. Empty
+// acknowledgements, progress-style keys and replay completions never
+// duplicate it, and a receipt write failure rolls the whole completion
+// back so the item stays pending.
+func TestCompleteOutboxPreflightReceipt(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, "intake-pf", "om_root")
+
+	noticeKey := "notice:intake:intake-pf:preflight:om_1"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: noticeKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_notice_1"); err != nil {
+		t.Fatalf("complete preflight notice: %v", err)
+	}
+	receiptID := PreflightReceiptMessageID(noticeKey)
+	rows, err := db.Messages(ctx, "intake-pf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].MessageID != receiptID || rows[0].Intent != PreflightReceiptIntent ||
+		rows[0].Role != RoleAssistant || !rows[0].Handled {
+		t.Fatalf("receipt row = %+v, want one handled %s row %s", rows, PreflightReceiptIntent, receiptID)
+	}
+	// Replay completion (same remote id) is idempotent and never duplicates.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_notice_1"); err != nil {
+		t.Fatalf("replay completion: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 1 {
+		t.Fatalf("receipt rows after replay = %d, want 1", n)
+	}
+
+	// A conflicting remote id stays ErrConflict.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflicting completion = %v, want ErrConflict", err)
+	}
+
+	// An empty acknowledgement (rejected card) completes without a receipt.
+	ackKey := "notice:intake:intake-pf:preflight:om_2"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ackKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, ackKey, ""); err != nil {
+		t.Fatalf("empty ack completion: %v", err)
+	}
+	item, err := db.OutboxItem(ctx, ackKey)
+	if err != nil || item.Status != OutboxSent || item.MessageID != "" {
+		t.Fatalf("empty ack item = %+v (err=%v), want sent with empty id", item, err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 1 {
+		t.Fatalf("empty ack must not write a receipt, got %d", n)
+	}
+
+	// Upgrade regression: completing the sent-empty notice with the real
+	// remote id fills the id and commits the receipt in that SAME
+	// transaction — the receipt exists immediately after the upgrade.
+	if err := db.CompleteOutbox(ctx, ackKey, "om_notice_2"); err != nil {
+		t.Fatalf("upgrade completion: %v", err)
+	}
+	item, err = db.OutboxItem(ctx, ackKey)
+	if err != nil || item.Status != OutboxSent || item.MessageID != "om_notice_2" {
+		t.Fatalf("upgraded item = %+v (err=%v), want sent with the real id", item, err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("receipt rows after upgrade = %d, want 2 (first notice + upgrade)", n)
+	}
+	// Replaying the upgrade with the same id stays idempotent.
+	if err := db.CompleteOutbox(ctx, ackKey, "om_notice_2"); err != nil {
+		t.Fatalf("upgrade replay: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("upgrade replay must not duplicate the receipt, got %d", n)
+	}
+
+	// A whitespace-only remote id proves nothing: no receipt.
+	wsKey := "notice:intake:intake-pf:preflight:om_3"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: wsKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, wsKey, "   "); err != nil {
+		t.Fatalf("whitespace completion: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("whitespace-only id must not write a receipt, got %d", n)
+	}
+
+	// Progress-style and ordinary reply keys never write receipts.
+	for _, key := range []string{
+		"notice:intake:intake-pf:card:om_1/update/1",
+		"notice:intake:intake-pf:card:om_1",
+		"notice:intake:intake-pf:reply:om_1",
+	} {
+		if _, err := db.EnqueueOutbox(ctx, Outbox{Key: key, Bot: "main-bot", ChatID: "oc_group",
+			Payload: []byte(`{"text":"x"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CompleteOutbox(ctx, key, "om_x"); err != nil {
+			t.Fatalf("complete %s: %v", key, err)
+		}
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("non-preflight keys must not write receipts, got %d", n)
+	}
+
+	// A receipt write failure fails the WHOLE completion atomically: the
+	// item stays pending and can be completed once the failure clears.
+	brokenKey := "notice:intake:intake-ghost:preflight:om_1"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: brokenKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, brokenKey, "om_ghost"); err == nil {
+		t.Fatal("completion without a backing intake must fail")
+	}
+	item, err = db.OutboxItem(ctx, brokenKey)
+	if err != nil || item.Status != OutboxPending {
+		t.Fatalf("failed receipt must roll the completion back, got %+v (err=%v)", item, err)
+	}
+	if _, err := db.CreateIntake(ctx, Intake{
+		ID: "intake-ghost", Bot: "main-bot", ChatID: "oc_group", Repo: "1B-Coach/MR-1b",
+		RootMessageID: "om_ghost", RequesterOpenID: "ou_requester",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, brokenKey, "om_ghost"); err != nil {
+		t.Fatalf("completion after recovery: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-ghost"); n != 1 {
+		t.Fatalf("receipt rows after recovery = %d, want 1", n)
+	}
+}
+
+func countReceiptRows(t *testing.T, db *Store, intakeID string) int {
+	t.Helper()
+	rows, err := db.Messages(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range rows {
+		if r.Intent == PreflightReceiptIntent {
+			n++
+		}
+	}
+	return n
+}
+
 func TestCursorPersistenceAndValidation(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)
@@ -1021,4 +1174,133 @@ func TestOpenModesAndPragmas(t *testing.T) {
 	if foreignKeys != "1" {
 		t.Fatalf("foreign_keys pragma: %s", foreignKeys)
 	}
+}
+
+// The sender-side Feishu time rides the reserved versioned USER intent
+// payload: known stamps round-trip with the exact millisecond, unknown,
+// malformed and future-relative values read back as unknown, assistant
+// intents are untouched, and a replay with a different stamp keeps the
+// first one. No schema change: the payload lives in the existing intent
+// column of the base intake_messages table.
+func TestMessageSentAtIntentRoundTripAndUnknown(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, "intake-sentat", "om_sentat")
+
+	sent := time.UnixMilli(1719000000123)
+	admitted := sent.Add(time.Minute)
+	db.now = func() time.Time { return admitted }
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_known", SenderOpenID: "ou", Role: RoleUser,
+		Text: "有源时间", SentAt: sent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Unknown source time: persists as the empty intent (legacy row shape).
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_legacy", SenderOpenID: "ou", Role: RoleUser,
+		Text: "无源时间",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A future stamp (relative to the local admission clock) is not
+	// persisted at all: the write path encodes only stamps that do not
+	// exceed the local admission time, so the row keeps the legacy empty
+	// intent and reads back as unknown.
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_future", SenderOpenID: "ou", Role: RoleUser,
+		Text: "未来源时间", SentAt: admitted.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Assistant intents are never rewritten by the USER payload.
+	receiptID := PreflightReceiptMessageID("notice:intake:intake-sentat:preflight:om_sentat")
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: receiptID,
+		Role: RoleAssistant, Intent: PreflightReceiptIntent, Text: PreflightReceiptText,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	byID := map[string]Message{}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		byID[r.MessageID] = r
+	}
+	known := byID["u_known"]
+	if known.Intent != sentAtIntentPrefix+"1719000000123" {
+		t.Fatalf("known stamp intent = %q, want %q", known.Intent, sentAtIntentPrefix+"1719000000123")
+	}
+	if known.SentAt.UnixMilli() != 1719000000123 || !known.SentAt.Equal(sent) {
+		t.Fatalf("known stamp roundtrip = %v, want %v", known.SentAt, sent)
+	}
+	if !known.CreatedAt.Equal(admitted) {
+		t.Fatalf("admission time = %v, want store time %v", known.CreatedAt, admitted)
+	}
+	legacy := byID["u_legacy"]
+	if legacy.Intent != "" || !legacy.SentAt.IsZero() {
+		t.Fatalf("legacy row = intent %q sent_at %v, want empty/unknown", legacy.Intent, legacy.SentAt)
+	}
+	future := byID["u_future"]
+	if future.Intent != "" || !future.SentAt.IsZero() {
+		t.Fatalf("future row = intent %q sent_at %v, want empty intent reading as unknown", future.Intent, future.SentAt)
+	}
+	if receipt := byID[receiptID]; receipt.Intent != PreflightReceiptIntent || !receipt.SentAt.IsZero() {
+		t.Fatalf("assistant intent changed: %q sent_at %v", receipt.Intent, receipt.SentAt)
+	}
+
+	// A malformed reserved payload reads as unknown without an error, and
+	// the raw intent stays untouched on the row.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE intake_messages SET intent=? WHERE intake_id=? AND message_id=?",
+			sentAtIntentPrefix+"not-a-number", "intake-sentat", "u_legacy")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		if r.MessageID == "u_legacy" &&
+			(!r.SentAt.IsZero() || r.Intent != sentAtIntentPrefix+"not-a-number") {
+			t.Fatalf("malformed payload row = intent %q sent_at %v, want raw payload with unknown stamp", r.Intent, r.SentAt)
+		}
+	}
+
+	// A canonical but FUTURE injected payload reads as unknown too: the
+	// read path demotes stamps above the local admission time, so a skewing
+	// sender clock can never advance eligibility through a hand-written row.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE intake_messages SET intent=? WHERE intake_id=? AND message_id=?",
+			sentAtIntentPrefix+"99999999999999", "intake-sentat", "u_legacy")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		if r.MessageID == "u_legacy" &&
+			(!r.SentAt.IsZero() || r.Intent != sentAtIntentPrefix+"99999999999999") {
+			t.Fatalf("injected future payload row = intent %q sent_at %v, want raw payload with unknown stamp", r.Intent, r.SentAt)
+		}
+	}
+
+	// Replay with a different stamp is a no-op: the first stamp wins.
+	added, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_known", SenderOpenID: "ou", Role: RoleUser,
+		Text: "有源时间", SentAt: sent.Add(time.Minute),
+	})
+	if err != nil || added {
+		t.Fatalf("replay added=%v err=%v, want idempotent no-op", added, err)
+	}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		if r.MessageID == "u_known" && r.SentAt.UnixMilli() != 1719000000123 {
+			t.Fatalf("replay changed the persisted stamp to %v", r.SentAt)
+		}
+	}
+}
+
+func mustMessages(t *testing.T, db *Store, intakeID string) []Message {
+	t.Helper()
+	rows, err := db.Messages(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
 }

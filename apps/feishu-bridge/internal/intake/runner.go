@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -179,6 +181,25 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if len(batch) == 0 {
 		return
 	}
+	// Crash recovery for a partially persisted preflight notice: when the
+	// latest preflight marker's original batch is still unhandled, finish
+	// exactly that original batch (re-enqueue under the same dedupe key and
+	// advance the watermark) without taking newer messages and without
+	// re-running the model — a regular result on replay must never bypass a
+	// persisted preflight hit.
+	markerIdx := latestPreflightNotice(all)
+	// Oversized persisted proof fails closed BEFORE the replay path and
+	// regardless of old sent/receipt state: clipped proof is never honored
+	// and its receipt never synthesized or trusted. The payload itself is
+	// checked on the barrier's own reads below.
+	if markerIdx >= 0 && !feishu.FitsPlainOutgoingBudget(all[markerIdx].Text) {
+		s.preflightOversizeFeedback(ctx, &in, all[markerIdx].MessageID)
+		return
+	}
+	if through, ok := unhandledPreflightBatch(all, markerIdx); ok {
+		s.enqueuePreflightNotice(ctx, &in, all[markerIdx].Text, through)
+		return
+	}
 	last := batch[len(batch)-1]
 	if time.Since(last.CreatedAt) < s.opts.Debounce {
 		return
@@ -190,16 +211,66 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 	// Full ordered history including prior user turns and assistant replies
 	// so multi-turn pre-research sees the whole conversation; each turn
-	// carries its role and handled flag.
+	// carries its role and handled flag. The latest persisted preflight
+	// marker also yields the pending state and the authoritative
+	// AfterPreflight cut: requester/user turns admitted strictly after the
+	// confirmed delivery of that specific preflight notice are annotated
+	// only when their known sender-side Feishu time also proves they were
+	// sent after that delivery without exceeding the local admission time;
+	// turns already queued before the notice was delivered, and every turn
+	// while the notice is pending, parked or unverifiable, are never
+	// annotated. Internal delivery receipts are bookkeeping only and are
+	// filtered out of the model's turns entirely.
 	turns := make([]Turn, 0, len(all))
-	for _, r := range all {
+	pendingPreflight := markerIdx >= 0
+	delivered := -1
+	noticeState := preflightNoticeUnproven
+	feedbackRecoveryKey := ""
+	if pendingPreflight {
+		var stageLegacy bool
+		delivered, noticeState, stageLegacy = s.preflightDeliveryBarrier(ctx, in.ID, all, markerIdx)
+		if noticeState == preflightNoticeOversized {
+			// Oversized persisted proof on the same reads that could grant
+			// proof: page the operator and stop before any model run.
+			s.preflightOversizeFeedback(ctx, &in, all[markerIdx].MessageID)
+			return
+		}
+		if through, ok := strings.CutPrefix(all[markerIdx].MessageID, "preflight:"); ok && through != "" {
+			// The recovery anchors on the marker's batch, not the current turn.
+			feedbackRecoveryKey = store.PreflightRecoveryKey(in.ID, through)
+			// Verified terminal delivery states page the operator BEFORE any
+			// model run; never a wait, resend or promotion.
+			if noticeState == preflightNoticeOriginalParked {
+				s.preflightNoticeStoppedFeedback(ctx, &in, through, last.MessageID)
+				return
+			}
+			if noticeState == preflightNoticeRecoveryParked {
+				s.preflightRecoveryParkedFeedback(ctx, &in, feedbackRecoveryKey, last.MessageID)
+				return
+			}
+		}
+		if stageLegacy {
+			// The original is parked, qualifies for staging, and its recovery
+			// row is missing: stage it once.
+			s.stagePreflightRecovery(ctx, in.ID, all[markerIdx].MessageID)
+		}
+	}
+	var receiptMS int64
+	if delivered >= 0 && delivered < len(all) && !all[delivered].CreatedAt.IsZero() {
+		receiptMS = all[delivered].CreatedAt.UnixMilli()
+	}
+	for i, r := range all {
+		if r.Role == RoleAssistant && r.Intent == store.PreflightReceiptIntent {
+			continue // internal delivery receipt: never shown to the model
+		}
 		turn := Turn{
-			MessageID:    r.MessageID,
-			SenderOpenID: r.SenderOpenID,
-			Text:         r.Text,
-			CreatedAt:    r.CreatedAt,
-			Role:         r.Role,
-			Handled:      r.Handled,
+			MessageID:      r.MessageID,
+			SenderOpenID:   r.SenderOpenID,
+			Text:           r.Text,
+			CreatedAt:      r.CreatedAt,
+			Role:           r.Role,
+			Handled:        r.Handled,
+			AfterPreflight: r.Role == RoleUser && i > delivered && sentAfterReceipt(r, receiptMS),
 		}
 		for _, a := range atts {
 			if a.MessageID == r.MessageID {
@@ -215,22 +286,28 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if in.DuplicateIssueKey != "" {
 		pendingQ = "已发现疑似重复 Issue：" + in.DuplicateIssueKey + "。请明确：沿用已有 Issue 还是新建？"
 	}
-	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, Request{
-		Repo:            in.Repo,
-		BaseBranch:      s.baseBranchFor(in),
-		Turns:           turns,
-		PendingQuestion: pendingQ,
-		GHConfigDir:     s.ghConfigDirFor(in),
-		RequesterOpenID: in.RequesterOpenID,
-	})
+	req := Request{
+		Repo:             in.Repo,
+		BaseBranch:       s.baseBranchFor(in),
+		Turns:            turns,
+		PendingQuestion:  pendingQ,
+		GHConfigDir:      s.ghConfigDirFor(in),
+		RequesterOpenID:  in.RequesterOpenID,
+		PendingPreflight: pendingPreflight,
+	}
+	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
 	if aerr != nil {
-		// Keep the batch pending for retry and finish a card if one was shown.
-		s.finishIntakeCard(ctx, &in, last.MessageID, "retry", "本轮分析未完成，点点会重试。")
-		s.deferFailure(in.ID)
+		if ctx.Err() == nil {
+			slog.Warn("intake analysis failed", "intake", in.ID, "error", ghDiagnostic(aerr.Error()))
+		}
+		s.analysisFailureForNotice(ctx, &in, last.MessageID,
+			"本轮分析未完成，点点会重试。", aerr, noticeState, feedbackRecoveryKey)
 		return
 	}
-	if !validIntent(res.Intent) {
-		res.Intent = IntentUnclear
+	if err := validatePreflightResult(res, req); !validIntent(res.Intent) || err != nil {
+		s.analysisFailureForNotice(ctx, &in, last.MessageID,
+			"这轮分析结果没有通过校验，点点会重试。", err, noticeState, feedbackRecoveryKey)
+		return
 	}
 
 	// Decision evidence: only the LATEST unhandled user turn authored by
@@ -275,7 +352,11 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.noticeAndAdvance(ctx, &in, defaultAsk(res), through)
 			return
 		}
-		s.handleComplete(ctx, &in, res, batch, through)
+		s.handleComplete(ctx, &in, res, through)
+	case IntentAlreadySatisfied:
+		// Validated preflight hit: stop before dedupe/promotion, keep the
+		// intake collecting and hand the decision to the requester.
+		s.recordPreflightNotice(ctx, &in, res, through)
 	default: // supplement / unclear
 		if res.Reply == "" {
 			// Fold any progress already shown for a silent result.
@@ -407,7 +488,7 @@ func defaultAsk(res Result) string {
 }
 
 // handleComplete drives dedupe and the idempotent issue creation flow.
-func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, batch []store.Message, through string) {
+func (s *Service) handleComplete(ctx context.Context, in *store.Intake, res Result, through string) {
 	issues, err := s.opts.GitHub.ListOpenIssues(ctx, s.ghConfigDirFor(*in), in.Repo)
 	if err != nil {
 		// Duplicate candidate list unavailable: do not publish, keep state
@@ -716,8 +797,7 @@ func (s *Service) markPromotionUnknown(ctx context.Context, in store.Intake, cau
 // row, and advances the handled watermark only when the notice is durably
 // enqueued.
 func (s *Service) noticeAndAdvance(ctx context.Context, in *store.Intake, text, through string) bool {
-	key := "notice:intake:" + in.ID + ":reply:" + through
-	if err := s.enqueueIntakeCard(ctx, in, key, text, store.IntakeCard{
+	if err := s.enqueueIntakeCard(ctx, in, "notice:intake:"+in.ID+":reply:"+through, text, store.IntakeCard{
 		Anchor: intakeCardKey(in.ID, through), Finished: true,
 	}); err != nil {
 		s.deferFailure(in.ID)
@@ -799,4 +879,412 @@ func issueNumberFromKey(key string) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+const assistantIntentPreflight = "preflight_satisfied"
+
+// Preflight notices have independent keys so an earlier reply for the same
+// batch cannot shadow the evidence on recovery. The key layout is owned by
+// the store, which also commits the delivery receipt keyed to it.
+func preflightNoticeKey(intakeID, through string) string {
+	return store.PreflightNoticeKey(intakeID, through)
+}
+
+func latestPreflightNotice(rows []store.Message) int {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Role == RoleAssistant && rows[i].Intent == assistantIntentPreflight {
+			return i
+		}
+	}
+	return -1
+}
+
+// preflightNoticeState classifies the confirmed-delivery evidence of the
+// latest preflight notice for feedback wording: unproven (pending, missing,
+// or parked with a recovery that is not itself parked), original-parked
+// (parked original whose recovery row is missing and which fails the
+// shared staging predicate — terminally stopped, operator page names the
+// original key), recovery-parked (the staged plain-text recovery expired
+// into parked state, needing an operator check), oversized (persisted
+// proof exceeds the transport budget on the notice or recovery row — never
+// honored, operator report only), or proven (confirmed delivered —
+// original card path or recovery text path — with the exact matching
+// handled receipt).
+type preflightNoticeState int
+
+const (
+	preflightNoticeUnproven preflightNoticeState = iota
+	preflightNoticeOriginalParked
+	preflightNoticeRecoveryParked
+	preflightNoticeOversized
+	preflightNoticeProven
+)
+
+// isPreflightTimingError reports whether a validation/analysis failure is
+// one of the two preflight decision-timing sentinels.
+func isPreflightTimingError(err error) bool {
+	return errors.Is(err, errPreflightDecisionTiming) || errors.Is(err, errPreflightCitationTiming)
+}
+
+// preflightDeliveryBarrier returns the admission-order position of the
+// matching handled internal delivery receipt after the latest preflight
+// marker, the notice's delivery-evidence state, and whether the legacy
+// recovery staging is needed (the original row is parked AND its recovery
+// row is missing). The position is -1 when the notice is missing, still
+// pending, parked past the retry deadline, or has no confirmed remote
+// message id.
+//
+// The original card path is unchanged: a notice confirmed delivered with a
+// remote id but recorded before receipts existed gets a fresh barrier at
+// the CURRENT tail of the conversation — never backdated — so turns
+// admitted up to that moment stay ineligible until a fresh turn follows
+// the receipt.
+//
+// The recovery path is consulted ONLY for a parked original row and adds a
+// second proof without any synthesis or backfill: only the recovery row
+// itself confirmed sent with a nonempty remote id AND its exact matching
+// handled internal receipt (already committed atomically by the recovery
+// completion) establishes the barrier. A sent recovery without its receipt
+// proves nothing and never gets a synthesized one.
+func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string, rows []store.Message, markerIdx int) (int, preflightNoticeState, bool) {
+	through, ok := strings.CutPrefix(rows[markerIdx].MessageID, "preflight:")
+	if !ok || through == "" {
+		return -1, preflightNoticeUnproven, false
+	}
+	key := preflightNoticeKey(intakeID, through)
+	item, err := s.be.OutboxItem(ctx, key)
+	if err != nil {
+		// A missing notice row is the ordinary not-yet-enqueued state; any
+		// other lookup failure is logged sanitized and fails closed.
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("preflight notice lookup failed; notice stays unproven",
+				"intake", intakeID, "error", ghDiagnostic(err.Error()))
+		}
+		return -1, preflightNoticeUnproven, false
+	}
+	if item.PreflightProofOversized() {
+		// Oversized proof never grants proof, whatever its delivery state.
+		return -1, preflightNoticeOversized, false
+	}
+	if item.Status == store.OutboxSent && strings.TrimSpace(item.MessageID) != "" {
+		receiptID := store.PreflightReceiptMessageID(key)
+		for i, r := range rows {
+			if i > markerIdx && r.Role == RoleAssistant && r.Handled &&
+				r.Intent == store.PreflightReceiptIntent && r.MessageID == receiptID {
+				return i, preflightNoticeProven, false
+			}
+		}
+		if _, err := s.be.AddMessage(ctx, store.Message{
+			IntakeID:  intakeID,
+			MessageID: receiptID,
+			Role:      RoleAssistant,
+			Intent:    store.PreflightReceiptIntent,
+			Text:      store.PreflightReceiptText,
+			CreatedAt: time.Now(),
+		}); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("preflight delivery receipt could not be established; notice stays unproven",
+					"intake", intakeID, "error", ghDiagnostic(err.Error()))
+			}
+			return -1, preflightNoticeUnproven, false
+		}
+		// The fresh receipt sits at the tail of the admission order: no turn
+		// already stored can be after it, and every later admission is.
+		return len(rows), preflightNoticeProven, false
+	}
+	if item.Status != store.OutboxParked {
+		// Pending/missing/unproven (and sent-empty) originals never consult
+		// the recovery row.
+		return -1, preflightNoticeUnproven, false
+	}
+	// Parked original: only the recovery row can restore proof.
+	recoveryKey := store.PreflightRecoveryKeyForNotice(key)
+	recovery, err := s.be.OutboxItem(ctx, recoveryKey)
+	if errors.Is(err, store.ErrNotFound) {
+		// Legacy row parked without recovery staging: stage it on this turn
+		// only when the parked original still qualifies (shared predicate);
+		// otherwise delivery is terminally stopped with no automatic
+		// recovery record.
+		if item.CanStagePreflightRecovery() {
+			return -1, preflightNoticeUnproven, true
+		}
+		return -1, preflightNoticeOriginalParked, false
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("preflight recovery lookup failed; notice stays unproven",
+				"intake", intakeID, "error", ghDiagnostic(err.Error()))
+		}
+		return -1, preflightNoticeUnproven, false
+	}
+	if recovery.PreflightProofOversized() {
+		// An oversized recovery row proves nothing either.
+		return -1, preflightNoticeOversized, false
+	}
+	if recovery.Status == store.OutboxParked {
+		// Even the recovery expired: operator check/report is the only way
+		// forward.
+		return -1, preflightNoticeRecoveryParked, false
+	}
+	if recovery.Status != store.OutboxSent || strings.TrimSpace(recovery.MessageID) == "" {
+		// Pending or otherwise unproven recovery: ask to wait.
+		return -1, preflightNoticeUnproven, false
+	}
+	receiptID := store.PreflightReceiptMessageID(recoveryKey)
+	for i, r := range rows {
+		if i > markerIdx && r.Role == RoleAssistant && r.Handled &&
+			r.Intent == store.PreflightReceiptIntent && r.MessageID == receiptID {
+			return i, preflightNoticeProven, false
+		}
+	}
+	// No synth/backfill: a sent recovery without its receipt proves nothing.
+	return -1, preflightNoticeUnproven, false
+}
+
+// stagePreflightRecovery stages the durable plain-text recovery for a
+// parked preflight notice row whose recovery row is missing, exactly once
+// per intake turn. Storage failures are logged with a bounded redacted
+// cause under the explicit recovery phase and arm the ordinary per-intake
+// backoff; the next intake turn retries.
+func (s *Service) stagePreflightRecovery(ctx context.Context, intakeID, markerMessageID string) {
+	through, ok := strings.CutPrefix(markerMessageID, "preflight:")
+	if !ok || through == "" {
+		return
+	}
+	staged, err := s.be.StagePreflightRecovery(ctx, preflightNoticeKey(intakeID, through))
+	if err == nil {
+		if staged && ctx.Err() == nil {
+			slog.Info("preflight plain-text recovery staged for the parked notice",
+				"intake", intakeID, "phase", "preflight:recovery")
+		}
+		return
+	}
+	if ctx.Err() == nil {
+		slog.Warn("preflight recovery staging failed; parked notice stays without recovery",
+			"intake", intakeID, "phase", "preflight:recovery", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(intakeID)
+}
+
+// preflightNoticeStoppedFeedback pages the operator about the terminally
+// parked ORIGINAL notice row (no automatic recovery record exists) under a
+// stable per-turn plain-text key: safe reason, exact original outbox key,
+// intake, the --status parked_outbox check and a report to the Feishu
+// Bridge maintainers. No wait, no resend; reprocessing dedupes on the key.
+func (s *Service) preflightNoticeStoppedFeedback(ctx context.Context, in *store.Intake, noticeThrough, turnID string) {
+	noticeKey := preflightNoticeKey(in.ID, noticeThrough)
+	slog.Warn("parked preflight notice without an automatic recovery record; delivery stopped",
+		"intake", in.ID, "phase", "preflight:notice-delivery")
+	text := fmt.Sprintf("⚠️ 预检结果通知已停放，且没有可用的自动恢复记录，投递已终止。"+
+		"请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），"+
+		"核对以下 key 是否出现在 parked_outbox 中（intake %s），并将 key 与状态报告给 Feishu Bridge 维护人员：%s。",
+		in.ID, noticeKey)
+	if err := s.enqueueNotice(ctx, in, "preflight-stopped:"+turnID, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue terminal-parked notice feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
+}
+
+// preflightRecoveryParkedFeedback pages the operator when the staged
+// recovery itself expired into parked, under the existing per-turn key and
+// copy — now also before any model run.
+func (s *Service) preflightRecoveryParkedFeedback(ctx context.Context, in *store.Intake, recoveryKey, turnID string) {
+	slog.Warn("staged preflight recovery expired into parked; delivery stopped",
+		"intake", in.ID, "phase", "preflight:notice-delivery")
+	text := "预检结果卡片和补发文字均未能确认送达。本轮确认暂不生效。\n" +
+		fmt.Sprintf("请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），核对 parked_outbox 中的投递（key %s，intake %s），并将投递状态报告给 Feishu Bridge 维护人员。", recoveryKey, in.ID)
+	if err := s.enqueueNotice(ctx, in, "preflight-parked:"+turnID, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue preflight feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
+}
+
+// Feishu creation and local delivery/admission times have millisecond
+// precision. A tie with the delivery receipt cannot establish ordering.
+func sentAfterReceipt(r store.Message, receiptMS int64) bool {
+	sentMS := r.SentAt.UnixMilli()
+	return receiptMS > 0 && sentMS > receiptMS && sentMS <= r.CreatedAt.UnixMilli()
+}
+
+// unhandledPreflightBatch identifies the original batch if the persisted
+// notice still needs to be queued or its messages marked handled.
+func unhandledPreflightBatch(rows []store.Message, markerIdx int) (string, bool) {
+	if markerIdx < 0 {
+		return "", false
+	}
+	through, ok := strings.CutPrefix(rows[markerIdx].MessageID, "preflight:")
+	if !ok || through == "" {
+		return "", false
+	}
+	for _, row := range rows[:markerIdx] {
+		if row.Role == RoleUser && row.MessageID == through {
+			return through, !row.Handled
+		}
+	}
+	return "", false
+}
+
+func (s *Service) recordPreflightNotice(ctx context.Context, in *store.Intake, res Result, through string) {
+	text, ok := preflightNoticeText(res)
+	if !ok {
+		// The complete first evidence plus structure and question cannot fit
+		// the transport budget: fail safely BEFORE any persistence — no
+		// marker, no outbox row; the batch stays pending for retry.
+		slog.Warn("preflight proof does not fit the outgoing budget; nothing persisted",
+			"intake", in.ID, "phase", "preflight:render")
+		s.analysisFailure(ctx, in, through, "本轮预检结果无法在长度限制内安全发送，点点会重试。")
+		return
+	}
+	// Record the outcome before queueing the reply so replay cannot rerun
+	// the model and replace the already-satisfied decision.
+	if _, err := s.be.AddMessage(ctx, store.Message{
+		IntakeID:  in.ID,
+		MessageID: "preflight:" + through,
+		Role:      RoleAssistant,
+		Text:      text,
+		Intent:    assistantIntentPreflight,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		slog.Warn("preflight marker append failed", "phase", "preflight:marker",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
+		s.deferFailure(in.ID)
+		return
+	}
+	s.enqueuePreflightNotice(ctx, in, text, through)
+}
+
+func (s *Service) enqueuePreflightNotice(ctx context.Context, in *store.Intake, text, through string) {
+	// A duplicate choice about the original scope cannot apply to a
+	// subsequent request that describes a different scope.
+	if in.DuplicateIssueKey != "" {
+		if err := s.be.SetDuplicate(ctx, in.ID, ""); err != nil {
+			slog.Warn("preflight duplicate reset failed", "phase", "preflight:duplicate-reset",
+				"intake", in.ID, "error", ghDiagnostic(err.Error()))
+			s.deferFailure(in.ID)
+			return
+		}
+	}
+	if err := s.enqueueIntakeCard(ctx, in, preflightNoticeKey(in.ID, through), text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true,
+	}); err != nil {
+		slog.Warn("preflight notice enqueue failed", "phase", "preflight:notice-enqueue",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
+		s.deferFailure(in.ID)
+		return
+	}
+	if err := s.be.MarkMessagesHandled(ctx, in.ID, through); err != nil {
+		slog.Warn("preflight watermark advance failed", "phase", "preflight:watermark",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
+		s.deferFailure(in.ID)
+		return
+	}
+	s.clearFailure(in.ID)
+}
+
+// preflightNoticeText renders the bounded plain-language preflight notice.
+// Mandatory: the heading, the COMPLETE first evidence entry, and the full
+// requester question — without those no notice is produced (ok=false).
+// Remaining evidence entries follow in order as complete lines while they
+// fit; the model Reply is optional and omitted when it does not fit after
+// the priority evidence. Nothing is clipped, partial or fabricated. The
+// builder stays bounded: a running rune counter sizes each complete line
+// before it is written, so dropped evidence is never rendered or joined.
+func preflightNoticeText(res Result) (string, bool) {
+	const heading = "点点核对了当前分支的代码，发现已经有对应的功能或修复。\n"
+	const proofHeader = "\n核对到的依据：\n"
+	const question = "\n如果不需要再建 Issue，请回复确认关闭（如「不用建了」）；如果还有没覆盖到的差异，请描述具体差异，并明确要求新建 Issue。"
+	var b strings.Builder
+	b.WriteString(heading)
+	b.WriteString(proofHeader)
+	runes := utf8.RuneCountInString(heading) + utf8.RuneCountInString(proofHeader)
+	questionRunes := utf8.RuneCountInString(question)
+	linePunctuationRunes := utf8.RuneCountInString("- ：\n")
+	wroteFirst := false
+	for _, ev := range res.PreflightEvidence {
+		path, fact := strings.TrimSpace(ev.Path), strings.TrimSpace(ev.Fact)
+		if path == "" || fact == "" {
+			continue // never render a partial evidence entry
+		}
+		lineRunes := linePunctuationRunes + utf8.RuneCountInString(path) + utf8.RuneCountInString(fact)
+		if runes+lineRunes+questionRunes > feishu.MaxPlainOutgoingRunes {
+			if !wroteFirst {
+				return "", false // the complete first entry itself cannot fit
+			}
+			break // later entries stay in order; nothing partial
+		}
+		fmt.Fprintf(&b, "- %s：%s\n", path, fact)
+		runes += lineRunes
+		wroteFirst = true
+	}
+	if !wroteFirst {
+		return "", false
+	}
+	b.WriteString(question)
+	body := b.String()
+	reply := strings.TrimSpace(res.Reply)
+	if reply != "" && runes+questionRunes+utf8.RuneCountInString(reply)+1 <= feishu.MaxPlainOutgoingRunes {
+		return heading + reply + "\n" + body[len(heading):], true
+	}
+	return body, true
+}
+
+// preflightOversizeFeedback pages the operator about a persisted oversized
+// proof under a stable per-proof key: it identifies the original outbox key
+// and intake, points at the existing status surface (check parked_outbox,
+// with the --config path note for nondefault installs) and asks the
+// operator to report the key and status to Bridge maintainers — never a
+// wait or resend.
+func (s *Service) preflightOversizeFeedback(ctx context.Context, in *store.Intake, markerMessageID string) {
+	through, ok := strings.CutPrefix(markerMessageID, "preflight:")
+	if !ok || through == "" {
+		return
+	}
+	noticeKey := preflightNoticeKey(in.ID, through)
+	slog.Warn("oversized preflight proof detected; delivery and receipts stopped",
+		"intake", in.ID, "phase", "preflight:oversize")
+	text := fmt.Sprintf("⚠️ 预检结果文本超过可发送长度上限，已停止投递与采信。"+
+		"请管理员运行 clickvibe-feishu --config <配置文件路径> --status（非默认安装请填实际配置路径），"+
+		"核对以下 key 是否出现在 parked_outbox 中（intake %s），并将 key 与状态报告给 Feishu Bridge 维护人员：%s、%s。"+
+		"在管理员处理前，本轮确认暂不生效，请勿人工建单。", in.ID, noticeKey, store.PreflightRecoveryKeyForNotice(noticeKey))
+	if err := s.enqueueNotice(ctx, in, "preflight-oversize:"+through, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue oversized-proof feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
+}
+
+// analysisFailure keeps the batch pending and reports a retry even if the
+// analysis failed before a progress card was posted.
+func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through, text string) {
+	if err := s.enqueueIntakeCard(ctx, in, "notice:intake:"+in.ID+":analysis-retry:"+through, text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true,
+	}); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
+}
+
+// Delivery feedback uses separate text keys so a pending turn can receive
+// updated guidance if delivery becomes proven. The recovery-parked operator
+// page fires earlier, before any model run.
+func (s *Service) analysisFailureForNotice(ctx context.Context, in *store.Intake, through, fallback string, failure error, state preflightNoticeState, recoveryKey string) {
+	if recoveryKey == "" || (state == preflightNoticeProven && !isPreflightTimingError(failure)) {
+		s.analysisFailure(ctx, in, through, fallback)
+		return
+	}
+	var keySuffix, text string
+	if state == preflightNoticeProven {
+		keySuffix = "analysis-retry:" + through
+		text = fallback + "本次预检确认缺少可核实的预检后消息。请需求提出人在看到预检结果后重新发送：若要关闭，请明确确认关闭；若要建单，请说明尚未覆盖的具体差异并明确要求新建 Issue。"
+	} else {
+		keySuffix = "preflight-wait:" + through
+		text = "预检结果通知还没有确认送达群里，请先等待通知送达。"
+	}
+	if err := s.enqueueNotice(ctx, in, keySuffix, text, in.RootMessageID); err != nil && ctx.Err() == nil {
+		slog.Warn("could not enqueue preflight feedback",
+			"intake", in.ID, "phase", "preflight:text", "error", ghDiagnostic(err.Error()))
+	}
+	s.deferFailure(in.ID)
 }
