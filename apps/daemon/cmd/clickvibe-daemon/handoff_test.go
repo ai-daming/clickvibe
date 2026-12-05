@@ -27,17 +27,21 @@ func TestNodeInfoCountsUnattachedRunnerRecords(t *testing.T) {
 	}
 	defer db.Close()
 
-	worker := exec.CommandContext(ctx, "sleep", "60")
-	if err := worker.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = worker.Process.Kill()
-		if worker.ProcessState == nil {
-			_ = worker.Wait()
+	startChild := func() *exec.Cmd {
+		child := exec.CommandContext(ctx, "sleep", "60")
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
 		}
-	}()
-	leadMarker, err := sysproc.ProcessMarker(ctx, os.Getpid())
+		t.Cleanup(func() {
+			if child.ProcessState == nil {
+				_ = child.Process.Kill()
+				_ = child.Wait()
+			}
+		})
+		return child
+	}
+	lead, worker := startChild(), startChild()
+	leadMarker, err := sysproc.ProcessMarker(ctx, lead.Process.Pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +52,7 @@ func TestNodeInfoCountsUnattachedRunnerRecords(t *testing.T) {
 	shims := filepath.Join(root, "shims")
 	leadDir := filepath.Join(shims, "lead")
 	for _, meta := range []shim.Meta{
-		{Dir: leadDir, ShimID: "lead", TaskID: "task", ChildPID: os.Getpid(), ChildStartTime: leadMarker},
+		{Dir: leadDir, ShimID: "lead", TaskID: "task", ChildPID: lead.Process.Pid, ChildStartTime: leadMarker},
 		{Dir: filepath.Join(shims, "worker"), ShimID: "worker", TaskID: "task", ChildPID: worker.Process.Pid, ChildStartTime: workerMarker},
 	} {
 		if err := os.MkdirAll(meta.Dir, 0700); err != nil {
@@ -111,6 +115,12 @@ func TestNodeInfoCountsUnattachedRunnerRecords(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(leadDir, "exit.json"), exit, 0600); err != nil {
 		t.Fatal(err)
 	}
+	runners.refresh(ctx, db)
+	check(1, 1) // An exit record alone cannot clear a matching live child.
+	if err := lead.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = lead.Wait()
 	runners.refresh(ctx, db)
 	check(0, 0)
 }
