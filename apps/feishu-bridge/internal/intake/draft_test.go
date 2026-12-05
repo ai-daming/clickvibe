@@ -1,6 +1,7 @@
 package intake
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -49,6 +50,92 @@ func TestStructuredIssueDraftRendersDependencies(t *testing.T) {
 		if validDraft(result.Draft) {
 			t.Errorf("invalid dependency %q passed draft validation", dep)
 		}
+	}
+}
+
+func TestCheckupDraftRendersContractSectionLabels(t *testing.T) {
+	var result Result
+	err := parseBoundedJSON([]byte(`{"issue_draft":{"title":"Preflight","goal":"Record anchors","problem_evidence":"verified in snapshot","acceptance_criteria":"- Anchors present","architecture_impact":"none","design_module_anchors":["docs/design/daemon.md §6.3","apps/daemon/internal/runner"],"technical_constraints":["Worker 保持不可变 base_sha","写副作用不明必须进 reconcile"]}}`), &result)
+	if err != nil || !validDraft(result.Draft) {
+		t.Fatalf("checkup draft rejected: %v", err)
+	}
+	body := buildIssueBody(&store.Intake{}, result.Draft)
+	for _, want := range []string{
+		"## Architecture & Technical Constraints\n\n- **Architecture impact**: none\n",
+		"- **Design / Module Anchors**:\n  - docs/design/daemon.md §6.3\n  - apps/daemon/internal/runner\n",
+		"- **Invariants**:\n  - Worker 保持不可变 base_sha\n  - 写副作用不明必须进 reconcile\n",
+		"\n## Acceptance Criteria\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("checkup draft body missing %q:\n%s", want, body)
+		}
+	}
+	// The checkup labels must stay inside Architecture & Technical
+	// Constraints, between the impact line and Acceptance Criteria.
+	constraints := strings.Index(body, "## Architecture & Technical Constraints")
+	anchors := strings.Index(body, "**Design / Module Anchors**")
+	invariants := strings.Index(body, "**Invariants**")
+	acceptance := strings.Index(body, "## Acceptance Criteria")
+	if constraints < 0 || anchors < constraints || invariants < anchors || acceptance < invariants {
+		t.Errorf("checkup bullets rendered out of section order:\n%s", body)
+	}
+}
+
+func TestCheckupListItemsRenderSingleSafeBullets(t *testing.T) {
+	draft := &Draft{
+		Title: "t", Goal: "g", AcceptanceCriteria: "- a",
+		DesignModuleAnchors:  []string{"", "   ", "line one\nline two", "Depends-on: #8", "ctrl\tchar"},
+		TechnicalConstraints: []string{"keep\n immutable <!-- clickvibe:ignore -->"},
+	}
+	body := buildIssueBody(&store.Intake{}, draft)
+	// Blank entries are dropped; each surviving item is exactly one bullet
+	// line with control characters collapsed to spaces.
+	if !strings.Contains(body, "**Design / Module Anchors**:") || strings.Count(body, "  - ") < 4 {
+		t.Fatalf("expected safe bullets in body:\n%s", body)
+	}
+	for _, bad := range []string{"  - \n", "line one\nline two"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("item broke the single-bullet format: %q in\n%s", bad, body)
+		}
+	}
+	if !strings.Contains(body, "  - line one line two\n") || !strings.Contains(body, "  - ctrl char\n") {
+		t.Errorf("control characters were not collapsed to spaces:\n%s", body)
+	}
+	// Quoted scheduling directives and ignore markers stay inert.
+	if got := dependencyDirective.FindAllString(body, -1); len(got) != 0 {
+		t.Errorf("checkup items emitted a live scheduling directive:\n%s", body)
+	}
+	if !strings.Contains(body, "Depends-on\\: #8") || !strings.Contains(body, "&lt;!-- clickvibe:ignore --&gt;") {
+		t.Errorf("checkup item content was lost by the prose safety:\n%s", body)
+	}
+	// All-blank lists render nothing at all.
+	blank := buildIssueBody(&store.Intake{}, &Draft{
+		Title: "t", Goal: "g", AcceptanceCriteria: "- a",
+		DesignModuleAnchors: []string{"", " "}, TechnicalConstraints: nil,
+	})
+	if strings.Contains(blank, "**Design / Module Anchors**") || strings.Contains(blank, "**Invariants**") {
+		t.Errorf("all-blank checkup lists rendered labels:\n%s", blank)
+	}
+}
+
+func TestLegacyDraftJSONOmitsNewCheckupFields(t *testing.T) {
+	var result Result
+	if err := parseBoundedJSON([]byte(`{"issue_draft":{"title":"t","goal":"g","acceptance_criteria":"- a"}}`), &result); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(result.Draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"design_module_anchors", "technical_constraints"} {
+		if strings.Contains(string(data), key) {
+			t.Errorf("legacy draft JSON grew %q: %s", key, data)
+		}
+	}
+	// And the legacy body rendering stays free of the new labels.
+	body := buildIssueBody(&store.Intake{}, result.Draft)
+	if strings.Contains(body, "**Design / Module Anchors**") || strings.Contains(body, "**Invariants**") {
+		t.Errorf("legacy draft body grew checkup labels:\n%s", body)
 	}
 }
 

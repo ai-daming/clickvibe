@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,7 +110,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		return
 	}
 	if !eligible {
-		// Parked past the retry deadline or not pending anymore.
+		// Parked past the retry deadline, quarantined as oversized preflight
+		// proof, or not pending anymore.
+		if item.PreflightProofOversized() {
+			a.logger().Warn("oversized preflight proof parked before attempt; kept for operator",
+				"key", item.Key, "phase", "preflight:text")
+		}
 		return
 	}
 	if p.IntakeCard != nil && a.deliverIntakeCard(ctx, item, client, p) {
@@ -128,6 +134,10 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 
+	log := a.logger()
+	if store.IsPreflightRecoveryKey(item.Key) {
+		log = log.With("phase", "preflight:recovery-text")
+	}
 	var sent feishu.SentMessage
 	if item.Root {
 		// Root items create the topic; the root message id is only known
@@ -151,14 +161,14 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			// contract (typed transport causes, status and semantic codes —
 			// never URLs, bodies or credentials), so the cause is safe to log
 			// beside the key.
-			a.logger().Error("feishu send failed; kept pending", "key", item.Key,
+			log.Error("feishu send failed; kept pending", "key", item.Key,
 				"cause", err.Error())
 		}
 		return
 	}
 
 	if err := a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID); err != nil {
-		a.logger().Error("complete outbox failed", "key", item.Key,
+		log.Error("complete outbox failed", "key", item.Key,
 			"cause", store.RootReactionPersistenceCause(err))
 		return
 	}
@@ -178,11 +188,34 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	}
 }
 
+// mergedPhase is the terminal lifecycle phase whose card renders the
+// compact merged layout (issue #240).
+const mergedPhase = "merged"
+
+// executionCardAnchorPrefix is the anchor prefix of execution-progress
+// rows; the suffix carries the issue key.
+const executionCardAnchorPrefix = "execution-card:"
+
+// anchorIssueKey recovers an issue key from an execution card or a resumed round.
+func anchorIssueKey(anchor string) string {
+	key := strings.TrimPrefix(anchor, executionCardAnchorPrefix)
+	if rest, id, ok := strings.Cut(key, "/resume/"); ok {
+		if n, err := strconv.Atoi(id); err != nil || n <= 0 {
+			return ""
+		}
+		key = rest
+	}
+	if !issueKeyRe.MatchString(key) {
+		return ""
+	}
+	return key
+}
+
 // deliverIntakeCard returns false when the ordinary final text should be
 // sent. A progress write is optional, while final responses stay durable.
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
 	card := p.IntakeCard
-	execution := strings.HasPrefix(card.Anchor, "execution-card:")
+	execution := strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
 	phrases := cardPatchWording(execution)
 	// Shared topic rule: an ordinary row's topic is its payload reply; an
 	// execution row falls back to its effective root (PendingOutbox filled a
@@ -200,8 +233,20 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
 	}
-	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
-		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
+	issueKey := item.IssueKey
+	merged := card.Phase == mergedPhase
+	if merged {
+		content.MergedTitle = card.MergedTitle
+		content.MergedLink = card.PRURL
+		if issueKey == "" && execution {
+			issueKey = anchorIssueKey(card.Anchor)
+		}
+	}
+	if repo, number, ok := strings.Cut(issueKey, "#"); ok {
+		content.IssueURL = issueURL(repo, issueKey)
+		if merged {
+			content.MergedIssue = "#" + number
+		}
 	}
 	if item.Key == card.Anchor {
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
@@ -452,14 +497,24 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 // parkCardPatch parks a claimed progress-card row against its journaled
 // target for local human verification, on a short detached context (the
 // shared persistence window of persistRootReactionOutcome) so an app
-// shutdown cannot lose the park. ParkExecutionCardPatch re-verifies the
-// stored target in the parking transaction itself. If the park cannot
-// persist, the marker still blocks every future PATCH and the next poll or
-// restart parks the row locally before any Feishu call. A failed park keeps
-// the remote failure cause alongside the typed bounded persist category;
-// neither ever echoes raw driver or trigger text.
+// shutdown cannot lose the park. The store re-verifies the stored target in
+// the parking transaction itself. A qualifying preflight notice row parks
+// and stages its plain-text recovery in that one transaction
+// (ParkPreflightNoticeWithRecovery); every other row parks exactly as
+// before (ParkExecutionCardPatch). If the park cannot persist, the marker
+// still blocks every future PATCH and the next poll or restart parks the
+// row locally before any Feishu call. A failed park keeps the remote
+// failure cause alongside the typed bounded persist category; neither ever
+// echoes raw driver or trigger text.
 func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phrases cardPatchPhrases) {
+	preflight := store.IsPreflightNoticeKey(item.Key)
+	if phase == "" && preflight {
+		phase = "preflight:card-patch"
+	}
 	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
+		if preflight {
+			return a.Store.ParkPreflightNoticeWithRecovery(ctx, item.Key, target)
+		}
 		return a.Store.ParkExecutionCardPatch(ctx, item.Key, target)
 	})
 	log := a.logger()

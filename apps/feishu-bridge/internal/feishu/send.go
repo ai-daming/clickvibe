@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -25,6 +26,17 @@ import (
 // maxOutgoingRunes is the last-guard cap on outgoing user text. The lifecycle
 // layer normally truncates earlier; transport refuses anything longer.
 const maxOutgoingRunes = 3500
+
+// MaxPlainOutgoingRunes is the exact no-mention outgoing text budget the
+// transport enforces (clipOutgoing with zero mentions): runes, inclusive.
+// Producers of must-not-clip text (bounded preflight proof) share it.
+const MaxPlainOutgoingRunes = maxOutgoingRunes
+
+// FitsPlainOutgoingBudget reports whether text fits the no-mention outgoing
+// budget exactly as the transport measures it (rune count, inclusive).
+func FitsPlainOutgoingBudget(text string) bool {
+	return utf8.RuneCountInString(text) <= MaxPlainOutgoingRunes
+}
 
 // issueURLTailRe matches a GitHub issue/PR URL so a clipped lifecycle
 // message can keep the link the user must click.
