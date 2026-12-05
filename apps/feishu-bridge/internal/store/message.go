@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,7 +19,14 @@ type Message struct {
 	Intent       string    `json:"intent"`
 	Handled      bool      `json:"handled"`
 	CreatedAt    time.Time `json:"created_at"`
+	// SentAt is the original Feishu message creation time. Zero means the
+	// source time is unavailable or invalid.
+	SentAt time.Time `json:"sent_at"`
 }
+
+// User rows can store the original Feishu time as Unix milliseconds in
+// intent. Assistant rows use intent for their existing marker types.
+const sentAtIntentPrefix = "sent_at:v1:"
 
 const messageColumns = "id,intake_id,message_id,sender_open_id,role,text,intent,handled,created_at"
 
@@ -31,7 +40,22 @@ func scanMessage(row rowScanner) (Message, error) {
 	}
 	m.Handled = handled != 0
 	m.CreatedAt = fromMS(created)
+	if m.Role == RoleUser {
+		m.SentAt = sentAtFromIntent(m.Intent, created)
+	}
 	return m, nil
+}
+
+func sentAtFromIntent(intent string, admittedMS int64) time.Time {
+	encoded, ok := strings.CutPrefix(intent, sentAtIntentPrefix)
+	if !ok {
+		return time.Time{}
+	}
+	sentMS, err := strconv.ParseInt(encoded, 10, 64)
+	if err != nil || sentMS <= 0 || sentMS > admittedMS || strconv.FormatInt(sentMS, 10) != encoded {
+		return time.Time{}
+	}
+	return fromMS(sentMS)
 }
 
 // AddMessage appends one message to an intake conversation, returning false
@@ -87,10 +111,21 @@ func (s *Store) AddMessage(ctx context.Context, m Message) (bool, error) {
 			}
 			m.MessageID = fmt.Sprintf("assistant/%s/%d", m.IntakeID, count+1)
 		}
+		admittedMS := ms(s.now())
+		intent := m.Intent
+		if m.Role == RoleUser {
+			// Only the typed source time may write the reserved payload.
+			if strings.HasPrefix(intent, sentAtIntentPrefix) {
+				intent = ""
+			}
+			if sentMS := ms(m.SentAt); sentMS > 0 && sentMS <= admittedMS {
+				intent = sentAtIntentPrefix + strconv.FormatInt(sentMS, 10)
+			}
+		}
 		_, err = tx.Exec(
 			"INSERT INTO intake_messages (intake_id,message_id,sender_open_id,role,text,intent,handled,created_at)"+
 				" VALUES (?,?,?,?,?,?,?,?)",
-			m.IntakeID, m.MessageID, m.SenderOpenID, m.Role, m.Text, m.Intent, boolInt(m.Handled), ms(s.now()))
+			m.IntakeID, m.MessageID, m.SenderOpenID, m.Role, m.Text, intent, boolInt(m.Handled), admittedMS)
 		if err != nil {
 			return err
 		}
@@ -139,6 +174,181 @@ func (s *Store) MarkMessagesHandled(ctx context.Context, intakeID, throughMessag
 			intakeID, through)
 		return err
 	})
+}
+
+// Preflight delivery receipt. The receipt is a handled internal assistant
+// row recorded atomically inside the CompleteOutbox transaction when a
+// durable preflight notice is confirmed delivered with a nonempty remote
+// message id. The intake runner uses its position and timestamp: only
+// requester turns sent and admitted strictly after it may authorize a
+// pending complete/cancel, and receipt rows are filtered out of every
+// model prompt.
+const (
+	// PreflightReceiptIntent marks internal preflight-delivery receipt
+	// rows. It is distinct from the preflight notice marker intent so
+	// pending detection, replay recovery and prompt rendering never
+	// confuse the receipt with the notice itself.
+	PreflightReceiptIntent = "preflight_receipt"
+	// PreflightReceiptText is the internal receipt body; it is bookkeeping
+	// only and never rendered to users or the model.
+	PreflightReceiptText = "（内部回执）预检通知已送达群里"
+)
+
+// Durable preflight notice keys follow notice:intake:<intakeID>:preflight:
+// <through>. Intake IDs never contain ':' (generated ids use a strict
+// alphanumeric alphabet); parsing takes the intake id up to the FIRST colon
+// after it and then requires the exact "preflight:" namespace, so a
+// progress or card key that merely contains ":preflight:" later never
+// matches.
+//
+// The plain-text recovery staged for an ambiguous claimed notice lives in
+// its OWN exact namespace notice:intake:<intakeID>:preflight-recovery:
+// <through>: it never parses as a preflight notice key ("preflight-"
+// breaks the literal "preflight:" prefix) and is never a suffix of the
+// original notice key, so the two identities can never be confused and a
+// recovery completion can never be mistaken for the original notice.
+const (
+	preflightNoticeKeyPrefix  = "notice:intake:"
+	preflightNoticeKeySep     = "preflight:"
+	preflightRecoveryKeySep   = "preflight-recovery:"
+	preflightReceiptKeyPrefix = "preflight-receipt:"
+	preflightCardAnchorKeySep = ":card:"
+)
+
+// PreflightNoticeKey is the durable outbox key of one preflight notice.
+// It is shared by the intake runner and the delivery receipt so both sides
+// read and write the exact same namespace.
+func PreflightNoticeKey(intakeID, through string) string {
+	return preflightNoticeKeyPrefix + intakeID + ":" + preflightNoticeKeySep + through
+}
+
+// PreflightRecoveryKey is the durable outbox key of the plain-text recovery
+// staged for one preflight notice, in the separate exact recovery
+// namespace. The stable key doubles as the Feishu idempotency UUID, so
+// re-staging the same recovery never double-sends.
+func PreflightRecoveryKey(intakeID, through string) string {
+	return preflightNoticeKeyPrefix + intakeID + ":" + preflightRecoveryKeySep + through
+}
+
+// PreflightRecoveryKeyForNotice is the ONE recovery-key derivation shared
+// by staging, barrier lookup and completion validation: a preflight notice
+// key maps to its recovery key; any other key maps to "".
+func PreflightRecoveryKeyForNotice(noticeKey string) string {
+	intakeID, through, ok := preflightNoticeComponents(noticeKey)
+	if !ok {
+		return ""
+	}
+	return PreflightRecoveryKey(intakeID, through)
+}
+
+// PreflightReceiptMessageID derives the stable receipt message id keyed to
+// one preflight notice or recovery outbox key, so receipt insertion stays
+// idempotent across completion replays. Notice and recovery keys are
+// distinct namespaces, so their receipts can never collide.
+func PreflightReceiptMessageID(key string) string {
+	return preflightReceiptKeyPrefix + key
+}
+
+// IsPreflightNoticeKey reports whether key is a durable preflight notice
+// outbox key naming a nonempty intake and batch id.
+func IsPreflightNoticeKey(key string) bool {
+	_, _, ok := preflightNoticeComponents(key)
+	return ok
+}
+
+// IsPreflightRecoveryKey reports whether key is a durable preflight
+// recovery outbox key naming a nonempty intake and batch id. A preflight
+// notice key never parses as a recovery key and vice versa.
+func IsPreflightRecoveryKey(key string) bool {
+	_, _, ok := preflightRecoveryComponents(key)
+	return ok
+}
+
+// preflightNoticeComponents splits a durable preflight notice key into its
+// intake id and batch id, parsed in the exact namespace: intake id, first
+// colon, then literally "preflight:".
+func preflightNoticeComponents(key string) (intakeID, through string, ok bool) {
+	intakeID, remainder, ok := prefixedIntakeKey(key, preflightNoticeKeySep)
+	return intakeID, remainder, ok
+}
+
+// preflightRecoveryComponents splits a durable preflight recovery key into
+// its intake id and batch id, parsed in the exact recovery namespace.
+func preflightRecoveryComponents(key string) (intakeID, through string, ok bool) {
+	intakeID, remainder, ok := prefixedIntakeKey(key, preflightRecoveryKeySep)
+	return intakeID, remainder, ok
+}
+
+// prefixedIntakeKey parses notice:intake:<intakeID>:<sep><through> for the
+// given exact separator namespace.
+func prefixedIntakeKey(key, sep string) (intakeID, through string, ok bool) {
+	rest, ok := strings.CutPrefix(key, preflightNoticeKeyPrefix)
+	if !ok {
+		return "", "", false
+	}
+	intakeID, remainder, ok := strings.Cut(rest, ":")
+	if !ok || intakeID == "" {
+		return "", "", false
+	}
+	through, ok = strings.CutPrefix(remainder, sep)
+	if !ok || through == "" {
+		return "", "", false
+	}
+	return intakeID, through, true
+}
+
+// PreflightNoticeCardAnchor derives the Intake progress card anchor a
+// preflight notice row must reference — notice:intake:<id>:card:<through>
+// for the same intake and batch. Keys outside the preflight notice
+// namespace return "".
+func PreflightNoticeCardAnchor(noticeKey string) string {
+	intakeID, through, ok := preflightNoticeComponents(noticeKey)
+	if !ok {
+		return ""
+	}
+	return preflightNoticeKeyPrefix + intakeID + preflightCardAnchorKeySep + through
+}
+
+// preflightReceiptSourceIntake returns the intake a confirmed-delivery
+// receipt belongs to: exact preflight notice keys and exact preflight
+// recovery keys only.
+func preflightReceiptSourceIntake(key string) (string, bool) {
+	if id, _, ok := preflightNoticeComponents(key); ok {
+		return id, true
+	}
+	id, _, ok := preflightRecoveryComponents(key)
+	return id, ok
+}
+
+// insertPreflightReceiptTx records the handled internal assistant receipt
+// for one confirmed-delivered preflight notice or recovery row inside the
+// caller's transaction. Idempotent: an existing receipt row (same stable
+// message id) is left untouched. The referencing intake row must exist;
+// otherwise the insert fails on the foreign key and the caller's whole
+// completion rolls back.
+func insertPreflightReceiptTx(tx *Tx, sourceKey string, now time.Time) error {
+	intakeID, ok := preflightReceiptSourceIntake(sourceKey)
+	if !ok {
+		return fmt.Errorf("preflight receipt: key %q does not name an intake", sourceKey)
+	}
+	if _, err := readIntakeTx(tx, intakeID); err != nil {
+		return fmt.Errorf("preflight receipt for %s: %w", intakeID, err)
+	}
+	receiptID := PreflightReceiptMessageID(sourceKey)
+	var seen int
+	if err := tx.QueryRow(
+		"SELECT COUNT(*) FROM intake_messages WHERE intake_id=? AND message_id=?",
+		intakeID, receiptID).Scan(&seen); err != nil {
+		return err
+	}
+	if seen > 0 {
+		return nil
+	}
+	_, err := tx.Exec(
+		"INSERT INTO intake_messages (intake_id,message_id,sender_open_id,role,text,intent,handled,created_at)"+
+			" VALUES (?,?,?,?,?,?,?,?)",
+		intakeID, receiptID, "", RoleAssistant, PreflightReceiptText, PreflightReceiptIntent, 1, ms(now))
+	return err
 }
 
 // ListPendingIntakes returns collecting intakes that still carry unhandled

@@ -6,16 +6,26 @@ package intake
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
 )
 
-// Intent values produced by the agent's structured result.
+// Intent values produced by the agent's structured result. IntentAlreadySatisfied
+// reports a preflight hit: the read-only technical checkup verified the
+// request is already supported or the problem already fixed. It never
+// authorizes issue creation; the runner replies with the structured evidence
+// and waits for the requester to confirm closure or specify the uncovered
+// difference.
 const (
-	IntentComplete   = "complete"
-	IntentCancel     = "cancel"
-	IntentHold       = "hold"
-	IntentSupplement = "supplement"
-	IntentUnclear    = "unclear"
+	IntentComplete         = "complete"
+	IntentCancel           = "cancel"
+	IntentHold             = "hold"
+	IntentSupplement       = "supplement"
+	IntentUnclear          = "unclear"
+	IntentAlreadySatisfied = "already_satisfied"
 )
 
 // DuplicateChoice values on Result.
@@ -45,6 +55,10 @@ type Turn struct {
 	// Handled marks turns already acknowledged in a previous agent round.
 	// Only unhandled turns of the current batch may justify decisions.
 	Handled bool
+	// AfterPreflight is the authoritative runner annotation marking
+	// user turns both sent and admitted strictly after the matching durable
+	// delivery receipt. Validation also checks requester authorship.
+	AfterPreflight bool
 }
 
 // AttachmentRef points at a local, already-downloaded file.
@@ -70,7 +84,11 @@ type Request struct {
 	// PendingQuestion is the previously asked duplicate question text, if
 	// the last batch ended with a "reuse or create new?" prompt.
 	PendingQuestion string
-	reportProgress  func(agentProgress)
+	// PendingPreflight is Go-only context: true while a persisted preflight
+	// (already_satisfied) notice is awaiting the requester's closure or the
+	// uncovered difference. It gates the stricter pending validation rules.
+	PendingPreflight bool
+	reportProgress   func(agentProgress)
 }
 
 type agentProgress string
@@ -92,6 +110,20 @@ type Draft struct {
 	AcceptanceCriteria string   `json:"acceptance_criteria"`
 	Dependencies       []string `json:"dependencies,omitempty"`
 	ArchitectureImpact string   `json:"architecture_impact,omitempty"`
+	// DesignModuleAnchors / TechnicalConstraints carry read-only checkup
+	// findings: verified module/doc anchors and verified technical
+	// constraints. Both optional; rendered inside the Architecture &
+	// Technical Constraints section, absent for legacy drafts.
+	DesignModuleAnchors  []string `json:"design_module_anchors,omitempty"`
+	TechnicalConstraints []string `json:"technical_constraints,omitempty"`
+}
+
+// PreflightEvidence is one observed fact backing an already_satisfied
+// preflight conclusion: a repo-relative path plus the specific fact
+// verified against the read-only snapshot.
+type PreflightEvidence struct {
+	Path string `json:"path"`
+	Fact string `json:"fact"`
 }
 
 // Result is the strictly typed JSON the agent must emit on stdout.
@@ -108,6 +140,15 @@ type Result struct {
 	// "reuse" (with DuplicateIssue) or "new".
 	DuplicateChoice string `json:"duplicate_choice,omitempty"`
 	DuplicateIssue  int    `json:"duplicate_issue,omitempty"`
+	// PreflightEvidence backs an already_satisfied preflight conclusion;
+	// forbidden for every other intent.
+	PreflightEvidence []PreflightEvidence `json:"preflight_evidence,omitempty"`
+	// PreflightDifferenceMessageID / PreflightDifference carry the business
+	// difference left uncovered by the prior preflight evidence, cited by a
+	// requester turn the runner annotated AfterPreflight. Required for a
+	// pending complete; forbidden everywhere else.
+	PreflightDifferenceMessageID string `json:"preflight_difference_message_id,omitempty"`
+	PreflightDifference          string `json:"preflight_difference,omitempty"`
 }
 
 // DedupeRequest asks the agent to match a draft against known open issues.
@@ -131,8 +172,237 @@ type Agent interface {
 
 func validIntent(s string) bool {
 	switch s {
-	case IntentComplete, IntentCancel, IntentHold, IntentSupplement, IntentUnclear:
+	case IntentComplete, IntentCancel, IntentHold, IntentSupplement, IntentUnclear, IntentAlreadySatisfied:
 		return true
+	}
+	return false
+}
+
+// validatePreflightResult enforces the shared preflight contract on top of a
+// parsed Result. Both the Pi intake validation and the runner guard call it.
+// Errors are static: raw model-supplied values are never echoed.
+//
+// Contract:
+//   - already_satisfied requires a nonblank reply and at least one evidence
+//     entry pairing a meaningful repo-relative path with a nonblank observed
+//     fact (trim whitespace; control characters, absolute paths and root
+//     escape are rejected); it must not carry conflicting draft, decision or
+//     duplicate instructions.
+//   - Every other intent must not carry preflight evidence.
+//   - While a preflight notice is pending, complete requires a nonblank
+//     business difference that is an exact verbatim excerpt of a requester
+//     turn annotated AfterPreflight positioned at or before the decision
+//     turn; straightforward generic authorization-only phrases — single
+//     go-ahead formulas or punctuation-joined combinations of them — are
+//     refused (narrow static matching, no broad NLP), while the semantic
+//     sufficiency of the difference stays the model's judgment. The
+//     citation may be an earlier handled clarification. Both terminal
+//     decisions' turns must themselves be AfterPreflight — complete and
+//     cancel alike — on top of the existing decision authorization, which
+//     still applies unchanged.
+//   - Citation fields are only allowed for a pending complete.
+func validatePreflightResult(res Result, req Request) error {
+	if res.Intent == IntentAlreadySatisfied {
+		if strings.TrimSpace(res.Reply) == "" {
+			return errors.New("already_satisfied requires a nonblank reply")
+		}
+		if len(res.PreflightEvidence) == 0 {
+			return errors.New("already_satisfied requires at least one preflight evidence entry")
+		}
+		for _, ev := range res.PreflightEvidence {
+			if !validPreflightPath(ev.Path) {
+				return errors.New("already_satisfied evidence path is not a meaningful repo-relative path")
+			}
+			if strings.TrimSpace(ev.Fact) == "" {
+				return errors.New("already_satisfied evidence fact is blank")
+			}
+		}
+		if res.Draft != nil {
+			return errors.New("already_satisfied must not carry an issue draft")
+		}
+		if res.DecisionMessageID != "" || res.DecisionSenderOpenID != "" {
+			return errors.New("already_satisfied must not carry decision evidence")
+		}
+		if res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
+			return errors.New("already_satisfied must not carry a duplicate answer")
+		}
+	} else if len(res.PreflightEvidence) > 0 {
+		return errors.New("preflight evidence is only allowed with intent already_satisfied")
+	}
+	pendingComplete := req.PendingPreflight && res.Intent == IntentComplete
+	if !pendingComplete && (res.PreflightDifference != "" || res.PreflightDifferenceMessageID != "") {
+		return errors.New("preflight difference citation is only allowed for a pending complete")
+	}
+	if pendingComplete {
+		if strings.TrimSpace(res.PreflightDifference) == "" {
+			return errors.New("pending complete requires a nonblank preflight difference")
+		}
+		// The decision turn itself must be post-delivery too, exactly like
+		// the pending cancel; the citation's own tag is checked below.
+		if !preflightAfterTurn(req.Turns, res.DecisionMessageID, res.DecisionSenderOpenID, req.RequesterOpenID) {
+			return errPreflightDecisionTiming
+		}
+		if err := preflightCitation(res, req); err != nil {
+			return err
+		}
+	}
+	if req.PendingPreflight && res.Intent == IntentCancel &&
+		!preflightAfterTurn(req.Turns, res.DecisionMessageID, res.DecisionSenderOpenID, req.RequesterOpenID) {
+		return errPreflightDecisionTiming
+	}
+	return nil
+}
+
+// validPreflightPath reports whether p is a meaningful repo-relative path:
+// nonblank after trimming, free of control characters, not absolute (POSIX
+// or Windows drive form), and unable to escape the repository root.
+func validPreflightPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if filepath.IsAbs(p) || isWindowsDrivePath(p) {
+		return false
+	}
+	// Repo-relative evidence paths are POSIX snapshot paths; any backslash
+	// (Windows separators, UNC prefixes) is rejected outright.
+	if strings.ContainsRune(p, '\\') {
+		return false
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "." || cleaned == ".." || cleaned == ".."+string(filepath.Separator) ||
+		strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+// isWindowsDrivePath rejects drive-prefixed paths ("C:/x"), which are
+// absolute on their native platform even though POSIX reports them relative.
+func isWindowsDrivePath(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// preflightCitation verifies the pending-complete difference citation: it
+// must point at a requester turn annotated AfterPreflight positioned at or
+// before the decision turn (the cited turn may be an earlier handled
+// clarification while the decision turn carries the current authorization
+// to create), and the difference itself must be the exact nonblank excerpt
+// of that cited message. This ties the claimed difference to real requester
+// provenance so a generic go-ahead turn cannot back an invented one; whether
+// the excerpted business difference truly leaves the preflight conclusion
+// uncovered remains the model's judgment.
+func preflightCitation(res Result, req Request) error {
+	cited, err := locatePreflightCitation(res, req)
+	if err != nil {
+		return err
+	}
+	diff := strings.TrimSpace(res.PreflightDifference)
+	if !strings.Contains(cited.Text, diff) {
+		return errors.New("pending complete difference must be copied verbatim from the cited requester message")
+	}
+	if isGenericAuthorizationExcerpt(diff) {
+		return errors.New("pending complete difference is only a generic authorization phrase, not a business difference")
+	}
+	return nil
+}
+
+var (
+	errPreflightDecisionTiming = errors.New("pending decision must cite a requester turn sent after the preflight notice")
+	errPreflightCitationTiming = errors.New("pending complete difference citation does not match a requester turn sent after the preflight notice")
+)
+
+// locatePreflightCitation finds the cited difference turn (requester,
+// AfterPreflight) and the decision turn, enforcing cited <= decision.
+func locatePreflightCitation(res Result, req Request) (Turn, error) {
+	cited := -1
+	for i, t := range req.Turns {
+		if t.MessageID == res.PreflightDifferenceMessageID &&
+			isRequesterTurn(t, req.RequesterOpenID) && t.AfterPreflight {
+			cited = i
+			break
+		}
+	}
+	if cited < 0 {
+		return Turn{}, errPreflightCitationTiming
+	}
+	decision := -1
+	for i, t := range req.Turns {
+		if t.MessageID == res.DecisionMessageID && t.SenderOpenID == res.DecisionSenderOpenID {
+			decision = i
+			break
+		}
+	}
+	if decision < 0 {
+		return Turn{}, errors.New("pending complete decision evidence does not match a batch turn")
+	}
+	if cited > decision {
+		return Turn{}, errors.New("pending complete difference citation must not be later than the decision turn")
+	}
+	return req.Turns[cited], nil
+}
+
+// authorizationOnlyPhrases lists common go-aheads and acknowledgments
+// that carry no business content when matched as whole phrases.
+var authorizationOnlyPhrases = map[string]bool{
+	"开始": true, "开始吧": true, "好的": true, "好": true,
+	"可以": true, "可以了": true, "说完了": true, "同意": true,
+	"继续": true, "继续吧": true, "新建": true, "新建吧": true,
+	"按差异新建": true, "同意新建": true, "开工": true,
+	"ok": true, "okk": true, "okay": true, "ｏｋ": true, "go": true, "yes": true, "yeah": true, "yep": true,
+	// Short acks and interjections: as whole tokens these carry no
+	// business content and must never rescue a generic go-ahead excerpt.
+	"嗯": true, "嗯嗯": true, "嗯嗯嗯": true, "嗯呢": true, "嗯呐": true,
+	"哦": true, "哦哦": true, "哦好的": true, "喔": true, "噢": true,
+	"啊": true, "呀": true,
+	"行": true, "行吧": true, "行了": true, "行行": true,
+	"收到": true, "收到收到": true, "收到了": true,
+	"好嘞": true, "好滴": true, "好呀": true, "好啦": true, "好了": true,
+	"好的好的": true, "了解": true, "明白": true,
+}
+
+// isGenericAuthorizationExcerpt reports whether the trimmed difference is
+// only a plain authorization formula without any business content: either
+// a single go-ahead phrase, or a punctuation/whitespace-joined combination
+// of them ("好的，可以了，开始吧"). Every field must be a known go-ahead
+// formula for the excerpt to be rejected by this check.
+func isGenericAuthorizationExcerpt(diff string) bool {
+	// Punctuation and whitespace are protocol noise (separators and
+	// decorations such as 「」 or ！); FieldsFunc drops the empty fields the
+	// separators would produce. The normalization is deliberately shallow
+	// and deterministic — no broad NLP — so a difference with any business
+	// wording keeps its original content and fails the generic-phrase match.
+	phrases := strings.FieldsFunc(diff, func(r rune) bool {
+		return unicode.IsPunct(r) || unicode.IsSpace(r) || strings.ContainsRune("`>~～👍👌✅\ufe0f", r)
+	})
+	if len(phrases) == 0 {
+		return true
+	}
+	for _, phrase := range phrases {
+		if !authorizationOnlyPhrases[strings.ToLower(phrase)] {
+			return false
+		}
+	}
+	return true
+}
+
+// preflightAfterTurn reports whether a turn with the given id and sender
+// exists, is authored by the requester, and is annotated AfterPreflight.
+func preflightAfterTurn(turns []Turn, messageID, senderOpenID, requesterOpenID string) bool {
+	for _, t := range turns {
+		if t.MessageID != messageID || t.SenderOpenID != senderOpenID {
+			continue
+		}
+		return isRequesterTurn(t, requesterOpenID) && t.AfterPreflight
 	}
 	return false
 }
