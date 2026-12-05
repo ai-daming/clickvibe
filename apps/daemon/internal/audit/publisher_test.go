@@ -857,3 +857,72 @@ esac
 		}
 	}
 }
+
+// TestPublisherEnqueueMergeTxJoinsCallerTransaction pins the
+// transaction-aware merged milestone entry the terminal merge transition
+// uses (issue #224): a package function with no receiver state — persistence
+// depends only on SQLite — the same validation and marker as EnqueueMerge, a
+// metadata-only evidence document, and commit-or-rollback composition with
+// the caller's writes. It performs no dispatcher wake and no network I/O.
+func TestPublisherEnqueueMergeTxJoinsCallerTransaction(t *testing.T) {
+	ctx := t.Context()
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if _, err := tx.Exec(`UPDATE tasks SET state='merged' WHERE id=?`, task.ID); err != nil {
+			return err
+		}
+		return EnqueueMergeTx(tx, task, 7, publisherHead)
+	}))
+	pending, err := db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	want := store.AuditEvent{TaskID: task.ID, Kind: store.AuditMerge,
+		Key: "merge/pr=7:head=" + publisherHead, PRNumber: 7, HeadSHA: publisherHead,
+		Evidence: "{}", Version: store.AuditEventVersion}
+	if len(pending) != 1 || pending[0].ID == 0 {
+		t.Fatalf("pending rows after the committed merge transaction = %+v", pending)
+	}
+	pending[0].ID = 0
+	if pending[0] != want {
+		t.Fatalf("merged milestone = %+v, want %+v", pending[0], want)
+	}
+
+	// A caller rollback discards the milestone together with the rest of the
+	// transaction; metadata validation failures persist nothing.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := EnqueueMergeTx(tx, task, 8, publisherHead); err != nil {
+			return err
+		}
+		if err := EnqueueMergeTx(tx, task, 7, "short-head"); err == nil {
+			t.Error("invalid merge head was accepted")
+		}
+		if err := EnqueueMergeTx(tx, store.Task{}, 7, publisherHead); err == nil {
+			t.Error("invalid audit task identity was accepted")
+		}
+		return errors.New("caller rollback")
+	}); err == nil {
+		t.Fatal("expected the caller error to fail the transaction")
+	}
+	pending, err = db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 || pending[0].Key != want.Key {
+		t.Fatalf("pending rows after the rollback = %+v", pending)
+	}
+
+	// Re-entering the same committed identity stays idempotent, even with a
+	// differently cased head.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		return EnqueueMergeTx(tx, task, 7, strings.ToUpper(publisherHead))
+	}))
+	pending, err = db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 {
+		t.Fatalf("duplicate merge identity enqueued again: %+v", pending)
+	}
+
+	// Wake stays nil-safe and non-blocking; it never POSTs on its own.
+	var dormant *Publisher
+	dormant.Wake()
+	(&Publisher{}).Wake()
+}

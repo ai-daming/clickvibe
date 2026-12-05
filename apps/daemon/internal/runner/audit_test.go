@@ -218,6 +218,35 @@ func TestExecutionAuditPublishesRecoveredMerge(t *testing.T) {
 		events[0].PRNumber != 17 || events[0].HeadSHA != head {
 		t.Fatalf("recovered merge outbox = %+v, %v", events, err)
 	}
+	// The durable milestone drains exactly once from a fresh dispatcher: no
+	// second POST and nothing left pending afterwards.
+	posts := make(chan string, 2)
+	f.engine.Publisher = audit.NewPublisher(f.db, auditCommentEndpoint(func(_ context.Context, repo config.Repo, issue int, body string) (github.Comment, error) {
+		if repo.Repo != f.repo.Repo || issue != final.IssueNumber {
+			t.Errorf("recovered merge POST target = %s#%d", repo.Repo, issue)
+		}
+		posts <- body
+		return github.Comment{ID: 1}, nil
+	}), f.engine.ResolveRepo, nil)
+	stop := startRunnerAudit(t, f.engine.Publisher)
+	mergeKey := fmt.Sprintf("merge/pr=%d:head=%s", final.PRNumber, head)
+	select {
+	case body := <-posts:
+		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditMerge, mergeKey)) {
+			t.Fatalf("recovered merge POST did not carry the merge marker: %q", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovered merge milestone was never posted")
+	}
+	// The claim retired the row before the POST, so receiving the POST signal
+	// already proves the drain; nothing may be left pending or re-posted.
+	stop()
+	if events, err = f.db.AuditEvents(f.ctx, 10); err != nil || len(events) != 0 {
+		t.Fatalf("drained recovered merge outbox = %+v, %v", events, err)
+	}
+	if len(posts) != 0 {
+		t.Fatalf("recovered merge milestone posted more than once: %d extra", len(posts))
+	}
 }
 
 // TestExecutionAuditPublishesRunningKnownMergedConvergence exercises the

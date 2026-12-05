@@ -887,3 +887,124 @@ func TestExactReconcileClaimRacesFIFO(t *testing.T) {
 		t.Fatalf("wanted exactly one claimant: %+v %+v", first, second)
 	}
 }
+
+// TestTxEnqueueAuditEventJoinsCallerTransaction pins the composition
+// contract the terminal merged transition relies on (issue #224): the
+// transaction-aware enqueue commits or rolls back together with the
+// caller's other writes, keeps a pending duplicate idempotent, and silently
+// skips an identity the claim journal already holds.
+func TestTxEnqueueAuditEventJoinsCallerTransaction(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 25)
+	seedAuditTask(t, db, "t-audit")
+	merge := AuditEvent{TaskID: "t-audit", Key: "merge/pr=7:head=" + auditFixtureSHA, Kind: AuditMerge,
+		PRNumber: 7, HeadSHA: auditFixtureSHA, Evidence: "{}", Version: AuditEventVersion}
+
+	// The milestone joins the caller's other writes on commit.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(`UPDATE tasks SET state='merged' WHERE id='t-audit'`); err != nil {
+			return err
+		}
+		return tx.EnqueueAuditEvent(merge)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.QueryRow(`SELECT state FROM tasks WHERE id='t-audit'`).Scan(&state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state != Merged {
+		t.Fatalf("task state = %q, want %q", state, Merged)
+	}
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Key != merge.Key || events[0].Version != AuditEventVersion ||
+		events[0].PRNumber != 7 || events[0].HeadSHA != auditFixtureSHA {
+		t.Fatalf("committed outbox = %+v, %v", events, err)
+	}
+
+	// A caller rollback discards the milestone together with the rest of the
+	// transaction: no partial audit write survives.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if err := tx.EnqueueAuditEvent(AuditEvent{TaskID: "t-audit", Kind: AuditReview, Key: "review/run=1",
+			Round: 1, Evidence: "{}", Version: AuditEventVersion}); err != nil {
+			return err
+		}
+		return errors.New("caller rollback")
+	}); err == nil {
+		t.Fatal("expected the caller error to fail the transaction")
+	}
+	if events, err = db.AuditEvents(ctx, 10); err != nil || len(events) != 1 {
+		t.Fatalf("rolled-back outbox = %+v, %v", events, err)
+	}
+
+	// A pending duplicate is idempotently ignored inside a transaction.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.EnqueueAuditEvent(merge)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = db.AuditEvents(ctx, 10); err != nil || len(events) != 1 {
+		t.Fatalf("duplicate-pending outbox = %+v, %v", events, err)
+	}
+
+	// An identity the claim journal already holds is silently skipped.
+	if _, ok, err := db.ClaimAuditEvent(ctx); err != nil || !ok {
+		t.Fatalf("claim merge milestone: ok=%v, %v", ok, err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.EnqueueAuditEvent(merge)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = db.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
+		t.Fatalf("attempted-identity outbox = %+v, %v", events, err)
+	}
+
+	// The isolated savepoint helper preserves the enqueue cause and undoes a
+	// partially inserted row without aborting the surrounding transition.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(`CREATE TRIGGER reject_audit_fixture AFTER INSERT ON audit_events
+			BEGIN SELECT RAISE(FAIL, 'fixture insert rejected'); END`); err != nil {
+			return err
+		}
+		err := tx.EnqueueAuditEventIsolated(AuditEvent{TaskID: "t-audit", Kind: AuditReview,
+			Key: "review/run=2", Round: 2, Evidence: "{}", Version: AuditEventVersion})
+		if err == nil || !strings.Contains(err.Error(), "fixture insert rejected") {
+			t.Fatalf("isolated enqueue error = %v, want the trigger failure", err)
+		}
+		_, err = tx.Exec(`UPDATE tasks SET title='merged-despite-audit-failure' WHERE id='t-audit'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = db.AuditEvents(ctx, 10); err != nil || len(events) != 0 {
+		t.Fatalf("isolated failure left outbox rows: %+v, %v", events, err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		if _, err := tx.Exec(`DROP TRIGGER reject_audit_fixture`); err != nil {
+			return err
+		}
+		var title string
+		if err := tx.QueryRow(`SELECT title FROM tasks WHERE id='t-audit'`).Scan(&title); err != nil {
+			return err
+		}
+		if title != "merged-despite-audit-failure" {
+			t.Fatalf("companion write did not survive the isolated failure: %q", title)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// On success the isolated enqueue behaves like the plain one.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		return tx.EnqueueAuditEventIsolated(AuditEvent{TaskID: "t-audit", Kind: AuditReview,
+			Key: "review/run=3", Round: 3, Evidence: "{}", Version: AuditEventVersion})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = db.AuditEvents(ctx, 10); err != nil || len(events) != 1 || events[0].Key != "review/run=3" {
+		t.Fatalf("isolated success outbox = %+v, %v", events, err)
+	}
+}

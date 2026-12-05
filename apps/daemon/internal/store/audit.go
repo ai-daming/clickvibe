@@ -272,6 +272,30 @@ func (t *Tx) EnqueueAuditEvent(e AuditEvent) error {
 	return err
 }
 
+// EnqueueAuditEventIsolated appends one milestone inside the caller's
+// transaction behind a savepoint, so a local enqueue failure — including a
+// mid-statement SQLite error — is undone without aborting the surrounding
+// transition. The enqueue cause itself is preserved for the caller's
+// best-effort handling: a savepoint rollback must never mask it with the
+// follow-up savepoint statements' outcomes.
+func (t *Tx) EnqueueAuditEventIsolated(e AuditEvent) error {
+	const savepoint = "audit_enqueue"
+	if _, err := t.Exec("SAVEPOINT " + savepoint); err != nil {
+		return err
+	}
+	var enqueueErr error
+	if err := t.EnqueueAuditEvent(e); err != nil {
+		if _, rbErr := t.Exec("ROLLBACK TO SAVEPOINT " + savepoint); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+		enqueueErr = err
+	}
+	if _, err := t.Exec("RELEASE SAVEPOINT " + savepoint); err != nil {
+		return errors.Join(enqueueErr, err)
+	}
+	return enqueueErr
+}
+
 // ClaimAuditEvent is the compatibility entry point for the gated FIFO claim.
 func (t *Tx) ClaimAuditEvent() (AuditEvent, bool, error) {
 	return t.ClaimAuditMarker()

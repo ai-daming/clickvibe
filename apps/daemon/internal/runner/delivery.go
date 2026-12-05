@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -964,8 +966,12 @@ func (e *Engine) finalizeMergedTask(ctx context.Context, task *store.Task, pr me
 
 // commitMergedTask is the common durable terminal transaction shared by the
 // Running-phase Lead entry and the reviewed merge-delivery finalization.
+// The terminal state and validated merge milestone commit together. An
+// isolated audit failure leaves the state transition intact and is logged
+// after commit. The publisher wakes after the outbox write commits.
 func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merge.PullRequest) error {
 	var merged store.Task
+	var auditErr error
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
 		if err != nil {
@@ -987,17 +993,20 @@ func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merg
 			return err
 		}
 		merged = current
+		auditErr = audit.EnqueueMergeTx(tx, current, pr.Number, pr.HeadSHA)
 		return nil
 	})
-	if err == nil {
-		*task = merged
-		if e.Publisher != nil {
-			e.enqueueAudit(ctx, merged, "merge", func(ctx context.Context) error {
-				return e.Publisher.EnqueueMerge(ctx, merged, pr.Number, pr.HeadSHA)
-			})
-		}
+	if err != nil {
+		return err
 	}
-	return err
+	*task = merged
+	if auditErr != nil {
+		slog.Warn("audit enqueue failed", "milestone", "merge", "task", merged.ID,
+			"cause", github.SummarizeDiagnostic(auditErr.Error()))
+	} else if e.Publisher != nil {
+		e.Publisher.Wake()
+	}
+	return nil
 }
 
 func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task)) error {

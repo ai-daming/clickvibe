@@ -173,19 +173,52 @@ func (p *Publisher) envelopeSnapshot(ctx context.Context, taskID string) (*Priva
 	return privacy, nil
 }
 
-// EnqueueMerge saves a milestone identified by the PR and its merged head.
-func (p *Publisher) EnqueueMerge(ctx context.Context, task store.Task, pr int, head string) error {
+// mergeMilestone builds the metadata-only merged milestone identity shared
+// by both enqueue entries: the same task/issue validation and the same
+// merge/pr=N:head=SHA marker, with the head normalized to lowercase hex.
+func mergeMilestone(task store.Task, pr int, head string) (store.AuditEvent, error) {
 	if err := validateTarget(task); err != nil {
-		return err
+		return store.AuditEvent{}, err
 	}
 	if pr <= 0 || !headPattern.MatchString(head) {
-		return errors.New("invalid audit merge metadata")
+		return store.AuditEvent{}, errors.New("invalid audit merge metadata")
 	}
 	head = strings.ToLower(head)
-	return p.enqueue(ctx, store.AuditEvent{
+	return store.AuditEvent{
 		TaskID: task.ID, Kind: store.AuditMerge, Key: fmt.Sprintf("merge/pr=%d:head=%s", pr, head),
 		PRNumber: pr, HeadSHA: head,
-	}, struct{}{})
+	}, nil
+}
+
+// EnqueueMerge saves a milestone identified by the PR and its merged head.
+func (p *Publisher) EnqueueMerge(ctx context.Context, task store.Task, pr int, head string) error {
+	event, err := mergeMilestone(task, pr, head)
+	if err != nil {
+		return err
+	}
+	return p.enqueue(ctx, event, struct{}{})
+}
+
+// EnqueueMergeTx appends the same validated metadata-only merged milestone
+// inside the caller's transaction, so a terminal state write and its accepted
+// milestone commit or roll back together (issue #224). It is a package
+// function on purpose: persistence depends only on SQLite, with no Publisher
+// state, no transport, and no dispatcher wake — the producer wakes Run only
+// after its transaction has committed, and the poll timer still drains rows
+// written without a wake. A local enqueue failure is undone behind a
+// savepoint and returned for the caller's best-effort handling. An identity
+// the claim journal already holds is silently skipped, so a recovered or
+// re-entered terminal write can never re-queue an attempted milestone.
+func EnqueueMergeTx(tx *store.Tx, task store.Task, pr int, head string) error {
+	event, err := mergeMilestone(task, pr, head)
+	if err != nil {
+		return err
+	}
+	event, err = encodeEvidence(event, struct{}{})
+	if err != nil {
+		return err
+	}
+	return tx.EnqueueAuditEventIsolated(event)
 }
 
 // EnqueueReconcile is the only shared persisted-attention enqueue entry
@@ -225,24 +258,44 @@ func (p *Publisher) enqueueReconcileEvidence(ctx context.Context, task store.Tas
 	}, reconcileEvidence{Phase: phase, Cause: cause.String()})
 }
 
-func (p *Publisher) enqueue(ctx context.Context, event store.AuditEvent, evidence any) error {
-	// Leave Markdown escaping to presentation and avoid JSON HTML expansion.
+// encodeEvidence stamps the current evidence version and JSON-encodes the
+// already-sanitized evidence document. Markdown escaping is left to
+// presentation and JSON HTML expansion is disabled.
+func encodeEvidence(event store.AuditEvent, evidence any) (store.AuditEvent, error) {
 	var encoded strings.Builder
 	encoder := json.NewEncoder(&encoded)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(evidence); err != nil {
-		return err
+		return store.AuditEvent{}, err
 	}
 	event.Version = store.AuditEventVersion
 	event.Evidence = strings.TrimSuffix(encoded.String(), "\n")
+	return event, nil
+}
+
+func (p *Publisher) enqueue(ctx context.Context, event store.AuditEvent, evidence any) error {
+	event, err := encodeEvidence(event, evidence)
+	if err != nil {
+		return err
+	}
 	if err := p.store.EnqueueAuditEvent(ctx, event); err != nil {
 		return err
+	}
+	p.Wake()
+	return nil
+}
+
+// Wake nudges a running Run loop to drain the outbox immediately. It is
+// non-blocking and safe to call once a milestone's transaction has committed;
+// the fallback timer still picks up rows written without an in-process wake.
+func (p *Publisher) Wake() {
+	if p == nil {
+		return
 	}
 	select {
 	case p.wake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 // Run drains the SQLite FIFO until ctx is cancelled. The fallback timer
