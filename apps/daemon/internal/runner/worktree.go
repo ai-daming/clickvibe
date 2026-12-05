@@ -37,6 +37,11 @@ type Worktrees struct {
 
 	// resolveURL is an unexported test hook overriding the clone URL.
 	resolveURL func(config.Repo) string
+
+	// fetchRetryDelays overrides the fetchBaseRef backoffs; tests point it at
+	// fast delays so the retry path is exercised without slowing the suite.
+	// Nil keeps the production defaults.
+	fetchRetryDelays *[2]time.Duration
 }
 
 // Workspace identifies one task worktree.
@@ -248,6 +253,62 @@ func refExists(ctx context.Context, w *Worktrees, repo *config.Repo, dir, ref st
 	return err == nil
 }
 
+// defaultFetchRetryDelays bounds the idempotent base-branch fetch at three
+// total attempts (the initial fetch plus two retries) with short production
+// backoffs. Only the fetch inside fetchBaseRef may use them: pushes and all
+// other git invocations stay single-shot.
+var defaultFetchRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+
+// Transient faults git reports for GitHub backend hiccups (bare HTTP 5xx,
+// curl's "The requested URL returned error" form and proxy CONNECT tunnel
+// 5xx), flaky TLS/network transports and resolver failures, matched
+// case-insensitively against the folded stderr of a failed fetch.
+var transientFetchStderrPattern = regexp.MustCompile(`(?i)` +
+	`\bthe requested url returned error: 5[0-9][0-9]\b` +
+	`|\bhttp 5[0-9][0-9]\b` +
+	`|\bconnect tunnel failed, response 5[0-9][0-9]\b` +
+	`|\btls handshake\b` +
+	`|\bgnutls(,? |_)handshake\b|\bgnutls recv error\b` +
+	`|\bopenssl ssl[_ ]connect\b` +
+	`|\bconnection( was)? reset\b` +
+	`|\btimed? ?out\b` +
+	`|\beof\b` +
+	`|\btemporary failure\b` +
+	`|\bcould not resolve host\b`)
+
+// Permanent fetch failures must never be replayed, even when the same stderr
+// also carries a transient-looking keyword: HTTP 4xx (incl. proxy CONNECT
+// 407), auth/permission rejections, missing repository or remote ref, invalid
+// refs and certificate verification failures are all deterministic.
+var permanentFetchStderrPattern = regexp.MustCompile(`(?i)` +
+	`\bthe requested url returned error: 4[0-9][0-9]\b` +
+	`|\bhttp 4[0-9][0-9]\b` +
+	`|\bconnect tunnel failed, response 4[0-9][0-9]\b` +
+	`|\bauthentication failed\b|\bpermission denied\b` +
+	`|\bcould not read from remote repository\b` +
+	`|\bcouldn't find remote ref\b` +
+	`|\brepository not found\b|\brepository '[^']*' not found\b` +
+	`|\binvalid refspec\b` +
+	`|\bssl certificate problem\b|\bcertificate verification failed\b`)
+
+// Git echoes operands alongside its reasons, for example
+// "unable to access '<url>': <cause>". Keep the surrounding text and the
+// quoted operand slot in "repository '<url>' not found".
+var fetchStderrOperandPattern = regexp.MustCompile(`(?i)` +
+	`(\b(?:unable to access|repository|unsupported proxy syntax in)[ \t]+)'[^'\r\n]*'` +
+	`|'[a-z][a-z0-9+.-]*://[^'\r\n]*'` +
+	`|"[a-z][a-z0-9+.-]*://[^"\r\n]*"` +
+	`|\b[a-z][a-z0-9+.-]*://[^\s'"<>]+`)
+
+// Mask operands and credentials for both retry checks while preserving the
+// original stderr for the bounded, redacted execution error.
+func isTransientFetchStderr(stderr string) bool {
+	message := fetchStderrOperandPattern.ReplaceAllString(stderr, "${1}'<operand>'")
+	message = agentErrorSecret.ReplaceAllString(message, " ")
+	message = strings.Join(strings.Fields(message), " ")
+	return !permanentFetchStderrPattern.MatchString(message) && transientFetchStderrPattern.MatchString(message)
+}
+
 // Prepare ensures the bare cache, fetches, and materializes the isolated
 // worktree and task branch for the given issue.
 func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (Workspace, error) {
@@ -337,11 +398,12 @@ func (w *Worktrees) Prepare(ctx context.Context, repo config.Repo, number int) (
 // branch and returns the exact fetched commit SHA. The leading + in the
 // refspec keeps the fetch working after an upstream force push. The caller
 // must hold the per-repo cache lock so no concurrent FetchBase/Prepare can
-// interleave. The returned SHA is resolved from this fetch's own FETCH_HEAD
-// snapshot, not from the shared refs/remotes/origin/<base> tracking ref:
-// FETCH_HEAD lives in the bare cache's own GIT_DIR, while the tracking ref
-// lives in the shared common dir and can be rewritten by a plain `git fetch`
-// from a linked Lead/Worker worktree that holds no cache.lock.
+// interleave. The idempotent fetch retries transient git exit diagnostics
+// within defaultFetchRetryDelays; permanent diagnostics and local git
+// failures fail immediately, and a canceled or expired caller context
+// returns ctx.Err() directly. The returned SHA is resolved from this fetch's
+// own FETCH_HEAD snapshot, not from the shared refs/remotes/origin/<base>
+// tracking ref, which a foreign fetch may rewrite without holding cache.lock.
 func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache string) (string, error) {
 	baseRef := "refs/heads/" + repo.BaseBranch
 	if _, err := w.git(ctx, repo, cache, "check-ref-format", baseRef); err != nil {
@@ -351,10 +413,41 @@ func (w *Worktrees) fetchBaseRef(ctx context.Context, repo *config.Repo, cache s
 		return "", fmt.Errorf("runner: invalid base branch")
 	}
 	tracking := "refs/remotes/origin/" + repo.BaseBranch
-	if _, err := w.git(ctx, repo, cache, "fetch", "--no-tags", "origin", "+"+baseRef+":"+tracking); err != nil {
-		return "", fmt.Errorf("runner: fetch base branch: %w", err)
+	fetchArgs := []string{"fetch", "--no-tags", "origin", "+" + baseRef + ":" + tracking}
+	command := strings.Join(fetchArgs, " ")
+	delays := defaultFetchRetryDelays
+	if w.fetchRetryDelays != nil {
+		delays = *w.fetchRetryDelays
 	}
-	return w.resolveFetchSnapshot(ctx, repo, cache)
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		res, err := w.gitRun(ctx, repo, cache, fetchArgs...)
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
+		}
+		if err == nil && res.code == 0 {
+			return w.resolveFetchSnapshot(ctx, repo, cache)
+		}
+		// Only genuine transient git exit diagnostics replay. Local start
+		// failures, gitRun's per-attempt timeout (surfacing as a context
+		// error with the caller context still alive) and permanent stderr
+		// return the exact pre-retry failure shape.
+		if attempt >= len(delays) || err != nil || !isTransientFetchStderr(res.stderr) {
+			if err != nil {
+				return "", fmt.Errorf("runner: fetch base branch: %w", err)
+			}
+			return "", fmt.Errorf("runner: fetch base branch: %w", res.exitError(command))
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // resolveFetchSnapshot returns the commit captured by the most recent fetch
