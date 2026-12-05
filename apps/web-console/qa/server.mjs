@@ -21,15 +21,18 @@ import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createM2Fixture, repoPath, statsSnapshot } from './m2-fixture.mjs'
 import {
+  ATTENTION_ID,
   createTaskFixture,
   TOKEN as FIXTURE_TOKEN,
   MERGE_TASK_ID,
   MISSING_TASK_ID,
   mergeTaskActors,
   mergeTaskDetail,
+  OPEN_ATTENTION_PROMPT,
   OTHER_TASK_ID,
   runLogReply,
   TASK_ID,
+  TASK_REVISION,
 } from './task-detail-fixture.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -41,12 +44,116 @@ const BEARER_PREFIX = 'Bearer '
 const TASKS_SNAPSHOT = { tasks: [], stream_cursor: '0' }
 const REPO_CONFIG_ETAG = '"qa-config-etag-1"'
 
+// --- Full-console scenario fixtures (strictly opt-in; see /qa/full/*) -----
+// The default mode above keeps the empty snapshot every existing scenario
+// relies on. Only after the harness posts /qa/full/tasks does /api/v1/tasks
+// serve this populated cockpit list, whose qa-task-270 entry mirrors the
+// task-detail fixture's needs_input snapshot (revision 11 + open attention).
+const FULL_TASK_REVISION = TASK_REVISION
+const FULL_TIMESTAMP = '2026-02-10T09:30:00Z'
+const FULL_TASKS = [
+  {
+    id: TASK_ID,
+    issue_key: 'ai-daming/clickvibe#270',
+    repo: 'ai-daming/clickvibe',
+    issue_number: 270,
+    title: 'Fixture: implement the task detail route',
+    state: 'needs_input',
+    branch: 'clickvibe/issue-270',
+    pr_number: 299,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/299',
+    depends_on: [],
+    review_rounds: 1,
+    base_drift_rounds: 0,
+    ci_repair_rounds: 0,
+    consecutive_design_trips: 0,
+    steering: [],
+    created_at: '2026-02-10T08:00:00Z',
+    updated_at: FULL_TIMESTAMP,
+    revision: FULL_TASK_REVISION,
+  },
+  {
+    id: 'qa-build',
+    issue_key: 'ai-daming/clickvibe#271',
+    repo: 'ai-daming/clickvibe',
+    issue_number: 271,
+    title: 'Compile console',
+    state: 'queued',
+    branch: 'fixture/qa-build',
+    pr_number: 0,
+    pr_url: '',
+    depends_on: [],
+    review_rounds: 0,
+    base_drift_rounds: 0,
+    ci_repair_rounds: 0,
+    consecutive_design_trips: 0,
+    steering: [],
+    created_at: '2026-02-10T08:30:00Z',
+    updated_at: '2026-02-10T08:40:00Z',
+    revision: 1,
+  },
+  {
+    id: 'qa-live',
+    issue_key: 'ai-daming/clickvibe#272',
+    repo: 'ai-daming/clickvibe',
+    issue_number: 272,
+    title: 'Publish release notes',
+    state: 'running',
+    branch: 'fixture/qa-live',
+    pr_number: 0,
+    pr_url: '',
+    depends_on: [],
+    review_rounds: 0,
+    base_drift_rounds: 0,
+    ci_repair_rounds: 0,
+    consecutive_design_trips: 0,
+    steering: [],
+    created_at: '2026-02-10T08:45:00Z',
+    updated_at: '2026-02-10T08:55:00Z',
+    revision: 2,
+  },
+  {
+    id: 'qa-merged',
+    issue_key: 'ai-daming/clickvibe#273',
+    repo: 'ai-daming/clickvibe',
+    issue_number: 273,
+    title: 'Archive old threads',
+    state: 'merged',
+    branch: 'fixture/qa-merged',
+    pr_number: 301,
+    pr_url: 'https://github.com/ai-daming/clickvibe/pull/301',
+    depends_on: [],
+    review_rounds: 1,
+    base_drift_rounds: 0,
+    ci_repair_rounds: 0,
+    consecutive_design_trips: 0,
+    steering: [],
+    created_at: '2026-02-10T07:00:00Z',
+    updated_at: '2026-02-10T07:30:00Z',
+    revision: 3,
+  },
+]
+/** Open needs_input attention frame data for /qa/full/attention (task 270). */
+const FULL_ATTENTION_FRAME = {
+  id: ATTENTION_ID,
+  task_id: TASK_ID,
+  kind: 'needs_input',
+  revision: FULL_TASK_REVISION,
+  status: 'open',
+  prompt_text: OPEN_ATTENTION_PROMPT,
+  external_refs: null,
+  created_at: '2026-02-10T09:00:00Z',
+}
+let fullTasksEnabled = false
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json',
   '.json': 'application/json; charset=utf-8',
 }
 
@@ -120,6 +227,13 @@ function emitSse(kind, taskId, runId) {
       for (const client of [...sseClients]) writeSseFrame(client, 'task.updated', { task_id: taskId })
       return { emitted: kind, task_id: taskId, clients: sseClients.size }
     }
+    case 'attention': {
+      // A real lifecycle frame for the fixture task's open needs_input
+      // attention: the cockpit folds it into the attention overlay so the
+      // queue renders the exact fixture prompt.
+      for (const client of [...sseClients]) writeSseFrame(client, 'attention.changed', { ...FULL_ATTENTION_FRAME })
+      return { emitted: kind, task_id: FULL_ATTENTION_FRAME.task_id, clients: sseClients.size }
+    }
     case 'drop': {
       // Clean end-of-stream (no transport error frame): the app must treat
       // the premature close as a disconnect and resume with Last-Event-ID.
@@ -135,7 +249,9 @@ function emitSse(kind, taskId, runId) {
       return { emitted: kind, dropped: sseClients.size }
     }
     default:
-      return { error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop|updated|signal' } }
+      return {
+        error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop|updated|signal|attention' },
+      }
   }
 }
 
@@ -355,7 +471,48 @@ async function handleRequest(req, res) {
   }
   if (pathname === '/qa/reset') {
     requestLog.length = 0
+    fullTasksEnabled = false
     sendJSON(res, 200, { reset: true })
+    return
+  }
+  if (pathname === '/qa/full/tasks' && req.method === 'POST') {
+    // Opt-in populated cockpit list for the full-console scenario only.
+    fullTasksEnabled = true
+    sendJSON(res, 200, { tasks: FULL_TASKS.length })
+    return
+  }
+  if (pathname === '/qa/full/attention' && req.method === 'POST') {
+    sendJSON(res, 200, emitSse('attention', TASK_ID, 0))
+    return
+  }
+  if (pathname === '/qa/full/boot-throwing' && req.method === 'GET') {
+    // The built app served with a throwing window.localStorage getter
+    // installed BEFORE the inline theme bootstrap and every module: the
+    // app must boot gracefully (system theme, no crash, memory-only
+    // writes). Never a production response — this path exists only under
+    // /qa/full/.
+    try {
+      const index = readFileSync(join(DIST_DIR, 'index.html'), 'utf8')
+      const charset = '<meta charset="UTF-8" />'
+      const injected = index.replace(
+        charset,
+        charset +
+          "<script>/* clickvibe:qa-throwing-storage */Object.defineProperty(window, 'localStorage', {" +
+          'configurable: false,' +
+          'get() { throw new TypeError("Blocked: storage is unavailable") }})' +
+          '/* clickvibe:qa-throwing-storage-end */</script>',
+      )
+      if (injected === index) throw new Error('index.html has no charset meta marker')
+      const body = Buffer.from(injected)
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Length': body.length,
+      })
+      res.end(body)
+    } catch (error) {
+      sendJSON(res, 500, { error: { code: 'fixture_error', message: error.message } })
+    }
     return
   }
   if (pathname === '/qa/reset-fixture') {
@@ -446,7 +603,7 @@ async function handleRequest(req, res) {
       return
     }
     if (pathname === '/api/v1/tasks') {
-      sendJSON(res, 200, TASKS_SNAPSHOT)
+      sendJSON(res, 200, fullTasksEnabled ? { tasks: FULL_TASKS, stream_cursor: '0' } : TASKS_SNAPSHOT)
     } else if (pathname === '/api/v1/stats') {
       const range = url.searchParams.get('range')
       if (range === '7d' || range === '30d') sendJSON(res, 200, statsSnapshot(range))

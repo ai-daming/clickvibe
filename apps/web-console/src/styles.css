@@ -32,11 +32,13 @@
   --accent: oklch(0.94 0.03 272);
   --accent-foreground: oklch(0.35 0.08 272);
   --destructive: oklch(0.58 0.22 27);
+  --destructive-hover: oklch(0.52 0.22 27);
   --destructive-foreground: oklch(0.985 0.005 260);
   --success: oklch(0.62 0.15 155);
   --warning: oklch(0.68 0.15 75);
   --border: oklch(0.91 0.015 268);
-  --input: oklch(0.91 0.015 268);
+  /* Input borders carry non-text UI meaning: >=3:1 against the card. */
+  --input: oklch(0.62 0.02 268);
   --ring: oklch(0.52 0.19 273);
   --sidebar: oklch(0.965 0.012 268);
   --sidebar-foreground: oklch(0.32 0.04 266);
@@ -47,6 +49,55 @@
   --sidebar-primary-foreground: oklch(0.985 0.005 260);
 
   --radius: 0.5rem;
+}
+
+/*
+ * Manual theme switch: `dark:` utilities and the token overrides below key
+ * off html[data-theme] — set before first paint by the inline bootstrap and
+ * kept in sync by ThemeProvider — not off the OS media query. This also
+ * drives Streamdown/Shiki code blocks and Tailwind-generated `dark:` rules
+ * scanned from the Streamdown bundles.
+ */
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+/* ClickVibe dark tokens; same layout, hue-preserving, contrast-checked. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --background: oklch(0.17 0.02 265);
+  --foreground: oklch(0.93 0.01 260);
+  --card: oklch(0.21 0.022 265);
+  --card-foreground: oklch(0.93 0.01 260);
+  --popover: oklch(0.21 0.022 265);
+  --popover-foreground: oklch(0.93 0.01 260);
+  --primary: oklch(0.7 0.14 273);
+  --primary-foreground: oklch(0.17 0.03 273);
+  --secondary: oklch(0.27 0.03 268);
+  --secondary-foreground: oklch(0.9 0.02 268);
+  --muted: oklch(0.26 0.025 268);
+  --muted-foreground: oklch(0.72 0.02 265);
+  --accent: oklch(0.29 0.04 272);
+  --accent-foreground: oklch(0.92 0.02 272);
+  --destructive: oklch(0.72 0.19 25);
+  /* Dark foreground on a bright red: >=4.5:1 measured (was 3.70:1). */
+  --destructive-foreground: oklch(0.17 0.03 265);
+  --destructive-hover: oklch(0.62 0.19 25);
+  --success: oklch(0.74 0.14 155);
+  --warning: oklch(0.8 0.14 85);
+  --border: oklch(0.3 0.02 268);
+  /* >=3:1 against the dark card (oklch 0.21). */
+  --input: oklch(0.52 0.02 268);
+  --ring: oklch(0.7 0.14 273);
+  --sidebar: oklch(0.19 0.02 266);
+  --sidebar-foreground: oklch(0.88 0.01 264);
+  --sidebar-accent: oklch(0.27 0.035 272);
+  --sidebar-accent-foreground: oklch(0.92 0.02 272);
+  --sidebar-border: oklch(0.28 0.02 268);
+  --sidebar-primary: oklch(0.7 0.14 273);
+  --sidebar-primary-foreground: oklch(0.17 0.03 273);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 
 @theme inline {
@@ -65,6 +116,7 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-hover: var(--destructive-hover);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-success: var(--success);
   --color-warning: var(--warning);

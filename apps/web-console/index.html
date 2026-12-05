@@ -2,11 +2,50 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="light" />
-    <meta name="description" content="ClickVibe daemon Web Console" />
     <title>ClickVibe Web Console</title>
+    <meta name="description" content="ClickVibe daemon Web Console" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+    <meta name="theme-color" content="#f8fafe" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Standalone web app (PWA + iOS) metadata. -->
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="ClickVibe" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <!--
+      First-paint theme bootstrap, wrapped in script markers that
+      src/theme/theme.test.ts uses to extract and execute this exact script
+      against the runtime theme pipeline (parity gate). It applies the
+      stored or system theme to <html> and the theme-color meta before React
+      loads, so there is no light/dark flash.
+    -->
+    <script>/* clickvibe:theme-bootstrap:start */(function () {
+  var key = 'clickvibe.console.theme'
+  var colors = { light: '#f8fafe', dark: '#0b0f18' }
+  var pref = 'system'
+  try {
+    var stored = window.localStorage.getItem(key)
+    if (stored === 'light' || stored === 'dark' || stored === 'system') pref = stored
+  } catch (error) {}
+  var dark = pref === 'dark'
+  if (pref === 'system') {
+    try {
+      dark = window.matchMedia('(prefers-color-scheme: dark)').matches === true
+    } catch (error) {}
+  }
+  var theme = dark ? 'dark' : 'light'
+  try {
+    var root = document.documentElement
+    root.dataset.theme = theme
+    root.classList.toggle('dark', dark)
+    root.style.colorScheme = theme
+    var meta = document.querySelector('meta[name="theme-color"]')
+    if (meta) meta.setAttribute('content', colors[theme])
+  } catch (error) {}
+})()/* clickvibe:theme-bootstrap:end */</script>
   </head>
   <body>
     <div id="root"></div>

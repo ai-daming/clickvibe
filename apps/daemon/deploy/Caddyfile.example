@@ -1,0 +1,24 @@
+# ClickVibe Daemon HTTPS reverse proxy. Copy to /etc/caddy/Caddyfile and
+# replace console.example.com with the operator-facing DNS name. Validate
+# with `caddy validate --config /etc/caddy/Caddyfile`. Access is enforced
+# outside Caddy, see README.md in this directory.
+
+console.example.com {
+	# Automatic HTTPS serves a public CA certificate for a resolvable name.
+	# For private DNS use a certificate from a CA operators trust, or
+	# uncomment the next line for Caddy's own internal CA.
+	# tls internal
+
+	reverse_proxy 127.0.0.1:7857 {
+		# text/event-stream is flushed to the client immediately by default.
+		# flush_interval -1 would additionally keep proxying after the client
+		# disconnects. No request_buffers, response_buffers, stream_timeout,
+		# encode or cache directives either, and no whole-response deadline.
+		transport http {
+			compression off
+		}
+		header_up -Accept-Encoding
+		# Authorization, Last-Event-ID and the X-Accel-Buffering response
+		# header pass through unchanged. Add no header rewrites here.
+	}
+}
