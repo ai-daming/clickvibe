@@ -50,6 +50,30 @@ func TestTransportNoticeRendersOnlyFixedText(t *testing.T) {
 	}
 }
 
+// TestExecutionActivityTransportNotice: the activity switch shares the
+// transportNotice classifier, so exactly the fixed texts surface and
+// everything unrecognized — including near-miss types — stays empty.
+func TestExecutionActivityTransportNotice(t *testing.T) {
+	for _, tc := range []struct {
+		progress daemonclient.Progress
+		want     string
+	}{
+		{daemonclient.Progress{Type: "transport_notice", Action: "reconnect 2/5"}, "连接重试中（2/5）"},
+		{daemonclient.Progress{Type: "transport_notice", Action: "reconnect"}, "连接重试中"},
+		{daemonclient.Progress{Type: "transport_notice", Action: "reconnect 02/5"}, "连接重试中"},
+		{daemonclient.Progress{Type: "transport_notice", Action: "fallback https"}, "已切换至 HTTPS 传输"},
+		{daemonclient.Progress{Type: "transport_notice", Action: "fallback"}, "传输方式降级"},
+		{daemonclient.Progress{Type: "transport_notice", Action: "fallback https://example.invalid/private"}, "传输方式降级"},
+		{daemonclient.Progress{Type: "transport_notice", Action: "handoff unsafe"}, ""},
+		{daemonclient.Progress{Type: "Transport_Notice", Action: "reconnect 2/5"}, ""},
+		{daemonclient.Progress{Type: "transport_notice"}, ""},
+	} {
+		if got := executionActivity(tc.progress); got != tc.want {
+			t.Errorf("executionActivity(%+v) = %q, want %q", tc.progress, got, tc.want)
+		}
+	}
+}
+
 func TestExecutionSearchShowsTheCommandArguments(t *testing.T) {
 	for _, tc := range []struct{ action, want string }{
 		{`bash cd web && rg -n 'onOpenAutoFocus|Drawer' src/ -A 3 | head -30`, `查找项目文件 · rg -n 'onOpenAutoFocus|Drawer' src/ -A 3`},

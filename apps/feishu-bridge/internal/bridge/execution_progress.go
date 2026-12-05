@@ -249,6 +249,9 @@ func searchCommandText(source string, words []*syntax.Word) string {
 
 func executionActivity(progress daemonclient.Progress) string {
 	switch progress.Type {
+	case transportNoticeType:
+		_, text := transportNotice(progress.Action)
+		return text
 	case "thinking":
 		if summary := oneLine(progress.AnalysisSummary, 160); summary != "" {
 			return "分析摘要 · " + summary
@@ -374,6 +377,54 @@ func workerTurnTerminal(status string) bool {
 	return status != "" && status != "running"
 }
 
+type executionWorkerMatch struct {
+	index      int
+	duplicate  int
+	sameRun    store.ExecutionWorker
+	superseded bool
+}
+
+// Both worker row updates and timeline-only notices use the same persisted
+// actor, run, and outcome evidence.
+func matchExecutionWorker(workers []store.ExecutionWorker, update store.ExecutionWorker) executionWorkerMatch {
+	match := executionWorkerMatch{index: -1, duplicate: -1}
+	if update.ActorID != "" {
+		// The actor identity wins over any run-only row anywhere in the slice.
+		match.index = slices.IndexFunc(workers, func(worker store.ExecutionWorker) bool {
+			return worker.ActorID == update.ActorID
+		})
+	}
+	if match.index == -1 {
+		// Legacy fallback: the exact run id only.
+		match.index = slices.IndexFunc(workers, func(worker store.ExecutionWorker) bool {
+			return worker.RunID == update.RunID
+		})
+	}
+	if match.index == -1 {
+		return match
+	}
+	previous := workers[match.index]
+	turnKnown := previous.Turn > 0 && update.Turn > 0
+	match.superseded = update.RunID < previous.RunID || (turnKnown && update.Turn < previous.Turn)
+	if match.superseded {
+		return match
+	}
+	match.sameRun = previous
+	if update.ActorID != "" && previous.ActorID != "" {
+		match.duplicate = slices.IndexFunc(workers, func(worker store.ExecutionWorker) bool {
+			return worker.ActorID == "" && worker.RunID == update.RunID
+		})
+		if match.duplicate != -1 && (previous.RunID != update.RunID || !workerTurnTerminal(previous.Status)) {
+			match.sameRun = workers[match.duplicate]
+		}
+	}
+	return match
+}
+
+func (match executionWorkerMatch) hasTerminalOutcome(runID int64) bool {
+	return match.index != -1 && match.sameRun.RunID == runID && workerTurnTerminal(match.sameRun.Status)
+}
+
 // updateExecutionWorker folds one worker event into the card's aggregated
 // rows and returns the resolved worker title for the timeline line. It
 // reports false when the update leaves the card unchanged and returns an
@@ -390,43 +441,19 @@ func workerTurnTerminal(status string) bool {
 // actor identity after completion. A labelless update preserves the known
 // label while the row title keeps the current round suffix.
 func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker) (string, bool) {
-	index := -1
-	if update.ActorID != "" {
-		// The actor identity wins over any run-only row anywhere in the slice.
-		index = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
-			return worker.ActorID == update.ActorID
-		})
+	match := matchExecutionWorker(card.Workers, update)
+	if match.superseded {
+		return "", false
 	}
-	if index == -1 {
-		// Legacy fallback: the exact run id only.
-		index = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
-			return worker.RunID == update.RunID
-		})
-	}
-	if index == -1 {
+	if match.index == -1 {
 		card.Workers = append(card.Workers, update)
 		return update.Title, true
 	}
+	index, duplicate, sameRun := match.index, match.duplicate, match.sameRun
 	previous := card.Workers[index]
 	turnKnown := previous.Turn > 0 && update.Turn > 0
 	newTurn := (turnKnown && update.Turn > previous.Turn) || update.RunID > previous.RunID
-	if turnKnown && update.Turn < previous.Turn {
-		return "", false // late frame from an older actor turn
-	}
-	if update.RunID < previous.RunID {
-		return "", false // late frame from an already superseded run
-	}
-	sameRun := previous
-	duplicate := -1
-	if update.ActorID != "" && previous.ActorID != "" {
-		duplicate = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
-			return worker.ActorID == "" && worker.RunID == update.RunID
-		})
-		if duplicate != -1 && (previous.RunID != update.RunID || !workerTurnTerminal(previous.Status)) {
-			sameRun = card.Workers[duplicate]
-		}
-	}
-	keepOutcome := sameRun.RunID == update.RunID && workerTurnTerminal(sameRun.Status) && update.Status == "running"
+	keepOutcome := update.Status == "running" && match.hasTerminalOutcome(update.RunID)
 	enrichActor := previous.ActorID == "" && update.ActorID != ""
 	heartbeat := !newTurn && update.Status == "running" && previous.Status == "running" &&
 		update.Activity == "正在分析" && previous.Activity == "正在分析"
@@ -544,6 +571,13 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 			return false, err
 		}
 		if old := previous.IntakeCard; old != nil {
+			// Check the previous workers before a resumed card drops terminal rows.
+			if transport && worker != nil {
+				match := matchExecutionWorker(old.Workers, *worker)
+				if match.superseded || match.hasTerminalOutcome(worker.RunID) {
+					return false, nil
+				}
+			}
 			card.Anchor = old.Anchor
 			key = card.Anchor + "/update/" + eventID
 			card.LastExecutionEvent = old.LastExecutionEvent
@@ -579,7 +613,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 		card.LastExecutionEvent = id
 	}
-	if worker != nil {
+	if worker != nil && !transport {
 		resolved, ok := updateExecutionWorker(&card, *worker)
 		if !ok {
 			return false, nil

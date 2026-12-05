@@ -340,10 +340,10 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			actor = executionWorkerTitle(progress.Label, turn)
 		}
 		line := actor + " · " + activity
-		if kind != transportUnknown {
-			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line)
-		}
 		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
+		if kind != transportUnknown {
+			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker)
+		}
 		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, line, "", progress.TS, worker)
 	case "run.started", "run.finished":
 		var run daemonclient.RunLifecycle
@@ -797,7 +797,7 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 	return nil
 }
 
-func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string) error {
+func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker) error {
 	key := transportNoticeKey{taskID: progress.TaskID, actorID: progress.ActorID, kind: kind}
 	if key.actorID == "" {
 		key.role, key.runID = progress.Role, progress.RunID
@@ -808,7 +808,7 @@ func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, even
 			return nil
 		}
 	}
-	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, nil, true)
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, true)
 	if err == nil && stored {
 		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
 		st.transportNext = (st.transportNext + 1) % len(st.transport)
