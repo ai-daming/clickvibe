@@ -23,6 +23,7 @@ import (
 
 type fakePRHost struct {
 	branchHead     func(string) string
+	onRead         func()
 	lifecycleReads int
 	pr             merge.PullRequest
 	published      int
@@ -50,6 +51,9 @@ func (h *fakePRHost) GetPRLifecycle(ctx context.Context, repo config.Repo, numbe
 }
 
 func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
+	if h.onRead != nil {
+		h.onRead()
+	}
 	actual := h.pr
 	actual.HeadSHA = h.branchHead(actual.HeadBranch)
 	return actual, nil
@@ -884,7 +888,7 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 		{"create already present with changed body", "create_pr", "open", 0, 1, 2, "did not confirm the delivered PR body", true},
 		{"update open", "update_pr_body", "open", 0, 1, 2, "did not confirm the delivered PR body", false},
 		{"update closed", "update_pr_body", "closed", 0, 0, 2, "Reopen the same PR", false},
-		{"update moved", "update_pr_body", "moved", 0, 0, 2, "identity does not match", false},
+		{"update moved", "update_pr_body", "moved", 0, 0, 2, "does not match", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -913,10 +917,23 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 			if err := recovery.Startup(ctx, db); err != nil {
 				t.Fatal(err)
 			}
-			claim := func(action string) store.Task {
+			claim := func(action, text string) store.Task {
 				t.Helper()
+				var raw []byte
+				if text != "" {
+					attention, err := db.OpenAttention(ctx, task.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					raw, err = json.Marshal(map[string]any{
+						"text": text, "attention_id": attention.ID, "revision": attention.Revision,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := db.Change(ctx, func(tx *store.Tx) error {
-					_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, nil)
+					_, err := hitl.Apply(ctx, tx, task.ID, action, hitl.ChannelControlAPI, raw)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -927,9 +944,19 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 				}
 				return claimed
 			}
-			run := func(action string) store.Task {
+			// confirm claims the literal /resume --confirm recovery: the
+			// queued action binds to the current journaled operation.
+			confirm := func(record string) store.Task {
 				t.Helper()
-				claimed := claim(action)
+				claimed := claim("resume", "/resume --confirm")
+				if want := "resume_confirm:" + record; claimed.ReconcileAction != want {
+					t.Fatalf("the confirm command queued %q, want %q", claimed.ReconcileAction, want)
+				}
+				return claimed
+			}
+			run := func(action, text string) store.Task {
+				t.Helper()
+				claimed := claim(action, text)
 				// Stop after this phase. Real review sessions are unrelated.
 				if err := engine.runPhase(ctx, &claimed, repo); err != nil {
 					if err := engine.fail(ctx, claimed, err); err != nil {
@@ -943,8 +970,10 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 				return got
 			}
 			if tc.rejournal {
-				// Exercise attention creation under explicit create authorization.
-				claimed := claim("resolve_unmerged")
+				// Exercise attention creation under the explicit create
+				// authorization; the confirmed creation must never bleed into
+				// a body repair under the same authorization.
+				claimed := confirm(effect)
 				if err := engine.Run(ctx, claimed); err != nil {
 					t.Fatalf("engine run: %v", err)
 				}
@@ -966,12 +995,12 @@ func TestPRRecoveryReadsBackBeforeAuthorizedWrite(t *testing.T) {
 					t.Fatalf("reconcile attention was not created: %+v (%v)", attention, err)
 				}
 			}
-			got := run("resume")
+			got := run("resume", "")
 			if got.State != store.Reconcile || got.PendingEffect != effect ||
 				!strings.Contains(got.ReconcileReason, tc.wantCause) || host.published != 0 || host.bodyEdits != 0 {
 				t.Fatalf("read-back did not pause safely: %+v creates=%d edits=%d", got, host.published, host.bodyEdits)
 			}
-			got = run("resolve_unmerged")
+			got = run("resume", "/resume --confirm")
 			if host.published != tc.wantCreate || host.bodyEdits != tc.wantEdit || host.lifecycleReads != tc.wantReads {
 				t.Fatalf("wrong recovery operations: creates=%d edits=%d lifecycle reads=%d", host.published, host.bodyEdits, host.lifecycleReads)
 			}
@@ -1015,8 +1044,18 @@ func TestPushRecoveryAfterReopeningRecordedPR(t *testing.T) {
 	}
 	claim := func() store.Task {
 		t.Helper()
+		attention, err := db.OpenAttention(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"text": "/resume --confirm", "attention_id": attention.ID, "revision": attention.Revision,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := db.Change(ctx, func(tx *store.Tx) error {
-			_, err := hitl.Apply(ctx, tx, task.ID, "resolve_unmerged", hitl.ChannelGitHubComment, nil)
+			_, err := hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelGitHubComment, raw)
 			return err
 		}); err != nil {
 			t.Fatal(err)

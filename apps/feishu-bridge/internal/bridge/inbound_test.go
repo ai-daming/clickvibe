@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func testTask(state string) daemonclient.Task {
@@ -259,7 +260,39 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			text: "/resume", wantMutations: 1, wantPath: "/actions/resume", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
 		{
-			name: "reconcile resolve-unmerged maps to underscore action", taskState: "reconcile", pendingEffect: "push:abc123",
+			name: "reconcile resolve-unmerged is explicit only for merge", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resolve-unmerged", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile confirm authorizes push recovery", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume --confirm", wantMutations: 1, wantPath: "/actions/resume",
+			wantBodySub: []string{`"text":"/resume --confirm"`, `"attention_id":11`, `"revision":8`},
+			wantHintKey: "hint:" + testIssue + ":resume-accepted:",
+		},
+		{
+			name: "reconcile confirm with stale timestamp prompts, never authorizes", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			msgAt: staleMsgAt, text: "/resume --confirm", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile confirm with missing timestamp prompts, never authorizes", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume --confirm", dropTimestamp: true, wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile uppercase confirm is not a command", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/RESUME --CONFIRM", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile punctuated confirm is not a command", taskState: "reconcile", pendingEffect: "push:abc123",
+			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
+			text: "/resume --confirm.", wantMutations: 0, wantHintKey: "hint:",
+		},
+		{
+			name: "reconcile resolve-unmerged on merge authorizes recovery", taskState: "reconcile", pendingEffect: "merge:abc123",
 			attention: testAttention("reconcile_required", 11, 8), sender: testApprover,
 			text: "/resolve-unmerged", wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: "hint:" + testIssue + ":resume-accepted:",
 		},
@@ -344,15 +377,17 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 	for _, tc := range []struct {
 		name, pendingEffect string
+		wantResume          bool
+		wantConfirm         bool
 		wantUnmerged        bool
 	}{
-		{"no pending effect", "", false},
-		{"unknown effect", "future:abc123", false},
-		{"missing identity", "create_pr:", false},
-		{"push", "push:abc123", true},
-		{"create PR", "create_pr:abc123", true},
-		{"update PR body", "update_pr_body:abc123", true},
-		{"merge", "merge:abc123", true},
+		{"no pending effect", "", true, false, false},
+		{"unknown effect", "future:abc123", false, false, false},
+		{"missing identity", "create_pr:", false, false, false},
+		{"push", "push:abc123", true, true, false},
+		{"create PR", "create_pr:abc123", true, true, false},
+		{"update PR body", "update_pr_body:abc123", true, true, false},
+		{"merge", "merge:abc123", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testRoute("compact")
@@ -361,9 +396,15 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 			task := testTask(stateReconcile)
 			task.PendingEffect = tc.pendingEffect
 			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 8)}
+			// A command that the journaled operation does not admit is not an
+			// action at all: non-approver senders then get the plain guidance.
+			notApproverTag := "not-approver"
+			if _, _, ok := reconcile.Parse(tc.pendingEffect).Interpret("/resume"); !ok {
+				notApproverTag = "reconcile-hint"
+			}
 			for _, reply := range []struct{ tag, sender, text string }{
 				{"reconcile-hint", testApprover, "现在怎么样了"},
-				{"not-approver", testOther, "/resume"},
+				{notApproverTag, testOther, "/resume"},
 			} {
 				msg := Message{MessageID: reply.tag, SenderOpenID: reply.sender, Text: reply.text}
 				if err := svc.handleReconcileReply(t.Context(), binding, route, msg, nil, detail); err != nil {
@@ -373,7 +414,7 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing %s hint: %v", reply.tag, pendingKeys(t, st))
 				}
-				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantUnmerged || tc.pendingEffect == "", tc.wantUnmerged)
+				assertReconcileCommands(t, decodePayload(t, item).Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
 			}
 		})
 	}
@@ -660,8 +701,12 @@ func TestReconcileReplyDispatchMatchesJournal(t *testing.T) {
 	}{
 		{"resume without effect", "", "/resume", "resume"},
 		{"explicit without effect", "", "/resolve-unmerged", ""},
-		{"explicit known effect", "push:abc123", "/resolve-unmerged", "resolve_unmerged"},
+		{"explicit merge effect", "merge:abc123", "/resolve-unmerged", "resolve_unmerged"},
+		{"explicit push effect is merge-only", "push:abc123", "/resolve-unmerged", ""},
+		{"confirm push effect", "push:abc123", "/resume --confirm", "resume"},
+		{"confirm text with an argument is not exact", "push:abc123", "/resume --confirm push:abc", ""},
 		{"resume malformed effect", "push: ", "/resume", ""},
+		{"confirm malformed effect", "push: ", "/resume --confirm", ""},
 		{"explicit unknown effect", "future:abc123", "/resolve-unmerged", ""},
 		{"cancel malformed effect", "push: ", "/cancel", "cancel"},
 	} {

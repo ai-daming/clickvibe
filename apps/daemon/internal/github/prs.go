@@ -35,6 +35,7 @@ type prPayload struct {
 }
 
 const prLifecycleFields = "number,url,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository"
+const prDeliveryFields = "number,url,body,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository"
 const prFields = "number,url,title,body,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isDraft,isCrossRepository,statusCheckRollup"
 
 func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int, fields string) (prPayload, error) {
@@ -59,6 +60,28 @@ func (c *Client) viewPR(ctx context.Context, repo config.Repo, number int, field
 // GetPRLifecycle reads the identity and state used at Lead lifecycle boundaries.
 func (c *Client) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	p, err := c.viewPR(ctx, repo, number, prLifecycleFields)
+	if err != nil {
+		return merge.PullRequest{}, err
+	}
+	if p.IsCrossRepository {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+	}
+	pr := p.toPR()
+	switch pr.State {
+	case "open", "closed", "merged":
+		return pr, nil
+	default:
+		return merge.PullRequest{}, fmt.Errorf("PR #%d has invalid lifecycle state", number)
+	}
+}
+
+// GetPRDelivery reads the identity, state and body used by delivery recovery
+// read-back. It deliberately omits mergeability and required-check evidence:
+// CI gate reads stay reserved for the review and merge boundaries, so a
+// delivery read-back is a narrow body read even for a PR discovered by
+// branch.
+func (c *Client) GetPRDelivery(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	p, err := c.viewPR(ctx, repo, number, prDeliveryFields)
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
@@ -264,7 +287,9 @@ func (c *Client) FindPR(ctx context.Context, repo config.Repo, head string) (mer
 	if candidate == 0 {
 		return merge.PullRequest{}, false, nil
 	}
-	pr, err := c.GetPR(ctx, repo, candidate)
+	// The recovered PR is confirmed with the narrow delivery read: identity,
+	// state and body without any CI gate query.
+	pr, err := c.GetPRDelivery(ctx, repo, candidate)
 	return pr, err == nil, err
 }
 

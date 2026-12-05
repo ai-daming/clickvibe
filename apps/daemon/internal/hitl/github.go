@@ -179,12 +179,17 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
 		}
-		text := strings.TrimSpace(strings.ReplaceAll(comment.Body, marker, ""))
+		// Only a trailing marker line is stripped: a marker embedded inside
+		// a command corrupts it, so such text is never an action.
+		text := strings.TrimSpace(comment.Body)
+		if hasMarkerLine(text, marker) {
+			text = strings.TrimSpace(strings.TrimSuffix(text, marker))
+		}
 		if text == "" || strings.Contains(text, markerPrefix) {
 			continue
 		}
-		action := commandFor(attention.Kind, text)
-		if action != "" && (attention.Kind != KindReconcileRequired || reconcile.Parse(pendingEffect).Allows(action)) {
+		action := commandFor(attention.Kind, text, pendingEffect)
+		if action != "" {
 			return &HumanResponse{TaskID: attention.TaskID, AttentionID: attention.ID,
 				Revision: attention.Revision, Action: action, Text: text}
 		}
@@ -204,7 +209,7 @@ func authorized(author, bot string, responders []string) bool {
 	return false
 }
 
-func commandFor(kind, text string) string {
+func commandFor(kind, text, pendingEffect string) string {
 	switch {
 	case text == "/cancel":
 		return reconcile.Cancel
@@ -214,22 +219,33 @@ func commandFor(kind, text string) string {
 		return "approve_merge"
 	case kind == KindReadyToMerge && strings.TrimSpace(text) != "":
 		return "reply"
-	case kind == KindReconcileRequired && text == "/resume":
-		return reconcile.Resume
-	case kind == KindReconcileRequired && text == "/resolve-unmerged":
-		return reconcile.ResolveUnmerged
-	default:
-		return ""
+	case kind == KindReconcileRequired:
+		// Exact command-to-intent interpretation is centralized in
+		// apps/internal/reconcile: only a command the journaled operation
+		// advertises is an action.
+		if action, _, ok := reconcile.Parse(pendingEffect).Interpret(text); ok {
+			return action
+		}
 	}
+	return ""
 }
 
+// reconcileInstructions renders the actions the shared policy permits for
+// the durable operation: /resume is always read-back only; the explicit
+// delivery authorization is the literal /resume --confirm; /resolve-unmerged
+// is explicit only for a recorded merge; an invalid record offers only
+// inspection and cancellation.
 func reconcileInstructions(task store.Task) string {
 	stage := reconcileStageLabel(task)
 	effect := reconcile.Parse(task.PendingEffect)
+	confirm := effect.ConfirmCommand()
 	switch {
 	case effect.Allows(reconcile.ResolveUnmerged):
+		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded merge result in the paused " + stage + " stage. " +
+			"After verifying the merge did not land and its target is usable, reply with `" + confirm + "` to explicitly authorize recovery of that merge. You can also reply with `/cancel`."
+	case confirm != "":
 		return "Once prior runs are reconciled, reply with `/resume` to read back the recorded result in the paused " + stage + " stage. " +
-			"After verifying the operation did not complete and its target is usable, reply with `/resolve-unmerged` to explicitly authorize recovery of that operation. You can also reply with `/cancel`."
+			"After verifying the operation did not complete and its target is usable, reply with `" + confirm + "` (exactly that command) to explicitly authorize recovery of that operation. You can also reply with `/cancel`."
 	case effect.Allows(reconcile.Resume):
 		return "Once prior runs are reconciled, reply with `/resume` to continue the paused " + stage + " stage, or `/cancel` to cancel."
 	default:

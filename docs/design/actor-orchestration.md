@@ -330,7 +330,8 @@ Usage: cv-worker <command> [arguments]
 1. Daemon 重启时扫描所有非终态 Task 下 `state='running'` 的 `task_actors`：
    - 用 `pid + process_start_time` 核对真实进程存活（因双工 stdio 管道已随旧 daemon 断开，存活的孤儿进程统一清理终止）。
    - 将中断的 `running` Worker 标为 `failed`（保留 worktree 和 `session_id`），并向 Lead Mailbox 投递 `worker_failed`（reason: daemon restarted）事件。
-   - 将中断的 `running` Lead 标为 `idle`。若有 `pending_effect`，任务进入 `reconcile` 并保留操作记录。阶段与故障原因落库，GitHub 与 Feishu 依据共享分类提供适用动作。恢复交付先核对已有 PR 的身份与状态，已合并即收口，已关闭未合并则暂停并要求重开同一 PR。显式恢复执行前还须回读记录中的操作结果并核对目标（见 [daemon.md](./daemon.md) §8.1）。
+   - 将中断的 `running` Lead 标为 `idle`。若有 `pending_effect`，任务进入 `reconcile` 并保留操作记录。GitHub 和 Feishu 根据共享策略提示 `/resume` 回查。`/resume --confirm` 通过当前 attention ID 和 revision 授权当前交付操作，`/resolve-unmerged` 专用于已记录的合并操作。
+   - 创建 PR 的回执未落库时，Daemon 查找唯一 PR 并验证任务分支、配置基线和候选 HEAD。若已合并，在同一事务中保存 PR 号和 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，全程只读 GitHub。已关闭未合并或身份不符时保留日志并暂停。若打开的 PR 正文有偏差，单独登记正文修复并等待新的授权（见 [daemon.md](./daemon.md) §8.1）。
 2. Task 恢复调度后，若 Lead Mailbox 有未投递事件，自动唤醒 Lead 盘点各 Worker 现场决定 `send` 续跑还是 `close` 重派；**新鲜启动恢复（重新领单）**进入 Lead 前同样先执行已合并 PR 启动预检（见 §5 与 [daemon.md](./daemon.md) §6.6），PR 已合入的直接收敛 `merged`，不再空转占用槽位；**接管热分离留下的存活控制器则直接延续原阶段，不重复预检**，checkpoint 标记延续已知的关闭 PR 启动快照。
 
 ---

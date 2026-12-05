@@ -33,8 +33,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // reconHost is a GitHub fake with read counters; every remote write fails the
@@ -1287,5 +1290,419 @@ func TestConcludeNoChangesRechecksWorktreeAfterPRRead(t *testing.T) {
 				t.Fatalf("lost late %s change: %q (%v)", edit, content, err)
 			}
 		})
+	}
+}
+
+// claimReconcileResume applies the plain resume action on the paused task
+// through the transactional HITL path and claims it back for execution.
+func claimReconcileResume(t *testing.T, db *store.Store, task store.Task) store.Task {
+	t.Helper()
+	ctx := t.Context()
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := hitl.Apply(ctx, tx, task.ID, "resume", hitl.ChannelControlAPI, nil)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+	if err != nil || !ok {
+		t.Fatalf("claim: ok=%t err=%v", ok, err)
+	}
+	return claimed
+}
+
+// TestRecoverUnrecordedCreationSettlesProvenMerge covers the F8 recovery:
+// the PR creation receipt was never persisted (pr_number stays 0) and the
+// unique PR at the exact journaled candidate is already merged. The full
+// cold-startup → HITL → claim → engine path must settle the task terminally
+// with the discovered PR identity, clearing stale effect/reconcile state and
+// the leftover Lead checkpoint, with zero remote mutations and no body
+// repair.
+func TestRecoverUnrecordedCreationSettlesProvenMerge(t *testing.T) {
+	ctx := t.Context()
+	engine, _, rw, ws, head, ckPath, db, task, repo := concludeFixture(t, 72)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	host := &fakePRHost{branchHead: func(string) string { return head },
+		pr: mergedPR(72, ws.Branch, repo.BaseBranch)}
+	engine.GitHub = host
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber, row.PRURL = 0, ""
+		row.PendingEffect = "create_pr:" + head
+		row.PRBody = "Intended body"
+		row.BaseDriftRounds = 2
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A leftover Lead actor with a pending mailbox message must be closed
+	// and drained by the terminal settle.
+	seededLeadActor(t, db, repo, ws, task.ID)
+	if err := recovery.Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := db.Task(ctx, task.ID)
+	if err != nil || paused.State != store.Reconcile || paused.PendingEffect != "create_pr:"+head {
+		t.Fatalf("startup did not pause with the journaled operation: %+v (%v)", paused, err)
+	}
+	if err := engine.Run(ctx, claimReconcileResume(t, db, task)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != store.Merged || got.PRNumber != 72 || got.PRURL == "" ||
+		got.PendingEffect != "" || got.ReconcileReason != "" || got.ReconcileAction != "" || got.BaseDriftRounds != 0 {
+		t.Fatalf("unrecorded creation did not settle the proven merge: %+v", got)
+	}
+	if host.published != 0 || host.bodyEdits != 0 || host.merged != 0 || rw.pushes != 0 || rw.prepares != 0 || rw.commits != 0 {
+		t.Fatalf("settling a proven merge mutated state: creates=%d edits=%d merges=%d pushes=%d prepares=%d commits=%d",
+			host.published, host.bodyEdits, host.merged, rw.pushes, rw.prepares, rw.commits)
+	}
+	actor, err := db.Actor(ctx, got.ID, store.LeadActorID(got.ID))
+	if err != nil || actor.State != store.ActorClosed {
+		t.Fatalf("the proven-merge settle did not close the Lead actor: %+v (%v)", actor, err)
+	}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		messages, err := tx.PendingActorMessages(got.ID, store.LeadActorID(got.ID))
+		if err != nil {
+			return err
+		}
+		if len(messages) != 0 {
+			return fmt.Errorf("the Lead mailbox kept %d messages", len(messages))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("the proven-merge settle did not drain the Lead mailbox: %v", err)
+	}
+	if _, err := os.Stat(ckPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale lead checkpoint survived the merged settle: %v", err)
+	}
+}
+
+// TestRecoverUnrecordedCreationNeverSettlesForeignPR pins the negative
+// read-back outcomes for both the known and the discovered PR: a
+// closed-unmerged PR, a moved head SHA and a foreign configured base never
+// settle the task and never write, regardless of which recovery action is
+// queued.
+func TestRecoverUnrecordedCreationNeverSettlesForeignPR(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, headBranch, headSHA, base string
+		known                                  bool
+		wantCause                              string
+	}{
+		{"discovered closed unmerged", "closed", "", "", "", false, "Reopen the same PR"},
+		{"discovered moved branch", "merged", "someone-elses-branch", "", "", false, "does not match the recorded task branch"},
+		{"discovered moved head sha", "merged", "", "other-sha", "", false, "moved off the recorded candidate"},
+		{"discovered wrong base", "merged", "", "", "dev", false, "does not match the recorded task branch"},
+		{"known open moved head sha", "open", "", "other-sha", "", true, "moved off the recorded candidate"},
+		{"known merged wrong sha", "merged", "", "other-sha", "", true, "merged off the recorded candidate"},
+		{"known wrong base", "open", "", "", "dev", true, "does not match the task branch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			engine, _, rw, ws, head, _, db, task, repo := concludeFixture(t, 73)
+			engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+			base := tc.base
+			if base == "" {
+				base = repo.BaseBranch
+			}
+			pr := mergedPR(73, ws.Branch, base)
+			pr.State = tc.state
+			if tc.headBranch != "" {
+				pr.HeadBranch = tc.headBranch
+			}
+			branchHead := func(string) string { return head }
+			if tc.headSHA != "" {
+				branchHead = func(string) string { return tc.headSHA }
+			}
+			host := &fakePRHost{branchHead: branchHead, pr: pr}
+			engine.GitHub = host
+			if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+				row.PRNumber, row.PRURL = 0, ""
+				if tc.known {
+					row.PRNumber = 73
+				}
+				row.PendingEffect = "create_pr:" + head
+				row.PRBody = "Intended body"
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := recovery.Startup(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			claimed := claimReconcileResume(t, db, task)
+			runErr := engine.runPhase(ctx, &claimed, repo)
+			if runErr == nil || !strings.Contains(runErr.Error(), tc.wantCause) {
+				t.Fatalf("foreign PR was not rejected with the cause: %v", runErr)
+			}
+			if err := engine.fail(ctx, claimed, runErr); err != nil {
+				t.Fatal(err)
+			}
+			got, err := db.Task(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPRNumber := 0
+			if tc.known {
+				wantPRNumber = 73
+			}
+			if got.State != store.Reconcile || got.PendingEffect != "create_pr:"+head ||
+				got.PRNumber != wantPRNumber || !strings.Contains(got.ReconcileReason, tc.wantCause) {
+				t.Fatalf("foreign PR recovery did not preserve the journal: %+v", got)
+			}
+			if host.published != 0 || host.bodyEdits != 0 || host.merged != 0 || rw.pushes != 0 || rw.prepares != 0 {
+				t.Fatalf("foreign PR recovery wrote: creates=%d edits=%d merges=%d pushes=%d prepares=%d",
+					host.published, host.bodyEdits, host.merged, rw.pushes, rw.prepares)
+			}
+		})
+	}
+}
+
+// TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed proves a legacy
+// persisted resolve_unmerged on a delivery record pauses with the journal
+// preserved. A subsequent read-back still leaves the missing write paused.
+func TestLegacyQueuedResolveUnmergedOnDeliveryFailsClosed(t *testing.T) {
+	const cause = "legacy merge authorization cannot recover this delivery operation"
+	ctx := t.Context()
+	engine, host, rw, _, head, _, db, task, repo := concludeFixture(t, 74)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	// The remote branch does not exist: a read-back proves the journaled
+	// push never completed.
+	host.branchSHA = func(string) (string, bool, error) { return "", false, nil }
+	engine.GitHub = host
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber = 0
+		row.PendingEffect = "push:" + head
+		row.ReconcileAction = "resolve_unmerged" // legacy residue from an older daemon
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = engine.runPhase(ctx, &task, repo)
+	if err == nil || !strings.Contains(err.Error(), cause) {
+		t.Fatalf("legacy resolve_unmerged on push was not rejected: %v", err)
+	}
+	if strings.Contains(err.Error(), "/") {
+		t.Fatalf("legacy rejection diagnostic must not carry a command: %v", err)
+	}
+	if task.State != store.Running || task.PendingEffect != "push:"+head || task.ReconcileAction != "resolve_unmerged" {
+		t.Fatalf("rejection mutated the task or its authorization: %+v", task)
+	}
+	if rw.pushes != 0 || rw.prepares != 0 {
+		t.Fatalf("rejection pushed or prepared worktrees: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	}
+	// The failure pauses with the real prompt carrying the factual cause
+	// (no command, no stale authorization advice); the read-back resume is
+	// the offered continuation and still never replays the push.
+	if err := engine.fail(ctx, task, err); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := db.Task(ctx, task.ID)
+	if err != nil || paused.State != store.Reconcile ||
+		!strings.Contains(paused.ReconcileReason, cause) ||
+		strings.Contains(paused.ReconcileReason, "/") || paused.ReconcileAction != "" {
+		t.Fatalf("rejection did not pause with its factual cause: %+v (%v)", paused, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Prompt != paused.ReconcileReason ||
+		!strings.Contains(reconcile.Diagnostic(attention.Prompt), cause) {
+		t.Fatalf("reconcile attention lost the real prompt: %+v (%v)", attention, err)
+	}
+	claimed := claimReconcileResume(t, db, paused)
+	err = engine.runPhase(ctx, &claimed, repo)
+	if err == nil || !strings.Contains(err.Error(), "did not confirm the recorded push completed") {
+		t.Fatalf("read-back resume replayed or lost its cause: %v", err)
+	}
+	if rw.pushes != 0 || rw.prepares != 0 {
+		t.Fatalf("read-back resume wrote: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	}
+}
+
+// TestRecoveryCASRejectsConcurrentJournalChange proves the recovery CAS: a
+// same-state concurrent effect change during the read-back must never be
+// clobbered — the stale recovery loses, the concurrent journal survives and
+// nothing is written or paused over the stale snapshot.
+func TestRecoveryCASRejectsConcurrentJournalChange(t *testing.T) {
+	ctx := t.Context()
+	engine, _, rw, _, head, _, db, task, repo := concludeFixture(t, 75)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	pr := mergedPR(75, task.Branch, repo.BaseBranch)
+	pr.State = "open"
+	host := &fakePRHost{branchHead: func(string) string { return head }, pr: pr}
+	var concurrent store.Task
+	host.onRead = func() {
+		if concurrent.ID != "" {
+			return
+		}
+		// A same-state concurrent writer changes the journal while the
+		// recovery is reading back.
+		updated, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+			row.PendingEffect = "push:concurrent0sha"
+			return nil
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		concurrent = updated
+	}
+	engine.GitHub = host
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber, row.PRURL = 0, ""
+		row.PendingEffect = "create_pr:" + head
+		row.PRBody = "Intended body"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimReconcileResume(t, db, task)
+	err := engine.runPhase(ctx, &claimed, repo)
+	if err == nil || !strings.Contains(err.Error(), "task or journal changed during the recovery read-back") {
+		t.Fatalf("the stale recovery was not rejected by the CAS: %v", err)
+	}
+	if err := engine.fail(ctx, claimed, err); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("a stale recovery could pause the replacement journal: %v", err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != store.Running || got.PendingEffect != "push:concurrent0sha" {
+		t.Fatalf("the concurrent journal was clobbered by the stale recovery: %+v", got)
+	}
+	if host.published != 0 || host.bodyEdits != 0 || rw.pushes != 0 || rw.prepares != 0 {
+		t.Fatalf("the lost recovery wrote: creates=%d edits=%d pushes=%d prepares=%d",
+			host.published, host.bodyEdits, rw.pushes, rw.prepares)
+	}
+}
+
+// TestBareResumeConfirmFailsClosed proves a bare resume_confirm (or any
+// stale authorization string) never reaches a write: it fails closed with
+// the journal preserved.
+func TestBareResumeConfirmFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	engine, _, rw, _, head, _, db, task, repo := concludeFixture(t, 78)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	host := &fakePRHost{branchHead: func(string) string { return head }}
+	engine.GitHub = host
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber = 0
+		row.PendingEffect = "push:" + head
+		row.ReconcileAction = "resume_confirm" // bare: no journaled operation bound
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var runErr error
+	if task, runErr = db.Task(ctx, task.ID); runErr != nil {
+		t.Fatal(runErr)
+	}
+	err := engine.runPhase(ctx, &task, repo)
+	if err == nil || !strings.Contains(err.Error(), "queued explicit recovery authorization does not match") {
+		t.Fatalf("a bare resume_confirm was not rejected: %v", err)
+	}
+	if task.State != store.Running || task.ReconcileAction != "resume_confirm" || task.PendingEffect != "push:"+head {
+		t.Fatalf("rejection mutated the task: %+v", task)
+	}
+	if rw.pushes != 0 || rw.prepares != 0 {
+		t.Fatalf("bare resume_confirm wrote: pushes=%d prepares=%d", rw.pushes, rw.prepares)
+	}
+}
+
+// TestPlainResumeConfirmsMatchingBodyWithoutWrite proves the already-proved
+// body update: a plain read-back whose remote body already matches the
+// intended body advances review with zero remote writes.
+func TestPlainResumeConfirmsMatchingBodyWithoutWrite(t *testing.T) {
+	ctx := t.Context()
+	engine, _, rw, ws, head, _, db, task, repo := concludeFixture(t, 76)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	host := &fakePRHost{branchHead: func(string) string { return head },
+		pr: mergedPR(76, ws.Branch, repo.BaseBranch)}
+	host.pr.State = "open"
+	engine.GitHub = host
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber = 76
+		row.PendingEffect = "update_pr_body:" + head
+		row.PRBody = "Intended body"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.pr.Body = buildPRBody(&latest)
+	if err := recovery.Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimReconcileResume(t, db, latest)
+	if err := engine.runPhase(ctx, &claimed, repo); err != nil {
+		t.Fatalf("matching-body read-back did not advance: %v", err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != store.Reviewing || got.PendingEffect != "" || got.ReconcileAction != "" {
+		t.Fatalf("the proved body update did not advance review: %+v", got)
+	}
+	if host.bodyEdits != 0 || host.published != 0 || rw.pushes != 0 || rw.prepares != 0 {
+		t.Fatalf("a proved body was rewritten: edits=%d creates=%d pushes=%d prepares=%d",
+			host.bodyEdits, host.published, rw.pushes, rw.prepares)
+	}
+}
+
+// TestRecoveredBodyUpdateSettlesMergeArrivingBetweenReads proves the shared
+// verdict handles a merge that lands between the lifecycle and delivery
+// reads of a journaled body update: it settles merged with zero edits.
+func TestRecoveredBodyUpdateSettlesMergeArrivingBetweenReads(t *testing.T) {
+	ctx := t.Context()
+	engine, _, rw, ws, head, _, db, task, repo := concludeFixture(t, 77)
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	host := &fakePRHost{branchHead: func(string) string { return head },
+		pr: mergedPR(77, ws.Branch, repo.BaseBranch)}
+	host.pr.State = "open"
+	reads := 0
+	host.onRead = func() {
+		reads++
+		if reads >= 2 {
+			host.pr.State = "merged"
+		}
+	}
+	engine.GitHub = host
+	if _, err := db.UpdateTask(ctx, task.ID, store.Running, func(row *store.Task) error {
+		row.PRNumber = 77
+		row.PendingEffect = "update_pr_body:" + head
+		row.PRBody = "Intended body"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	claimed := claimReconcileResume(t, db, task)
+	if err := engine.runPhase(ctx, &claimed, repo); err != nil {
+		t.Fatalf("the between-reads merge did not settle: %v", err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != store.Merged || got.PendingEffect != "" || got.PRNumber != 77 {
+		t.Fatalf("the between-reads merge was not settled: %+v", got)
+	}
+	if host.bodyEdits != 0 || host.published != 0 || rw.pushes != 0 {
+		t.Fatalf("settling between reads wrote: edits=%d creates=%d pushes=%d",
+			host.bodyEdits, host.published, rw.pushes)
 	}
 }

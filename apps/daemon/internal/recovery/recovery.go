@@ -117,12 +117,27 @@ func inspectProcess(ctx context.Context, pid int, marker string) (live, ambiguou
 	return ok, false
 }
 
+// stageDisplay names a task state in human-readable words for the cold
+// startup prompt, keeping the raw state token for ops correlation; unknown
+// states fall back verbatim.
+func stageDisplay(state string) string {
+	switch state {
+	case store.Running:
+		return "development (running)"
+	case store.Reviewing:
+		return "review (reviewing)"
+	case store.Merging:
+		return "merge delivery (merging)"
+	}
+	return state
+}
+
 // settleTask finalizes recovery for one unattached task after process
 // inspection.
 func settleTask(ctx context.Context, db *store.Store, task store.Task, protected map[string]string) error {
 	reason, isProtected := protected[task.ID]
 	channel := hitl.ControlAPI{Store: db}
-	prompt := fmt.Sprintf("The daemon stopped during the %s stage.", task.State)
+	prompt := fmt.Sprintf("The daemon stopped during the %s stage.", stageDisplay(task.State))
 	if task.PendingEffect != "" {
 		prompt += " A durable operation was still pending."
 	}

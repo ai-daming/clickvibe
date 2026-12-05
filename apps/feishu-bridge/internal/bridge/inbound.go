@@ -235,26 +235,37 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	command := ""
+	confirmed := false
 	if !hasGuardDisqualifier(msg) {
-		switch normalizeCommand(msg.Text) {
-		case "/resume":
-			command = actResume
-		case "/resolve-unmerged", "/resolve_unmerged":
-			command = actResolveUnmerged
-		case "/cancel":
-			command = actCancel
+		// Exact command-to-intent interpretation is centralized in
+		// apps/internal/reconcile on the raw text (outer whitespace only —
+		// never normalized): only a command the journaled operation
+		// advertises is an action; free text is never classified.
+		if action, conf, ok := reconcile.Parse(detail.PendingEffect).Interpret(msg.Text); ok {
+			command, confirmed = action, conf
 		}
 	}
-	if command != "" && !isApprover(route, msg.SenderOpenID) {
-		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员。"+reconcileReplyInstructions(detail.PendingEffect), "not-approver")
-	}
-	if !reconcile.Parse(detail.PendingEffect).Allows(command) {
+	if command == "" {
 		return s.enqueueHint(ctx, binding, msg,
 			"任务正在人工核对中。"+reconcileReplyInstructions(detail.PendingEffect), "reconcile-hint")
 	}
+	if !isApprover(route, msg.SenderOpenID) {
+		return s.enqueueHint(ctx, binding, msg,
+			"对账操作仅限项目管理员。"+reconcileReplyInstructions(detail.PendingEffect), "not-approver")
+	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
+	}
+	if confirmed {
+		// Bind explicit recovery to the attention that was open when the
+		// operator sent the command.
+		attention := detail.Attention
+		if msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt) {
+			s.logger().Info("recovery confirmation with stale or missing timestamp; prompting instead of authorizing",
+				"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", attention.CreatedAt)
+			return s.enqueueHint(ctx, binding, msg,
+				"这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。", "stale-confirm")
+		}
 	}
 	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command)
 	return err

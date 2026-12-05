@@ -17,6 +17,9 @@ type GitHub interface {
 	GetIssue(context.Context, config.Repo, string) (discovery.Issue, error)
 	GetPR(context.Context, config.Repo, int) (merge.PullRequest, error)
 	GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error)
+	// FindPR discovers the unique PR for a branch across all states and
+	// confirms it with the narrow delivery read (identity, state, body — no
+	// CI gate queries), so creation-recovery read-back stays cheap.
 	FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error)
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
 	UpdatePRBody(context.Context, config.Repo, int, string) error
@@ -262,7 +265,8 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 		if err != nil {
 			return err
 		}
-		if current.State != task.State {
+		if current.State != task.State || current.PendingEffect != task.PendingEffect ||
+			(task.PendingEffect != "" && current.ReconcileAction != task.ReconcileAction) {
 			return store.ErrConflict
 		}
 		current.State = state

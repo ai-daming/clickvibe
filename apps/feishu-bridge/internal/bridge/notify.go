@@ -199,8 +199,14 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对\n" + reconcileReplyInstructions(detail.PendingEffect)
-		if reason := reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)); reason != "" {
+		body = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect) + "\n" + reconcileReplyInstructions(detail.PendingEffect)
+		reason := reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason))
+		if reason == "" {
+			// Fall back to the attention prompt for pauses whose task row
+			// never carried the reason; legacy command suffixes stay trimmed.
+			reason = reconcile.Diagnostic(strings.TrimSpace(attention.PromptText))
+		}
+		if reason != "" {
 			body += "\n原因：" + reason
 		}
 		link = issueURL(detail.Task)
@@ -209,11 +215,27 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		composeOutbound(body, link, mentions))
 }
 
+// reconcileStageNote annotates the paused stage for known journaled
+// operations so both channels name the same stage; unknown records stay
+// unannotated.
+func reconcileStageNote(pendingEffect string) string {
+	switch reconcile.Parse(pendingEffect).Kind {
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
+		return "（开发执行阶段）"
+	case reconcile.Merge:
+		return "（合并交付阶段）"
+	}
+	return ""
+}
+
 func reconcileReplyInstructions(pendingEffect string) string {
 	effect := reconcile.Parse(pendingEffect)
+	confirm := effect.ConfirmCommand()
 	switch {
 	case effect.Allows(reconcile.ResolveUnmerged):
-		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实操作未完成且目标可用后，可回复 /resolve-unmerged 明确授权恢复该操作。也可回复 /cancel 取消任务。"
+		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实合并未完成且目标可用后，可回复 " + confirm + " 明确授权恢复该操作。也可回复 /cancel 取消任务。"
+	case confirm != "":
+		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实操作未完成且目标可用后，可回复 " + confirm + " （原样回复该命令）明确授权恢复该操作。也可回复 /cancel 取消任务。"
 	case effect.Allows(reconcile.Resume):
 		return "核对上一次运行后，管理员可回复 /resume 继续暂停的阶段，或回复 /cancel 取消任务。"
 	default:

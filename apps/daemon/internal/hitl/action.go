@@ -48,7 +48,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		return store.Task{}, err
 	}
 	var attentionKind, actorKind string
-	var retainSlot bool
+	var retainSlot, bindRecoveryAttention bool
 	switch action {
 	case "reply":
 		if text == "" {
@@ -108,8 +108,30 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		task.State, task.ResumeState = store.Queued, store.Merging
 		task.ApprovedSHA = task.ReviewedSHA
 	case reconcile.Resume, reconcile.ResolveUnmerged:
-		if task.State != store.Reconcile || !reconcile.Parse(task.PendingEffect).Allows(action) {
+		effect := reconcile.Parse(task.PendingEffect)
+		if task.State != store.Reconcile || !effect.Allows(action) {
 			return store.Task{}, store.ErrConflict
+		}
+		// Only an exact command carried in input.Text interprets to an
+		// authorization; a reply-only payload can never confirm, and any
+		// other text is not a command for the recorded operation.
+		queued := action
+		text = strings.TrimSpace(input.Text)
+		if text != "" {
+			intent, confirmed, ok := effect.Interpret(text)
+			if !ok || intent != action {
+				return store.Task{}, fmt.Errorf("%w: reply text is not a command advertised for the recorded operation", ErrInvalid)
+			}
+			if confirmed && intent == reconcile.Resume {
+				if input.AttentionID == nil || input.Revision == nil {
+					return store.Task{}, fmt.Errorf("%w: explicit recovery requires the live attention id and revision", ErrInvalid)
+				}
+				queued = effect.ConfirmAction()
+				if queued == "" {
+					return store.Task{}, store.ErrConflict
+				}
+				bindRecoveryAttention = true
+			}
 		}
 		runs, err := tx.ActiveRuns(id)
 		if err != nil {
@@ -119,7 +141,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, fmt.Errorf("%w: prior runs have not been reconciled", store.ErrConflict)
 		}
 		attentionKind = KindReconcileRequired
-		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), action
+		task.State, task.ResumeState, task.ReconcileAction = store.Queued, recoveryStage(task), queued
 		// Delivery still needs ReconcileAction to resolve any pending effect.
 		task.ReconcileReason = ""
 		// Human reconciliation of an indeterminate result is human intervention
@@ -162,6 +184,7 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			return store.Task{}, err
 		}
 		if attention.Kind != attentionKind ||
+			(bindRecoveryAttention && attention.Revision != task.Revision) ||
 			(input.AttentionID != nil && *input.AttentionID != attention.ID) ||
 			(input.Revision != nil && *input.Revision != attention.Revision) {
 			return store.Task{}, store.ErrConflict

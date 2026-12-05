@@ -16,6 +16,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
@@ -381,7 +382,7 @@ func (f *startupComments) PostComment(_ context.Context, _ config.Repo, _ int, b
 func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
 	for _, tc := range []struct {
 		name, effect, phase string
-		resume, explicit    bool
+		resume, confirm     bool
 	}{
 		{"no effect", "", store.Merging, true, false},
 		{"push", "push:abc123", store.Running, true, true},
@@ -414,7 +415,11 @@ func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
 				t.Fatalf("startup lost durable recovery evidence: %+v (%v)", got, err)
 			}
 			attention, err := db.OpenAttention(ctx, task.ID)
-			if err != nil || attention.Prompt != got.ReconcileReason || !strings.Contains(attention.Prompt, tc.phase) ||
+			stage := "development (running)"
+			if tc.phase == store.Merging {
+				stage = "merge delivery (merging)"
+			}
+			if err != nil || attention.Prompt != got.ReconcileReason || !strings.Contains(attention.Prompt, stage) ||
 				strings.Contains(attention.Prompt, "resume") || strings.Contains(attention.Prompt, "resolve_unmerged") {
 				t.Fatalf("expected diagnostic-only persisted attention: %+v (%v)", attention, err)
 			}
@@ -427,15 +432,24 @@ func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
 				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
 			}
 			body := comments.comments[0].Body
-			if (strings.Count(body, "/resume") == 1) != tc.resume ||
-				(strings.Count(body, "/resolve-unmerged") == 1) != tc.explicit || strings.Count(body, "/cancel") != 1 {
+			effect := reconcile.Parse(tc.effect)
+			if (strings.Count(body, "`/resume`") == 1) != tc.resume ||
+				(strings.Contains(body, "`/resolve-unmerged`") != (effect.Kind == reconcile.Merge)) ||
+				strings.Count(body, "`/cancel`") != 1 {
 				t.Fatalf("commands disagree with pending effect %q: %q", tc.effect, body)
 			}
-			command, want := "/cancel", store.Cancelled
-			if tc.explicit {
-				command, want = "/resolve-unmerged", store.Queued
-			} else if tc.resume {
-				command, want = "/resume", store.Queued
+			if tc.confirm && effect.Kind != reconcile.Merge && !strings.Contains(body, "`/resume --confirm`") {
+				t.Fatalf("startup projection missing the literal confirm command: %q", body)
+			}
+			command, want, wantQueued := "/cancel", store.Cancelled, ""
+			switch {
+			case !tc.resume:
+			case effect.Kind == reconcile.Merge:
+				command, want, wantQueued = "/resolve-unmerged", store.Queued, "resolve_unmerged"
+			case tc.confirm:
+				command, want, wantQueued = effect.ConfirmCommand(), store.Queued, effect.ConfirmAction()
+			case tc.resume:
+				command, want, wantQueued = "/resume", store.Queued, "resume"
 			}
 			comments.comments = append(comments.comments, github.Comment{ID: 2, Author: "maintainer",
 				Body: command, CreatedAt: time.Unix(2, 0)})
@@ -443,7 +457,7 @@ func TestStartupReconcileProjectsDurableActionsToGitHub(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err = db.Task(ctx, task.ID)
-			if err != nil || got.State != want || got.PendingEffect != tc.effect ||
+			if err != nil || got.State != want || got.PendingEffect != tc.effect || got.ReconcileAction != wantQueued ||
 				(want == store.Queued && got.ResumeState != tc.phase) {
 				t.Fatalf("consume startup command %s: %+v (%v)", command, got, err)
 			}

@@ -292,8 +292,10 @@ stateDiagram-v2
 - **内置通路 ② `github_comment`** 由 Repo 级 `github_comment_feedback` 开关启用，默认关闭。启用后，Daemon 在原 Issue 发布带隐藏标记 `<!-- clickvibe:attention id=<id> rev=<rev> kind=<kind> -->` 的评论，轮询 `authorized_responders` 的回复并忽略机器人自身评论。关闭开关后，已发出的问题仍可通过原评论回复。
   - `needs_input` 态：任意非空回复作为答复并继续；
   - `ready_to_merge` 态：识别 `/approve` 或 `/merge` 触发合并；**其他非空评论自动作为修改意见（Steering）打回 `running` 在原分支返工**；
-  - `reconcile_required` 持久化阶段与故障原因。GitHub 与 Feishu 用同一 `kind:identity` 分类投影动作，Daemon 用该分类校验动作与恢复阶段。无记录时可用 `/resume` 继续暂停阶段。有合法 `push`、`create_pr`、`update_pr_body` 或 `merge` 记录时，`/resume` 回查已记录操作，结果缺失时暂停。人工确认操作未完成且目标可用后，可用 `/resolve-unmerged` 显式授权恢复该操作。记录损坏或类型未知时，显示检查与取消，省略两种恢复指令。已有运行须先完成对账。
-  - 恢复执行先回读操作证据。交付阶段有已关联 PR 时先做一次生命周期身份与状态检查，已合并时直接收口，已关闭未合并时保留操作记录并暂停，须在 GitHub 重开同一 PR 才能恢复。随后按操作校验分支、PR、候选 HEAD 和结果，合并仍受审批、审查 HEAD、CI 与冻结基线约束。一次授权仅覆盖记录中的操作，回读确认后若继续正常交付，任何后续写入另行记入日志。
+  - `reconcile_required` 持久化暂停阶段与故障原因。GitHub 和 Feishu 用 `apps/internal/reconcile` 从 `kind:identity` 记录选择指令并精确匹配回复，Daemon 用同一策略校验操作。已有运行须先完成对账。没有待确认操作时，`/resume` 继续暂停的阶段。记录损坏或类型未知时，只提示检查记录和 `/cancel`。
+  - 有待确认操作时，`/resume` 先回查已记录操作。结果缺失或冲突时保留记录并暂停。`push`、`create_pr` 和 `update_pr_body` 可通过原样回复 `/resume --confirm` 显式授权恢复。仍使用既有 `resume` 动作的 `text` 字段，须提供当前 attention ID 和 revision。Daemon 将绑定当前操作的授权存入 `reconcile_action`。`/resolve-unmerged` 专用于合并。旧版为交付操作排队的合并授权无法触发远端写入。
+  - 恢复写入前先核对任务、配置基线和候选 HEAD。关闭未合并的 PR 保留记录，重开同一 PR 后可再次核对。合并写入仍受审批、审查 HEAD、CI 和冻结基线约束。推送确认后可继续正常交付，后续写入各自记录，授权只适用于当前操作。
+  - PR 创建回执未落库时，按分支查找唯一 PR，再窄读身份、状态和正文。只有 PR 身份、任务分支、配置基线及候选 HEAD 一致才可结算。若已合并，Daemon 在同一事务中保存 PR 号与 URL、关闭 Lead 并清理其邮箱，任务进入 `merged`，清除待确认操作、对账及漂移状态。事务校验任务版本和操作记录，完成后清理过期 Lead checkpoint。这个路径没有远端写入。打开的 PR 正文一致时进入审查。正文有偏差时登记 `update_pr_body` 并暂停，等待针对正文的新授权。
 - **多通路原子收敛**：任一通路收到首个有效回复，在单个 SQLite 事务内原子关闭 `attentions`（`WHERE id = ? AND status = 'open'`），推进任务并广播 `attention.changed`。
 
 ### 8.2 Control HTTP API & SSE 契约
@@ -324,7 +326,7 @@ stateDiagram-v2
 - **部署清单**。含内置审查协议的单二进制 `/opt/clickvibe/bin/clickvibe-daemon`、配置 `/etc/clickvibe/config.json`（`0600`）、凭据文件 `/etc/clickvibe/env`、状态与日志目录 `/var/lib/clickvibe/`。Daemon 在 `state_dir/runtime/bin/` 维护 Lead 使用的 `cv-worker` 入口。
 - **维护协议**：修改仓库根 `skills/` 或 `docs/issue-contract.md` 后运行 `scripts/sync-embedded-protocols.sh`。两个 Go 模块的测试核对内嵌资产与原文件的字节一致性。构建直接使用随源码提交的内嵌资产。
 - **主机代理**：通过 §3.1 的顶层 `proxy` 为 Daemon 子进程配置代理。systemd `EnvironmentFile` 中已有的 `NO_PROXY` / `no_proxy` 条目会合并到绕过列表。
-- **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。
+- **离线运维**。`--status` 只读查看状态与 Run Tree。`--resume <task-id>` 和 `--resolve-unmerged <task-id>` 支持离线恢复。`--resolve-unmerged` 专用于已记录的合并操作。
 
 ### 9.1 热升级与排空
 
