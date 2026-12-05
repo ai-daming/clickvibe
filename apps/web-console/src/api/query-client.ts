@@ -2,6 +2,12 @@ import { QueryClient } from '@tanstack/react-query'
 
 import { asApiFailure, isRetryable } from '@/lib/api-error'
 
+export const DEFAULT_QUERY_RETRIES = 2
+
+export function baselineRetryDelay(attempt: number): number {
+  return Math.min(1000 * 2 ** attempt, 4000)
+}
+
 /**
  * App-wide TanStack Query client.
  *
@@ -13,8 +19,8 @@ import { asApiFailure, isRetryable } from '@/lib/api-error'
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: (failureCount, error) => isRetryable(asApiFailure(error)) && failureCount < 2,
-      retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
+      retry: (failureCount, error) => isRetryable(asApiFailure(error)) && failureCount < DEFAULT_QUERY_RETRIES,
+      retryDelay: baselineRetryDelay,
       refetchOnWindowFocus: false,
       staleTime: 15_000,
     },

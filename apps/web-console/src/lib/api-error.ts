@@ -1,7 +1,7 @@
 export const MAX_DIAGNOSTIC_CHARS = 280
 
 export type ApiFailure =
-  | { kind: 'unauthorized'; code?: string; message?: string }
+  | { kind: 'unauthorized'; status?: 401; code?: string; message?: string }
   | { kind: 'server'; status: number; code: string; message: string }
   | { kind: 'malformed'; status: number; message: string }
   | { kind: 'network'; cause: string }
@@ -68,6 +68,20 @@ export function parseDaemonError(status: number, body: string, token: string): A
 
 function safeField(value: unknown, token: string, limit: number): string {
   return typeof value === 'string' ? toSingleLine(redactSecrets(value, token), limit) : ''
+}
+
+/**
+ * A failure for a response whose error body never completed (the read failed
+ * outright or hit the deadline): the trusted HTTP status is kept — a 401
+ * stays terminal unauthorized — and the original read cause is preserved as
+ * a bounded, redacted, single-line message via the existing safeField
+ * pipeline. The partial body itself is never exposed.
+ */
+export function knownStatusBodyFailure(status: number, cause: unknown, token: string): ApiFailure {
+  const detail =
+    safeField(cause instanceof Error ? cause.message : String(cause ?? ''), token, 192) || 'The error body read failed.'
+  if (status === 401) return { kind: 'unauthorized', status, message: detail }
+  return { kind: 'server', status, code: '', message: detail }
 }
 
 export function networkFailure(cause: unknown, token: string): ApiFailure {

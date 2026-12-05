@@ -227,4 +227,78 @@ describe('session store', () => {
     expect(fetchCount).toBe(0)
     expect(store.getState().notice?.message).toContain('Enter the daemon control token')
   })
+
+  it('begins a session-scoped recovery and coalesces repeated resync frames', async () => {
+    const store = createSessionStore({ storage, fetchImpl: okFetch() })
+    // Anonymous or superseded sessions never recover: late resync frames are
+    // dropped by the captured-sessionId guard.
+    expect(store.getState().beginResync(999)).toBe(false)
+    await store.getState().login('tok')
+    const sessionId = store.getState().sessionId
+    expect(store.getState().beginResync(sessionId)).toBe(true)
+    const recovery = store.getState().resync
+    expect(recovery).toMatchObject({ status: 'recovering' })
+    expect(recovery?.cause.length).toBeLessThanOrEqual(280)
+    // A repeated resync frame while the recovery runs coalesces: the state
+    // object is untouched, so no in-flight retry schedule is reset, cancelled
+    // or postponed.
+    expect(store.getState().beginResync(sessionId)).toBe(false)
+    expect(store.getState().resync).toBe(recovery)
+  })
+
+  it('records transient recovery failures and marks a non-transient stop stale', async () => {
+    const cache = new QueryClient()
+    const store = createSessionStore({ storage, fetchImpl: okFetch(), cache })
+    await store.getState().login('tok')
+    const sessionId = store.getState().sessionId
+    store.getState().beginResync(sessionId)
+    const transient =
+      'Lost contact with the daemon (HTTP 500 internal_error) internal error. Check the daemon if the problem persists.'
+    store.getState().noteRecoveryFailure(transient, sessionId)
+    expect(store.getState().resync).toMatchObject({ status: 'recovering', cause: transient })
+    store.getState().failResync(transient, sessionId)
+    expect(store.getState().resync).toMatchObject({ status: 'failed', cause: transient })
+    // A terminal recovery stays failed; guidance is bounded and single line.
+    store.getState().failResync('late ignored', sessionId)
+    expect(store.getState().resync?.cause).toBe(transient)
+    expect(store.getState().resync?.cause.length).toBeLessThanOrEqual(280)
+    await cache.fetchQuery({ queryKey: ['other'], queryFn: async () => 'unrelated' })
+    cache.setQueryData(NODE_INFO_KEY, NODE_INFO)
+    expect(store.getState().resync?.status).toBe('failed')
+    await cache.fetchQuery({ queryKey: NODE_INFO_KEY, queryFn: async () => NODE_INFO })
+    expect(store.getState().resync).toBeNull()
+    // Mutations without an active recovery are no-ops.
+    store.getState().noteRecoveryFailure(transient, sessionId)
+    store.getState().failResync(transient, sessionId)
+    expect(store.getState().resync).toBeNull()
+  })
+
+  it('logout and expiry clear the recovery state and cancel in-flight queries', async () => {
+    for (const end of ['logout', 'expire'] as const) {
+      const cache = new QueryClient()
+      const store = createSessionStore({ storage, fetchImpl: okFetch(), cache })
+      await store.getState().login('tok')
+      const sessionId = store.getState().sessionId
+      expect(store.getState().beginResync(sessionId)).toBe(true)
+      let aborted: AbortSignal | undefined
+      void cache.prefetchQuery({
+        queryKey: ['probe'],
+        queryFn: ({ signal }) =>
+          new Promise<void>((_resolve, reject) => {
+            aborted = signal
+            signal.addEventListener('abort', () => reject(signal.reason))
+          }),
+      })
+      await Promise.resolve()
+      store.getState()[end]()
+      // cache.clear() destroys the cached query, aborting its in-flight fetch.
+      expect(aborted?.aborted).toBe(true)
+      expect(store.getState().resync).toBeNull()
+      expect(cache.getQueryData(NODE_INFO_KEY)).toBeUndefined()
+      // Recovery mutations after the session died are no-ops.
+      store.getState().failResync('late', sessionId)
+      store.getState().beginResync(sessionId)
+      expect(store.getState().resync).toBeNull()
+    }
+  })
 })

@@ -12,7 +12,14 @@
  * daemon cursors are int64 and must never pass through JS numbers.
  */
 
-import { describeSessionFailure, parseDaemonError, redactSecrets, toSingleLine } from './api-error'
+import {
+  type ApiFailure,
+  describeSessionFailure,
+  knownStatusBodyFailure,
+  parseDaemonError,
+  redactSecrets,
+  toSingleLine,
+} from './api-error'
 import {
   authorizationHeaders,
   createRequestDeadline,
@@ -510,21 +517,19 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
         }
         // Redact-and-bound the daemon's nested error payload into a safe,
         // actionable reason; the body read shares the overall attempt budget
-        // so a trickle cannot stall the reconnect loop.
-        const bodyText = await readErrorBody(response, deadline)
-        if (closed) return { kind: 'retry', reason: 'stream closed' }
-        if (deadline.timedOut) {
-          // The status line was the only complete part of this response:
-          // retry with it, without parsing a truncated body.
-          return {
-            kind: 'retry',
-            reason: `timed out reading the HTTP ${response.status} error body after ${attemptSeconds}s`,
-            timedOut: true,
-          }
+        // so a trickle cannot stall the reconnect loop. A body that fails to
+        // arrive keeps only its trusted status line plus the redacted read
+        // cause — partial bytes are never parsed or exposed.
+        let failure: ApiFailure
+        try {
+          const bodyText = await readErrorBody(response, deadline)
+          failure = parseDaemonError(response.status, bodyText, token)
+        } catch (cause) {
+          failure = knownStatusBodyFailure(response.status, cause, token)
         }
-        const failure = parseDaemonError(response.status, bodyText, token)
+        if (closed) return { kind: 'retry', reason: 'stream closed' }
         const reason = describeSessionFailure(failure)
-        return { kind: response.status >= 500 ? 'retry' : 'disconnected', reason }
+        return response.status >= 500 ? { kind: 'retry', reason } : { kind: 'disconnected', reason }
       }
       const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
       if (contentType !== 'text/event-stream') {
@@ -584,11 +589,7 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
     try {
       while (remaining > 0) {
         const chunk = await raceWithDeadline(reader.read(), deadline)
-        if (deadline.timedOut) {
-          // Budget spent: give back whatever arrived so far.
-          void reader.cancel().catch(() => {})
-          return text
-        }
+        if (deadline.timedOut) throw deadline.signal.reason
         const { done, value } = chunk
         if (done) return text + decoder.decode()
         text += decoder.decode(value.subarray(0, remaining), { stream: true })
@@ -596,11 +597,12 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
       }
       void reader.cancel().catch(() => {})
       return ''
-    } catch {
-      // Deadline expiry or a broken body: give back whatever arrived so far
-      // instead of discarding a parseable partial payload.
+    } catch (cause) {
+      // Deadline expiry or a broken body: clean up the reader, then rethrow
+      // the ORIGINAL rejection — partial bytes are never returned; the
+      // caller surfaces the trusted status plus this redacted cause.
       void reader.cancel().catch(() => {})
-      return text
+      throw cause
     } finally {
       if (activeReader === reader) activeReader = undefined
       reader.releaseLock()

@@ -1,6 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import { NODE_INFO_KEY } from '@/api/node'
-import { queryClient } from '@/api/query-client'
 import { connectEventStream, type StreamStatus } from '@/lib/sse'
 import { useSessionStore } from '@/session/store'
 
@@ -26,7 +24,13 @@ export function useEventStream() {
       },
       onEvent: () => {},
       onResync: () => {
-        if (current()) void queryClient.invalidateQueries({ queryKey: NODE_INFO_KEY, exact: true })
+        if (!current()) return
+        // One session-scoped recovery per resync, owned by the session
+        // store: it starts the one exact refetch invalidation and clears on
+        // the real successful cache update. Repeated frames coalesce while a
+        // recovery runs, so the in-flight retry schedule is never reset,
+        // cancelled or postponed.
+        useSessionStore.getState().beginResync(sessionId)
       },
       onStatus: (next) => {
         if (current()) setStatus(next)

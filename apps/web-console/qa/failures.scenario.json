@@ -83,6 +83,24 @@
       "action": "expect_text",
       "selector": "#m-reconnect",
       "text": "reconnect ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-recovery"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-recovery",
+      "text": "recovery stale ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-recovery-finish"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-recovery-finish",
+      "text": "recovery recovered ok"
     }
   ]
 }

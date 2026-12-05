@@ -337,6 +337,113 @@ describe('connectEventStream', () => {
     handle.close()
   })
 
+  it('redacts bearer credentials from a surfaced error body reason', async () => {
+    const { fetchImpl, calls } = fetchQueue([
+      () =>
+        new Response(
+          JSON.stringify({ error: { code: 'verifier_crash', message: 'crashed for Bearer qa-token-123456' } }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        ),
+      hangForever,
+    ])
+    const { harness, handle } = startStream(fetchImpl)
+    await flush(16)
+    const status = reconnecting(harness)
+    expect(status.reason).toContain('503')
+    expect(status.reason).toContain('verifier_crash')
+    expect(status.reason).toContain('***')
+    expect(status.reason).not.toContain('qa-token-123456')
+    await flush(16)
+    expect(calls).toHaveLength(2)
+    handle.close()
+    await flush()
+  })
+
+  it('retains the known 500 status and retries when an error body read fails outright', async () => {
+    const broken = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":{"code":"internal_'))
+        // The read cause itself carries the credential: it must be redacted.
+        controller.error(new TypeError('body stream failed for Bearer qa-token-123456'))
+      },
+    })
+    // A genuinely live follow-up stream: emits traffic and stays open.
+    const live = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('id: 2\nevent: task.updated\ndata: {}\n\n'))
+      },
+    })
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(broken, { status: 500, headers: { 'content-type': 'application/json' } }),
+      () => new Response(live, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      hangForever,
+    ])
+    const { harness, handle } = startStream(fetchImpl)
+    await flush(40)
+    const status = reconnecting(harness)
+    // The partial body and the raw credential never surface; the trusted
+    // status line and the redacted read cause do; the transient failure
+    // still retries on the existing bounded ladder.
+    expect(status.reason).toContain('HTTP 500')
+    expect(status.reason).toContain('body stream failed')
+    expect(status.reason).toContain('***')
+    expect(status.reason).not.toContain('qa-token-123456')
+    expect(status.reason).not.toContain('internal_')
+    expect(status.reason).toContain('Check the daemon')
+    expect(harness.delays).toEqual([500])
+    await flush(40)
+    expect(harness.statuses.at(-1)).toMatchObject({ state: 'live' })
+    expect(calls).toHaveLength(2)
+    handle.close()
+    await flush()
+  })
+
+  it('never exposes a complete-looking partial JSON body when the read errors', async () => {
+    const payload = JSON.stringify({ error: { code: 'internal_error', message: 'boom' } })
+    const broken = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(payload))
+        // Preloaded bytes look complete, but the stream never finishes:
+        // they must not be parsed or exposed.
+        controller.error(new TypeError('body stream failed'))
+      },
+    })
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(broken, { status: 502, headers: { 'content-type': 'application/json' } }),
+      hangForever,
+    ])
+    const { harness, handle } = startStream(fetchImpl)
+    await flush(40)
+    const status = reconnecting(harness)
+    expect(status.reason).toContain('HTTP 502')
+    expect(status.reason).toContain('body stream failed')
+    expect(status.reason).not.toContain('internal_error')
+    expect(status.reason).not.toContain('boom')
+    handle.close()
+    await flush()
+    expect(calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('stays quiet when the stream is closed during an error body read', async () => {
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":{"code":"internal_'))
+        // Never closes on its own.
+      },
+    })
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(stalled, { status: 500, headers: { 'content-type': 'application/json' } }),
+    ])
+    const { harness, handle } = startStream(fetchImpl)
+    await flush(16)
+    handle.close()
+    await flush()
+    // Parent abort: no reconnecting/disconnected statuses and no retry.
+    expect(harness.statuses).toEqual([{ state: 'connecting' }])
+    expect(harness.delays).toEqual([])
+    expect((calls[0] as FetchCall).init.signal?.aborted).toBe(true)
+  })
+
   it('keeps the first resync reconnect immediate but backs off repeats', async () => {
     const { fetchImpl, calls } = fetchQueue([
       sseResponse([resyncFrame(VALID_CURSOR)]),
@@ -551,6 +658,46 @@ describe('connectEventStream', () => {
   })
 })
 
+describe('error body deadline status retention (fake timers)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function stalledErrorBody(): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":{"code":"forbidden_'))
+        // Never closes on its own: the overall budget must decide.
+      },
+    })
+  }
+
+  it('stops on a non-transient 403 regardless of the body deadline, with the status retained', async () => {
+    vi.useFakeTimers()
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(stalledErrorBody(), { status: 403, headers: { 'content-type': 'application/json' } }),
+      sseResponse(['id: 1\ndata: should-never-be-fetched\n\n']),
+    ])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 1000 })
+    await vi.advanceTimersByTimeAsync(1000)
+    const final = harness.statuses.at(-1)
+    if (final?.state !== 'disconnected') return expect.fail()
+    // The known status survives the spent body budget, with the deadline
+    // read cause and real guidance; the partial body stays hidden.
+    expect(final.reason).toContain('HTTP 403')
+    expect(final.reason).toContain('deadline exceeded after 1s')
+    expect(final.reason).toContain('Check the daemon')
+    expect(final.reason).not.toContain('forbidden_')
+    // Stopping is terminal: no reconnect ladder, no further GET, no 401.
+    expect(harness.delays).toEqual([])
+    expect(calls).toHaveLength(1)
+    expect(harness.unauthorized).toEqual([])
+    handle.close()
+    await flush()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
 describe('transport deadlines (fake timers)', () => {
   afterEach(() => {
     vi.useRealTimers()
@@ -604,7 +751,7 @@ describe('transport deadlines (fake timers)', () => {
     // The timeout surfaces the explicit HTTP status instead of parsing the
     // truncated body.
     expect(status.reason).toContain('HTTP 500')
-    expect(status.reason).toContain('timed out reading')
+    expect(status.reason).toContain('deadline exceeded after 1s')
     expect(status.reason).not.toContain('internal_error')
     expect(harness.delays).toEqual([500])
     expect(calls).toHaveLength(2)

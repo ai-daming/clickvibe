@@ -27,6 +27,24 @@ export interface SessionNotice {
   message: string
 }
 
+/**
+ * Explicit post-resync recovery state for the current session.
+ *
+ * After the daemon's `event: resync` the cached node snapshot is stale until
+ * the recovery refetch settles. While it runs, the session is explicitly
+ * `recovering`; a non-transient refetch failure marks it `failed` with a
+ * safe cause. Age is never used as a staleness signal — this state is set
+ * and cleared by explicit recovery events only.
+ */
+export interface ResyncRecovery {
+  status: 'recovering' | 'failed'
+  /** Safe, bounded, single-line failure cause (redacted by the caller). */
+  cause: string
+}
+
+/** Safe seed cause shown while a recovery refetch has not yet failed. */
+export const RESYNC_SEED_CAUSE = 'The daemon requested a snapshot resync (cursor outside its retention window).'
+
 export interface SessionState {
   phase: SessionPhase
   token: string | null
@@ -35,12 +53,27 @@ export interface SessionState {
   /** Retryable boot verification failure; the stored token is kept. */
   bootError: string | null
   loginBusy: boolean
+  /** Session-scoped resync recovery; null when no recovery is active. */
+  resync: ResyncRecovery | null
 
   bootstrap(): Promise<void>
   login(rawToken: string): Promise<boolean>
   logout(): void
   /** Terminal 401 from the stream or queries: clear everything, ask to re-sign. */
   expire(reason?: string): void
+  /**
+   * Enter the post-resync recovery state for `sessionId`. Returns true only
+   * when a fresh recovery started; repeated resync frames coalesce while a
+   * recovery is already running so the in-flight refetch retry schedule is
+   * never reset, cancelled or postponed. The store is the single session
+   * owner: it starts the one exact refetch invalidation and clears the
+   * recovery on the real successful Query cache update.
+   */
+  beginResync(sessionId: number): boolean
+  /** Record a transient recovery failure's safe cause (recovery keeps running). */
+  noteRecoveryFailure(cause: string, sessionId: number): void
+  /** Non-transient recovery failure: stop, show stale guidance, not "recovering". */
+  failResync(cause: string, sessionId: number): void
 }
 
 export const TOKEN_STORAGE_KEY = 'clickvibe.console.token'
@@ -116,16 +149,37 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
     return { id: ++sequence, signal: verification.signal }
   }
 
-  const store = create<SessionState>()((set) => {
+  const store = create<SessionState>()((set, get) => {
+    let unsubscribeSnapshot: (() => void) | undefined
+
+    function stopWatchingSnapshot() {
+      unsubscribeSnapshot?.()
+      unsubscribeSnapshot = undefined
+    }
+
     function openSession(id: number, token: string, snapshot: NodeInfo) {
+      stopWatchingSnapshot()
       cache.setQueryData(NODE_INFO_KEY, snapshot)
-      set({ phase: 'ready', sessionId: id, token, notice: null, bootError: null, loginBusy: false })
+      set({ phase: 'ready', sessionId: id, token, notice: null, bootError: null, loginBusy: false, resync: null })
     }
 
     function closeSession(notice: SessionNotice | null) {
+      stopWatchingSnapshot()
       verification?.abort()
       clearStoredToken(storage)
-      set({ phase: 'anonymous', sessionId: ++sequence, token: null, notice, bootError: null, loginBusy: false })
+      // The bump re-guards every late callback (recovery refetches, stream
+      // events, query results) against the now-dead session.
+      set({
+        phase: 'anonymous',
+        sessionId: ++sequence,
+        token: null,
+        notice,
+        bootError: null,
+        loginBusy: false,
+        resync: null,
+      })
+      // cache.clear() destroys every cached query, cancelling their in-flight
+      // fetches, so no abandoned request outlives its credential.
       cache.clear()
     }
 
@@ -136,6 +190,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
       notice: null,
       bootError: null,
       loginBusy: false,
+      resync: null,
 
       async bootstrap() {
         const { id, signal } = startVerification()
@@ -200,6 +255,43 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
 
       expire(reason = describeSessionFailure({ kind: 'unauthorized' })) {
         closeSession({ kind: 'expired', message: reason })
+      },
+
+      beginResync(sessionId) {
+        const current = get()
+        // Only the captured, still-current session recovers: late frames from
+        // a dead session are dropped here and by the upstream sessionId guard.
+        if (current.phase !== 'ready' || current.sessionId !== sessionId) return false
+        // Coalesce: a resync while a recovery refetch is already running must
+        // not reset, cancel or postpone its in-flight retry schedule.
+        if (current.resync?.status === 'recovering') return false
+        set({ resync: { status: 'recovering', cause: RESYNC_SEED_CAUSE } })
+        stopWatchingSnapshot()
+        const nodeQuery = cache.getQueryCache().find({ queryKey: NODE_INFO_KEY, exact: true })
+        unsubscribeSnapshot = cache.getQueryCache().subscribe((event) => {
+          if (event.query !== nodeQuery || event.type !== 'updated' || event.action.type !== 'success') return
+          if (event.action.manual || get().sessionId !== sessionId) return
+          stopWatchingSnapshot()
+          set({ resync: null })
+        })
+        // A fetch that predates the resync may have read the old snapshot.
+        // Later resync frames coalesce above without restarting this fetch.
+        void cache.invalidateQueries({ queryKey: NODE_INFO_KEY, exact: true })
+        return true
+      },
+
+      noteRecoveryFailure(cause, sessionId) {
+        const current = get()
+        if (current.sessionId !== sessionId) return
+        if (current.resync?.status !== 'recovering') return
+        set({ resync: { ...current.resync, cause } })
+      },
+
+      failResync(cause, sessionId) {
+        const current = get()
+        if (current.sessionId !== sessionId) return
+        if (current.resync?.status !== 'recovering') return
+        set({ resync: { ...current.resync, status: 'failed', cause } })
       },
     }
   })

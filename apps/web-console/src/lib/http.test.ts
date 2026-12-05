@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { type ApiFailure, describeLoginFailure } from './api-error'
+import { type ApiFailure, describeLoginFailure, describeSessionFailure } from './api-error'
 import { authorizationHeaders, getJson, NODE_INFO_PATH, NODE_INFO_TIMEOUT_MS } from './http'
 
 const encoder = new TextEncoder()
@@ -62,6 +62,51 @@ describe('getJson', () => {
     await expect(getJson({ token: 'fixture-token', path: NODE_INFO_PATH, fetchImpl })).rejects.toMatchObject({
       kind: 'network',
     })
+  })
+
+  it('retains the known HTTP 500 status when the error body read fails outright', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":{"code":"internal_'))
+        // The read cause itself carries the credential: it must be redacted.
+        controller.error(new TypeError('body stream failed for Bearer tok'))
+      },
+    })
+    const fetchImpl: typeof fetch = async () =>
+      new Response(stream, { status: 500, headers: { 'content-type': 'application/json' } })
+    const failure = (await getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch(
+      (error: unknown) => error,
+    )) as ApiFailure
+    // The trusted status and the redacted read cause survive; the partial
+    // body never surfaces.
+    expect(failure).toMatchObject({ kind: 'server', status: 500 })
+    if (failure.kind !== 'server') return expect.fail()
+    expect(failure.message).toContain('body stream failed')
+    expect(failure.message).toContain('***')
+    expect(failure.message).not.toContain('Bearer tok')
+    expect(failure.message).not.toContain('internal_')
+    const userMessage = describeLoginFailure(failure)
+    expect(userMessage).toContain('HTTP 500')
+    expect(userMessage).not.toContain('\n')
+    expect(userMessage.length).toBeLessThanOrEqual(280)
+  })
+
+  it('keeps a 401 terminal with its read cause when its error body cannot be read', async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":'))
+        controller.error(new TypeError('body stream failed'))
+      },
+    })
+    const fetchImpl: typeof fetch = async () =>
+      new Response(stream, { status: 401, headers: { 'content-type': 'application/json' } })
+    const failure = (await getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch(
+      (error: unknown) => error,
+    )) as ApiFailure
+    expect(failure).toMatchObject({ kind: 'unauthorized', status: 401 })
+    if (failure.kind !== 'unauthorized') return expect.fail()
+    expect(failure.message).toContain('body stream failed')
+    expect(describeSessionFailure(failure)).toContain('Sign in again')
   })
 
   it('propagates abort instead of masking it as a network failure', async () => {
@@ -226,6 +271,56 @@ describe('getJson deadline', () => {
     expect(vi.getTimerCount()).toBe(0)
     // No late deadline firing after success.
     await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS * 2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('retains the known status when an error body hits the request deadline', async () => {
+    vi.useFakeTimers()
+    // Status 500 arrives, the body never completes: the status line is kept
+    // with the deadline read cause.
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('{"error":{"code":"internal_'))
+          },
+        }),
+        { status: 500, headers: { 'content-type': 'application/json' } },
+      )
+    const settled = getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS)
+    const failure = (await settled) as ApiFailure
+    expect(failure).toMatchObject({ kind: 'server', status: 500 })
+    if (failure.kind !== 'server') return expect.fail()
+    expect(failure.message).toContain('deadline exceeded after 10s')
+    const userMessage = describeLoginFailure(failure)
+    expect(userMessage).toContain('HTTP 500')
+    expect(userMessage).toContain('Retry')
+    expect(userMessage).not.toContain('\n')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('keeps a stalled 401 body terminal with the known status and deadline cause', async () => {
+    vi.useFakeTimers()
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('{"error":'))
+          },
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      )
+    const settled = getJson({ token: 'tok', path: NODE_INFO_PATH, fetchImpl }).catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(NODE_INFO_TIMEOUT_MS)
+    const failure = (await settled) as ApiFailure
+    // The known status stays terminal despite the spent body deadline.
+    expect(failure).toMatchObject({ kind: 'unauthorized', status: 401 })
+    if (failure.kind !== 'unauthorized') return expect.fail()
+    expect(failure.message).toContain('deadline exceeded after 10s')
+    const userMessage = describeSessionFailure(failure)
+    expect(userMessage).toContain('HTTP 401')
+    expect(userMessage).toContain('Sign in again')
     expect(vi.getTimerCount()).toBe(0)
   })
 })

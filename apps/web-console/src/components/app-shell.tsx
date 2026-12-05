@@ -2,6 +2,7 @@ import { Activity, BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Set
 import type { ComponentType, ReactNode } from 'react'
 import { NavLink, Outlet } from 'react-router'
 import { useNodeInfo } from '@/api/use-node-info'
+import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { StreamStatusPill } from '@/components/stream-status-pill'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -167,6 +168,7 @@ export function AppShell() {
 /** Node identity in the sidebar footer (desktop). */
 function NodeIdentity() {
   const { data } = useNodeInfo()
+  const recovery = useSessionStore((state) => state.resync)
   return (
     <div className="min-w-0 text-xs text-muted-foreground" data-testid="sidebar-node">
       {data ? (
@@ -176,6 +178,12 @@ function NodeIdentity() {
         </>
       ) : (
         <span className="block truncate">Node status unavailable</span>
+      )}
+      <ResyncRecoveryBadge />
+      {recovery !== null && (
+        <span className="mt-1 block wrap-anywhere" role="status" aria-live="polite" data-testid="recovery-cause">
+          {recovery.cause}
+        </span>
       )}
     </div>
   )
@@ -206,6 +214,7 @@ function DesktopNodeStatus() {
           </span>
         )}
       </span>
+      <ResyncRecoveryBadge />
     </span>
   )
 }

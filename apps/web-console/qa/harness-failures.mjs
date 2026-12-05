@@ -70,6 +70,11 @@ const snapshot = {
 const rules = { info: 'passthrough', stream: 'passthrough' }
 let recorded = [] // { path, method, authorization, at }
 let streamCallCount = 0
+// Recovery fixture bookkeeping: one login GET, exactly three synthetic 500s,
+// then the final GET parks until the finish stage releases it.
+let infoCallCount = 0
+let recovery500Count = 0
+let releaseRecovery = null
 
 function sseFixture(chunks) {
   const W = iframeWin()
@@ -99,28 +104,15 @@ const RESYNC_STREAM = [
 ]
 const DROP_STREAM = ['retry: 3000\n', 'id: 1\nevent: task.updated\ndata: {"task_id":"d1"}\n\n']
 
-/** A healthy in-page stream that stays open (like the daemon's). */
+/** A healthy in-page stream: one initial chunk, then open and silent. */
 function openEndedStream() {
   const W = iframeWin()
   const encoder = new W.TextEncoder()
-  let counter = 0
   const body = new W.ReadableStream({
     start(controller) {
-      controller.enqueue(encoder.encode('retry: 3000\n\n'))
-      const keepAlive = W.setInterval(() => {
-        counter += 1
-        try {
-          controller.enqueue(
-            encoder.encode('id: ' + counter + '\nevent: task.updated\ndata: {"task_id":"live-' + counter + '"}\n\n'),
-          )
-        } catch {
-          W.clearInterval(keepAlive)
-        }
-      }, 400)
-      W.__qaStreamKeepAlive = keepAlive
-    },
-    cancel() {
-      if (W.__qaStreamKeepAlive) W.clearInterval(W.__qaStreamKeepAlive)
+      controller.enqueue(encoder.encode('id: 1\nevent: task.updated\ndata: {"task_id":"live-1"}\n\n'))
+      // Stays open with no further bytes: the resumed stream must not emit
+      // any further SSE signal during the recovery.
     },
   })
   return new W.Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
@@ -130,6 +122,22 @@ function handleFixture(path) {
   const rule =
     path === '/api/v1/node/info' ? rules.info : path === '/api/v1/events/stream' ? rules.stream : 'passthrough'
   if (rule === 'passthrough') return undefined
+  if (rule === 'recovery-sequence') {
+    // Call 1 verifies the login (old node); the recovery refetch consumes
+    // exactly three synthetic 500s; the next automatic GET parks here until
+    // the finish stage releases it (no new request is issued on release).
+    infoCallCount += 1
+    if (infoCallCount === 1) return fixtureResponse(200, { ...snapshot, node_id: 'old-node' })
+    if (recovery500Count < 3) {
+      recovery500Count += 1
+      return fixtureResponse(500, {
+        error: { code: 'internal_error', message: 'snapshot unavailable for Bearer ' + GOOD_TOKEN },
+      })
+    }
+    return new Promise((resolve) => {
+      releaseRecovery = () => resolve(fixtureResponse(200, { ...snapshot, node_id: 'new-node', version: '1.2.4' }))
+    })
+  }
   if (rule === 'resync-snapshot')
     return fixtureResponse(200, { ...snapshot, node_id: streamCallCount ? 'resynced-node' : 'qa-node' })
   if (rule === '401')
@@ -191,6 +199,11 @@ async function resetFrame() {
   rules.info = 'passthrough'
   rules.stream = 'passthrough'
   streamCallCount = 0
+  infoCallCount = 0
+  recovery500Count = 0
+  releaseRecovery = null
+  window.__qaRecovery = null
+  resizeFrame(390, 520)
   recorded = []
   window.__qaLastEventIds = []
   const reloaded = new Promise((resolvePromise) => FRAME.addEventListener('load', resolvePromise, { once: true }))
@@ -332,6 +345,195 @@ async function flowReconnect() {
   }
 }
 
+// --- Session resync recovery (staged) -------------------------------------
+// The recovery flow is split into two stages so every CLI scenario step
+// stays under the 5s per-step budget. Stage 1 ends once the third synthetic
+// 500's redacted cause has rendered (~3s: the shared 1s/2s baseline covers
+// the first two retries); stage 2 waits for the parked automatic GET (~4s
+// after the third) and releases the fixture gate in place — no app action.
+const SURFACES = [
+  ['sidebar', '[data-testid="sidebar-node"]'],
+  ['header', '[data-testid="header-node-status"]'],
+]
+
+function visible(el) {
+  if (!el) return false
+  const rect = el.getBoundingClientRect()
+  return rect.width > 0 && rect.height > 0
+}
+
+function resizeFrame(width, height) {
+  FRAME.style.width = width + 'px'
+  FRAME.style.height = height + 'px'
+}
+
+/** Every recorded call must be an exact-path GET with the exact Bearer header. */
+function exactHeaders(problems, entries, label) {
+  for (const entry of entries) {
+    if (entry.path !== '/api/v1/node/info' && entry.path !== '/api/v1/events/stream')
+      problems.push(label + ' unexpected path ' + entry.path)
+    if (entry.method !== 'GET') problems.push(label + ' method ' + entry.method)
+    if (entry.authorization !== 'Bearer ' + GOOD_TOKEN) problems.push(label + ' wrong authorization header')
+  }
+}
+
+/** Exact int64 cursor replayed exactly once on the resume attempt. */
+function exactCursorResume(problems) {
+  const lastEventIdMirror = window.__qaLastEventIds ?? []
+  const resumes = lastEventIdMirror.filter((id) => id === BIG_CURSOR).length
+  if (resumes !== 1)
+    problems.push(
+      'expected exactly one Last-Event-ID equal to the int64 cursor, saw ' + JSON.stringify(lastEventIdMirror),
+    )
+}
+
+async function flowRecoveryStale() {
+  const marker = 'm-recovery'
+  try {
+    await resetFrame()
+    rules.info = 'recovery-sequence'
+    rules.stream = 'resync-once'
+    await login(GOOD_TOKEN)
+    // The verified login snapshot is the old node.
+    await waitFor(
+      () => q('[data-testid="node-id"]')?.textContent,
+      (id) => id === 'old-node',
+    )
+    // The recovery keeps the shared 1s/2s baseline for the first two
+    // retries: the third synthetic 500 and its redacted cause land at ~3s.
+    await waitFor(
+      () => recovery500Count,
+      (n) => n === 3,
+    )
+    await waitFor(
+      () =>
+        Array.from(doc().querySelectorAll('[data-testid="recovery-cause"]')).some((el) =>
+          (el.textContent ?? '').includes('HTTP 500'),
+        ),
+      Boolean,
+    )
+    const problems = []
+    // Exactly three synthetic 500s were consumed; every GET so far is exact.
+    if (recovery500Count !== 3) problems.push('expected exactly 3 synthetic 500s, got ' + recovery500Count)
+    const infoCalls = recorded.filter((entry) => entry.path === '/api/v1/node/info')
+    if (infoCalls.length !== 4) problems.push('expected 4 info GETs so far (login + 3x500), got ' + infoCalls.length)
+    exactHeaders(problems, recorded, 'recovery')
+    const streamCalls = recorded.filter((entry) => entry.path === '/api/v1/events/stream')
+    if (streamCalls.length !== 2)
+      problems.push('expected 2 stream calls (connect + resync reconnect), got ' + streamCalls.length)
+    exactCursorResume(problems)
+    // Visible desktop top bar and sidebar at desktop width: the old node
+    // stays visible with the recovering marker while the stream is Live.
+    resizeFrame(1000, 600)
+    await waitFor(
+      () => visible(q('[data-testid="header-node-status"]')) && visible(q('[data-testid="sidebar-node"]')),
+      Boolean,
+    )
+    for (const [name, selector] of SURFACES) {
+      const el = q(selector)
+      if (!visible(el)) problems.push(name + ' not visible at desktop width')
+      const text = el?.textContent ?? ''
+      if (!text.includes('old-node')) problems.push(name + ' lost the old node: ' + JSON.stringify(text))
+      if (!text.includes('Recovering')) problems.push(name + ' missing the recovering marker')
+    }
+    // Back to the 390px mobile viewport: the Tasks card is the node surface.
+    resizeFrame(390, 520)
+    const card = q('[data-testid="node-card"]')
+    if (!visible(card)) problems.push('tasks card not visible at 390px')
+    const cardId = q('[data-testid="node-card"] [data-testid="node-id"]')?.textContent ?? ''
+    if (!cardId.includes('old-node')) problems.push('tasks card lost the old node: ' + JSON.stringify(cardId))
+    const cardBadge = q('[data-testid="node-card"] [data-testid="recovery-badge"]')
+    if (!visible(cardBadge) || cardBadge.getAttribute('data-state') !== 'recovering')
+      problems.push('tasks card badge state ' + cardBadge?.getAttribute('data-state'))
+    const streamPill = q('[data-testid="stream-status"]')
+    if (!visible(streamPill) || streamPill.getAttribute('data-state') !== 'live')
+      problems.push('stream pill state ' + streamPill?.getAttribute('data-state') + ' while recovering')
+    // Explicit safe failure cause, bounded single line, no credential echo.
+    const causes = Array.from(doc().querySelectorAll('[data-testid="recovery-cause"]')).map(
+      (el) => el.textContent ?? '',
+    )
+    if (causes.length < 2) problems.push('expected causes in the sidebar and tasks card, got ' + causes.length)
+    for (const cause of causes) {
+      if (!cause.includes('HTTP 500') || !cause.includes('snapshot unavailable for Bearer ***'))
+        problems.push('missing redacted failure cause: ' + JSON.stringify(cause))
+      if (cause.length > 280 || /\r|\n/.test(cause)) problems.push('cause is not a bounded single line')
+      if (cause.includes(GOOD_TOKEN) || cause.includes(SECRET_TOKEN)) problems.push('cause leaked a credential')
+    }
+    if (iframeWin().location.pathname !== '/tasks') problems.push('expected the original Tasks route')
+    window.__qaRecovery = {
+      document: doc(),
+      route: iframeWin().location.pathname,
+      infoCalls: infoCalls.length,
+      streamCalls: streamCalls.length,
+    }
+    mark(
+      marker,
+      problems.length === 0,
+      problems.length === 0 ? 'recovery stale ok' : 'recovery FAIL: ' + problems.join('; '),
+    )
+    if (problems.length > 0) detail('[' + marker + '] ' + problems.join('; '))
+  } catch (error) {
+    mark(marker, false, 'recovery FAIL: ' + error.message)
+  }
+}
+
+async function flowRecoveryRecovered() {
+  const marker = 'm-recovery-finish'
+  try {
+    const stage1 = window.__qaRecovery
+    if (!stage1) throw new Error('the stale stage has not run')
+    // No app action: wait for the parked automatic GET (~4s after the third
+    // 500), then release the fixture gate so it returns the new node.
+    await waitFor(() => typeof releaseRecovery === 'function', Boolean)
+    releaseRecovery()
+    releaseRecovery = null
+    await waitFor(
+      () => q('[data-testid="node-id"]')?.textContent,
+      (id) => id === 'new-node',
+    )
+    await waitFor(
+      () => doc().querySelectorAll('[data-testid="recovery-badge"]').length,
+      (n) => n === 0,
+    )
+    const problems = []
+    // The new node is visible on the mobile Tasks card; warnings cleared.
+    const card = q('[data-testid="node-card"]')
+    if (!visible(card)) problems.push('tasks card not visible after recovery')
+    const cardId = q('[data-testid="node-card"] [data-testid="node-id"]')?.textContent ?? ''
+    if (!cardId.includes('new-node')) problems.push('tasks card does not show the new node: ' + JSON.stringify(cardId))
+    if (doc().querySelectorAll('[data-testid="recovery-cause"]').length !== 0)
+      problems.push('recovery cause still visible after recovery')
+    resizeFrame(1000, 600)
+    await waitFor(() => SURFACES.every(([, selector]) => visible(q(selector))), Boolean)
+    for (const [name, selector] of SURFACES) {
+      if (!(q(selector)?.textContent ?? '').includes('new-node')) problems.push(name + ' did not show the new node')
+    }
+    const streamState = q('[data-testid="stream-status"]')?.getAttribute('data-state')
+    if (streamState !== 'live') problems.push('stream state ' + streamState + ' after recovery')
+    // The parked GET settled in place: exactly one more GET, exact headers,
+    // and the same two stream calls — no more SSE resync, no user retry.
+    const infoCalls = recorded.filter((entry) => entry.path === '/api/v1/node/info')
+    if (infoCalls.length !== stage1.infoCalls + 1)
+      problems.push('parked GET was replaced instead of resolved: ' + stage1.infoCalls + ' -> ' + infoCalls.length)
+    exactHeaders(problems, recorded, 'recovery')
+    const streamCalls = recorded.filter((entry) => entry.path === '/api/v1/events/stream')
+    if (streamCalls.length !== stage1.streamCalls)
+      problems.push('unexpected extra stream call after recovery: ' + streamCalls.length)
+    exactCursorResume(problems)
+    // Same SPA route, same document: no navigation or reload happened.
+    if (iframeWin().location.pathname !== stage1.route)
+      problems.push('route changed: ' + stage1.route + ' -> ' + iframeWin().location.pathname)
+    if (doc() !== stage1.document) problems.push('document was replaced (navigation/reload)')
+    mark(
+      marker,
+      problems.length === 0,
+      problems.length === 0 ? 'recovery recovered ok' : 'recovery finish FAIL: ' + problems.join('; '),
+    )
+    if (problems.length > 0) detail('[' + marker + '] ' + problems.join('; '))
+  } catch (error) {
+    mark(marker, false, 'recovery finish FAIL: ' + error.message)
+  }
+}
 // --- Buttons --------------------------------------------------------------
 $('btn-401').addEventListener('click', () => {
   void flowLoginFailure(
@@ -410,6 +612,12 @@ $('btn-resync').addEventListener('click', () => {
 })
 $('btn-reconnect').addEventListener('click', () => {
   void flowReconnect()
+})
+$('btn-recovery').addEventListener('click', () => {
+  void flowRecoveryStale()
+})
+$('btn-recovery-finish').addEventListener('click', () => {
+  void flowRecoveryRecovered()
 })
 
 FRAME.addEventListener('load', installWrapper)

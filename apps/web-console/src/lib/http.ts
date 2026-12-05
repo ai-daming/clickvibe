@@ -1,4 +1,4 @@
-import { type ApiFailure, networkFailure, parseDaemonError } from './api-error'
+import { type ApiFailure, knownStatusBodyFailure, networkFailure, parseDaemonError } from './api-error'
 
 /**
  * Minimal relative-path JSON GET client for the daemon control API.
@@ -158,9 +158,9 @@ async function readBody(
     return await raceWithDeadline(response.text(), deadline)
   } catch (cause: unknown) {
     if (signal?.aborted) throw cause
+    if (!response.ok) throw knownStatusBodyFailure(response.status, cause, token)
     if (deadline.timedOut) throw requestTimeoutFailure()
-    if (response.ok) throw networkFailure(cause, token)
-    return ''
+    throw networkFailure(cause, token)
   }
 }
 
