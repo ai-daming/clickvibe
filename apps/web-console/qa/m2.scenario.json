@@ -1,0 +1,26 @@
+{
+  "path": "/qa/harness-m2.html",
+  "service": {
+    "command": ["node", "apps/web-console/qa/server.mjs", "m2"],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    { "action": "click", "selector": "#run" },
+    { "action": "expect_text", "selector": "#desktop-initial", "text": "PASS desktop initial" },
+    { "action": "expect_text", "selector": "#desktop-live", "text": "PASS desktop live" },
+    { "action": "expect_text", "selector": "#desktop-drain", "text": "PASS desktop drain" },
+    { "action": "expect_text", "selector": "#cockpit", "text": "PASS cockpit" },
+    { "action": "expect_text", "selector": "#desktop-repo", "text": "PASS desktop repo" },
+    { "action": "expect_text", "selector": "#capacity", "text": "PASS capacity" },
+    { "action": "expect_text", "selector": "#conflict", "text": "PASS conflict" },
+    { "action": "expect_text", "selector": "#write-errors", "text": "PASS write errors" },
+    { "action": "expect_text", "selector": "#stats", "text": "PASS stats" },
+    { "action": "expect_text", "selector": "#mobile-initial", "text": "PASS mobile initial" },
+    { "action": "expect_text", "selector": "#mobile-layout", "text": "PASS mobile layout" },
+    { "action": "expect_text", "selector": "#mobile-live", "text": "PASS mobile live" },
+    { "action": "expect_text", "selector": "#mobile-drain", "text": "PASS mobile drain" },
+    { "action": "expect_text", "selector": "#mobile-repo", "text": "PASS mobile repo" },
+    { "action": "expect_text", "selector": "#hard-stop", "text": "PASS hard stop" },
+    { "action": "expect_text", "selector": "#requests", "text": "PASS requests" }
+  ]
+}

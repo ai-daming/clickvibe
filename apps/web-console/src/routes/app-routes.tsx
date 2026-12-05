@@ -3,7 +3,8 @@ import { Navigate, Route, Routes } from 'react-router'
 
 import { AppShell } from '@/components/app-shell'
 import { AttentionPage, TaskDetailPage, TasksPage } from '@/features/cockpit'
-import { SettingsPage, StatsPage } from '@/routes/pages'
+import { SettingsPage } from '@/features/settings/settings-page'
+import { StatsPage } from '@/features/stats/stats-page'
 
 function NotFound() {
   return (
