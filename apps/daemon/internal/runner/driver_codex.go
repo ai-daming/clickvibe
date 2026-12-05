@@ -37,10 +37,19 @@ func (cli CLI) codexArgs(ctx context.Context, cfg SessionConfig) ([]string, erro
 	}
 	if endpoint := cfg.Env["CLICKVIBE_WORKER_ENDPOINT"]; endpoint != "" {
 		root := cfg.Env["CLICKVIBE_WORKER_ROOT"]
-		if !filepath.IsAbs(root) || filepath.Dir(endpoint) != root {
+		expected := (Workspace{Dir: cfg.WorkDir}).WorkerRoot()
+		if !filepath.IsAbs(root) || root != expected || filepath.Dir(endpoint) != root {
 			return nil, fmt.Errorf("cv-worker endpoint must be inside the task worker root")
 		}
-		roots = append(roots, root)
+		if cli.StateDir != "" {
+			if err := checkCodexGitDirectory(expected); err != nil {
+				return nil, managedPathError(cli.Proxy, "validate task worker root", expected, err)
+			}
+		}
+		roots = append(roots, expected)
+	}
+	if cfg.managed.goCache != "" {
+		roots = append(roots, cfg.managed.goCache, cfg.managed.tempDir)
 	}
 	if len(roots) != 0 {
 		// JSON's string-array syntax is directly accepted as a TOML value.

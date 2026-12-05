@@ -103,3 +103,55 @@ func (s *Store) ExpiredLogFiles(ctx context.Context, before time.Time) ([]string
 	}
 	return paths, rows.Err()
 }
+
+// AgentTempOwner describes a reason to keep an issue's temporary directory.
+// Pending covers resumable tasks, in-progress launches, and task holds for
+// outstanding Reviewer cleanup.
+type AgentTempOwner struct {
+	Pending          bool
+	PID              int
+	ProcessStartTime string
+}
+
+// AgentTempOwners reads persisted owners and task-scoped holds together, using
+// the same mutex-before-query order as TerminalResources. It releases both the
+// SQLite statement and the mutex before callers check liveness or clean up.
+func (s *Store) AgentTempOwners(ctx context.Context, repo string, number int) ([]AgentTempOwner, error) {
+	s.holdsMu.Lock()
+	defer s.holdsMu.Unlock()
+	// An empty task ID identifies a run or actor row.
+	rows, err := s.db.QueryContext(ctx, `WITH scope AS (
+		SELECT id, state, pending_effect FROM tasks WHERE repo=? AND issue_number=?
+	)
+	SELECT scope.id, scope.state NOT IN ('merged','cancelled') OR scope.pending_effect<>'', 0, '' FROM scope
+	UNION ALL
+	SELECT '', r.status IN ('pending','starting') OR
+		(r.status='running' AND (r.pid<=0 OR scope.state='merged')), r.pid, r.process_start_time
+	FROM scope JOIN run_history r ON r.task_id=scope.id
+	WHERE r.status IN ('pending','starting','running') OR r.pid>0
+	UNION ALL
+	SELECT '', a.state='running', a.pid, a.process_start_time
+	FROM scope JOIN task_actors a ON a.task_id=scope.id
+	WHERE a.state='running' OR a.pid>0`, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var owners []AgentTempOwner
+	for rows.Next() {
+		var taskID string
+		var owner AgentTempOwner
+		if err := rows.Scan(&taskID, &owner.Pending, &owner.PID, &owner.ProcessStartTime); err != nil {
+			return nil, err
+		}
+		if taskID != "" && !owner.Pending {
+			// A terminal task can still owe verified Reviewer teardown.
+			if _, held := s.holds[taskID]; !held {
+				continue
+			}
+			owner.Pending = true
+		}
+		owners = append(owners, owner)
+	}
+	return owners, rows.Err()
+}
