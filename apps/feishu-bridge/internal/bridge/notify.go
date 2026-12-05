@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -200,11 +201,12 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		body = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect) + "\n" + reconcileReplyInstructions(detail.PendingEffect)
-		reason := reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason))
+		reason := reconcileDiagnostic(strings.TrimSpace(detail.ReconcileReason))
 		if reason == "" {
 			// Fall back to the attention prompt for pauses whose task row
-			// never carried the reason; legacy command suffixes stay trimmed.
-			reason = reconcile.Diagnostic(strings.TrimSpace(attention.PromptText))
+			// never carried the reason; legacy command suffixes stay trimmed
+			// and inline commands stay neutralized.
+			reason = reconcileDiagnostic(strings.TrimSpace(attention.PromptText))
 		}
 		if reason != "" {
 			body += "\n原因：" + reason
@@ -213,6 +215,30 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+var (
+	legacyReconcileInstruction = regexp.MustCompile(`(?:^|\s+)(?:If the merge did not land, use resolve_unmerged\.|If the remote write did not happen, use resume\.)$`)
+	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN_./-]+`)
+)
+
+// The daemon historically appends recovery instructions to ReconcileReason.
+// Strip those suffixes and neutralize standalone commands embedded in other
+// diagnostics. Match path-like tokens whole so URLs and refs stay intact.
+func reconcileDiagnostic(reason string) string {
+	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
+	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
+		switch strings.ToLower(strings.TrimRight(token, ".")) {
+		case "/resume", "/cancel", "/retry-merge", "/resolve-unmerged", "/resolve_unmerged":
+			return "／" + token[1:]
+		case "retry-merge", "resolve-unmerged":
+			return strings.Replace(token, "-", "‑", 1)
+		case "resolve_unmerged":
+			return strings.Replace(token, "_", "＿", 1)
+		default:
+			return token
+		}
+	})
 }
 
 // reconcileStageNote annotates the paused stage for known journaled
@@ -229,26 +255,22 @@ func reconcileStageNote(pendingEffect string) string {
 	return ""
 }
 
-// reconcileReplyInstructions renders the actions the shared policy permits
-// for the durable operation: /resume is always read-back only; the explicit
-// delivery authorization is the literal /resume --confirm; /resolve-unmerged
-// is explicit only for a recorded merge; a known-merged phase is
-// inspection-only (/resume + /cancel); an invalid record offers only
-// inspection and cancellation.
+// reconcileReplyInstructions shows the canonical commands for each pending
+// operation. For merge, /resume checks the result and /retry-merge authorizes
+// another attempt. Delivery recovery can proceed after the daemon verifies
+// remote state. Historical spellings remain available to the reply handler.
 func reconcileReplyInstructions(pendingEffect string) string {
 	effect := reconcile.Parse(pendingEffect)
-	confirm := effect.ConfirmCommand()
-	switch {
-	case effect.Allows(reconcile.ResolveUnmerged):
-		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实合并未完成且目标可用后，可回复 " + confirm + " 明确授权恢复该操作。也可回复 /cancel 取消任务。"
-	case confirm != "":
-		return "先核对上一次运行。管理员可回复 /resume 回查已记录操作的结果。核实操作未完成且目标可用后，可回复 " + confirm + " （原样回复该命令）明确授权恢复该操作。也可回复 /cancel 取消任务。"
-	case effect.Kind == reconcile.VerifyMerge && effect.Allows(reconcile.Resume):
+	if effect.Allows(reconcile.ResolveUnmerged) {
+		return "管理员可回复 /resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）或 /cancel。"
+	}
+	switch effect.Kind {
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody, reconcile.None:
+		return "管理员可回复 /resume（核对远端状态，可安全继续时推进交付）或 /cancel。"
+	case reconcile.VerifyMerge:
 		return mergeVerificationHint + "核对上一次运行后，管理员可回复 /resume 完成合并提交核对并完成交付，或回复 /cancel 取消任务。"
-	case effect.Kind == reconcile.CloseIssue && effect.Allows(reconcile.Resume):
-		return "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 恢复源 Issue 关闭核对并完成交付，或回复 /cancel 取消任务。"
-	case effect.Allows(reconcile.Resume):
-		return "核对上一次运行后，管理员可回复 /resume 继续暂停的阶段，或回复 /cancel 取消任务。"
+	case reconcile.CloseIssue:
+		return "PR 已合并，正在核对源 Issue 是否关闭。核对上一次运行后，管理员可回复 /resume 核对并完成源 Issue 关闭，或回复 /cancel 取消任务。"
 	default:
 		return "待确认的操作记录无效，请人工检查。核对上一次运行后，管理员可回复 /cancel 取消任务。"
 	}

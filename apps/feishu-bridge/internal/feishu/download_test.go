@@ -463,3 +463,34 @@ func TestTokenCacheReuse(t *testing.T) {
 		t.Fatalf("token should be cached, endpoint hit %d times", calls.Load())
 	}
 }
+
+// TestTokenCacheInvalidateIf pins the conditional invalidation contract:
+// only the exact credential that was used and explicitly refused is evicted;
+// a newer refresh survives and an empty used token is a no-op.
+func TestTokenCacheInvalidateIf(t *testing.T) {
+	tc := newTokenCache("cli_a", "sec", "https://example.invalid", nil)
+	current := func() string {
+		tc.mu.Lock()
+		defer tc.mu.Unlock()
+		return tc.token
+	}
+	warm := func(tok string) {
+		tc.mu.Lock()
+		defer tc.mu.Unlock()
+		tc.token, tc.expireAt = tok, time.Now().Add(time.Hour)
+	}
+	warm("t-a")
+	tc.invalidateIf("t-b") // a newer refresh must never be evicted
+	if got := current(); got != "t-a" {
+		t.Fatalf("unrelated invalidation changed cache: %q", got)
+	}
+	tc.invalidateIf("t-a")
+	if got := current(); got != "" {
+		t.Fatalf("matching invalidation must evict, got %q", got)
+	}
+	warm("t-a")
+	tc.invalidateIf("") // no used credential: never clears
+	if got := current(); got != "t-a" {
+		t.Fatalf("empty used token must be a no-op, got %q", got)
+	}
+}

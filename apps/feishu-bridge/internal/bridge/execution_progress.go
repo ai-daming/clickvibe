@@ -493,7 +493,7 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 			line = executionResumedText
 		}
 	}
-	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true}
+	card := store.IntakeCard{Anchor: firstAnchor, Finished: final != "" || waiting, WaitingForInput: waiting, CardOnly: true, Phase: ref.state}
 	key := firstAnchor
 	if !first {
 		var previous store.OutboundPayload
@@ -517,7 +517,8 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 					}
 				}
 				appendExecutionStep(&card, executionResumedText, at)
-			case resumeCheck:
+			case resumeCheck && old.Phase == ref.state:
+				// Same active phase already persisted: nothing to update.
 				return nil
 			case final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
@@ -578,7 +579,10 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	case stateCancelled:
 		final = "任务已取消"
 	}
-	if final != "" || (executionActive(task.State) && !executionActive(binding.LastNotifiedState)) {
+	// Final states always refresh the card; active states refresh it on
+	// phase changes only — including direct active-to-active transitions —
+	// so same-active replays stay suppressed.
+	if final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
 		ref := boundTaskRef(route, binding, &task)
 		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil); err != nil {
 			return err

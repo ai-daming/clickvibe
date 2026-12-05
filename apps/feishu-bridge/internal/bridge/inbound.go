@@ -236,12 +236,17 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	command := ""
 	confirmed := false
+	effect := reconcile.Parse(detail.PendingEffect)
 	if !hasGuardDisqualifier(msg) {
-		// Exact command-to-intent interpretation is centralized in
-		// apps/internal/reconcile on the raw text (outer whitespace only —
-		// never normalized): only a command the journaled operation
-		// advertises is an action; free text is never classified.
-		if action, conf, ok := reconcile.Parse(detail.PendingEffect).Interpret(msg.Text); ok {
+		// Keep Feishu's case-insensitive /retry-merge spelling and send
+		// the exact command the daemon validates against the journal.
+		// Only outer whitespace is tolerated: punctuation, quotation
+		// marks, inline code spans and sentences are never this command.
+		if effect.Allows(reconcile.ResolveUnmerged) &&
+			strings.EqualFold(strings.TrimSpace(msg.Text), reconcile.RetryMergeCommand) {
+			msg.Text = reconcile.ResolveCommand
+		}
+		if action, conf, ok := effect.Interpret(msg.Text); ok {
 			command, confirmed = action, conf
 		}
 	}
@@ -251,17 +256,19 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 	}
 	if !isApprover(route, msg.SenderOpenID) {
 		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员。"+reconcileReplyInstructions(detail.PendingEffect), "not-approver")
+			"核对操作仅限项目管理员。"+reconcileReplyInstructions(detail.PendingEffect), "not-approver")
 	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	if confirmed {
-		// Bind explicit recovery to the attention that was open when the
-		// operator sent the command.
+	// Bind explicit recovery — and plain /resume on the journaled delivery
+	// writes (push / create_pr / update_pr_body) — to the attention that was
+	// open when the operator sent the command. Read-only merge resume, the
+	// known-merged inspection phases and /cancel stay ungated.
+	if confirmed || (command == reconcile.Resume && effect.Allows(reconcile.ResumeConfirm)) {
 		attention := detail.Attention
 		if msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt) {
-			s.logger().Info("recovery confirmation with stale or missing timestamp; prompting instead of authorizing",
+			s.logger().Info("recovery authorization with stale or missing timestamp; prompting instead of authorizing",
 				"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", attention.CreatedAt)
 			return s.enqueueHint(ctx, binding, msg,
 				"这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。", "stale-confirm")
