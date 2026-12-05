@@ -13,6 +13,43 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
+func TestTransportNoticeRendersOnlyFixedText(t *testing.T) {
+	for _, tc := range []struct {
+		action string
+		kind   transportNoticeKind
+		want   string
+	}{
+		{"reconnect 2/5", transportReconnect, "连接重试中（2/5）"},
+		{"reconnect 1/1", transportReconnect, "连接重试中（1/1）"},
+		{"reconnect 999/999", transportReconnect, "连接重试中（999/999）"},
+		{"reconnect", transportReconnect, "连接重试中"},
+		{"reconnect 02/5", transportReconnect, "连接重试中"},
+		{"reconnect 1/05", transportReconnect, "连接重试中"},
+		{"reconnect 0/5", transportReconnect, "连接重试中"},
+		{"reconnect 7/5", transportReconnect, "连接重试中"},
+		{"reconnect 1234/5", transportReconnect, "连接重试中"},
+		{"reconnect 1/1234", transportReconnect, "连接重试中"},
+		{"reconnect +2/5", transportReconnect, "连接重试中"},
+		{"reconnect ２/5", transportReconnect, "连接重试中"},
+		{"reconnect  2/5", transportReconnect, "连接重试中"},
+		{"reconnect\n2/5", transportReconnect, "连接重试中"},
+		{"reconnect 2/5 ", transportReconnect, "连接重试中"},
+		{"Reconnect 2/5", transportReconnect, "连接重试中"},
+		{"reconnect 2/5 Bearer private", transportReconnect, "连接重试中"},
+		{"fallback https", transportFallbackHTTPS, "已切换至 HTTPS 传输"},
+		{"fallback", transportFallback, "传输方式降级"},
+		{"fallback HTTPS", transportFallback, "传输方式降级"},
+		{"fallback https\n", transportFallback, "传输方式降级"},
+		{"fallback https://example.invalid/private", transportFallback, "传输方式降级"},
+		{"handoff unsafe", transportUnknown, ""},
+		{"", transportUnknown, ""},
+	} {
+		if kind, got := transportNotice(tc.action); kind != tc.kind || got != tc.want {
+			t.Errorf("transportNotice(%q) = (%v, %q), want (%v, %q)", tc.action, kind, got, tc.kind, tc.want)
+		}
+	}
+}
+
 func TestExecutionSearchShowsTheCommandArguments(t *testing.T) {
 	for _, tc := range []struct{ action, want string }{
 		{`bash cd web && rg -n 'onOpenAutoFocus|Drawer' src/ -A 3 | head -30`, `查找项目文件 · rg -n 'onOpenAutoFocus|Drawer' src/ -A 3`},

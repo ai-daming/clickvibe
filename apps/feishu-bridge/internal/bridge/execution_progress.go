@@ -322,6 +322,44 @@ func executionActivity(progress daemonclient.Progress) string {
 	return ""
 }
 
+const transportNoticeType = "transport_notice"
+
+type transportNoticeKind uint8
+
+const (
+	transportUnknown transportNoticeKind = iota
+	transportReconnect
+	transportFallback
+	transportFallbackHTTPS
+)
+
+var transportCount = regexp.MustCompile(`^reconnect ([1-9][0-9]{0,2})/([1-9][0-9]{0,2})$`)
+
+// Only exact wire forms earn the specific labels. A recognizable action
+// with malformed detail still gets its fixed, generic label.
+func transportNotice(action string) (transportNoticeKind, string) {
+	if action == "fallback https" {
+		return transportFallbackHTTPS, "已切换至 HTTPS 传输"
+	}
+	if match := transportCount.FindStringSubmatch(action); match != nil {
+		n, _ := strconv.Atoi(match[1])
+		total, _ := strconv.Atoi(match[2])
+		if n <= total {
+			return transportReconnect, "连接重试中（" + match[1] + "/" + match[2] + "）"
+		}
+	}
+	fields := strings.Fields(action)
+	if len(fields) > 0 {
+		switch strings.ToLower(fields[0]) {
+		case "reconnect":
+			return transportReconnect, "连接重试中"
+		case "fallback":
+			return transportFallback, "传输方式降级"
+		}
+	}
+	return transportUnknown, ""
+}
+
 func executionWorker(role string, id int64, actor string, turn int, label, title, status, activity string, at time.Time) *store.ExecutionWorker {
 	if role != "worker" || id == 0 {
 		return nil
@@ -468,24 +506,29 @@ func trimExecutionHistory(card *store.IntakeCard) {
 // The latest outbox snapshot is the card's durable timeline. Worker
 // activities continue filling it while the Lead awaits an answer.
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, false)
+	return err
+}
+
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, transport bool) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
-		return nil
+		return false, nil
 	}
 	waiting := ref.state == stateNeedsInput
 	active := executionActive(ref.state)
 	resumeCheck := active && line == "" && final == "" && worker == nil
 	if final == "" && !resumeCheck && (line == "" || (!active && !(waiting && worker != nil))) {
-		return nil
+		return false, nil
 	}
 	firstAnchor := executionCardKey(ref.issueKey)
 	latest, err := s.Store.LatestExecutionCardProgress(ctx, firstAnchor)
 	first := isNotFound(err)
 	if err != nil && !first {
-		return err
+		return false, err
 	}
 	if first {
 		if final != "" || (resumeCheck && ref.lastAttentionID == 0) {
-			return nil
+			return false, nil
 		}
 		if resumeCheck {
 			// A task can first enter Feishu while waiting for human action,
@@ -498,14 +541,14 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	if !first {
 		var previous store.OutboundPayload
 		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
-			return err
+			return false, err
 		}
 		if old := previous.IntakeCard; old != nil {
 			card.Anchor = old.Anchor
 			key = card.Anchor + "/update/" + eventID
 			card.LastExecutionEvent = old.LastExecutionEvent
 			if final != "" && old.Finished && final == previous.Text {
-				return nil
+				return false, nil
 			}
 			switch {
 			case active && old.Finished:
@@ -519,7 +562,7 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 				appendExecutionStep(&card, executionResumedText, at)
 			case resumeCheck && old.Phase == ref.state:
 				// Same active phase already persisted: nothing to update.
-				return nil
+				return false, nil
 			case final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
 				for _, oldLine := range old.Timeline {
@@ -532,14 +575,14 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	}
 	if id, err := strconv.ParseInt(eventID, 10, 64); err == nil {
 		if id <= card.LastExecutionEvent {
-			return nil
+			return false, nil
 		}
 		card.LastExecutionEvent = id
 	}
 	if worker != nil {
 		resolved, ok := updateExecutionWorker(&card, *worker)
 		if !ok {
-			return nil
+			return false, nil
 		}
 		if resolved == "" {
 			line = ""
@@ -548,7 +591,11 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 			line = strings.Replace(line, worker.Title, resolved, 1)
 		}
 	}
-	if line != "" {
+	if transport {
+		// Two distinct actors can have the same display title.
+		card.ExecutionSteps = append(card.ExecutionSteps, store.ExecutionStep{Text: line, At: at})
+		trimExecutionHistory(&card)
+	} else if line != "" {
 		appendExecutionStep(&card, line, at)
 	}
 	if waiting && final == "" {
@@ -556,13 +603,12 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	}
 	encoded, err := encodePayload(store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card})
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = s.Store.EnqueueOutbox(ctx, store.Outbox{
+	return s.Store.EnqueueOutbox(ctx, store.Outbox{
 		Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
 		RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
 	})
-	return err
 }
 
 func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task) error {

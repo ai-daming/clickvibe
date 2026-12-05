@@ -21,9 +21,27 @@ type nodeState struct {
 	resynced  bool
 	taskIndex map[string]taskRef         // daemon task id -> bound task reference
 	progress  map[string]*progressWindow // issue key -> aggregation window
+	// Keep the burst window bounded even during a long-running task.
+	transport     [128]recentTransportNotice
+	transportNext int
 	// revs tracks the highest task revision observed per task id within the
 	// active run so stale frames can never regress a fresh state decision.
 	revs map[string]int64
+}
+
+const transportNoticeWindow = 5 * time.Second
+
+type transportNoticeKey struct {
+	taskID  string
+	actorID string
+	role    string
+	runID   int64
+	kind    transportNoticeKind
+}
+
+type recentTransportNotice struct {
+	key transportNoticeKey
+	at  time.Time
 }
 
 type taskRef struct {
@@ -295,6 +313,13 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			s.logger().Warn("malformed run.progress payload dropped", "err", err)
 			return nil
 		}
+		kind, activity := transportUnknown, ""
+		if progress.Type == transportNoticeType {
+			kind, activity = transportNotice(progress.Action)
+			if kind == transportUnknown {
+				return nil
+			}
+		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
 			// Lazy live hydration: resumed streams skip the snapshot, so the
 			// first progress frame for an unknown task hydrates the index.
@@ -302,18 +327,24 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				return err
 			}
 		}
-		s.recordProgress(st, ev.ID, &progress)
-		activity := executionActivity(progress)
-		if activity == "" {
-			return nil
+		if kind == transportUnknown {
+			s.recordProgress(st, ev.ID, &progress)
+			activity = executionActivity(progress)
+			if activity == "" {
+				return nil
+			}
 		}
 		actor := executionRole(progress.Role, progress.RunID, progress.Label)
 		turn := executionActorTurn(progress.ActorID, progress.Attempt)
 		if progress.Role == "worker" {
 			actor = executionWorkerTitle(progress.Label, turn)
 		}
+		line := actor + " · " + activity
+		if kind != transportUnknown {
+			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line)
+		}
 		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
-		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, actor+" · "+activity, "", progress.TS, worker)
+		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, line, "", progress.TS, worker)
 	case "run.started", "run.finished":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
@@ -764,6 +795,25 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 	}
 	s.indexTask(st, *route, binding, &task)
 	return nil
+}
+
+func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string) error {
+	key := transportNoticeKey{taskID: progress.TaskID, actorID: progress.ActorID, kind: kind}
+	if key.actorID == "" {
+		key.role, key.runID = progress.Role, progress.RunID
+	}
+	now := s.now()
+	for _, last := range st.transport {
+		if last.key == key && now.Sub(last.at) < transportNoticeWindow {
+			return nil
+		}
+	}
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, nil, true)
+	if err == nil && stored {
+		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
+		st.transportNext = (st.transportNext + 1) % len(st.transport)
+	}
+	return err
 }
 
 // tickLoop periodically submits a maintenance closure to the coordinator.

@@ -1301,3 +1301,164 @@ func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
 		t.Fatalf("exactly one notification expected, got %d (%v)", got, pendingKeys(t, st))
 	}
 }
+
+func TestTransportNoticeStreamToCardOutbox(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	daemon := newMockDaemon()
+	ctx := t.Context()
+	seedBinding(t, st, testIssue, testRequester, stateRunning)
+	if err := st.UpdateBindingTask(ctx, testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	running := testTask(stateRunning)
+	daemon.setTask(running, nil)
+	daemon.setSnapshot([]daemonclient.Task{running}, "10")
+	startRunNode(t, svc, daemon)
+
+	waitCursor := func(want string) {
+		t.Helper()
+		waitFor(t, st, func() bool {
+			cursor, err := st.Cursor(ctx, testNode)
+			return err == nil && cursor == want
+		}, "SSE cursor "+want)
+	}
+	waitCursor("10")
+	send := func(id, kind, action string) {
+		t.Helper()
+		err := daemon.sendEvent(id, "run.progress", daemonclient.Progress{
+			TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Label: "组件接入",
+			Type: kind, Action: action, TS: clock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCursor(id)
+	}
+
+	anchor := executionCardKey(testIssue)
+	send("11", "thinking", "")
+	_, before := latestExecutionCard(t, st, anchor)
+	send("12", "transport_notice", "reconnect 2/5")
+	send("13", "transport_notice", "reconnect 3/5")
+	send("14", "transport_notice", "reconnect 2/5")
+	send("15", "transport_notice", "fallback https")
+	send("16", "transport_notice", "fallback https")
+	send("17", "transport_notice", "reconnect 4/5")
+	send("18", "transport_notice", "fallback https://example.invalid/private")
+	send("19", "future_notice", "fallback https")
+	send("20", "transport_notice", "fallback Bearer private")
+
+	item, after := latestExecutionCard(t, st, anchor)
+	want := []string{
+		"🛠️ 组件接入 · 正在分析",
+		"🛠️ 组件接入 · 连接重试中（2/5）",
+		"🛠️ 组件接入 · 已切换至 HTTPS 传输",
+		"🛠️ 组件接入 · 传输方式降级",
+	}
+	if got := timelineTexts(after.IntakeCard); !slices.Equal(got, want) {
+		t.Fatalf("timeline = %q, want %q", got, want)
+	}
+	if !slices.Equal(before.IntakeCard.Workers, after.IntakeCard.Workers) ||
+		after.IntakeCard.Anchor != anchor || after.IntakeCard.Finished {
+		t.Fatalf("transport notices changed worker rows or card lifecycle: %+v", after.IntakeCard)
+	}
+	if item.Key != anchor+"/update/18" || countKeys(t, st, anchor) != 4 {
+		t.Fatalf("unexpected outbox snapshots: %v", pendingKeys(t, st))
+	}
+}
+
+func TestTransportNoticeSuppressionScopeExpiryAndReplay(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	clock := newFakeClock()
+	svc.Now = clock.Now
+	otherIssue := "1b-coach/mr-1b#8"
+	tasks := map[string]taskRef{
+		"t1":    {issueKey: testIssue, state: stateRunning, mode: "compact"},
+		"t2":    {issueKey: otherIssue, state: stateRunning, mode: "compact"},
+		"quiet": {issueKey: "1b-coach/mr-1b#9", state: stateRunning, mode: "quiet"},
+	}
+	node := &nodeState{taskIndex: tasks}
+	send := func(id, task, actor string, run int64, action string) {
+		t.Helper()
+		sendRunFrame(t, svc, node, id, "run.progress", daemonclient.Progress{
+			TaskID: task, Role: "worker", ActorID: actor, RunID: run,
+			Label: "同名", Type: "transport_notice", Action: action, TS: clock.Now(),
+		})
+	}
+	send("21", "t1", "a", 8, "reconnect 1/5")
+	send("22", "t1", "b", 9, "reconnect 1/5")
+	send("23", "t2", "a", 8, "reconnect 1/5")
+	send("24", "t1", "", 8, "reconnect 2/5")
+	send("25", "t1", "", 9, "reconnect 2/5")
+	send("26", "t1", "", 9, "reconnect 3/5")
+	send("27", "quiet", "a", 8, "reconnect 1/5")
+	if got := countKeys(t, st, executionCardKey(tasks["quiet"].issueKey)); got != 0 {
+		t.Fatalf("quiet route emitted %d snapshots", got)
+	}
+	anchor := executionCardKey(testIssue)
+	item, card := latestExecutionCard(t, st, anchor)
+	if got := timelineTexts(card.IntakeCard); !slices.Equal(got, []string{
+		"🛠️ 同名 · 连接重试中（1/5）", "🛠️ 同名 · 连接重试中（1/5）",
+		"🛠️ 同名 · 连接重试中（2/5）", "🛠️ 同名 · 连接重试中（2/5）",
+	}) || item.Key != anchor+"/update/25" || len(card.IntakeCard.Workers) != 0 {
+		t.Fatalf("suppression crossed actor or legacy run identities: %s %q", item.Key, got)
+	}
+	if _, other := latestExecutionCard(t, st, executionCardKey(otherIssue)); len(other.IntakeCard.ExecutionSteps) != 1 {
+		t.Fatalf("suppression crossed tasks: %q", timelineTexts(other.IntakeCard))
+	}
+
+	// A cache reset still leaves the durable event-ID guard in place.
+	node = &nodeState{taskIndex: tasks}
+	send("25", "t1", "", 9, "reconnect 2/5")
+	if replay, _ := latestExecutionCard(t, st, anchor); replay.ID != item.ID {
+		t.Fatalf("replayed event added snapshot %s", replay.Key)
+	}
+	send("28", "t1", "a", 8, "reconnect 2/5")
+	clock.Advance(transportNoticeWindow)
+	send("29", "t1", "a", 8, "reconnect 3/5")
+	if latest, _ := latestExecutionCard(t, st, anchor); latest.Key != anchor+"/update/29" {
+		t.Fatalf("expired window suppressed notice: %s", latest.Key)
+	}
+}
+
+func TestTransportNoticeStoreFailureStaysReplayable(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	node := &nodeState{taskIndex: map[string]taskRef{
+		"t1": {issueKey: testIssue, state: stateRunning, mode: "compact"},
+	}}
+	data, err := json.Marshal(daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1",
+		Type: "transport_notice", Action: "reconnect 1/5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec("CREATE TRIGGER reject_transport_snapshot BEFORE INSERT ON outbox " +
+			"BEGIN SELECT RAISE(ABORT, 'test transport snapshot failure'); END")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	event := daemonclient.Event{ID: "201", Type: "run.progress", Data: data}
+	for range 2 {
+		if err := svc.handleEvent(t.Context(), node, event); err == nil || !strings.Contains(err.Error(), "test transport snapshot failure") {
+			t.Fatalf("store failure should propagate on each delivery, got %v", err)
+		}
+	}
+	if err := st.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec("DROP TRIGGER reject_transport_snapshot")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.handleEvent(t.Context(), node, event); err != nil {
+		t.Fatal(err)
+	}
+	_, payload := latestExecutionCard(t, st, executionCardKey(testIssue))
+	if payload.IntakeCard.LastExecutionEvent != 201 {
+		t.Fatalf("failed write prevented replay: %+v", payload.IntakeCard)
+	}
+}
