@@ -163,6 +163,8 @@ Use CHANGES_REQUIRED for a code, test or PR description defect the Lead can fix.
 Use WAIT for an external or environment blocker, or an unresolved contract that
 needs a human decision and cannot be resolved by Lead rework. Explain what would unblock review.
 Use findings for brief string summaries and structuredFindings for objects with severity and summary.
+Calibrate blocking findings by real-world reachability and cost-benefit: only mark blocking=true for CRITICAL defects or WARNING defects reachable in normal flow or a single common failure. Compound rare-failure chains (e.g., hot-upgrade timing combined with manual config removal or a locked worktree) without silent data corruption or security impact must be non-blocking WARNING/follow-up items and must NOT trip or sustain DESIGN_TRIPPED.
+On re-review, prioritize convergence: verify prior blockers and regressions introduced by the new delta rather than stacking progressively rarer fault-injection chains.
 APPROVE cannot contain critical or blocking findings, an incomplete scope audit, or a tripped breaker.
 
 %s

@@ -38,10 +38,12 @@ No circuit breaker is active. A first observed violation is handled through the 
 
 ### `DESIGN_TRIPPED`
 
-Use this state when either condition holds:
+Use this state when either condition holds **for a blocking-grade violation** (`CRITICAL`, or a `WARNING` reachable in normal flow or a single common failure without an adequate safety net):
 
-1. The same anchored invariant has a second independently reachable violating enforcement point, whether found on the same head or a later head.
-2. After a repair, another enforcement point already inside the previously declared scope still violates the invariant.
+1. The same anchored invariant has a second independently reachable blocking-grade violating enforcement point, whether found on the same head or a later head.
+2. After a repair, another blocking-grade enforcement point already inside the previously declared scope still violates the invariant.
+
+Do **not** trip or sustain `DESIGN_TRIPPED` solely for non-blocking `WARNING` findings or compound rare-failure chains (e.g., hot-upgrade timing combined with concurrent manual config deletion or a locked worktree) that do not cause silent data corruption or security exposure; record those as non-blocking follow-up and release the breaker (`RELEASED`) once blocking violations are closed.
 
 This state means local example patches are no longer sufficient evidence of closure. It does not prescribe a particular architecture; a shared enforcement mechanism, exhaustive local corrections, deletion, or another minimal sufficient design may all be valid if they cover the frozen universe.
 
