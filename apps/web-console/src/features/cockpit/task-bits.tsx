@@ -2,7 +2,7 @@ import { TriangleAlert } from 'lucide-react'
 import { Link } from 'react-router'
 import { ATTENTION_STATES, type AttentionRecord, isTerminalTaskState, type TaskRecord } from '@/api/tasks'
 import { Button } from '@/components/ui/button'
-import { attentionForTask } from '@/features/cockpit/event-cache'
+import { type AttentionRecoveryFailure, attentionForTask } from '@/features/cockpit/event-cache'
 import { type ApiFailure, describeSessionFailure } from '@/lib/api-error'
 import { cn } from '@/lib/utils'
 
@@ -144,4 +144,58 @@ export function TasksErrorCard({
 
 export function failureMessage(error: ApiFailure): string {
   return describeSessionFailure(error)
+}
+
+/**
+ * Shared failure notice for the missing-prompt detail reads, rendered in
+ * place inside the attention queue on both Tasks and Attention. Shows the
+ * bounded, single-line, redacted cause per failed task; while a retry pass
+ * runs the action is disabled and announces the active attempt. A terminal
+ * (non-retryable) failure shows its cause without a retry action — those
+ * re-read automatically with the next task snapshot instead.
+ */
+export function AttentionRecoveryNotice({
+  failures,
+  busy,
+  onRetry,
+}: {
+  failures: ReadonlyArray<AttentionRecoveryFailure>
+  busy: boolean
+  onRetry: () => void
+}) {
+  if (failures.length === 0) return null
+  const retryable = failures.some((failure) => failure.retryable)
+  return (
+    <div
+      role="alert"
+      data-testid="attention-recovery"
+      className="mt-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 shadow-sm"
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+        <div className="min-w-0 flex-1 space-y-1">
+          {failures.map((failure) => (
+            <p key={failure.taskId} data-testid="attention-recovery-message" className="min-w-0 wrap-anywhere">
+              {failure.message}
+            </p>
+          ))}
+        </div>
+      </div>
+      {/* Terminal-only notices never get a retry action, not even while an
+          automatic attempt is busy — they re-read with the next snapshot. */}
+      {retryable ? (
+        <Button
+          variant="outline"
+          size="sm"
+          className="mt-2 min-h-10"
+          onClick={onRetry}
+          disabled={busy}
+          aria-busy={busy}
+          data-testid="attention-recovery-retry"
+        >
+          {busy ? 'Retrying missing prompts…' : 'Retry missing prompts'}
+        </Button>
+      ) : null}
+    </div>
+  )
 }

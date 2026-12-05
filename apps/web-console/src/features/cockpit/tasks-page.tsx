@@ -2,8 +2,15 @@ import { ListTodo } from 'lucide-react'
 import { useState } from 'react'
 import { type AttentionRecord, TASK_STATES, type TaskRecord } from '@/api/tasks'
 import { NodeStatusCard } from '@/components/node-status-card'
-import { needsAttention, useCockpitStore } from '@/features/cockpit/event-cache'
-import { byRecentUpdate, failureMessage, STATE_LABELS, TaskList, TasksErrorCard } from '@/features/cockpit/task-bits'
+import { needsAttention, retryAttentionRecovery, useCockpitStore } from '@/features/cockpit/event-cache'
+import {
+  AttentionRecoveryNotice,
+  byRecentUpdate,
+  failureMessage,
+  STATE_LABELS,
+  TaskList,
+  TasksErrorCard,
+} from '@/features/cockpit/task-bits'
 import { useTasks } from '@/features/cockpit/use-tasks'
 
 const BOARD_GROUPS: ReadonlyArray<{ key: string; heading: string; states: readonly string[] }> = [
@@ -29,6 +36,8 @@ function matchesSearch(task: TaskRecord, needle: string): boolean {
 export function TasksPage() {
   const query = useTasks()
   const resyncPending = useCockpitStore((state) => state.tasksResyncPending)
+  const recoveryFailures = useCockpitStore((state) => state.attentionRecoveryFailures)
+  const recoveryBusy = useCockpitStore((state) => state.attentionRecoveryBusy)
   const [search, setSearch] = useState('')
   const [stateFilter, setStateFilter] = useState('all')
   const [view, setView] = useState<'board' | 'list'>('board')
@@ -78,6 +87,11 @@ export function TasksPage() {
             ) : (
               <TaskList tasks={attention} attentions={attentions} />
             )}
+            <AttentionRecoveryNotice
+              failures={recoveryFailures}
+              busy={recoveryBusy}
+              onRetry={() => retryAttentionRecovery()}
+            />
           </section>
 
           <div

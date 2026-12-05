@@ -10,6 +10,7 @@ import {
   ingestStreamEvent,
   mergeTasksData,
   needsAttention,
+  retryAttentionRecovery,
   setAttentionRecoveryHooks,
   useCockpitStore,
 } from '@/features/cockpit/event-cache'
@@ -115,6 +116,11 @@ beforeEach(() => {
   queryClient.clear()
   readySession()
   setAttentionRecoveryHooks({ fetchImpl: notFoundFetch, sleep: instantSleep })
+  useCockpitStore.setState({
+    tasksResyncPending: false,
+    attentionRecoveryFailures: [],
+    attentionRecoveryBusy: false,
+  })
 })
 
 describe('snapshot commit and live updates', () => {
@@ -1036,5 +1042,340 @@ describe('scoped attention recovery via GET /api/v1/tasks/{id}', () => {
     commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '8' })
     await flush()
     expect(calls).toBe(1)
+  })
+})
+
+describe('missing-prompt recovery failure diagnostics (F4)', () => {
+  const openPrompt = {
+    id: 1,
+    task_id: 't-abc',
+    kind: 'needs_input',
+    status: 'open',
+    prompt_text: 'Choose the target branch',
+    revision: 5,
+  }
+
+  type useCockpitStoreState = ReturnType<typeof useCockpitStore.getState>
+
+  function failures(): useCockpitStoreState['attentionRecoveryFailures'] {
+    return useCockpitStore.getState().attentionRecoveryFailures
+  }
+
+  function callsFor(calls: string[], id: string): number {
+    return calls.filter((entry) => entry === id).length
+  }
+
+  it('surfaces a bounded redacted phase diagnostic after the attempts exhaust on 503', async () => {
+    let calls = 0
+    // Multiline, oversized, and carrying the session token plus bearer and
+    // GitHub token shapes: all must collapse into one bounded redacted line.
+    const unavailableFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'unavailable',
+            message:
+              'fixture detail temporarily unavailable\nleaking tok and Bearer ghu_ZZsecret9x and github_pat_AAAAbbbbCCCCdddd1111\n' +
+              'proxy note: '.padEnd(400, 'x'),
+          },
+        }),
+        { status: 503 },
+      )
+    }
+    setAttentionRecoveryHooks({ fetchImpl: unavailableFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(3))
+
+    // The rows and the live attention queue are retained...
+    expect(cachedTasks()).toHaveLength(1)
+    expect(needsAttention(cachedTasks()[0]!, cachedData()?.attentions)).toBe(true)
+    expect(getTaskAttention('t-abc')).toBeUndefined()
+    // ...and the exhausted read left a phase-specific diagnostic plus action state.
+    expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false)
+    expect(failures()).toHaveLength(1)
+    const failure = failures()[0]!
+    expect(failure).toMatchObject({ taskId: 't-abc', revision: 5, state: 'needs_input', retryable: true })
+    expect(failure.message).toContain('Recovering the missing prompt for task t-abc failed (HTTP 503)')
+    expect(failure.message).toContain('fixture detail temporarily unavailable')
+    // Redacted (session token, bearer credential, GitHub token shape),
+    // bounded, single-line.
+    expect(failure.message).toContain('***')
+    expect(failure.message).not.toContain('tok')
+    expect(failure.message).not.toContain('ghu_')
+    expect(failure.message).not.toContain('github_pat')
+    expect(failure.message).not.toMatch(/[\r\n]/)
+    expect(failure.message.length).toBeLessThanOrEqual(280)
+  })
+
+  it('manual retry re-asks only retryable missing entries, coalesces repeated clicks and shows the active attempt', async () => {
+    const calls: string[] = []
+    let gated = false
+    let release: (() => void) | undefined
+    const selectiveFetch: typeof fetch = async (input) => {
+      const id = decodeURIComponent(String(input).split('/').pop() ?? '')
+      calls.push(id)
+      if (id === 't-b') {
+        return new Response(JSON.stringify({ error: { code: 'not_found', message: 'task not found' } }), {
+          status: 404,
+        })
+      }
+      if (!gated) {
+        return new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 })
+      }
+      return new Promise<Response>((resolve) => {
+        release = () => {
+          gated = false // later attempts resolve instantly, still failing
+          resolve(new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 }))
+        }
+      })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: selectiveFetch, sleep: instantSleep })
+    commitSnapshot({
+      tasks: [
+        task({ id: 't-a', state: 'needs_input', revision: 5 }),
+        task({ id: 't-b', state: 'reconcile', revision: 5 }),
+      ],
+      streamCursor: '5',
+    })
+    // Automatic pass: the retryable 503 exhausts its three attempts, the
+    // terminal 404 stops after one — both keep a failure diagnostic.
+    await vi.waitFor(() => expect(calls).toHaveLength(4))
+    await vi.waitFor(() => expect(failures()).toHaveLength(2))
+    expect(failures().find((f) => f.taskId === 't-a')?.retryable).toBe(true)
+    expect(failures().find((f) => f.taskId === 't-b')?.retryable).toBe(false)
+    expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false)
+
+    // Manual action: only the retryable entry is re-asked (still capped at
+    // three attempts), repeated clicks while busy are ignored, and the busy
+    // state distinguishes the active attempt.
+    gated = true
+    retryAttentionRecovery()
+    retryAttentionRecovery()
+    await vi.waitFor(() => expect(callsFor(calls, 't-a')).toBe(4))
+    expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(true)
+    expect(callsFor(calls, 't-b')).toBe(1) // terminal entry is not retried by the action
+
+    release?.()
+    await vi.waitFor(() => expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false))
+    expect(callsFor(calls, 't-a')).toBe(6) // one pass, three attempts total
+    expect(callsFor(calls, 't-b')).toBe(1)
+    expect(failures()).toHaveLength(2) // still failing; diagnostics stay
+  })
+
+  it('clears diagnostics on a recovered prompt or an authoritative null detail and stops re-asking', async () => {
+    const calls: string[] = []
+    const pendingNull = deferred<Response>()
+    const recoveringFetch: typeof fetch = async (input) => {
+      const id = decodeURIComponent(String(input).split('/').pop() ?? '')
+      calls.push(id)
+      const attempts = callsFor(calls, id)
+      if (attempts <= 3) {
+        return new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 })
+      }
+      if (id === 't-b') return pendingNull.promise
+      return Response.json({
+        ...task({ id, state: 'needs_input', revision: 5 }),
+        attention: { ...openPrompt, task_id: 't-a', prompt_text: 'prompt-a' },
+      })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: recoveringFetch, sleep: instantSleep })
+    commitSnapshot({
+      tasks: [
+        task({ id: 't-a', state: 'needs_input', revision: 5 }),
+        task({ id: 't-b', state: 'ready_to_merge', revision: 5 }),
+      ],
+      streamCursor: '5',
+    })
+    await vi.waitFor(() => expect(calls).toHaveLength(6))
+    await vi.waitFor(() => expect(failures()).toHaveLength(2))
+
+    // The next commit's automatic pass succeeds for t-a and answers t-b
+    // with an authoritative null: both diagnostics clear, only t-a shows
+    // a prompt, and no fabricated prompt appears for t-b.
+    commitSnapshot({
+      tasks: [
+        task({ id: 't-a', state: 'needs_input', revision: 5 }),
+        task({ id: 't-b', state: 'ready_to_merge', revision: 5 }),
+      ],
+      streamCursor: '6',
+    })
+    await vi.waitFor(() => expect(calls).toHaveLength(8))
+    await vi.waitFor(() => expect(getTaskAttention('t-a')?.prompt_text).toBe('prompt-a'))
+    expect(failures().map(({ taskId }) => taskId)).toEqual(['t-b'])
+    pendingNull.resolve(
+      Response.json({ ...task({ id: 't-b', state: 'ready_to_merge', revision: 5 }), attention: null }),
+    )
+    await vi.waitFor(() => expect(failures()).toHaveLength(0))
+    expect(getTaskAttention('t-b')).toBeUndefined()
+
+    // The verdicts hold at the captured cursor: a commit it covers asks
+    // nothing further.
+    commitSnapshot({
+      tasks: [
+        task({ id: 't-a', state: 'needs_input', revision: 5 }),
+        task({ id: 't-b', state: 'ready_to_merge', revision: 5 }),
+      ],
+      streamCursor: '6',
+    })
+    await flush()
+    expect(calls).toHaveLength(8)
+  })
+
+  it('clears diagnostics on stream answers, task-leave, resync and logout, and skips stale failure records', async () => {
+    let calls = 0
+    let hang = false
+    let release: (() => void) | undefined
+    const clearingFetch: typeof fetch = async () => {
+      calls += 1
+      if (!hang) {
+        return new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 })
+      }
+      return new Promise<Response>((resolve) => {
+        release = () =>
+          resolve(new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 }))
+      })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: clearingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(3))
+    expect(failures()).toHaveLength(1)
+
+    // The stream answers the prompt: the diagnostic clears in place.
+    ingestStreamEvent(event('6', 'attention.changed', openPrompt))
+    expect(getTaskAttention('t-abc')).toBeDefined()
+    expect(failures()).toHaveLength(0)
+
+    // A resync starts a clean era: no stale diagnostics survive.
+    expect(beginTasksResync('100')).toBe(true)
+    expect(failures()).toHaveLength(0)
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '100' })
+    await vi.waitFor(() => expect(calls).toBe(6))
+    expect(failures()).toHaveLength(1)
+
+    // The task leaving the attention states on a live frame clears it too.
+    ingestStreamEvent(event('101', 'task.updated', task({ revision: 6, state: 'reviewing' })))
+    expect(failures()).toHaveLength(0)
+
+    // A failure landing after the task moved on is never recorded.
+    hang = true
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 6 })], streamCursor: '110' })
+    await vi.waitFor(() => expect(calls).toBe(7))
+    ingestStreamEvent(event('111', 'task.updated', task({ revision: 7, state: 'reviewing' })))
+    release?.()
+    hang = false
+    await flush()
+    expect(failures()).toHaveLength(0)
+
+    // Logout wipes the remaining diagnostics with the session.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 7 })], streamCursor: '120' })
+    await vi.waitFor(() => expect(calls).toBe(10))
+    expect(failures()).toHaveLength(1)
+    useSessionStore.getState().logout()
+    useSessionStore.setState({ sessionId: useSessionStore.getState().sessionId + 1 })
+    expect(failures()).toHaveLength(0)
+    expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false)
+  })
+
+  it('diagnostics and the manual retry issue no additional tasks-list reads', async () => {
+    const sessionId = useSessionStore.getState().sessionId
+    let listCalls = 0
+    let detailCalls = 0
+    const unavailableFetch: typeof fetch = async () => {
+      detailCalls += 1
+      return new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: unavailableFetch, sleep: instantSleep })
+    const observer = new QueryObserver(queryClient, {
+      queryKey: TASKS_KEY,
+      queryFn: createTasksQueryFn('tok', sessionId, async () => {
+        listCalls += 1
+        return Response.json({ tasks: [task({ state: 'needs_input', revision: 5 })], stream_cursor: '5' })
+      }),
+      structuralSharing: (oldData: unknown, newData: unknown): TasksCacheData =>
+        mergeTasksData(oldData as TasksCacheData | undefined, newData as TasksCacheData),
+    })
+    const unsubscribe = observer.subscribe(() => {})
+    try {
+      await vi.waitFor(() => expect(listCalls).toBe(1))
+      await vi.waitFor(() => expect(failures()).toHaveLength(1))
+      expect(detailCalls).toBe(3)
+
+      // The in-place action re-asks details only; the list query stays put.
+      retryAttentionRecovery()
+      await vi.waitFor(() => expect(detailCalls).toBe(6))
+      await flush()
+      expect(listCalls).toBe(1)
+      expect(useSessionStore.getState().phase).toBe('ready')
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('drops a settled failure when the task advances revision while still awaiting input', async () => {
+    let calls = 0
+    const failingFetch: typeof fetch = async () => {
+      calls += 1
+      return new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: failingFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(3))
+    expect(failures()).toHaveLength(1)
+
+    // A live revision update keeps the task awaiting input: the diagnostic
+    // pinned to the old revision is obsolete and must not back a Retry.
+    ingestStreamEvent(event('6', 'task.updated', task({ revision: 6, state: 'needs_input' })))
+    expect(cachedTasks()[0]).toMatchObject({ revision: 6, state: 'needs_input' })
+    expect(needsAttention(cachedTasks()[0]!, cachedData()?.attentions)).toBe(true)
+    expect(failures()).toHaveLength(0)
+
+    // The next snapshot's automatic pass re-asks and settles at the new
+    // revision (existing next-snapshot retry behavior preserved).
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 6 })], streamCursor: '7' })
+    await vi.waitFor(() => expect(calls).toBe(6))
+    expect(failures()).toHaveLength(1)
+    expect(failures()[0]).toMatchObject({ taskId: 't-abc', revision: 6, state: 'needs_input', retryable: true })
+  })
+
+  it('discards a held final 503 answered after a higher list cursor and records only the fresh gated attempt', async () => {
+    let calls = 0
+    const releases: Array<() => void> = []
+    const held503 = (): Response =>
+      new Response(JSON.stringify({ error: { code: 'unavailable', message: 'down' } }), { status: 503 })
+    const heldFetch: typeof fetch = async () => {
+      calls += 1
+      // Only the stale final attempt (call 3) and the rerun's first fresh
+      // attempt (call 4) are held; later retries answer instantly.
+      if (calls <= 2 || calls >= 5) return held503()
+      return new Promise<Response>((resolve) => {
+        releases.push(() => resolve(held503()))
+      })
+    }
+    setAttentionRecoveryHooks({ fetchImpl: heldFetch, sleep: instantSleep })
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '5' })
+    await vi.waitFor(() => expect(calls).toBe(3))
+    expect(failures()).toHaveLength(0)
+
+    // A higher list cursor commits while the final attempt is still held:
+    // the rerun waits for the running pass, so no new attempt starts yet.
+    commitSnapshot({ tasks: [task({ state: 'needs_input', revision: 5 })], streamCursor: '9' })
+    await flush()
+    expect(calls).toBe(3)
+
+    // The stale attempt answers at its outdated cursor: it is discarded —
+    // never retried and never recorded against the newer cursor.
+    releases[0]?.()
+    await vi.waitFor(() => expect(calls).toBe(4))
+    expect(failures()).toHaveLength(0)
+    expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(true)
+
+    // The rerun's fresh (gated) attempt answers at its own captured cursor
+    // and settles into a diagnostic through the normal bounded retries.
+    releases[1]?.()
+    await vi.waitFor(() => expect(failures()).toHaveLength(1))
+    expect(calls).toBe(6)
+    expect(failures()[0]).toMatchObject({ taskId: 't-abc', revision: 5, state: 'needs_input', retryable: true })
+    expect(useCockpitStore.getState().attentionRecoveryBusy).toBe(false)
   })
 })

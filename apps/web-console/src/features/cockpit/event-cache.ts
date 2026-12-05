@@ -15,7 +15,13 @@ import {
   type TaskRecord,
   type TasksCacheData,
 } from '@/api/tasks'
-import { asApiFailure, describeSessionFailure, isRetryable } from '@/lib/api-error'
+import {
+  type ApiFailure,
+  asApiFailure,
+  describeControlFailure,
+  describeSessionFailure,
+  isRetryable,
+} from '@/lib/api-error'
 import type { SSEMessage } from '@/lib/sse'
 import { useSessionStore } from '@/session/store'
 
@@ -88,11 +94,110 @@ let lastNodeRefreshMs = 0
 /** Timestamp of the most recent heartbeat actually patched into the cache. */
 let lastAppliedHeartbeatMs = 0
 
-/** Small reactive store so pages can render the task-snapshot recovery. */
-export const useCockpitStore = create<{ tasksResyncPending: boolean }>()(() => ({ tasksResyncPending: false }))
+/**
+ * One failed missing-prompt detail read, keyed by task and pinned to the
+ * exact pending revision/state it was captured at. `message` is the
+ * phase-specific, bounded, single-line, redacted cause; `retryable` marks
+ * transient read failures (the only kind the manual Retry action re-asks).
+ */
+export interface AttentionRecoveryFailure {
+  taskId: string
+  revision: number
+  state: string
+  message: string
+  retryable: boolean
+}
+
+/** Stable empty identity so idle syncs never churn subscribers. */
+const NO_RECOVERY_FAILURES: AttentionRecoveryFailure[] = []
+
+/**
+ * Small reactive store so pages can render the task-snapshot recovery and
+ * the failed missing-prompt diagnostics with their in-place Retry action.
+ */
+export const useCockpitStore = create<{
+  tasksResyncPending: boolean
+  attentionRecoveryFailures: AttentionRecoveryFailure[]
+  attentionRecoveryBusy: boolean
+}>()(() => ({
+  tasksResyncPending: false,
+  attentionRecoveryFailures: NO_RECOVERY_FAILURES,
+  attentionRecoveryBusy: false,
+}))
 
 function setTasksResyncPending(pending: boolean): void {
   useCockpitStore.setState({ tasksResyncPending: pending })
+}
+
+/** Failed detail reads by task id; at most one (the latest) per task. */
+const recoveryFailures = new Map<string, AttentionRecoveryFailure>()
+
+/** Materialize the failure map into the store (sorted, change-detected). */
+function syncRecoveryFailures(): void {
+  const busy = recoveryRunning
+  if (recoveryFailures.size === 0) {
+    const state = useCockpitStore.getState()
+    if (state.attentionRecoveryFailures.length === 0 && state.attentionRecoveryBusy === busy) return
+    useCockpitStore.setState({ attentionRecoveryFailures: NO_RECOVERY_FAILURES, attentionRecoveryBusy: busy })
+    return
+  }
+  const failures = Array.from(recoveryFailures.values()).sort((a, b) =>
+    a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0,
+  )
+  const previous = useCockpitStore.getState().attentionRecoveryFailures
+  const unchanged =
+    useCockpitStore.getState().attentionRecoveryBusy === busy &&
+    previous.length === failures.length &&
+    previous.every((item, index) => {
+      const next = failures[index]!
+      return (
+        item.taskId === next.taskId &&
+        item.revision === next.revision &&
+        item.state === next.state &&
+        item.message === next.message &&
+        item.retryable === next.retryable
+      )
+    })
+  if (unchanged) return
+  useCockpitStore.setState({ attentionRecoveryFailures: failures, attentionRecoveryBusy: busy })
+}
+
+/**
+ * Drop failures for tasks that no longer wait for a missing prompt: the
+ * prompt arrived (stream or detail), an authoritative null answered it, or
+ * the task left the attention states on a newer accepted update/snapshot.
+ */
+function pruneRecoveryFailures(cacheArg?: TasksCacheData): void {
+  if (recoveryFailures.size === 0) return
+  const pending = new Map(pendingPrompts(cacheArg).map((item) => [item.id, item]))
+  let changed = false
+  for (const [id, failure] of recoveryFailures) {
+    const entry = pending.get(id)
+    // Exact id/revision/state match: a newer revision still awaiting input
+    // invalidates the settled diagnostic (its retry action would be stale).
+    if (entry === undefined || entry.revision !== failure.revision || entry.state !== failure.state) {
+      recoveryFailures.delete(id)
+      changed = true
+    }
+  }
+  if (changed) syncRecoveryFailures()
+}
+
+/** Resync and session changes start a clean era: no stale diagnostics. */
+function clearRecoveryFailures(): void {
+  if (recoveryFailures.size === 0) return
+  recoveryFailures.clear()
+  syncRecoveryFailures()
+}
+
+/**
+ * The attention queue's in-place Retry action: one bounded pass over the
+ * still-missing entries whose last failure was retryable (same scope,
+ * concurrency and attempt cap as the automatic pass). Repeated clicks while
+ * a pass runs are ignored — never queued, never duplicated.
+ */
+export function retryAttentionRecovery(): void {
+  startAttentionRecovery('retryable')
 }
 
 function currentTasks(): TasksCacheData | undefined {
@@ -330,12 +435,14 @@ function applyLive(kind: StreamKind, payload: TaskRecord | AttentionRecord): voi
     const attentions = tasks === cache.tasks ? cache.attentions : pruneAttentionForTask(cache.attentions, task)
     if (tasks !== cache.tasks || attentions !== cache.attentions) {
       queryClient.setQueryData(TASKS_KEY, { ...cache, tasks, attentions, snapshot: false })
+      pruneRecoveryFailures()
     }
     return
   }
   const attentions = applyAttentionToOverlay(cache.attentions, cache.tasks, payload as AttentionRecord)
   if (attentions !== cache.attentions) {
     queryClient.setQueryData(TASKS_KEY, { ...cache, attentions, snapshot: false })
+    pruneRecoveryFailures()
   }
 }
 
@@ -450,11 +557,19 @@ export function mergeTasksData(oldData: TasksCacheData | undefined, newData: Tas
   attentions = pruneAttentionForSnapshot(attentions, tasks)
   recoveryActive = false
   setTasksResyncPending(false)
+  // Prune against the freshly merged object: the query has not written it
+  // yet, so a currentTasks() read here would still see the previous cache.
+  const merged = { tasks, cursor: newData.cursor, epoch: newData.epoch, snapshot: false, attentions }
+  pruneRecoveryFailures(merged)
   // The commit is the only recovery trigger: resync, initial load or a
   // refresh that still finds prompts unknown to the overlay. Deferred one
-  // microtask so the scan reads the cache this commit actually wrote.
-  queueMicrotask(scheduleAttentionRecovery)
-  return { tasks, cursor: newData.cursor, epoch: newData.epoch, snapshot: false, attentions }
+  // microtask so the scan reads the cache this commit actually wrote, and
+  // guarded by the committed epoch so a stale callback never fires.
+  const committedEpoch = newData.epoch
+  queueMicrotask(() => {
+    if (timeline.epoch === committedEpoch) scheduleAttentionRecovery()
+  })
+  return merged
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +608,7 @@ export function beginTasksResync(resyncCursor: string): boolean {
   // endpoint after the fresh snapshot commits, never from the stream.
   nullAttentionCursor.clear()
   stopAttentionRecovery()
+  clearRecoveryFailures()
   setTasksResyncPending(true)
   // Old-timeline attention overlays cannot survive the epoch reset.
   const cache = currentTasks()
@@ -535,6 +651,7 @@ function resetCockpitTimeline(): void {
   lastNodeRefreshMs = 0
   lastAppliedHeartbeatMs = 0
   stopAttentionRecovery()
+  clearRecoveryFailures()
   setTasksResyncPending(false)
 }
 
@@ -597,9 +714,13 @@ interface CapturedRequest {
   task: TaskRecord
 }
 
-/** Attention-state tasks whose open prompt is still unknown to the overlay. */
-function pendingPrompts(): PendingPrompt[] {
-  const cache = currentTasks()
+/**
+ * Attention-state tasks whose open prompt is still unknown to the overlay.
+ * `cache` defaults to the live cache read; snapshot commits pass the freshly
+ * merged object instead (the query has not written it yet).
+ */
+function pendingPrompts(cacheArg?: TasksCacheData): PendingPrompt[] {
+  const cache = cacheArg ?? currentTasks()
   if (cache === undefined || timeline.cacheEpoch !== timeline.epoch) return []
   return cache.tasks.flatMap((task) => {
     if (!isAttentionState(task.state)) return []
@@ -623,40 +744,71 @@ function capturePendingRequest(pending: PendingPrompt): CapturedRequest | undefi
   const task = cache.tasks.find((item) => item.id === pending.id)
   if (task === undefined || task.revision !== pending.revision || task.state !== pending.state) return undefined
   if (attentionForTask(cache.attentions, task) !== undefined) return undefined
+  // An authoritative null verdict covering the current cursor is a known
+  // answer too: there is nothing left to capture for this pending prompt.
+  const verdict = nullAttentionCursor.get(pending.id)
+  if (verdict !== undefined && compareCursors(cache.cursor, verdict) <= 0) return undefined
   return { cursor: cache.cursor, task }
 }
 
-/** Snapshot commits are the only trigger; concurrent commits coalesce. */
+type RecoveryScope = 'all' | 'retryable'
+
+/** Snapshot commits are the only automatic trigger; concurrent commits coalesce. */
 function scheduleAttentionRecovery(): void {
+  startAttentionRecovery('all')
+}
+
+/**
+ * One recovery pass. Automatic ('all') passes re-ask every still-missing
+ * prompt; the manual Retry action ('retryable') re-asks only the entries
+ * whose last failure was a transient read failure — never terminal ones.
+ * While a pass runs, repeated manual clicks are ignored and automatic
+ * triggers coalesce into a single rerun of the full automatic scope.
+ */
+function startAttentionRecovery(scope: RecoveryScope): void {
   if (useSessionStore.getState().phase !== 'ready') return
   if (recoveryRunning) {
-    recoveryRerun = true
+    if (scope === 'all') recoveryRerun = true
     return
   }
   recoveryRunning = true
-  void runAttentionRecovery().finally(() => {
+  syncRecoveryFailures()
+  void runAttentionRecovery(scope).finally(() => {
     recoveryRunning = false
+    syncRecoveryFailures()
     if (recoveryRerun) {
       recoveryRerun = false
-      scheduleAttentionRecovery()
+      startAttentionRecovery('all')
     }
   })
 }
 
-async function runAttentionRecovery(): Promise<void> {
+async function runAttentionRecovery(scope: RecoveryScope): Promise<void> {
   const controller = new AbortController()
   recoveryController = controller
   const sessionId = useSessionStore.getState().sessionId
   const epoch = timeline.epoch
   const pending = pendingPrompts()
-  if (pending.length === 0) return
+  const targets =
+    scope === 'retryable'
+      ? pending.filter((item) => {
+          const failure = recoveryFailures.get(item.id)
+          return (
+            failure !== undefined &&
+            failure.retryable &&
+            failure.revision === item.revision &&
+            failure.state === item.state
+          )
+        })
+      : pending
+  if (targets.length === 0) return
   let next = 0
   const worker = async (): Promise<void> => {
-    while (next < pending.length && timeline.epoch === epoch && recoveryAlive(sessionId, controller)) {
-      await recoverTaskAttention(pending[next++]!, sessionId, epoch, controller)
+    while (next < targets.length && timeline.epoch === epoch && recoveryAlive(sessionId, controller)) {
+      await recoverTaskAttention(targets[next++]!, sessionId, epoch, controller)
     }
   }
-  await Promise.all(Array.from({ length: Math.min(RECOVERY_CONCURRENCY, pending.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(RECOVERY_CONCURRENCY, targets.length) }, worker))
 }
 
 function recoverySleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -706,13 +858,41 @@ async function recoverTaskAttention(
         session.expire(describeSessionFailure(failure))
         return
       }
-      if (!isRetryable(failure) || attempt === RECOVERY_ATTEMPTS) return
+      // The same capture guards as an accepted success, against the exact
+      // list cursor this attempt was issued at: a newer snapshot re-subsumes
+      // the stale attempt — it is discarded before any retry or recording,
+      // and never re-recorded against the newer cursor (the rerun re-asks).
+      const still = capturePendingRequest(pending)
+      if (still === undefined || compareCursors(still.cursor, captured.cursor) > 0) return
+      if (!isRetryable(failure) || attempt === RECOVERY_ATTEMPTS) {
+        recordRecoveryFailure(pending, failure)
+        return
+      }
       continue
     }
     if (timeline.epoch !== epoch || !recoveryAlive(sessionId, controller)) return
     applyRecoveredDetail(sessionId, epoch, captured, detail)
     return
   }
+}
+
+/**
+ * Record the exhausted read's failure so the cockpit can surface the cause
+ * and an in-place action for the missing prompt. The caller has already
+ * applied the same capture guards as an accepted success (epoch, session,
+ * exact pending revision/state and the attempt's own list cursor), so stale
+ * or superseded failures are never recorded; 401 stays session-scoped
+ * (expiry, no diagnostic).
+ */
+function recordRecoveryFailure(pending: PendingPrompt, failure: ApiFailure): void {
+  recoveryFailures.set(pending.id, {
+    taskId: pending.id,
+    revision: pending.revision,
+    state: pending.state,
+    message: describeControlFailure(`Recovering the missing prompt for task ${pending.id}`, failure),
+    retryable: isRetryable(failure),
+  })
+  syncRecoveryFailures()
 }
 
 /**
@@ -739,7 +919,12 @@ function applyRecoveredDetail(sessionId: number, epoch: number, captured: Captur
   const live = cache.tasks[index]!
   if (live.revision !== captured.task.revision || live.state !== captured.task.state) return
   if (detail.task.revision < live.revision) return
-  if (attentionForTask(cache.attentions, live) !== undefined) return // the stream already answered
+  if (attentionForTask(cache.attentions, live) !== undefined) {
+    // The stream already answered: the settled diagnostic is obsolete even
+    // though this success fold is rejected.
+    pruneRecoveryFailures()
+    return
+  }
   let tasks = cache.tasks
   let attentions = cache.attentions
   if (live.revision < detail.task.revision) {
@@ -757,4 +942,5 @@ function applyRecoveredDetail(sessionId: number, epoch: number, captured: Captur
   if (tasks !== cache.tasks || attentions !== cache.attentions) {
     queryClient.setQueryData(TASKS_KEY, { ...cache, tasks, attentions, snapshot: false })
   }
+  if (recoveryFailures.delete(captured.task.id)) syncRecoveryFailures()
 }

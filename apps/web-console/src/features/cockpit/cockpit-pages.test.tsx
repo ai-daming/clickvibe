@@ -8,7 +8,7 @@ import { queryClient } from '@/api/query-client'
 import { TASKS_KEY, type TaskRecord, type TasksCacheData } from '@/api/tasks'
 import { AttentionPage } from '@/features/cockpit/attention-page'
 import { useCockpitStore } from '@/features/cockpit/event-cache'
-import { TasksErrorCard } from '@/features/cockpit/task-bits'
+import { AttentionRecoveryNotice, TasksErrorCard } from '@/features/cockpit/task-bits'
 import { TaskDetailPage } from '@/features/cockpit/task-detail-page'
 import { TasksPage } from '@/features/cockpit/tasks-page'
 import { useSessionStore } from '@/session/store'
@@ -247,5 +247,63 @@ describe('TasksErrorCard markup', () => {
     expect(markup).toContain('Lost contact with the daemon')
     // The failure never leaks raw stack-like content: single-line, bounded.
     expect(markup).not.toContain('\n    at ')
+  })
+})
+
+describe('AttentionRecoveryNotice markup', () => {
+  const failure = {
+    taskId: 't-abc',
+    revision: 5,
+    state: 'needs_input',
+    message: 'Recovering the missing prompt for task t-abc failed (HTTP 503). fixture detail temporarily unavailable',
+    retryable: true,
+  }
+
+  it('renders the settled cause with an accessible retry action', () => {
+    const onRetry = vi.fn()
+    const markup = renderToStaticMarkup(<AttentionRecoveryNotice failures={[failure]} busy={false} onRetry={onRetry} />)
+    expect(markup).toContain('role="alert"')
+    // Stable diagnostic selector and per-task message line.
+    expect(markup).toContain('data-testid="attention-recovery"')
+    expect(markup).toContain('data-testid="attention-recovery-message"')
+    expect(markup).toContain('fixture detail temporarily unavailable')
+    // Accessible, in-place retry action.
+    expect(markup).toContain('data-testid="attention-recovery-retry"')
+    expect(markup).toContain('Retry missing prompts')
+    expect(markup).not.toContain('disabled=""')
+    expect(markup).not.toContain('\n    at ')
+  })
+
+  it('disables the action while an attempt is active', () => {
+    const markup = renderToStaticMarkup(<AttentionRecoveryNotice failures={[failure]} busy onRetry={() => {}} />)
+    expect(markup).toContain('data-testid="attention-recovery-retry"')
+    expect(markup).toContain('disabled')
+    expect(markup).toContain('aria-busy="true"')
+    expect(markup).toContain('Retrying missing prompts')
+  })
+
+  it('shows a terminal failure without an inappropriate retry action, even while busy', () => {
+    const markup = renderToStaticMarkup(
+      <AttentionRecoveryNotice
+        failures={[
+          {
+            ...failure,
+            retryable: false,
+            message: 'Recovering the missing prompt for task t-abc failed (HTTP 404 not_found). task not found',
+          },
+        ]}
+        busy
+        onRetry={() => {}}
+      />,
+    )
+    expect(markup).toContain('data-testid="attention-recovery"')
+    expect(markup).toContain('attention-recovery-message')
+    expect(markup).toContain('HTTP 404')
+    expect(markup).not.toContain('attention-recovery-retry')
+  })
+
+  it('renders nothing without failures', () => {
+    const markup = renderToStaticMarkup(<AttentionRecoveryNotice failures={[]} busy onRetry={() => {}} />)
+    expect(markup).not.toContain('attention-recovery')
   })
 })

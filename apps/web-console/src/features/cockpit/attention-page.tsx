@@ -1,6 +1,12 @@
 import { BellRing } from 'lucide-react'
-import { needsAttention } from '@/features/cockpit/event-cache'
-import { byRecentUpdate, failureMessage, TaskList, TasksErrorCard } from '@/features/cockpit/task-bits'
+import { needsAttention, retryAttentionRecovery, useCockpitStore } from '@/features/cockpit/event-cache'
+import {
+  AttentionRecoveryNotice,
+  byRecentUpdate,
+  failureMessage,
+  TaskList,
+  TasksErrorCard,
+} from '@/features/cockpit/task-bits'
 import { useTasks } from '@/features/cockpit/use-tasks'
 
 /**
@@ -10,6 +16,8 @@ import { useTasks } from '@/features/cockpit/use-tasks'
 export function AttentionPage() {
   const query = useTasks()
   const attentions = query.data?.attentions
+  const recoveryFailures = useCockpitStore((state) => state.attentionRecoveryFailures)
+  const recoveryBusy = useCockpitStore((state) => state.attentionRecoveryBusy)
   const attention = (query.data?.tasks ?? []).filter((task) => needsAttention(task, attentions)).sort(byRecentUpdate)
 
   return (
@@ -36,6 +44,11 @@ export function AttentionPage() {
       ) : (
         <TaskList tasks={attention} attentions={attentions} />
       )}
+      <AttentionRecoveryNotice
+        failures={recoveryFailures}
+        busy={recoveryBusy}
+        onRetry={() => retryAttentionRecovery()}
+      />
     </div>
   )
 }
