@@ -40,6 +40,87 @@ func TestCleanupRemovesOnlyTheTerminalIssueWorktrees(t *testing.T) {
 	}
 }
 
+func TestManagedTerminalCleanupRejectsRedirectedRepository(t *testing.T) {
+	w := newManagedWorktrees(t)
+	temp := filepath.Join(w.StateDir, "agent-tmp")
+	other := filepath.Join(temp, "other__demo", "issue-2")
+	if err := os.MkdirAll(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other__demo", filepath.Join(temp, "octo__demo")); err != nil {
+		t.Fatal(err)
+	}
+	err := w.Cleanup(t.Context(), testRepo(""), 2)
+	if err == nil || !strings.Contains(err.Error(), "reject symlink") {
+		t.Fatalf("redirected repository was accepted: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("terminal cleanup entered redirected repository: %v", err)
+	}
+}
+
+func TestManagedTerminalCleanupWhenGitCacheIsMissing(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 2)
+	other := mustPrepare(t, w, 20)
+	review := prepareManagedReview(t, w, lead)
+	cli := CLI{StateDir: w.StateDir}
+	leadPaths, _, err := cli.prepareManagedPaths(t.Context(), lead.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewPaths, _, err := cli.prepareManagedPaths(t.Context(), review.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPaths, _, err := cli.prepareManagedPaths(t.Context(), other.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(reviewPaths.tempDir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(w.Root, "octo__demo", "repo.git")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := w.Cleanup(t.Context(), testRepo(""), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Dir(leadPaths.tempDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("terminal issue temp remains: %v", err)
+	}
+	for _, dir := range []string{otherPaths.tempDir, leadPaths.goCache, outside} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("terminal cleanup affected %s: %v", dir, err)
+		}
+	}
+}
+
+func TestManagedTerminalCleanupUnlinksIssueSymlink(t *testing.T) {
+	w := newManagedWorktrees(t)
+	repo := filepath.Join(w.StateDir, "agent-tmp", "octo__demo")
+	target := t.TempDir()
+	link := filepath.Join(repo, "issue-2")
+	if err := os.MkdirAll(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Cleanup(t.Context(), testRepo(""), 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("issue symlink remains: %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("cleanup removed issue symlink target: %v", err)
+	}
+}
+
 func TestCleanupRetainsUnsavedLeadEdits(t *testing.T) {
 	for _, edit := range []string{"tracked", "staged", "untracked"} {
 		t.Run(edit, func(t *testing.T) {

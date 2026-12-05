@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -954,5 +955,308 @@ func TestDispatchOwnedRunsReviewerCIHandoffThroughEngineRun(t *testing.T) {
 				t.Fatalf("settled sidecar should be removed: %v", lerr)
 			}
 		})
+	}
+}
+
+// syntheticContinuation writes a committed sidecar for a synthetic run and
+// returns both.
+func syntheticContinuation(t *testing.T) (store.Run, string) {
+	t.Helper()
+	run := store.Run{LogPath: filepath.Join(t.TempDir(), "review.ndjson")}
+	sidecar := continuationPath(run)
+	if err := os.WriteFile(sidecar, []byte("binding fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return run, sidecar
+}
+
+// interruptedReviewRemoval drives a real Git worktree to the on-disk
+// boundary a daemon process interruption leaves behind: the review checkout
+// registration is fully removed while its managed temp and the committed
+// sidecar stay. It returns the fixture run and its sidecar path.
+func interruptedReviewRemoval(t *testing.T, w *Worktrees, lead, scratch Workspace) (store.Run, string) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := w.git(ctx, nil, lead.Dir, "worktree", "remove", "--force", scratch.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.git(ctx, nil, lead.Dir, "worktree", "prune"); err != nil {
+		t.Fatal(err)
+	}
+	return syntheticContinuation(t)
+}
+
+// TestReviewerCIHandoffCleanupAfterInterruptedGitRemoval is the real-Git
+// regression for a committed Reviewer CI handoff settle that finds its
+// scratch already removed by an interrupted earlier pass: once the exact
+// NUL-separated worktree listing proves no registration remains, the settle
+// must finish the interrupted removal with the same validated managed temp
+// cleanup as CleanupReview before deleting the continuation — leaving
+// nothing behind for an uninterrupted cleanup either.
+func TestReviewerCIHandoffCleanupAfterInterruptedGitRemoval(t *testing.T) {
+	w := newManagedWorktrees(t)
+	ctx := t.Context()
+	lead := mustPrepare(t, w, 276)
+	cli := CLI{StateDir: w.StateDir}
+	control := prepareManagedReview(t, w, lead)
+	controlPaths, _, err := cli.prepareManagedPaths(ctx, control.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.CleanupReview(ctx, lead, control); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(controlPaths.tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("uninterrupted cleanup did not remove temp: %v", err)
+	}
+
+	sibling := prepareManagedReview(t, w, lead)
+	siblingPaths, _, err := cli.prepareManagedPaths(ctx, sibling.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadPaths, _, err := cli.prepareManagedPaths(ctx, lead.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := prepareManagedReview(t, w, lead)
+	paths, _, err := cli.prepareManagedPaths(ctx, scratch.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, sidecar := interruptedReviewRemoval(t, w, lead, scratch)
+	engine := Engine{Worktrees: w}
+	if err := engine.cleanupReviewerCIHandoffFiles(ctx, lead, scratch, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(sidecar); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("continuation did not settle: %v", err)
+	}
+	if _, err := os.Lstat(paths.tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("handoff reported success and removed continuation, but review TMPDIR remains: stat error=%v", err)
+	}
+	for _, path := range []string{sibling.Dir, siblingPaths.tempDir, leadPaths.tempDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("interrupted cleanup affected %s: %v", path, err)
+		}
+	}
+}
+
+// TestReviewerCIHandoffCleanupRefusesStillRegisteredScratch proves a missing
+// review scratch whose Git worktree registration survives an interrupted
+// removal keeps the whole committed handoff frozen: the cleanup refuses with
+// the registration evidence while the continuation and managed temp stay for
+// the recovery pass.
+func TestReviewerCIHandoffCleanupRefusesStillRegisteredScratch(t *testing.T) {
+	w := newManagedWorktrees(t)
+	ctx := t.Context()
+	lead := mustPrepare(t, w, 15)
+	scratch := prepareManagedReview(t, w, lead)
+	paths, _, err := (CLI{StateDir: w.StateDir}).prepareManagedPaths(ctx, scratch.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, sidecar := syntheticContinuation(t)
+	// Only the checkout directory is gone; the Git registration remains.
+	if err := os.RemoveAll(scratch.Dir); err != nil {
+		t.Fatal(err)
+	}
+	engine := Engine{Worktrees: w}
+	err = engine.cleanupReviewerCIHandoffFiles(ctx, lead, scratch, run)
+	if err == nil || !strings.Contains(err.Error(), "still has a Git worktree registration") {
+		t.Fatalf("missing scratch with a live registration must be refused: %v", err)
+	}
+	if _, lerr := os.Lstat(sidecar); lerr != nil {
+		t.Fatalf("refused cleanup must keep the continuation: %v", lerr)
+	}
+	if _, lerr := os.Lstat(paths.tempDir); lerr != nil {
+		t.Fatalf("refused cleanup must keep the managed temp: %v", lerr)
+	}
+}
+
+// TestReviewerCIHandoffCleanupSurfacesGitListingError proves a local Git
+// listing failure while the scratch is missing surfaces the Git diagnostic
+// evidence and keeps the frozen continuation and managed temp instead of
+// guessing that the interrupted removal already finished.
+func TestReviewerCIHandoffCleanupSurfacesGitListingError(t *testing.T) {
+	w := newManagedWorktrees(t)
+	ctx := t.Context()
+	lead := mustPrepare(t, w, 16)
+	scratch := prepareManagedReview(t, w, lead)
+	paths, _, err := (CLI{StateDir: w.StateDir}).prepareManagedPaths(ctx, scratch.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, sidecar := syntheticContinuation(t)
+	if err := os.RemoveAll(scratch.Dir); err != nil {
+		t.Fatal(err)
+	}
+	// Break the task worktree so the exact-path listing cannot decide the
+	// registration question at all.
+	if err := os.Remove(filepath.Join(lead.Dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	engine := Engine{Worktrees: w}
+	err = engine.cleanupReviewerCIHandoffFiles(ctx, lead, scratch, run)
+	if err == nil || !strings.Contains(err.Error(), "worktree list") || !strings.Contains(err.Error(), "not a git repository") {
+		t.Fatalf("Git listing failure must surface its diagnostic evidence: %v", err)
+	}
+	if _, lerr := os.Lstat(sidecar); lerr != nil {
+		t.Fatalf("failed listing must keep the continuation: %v", lerr)
+	}
+	if _, lerr := os.Lstat(paths.tempDir); lerr != nil {
+		t.Fatalf("failed listing must keep the managed temp: %v", lerr)
+	}
+}
+
+// TestReviewerCIHandoffCleanupMissingScratchWithoutStateDir pins the
+// unmanaged behavior: without a StateDir the Git registration check still
+// runs and, once unregistered, only the continuation is removed.
+func TestReviewerCIHandoffCleanupMissingScratchWithoutStateDir(t *testing.T) {
+	w := newWorktrees(t, newOriginRepo(t))
+	ctx := context.Background()
+	lead := mustPrepare(t, w, 17)
+	scratch, err := w.PrepareReview(ctx, lead, gitT(t, lead.Dir, "rev-parse", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(scratch.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.git(ctx, nil, lead.Dir, "worktree", "prune", "--expire=now"); err != nil {
+		t.Fatal(err)
+	}
+	run, sidecar := syntheticContinuation(t)
+	engine := Engine{Worktrees: w}
+	if err := engine.cleanupReviewerCIHandoffFiles(ctx, lead, scratch, run); err != nil {
+		t.Fatalf("no-StateDir missing-scratch cleanup: %v", err)
+	}
+	if _, lerr := os.Lstat(sidecar); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("continuation should be removed: %v", lerr)
+	}
+}
+
+// TestReviewerCIHandoffCleanupSkipsManagedTempForInjectedWorktrees pins the
+// injected Worktrees behavior: the missing-scratch branch must not call
+// CleanupReview and only settles the continuation.
+func TestReviewerCIHandoffCleanupSkipsManagedTempForInjectedWorktrees(t *testing.T) {
+	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	ctx := t.Context()
+	session := &fakeDetachable{pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := Workspace{Dir: binding.ScratchWorkspace}
+	if err := os.RemoveAll(scratch.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.cleanupReviewerCIHandoffFiles(ctx, Workspace{Dir: wsDir}, scratch, run); err != nil {
+		t.Fatalf("injected missing-scratch cleanup: %v", err)
+	}
+	if worktrees.cleanups != 0 {
+		t.Fatalf("injected CleanupReview was called %d times", worktrees.cleanups)
+	}
+	if _, lerr := loadReviewContinuation(run, &task); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("continuation should be removed: %v", lerr)
+	}
+}
+
+// TestReviewerCIHandoffSettleTempFailureDefersThenRetries is the real-Git
+// regression for a committed settle whose interrupted-removal temp cleanup
+// fails deterministically: the deferred settle must retain the continuation
+// and the obstruction while recording the redacted single-line hold reason,
+// and the retry must finish the removal exactly once — releasing the hold
+// and deleting the continuation only after the temp cleanup succeeds — while
+// sibling review temps and the task TMPDIR survive.
+func TestReviewerCIHandoffSettleTempFailureDefersThenRetries(t *testing.T) {
+	w := newManagedWorktrees(t)
+	ctx := t.Context()
+	lead := mustPrepare(t, w, 12)
+	sibling := prepareManagedReview(t, w, lead)
+	cli := CLI{StateDir: w.StateDir}
+	siblingPaths, _, err := cli.prepareManagedPaths(ctx, sibling.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratch := prepareManagedReview(t, w, lead)
+	paths, _, err := cli.prepareManagedPaths(ctx, scratch.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadPaths, _, err := cli.prepareManagedPaths(ctx, lead.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, sidecar := interruptedReviewRemoval(t, w, lead, scratch)
+	// Populate the review TMPDIR, park it beside itself, and obstruct the
+	// leaf with a plain file: symlink leaves are safely unlinked without
+	// following, so a non-directory leaf is the deterministic filesystem
+	// failure.
+	if err := os.WriteFile(filepath.Join(paths.tempDir, "leftover"), []byte("leftover"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved := paths.tempDir + ".saved"
+	if err := os.Rename(paths.tempDir, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.tempDir, []byte("obstruction"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The reviewer fixture provides the durable Store and task identity the
+	// committed settle path reads and holds.
+	engine, task, _, _, _ := newReviewerFixture(t)
+	engine.Worktrees = w
+	old := reviewerExecution{task: task, run: run}
+	notifies := 0
+	err = engine.settleReviewerCIHandoff(ctx, old, lead, scratch, nil, nil, func() { notifies++ })
+	if !errors.Is(err, store.ErrDeferredReviewerCleanup) || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("deterministic temp failure must defer the cleanup with its cause: %v", err)
+	}
+	if notifies != 0 {
+		t.Fatal("a failed cleanup must not notify or release the hold")
+	}
+	content, lerr := os.ReadFile(sidecar)
+	if lerr != nil || string(content) != "binding fixture" {
+		t.Fatalf("continuation contents must survive the failed temp cleanup: %q (%v)", content, lerr)
+	}
+	if info, lerr := os.Lstat(paths.tempDir); lerr != nil || !info.Mode().IsRegular() {
+		t.Fatalf("the obstructing leaf must survive the failed cleanup: %v (%v)", info, lerr)
+	}
+	if _, lerr := os.Stat(saved); lerr != nil {
+		t.Fatalf("the parked populated TMPDIR must survive the failed cleanup: %v", lerr)
+	}
+	reason, held := engine.Store.TaskHold(task.ID)
+	if !held || !strings.Contains(reason, "not a directory") || strings.ContainsAny(reason, "\r\n") {
+		t.Fatalf("committed settle must record the redacted single-line hold reason: %q held=%t", reason, held)
+	}
+	// The retry finishes the interrupted removal exactly once: restore the
+	// populated TMPDIR so the removal proves real contents are removed.
+	if err := os.Remove(paths.tempDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, paths.tempDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.settleReviewerCIHandoff(ctx, old, lead, scratch, nil, nil, func() { notifies++ }); err != nil {
+		t.Fatalf("retry settle: %v", err)
+	}
+	if notifies != 1 {
+		t.Fatalf("notify called %d times, want once after the successful cleanup", notifies)
+	}
+	if _, stillHeld := engine.Store.TaskHold(task.ID); stillHeld {
+		t.Fatal("the verified cleanup must release the hold")
+	}
+	if _, lerr := os.Lstat(sidecar); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("continuation must be deleted only after the temp cleanup: %v", lerr)
+	}
+	if _, lerr := os.Lstat(paths.tempDir); !errors.Is(lerr, os.ErrNotExist) {
+		t.Fatalf("retry did not remove the populated review TMPDIR: %v", lerr)
+	}
+	for _, path := range []string{sibling.Dir, siblingPaths.tempDir, leadPaths.tempDir} {
+		if _, serr := os.Stat(path); serr != nil {
+			t.Fatalf("retry affected %s: %v", path, serr)
+		}
 	}
 }
