@@ -293,17 +293,27 @@ func TestDetachedReviewerHotDetachPreservesScratchAndRun(t *testing.T) {
 
 func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	repo.Roles.Reviewer.Model = "default"
+	repo.Roles.Reviewer.Sandbox = config.SandboxReadOnly
+	engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
 	session1 := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
 	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session1)
+	// Simulate an observation persisted by the previous daemon before detach.
+	if _, err := engine.Store.ResolveRunModel(t.Context(), run, "pi-actual"); err != nil {
+		t.Fatal(err)
+	}
 	// The replayed turn finishes through Attach events only.
 	events := make(chan SessionEvent, 2)
 	events <- SessionEvent{Kind: SessionActivity, Trace: runlogEntryForTest("stderr", 7, 1)}
 	events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
-		SessionID: "sess-2", Usage: Usage{In: 10, Out: 5}, SourceSeq: 8, SourceIndex: 2}
+		SessionID: "sess-2", Model: "pi-later", Usage: Usage{In: 10, Out: 5}, SourceSeq: 8, SourceIndex: 2}
 	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
-	engine.Detached.Attach = func(_ context.Context, _ SessionConfig, _ shim.Meta, runID string) (DetachableSession, error) {
+	engine.Detached.Attach = func(_ context.Context, cfg SessionConfig, _ shim.Meta, runID string) (DetachableSession, error) {
 		if runID == "" {
 			return nil, errors.New("missing run id")
+		}
+		if cfg.Role != repo.Roles.Reviewer || sessionModel(cfg) != "" {
+			t.Fatalf("resumed role = %+v, want %+v", cfg.Role, repo.Roles.Reviewer)
 		}
 		return session2, nil
 	}
@@ -342,8 +352,8 @@ func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
 		t.Fatalf("task after resume: state=%q reviewed=%q rounds=%d", fresh.State, fresh.ReviewedSHA, fresh.ReviewRounds)
 	}
 	completed, err := engine.Store.Run(t.Context(), task.ID, run.ID)
-	if err != nil || completed.Status != "done" {
-		t.Fatalf("resumed run status = %v (%v)", completed.Status, err)
+	if err != nil || completed.Status != "done" || completed.Model != "pi-actual" {
+		t.Fatalf("resumed run = %+v (%v)", completed, err)
 	}
 	if completed.TokensIn != 10 || completed.TokensOut != 5 {
 		t.Fatalf("resumed run usage = %d/%d", completed.TokensIn, completed.TokensOut)
@@ -359,6 +369,7 @@ func TestDetachedReviewerResumeLiveWithoutRepeatedPrompt(t *testing.T) {
 
 func TestDetachedReviewerOfflineGapExitResume(t *testing.T) {
 	engine, task, repo, worktrees, wsDir := newReviewerFixture(t)
+	repo.Roles.Reviewer.Model = ""
 	session1 := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
 	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session1)
 	// The old daemon's partial log must not contain a terminal result: the
@@ -375,7 +386,7 @@ func TestDetachedReviewerOfflineGapExitResume(t *testing.T) {
 	attachCalls := 0
 	events := make(chan SessionEvent, 1)
 	events <- SessionEvent{Kind: SessionTurnFinished, Text: approveVerdictText(),
-		SessionID: "sess-2", Usage: Usage{In: 3, Out: 2}}
+		SessionID: "sess-2", Model: "offline-model", Usage: Usage{In: 3, Out: 2}}
 	session2 := &fakeDetachable{events: events, sessionID: "sess-2"}
 	engine.Detached.Attach = func(_ context.Context, _ SessionConfig, _ shim.Meta, _ string) (DetachableSession, error) {
 		attachCalls++
@@ -403,6 +414,10 @@ func TestDetachedReviewerOfflineGapExitResume(t *testing.T) {
 	}
 	if worktrees.cleanups != 1 {
 		t.Fatalf("scratch cleaned %d times, want once", worktrees.cleanups)
+	}
+	completed, err := engine.Store.Run(t.Context(), task.ID, run.ID)
+	if err != nil || completed.Status != "done" || completed.Model != "offline-model" || completed.SessionID != "sess-2" {
+		t.Fatalf("offline reviewer run = %+v, err = %v", completed, err)
 	}
 }
 

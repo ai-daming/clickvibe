@@ -438,6 +438,17 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 		}
 		return nil
 	}
+	saveModel := func(id, model string) error {
+		if id != "" && req.Resume && id != req.SessionID {
+			return errors.New("agent did not resume the recorded session")
+		}
+		resolved, err := e.Store.ResolveRunModel(ctx, run, model)
+		if err != nil {
+			return fmt.Errorf("persist agent model: %w", err)
+		}
+		run.Model = resolved
+		return nil
+	}
 	hooks := Hooks{
 		Started: func(pid int, marker string) error {
 			return e.Store.SetProcess(ctx, run.ID, pid, marker)
@@ -446,9 +457,13 @@ func (e *Engine) runAgent(ctx context.Context, task *store.Task, record store.Ru
 			return writer.Trace(ctx, entry)
 		},
 		Session: saveSession,
+		Model:   saveModel,
 	}
 
 	result, runErr := e.Agent.Run(ctx, req, hooks)
+	if !store.ModelUnresolved(result.Model) && store.ModelUnresolved(run.Model) {
+		runErr = errors.Join(runErr, saveModel(result.SessionID, result.Model))
+	}
 	if runErr != nil && ctx.Err() == nil {
 		runErr = fmt.Errorf("%s: %w", run.Role, runErr)
 	}

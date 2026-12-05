@@ -107,6 +107,9 @@ func (piProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, r
 	}
 	if ev.Type == "message_end" && ev.Message.Role == "assistant" {
 		turn.parse.lastError = ""
+		if turn.model == "" {
+			turn.model = wireModel(ev.Message.Model)
+		}
 	}
 	if err := turn.parse.consume(ev, Hooks{}); err != nil {
 		turn.parse.lastError = err.Error()

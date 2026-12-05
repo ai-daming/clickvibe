@@ -51,9 +51,13 @@ type SessionEvent struct {
 	Text      string
 	SessionID string
 	Usage     Usage
-	Err       error
-	Aborted   bool
-	Trace     runlog.Entry
+	// Model is the backend-reported model actually in effect for the
+	// turn's events. It is empty until a backend reports one; a reported
+	// literal "default" is ignored in favour of a later real name.
+	Model   string
+	Err     error
+	Aborted bool
+	Trace   runlog.Entry
 	// SourceSeq is the shim journal seq of the raw frame the event was
 	// derived from (hot-upgrade.md §5.5). It is zero for direct pipes
 	// and lets the database dedup events re-emitted by a replay.
@@ -83,6 +87,7 @@ type driverTurn struct {
 	done         chan struct{}
 	started      bool
 	id           string
+	model        string
 	parse        parseState
 	chunks       strings.Builder
 	abortPending bool
@@ -114,6 +119,7 @@ type stdioDriver struct {
 	mu           sync.Mutex
 	turn         *driverTurn
 	session      string
+	model        string
 	waiting      map[string]chan driverFrame
 	startupError string
 	nextID       atomic.Uint64
@@ -573,12 +579,43 @@ func (d *stdioDriver) waitTurn(ctx context.Context, turn *driverTurn) error {
 	}
 }
 
+// turnModel resolves the model attribution for a turn's events: a
+// capture from the turn's own protocol traffic (Pi reports it per
+// assistant message) wins over the session-level model observed at the
+// handshake (Codex thread/start, Claude system/init), which initializes
+// every turn until a newer capture replaces it.
+func (d *stdioDriver) turnModel(turn *driverTurn) string {
+	if turn.model != "" {
+		return turn.model
+	}
+	return d.model
+}
+
+// setSessionModel records a session-level model reported by the backend
+// handshake. Callers already holding d.mu assign d.model directly.
+func (d *stdioDriver) setSessionModel(model string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.model = model
+}
+
+// reportedSessionModel recovers a handshake observation if the first prompt
+// fails before the driver can report it on a turn event.
+func reportedSessionModel(driver SessionDriver) string {
+	if d, ok := driver.(*stdioDriver); ok {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.model
+	}
+	return ""
+}
+
 // markStarted and finish run while d.mu is held. The event is visible before
 // the operation waiting for completion is allowed to start another turn.
 func (d *stdioDriver) markStarted(turn *driverTurn) {
 	if !turn.started {
 		turn.started = true
-		d.emit(SessionEvent{Kind: SessionTurnStarted, SessionID: d.session})
+		d.emit(SessionEvent{Kind: SessionTurnStarted, SessionID: d.session, Model: d.turnModel(turn)})
 	}
 }
 
@@ -589,7 +626,7 @@ func (d *stdioDriver) finish(turn *driverTurn, aborted bool, err error) {
 	d.markStarted(turn)
 	d.emit(SessionEvent{
 		Kind: SessionTurnFinished, Text: turn.parse.text, Usage: turn.parse.usage,
-		SessionID: d.session, Err: err, Aborted: aborted,
+		SessionID: d.session, Model: d.turnModel(turn), Err: err, Aborted: aborted,
 	})
 	d.turn = nil
 	close(turn.done)
@@ -732,7 +769,7 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 		}
 	}
 	if err := driver.Send(ctx, req.Prompt, SendSteer); err != nil {
-		return Result{}, err
+		return Result{SessionID: driver.SessionID(), Model: reportedSessionModel(driver)}, err
 	}
 	return waitSingleTurn(ctx, driver, hooks)
 }
@@ -741,6 +778,7 @@ func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (R
 // session exits). It is usable both after Send on a fresh session and
 // after attaching to a live one whose turn is already running.
 func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Result, error) {
+	var model string
 	for {
 		select {
 		case <-ctx.Done():
@@ -748,6 +786,15 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 		case event, ok := <-driver.Events():
 			if !ok {
 				return Result{}, io.ErrUnexpectedEOF
+			}
+			reported := strings.TrimSpace(event.Model)
+			if model == "" && reported != "" && reported != "default" {
+				if hooks.Model != nil {
+					if err := hooks.Model(event.SessionID, reported); err != nil {
+						return Result{}, err
+					}
+				}
+				model = reported
 			}
 			switch event.Kind {
 			case SessionActivity:
@@ -769,7 +816,7 @@ func waitSingleTurn(ctx context.Context, driver SessionDriver, hooks Hooks) (Res
 					}
 				}
 			case SessionTurnFinished:
-				res := Result{Text: event.Text, SessionID: event.SessionID, Usage: event.Usage}
+				res := Result{Text: event.Text, SessionID: event.SessionID, Usage: event.Usage, Model: model}
 				if event.Err != nil {
 					return res, event.Err
 				}

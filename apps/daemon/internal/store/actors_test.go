@@ -52,6 +52,9 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 		Kind: "worker_finished", Payload: json.RawMessage(`{"summary":"done"}`)}
 	rollback := errors.New("roll back event and turn")
 	finish := func(tx *Tx, after error) error {
+		if _, err := tx.ResolveActorModel(workerTurn, "gpt-fixture"); err != nil {
+			return err
+		}
 		if err := tx.FinishActorTurn(&workerTurn, worker); err != nil {
 			return err
 		}
@@ -75,7 +78,7 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 		t.Fatalf("rolled-back mailbox: %v, %v", pending, err)
 	}
 	workerRunning, err := db.Actor(ctx, task.ID, worker.ID)
-	if err != nil || workerRunning.State != ActorRunning || workerRunning.LastAction != "tests" {
+	if err != nil || workerRunning.State != ActorRunning || workerRunning.LastAction != "tests" || workerRunning.Model != "" {
 		t.Fatalf("rolled-back actor: %+v, %v", workerRunning, err)
 	}
 	if err := db.Change(ctx, func(tx *Tx) error { return finish(tx, nil) }); err != nil {
@@ -89,7 +92,8 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 	projected, err := db.Run(ctx, task.ID, workerTurn.ID)
 	if err != nil || projected.ActorID != worker.ID || projected.Status != "done" ||
 		projected.ParentRunID == nil || *projected.ParentRunID != leadTurn.ID || projected.TokensIn != 120 ||
-		projected.SessionID != "thread" || len(projected.ChangedFiles) != 1 || projected.ChangedFiles[0] != "src/main.go" {
+		projected.SessionID != "thread" || projected.Model != "gpt-fixture" ||
+		len(projected.ChangedFiles) != 1 || projected.ChangedFiles[0] != "src/main.go" {
 		t.Fatalf("run projection: %+v, %v", projected, err)
 	}
 	if workerTurn.FinishedAt.IsZero() || workerTurn.TokensOut != 23 {
@@ -102,6 +106,12 @@ func TestActorTurnAndWorkerEventCommitTogether(t *testing.T) {
 	legacy, err := db.StartRun(ctx, Run{TaskID: task.ID, Role: "reviewer"})
 	if err != nil || legacy.ID <= workerTurn.ID {
 		t.Fatalf("public ID overlaps an actor turn: %+v, %v", legacy, err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.ResolveActorModel(workerTurn, "too-late")
+		return err
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("model update from a finished turn: %v", err)
 	}
 	second := ActorTurn{TaskID: task.ID, ActorID: worker.ID, TriggerKind: "steer"}
 	if err := db.Change(ctx, func(tx *Tx) error { return tx.StartActorTurn(&second, nil) }); err != nil ||

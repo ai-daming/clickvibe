@@ -45,11 +45,14 @@ type Result struct {
 	Text      string
 	Usage     Usage
 	SessionID string
+	Model     string
 }
 
 type Hooks struct {
-	Started  func(pid int, marker string) error
-	Session  func(string) error
+	Started func(pid int, marker string) error
+	Session func(string) error
+	// Model receives the first actual model observed during the turn.
+	Model    func(sessionID, model string) error
 	Progress func(json.RawMessage) error
 	// Trace receives normalized run-log entries (NDJSON types: turn,
 	// file_read, file_edit, bash, message, result, stderr). Native events are

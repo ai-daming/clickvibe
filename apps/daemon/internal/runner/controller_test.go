@@ -1077,8 +1077,27 @@ func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 	lead.blockSteer = true // keep the result mailbox payload pending for inspection
 	lead.mu.Unlock()
 	worker, driver := h.startWorker(t, "steady", "a")
+	activeTurn, err := h.db.ActiveActorTurn(h.ctx, h.task.ID, worker.WorkerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver.events <- SessionEvent{Kind: SessionActivity, Model: "pi-actual"}
+	for {
+		active, err := h.db.Run(h.ctx, h.task.ID, activeTurn.ID)
+		if err != nil || active.Status != "running" {
+			t.Fatalf("active worker history = %+v, err = %v", active, err)
+		}
+		if active.Model == "pi-actual" {
+			break
+		}
+		select {
+		case <-h.ctx.Done():
+			t.Fatal("worker model was never persisted while active")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 	text := "Implemented the fix in a.txt\nAdded regression coverage for the failure path."
-	driver.finish(t, text)
+	driver.settle(t, SessionEvent{Text: text, Usage: Usage{In: 12, Out: 3}, Model: "pi-later"})
 	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
 
 	turn := h.lastTurn(t, worker.WorkerID)
@@ -1089,8 +1108,8 @@ func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if actor.State != store.ActorIdle || actor.LastAction != "worker_finished" {
-		t.Fatalf("successful worker actor: state=%s action=%s", actor.State, actor.LastAction)
+	if actor.State != store.ActorIdle || actor.LastAction != "worker_finished" || actor.Model != "pi-actual" {
+		t.Fatalf("successful worker actor: state=%s action=%s model=%s", actor.State, actor.LastAction, actor.Model)
 	}
 	eventSummary, eventStatus := h.runFinishedSummary(t, turn.ID)
 	if eventStatus != store.TurnDone {
@@ -1199,9 +1218,12 @@ func TestTaskControllerPropagatesRoleSandboxToLeadAndWorker(t *testing.T) {
 	}
 
 	workerRT := &controllerActor{actor: store.Actor{
-		ID: "w-1", Role: "worker", Backend: config.BackendCodex, Model: "default", WorktreePath: "/tmp/w1",
+		ID: "w-1", Role: "worker", Backend: config.BackendCodex, Model: "resolved-worker-model", WorktreePath: "/tmp/w1",
 	}}
 	workerCfg := c.sessionConfig(workerRT)
+	if model := sessionModel(workerCfg); model != "" {
+		t.Fatalf("recorded worker model unexpectedly became an override: %q", model)
+	}
 	if workerCfg.Role.Sandbox != config.SandboxDangerFullAccess {
 		t.Fatalf("worker sessionConfig sandbox = %q, want %q", workerCfg.Role.Sandbox, config.SandboxDangerFullAccess)
 	}

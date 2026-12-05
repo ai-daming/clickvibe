@@ -158,6 +158,13 @@ func checkCodexGitDirectory(path string) error {
 	return nil
 }
 
+type codexThreadReply struct {
+	Thread struct {
+		ID string `json:"id"`
+	} `json:"thread"`
+	Model json.RawMessage `json:"model"`
+}
+
 func (*codexProtocol) init(ctx context.Context, d *stdioDriver) error {
 	if _, err := d.rpc(ctx, "initialize", map[string]any{"clientInfo": map[string]string{
 		"name": "clickvibe-daemon", "title": "ClickVibe Daemon", "version": "1",
@@ -185,15 +192,19 @@ func (*codexProtocol) init(ctx context.Context, d *stdioDriver) error {
 	if err != nil {
 		return err
 	}
-	var result struct {
-		Thread struct {
-			ID string `json:"id"`
-		} `json:"thread"`
-	}
+	var result codexThreadReply
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return err
 	}
-	return d.setSession(result.Thread.ID)
+	if err := d.setSession(result.Thread.ID); err != nil {
+		return err
+	}
+	// Only a successful handshake carries the thread's effective model;
+	// it initializes every future turn until a newer capture replaces it.
+	if model := wireModel(result.Model); model != "" {
+		d.setSessionModel(model)
+	}
+	return nil
 }
 
 func (*codexProtocol) prompt(ctx context.Context, d *stdioDriver, turn *driverTurn, text string) error {

@@ -321,7 +321,7 @@ func TestDetachedAdoptsActiveTurnAndFinishesThroughStateMachine(t *testing.T) {
 	// Replay of the finished turn arrives through the driver event stream
 	// and flows through the existing state machine.
 	lead.mu.Lock()
-	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict(), Usage: Usage{In: 5, Out: 1}}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: doneVerdict(), Model: "codex-actual", Usage: Usage{In: 5, Out: 1}}
 	lead.mu.Unlock()
 	out := nextValue(t, baseCtx, exit)
 	if out.err != nil || out.outcome.Verdict.Status != "done" || out.outcome.Verdict.Summary != "shipped" {
@@ -335,8 +335,12 @@ func TestDetachedAdoptsActiveTurnAndFinishesThroughStateMachine(t *testing.T) {
 		t.Fatalf("adoption truncated the existing raw log: %q", string(data))
 	}
 	refreshed, err := db.Actor(baseCtx, task.ID, actor.ID)
-	if err != nil || refreshed.State != store.ActorIdle {
+	if err != nil || refreshed.State != store.ActorIdle || refreshed.Model != "codex-actual" {
 		t.Fatalf("actor after adoption finish: %+v (%v)", refreshed, err)
+	}
+	projected, err := db.Run(baseCtx, task.ID, turn.ID)
+	if err != nil || projected.ActorID != actor.ID || projected.Status != "done" || projected.Model != "codex-actual" {
+		t.Fatalf("adopted turn history = %+v, err = %v", projected, err)
 	}
 	if readyCalls != 1 || readyErr != nil {
 		t.Fatalf("ready fired %d times with error %v", readyCalls, readyErr)

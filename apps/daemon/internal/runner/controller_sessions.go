@@ -45,9 +45,8 @@ type actorUpdate struct {
 	err       error
 }
 
-// actorRole builds the runtime Role for a Lead or Worker actor, keeping its
-// persisted backend/model while preserving configured execution settings such
-// as Sandbox and DelegatePi when the backend still matches the repo role.
+// actorRole preserves actor overrides and applies same-backend settings.
+// A resolved default in actor history must not become a command override.
 func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	role := config.Role{Backend: actor.Backend, Model: actor.Model}
 	var configured config.Role
@@ -62,6 +61,9 @@ func (c *TaskController) actorRole(actor store.Actor) config.Role {
 	if configured.Backend == "" || configured.Backend == actor.Backend {
 		role.Sandbox = configured.Sandbox
 		role.DelegatePi = configured.DelegatePi
+	}
+	if configured.Backend == actor.Backend && store.ModelUnresolved(configured.Model) {
+		role.Model = configured.Model
 	}
 	return role
 }
@@ -440,7 +442,8 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 			rt.blocked = true
 			// Ignore exit/terminal reports from an indeterminate launch.
 			rt.events = nil
-			eventErr = errors.Join(eventErr, c.releaseDriver(c.ctx, rt), c.finishFromEvent(rt, SessionEvent{Err: operationErr}))
+			event := SessionEvent{Err: operationErr, Model: reportedSessionModel(rt.driver)}
+			eventErr = errors.Join(eventErr, c.releaseDriver(c.ctx, rt), c.finishFromEvent(rt, event))
 		} else {
 			eventErr = errors.Join(eventErr, c.markDelivered(rt, op.ids))
 		}
@@ -499,12 +502,20 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 			return nil
 		}
 		if rt.stop != nil {
+			if rt.stop.closing {
+				if err := c.saveActorModel(rt, event.Model); err != nil {
+					return err
+				}
+			}
 			return c.applyStop(rt, event)
 		}
 		return c.finishFromEvent(rt, event)
 	}
 	if rt.turn == nil {
 		return nil
+	}
+	if err := c.saveActorModel(rt, event.Model); err != nil {
+		return err
 	}
 	if event.Usage.In > rt.turn.TokensIn || event.Usage.Out > rt.turn.TokensOut {
 		rt.turn.TokensIn = max(rt.turn.TokensIn, event.Usage.In)
@@ -520,6 +531,23 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 	if event.Kind == SessionTurnStarted || event.Kind == SessionProcessStarted || event.SessionID != "" {
 		return c.saveDriverIdentity(c.ctx, rt)
 	}
+	return nil
+}
+
+func (c *TaskController) saveActorModel(rt *controllerActor, reported string) error {
+	if store.ModelUnresolved(reported) || !store.ModelUnresolved(rt.actor.Model) {
+		return nil
+	}
+	var model string
+	err := c.config.Store.Change(c.ctx, func(tx *store.Tx) error {
+		var err error
+		model, err = tx.ResolveActorModel(*rt.turn, reported)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	rt.actor.Model = model
 	return nil
 }
 
@@ -601,6 +629,13 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 	actor := rt.actor
 	actor.State, actor.LastAction, actor.LastSummary = state, action, turn.Summary
 	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
+		if !store.ModelUnresolved(event.Model) && store.ModelUnresolved(actor.Model) {
+			model, err := tx.ResolveActorModel(turn, event.Model)
+			if err != nil {
+				return err
+			}
+			actor.Model = model
+		}
 		if err := tx.FinishActorTurn(&turn, actor); err != nil {
 			return err
 		}
