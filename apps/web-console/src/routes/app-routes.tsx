@@ -3,7 +3,9 @@ import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router'
 
 import { AppShell } from '@/components/app-shell'
-import { AttentionPage, SettingsPage, StatsPage, TasksPage } from '@/routes/pages'
+import { AttentionPage, TasksPage } from '@/features/cockpit'
+import { SettingsPage } from '@/features/settings/settings-page'
+import { StatsPage } from '@/features/stats/stats-page'
 
 /** The detail feature is code-split away from the main shell chunk. */
 const TaskDetailRoute = lazy(() => import('@/features/task-detail/task-detail-route'))

@@ -184,6 +184,15 @@ function installWrapper() {
       authorization: headers.get('Authorization'),
       at: performance.now(),
     })
+    if (path === '/api/v1/tasks' && !url.search && (!init?.method || init.method === 'GET')) {
+      // These flows deliberately replace the frame or expire the session.
+      // Serve the snapshot here so those actions cannot abort a network GET.
+      return Promise.resolve(
+        headers.get('Authorization') === 'Bearer ' + GOOD_TOKEN
+          ? fixtureResponse(200, { tasks: [], stream_cursor: '0' })
+          : fixtureResponse(401, { error: { code: 'unauthorized', message: 'Invalid fixture Bearer token' } }),
+      )
+    }
     const fixture = handleFixture(path)
     if (fixture !== undefined) return Promise.resolve(fixture)
     return originalFetch(input, init)
@@ -367,10 +376,11 @@ function resizeFrame(width, height) {
   FRAME.style.height = height + 'px'
 }
 
-/** Every recorded call must be an exact-path GET with the exact Bearer header. */
+/** Every recorded call must be an exact-path GET with the exact Bearer header.
+ *  The live Tasks page adds the authenticated tasks snapshot GET. */
 function exactHeaders(problems, entries, label) {
   for (const entry of entries) {
-    if (entry.path !== '/api/v1/node/info' && entry.path !== '/api/v1/events/stream')
+    if (entry.path !== '/api/v1/node/info' && entry.path !== '/api/v1/events/stream' && entry.path !== '/api/v1/tasks')
       problems.push(label + ' unexpected path ' + entry.path)
     if (entry.method !== 'GET') problems.push(label + ' method ' + entry.method)
     if (entry.authorization !== 'Bearer ' + GOOD_TOKEN) problems.push(label + ' wrong authorization header')

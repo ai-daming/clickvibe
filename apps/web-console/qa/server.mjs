@@ -19,6 +19,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 import { createServer } from 'node:http'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createM2Fixture, repoPath, statsSnapshot } from './m2-fixture.mjs'
 import {
   createTaskFixture,
   TOKEN as FIXTURE_TOKEN,
@@ -32,6 +33,9 @@ const DIST_DIR = resolve(process.env.QA_DIST_DIR ?? join(here, '..', '..', 'daem
 const QA_DIR = here
 const VALID_TOKEN = FIXTURE_TOKEN
 const BEARER_PREFIX = 'Bearer '
+
+const TASKS_SNAPSHOT = { tasks: [], stream_cursor: '0' }
+const REPO_CONFIG_ETAG = '"qa-config-etag-1"'
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -353,9 +357,12 @@ function serveConsole(res, pathname) {
   serveFile(res, join(DIST_DIR, 'index.html'), false)
 }
 
-const server = createServer((req, res) => {
+const handleM2 = process.argv[2] === 'm2' ? createM2Fixture(NODE_INFO, BEARER_PREFIX + VALID_TOKEN, sendJSON) : null
+
+async function handleRequest(req, res) {
   const url = new URL(req.url ?? '/', 'http://invalid')
   const pathname = decodeURIComponent(url.pathname)
+  if (handleM2 && (await handleM2(req, res, url))) return
 
   if (pathname === '/qa/healthz') {
     res.writeHead(200, { 'Content-Type': 'text/plain' })
@@ -440,12 +447,45 @@ const server = createServer((req, res) => {
     void serveTaskApi(req, res, decodeURIComponent(taskMatch[1] ?? ''), taskMatch[2] ?? null, url)
     return
   }
+  if (['/api/v1/tasks', '/api/v1/stats', repoPath].includes(pathname)) {
+    requestLog.push({
+      path: pathname + url.search,
+      method: req.method,
+      authorization: req.headers.authorization ?? null,
+    })
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
+      return
+    }
+    if (bearerOf(req) !== VALID_TOKEN) {
+      sendJSON(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } })
+      return
+    }
+    if (pathname === '/api/v1/tasks') {
+      sendJSON(res, 200, TASKS_SNAPSHOT)
+    } else if (pathname === '/api/v1/stats') {
+      const range = url.searchParams.get('range')
+      if (range === '7d' || range === '30d') sendJSON(res, 200, statsSnapshot(range))
+      else sendJSON(res, 400, { error: { code: 'invalid_range', message: 'range must be 7d or 30d' } })
+    } else {
+      res.setHeader('ETag', REPO_CONFIG_ETAG)
+      sendJSON(res, 200, { config: { required_label: 'qa' }, etag: REPO_CONFIG_ETAG })
+    }
+    return
+  }
   if (pathname.startsWith('/api/')) {
     sendJSON(res, 404, { error: { code: 'not_found', message: 'resource not found' } })
     return
   }
 
   serveConsole(res, pathname)
+}
+
+const server = createServer((req, res) => {
+  void handleRequest(req, res).catch((error) => {
+    if (res.headersSent) res.destroy(error)
+    else sendJSON(res, 500, { error: { code: 'fixture_error', message: error.message } })
+  })
 })
 
 const host = process.env.HOST ?? '127.0.0.1'

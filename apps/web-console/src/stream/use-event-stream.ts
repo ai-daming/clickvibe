@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { beginTasksResync, ingestStreamEvent } from '@/features/cockpit/event-cache'
 import { connectEventStream, type SSEMessage, type StreamStatus } from '@/lib/sse'
 import { useSessionStore } from '@/session/store'
 
@@ -48,18 +49,28 @@ export function useEventStream() {
     if (token === null) return
     if (cursor.current.sessionId !== sessionId) cursor.current = { sessionId, value: '' }
     const resume = cursor.current
-    const current = () => useSessionStore.getState().sessionId === sessionId
+    let active = true
+    const current = () => active && useSessionStore.getState().sessionId === sessionId
     if (!current()) return
 
     const stream = connectEventStream({
       token: () => token,
       lastEventId: () => resume.value,
       setLastEventId: (id) => {
-        resume.value = id
+        if (current()) resume.value = id
       },
-      onEvent: (message) => dispatchStreamEvent(sessionId, message),
-      onResync: () => {
+      onEvent: (message) => {
         if (!current()) return
+        ingestStreamEvent(message)
+        dispatchStreamEvent(sessionId, message)
+      },
+      onResync: (resync) => {
+        if (!current()) return
+        // The task snapshot recovers on its own timeline: reset the
+        // event-cache epoch, cancel the stale-era tasks GET and invalidate
+        // the active query (equal resync cursors coalesce while a recovery
+        // runs). Node info keeps its session-owned recovery below (M1).
+        beginTasksResync(resync.streamCursor)
         // One session-scoped recovery per resync, owned by the session
         // store: it starts the one exact refetch invalidation and clears on
         // the real successful cache update. Repeated frames coalesce while a
@@ -79,6 +90,7 @@ export function useEventStream() {
       if (!current()) stream.close()
     })
     return () => {
+      active = false
       unsubscribe()
       stream.close()
     }
