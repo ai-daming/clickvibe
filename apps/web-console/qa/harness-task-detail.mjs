@@ -630,13 +630,23 @@ async function flowVirtual() {
     el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) / 2)
     el.dispatchEvent(new W.Event('scroll', { bubbles: false }))
     const panelTop = q(FRAME_DESK, '[data-testid="panel-logs"]').getBoundingClientRect().top
-    const anchor = await waitFor(
-      () =>
-        qa(FRAME_DESK, '[data-testid="run-log-row"]')
-          .map((row) => ({ index: row.getAttribute('data-index'), top: Math.round(row.getBoundingClientRect().top) }))
-          .find((row) => row.top > panelTop + 40),
-      (row) => row !== undefined,
-    )
+    // Viewport rows are still being measured right after the scroll, so the
+    // baseline must come from a row whose index and position hold steady.
+    let previousSample = null
+    const anchor = await waitFor(() => {
+      const viewport = scrollEl().getBoundingClientRect()
+      const first = qa(FRAME_DESK, '[data-testid="run-log-row"]')
+        .map((row) => ({ index: row.getAttribute('data-index'), top: Math.round(row.getBoundingClientRect().top) }))
+        .find((row) => row.top > Math.max(viewport.top, panelTop + 40) && row.top < viewport.bottom)
+      if (!first) {
+        previousSample = null
+        return null
+      }
+      const settled =
+        previousSample !== null && previousSample.index === first.index && Math.abs(previousSample.top - first.top) <= 1
+      previousSample = first
+      return settled ? first : null
+    }, Boolean)
     const heightBeforeSecondAppend = rowsHeight()
     await emit('progress', 18)
     await waitFor(
