@@ -46,6 +46,7 @@
       "gh_config_dir": "/etc/clickvibe/gh-default",
       "notify_mode": "compact",
       "allow_intake": true,
+      "attention_dashboard": true,
       "merge_approvers": ["ou_your_open_id"]
     }
   ]

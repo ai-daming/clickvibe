@@ -75,6 +75,11 @@ type Route struct {
 	GHConfigDir string `json:"gh_config_dir"`
 	NotifyMode  string `json:"notify_mode"`
 	AllowIntake bool   `json:"allow_intake"`
+	// AttentionDashboard enables the durable group attention dashboard card
+	// (issue #243): one Schema 2.0 card per enabled bot/chat that lists the
+	// route's open needs_input / ready_to_merge / reconcile tasks and is
+	// updated in place. Default false: the key may be omitted entirely.
+	AttentionDashboard bool `json:"attention_dashboard"`
 	// MergeApprovers lists the Feishu open ids allowed to approve merges.
 	// Parsing drops whitespace-only entries (they carry no recipient) and
 	// keeps every other value verbatim, including malformed ones: the

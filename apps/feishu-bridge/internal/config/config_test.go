@@ -223,6 +223,35 @@ func TestLoadIgnoresBlankMergeApprovers(t *testing.T) {
 	}
 }
 
+// TestAttentionDashboardRouteFlag pins the per-route dashboard switch
+// (issue #243): absent keys default to false, an explicit false stays
+// false, an explicit true enables the route, and the flag survives the
+// ResolveSecrets deep copy.
+func TestAttentionDashboardRouteFlag(t *testing.T) {
+	cfg := loadBase(t)
+	if cfg.Routes[0].AttentionDashboard {
+		t.Fatal("attention_dashboard must default to false when the key is absent")
+	}
+	raw := strings.ReplaceAll(baseConfigJSON, "`DB`", filepath.ToSlash(filepath.Join(t.TempDir(), "bridge.sqlite")))
+	raw = strings.ReplaceAll(raw, "\"allow_intake\": true", "\"allow_intake\": true,\n\t\t\t\"attention_dashboard\": true")
+	enabled, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("load with attention_dashboard: %v", err)
+	}
+	if !enabled.Routes[0].AttentionDashboard {
+		t.Fatal("attention_dashboard=true must parse and enable the route")
+	}
+	t.Setenv("TEST_DAEMON_TOKEN", "t")
+	t.Setenv("TEST_BOT_SECRET", "s")
+	resolved, err := enabled.ResolveSecrets()
+	if err != nil {
+		t.Fatalf("resolve secrets: %v", err)
+	}
+	if !resolved.Routes[0].AttentionDashboard {
+		t.Fatal("attention_dashboard flag lost across ResolveSecrets clone")
+	}
+}
+
 func TestRouteLookup(t *testing.T) {
 	cfg := loadBase(t)
 	if _, ok := cfg.Route("main-bot", "oc_mr1b"); !ok {

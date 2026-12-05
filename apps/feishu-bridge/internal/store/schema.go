@@ -6,7 +6,36 @@ import (
 	"strings"
 )
 
+// dashboardSchema backs the durable group attention dashboard (issue #243):
+// one guarded row per enabled (bot, chat_id) route — lifecycle state, Feishu
+// message id, content fingerprints and the one-shot pin marker. It is a
+// shared constant so it is created exactly one way in two places: appended
+// to baseSchema (fresh databases and ascending migrations) and re-applied
+// idempotently by EnsureDashboardSchema for databases already stamped at the
+// current schema version by an earlier binary, whose migrate() already ran
+// without this table.
+const dashboardSchema = `
+CREATE TABLE IF NOT EXISTS dashboard_cards (
+	bot TEXT NOT NULL,
+	chat_id TEXT NOT NULL,
+	state TEXT NOT NULL DEFAULT 'absent',
+	generation TEXT NOT NULL DEFAULT '',
+	message_id TEXT NOT NULL DEFAULT '',
+	content_hash TEXT NOT NULL DEFAULT '',
+	content TEXT NOT NULL DEFAULT '',
+	pending_hash TEXT NOT NULL DEFAULT '',
+	pending_content TEXT NOT NULL DEFAULT '',
+	pin_state TEXT NOT NULL DEFAULT 'pending',
+	cause TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (bot, chat_id)
+);
+`
+
 // baseSchema is created inside a single transaction. Every statement is
+// idempotent so reopening an existing database preserves all records. The
+// dashboard DDL rides along so brand-new and migrated databases always gain
+// it in the same transaction that stamps the version. Every statement is
 // idempotent so reopening an existing database preserves all records.
 const baseSchema = `
 CREATE TABLE IF NOT EXISTS inbound_events (
@@ -179,7 +208,7 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (bot, chat_id, repo, window_start_ms)
 );
-`
+` + dashboardSchema
 
 // migrate applies the schema transactionally; existing data is untouched.
 // Post-create migrations must each be idempotent: ALTER TABLE ADD COLUMN is
@@ -208,6 +237,15 @@ CREATE TABLE IF NOT EXISTS digest_claims (
 // per bot/chat/repo/window. It is created idempotently by baseSchema, so
 // version-1 databases gain it during this transaction (after a snapshot)
 // without any change to existing rows.
+//
+// The dashboard_cards table (issue #243) backs the durable group attention
+// dashboard with one guarded row per enabled (bot, chat) route: lifecycle
+// state, Feishu message id, content fingerprints and the one-shot pin
+// marker. It rides on baseSchema (see dashboardSchema): brand-new and
+// ascending-migrated databases gain it with the version stamp, while
+// databases already stamped at the current version by an earlier binary are
+// upgraded idempotently by EnsureDashboardSchema when the enabled dashboard
+// worker starts.
 //
 // On success the authoritative schemaVersion is stamped; the surrounding
 // transaction rolls both the DDL and the stamp back on any failure, so a
