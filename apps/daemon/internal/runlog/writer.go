@@ -391,7 +391,9 @@ func scriptCommandKind(script string, unwrap bool) string {
 	args := call.Args[1:]
 	switch call.Args[0].Lit() {
 	case "bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh", "/usr/bin/bash", "/usr/bin/sh", "/usr/bin/zsh":
-		if unwrap && head == first && len(file.Stmts) == 1 {
+		// mvdan treats CR as whitespace and discards NUL. Avoid unwrapping
+		// when the AST may have lost bytes from the command or its operand.
+		if unwrap && head == first && len(file.Stmts) == 1 && !strings.ContainsAny(script, "\r\x00") {
 			if operand := literalShellOperand(args); operand != "" {
 				return scriptCommandKind(operand, false)
 			}
@@ -425,7 +427,7 @@ func literalShellOperand(args []*syntax.Word) string {
 	if len(args) == 3 && (args[0].Lit() == "-l" || args[0].Lit() == "--login") && args[1].Lit() == "-c" {
 		args = args[1:]
 	}
-	if len(args) != 2 || len(args[1].Parts) != 1 {
+	if len(args) != 2 {
 		return ""
 	}
 	switch args[0].Lit() {
@@ -433,20 +435,60 @@ func literalShellOperand(args []*syntax.Word) string {
 	default:
 		return ""
 	}
-	switch quoted := args[1].Parts[0].(type) {
-	case *syntax.SglQuoted:
-		if !quoted.Dollar {
-			return quoted.Value
-		}
-	case *syntax.DblQuoted:
-		if !quoted.Dollar && len(quoted.Parts) == 1 {
-			// Escape processing can change the script handed to the inner shell.
-			if literal, ok := quoted.Parts[0].(*syntax.Lit); ok && !strings.Contains(literal.Value, "\\") {
-				return literal.Value
+	// Concatenate only parts that can be decoded by quote removal alone.
+	var operand strings.Builder
+	for _, part := range args[1].Parts {
+		switch part := part.(type) {
+		case *syntax.SglQuoted:
+			if part.Dollar {
+				return ""
 			}
+			operand.WriteString(part.Value)
+		case *syntax.DblQuoted:
+			if part.Dollar {
+				return ""
+			}
+			for _, child := range part.Parts {
+				literal, ok := child.(*syntax.Lit)
+				if !ok || !appendShellLiteral(&operand, literal.Value, true) {
+					return ""
+				}
+			}
+		case *syntax.Lit:
+			if !appendShellLiteral(&operand, part.Value, false) {
+				return ""
+			}
+		default:
+			return ""
 		}
 	}
-	return ""
+	return operand.String()
+}
+
+// mvdan retains escapes in Lit values. Reject unescaped expansion syntax
+// that can also appear in a Lit, including a dollar before a continuation
+// that Bash can join with the following parameter name.
+func appendShellLiteral(operand *strings.Builder, value string, doubleQuoted bool) bool {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b == '\\' {
+			i++
+			if i == len(value) {
+				return false
+			}
+			b = value[i]
+			if b == '\n' {
+				continue
+			}
+			if doubleQuoted && !strings.ContainsRune("\\$`\"", rune(b)) {
+				operand.WriteByte('\\')
+			}
+		} else if b == '$' || (!doubleQuoted && strings.ContainsRune("*?[]{}~", rune(b))) {
+			return false
+		}
+		operand.WriteByte(b)
+	}
+	return true
 }
 
 func packageCommandKind(args []*syntax.Word) string {

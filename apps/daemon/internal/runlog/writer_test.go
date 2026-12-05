@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 func newTestStore(t *testing.T) (*store.Store, store.Task) {
@@ -594,7 +595,22 @@ func TestReopenRejectsUnsafeOrMovedLogs(t *testing.T) {
 	}
 }
 
+func TestLiteralShellOperandQuoteRemoval(t *testing.T) {
+	const wrapper = `bash -c 'go test '"\"\$TARGET\q\\\\\""\*'` + "\ntrue'"
+	const want = "go test \"$TARGET\\q\\\\\"*\ntrue"
+	file, err := syntax.NewParser().Parse(strings.NewReader(wrapper), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := file.Stmts[0].Cmd.(*syntax.CallExpr)
+	if got := literalShellOperand(call.Args[1:]); got != want {
+		t.Fatalf("operand = %q, want %q", got, want)
+	}
+}
+
 func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
+	const filteredGoTest = "go test ./pkg -run 'TestSmoke|TestUnit'\ngo test ./other"
+	const quotedGitCheck = "git --no-pager diff -- 'private path'\ngit status --short"
 	for _, tc := range []struct {
 		name, script, kind string
 		detailed           bool
@@ -607,6 +623,12 @@ func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
 		{name: "workspace inline prefix", script: "npm --prefix=apps/web-console ci\ntrue", kind: "install"},
 		{name: "workspace value is not a subcommand", script: "pnpm --dir build run test\ntrue", kind: "test"},
 		{name: "Codex shell", script: "/bin/bash -lc 'go test ./pkg\ngo test ./other'", kind: "test"},
+		{name: "Codex shell with double-quoted apostrophes", script: "/bin/bash -lc '" + strings.ReplaceAll(filteredGoTest, "'", `'"'"'`) + "'", kind: "test"},
+		{name: "multiline Git with escaped apostrophes", script: "/bin/bash -lc '" + strings.ReplaceAll(quotedGitCheck, "'", `'\''`) + "'", kind: "git"},
+		{name: "mixed quotes and unquoted escapes", script: "bash -c 'g'\"o t\"e\\st\\ ./pkg'\ngit status --short'", kind: "test"},
+		{name: "escaped unquoted metacharacter", script: "bash -c 'go test ./pkg'\\*'\ntrue'", kind: "test"},
+		{name: "double-quoted line continuation", script: "bash -c \"go te\\\nst ./pkg\ntrue\"", kind: "test"},
+		{name: "escaped dollar and quotes are inner script data", script: "bash -c \"go test ./pkg \\\"\\$TARGET\\\"\ntrue\"", kind: "test"},
 		{name: "plain shell", script: "sh -c 'pnpm --dir apps/web-console build\ntrue'", kind: "build"},
 		{name: "double quoted shell", script: "/usr/bin/zsh -cl \"go test ./pkg\ntrue\"", kind: "test"},
 		{name: "split login flags", script: "bash -l -c 'go test ./pkg\ntrue'", kind: "test"},
@@ -631,6 +653,19 @@ func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
 		{name: "shell command substitution", script: "printf \"$(go test ./pkg\n)\""},
 		{name: "shell script path", script: "bash ./private.sh\ngo test ./pkg"},
 		{name: "wrapper with dynamic code", script: "bash -c \"go test $TARGET\ntrue\""},
+		{name: "wrapper with concatenated parameter", script: "bash -c 'go test ./pkg\ntrue'${TARGET}"},
+		{name: "wrapper with concatenated quoted parameter", script: "bash -c 'go test ./pkg\ntrue'\"$TARGET\""},
+		{name: "wrapper with concatenated command substitution", script: "bash -c 'go test ./pkg\ntrue'\"$(printf private)\""},
+		{name: "wrapper with concatenated backtick substitution", script: "bash -c 'go test ./pkg\ntrue'`printf private`"},
+		{name: "wrapper with concatenated arithmetic", script: "bash -c 'go test ./pkg\ntrue'$((1 + 2))"},
+		{name: "wrapper with concatenated process substitution", script: "bash -c 'go test ./pkg\ntrue'<(printf private)"},
+		{name: "wrapper with dollar single quotes", script: "bash -c 'go test ./pkg\ntrue'$'private'"},
+		{name: "wrapper with dollar double quotes", script: "bash -c 'go test ./pkg\ntrue'$\"private\""},
+		{name: "wrapper with unquoted glob", script: "bash -c 'go test ./pkg\ntrue'*"},
+		{name: "wrapper with unquoted brace expansion", script: "bash -c 'go test ./pkg\ntrue'{private,other}"},
+		{name: "wrapper with unquoted tilde", script: "bash -c ~'/go test ./pkg\ntrue'"},
+		{name: "wrapper with parameter across line continuation", script: "bash -c \"go test $\\\nTARGET\ntrue\""},
+		{name: "wrapper with carriage return in subcommand", script: "bash -c 'go test\r\ntrue'"},
 		{name: "wrapper with dynamic binary", script: "$SHELL -c 'go test ./pkg\ntrue'"},
 		{name: "wrapper with unknown binary", script: "/tmp/bash -c 'go test ./pkg\ntrue'"},
 		{name: "wrapper with extra arg", script: "bash -c 'go test ./pkg\ntrue' private"},
@@ -638,6 +673,7 @@ func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
 		{name: "malformed outer wrapper", script: "bash -c 'go test ./pkg\ntrue"},
 		{name: "malformed inner script", script: "bash -c 'go test ./pkg\necho \"private'"},
 		{name: "nested wrapper", script: "bash -c 'bash -c \"go test ./pkg\ntrue\"'"},
+		{name: "shell syntax as data in a literal part", script: "bash -c 'printf \"%s\" '\"'go test ./pkg'\"'\ngo test ./other'"},
 		{name: "unrelated shell payload", script: "bash -c 'echo private\ngo test ./pkg'"},
 		{name: "package option consumes the sole match", script: "pnpm --dir build\ntrue"},
 		{name: "package option is dynamic", script: "pnpm --dir=$WORKSPACE build\ntrue"},
@@ -682,7 +718,7 @@ func TestProgressPublishesOnlyLiteralCommandKinds(t *testing.T) {
 					t.Fatalf("command_kind = %v (present=%t), want %q, omitted when empty", got, present, tc.kind)
 				}
 				if !tc.detailed {
-					for _, forbidden := range []string{"private", "./pkg", "apps/web-console"} {
+					for _, forbidden := range []string{"private", "./pkg", "./other", "apps/web-console", "TestSmoke", "TestUnit", "--no-pager", "--short"} {
 						if strings.Contains(string(event.Payload), forbidden) {
 							t.Fatalf("suppressed run.progress contains %q: %s", forbidden, event.Payload)
 						}
