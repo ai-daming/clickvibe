@@ -204,7 +204,9 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// carries its role and handled flag. The latest persisted preflight
 	// marker also yields the pending state and the authoritative
 	// AfterPreflight cut: requester/user turns admitted strictly after the
-	// confirmed delivery of that specific preflight notice are annotated;
+	// confirmed delivery of that specific preflight notice are annotated
+	// only when their known sender-side Feishu time also proves they were
+	// sent after that delivery without exceeding the local admission time;
 	// turns already queued before the notice was delivered, and every turn
 	// while the notice is pending, parked or unverifiable, are never
 	// annotated. Internal delivery receipts are bookkeeping only and are
@@ -214,6 +216,10 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	delivered := -1
 	if pendingPreflight {
 		delivered = s.preflightDeliveryBarrier(ctx, in.ID, all, markerIdx)
+	}
+	var receiptMS int64
+	if delivered >= 0 && delivered < len(all) && !all[delivered].CreatedAt.IsZero() {
+		receiptMS = all[delivered].CreatedAt.UnixMilli()
 	}
 	for i, r := range all {
 		if r.Role == RoleAssistant && r.Intent == store.PreflightReceiptIntent {
@@ -226,7 +232,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			CreatedAt:      r.CreatedAt,
 			Role:           r.Role,
 			Handled:        r.Handled,
-			AfterPreflight: pendingPreflight && delivered >= 0 && r.Role == RoleUser && i > delivered,
+			AfterPreflight: r.Role == RoleUser && i > delivered && sentAfterReceipt(r, receiptMS),
 		}
 		for _, a := range atts {
 			if a.MessageID == r.MessageID {
@@ -256,11 +262,11 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		if ctx.Err() == nil {
 			slog.Warn("intake analysis failed", "intake", in.ID, "error", ghDiagnostic(aerr.Error()))
 		}
-		s.analysisFailure(ctx, &in, last.MessageID, "本轮分析未完成，点点会重试。")
+		s.analysisFailure(ctx, &in, last.MessageID, preflightTimingFeedback(aerr, "本轮分析未完成，点点会重试。"))
 		return
 	}
-	if !validIntent(res.Intent) || validatePreflightResult(res, req) != nil {
-		s.analysisFailure(ctx, &in, last.MessageID, "这轮分析结果没有通过校验，点点会重试。")
+	if err := validatePreflightResult(res, req); !validIntent(res.Intent) || err != nil {
+		s.analysisFailure(ctx, &in, last.MessageID, preflightTimingFeedback(err, "这轮分析结果没有通过校验，点点会重试。"))
 		return
 	}
 
@@ -854,12 +860,8 @@ func latestPreflightNotice(rows []store.Message) int {
 
 // preflightDeliveryBarrier returns the admission-order position of the
 // matching handled internal delivery receipt after the latest preflight
-// marker, or -1 when no turn may count as admitted after a confirmed
-// delivery: the notice row is missing (the ordinary not-yet-enqueued
-// state; any other lookup failure is logged sanitized), still pending,
-// parked past the retry deadline, or was completed with an empty or
-// whitespace-only remote id. Everything fails closed — an authorization
-// that cannot be proven post-delivery is not an authorization.
+// marker, or -1 when the notice is missing, still pending, parked past the
+// retry deadline, or has no confirmed remote message id.
 //
 // For a notice already confirmed delivered with a remote id but recorded
 // before receipts existed, a fresh barrier is safely established at the
@@ -909,6 +911,20 @@ func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string,
 	// The fresh receipt sits at the tail of the admission order: no turn
 	// already stored can be after it, and every later admission is.
 	return len(rows)
+}
+
+// Feishu creation and local delivery/admission times have millisecond
+// precision. A tie with the delivery receipt cannot establish ordering.
+func sentAfterReceipt(r store.Message, receiptMS int64) bool {
+	sentMS := r.SentAt.UnixMilli()
+	return receiptMS > 0 && sentMS > receiptMS && sentMS <= r.CreatedAt.UnixMilli()
+}
+
+func preflightTimingFeedback(err error, fallback string) string {
+	if errors.Is(err, errPreflightDecisionTiming) || errors.Is(err, errPreflightCitationTiming) {
+		return fallback + "本次预检确认缺少可核实的预检后消息。请需求提出人在看到预检结果后重新发送：若要关闭，请明确确认关闭；若要建单，请说明尚未覆盖的具体差异并明确要求新建 Issue。"
+	}
+	return fallback
 }
 
 // unhandledPreflightBatch identifies the original batch if the persisted

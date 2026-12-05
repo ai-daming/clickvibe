@@ -37,16 +37,52 @@ func pfSeedIntake(t *testing.T, fs *fakeStore, id string) store.Intake {
 	return in
 }
 
+// pfReceiptAt supplies a backdated admission instant for a confirmed
+// delivery receipt in fake-store fixtures: every pfAddUser turn carries a
+// source time strictly after it and an admission strictly after the source
+// time, so post-receipt turns are deterministically eligible and rejections
+// come from content, never from a missing or raced delivery barrier.
+func pfReceiptAt() time.Time { return time.Now().Add(-time.Minute) }
+
 // pfAddUser inserts a user row; created defaults to outside the debounce
-// window so processIntake can run immediately.
+// window so processIntake can run immediately, and the sender-side Feishu
+// source time sits strictly between the backdated receipt anchor and the
+// local admission (post-receipt turns are eligible by construction).
 func pfAddUser(t *testing.T, fs *fakeStore, intakeID, id, sender, text string, handled bool) {
 	t.Helper()
+	admittedAt := time.Now().Add(-2 * time.Minute)
+	rows, err := fs.Messages(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.Role == RoleAssistant && row.Intent == store.PreflightReceiptIntent {
+			admittedAt = time.Now().Add(-time.Second)
+		}
+	}
 	if _, err := fs.AddMessage(context.Background(), store.Message{
 		IntakeID: intakeID, MessageID: id, SenderOpenID: sender, Role: RoleUser,
-		Text: text, Handled: handled, CreatedAt: time.Now().Add(-time.Second),
+		Text: text, Handled: handled, CreatedAt: admittedAt, SentAt: admittedAt.Add(-time.Millisecond),
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// pfBackdateMessage rewinds one stored row's admission time (fixture only:
+// the runner itself never backdates) so turns admitted later can carry a
+// deterministically later source time without sleeping.
+func pfBackdateMessage(t *testing.T, fs *fakeStore, intakeID, messageID string, at time.Time) {
+	t.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for i := range fs.msgs {
+		m := &fs.msgs[i]
+		if m.IntakeID == intakeID && m.MessageID == messageID {
+			m.CreatedAt = at
+			return
+		}
+	}
+	t.Fatalf("message %q not found for fixture backdating", messageID)
 }
 
 // pfAddMarker inserts the durable preflight assistant marker exactly as
@@ -55,7 +91,7 @@ func pfAddMarker(t *testing.T, fs *fakeStore, intakeID, through, text string) {
 	t.Helper()
 	if _, err := fs.AddMessage(context.Background(), store.Message{
 		IntakeID: intakeID, MessageID: "preflight:" + through, Role: RoleAssistant,
-		Text: text, Intent: assistantIntentPreflight, CreatedAt: time.Now(),
+		Text: text, Intent: assistantIntentPreflight, CreatedAt: time.Now().Add(-90 * time.Second),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +135,7 @@ func pfDeliverPreflightNotice(t *testing.T, fs *fakeStore, intakeID, through str
 	if _, err := fs.AddMessage(context.Background(), store.Message{
 		IntakeID: intakeID, MessageID: store.PreflightReceiptMessageID(key),
 		Role: RoleAssistant, Intent: store.PreflightReceiptIntent,
-		Text: store.PreflightReceiptText, CreatedAt: time.Now(),
+		Text: store.PreflightReceiptText, CreatedAt: pfReceiptAt(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -552,17 +588,33 @@ func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
 			through: "m2",
 		},
 		{
-			// Exact F1 regression: a verbatim whole-message citation of a
-			// punctuation-joined combination of go-ahead formulas is still
-			// only a generic authorization, never a business difference.
+			// Exact F1 regression: a verbatim whole-message citation of the
+			// ack-prefixed combination "嗯，好的，可以了，开始吧" is still only a
+			// generic authorization, never a business difference.
 			name: "generic combination citation",
 			turns: []store.Message{
-				{MessageID: "m2", SenderOpenID: "ou_req", Text: "好的，可以了，开始吧"},
+				{MessageID: "m2", SenderOpenID: "ou_req", Text: "嗯，好的，可以了，开始吧"},
 			},
 			result: Result{
 				Intent: IntentComplete, Reply: "好的",
 				DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
-				Draft: pfValidDraft("x"), PreflightDifference: "好的，可以了，开始吧",
+				Draft: pfValidDraft("x"), PreflightDifference: "嗯，好的，可以了，开始吧",
+				PreflightDifferenceMessageID: "m2",
+			},
+			through: "m2",
+		},
+		{
+			// Styled variant: interjections, exclamations and decorations
+			// (「」～！ punctuation, repeated acks) collapse to the same
+			// whole-token protocol noise under the shallow field split.
+			name: "styled generic combination citation",
+			turns: []store.Message{
+				{MessageID: "m2", SenderOpenID: "ou_req", Text: "「嗯嗯，收到收到！哦好的～行，可以了，开始吧！！」"},
+			},
+			result: Result{
+				Intent: IntentComplete, Reply: "好的",
+				DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+				Draft: pfValidDraft("x"), PreflightDifference: "「嗯嗯，收到收到！哦好的～行，可以了，开始吧！！」",
 				PreflightDifferenceMessageID: "m2",
 			},
 			through: "m2",
@@ -683,6 +735,11 @@ func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
 
 			if ag.callCount() != 1 {
 				t.Fatalf("model calls = %d, want 1", ag.callCount())
+			}
+			for _, turn := range ag.calls[0].Turns {
+				if turn.MessageID == tc.through && !turn.AfterPreflight {
+					t.Fatalf("test decision %s needs to pass the timing gate", tc.through)
+				}
 			}
 			pfAssertAnalysisFailure(t, svc, fs, gh, in, tc.through, "没有通过校验")
 		})
@@ -938,12 +995,15 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	attDir := t.TempDir()
 	svc := New(Options{
 		Routes: []config.Route{testRoute}, AttachmentDir: attDir,
-		Debounce: time.Millisecond, Agent: ag, GitHub: gh,
+		Debounce: 0, Agent: ag, GitHub: gh,
 		Download: func(ctx context.Context, bot, messageID string, res feishu.Resource, dest string, maxBytes int64) (feishu.Attachment, error) {
 			return feishu.Attachment{}, nil
 		},
 		Store: db, pollInterval: time.Millisecond,
 	})
+	// New normalizes a zero debounce to its default; disable it AFTER New
+	// so batches run immediately with no sleeps.
+	svc.opts.Debounce = 0
 	in := store.Intake{
 		ID: "in_sq", Bot: testRoute.Bot, ChatID: testRoute.ChatID,
 		Repo: testRoute.Repo, RootMessageID: "om_sq",
@@ -976,6 +1036,9 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	if err := db.CompleteOutbox(ctx, "notice:intake:"+in.ID+":preflight:pm1", "om_pf_1"); err != nil {
 		t.Fatalf("complete preflight notice: %v", err)
 	}
+	// Rewind the receipt to the fixed backdated anchor so pm2's source time
+	// is deterministically after the confirmed delivery without sleeping.
+	pfBackdateSQLiteReceipt(t, db, in.ID, "pm1", pfReceiptAt())
 	if _, err := db.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight:pm1"); err != nil {
 		t.Fatalf("resume notice missing from SQLite: %v", err)
 	}
@@ -1003,14 +1066,9 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 		t.Fatal("confirmed delivery must persist the atomic handled receipt row")
 	}
 
-	// A post-notice turn reaches the next batch pending and annotated.
-	if _, err := db.AddMessage(ctx, store.Message{
-		IntakeID: in.ID, MessageID: "pm2", SenderOpenID: "ou_req", Role: RoleUser,
-		Text: "还要支持导出Excel，请重新建单", CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(10 * time.Millisecond)
+	// A post-notice turn reaches the next batch pending and annotated,
+	// admitted through the real Submit path with a sender-side source time.
+	pfSubmitSQLiteTurn(t, svc, in, "pm2", "还要支持导出Excel，请重新建单", time.Now())
 	ag.results = []Result{{Intent: IntentSupplement, Reply: "请明确差异"}}
 	svc.processIntake(ctx, in)
 	if ag.callCount() != 1 {
@@ -1044,9 +1102,10 @@ func pfBarrierSQLite(t *testing.T, ag *fakeAgent, gh *fakeGH, intakeID string) (
 	}
 	t.Cleanup(func() { db.Close() })
 	svc, _, _ := newTestService(t, db, ag, gh)
-	// The real store stamps created_at from its own clock, so shrink the
-	// debounce window instead of backdating the seeded turns.
-	svc.opts.Debounce = time.Millisecond
+	// The debounce is disabled entirely after New: batches run immediately
+	// with no sleeps, and every clock anchor is set explicitly (backdated
+	// receipt via db.Change, source times via Service.Submit).
+	svc.opts.Debounce = 0
 	in := store.Intake{
 		ID: intakeID, Bot: testRoute.Bot, ChatID: testRoute.ChatID,
 		Repo: testRoute.Repo, RootMessageID: "om_" + intakeID,
@@ -1062,7 +1121,6 @@ func pfBarrierSQLite(t *testing.T, ag *fakeAgent, gh *fakeGH, intakeID string) (
 	}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Millisecond)
 	svc.processIntake(ctx, in)
 	if ag.callCount() != 1 {
 		t.Fatalf("model calls = %d, want 1 (preflight hit)", ag.callCount())
@@ -1074,18 +1132,37 @@ func pfBarrierSQLite(t *testing.T, ag *fakeAgent, gh *fakeGH, intakeID string) (
 	return svc, db, in
 }
 
-// pfAddSQLiteTurn admits one requester turn into the real store. The real
-// store stamps created_at from its own clock, so each admission also lets
-// the shrunken debounce window elapse.
-func pfAddSQLiteTurn(t *testing.T, db *store.Store, intakeID, id, text string) {
+// pfBackdateSQLiteReceipt rewinds the confirmed delivery receipt's
+// admission time (fixture only: the runner itself never backdates) so
+// turns admitted afterwards carry source times strictly after the receipt
+// without sleeping. Goes through db.Change like every store mutation.
+func pfBackdateSQLiteReceipt(t *testing.T, db *store.Store, intakeID, through string, at time.Time) {
 	t.Helper()
-	if _, err := db.AddMessage(context.Background(), store.Message{
-		IntakeID: intakeID, MessageID: id, SenderOpenID: "ou_req", Role: RoleUser,
-		Text: text, CreatedAt: time.Now(),
+	receiptID := store.PreflightReceiptMessageID(preflightNoticeKey(intakeID, through))
+	if err := db.Change(context.Background(), func(tx *store.Tx) error {
+		_, err := tx.Exec(
+			"UPDATE intake_messages SET created_at=? WHERE intake_id=? AND message_id=?",
+			at.UnixMilli(), intakeID, receiptID)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2 * time.Millisecond)
+}
+
+// pfSubmitSQLiteTurn admits one requester turn through the REAL intake
+// path (Service.Submit), carrying an explicit sender-side Feishu source
+// time so the persisted sent_at payload exercises the eligibility gate.
+// The debounce is disabled, so no sleeping is needed.
+func pfSubmitSQLiteTurn(t *testing.T, svc *Service, in store.Intake, id, text string, sentAt time.Time) {
+	t.Helper()
+	msg := feishu.Message{
+		MessageID: id, SenderOpenID: in.RequesterOpenID,
+		ChatID: testRoute.ChatID, RootID: in.RootMessageID,
+		Text: text, CreatedAt: sentAt,
+	}
+	if err := svc.Submit(context.Background(), testRoute, msg); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // A requester turn already QUEUED before the preflight notice was confirmed
@@ -1098,17 +1175,21 @@ func TestPreflightBarrierSQLiteCompleteIntent(t *testing.T) {
 	gh := &fakeGH{}
 	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_bar_c")
 
-	// Queued while the notice was still pending delivery.
+	// Queued while the notice was still pending delivery (source time now,
+	// admitted before the receipt row ever exists).
 	const queuedDifference = "还要支持 UTF-16 编码，请新建 Issue"
-	pfAddSQLiteTurn(t, db, in.ID, "m2", queuedDifference)
+	pfSubmitSQLiteTurn(t, svc, in, "m2", queuedDifference, time.Now())
 	// Confirmed delivery through the REAL completion path: the atomic
-	// receipt lands strictly after m2's admission.
+	// receipt lands strictly after m2's admission, then is rewound to the
+	// fixed backdated anchor so every later Submit carries a source time
+	// strictly after the confirmed delivery without sleeping.
 	if err := db.CompleteOutbox(context.Background(), preflightNoticeKey(in.ID, "m1"), "om_pf_1"); err != nil {
 		t.Fatal(err)
 	}
-	// Fresh reply after the delivery receipt: combination go-ahead plus a
-	// literally grounded business difference in the same message.
-	pfAddSQLiteTurn(t, db, in.ID, "m3", "好的，可以了，开始吧，另外还要支持 GBK 编码的导出")
+	pfBackdateSQLiteReceipt(t, db, in.ID, "m1", pfReceiptAt())
+	// Fresh reply after the delivery receipt: ack-decorated combination
+	// go-ahead plus a literally grounded business difference in one message.
+	pfSubmitSQLiteTurn(t, svc, in, "m3", "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出", time.Now())
 
 	// A fresh decision cannot authorize a difference admitted before delivery.
 	ag.results = append(ag.results, Result{
@@ -1168,11 +1249,12 @@ func TestPreflightBarrierSQLiteCancelIntent(t *testing.T) {
 	gh := &fakeGH{}
 	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_bar_x")
 
-	pfAddSQLiteTurn(t, db, in.ID, "m2", "不用建了，关闭吧")
+	pfSubmitSQLiteTurn(t, svc, in, "m2", "不用建了，关闭吧", time.Now())
 	if err := db.CompleteOutbox(context.Background(), preflightNoticeKey(in.ID, "m1"), "om_pf_1"); err != nil {
 		t.Fatal(err)
 	}
-	pfAddSQLiteTurn(t, db, in.ID, "m3", "好的，不用建了，关闭吧")
+	pfBackdateSQLiteReceipt(t, db, in.ID, "m1", pfReceiptAt())
+	pfSubmitSQLiteTurn(t, svc, in, "m3", "好的，不用建了，关闭吧", time.Now())
 
 	// The model must not be able to lift the queued closure past the
 	// barrier: citing m2 fails validation and nothing is cancelled.
@@ -1215,7 +1297,7 @@ func TestPreflightBarrierSQLiteEmptyAckFailsClosed(t *testing.T) {
 	if err := db.CompleteOutbox(context.Background(), preflightNoticeKey(in.ID, "m1"), ""); err != nil {
 		t.Fatal(err)
 	}
-	pfAddSQLiteTurn(t, db, in.ID, "m2", "不用建了，关闭吧")
+	pfSubmitSQLiteTurn(t, svc, in, "m2", "不用建了，关闭吧", time.Now())
 
 	ag.results = append(ag.results, Result{
 		Intent: IntentCancel, Reply: "好的",
@@ -1227,6 +1309,176 @@ func TestPreflightBarrierSQLiteEmptyAckFailsClosed(t *testing.T) {
 	if err != nil || got.State != StateCollecting {
 		t.Fatalf("intake state = %v (err=%v), want still collecting", got, err)
 	}
+}
+
+// The sender-side source-time gate on real SQLite: the debounce is
+// disabled, the confirmed receipt is rewound to a fixed anchor, and every
+// admission goes through the real Service.Submit. Every unverifiable shape
+// (missing/malformed CreateTime normalized to zero, exact-millisecond tie
+// with the receipt, future/impossible stamps, delayed redelivery admitted
+// after the receipt, duplicate replay keeping the first stamp) must never
+// annotate the turn, never close, never create, and leave the existing
+// analysis-retry feedback carrying the resend guidance for each
+// ineligible batch — while a strictly newer source time still authorizes
+// the closure.
+func TestPreflightBarrierSQLiteSentAtEligibilityGate(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_bar_sentat")
+	ctx := context.Background()
+
+	if err := db.CompleteOutbox(ctx, preflightNoticeKey(in.ID, "m1"), "om_pf_1"); err != nil {
+		t.Fatal(err)
+	}
+	receiptAt := pfReceiptAt()
+	pfBackdateSQLiteReceipt(t, db, in.ID, "m1", receiptAt)
+
+	cancelCiting := func(messageID string) Result {
+		return Result{
+			Intent: IntentCancel, Reply: "好的，不建了",
+			DecisionMessageID: messageID, DecisionSenderOpenID: "ou_req",
+		}
+	}
+	assertIneligible := func(turnID, decisionID, why string) {
+		t.Helper()
+		calls := ag.callCount()
+		pfAssertTurnNotAfterPreflight(t, ag.calls[calls-1], turnID, why)
+		got, err := db.IntakeByID(ctx, in.ID)
+		if err != nil || got.State != StateCollecting {
+			t.Fatalf("%s: intake state = %v (err=%v), want still collecting", why, got, err)
+		}
+		if n := gh.attempts; n != 0 {
+			t.Fatalf("%s: GitHub write attempts = %d, want 0", why, n)
+		}
+		// The existing analysis-retry feedback, keyed by the latest decision
+		// id, must carry the resend guidance for timing/eligibility failures.
+		item, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:"+decisionID)
+		if err != nil || !strings.Contains(string(item.Payload), "重新发送") {
+			t.Fatalf("%s: analysis-retry feedback missing resend guidance (err=%v payload=%s)", why, err, item.Payload)
+		}
+	}
+
+	// Missing or malformed CreateTime normalizes to zero: unknown source
+	// time can never prove post-delivery provenance.
+	pfSubmitSQLiteTurn(t, svc, in, "m_zero", "不用建了，关闭吧", time.Time{})
+	ag.results = append(ag.results, cancelCiting("m_zero"))
+	svc.processIntake(ctx, in)
+	assertIneligible("m_zero", "m_zero", "zero normalized stamp")
+
+	// Exact-millisecond tie with the receipt fails the strictly-after rule.
+	pfSubmitSQLiteTurn(t, svc, in, "m_tie", "不用建了，关闭吧", receiptAt)
+	ag.results = append(ag.results, cancelCiting("m_tie"))
+	svc.processIntake(ctx, in)
+	assertIneligible("m_tie", "m_tie", "receipt-tied stamp")
+
+	// Future/impossible stamps are demoted to unknown on read.
+	pfSubmitSQLiteTurn(t, svc, in, "m_future", "不用建了，关闭吧", time.Now().Add(time.Hour))
+	ag.results = append(ag.results, cancelCiting("m_future"))
+	svc.processIntake(ctx, in)
+	assertIneligible("m_future", "m_future", "future stamp")
+	for _, r := range mustRows(t, db, in.ID) {
+		if r.MessageID == "m_future" && !r.SentAt.IsZero() {
+			t.Fatalf("future stamp must read back unknown, got %v", r.SentAt)
+		}
+	}
+
+	// Delayed redelivery: sent BEFORE the confirmed delivery (stale stamp)
+	// but admitted AFTER it — the position gate alone would pass this.
+	pfSubmitSQLiteTurn(t, svc, in, "m_delayed", "不用建了，关闭吧", receiptAt.Add(-2*time.Second))
+	ag.results = append(ag.results, cancelCiting("m_delayed"))
+	svc.processIntake(ctx, in)
+	assertIneligible("m_delayed", "m_delayed", "delayed CANCEL")
+
+	// Delayed COMPLETE: the decision turn is fresh and eligible, but the
+	// cited difference predates the delivery, so the citation fails and
+	// nothing is created; rejection must come from the stale citation,
+	// not from the decision turn's own eligibility.
+	pfSubmitSQLiteTurn(t, svc, in, "m_stale_diff", "还要支持导出CSV之外的Excel格式，请重新建单", receiptAt.Add(-time.Second))
+	pfSubmitSQLiteTurn(t, svc, in, "m_fresh_ok", "好的，按这个差异建吧", time.Now())
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m_fresh_ok", DecisionSenderOpenID: "ou_req",
+		Draft:                        pfValidDraft("导出Excel"),
+		PreflightDifference:          "还要支持导出CSV之外的Excel格式，请重新建单",
+		PreflightDifferenceMessageID: "m_stale_diff",
+	})
+	svc.processIntake(ctx, in)
+	// The cited stale difference is flagged; the feedback is keyed by the
+	// fresh decision id (the batch tail), which itself stays eligible.
+	assertIneligible("m_stale_diff", "m_fresh_ok", "delayed COMPLETE citation")
+	for _, turn := range ag.calls[ag.callCount()-1].Turns {
+		if turn.MessageID == "m_fresh_ok" && !turn.AfterPreflight {
+			t.Fatal("fresh decision turn must stay eligible; rejection must come from the stale citation")
+		}
+	}
+	if n := gh.createCount(); n != 0 {
+		t.Fatalf("CreateIssue calls = %d, want 0 after every ineligible shape", n)
+	}
+
+	// Delayed COMPLETE where the same delayed turn serves as BOTH the
+	// decision and the verbatim substantive quote: its source time is one
+	// millisecond before the confirmed delivery, so neither the decision
+	// tag nor the citation can be established. Nothing closes, nothing is
+	// created, and the analysis-retry feedback (keyed by the latest
+	// decision id) carries the resend guidance.
+	pfSubmitSQLiteTurn(t, svc, in, "m_delayed_complete", "还要支持导出CSV之外的Excel格式，请重新建单", receiptAt.Add(-time.Millisecond))
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m_delayed_complete", DecisionSenderOpenID: "ou_req",
+		Draft:                        pfValidDraft("导出Excel"),
+		PreflightDifference:          "还要支持导出CSV之外的Excel格式，请重新建单",
+		PreflightDifferenceMessageID: "m_delayed_complete",
+	})
+	svc.processIntake(ctx, in)
+	assertIneligible("m_delayed_complete", "m_delayed_complete", "delayed COMPLETE decision+quote")
+
+	// Duplicate replay with a different sent time keeps the FIRST stamp:
+	// the replay is a no-op and cannot upgrade eligibility.
+	stale := receiptAt.Add(-3 * time.Second)
+	pfSubmitSQLiteTurn(t, svc, in, "m_dup", "不用建了，关闭吧", stale)
+	pfSubmitSQLiteTurn(t, svc, in, "m_dup", "不用建了，关闭吧", time.Now())
+	var dupSeen int
+	for _, r := range mustRows(t, db, in.ID) {
+		if r.MessageID == "m_dup" {
+			dupSeen++
+			if r.SentAt.UnixMilli() != stale.UnixMilli() {
+				t.Fatalf("replayed row stamp = %v, want the first stamp %v", r.SentAt, stale)
+			}
+		}
+	}
+	if dupSeen != 1 {
+		t.Fatalf("replayed rows = %d, want exactly 1 (idempotency)", dupSeen)
+	}
+	ag.results = append(ag.results, cancelCiting("m_dup"))
+	svc.processIntake(ctx, in)
+	assertIneligible("m_dup", "m_dup", "replayed stamp")
+
+	// Positive: a strictly newer source time authorizes the closure.
+	pfSubmitSQLiteTurn(t, svc, in, "m_new", "刚看到了，不用建了，关闭吧", time.Now())
+	ag.results = append(ag.results, cancelCiting("m_new"))
+	svc.processIntake(ctx, in)
+	for _, turn := range ag.calls[ag.callCount()-1].Turns {
+		if turn.MessageID == "m_new" && !turn.AfterPreflight {
+			t.Fatal("strictly newer source time must be annotated AfterPreflight")
+		}
+	}
+	got, err := db.IntakeByID(ctx, in.ID)
+	if err != nil || got.State != StateCancelled {
+		t.Fatalf("intake state = %v (err=%v), want cancelled with a provable stamp", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0 (cancel never creates)", n)
+	}
+}
+
+// mustRows reads the full conversation from the real store.
+func mustRows(t *testing.T, db *store.Store, intakeID string) []store.Message {
+	t.Helper()
+	rows, err := db.Messages(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
 }
 
 // Fail closed on a notice PARKED past the retry deadline: the delivery is
@@ -1279,7 +1531,12 @@ func TestPreflightBarrierLegacyNoticeFreshBarrierWithoutBackdating(t *testing.T)
 	}
 
 	// A turn admitted after the receipt authorizes: the session recovers
-	// with one fresh confirmation instead of deadlocking.
+	// with one fresh confirmation instead of deadlocking. The fixture
+	// backdates the runner-generated receipt (the runner itself never
+	// backdates anything) so m3's sender-side source time is
+	// deterministically after the confirmed delivery.
+	pfBackdateMessage(t, fs, in.ID,
+		store.PreflightReceiptMessageID(preflightNoticeKey(in.ID, "m1")), pfReceiptAt())
 	pfAddUser(t, fs, in.ID, "m3", "ou_req", "刚看到了，不用建了，关闭吧", false)
 	ag.results = append(ag.results, Result{
 		Intent: IntentCancel, Reply: "好的，不建了",
@@ -1340,7 +1597,11 @@ func TestPreflightBarrierReceiptFailureFailsClosed(t *testing.T) {
 		t.Fatal("healthy recovery must establish the receipt row")
 	}
 
-	// A turn admitted after the recovered receipt authorizes.
+	// A turn admitted after the recovered receipt authorizes; the fixture
+	// backdates the recovered receipt so m4's source time is provably after
+	// the confirmed delivery.
+	pfBackdateMessage(t, fs, in.ID,
+		store.PreflightReceiptMessageID(preflightNoticeKey(in.ID, "m1")), pfReceiptAt())
 	pfAddUser(t, fs, in.ID, "m4", "ou_req", "再确认一次，不用建了，关闭吧", false)
 	ag.results = append(ag.results, Result{
 		Intent: IntentCancel, Reply: "好的，不建了",
@@ -1353,9 +1614,10 @@ func TestPreflightBarrierReceiptFailureFailsClosed(t *testing.T) {
 	}
 }
 
-// A literally grounded real difference rides on the same turn as a
-// punctuation-joined combination of go-ahead formulas: the business content
-// keeps the difference citable and the create path proceeds (F1 positive).
+// A literally grounded real difference rides on the same turn as an
+// ack-prefixed punctuation-joined combination of go-ahead formulas: the
+// business content keeps the difference citable and the create path
+// proceeds (F1 positive).
 func TestPreflightGroundedCombinationDifferenceCreates(t *testing.T) {
 	fs := newFakeStore()
 	ag := &fakeAgent{}
@@ -1365,13 +1627,14 @@ func TestPreflightGroundedCombinationDifferenceCreates(t *testing.T) {
 	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", true)
 	pfAddMarker(t, fs, in.ID, "m1", "已核对：已支持")
 	pfSeedDeliveredNotice(t, fs, in.ID, "m1")
-	pfAddUser(t, fs, in.ID, "m2", "ou_req", "好的，可以了，开始吧，另外还要支持 GBK 编码", false)
+	const message = "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出"
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", message, false)
 
 	ag.results = []Result{{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
 		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
 		Draft:                        pfValidDraft("导出GBK"),
-		PreflightDifference:          "另外还要支持 GBK 编码",
+		PreflightDifference:          message,
 		PreflightDifferenceMessageID: "m2",
 	}}
 	svc.processIntake(context.Background(), in)

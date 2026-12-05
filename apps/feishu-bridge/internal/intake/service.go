@@ -253,6 +253,10 @@ func (s *Service) Submit(ctx context.Context, route config.Route, msg feishu.Mes
 		Role:         RoleUser,
 		Text:         msg.Text,
 		CreatedAt:    time.Now(),
+		// SentAt carries the sender-side Feishu CreateTime (zero when
+		// missing or malformed, persisting as unknown); the store bounds it
+		// against the local admission time on both write and read.
+		SentAt: msg.CreatedAt,
 	})
 	if err != nil {
 		return fmt.Errorf("intake: add message: %w", err)

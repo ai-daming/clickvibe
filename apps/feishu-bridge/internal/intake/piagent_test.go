@@ -568,7 +568,7 @@ func TestBuildIntakePromptPendingPreflightRules(t *testing.T) {
 		// generic authorization-only phrases — including punctuation-joined
 		// combinations — are not a business difference.
 		"preflight_difference", "preflight_difference_message_id", "原样摘自", "不得转述或自行发挥",
-		"「开始吧」「好的，可以了，开始吧」这类纯授权短语，含标点组合，不算业务差异",
+		"含标点组合，如「嗯，好的，可以了，开始吧」，都不算业务差异",
 		"[预检通知之后]", "不晚于本次授权消息",
 		"继续追问并收集缺失的业务边界",
 	} {

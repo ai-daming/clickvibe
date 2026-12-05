@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,7 +19,14 @@ type Message struct {
 	Intent       string    `json:"intent"`
 	Handled      bool      `json:"handled"`
 	CreatedAt    time.Time `json:"created_at"`
+	// SentAt is the original Feishu message creation time. Zero means the
+	// source time is unavailable or invalid.
+	SentAt time.Time `json:"sent_at"`
 }
+
+// User rows can store the original Feishu time as Unix milliseconds in
+// intent. Assistant rows use intent for their existing marker types.
+const sentAtIntentPrefix = "sent_at:v1:"
 
 const messageColumns = "id,intake_id,message_id,sender_open_id,role,text,intent,handled,created_at"
 
@@ -32,7 +40,22 @@ func scanMessage(row rowScanner) (Message, error) {
 	}
 	m.Handled = handled != 0
 	m.CreatedAt = fromMS(created)
+	if m.Role == RoleUser {
+		m.SentAt = sentAtFromIntent(m.Intent, created)
+	}
 	return m, nil
+}
+
+func sentAtFromIntent(intent string, admittedMS int64) time.Time {
+	encoded, ok := strings.CutPrefix(intent, sentAtIntentPrefix)
+	if !ok {
+		return time.Time{}
+	}
+	sentMS, err := strconv.ParseInt(encoded, 10, 64)
+	if err != nil || sentMS <= 0 || sentMS > admittedMS || strconv.FormatInt(sentMS, 10) != encoded {
+		return time.Time{}
+	}
+	return fromMS(sentMS)
 }
 
 // AddMessage appends one message to an intake conversation, returning false
@@ -88,10 +111,21 @@ func (s *Store) AddMessage(ctx context.Context, m Message) (bool, error) {
 			}
 			m.MessageID = fmt.Sprintf("assistant/%s/%d", m.IntakeID, count+1)
 		}
+		admittedMS := ms(s.now())
+		intent := m.Intent
+		if m.Role == RoleUser {
+			// Only the typed source time may write the reserved payload.
+			if strings.HasPrefix(intent, sentAtIntentPrefix) {
+				intent = ""
+			}
+			if sentMS := ms(m.SentAt); sentMS > 0 && sentMS <= admittedMS {
+				intent = sentAtIntentPrefix + strconv.FormatInt(sentMS, 10)
+			}
+		}
 		_, err = tx.Exec(
 			"INSERT INTO intake_messages (intake_id,message_id,sender_open_id,role,text,intent,handled,created_at)"+
 				" VALUES (?,?,?,?,?,?,?,?)",
-			m.IntakeID, m.MessageID, m.SenderOpenID, m.Role, m.Text, m.Intent, boolInt(m.Handled), ms(s.now()))
+			m.IntakeID, m.MessageID, m.SenderOpenID, m.Role, m.Text, intent, boolInt(m.Handled), admittedMS)
 		if err != nil {
 			return err
 		}
@@ -145,8 +179,8 @@ func (s *Store) MarkMessagesHandled(ctx context.Context, intakeID, throughMessag
 // Preflight delivery receipt. The receipt is a handled internal assistant
 // row recorded atomically inside the CompleteOutbox transaction when a
 // durable preflight notice is confirmed delivered with a nonempty remote
-// message id. The intake runner treats the receipt as the position
-// barrier: only requester turns admitted strictly after it may authorize a
+// message id. The intake runner uses its position and timestamp: only
+// requester turns sent and admitted strictly after it may authorize a
 // pending complete/cancel, and receipt rows are filtered out of every
 // model prompt.
 const (

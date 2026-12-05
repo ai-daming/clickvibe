@@ -56,12 +56,8 @@ type Turn struct {
 	// Only unhandled turns of the current batch may justify decisions.
 	Handled bool
 	// AfterPreflight is the authoritative runner annotation marking
-	// requester/user turns admitted strictly after the internal receipt
-	// that records the confirmed Feishu delivery of the latest persisted
-	// preflight notice. Turns already queued before that delivery are never
-	// annotated: their authors cannot have seen the notice. Go-only
-	// context: the model can never set it, and validation treats it as
-	// ground truth for pending-preflight citations.
+	// user turns both sent and admitted strictly after the matching durable
+	// delivery receipt. Validation also checks requester authorship.
 	AfterPreflight bool
 }
 
@@ -244,7 +240,7 @@ func validatePreflightResult(res Result, req Request) error {
 		// The decision turn itself must be post-delivery too, exactly like
 		// the pending cancel; the citation's own tag is checked below.
 		if !preflightAfterTurn(req.Turns, res.DecisionMessageID, res.DecisionSenderOpenID, req.RequesterOpenID) {
-			return errors.New("pending complete decision must cite a requester turn sent after the preflight notice")
+			return errPreflightDecisionTiming
 		}
 		if err := preflightCitation(res, req); err != nil {
 			return err
@@ -252,7 +248,7 @@ func validatePreflightResult(res Result, req Request) error {
 	}
 	if req.PendingPreflight && res.Intent == IntentCancel &&
 		!preflightAfterTurn(req.Turns, res.DecisionMessageID, res.DecisionSenderOpenID, req.RequesterOpenID) {
-		return errors.New("pending cancel must cite a requester turn sent after the preflight notice")
+		return errPreflightDecisionTiming
 	}
 	return nil
 }
@@ -320,6 +316,11 @@ func preflightCitation(res Result, req Request) error {
 	return nil
 }
 
+var (
+	errPreflightDecisionTiming = errors.New("pending decision must cite a requester turn sent after the preflight notice")
+	errPreflightCitationTiming = errors.New("pending complete difference citation does not match a requester turn sent after the preflight notice")
+)
+
 // locatePreflightCitation finds the cited difference turn (requester,
 // AfterPreflight) and the decision turn, enforcing cited <= decision.
 func locatePreflightCitation(res Result, req Request) (Turn, error) {
@@ -332,7 +333,7 @@ func locatePreflightCitation(res Result, req Request) (Turn, error) {
 		}
 	}
 	if cited < 0 {
-		return Turn{}, errors.New("pending complete difference citation does not match a requester turn sent after the preflight notice")
+		return Turn{}, errPreflightCitationTiming
 	}
 	decision := -1
 	for i, t := range req.Turns {
@@ -350,16 +351,23 @@ func locatePreflightCitation(res Result, req Request) (Turn, error) {
 	return req.Turns[cited], nil
 }
 
-// authorizationOnlyPhrases are the plain go-ahead formulas that carry no
-// business content on their own. Matching is exact per phrase after
-// lowercase normalization; punctuation-joined combinations of them are
-// matched by splitting the excerpt into fields.
+// authorizationOnlyPhrases lists common go-aheads and acknowledgments
+// that carry no business content when matched as whole phrases.
 var authorizationOnlyPhrases = map[string]bool{
 	"开始": true, "开始吧": true, "好的": true, "好": true,
 	"可以": true, "可以了": true, "说完了": true, "同意": true,
 	"继续": true, "继续吧": true, "新建": true, "新建吧": true,
 	"按差异新建": true, "同意新建": true, "开工": true,
-	"ok": true, "go": true,
+	"ok": true, "okk": true, "okay": true, "ｏｋ": true, "go": true, "yes": true, "yeah": true, "yep": true,
+	// Short acks and interjections: as whole tokens these carry no
+	// business content and must never rescue a generic go-ahead excerpt.
+	"嗯": true, "嗯嗯": true, "嗯嗯嗯": true, "嗯呢": true, "嗯呐": true,
+	"哦": true, "哦哦": true, "哦好的": true, "喔": true, "噢": true,
+	"啊": true, "呀": true,
+	"行": true, "行吧": true, "行了": true, "行行": true,
+	"收到": true, "收到收到": true, "收到了": true,
+	"好嘞": true, "好滴": true, "好呀": true, "好啦": true, "好了": true,
+	"好的好的": true, "了解": true, "明白": true,
 }
 
 // isGenericAuthorizationExcerpt reports whether the trimmed difference is
@@ -374,7 +382,7 @@ func isGenericAuthorizationExcerpt(diff string) bool {
 	// and deterministic — no broad NLP — so a difference with any business
 	// wording keeps its original content and fails the generic-phrase match.
 	phrases := strings.FieldsFunc(diff, func(r rune) bool {
-		return unicode.IsPunct(r) || unicode.IsSpace(r)
+		return unicode.IsPunct(r) || unicode.IsSpace(r) || strings.ContainsRune("`>~～👍👌✅\ufe0f", r)
 	})
 	if len(phrases) == 0 {
 		return true

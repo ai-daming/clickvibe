@@ -1175,3 +1175,132 @@ func TestOpenModesAndPragmas(t *testing.T) {
 		t.Fatalf("foreign_keys pragma: %s", foreignKeys)
 	}
 }
+
+// The sender-side Feishu time rides the reserved versioned USER intent
+// payload: known stamps round-trip with the exact millisecond, unknown,
+// malformed and future-relative values read back as unknown, assistant
+// intents are untouched, and a replay with a different stamp keeps the
+// first one. No schema change: the payload lives in the existing intent
+// column of the base intake_messages table.
+func TestMessageSentAtIntentRoundTripAndUnknown(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, "intake-sentat", "om_sentat")
+
+	sent := time.UnixMilli(1719000000123)
+	admitted := sent.Add(time.Minute)
+	db.now = func() time.Time { return admitted }
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_known", SenderOpenID: "ou", Role: RoleUser,
+		Text: "有源时间", SentAt: sent,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Unknown source time: persists as the empty intent (legacy row shape).
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_legacy", SenderOpenID: "ou", Role: RoleUser,
+		Text: "无源时间",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A future stamp (relative to the local admission clock) is not
+	// persisted at all: the write path encodes only stamps that do not
+	// exceed the local admission time, so the row keeps the legacy empty
+	// intent and reads back as unknown.
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_future", SenderOpenID: "ou", Role: RoleUser,
+		Text: "未来源时间", SentAt: admitted.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Assistant intents are never rewritten by the USER payload.
+	receiptID := PreflightReceiptMessageID("notice:intake:intake-sentat:preflight:om_sentat")
+	if _, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: receiptID,
+		Role: RoleAssistant, Intent: PreflightReceiptIntent, Text: PreflightReceiptText,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	byID := map[string]Message{}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		byID[r.MessageID] = r
+	}
+	known := byID["u_known"]
+	if known.Intent != sentAtIntentPrefix+"1719000000123" {
+		t.Fatalf("known stamp intent = %q, want %q", known.Intent, sentAtIntentPrefix+"1719000000123")
+	}
+	if known.SentAt.UnixMilli() != 1719000000123 || !known.SentAt.Equal(sent) {
+		t.Fatalf("known stamp roundtrip = %v, want %v", known.SentAt, sent)
+	}
+	if !known.CreatedAt.Equal(admitted) {
+		t.Fatalf("admission time = %v, want store time %v", known.CreatedAt, admitted)
+	}
+	legacy := byID["u_legacy"]
+	if legacy.Intent != "" || !legacy.SentAt.IsZero() {
+		t.Fatalf("legacy row = intent %q sent_at %v, want empty/unknown", legacy.Intent, legacy.SentAt)
+	}
+	future := byID["u_future"]
+	if future.Intent != "" || !future.SentAt.IsZero() {
+		t.Fatalf("future row = intent %q sent_at %v, want empty intent reading as unknown", future.Intent, future.SentAt)
+	}
+	if receipt := byID[receiptID]; receipt.Intent != PreflightReceiptIntent || !receipt.SentAt.IsZero() {
+		t.Fatalf("assistant intent changed: %q sent_at %v", receipt.Intent, receipt.SentAt)
+	}
+
+	// A malformed reserved payload reads as unknown without an error, and
+	// the raw intent stays untouched on the row.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE intake_messages SET intent=? WHERE intake_id=? AND message_id=?",
+			sentAtIntentPrefix+"not-a-number", "intake-sentat", "u_legacy")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		if r.MessageID == "u_legacy" &&
+			(!r.SentAt.IsZero() || r.Intent != sentAtIntentPrefix+"not-a-number") {
+			t.Fatalf("malformed payload row = intent %q sent_at %v, want raw payload with unknown stamp", r.Intent, r.SentAt)
+		}
+	}
+
+	// A canonical but FUTURE injected payload reads as unknown too: the
+	// read path demotes stamps above the local admission time, so a skewing
+	// sender clock can never advance eligibility through a hand-written row.
+	if err := db.Change(ctx, func(tx *Tx) error {
+		_, err := tx.Exec("UPDATE intake_messages SET intent=? WHERE intake_id=? AND message_id=?",
+			sentAtIntentPrefix+"99999999999999", "intake-sentat", "u_legacy")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		if r.MessageID == "u_legacy" &&
+			(!r.SentAt.IsZero() || r.Intent != sentAtIntentPrefix+"99999999999999") {
+			t.Fatalf("injected future payload row = intent %q sent_at %v, want raw payload with unknown stamp", r.Intent, r.SentAt)
+		}
+	}
+
+	// Replay with a different stamp is a no-op: the first stamp wins.
+	added, err := db.AddMessage(ctx, Message{
+		IntakeID: "intake-sentat", MessageID: "u_known", SenderOpenID: "ou", Role: RoleUser,
+		Text: "有源时间", SentAt: sent.Add(time.Minute),
+	})
+	if err != nil || added {
+		t.Fatalf("replay added=%v err=%v, want idempotent no-op", added, err)
+	}
+	for _, r := range mustMessages(t, db, "intake-sentat") {
+		if r.MessageID == "u_known" && r.SentAt.UnixMilli() != 1719000000123 {
+			t.Fatalf("replay changed the persisted stamp to %v", r.SentAt)
+		}
+	}
+}
+
+func mustMessages(t *testing.T, db *Store, intakeID string) []Message {
+	t.Helper()
+	rows, err := db.Messages(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
