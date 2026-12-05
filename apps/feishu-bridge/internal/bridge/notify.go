@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -207,9 +208,9 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		// The daemon-supplied reason renders redacted and single-line; a
 		// pause whose task row never carried the reason falls back to the
 		// attention prompt, with legacy persisted command suffixes trimmed.
-		reason := s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)), reconcileCauseBudget)
+		reason := reconcileDiagnostic(s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)), reconcileCauseBudget))
 		if reason == "" {
-			reason = s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(attention.PromptText)), reconcileCauseBudget)
+			reason = reconcileDiagnostic(s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(attention.PromptText)), reconcileCauseBudget))
 		}
 		body = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect) + reason
 		if s.Config != nil {
@@ -223,6 +224,30 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+var (
+	legacyReconcileInstruction = regexp.MustCompile(`(?:^|\s+)(?:If the merge did not land, use resolve_unmerged\.|If the remote write did not happen, use resume\.)$`)
+	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN_./-]+`)
+)
+
+// The daemon historically appends recovery instructions to ReconcileReason.
+// Strip those suffixes and neutralize standalone commands embedded in other
+// diagnostics. Match path-like tokens whole so URLs and refs stay intact.
+func reconcileDiagnostic(reason string) string {
+	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
+	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
+		switch strings.ToLower(strings.TrimRight(token, ".")) {
+		case "/resume", "/cancel", "/retry-merge", "/resolve-unmerged", "/resolve_unmerged":
+			return "／" + token[1:]
+		case "retry-merge", "resolve-unmerged":
+			return strings.Replace(token, "-", "‑", 1)
+		case "resolve_unmerged":
+			return strings.Replace(token, "_", "＿", 1)
+		default:
+			return token
+		}
+	})
 }
 
 // reconcileStageNote annotates the paused stage for known journaled

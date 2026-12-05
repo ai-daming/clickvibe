@@ -81,8 +81,8 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
 				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
 			}
-			if !strings.Contains(payload.Text, "操作结果不明。") {
-				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
+			if !strings.Contains(payload.Text, "操作结果不明。") || !strings.HasSuffix(payload.Text, "\n"+issueLink) {
+				t.Fatalf("reconcile prompt lost the cause or issue link: %q", payload.Text)
 			}
 		})
 	}
@@ -101,19 +101,19 @@ func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm,
 	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
 		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
 	}
-	if got := strings.Contains(text, "/resolve-unmerged"); got != wantUnmerged {
-		t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, wantUnmerged, text)
+	if got := strings.Contains(text, "/retry-merge"); got != wantUnmerged {
+		t.Fatalf("/retry-merge present = %t, want %t: %q", got, wantUnmerged, text)
 	}
 	if strings.Contains(text, "/resume --confirm") != wantConfirm {
 		t.Fatalf("incorrect explicit confirmation guidance, want confirm=%t: %q", wantConfirm, text)
 	}
 	// The read-back guidance only ships with a journaled operation; the
 	// no-effect prompt keeps the plain continue/cancel wording.
-	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume 回查已记录操作的结果") {
+	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume（核对") {
 		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
 	}
 	if wantUnmerged {
-		for _, phrase := range []string{"核实合并未完成", "/resolve-unmerged 明确授权恢复"} {
+		for _, phrase := range []string{"/resume（核对是否已合并）", "/retry-merge（确认未合并并重试合并）"} {
 			if !strings.Contains(text, phrase) {
 				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
 			}
@@ -147,7 +147,7 @@ func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
 	attention := testAttention(kindNeedsInput, 10, 2)
 	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 	payload := decodePayload(t, svc.attentionOutbox(binding, task, *attention))
-	for _, command := range []string{"/resume", "/resolve-unmerged", "/cancel"} {
+	for _, command := range []string{"/resume", "/retry-merge", "/cancel"} {
 		if strings.Contains(payload.Text, command) {
 			t.Fatalf("needs_input advertised %s: %q", command, payload.Text)
 		}
@@ -1302,7 +1302,7 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 			}
 			if strings.Contains(body, "项目管理员可回复") != tc.wantRole ||
 				strings.Contains(body, "/resume") != tc.wantRole ||
-				strings.Contains(body, "/resolve-unmerged") != tc.wantRole ||
+				strings.Contains(body, "/retry-merge") != tc.wantRole ||
 				strings.Contains(body, "/cancel") != tc.wantRole {
 				_, guidance, _ := strings.Cut(body, "\n")
 				t.Fatalf("unexpected recovery guidance: %q", guidance)

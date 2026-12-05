@@ -25,7 +25,7 @@ func TestRecoveryModelFreshness(t *testing.T) {
 		name, change, intent, tag, cause string
 		want                             []string
 	}{
-		{name: "stable", want: []string{"/resume", "/resolve-unmerged", "/cancel"}},
+		{name: "stable", want: []string{"/resume", "/retry-merge", "/cancel"}},
 		{name: "moved to running", change: "phase"},
 		{name: "replaced open attention", change: "attention"},
 		{name: "revised open attention", change: "attention revision"},
@@ -35,10 +35,10 @@ func TestRecoveryModelFreshness(t *testing.T) {
 		{name: "refresh failed", change: "missing"},
 		{name: "refresh task scope mismatch", change: "repo"},
 		{name: "invalid result", intent: "unexpected", tag: "triage-invalid", cause: "模型返回了不可用意图",
-			want: []string{"/resume", "/resolve-unmerged", "/cancel"}},
+			want: []string{"/resume", "/retry-merge", "/cancel"}},
 		{name: "invalid result after transition", change: "phase", intent: "unexpected", tag: "triage-invalid", cause: "模型返回了不可用意图"},
 		{name: "empty chat outcome", intent: responder.IntentChat, tag: "triage-invalid", cause: "模型返回了空回复",
-			want: []string{"/resume", "/resolve-unmerged", "/cancel"}},
+			want: []string{"/resume", "/retry-merge", "/cancel"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attention := testAttention(kindReconcile, 11, 8)
@@ -87,7 +87,7 @@ func TestRecoveryModelFreshness(t *testing.T) {
 				strings.Contains(text, "synthetic-model-secret") {
 				t.Fatalf("recovery must retain a safe cause: %q", text)
 			}
-			for _, command := range []string{"/resume --confirm", "/resolve-unmerged", "/cancel", "/steer", "/reply", "/approve"} {
+			for _, command := range []string{"/resume --confirm", "/retry-merge", "/cancel", "/steer", "/reply", "/approve"} {
 				if strings.Contains(text, command) != slices.Contains(tc.want, command) {
 					t.Errorf("unexpected eligibility for %s in %q", command, text)
 				}
@@ -163,7 +163,7 @@ func TestRecoveryRefreshSeesRunSettlementAndDeliveryBinding(t *testing.T) {
 			if hasPlainResume(text) != tc.wantPlainResume ||
 				strings.Contains(text, "/resume --confirm") != tc.wantConfirm ||
 				strings.Contains(text, "/cancel") != tc.wantCancel ||
-				strings.Contains(text, "/resolve-unmerged") {
+				strings.Contains(text, "/retry-merge") {
 				t.Fatalf("unexpected refreshed reconcile advice: %q", text)
 			}
 			if *reads != 2 || len(daemon.recorded()) != 0 {
@@ -191,7 +191,7 @@ func TestRecoveryRequestLocalFacts(t *testing.T) {
 			deliver(t, svc, tc.sender, tc.text, tc.shape...)
 			text := outboxText(t, st, outboxKey("hint", testIssue, tc.tag, testMsgID))
 			if hasPlainResume(text) != tc.want || strings.Contains(text, "/reply") ||
-				strings.Contains(text, "/resolve-unmerged") {
+				strings.Contains(text, "/retry-merge") {
 				t.Fatalf("unexpected recovery commands in %q", text)
 			}
 			if *reads != 1 || len(daemon.recorded()) != 0 {

@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // approvalWords is the exact standalone allowlist for merge approval
@@ -106,7 +107,7 @@ func slashPayload(text, cmd string) (payload string, ok bool) {
 // never a model call and never a write.
 var knownSlashCommands = map[string]bool{
 	"/steer": true, "/reply": true, "/cancel": true, "/resume": true,
-	"/resolve-unmerged": true, "/resolve_unmerged": true,
+	reconcile.RetryMergeCommand: true, "/resolve-unmerged": true, "/resolve_unmerged": true,
 	"/approve": true, "/merge": true,
 }
 
@@ -140,6 +141,19 @@ func slashAttempt(text string) (cmd, payload string, attempt bool) {
 func IsDeterministicSlash(text string) bool {
 	_, _, attempt := slashAttempt(text)
 	return attempt
+}
+
+// mentionsMergeRetry catches quoted or embedded retry requests that must
+// receive deterministic guidance without being reclassified into an action.
+func mentionsMergeRetry(text string) bool {
+	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("`'\"“”‘’「」『』?？.,，。!！:：()（）[]【】", r)
+	}) {
+		if strings.EqualFold(token, reconcile.RetryMergeCommand) {
+			return true
+		}
+	}
+	return false
 }
 
 // isCancelCommand matches a standalone "/cancel".

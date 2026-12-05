@@ -24,7 +24,7 @@ import (
 // the daemon-supplied cause renders as a single flattened line under an
 // explicit reconcile-phase header, the issue link stays the preserved
 // suffix, and the advertised admin commands stay phase-legal — every
-// suggestion requires known-settled run history, /resolve-unmerged only
+// suggestion requires known-settled run history, /retry-merge only
 // with a pending merge, and /resume --confirm only with the live attention
 // binding while merge fidelity and plain /resume ignore that equality.
 func TestReconcileOutboxPhaseGuidance(t *testing.T) {
@@ -147,10 +147,45 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 			}
 			if hasPlainResume(cmds) != tc.wantPlainResume ||
 				strings.Contains(cmds, "/resume --confirm") != tc.wantConfirm ||
-				strings.Contains(cmds, "/resolve-unmerged") != tc.wantUnmerged ||
+				strings.Contains(cmds, "/retry-merge") != tc.wantUnmerged ||
 				strings.Contains(cmds, "/cancel") != tc.wantCancel {
 				t.Fatalf("unexpected reconcile guidance for pending %q: %q", tc.pending, cmds)
 			}
+		})
+	}
+}
+
+func TestReconcileOutboxGuidance(t *testing.T) {
+	svc, st, _ := frontDeskHarness(t, stateReconcile, nil)
+	binding := harnessBinding(t, st)
+	attention := testAttention(kindReconcile, 12, 2)
+	const cause = "HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling /retry-merge and resolve_unmerged."
+	const wantCause = "HTTP 499 (EOF) at https://api.github.com/resume?next=/resume on refs/heads/recovery/resume while handling ／retry-merge and resolve＿unmerged."
+	for _, tc := range []struct {
+		effect, stage                      string
+		wantResume, wantConfirm, wantRetry bool
+	}{
+		{"merge:abc", "（合并交付阶段）", true, false, true},
+		{"push:abc", "（开发执行阶段）", true, true, false},
+		{"create_pr:abc", "（开发执行阶段）", true, true, false},
+		{"update_pr_body:abc", "（开发执行阶段）", true, true, false},
+		{"", "", true, false, false},
+		{"other:merge:abc", "", false, false, false},
+	} {
+		t.Run(tc.effect, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReconcile), Attention: attention, Runs: []daemonclient.TaskRun{}}
+			detail.PendingEffect = tc.effect
+			detail.ReconcileReason = cause + " If the remote write did not happen, use resume."
+			if tc.wantRetry {
+				detail.ReconcileReason = cause + " If the merge did not land, use resolve_unmerged."
+			}
+			got := decodePayload(t, svc.attentionOutbox(binding, detail, *attention)).Text
+			if !strings.Contains(got, tc.stage+wantCause) || strings.Contains(got, "If the ") ||
+				!strings.HasSuffix(got, "\n"+issueLink) || strings.Contains(got, "/resolve-unmerged") {
+				t.Fatalf("unexpected reconcile notification: %q", got)
+			}
+			_, advice, _ := strings.Cut(got, "\n项目管理员可回复 ")
+			assertReconcileCommands(t, advice, tc.wantResume, tc.wantConfirm, tc.wantRetry)
 		})
 	}
 }

@@ -13,7 +13,7 @@ import (
 func TestIsDeterministicSlash(t *testing.T) {
 	for _, text := range []string{
 		" /StEeR\u3000缩短标题 ", "/reply 蓝色", "/cancel", "/resume",
-		"/resolve-unmerged", "/resolve_unmerged", "/approve", "/merge",
+		" /Retry-Merge ", "/retry-merge?", "/resolve-unmerged", "/resolve_unmerged", "/approve", "/merge",
 		"/steer", "/reply?", "/resume？", "/cancel extra",
 	} {
 		if !IsDeterministicSlash(text) {

@@ -95,32 +95,34 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 		if !privileged || !reconcileRunsSettled(*detail) {
 			return nil
 		}
-		// Advertised commands mirror the shared effect policy: /resume only
-		// for read-back recovery, /resume --confirm only for delivery writes
-		// with the live attention binding, /resolve-unmerged only for a
-		// recorded merge, and /cancel for every recorded operation.
+		// Advertise the effect policy using the Feishu spelling for merge retry.
 		effect := reconcile.Parse(detail.PendingEffect)
 		var commands []string
-		if effect.Allows(reconcile.Resume) {
+		hasAttentionTime := !detail.Attention.CreatedAt.IsZero()
+		if effect.Allows(reconcile.Resume) && (hasAttentionTime || !effect.Allows(reconcile.ResumeConfirm)) {
 			switch effect.Kind {
 			case reconcile.None:
 				commands = append(commands, reconcile.ResumeCommand+" 继续暂停的阶段")
+			case reconcile.Merge:
+				commands = append(commands, reconcile.ResumeCommand+"（核对是否已合并）")
 			case reconcile.VerifyMerge:
 				commands = append(commands, reconcile.ResumeCommand+" 核对合并提交并完成交付")
 			case reconcile.CloseIssue:
 				commands = append(commands, reconcile.ResumeCommand+" 恢复源 Issue 关闭核对并完成交付")
 			default:
-				commands = append(commands, reconcile.ResumeCommand+" 回查已记录操作的结果")
+				commands = append(commands, reconcile.ResumeCommand+"（核对远端状态，可安全继续时推进交付）")
 			}
 		}
 		switch confirm := effect.ConfirmCommand(); confirm {
 		case reconcile.ResolveCommand:
-			commands = append(commands, "核实合并未完成且目标可用后，回复 "+confirm+" 明确授权恢复该操作")
+			if hasAttentionTime {
+				commands = append(commands, reconcile.RetryMergeCommand+"（确认未合并并重试合并）")
+			}
 		case reconcile.ConfirmCommandText:
 			// Revision equality gates only the delivery confirm: the daemon
 			// binds that authorization to the live attention, so stale
 			// attentions are never advised to confirm.
-			if detail.Attention.Revision == detail.Revision {
+			if hasAttentionTime && detail.Attention.Revision == detail.Revision {
 				commands = append(commands, "核实操作未完成且目标可用后，回复 "+confirm+" （原样回复该命令）明确授权恢复该操作")
 			}
 		}

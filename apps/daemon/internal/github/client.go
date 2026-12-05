@@ -30,11 +30,12 @@ func New(resolve func(context.Context, string) (config.Repo, error)) *Client {
 }
 
 type commandError struct {
-	code      int
-	noChecks  bool
-	notFound  bool
-	detail    string
-	transient bool
+	code                  int
+	noChecks              bool
+	notFound              bool
+	detail                string
+	transient             bool
+	transientPRBodyUpdate bool
 }
 
 func (e *commandError) Error() string {
@@ -46,6 +47,30 @@ func (e *commandError) Error() string {
 
 func (e *commandError) retryable() bool {
 	return e.transient && !e.noChecks && !e.notFound
+}
+
+// IsTransientPRBodyUpdate reports an uncertain write outcome. The caller
+// must reconcile the PR before attempting another update.
+func IsTransientPRBodyUpdate(err error) bool {
+	var exit *commandError
+	return errors.As(err, &exit) && exit.transientPRBodyUpdate
+}
+
+var prBodyHTTPStatus = regexp.MustCompile(`(?i)\bhttp ([45][0-9]{2})\b`)
+
+// prBodyAwaitingHeadersPattern recognizes HTTP client timeouts that fired
+// while awaiting response headers; uncertain only for PR body reconciliation.
+var prBodyAwaitingHeadersPattern = regexp.MustCompile(`(?i)\bclient\.timeout exceeded while awaiting headers\b|\btimeout awaiting response headers\b`)
+
+func isTransientPRBodyStderr(message string) bool {
+	transientHTTP := false
+	for _, status := range prBodyHTTPStatus.FindAllStringSubmatch(message, -1) {
+		if status[1][0] == '4' && status[1] != "499" {
+			return false
+		}
+		transientHTTP = true
+	}
+	return transientHTTP || prBodyAwaitingHeadersPattern.MatchString(message) || isTransientCLIError(message)
 }
 
 const stderrSummaryLimit = 240
@@ -158,9 +183,10 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 				noChecks: strings.HasSuffix(message, "' branch") &&
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
-				notFound:  strings.Contains(message, "(HTTP 404)"),
-				detail:    sanitizeCLIError(message),
-				transient: isTransientCLIError(message),
+				notFound:              strings.Contains(message, "(HTTP 404)"),
+				detail:                sanitizeCLIError(message),
+				transient:             isTransientCLIError(message),
+				transientPRBodyUpdate: isTransientPRBodyStderr(strings.Join(strings.Fields(message), " ")),
 			}
 		}
 		return nil, fmt.Errorf("start GitHub CLI: %w", err)

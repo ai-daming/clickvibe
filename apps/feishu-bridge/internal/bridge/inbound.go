@@ -261,44 +261,58 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 }
 
 // handleReconcileReply interprets exact commands against the journal on the
-// raw message. Explicit recovery requires a fresh trusted timestamp. Other
-// text goes through natural triage, which can request ordinary recovery.
+// raw message. Feishu's case-insensitive /retry-merge spelling is wired to
+// the canonical /resolve-unmerged the daemon validates. Explicit recovery —
+// and plain /resume on the journaled delivery writes — requires a fresh
+// trusted timestamp. Other text goes through natural triage, which can
+// request ordinary recovery.
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	command := ""
 	confirmed := false
+	effect := reconcile.Parse(detail.PendingEffect)
 	if !hasGuardDisqualifier(msg) {
-		if action, conf, ok := reconcile.Parse(detail.PendingEffect).Interpret(msg.Text); ok {
+		// Keep Feishu's case-insensitive /retry-merge spelling and send
+		// the exact command the daemon validates against the journal.
+		// Only outer whitespace is tolerated: punctuation, quotation
+		// marks, inline code spans and sentences are never this command.
+		if effect.Allows(reconcile.ResolveUnmerged) &&
+			strings.EqualFold(strings.TrimSpace(msg.Text), reconcile.RetryMergeCommand) {
+			msg.Text = reconcile.ResolveCommand
+		}
+		if action, conf, ok := effect.Interpret(msg.Text); ok {
 			command, confirmed = action, conf
 		}
 	}
 	if command != "" {
 		if !isApprover(route, msg.SenderOpenID) {
-			return s.enqueueHint(ctx, binding, msg,
-				"对账操作仅限项目管理员。", "not-approver")
+			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+				"核对操作仅限项目管理员。", "not-approver")
 		}
 		if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 			return s.enqueueStaleAttentionHint(ctx, binding, msg)
 		}
-		if confirmed {
-			// Bind explicit recovery to the attention that was open when the
-			// operator sent the command (trusted-source freshness).
-			attention := detail.Attention
-			if approvalStale(msg, attention) {
-				s.logger().Info("recovery confirmation with stale or missing timestamp; prompting instead of authorizing",
-					"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", attention.CreatedAt)
+		// Bind explicit recovery — and plain /resume on the journaled delivery
+		// writes (push / create_pr / update_pr_body) — to the attention that
+		// was open when the operator sent the command (trusted-source
+		// freshness). Read-only merge resume, the known-merged inspection
+		// phases and /cancel stay ungated.
+		if confirmed || (command == reconcile.Resume && effect.Allows(reconcile.ResumeConfirm)) {
+			if approvalStale(msg, detail.Attention) {
+				s.logger().Info("recovery authorization with stale or missing timestamp; prompting instead of authorizing",
+					"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", detail.Attention.CreatedAt)
 				return s.enqueueRecovery(ctx, binding, route, msg, &detail,
-					"这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。", "stale-confirm")
+					staleRecoveryNotice, "stale-confirm")
 			}
 		}
 		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command, msg.Text)
 		return err
 	}
-	if _, _, attempt := slashAttempt(msg.Text); attempt {
+	if _, _, attempt := slashAttempt(msg.Text); attempt || mentionsMergeRetry(msg.Text) {
 		// Unknown payload form, misplaced or effect-incompatible command
-		// (including question-marked tokens such as "/resume?" and the exact
-		// "/resume --confirm" when the journal does not advertise it):
-		// deterministic guidance, never a model write.
+		// (including question-marked tokens such as "/resume?", quoted or
+		// inline-code forms, and sentences embedding a recovery command):
+		// deterministic phase guidance, never a model call and never a write.
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
@@ -376,7 +390,7 @@ func (s *Service) naturalTriage(ctx context.Context, binding *store.Binding, rou
 	}
 	res, err := s.Responder.Respond(ctx, s.responderRequest(ctx, binding, msg, client, detail))
 	if err != nil {
-		cause := s.recoveryDiagnostic(err.Error(), recoveryCauseBudget)
+		cause := reconcileDiagnostic(s.recoveryDiagnostic(err.Error(), recoveryCauseBudget))
 		s.logger().Warn("natural message triage failed",
 			"issue_key", binding.IssueKey, "state", detail.State, "cause", cause)
 		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, triageFailure(cause), "triage-failed")
@@ -427,8 +441,11 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 		// Informational: a deterministic outbox key, never an action plan,
 		// never steering, and never subject to phase-action filtering.
 		// Untrusted model text is sanitized before render.
-		return s.enqueueHint(ctx, binding, msg,
-			truncateRunes(responder.SafeText(reply), maxResponderReplyRunes), "ask")
+		text := responder.SafeText(reply)
+		if detail.State == stateReconcile {
+			text = reconcileDiagnostic(text)
+		}
+		return s.enqueueHint(ctx, binding, msg, truncateRunes(text, maxResponderReplyRunes), "ask")
 	}
 	if !slices.Contains(phaseAllowedActions(detail), intent) {
 		// The responder downgrades ineligible actions already; this guard
@@ -544,6 +561,16 @@ func (s *Service) applyNaturalResume(ctx context.Context, binding *store.Binding
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
+	// Ordinary natural resume carries the same trusted-timestamp freshness
+	// gate as an explicit plain /resume when the journaled operation is a
+	// delivery write (push / create_pr / update_pr_body): model
+	// classification never bypasses the gate. Read-only merge resume, the
+	// known-merged inspection phases and cancel intents stay ungated.
+	if reconcile.Parse(detail.PendingEffect).Allows(reconcile.ResumeConfirm) && approvalStale(msg, detail.Attention) {
+		s.logger().Info("natural delivery resume with stale or missing timestamp; prompting instead of authorizing",
+			"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", detail.Attention.CreatedAt)
+		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, staleRecoveryNotice, "stale-confirm")
+	}
 	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actResume, "")
 	return err
 }
@@ -554,6 +581,8 @@ func (s *Service) applyNaturalResume(ctx context.Context, binding *store.Binding
 func approvalStale(msg Message, attention *daemonclient.Attention) bool {
 	return msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt)
 }
+
+const staleRecoveryNotice = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。"
 
 const staleApprovalNotice = "这条确认的时间戳较旧或缺失，本次未执行审批。"
 
@@ -796,7 +825,7 @@ func (s *Service) recordActionOutcome(ctx context.Context, binding *store.Bindin
 // accepted; the basic ack survives a missing body or a failed snapshot
 // read. The wording states what the Daemon accepted: a re-queued resume,
 // approval or rework is phrased as a completed transition ("重新排队"), a
-// re-queued needs_input answer as continued work, resolve-unmerged keeps its
+// re-queued needs_input answer as continued work, merge retry keeps its
 // own wording distinct from resume, and steering as forwarded to the Lead
 // (never "started").
 func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg Message,
@@ -808,13 +837,13 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 		if queuedResult {
 			text = "已接受恢复指令，任务已重新排队，即将继续执行。"
 		} else {
-			text = "已接受恢复指令，任务会继续执行。"
+			text = "已接受恢复指令，任务将核对当前状态后处理。"
 		}
 	case actResolveUnmerged:
 		if queuedResult {
-			text = "已接受未合并收尾指令，任务已重新排队按未合并收尾。"
+			text = "已接受重试合并指令，任务已重新排队，将核对当前状态后处理。"
 		} else {
-			text = "已接受未合并收尾指令，任务将按未合并收尾。"
+			text = "已接受重试合并指令，任务将核对当前状态后处理。"
 		}
 	case actApproveMerge:
 		if queuedResult {
@@ -864,7 +893,7 @@ func uncertainActionHint(kind, cause string) string {
 		actSteer:           "修改意见",
 		actApproveMerge:    "合并确认",
 		actResume:          "恢复指令",
-		actResolveUnmerged: "未合并收尾指令",
+		actResolveUnmerged: "重试合并指令",
 		actCancel:          "取消指令",
 	}[kind]
 	if subject == "" {

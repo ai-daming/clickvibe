@@ -206,7 +206,7 @@ func TestKnownSlashBypassesModel(t *testing.T) {
 		},
 		{
 			name: "/resume", state: "reconcile", attention: testAttention("reconcile_required", 11, 8),
-			sender: testApprover, text: "/resume", path: "/actions/resume", ack: "已接受恢复指令，任务会继续执行。",
+			sender: testApprover, text: "/resume", path: "/actions/resume", ack: "已接受恢复指令，任务将核对当前状态后处理。",
 		},
 		// ("/cancel" in queued phases is a deterministic REFUSAL now, not a
 		// dispatch: covered by TestQueuedCancelDisabledForFeishu.)
@@ -353,6 +353,19 @@ func TestUnauthorizedNaturalApproveAndResume(t *testing.T) {
 			t.Fatalf("expected the approver-required hint")
 		}
 	})
+}
+
+func TestNaturalReconcileKeepsModelRecoveryCommandsInert(t *testing.T) {
+	svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+	svc.Responder = stubIntent(responder.IntentReply, "请回复 /retry-merge 或 /resume --confirm。")
+	deliver(t, svc, testOther, "现在需要做什么？")
+	got := outboxText(t, st, outboxKey("hint", testIssue, "ask", testMsgID))
+	if !strings.Contains(got, "请回复") || strings.Contains(got, "/retry-merge") || strings.Contains(got, "/resume --confirm") {
+		t.Fatalf("model reply advertised an explicit recovery command: %q", got)
+	}
+	if len(daemon.recorded()) != 0 {
+		t.Fatalf("model reply mutated the task: %+v", daemon.recorded())
+	}
 }
 
 func TestNaturalReconcileUsesOnlyOrdinaryActions(t *testing.T) {
@@ -625,7 +638,7 @@ func TestNaturalApprovalFreshnessGuard(t *testing.T) {
 // explicit delivery /resume --confirm additionally requires the open
 // attention revision to equal the task revision, while plain /resume and
 // /cancel stay available either way and merge keeps advertising
-// /resolve-unmerged without any equality.
+// /retry-merge without any equality.
 func TestReconcileTriageFailureOnlyOffersSettledCommands(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -676,7 +689,7 @@ func TestReconcileTriageFailureOnlyOffersSettledCommands(t *testing.T) {
 			hint := outboxText(t, st, "hint:"+testIssue+":triage-failed:"+testMsgID)
 			if hasPlainResume(hint) != tc.wantPlainResume ||
 				strings.Contains(hint, "/resume --confirm") != tc.wantConfirm ||
-				strings.Contains(hint, "/resolve-unmerged") != tc.wantUnmerged ||
+				strings.Contains(hint, "/retry-merge") != tc.wantUnmerged ||
 				strings.Contains(hint, "/cancel") != tc.wantCancel {
 				t.Fatalf("unexpected reconcile commands: %q", hint)
 			}
