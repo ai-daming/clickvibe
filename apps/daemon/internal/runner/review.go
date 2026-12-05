@@ -188,19 +188,15 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 	var state, kind, prompt, resume string
 	switch {
 	case verdict.Decision == review.Wait:
-		brief := strings.TrimSpace(verdict.DecisionBrief)
-		if brief == "" {
-			brief = verdict.Summary
-		}
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			"审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n"+safeAttentionReport(brief), store.Reviewing
+			"审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n"+reviewAttentionContent(verdict, task), store.Reviewing
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
 		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:
 		state = task.State
 	case round >= repo.MaxReviewRounds:
 		state, kind, prompt, resume = store.NeedsInput, "needs_input",
-			"达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n"+safeAttentionReport(verdict.Summary), store.Running
+			"达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n"+reviewAttentionContent(verdict, task), store.Running
 	// A zero limit disables early escalation.
 	case repo.MaxConsecutiveDesignTrips > 0 && designTrip &&
 		task.ConsecutiveDesignTrips+1 >= repo.MaxConsecutiveDesignTrips:
@@ -247,13 +243,10 @@ func (e *Engine) enqueueReview(ctx context.Context, task store.Task, runID int64
 
 const designTripSummaryLimit = 600
 
-// Omit a component that quotes private input, so overlapping quotations
-// cannot leave fragments exposed through sequential replacement.
-func sanitizeVerdictComponent(text string, task *store.Task) string {
-	normalized := safeAttentionReport(text)
-	if normalized == "" {
-		return ""
-	}
+// suppressPrivateComponent reports whether normalized text quotes the
+// current task reply or steering verbatim; whole-component suppression keeps
+// overlapping quotations from leaving fragments exposed.
+func suppressPrivateComponent(normalized string, task *store.Task) bool {
 	private := make([]string, 0, len(task.Steering)+1)
 	if reply := safeAttentionReport(task.ReplyText); reply != "" {
 		private = append(private, reply)
@@ -265,10 +258,141 @@ func sanitizeVerdictComponent(text string, task *store.Task) string {
 	}
 	for _, entry := range private {
 		if strings.Contains(normalized, entry) {
-			return ""
+			return true
 		}
 	}
+	return false
+}
+
+// Omit a component that quotes private input, so overlapping quotations
+// cannot leave fragments exposed through sequential replacement.
+func sanitizeVerdictComponent(text string, task *store.Task) string {
+	normalized := safeAttentionReport(text)
+	if normalized == "" || suppressPrivateComponent(normalized, task) {
+		return ""
+	}
 	return summarizeExecutionError(normalized)
+}
+
+// Bounds for the shared review needs_input content (#233), strict with the
+// ellipsis included, so the full prompt fits Feishu's 2600-rune main block:
+// separate space for the brief and findings keeps room for blocking details.
+const (
+	reviewBriefLimit    = 800
+	reviewFindingLimit  = 400
+	reviewFindingsLimit = 1600
+	reviewSummaryLimit  = 1800
+	// Shortest useful partial entry kept when the findings budget is full.
+	reviewFindingPartialMin = 16
+)
+
+// reviewAttentionFallback keeps the needs_input prompt informative when the
+// verdict carries no usable detail.
+const reviewAttentionFallback = "审查结论未提供可用的明细内容，请回复本轮审查的处理决定。"
+
+// clampMarkdownText bounds sanitized text on rune boundaries (ellipsis
+// included in the limit) while keeping its Markdown structure intact.
+func clampMarkdownText(text string, limit int) string {
+	if runes := []rune(text); len(runes) > limit {
+		return string(runes[:limit-1]) + "…"
+	}
+	return text
+}
+
+// Check private quotations in normalized text and redact credentials in the
+// original, where the redactor can still detect control-obscured credentials.
+func sanitizeAttentionComponent(text string, task *store.Task, limit int) string {
+	normalized := strings.TrimSpace(safeAttentionReport(text))
+	if normalized == "" || suppressPrivateComponent(normalized, task) {
+		return ""
+	}
+	redacted := strings.TrimSpace(safeAttentionReport(github.RedactDiagnostic(text)))
+	return clampMarkdownText(redacted, limit)
+}
+
+// reviewFindingsSection renders the finding list: structured summaries with
+// blocking or CRITICAL entries first (stable within each group); legacy
+// string findings are used only when no structured summary survives
+// sanitization.
+func reviewFindingsSection(verdict *review.Verdict, task *store.Task) string {
+	var blocking, followUp []string
+	for _, finding := range verdict.StructuredFindings {
+		text := sanitizeAttentionComponent(finding.Summary, task, reviewFindingLimit)
+		if text == "" {
+			continue
+		}
+		if finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL") {
+			blocking = append(blocking, "- "+text)
+		} else {
+			followUp = append(followUp, "- "+text)
+		}
+	}
+	if len(blocking)+len(followUp) > 0 {
+		return boundFindingsList(append(blocking, followUp...), reviewFindingsLimit)
+	}
+	var legacy []string
+	for _, finding := range verdict.Findings {
+		if text := sanitizeAttentionComponent(finding, task, reviewFindingLimit); text != "" {
+			legacy = append(legacy, "- "+text)
+		}
+	}
+	return boundFindingsList(legacy, reviewFindingsLimit)
+}
+
+// boundFindingsList joins one Markdown entry per line inside the strict
+// budget: complete entries are prioritized, and when the budget is full one
+// final entry is truncated with an omission marker while space remains.
+func boundFindingsList(entries []string, limit int) string {
+	joined := ""
+	for _, entry := range entries {
+		candidate := entry
+		if joined != "" {
+			candidate = joined + "\n" + entry
+		}
+		if len([]rune(candidate)) <= limit {
+			joined = candidate
+			continue
+		}
+		remaining := limit - len([]rune(joined))
+		if joined != "" {
+			remaining--
+		}
+		if remaining >= reviewFindingPartialMin {
+			sep := ""
+			if joined != "" {
+				sep = "\n"
+			}
+			joined += sep + clampMarkdownText(entry, remaining)
+		}
+		break
+	}
+	return joined
+}
+
+// reviewAttentionContent is the shared human-facing body for both review
+// needs_input outlets (verdict WAIT and max_review_rounds): the decision
+// brief first, then the finding list, each independently sanitized and
+// bounded. The Summary appendix is suppressed while the brief or findings
+// carry useful content; with nothing usable left it falls back to the
+// sanitized Summary and finally to a fixed informative line.
+func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
+	var body strings.Builder
+	if brief := sanitizeAttentionComponent(verdict.DecisionBrief, task, reviewBriefLimit); brief != "" {
+		body.WriteString(brief)
+	}
+	if findings := reviewFindingsSection(verdict, task); findings != "" {
+		if body.Len() > 0 {
+			body.WriteString("\n\n")
+		}
+		body.WriteString(findings)
+	}
+	if body.Len() > 0 {
+		return body.String()
+	}
+	if summary := sanitizeAttentionComponent(verdict.Summary, task, reviewSummaryLimit); summary != "" {
+		return summary
+	}
+	return reviewAttentionFallback
 }
 
 func designTripDigest(verdict *review.Verdict, task *store.Task) string {
