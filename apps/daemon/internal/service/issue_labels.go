@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -105,37 +106,41 @@ func obsoleteManaged(present []string, target string) []string {
 	return obsolete
 }
 
+type labelAttempt struct {
+	target               string
+	waitingForDefinition bool
+}
+
 // LabelProjector projects committed task states onto mutually exclusive
-// GitHub lifecycle labels. A single runtime goroutine owns its cursor and
-// attempt caches.
+// GitHub lifecycle labels. One goroutine owns all mutable state.
 type LabelProjector struct {
 	Client LabelClient
 	Repos  Repos
-	// Interval is the full-snapshot fallback and bootstrap-retry cadence;
-	// zero selects the runtime poll interval (60s).
+	// Interval controls snapshot and policy refreshes. Zero selects 60s.
 	Interval time.Duration
-	// HintPoll is the committed-event poll cadence; zero selects 1s.
+	// HintPoll controls committed-event polling. Zero selects 1s.
 	HintPoll time.Duration
-	// CallTimeout bounds each remote call; zero selects 30s.
+	// CallTimeout bounds each remote call and store read; zero selects 30s.
 	CallTimeout time.Duration
 	// Now overrides wall time for retry gating in tests.
 	Now func() time.Time
 
 	cursor        int64
-	attempts      map[string]string    // task id -> last attempted target (incl failures)
-	bootstrapped  map[string]bool      // repo -> bootstrap complete for this enable episode
-	nextBootstrap map[string]time.Time // repo -> earliest next bootstrap attempt after a failed list
+	attempts      map[string]labelAttempt    // task id -> last attempted target
+	nextBootstrap map[string]time.Time       // repo -> earliest next bootstrap attempt after a failed list
+	enabled       map[string]config.Repo     // repo key -> last resolved policy (fallback cadence)
+	defs          map[string]map[string]bool // repo -> confirmed labels for the current enable episode
 }
 
 func (p *LabelProjector) init() {
 	if p.attempts == nil {
-		p.attempts = make(map[string]string)
-	}
-	if p.bootstrapped == nil {
-		p.bootstrapped = make(map[string]bool)
+		p.attempts = make(map[string]labelAttempt)
 	}
 	if p.nextBootstrap == nil {
 		p.nextBootstrap = make(map[string]time.Time)
+	}
+	if p.defs == nil {
+		p.defs = make(map[string]map[string]bool)
 	}
 }
 
@@ -181,8 +186,8 @@ func logCause(ctx context.Context, format string, args ...any) {
 }
 
 // Run bootstraps every enabled repo, performs the startup snapshot backfill
-// and then alternates prompt event-hint polling with the periodic fallback
-// until ctx is cancelled.
+// and then alternates committed-event hint draining with the periodic
+// fallback until ctx is cancelled.
 func (p *LabelProjector) Run(ctx context.Context) {
 	hints := time.NewTicker(p.hintPoll())
 	defer hints.Stop()
@@ -201,27 +206,14 @@ func (p *LabelProjector) Run(ctx context.Context) {
 	}
 }
 
-// pass resolves the live enabled policy (bootstrapping due repos) and drains
-// committed event pages. Idle ticks never read the task snapshot.
-func (p *LabelProjector) pass(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	p.drain(ctx, p.resolvePolicy(ctx))
-}
-
-// fallback evaluates the authoritative snapshot without requiring hints.
 func (p *LabelProjector) fallback(ctx context.Context) {
-	p.fullPass(ctx, p.resolvePolicy(ctx))
+	p.resolvePolicy(ctx)
+	p.fullPass(ctx)
 }
 
-// resolvePolicy resolves every configured repository with its live
-// overrides. Enabled repos are returned for routing; each enabled repo not
-// yet bootstrapped in its current enable episode is bootstrapped here unless
-// a recent listing failed (rate-limited to once per fallback interval).
-// Disabling a repo clears its episode so a later re-enable reconciles from
-// a fresh repository list.
-func (p *LabelProjector) resolvePolicy(ctx context.Context) map[string]config.Repo {
+// resolvePolicy refreshes routing and bootstraps enabled repositories that
+// have yet to be listed during their current enable period.
+func (p *LabelProjector) resolvePolicy(ctx context.Context) {
 	p.init()
 	enabled := make(map[string]config.Repo, len(p.Repos.Config.Repos))
 	now := p.now()
@@ -229,38 +221,37 @@ func (p *LabelProjector) resolvePolicy(ctx context.Context) map[string]config.Re
 		if ctx.Err() != nil {
 			break
 		}
-		repo, err := p.Repos.Resolve(ctx, base.Repo)
+		callCtx, cancel := p.bounded(ctx)
+		repo, err := p.Repos.Resolve(callCtx, base.Repo)
+		cancel()
 		if err != nil {
 			logCause(ctx, "resolve repository %s: %s", base.Repo, github.SummarizeDiagnostic(err.Error()))
 			continue
 		}
 		key := strings.ToLower(repo.Repo)
 		if !repo.Enabled {
-			delete(p.bootstrapped, key)
 			delete(p.nextBootstrap, key)
+			delete(p.defs, key)
 			continue
 		}
 		enabled[key] = repo
-		if p.bootstrapped[key] {
+		if p.defs[key] != nil {
 			continue
 		}
 		if at, ok := p.nextBootstrap[key]; ok && now.Before(at) {
 			continue
 		}
 		if p.bootstrapRepo(ctx, repo) {
-			p.bootstrapped[key] = true
 			delete(p.nextBootstrap, key)
 		} else {
 			p.nextBootstrap[key] = now.Add(p.interval())
 		}
 	}
-	return enabled
+	p.enabled = enabled
 }
 
-// bootstrapRepo reads the repository label list and creates exactly the
-// missing definitions, one attempt each. It reports whether the list
-// succeeded: a failed list never triggers a create, so the retry gated by
-// the caller always reconciles from a fresh list.
+// bootstrapRepo records definitions from a successful list or create.
+// Each missing definition gets one create attempt per enable period.
 func (p *LabelProjector) bootstrapRepo(ctx context.Context, repo config.Repo) bool {
 	if ctx.Err() != nil {
 		return false
@@ -272,66 +263,102 @@ func (p *LabelProjector) bootstrapRepo(ctx context.Context, repo config.Repo) bo
 		logCause(ctx, "list repository labels %s: %s", repo.Repo, github.SummarizeDiagnostic(err.Error()))
 		return false
 	}
+	availability := make(map[string]bool, len(bootstrapDefs))
 	for _, def := range bootstrapDefs {
 		if ctx.Err() != nil {
 			break
 		}
-		if hasLabelFold(names, def.name) {
-			continue // preserve the existing definition
+		if !hasLabelFold(names, def.name) {
+			callCtx, cancel := p.bounded(ctx)
+			err := p.Client.EnsureLabel(callCtx, repo, def.name, def.color, def.description)
+			cancel()
+			if err != nil {
+				logCause(ctx, "ensure label %s on %s: %s", def.name, repo.Repo, github.SummarizeDiagnostic(err.Error()))
+				continue
+			}
 		}
-		callCtx, cancel := p.bounded(ctx)
-		err := p.Client.EnsureLabel(callCtx, repo, def.name, def.color, def.description)
-		cancel()
-		if err != nil {
-			logCause(ctx, "ensure label %s on %s: %s", def.name, repo.Repo, github.SummarizeDiagnostic(err.Error()))
-		}
+		availability[def.name] = true
 	}
+	p.defs[strings.ToLower(repo.Repo)] = availability
 	return true
 }
 
-// drain consumes committed event pages. Pages without task hints only
-// advance the cursor through inspected ids and a full page is re-checked
-// promptly so backlogs drain within one tick. A task.updated hint or a
-// resync (retention gap) triggers one atomic snapshot evaluation.
-func (p *LabelProjector) drain(ctx context.Context, enabled map[string]config.Repo) {
-	// Finish the backlog visible at the start of this tick. New activity
-	// must leave room for periodic snapshots and policy refreshes.
+// pass collects task hints through the first page's watermark before
+// projecting them. Commit the cursor only once those tasks have been read.
+func (p *LabelProjector) pass(ctx context.Context) {
+	after := p.cursor
 	var through int64
+	var touched []string
+	seen := make(map[string]struct{})
 	for ctx.Err() == nil {
-		events, latest, resync, err := p.Repos.Store.Events(ctx, p.cursor)
+		callCtx, cancel := p.bounded(ctx)
+		events, latest, resync, err := p.Repos.Store.Events(callCtx, after)
+		cancel()
 		if err != nil {
 			logCause(ctx, "read committed events: %s", github.SummarizeDiagnostic(err.Error()))
 			return
 		}
 		if resync {
-			p.fullPass(ctx, enabled)
+			p.fullPass(ctx)
 			return
-		}
-		if len(events) == 0 {
-			p.cursor = latest
-			return
-		}
-		for _, event := range events {
-			if event.Type == "task.updated" && event.TaskID != "" {
-				p.fullPass(ctx, enabled)
-				return
-			}
 		}
 		if through == 0 {
 			through = latest
 		}
-		p.cursor = events[len(events)-1].ID
-		if p.cursor >= through {
-			return
+		if len(events) == 0 {
+			break
+		}
+		for _, event := range events {
+			if event.ID > through {
+				break
+			}
+			after = event.ID
+			if _, found := seen[event.TaskID]; !found && event.Type == "task.updated" && event.TaskID != "" {
+				seen[event.TaskID] = struct{}{}
+				touched = append(touched, event.TaskID)
+			}
+		}
+		if events[len(events)-1].ID >= through {
+			break
 		}
 	}
+	if !p.projectTouched(ctx, touched) || ctx.Err() != nil {
+		return
+	}
+	p.cursor = after
+}
+
+// projectTouched reads each hinted task and projects its current state. A
+// deleted task is skipped; any other read failure reports false and leaves
+// the cursor pending so the next tick re-drains the same ids.
+func (p *LabelProjector) projectTouched(ctx context.Context, ids []string) bool {
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return false
+		}
+		callCtx, cancel := p.bounded(ctx)
+		task, err := p.Repos.Store.Task(callCtx, id)
+		cancel()
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			logCause(ctx, "read task %s: %s", id, github.SummarizeDiagnostic(err.Error()))
+			return false
+		}
+		p.projectTask(ctx, task)
+	}
+	return true
 }
 
 // fullPass evaluates every task against one authoritative snapshot and, on
-// success, advances the event cursor to the snapshot's own event id: every
-// hint up to that id is subsumed by this evaluation.
-func (p *LabelProjector) fullPass(ctx context.Context, enabled map[string]config.Repo) {
-	tasks, snapshotID, err := p.Repos.Store.Tasks(ctx, store.Filter{})
+// success under a live context, advances the cursor to the snapshot's own
+// event id: hints up to it are subsumed by this evaluation, while later
+// commits keep higher ids and stay pending for the drain.
+func (p *LabelProjector) fullPass(ctx context.Context) {
+	callCtx, cancel := p.bounded(ctx)
+	tasks, snapshotID, err := p.Repos.Store.Tasks(callCtx, store.Filter{})
+	cancel()
 	if err != nil {
 		logCause(ctx, "read task snapshot: %s", github.SummarizeDiagnostic(err.Error()))
 		return
@@ -340,16 +367,16 @@ func (p *LabelProjector) fullPass(ctx context.Context, enabled map[string]config
 		if ctx.Err() != nil {
 			return
 		}
-		p.projectTask(ctx, enabled, task)
+		p.projectTask(ctx, task)
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	p.cursor = snapshotID
 }
 
-// projectTask routes one task to its configured repo and attempts its mapped
-// target, deduped per task id including failures. Unknown states are skipped
-// without recording an attempt.
-func (p *LabelProjector) projectTask(ctx context.Context, enabled map[string]config.Repo, task store.Task) {
-	repo, ok := enabled[strings.ToLower(strings.TrimSpace(task.Repo))]
+func (p *LabelProjector) projectTask(ctx context.Context, task store.Task) {
+	repo, ok := p.enabled[strings.ToLower(strings.TrimSpace(task.Repo))]
 	if !ok {
 		return
 	}
@@ -357,19 +384,15 @@ func (p *LabelProjector) projectTask(ctx context.Context, enabled map[string]con
 	if !known {
 		return
 	}
-	if last, seen := p.attempts[task.ID]; seen && last == target {
+	available := p.defs[strings.ToLower(repo.Repo)][target]
+	if last, seen := p.attempts[task.ID]; seen && last.target == target && (!last.waitingForDefinition || !available) {
 		return
 	}
-	p.attempts[task.ID] = target
-	p.projectIssueLabels(ctx, repo, task, target)
+	p.attempts[task.ID] = labelAttempt{target: target}
+	p.projectIssueLabels(ctx, repo, task, target, available)
 }
 
-// projectIssueLabels reconciles one issue toward the desired target with a
-// fresh remote read: remove every obsolete managed label first, then add the
-// desired label only if missing. A failed or uncertain removal always
-// prevents the add. An empty target (cancelled) cleans managed labels and
-// adds nothing; ignore, alias and other manual labels are never touched.
-func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Repo, task store.Task, target string) {
+func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Repo, task store.Task, target string, available bool) {
 	number := task.IssueNumber
 	identity := fmt.Sprintf("%s#%d", repo.Repo, number)
 	if ctx.Err() != nil {
@@ -387,9 +410,12 @@ func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Rep
 	if len(obsolete) == 0 && !add {
 		return
 	}
-	// The remote read may have been slow. Skip writes if a newer mapped
-	// state has committed since this pass took its snapshot.
-	if !p.targetIsCurrent(ctx, task.ID, target, identity) {
+	if add && !available {
+		// Keep the current labels until bootstrap confirms the replacement.
+		p.attempts[task.ID] = labelAttempt{target: target, waitingForDefinition: true}
+		return
+	}
+	if !p.writeAllowed(ctx, task.ID, repo, target, identity) {
 		return
 	}
 	for _, name := range obsolete {
@@ -401,12 +427,12 @@ func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Rep
 		cancel()
 		if err != nil {
 			// Failed or uncertain removal: never layer the add on top; the
-			// next independently triggered evaluation reconciles.
+			// attempt stands until an independent trigger reconciles.
 			logCause(ctx, "remove label %s on %s: %s", name, identity, github.SummarizeDiagnostic(err.Error()))
 			return
 		}
 	}
-	if !add || (len(obsolete) > 0 && !p.targetIsCurrent(ctx, task.ID, target, identity)) {
+	if !add || (len(obsolete) > 0 && !p.writeAllowed(ctx, task.ID, repo, target, identity)) {
 		return
 	}
 	if ctx.Err() != nil {
@@ -420,8 +446,27 @@ func (p *LabelProjector) projectIssueLabels(ctx context.Context, repo config.Rep
 	}
 }
 
-func (p *LabelProjector) targetIsCurrent(ctx context.Context, taskID, target, identity string) bool {
-	task, err := p.Repos.Store.Task(ctx, taskID)
+// Check live policy and task state after the remote read and before writes.
+func (p *LabelProjector) writeAllowed(ctx context.Context, taskID string, repo config.Repo, target, identity string) bool {
+	key := strings.ToLower(repo.Repo)
+	callCtx, cancel := p.bounded(ctx)
+	resolved, err := p.Repos.Resolve(callCtx, repo.Repo)
+	cancel()
+	if err != nil {
+		logCause(ctx, "resolve repository %s: %s", repo.Repo, github.SummarizeDiagnostic(err.Error()))
+		return false
+	}
+	if !resolved.Enabled {
+		delete(p.enabled, key)
+		delete(p.defs, key)
+		delete(p.nextBootstrap, key)
+		delete(p.attempts, taskID)
+		return false
+	}
+	p.enabled[key] = resolved
+	callCtx, cancel = p.bounded(ctx)
+	task, err := p.Repos.Store.Task(callCtx, taskID)
+	cancel()
 	if err != nil {
 		logCause(ctx, "verify task state for %s: %s", identity, github.SummarizeDiagnostic(err.Error()))
 		return false

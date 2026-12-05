@@ -450,46 +450,6 @@ func TestBootstrapListFailureCreatesNothingAndRetriesRateLimited(t *testing.T) {
 	}
 }
 
-func TestEnsureTimeoutNotRetriedUntilReEnable(t *testing.T) {
-	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
-	projector.CallTimeout = 40 * time.Millisecond
-	ctx := context.Background()
-	blocked := labelCallID("ensure", "fixture/labels", "clickvibe:blocked")
-	client.blocks[blocked] = time.Hour // escapes only via the call budget
-
-	projector.resolvePolicy(ctx)
-	if got := client.exactCount(blocked); got != 1 {
-		t.Fatalf("timed-out definition attempted %d times, want 1", got)
-	}
-	lists := client.exactCount(labelCallID("list-repo", "fixture/labels"))
-	// Idle passes and periodic policy resolutions never repeat the uncertain
-	// create: the listing succeeded, so the episode is bootstrapped.
-	for i := 0; i < 3; i++ {
-		projector.resolvePolicy(ctx)
-		projector.fallback(ctx)
-	}
-	if got := client.exactCount(blocked); got != 1 {
-		t.Errorf("uncertain create was repeated (%d attempts)", got)
-	}
-	if got := client.exactCount(labelCallID("list-repo", "fixture/labels")); got != lists {
-		t.Errorf("bootstrapped repo was re-listed (%d extra calls)", got-lists)
-	}
-
-	// Disabling resets the episode; re-enabling reconciles from a fresh list
-	// and lands the missing definition.
-	setRepoEnabled(t, db, "fixture/labels", false)
-	projector.resolvePolicy(ctx)
-	delete(client.blocks, blocked)
-	setRepoEnabled(t, db, "fixture/labels", true)
-	projector.resolvePolicy(ctx)
-	if got := client.exactCount(labelCallID("list-repo", "fixture/labels")); got != lists+1 {
-		t.Errorf("re-enable did not trigger a fresh list (%d -> %d)", lists, got)
-	}
-	if got := client.exactCount(blocked); got != 2 {
-		t.Errorf("definition was not reconciled after re-enable (%d attempts)", got)
-	}
-}
-
 func TestBootstrapHonorsEnabledPolicyAndIsolatesFailures(t *testing.T) {
 	_, client, projector := newLabelFixture(t,
 		config.Repo{Repo: "fixture/broken", Enabled: true},
@@ -506,6 +466,87 @@ func TestBootstrapHonorsEnabledPolicyAndIsolatesFailures(t *testing.T) {
 	}
 	if got := client.callCount("ensure:fixture/labels:"); got != len(bootstrapDefs) {
 		t.Errorf("healthy repo ensure calls = %d, want %d (failure not isolated)", got, len(bootstrapDefs))
+	}
+}
+
+func TestBootstrapDefinitionFailureGatesReplacementButNotAvailableTargets(t *testing.T) {
+	const broken, healthy = "fixture/broken", "fixture/labels"
+	for _, mode := range []string{"5xx", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			db, client, projector := newLabelFixture(t,
+				config.Repo{Repo: broken, Enabled: true},
+				config.Repo{Repo: healthy, Enabled: true},
+			)
+			ctx := context.Background()
+			client.setIssueLabels(broken, 1, "clickvibe:queued", "Bug")
+			client.setIssueLabels(broken, 2, "clickvibe:queued", "Bug")
+			failed := labelCallID("ensure", broken, "clickvibe:blocked")
+			if mode == "5xx" {
+				client.errs[failed] = errors.New("gh: http 503 connection reset")
+			} else {
+				client.blocks[failed] = time.Hour // escapes only via the call budget
+				projector.CallTimeout = 40 * time.Millisecond
+			}
+			commitTask(t, db, broken, 1, store.Running)    // replacement to a confirmed definition
+			commitTask(t, db, broken, 2, store.NeedsInput) // replacement to the failed definition
+			commitTask(t, db, healthy, 3, store.NeedsInput)
+
+			projector.fallback(ctx)
+
+			if got := client.currentIssueLabels(broken, 1); len(got) != 2 ||
+				!hasLabelFold(got, "clickvibe:in-progress") || !hasLabelFold(got, "Bug") {
+				t.Errorf("issue 1 labels = %v, want replacement to in-progress with Bug kept", got)
+			}
+			if got := strings.Join(client.currentIssueLabels(broken, 2), ","); got != "clickvibe:queued,Bug" {
+				t.Errorf("issue 2 labels = %s, want the prior managed label kept intact", got)
+			}
+			if got := client.callCount("remove:"+broken+":2:") + client.callCount("add:"+broken+":2:"); got != 0 {
+				t.Errorf("gated replacement issued %d writes", got)
+			}
+			if got := client.currentIssueLabels(healthy, 3); len(got) != 1 || got[0] != "clickvibe:blocked" {
+				t.Errorf("healthy repo labels = %v, want [clickvibe:blocked]", got)
+			}
+
+			// Later passes neither replay the uncertain create nor re-list the
+			// already-bootstrapped episode, and issue 2 stays gated.
+			lists, ensures := client.exactCount(labelCallID("list-repo", broken)), client.exactCount(failed)
+			projector.fallback(ctx)
+			projector.pass(ctx)
+			if got := client.exactCount(failed); got != ensures {
+				t.Errorf("uncertain create was replayed (%d -> %d)", ensures, got)
+			}
+			if got := client.exactCount(labelCallID("list-repo", broken)); got != lists {
+				t.Errorf("bootstrapped episode was re-listed (%d -> %d)", lists, got)
+			}
+			if got := client.callCount("remove:" + broken + ":2:"); got != 0 {
+				t.Errorf("gated transition ran %d removals on later passes", got)
+			}
+			if got := client.exactCount(labelCallID("list-issue", broken, "2")); got != 1 {
+				t.Errorf("gated issue was re-read (%d total reads)", got)
+			}
+
+			// Re-enable resets the episode: a fresh list lands the definition
+			// and the fallback projects the pending replacement.
+			if mode == "5xx" {
+				delete(client.errs, failed)
+			} else {
+				delete(client.blocks, failed)
+			}
+			setRepoEnabled(t, db, broken, false)
+			projector.resolvePolicy(ctx)
+			setRepoEnabled(t, db, broken, true)
+			projector.fallback(ctx)
+			if got := client.exactCount(labelCallID("list-repo", broken)); got != lists+1 {
+				t.Errorf("re-enable did not list freshly (%d -> %d)", lists, got)
+			}
+			if got := client.exactCount(failed); got != ensures+1 {
+				t.Errorf("definition was not reconciled after re-enable (%d -> %d)", ensures, got)
+			}
+			if got := client.currentIssueLabels(broken, 2); len(got) != 2 ||
+				!hasLabelFold(got, "clickvibe:blocked") || !hasLabelFold(got, "Bug") {
+				t.Errorf("issue 2 labels after re-enable = %v, want replacement to blocked with Bug kept", got)
+			}
+		})
 	}
 }
 
@@ -609,22 +650,30 @@ func TestTargetAlreadyPresentSkipsAdd(t *testing.T) {
 	}
 }
 
-func TestFailedRemovalPreventsAddAndOnlyTargetChangeRetries(t *testing.T) {
+func TestFailedOrUncertainRemovalPreventsAddAndOnlyTargetChangeRetries(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
+	projector.CallTimeout = 50 * time.Millisecond
 	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
+	commitTask(t, db, "fixture/labels", 2, store.Queued)
 	client.setIssueLabels("fixture/labels", 1, "clickvibe:merged")
+	client.setIssueLabels("fixture/labels", 2, "clickvibe:merged")
 	client.errs[labelCallID("remove", "fixture/labels", "1", "clickvibe:merged")] =
 		errors.New("gh: http 503 connection reset")
+	client.blocks[labelCallID("remove", "fixture/labels", "2", "clickvibe:merged")] = 400 * time.Millisecond
 
 	projector.fallback(context.Background())
-	if got := client.callCount("add:fixture/labels:1:"); got != 0 {
-		t.Errorf("add ran despite failed removal (%d calls)", got)
+	if got := client.callCount("add:fixture/labels:"); got != 0 {
+		t.Errorf("add ran despite failed or uncertain removals (%d calls)", got)
 	}
-	// The failed attempt is never replayed by later full evaluations.
+	// Failed and uncertain attempts are never replayed by later full
+	// evaluations or hint passes.
 	projector.fallback(context.Background())
 	projector.pass(context.Background())
 	if got := client.exactCount(labelCallID("remove", "fixture/labels", "1", "clickvibe:merged")); got != 1 {
 		t.Errorf("failed removal was replayed (%d attempts)", got)
+	}
+	if got := client.exactCount(labelCallID("remove", "fixture/labels", "2", "clickvibe:merged")); got != 1 {
+		t.Errorf("uncertain removal was replayed (%d attempts)", got)
 	}
 	// A mapped target change is an independently triggered operation: it
 	// re-reads the remote labels fresh and attempts the new target.
@@ -633,25 +682,8 @@ func TestFailedRemovalPreventsAddAndOnlyTargetChangeRetries(t *testing.T) {
 	if got := client.exactCount(labelCallID("list-issue", "fixture/labels", "1")); got != 2 {
 		t.Errorf("target change did not trigger a fresh remote read (%d list calls)", got)
 	}
-	if got := client.callCount("add:fixture/labels:1:"); got != 0 {
+	if got := client.callCount("add:fixture/labels:"); got != 0 {
 		t.Errorf("add ran despite failing removals (%d calls)", got)
-	}
-}
-
-func TestUncertainRemovalTimesOutAndPreventsAdd(t *testing.T) {
-	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
-	commitTask(t, db, "fixture/labels", 1, store.Queued)
-	client.setIssueLabels("fixture/labels", 1, "clickvibe:merged")
-	client.blocks[labelCallID("remove", "fixture/labels", "1", "clickvibe:merged")] = 400 * time.Millisecond
-	projector.CallTimeout = 50 * time.Millisecond
-
-	projector.fallback(context.Background())
-	if got := client.callCount("add:fixture/labels:1:"); got != 0 {
-		t.Errorf("uncertain removal was followed by an add (%d calls)", got)
-	}
-	projector.fallback(context.Background())
-	if got := client.exactCount(labelCallID("remove", "fixture/labels", "1", "clickvibe:merged")); got != 1 {
-		t.Errorf("uncertain removal was replayed (%d attempts)", got)
 	}
 }
 
@@ -685,11 +717,12 @@ func TestUncertainEnsureReconcilesOnTargetChangeWithFreshRead(t *testing.T) {
 
 func TestDrainHintConsumesOnlyCurrentStateAtomically(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
+	projector.resolvePolicy(context.Background()) // bootstrap and policy, cursor untouched
 	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
 	transitionTask(t, db, task, store.Queued, store.Running)
 
-	// Both committed events hint the same issue; the atomic snapshot
-	// evaluation must send only the current state.
+	// Both committed events hint the same issue; targeted evaluation must
+	// send only the current state.
 	projector.pass(context.Background())
 	got := client.currentIssueLabels("fixture/labels", 1)
 	if len(got) != 1 || got[0] != "clickvibe:in-progress" {
@@ -709,6 +742,7 @@ func TestDrainHintConsumesOnlyCurrentStateAtomically(t *testing.T) {
 func TestDrainNonTaskPageInspectsOnlyPageIdsAndRechecksPromptly(t *testing.T) {
 	const eventPageSize = 250
 	db, client, projector := newLabelFixtureWithRetention(t, 1000, config.Repo{Repo: "fixture/labels", Enabled: true})
+	projector.resolvePolicy(context.Background()) // bootstrap and policy, cursor untouched
 	// One full page of non-task events followed by a task commit: the page
 	// must advance through inspected ids only (never MAX(id)) and the
 	// trailing hint must be picked up by the prompt re-check.
@@ -739,6 +773,7 @@ func TestDrainNonTaskPageInspectsOnlyPageIdsAndRechecksPromptly(t *testing.T) {
 
 func TestBacklogBeyondPageSizeProjectsCurrentStateOnly(t *testing.T) {
 	db, client, projector := newLabelFixtureWithRetention(t, 1000, config.Repo{Repo: "fixture/labels", Enabled: true})
+	projector.resolvePolicy(context.Background()) // bootstrap and policy, cursor untouched
 	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
 	// 260 committed transitions: the backlog spans more than one 250-event
 	// page and carries many old statuses.
@@ -766,6 +801,7 @@ func TestBacklogBeyondPageSizeProjectsCurrentStateOnly(t *testing.T) {
 
 func TestRetentionGapRecoversFromTrimmedEvents(t *testing.T) {
 	db, client, projector := newLabelFixtureWithRetention(t, 5, config.Repo{Repo: "fixture/labels", Enabled: true})
+	projector.resolvePolicy(context.Background()) // bootstrap and policy, cursor untouched
 	commitTask(t, db, "fixture/labels", 1, store.Queued)
 	task2 := commitTask(t, db, "fixture/labels", 2, store.Queued)
 	// Push enough transitions that retention trims events the projector never
@@ -796,28 +832,77 @@ func TestRetentionGapRecoversFromTrimmedEvents(t *testing.T) {
 	}
 }
 
-func TestFallbackCoversUnhintedCommitWithValidCursor(t *testing.T) {
-	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
-	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
-	projector.pass(context.Background()) // startup evaluation, cursor valid
+func TestSteadyStatePassProjectsOnlyHintedTaskIDs(t *testing.T) {
+	const repo = "fixture/labels"
+	db, client, projector := newLabelFixture(t, config.Repo{Repo: repo, Enabled: true})
+	ctx := context.Background()
+	task := commitTask(t, db, repo, 1, store.Queued)
+	projector.fallback(ctx)
 
-	// Commit a state change with no event (e.g. a legacy write path) without
-	// disturbing the cursor: only the periodic fallback converges.
-	if err := db.Change(context.Background(), func(tx *store.Tx) error {
+	// Simulate a legacy update that publishes no task hint.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
 		_, err := tx.Exec("UPDATE tasks SET state=? WHERE id=?", store.Running, task.ID)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	before := len(client.recordedCalls())
-	projector.pass(context.Background()) // idle: no hint, no snapshot, no calls
+	projector.pass(ctx)
 	if got := len(client.recordedCalls()); got != before {
-		t.Errorf("idle pass made %d remote calls despite no hints", got-before)
+		t.Errorf("idle pass made %d remote calls", got-before)
 	}
-	projector.fallback(context.Background())
-	got := client.currentIssueLabels("fixture/labels", 1)
-	if len(got) != 1 || got[0] != "clickvibe:in-progress" {
-		t.Errorf("fallback labels = %v, want [clickvibe:in-progress]", got)
+
+	commitTask(t, db, repo, 2, store.ReadyToMerge)
+	projector.pass(ctx)
+	if got := client.currentIssueLabels(repo, 2); len(got) != 1 || got[0] != "clickvibe:ready-to-merge" {
+		t.Errorf("hinted task labels = %v, want [clickvibe:ready-to-merge]", got)
+	}
+	if got := client.exactCount(labelCallID("list-issue", repo, "1")); got != 1 {
+		t.Errorf("unhinted issue was read again (%d total reads)", got)
+	}
+	if projector.cursor != 2 {
+		t.Errorf("cursor = %d, want the last inspected event id 2", projector.cursor)
+	}
+
+	projector.fallback(ctx)
+	if got := client.currentIssueLabels(repo, 1); len(got) != 1 || got[0] != "clickvibe:in-progress" {
+		t.Errorf("unhinted task labels after fallback = %v, want [clickvibe:in-progress]", got)
+	}
+}
+
+func TestOverrideDisableBetweenFallbackAndHintSuppressesWrites(t *testing.T) {
+	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
+	ctx := context.Background()
+	task := commitTask(t, db, "fixture/labels", 1, store.Queued)
+	projector.fallback(ctx)
+	if got := client.currentIssueLabels("fixture/labels", 1); len(got) != 1 || got[0] != "clickvibe:queued" {
+		t.Fatalf("labels = %v, want [clickvibe:queued]", got)
+	}
+	writes := client.callCount("remove:fixture/labels:1:") + client.callCount("add:fixture/labels:1:")
+
+	transitionTask(t, db, task, store.Queued, store.Running)
+	setRepoEnabled(t, db, "fixture/labels", false) // disable between fallback and hint
+	projector.pass(ctx)
+	if got := client.callCount("remove:fixture/labels:1:") + client.callCount("add:fixture/labels:1:"); got != writes {
+		t.Errorf("disabled override still issued %d extra writes on the hint pass", got-writes)
+	}
+	if got := client.currentIssueLabels("fixture/labels", 1); len(got) != 1 || got[0] != "clickvibe:queued" {
+		t.Errorf("labels = %v, want the stale queued label untouched", got)
+	}
+
+	before := len(client.recordedCalls())
+	projector.pass(ctx)
+	if got := len(client.recordedCalls()); got != before {
+		t.Errorf("idle pass after the live disable issued %d calls", got-before)
+	}
+
+	setRepoEnabled(t, db, "fixture/labels", true)
+	projector.fallback(ctx)
+	if got := client.exactCount(labelCallID("list-repo", "fixture/labels")); got != 2 {
+		t.Errorf("repository list calls = %d, want one each at startup and re-enable", got)
+	}
+	if got := client.currentIssueLabels("fixture/labels", 1); len(got) != 1 || got[0] != "clickvibe:in-progress" {
+		t.Errorf("labels after re-enable = %v, want [clickvibe:in-progress]", got)
 	}
 }
 
@@ -830,6 +915,7 @@ func TestDisabledOrUnknownRepoTasksAreSkipped(t *testing.T) {
 	commitTask(t, db, "unmanaged/other", 2, store.Queued)
 	commitTask(t, db, "fixture/labels", 3, store.Queued)
 
+	projector.resolvePolicy(context.Background()) // bootstrap enabled policy only
 	projector.pass(context.Background())
 	joined := strings.Join(client.recordedCalls(), ",")
 	if strings.Contains(joined, "fixture/off") || strings.Contains(joined, "unmanaged/other") {
@@ -901,6 +987,7 @@ func TestCancellationAbortsPassAndStopsRun(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
 	commitTask(t, db, "fixture/labels", 1, store.Queued)
 	commitTask(t, db, "fixture/labels", 2, store.Queued)
+	projector.resolvePolicy(context.Background()) // bootstrap and policy, cursor untouched
 	projector.CallTimeout = 5 * time.Second
 	client.hold(labelCallID("list-issue", "fixture/labels", "1"))
 
@@ -964,6 +1051,7 @@ func TestRuntimeJoinsLabelProjectorOnCancellation(t *testing.T) {
 func TestProjectorLogsBoundedRedactedSingleLineCause(t *testing.T) {
 	db, client, projector := newLabelFixture(t, config.Repo{Repo: "fixture/labels", Enabled: true})
 	commitTask(t, db, "fixture/labels", 1, store.Queued)
+	projector.resolvePolicy(context.Background()) // bootstrap and policy, cursor untouched
 	secret := "ghp_" + strings.Repeat("a1BcD2eF3gH4iJ5kL6mN7oP8qR9s", 3)
 	client.errs[labelCallID("list-issue", "fixture/labels", "1")] =
 		errors.New("gh: http 503\n  remote: token=" + secret + " " + strings.Repeat("tail ", 200))
