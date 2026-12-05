@@ -249,6 +249,9 @@ func searchCommandText(source string, words []*syntax.Word) string {
 
 func executionActivity(progress daemonclient.Progress) string {
 	switch progress.Type {
+	case transportNoticeType:
+		_, text := transportNotice(progress.Action)
+		return text
 	case "thinking":
 		if summary := oneLine(progress.AnalysisSummary, 160); summary != "" {
 			return "分析摘要 · " + summary
@@ -322,6 +325,55 @@ func executionActivity(progress daemonclient.Progress) string {
 	return ""
 }
 
+const transportNoticeType = "transport_notice"
+
+type transportNoticeKind uint8
+
+const (
+	transportUnknown transportNoticeKind = iota
+	transportReconnect
+	transportFallback
+	transportFallbackHTTPS
+)
+
+var transportCount = regexp.MustCompile(`^reconnect ([1-9][0-9]{0,2})/([1-9][0-9]{0,2})$`)
+
+// Only exact wire forms earn the specific labels. A recognizable action
+// with malformed detail still gets its fixed, generic label.
+func transportNotice(action string) (transportNoticeKind, string) {
+	if action == "fallback https" {
+		return transportFallbackHTTPS, "已切换至 HTTPS 传输"
+	}
+	if match := transportCount.FindStringSubmatch(action); match != nil {
+		n, _ := strconv.Atoi(match[1])
+		total, _ := strconv.Atoi(match[2])
+		if n <= total {
+			return transportReconnect, "连接重试中（" + match[1] + "/" + match[2] + "）"
+		}
+	}
+	fields := strings.Fields(action)
+	if len(fields) > 0 {
+		switch strings.ToLower(fields[0]) {
+		case "reconnect":
+			return transportReconnect, "连接重试中"
+		case "fallback":
+			return transportFallback, "传输方式降级"
+		}
+	}
+	return transportUnknown, ""
+}
+
+// executionNoticeIdentity normalizes a notice's task/actor identity: the
+// persistent actor when known, the legacy role/run pair otherwise. It is
+// shared by the suppression key and the persisted step so throttled and
+// accepted notices group by exactly the same evidence.
+func executionNoticeIdentity(taskID, actorID, role string, runID int64) store.ExecutionNotice {
+	if actorID != "" {
+		return store.ExecutionNotice{TaskID: taskID, ActorID: actorID}
+	}
+	return store.ExecutionNotice{TaskID: taskID, Role: role, RunID: runID}
+}
+
 func executionWorker(role string, id int64, actor string, turn int, label, title, status, activity string, at time.Time) *store.ExecutionWorker {
 	if role != "worker" || id == 0 {
 		return nil
@@ -334,6 +386,54 @@ func executionWorker(role string, id int64, actor string, turn int, label, title
 // frame can only leave behind through a newer actor turn.
 func workerTurnTerminal(status string) bool {
 	return status != "" && status != "running"
+}
+
+type executionWorkerMatch struct {
+	index      int
+	duplicate  int
+	sameRun    store.ExecutionWorker
+	superseded bool
+}
+
+// Both worker row updates and timeline-only notices use the same persisted
+// actor, run, and outcome evidence.
+func matchExecutionWorker(workers []store.ExecutionWorker, update store.ExecutionWorker) executionWorkerMatch {
+	match := executionWorkerMatch{index: -1, duplicate: -1}
+	if update.ActorID != "" {
+		// The actor identity wins over any run-only row anywhere in the slice.
+		match.index = slices.IndexFunc(workers, func(worker store.ExecutionWorker) bool {
+			return worker.ActorID == update.ActorID
+		})
+	}
+	if match.index == -1 {
+		// Legacy fallback: the exact run id only.
+		match.index = slices.IndexFunc(workers, func(worker store.ExecutionWorker) bool {
+			return worker.RunID == update.RunID
+		})
+	}
+	if match.index == -1 {
+		return match
+	}
+	previous := workers[match.index]
+	turnKnown := previous.Turn > 0 && update.Turn > 0
+	match.superseded = update.RunID < previous.RunID || (turnKnown && update.Turn < previous.Turn)
+	if match.superseded {
+		return match
+	}
+	match.sameRun = previous
+	if update.ActorID != "" && previous.ActorID != "" {
+		match.duplicate = slices.IndexFunc(workers, func(worker store.ExecutionWorker) bool {
+			return worker.ActorID == "" && worker.RunID == update.RunID
+		})
+		if match.duplicate != -1 && (previous.RunID != update.RunID || !workerTurnTerminal(previous.Status)) {
+			match.sameRun = workers[match.duplicate]
+		}
+	}
+	return match
+}
+
+func (match executionWorkerMatch) hasTerminalOutcome(runID int64) bool {
+	return match.index != -1 && match.sameRun.RunID == runID && workerTurnTerminal(match.sameRun.Status)
 }
 
 // updateExecutionWorker folds one worker event into the card's aggregated
@@ -352,43 +452,19 @@ func workerTurnTerminal(status string) bool {
 // actor identity after completion. A labelless update preserves the known
 // label while the row title keeps the current round suffix.
 func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker) (string, bool) {
-	index := -1
-	if update.ActorID != "" {
-		// The actor identity wins over any run-only row anywhere in the slice.
-		index = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
-			return worker.ActorID == update.ActorID
-		})
+	match := matchExecutionWorker(card.Workers, update)
+	if match.superseded {
+		return "", false
 	}
-	if index == -1 {
-		// Legacy fallback: the exact run id only.
-		index = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
-			return worker.RunID == update.RunID
-		})
-	}
-	if index == -1 {
+	if match.index == -1 {
 		card.Workers = append(card.Workers, update)
 		return update.Title, true
 	}
+	index, duplicate, sameRun := match.index, match.duplicate, match.sameRun
 	previous := card.Workers[index]
 	turnKnown := previous.Turn > 0 && update.Turn > 0
 	newTurn := (turnKnown && update.Turn > previous.Turn) || update.RunID > previous.RunID
-	if turnKnown && update.Turn < previous.Turn {
-		return "", false // late frame from an older actor turn
-	}
-	if update.RunID < previous.RunID {
-		return "", false // late frame from an already superseded run
-	}
-	sameRun := previous
-	duplicate := -1
-	if update.ActorID != "" && previous.ActorID != "" {
-		duplicate = slices.IndexFunc(card.Workers, func(worker store.ExecutionWorker) bool {
-			return worker.ActorID == "" && worker.RunID == update.RunID
-		})
-		if duplicate != -1 && (previous.RunID != update.RunID || !workerTurnTerminal(previous.Status)) {
-			sameRun = card.Workers[duplicate]
-		}
-	}
-	keepOutcome := sameRun.RunID == update.RunID && workerTurnTerminal(sameRun.Status) && update.Status == "running"
+	keepOutcome := update.Status == "running" && match.hasTerminalOutcome(update.RunID)
 	enrichActor := previous.ActorID == "" && update.ActorID != ""
 	heartbeat := !newTurn && update.Status == "running" && previous.Status == "running" &&
 		update.Activity == "正在分析" && previous.Activity == "正在分析"
@@ -442,19 +518,24 @@ const (
 	executionResumedText = "已收到回复，继续执行"
 )
 
-func appendExecutionStep(card *store.IntakeCard, line string, at time.Time) {
+// appendExecutionStep appends one timeline step, folding a consecutive
+// identical step with the same notice identity into the last step's group
+// — first time, latest time, count. Ordinary steps carry a zero Notice, so
+// they never merge into a notice group nor absorb one.
+func appendExecutionStep(card *store.IntakeCard, step store.ExecutionStep) {
 	steps := card.ExecutionSteps
-	if n := len(steps); n > 0 && steps[n-1].Text == line && !at.IsZero() {
+	if n := len(steps); n > 0 && steps[n-1].Text == step.Text && !step.At.IsZero() &&
+		steps[n-1].Notice == step.Notice {
 		last := &steps[n-1]
-		if !last.At.IsZero() && !at.Before(last.At) {
+		if !last.At.IsZero() && !step.At.Before(last.At) {
 			if last.Since.IsZero() {
 				last.Since = last.At
 			}
-			last.At, last.Count = at, max(last.Count, 1)+1
+			last.At, last.Count = step.At, max(last.Count, 1)+1
 			return
 		}
 	}
-	card.ExecutionSteps = append(steps, store.ExecutionStep{Text: line, At: at})
+	card.ExecutionSteps = append(steps, step)
 	trimExecutionHistory(card)
 }
 
@@ -468,24 +549,33 @@ func trimExecutionHistory(card *store.IntakeCard) {
 // The latest outbox snapshot is the card's durable timeline. Worker
 // activities continue filling it while the Lead awaits an answer.
 func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, store.ExecutionNotice{})
+	return err
+}
+
+// enqueueExecutionLine persists one execution snapshot. A non-zero notice
+// identity marks a transport notice, so consecutive identical notices share
+// one durable timeline group.
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, notice store.ExecutionNotice) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
-		return nil
+		return false, nil
 	}
 	waiting := ref.state == stateNeedsInput
 	active := executionActive(ref.state)
+	transport := notice != store.ExecutionNotice{} // non-zero identity marks a transport notice
 	resumeCheck := active && line == "" && final == "" && worker == nil
 	if final == "" && !resumeCheck && (line == "" || (!active && !(waiting && worker != nil))) {
-		return nil
+		return false, nil
 	}
 	firstAnchor := executionCardKey(ref.issueKey)
 	latest, err := s.Store.LatestExecutionCardProgress(ctx, firstAnchor)
 	first := isNotFound(err)
 	if err != nil && !first {
-		return err
+		return false, err
 	}
 	if first {
 		if final != "" || (resumeCheck && ref.lastAttentionID == 0) {
-			return nil
+			return false, nil
 		}
 		if resumeCheck {
 			// A task can first enter Feishu while waiting for human action,
@@ -498,14 +588,21 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	if !first {
 		var previous store.OutboundPayload
 		if err := json.Unmarshal(latest.Payload, &previous); err != nil {
-			return err
+			return false, err
 		}
 		if old := previous.IntakeCard; old != nil {
+			// Check the previous workers before a resumed card drops terminal rows.
+			if transport && worker != nil {
+				match := matchExecutionWorker(old.Workers, *worker)
+				if match.superseded || match.hasTerminalOutcome(worker.RunID) {
+					return false, nil
+				}
+			}
 			card.Anchor = old.Anchor
 			key = card.Anchor + "/update/" + eventID
 			card.LastExecutionEvent = old.LastExecutionEvent
 			if final != "" && old.Finished && final == previous.Text {
-				return nil
+				return false, nil
 			}
 			switch {
 			case active && old.Finished:
@@ -516,14 +613,14 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 						card.Workers = append(card.Workers, previousWorker)
 					}
 				}
-				appendExecutionStep(&card, executionResumedText, at)
+				appendExecutionStep(&card, store.ExecutionStep{Text: executionResumedText, At: at})
 			case resumeCheck && old.Phase == ref.state:
 				// Same active phase already persisted: nothing to update.
-				return nil
+				return false, nil
 			case final != "" || waiting || !old.Finished:
 				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
 				for _, oldLine := range old.Timeline {
-					appendExecutionStep(&card, oldLine, time.Time{})
+					appendExecutionStep(&card, store.ExecutionStep{Text: oldLine})
 				}
 				card.ExecutionSteps = append(card.ExecutionSteps, old.ExecutionSteps...)
 				trimExecutionHistory(&card)
@@ -532,14 +629,14 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 	}
 	if id, err := strconv.ParseInt(eventID, 10, 64); err == nil {
 		if id <= card.LastExecutionEvent {
-			return nil
+			return false, nil
 		}
 		card.LastExecutionEvent = id
 	}
-	if worker != nil {
+	if worker != nil && !transport {
 		resolved, ok := updateExecutionWorker(&card, *worker)
 		if !ok {
-			return nil
+			return false, nil
 		}
 		if resolved == "" {
 			line = ""
@@ -548,21 +645,24 @@ func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID,
 			line = strings.Replace(line, worker.Title, resolved, 1)
 		}
 	}
-	if line != "" {
-		appendExecutionStep(&card, line, at)
+	if transport {
+		// Two distinct actors can share one display title; the identity
+		// keeps their notice groups apart.
+		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at, Notice: notice})
+	} else if line != "" {
+		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at})
 	}
 	if waiting && final == "" {
 		final = executionWaitingText
 	}
 	encoded, err := encodePayload(store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card})
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = s.Store.EnqueueOutbox(ctx, store.Outbox{
+	return s.Store.EnqueueOutbox(ctx, store.Outbox{
 		Key: key, IssueKey: ref.issueKey, Bot: ref.bot, ChatID: ref.chatID,
 		RootMessageID: ref.rootMessage, ThreadID: ref.threadID, Payload: encoded,
 	})
-	return err
 }
 
 func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route config.Route, binding *store.Binding, task daemonclient.Task) error {
