@@ -84,9 +84,18 @@ type Client struct {
 	domain     string
 	openID     string
 	httpClient *http.Client
-	api        *larkim.V1 // im/v1 service built directly on SDK core config
-	tokens     *tokenCache
-	dlClient   *http.Client // download client: bounded timeout + redirect policy
+	// Card writes use the one-shot exchange with the same credential cache.
+	// api is the single im/v1 service for every SDK-backed Feishu IM call
+	// (text create/reply, SDK reactions), built with the SDK
+	// token cache disabled: each call receives the shared per-Client tenant
+	// credential explicitly via larkcore.WithTenantAccessToken, so there is
+	// exactly one credential source (tokens) for all IM calls — no second
+	// cache and no extra auth request can be created by a preceding or
+	// following SDK operation — and the SDK's doRequest loop can never
+	// auto-replay a write on a token-invalid semantic code.
+	api      *larkim.V1
+	tokens   *tokenCache
+	dlClient *http.Client // download client: bounded timeout + redirect policy
 }
 
 // New builds a Client from Options. Only the generated im/v1 service set is
@@ -98,10 +107,15 @@ func New(opts Options) *Client {
 		domain = defaultBaseURL
 	}
 	cfg := &larkcore.Config{
-		BaseUrl:          domain,
-		AppId:            opts.AppID,
-		AppSecret:        opts.AppSecret,
-		EnableTokenCache: true,
+		BaseUrl:   domain,
+		AppId:     opts.AppID,
+		AppSecret: opts.AppSecret,
+		// The SDK's own token cache stays off: c.tokens is the single
+		// credential source and every SDK IM call receives its token
+		// explicitly, so one client authenticates once across text sends,
+		// reactions and cards, and no SDK operation can create a second
+		// cache or auth request.
+		EnableTokenCache: false,
 		AppType:          larkcore.AppTypeSelfBuilt,
 		LogLevel:         larkcore.LogLevelError, // never log raw user content
 		LogReqAtDebug:    false,
@@ -113,7 +127,21 @@ func New(opts Options) *Client {
 	larkcore.NewLogger(cfg)
 	larkcore.NewCache(cfg)
 	larkcore.NewSerialization(cfg)
-	larkcore.NewHttpClient(cfg)
+
+	// SDK sends use an explicitly built HTTP client derived from the
+	// injected one (shallow clone; a nil injected client keeps the SDK's
+	// finite-timeout default) with redirects refused: Go would otherwise
+	// re-POST a write's body to a 307/308 redirect target, replaying the
+	// write inside the transport. The *http.Client satisfies the SDK's
+	// HttpClient interface, so larkcore.NewHttpClient keeps it as-is.
+	sdkHTTP := &http.Client{Timeout: 30 * time.Second}
+	if opts.HTTPClient != nil {
+		*sdkHTTP = *opts.HTTPClient
+	}
+	sdkHTTP.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	cfg.HttpClient = sdkHTTP
 
 	return &Client{
 		appID:      opts.AppID,
