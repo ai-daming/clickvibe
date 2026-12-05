@@ -337,7 +337,7 @@ func TestExecutionCardPatchesEachRoundOnItsOwnMessage(t *testing.T) {
 		!strings.Contains(writes[1].content, "已派发 🛠️ 组件接入") ||
 		!strings.Contains(writes[1].content, "已派发 2 个 Worker") || !strings.Contains(writes[1].content, "🛠️ 组件接入 · 23:46:13 · 未完成 · agent output error") ||
 		writes[2].method != http.MethodPost || writes[2].target != "om_root1" || !strings.Contains(writes[2].content, "已收到回复，继续执行") ||
-		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":true`) ||
+		writes[3].method != http.MethodPatch || writes[3].target != "om_sent_reply_2" || !strings.Contains(writes[3].content, `"expanded":false`) ||
 		!strings.Contains(writes[3].content, "🧑‍✈️ Lead 已开始") || strings.Contains(writes[3].content, "运行构建") {
 		t.Fatalf("unexpected execution card writes: %#v", writes)
 	}

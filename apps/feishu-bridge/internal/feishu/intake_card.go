@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 // ErrIntakeCardRejected allows the bridge to preserve the final text reply
@@ -19,8 +20,15 @@ type IntakeCardContent struct {
 	Result, IssueURL          string
 	Finished, WaitingForInput bool
 	// Phase picks the header in intakeCardHeader's closed set; empty or
-	// unknown values keep the legacy defaults.
+	// unknown values keep the legacy defaults. "merged" additionally
+	// switches the body to the compact merged layout.
 	Phase string
+	// Merged compact-summary inputs (issue #240), all optional: the
+	// "#<number>" issue label, the literal single-line issue title
+	// (defensively rune-capped), and the clickable PR destination (Issue
+	// fallback). Missing pieces degrade to readable text; they are ignored
+	// outside the merged phase.
+	MergedIssue, MergedTitle, MergedLink string
 }
 
 // legacyFinishedTitle is the title a finished card had before phases; body
@@ -62,22 +70,54 @@ func intakeCardHeader(card IntakeCardContent) (title, template string) {
 	}
 }
 
+// mergedPhase is the terminal lifecycle phase whose card renders the
+// compact merged layout (issue #240) instead of the legacy three-segment
+// body; every other phase, including empty and unknown ones, keeps the
+// legacy rendering.
+const mergedPhase = "merged"
+
+// mergedFinalText is the final text the producer folds into merged
+// snapshots; it repeats the green header, so it never counts as detail.
+const mergedFinalText = "已合并交付"
+
+// cardPlainText builds one plain_text element.
+func cardPlainText(text string) map[string]string {
+	return map[string]string{"tag": "plain_text", "content": text}
+}
+
 func intakeCardJSON(card IntakeCardContent) string {
-	plain := func(text string) map[string]string {
-		return map[string]string{"tag": "plain_text", "content": text}
+	title, color := intakeCardHeader(card)
+	var elements []any
+	if card.Phase == mergedPhase {
+		elements = mergedCardElements(card)
+	} else {
+		elements = legacyCardElements(card)
 	}
+	data, _ := json.Marshal(map[string]any{
+		"schema": "2.0", "config": map[string]bool{"update_multi": true},
+		"header": map[string]any{"title": cardPlainText(title), "template": color},
+		"body":   map[string]any{"elements": elements},
+	})
+	return string(data)
+}
+
+// legacyCardElements is the pre-phase body renderer kept for every non-
+// merged phase (and for empty or unknown phases): visible summary, the
+// progress panel, and — on finished cards — the result block and Issue
+// link. Its layout, including the legacy-title result dedup, must stay
+// byte-identical to the renderer before issue #240.
+func legacyCardElements(card IntakeCardContent) []any {
 	progress := map[string]any{
 		"tag": "collapsible_panel", "expanded": !card.Finished,
 		"background_color": "grey", "padding": "8px",
-		"header": map[string]any{"title": plain("处理过程")},
+		"header": map[string]any{"title": cardPlainText("处理过程")},
 		"elements": []any{map[string]any{
-			"tag": "div", "text": plain(strings.Join(card.Timeline, "\n")),
+			"tag": "div", "text": cardPlainText(strings.Join(card.Timeline, "\n")),
 		}},
 	}
-	title, color := intakeCardHeader(card)
 	elements := make([]any, 0, 4)
 	if len(card.Summary) > 0 {
-		elements = append(elements, map[string]any{"tag": "div", "text": plain(strings.Join(card.Summary, "\n"))})
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(strings.Join(card.Summary, "\n"))})
 	}
 	elements = append(elements, progress)
 	if card.Finished {
@@ -88,19 +128,166 @@ func intakeCardJSON(card IntakeCardContent) string {
 		// Dedup keys on the legacy finished title, not the phase header, so
 		// body layout stays identical to the pre-phase renderer.
 		if result != "" && result != legacyFinishedTitle(card.WaitingForInput) {
-			resultBlock := map[string]any{"tag": "div", "text": plain(clipOutgoing(result, 0))}
+			resultBlock := map[string]any{"tag": "div", "text": cardPlainText(clipOutgoing(result, 0))}
 			elements = append([]any{resultBlock}, elements...)
 		}
 		if card.IssueURL != "" {
 			elements = append([]any{map[string]any{"tag": "markdown", "content": "[查看 Issue](" + card.IssueURL + ")"}}, elements...)
 		}
 	}
-	data, _ := json.Marshal(map[string]any{
-		"schema": "2.0", "config": map[string]bool{"update_multi": true},
-		"header": map[string]any{"title": plain(title), "template": color},
-		"body":   map[string]any{"elements": elements},
-	})
-	return string(data)
+	return elements
+}
+
+const (
+	mergedStatusPrefix = "✅ "
+	mergedSeparator    = "："
+)
+
+// mergedTitleRuneCap is a defensive payload cap on the flattened title,
+// unrelated to rendering: Feishu's native plain_text lines:1 already bounds
+// the visible line, the cap only keeps pathological historical payloads off
+// the wire.
+const mergedTitleRuneCap = 100
+
+// capMergedTitle bounds the title to mergedTitleRuneCap runes, appending an
+// ellipsis on a cut.
+func capMergedTitle(title string) string {
+	runes := []rune(title)
+	if len(runes) <= mergedTitleRuneCap {
+		return title
+	}
+	return string(runes[:mergedTitleRuneCap]) + "…"
+}
+
+// destinationEscaper percent-encodes the literal ASCII characters an HTTPS
+// destination must not carry raw: a space and raw angle brackets are
+// invalid URL characters, and Chromium reads a raw path backslash as a
+// separator, silently changing the destination. Valid URL punctuation such
+// as parentheses and existing percent escapes stay verbatim.
+var destinationEscaper = strings.NewReplacer(
+	" ", "%20", `\`, "%5C", "<", "%3C", ">", "%3E",
+)
+
+// safeMergedLink returns a trimmed http(s) URL fit for the native open_url
+// behavior: a parseable URL with an explicit http(s) scheme, a nonempty
+// hostname and no userinfo; control characters and whitespace other than
+// the plain space are refused. The four raw characters an HTTPS destination
+// must not carry (space, backslash, angle brackets) are percent-encoded;
+// valid URL punctuation such as parentheses and existing percent escapes
+// stay verbatim, never double-encoded.
+func safeMergedLink(link string) string {
+	link = strings.TrimSpace(link)
+	if strings.ContainsFunc(link, func(r rune) bool {
+		return unicode.IsControl(r) || (r != ' ' && unicode.IsSpace(r))
+	}) {
+		return ""
+	}
+	link = destinationEscaper.Replace(link)
+	target, err := url.Parse(link)
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.User != nil {
+		return ""
+	}
+	return link
+}
+
+// mergedSummaryRow renders the compact merged summary row (issue #240) as
+// native Schema 2.0 wire: one single-line plain_text div carrying the "✅ "
+// status prefix, the "#<number>" issue label and the literal — never
+// escaped — flattened title. When a safe destination exists (the PR link
+// first, the Issue URL second) the div is nested in a zero-padding
+// interactive_container whose single open_url behavior makes the whole row
+// clickable; without one the bare single-line div stays readable text. An
+// empty label and title degrade to the link-only 查看详情 label, or to the
+// readable completion line when no destination is valid either.
+func mergedSummaryRow(card IntakeCardContent) map[string]any {
+	label, title := strings.TrimSpace(card.MergedIssue), capMergedTitle(strings.Join(strings.Fields(card.MergedTitle), " "))
+	switch {
+	case label != "" && title != "":
+		label += mergedSeparator + title
+	case label == "":
+		label = title
+	}
+	text := label
+	link := safeMergedLink(card.MergedLink)
+	if link == "" {
+		link = safeMergedLink(card.IssueURL)
+	}
+	if text == "" {
+		if link != "" {
+			text = "查看详情"
+		} else {
+			text = "本次需求已完成合并。"
+		}
+	}
+	div := map[string]any{
+		"tag":  "div",
+		"text": map[string]any{"tag": "plain_text", "content": mergedStatusPrefix + text, "lines": 1},
+	}
+	if link == "" {
+		return div
+	}
+	return map[string]any{
+		"tag":       "interactive_container",
+		"padding":   "0px",
+		"elements":  []any{div},
+		"behaviors": []any{map[string]string{"type": "open_url", "default_url": link}},
+	}
+}
+
+// mergedResultPadding reports whether r is edge filler (whitespace or
+// punctuation) used only to identify filler-only results.
+func mergedResultPadding(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsPunct(r)
+}
+
+// mergedResultDetail keeps the exact stored result text — punctuation,
+// whitespace and any embedded Issue URL included; the URL-stripped,
+// whitespace/punctuation-trimmed form only identifies filler-only or
+// header-repeating results, which yield no detail.
+func mergedResultDetail(card IntakeCardContent) string {
+	detect := card.Result
+	if card.IssueURL != "" {
+		detect = strings.ReplaceAll(detect, card.IssueURL, "")
+	}
+	switch strings.TrimFunc(detect, mergedResultPadding) {
+	case "", legacyFinishedTitle(card.WaitingForInput), mergedFinalText:
+		return ""
+	}
+	return card.Result
+}
+
+// mergedDetailPanel folds the worker summaries, meaningful result detail
+// and timeline into one panel, always default-collapsed. Each group is
+// joined and trimmed once; blank groups stay omitted, so neither an empty
+// panel nor blank children ever render.
+func mergedDetailPanel(card IntakeCardContent) map[string]any {
+	var elements []any
+	if summary := strings.TrimSpace(strings.Join(card.Summary, "\n")); summary != "" {
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(summary)})
+	}
+	if detail := mergedResultDetail(card); detail != "" {
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(clipOutgoing(detail, 0))})
+	}
+	if timeline := strings.TrimSpace(strings.Join(card.Timeline, "\n")); timeline != "" {
+		elements = append(elements, map[string]any{"tag": "div", "text": cardPlainText(timeline)})
+	}
+	if len(elements) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"tag": "collapsible_panel", "expanded": false,
+		"background_color": "grey", "padding": "8px",
+		"header":   map[string]any{"title": cardPlainText("处理过程")},
+		"elements": elements,
+	}
+}
+
+func mergedCardElements(card IntakeCardContent) []any {
+	elements := []any{mergedSummaryRow(card)}
+	if panel := mergedDetailPanel(card); panel != nil {
+		elements = append(elements, panel)
+	}
+	return elements
 }
 
 // intakeCardRejectedStatus reports the HTTP statuses under which Feishu has
