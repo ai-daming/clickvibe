@@ -632,3 +632,87 @@ func TestReconcileGitHubLegacyPromptIsMetadataOnly(t *testing.T) {
 		}
 	})
 }
+
+// TestReconcileGitHubPostWarningRetainsProxyCause pins the F21 proxy echo
+// through the actual HITL POST warning: a real gh POST killed by an
+// authenticated proxy's DNS failure keeps the typed single-shot
+// classification and the source-provable proxy diagnosis in the safe
+// warning, with the configured credentials redacted by the shared union
+// sweep and the intact source confined to memory — no raw diagnostic and no
+// credential escapes the warning boundary in any formatting, and the POST
+// stays single-shot.
+func TestReconcileGitHubPostWarningRetainsProxyCause(t *testing.T) {
+	ctx, db, task := fixture(t, store.Reviewing)
+	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.PendingEffect = "push:expected-head"
+		task.PRNumber = 19
+		task.PRURL = "https://private.example/unsafe-pr-url"
+		return nil
+	})
+	requireReconcileOK(t, err)
+	attention, task := openReconcile(t, ctx, db, task, "untrusted stored prompt")
+
+	dir := t.TempDir()
+	bodyPath := filepath.Join(dir, "bodies")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TEST_GH_POST_BODIES", bodyPath)
+	requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+case "$4:$5:$6" in
+	user:*) printf '%s\n' daemon-bot ;;
+	*/comments:--method:GET) printf '%s\n' '[[]]' ;;
+	*/comments:-X:POST)
+		printf '%s\n' "$8" >> "$TEST_GH_POST_BODIES"
+		printf 'gh: could not resolve proxy using %s\n' "$HTTPS_PROXY" >&2
+		exit 1 ;;
+	*) exit 2 ;;
+esac
+`), 0700))
+	c := github.New(repoResolver(true))
+	c.Proxy = config.Proxy{URL: "http://fixture-user:fixture-pass@proxy.invalid:8080"}
+	poller := &Poller{Store: db, GitHub: c, Resolve: repoResolver(true)}
+	err = poller.Notify(ctx, attention, task)
+	var raw github.Diagnostic
+	if err == nil || errors.As(err, &raw) {
+		t.Fatal("missing safe warning or raw diagnostic escaped the warning boundary")
+	}
+	for _, want := range []string{
+		"post reconciliation comment",
+		"gh mode=single-shot attempt=1 exit=1 stderr=complete class=permanent",
+		"could not resolve proxy",
+		"http://[REDACTED]@proxy.invalid:8080",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("warning lost %q: %v", want, err)
+		}
+	}
+	for _, leaked := range []string{"fixture-pass", "fixture-user"} {
+		for verb, formatted := range map[string]string{
+			"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err), "%#v": fmt.Sprintf("%#v", err),
+		} {
+			if strings.Contains(formatted, leaked) {
+				t.Errorf("%s formatting leaked %q: %q", verb, leaked, formatted)
+			}
+		}
+	}
+	body, err := os.ReadFile(bodyPath)
+	requireReconcileOK(t, err)
+	if got := strings.Count(string(body), "Phase:"); got != 1 {
+		t.Fatalf("POST attempts = %d, want exactly one: %q", got, string(body))
+	}
+	for _, want := range []string{"Phase: Code review", "/resume", "/cancel"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("prompt missing %q: %s", want, string(body))
+		}
+	}
+	if strings.Contains(string(body), "/resolve-unmerged") {
+		t.Errorf("push pause offered the merge-only action: %s", string(body))
+	}
+	// The attempted-ref claim is durable: a second Notify never replays the
+	// uncertain POST.
+	requireReconcileOK(t, poller.Notify(ctx, attention, task))
+	body, err = os.ReadFile(bodyPath)
+	requireReconcileOK(t, err)
+	if got := strings.Count(string(body), "Phase:"); got != 1 {
+		t.Fatalf("second Notify replayed the POST: %q", string(body))
+	}
+}

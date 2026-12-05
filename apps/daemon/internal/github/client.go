@@ -52,8 +52,7 @@ type commandError struct {
 	notFound              bool
 	detail                string
 	transient             bool
-	state                 string // stderr source integrity label (Source* constants)
-	source                string // raw bounded stderr; nonempty only when state == SourceComplete
+	capture               ProcessCapture // intact bounded-complete stderr capture
 	transientPRBodyUpdate bool
 }
 
@@ -161,31 +160,26 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Env = c.Environment(repo)
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	var stderr StderrCapture
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			// Cancelled in flight (F18): keep the context identity and the
-			// captured stderr — redacted and bounded in Error(), raw only via
-			// Diagnostic.Stderr. A killed process cannot prove it finished
-			// writing, so the capture is never marked complete.
-			raw := stderr.String()
-			state, source := c.partialCaptureIntegrity(raw)
+			// Keep the context identity and any complete stderr records.
 			failure := &cliFailure{
 				mode: mode, attempt: attempt, cancel: ctxErr,
-				summary: sanitizeCLIError(c.Proxy.RedactURLCredentials(raw)),
-				state:   state,
-				source:  source,
+				summary: sanitizeCLIError(stderr.Output()),
+				capture: stderr.Capture(true),
 			}
 			c.report(ctx, failure)
 			return nil, failure
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
-			message := strings.TrimSpace(stderr.String())
-			state, source := c.sourceIntegrity(stderr.String())
+			code := exit.ExitCode()
+			message := strings.TrimSpace(stderr.Output())
 			failure := &commandError{
 				mode: mode, attempt: attempt,
-				code: exit.ExitCode(),
+				code: code,
 				noChecks: strings.HasSuffix(message, "' branch") &&
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
@@ -193,8 +187,7 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 				detail:                sanitizeCLIError(message),
 				transient:             isTransientCLIError(message),
 				transientPRBodyUpdate: isTransientPRBodyStderr(strings.Join(strings.Fields(message), " ")),
-				state:                 state,
-				source:                source,
+				capture:               stderr.Capture(code < 0),
 			}
 			c.report(ctx, failure)
 			return stdout.Bytes(), failure
@@ -276,7 +269,7 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 			// the latest attempt's evidence when this attempt produced none.
 			fallback := ""
 			if last == nil && err != nil {
-				fallback = sanitizeCLIError(c.Proxy.RedactURLCredentials(err.Error()))
+				fallback = sanitizeCLIError(err.Error())
 			}
 			abort := readAbortFailure(attempt+1, ctxErr, last, fallback)
 			c.report(ctx, abort)

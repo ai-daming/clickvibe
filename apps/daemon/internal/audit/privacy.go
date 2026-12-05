@@ -266,11 +266,13 @@ func (p *Privacy) Text(raw string) Safe {
 
 // Diagnostic renders one error as a bounded safe cause.
 //
-//   - github.Diagnostic with a COMPLETE captured stderr: the raw source is
-//     safe to evaluate, so it is folded to one line and judged through the
-//     same field policy; the fixed PersistLabel metadata prefixes it. When
+//   - github.Diagnostic with a COMPLETE captured stderr: the intact raw
+//     source is safe to evaluate, so it is folded to one line and judged
+//     through the same field policy — the union credential sweep redacts
+//     every shared credential class, including the configured proxy URL
+//     grammar — and the fixed PersistLabel metadata prefixes it. When
 //     a private suffix is withheld, a separately framed status can survive.
-//   - github.Diagnostic with an incomplete capture (truncated, mutated or
+//   - github.Diagnostic with an incomplete capture (truncated or
 //     unavailable): the raw source is never evaluated; the fixed-vocabulary
 //     PersistLabel (mode, attempt, exit, cancel kind, stderr integrity,
 //     class) is the whole cause.
@@ -299,6 +301,10 @@ func (p *Privacy) Diagnostic(err error) Safe {
 	var d github.Diagnostic
 	if errors.As(err, &d) {
 		label := d.PersistLabel()
+		// The framed HTTP status is the gh CLI's own diagnostic header shape:
+		// only a gh-attributed diagnostic (its fixed label vocabulary) may
+		// earn the fallback frame, never Git stderr that merely echoes one.
+		ghFramed := strings.HasPrefix(label, "gh ")
 		if source, ok := d.Stderr(); ok {
 			// The complete typed stderr is matched in full, on its normalized
 			// original, BEFORE any folding; folding only shapes the rendered
@@ -307,8 +313,10 @@ func (p *Privacy) Diagnostic(err error) Safe {
 			field := normalizeField(source)
 			text, reason := p.evaluate(source, field)
 			if reason != "" {
-				if status := p.framedHTTPStatus(field); status != "" {
-					label += " (" + status + ")"
+				if ghFramed {
+					if status := p.framedHTTPStatus(field); status != "" {
+						label += " (" + status + ")"
+					}
 				}
 				return Safe{bound(label, maxCauseRunes), reason}
 			}

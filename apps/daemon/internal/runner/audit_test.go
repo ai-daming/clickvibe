@@ -13,6 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
@@ -513,5 +514,210 @@ func TestEngineRunDeliveryReadBackFailurePausesWithJournal(t *testing.T) {
 	if rw.pushes != 0 || rw.prepares != 0 || host.getPRs != 0 || host.getIssues != 0 {
 		t.Fatalf("read-back failure wrote or read beyond the boundary: pushes=%d prepares=%d getPRs=%d getIssues=%d",
 			rw.pushes, rw.prepares, host.getPRs, host.getIssues)
+	}
+}
+
+// TestExecutionAuditPushPauseRetainsGitCause pins the F22 regression: a real
+// git push DNS failure through the Worktrees adapter and Engine.fail keeps
+// the safe Git root cause in the durable pause evidence, so both notification
+// modes — the background audit Publisher POST and the HITL Poller POST —
+// render the typed Git-attributed diagnosis instead of the withheld
+// placeholder. Credentials the configured proxy injected stay redacted by
+// the outbound sweep, the intact source never persists, and the push stays
+// single-shot.
+func TestExecutionAuditPushPauseRetainsGitCause(t *testing.T) {
+	for _, mode := range []string{"audit", "HITL"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			f.repo.Enabled, f.repo.GitHubCommentFeedback = true, mode == "HITL"
+			f.engine.Worktrees.(*Worktrees).Proxy = config.Proxy{URL: "socks5h://fixture-user:fixture-pass@proxy.invalid:1080"}
+			state := installCountedGitShim(t)
+			t.Setenv("CV_SHIM_PUSH_FAILS", "999")
+			writeShimMessage(t, state, 0,
+				"fatal: unable to access 'https://github.com/testorg/project.git/': Could not resolve host: github.com\n"+
+					"* Could not resolve proxy using socks5h://fixture-user:fixture-pass@proxy.invalid:1080")
+			bodies := make(chan string, 2)
+			endpoint := auditCommentEndpoint(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+				bodies <- body
+				return github.Comment{ID: 42}, nil
+			})
+			f.engine.Publisher = audit.NewPublisher(f.db, endpoint, f.engine.ResolveRepo, nil)
+			if mode == "audit" {
+				startRunnerAudit(t, f.engine.Publisher)
+			}
+			final := f.dispatch()
+			if final.State != store.Reconcile || !strings.HasPrefix(final.PendingEffect, "push:") ||
+				!strings.Contains(final.ReconcileReason, "Could not resolve host: github.com") ||
+				strings.Contains(final.ReconcileReason, "fixture-pass") {
+				t.Fatalf("producer control failed: state=%s effect=%q cause=%q",
+					final.State, final.PendingEffect, final.ReconcileReason)
+			}
+			if n := shimAttempts(t, state, "push"); n != 1 {
+				t.Fatalf("push attempts = %d, want exactly one", n)
+			}
+			var body string
+			if mode == "HITL" {
+				att, err := f.db.OpenAttention(f.ctx, final.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				poster := &pushPauseCommentHost{endpoint}
+				p := &hitl.Poller{Store: f.db, GitHub: poster, Resolve: f.engine.ResolveRepo}
+				if err := p.Notify(f.ctx, att, final); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case body = <-bodies:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no pause POST")
+			}
+			for _, want := range []string{
+				"Could not resolve host: github.com",
+				"git push attempt=1 exit=128 stderr=complete:",
+				"socks5h://[REDACTED]&#64;proxy.invalid:1080",
+			} {
+				if !strings.Contains(body, want) {
+					t.Errorf("pause POST lost %q: %q", want, body)
+				}
+			}
+			for _, leaked := range []string{"fixture-pass", "fixture-user", "withheld: stored failure detail"} {
+				if strings.Contains(body, leaked) {
+					t.Errorf("pause POST leaked or withheld %q: %q", leaked, body)
+				}
+			}
+			if !strings.Contains(body, "Phase: Development") {
+				t.Errorf("pause POST lost the git phase: %q", body)
+			}
+			// A push pause is not a merge pause: the HITL prompt must offer
+			// resume/cancel and never the merge-only action.
+			if mode == "HITL" {
+				for _, want := range []string{"/resume", "/cancel"} {
+					if !strings.Contains(body, want) {
+						t.Errorf("HITL prompt missing %q: %q", want, body)
+					}
+				}
+				if strings.Contains(body, "/resolve-unmerged") {
+					t.Errorf("HITL prompt offered the merge-only action: %q", body)
+				}
+			}
+		})
+	}
+}
+
+type pushPauseCommentHost struct{ auditCommentEndpoint }
+
+func (*pushPauseCommentHost) Actor(context.Context, config.Repo) (string, error) { return "bot", nil }
+func (*pushPauseCommentHost) Comments(context.Context, config.Repo, int) ([]github.Comment, error) {
+	return nil, nil
+}
+
+// TestExecutionAuditProxyPauseRetainsActionableRedactedCause pins the F21
+// regression: an authenticated proxy's DNS failure diagnosed by the real gh
+// client keeps the source-provable cause through Engine.fail into both
+// notification modes. The capture stays intact and complete, the local
+// Error text and both POST bodies are redacted by the shared union sweep,
+// local path shapes never render, and the POST stays single-shot.
+func TestExecutionAuditProxyPauseRetainsActionableRedactedCause(t *testing.T) {
+	for _, feedback := range []bool{false, true} {
+		t.Run(fmt.Sprint(feedback), func(t *testing.T) {
+			engine, task, repo, _, _ := newReviewerFixture(t)
+			repo.Enabled, repo.GitHubCommentFeedback = true, feedback
+			engine.ResolveRepo = func(context.Context, string) (config.Repo, error) { return repo, nil }
+			dir := t.TempDir()
+			bodies := filepath.Join(dir, "posts")
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CV_REVIEW_BODIES", bodies)
+			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+case "$4:$5:$6" in
+ user:--method:GET) echo clickvibe-bot ;;
+ */comments:--method:GET) echo '[[]]' ;;
+ */comments:-X:POST) printf '%s\n' "$8" >> "$CV_REVIEW_BODIES"; echo '{"id":42}' ;;
+ *) printf 'gh: could not resolve proxy using %s\ncould not read /home/fixture-agent/.ghconfig\n' "$HTTPS_PROXY" >&2; exit 1 ;;
+esac
+`), 0700); err != nil {
+				t.Fatal(err)
+			}
+			c := github.New(engine.ResolveRepo)
+			c.Proxy = config.Proxy{URL: "http://fixture-user:fixture-pass@proxy.invalid:8080"}
+			_, err := c.Command(t.Context(), repo, "gh", "fixture")
+			var d github.Diagnostic
+			if err == nil || !strings.Contains(err.Error(), "could not resolve proxy") ||
+				strings.Contains(err.Error(), "fixture-pass") {
+				t.Fatalf("CLI control: %v", err)
+			}
+			if !errors.As(err, &d) || d.StderrState() != github.SourceComplete {
+				t.Fatalf("CLI control lost the typed complete capture: %v", err)
+			}
+			if source, ok := d.Stderr(); !ok || !strings.Contains(source, "fixture-pass") {
+				t.Fatalf("CLI control lost the intact pre-redaction source: %q (complete=%v)", source, ok)
+			}
+			engine.Publisher = audit.NewPublisher(engine.Store, c, engine.ResolveRepo, nil)
+			if !feedback {
+				startRunnerAudit(t, engine.Publisher)
+			}
+			if err := engine.fail(t.Context(), task, err); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := engine.Store.Task(t.Context(), task.ID)
+			if err != nil || fresh.State != store.Reconcile {
+				t.Fatalf("state=%s err=%v", fresh.State, err)
+			}
+			var output string
+			if feedback {
+				p := &hitl.Poller{Store: engine.Store, GitHub: c, Resolve: engine.ResolveRepo, Publisher: engine.Publisher}
+				if err := p.Tick(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(bodies)
+				if err != nil {
+					t.Fatal(err)
+				}
+				output = string(raw)
+			} else {
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					raw, err := os.ReadFile(bodies)
+					if err == nil && strings.Contains(string(raw), "clickvibe:audit") {
+						output = string(raw)
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if output == "" {
+					t.Fatal("background audit POST not observed")
+				}
+			}
+			if strings.Count(output, "clickvibe:") != 1 {
+				t.Errorf("pause POST was not single-shot: %q", output)
+			}
+			for _, want := range []string{
+				"could not resolve proxy",
+				"gh mode=single-shot attempt=1 exit=1 stderr=complete class=permanent:",
+				"http://[REDACTED]&#64;proxy.invalid:8080",
+			} {
+				if !strings.Contains(output, want) {
+					t.Errorf("pause POST lost %q: %q", want, output)
+				}
+			}
+			for _, leaked := range []string{"fixture-pass", "fixture-user", "/home/fixture-agent", "stderr=mutated"} {
+				if strings.Contains(output, leaked) {
+					t.Errorf("pause POST leaked %q: %q", leaked, output)
+				}
+			}
+			if !strings.Contains(output, "Phase: Code review") {
+				t.Errorf("pause POST lost the review phase: %q", output)
+			}
+			if feedback {
+				for _, want := range []string{"/resume", "/cancel"} {
+					if !strings.Contains(output, want) {
+						t.Errorf("HITL prompt missing %q: %q", want, output)
+					}
+				}
+				if strings.Contains(output, "/resolve-unmerged") {
+					t.Errorf("HITL prompt offered the merge-only action: %q", output)
+				}
+			}
+		})
 	}
 }

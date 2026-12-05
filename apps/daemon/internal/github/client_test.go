@@ -44,12 +44,19 @@ func TestClientEnvironmentWithProxy(t *testing.T) {
 	}
 }
 
+// F21: an authenticated proxy's own failure diagnostic survives end to end.
+// The capture stays intact (SourceComplete) — the daemon never edits its own
+// source — and the credentials the configured proxy injected are redacted
+// from the local Error text by the same union spans the egress sweep reuses;
+// the intact source rides only Diagnostic.Stderr for the consumer's central
+// redaction.
 func TestClientProxyFailureRedactsCredentials(t *testing.T) {
 	fakeGH(t, `printf 'proxy %s\nconnection refused\n' "$HTTPS_PROXY" >&2
 exit 1
 `)
+	const proxyURL = "http://proxy-user:proxy-secret'fixture@proxy.example:7890"
 	client := New(nil)
-	client.Proxy = config.Proxy{URL: "http://proxy-user:proxy-secret'fixture@proxy.example:7890"}
+	client.Proxy = config.Proxy{URL: proxyURL}
 	var d Diagnostic
 	client.OnDiagnostic = func(_ context.Context, diag Diagnostic) { d = diag }
 	_, err := client.Actor(context.Background(), config.Repo{Repo: "testorg/project"})
@@ -59,16 +66,105 @@ exit 1
 	if strings.Contains(err.Error(), "proxy-secret") || strings.Contains(err.Error(), "proxy-user") {
 		t.Fatal("GitHub CLI error exposed proxy credentials")
 	}
-	// Proxy credential redaction already mutated the capture, so the intact
-	// pre-redaction source no longer exists and must not be handed off.
 	if !errors.As(err, &d) {
 		t.Fatalf("exit failure is not a Diagnostic: %v", err)
 	}
-	if got := d.StderrState(); got != SourceMutated {
-		t.Fatalf("proxy-redacted capture state = %q, want %q", got, SourceMutated)
+	if got := d.StderrState(); got != SourceComplete {
+		t.Fatalf("intact capture state = %q, want %q", got, SourceComplete)
 	}
-	if _, complete := d.Stderr(); complete {
-		t.Fatal("mutated capture handed off as a complete source")
+	source, complete := d.Stderr()
+	if !complete || !strings.Contains(source, proxyURL) {
+		t.Fatalf("intact pre-redaction source not handed off: %q (complete=%v)", source, complete)
+	}
+	if got := d.PersistLabel(); got != "gh mode=read attempt=1 exit=1 stderr=complete class=permanent" {
+		t.Fatalf("persist label = %q", got)
+	}
+	for verb, rendered := range map[string]string{"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err)} {
+		if strings.Contains(rendered, "proxy-secret") {
+			t.Errorf("%s formatting leaked the intact source: %q", verb, rendered)
+		}
+	}
+}
+
+// TestConfiguredProxyCredentialGrammar pins the union-span reading of the
+// configured proxy URL grammar with CredentialSpans(text, false) directly:
+// the config-validated scheme families match, no username yields no spans,
+// percent escapes and apostrophes stay inside the value span, and a
+// schemeless form is never guessed at.
+func TestConfiguredProxyCredentialGrammar(t *testing.T) {
+	for _, tc := range []struct {
+		name, url, secret string
+		wantSpans         int
+	}{
+		{"https no username", "http://proxy.example:7890", "", 0},
+		{"https plain userinfo", "http://proxy-user:proxy-secret@proxy.example:7890", "proxy-user:proxy-secret", 1},
+		{"https escaped userinfo", "http://proxy-user:p%40ss%2Fword@proxy.example:7890", "proxy-user:p%40ss%2Fword", 1},
+		{"https apostrophe userinfo", "http://proxy-user:proxy-secret'fixture@proxy.example:7890", "proxy-user:proxy-secret'fixture", 1},
+		{"socks5 userinfo", "socks5://u-1:s3cret@proxy.internal:1080", "u-1:s3cret", 1},
+		{"socks5h userinfo", "socks5h://u-1:s3cret@proxy.internal:1080", "u-1:s3cret", 1},
+		// Schemeless forms never occur through configuration validation and
+		// the grammar deliberately does not guess at them.
+		{"schemeless not guessed", "proxy-user:proxy-secret@proxy.example:1080", "proxy-user:proxy-secret", 0},
+		{"empty", "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := CredentialSpans(tc.url, false)
+			if len(spans) != tc.wantSpans {
+				t.Fatalf("CredentialSpans = %v, want %d spans", spans, tc.wantSpans)
+			}
+			if tc.wantSpans == 0 {
+				return
+			}
+			for _, span := range spans {
+				if got := tc.url[span.Start:span.End]; got != tc.secret {
+					t.Fatalf("span covers %q, want exactly the configured secret %q", got, tc.secret)
+				}
+			}
+			swept := ApplyCredentialSpans(tc.url, spans)
+			if strings.Contains(swept, tc.secret) {
+				t.Fatalf("union sweep left the configured secret readable: %q", swept)
+			}
+			if !strings.Contains(swept, redacted) {
+				t.Fatalf("union sweep lost the fixed placeholder: %q", swept)
+			}
+		})
+	}
+}
+
+// F21 grammar at the capture boundary: with a no-username proxy the echo
+// carries nothing sensitive and the evidence stays fully readable; with an
+// escaped userinfo the same union spans redact the local summary while the
+// intact source still flows to the egress consumer.
+func TestClientProxyEchoGrammarBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, proxyURL, secret string
+	}{
+		{"no username", "http://proxy.example:7890", ""},
+		{"escaped userinfo", "http://proxy-user:p%40ss@proxy.example:7890", "p%40ss"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeGH(t, `printf 'could not resolve proxy using %s\n' "$HTTPS_PROXY" >&2
+exit 1
+`)
+			client := New(nil)
+			client.Proxy = config.Proxy{URL: tc.proxyURL}
+			var d Diagnostic
+			client.OnDiagnostic = func(_ context.Context, diag Diagnostic) { d = diag }
+			_, err := client.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+			if err == nil || !strings.Contains(err.Error(), "could not resolve proxy") {
+				t.Fatalf("missing proxy diagnosis: %v", err)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("local error exposed the configured credential: %v", err)
+			}
+			if got := d.StderrState(); got != SourceComplete {
+				t.Fatalf("capture state = %q, want %q", got, SourceComplete)
+			}
+			source, complete := d.Stderr()
+			if !complete || !strings.Contains(source, tc.proxyURL) {
+				t.Fatalf("intact source not handed off: %q (complete=%v)", source, complete)
+			}
+		})
 	}
 }
 
@@ -1374,7 +1470,7 @@ func TestInFlightTerminatedCaptureComposesCompleteRecord(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "calls")
 	countingGH(t, counter, `if [ "$1 $2 $3 $4" = "api --hostname github.com repos/testorg/project/pulls/17/merge" ]; then
   printf 'gh: merge aborted after token ghs_SECRETVALUE0123456789\n' >&2
-  sleep 5
+  exec sleep 5
   exit 1
 fi
 exit 31
@@ -1418,7 +1514,7 @@ func TestReadAbortFailureComposition(t *testing.T) {
 		last := &commandError{
 			mode: ModeRead, attempt: 2, code: 1,
 			detail: "gh: server error (HTTP 502)", transient: true,
-			state: SourceComplete, source: "gh: server error (HTTP 502)\n",
+			capture: ProcessCapture{state: SourceComplete, source: "gh: server error (HTTP 502)\n"},
 		}
 		abort := readAbortFailure(3, context.Canceled, last, "")
 		if abort.Mode() != ModeRead || abort.Attempt() != 2 {
@@ -1571,5 +1667,66 @@ exit 31
 	pr, found, err := c.FindPR(t.Context(), config.Repo{Repo: "testorg/project", BaseBranch: "main"}, "candidate")
 	if err != nil || !found || pr.State != "merged" || pr.Number != 22 {
 		t.Fatalf("FindPR merged delivery read: found=%t pr=%+v err=%v", found, pr, err)
+	}
+}
+
+// A nonzero exit with a newline-terminated capture still proves nothing
+// when WaitDelay force-closed the pipe (a forked child kept holding
+// stderr): the sink never drained, so the record can not hand off as
+// complete even though its bytes look intact.
+func TestStderrForcedCloseIsNeverComplete(t *testing.T) {
+	fakeGH(t, `printf 'looks like a complete record\n' >&2
+sleep 3 &
+exit 1
+`)
+	var events []Diagnostic
+	c := New(nil)
+	c.OnDiagnostic = func(_ context.Context, d Diagnostic) { events = append(events, d) }
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+	var d Diagnostic
+	if !errors.As(err, &d) {
+		t.Fatalf("exit failure is not a Diagnostic: %v", err)
+	}
+	if code, exited := d.ExitCode(); !exited || code != 1 {
+		t.Errorf("exit = (%d, %v), want (1, true)", code, exited)
+	}
+	if got := d.StderrState(); got != SourceTruncated {
+		t.Errorf("force-closed capture state = %q, want %q", got, SourceTruncated)
+	}
+	if source, complete := d.Stderr(); complete || source != "" {
+		t.Errorf("force-closed capture handed off: %q (complete=%v)", source, complete)
+	}
+	if got := d.PersistLabel(); got != "gh mode=single-shot attempt=1 exit=1 stderr=truncated class=permanent" {
+		t.Errorf("persist label = %q", got)
+	}
+	if len(events) != 1 || events[0] != d {
+		t.Errorf("egress produced %d events, want exactly the typed failure", len(events))
+	}
+}
+
+// The shared sink and capture render fixed safe metadata under ordinary and
+// recursive formatting: neither the collected bytes nor the intact source
+// can leak through %v, %+v, %q or %#v, including through an exported field
+// on an owning struct (unexported fields skip Formatters entirely, which is
+// why the sink never rides them with ordinary data).
+func TestCaptureFormattingNeverLeaksSource(t *testing.T) {
+	var sink StderrCapture
+	sink.ReadFrom(strings.NewReader("secret-fixture-user:secret-fixture-pass\n"))
+	capture := sink.Capture(false)
+	owner := struct{ Capture ProcessCapture }{capture}
+	for name, subject := range map[string]any{
+		"capture": capture, "sink": sink, "owner": owner,
+	} {
+		for _, verb := range []string{"%v", "%+v", "%q", "%#v"} {
+			if rendered := fmt.Sprintf(verb, subject); strings.Contains(rendered, "secret-fixture") {
+				t.Errorf("%s with %s leaked the source: %q", name, verb, rendered)
+			}
+		}
+	}
+	if got := fmt.Sprintf("%v", capture); got != "stderr complete" {
+		t.Errorf("capture metadata = %q, want the fixed token", got)
+	}
+	if got := fmt.Sprintf("%v", sink); got != "stderr capture" {
+		t.Errorf("sink metadata = %q, want the fixed token", got)
 	}
 }

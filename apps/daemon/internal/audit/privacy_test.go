@@ -795,17 +795,52 @@ exit 1
 			t.Fatalf("Diagnostic evaluated a truncated capture: %q", got.String())
 		}
 	})
-	t.Run("mutated stderr never evaluated", func(t *testing.T) {
+	t.Run("configured proxy echo stays complete and is redacted by the shared sweep", func(t *testing.T) {
 		proxy := config.Proxy{URL: "http://proxy-user:proxy-secret@proxy.example:7890"}
 		err := diagnosticFixture(t, `printf 'via %s\n' "$HTTPS_PROXY" >&2
 exit 1
 `, proxy)
 		got := p.Diagnostic(err)
-		if !strings.Contains(got.String(), "stderr=mutated") {
-			t.Fatalf("Diagnostic = %q, want mutated integrity label", got.String())
+		if !strings.Contains(got.String(), "stderr=complete") {
+			t.Fatalf("Diagnostic = %q, want the intact capture to hand off as complete", got.String())
+		}
+		if !strings.Contains(got.String(), "via http://[REDACTED]@proxy.example:7890") {
+			t.Fatalf("Diagnostic = %q, want the retained proxy diagnosis with the shared union sweep", got.String())
 		}
 		if strings.Contains(got.String(), "proxy-secret") || strings.Contains(got.String(), "proxy-user") {
 			t.Fatalf("Diagnostic leaked proxy credentials: %q", got.String())
+		}
+		if got.Reason() != "" {
+			t.Fatalf("reason = %q, want clean typed evidence", got.Reason())
+		}
+		// The sweep judges the intact ORIGINAL: a task whose private reply
+		// equals the unredacted DNS line is withheld even though the union
+		// sweep would have destroyed the transcript evidence on a redacted
+		// input.
+		live, loadErr := LoadPrivacy(context.Background(), stubSource{},
+			taskFixture("via http://proxy-user:proxy-secret@proxy.example:7890", nil))
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		withheld := live.Diagnostic(err)
+		if withheld.Reason() != reasonPrivate || strings.Contains(withheld.String(), "via http") ||
+			strings.Contains(withheld.String(), "proxy-secret") {
+			t.Fatalf("transcript-equal reply was not withheld: %q reason=%q", withheld.String(), withheld.Reason())
+		}
+	})
+	// The framed HTTP fallback is the gh CLI's own header shape: a Git-
+	// attributed diagnostic whose stderr merely echoes such a line never
+	// earns the frame, even when its detail is withheld wholesale.
+	t.Run("framed status stays gh-attributed", func(t *testing.T) {
+		const private = "the live private reply"
+		live, loadErr := LoadPrivacy(context.Background(), stubSource{}, taskFixture(private, nil))
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		err := stubGitDiagnostic{stderr: "gh: denied (HTTP 502): " + private + "\n"}
+		got := live.Diagnostic(err)
+		if got.Reason() != reasonPrivate || strings.Contains(got.String(), "HTTP 502") {
+			t.Fatalf("git diagnostic earned a gh frame: %q reason=%q", got.String(), got.Reason())
 		}
 	})
 	t.Run("wrapped diagnostic keeps its typed cause", func(t *testing.T) {
@@ -1085,4 +1120,22 @@ func TestLeadProbeTokenCoverageShapes(t *testing.T) {
 			t.Errorf("Text(%q) = %q, protected part %q still present", fixture.input, got.String(), fixture.forbidden)
 		}
 	}
+}
+
+// stubGitDiagnostic mimics the runner's Git-attributed typed failure: a
+// complete capture whose PersistLabel identifies Git, never gh.
+type stubGitDiagnostic struct{ stderr string }
+
+func (e stubGitDiagnostic) Error() string          { return "git push: exit 128: " + e.stderr }
+func (e stubGitDiagnostic) Mode() string           { return github.ModeSingle }
+func (e stubGitDiagnostic) Attempt() int           { return 1 }
+func (e stubGitDiagnostic) ExitCode() (int, bool)  { return 128, true }
+func (e stubGitDiagnostic) Cancelled() error       { return nil }
+func (e stubGitDiagnostic) StderrState() string    { return github.SourceComplete }
+func (e stubGitDiagnostic) Stderr() (string, bool) { return e.stderr, true }
+func (e stubGitDiagnostic) PersistLabel() string {
+	return "git push attempt=1 exit=128 stderr=complete"
+}
+func (e stubGitDiagnostic) Format(s fmt.State, verb rune) {
+	fmt.Fprintf(s, fmt.FormatString(s, verb), e.Error())
 }

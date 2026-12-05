@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -796,5 +797,63 @@ func TestBindPauseCauseJudgesFreshStartupFacts(t *testing.T) {
 				t.Fatalf("fresh cause exceeded its bound: %d runes", utf8.RuneCountInString(cause.String()))
 			}
 		})
+	}
+}
+
+// TestPublisherPostWarningRetainsTypedProxyCause pins the F21 proxy echo
+// through the actual audit POST warning: the real gh Client.PostComment
+// fails with an authenticated proxy's DNS failure, the Publisher's warn
+// path renders the typed complete capture through the outbound envelope,
+// the configured credentials never render, and the durable claim keeps the
+// event single-POST across a redispatch.
+func TestPublisherPostWarningRetainsTypedProxyCause(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	dir := t.TempDir()
+	posts := filepath.Join(dir, "posts")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CV_PUB_POSTS", posts)
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+case "$4:$5:$6" in
+	*/comments:-X:POST)
+		printf '%s\n' "$8" >> "$CV_PUB_POSTS"
+		printf 'gh: could not resolve proxy using %s\n' "$HTTPS_PROXY" >&2
+		exit 1 ;;
+	*) exit 2 ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := github.New(nil)
+	c.Proxy = config.Proxy{URL: "http://fixture-user:fixture-pass@proxy.invalid:8080"}
+	var logs bytes.Buffer
+	p := NewPublisher(db, c, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	requirePublisherOK(t, p.EnqueueReview(t.Context(), task, 44, 2, 7, publisherHead, review.Verdict{Decision: review.Approve}))
+	if !p.dispatchNext(t.Context()) {
+		t.Fatal("the claimed event must dispatch exactly one POST attempt")
+	}
+	if p.dispatchNext(t.Context()) {
+		t.Fatal("redispatch replayed a claimed event")
+	}
+	raw, err := os.ReadFile(posts)
+	requirePublisherOK(t, err)
+	if got := strings.Count(string(raw), "body="); got != 1 {
+		t.Fatalf("POST attempts = %d, want exactly one (uncertain writes never replay)", got)
+	}
+	out := logs.String()
+	for _, want := range []string{
+		"audit delivery failed", `phase="post comment"`,
+		`cause="gh mode=single-shot attempt=1 exit=1 stderr=complete class=permanent:`,
+		"could not resolve proxy",
+		"http://[REDACTED]@proxy.invalid:8080",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("POST warning lost %q: %s", want, out)
+		}
+	}
+	for _, leaked := range []string{"fixture-pass", "fixture-user"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("POST warning leaked %q: %s", leaked, out)
+		}
 	}
 }
