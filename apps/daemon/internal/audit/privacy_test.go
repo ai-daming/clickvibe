@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -150,6 +151,161 @@ func TestTextRecognizedSensitiveShapes(t *testing.T) {
 			wantWithout: "opaqueStandaloneBasic224",
 		},
 		{
+			name:        "standalone unicode basic value consumed",
+			in:          "egress Basic 秘密値",
+			wantWith:    []string{"egress Basic [REDACTED]"},
+			wantWithout: "秘密値",
+		},
+		{
+			name:        "punctuated token assignment value",
+			in:          "token=LOCAL!TAIL",
+			wantText:    "token=[REDACTED]",
+			wantWithout: "TAIL",
+		},
+		{
+			name:        "unicode token assignment value",
+			in:          "access_token=秘密値",
+			wantText:    "access_token=[REDACTED]",
+			wantWithout: "秘密値",
+		},
+		{
+			name:        "empty chained headers across lines",
+			in:          "POST failed: Authorization:\nAuthorization: opaqueSecondValue",
+			wantWith:    []string{"Authorization:\nAuthorization: [REDACTED]"},
+			wantWithout: "opaqueSecondValue",
+		},
+		{
+			name:        "inline adjacent chained headers",
+			in:          "Authorization:Authorization: inlineAdjacent224",
+			wantText:    "Authorization:Authorization: [REDACTED]",
+			wantWithout: "inlineAdjacent224",
+		},
+		{
+			name:        "mixed-case chained headers",
+			in:          "AUTHORIZATION:authorization: mixedCaseChain224",
+			wantText:    "AUTHORIZATION:authorization: [REDACTED]",
+			wantWithout: "mixedCaseChain224",
+		},
+		{
+			name:        "empty chained token assignments",
+			in:          "token= token= chainedTail224",
+			wantText:    "token= token= [REDACTED]",
+			wantWithout: "chainedTail224",
+		},
+		{
+			name:        "quoted qualified key chains at candidate boundary",
+			in:          `token="api_token": qualifiedChain224`,
+			wantText:    `token="api_token": [REDACTED]`,
+			wantWithout: "qualifiedChain224",
+		},
+		{
+			name:        "chained standalone scheme words",
+			in:          "Bearer Bearer bearerChain224",
+			wantText:    "Bearer Bearer [REDACTED]",
+			wantWithout: "bearerChain224",
+		},
+		{
+			name:        "quoted value with key-shaped prefix consumed whole",
+			in:          `Authorization: "token: real secret" tail`,
+			wantWith:    []string{`Authorization: "[REDACTED]" tail`},
+			wantWithout: "real secret",
+		},
+		{
+			name:        "unclosed quoted assignment fails closed to end",
+			in:          `api_token="unclosed quotedChainTail`,
+			wantText:    "api_token=[REDACTED]",
+			wantWithout: "quotedChainTail",
+		},
+		{
+			name:        "underscore-prefixed token assignment",
+			in:          "_token=VALUE@opaqueUnderScore",
+			wantText:    "_token=[REDACTED]",
+			wantWithout: "opaqueUnderScore",
+		},
+		{
+			name:        "number-prefixed quoted assignment",
+			in:          `export 1_token="opaqueNumberPrefix224" now`,
+			wantWith:    []string{`1_token="[REDACTED]" now`},
+			wantWithout: "opaqueNumberPrefix224",
+		},
+		{
+			name:        "bracketed explicit assignment value",
+			in:          "SERVICE_TOKEN=[opaqueBracket224] done",
+			wantText:    "SERVICE_TOKEN=[REDACTED] done",
+			wantWithout: "opaqueBracket224",
+		},
+		{
+			name:        "angle explicit assignment value",
+			in:          "Authorization: <opaqueAngle224> tail",
+			wantWith:    []string{"Authorization: [REDACTED] tail"},
+			wantWithout: "opaqueAngle224",
+		},
+		{
+			name:        "unclosed bracketed assignment fails closed",
+			in:          "token={opaqueUnclosedBrace224 tail",
+			wantText:    "token=[REDACTED]",
+			wantWithout: "opaqueUnclosedBrace224",
+		},
+		{
+			name:        "plain value consumes through closing paren",
+			in:          "token=prefix(opaqueParenTail) tail",
+			wantText:    "token=[REDACTED] tail",
+			wantWithout: "opaqueParenTail",
+		},
+		{
+			name:        "attached bracket group keeps interior spaces",
+			in:          "token=prefix(leading opaque tail) tail",
+			wantText:    "token=[REDACTED] tail",
+			wantWithout: "opaque",
+		},
+		{
+			name:        "unterminated attached bracket group fails closed",
+			in:          "token=prefix(opaque before an unmatched closer",
+			wantText:    "token=[REDACTED]",
+			wantWithout: "opaque",
+		},
+		{
+			name:        "bracketed value with quoted and nested closers",
+			in:          `Authorization: ["opaque]first", ["opaqueSecond"], "opaqueThird"] retry later`,
+			wantWith:    []string{"Authorization: [REDACTED] retry later"},
+			wantWithout: "opaque",
+		},
+		{
+			name:        "mismatched bracketed assignment fails closed",
+			in:          "token=[opaqueMismatched) tail",
+			wantText:    "token=[REDACTED]",
+			wantWithout: "opaqueMismatched",
+		},
+		{
+			name:        "hyphenated quoted qualification chains",
+			in:          `Bearer "svc-set-token": opaqueHyphenQual224`,
+			wantWith:    []string{`"svc-set-token": [REDACTED]`},
+			wantWithout: "opaqueHyphenQual224",
+		},
+		{
+			name:        "standalone basic quoted value consumed",
+			in:          `egress Basic "opaque quoted basic tail" done`,
+			wantWith:    []string{`Basic "[REDACTED]" done`},
+			wantWithout: "opaque quoted basic tail",
+		},
+		{
+			name:        "basic before adjacent authorization key",
+			in:          "egress Basic Authorization: adjacentBasicTail224",
+			wantWith:    []string{"Basic Authorization: [REDACTED]"},
+			wantWithout: "adjacentBasicTail224",
+		},
+		{
+			name:        "empty basic before bearer scheme",
+			in:          "egress Basic Bearer bearerAfterBasic224",
+			wantWith:    []string{"Basic Bearer [REDACTED]"},
+			wantWithout: "bearerAfterBasic224",
+		},
+		{
+			name:        "empty chained basic words",
+			in:          "egress Basic Basic chainedBasicTail224",
+			wantWithout: "chainedBasicTail224",
+		},
+		{
 			name:        "github token",
 			in:          "auth failed for ghp_Abc123Def ghi_xyz",
 			wantWith:    []string{"auth failed for [REDACTED] ghi_xyz"},
@@ -239,6 +395,12 @@ func TestTextRecognizedSensitiveShapes(t *testing.T) {
 			wantText:    labelPrivate,
 			wantReason:  reasonPrivate,
 			wantWithout: "ghp_LeakMe123",
+		},
+		{
+			name:       "ordinary token prose with sentence punctuation",
+			in:         "diagnosis: token expired! Token missing?",
+			wantText:   "diagnosis: token expired! Token missing?",
+			wantReason: "",
 		},
 		{
 			name:       "empty field stays empty",
@@ -424,6 +586,48 @@ func diagnosticFixture(t *testing.T, script string, proxy config.Proxy) error {
 	return err
 }
 
+func TestControlSeparatedCredentialsInReviewAndDiagnostic(t *testing.T) {
+	const source = "gh: could not resolve host (HTTP 502): fixture\u009fAuthorization: opaqueBoundary\r\n" +
+		"Authoriz\x01ation: opaqueSplit; could not read /ho\x00me/fixture/privatePath"
+	wantSafe := func(surface, text string, minimumMasks int, checkPath bool) {
+		t.Helper()
+		if strings.Contains(text, "opaqueBoundary") || strings.Contains(text, "opaqueSplit") ||
+			(checkPath && strings.Contains(text, "privatePath")) {
+			t.Errorf("%s leaked a protected fragment: %q", surface, text)
+		}
+		if !strings.Contains(text, "could not resolve host (HTTP 502)") ||
+			strings.Count(text, "[REDACTED]") < minimumMasks {
+			t.Errorf("%s lost actionable context or a redaction marker: %q", surface, text)
+		}
+	}
+
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	var body string
+	publisher := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, posted string) (github.Comment, error) {
+		body = posted
+		return github.Comment{ID: 1}, nil
+	}), nil, nil)
+	requirePublisherOK(t, publisher.EnqueueReview(t.Context(), task, 17, 1, 7, publisherHead, review.Verdict{
+		Decision: review.Wait,
+		Summary:  source,
+		Findings: []string{"Quoted private reply from the\x00 operator"},
+	}))
+	if !publisher.dispatchNext(t.Context()) {
+		t.Fatal("review milestone was not dispatched")
+	}
+	wantSafe("review milestone", body, 3, true)
+	if strings.Contains(body, publisherReply) || !strings.Contains(body, labelPrivate) {
+		t.Fatalf("review did not withhold the quoted transcript: %q", body)
+	}
+
+	err := diagnosticFixture(t, `printf 'gh: could not resolve host (HTTP 502): fixture\302\237Authorization: opaqueBoundary\r\nAuthoriz\001ation: opaqueSplit; could not read /ho\000me/fixture/privatePath\n' >&2
+exit 1
+`, config.Proxy{})
+	wantSafe("CLI summary", err.Error(), 2, false)
+	wantSafe("audit diagnostic", healthyEnvelope(t).Diagnostic(err).String(), 3, true)
+}
+
 // TestDiagnosticAppliesSharedCLICredentialClasses pins the frozen contract
 // that the audit pipeline redacts exactly the CLI credential classes shared
 // from github/diagnostic.go: an Authorization header value quoted by a real
@@ -445,6 +649,32 @@ exit 1
 		}
 		if strings.Contains(got.String(), "SynthOpaqueValue") || got.Reason() != "" {
 			t.Fatalf("Diagnostic leaked the credential or withheld: %q reason=%q", got.String(), got.Reason())
+		}
+	})
+	t.Run("chained headers and opaque assignment values redacted", func(t *testing.T) {
+		// The typed gh stub emits the issue #224 follow-up shapes through the
+		// real client; the complete stderr is judged before folding, so the
+		// chained empty header cannot hide the second header's value.
+		err := diagnosticFixture(t, `printf 'token=LOCAL!TAIL access_token=秘密値\nAuthorization:\nAuthorization: opaqueSecondValue\n' >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		for _, want := range []string{
+			"stderr=complete",
+			"token=[REDACTED] access_token=[REDACTED]",
+			"Authorization: Authorization: [REDACTED]",
+		} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("Diagnostic = %q, want it to contain %q", got.String(), want)
+			}
+		}
+		for _, secret := range []string{"TAIL", "秘密値", "opaqueSecondValue"} {
+			if strings.Contains(got.String(), secret) {
+				t.Fatalf("Diagnostic leaked %q: %q", secret, got.String())
+			}
+		}
+		if got.Reason() != "" {
+			t.Fatalf("reason = %q, want clean typed evidence", got.Reason())
 		}
 	})
 	t.Run("private reply quoted by the failure keeps framed status", func(t *testing.T) {
@@ -837,4 +1067,22 @@ func TestDiagnosticFramedStatusAttribution(t *testing.T) {
 			t.Fatalf("Diagnostic = %q/%q, want metadata without a loose status", got.String(), got.Reason())
 		}
 	})
+}
+
+// TestLeadProbeTokenCoverageShapes mirrors the Lead regression probe for the
+// issue #224 follow-up on a bare envelope (no transcript patterns, healthy
+// sweep path): the shared credential grammar must cover punctuated, Unicode
+// and chained-header shapes end to end, and no audit-local filter may be
+// what saves them.
+func TestLeadProbeTokenCoverageShapes(t *testing.T) {
+	for _, fixture := range []struct{ input, forbidden string }{
+		{"token=LOCAL!TAIL", "TAIL"},
+		{"access_token=秘密値", "秘密値"},
+		{"POST failed: Authorization:\nAuthorization: opaqueSecondValue", "opaqueSecondValue"},
+	} {
+		got := (&Privacy{}).Text(fixture.input)
+		if strings.Contains(got.String(), fixture.forbidden) {
+			t.Errorf("Text(%q) = %q, protected part %q still present", fixture.input, got.String(), fixture.forbidden)
+		}
+	}
 }

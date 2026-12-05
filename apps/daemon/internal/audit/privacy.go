@@ -245,7 +245,7 @@ const separatorClass = `(?:[\t\n\v\f\r \p{Z}\x{0085}])*`
 // Text judges one model/user free-form field (review reports, findings,
 // prompts, human-visible warnings) and returns the safe rendering.
 func (p *Privacy) Text(raw string) Safe {
-	text, reason := p.evaluate(normalizeField(raw))
+	text, reason := p.evaluate(raw, normalizeField(raw))
 	if reason != "" {
 		return Safe{text, reason}
 	}
@@ -281,7 +281,7 @@ func (p *Privacy) Diagnostic(err error) Safe {
 			// text afterwards, and status framing reads its indices from the
 			// normalized original first line.
 			field := normalizeField(source)
-			text, reason := p.evaluate(field)
+			text, reason := p.evaluate(source, field)
 			if reason != "" {
 				if status := p.framedHTTPStatus(field); status != "" {
 					label += " (" + status + ")"
@@ -343,11 +343,10 @@ func safeStatus(legacy string) string {
 	return ""
 }
 
-// evaluate is the single field policy, applied to one normalized original:
-// transcript detection first (wholesale withhold), envelope provenance
-// second, then the one-sweep shape redaction. reason != "" marks the result
-// withheld with its classification.
-func (p *Privacy) evaluate(field string) (string, string) {
+// evaluate checks transcripts against the normalized source before redaction.
+// Shape detection uses the raw source and its normalized view. The sweep
+// combines their ranges before changing the field.
+func (p *Privacy) evaluate(raw, field string) (string, string) {
 	if field == "" {
 		return "", ""
 	}
@@ -357,7 +356,7 @@ func (p *Privacy) evaluate(field string) (string, string) {
 	if p.suspect != "" {
 		return labelSuspect, p.suspect
 	}
-	text, reason, ok := sweep(field)
+	text, reason, ok := sweep(raw, field)
 	if !ok {
 		return labelBudget, reasonBudget
 	}
@@ -414,20 +413,10 @@ func (p *Privacy) quotesTranscriptBefore(field string, cutoff int) bool {
 	return false
 }
 
-// normalizeField is the normalized original every detector judges and the
-// sweep edits: line structure (\n, \t) survives, \r folds to \n, and other
-// control characters are deleted so they cannot hide inside credentials.
+// normalizeField keeps line breaks and removes inert controls for transcript
+// and path matching, and for the final sweep.
 func normalizeField(raw string) string {
-	text := strings.ReplaceAll(raw, "\r\n", "\n")
-	return strings.Map(func(r rune) rune {
-		switch {
-		case unicode.IsSpace(r):
-			return r
-		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
-			return -1
-		}
-		return r
-	}, text)
+	return stripInertControls(strings.ReplaceAll(raw, "\r\n", "\n"))
 }
 
 // stripInertControls drops the control characters normalizeField deletes
@@ -435,14 +424,15 @@ func normalizeField(raw string) string {
 // target text can no longer contain.
 func stripInertControls(text string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case unicode.IsSpace(r):
-			return r
-		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
+		if inertControl(r) {
 			return -1
 		}
 		return r
 	}, text)
+}
+
+func inertControl(r rune) bool {
+	return unicode.IsControl(r) && !unicode.IsSpace(r)
 }
 
 // foldLine flattens a field to one line for diagnostic causes: patterns are
@@ -488,8 +478,8 @@ type edit struct {
 // mask another detector's match. ok is false when the span budget is
 // exceeded (coverage unprovable → the caller withholds the field); reason
 // reports an ambiguous quoted secret the sweep could not consume.
-func sweep(field string) (text string, reason string, ok bool) {
-	edits, ok := collect(field)
+func sweep(raw, field string) (text string, reason string, ok bool) {
+	edits, ok := collect(raw, field)
 	if !ok {
 		return "", reasonBudget, false
 	}
@@ -500,14 +490,10 @@ func sweep(field string) (text string, reason string, ok bool) {
 	return redacted, "", true
 }
 
-// collect runs every detector on field and gathers their match coordinates.
-// Overlaps are expected (a credential value that is itself a path or URL):
-// the sweep unions them, so collection order never matters. The credential
-// classes are the ones shared with github.RedactDiagnostic via
-// github.CredentialSpans — Authorization variants, quoted/qualified token
-// assignments, token schemes, GitHub token prefixes and URL userinfo —
-// applied as ranges on this same normalized original.
-func collect(field string) ([]edit, bool) {
+// collect gathers credential and path ranges on the normalized field.
+// Credential discovery uses the raw source so removed controls cannot hide
+// separators. Overlapping ranges are combined by the sweep.
+func collect(raw, field string) ([]edit, bool) {
 	var edits []edit
 	add := func(e edit) bool {
 		if len(edits) >= maxSweepSpans {
@@ -516,10 +502,7 @@ func collect(field string) ([]edit, bool) {
 		edits = append(edits, e)
 		return true
 	}
-	for _, span := range github.CredentialSpans(field) {
-		// The shared CLI classes arrive as value-only ranges; the fixed
-		// placeholder is substituted directly, so no safe key or scheme
-		// prefix is ever re-inserted over a credential.
+	for _, span := range normalizedCredentialSpans(raw, field) {
 		if !add(edit{span.Start, span.End, redactedPlaceholder}) {
 			return nil, false
 		}
@@ -533,13 +516,6 @@ func collect(field string) ([]edit, bool) {
 	}
 	for _, loc := range egressURLUserinfo.FindAllStringSubmatchIndex(field, -1) {
 		// Egress-only URL schemes beyond the shared CLI families.
-		if !add(edit{loc[2], loc[3], redactedPlaceholder}) {
-			return nil, false
-		}
-	}
-	for _, loc := range basicAuthPattern.FindAllStringSubmatchIndex(field, -1) {
-		// Egress-only standalone Basic coverage (the shared CLI classes only
-		// match Basic behind an Authorization key).
 		if !add(edit{loc[2], loc[3], redactedPlaceholder}) {
 			return nil, false
 		}
@@ -575,6 +551,34 @@ func collect(field string) ([]edit, bool) {
 		}
 	}
 	return edits, true
+}
+
+// normalizedCredentialSpans translates original source ranges through the
+// same control removal, CRLF normalization and UTF-8 repair as normalizeField.
+func normalizedCredentialSpans(raw, field string) []github.CredentialSpan {
+	spans := github.CredentialSpans(raw, true)
+	if len(spans) == 0 || raw == field {
+		return spans
+	}
+	offsets := make([]int, len(raw)+1)
+	offset := 0
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		width := utf8.RuneLen(r)
+		if inertControl(r) || (r == '\r' && strings.HasPrefix(raw[i+size:], "\n")) {
+			width = 0
+		}
+		for j := 0; j < size; j++ {
+			offsets[i+j] = offset + min(j, width)
+		}
+		i += size
+		offset += width
+	}
+	offsets[len(raw)] = offset
+	for i, span := range spans {
+		spans[i] = github.CredentialSpan{Start: offsets[span.Start], End: offsets[span.End]}
+	}
+	return spans
 }
 
 // pathEdit redacts one path match, keeping a trailing sentence period
@@ -647,17 +651,13 @@ var (
 	kvSecretPattern = regexp.MustCompile(`(?i)(?:\b|_)(api[-_]?key|secret|password|passwd|passphrase|client[-_]?secret|private[-_]?key|credentials?)\b("?)((?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*))("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;'")\]]+)`)
 	// A sensitive key still introducing a quoted value after the sweep means
 	// the quoted value could not be proven consumed (unterminated string,
-	// exotic escape): the field fails closed. The shared CLI detector handles its own
-	// unterminated values.
+	// exotic escape): the field fails closed. The shared CLI detector
+	// handles its own unterminated values.
 	kvResiduePattern = regexp.MustCompile(`(?i)(?:\b|_)(?:[a-z][a-z0-9_-]*[_-])?(api[-_]?key|secret|password|passwd|passphrase|client[-_]?secret|private[-_]?key|credentials?)\b"?(?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*)['"]`)
 	// Egress-only URL schemes beyond the shared CLI families, value-only
 	// span; a path, query or fragment between scheme and @ never matches, so
 	// safe URL suffixes and repo refs stay intact.
 	egressURLUserinfo = regexp.MustCompile(`(?i)(?:ssh|git)://([^/\s?"<>]+)@`)
-	// Standalone Basic credentials — Basic outside an Authorization key is
-	// egress-only coverage; a Unicode-aware separator so
-	// "Basic<NBSP><value>" cannot slip through.
-	basicAuthPattern = regexp.MustCompile(`(?i)\bbasic[\s\v\p{Z}\x{0085}]+([A-Za-z0-9._~+%:/=@-]+)`)
 	// Sensitive local absolute paths: homes, temp, system, container and
 	// workspace roots; repo-relative references are preserved.
 	absPathInQuote    = `(?:/[^"'\r\n/]+/[^"'\r\n]+|~/[^"'\r\n]+|[a-z]:\\[^"'\r\n]+)`

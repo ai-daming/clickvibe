@@ -658,6 +658,25 @@ func TestCredentialSpansMatchRedactDiagnostic(t *testing.T) {
 		{"unterminated quoted header value", "Authorization: \"prefix opaqueUnterminated224"},
 		{"bare value with userinfo colon", "Authorization: Basic synthetic-user:opaqueBasicSuffix224"},
 		{"url-escaped assignment value", "SERVICE_TOKEN=prefix%3DopaqueAssignedSuffix224"},
+		{"punctuated assignment value", "token=LOCAL!TAIL"},
+		{"unicode assignment value", "access_token=秘密値"},
+		{"empty chained headers across lines", "POST failed: Authorization:\nAuthorization: opaqueSecondValue"},
+		{"inline adjacent chained headers", "Authorization:Authorization: inlineAdjacent224"},
+		{"mixed-case chained headers", "AUTHORIZATION:authorization: mixedCaseChain224"},
+		{"empty chained token assignments", "token= token= chainedTail224"},
+		{"quoted qualified key chains at candidate boundary", `token="api_token": qualifiedChain224`},
+		{"chained standalone scheme words", "Bearer Bearer bearerChain224"},
+		{"quoted value with key-shaped prefix", `Authorization: "token: real secret" tail`},
+		{"unclosed quoted assignment", `api_token="unclosed quotedChainTail`},
+		{"underscore-prefixed assignment", "_token=VALUE@opaqueUnderScore"},
+		{"number-prefixed quoted assignment", `export 1_token="opaqueNumberPrefix224" now`},
+		{"bracketed explicit assignment value", "SERVICE_TOKEN=[opaqueBracket224] done"},
+		{"angle explicit assignment value", "Authorization: <opaqueAngle224> tail"},
+		{"unclosed bracketed assignment value", "token={opaqueUnclosedBrace224 tail"},
+		{"plain value with inner opening punctuation", "token=prefix(opaqueParenTail) tail"},
+		{"bracketed value with quoted and nested closers", `Authorization: ["opaque]first", ["opaqueSecond"], "opaqueThird"] retry later`},
+		{"mismatched bracketed assignment fails closed", "token=[opaqueMismatched) tail"},
+		{"hyphenated quoted qualification chains", `Bearer "svc-set-token": opaqueHyphenQual224`},
 		{"bare assignment", "export GITHUB_TOKEN=abc123secret before retry"},
 		{"token scheme quoted", "use token \"abc123secret\" when calling the API"},
 		{"token scheme quoted multiword", `ToKeN "first-part opaqueQuotedTokenScheme224"`},
@@ -668,7 +687,7 @@ func TestCredentialSpansMatchRedactDiagnostic(t *testing.T) {
 		{"socks5h userinfo", "proxy socks5h://user:pass@proxy.example.net:1080"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			spans := CredentialSpans(tc.in)
+			spans := CredentialSpans(tc.in, false)
 			for _, span := range spans {
 				if span.Start < 0 || span.End > len(tc.in) || span.Start >= span.End {
 					t.Fatalf("span out of bounds: %+v", span)
@@ -785,6 +804,62 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			}
 		}
 	})
+	t.Run("redacts punctuation and unicode assignment values", func(t *testing.T) {
+		got := sanitizeCLIError("token=LOCAL!TAIL access_token=秘密値")
+		if want := "token=[REDACTED] access_token=[REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts chained empty headers on the complete source before folding", func(t *testing.T) {
+		got := sanitizeCLIError("POST failed: Authorization:\nAuthorization: opaqueSecondValue")
+		if strings.ContainsAny(got, "\n\r") || strings.Contains(got, "opaqueSecondValue") {
+			t.Fatalf("summary leaked or kept line breaks: %q", got)
+		}
+		if want := "POST failed: Authorization: Authorization: [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("redacts keys split by control characters before folding", func(t *testing.T) {
+		// The stripped matching view keeps the shared detectors in charge of
+		// a control-split key; the folded presentation may retain the
+		// space-bearing original key spelling as long as no secret survives.
+		got := sanitizeCLIError("Authoriz\x02ation: opaqueCtrlKey224")
+		if strings.Contains(got, "opaqueCtrlKey224") || !strings.Contains(got, "[REDACTED]") {
+			t.Fatalf("summary = %q, want the secret masked", got)
+		}
+		if want := "Authoriz ation: [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("keeps the separator between prose and a control-adjacent token", func(t *testing.T) {
+		// The raw separator (a NUL byte here) must survive outside the
+		// masked span, so the summary reads "build windows [REDACTED]".
+		got := sanitizeCLIError("build\nwindows\x00ghp_shortFixture")
+		for _, forbidden := range []string{"ghp_", "windows[REDACTED]"} {
+			if strings.Contains(got, forbidden) {
+				t.Fatalf("summary = %q, leaked or glued %q", got, forbidden)
+			}
+		}
+		if want := "build windows [REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
+	t.Run("keeps the boundary when a control precedes a key", func(t *testing.T) {
+		// The control-as-space view owns this boundary: the stripped view
+		// concatenates prefixAuthorization and would hide the key.
+		for _, sep := range []string{"\x00", "\u009f"} {
+			got := sanitizeCLIError("prefix" + sep + "Authorization:\nAuthorization: opaqueSplitKey224")
+			if want := "prefix Authorization: Authorization: [REDACTED]"; got != want {
+				t.Fatalf("summary with separator %q = %q, want %q", sep, got, want)
+			}
+		}
+	})
+	t.Run("redacts underscore-prefixed and bracketed assignment values", func(t *testing.T) {
+		got := sanitizeCLIError("_token=VALUE@opaqueUnderScore SERVICE_TOKEN=[opaqueBracket224]")
+		if want := "_token=[REDACTED] SERVICE_TOKEN=[REDACTED]"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+	})
 	t.Run("truncates long unicode by runes", func(t *testing.T) {
 		in := strings.Repeat("中文🎯", 500)
 		got := sanitizeCLIError(in)
@@ -805,6 +880,53 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			t.Fatalf("legacy formatting = %q", got)
 		}
 	})
+}
+
+// TestExitFailureRedactsChainedAndOpaqueCredentials pins the issue #224
+// follow-up failure path for a single-shot write: a typed gh exit failure
+// whose stderr carries punctuated, Unicode and chained-header credentials
+// keeps the actionable summary one line and fully redacted — through the
+// actual CLI summary path — while the intact raw source stays available for
+// the egress-only hand-off.
+func TestExitFailureRedactsChainedAndOpaqueCredentials(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'token=LOCAL!TAIL access_token=秘密値\nAuthorization:\nAuthorization: opaqueSecondValue\n' >&2
+exit 1
+`)
+	c := New(nil)
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+	if err == nil {
+		t.Fatal("fixture invocation unexpectedly succeeded")
+	}
+	msg := err.Error()
+	for _, secret := range []string{"LOCAL!TAIL", "TAIL", "秘密値", "opaqueSecondValue"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("typed error leaked %q: %v", secret, err)
+		}
+	}
+	if strings.ContainsAny(msg, "\n\r") {
+		t.Fatalf("typed error is not a single line: %v", err)
+	}
+	for _, frame := range []string{
+		"GitHub CLI exited with status 1",
+		"token=[REDACTED] access_token=[REDACTED]",
+		"Authorization: Authorization: [REDACTED]",
+	} {
+		if !strings.Contains(msg, frame) {
+			t.Fatalf("typed error lost the %q framing: %v", frame, err)
+		}
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) || d.Mode() != ModeSingle || d.Attempt() != 1 {
+		t.Fatalf("typed identity lost: %v", err)
+	}
+	if code, exited := d.ExitCode(); !exited || code != 1 {
+		t.Fatalf("exit identity = %d %v", code, exited)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.Contains(source, "opaqueSecondValue") {
+		t.Fatalf("complete capture must hand off the raw source to egress: %q %v", source, complete)
+	}
 }
 
 // windowContext is a minimal test context whose Err flips only when expire

@@ -92,23 +92,28 @@ func sanitizeCLIError(stderr string) string {
 // CredentialSpans, unioned in one sweep, so the CLI error text and the
 // outbound privacy envelope share one credential vocabulary and one edit set.
 func RedactDiagnostic(detail string) string {
-	return ApplyCredentialSpans(detail, CredentialSpans(detail))
+	return ApplyCredentialSpans(detail, CredentialSpans(detail, false))
 }
 
 // SummarizeDiagnostic renders GitHub evidence as a redacted, bounded single line.
 func SummarizeDiagnostic(detail string) string {
-	line := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, detail)
-	line = RedactDiagnostic(strings.Join(strings.Fields(line), " "))
+	line := strings.Join(strings.Fields(mapControlsToSpace(RedactDiagnostic(detail))), " ")
 	runes := []rune(line)
 	if len(runes) > stderrSummaryLimit {
 		return string(runes[:stderrSummaryLimit]) + "..."
 	}
 	return line
+}
+
+// mapControlsToSpace renders every control rune as a space — the separator
+// the folded summary shows for the source's line and control structure.
+func mapControlsToSpace(detail string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
 }
 
 // Command runs one executable invocation, single-shot. Cancellation (parent

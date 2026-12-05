@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Typed gh CLI failure diagnostics — the source-diagnostic link of the #224
@@ -79,28 +81,234 @@ var (
 	// credentialValueSpacing is the spacing that may follow an auth-scheme
 	// word before its value, including Unicode spaces.
 	credentialValueSpacing = `[\s\v\p{Z}\x{0085}]+`
-	// A quoted credential may contain spaces or escaped delimiters. If its
-	// closing quote is missing, the value extends to the end of the capture.
-	credentialQuotedValue     = `"(?:[^"\\]|\\[\s\S])*(?:"|\\?\z)|'(?:[^'\\]|\\[\s\S])*(?:'|\\?\z)|` + "`[^`]*(?:`|$)"
-	credentialKeyQuote        = "[\"'`]?"
-	credentialValue           = `(?:` + credentialQuotedValue + `|\[REDACTED\]|[A-Za-z0-9._~+/=-]+)`
-	credentialAssignmentValue = `(?:` + credentialQuotedValue + `|\[REDACTED\]|[A-Za-z0-9._~+/:=%@-]+)`
+	// credentialKeyQuote wraps a quoted key ("authorization":, 'MY_TOKEN':).
+	credentialKeyQuote = `["'` + "`" + `]?`
+	// credentialPlainValue anchors one opaque unquoted value at the value
+	// boundary: its first rune is an ordinary opaque byte — not whitespace,
+	// a quote that could open a quoted form, or list/bracket punctuation.
+	// The rest of the value is walked by scanPlainCredential: interior
+	// OPENING punctuation belongs to the value (`prefix(opaqueParenTail)`,
+	// `a[b`), a recognized bracket pair is consumed balanced through its
+	// closing delimiter (as the pre-reset audit grammar did), and
+	// whitespace, quotes, list punctuation or an unbalanced closing
+	// delimiter end it. Non-ASCII text (秘密値) belongs to the value.
+	credentialPlainValue = regexp.MustCompile(`\A[^\s\v\p{Z}\x{0085}"'` + "`" + `,;()\[\]{}<>]`)
+
+	// Key candidates (issue #224): key discovery is separate from value
+	// parsing. Each pattern matches ONLY the credential key plus its
+	// separator; parseCredentialValue then reads the value at the candidate
+	// boundary. A candidate whose value slot holds the next key — an empty
+	// chained field, inline adjacent or across a line break — yields no
+	// span, so rejecting it cannot skip the match that owns the real value.
+	// The qualified key spelling (letter, digit or underscore, then any
+	// word run ending in _ or -, then token) is shared verbatim by the
+	// discovery pattern, the adjacent-key recognizer and the quoted-key
+	// shape, so _token=, 1_token: and "svc_token": read as the same key.
+	// credentialTokenKey is a token credential key with its qualified prefix
+	// (access_token, KEY_2_TOKEN, _token, 1_token). The spelling is shared
+	// verbatim by key discovery, adjacent-key recognition and the quoted
+	// key shape, so every form reads as the same key.
+	credentialTokenKey       = `(?:[a-z0-9_-]*[_-])?token`
+	credentialAuthHeaderKey  = regexp.MustCompile(`(?im)\b(?:bearer` + credentialValueSpacing + `|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
+	credentialTokenAssignKey = regexp.MustCompile(`(?im)\b` + credentialTokenKey + credentialKeyQuote + credentialSeparator + `[:=]`)
+	credentialTokenSchemeKey = regexp.MustCompile(`(?im)\btoken` + credentialValueSpacing)
+	// The egress-only standalone Basic scheme (audit-only coverage; see
+	// BasicCredentialSpans).
+	credentialBasicSchemeKey = regexp.MustCompile(`(?im)\bbasic` + credentialValueSpacing)
+	// credentialInnerScheme consumes the auth-scheme words an Authorization
+	// value may be introduced with; the chain repeats so empty schemes stay
+	// out of the value slot.
+	credentialInnerScheme = regexp.MustCompile(`(?i)\A(?:(?:bearer|basic|token)` + credentialValueSpacing + `)+`)
+	// credentialNextKey recognizes the next UNQUOTED credential key sitting
+	// directly in a candidate's value slot (any casing, qualified or bare);
+	// quoted keys chain through parseCredentialValue's quoted branch.
+	credentialNextKey = regexp.MustCompile(`(?i)\A["'` + "`" + `]?` + credentialSeparator + `(?:(?:bearer|token)` + credentialValueSpacing + `|` + credentialTokenKey + credentialKeyQuote + credentialSeparator + `[:=]|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
+	// A quoted form closing straight into an assignment separator chains
+	// only when its content is itself a credential key ("token":, "api_token":).
+	quotedCredentialKeyShape = regexp.MustCompile(`(?i)\A(?:` + credentialTokenKey + `|authorization)\z`)
 
 	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
 	// PATs, including suffixes that contain underscores. The whole token is
 	// the secret.
 	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	// Authorization material: a bare auth-scheme word or an Authorization
-	// (any casing/quoting) assignment, with an optional inner scheme word.
-	credentialAuthHeader = regexp.MustCompile(`(?im)\b(?:bearer` + credentialValueSpacing + `|authorization` + credentialKeyQuote + credentialSeparator + `[:=]` + credentialSeparator + `(?:(?:bearer|basic|token)` + credentialValueSpacing + `)?)(` + credentialAssignmentValue + `)`)
-	// Qualified/bare token assignments (api_token=, "SERVICE_TOKEN":, …).
-	credentialTokenAssign = regexp.MustCompile(`(?im)\b(?:[a-z][a-z0-9_-]*[_-])?token` + credentialKeyQuote + credentialSeparator + `[:=]` + credentialSeparator + `(` + credentialAssignmentValue + `)`)
-	// The "token <value>" scheme form; bare single words are screened
-	// against the diagnosis whitelist at span time.
-	credentialTokenScheme = regexp.MustCompile(`(?im)\btoken` + credentialValueSpacing + `(` + credentialValue + `)`)
 	// URL userinfo for the CLI/proxy scheme families.
 	credentialURLUserinfo = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://([^/\s?#"<>]+)@`)
 )
+
+// Credential value families: how the text at a key candidate's boundary
+// becomes the sensitive span.
+const (
+	authHeaderValue      = iota // Authorization: [Bearer/Basic/Token] <value>
+	tokenAssignmentValue        // …TOKEN[:=] <value>
+	tokenSchemeValue            // token <value>; bare words are screened
+	basicSchemeValue            // Basic <value>; audit-only standalone form
+)
+
+// credentialKeyCandidates pairs each key pattern with its value family.
+var credentialKeyCandidates = []struct {
+	pattern *regexp.Regexp
+	family  int
+}{
+	{credentialAuthHeaderKey, authHeaderValue},
+	{credentialTokenAssignKey, tokenAssignmentValue},
+	{credentialTokenSchemeKey, tokenSchemeValue},
+}
+
+// keyCandidate is one discovered credential key: its value starts at
+// boundary.
+type keyCandidate struct {
+	boundary int
+	family   int
+}
+
+// credentialKeysIn lists every auth/token key on text, merged in text order.
+// At a shared start the longest key region wins, so "token = x" reads as the
+// assignment rather than the scheme form.
+func credentialKeysIn(text string) []keyCandidate {
+	type located struct {
+		start, boundary, family int
+	}
+	var all []located
+	for _, c := range credentialKeyCandidates {
+		for _, loc := range c.pattern.FindAllStringIndex(text, -1) {
+			all = append(all, located{loc[0], loc[1], c.family})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].start != all[j].start {
+			return all[i].start < all[j].start
+		}
+		if all[i].boundary != all[j].boundary {
+			return all[i].boundary > all[j].boundary
+		}
+		return all[i].family < all[j].family
+	})
+	merged := make([]keyCandidate, 0, len(all))
+	for i, c := range all {
+		if i > 0 && all[i-1].start == c.start {
+			continue // the same key discovered by several families
+		}
+		merged = append(merged, keyCandidate{boundary: c.boundary, family: c.family})
+	}
+	return merged
+}
+
+// isCredentialSpace mirrors the credentialSeparator class: the whitespace
+// the outbound envelope folds, between a credential key and its value.
+func isCredentialSpace(r rune) bool {
+	switch r {
+	case '\t', '\n', '\v', '\f', '\r', ' ', 0x85:
+		return true
+	}
+	return unicode.Is(unicode.Z, r)
+}
+
+// separatorRun measures the whitespace run at the start of text.
+func separatorRun(text string) int {
+	for i, r := range text {
+		if !isCredentialSpace(r) {
+			return i
+		}
+	}
+	return len(text)
+}
+
+// scanQuotedCredential measures one quoted credential form starting at the
+// quote at. Escapes are honored for the straight quote forms; the backtick
+// form is a plain scan, matching the grammar's quoted-value class.
+func scanQuotedCredential(text string, at int) (close int, closed bool) {
+	q := text[at]
+	for i := at + 1; i < len(text); i++ {
+		if q != '`' && text[i] == '\\' {
+			i++ // the escape pair cannot hide the delimiter
+			continue
+		}
+		if text[i] == q {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+// scanPlainCredential walks one opaque unquoted value from its anchored
+// first rune: interior opening punctuation belongs to the value, and a
+// bracket group reached inside it is consumed by the same balanced scanner
+// the bracketed value form uses — through its matching close, masking to
+// the end of the capture on mismatch or incomplete. Whitespace, quotes,
+// list punctuation or an unbalanced closing delimiter end the value.
+func scanPlainCredential(text string, at int) (end int) {
+	i := at
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		c := text[i]
+		switch {
+		case c == '"' || c == '\'' || c == '`' || c == ',' || c == ';' || isCredentialSpace(r):
+			return i
+		case bracketCloser(c) != 0:
+			// An attached bracket group is consumed by the balanced scanner;
+			// a mismatched or incomplete group masks to the end.
+			if close, closed := scanBracketedCredential(text, i); closed {
+				i = close + 1
+				continue
+			}
+			return len(text)
+		case c == ')' || c == ']' || c == '}' || c == '>':
+			return i // unbalanced closer: deliberate delimiter
+		}
+		i += size
+	}
+	return i
+}
+
+// bracketCloser reports the matching closer for an object-like value's
+// opening bracket, 0 when the byte opens no bracketed form.
+func bracketCloser(open byte) byte {
+	switch open {
+	case '<':
+		return '>'
+	case '[':
+		return ']'
+	case '{':
+		return '}'
+	case '(':
+		return ')'
+	}
+	return 0
+}
+
+// scanBracketedCredential measures one bracketed object-like value starting
+// at the opening bracket at. Recognized pairs nest, quoted values inside
+// are skipped wholesale with the quoted scanner, and a mismatched closer or
+// an incomplete capture fails closed. It returns the index of the closing
+// bracket of the outermost form.
+func scanBracketedCredential(text string, at int) (close int, closed bool) {
+	var stack []byte
+	for i := at; i < len(text); i++ {
+		if q := text[i]; q == '"' || q == '\'' || q == '`' {
+			end, ok := scanQuotedCredential(text, i)
+			if !ok {
+				return -1, false // unclosed quote: incomplete
+			}
+			i = end // the quoted value cannot close or open a bracket
+			continue
+		}
+		if c := bracketCloser(text[i]); c != 0 {
+			stack = append(stack, c)
+			continue
+		}
+		if len(stack) > 0 && text[i] == stack[len(stack)-1] {
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i, true
+			}
+			continue
+		}
+		if text[i] == ')' || text[i] == ']' || text[i] == '}' || text[i] == '>' {
+			return -1, false // closer without its opener: mismatched
+		}
+	}
+	return -1, false // the capture ends before the form closes
+}
 
 // CredentialSpan is one credential-class match on the exact text passed to
 // CredentialSpans: the absolute byte range [Start,End) of the SENSITIVE
@@ -111,16 +319,60 @@ type CredentialSpan struct {
 	Start, End int
 }
 
-// CredentialSpans returns every CLI credential-class value on text —
-// Authorization variants, complete quoted and qualified token assignments
-// (multiword and escaped content included), token schemes, GitHub token
-// prefixes and URL userinfo — as byte ranges on the ORIGINAL input.
-// Consumers that must judge or render the same text through another pipeline
-// (the audit privacy envelope's single-sweep edit set) use these ranges
-// instead of re-deriving their own credential classes, so exactly one
-// credential vocabulary exists. Overlapping ranges are the caller's to
-// union.
-func CredentialSpans(text string) []CredentialSpan {
+// CredentialSpans returns sensitive byte ranges on the original source.
+// Inert controls are treated both as part of an obscured credential and as
+// separators from surrounding text. Both matching views retain line breaks.
+// Standalone Basic is optional because common CLI prose uses "basic".
+func CredentialSpans(text string, includeStandaloneBasic bool) []CredentialSpan {
+	if !hasNonSpaceControl(text) {
+		return credentialSpans(text, includeStandaloneBasic)
+	}
+	compact, separated, positions := credentialControlViews(text)
+	spans := credentialSpans(compact, includeStandaloneBasic)
+	for i, span := range spans {
+		spans[i] = CredentialSpan{positions[span.Start], positions[span.End-1] + 1}
+	}
+	return append(spans, credentialSpans(separated, includeStandaloneBasic)...)
+}
+
+// hasNonSpaceControl reports whether detail carries a control rune that the
+// stripped view would delete, i.e. one no whitespace class covers.
+func hasNonSpaceControl(detail string) bool {
+	for _, r := range detail {
+		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// credentialControlViews builds matching views that omit inert controls or
+// replace them with equal-width spaces. positions maps compact byte offsets
+// back to the raw source.
+func credentialControlViews(detail string) (compact, separated string, positions []int) {
+	var stripped strings.Builder
+	spaced := []byte(detail)
+	positions = make([]int, 0, len(detail))
+	for i := 0; i < len(detail); {
+		r, size := utf8.DecodeRuneInString(detail[i:])
+		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+			for j := i; j < i+size; j++ {
+				spaced[j] = ' '
+			}
+		} else {
+			for j := i; j < i+size; j++ {
+				positions = append(positions, j)
+			}
+			stripped.WriteString(detail[i : i+size])
+		}
+		i += size
+	}
+	return stripped.String(), string(spaced), positions
+}
+
+// credentialSpans matches one view. It discovers keys independently so an
+// empty value cannot consume the next credential key.
+func credentialSpans(text string, includeStandaloneBasic bool) []CredentialSpan {
 	var spans []CredentialSpan
 	add := func(start, end int) {
 		if start < 0 || end > len(text) || start >= end {
@@ -128,52 +380,97 @@ func CredentialSpans(text string) []CredentialSpan {
 		}
 		spans = append(spans, CredentialSpan{start, end})
 	}
-	// valueSpan returns the span of one credential VALUE match: the quote
-	// delimiters of a quoted form are syntax, not secret, and stay outside
-	// the span so the rendered evidence keeps them readable.
-	valueSpan := func(start, end int) (int, int) {
-		if end > start {
-			if q := text[start]; q == '"' || q == '\'' || q == '`' {
-				if text[end-1] == q {
-					return start + 1, end - 1
-				}
-			}
-		}
-		return start, end
-	}
 	for _, loc := range credentialURLUserinfo.FindAllStringSubmatchIndex(text, -1) {
 		add(loc[2], loc[3])
-	}
-	for _, loc := range credentialAuthHeader.FindAllStringSubmatchIndex(text, -1) {
-		s, e := valueSpan(loc[2], loc[3])
-		add(s, e)
-	}
-	for _, loc := range credentialTokenAssign.FindAllStringSubmatchIndex(text, -1) {
-		s, e := valueSpan(loc[2], loc[3])
-		add(s, e)
-	}
-	for _, loc := range credentialTokenScheme.FindAllStringSubmatchIndex(text, -1) {
-		value := text[loc[2]:loc[3]]
-		// Quoted values always redact, consumed whole (delimiters stay
-		// outside the span). A bare single word following "token" can be
-		// part of the diagnosis or instructions; only words outside the
-		// whitelist are credentials, and a trailing sentence period is not
-		// part of the secret — it stays readable.
-		if strings.ContainsAny(value, "\"'`") {
-			s, e := valueSpan(loc[2], loc[3])
-			add(s, e)
-			continue
-		}
-		trimmed := strings.TrimRight(value, ".")
-		if schemeWordIsDiagnosis(strings.ToLower(trimmed)) {
-			continue
-		}
-		add(loc[2], loc[2]+len(trimmed))
 	}
 	for _, loc := range ghTokenPattern.FindAllStringIndex(text, -1) {
 		add(loc[0], loc[1])
 	}
+	for _, key := range credentialKeysIn(text) {
+		if start, end, ok := parseCredentialValue(text, key.boundary, key.family); ok {
+			add(start, end)
+		}
+	}
+	if includeStandaloneBasic {
+		for _, loc := range credentialBasicSchemeKey.FindAllStringIndex(text, -1) {
+			if start, end, ok := parseCredentialValue(text, loc[1], basicSchemeValue); ok {
+				add(start, end)
+			}
+		}
+	}
 	return spans
+}
+
+// parseCredentialValue reads one credential value at a key candidate's
+// boundary. ok is false when the candidate's value is empty: the capture
+// ends there, or the slot holds the NEXT credential key (quoted or not) —
+// that key then matches on its own instead of being swallowed as the
+// previous candidate's value.
+func parseCredentialValue(text string, boundary, family int) (start, end int, ok bool) {
+	at := boundary + separatorRun(text[boundary:])
+	if family == authHeaderValue {
+		// An Authorization value may be introduced by inner auth-scheme
+		// words; chained empty schemes repeat before the real value.
+		if loc := credentialInnerScheme.FindStringIndex(text[at:]); len(loc) == 2 {
+			at += loc[1]
+		}
+	}
+	if at >= len(text) {
+		return 0, 0, false
+	}
+	if q := text[at]; q == '"' || q == '\'' || q == '`' {
+		// A quoted form: a value is consumed whole with its delimiters kept
+		// readable; an unclosed quote fails closed — the value extends to
+		// the end of the capture, opening delimiter included. When the form
+		// closes straight into an assignment separator and its content is
+		// itself a credential key ("token":), it is that next key, not a
+		// value, and it matches on its own.
+		close, closed := scanQuotedCredential(text, at)
+		if !closed {
+			return at, len(text), true
+		}
+		after := close + 1 + separatorRun(text[close+1:])
+		if after < len(text) && (text[after] == ':' || text[after] == '=') &&
+			quotedCredentialKeyShape.MatchString(text[at+1:close]) {
+			return 0, 0, false
+		}
+		return at + 1, close, true
+	}
+	if family == authHeaderValue || family == tokenAssignmentValue {
+		if bracketCloser(text[at]) != 0 {
+			// An explicit assignment may carry a bracketed object-like value
+			// (<…>, […], {…}, (…)); it must not fall through unmasked.
+			// Recognized pairs nest, quoted values inside are skipped
+			// wholesale, and a mismatched closer or an incomplete capture
+			// fails closed — the value extends to the end of the capture,
+			// opening delimiter included.
+			if end, closed := scanBracketedCredential(text, at); closed {
+				return at, end + 1, true
+			}
+			return at, len(text), true
+		}
+	}
+	if credentialNextKey.MatchString(text[at:]) {
+		return 0, 0, false
+	}
+	if len(credentialPlainValue.FindStringIndex(text[at:])) != 2 {
+		return 0, 0, false
+	}
+	_, headSize := utf8.DecodeRuneInString(text[at:])
+	end = scanPlainCredential(text, at+headSize)
+	if family == tokenSchemeValue {
+		// A bare single word following "token" can be part of the diagnosis
+		// or instructions: trailing sentence punctuation is stripped solely
+		// to check the ordinary-prose allowlist. When masking a real token,
+		// only a trailing sentence period stays readable — !, ? and : are
+		// part of the value span.
+		if schemeWordIsDiagnosis(strings.ToLower(strings.TrimRight(text[at:end], ".!?:"))) {
+			return 0, 0, false
+		}
+		trimmed := strings.TrimRight(text[at:end], ".")
+		return at, at + len(trimmed), true
+	}
+	return at, end, true
 }
 
 // schemeWordIsDiagnosis reports whether a bare word after "token" is
