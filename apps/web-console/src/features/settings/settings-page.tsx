@@ -2,13 +2,12 @@ import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { NODE_INFO_KEY, type NodeInfo } from '@/api/node'
 import { saveNodeCapacity } from '@/api/node-controls'
-import { fetchRepoConfig, saveRepoConfig } from '@/api/repos'
+import { saveRepoConfig } from '@/api/repos'
 import { useNodeInfo } from '@/api/use-node-info'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
   type ControlSession,
-  controlFailure,
   isCurrentSession,
   refreshNodeInfo,
   useControlMutation,
@@ -16,7 +15,7 @@ import {
 import { knownCapacityKey } from '@/features/node/known-capacity'
 import { asApiFailure, describeControlFailure, isUncertainWrite } from '@/lib/api-error'
 import { useSessionStore } from '@/session/store'
-import { loadRepoDraft, type RepoDraft, repoSaveFailure, repoSaveRequest } from './repo-draft'
+import { type RepoEditorState, readRepoEditor, repoEditorOptions, saveRepoEditor } from './repo-editor-state'
 
 const backends = ['pi', 'codex', 'claude', 'acp']
 const panel = 'min-w-0 space-y-3 rounded-lg border bg-card p-4'
@@ -191,82 +190,59 @@ function CapacitySettings({ session, node }: { session: ControlSession; node: No
 
 function RepoEditor({ repo, session }: { repo: string; session: ControlSession }) {
   const { sessionId, token } = session
-  const [draft, setDraft] = useState<RepoDraft>()
-  const [loading, setLoading] = useState(true)
-  const [notice, setNotice] = useState<{ error: boolean; text: string }>()
-  const [readAttempt, setReadAttempt] = useState(0)
-  const editor = useRef<AbortSignal | null>(null)
+  const cache = useQueryClient()
+  const options = repoEditorOptions(sessionId, repo)
+  const { data: state } = useQuery<RepoEditorState>(options)
+  const { draft, notice, refreshError } = state ?? {}
+  const result = notice ?? refreshError
+  const read = useRef<AbortController | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const loading = !state || refreshing
   const { busy, start } = useControlMutation(
     session,
     ['repo-config', repo],
     (token, input: { override: Record<string, unknown>; etag: string }) =>
       saveRepoConfig({ repo, token }, input.override, input.etag),
   )
+  const saving = busy || state?.saving
 
   useEffect(() => {
-    if (token === null) return
-    const controller = new AbortController()
-    const { signal } = controller
-    editor.current = signal
-    const session = { sessionId, token }
-    void fetchRepoConfig({ repo, token, signal }).then(
-      (result) => {
-        if (signal.aborted || !isCurrentSession(session)) return
-        setDraft((previous) => loadRepoDraft(result, previous))
-        setNotice(readAttempt === 0 ? undefined : { error: false, text: 'Latest configuration loaded.' })
-        setLoading(false)
-      },
-      (cause: unknown) => {
-        if (signal.aborted || !isCurrentSession(session)) return
-        const failure = controlFailure(cause, session)
-        if (!isCurrentSession(session)) return
-        setNotice({ error: true, text: describeControlFailure('Load repository configuration', failure) })
-        setLoading(false)
-      },
-    )
-    return () => controller.abort()
-  }, [readAttempt, repo, sessionId, token])
+    const initial = new AbortController()
+    void readRepoEditor(cache, { sessionId, token }, repo, initial.signal)
+    return () => {
+      initial.abort()
+      read.current?.abort()
+      read.current = null
+    }
+  }, [cache, repo, sessionId, token])
 
-  function refresh() {
-    if (loading || busy || !isCurrentSession(session)) return
-    setLoading(true)
-    setNotice(undefined)
-    setReadAttempt((attempt) => attempt + 1)
+  async function refresh() {
+    if (loading || saving || read.current || !isCurrentSession(session)) return
+    const controller = new AbortController()
+    read.current = controller
+    setRefreshing(true)
+    try {
+      await readRepoEditor(cache, session, repo, controller.signal, true)
+    } finally {
+      if (read.current === controller) {
+        read.current = null
+        setRefreshing(false)
+      }
+    }
+  }
+
+  function edit(text: string) {
+    if (read.current || !isCurrentSession(session)) return
+    cache.setQueryData<RepoEditorState>(options.queryKey, (current) =>
+      current?.draft && !current.saving && !current.draft.conflict
+        ? { ...current, draft: { ...current.draft, text } }
+        : current,
+    )
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft || loading) return
-    const active = editor.current
-    let request: ReturnType<typeof repoSaveRequest>
-    try {
-      request = repoSaveRequest(draft)
-    } catch (cause) {
-      setNotice({ error: true, text: cause instanceof Error ? cause.message : 'The repository override is invalid.' })
-      return
-    }
-    if (!request) return
-    const pending = start(request)
-    if (!pending) return
-    setNotice(undefined)
-    try {
-      const result = await pending
-      if (!isCurrentSession(session) || active?.aborted) return
-      setDraft({ ...loadRepoDraft(result), previous: draft.previous })
-      setNotice({ error: false, text: 'Repository configuration saved.' })
-    } catch (cause) {
-      if (!isCurrentSession(session) || active?.aborted) return
-      const failure = asApiFailure(cause, token ?? '')
-      const detail = describeControlFailure(
-        'Save repository configuration',
-        failure,
-        isUncertainWrite(failure) ? 'Refresh latest configuration to check the saved state.' : '',
-      )
-      const status = 'status' in failure ? failure.status : undefined
-      const next = repoSaveFailure(draft, status, detail)
-      setDraft(next)
-      if (!next.conflict) setNotice({ error: true, text: detail })
-    }
+    if (!loading && !read.current) await saveRepoEditor(cache, session, repo, start)
   }
 
   return (
@@ -284,11 +260,11 @@ function RepoEditor({ repo, session }: { repo: string; session: ControlSession }
           </span>
           <textarea
             value={draft.text}
-            onChange={(event) => setDraft({ ...draft, text: event.target.value })}
+            onChange={(event) => edit(event.target.value)}
             spellCheck={false}
             aria-describedby="repo-config-help"
             rows={12}
-            readOnly={busy || loading || Boolean(draft.conflict)}
+            readOnly={saving || loading || Boolean(draft.conflict)}
             className="block w-full min-w-0 resize-y rounded-md border bg-background p-3 font-mono text-sm"
             data-testid="repo-config-editor"
           />
@@ -316,7 +292,9 @@ function RepoEditor({ repo, session }: { repo: string; session: ControlSession }
       <div className="flex flex-wrap gap-2">
         <Button
           type="submit"
-          disabled={busy || loading || !draft || Boolean(draft.conflict) || draft.text === draft.latest}
+          disabled={
+            saving || loading || !draft || state?.needsRefresh || Boolean(draft.conflict) || draft.text === draft.latest
+          }
           data-testid="repo-config-save"
         >
           Save repository configuration
@@ -324,16 +302,21 @@ function RepoEditor({ repo, session }: { repo: string; session: ControlSession }
         <Button
           type="button"
           variant="outline"
-          disabled={loading || busy}
-          onClick={refresh}
+          disabled={loading || saving}
+          onClick={() => void refresh()}
           data-testid="repo-config-refresh"
         >
           Refresh latest configuration
         </Button>
       </div>
-      {notice && (
-        <p role={notice.error ? 'alert' : 'status'} className="wrap-anywhere text-sm" data-testid="repo-config-result">
-          {notice.text}
+      {result && (
+        <p role={result.error ? 'alert' : 'status'} className="wrap-anywhere text-sm" data-testid="repo-config-result">
+          {result.text}
+        </p>
+      )}
+      {notice && refreshError && (
+        <p role="alert" className="wrap-anywhere text-sm" data-testid="repo-config-refresh-error">
+          {refreshError.text}
         </p>
       )}
     </form>
