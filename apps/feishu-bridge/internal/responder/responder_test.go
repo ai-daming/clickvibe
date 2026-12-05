@@ -464,37 +464,46 @@ func TestRespondActionAllowedPassesThrough(t *testing.T) {
 	}
 }
 
-type downgradeCase struct {
-	name, text, modelOut, wantReplySub, wantReplySub2, notWantSub string
-	allowed                                                       []string
+type rejectionCase struct {
+	name, text, modelOut, notWantSub string
+	allowed                          []string
 }
 
-func TestRespondDisallowedActionDowngradedConservatively(t *testing.T) {
-	cases := []downgradeCase{
+// TestRespondDisallowedActionRejectedDeterministically pins the F4c
+// contract: a known-but-phase-ineligible action classification is rejected
+// with the deterministic static error and NO model reply — never downgraded
+// into a canned allowed-actions menu (which echoed raw intent ids and
+// ignored live authorization facts). The rejection precedes reply
+// validation, so the outcome never depends on model reply content.
+func TestRespondDisallowedActionRejectedDeterministically(t *testing.T) {
+	cases := []rejectionCase{
 		{
-			name:          "zh text, merge not allowed",
-			text:          "合并吧",
-			allowed:       []string{IntentCancel},
-			modelOut:      `{"intent":"approve_merge","reply":"好的，已批准合并。"}`,
-			wantReplySub:  "approve_merge",
-			wantReplySub2: "cancel",
-			notWantSub:    "已批准",
+			name:       "zh text, merge not allowed",
+			text:       "合并吧",
+			allowed:    []string{IntentCancel},
+			modelOut:   `{"intent":"approve_merge","reply":"好的，已批准合并。"}`,
+			notWantSub: "已批准",
 		},
 		{
-			name:         "en text, nothing allowed",
-			text:         "merge it please",
-			allowed:      nil,
-			modelOut:     `{"intent":"approve_merge","reply":"Merged for you."}`,
-			wantReplySub: "'approve_merge' is not available",
-			notWantSub:   "Merged",
+			name:       "en text, nothing allowed",
+			text:       "merge it please",
+			allowed:    nil,
+			modelOut:   `{"intent":"approve_merge","reply":"Merged for you."}`,
+			notWantSub: "Merged",
 		},
 		{
-			name:         "zh cancel while only review actions allowed",
-			text:         "取消这个任务",
-			allowed:      []string{IntentResolveUnmerged},
-			modelOut:     `{"intent":"cancel","reply":"已取消。"}`,
-			wantReplySub: "resolve_unmerged",
-			notWantSub:   "已取消",
+			name:       "zh cancel while only review actions allowed",
+			text:       "取消这个任务",
+			allowed:    []string{IntentResolveUnmerged},
+			modelOut:   `{"intent":"cancel","reply":"已取消。"}`,
+			notWantSub: "已取消",
+		},
+		{
+			name:       "rejection precedes reply validation",
+			text:       "取消这个任务",
+			allowed:    nil,
+			modelOut:   `{"intent":"cancel","reply":"   "}`,
+			notWantSub: "empty reply",
 		},
 	}
 	for _, tc := range cases {
@@ -502,17 +511,18 @@ func TestRespondDisallowedActionDowngradedConservatively(t *testing.T) {
 			return []byte(tc.modelOut), nil
 		})
 		res, err := r.Respond(context.Background(), Request{Text: tc.text, AllowedActions: tc.allowed})
-		if err != nil {
-			t.Fatalf("%s: %v", tc.name, err)
+		if err == nil {
+			t.Fatalf("%s: disallowed action classification must be rejected", tc.name)
 		}
-		if res.Intent != IntentClarify {
-			t.Fatalf("%s: disallowed action must downgrade to clarify, got %s", tc.name, res.Intent)
+		if res.Intent != "" || res.Reply != "" {
+			t.Fatalf("%s: no model reply may be returned, got %+v", tc.name, res)
 		}
-		if !strings.Contains(res.Reply, tc.wantReplySub) || (tc.wantReplySub2 != "" && !strings.Contains(res.Reply, tc.wantReplySub2)) {
-			t.Fatalf("%s: canned reply must name the requested and allowed operations, got %q", tc.name, res.Reply)
+		const want = "front desk: intent not permitted in this phase"
+		if err.Error() != want {
+			t.Fatalf("%s: deterministic static reason required, got %q", tc.name, err.Error())
 		}
-		if strings.Contains(res.Reply, tc.notWantSub) {
-			t.Fatalf("%s: reply must never keep the action claim, got %q", tc.name, res.Reply)
+		if strings.ContainsAny(err.Error(), "\n\r") || strings.Contains(err.Error(), tc.notWantSub) {
+			t.Fatalf("%s: error must stay single-line and never echo model data, got %q", tc.name, err.Error())
 		}
 	}
 }

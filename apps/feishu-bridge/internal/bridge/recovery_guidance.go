@@ -29,28 +29,34 @@ func taskMatchesBinding(task *daemonclient.Task, binding *store.Binding, route c
 
 // refreshedRecoveryTask checks the exact scope used for triage, then uses
 // the new detail for all eligibility facts, including same-phase changes.
+// A failed refresh GET returns the error so the fail-closed guidance can
+// keep its bounded redacted cause; policy mismatches below fail closed
+// silently (fresh facts forbid advice, but nothing malfunctioned).
 func (s *Service) refreshedRecoveryTask(ctx context.Context, client *daemonclient.Client,
-	binding *store.Binding, route config.Route, previous daemonclient.TaskDetail) *daemonclient.TaskDetail {
+	binding *store.Binding, route config.Route, previous daemonclient.TaskDetail) (*daemonclient.TaskDetail, error) {
 	ctx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
 	defer cancel()
 	current, err := client.Task(ctx, binding.TaskID)
-	if err != nil || !taskMatchesBinding(&current.Task, binding, route, client.ID()) ||
+	if err != nil {
+		return nil, err
+	}
+	if !taskMatchesBinding(&current.Task, binding, route, client.ID()) ||
 		current.Revision < previous.Revision || current.State != previous.State {
-		return nil
+		return nil, nil
 	}
 	live, err := s.Store.BindingByThread(ctx, binding.Bot, binding.ChatID, binding.RootMessageID, binding.ThreadID)
 	if err != nil || !taskMatchesBinding(&current.Task, live, route, client.ID()) ||
 		live.RootMessageID != binding.RootMessageID || live.ThreadID != binding.ThreadID ||
 		live.RequesterOpenID != binding.RequesterOpenID {
-		return nil
+		return nil, nil
 	}
 	if kind := attentionKindFor(current.State); kind != "" {
 		if !validAttention(previous.Attention, previous.ID, kind) ||
 			!sameOpenAttention(current.Attention, previous.Attention) {
-			return nil
+			return nil, nil
 		}
 	}
-	return &current
+	return &current, nil
 }
 
 func sameOpenAttention(current, expected *daemonclient.Attention) bool {
@@ -192,7 +198,12 @@ func (s *Service) enqueueRecovery(ctx context.Context, binding *store.Binding, r
 
 func (s *Service) enqueueModelRecovery(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, previous daemonclient.TaskDetail, text, tag string) error {
-	return s.enqueueRecovery(ctx, binding, route, msg, s.refreshedRecoveryTask(ctx, client, binding, route, previous), text, tag)
+	detail, refreshErr := s.refreshedRecoveryTask(ctx, client, binding, route, previous)
+	if refreshErr != nil {
+		cause := reconcileDiagnostic(s.recoveryDiagnostic(client.ErrorSummary(refreshErr), recoveryCauseBudget))
+		text += "任务核对失败（" + cause + "）。"
+	}
+	return s.enqueueRecovery(ctx, binding, route, msg, detail, text, tag)
 }
 
 var (

@@ -228,7 +228,7 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 
 var (
 	legacyReconcileInstruction = regexp.MustCompile(`(?:^|\s+)(?:If the merge did not land, use resolve_unmerged\.|If the remote write did not happen, use resume\.)$`)
-	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[\pL\pN_./-]+`)
+	reconcileDiagnosticToken   = regexp.MustCompile(`(?i)https?://[^\s<>"']+|[a-z0-9_./-]+`)
 )
 
 // The daemon historically appends recovery instructions to ReconcileReason.
@@ -237,9 +237,11 @@ var (
 func reconcileDiagnostic(reason string) string {
 	reason = legacyReconcileInstruction.ReplaceAllString(strings.TrimSpace(reason), "")
 	return reconcileDiagnosticToken.ReplaceAllStringFunc(reason, func(token string) string {
-		switch strings.ToLower(strings.TrimRight(token, ".")) {
-		case "/resume", "/cancel", "/retry-merge", "/resolve-unmerged", "/resolve_unmerged":
+		word := strings.ToLower(strings.TrimRight(token, "."))
+		if knownSlashCommands[word] {
 			return "／" + token[1:]
+		}
+		switch word {
 		case "retry-merge", "resolve-unmerged":
 			return strings.Replace(token, "-", "‑", 1)
 		case "resolve_unmerged":

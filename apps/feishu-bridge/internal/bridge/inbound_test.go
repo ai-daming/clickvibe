@@ -78,6 +78,7 @@ type inboundCase struct {
 	unsupported    bool
 	emptyTaskID    bool
 	failStatus     int       // injected mutation failure
+	failBody       string    // raw non-2xx body override (injected upstream advice)
 	readFail       bool      // transport-level failure on GET reads
 	mentionsOthers bool      // @bot plus other people
 	hasAttachments bool      // file/image resources
@@ -139,7 +140,9 @@ func runInboundCase(t *testing.T, tc inboundCase) {
 	task := testTask(tc.taskState)
 	task.PendingEffect = tc.pendingEffect
 	daemon.setTask(task, tc.attention)
-	if tc.failStatus != 0 {
+	if tc.failBody != "" {
+		daemon.setFailureBody("/t1/", tc.failStatus, tc.failBody)
+	} else if tc.failStatus != 0 {
 		daemon.setFailure("/t1/", tc.failStatus)
 	}
 
@@ -493,21 +496,29 @@ func TestHandleMessageScopedReplyRouting(t *testing.T) {
 			wantMutations: 0, wantHintKey: "hint:",
 		},
 		{
+			// The daemon's 409 body carries injected slash advice: the surfaced
+			// cause must stay bounded/redacted with no actionable tokens, and
+			// the stale race is consumed without any rebase or resend.
 			name: "conflict acknowledges stale race without rebase", taskState: "running",
 			sender: testOther,
 			model:  stubIntent(responder.IntentSteer, ""), wantModelCalls: 1,
 			text: "改一下文案", failStatus: 409,
+			failBody:      `{"error":{"code":"conflict","message":"阶段已推进，请改用/cancel或 /resume 重试"}}`,
 			wantMutations: 1, wantHintKey: testActKey,
+			wantHintText: "这条指令没能生效（daemonclient: daemon status 409 (conflict): 阶段已推进，请改用／cancel或 ／resume 重试）。请查看话题内最新进展。",
 		},
 		{
 			// A 5xx on the mutation POST is an UNCERTAIN outcome: consumed
-			// with could-not-confirm guidance, never propagated to automatic
+			// with could-not-confirm guidance (no actionable advice leaked
+			// from the upstream body), never propagated to automatic
 			// inbox retry and never blindly repeated.
 			name: "uncertain mutation outcome consumed with guidance", taskState: "running",
 			sender: testOther,
 			model:  stubIntent(responder.IntentSteer, ""), wantModelCalls: 1,
 			text: "改一下文案", failStatus: 503,
+			failBody:      `{"error":{"code":"unavailable","message":"下游未确认，请改用 /resume --confirm 重新授权"}}`,
 			wantMutations: 1, wantHintKey: testActKey,
+			wantHintText: "修改意见的执行结果未能确认（daemonclient: daemon status 503 (unavailable): 下游未确认，请改用 ／resume --confirm 重新授权）。请以话题内最新进展为准，暂勿重复发送。",
 		},
 		{
 			// Read-side (GET) transport failures propagate for safe retry.
@@ -546,7 +557,9 @@ func TestReconcileRetryMergeActions(t *testing.T) {
 		{name: "mentions others", sender: testApprover, mentionsOthers: true, wantHintKey: "slash-invalid"},
 		{name: "has attachments", sender: testApprover, hasAttachments: true, wantHintKey: "slash-invalid"},
 		{name: "daemon rejects stale revision", sender: testApprover, failStatus: http.StatusConflict,
-			wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: testActKey},
+			failBody:      `{"error":{"code":"conflict","message":"合并已被占用，请改用 /retry-merge 立即重试"}}`,
+			wantMutations: 1, wantPath: "/actions/resolve_unmerged", wantHintKey: testActKey,
+			wantHintText: "这条指令没能生效（daemonclient: daemon status 409 (conflict): 合并已被占用，请改用 ／retry-merge 立即重试）。请查看话题内最新进展。"},
 		{name: "closed attention", sender: testApprover, wantHintKey: "stale-attention"},
 		{name: "stale timestamp prompts, never authorizes", sender: testApprover,
 			msgAt: staleMsgAt, wantMutations: 0, wantHintKey: "stale-confirm"},
@@ -595,7 +608,7 @@ func TestReconcileDeliveryResumeRequiresCurrentAttention(t *testing.T) {
 	// after the open attention's CreatedAt (equality is fresh); strictly
 	// earlier or either-side-missing timestamps prompt with zero POSTs.
 	// Stale prompts must carry the exact production stale-confirm text.
-	const staleConfirmHint = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。"
+	const staleConfirmHint = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行。"
 	attentionAt := testAttention(kindReconcile, 11, 8).CreatedAt
 	for _, effect := range []string{"push:abc123", "create_pr:abc123", "update_pr_body:abc123"} {
 		t.Run(effect, func(t *testing.T) {

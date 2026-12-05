@@ -14,11 +14,13 @@
 //
 // Conservatism contract: vague or mixed messages never classify as an
 // action (they become chat/clarify/reply), action intents outside the
-// state's allowed set are downgraded to clarify with a phase-honest canned
-// reply, review report references are read only from trusted Task data
-// within configured whitelist dirs, and every failure is a sanitized
-// single-line diagnostic — the caller must never auto-mutate state on
-// failure and must surface the sanitized cause instead.
+// state's allowed set are rejected with a deterministic sanitized error and
+// never surface a model reply (the bridge then renders live phase-honest
+// recovery guidance from freshly validated task facts), review report
+// references are read only from trusted Task data within configured
+// whitelist dirs, and every failure is a sanitized single-line diagnostic —
+// the caller must never auto-mutate state on failure and must surface the
+// sanitized cause instead.
 package responder
 
 import (
@@ -74,7 +76,10 @@ const (
 // user data; State/IssueKey/Title/PRURL/ReviewReport/Attention/Queue are
 // trusted bridge-side task metadata; AllowedActions lists the action
 // intents the CURRENT state / pending effect permits (per AGENTS.md #4
-// only these may be classified as actions).
+// only these may be classified as actions). It is a classifier hint only:
+// an action classification outside it is rejected deterministically —
+// never dispatched and never converted into a reply; the bridge remains
+// the authorization and CAS authority.
 type Request struct {
 	Text           string
 	State          string
@@ -160,10 +165,11 @@ func normalizeReportDirs(dirs []string, home string) []string {
 }
 
 // Respond triages one message. It never mutates any state; on model
-// timeout, error or malformed output it returns a sanitized, single-line,
-// actionable error and the caller must degrade conservatively (no state
-// change, no attention closed) per AGENTS.md #2/#4. There are no retries:
-// reads are single-shot and no writes are ever attempted.
+// timeout, error, malformed output or an action classification the current
+// phase does not permit, it returns a sanitized, single-line, actionable
+// error with NO model reply, and the caller must degrade conservatively
+// (no state change, no attention closed) per AGENTS.md #2/#4. There are
+// no retries: reads are single-shot and no writes are ever attempted.
 func (r *Responder) Respond(ctx context.Context, req Request) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -203,6 +209,16 @@ func (r *Responder) Respond(ctx context.Context, req Request) (Result, error) {
 		// Static reason: model-derived intent values are never echoed back.
 		return Result{}, errors.New("front desk: invalid intent")
 	}
+	if isActionIntent(res.Intent) && !allowedActionsContains(req.AllowedActions, res.Intent) {
+		// Deterministic conservative rejection: the model classified a known
+		// action the current phase does not permit. The classification is
+		// never converted into a model reply (a canned allowed-actions menu
+		// would echo raw intent ids and ignore live authorization facts);
+		// the caller consumes the sanitized cause through the shared model
+		// recovery path, which re-validates the live binding/task/attention
+		// and renders only the commands lawful right now.
+		return Result{}, errors.New("front desk: intent not permitted in this phase")
+	}
 	res.Reply = strings.TrimSpace(res.Reply)
 	if res.Reply == "" {
 		return Result{}, errors.New("front desk: empty reply")
@@ -210,7 +226,6 @@ func (r *Responder) Respond(ctx context.Context, req Request) (Result, error) {
 	if utf8.RuneCountInString(res.Reply) > maxReplyRunes {
 		return Result{}, errors.New("front desk: reply exceeds bound")
 	}
-	downgradeDisallowedActions(&res, req)
 	if err := ctx.Err(); err != nil {
 		return Result{}, fmt.Errorf("front desk: %w", err)
 	}
@@ -237,48 +252,10 @@ func isActionIntent(s string) bool {
 	return false
 }
 
-// downgradeDisallowedActions enforces the conservative contract: an action
-// intent outside the state's allowed set is downgraded to clarify and its
-// action-flavored reply is REPLACED with a phase-honest canned line, so
-// the user can never be told an action happened that will not happen.
-func downgradeDisallowedActions(res *Result, req Request) {
-	if !isActionIntent(res.Intent) || allowedActionsContains(req.AllowedActions, res.Intent) {
-		return
-	}
-	action := res.Intent // captured before the downgrade replaces it
-	res.Intent = IntentClarify
-	res.Reply = disallowedReply(req.Text, action, req.AllowedActions)
-}
-
+// allowedActionsContains reports whether the classifier hint admits intent.
 func allowedActionsContains(allowed []string, intent string) bool {
 	for _, a := range allowed {
 		if a == intent {
-			return true
-		}
-	}
-	return false
-}
-
-// disallowedReply renders the canned downgrade reply in the user's
-// language, naming the currently allowed operations verbatim.
-func disallowedReply(text, action string, allowed []string) string {
-	if hasCJK(text) {
-		if len(allowed) == 0 {
-			return "「" + action + "」在当前阶段不可用；当前没有可执行的操作，有问题可以直接告诉我。"
-		}
-		return "「" + action + "」在当前阶段不可用；当前允许的操作有：" + strings.Join(allowed, "、") + "。你可以使用对应的显式指令，或者直接告诉我你想问什么。"
-	}
-	if len(allowed) == 0 {
-		return "'" + action + "' is not available at this stage; there are no actions available right now, feel free to just ask me questions."
-	}
-	return "'" + action + "' is not available at this stage. Allowed operations: " + strings.Join(allowed, ", ") + ". Use an explicit command, or just ask me directly."
-}
-
-// hasCJK reports whether the text plausibly uses a CJK language.
-func hasCJK(s string) bool {
-	for _, r := range s {
-		if (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) ||
-			(r >= 0x3040 && r <= 0x30FF) || (r >= 0xAC00 && r <= 0xD7AF) {
 			return true
 		}
 	}

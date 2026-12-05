@@ -364,8 +364,9 @@ func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
 		return []string{responder.IntentCancel}
 	case stateQueued, stateWaitingDeps:
 		// Queued-phase Feishu cancellation is disabled: no action intent is
-		// legal from these phases, so the responder downgrades any classified
-		// action to a read-only clarify.
+		// legal from these phases, so the hint offers none and the responder
+		// rejects any classified action deterministically; the bridge-side
+		// guard in applyIntent stays the authorization authority.
 		return nil
 	}
 	return nil
@@ -376,10 +377,11 @@ func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
 // phase-legal dispatches. It never mutates on its own: every action intent
 // must be phase-eligible AND pass the Go-side authorization/CAS gates in
 // applyIntent before reaching dispatchAction/dispatchAttentionAction.
-// Failure modes are conservative: a nil responder, a model failure or an
-// unknown intent consumes the message with a redacted single-line cause
-// plus only the slash actions that are lawful right now — no fallback
-// writes, no action plan.
+// Failure modes are conservative: a nil responder, a model failure, a
+// phase-ineligible action classification (the responder rejects it with a
+// deterministic error and no model reply) or an unknown intent consumes the
+// message with a redacted single-line cause plus only the slash actions
+// that are lawful right now — no fallback writes, no action plan.
 func (s *Service) naturalTriage(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if s.Responder == nil {
@@ -448,7 +450,8 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 		return s.enqueueHint(ctx, binding, msg, truncateRunes(text, maxResponderReplyRunes), "ask")
 	}
 	if !slices.Contains(phaseAllowedActions(detail), intent) {
-		// The responder downgrades ineligible actions already; this guard
+		// The responder rejects ineligible actions with a deterministic error
+		// already (consumed through the recovery path above); this guard
 		// keeps the bridge honest even against a misbehaving classifier. A
 		// cancel classified against a now-stale queued detail also lands
 		// here: the recovery refresh re-reads the task, so a queue→running
@@ -582,7 +585,7 @@ func approvalStale(msg Message, attention *daemonclient.Attention) bool {
 	return msg.CreatedAt.IsZero() || attention.CreatedAt.IsZero() || msg.CreatedAt.Before(attention.CreatedAt)
 }
 
-const staleRecoveryNotice = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。"
+const staleRecoveryNotice = "这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行。"
 
 const staleApprovalNotice = "这条确认的时间戳较旧或缺失，本次未执行审批。"
 
@@ -767,7 +770,10 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		// The committed attempt is recovered by the next live inbound pass.
 		return false, ctx.Err()
 	}
-	cause := s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget)
+	// Upstream error text is attacker- and operator-influenced: neutralize
+	// embedded known slash advice before rendering, keeping the bounded
+	// redacted cause (same pipeline as the triage failure path).
+	cause := reconcileDiagnostic(s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget))
 	var apiErr *daemonclient.Error
 	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
 		s.logger().Warn("action refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
@@ -795,7 +801,7 @@ func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Bin
 		summary := s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget)
 		s.logger().Warn("cannot read task while reconciling an uncertain action",
 			"task_id", plan.TaskID, "key", plan.Key, "cause", summary)
-		cause = s.recoveryDiagnostic(cause+"，任务核对失败："+summary, recoveryCauseBudget)
+		cause = reconcileDiagnostic(s.recoveryDiagnostic(cause+"，任务核对失败："+summary, recoveryCauseBudget))
 	}
 	text := uncertainActionHint(plan.Kind, cause)
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)

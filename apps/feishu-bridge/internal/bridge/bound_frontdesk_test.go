@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -451,6 +453,7 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 		task := testTask("reconcile")
 		task.PendingEffect = "merge:pr-12"
 		daemon.setTask(task, testAttention("reconcile_required", 11, 8))
+		daemon.setRuns(task.ID, []daemonclient.TaskRun{}, true)
 
 		deliver(t, svc, testApprover, "/cancel")
 		calls := daemon.recorded()
@@ -482,14 +485,16 @@ func TestReconcileCancelGatekeeping(t *testing.T) {
 
 // TestQueuedCancelDisabledForFeishu: queued/waiting_deps Feishu
 // cancellation is disabled at the entry point. Every /cancel form — any
-// sender, payload, casing, pending effect or mention disqualifier —
-// consumes with the same scoped read-only guidance: no model call, no
-// durable plan, no write and no command menu.
+// sender, payload, casing or mention disqualifier — consumes with the same
+// scoped read-only guidance: no model call, no durable plan, no write and
+// no command menu. The stable requester and approver run against the empty
+// pending effect (harness default); one effect-bearing case pins that even
+// a pending merge never opens a queued write path.
 func TestQueuedCancelDisabledForFeishu(t *testing.T) {
 	for _, state := range []string{stateQueued, stateWaitingDeps} {
 		for _, tc := range []struct {
-			name, sender, text string
-			shape              []func(*Message)
+			name, sender, text, effect string
+			shape                      []func(*Message)
 		}{
 			{name: "requester bare", sender: testRequester, text: "/cancel"},
 			{name: "approver bare", sender: testApprover, text: "/cancel"},
@@ -497,12 +502,15 @@ func TestQueuedCancelDisabledForFeishu(t *testing.T) {
 			{name: "with payload", sender: testRequester, text: "/cancel 明天再说"},
 			{name: "uppercase", sender: testRequester, text: "/CANCEL"},
 			{name: "mention disqualifier", sender: testRequester, text: "/cancel", shape: []func(*Message){mentionOthers}},
+			{name: "approver with pending merge effect", sender: testApprover, text: "/cancel", effect: "merge:pr-12"},
 		} {
 			t.Run(state+"/"+tc.name, func(t *testing.T) {
 				svc, st, daemon := frontDeskHarness(t, state, nil)
-				task := testTask(state)
-				task.PendingEffect = "merge:pr-12" // irrelevant: no queued cancel exists
-				daemon.setTask(task, nil)
+				if tc.effect != "" {
+					task := testTask(state)
+					task.PendingEffect = tc.effect
+					daemon.setTask(task, nil)
+				}
 				model := stubErr(errors.New("model must never be called for /cancel"))
 				svc.Responder = model
 
@@ -695,6 +703,80 @@ func TestReconcileTriageFailureOnlyOffersSettledCommands(t *testing.T) {
 			}
 			if got := daemon.recorded(); len(got) != 0 {
 				t.Fatalf("triage failure made writes: %+v", got)
+			}
+		})
+	}
+}
+
+// Exercise the production Responder, the mock Daemon HTTP API, and the SQLite outbox together.
+func TestFrontDeskProductionResponderRejectsDisallowedRecovery(t *testing.T) {
+	const script = `#!/bin/sh
+cat >/dev/null
+printf '%s' '{"intent":"resolve_unmerged","reply":"已按未合并收尾"}'
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, tc := range []struct {
+		name, sender, runStatus string
+		replaceBinding          bool
+		wantCommands            bool
+	}{
+		{name: "active run", sender: testApprover, runStatus: "running"},
+		{name: "settled run", sender: testApprover, runStatus: "interrupted", wantCommands: true},
+		{name: "unauthorized sender", sender: testOther, runStatus: "interrupted"},
+		{name: "replaced binding", sender: testApprover, runStatus: "interrupted", replaceBinding: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attention := testAttention(kindReconcile, 11, 8)
+			svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
+			task := testTask(stateReconcile)
+			task.PendingEffect = "merge:pr/12"
+			daemon.setTask(task, attention)
+			daemon.setRuns(task.ID, []daemonclient.TaskRun{{Status: tc.runStatus}}, true)
+			svc.Responder = responder.New("fixture", nil)
+
+			reads := 0
+			transport := daemon.transport(nil)
+			svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/tasks/t1" {
+						reads++
+						if tc.replaceBinding && reads == 2 {
+							// Simulate a replaced binding while the Daemon still returns the same task.
+							err := st.Change(r.Context(), func(tx *store.Tx) error {
+								_, err := tx.Exec("UPDATE thread_bindings SET task_id=? WHERE issue_key=?", "replacement-task", testIssue)
+								return err
+							})
+							if err != nil {
+								t.Errorf("replace binding: %v", err)
+							}
+						}
+					}
+					return transport(r)
+				}),
+			})
+
+			deliver(t, svc, tc.sender, "请按未合并收尾")
+			if calls := daemon.recorded(); reads != 2 || len(calls) != 0 {
+				t.Fatalf("task detail reads = %d, want 2; POSTs = %+v", reads, calls)
+			}
+			if _, err := st.LoadAction(t.Context(), store.ActionKey(testBot, testMsgID)); !isNotFound(err) {
+				t.Fatalf("rejected classification persisted an action plan: %v", err)
+			}
+			if countKeys(t, st, "hint:") != 1 {
+				t.Fatalf("expected one recovery hint, got keys %v", pendingKeys(t, st))
+			}
+			text := outboxText(t, st, outboxKey("hint", testIssue, "triage-failed", testMsgID))
+			want := "暂时无法处理这条消息（front desk: intent not permitted in this phase）。"
+			if tc.wantCommands {
+				want += "当前可用指令：/resume（核对是否已合并）、/retry-merge（确认未合并并重试合并）、/cancel 取消任务。"
+			}
+			if text != want {
+				t.Fatalf("unexpected recovery notice: %q", text)
 			}
 		})
 	}

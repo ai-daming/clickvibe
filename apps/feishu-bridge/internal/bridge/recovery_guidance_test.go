@@ -95,6 +95,15 @@ func TestRecoveryModelFreshness(t *testing.T) {
 			if hasPlainResume(text) != slices.Contains(tc.want, "/resume") {
 				t.Errorf("unexpected eligibility for /resume in %q", text)
 			}
+			// A failed refresh GET keeps its bounded redacted cause in the
+			// fail-closed guidance; policy-driven fail-closed cases (phase,
+			// attention, effect, run, scope changes) carry no malfunction.
+			if got := strings.Contains(text, "任务核对失败"); got != (tc.change == "missing") {
+				t.Errorf("refresh-failure cause presence = %v, want %v: %q", got, tc.change == "missing", text)
+			}
+			if tc.change == "missing" && !strings.Contains(text, "unknown task") {
+				t.Errorf("refresh-failure cause must stay informative: %q", text)
+			}
 			if *reads != 2 || len(daemon.recorded()) != 0 {
 				t.Fatalf("got %d detail reads, writes %v", *reads, daemon.recorded())
 			}
