@@ -7,10 +7,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
@@ -182,39 +182,84 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 		composeOutbound("🎉 已合并交付，本次需求完成。", link, nil))
 }
 
-// attentionOutbox renders needs_input / ready_to_merge / reconcile prompts.
+// attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
-	var body, link string
+	var content, prefix, instructions, contentLabel string
 	var mentions []string
 	switch attention.Kind {
 	case kindNeedsInput:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "任务想跟你确认几个问题：\n" + strings.TrimSpace(attention.PromptText)
-		link = issueURL(detail.Task)
+		prefix = "任务想跟你确认几个问题："
+		instructions = "请在此话题回复。"
+		content = attention.PromptText
 	case kindReadyToMerge:
-		link = detail.PRURL
-		if link == "" {
-			link = issueURL(detail.Task)
-		}
-		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
+		prefix = mergeReadyHeader
+		instructions = mergeReadyPrompt
+		content = mergeReviewSummary(detail.ReviewReport)
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect) + "\n" + reconcileReplyInstructions(detail.PendingEffect)
-		reason := reconcileDiagnostic(strings.TrimSpace(detail.ReconcileReason))
+		prefix = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect)
+		instructions = reconcileReplyInstructions(detail.PendingEffect)
+		reason := reconcileDiagnostic(detail.ReconcileReason)
 		if reason == "" {
-			// Fall back to the attention prompt for pauses whose task row
-			// never carried the reason; legacy command suffixes stay trimmed
-			// and inline commands stay neutralized.
-			reason = reconcileDiagnostic(strings.TrimSpace(attention.PromptText))
+			reason = reconcileDiagnostic(attention.PromptText)
 		}
 		if reason != "" {
-			body += "\n原因：" + reason
+			content, contentLabel = reason, "原因："
 		}
-		link = issueURL(detail.Task)
 	}
-	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
-		composeOutbound(body, link, mentions))
+
+	core, appendix := splitAttentionAppendix(content)
+	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
+	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
+
+	link := detail.PRURL
+	if feishu.AttentionLinkKind(link) != "PR" {
+		link = issueURL(detail.Task)
+		if feishu.AttentionLinkKind(link) != "Issue" {
+			link = ""
+		}
+	}
+
+	body := prefix
+	if attention.Kind == kindReconcile {
+		body += "\n" + instructions
+	}
+	if core != "" {
+		body += "\n" + contentLabel + core
+	}
+	if attention.Kind != kindReconcile && instructions != "" {
+		body += "\n" + instructions
+	}
+
+	cardCore := prefix
+	if core != "" {
+		if contentLabel != "" {
+			cardCore += "\n\n" + contentLabel
+		}
+		cardCore += "\n\n" + core
+	}
+	payload := composeOutbound(body, link, mentions)
+	payload.AttentionCard = &store.AttentionCard{
+		Phase: attention.Kind, Core: cardCore, Appendix: appendix,
+		Instructions: instructions, Link: link,
+	}
+	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)), payload)
+}
+
+var attentionAppendixHeading = regexp.MustCompile(`^#{1,6}[ \t]+(?:B\.[ \t]*)?技术证据附录(?:[ \t]+#+)?$`)
+
+func splitAttentionAppendix(text string) (core, appendix string) {
+	rest := text
+	for rest != "" {
+		line, next, _ := strings.Cut(rest, "\n")
+		if attentionAppendixHeading.MatchString(strings.TrimSpace(line)) {
+			return strings.TrimSpace(text[:len(text)-len(rest)]), strings.TrimSpace(next)
+		}
+		rest = next
+	}
+	return strings.TrimSpace(text), ""
 }
 
 var (
@@ -276,32 +321,11 @@ func reconcileReplyInstructions(pendingEffect string) string {
 	}
 }
 
-// Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered
-// summary so the complete approval/rework prompt, its explicit /approve
-// alternative and the chosen link always fit inside one Feishu message
-// (maxFeishuText, see composeOutbound).
 const (
-	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要：\n"
-	mergeReadyPrompt = "\n回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
-	// emptyReviewSummary replaces blank or content-less review reports so an
-	// approval message never ships an empty summary section.
+	mergeReadyHeader   = "✅ 任务已完成，等待合并审批。\n改动摘要："
+	mergeReadyPrompt   = "回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
 	emptyReviewSummary = "（审查报告为空）"
 )
-
-// mergeSummaryBudget sizes the summary between the fixed header and prompt so
-// the complete approval/rework prompt, its explicit /approve alternative and
-// the actually chosen link (composeOutbound appends it as "\n"+link, with room
-// for truncateRunes' ellipsis) always fit inside one Feishu message.
-func mergeSummaryBudget(link string) int {
-	used := utf8.RuneCountInString(mergeReadyHeader) + utf8.RuneCountInString(mergeReadyPrompt) + 1 // ellipsis
-	if link != "" {
-		used += utf8.RuneCountInString("\n" + link)
-	}
-	if budget := maxFeishuText - used; budget > 0 {
-		return budget
-	}
-	return 0
-}
 
 // reviewContentField is one review report content field decoded tolerantly:
 // a wrong-typed member never fails the surrounding object nor hides a valid
@@ -330,7 +354,7 @@ type reviewContent struct {
 }
 
 // mergeReviewSummary renders detail.ReviewReport as a human-readable merge
-// summary bounded to budget runes. A complete Markdown JSON envelope (the
+// summary. A complete Markdown JSON envelope (the
 // ```json code block form accepted by the daemon review protocol) is
 // unwrapped before parsing. Structured Review JSON shows decisionBrief (then
 // summary) with real newlines, matching the daemon review.Parse tagged
@@ -342,10 +366,10 @@ type reviewContent struct {
 // valid objects without a recognized review shape render the trimmed
 // original; review-shaped reports with empty content render a readable
 // placeholder.
-func mergeReviewSummary(report string, budget int) string {
+func mergeReviewSummary(report string) string {
 	trimmed := strings.TrimSpace(report)
 	if trimmed == "" {
-		return truncateRunes(emptyReviewSummary, budget)
+		return emptyReviewSummary
 	}
 	// Recognize the complete Markdown JSON envelope accepted by the daemon
 	// review protocol (apps/daemon/internal/review/protocol.go Parse): an
@@ -355,7 +379,7 @@ func mergeReviewSummary(report string, budget int) string {
 	if body, opened := strings.CutPrefix(trimmed, "```json\n"); opened {
 		inner, closed := strings.CutSuffix(body, "\n```")
 		if !closed {
-			return truncateRunes(trimmed, budget)
+			return trimmed
 		}
 		candidate = inner
 	}
@@ -364,7 +388,7 @@ func mergeReviewSummary(report string, budget int) string {
 	// null) keeps the original text, so a non-nil result is a decoded object.
 	var content *reviewContent
 	if err := json.Unmarshal([]byte(candidate), &content); err != nil || content == nil {
-		return truncateRunes(trimmed, budget)
+		return trimmed
 	}
 	// Literal escaped newlines (double-escaped JSON from model output)
 	// become real newlines, and trimming happens after normalization so
@@ -379,7 +403,7 @@ func mergeReviewSummary(report string, budget int) string {
 			continue // never decoded as a string: unusable without a valid sibling
 		}
 		if text := normalize(field.text); text != "" {
-			return truncateRunes(text, budget)
+			return text
 		}
 	}
 	if content.DecisionBrief.usable || content.Summary.usable || emptyObjectLiteral(candidate) {
@@ -387,10 +411,10 @@ func mergeReviewSummary(report string, budget int) string {
 		// decisionBrief/summary) or an empty object (emptyObjectLiteral
 		// tolerates whitespace left by the fence unwrap): placeholder rather
 		// than exposing the raw metadata/evidence envelope.
-		return truncateRunes(emptyReviewSummary, budget)
+		return emptyReviewSummary
 	}
 	// Valid JSON object without readable fields or review shape: original text.
-	return truncateRunes(trimmed, budget)
+	return trimmed
 }
 
 // emptyObjectLiteral reports whether candidate is an empty JSON object:

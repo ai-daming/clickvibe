@@ -553,6 +553,69 @@ func dedupeMentions(ids []string) []string {
 	return out
 }
 
+// exchangeThreadReply prepares a single strict, gated thread reply.
+func (c *Client) exchangeThreadReply(ctx context.Context, op, root, key, msgType, content string, beforeDispatch func(context.Context) error) (exchangeResult, error) {
+	if !validMessageID(root) || key == "" {
+		return exchangeResult{}, fmt.Errorf("%s: invalid topic or idempotency key", op)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"msg_type": msgType, "content": content,
+		"reply_in_thread": true, "uuid": idempotencyUUID(key),
+	})
+	if err != nil {
+		return exchangeResult{}, fmt.Errorf("%s: encode reply", op)
+	}
+	path := "/open-apis/im/v1/messages/" + url.PathEscape(root) + "/reply"
+	return c.exchange(ctx, op, http.MethodPost, path, payload, beforeDispatch)
+}
+
+// ReplyAttentionText sends the already bounded fallback through the same
+// gated exchange as the attention card. Ordinary text keeps its SDK path.
+func (c *Client) ReplyAttentionText(ctx context.Context, root, key, text string, mentionOpenIDs []string, beforeDispatch func(context.Context) error) (SentMessage, error) {
+	const op = "feishu reply attention text"
+	content, err := json.Marshal(map[string]string{"text": textWithMentions(text, mentionOpenIDs)})
+	if err != nil {
+		return SentMessage{}, fmt.Errorf("%s: encode content", op)
+	}
+	res, err := c.exchangeThreadReply(ctx, op, root, key, "text", string(content), beforeDispatch)
+	if err != nil {
+		return SentMessage{}, err
+	}
+	// Interpret this write as a text acknowledgement, even if the numeric
+	// rejection code is one also recognized by the card API.
+	code, ok := probeSemanticCode(res.body, res.truncated)
+	if res.status == http.StatusOK && ok && code != nil && authInvalidCode(*code) {
+		c.tokens.invalidateIf(res.usedToken)
+	}
+	switch {
+	case !ok || code == nil:
+		return SentMessage{}, fmt.Errorf("%s: reply not confirmed status=%d code=unknown", op, res.status)
+	case res.status != http.StatusOK || *code != 0:
+		return SentMessage{}, fmt.Errorf("%s: reply not confirmed status=%d code=%d", op, res.status, *code)
+	}
+	var ack struct {
+		Data *struct {
+			MessageID *string `json:"message_id"`
+			RootID    *string `json:"root_id"`
+			ThreadID  *string `json:"thread_id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(res.body, &ack) != nil || ack.Data == nil || ack.Data.MessageID == nil || !validMessageID(*ack.Data.MessageID) {
+		return SentMessage{}, fmt.Errorf("%s: missing message id status=%d code=%d", op, res.status, *code)
+	}
+	return SentMessage{MessageID: *ack.Data.MessageID, RootID: ptrStr(ack.Data.RootID), ThreadID: ptrStr(ack.Data.ThreadID)}, nil
+}
+
+func textWithMentions(text string, mentionOpenIDs []string) string {
+	trusted := dedupeMentions(mentionOpenIDs)
+	content := escapeAtMarkup(clipOutgoing(text, len(trusted)))
+	var tags []string
+	for _, id := range trusted {
+		tags = append(tags, fmt.Sprintf("\n<at user_id=%q></at>", id))
+	}
+	return content + strings.Join(tags, "")
+}
+
 // SendText sends text to a group, or replies in-thread when rootMessageID is
 // non-empty (reply_in_thread=true), with no mentions.
 func (c *Client) SendText(ctx context.Context, chatID, rootMessageID, text, key string) (SentMessage, error) {
@@ -578,18 +641,7 @@ func (c *Client) SendTextWithMentions(ctx context.Context, chatID, rootMessageID
 		return SentMessage{}, fmt.Errorf("%s: invalid reply message id", op)
 	}
 
-	// Trusted mention tags are appended after clipping, so they are never
-	// truncated away and the total stays within maxOutgoingRunes.
-	trusted := dedupeMentions(mentionOpenIDs)
-	content := escapeAtMarkup(clipOutgoing(text, len(trusted)))
-	// Trusted mentions only: each must match the exact Feishu open_id format.
-	var tags []string
-	for _, id := range trusted {
-		tags = append(tags, fmt.Sprintf("\n<at user_id=%q></at>", id))
-	}
-	full := content + strings.Join(tags, "")
-
-	payload, err := json.Marshal(map[string]string{"text": full})
+	payload, err := json.Marshal(map[string]string{"text": textWithMentions(text, mentionOpenIDs)})
 	if err != nil {
 		return SentMessage{}, fmt.Errorf("%s: encode content", op)
 	}

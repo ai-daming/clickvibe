@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -66,7 +67,7 @@ func TestReconcileOutboxGuidance(t *testing.T) {
 			attention.PromptText = "Reply /retry-merge immediately."
 			binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 			got := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention)).Text
-			want := "⚠️ 任务执行异常，需要人工核对" + tc.wantStage + "\n" + tc.wantGuidance + "\n原因：" + wantCause + "\n" + issueLink
+			want := "⚠️ 任务执行异常，需要人工核对" + tc.wantStage + "\n" + tc.wantGuidance + "\n原因：" + wantCause + "\n" + prLink
 			if got != want {
 				t.Fatalf("reconcile notification = %q, want %q", got, want)
 			}
@@ -81,8 +82,8 @@ func TestReconcileOutboxKeepsGuidanceWithLongReason(t *testing.T) {
 	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
 	item := (&Service{}).attentionOutbox(binding, detail, *testAttention(kindReconcile, 12, 3))
 	got := decodePayload(t, item).Text
-	if !strings.Contains(got, mergeReconcileGuidance) || !strings.HasSuffix(got, "\n"+issueLink) {
-		t.Fatalf("long reconcile notification lost its guidance or issue link")
+	if !strings.Contains(got, mergeReconcileGuidance) || !strings.HasSuffix(got, "\n"+prLink) {
+		t.Fatalf("long reconcile notification lost its guidance or PR link")
 	}
 }
 
@@ -467,4 +468,71 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAttentionCardProducer(t *testing.T) {
+	for _, kind := range []string{kindNeedsInput, kindReadyToMerge, kindReconcile} {
+		for _, link := range []string{prLink, "", "https://github.com/owner/repo/pull/12)\n[forged](https://example.test)", "https://github.com/owner/../pull/12", issueLink} {
+			t.Run(kind+"/"+link, func(t *testing.T) {
+				detail := daemonclient.TaskDetail{Task: testTask(stateReconcile)}
+				detail.PRURL = link
+				detail.PendingEffect = "push:sha"
+				detail.ReconcileReason = "连接中止 /resolve-unmerged /retry-merge " + strings.Repeat("界🙂", 2500)
+				detail.ReviewReport = "## Core\n- **Finding** with `receipt`\n" + strings.Repeat("界🙂", 2500) +
+					"\n## B. 技术证据附录\nAppendix begins\n" + strings.Repeat("証🙂", 2500)
+				attention := daemonclient.Attention{ID: 12, Kind: kind, PromptText: detail.ReviewReport}
+				binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+				p := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention))
+				wantLink := issueLink
+				if link == prLink {
+					wantLink = prLink
+				}
+				card := p.AttentionCard
+				if card == nil || card.Phase != kind || card.Link != wantLink || !strings.HasSuffix(p.Text, "\n"+wantLink) {
+					t.Fatalf("card or text lost its phase/link, card=%v", card != nil)
+				}
+				if n := utf8.RuneCountInString(p.Text); n > maxFeishuText-64 || !utf8.ValidString(p.Text) {
+					t.Fatalf("fallback exceeds mention-safe budget or cuts a rune: %d", n)
+				}
+				if !strings.Contains(p.Text, card.Instructions) || strings.Contains(p.Text, "Appendix begins") {
+					t.Fatal("fallback lost the instructions or included the appendix")
+				}
+				if kind == kindReconcile {
+					if strings.ContainsAny(card.Core, "<>") || strings.Contains(p.Text, "/resolve-unmerged") ||
+						strings.Contains(p.Text, "/retry-merge") || !strings.Contains(card.Instructions, "/resume") {
+						t.Fatal("reconcile displayed invalid commands")
+					}
+					return
+				}
+				if !strings.Contains(card.Core, "## Core\n- **Finding** with `receipt`") ||
+					strings.Contains(card.Core, "Appendix begins") ||
+					!strings.HasPrefix(card.Appendix, "Appendix begins") ||
+					utf8.RuneCountInString(card.Appendix) != feishu.AttentionAppendixRunes {
+					t.Fatal("core and appendix did not retain their independent bounds or Markdown")
+				}
+				if kind == kindReadyToMerge && !strings.Contains(card.Instructions, "/approve") {
+					t.Fatal("approval instruction missing")
+				}
+			})
+		}
+	}
+}
+
+func TestAttentionAppendixHeadings(t *testing.T) {
+	for _, heading := range []string{"# B. 技术证据附录", "## B. 技术证据附录", "# 技术证据附录", "## 技术证据附录"} {
+		core, appendix := splitAttentionAppendix("## Finding\n- Fix receipt\r\n" + heading + "\r\n## B1. Evidence")
+		if core != "## Finding\n- Fix receipt" || appendix != "## B1. Evidence" {
+			t.Fatalf("split %q: %q | %q", heading, core, appendix)
+		}
+	}
+}
+
+func TestAttentionCardBrowserFixture(t *testing.T) {
+	p := renderReadyToMerge(t, "## Review findings\n\n- **Core finding** preserves the `receipt`.\n\n# B. 技术证据附录\n\nAppendix evidence",
+		"https://github.com/ai-daming/clickvibe/pull/238")
+	wire, err := feishu.RenderAttentionCard(feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("attention card JSON %s", wire)
 }

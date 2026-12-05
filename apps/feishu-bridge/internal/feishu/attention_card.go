@@ -1,0 +1,136 @@
+package feishu
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// The core leaves room in the text fallback for the longest trusted footer,
+	// GitHub link, phase label and requester mention.
+	AttentionCoreRunes     = 2600
+	AttentionAppendixRunes = 3200
+)
+
+type AttentionCardContent struct {
+	Phase, Core, Appendix, Instructions, Link string
+}
+
+var (
+	attentionLink = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9-]{1,100}/([A-Za-z0-9_.-]{1,100})/(pull|issues)/[1-9][0-9]{0,19}$`)
+	encodedAngle  = regexp.MustCompile(`(?i)&(?:lt;|#0*60;?|#x0*3c;?)`)
+)
+
+// AttentionLinkKind accepts only canonical GitHub issue and PR targets that
+// are safe as literal Markdown destinations.
+func AttentionLinkKind(link string) string {
+	match := attentionLink.FindStringSubmatch(link)
+	if match == nil {
+		return ""
+	}
+	repo := match[1]
+	if repo == "." || repo == ".." {
+		return ""
+	}
+	if match[2] == "pull" {
+		return "PR"
+	}
+	return "Issue"
+}
+
+// AttentionMarkdown bounds one untrusted block on rune boundaries and
+// neutralizes Feishu's inline tag syntax while retaining standard Markdown.
+func AttentionMarkdown(text string, limit int) string {
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, strings.ReplaceAll(text, "\r\n", "\n"))
+	text = encodedAngle.ReplaceAllString(escapeAtMarkup(strings.TrimSpace(text)), "＜")
+	if utf8.RuneCountInString(text) > limit {
+		if limit < 1 {
+			return ""
+		}
+		return string([]rune(text)[:limit-1]) + "…"
+	}
+	return text
+}
+
+// ErrAttentionCardInvalid identifies a local failure before any Feishu write.
+var ErrAttentionCardInvalid = errors.New("invalid attention card")
+
+// RenderAttentionCard returns the exact Schema 2.0 content used on the wire.
+func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (string, error) {
+	phase := card.Phase
+	switch phase {
+	case "needs_input", "ready_to_merge":
+	case "reconcile_required":
+		phase = "reconcile"
+	default:
+		return "", fmt.Errorf("%w: unsupported phase", ErrAttentionCardInvalid)
+	}
+	if strings.TrimSpace(card.Core) == "" {
+		return "", fmt.Errorf("%w: missing core", ErrAttentionCardInvalid)
+	}
+	linkKind := AttentionLinkKind(card.Link)
+	if card.Link != "" && linkKind == "" {
+		return "", fmt.Errorf("%w: unsafe link", ErrAttentionCardInvalid)
+	}
+
+	plain := func(text string) map[string]string {
+		return map[string]string{"tag": "plain_text", "content": text}
+	}
+	markdown := func(text string) map[string]string {
+		return map[string]string{"tag": "markdown", "content": text}
+	}
+	// Account for the bridge's trusted introductory text above the bounded core.
+	elements := []any{markdown(AttentionMarkdown(card.Core, AttentionCoreRunes+128))}
+	if appendix := AttentionMarkdown(card.Appendix, AttentionAppendixRunes); appendix != "" {
+		elements = append(elements, map[string]any{
+			"tag": "collapsible_panel", "expanded": false,
+			"background_color": "grey", "padding": "8px",
+			"header":   map[string]any{"title": plain("技术证据附录")},
+			"elements": []any{markdown(appendix)},
+		})
+	}
+
+	var mentions []string
+	for _, id := range dedupeMentions(mentionOpenIDs) {
+		mentions = append(mentions, "<at id="+id+"></at>")
+	}
+	if len(mentions) > 0 {
+		elements = append(elements, markdown(strings.Join(mentions, " ")))
+	}
+	if card.Instructions != "" {
+		elements = append(elements, markdown(strings.ReplaceAll(escapeAtMarkup(card.Instructions), "\n", "\n\n")))
+	}
+	if linkKind != "" {
+		elements = append(elements, markdown("[查看 "+linkKind+"]("+card.Link+")"))
+	}
+
+	title, color := intakeCardHeader(IntakeCardContent{Phase: phase})
+	data, err := json.Marshal(map[string]any{
+		"schema": "2.0", "config": map[string]bool{"update_multi": true},
+		"header": map[string]any{"title": plain(title), "template": color},
+		"body":   map[string]any{"elements": elements},
+	})
+	if err != nil {
+		return "", fmt.Errorf("%w: encode content", ErrAttentionCardInvalid)
+	}
+	return string(data), nil
+}
+
+func (c *Client) ReplyAttentionCard(ctx context.Context, root, key string, card AttentionCardContent, mentions []string, beforeDispatch func(context.Context) error) (SentMessage, error) {
+	content, err := RenderAttentionCard(card, mentions)
+	if err != nil {
+		return SentMessage{}, err
+	}
+	return c.replyCard(ctx, "feishu reply attention card", root, key, content, beforeDispatch)
+}

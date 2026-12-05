@@ -31,11 +31,13 @@ type Outbox struct {
 // sender layer interprets it to post a text reply with optional mentions,
 // an emoji reaction on ReplyTo, or both.
 type OutboundPayload struct {
-	Text           string      `json:"text,omitempty"`
-	MentionOpenIDs []string    `json:"mention_open_ids,omitempty"`
-	Reaction       string      `json:"reaction,omitempty"`
-	ReplyTo        string      `json:"reply_to,omitempty"`
-	IntakeCard     *IntakeCard `json:"intake_card,omitempty"`
+	Text              string            `json:"text,omitempty"`
+	MentionOpenIDs    []string          `json:"mention_open_ids,omitempty"`
+	Reaction          string            `json:"reaction,omitempty"`
+	ReplyTo           string            `json:"reply_to,omitempty"`
+	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
+	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
+	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
 	// ScanRepo marks a discovery-scan operation item for the named repo.
 	ScanRepo string `json:"scan_repo,omitempty"`
 	// ExecutionCardPatchMessageID is the dispatch checkpoint written only by

@@ -270,21 +270,11 @@ func (c *Client) patchCard(ctx context.Context, op, messageID string, card Intak
 // UUID deduplication reconciles a later retry of an ambiguous create. See
 // intakeCardCreateAck for the acknowledgement contract.
 func (c *Client) ReplyIntakeCard(ctx context.Context, root, key string, card IntakeCardContent) (SentMessage, error) {
-	const op = "feishu reply intake card"
-	if !validMessageID(root) || key == "" {
-		return SentMessage{}, fmt.Errorf("%s: invalid topic or idempotency key", op)
-	}
-	payload, err := json.Marshal(map[string]any{
-		"msg_type": "interactive", "content": intakeCardJSON(card),
-		"reply_in_thread": true, "uuid": idempotencyUUID(key),
-	})
-	if err != nil {
-		return SentMessage{}, fmt.Errorf("%s: encode card content", op)
-	}
-	// root is format-validated above; the escape is belt-and-braces so the
-	// segment can never change URL structure.
-	path := "/open-apis/im/v1/messages/" + url.PathEscape(root) + "/reply"
-	res, err := c.exchange(ctx, op, http.MethodPost, path, payload, nil)
+	return c.replyCard(ctx, "feishu reply intake card", root, key, intakeCardJSON(card), nil)
+}
+
+func (c *Client) replyCard(ctx context.Context, op, root, key, content string, beforeDispatch func(context.Context) error) (SentMessage, error) {
+	res, err := c.exchangeThreadReply(ctx, op, root, key, "interactive", content, beforeDispatch)
 	if err != nil {
 		return SentMessage{}, err
 	}

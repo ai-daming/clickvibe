@@ -76,6 +76,10 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			}
 			payload := decodePayload(t, item)
 			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantRetry)
+			if payload.AttentionCard == nil || payload.AttentionCard.Phase != kindReconcile {
+				t.Fatal("reconcile card missing from stored notification")
+			}
+			assertReconcileCommands(t, payload.AttentionCard.Instructions, tc.wantResume, tc.wantRetry)
 			// The notification outbox annotates the correct known stage.
 			if tc.wantStage != "" && !strings.Contains(payload.Text, tc.wantStage) {
 				t.Fatalf("reconcile outbox missing the %s stage annotation: %q", tc.wantStage, payload.Text)
