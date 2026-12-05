@@ -1,9 +1,11 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -339,10 +341,19 @@ func TestExecutionAuditResumesAppliedDetachedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate shutdown in the gap between acceptance and enqueue.
+	// The verdict transaction commits the milestone even without a Publisher
+	// attached. Drop the unclaimed marker to materialize an older persisted
+	// outcome that lost its outbox row, then let the applied resume replay
+	// repair it through the legacy entry.
 	err = engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
 		binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, raw, run.ID)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec(`DELETE FROM audit_events WHERE task_id=?`, task.ID)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	engine.Publisher = audit.NewPublisher(engine.Store, nil, engine.ResolveRepo, nil)
@@ -749,4 +760,412 @@ esac
 			}
 		})
 	}
+}
+
+// waitAuditPost waits for the publisher's first milestone POST.
+func waitAuditPost(t *testing.T, posts <-chan string) string {
+	t.Helper()
+	select {
+	case body := <-posts:
+		return body
+	case <-time.After(3 * time.Second):
+		t.Fatal("publisher never posted the review milestone")
+		return ""
+	}
+}
+
+// changesVerdictText renders a valid ordinary CHANGES_REQUIRED verdict.
+func changesVerdictText(summary string) string {
+	return fmt.Sprintf(`{"decision":"CHANGES_REQUIRED","baseline":%q,"breakerState":"NORMAL","scopeAudit":"NOT_REQUIRED","summary":%q,"findings":["add it"]}`,
+		reviewCandidateHEAD, summary)
+}
+
+// TestExecutionAuditCommitsChangesRequiredWithMilestone pins the durable
+// accepted CHANGES_REQUIRED milestone (issue #224): the ordinary verdict
+// transaction commits the Running next-round state and the sanitized
+// Review/run milestone together; the publisher drains exactly one marker
+// POST; the legacy replay entry and the durable claim never duplicate the
+// accepted marker; and the outbound evidence withholds the private reply
+// and steering the envelope judged.
+func TestExecutionAuditCommitsChangesRequiredWithMilestone(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	const private = "synthetic private reply from the operator"
+	if _, err := engine.Store.UpdateTask(t.Context(), task.ID, store.Reviewing, func(row *store.Task) error {
+		row.ReplyText = private
+		row.Steering = []string{"private steering: " + private}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := changesVerdictText("mentions " + private)
+	binding.Result = &reviewerTurnResult{Text: raw, SessionID: "sess-1"}
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	verdict, err := review.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The dispatcher starts only after the committed milestone and the
+	// dropped probe are verified, so no concurrent drain races the assertions.
+	posts := make(chan string, 2)
+	engine.Publisher = audit.NewPublisher(engine.Store, auditCommentEndpoint(func(_ context.Context, got config.Repo, issue int, body string) (github.Comment, error) {
+		if got.Repo != repo.Repo || issue != task.IssueNumber {
+			t.Errorf("review POST target = %s#%d", got.Repo, issue)
+		}
+		posts <- body
+		return github.Comment{ID: 1}, nil
+	}), engine.ResolveRepo, nil)
+
+	// The deferred foreign key requires the exact known marker at the verdict
+	// commit, so the previous two-transaction producer fails the state write.
+	key := fmt.Sprintf("review/run=%d", run.ID)
+	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		if _, err := tx.Exec(`CREATE TABLE review_verdict_probe (
+			task_id TEXT, marker_key TEXT,
+			FOREIGN KEY(task_id, marker_key) REFERENCES audit_events(task_id, marker_key)
+			DEFERRABLE INITIALLY DEFERRED)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`CREATE TRIGGER require_review_audit_at_commit
+			AFTER UPDATE OF state ON tasks WHEN NEW.state = 'running'
+			BEGIN INSERT INTO review_verdict_probe VALUES (NEW.id, '` + key + `'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, raw, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if task.State != store.Running || task.ResumeState != "" || task.ReviewRounds != 1 || task.ReviewReport != raw {
+		t.Fatalf("changes-required verdict did not commit: state=%s resume=%q rounds=%d report=%v",
+			task.State, task.ResumeState, task.ReviewRounds, task.ReviewReport == raw)
+	}
+	events, err := engine.Store.AuditEvents(t.Context(), 10)
+	if err != nil || len(events) != 1 || events[0].Key != key || events[0].Round != run.ID ||
+		events[0].Decision != store.AuditChangesRequired || events[0].Version != store.AuditEventVersion {
+		t.Fatalf("changes-required outbox = %+v, %v", events, err)
+	}
+	// The probe row pins the outbox row, so drop the probe before the claim
+	// can retire it.
+	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		if _, err := tx.Exec(`DROP TRIGGER require_review_audit_at_commit`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`DROP TABLE review_verdict_probe`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(events[0].Evidence, private) {
+		t.Fatalf("review evidence leaked private content: %s", events[0].Evidence)
+	}
+	stop := startRunnerAudit(t, engine.Publisher)
+	body := waitAuditPost(t, posts)
+	if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(task.ID, store.AuditReview, key)) ||
+		!strings.Contains(body, "REQUEST_CHANGES (round 1)") ||
+		strings.Contains(body, private) {
+		t.Fatalf("changes-required POST = %s", body)
+	}
+
+	// The legacy replay entry and the durable claim never duplicate the
+	// accepted marker, whatever the ordering with the first attempt.
+	engine.enqueueReview(t.Context(), task, run.ID, run.Attempt, binding.CandidateHEAD, *verdict)
+	if events, err = engine.Store.AuditEvents(t.Context(), 10); err != nil || len(events) != 0 {
+		t.Fatalf("replayed changes-required outbox = %+v, %v", events, err)
+	}
+	if len(posts) != 0 {
+		t.Fatalf("accepted review milestone posted more than once: %d extra", len(posts))
+	}
+	stop()
+}
+
+// TestExecutionAuditChangesRequiredSurvivesAuditEnqueueFailure pins the
+// best-effort boundary of the durable accepted verdict: a real local insert
+// failure inside the verdict transaction keeps the committed verdict with
+// zero partial outbox rows and exactly one bounded single-line warning, and
+// the legacy replay entry repairs the lost milestone exactly once while the
+// durable claim keeps any further re-entry suppressed.
+func TestExecutionAuditChangesRequiredSurvivesAuditEnqueueFailure(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+	run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+	binding, err := loadReviewContinuation(run, &task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := changesVerdictText("missing test")
+	binding.Result = &reviewerTurnResult{Text: raw, SessionID: "sess-1"}
+	if err := saveReviewContinuation(run, binding); err != nil {
+		t.Fatal(err)
+	}
+	verdict, err := review.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	const privatePhrase = "synthetic private trigger phrase"
+	const privateToken = "ghp_SyntheticTriggerToken"
+	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER reject_review_audit AFTER INSERT ON audit_events
+			BEGIN SELECT RAISE(FAIL, 'fixture trigger quoted ` + privatePhrase + ` and ` + privateToken + `
+second trigger line'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engine.Publisher = audit.NewPublisher(engine.Store, nil, engine.ResolveRepo, nil)
+
+	if err := engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+		binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, raw, run.ID); err != nil {
+		t.Fatalf("isolated audit failure must not fail the verdict: %v", err)
+	}
+	if task.State != store.Running || task.ReviewRounds != 1 {
+		t.Fatalf("verdict did not stay committed: state=%s rounds=%d", task.State, task.ReviewRounds)
+	}
+	if events, err := engine.Store.AuditEvents(t.Context(), 10); err != nil || len(events) != 0 {
+		t.Fatalf("failed enqueue left partial outbox rows: %+v, %v", events, err)
+	}
+	out := logs.String()
+	// The warning stays one line carrying milestone/task and only the safe
+	// typed SQLite code; the raw multi-line SQL cause with its quoted private
+	// phrase and token never reaches the log.
+	if !strings.Contains(out, "audit enqueue failed") || !strings.Contains(out, "milestone=review") ||
+		!strings.Contains(out, "task=") || !strings.Contains(out, "sqlite code") ||
+		strings.Contains(out, privatePhrase) || strings.Contains(out, privateToken) ||
+		strings.Contains(out, "fixture trigger") || strings.Contains(out, "second trigger line") ||
+		strings.Contains(out, "RAISE") ||
+		strings.Count(strings.TrimSpace(out), "\n") != 0 ||
+		strings.Count(out, "audit enqueue failed") != 1 {
+		t.Fatalf("enqueue warning leaked the raw SQL cause or lost the safe code: %s", out)
+	}
+
+	// Drop the trigger: the legacy replay entry repairs the lost milestone
+	// exactly once, and the durable claim keeps any re-entry suppressed.
+	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		_, err := tx.Exec(`DROP TRIGGER reject_review_audit`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engine.enqueueReview(t.Context(), task, run.ID, run.Attempt, binding.CandidateHEAD, *verdict)
+	key := fmt.Sprintf("review/run=%d", run.ID)
+	events, err := engine.Store.AuditEvents(t.Context(), 10)
+	if err != nil || len(events) != 1 || events[0].Key != key || events[0].Decision != store.AuditChangesRequired {
+		t.Fatalf("repaired changes-required outbox = %+v, %v", events, err)
+	}
+	claimed, ok, err := engine.Store.ClaimAuditEvent(t.Context())
+	if err != nil || !ok || claimed.Key != key {
+		t.Fatalf("claim = %+v ok=%v, %v", claimed, ok, err)
+	}
+	engine.enqueueReview(t.Context(), task, run.ID, run.Attempt, binding.CandidateHEAD, *verdict)
+	if events, err = engine.Store.AuditEvents(t.Context(), 10); err != nil || len(events) != 0 {
+		t.Fatalf("attempted marker re-queued: %+v, %v", events, err)
+	}
+}
+
+// TestExecutionAuditReviewVerdictBoundariesCommitMilestones covers the
+// accepted-verdict boundaries around the ordinary changes-required round:
+// WAIT, the round-limit and design-trip escalations, and both approvals all
+// commit their exact state, resume marker, round count and one sanitized
+// review milestone in the same transaction.
+func TestExecutionAuditReviewVerdictBoundariesCommitMilestones(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		mergePolicy string
+		maxRounds   int
+		designTrips int
+		state       string
+		resume      string
+		rounds      int
+		decision    string
+		attention   string
+		promptPart  string
+	}{
+		{"wait", fmt.Sprintf(`{"decision":"WAIT","baseline":%q,"summary":"blocked","decisionBrief":"needs input"}`,
+			reviewCandidateHEAD), "manual", 3, 0, store.NeedsInput, store.Reviewing, 0, store.AuditWait,
+			"needs_input", "审查遇到需要人工处理的阻断。处理后回复即可重新审查。"},
+		{"changes-escalated", changesVerdictText("over the limit"),
+			"manual", 1, 0, store.NeedsInput, store.Running, 1, store.AuditChangesRequired,
+			"needs_input", "达到配置的审查轮次上限。请确认如何处理以下审查发现。"},
+		{"design-trip", fmt.Sprintf(`{"decision":"CHANGES_REQUIRED","baseline":%q,"breakerState":"DESIGN_TRIPPED","scopeAudit":"INCOMPLETE","summary":"architecture reset","findings":["rework"]}`,
+			reviewCandidateHEAD), "manual", 3, 1, store.NeedsInput, store.Running, 1, store.AuditChangesRequired,
+			"needs_input", "连续 1 轮独立审查判定设计熔断"},
+		{"approve-manual", approveVerdictText(),
+			"manual", 3, 0, store.ReadyToMerge, "", 1, store.AuditApprove,
+			"ready_to_merge", "https://github.com/testorg/project/pull/21"},
+		{"approve-auto", approveVerdictText(),
+			"auto-if-green", 3, 0, store.Merging, "", 1, store.AuditApprove,
+			"", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, _, wsDir := newReviewerFixture(t)
+			repo.MergePolicy, repo.MaxReviewRounds, repo.MaxConsecutiveDesignTrips =
+				tc.mergePolicy, tc.maxRounds, tc.designTrips
+			session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+			run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+			binding, err := loadReviewContinuation(run, &task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := tc.raw
+			binding.Result = &reviewerTurnResult{Text: raw, SessionID: "sess-1"}
+			if err := saveReviewContinuation(run, binding); err != nil {
+				t.Fatal(err)
+			}
+			verdict, err := review.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine.Publisher = audit.NewPublisher(engine.Store, nil, engine.ResolveRepo, nil)
+			if err := engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+				binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, raw, run.ID); err != nil {
+				t.Fatal(err)
+			}
+			if task.State != tc.state || task.ResumeState != tc.resume || task.ReviewRounds != tc.rounds {
+				t.Fatalf("committed state=%s resume=%q rounds=%d, want %s/%q/%d",
+					task.State, task.ResumeState, task.ReviewRounds, tc.state, tc.resume, tc.rounds)
+			}
+			key := fmt.Sprintf("review/run=%d", run.ID)
+			events, err := engine.Store.AuditEvents(t.Context(), 10)
+			if err != nil || len(events) != 1 || events[0].Key != key || events[0].Decision != tc.decision {
+				t.Fatalf("boundary outbox = %+v, %v (want exactly %s)", events, err, key)
+			}
+			// The persisted verdict, its milestone and the attention survive a
+			// hard reopen exactly as committed; automatic approval parks no
+			// attention and continues into delivery directly.
+			if err := engine.Store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := store.Open(filepath.Join(wsDir, "..", "..", "state.sqlite"), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			engine.Store = reopened
+			task, err = reopened.Task(t.Context(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.State != tc.state || task.ResumeState != tc.resume || task.ReviewRounds != tc.rounds ||
+				task.ReviewReport != raw {
+				t.Fatalf("reopened state=%s resume=%q rounds=%d report=%v",
+					task.State, task.ResumeState, task.ReviewRounds, task.ReviewReport == raw)
+			}
+			if events, err = reopened.AuditEvents(t.Context(), 10); err != nil || len(events) != 1 ||
+				events[0].Key != key || events[0].Decision != tc.decision {
+				t.Fatalf("reopened outbox = %+v, %v (want exactly %s)", events, err, key)
+			}
+			attention, err := reopened.OpenAttention(t.Context(), task.ID)
+			if tc.attention == "" {
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("unexpected attention = %+v, %v", attention, err)
+				}
+				return
+			}
+			if err != nil || attention.Kind != tc.attention || !strings.Contains(attention.Prompt, tc.promptPart) {
+				t.Fatalf("attention = %+v, %v (want %s with %q)", attention, err, tc.attention, tc.promptPart)
+			}
+		})
+	}
+}
+
+// TestExecutionAuditReviewMilestoneIdentifiesExactRun pins the run-scoped
+// marker: two reviewer runs on the same logical round commit two distinct
+// milestones that drain in order, each POST carrying its own run identity.
+func TestExecutionAuditReviewMilestoneIdentifiesExactRun(t *testing.T) {
+	engine, task, repo, _, wsDir := newReviewerFixture(t)
+	waitRaw := fmt.Sprintf(`{"decision":"WAIT","baseline":%q,"summary":"blocked","decisionBrief":"needs input"}`,
+		reviewCandidateHEAD)
+	verdict, err := review.Parse(waitRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The dispatcher starts only after both verdicts committed, so the outbox
+	// assertions see the FIFO pair before the drain retires the rows.
+	posts := make(chan string, 2)
+	engine.Publisher = audit.NewPublisher(engine.Store, auditCommentEndpoint(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+		posts <- body
+		return github.Comment{ID: 1}, nil
+	}), engine.ResolveRepo, nil)
+
+	runReview := func() store.Run {
+		session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
+		run := seedHotDetachedReview(t, engine, &task, repo, wsDir, session)
+		binding, err := loadReviewContinuation(run, &task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding.Result = &reviewerTurnResult{Text: waitRaw, SessionID: "sess-1"}
+		if err := saveReviewContinuation(run, binding); err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.completeReview(t.Context(), &task, repo, Workspace{Dir: wsDir},
+			binding.CandidateHEAD, binding.FrozenBase, binding.PRDigest, verdict, waitRaw, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	run1 := runReview()
+	// The human reply resolves the open attention and re-enters the same
+	// logical round without incrementing it.
+	if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		if err := tx.ResolveAttention(attention, "control_api", "fixture reply"); err != nil {
+			return err
+		}
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.State, current.ResumeState = store.Reviewing, ""
+		return tx.SaveTask(&current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if task, err = engine.Store.Task(t.Context(), task.ID); err != nil {
+		t.Fatal(err)
+	}
+	run2 := runReview()
+	if run1.ID == run2.ID || task.ReviewRounds != 0 {
+		t.Fatalf("runs %d/%d rounds=%d, want distinct runs on the same logical round",
+			run1.ID, run2.ID, task.ReviewRounds)
+	}
+	first, second := fmt.Sprintf("review/run=%d", run1.ID), fmt.Sprintf("review/run=%d", run2.ID)
+	events, err := engine.Store.AuditEvents(t.Context(), 10)
+	if err != nil || len(events) != 2 || events[0].Key != first || events[1].Key != second ||
+		events[0].Round != run1.ID || events[1].Round != run2.ID {
+		t.Fatalf("exact-run outbox = %+v, %v", events, err)
+	}
+	for _, event := range events {
+		if !strings.Contains(event.Evidence, `"round":1`) || strings.Contains(event.Evidence, `"round":2`) {
+			t.Fatalf("milestone %s lost the shared logical round: %s", event.Key, event.Evidence)
+		}
+	}
+	stop := startRunnerAudit(t, engine.Publisher)
+	for _, key := range []string{first, second} {
+		body := waitAuditPost(t, posts)
+		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(task.ID, store.AuditReview, key)) {
+			t.Fatalf("POST did not carry %s: %s", key, body)
+		}
+	}
+	if len(posts) != 0 {
+		t.Fatalf("exact-run milestones posted more than once: %d extra", len(posts))
+	}
+	stop()
 }

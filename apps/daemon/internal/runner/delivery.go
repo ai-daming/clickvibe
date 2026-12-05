@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -1000,16 +999,16 @@ func (e *Engine) commitMergedTask(ctx context.Context, task *store.Task, pr merg
 		return err
 	}
 	*task = merged
-	if auditErr != nil {
-		slog.Warn("audit enqueue failed", "milestone", "merge", "task", merged.ID,
-			"cause", github.SummarizeDiagnostic(auditErr.Error()))
-	} else if e.Publisher != nil {
-		e.Publisher.Wake()
-	}
+	e.settleAuditTx("merge", merged.ID, auditErr)
 	return nil
 }
 
+// readyToMergePrompt is the manual approval prompt shared by the verdict
+// transaction and the readyForApproval entry.
+func readyToMergePrompt(task *store.Task) string {
+	return "审查已通过，请确认是否合并 " + task.PRURL + "。"
+}
+
 func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task)) error {
-	return e.setAttention(ctx, task, store.ReadyToMerge, "ready_to_merge",
-		"审查已通过，请确认是否合并 "+task.PRURL+"。", update)
+	return e.setAttention(ctx, task, store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task), update)
 }

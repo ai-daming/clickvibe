@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
@@ -184,46 +185,47 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		}
 	}
 	round := task.ReviewRounds + 1
+	var state, kind, prompt, resume string
 	switch {
 	case verdict.Decision == review.Wait:
 		brief := strings.TrimSpace(verdict.DecisionBrief)
 		if brief == "" {
 			brief = verdict.Summary
 		}
-		prompt := "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n" + safeAttentionReport(brief)
-		err = e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			applyVerdict(t)
-			t.ResumeState = store.Reviewing
-		})
+		state, kind, prompt, resume = store.NeedsInput, "needs_input",
+			"审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n\n"+safeAttentionReport(brief), store.Reviewing
 	case verdict.Decision == review.Approve && repo.MergePolicy == "manual":
-		err = e.readyForApproval(ctx, task, applyVerdict)
+		state, kind, prompt = store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task)
 	case verdict.Decision == review.Approve:
-		err = e.update(ctx, task, applyVerdict)
+		state = task.State
 	case round >= repo.MaxReviewRounds:
-		prompt := "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n" + safeAttentionReport(verdict.Summary)
-		err = e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			applyVerdict(t)
-			t.ResumeState = store.Running
-		})
+		state, kind, prompt, resume = store.NeedsInput, "needs_input",
+			"达到配置的审查轮次上限。请确认如何处理以下审查发现。\n\n"+safeAttentionReport(verdict.Summary), store.Running
 	// A zero limit disables early escalation.
 	case repo.MaxConsecutiveDesignTrips > 0 && designTrip &&
 		task.ConsecutiveDesignTrips+1 >= repo.MaxConsecutiveDesignTrips:
-		prompt := designTripPrompt(task.ConsecutiveDesignTrips+1, verdict, task)
-		err = e.setAttention(ctx, task, store.NeedsInput, "needs_input", prompt, func(t *store.Task) {
-			applyVerdict(t)
-			t.ResumeState = store.Running
-		})
+		state, kind, prompt, resume = store.NeedsInput, "needs_input",
+			designTripPrompt(task.ConsecutiveDesignTrips+1, verdict, task), store.Running
 	default:
-		err = e.update(ctx, task, func(t *store.Task) {
-			applyVerdict(t)
-			t.State = store.Running
-		})
+		state = store.Running
 	}
+	// The accepted verdict and its review milestone commit in ONE transaction
+	// (issue #224), so a hard interruption can no longer lose the audit; an
+	// isolated enqueue failure keeps the verdict and settles postcommit.
+	milestone := func(ctx context.Context, tx *store.Tx, current *store.Task) error {
+		if len(runID) == 0 {
+			return nil
+		}
+		return audit.EnqueueReviewTx(ctx, tx, *current, runID[0], round, current.PRNumber, head, *verdict)
+	}
+	err = e.commitTaskTx(ctx, task, state, kind, prompt, nil, func(t *store.Task) {
+		applyVerdict(t)
+		if resume != "" {
+			t.ResumeState = resume
+		}
+	}, milestone)
 	if err != nil {
 		return err
-	}
-	if len(runID) != 0 {
-		e.enqueueReview(ctx, *task, runID[0], round, head, *verdict)
 	}
 	if verdict.Decision == review.Approve && repo.MergePolicy != "manual" {
 		return e.afterReview(ctx, task, repo, ws)
@@ -231,6 +233,9 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 	return nil
 }
 
+// enqueueReview is the best-effort legacy replay entry repairing milestones
+// for verdicts committed before the verdict transaction existed or whose
+// isolated enqueue failed; the store skips queued or claimed markers.
 func (e *Engine) enqueueReview(ctx context.Context, task store.Task, runID int64, round int, head string, verdict review.Verdict) {
 	if e.Publisher == nil {
 		return

@@ -761,6 +761,8 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 		return e.settleReviewerCIHandoff(ctx, old, ws, scratch, session, writer, notify)
 	}
 	if applied {
+		// The legacy replay entry: repairs a review milestone whose verdict
+		// landed without its outbox row; queued or claimed markers stay skipped.
 		e.enqueueReview(ctx, task, run.ID, run.Attempt, binding.CandidateHEAD, *parsed)
 		return e.resumeAppliedReviewer(ctx, task, run, binding, ws, scratch, session, writer, notify)
 	}

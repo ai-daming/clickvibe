@@ -90,23 +90,26 @@ func validateTarget(task store.Task) error {
 	return nil
 }
 
-// EnqueueReview saves a milestone identified by the actual reviewer run.
-// The outbound envelope is judged against the LATEST persisted task row and
-// its resolved reply history, read in ONE local SQLite snapshot, so a stale
-// runner task snapshot can never leak steering or replies stored after the
-// snapshot was taken.
-func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID int64, round, pr int, head string, verdict review.Verdict) error {
+// buildReviewMilestone serializes the sanitized outbound review evidence
+// shared by both enqueue entries: the durable accepted-verdict transaction
+// and the legacy replay enqueue. privacy must already be judged over the
+// latest persisted task row and its resolved reply history — inside the
+// verdict transaction for the durable entry, from one store snapshot for
+// the replay — so a stale runner snapshot can never leak steering or
+// replies the envelope did not observe. A privacy read failure fails
+// closed: both entries then carry the same unreadable envelope and only
+// the typed metadata stays available.
+func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round, pr int,
+	head string, verdict review.Verdict) (store.AuditEvent, error) {
 	if err := validateTarget(task); err != nil {
-		return err
+		return store.AuditEvent{}, err
 	}
 	if runID <= 0 || round <= 0 || pr <= 0 || !headPattern.MatchString(head) || decisionLabel(verdict.Decision) == "" {
-		return errors.New("invalid audit review metadata")
+		return store.AuditEvent{}, errors.New("invalid audit review metadata")
 	}
-	privacy, err := p.envelopeSnapshot(ctx, task.ID)
-	if err != nil {
-		// The snapshot read itself failed: the envelope fails closed and the
-		// dynamic fields are withheld; typed review metadata stays available.
-		privacy = &Privacy{suspect: reasonUnreadable}
+	event := store.AuditEvent{
+		TaskID: task.ID, Kind: store.AuditReview, Key: fmt.Sprintf("review/run=%d", runID),
+		Round: runID, Decision: verdict.Decision,
 	}
 	safeLine := func(text string) string {
 		return foldLine(privacy.Text(text).String())
@@ -144,10 +147,56 @@ func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID in
 		}
 		addFinding(finding)
 	}
-	return p.enqueue(ctx, store.AuditEvent{
-		TaskID: task.ID, Kind: store.AuditReview, Key: fmt.Sprintf("review/run=%d", runID),
-		Round: runID, Decision: verdict.Decision,
-	}, evidence)
+	return encodeEvidence(event, evidence)
+}
+
+// EnqueueReview saves a milestone identified by the actual reviewer run.
+// The outbound envelope is judged against the LATEST persisted task row and
+// its resolved reply history, read in ONE local SQLite snapshot, so a stale
+// runner task snapshot can never leak steering or replies stored after the
+// snapshot was taken. A snapshot read failure fails closed and the dynamic
+// fields are withheld; typed review metadata stays available.
+func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID int64, round, pr int, head string, verdict review.Verdict) error {
+	privacy, err := p.envelopeSnapshot(ctx, task.ID)
+	if err != nil {
+		// Any snapshot failure — including a commit failure after an already
+		// loaded envelope — fails closed with the unreadable provenance; the
+		// typed review metadata stays available.
+		privacy = &Privacy{suspect: reasonUnreadable}
+	}
+	event, err := buildReviewMilestone(privacy, task, runID, round, pr, head, verdict)
+	if err != nil {
+		return err
+	}
+	return p.enqueueEvent(ctx, event)
+}
+
+// EnqueueReviewTx appends the same validated review milestone inside the
+// caller's accepted-verdict transaction, so the verdict state/attention
+// write and its milestone commit or roll back together (issue #224). It is
+// a package function on purpose: persistence depends only on SQLite, with
+// no Publisher state, no transport, and no dispatcher wake — the producer
+// wakes Run only after its transaction has committed, and the poll timer
+// still drains rows written without a wake. The privacy envelope is loaded
+// INSIDE the transaction from the post-mutation task row and its resolved
+// reply history before any evidence is serialized. A local enqueue failure
+// is undone behind a savepoint and returned for the caller's best-effort
+// handling. An identity the claim journal already holds, or a pending
+// duplicate, is silently skipped, so a recovered or replayed verdict can
+// never re-queue an attempted or already queued milestone.
+func EnqueueReviewTx(ctx context.Context, tx *store.Tx, task store.Task, runID int64, round, pr int,
+	head string, verdict review.Verdict) error {
+	privacy, err := LoadPrivacy(ctx, tx, task)
+	if err != nil {
+		// The same unreadable envelope the replay entry uses on any privacy
+		// read failure, so evidence redaction stays consistent between paths.
+		privacy = &Privacy{suspect: reasonUnreadable}
+	}
+	event, err := buildReviewMilestone(privacy, task, runID, round, pr, head, verdict)
+	if err != nil {
+		return err
+	}
+	return tx.EnqueueAuditEventIsolated(event)
 }
 
 // envelopeSnapshot loads the latest persisted task and its resolved reply
@@ -278,6 +327,13 @@ func (p *Publisher) enqueue(ctx context.Context, event store.AuditEvent, evidenc
 	if err != nil {
 		return err
 	}
+	return p.enqueueEvent(ctx, event)
+}
+
+// enqueueEvent persists an already-encoded milestone and wakes the
+// dispatcher. The durable claim still limits every marker to one POST
+// attempt regardless of how often it was enqueued.
+func (p *Publisher) enqueueEvent(ctx context.Context, event store.AuditEvent) error {
 	if err := p.store.EnqueueAuditEvent(ctx, event); err != nil {
 		return err
 	}

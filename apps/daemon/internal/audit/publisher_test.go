@@ -926,3 +926,128 @@ func TestPublisherEnqueueMergeTxJoinsCallerTransaction(t *testing.T) {
 	dormant.Wake()
 	(&Publisher{}).Wake()
 }
+
+// TestPublisherEnqueueReviewTxJoinsCallerTransaction pins the durable
+// accepted-verdict entry (issue #224): the sanitized review milestone joins
+// the caller's transaction and is byte-identical to the legacy replay
+// builder's output; caller rollbacks and metadata validation failures
+// persist nothing; and an identity that is already queued or already
+// claimed stays silently skipped so a replayed verdict can never re-queue
+// an attempted milestone.
+func TestPublisherEnqueueReviewTxJoinsCallerTransaction(t *testing.T) {
+	ctx := t.Context()
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	verdict := review.Verdict{
+		Decision: review.ChangesRequired,
+		Summary:  "token ghp_FixturePassword quoted " + publisherReply,
+		Findings: []string{"Fix docs/issue-contract.md"},
+	}
+
+	// A resolved private reply joins the envelope the transaction judges, so
+	// both enqueue paths redact it from the serialized evidence.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.NewAttention(task, store.NeedsInput, "fixture question"); err != nil {
+			return err
+		}
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, "control_api", publisherReply)
+	}))
+
+	// The milestone joins the caller's transaction: a companion task write
+	// and the sanitized review evidence commit together, judged over the
+	// transactional task row.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		if _, err := tx.Exec(`UPDATE tasks SET state='running' WHERE id=?`, task.ID); err != nil {
+			return err
+		}
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		return EnqueueReviewTx(ctx, tx, current, 17, 2, 7, publisherHead, verdict)
+	}))
+	pending, err := db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 || pending[0].ID == 0 {
+		t.Fatalf("pending rows after the committed review transaction = %+v", pending)
+	}
+	pending[0].ID = 0
+	want, err := func() (store.AuditEvent, error) {
+		// The committed transaction judged the same envelope the replay
+		// entry's latest-row snapshot produces, so the outputs match exactly.
+		privacy, _ := NewPublisher(db, nil, nil, nil).envelopeSnapshot(ctx, task.ID)
+		return buildReviewMilestone(privacy, task, 17, 2, 7, publisherHead, verdict)
+	}()
+	requirePublisherOK(t, err)
+	if pending[0] != want {
+		t.Fatalf("durable review milestone = %+v, want the shared builder output %+v", pending[0], want)
+	}
+	if strings.Contains(pending[0].Evidence, publisherReply) || strings.Contains(pending[0].Evidence, "ghp_FixturePassword") {
+		t.Fatalf("durable review evidence leaked private content: %s", pending[0].Evidence)
+	}
+	if !strings.Contains(pending[0].Evidence, "Fix docs/issue-contract.md") {
+		t.Fatalf("durable review evidence lost the public finding: %s", pending[0].Evidence)
+	}
+
+	// A caller rollback discards the milestone together with the rest of the
+	// transaction; metadata validation failures persist nothing.
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := EnqueueReviewTx(ctx, tx, task, 18, 2, 7, publisherHead, verdict); err != nil {
+			return err
+		}
+		if err := EnqueueReviewTx(ctx, tx, task, 0, 2, 7, publisherHead, verdict); err == nil {
+			t.Error("invalid reviewer run metadata was accepted")
+		}
+		if err := EnqueueReviewTx(ctx, tx, task, 19, 0, 7, publisherHead, verdict); err == nil {
+			t.Error("invalid review round metadata was accepted")
+		}
+		if err := EnqueueReviewTx(ctx, tx, task, 20, 2, 0, publisherHead, verdict); err == nil {
+			t.Error("invalid review PR metadata was accepted")
+		}
+		if err := EnqueueReviewTx(ctx, tx, task, 21, 2, 7, "short-head", verdict); err == nil {
+			t.Error("invalid review head metadata was accepted")
+		}
+		if err := EnqueueReviewTx(ctx, tx, store.Task{}, 22, 2, 7, publisherHead, verdict); err == nil {
+			t.Error("invalid audit task identity was accepted")
+		}
+		if err := EnqueueReviewTx(ctx, tx, task, 23, 2, 7, publisherHead, review.Verdict{Decision: "UNKNOWN"}); err == nil {
+			t.Error("unknown decision vocabulary was accepted")
+		}
+		return errors.New("caller rollback")
+	}); err == nil || !strings.Contains(err.Error(), "caller rollback") {
+		t.Fatalf("expected the caller error to fail the transaction: %v", err)
+	}
+	pending, err = db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 || pending[0].Key != want.Key {
+		t.Fatalf("pending rows after the rollback = %+v", pending)
+	}
+
+	// Re-entering the same committed identity stays idempotent while queued.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		return EnqueueReviewTx(ctx, tx, task, 17, 2, 7, publisherHead, verdict)
+	}))
+	pending, err = db.AuditEvents(ctx, 10)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 {
+		t.Fatalf("duplicate review identity enqueued again: %+v", pending)
+	}
+
+	// An identity the claim journal holds is silently skipped, so a replayed
+	// verdict can never re-queue an attempted milestone.
+	claimed, ok, err := db.ClaimAuditEvent(ctx)
+	requirePublisherOK(t, err)
+	if !ok || claimed.Key != want.Key {
+		t.Fatalf("claim = %+v ok=%v, want %s", claimed, ok, want.Key)
+	}
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		return EnqueueReviewTx(ctx, tx, task, 17, 2, 7, publisherHead, verdict)
+	}))
+	if pending, err = db.AuditEvents(ctx, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("attempted review identity was re-queued: %+v, %v", pending, err)
+	}
+}
