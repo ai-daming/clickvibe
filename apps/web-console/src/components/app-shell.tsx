@@ -1,6 +1,6 @@
 import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
 import type { ComponentType } from 'react'
-import { NavLink, Outlet } from 'react-router'
+import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
 import { useNodeInfo } from '@/api/use-node-info'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { StreamStatusPill } from '@/components/stream-status-pill'
@@ -30,10 +30,18 @@ const NAV_ITEMS: NavItem[] = [
  * node-status bar. Mobile (< 640px): a single-line header and a fixed bottom
  * four-tab bar; the header never wraps and nothing overflows horizontally at
  * 360–390px.
+ *
+ * On a task detail route (`/tasks/:id`) the mobile layout goes fullscreen:
+ * the page owns its back link, state badge and tab bar, so the bottom
+ * navigation and its reserved bottom padding disappear while the one-line
+ * header keeps the stream connection feedback visible. The desktop sidebar
+ * is unaffected.
  */
 export function AppShell() {
   const { status, reconnect } = useEventStream()
   const logout = useSessionStore((s) => s.logout)
+  const { pathname } = useLocation()
+  const isTaskDetail = matchPath('/tasks/:id', pathname) !== null
 
   return (
     <div className="flex h-dvh bg-background">
@@ -131,38 +139,45 @@ export function AppShell() {
 
         <main
           id="main-content"
-          className="min-w-0 flex-1 overflow-y-auto pb-[calc(3.5rem+env(safe-area-inset-bottom))] sm:pb-0"
+          className={cn(
+            'min-w-0 flex-1 overflow-y-auto',
+            // The task detail page is fullscreen on mobile: no bottom-nav
+            // reserved padding, so its own flex/tab layout fills the viewport.
+            isTaskDetail ? 'pb-0 sm:pb-0' : 'pb-[calc(3.5rem+env(safe-area-inset-bottom))] sm:pb-0',
+          )}
         >
           <Outlet />
         </main>
 
-        {/* Mobile bottom tabs */}
-        <nav
-          aria-label="Primary"
-          data-testid="bottom-tabs"
-          className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-4 border-t bg-card pb-[env(safe-area-inset-bottom)] sm:hidden"
-        >
-          {NAV_ITEMS.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) =>
-                cn(
-                  'flex min-h-14 min-w-0 flex-col items-center justify-center gap-0.5 text-xs font-medium',
-                  isActive ? 'text-primary' : 'text-muted-foreground hover:text-foreground',
-                )
-              }
-            >
-              {({ isActive }) => (
-                <>
-                  <item.icon aria-hidden className="size-5 shrink-0" />
-                  <span className="truncate px-1">{item.label}</span>
-                  <span className="sr-only">{isActive ? ' (current page)' : ''}</span>
-                </>
-              )}
-            </NavLink>
-          ))}
-        </nav>
+        {/* Mobile bottom tabs — hidden entirely on a task detail route. */}
+        {!isTaskDetail && (
+          <nav
+            aria-label="Primary"
+            data-testid="bottom-tabs"
+            className="fixed inset-x-0 bottom-0 z-20 grid grid-cols-4 border-t bg-card pb-[env(safe-area-inset-bottom)] sm:hidden"
+          >
+            {NAV_ITEMS.map((item) => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                className={({ isActive }) =>
+                  cn(
+                    'flex min-h-14 min-w-0 flex-col items-center justify-center gap-0.5 text-xs font-medium',
+                    isActive ? 'text-primary' : 'text-muted-foreground hover:text-foreground',
+                  )
+                }
+              >
+                {({ isActive }) => (
+                  <>
+                    <item.icon aria-hidden className="size-5 shrink-0" />
+                    <span className="truncate px-1">{item.label}</span>
+                    <span className="sr-only">{isActive ? ' (current page)' : ''}</span>
+                  </>
+                )}
+              </NavLink>
+            ))}
+          </nav>
+        )}
       </div>
     </div>
   )

@@ -1,10 +1,14 @@
 import { MousePointerClick } from 'lucide-react'
+import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router'
 
 import { AppShell } from '@/components/app-shell'
-import { AttentionPage, TaskDetailPage, TasksPage } from '@/features/cockpit'
+import { AttentionPage, TasksPage } from '@/features/cockpit'
 import { SettingsPage } from '@/features/settings/settings-page'
 import { StatsPage } from '@/features/stats/stats-page'
+
+/** The detail feature is code-split away from the main shell chunk. */
+const TaskDetailRoute = lazy(() => import('@/features/task-detail/task-detail-route'))
 
 function NotFound() {
   return (
@@ -31,7 +35,20 @@ export function AppRoutes() {
       <Route element={<AppShell />}>
         <Route index element={<Navigate to="/tasks" replace />} />
         <Route path="tasks" element={<TasksPage />} />
-        <Route path="tasks/:id" element={<TaskDetailPage />} />
+        <Route
+          path="tasks/:id"
+          element={
+            <Suspense
+              fallback={
+                <div role="status" className="grid h-full place-items-center p-4 text-sm text-muted-foreground">
+                  Loading task…
+                </div>
+              }
+            >
+              <TaskDetailRoute />
+            </Suspense>
+          }
+        />
         <Route path="attention" element={<AttentionPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="stats" element={<StatsPage />} />

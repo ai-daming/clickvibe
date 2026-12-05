@@ -1,0 +1,772 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { renderToString } from 'react-dom/server'
+import { MemoryRouter, Route, Routes } from 'react-router'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { useSessionStore } from '@/session/store'
+import { ActorPanel } from './actor-panel'
+import { type TaskActorsData, taskActorsKey, taskDetailKey } from './task-detail-api'
+import type { TaskDetailData } from './task-detail-model'
+import { TaskDetailPage, TaskRefreshError } from './task-detail-page'
+
+// ---------------------------------------------------------------------------
+// Fixtures: runs use the actual shared run ID namespace (legacy actor turns
+// share it with task runs, so IDs interleave and never restart at 1).
+// ---------------------------------------------------------------------------
+
+const DETAIL: TaskDetailData = {
+  id: 't-abc',
+  issue_key: 'ai-daming/clickvibe#270',
+  repo: 'ai-daming/clickvibe',
+  issue_number: 270,
+  title: 'Implement the task detail page',
+  state: 'needs_input',
+  depends_on: ['t-267'],
+  steering: ['prefer plain CSS'],
+  review_rounds: 1,
+  base_drift_rounds: 0,
+  ci_repair_rounds: 0,
+  consecutive_design_trips: 0,
+  created_at: '2026-02-10T08:00:00Z',
+  updated_at: '2026-02-10T09:30:00Z',
+  revision: 11,
+  branch: 'clickvibe/issue-270',
+  pr_number: 279,
+  pr_url: 'https://github.com/ai-daming/clickvibe/pull/279',
+  reviewed_sha: 'abc1234def',
+  review_report: '## Verdict\nApproved with notes.',
+  attention: {
+    id: 42,
+    task_id: 't-abc',
+    kind: 'needs_input',
+    revision: 11,
+    prompt_text: 'Where should the retry button live?',
+    status: 'open',
+    external_refs: {},
+    created_at: '2026-02-10T09:00:00Z',
+  },
+  runs: [
+    {
+      id: 3,
+      task_id: 't-abc',
+      status: 'done',
+      backend: 'codex',
+      model: 'gpt-5',
+      session_id: 's1',
+      pid: 0,
+      attempt: 1,
+      actor_id: 'l-1',
+      target_files: [],
+      changed_files: ['src/a.ts'],
+      tokens_in: 1200,
+      tokens_out: 340,
+      duration_ms: 252000,
+      started_at: '2026-02-10T08:01:00Z',
+      finished_at: '2026-02-10T08:05:12Z',
+      trigger_kind: 'task',
+      role: 'lead',
+      stage: 'plan',
+    },
+    {
+      // Legacy actor turn: same shared namespace, its own ID between runs.
+      id: 9,
+      task_id: 't-abc',
+      status: 'interrupted',
+      backend: 'claude',
+      model: 'sonnet-4',
+      session_id: 's2',
+      pid: 0,
+      attempt: 1,
+      target_files: [],
+      changed_files: [],
+      tokens_in: 10,
+      tokens_out: 5,
+      duration_ms: 4000,
+      started_at: '2026-02-10T08:10:00Z',
+      finished_at: '2026-02-10T08:10:04Z',
+      actor_id: 'a-1',
+      trigger_kind: 'turn',
+      role: 'worker',
+    },
+    {
+      // The actor's newest turn: an actor click must land HERE, not on 9.
+      id: 15,
+      task_id: 't-abc',
+      status: 'done',
+      backend: 'claude',
+      model: 'sonnet-4',
+      session_id: 's4',
+      pid: 0,
+      attempt: 1,
+      target_files: [],
+      changed_files: ['src/b.ts'],
+      tokens_in: 40,
+      tokens_out: 20,
+      duration_ms: 61000,
+      started_at: '2026-02-10T09:00:00Z',
+      finished_at: '2026-02-10T09:01:01Z',
+      actor_id: 'a-1',
+      trigger_kind: 'turn',
+      role: 'worker',
+    },
+    {
+      // A soak run with many log pages, reachable via the legacy selector.
+      id: 18,
+      task_id: 't-abc',
+      status: 'done',
+      backend: 'codex',
+      model: 'gpt-5',
+      session_id: 's5',
+      pid: 105,
+      attempt: 1,
+      target_files: [],
+      changed_files: [],
+      tokens_in: 6000,
+      tokens_out: 1200,
+      duration_ms: 600000,
+      started_at: '2026-02-10T09:10:00Z',
+      finished_at: '2026-02-10T09:20:00Z',
+      actor_id: '',
+      trigger_kind: 'task',
+      role: 'worker',
+      stage: 'soak',
+    },
+    {
+      id: 20,
+      task_id: 't-abc',
+      status: 'done',
+      backend: 'codex',
+      model: 'gpt-5',
+      session_id: 's3',
+      pid: 4242,
+      attempt: 2,
+      actor_id: 'a-2',
+      parent_run_id: 3,
+      target_files: ['src/x.ts'],
+      changed_files: ['src/x.ts'],
+      tokens_in: 900,
+      tokens_out: 120,
+      duration_ms: 305000,
+      started_at: '2026-02-10T09:20:00Z',
+      finished_at: '2026-02-10T09:25:05Z',
+      role: 'reviewer',
+    },
+  ],
+}
+
+const ACTORS: TaskActorsData = {
+  task_id: 't-abc',
+  actors: [
+    {
+      id: 'l-1',
+      role: 'lead',
+      label: 'lead · orchestration',
+      backend: 'codex',
+      model: 'gpt-5',
+      state: 'idle',
+      worktree_path: '',
+      base_sha: 'abc1234def',
+      target_files: [],
+      changed_files: ['src/a.ts'],
+      last_action: 'plan',
+      last_summary: 'Planned the task detail route and panels.',
+      created_at: '2026-02-10T08:00:00Z',
+      updated_at: '2026-02-10T08:05:12Z',
+      closed_at: '0001-01-01T00:00:00Z',
+    },
+    {
+      id: 'a-1',
+      role: 'worker',
+      label: 'worker · implement page',
+      backend: 'claude',
+      model: 'sonnet-4',
+      state: 'idle',
+      worktree_path: 'worktrees/t-abc',
+      base_sha: 'abc1234def',
+      target_files: ['src/page.tsx'],
+      changed_files: ['src/page.tsx'],
+      last_action: 'edit file',
+      last_summary: 'Implemented the page skeleton.',
+      created_at: '2026-02-10T08:00:00Z',
+      updated_at: '2026-02-10T09:30:00Z',
+      closed_at: '0001-01-01T00:00:00Z',
+    },
+    {
+      id: 'a-2',
+      role: 'reviewer',
+      label: 'reviewer · gate',
+      backend: 'codex',
+      model: 'gpt-5',
+      state: 'idle',
+      worktree_path: '',
+      base_sha: 'abc1234def',
+      target_files: [],
+      changed_files: ['src/x.ts'],
+      last_action: 'review',
+      last_summary: 'Findings recorded in the review gate.',
+      created_at: '2026-02-10T08:00:00Z',
+      updated_at: '2026-02-10T09:25:05Z',
+      closed_at: '0001-01-01T00:00:00Z',
+    },
+  ],
+  mailbox: [
+    {
+      id: 5,
+      task_id: 't-abc',
+      to_actor_id: 'a-1',
+      from_actor_id: '',
+      kind: 'base_branch_stale',
+      interrupt: true,
+      status: 'pending',
+      created_at: '2026-02-10T09:00:00Z',
+      delivered_at: '0001-01-01T00:00:00Z',
+    },
+  ],
+}
+
+function StubMarkdownComponent({ children }: { children: string }) {
+  return <div data-testid="markdown-stub">{children}</div>
+}
+
+function StubLogPanel({
+  taskId,
+  runId,
+  backend,
+  active,
+}: {
+  taskId: string
+  runId: number
+  backend?: string
+  active?: boolean
+}) {
+  return (
+    <div
+      data-testid="log-panel-stub"
+      data-run-id={runId}
+      data-backend={backend ?? ''}
+      data-task={taskId}
+      data-active={active === true ? 'true' : 'false'}
+    >
+      logs for {taskId}#{runId}
+    </div>
+  )
+}
+
+function makeCache(): QueryClient {
+  const cache = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Infinity, refetchOnMount: false, refetchOnWindowFocus: false },
+    },
+  })
+  cache.setQueryData(taskDetailKey('t-abc'), DETAIL)
+  cache.setQueryData(taskActorsKey('t-abc'), ACTORS)
+  return cache
+}
+
+function renderPage(cache: QueryClient = makeCache()): string {
+  return renderToString(
+    <MemoryRouter initialEntries={['/tasks/t-abc']}>
+      <QueryClientProvider client={cache}>
+        <TaskDetailPage taskId="t-abc" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  )
+}
+
+/** Render with a partially overridden task detail payload. */
+function renderWithDetail(overrides: Partial<TaskDetailData>): string {
+  const cache = makeCache()
+  cache.setQueryData(taskDetailKey('t-abc'), { ...DETAIL, ...overrides })
+  return renderPage(cache)
+}
+
+/** renderToString splits adjacent text nodes with comments; strip for text assertions. */
+const textOf = (html: string): string => html.replaceAll('<!-- -->', '')
+
+const matchMediaStub = (matches: boolean) => (): MediaQueryList =>
+  ({
+    matches,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }) as unknown as MediaQueryList
+
+beforeEach(() => {
+  useSessionStore.setState({
+    phase: 'ready',
+    sessionId: 3,
+    token: 'test-token',
+    notice: null,
+    bootError: null,
+    loginBusy: false,
+    resync: null,
+  })
+})
+
+afterEach(() => {
+  useSessionStore.setState({
+    phase: 'anonymous',
+    sessionId: 0,
+    token: null,
+    notice: null,
+    bootError: null,
+    loginBusy: false,
+    resync: null,
+  })
+  delete (globalThis as { window?: unknown }).window
+})
+
+// ---------------------------------------------------------------------------
+// Composition
+// ---------------------------------------------------------------------------
+
+describe('TaskDetailPage composition (mobile below 1024px)', () => {
+  it('renders the back link, title, state badge and revision', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="back-link"')
+    expect(html).toContain('href="/tasks"')
+    expect(html).toContain('aria-label="Back to tasks"')
+    expect(html).toContain('Implement the task detail page')
+    expect(html).toContain('data-testid="task-state-badge"')
+    expect(html).toContain('data-state="needs_input"')
+    expect(html).toContain('Needs input')
+    expect(html).toContain('data-testid="task-revision"')
+    expect(textOf(html)).toContain('rev 11')
+  })
+
+  it('renders the Logs & trace / Actors & mailbox / Controls & details tabs with roving tabindex', () => {
+    const html = renderPage()
+    expect(html).toContain('role="tablist"')
+    expect(html).toContain('aria-label="Task sections"')
+    for (const label of ['Logs &amp; trace', 'Actors &amp; mailbox', 'Controls &amp; details']) {
+      expect(html).toContain(label)
+    }
+    // Roving tabindex: the default tab (controls) is selected and reachable,
+    // the others are focusable only via the arrow-key roving order.
+    expect(html).toMatch(/aria-selected="true"[^>]*data-testid="tab-controls"/)
+    const logsTab = /<button[^>]*data-testid="tab-logs"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(logsTab).toContain('tabindex="-1"')
+    // Each tab points at its panel; TaskControls owns the inner panel-controls
+    // testid, so the third page panel is panel-details.
+    expect(html).toContain('aria-controls="panel-logs"')
+    expect(html).toContain('aria-controls="panel-actors"')
+    expect(html).toContain('aria-controls="panel-details"')
+  })
+
+  it('keeps every panel mounted so controls, drafts and the log panel survive tab toggles', () => {
+    const html = renderPage()
+    // Active details content…
+    expect(html).toContain('data-testid="panel-details"')
+    expect(html).toContain('data-testid="panel-controls"')
+    // …and the hidden actors/logs panels are still fully rendered in HTML.
+    expect(html).toContain('data-testid="panel-actors"')
+    expect(html).toContain('Implemented the page skeleton.')
+    expect(html).toContain('data-testid="panel-logs"')
+    expect(html).toContain('data-testid="log-panel-stub"')
+  })
+
+  it('hides inactive mobile panels via hidden or an inert measurable offscreen container for logs', () => {
+    const html = renderPage()
+    // Details is the default tab; it renders expanded (no standalone hidden).
+    const details = /<div[^>]*data-testid="panel-details"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(details).toContain('flex-1')
+    expect(details).not.toContain(' hidden')
+    // The actors panel is plain `hidden`.
+    const actors = /<div[^>]*data-testid="panel-actors"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(actors).toContain('"hidden"')
+    // The log panel stays measurable (absolute inset-3 keeps a finite box,
+    // visibility:hidden keeps layout for a mounted virtualizer), inert + aria-hidden.
+    const logs = /<div[^>]*data-testid="panel-logs"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(logs).toContain('absolute')
+    expect(logs).toContain('inset-3')
+    expect(logs).toContain('invisible')
+    expect(logs).toContain('flex flex-col')
+    expect(logs).toContain('inert=""')
+    expect(logs).toContain('aria-hidden="true"')
+    expect(logs).toContain('data-offscreen="true"')
+  })
+
+  it('renders the full run list with shared namespace ids (legacy actor turns included)', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="run-list"')
+    expect(html).toContain('data-run-id="3"')
+    expect(html).toContain('data-run-id="9"')
+    expect(html).toContain('data-run-id="15"')
+    expect(html).toContain('data-run-id="18"')
+    expect(html).toContain('data-run-id="20"')
+    expect(html).toContain('4m 12s')
+    expect(html).toContain('1.2k in / 340 out')
+  })
+
+  it('nests the reviewer actor li inside the lead actor li, with every run still reachable once', () => {
+    const html = renderPage()
+    const leadAt = html.indexOf('data-actor-id="l-1"')
+    const reviewerAt = html.indexOf('data-actor-id="a-2"')
+    const workerAt = html.indexOf('data-actor-id="a-1"')
+    expect(leadAt).toBeGreaterThan(-1)
+    expect(workerAt).toBeGreaterThan(-1)
+    expect(html).toContain('data-testid="actor-children"')
+    expect(html).toMatch(/data-actor-id="l-1" data-depth="0"/)
+    expect(html).toMatch(/data-actor-id="a-1" data-depth="0"/)
+    // The reviewer's own li nests inside the lead li (after it, before the
+    // next root) via its resolved parent evidence on run 20 → 3.
+    expect(html).toMatch(/data-actor-id="a-2" data-depth="1"/)
+    expect(reviewerAt).toBeGreaterThan(leadAt)
+    expect(reviewerAt).toBeLessThan(workerAt)
+    // The nested reviewer is reachable through its own latest button (run 20).
+    expect(html.slice(leadAt, workerAt)).toMatch(/data-testid="actor-latest"[^>]*data-run-id="20"/)
+    // The flat run list and selector still reach every run exactly once.
+    for (const id of ['3', '9', '15', '18', '20']) {
+      expect(html.match(new RegExp(`data-testid="run-item" data-run-id="${id}"`, 'g')) ?? []).toHaveLength(1)
+    }
+  })
+
+  it('selects the newest run by default and passes taskId/runId/backend to LogPanel', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="run-select"')
+    expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-run-id="20"/)
+    expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-backend="codex"/)
+    expect(html).toMatch(/data-testid="log-panel-stub"[^>]*data-task="t-abc"/)
+    expect(html).toMatch(/<option[^>]*value="20"[^>]*selected=""/)
+  })
+
+  it('marks the log panel active only while the selected run is starting/running', () => {
+    // The default selection (run 20) is done: default-follow is off.
+    expect(renderPage()).toMatch(/data-testid="log-panel-stub"[^>]*data-active="false"/)
+    // A status-only flip to running activates default-follow for the same run.
+    const running = renderWithDetail({
+      runs: DETAIL.runs.map((run) => (run.id === 20 ? { ...run, status: 'running' } : run)),
+    })
+    expect(running).toMatch(/data-testid="log-panel-stub"[^>]*data-run-id="20"/)
+    expect(running).toMatch(/data-testid="log-panel-stub"[^>]*data-active="true"/)
+    // An interrupted run never counts as active.
+    const interrupted = renderWithDetail({
+      runs: DETAIL.runs.map((run) => (run.id === 20 ? { ...run, status: 'interrupted' } : run)),
+    })
+    expect(interrupted).toMatch(/data-testid="log-panel-stub"[^>]*data-active="false"/)
+  })
+
+  it('lists every individual turn in the legacy run selector (shared namespace)', () => {
+    const html = renderPage()
+    for (const id of [3, 9, 15, 18]) expect(html).toContain(`<option value="${id}">`)
+    expect(html).toContain('<option value="20" selected="">')
+  })
+
+  it('renders the latest-actor button and per-turn buttons from task.runs.actor_id', () => {
+    const html = renderPage()
+    // The lead actor opens its own latest run (3).
+    expect(html).toMatch(/data-testid="actor-latest"[^>]*data-run-id="3"/)
+    // The worker's latest button opens run 15; the older turn 9 has its own
+    // distinct native button.
+    const workerBlock = html.slice(html.indexOf('data-actor-id="a-1"'))
+    expect(workerBlock).toMatch(/data-testid="actor-latest"[^>]*data-run-id="15"/)
+    expect(textOf(html)).toContain('2 turns')
+    const turn9 = /<button([^>]*)data-run-id="9"([^>]*)>/.exec(html)
+    expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('data-testid="actor-turn"')
+    expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('aria-pressed="false"')
+    // Buttons never nest and contain only phrasing elements.
+    const latestInner =
+      /<button[^>]*data-testid="actor-latest"[^>]*data-run-id="3"[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] ?? ''
+    expect(latestInner).not.toContain('<button')
+    expect(latestInner).not.toContain('<div')
+    expect(latestInner).not.toContain('<p')
+    // The nested reviewer owns turn 20 and is enabled with it.
+    const reviewerBlock = html.slice(html.indexOf('data-actor-id="a-2"'))
+    const reviewerLatest = /<button([^>]*)data-testid="actor-latest"([^>]*)data-run-id="20"([^>]*)>/.exec(reviewerBlock)
+    expect(reviewerLatest).not.toBeNull()
+    const reviewerAttrs = `${reviewerLatest?.[1] ?? ''}${reviewerLatest?.[2] ?? ''}${reviewerLatest?.[3] ?? ''}`
+    expect(reviewerAttrs).toContain('data-turns="1"')
+    expect(reviewerAttrs).not.toContain('disabled')
+  })
+
+  it('renders selected run timing, tokens and changed files', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="selected-run"')
+    expect(html).toContain('data-run-id="20"')
+    expect(html).toContain('src/x.ts')
+    expect(html).toContain('900 in / 120 out')
+  })
+
+  it('shows the open attention prompt', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="attention-card"')
+    expect(textOf(html)).toContain('attention #42')
+    expect(html).toContain('Where should the retry button live?')
+  })
+
+  it('strips legacy daemon guidance from a reconcile_required attention in reconcile state', () => {
+    const html = renderWithDetail({
+      state: 'reconcile',
+      reconcile_reason: 'merge indeterminate.',
+      pending_effect: 'merge:abc',
+      attention: {
+        ...DETAIL.attention!,
+        kind: 'reconcile_required',
+        prompt_text:
+          'The daemon stopped during the merging stage while merge:abc was in flight. ' +
+          'Verify the remote result before resolving this task. If the merge did not land, use resolve_unmerged.',
+      },
+    })
+    expect(textOf(html)).toContain('Verify the remote result before resolving this task.')
+    expect(textOf(html)).not.toContain('use resolve_unmerged')
+  })
+
+  it('preserves a needs_input question verbatim even when it ends with the exact legacy suffix', () => {
+    const prompt = 'Did the earlier push reach GitHub? If the merge did not land, use resolve_unmerged.'
+    const html = renderWithDetail({ attention: { ...DETAIL.attention!, prompt_text: prompt } })
+    expect(textOf(html)).toContain(prompt)
+  })
+
+  it('renders a plain user-question prompt verbatim (no legacy suffix)', () => {
+    const html = renderWithDetail({
+      attention: { ...DETAIL.attention!, prompt_text: 'Should the worker also update the changelog?' },
+    })
+    expect(textOf(html)).toContain('Should the worker also update the changelog?')
+  })
+
+  it('renders only plain resume + cancel for a delivery effect in reconcile, with no confirm UI', () => {
+    const html = renderWithDetail({
+      state: 'reconcile',
+      reconcile_reason: 'push outcome unknown.',
+      pending_effect: 'push:abc',
+      attention: { ...DETAIL.attention!, kind: 'reconcile_required' },
+    })
+    expect(html).toContain('data-testid="action-resume"')
+    expect(html).toContain('data-testid="action-cancel"')
+    expect(html).not.toContain('data-testid="action-resume_confirm"')
+    expect(textOf(html)).toContain('continues delivery when the checks pass')
+    expect(html).not.toContain('Resolve unmerged')
+  })
+
+  it('renders Resolve unmerged only for a merge effect with the still-open, unlanded-merge hint', () => {
+    const html = renderWithDetail({
+      state: 'reconcile',
+      reconcile_reason: 'merge indeterminate.',
+      pending_effect: 'merge:abc',
+      attention: { ...DETAIL.attention!, kind: 'reconcile_required' },
+    })
+    expect(html).toContain('data-testid="action-resolve_unmerged"')
+    expect(textOf(html)).toContain('matching PR is still open')
+    expect(textOf(html)).toContain('merge did not land')
+    expect(html).toContain('data-testid="action-cancel"')
+  })
+
+  it('renders review_report through the injected Markdown component', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="review-report"')
+    expect(html).toContain('data-testid="markdown-stub"')
+    expect(html).toContain('Approved with notes.')
+  })
+
+  it('shows the state-appropriate controls for needs_input', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="action-reply"')
+    expect(html).toContain('data-testid="action-cancel"')
+    expect(html).not.toContain('data-testid="action-approve_merge"')
+  })
+
+  it('renders the actor panel display fields from the session-guarded query cache', () => {
+    const html = renderPage()
+    expect(html).toContain('worker · implement page')
+    expect(html).toContain('base_branch_stale')
+  })
+
+  it('shows a loading state when the snapshot is missing', () => {
+    const cache = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity, refetchOnMount: false } },
+    })
+    const html = renderToString(
+      <MemoryRouter>
+        <QueryClientProvider client={cache}>
+          <TaskDetailPage taskId="t-abc" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(html).toContain('data-testid="task-loading"')
+    expect(html).toContain('Loading task…')
+    // Direct URLs render the return link even before any snapshot arrives
+    // (migrated from the retired cockpit detail placeholder coverage).
+    expect(html).toContain('data-testid="back-link"')
+    expect(html).toContain('href="/tasks"')
+    expect(html).toContain('aria-label="Back to tasks"')
+  })
+
+  it('fits the h-dvh flex main without page-level layout', () => {
+    const html = renderPage()
+    expect(html).toMatch(/data-testid="task-detail-page"[^>]*class="[^"]*h-full[^"]*min-h-0/)
+    expect(html).toMatch(/data-testid="task-panels"[^>]*class="[^"]*flex-1/)
+  })
+
+  it('truly fills the log panel: the log container is a flex column that grows', () => {
+    const html = renderPage()
+    const container = /<div class="([^"]*)" data-testid="log-panel-container">/.exec(html)?.[1] ?? ''
+    for (const token of ['flex', 'min-h-0', 'flex-1', 'flex-col']) {
+      expect(container.split(' ')).toContain(token)
+    }
+  })
+})
+
+describe('TaskDetailPage composition (desktop >=1024px)', () => {
+  it('renders the three columns Actor → Execution Trace → controls in DOM order', () => {
+    ;(globalThis as { window?: unknown }).window = { matchMedia: matchMediaStub(true) }
+    const html = renderPage()
+    expect(html).toMatch(/data-testid="task-panels"[^>]*class="[^"]*grid grid-cols-\[minmax\(0,0\.95fr\)/)
+    const actorsAt = html.indexOf('data-testid="panel-actors"')
+    const logsAt = html.indexOf('data-testid="panel-logs"')
+    const detailsAt = html.indexOf('data-testid="panel-details"')
+    expect(actorsAt).toBeGreaterThan(-1)
+    expect(logsAt).toBeGreaterThan(actorsAt)
+    expect(detailsAt).toBeGreaterThan(logsAt)
+  })
+
+  it('renders all three columns in flow without inert log containers', () => {
+    ;(globalThis as { window?: unknown }).window = { matchMedia: matchMediaStub(true) }
+    const html = renderPage()
+    const logs = /<div[^>]*data-testid="panel-logs"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(logs).not.toContain('-left-[9999px]')
+    expect(logs).toContain('aria-hidden="false"')
+    expect(logs).toContain('data-offscreen="false"')
+    // The mobile tablist stays in the DOM but is desktop-hidden via CSS.
+    expect(html).toContain('lg:hidden')
+  })
+})
+
+/** A daemon-persisted verdict: exact ```json LF fence with outer whitespace. */
+const VERDICT_PAYLOAD = {
+  decision: 'APPROVE',
+  baseline: '3f9c2a1b7d4e5a6b8c9d0e1f2a3b4c5d6e7f8091',
+  breakerState: 'NORMAL',
+  scopeAudit: 'COMPLETE',
+  summary: '## Technical appendix\n\n- Scope audit: `COMPLETE`.',
+  decisionBrief: '## Decision\n\n**Approve** at the frozen baseline.',
+}
+const FENCED_VERDICT_REPORT = ['\n```json', JSON.stringify(VERDICT_PAYLOAD, null, 2), '```\n'].join('\n')
+
+describe('TaskDetailPage review report display boundary', () => {
+  it('renders a fenced JSON verdict as decisionBrief then summary Markdown blocks', () => {
+    const html = renderWithDetail({ review_report: FENCED_VERDICT_REPORT })
+    const briefAt = html.indexOf('data-testid="review-report-brief"')
+    const summaryAt = html.indexOf('data-testid="review-report-summary"')
+    expect(briefAt).toBeGreaterThan(-1)
+    expect(summaryAt).toBeGreaterThan(briefAt)
+    const brief = html.slice(briefAt, summaryAt)
+    expect(brief).toContain('## Decision')
+    expect(brief).toContain('**Approve** at the frozen baseline.')
+    expect(html.slice(summaryAt)).toContain('## Technical appendix')
+    // Raw persisted JSON never leaks through a recognized verdict.
+    expect(html).not.toContain('```json')
+    expect(html).not.toContain('scopeAudit')
+  })
+
+  it('falls back to the verbatim report for malformed or unrecognized text', () => {
+    const raw = '{"decision": "APPROVE"}' // JSON, but missing baseline/summary
+    const html = renderWithDetail({ review_report: raw })
+    expect(html).toContain('data-testid="review-report"')
+    expect(html).not.toContain('data-testid="review-report-summary"')
+    expect(html).not.toContain('data-testid="review-report-brief"')
+    // The original text renders byte-for-byte through the fallback (React
+    // escapes the double quotes in text content).
+    expect(html).toContain('{&quot;decision&quot;: &quot;APPROVE&quot;}')
+  })
+})
+
+describe('TaskDetailPage guards', () => {
+  it('handles tasks without runs: LogPanel is not mounted and an empty hint shows', () => {
+    const cache = makeCache()
+    cache.setQueryData(taskDetailKey('t-abc'), { ...DETAIL, runs: [] })
+    const html = renderToString(
+      <MemoryRouter>
+        <QueryClientProvider client={cache}>
+          <TaskDetailPage taskId="t-abc" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(html).toContain('data-testid="logs-empty"')
+    expect(html).not.toContain('data-testid="log-panel-stub"')
+    expect(html).toContain('data-testid="runs-empty"')
+    // Actors without turns render disabled instead of dead clicks.
+    const a1 = /<li[^>]*data-actor-id="a-1"[^>]*><button([^>]*)>/.exec(html)?.[1] ?? ''
+    expect(a1).toContain('disabled=""')
+    expect(a1).toContain('data-turns="0"')
+  })
+
+  it('shows the local read error with a manual retry for a failed snapshot in the initial view', async () => {
+    const failing = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity, refetchOnMount: false } },
+    })
+    failing.setQueryData(taskActorsKey('t-abc'), ACTORS)
+    await expect(
+      failing.fetchQuery({
+        queryKey: taskDetailKey('t-abc'),
+        queryFn: () =>
+          Promise.reject({ kind: 'server', status: 500, code: 'internal_error', message: 'internal error' }),
+      }),
+    ).rejects.toBeTruthy()
+    const html = renderToString(
+      <MemoryRouter>
+        <QueryClientProvider client={failing}>
+          <TaskDetailPage taskId="t-abc" LogPanel={StubLogPanel} Markdown={StubMarkdownComponent} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(html).toContain('data-testid="task-error"')
+    expect(html).toContain('data-testid="task-retry"')
+    expect(html).toContain('HTTP 500')
+  })
+
+  it('renders without the optional event source (static snapshot mode)', () => {
+    const html = renderPage()
+    expect(html).toContain('data-testid="task-detail-page"')
+  })
+})
+
+// Panel re-export sanity: the page composes the exact panel component.
+describe('panel wiring', () => {
+  it('composes ActorPanel for the actors column', () => {
+    expect(ActorPanel).toBeTypeOf('function')
+  })
+
+  it('offers a local actionable retry for a failed refresh even with cached data, naming the actual GET failure', () => {
+    const html = renderToString(
+      <TaskRefreshError
+        failure={{ kind: 'server', status: 500, code: 'internal_error', message: 'internal error' }}
+        onRetry={() => {}}
+      />,
+    )
+    expect(html).toContain('data-testid="task-refresh-error"')
+    expect(html).toContain('data-testid="task-refresh-retry"')
+    expect(html).toContain('Retry refresh')
+    expect(html).toContain('outdated')
+    expect(html).toContain('data-testid="task-refresh-error-cause"')
+    expect(html).toContain('HTTP 500 internal_error')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Route adapter (lazy feature + lazy Markdown + real dependencies)
+// ---------------------------------------------------------------------------
+
+describe('TaskDetailRoute adapter', () => {
+  it('binds the real log panel, lazily code-split Markdown and the main SSE subscription', async () => {
+    const { default: TaskDetailRoute } = await import('./task-detail-route')
+    const html = renderToString(
+      <MemoryRouter initialEntries={['/tasks/t-abc']}>
+        <QueryClientProvider client={makeCache()}>
+          <Routes>
+            <Route path="tasks/:id" element={<TaskDetailRoute />} />
+          </Routes>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    // The real virtualized log panel is composed (its own stable testids).
+    expect(html).toContain('data-testid="run-log-panel"')
+    expect(html).toContain('aria-label="Run log view"')
+    expect(html).toMatch(/data-testid="run-log-scroll"/)
+    // The review report Markdown is lazy: SSR shows the Suspense fallback
+    // because the Streamdown chunk loads client-side only.
+    expect(html).toContain('Loading report…')
+    expect(html).not.toContain('Approved with notes.')
+    // The page shell still renders around it.
+    expect(html).toContain('data-testid="task-detail-page"')
+    expect(html).toContain('data-testid="back-link"')
+  })
+})
