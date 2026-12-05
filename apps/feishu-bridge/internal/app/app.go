@@ -290,6 +290,11 @@ func (a *App) run(ctx context.Context) error {
 	if digestEnabled(a.Config) {
 		spawn("attention-digest", a.runAttentionDigest)
 	}
+	// runAttentionDashboard (issue #243): one supervised stage, only when a
+	// route enables attention_dashboard.
+	if dashboardEnabled(a.Config) {
+		spawn("attention-dashboard", a.runAttentionDashboard)
+	}
 	for _, d := range a.Config.Daemons {
 		node := d
 		spawn("bridge-node:"+node.NodeID, func(drain, op context.Context) error {

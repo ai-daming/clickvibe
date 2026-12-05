@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
@@ -89,6 +90,55 @@ type Service struct {
 	// Now is injectable for tests; time.Now when nil.
 	Now    func() time.Time
 	Logger *slog.Logger
+
+	// dashboardWake backs the attention dashboard refresh signal (issue
+	// #243): a capacity-one channel created on first use, so the zero-value
+	// Service literal keeps working. Producers never block and any number
+	// of notifications coalesce into at most one pending signal; the app's
+	// supervised dashboard loop is the only consumer.
+	dashboardOnce sync.Once
+	dashboardWake chan struct{}
+}
+
+// dashboardChannel lazily creates the capacity-one wake channel.
+func (s *Service) dashboardChannel() chan struct{} {
+	s.dashboardOnce.Do(func() { s.dashboardWake = make(chan struct{}, 1) })
+	return s.dashboardWake
+}
+
+// NotifyDashboardRefresh records that the attention dashboard may need a
+// refresh (startup, SSE resync, task.updated, attention.changed). It is
+// strictly nonblocking with capacity one: a burst collapses into one
+// pending signal, an arrival during an in-flight refresh is preserved for
+// the next pass, and frames that cannot affect the dashboard (run progress,
+// heartbeats) never call it. No daemon or Feishu I/O happens here.
+func (s *Service) NotifyDashboardRefresh() {
+	select {
+	case s.dashboardChannel() <- struct{}{}:
+	default:
+	}
+}
+
+// DashboardRefresh waits for the next coalesced dashboard signal, or
+// returns the context error on shutdown. The channel has capacity one: the
+// loop consumes exactly the signal that woke it, and anything arriving
+// during a refresh is preserved for the next wait.
+func (s *Service) DashboardRefresh(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.dashboardChannel():
+		return nil
+	}
+}
+
+// CoalesceDashboardRefresh consumes the one signal that may have queued
+// during the debounce window. Signals received after it wake the next pass.
+func (s *Service) CoalesceDashboardRefresh() {
+	select {
+	case <-s.dashboardChannel():
+	default:
+	}
 }
 
 // Tunable intervals. Zero values fall back to the defaults below; tests may

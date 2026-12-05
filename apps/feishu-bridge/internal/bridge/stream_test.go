@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -2002,4 +2003,142 @@ func TestTransportNoticeTimelineOnlyAndLifecycleAdmission(t *testing.T) {
 			t.Fatalf("resume timeline = %q", got)
 		}
 	})
+}
+
+// dashboardSignal returns nil when a dashboard signal arrives within the
+// window and a sentinel error when the window expires quietly.
+func dashboardSignal(t *testing.T, svc *Service, window time.Duration) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), window)
+	defer cancel()
+	err := svc.DashboardRefresh(ctx)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errQuietWindow
+	}
+	if err != nil {
+		t.Fatalf("dashboard wait: %v", err)
+	}
+	return nil
+}
+
+// errQuietWindow marks a signal window that expired without a wake-up.
+var errQuietWindow = errors.New("no dashboard signal within the window")
+
+// TestDashboardSignalCoalescing pins the nonblocking capacity-one contract:
+// bursts collapse into one pending signal, the signal is preserved across
+// consumes (nothing is lost during an in-flight refresh), notification
+// never blocks even when the channel is full, and a quiet wait surfaces
+// only through context cancellation.
+func TestDashboardSignalCoalescing(t *testing.T) {
+	svc := &Service{}
+	// A burst of notifications must coalesce and never block.
+	for i := 0; i < 100; i++ {
+		svc.NotifyDashboardRefresh()
+	}
+	if err := dashboardSignal(t, svc, 2*time.Second); err != nil {
+		t.Fatalf("first signal after burst: %v", err)
+	}
+	// Exactly one pending signal: the next wait is quiet.
+	if err := dashboardSignal(t, svc, 150*time.Millisecond); !errors.Is(err, errQuietWindow) {
+		t.Fatalf("burst must coalesce to one signal: %v", err)
+	}
+	// A signal arriving "during a refresh" stays pending for the next pass.
+	svc.NotifyDashboardRefresh()
+	svc.NotifyDashboardRefresh()
+	if err := dashboardSignal(t, svc, 2*time.Second); err != nil {
+		t.Fatalf("preserved signal: %v", err)
+	}
+	if err := dashboardSignal(t, svc, 150*time.Millisecond); !errors.Is(err, errQuietWindow) {
+		t.Fatalf("two notifications must stay one pending signal: %v", err)
+	}
+	// Shutdown surfaces through the context.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := svc.DashboardRefresh(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled wait: %v", err)
+	}
+}
+
+// TestDashboardSignalTriggers pins the event-source contract on the live
+// node loop: the startup snapshot and every task.updated /
+// attention.changed frame (open or resolved) wake the dashboard, while
+// run.progress frames — including transport notices — never do.
+func TestDashboardSignalTriggers(t *testing.T) {
+	svc, st := newTestService(t, testRoute("compact"))
+	daemon := newMockDaemon()
+	seedBinding(t, st, testIssue, testRequester, "")
+	if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	daemon.setTask(testTask("needs_input"), testAttention("needs_input", 10, 2))
+	daemon.setSnapshot(nil, "1")
+	startRunNode(t, svc, daemon)
+
+	// Startup bootstrap wakes the dashboard exactly once.
+	if err := dashboardSignal(t, svc, 3*time.Second); err != nil {
+		t.Fatalf("startup signal: %v", err)
+	}
+	if err := dashboardSignal(t, svc, 200*time.Millisecond); !errors.Is(err, errQuietWindow) {
+		t.Fatalf("startup must not loop signals: %v", err)
+	}
+
+	// task.updated wakes the dashboard.
+	if err := daemon.sendEvent("2", "task.updated", testTask("needs_input")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(context.Background(), testNode)
+		return err == nil && c == "2"
+	}, "task frame consumed")
+	if err := dashboardSignal(t, svc, 3*time.Second); err != nil {
+		t.Fatalf("task.updated signal: %v", err)
+	}
+
+	// Progress frames never wake the dashboard: drain nothing, then prove
+	// the quiet window.
+	for i := 0; i < 3; i++ {
+		if err := daemon.sendEvent(fmt.Sprintf("%d", 10+i), "run.progress", daemonclientProgress(1, int64(1000*(i+1)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(context.Background(), testNode)
+		return err == nil && c == "12"
+	}, "progress frames consumed")
+	if err := dashboardSignal(t, svc, 400*time.Millisecond); !errors.Is(err, errQuietWindow) {
+		t.Fatalf("run.progress must not signal the dashboard: %v", err)
+	}
+
+	// SSE resync reception wakes the dashboard (the following snapshot may
+	// change what the card should show).
+	if err := daemon.sendFrame("id: 30\nevent: resync\ndata: {}\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dashboardSignal(t, svc, 3*time.Second); err != nil {
+		t.Fatalf("resync signal: %v", err)
+	}
+	// The resync bootstrap rewinds to the snapshot cursor; wait for it so
+	// the next frame cannot race the retired stream connection.
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(context.Background(), testNode)
+		return err == nil && c == "1"
+	}, "resync snapshot consumed")
+
+	// attention.changed — including the resolved frame — wakes the
+	// dashboard: resolution is what moves the card to its green empty view.
+	resolved := testAttention("needs_input", 10, 2)
+	resolved.Status = "resolved"
+	// The retired stream connection tears down asynchronously; give it the
+	// window before feeding the next frame so the mock cannot drop it.
+	time.Sleep(300 * time.Millisecond)
+	if err := daemon.sendEvent("20", "attention.changed", resolved); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, st, func() bool {
+		c, err := st.Cursor(context.Background(), testNode)
+		return err == nil && c == "20"
+	}, "attention frame consumed")
+	if err := dashboardSignal(t, svc, 3*time.Second); err != nil {
+		t.Fatalf("attention.changed signal: %v", err)
+	}
 }

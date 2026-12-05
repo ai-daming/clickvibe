@@ -138,10 +138,11 @@ type digestDaemon struct {
 	// snapshotDelay holds each snapshot GET before answering, so tests can
 	// pin that slow nodes are read in parallel and cannot serialize healthy
 	// routes.
-	snapshotDelay time.Duration
-	beforeDetail  func(context.Context)
-	snapshot      string
-	details       map[string]string
+	snapshotDelay  time.Duration
+	beforeSnapshot func(context.Context)
+	beforeDetail   func(context.Context)
+	snapshot       string
+	details        map[string]string
 	// snapshotStatus 0 = success; anything else fails the whole node.
 	snapshotStatus int
 	// failDetails marks task ids whose detail GET fails with that status.
@@ -161,8 +162,12 @@ func newDigestDaemon(t *testing.T, name string) *digestDaemon {
 		case r.URL.Path == "/api/v1/tasks":
 			d.mu.Lock()
 			status, snapshot, delay, gets := d.snapshotStatus, d.snapshot, d.snapshotDelay, d.snapshotsGET
+			beforeSnapshot := d.beforeSnapshot
 			d.snapshotsGET = gets + 1
 			d.mu.Unlock()
+			if beforeSnapshot != nil {
+				beforeSnapshot(r.Context())
+			}
 			if delay > 0 {
 				time.Sleep(delay)
 			}
@@ -822,37 +827,56 @@ func TestDigestDaemonFailureIsolatedAndRedacted(t *testing.T) {
 	}
 }
 
-// TestDigestSlowNodesReadInParallel pins that slow nodes are read in
-// parallel: with both nodes sleeping ~1s, the pass completes in well under
-// the serial 2s — a slow node cannot impede healthy routes beyond one
-// bounded read.
+// TestDigestSlowNodesReadInParallel requires both snapshot requests to
+// reach their handlers before either handler returns a response.
 func TestDigestSlowNodesReadInParallel(t *testing.T) {
 	env := newDigestEnv(t, digestWindowConfig(60),
 		[]digestRouteSpec{{digestChat, digestRepo}, {"oc_other_chat", "other/repo"}},
 		[]string{"node1", "node2"})
 	created := digestFixtureClock.Add(-2 * time.Hour)
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	waitForRelease := func(ctx context.Context) {
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
 	task, detail := digestBlockedTask(created, "needs_input", "needs_input")
 	env.daemons["node1"].mu.Lock()
 	env.daemons["node1"].snapshot = digestSnapshotJSON(task)
 	env.daemons["node1"].details["t1"] = detail
-	env.daemons["node1"].snapshotDelay = 1200 * time.Millisecond
+	env.daemons["node1"].beforeSnapshot = waitForRelease
 	env.daemons["node1"].mu.Unlock()
 	otherTask := digestTaskJSON("t9", "other/repo#7", "other/repo", "needs_input", "", 7, nil)
 	otherDetail := digestDetailJSON(otherTask, digestAttentionJSON(9, "t9", "needs_input", created))
 	env.daemons["node2"].mu.Lock()
 	env.daemons["node2"].snapshot = digestSnapshotJSON(otherTask)
 	env.daemons["node2"].details["t9"] = otherDetail
-	env.daemons["node2"].snapshotDelay = 1200 * time.Millisecond
+	env.daemons["node2"].beforeSnapshot = waitForRelease
 	env.daemons["node2"].mu.Unlock()
 
-	start := time.Now()
-	env.pass(t)
-	elapsed := time.Since(start)
-	if posts := env.fe.posts(); len(posts) != 2 {
-		t.Fatalf("both routes must ship: creates=%d in %v", len(posts), elapsed)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.app.digestPassAt(ctx, env.sched)
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			close(release)
+			<-done
+			t.Fatal("both snapshot requests must start before either response")
+		}
 	}
-	if elapsed >= 2400*time.Millisecond {
-		t.Fatalf("snapshots read serially: elapsed=%v", elapsed)
+	close(release)
+	<-done
+	if posts := env.fe.posts(); len(posts) != 2 {
+		t.Fatalf("both routes must ship: creates=%d", len(posts))
 	}
 }
 
