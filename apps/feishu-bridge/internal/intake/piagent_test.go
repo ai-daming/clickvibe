@@ -438,17 +438,33 @@ func TestVerifyPreflightEvidenceScoped(t *testing.T) {
 }
 
 // isGenericAuthorizationExcerpt must stay narrow: only a WHOLE difference
-// consisting of a plain go-ahead formula is refused; a genuine excerpt that
-// merely contains such words is business content and passes.
+// consisting of plain go-ahead formulas — a single phrase or a
+// punctuation/whitespace-joined combination of them — is refused; a genuine
+// excerpt that merely contains such words is business content and passes.
 func TestGenericAuthorizationExcerptBoundaries(t *testing.T) {
-	for _, generic := range []string{"开始吧", "好的", "OK", "  开始吧  ", "开始吧！", "「可以了」", "！"} {
+	for _, generic := range []string{
+		// Single formulas with decorations.
+		"开始吧", "好的", "OK", "  开始吧  ", "开始吧！", "「可以了」", "！",
+		// Punctuation-joined combinations of formulas (protocol
+		// normalization: Chinese and ASCII separators, quotes, periods,
+		// enumeration commas, whitespace, case).
+		"好的，可以了，开始吧", "好的。可以了。开始吧", "好的！可以了！开始吧",
+		"好的、可以了、开始吧", "好,可以了,开始吧", "「好的」「可以了」「开始吧」",
+		"好的 可以了 开始吧", "开始吧，按差异新建", "同意新建，开工", "OK，go",
+		"好的，可以了，开始吧！", "！！！好的！！！",
+	} {
 		if !isGenericAuthorizationExcerpt(generic) {
 			t.Errorf("generic authorization %q not detected", generic)
 		}
 	}
 	// Surrounding punctuation does not turn a go-ahead formula into a
-	// business difference. Business content in the same excerpt still passes.
-	for _, business := range []string{"要支持 GBK 编码", "开始吧，但要 GBK 编码", "同意，但仅限导出场景", "开始 吧"} {
+	// business difference, and business content in the same excerpt — in
+	// any segment — still passes.
+	for _, business := range []string{
+		"要支持 GBK 编码", "开始吧，但要 GBK 编码", "同意，但仅限导出场景", "开始 吧",
+		"好的，可以了，开始吧，另外还要支持 GBK 编码", "可以了，前提是保留现有导出格式",
+		"开始吧✨", "新建吧，但标题要改",
+	} {
 		if isGenericAuthorizationExcerpt(business) {
 			t.Errorf("business difference %q wrongly flagged as generic authorization", business)
 		}
@@ -540,15 +556,29 @@ func TestBuildIntakePromptPendingPreflightRules(t *testing.T) {
 		"预检待定",
 		// The pending state must not claim live rollout either (no 现网已支持).
 		"已被现有代码支持", "泛泛的「开始吧」", "其他群成员的表态", "早于预检证据出现的事实", "不能推翻已满足的结论",
+		// The pending state must not claim the notice was already shared:
+		// whether it reached the group is only readable from the markers.
+		"这条结论是否已经送达群里，以消息是否标记[预检通知之后]为准",
+		// Only turns admitted after the notice was actually delivered carry
+		// the marker; queued/before-delivery turns can never authorize.
+		"真正送达群里之后发出的消息才标记[预检通知之后]", "通知送达前已排队或已发出的消息不带该标记",
+		// The post-delivery tag is required for BOTH terminal decisions.
+		"无论 complete 还是 cancel", "不带该标记的消息一律不能作为决定依据",
 		// The difference must be a verbatim excerpt of the cited message;
-		// generic authorization-only phrases are not a business difference.
-		"preflight_difference", "preflight_difference_message_id", "原样摘自", "不得转述或自行发挥", "纯授权短语不算业务差异",
+		// generic authorization-only phrases — including punctuation-joined
+		// combinations — are not a business difference.
+		"preflight_difference", "preflight_difference_message_id", "原样摘自", "不得转述或自行发挥",
+		"「开始吧」「好的，可以了，开始吧」这类纯授权短语，含标点组合，不算业务差异",
 		"[预检通知之后]", "不晚于本次授权消息",
 		"继续追问并收集缺失的业务边界",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("pending prompt missing %q:\n%.400s", want, prompt)
 		}
+	}
+	// The old claim that the notice was already posted must be gone.
+	if strings.Contains(prompt, "已向群里反馈过") {
+		t.Errorf("pending prompt still claims the notice was already shared:\n%s", prompt)
 	}
 	// Requester-specific closure options remain present.
 	if !strings.Contains(prompt, "确认不再需要建单") {

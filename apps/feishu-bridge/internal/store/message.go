@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -139,6 +140,106 @@ func (s *Store) MarkMessagesHandled(ctx context.Context, intakeID, throughMessag
 			intakeID, through)
 		return err
 	})
+}
+
+// Preflight delivery receipt. The receipt is a handled internal assistant
+// row recorded atomically inside the CompleteOutbox transaction when a
+// durable preflight notice is confirmed delivered with a nonempty remote
+// message id. The intake runner treats the receipt as the position
+// barrier: only requester turns admitted strictly after it may authorize a
+// pending complete/cancel, and receipt rows are filtered out of every
+// model prompt.
+const (
+	// PreflightReceiptIntent marks internal preflight-delivery receipt
+	// rows. It is distinct from the preflight notice marker intent so
+	// pending detection, replay recovery and prompt rendering never
+	// confuse the receipt with the notice itself.
+	PreflightReceiptIntent = "preflight_receipt"
+	// PreflightReceiptText is the internal receipt body; it is bookkeeping
+	// only and never rendered to users or the model.
+	PreflightReceiptText = "（内部回执）预检通知已送达群里"
+)
+
+// Durable preflight notice keys follow notice:intake:<intakeID>:preflight:
+// <through>. Intake IDs never contain ':' (generated ids use a strict
+// alphanumeric alphabet); parsing takes the intake id up to the FIRST colon
+// after it and then requires the exact "preflight:" namespace, so a
+// progress or card key that merely contains ":preflight:" later never
+// matches.
+const (
+	preflightNoticeKeyPrefix = "notice:intake:"
+	preflightNoticeKeySep    = "preflight:"
+)
+
+// PreflightNoticeKey is the durable outbox key of one preflight notice.
+// It is shared by the intake runner and the delivery receipt so both sides
+// read and write the exact same namespace.
+func PreflightNoticeKey(intakeID, through string) string {
+	return preflightNoticeKeyPrefix + intakeID + ":" + preflightNoticeKeySep + through
+}
+
+// PreflightReceiptMessageID derives the stable receipt message id keyed to
+// one preflight notice outbox key, so receipt insertion stays idempotent
+// across completion replays.
+func PreflightReceiptMessageID(noticeKey string) string {
+	return "preflight-receipt:" + noticeKey
+}
+
+// IsPreflightNoticeKey reports whether key is a durable preflight notice
+// outbox key naming a nonempty intake and batch id.
+func IsPreflightNoticeKey(key string) bool {
+	_, ok := preflightNoticeIntakeID(key)
+	return ok
+}
+
+// preflightNoticeIntakeID returns the intake id named by a preflight
+// notice outbox key, parsed in the exact namespace: intake id, first
+// colon, then literally "preflight:".
+func preflightNoticeIntakeID(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, preflightNoticeKeyPrefix)
+	if !ok {
+		return "", false
+	}
+	intakeID, remainder, ok := strings.Cut(rest, ":")
+	if !ok || intakeID == "" {
+		return "", false
+	}
+	through, ok := strings.CutPrefix(remainder, preflightNoticeKeySep)
+	if !ok || through == "" {
+		return "", false
+	}
+	return intakeID, true
+}
+
+// insertPreflightReceiptTx records the handled internal assistant receipt
+// for one confirmed-delivered preflight notice inside the caller's
+// transaction. Idempotent: an existing receipt row (same stable message
+// id) is left untouched. The referencing intake row must exist; otherwise
+// the insert fails on the foreign key and the caller's whole completion
+// rolls back.
+func insertPreflightReceiptTx(tx *Tx, noticeKey string, now time.Time) error {
+	intakeID, ok := preflightNoticeIntakeID(noticeKey)
+	if !ok {
+		return fmt.Errorf("preflight receipt: notice key %q does not name an intake", noticeKey)
+	}
+	if _, err := readIntakeTx(tx, intakeID); err != nil {
+		return fmt.Errorf("preflight receipt for %s: %w", intakeID, err)
+	}
+	receiptID := PreflightReceiptMessageID(noticeKey)
+	var seen int
+	if err := tx.QueryRow(
+		"SELECT COUNT(*) FROM intake_messages WHERE intake_id=? AND message_id=?",
+		intakeID, receiptID).Scan(&seen); err != nil {
+		return err
+	}
+	if seen > 0 {
+		return nil
+	}
+	_, err := tx.Exec(
+		"INSERT INTO intake_messages (intake_id,message_id,sender_open_id,role,text,intent,handled,created_at)"+
+			" VALUES (?,?,?,?,?,?,?,?)",
+		intakeID, receiptID, "", RoleAssistant, PreflightReceiptText, PreflightReceiptIntent, 1, ms(now))
+	return err
 }
 
 // ListPendingIntakes returns collecting intakes that still carry unhandled

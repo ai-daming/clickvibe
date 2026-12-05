@@ -1024,9 +1024,11 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 		b.WriteString("上一轮已经向提出人问过：「" + req.PendingQuestion + "」。本轮用户若回答了沿用/新建，请把 duplicate_choice 填为 reuse 或 new，duplicate_issue 填相应编号（沿用时）。\n\n")
 	}
 	if req.PendingPreflight {
-		b.WriteString(`当前状态：预检待定。此前已向群里反馈过「经只读核查，该诉求已被现有代码支持或问题已在代码中修复」的证据，正等待需求提出人表态。此时：
+		b.WriteString(`当前状态：预检待定。系统经只读核查得出「该诉求已被现有代码支持或问题已在代码中修复」的结论并附证据；这条结论是否已经送达群里，以消息是否标记[预检通知之后]为准。此时：
 - 泛泛的「开始吧」、其他群成员的表态、或早于预检证据出现的事实，都不能推翻已满足的结论。
-- 需求提出人确认不再需要建单时，输出 cancel；在看到证据后明确指出仍未覆盖的业务差异并要求新开需求时，才可输出 complete，且必须同时给出 preflight_difference（原样摘自所引消息原文的那段业务差异文字，不得转述或自行发挥；「开始吧」这类纯授权短语不算业务差异）和 preflight_difference_message_id（引用一条标记[预检通知之后]、由需求提出人发出、且不晚于本次授权消息的消息的 message_id；可以就是本次授权消息本身）。
+- 只有预检通知真正送达群里之后发出的消息才标记[预检通知之后]；通知送达前已排队或已发出的消息不带该标记，一律不能推翻已满足的结论。
+- 无论 complete 还是 cancel，作为依据的那条消息都必须由需求提出人发出且标记[预检通知之后]；不带该标记的消息一律不能作为决定依据，也不能作为 preflight_difference 的引用来源。
+- 需求提出人确认不再需要建单时，输出 cancel；在看到证据后明确指出仍未覆盖的业务差异并要求新开需求时，才可输出 complete，且必须同时给出 preflight_difference（原样摘自所引消息原文的那段业务差异文字，不得转述或自行发挥；「开始吧」「好的，可以了，开始吧」这类纯授权短语，含标点组合，不算业务差异）和 preflight_difference_message_id（引用一条标记[预检通知之后]、由需求提出人发出、且不晚于本次授权消息的消息的 message_id；可以就是本次授权消息本身）。
 - 继续追问并收集缺失的业务边界；只有同时具备有效的 complete/cancel 授权（见硬性规则）和具体差异说明时才算 complete。
 
 `)
@@ -1076,7 +1078,7 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 字段说明：
 - design_module_anchors / technical_constraints：只写技术体检中已核实的模块锚点（相关路径、需复用的组件）与技术约束；没有就不填或留空数组，不知道的信息一律写 unknown，绝不编造。
 - preflight_evidence：仅 intent=already_satisfied 时必填，至少一条（path 必须是仓库内相对路径，fact 写核实到的具体事实）；already_satisfied 不得带 issue_draft、decision_* 或 duplicate_*。
-- preflight_difference / preflight_difference_message_id：仅预检待定且输出 complete 时必填；preflight_difference 必须原样摘自所引消息原文（非空片段），「开始吧」等纯授权短语不算业务差异；其他意图一律不要填。
+- preflight_difference / preflight_difference_message_id：仅预检待定且输出 complete 时必填；preflight_difference 必须原样摘自所引消息原文（非空片段），「开始吧」「好的，可以了，开始吧」等纯授权短语（含标点组合）不算业务差异；其他意图一律不要填。
 
 有直接前置依赖时，dependencies 填 "#123" 或 "owner/repo#123" 组成的数组。
 涉及外部调用、暂停或人工介入时，acceptance_criteria 至少包含一条失败路径，说明错误如何呈现及可用的处理动作。

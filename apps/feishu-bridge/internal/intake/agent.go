@@ -56,10 +56,12 @@ type Turn struct {
 	// Only unhandled turns of the current batch may justify decisions.
 	Handled bool
 	// AfterPreflight is the authoritative runner annotation marking
-	// requester/user turns chronologically after the latest persisted
-	// preflight assistant notice. Go-only context: the model can never set
-	// it, and validation treats it as ground truth for pending-preflight
-	// citations.
+	// requester/user turns admitted strictly after the internal receipt
+	// that records the confirmed Feishu delivery of the latest persisted
+	// preflight notice. Turns already queued before that delivery are never
+	// annotated: their authors cannot have seen the notice. Go-only
+	// context: the model can never set it, and validation treats it as
+	// ground truth for pending-preflight citations.
 	AfterPreflight bool
 }
 
@@ -194,11 +196,13 @@ func validIntent(s string) bool {
 //   - While a preflight notice is pending, complete requires a nonblank
 //     business difference that is an exact verbatim excerpt of a requester
 //     turn annotated AfterPreflight positioned at or before the decision
-//     turn; straightforward generic authorization-only phrases are refused
-//     (narrow static matching, no broad NLP), while the semantic sufficiency
-//     of the difference stays the model's judgment. The citation may be an
-//     earlier handled clarification. Cancel's decision turn must itself be
-//     AfterPreflight, on top of the existing decision authorization, which
+//     turn; straightforward generic authorization-only phrases — single
+//     go-ahead formulas or punctuation-joined combinations of them — are
+//     refused (narrow static matching, no broad NLP), while the semantic
+//     sufficiency of the difference stays the model's judgment. The
+//     citation may be an earlier handled clarification. Both terminal
+//     decisions' turns must themselves be AfterPreflight — complete and
+//     cancel alike — on top of the existing decision authorization, which
 //     still applies unchanged.
 //   - Citation fields are only allowed for a pending complete.
 func validatePreflightResult(res Result, req Request) error {
@@ -236,6 +240,11 @@ func validatePreflightResult(res Result, req Request) error {
 	if pendingComplete {
 		if strings.TrimSpace(res.PreflightDifference) == "" {
 			return errors.New("pending complete requires a nonblank preflight difference")
+		}
+		// The decision turn itself must be post-delivery too, exactly like
+		// the pending cancel; the citation's own tag is checked below.
+		if !preflightAfterTurn(req.Turns, res.DecisionMessageID, res.DecisionSenderOpenID, req.RequesterOpenID) {
+			return errors.New("pending complete decision must cite a requester turn sent after the preflight notice")
 		}
 		if err := preflightCitation(res, req); err != nil {
 			return err
@@ -341,18 +350,41 @@ func locatePreflightCitation(res Result, req Request) (Turn, error) {
 	return req.Turns[cited], nil
 }
 
+// authorizationOnlyPhrases are the plain go-ahead formulas that carry no
+// business content on their own. Matching is exact per phrase after
+// lowercase normalization; punctuation-joined combinations of them are
+// matched by splitting the excerpt into fields.
+var authorizationOnlyPhrases = map[string]bool{
+	"开始": true, "开始吧": true, "好的": true, "好": true,
+	"可以": true, "可以了": true, "说完了": true, "同意": true,
+	"继续": true, "继续吧": true, "新建": true, "新建吧": true,
+	"按差异新建": true, "同意新建": true, "开工": true,
+	"ok": true, "go": true,
+}
+
 // isGenericAuthorizationExcerpt reports whether the trimmed difference is
-// exactly a plain authorization formula without any business content.
+// only a plain authorization formula without any business content: either
+// a single go-ahead phrase, or a punctuation/whitespace-joined combination
+// of them ("好的，可以了，开始吧"). Every field must be a known go-ahead
+// formula for the excerpt to be rejected by this check.
 func isGenericAuthorizationExcerpt(diff string) bool {
-	phrase := strings.TrimFunc(diff, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	// Punctuation and whitespace are protocol noise (separators and
+	// decorations such as 「」 or ！); FieldsFunc drops the empty fields the
+	// separators would produce. The normalization is deliberately shallow
+	// and deterministic — no broad NLP — so a difference with any business
+	// wording keeps its original content and fails the generic-phrase match.
+	phrases := strings.FieldsFunc(diff, func(r rune) bool {
+		return unicode.IsPunct(r) || unicode.IsSpace(r)
 	})
-	switch strings.ToLower(phrase) {
-	case "开始", "开始吧", "好的", "好", "可以", "可以了", "说完了", "同意", "继续", "继续吧",
-		"新建", "新建吧", "按差异新建", "开始吧，按差异新建", "同意新建", "开工", "ok", "go":
+	if len(phrases) == 0 {
 		return true
 	}
-	return phrase == ""
+	for _, phrase := range phrases {
+		if !authorizationOnlyPhrases[strings.ToLower(phrase)] {
+			return false
+		}
+	}
+	return true
 }
 
 // preflightAfterTurn reports whether a turn with the given id and sender

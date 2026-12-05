@@ -158,6 +158,123 @@ func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
 	}
 }
 
+// App-side delivery of a durable preflight notice: both existing outbox
+// paths — the intake-card update on the batch anchor and the ordinary text
+// fallback — complete the notice with a nonempty remote id, and the atomic
+// handled internal delivery receipt is committed for the intake. Ordinary
+// reply notices never write a receipt.
+func TestPreflightNoticeDeliveryRecordsReceipt(t *testing.T) {
+	ctx := t.Context()
+	const intakeID = "in_pfcard"
+
+	queueIntake := func(h *harness, key string, card store.IntakeCard, text string) {
+		t.Helper()
+		payload, err := json.Marshal(store.OutboundPayload{
+			Text: text, ReplyTo: "om_root1", IntakeCard: &card,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+			Key: key, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receiptCount := func(h *harness) int {
+		t.Helper()
+		rows, err := h.db.Messages(ctx, intakeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, r := range rows {
+			if r.Intent == store.PreflightReceiptIntent && r.Handled &&
+				r.Role == store.RoleAssistant && r.SenderOpenID == "" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Card-update path: the batch anchor exists and was sent as a card, so
+	// the notice is delivered as an update and completes with the anchor id.
+	h := newHarness(t)
+	if _, err := h.db.CreateIntake(ctx, store.Intake{
+		ID: intakeID, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+		RootMessageID: "om_root1", RequesterOpenID: testRequester,
+		State: store.IntakeCollecting,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	anchor := "notice:intake:" + intakeID + ":card:om_1"
+	noticeKey := "notice:intake:" + intakeID + ":preflight:om_1"
+	queueIntake(h, anchor, store.IntakeCard{Anchor: anchor, Timeline: []string{"正在分析"}}, "")
+	queueIntake(h, noticeKey, store.IntakeCard{Anchor: anchor, Finished: true}, "点点核对了当前分支的代码…")
+	h.pollOutbox(t, ctx)
+	h.pollOutbox(t, ctx)
+
+	item, err := h.db.OutboxItem(ctx, noticeKey)
+	if err != nil || item.Status != store.OutboxSent || item.MessageID == "" {
+		t.Fatalf("notice item = %+v (err=%v), want sent with a remote id", item, err)
+	}
+	if n := receiptCount(h); n != 1 {
+		t.Fatalf("receipt rows after card delivery = %d, want 1", n)
+	}
+	rows, err := h.db.Messages(ctx, intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Intent == store.PreflightReceiptIntent &&
+			r.MessageID != store.PreflightReceiptMessageID(noticeKey) {
+			t.Fatalf("receipt keyed to the wrong item: %+v", r)
+		}
+	}
+	// Idempotent: re-polling never duplicates the receipt.
+	h.pollOutbox(t, ctx)
+	if n := receiptCount(h); n != 1 {
+		t.Fatalf("receipt rows after re-poll = %d, want 1", n)
+	}
+
+	// Text-fallback path: no anchor progress card exists, so the notice is
+	// sent as an ordinary in-thread text reply and still commits a receipt.
+	h2 := newHarness(t)
+	if _, err := h2.db.CreateIntake(ctx, store.Intake{
+		ID: intakeID, Bot: testBotName, ChatID: testChatID, Repo: testRepo,
+		RootMessageID: "om_root1", RequesterOpenID: testRequester,
+		State: store.IntakeCollecting,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queueIntake(h2, noticeKey, store.IntakeCard{Anchor: anchor, Finished: true}, "点点核对了当前分支的代码…")
+	// An ordinary reply notice delivered alongside must NOT write a receipt.
+	ordinaryPayload, err := json.Marshal(store.OutboundPayload{Text: "普通回复", ReplyTo: "om_root1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinaryKey := "notice:intake:" + intakeID + ":reply:om_1"
+	if _, err := h2.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: ordinaryKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: ordinaryPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h2.pollOutbox(t, ctx)
+	h2.pollOutbox(t, ctx)
+
+	item, err = h2.db.OutboxItem(ctx, noticeKey)
+	if err != nil || item.Status != store.OutboxSent || item.MessageID == "" {
+		t.Fatalf("fallback notice item = %+v (err=%v), want sent with a remote id", item, err)
+	}
+	targets := h2.feishu.replyTargets()
+	if len(targets) != 2 || targets[0] != "om_root1" || targets[1] != "om_root1" {
+		t.Fatalf("reply targets = %v, want both on om_root1", targets)
+	}
+	if n := receiptCount(h2); n != 1 {
+		t.Fatalf("receipt rows after text fallback = %d, want exactly the notice's", n)
+	}
+}
+
 func TestExecutionCardTimelineTrimsExistingSnapshots(t *testing.T) {
 	card := store.IntakeCard{Anchor: "execution-card:octo/demo#7", OmittedSteps: 4}
 	legacy := card

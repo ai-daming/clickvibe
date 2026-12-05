@@ -1,8 +1,10 @@
 package intake
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -74,6 +76,212 @@ func pfMessageIntent(t *testing.T, fs *fakeStore, intakeID, messageID string) (s
 	return "", false
 }
 
+// pfDeliverPreflightNotice simulates confirmed Feishu delivery of a
+// preflight notice on the fake store: the notice item is marked sent with
+// a remote message id and the atomic handled internal receipt is recorded
+// exactly as store.CompleteOutbox commits it in one transaction.
+func pfDeliverPreflightNotice(t *testing.T, fs *fakeStore, intakeID, through string) {
+	t.Helper()
+	key := preflightNoticeKey(intakeID, through)
+	fs.mu.Lock()
+	sent := false
+	for i := range fs.outbox {
+		if fs.outbox[i].Key == key {
+			fs.outbox[i].Status = store.OutboxSent
+			fs.outbox[i].MessageID = "om_notice_" + through
+			sent = true
+		}
+	}
+	fs.mu.Unlock()
+	if !sent {
+		t.Fatalf("preflight notice %q not enqueued before delivery simulation", key)
+	}
+	if _, err := fs.AddMessage(context.Background(), store.Message{
+		IntakeID: intakeID, MessageID: store.PreflightReceiptMessageID(key),
+		Role: RoleAssistant, Intent: store.PreflightReceiptIntent,
+		Text: store.PreflightReceiptText, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pfMarkNoticeDeliveredLegacy marks the notice item sent with a remote id
+// WITHOUT the receipt row, modeling a notice confirmed delivered before
+// receipts existed (the runner must establish a fresh, never-backdated
+// barrier for it).
+func pfMarkNoticeDeliveredLegacy(t *testing.T, fs *fakeStore, intakeID, through string) {
+	t.Helper()
+	key := preflightNoticeKey(intakeID, through)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	sent := false
+	for i := range fs.outbox {
+		if fs.outbox[i].Key == key {
+			fs.outbox[i].Status = store.OutboxSent
+			fs.outbox[i].MessageID = "om_notice_" + through
+			sent = true
+		}
+	}
+	if !sent {
+		t.Fatalf("preflight notice %q not enqueued", key)
+	}
+}
+
+// pfForceNoticeStatus forces a stored status and remote id on the notice
+// item, modeling states the delivery loop only reaches via real sends
+// (parked past the deadline) or historical oddities (sent with an empty
+// acknowledgement id).
+func pfForceNoticeStatus(t *testing.T, fs *fakeStore, intakeID, through, status, messageID string) {
+	t.Helper()
+	key := preflightNoticeKey(intakeID, through)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	found := false
+	for i := range fs.outbox {
+		if fs.outbox[i].Key == key {
+			fs.outbox[i].Status = status
+			fs.outbox[i].MessageID = messageID
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("preflight notice %q not enqueued", key)
+	}
+}
+
+// pfEnqueueNoticeItem persists the durable preflight notice outbox item
+// for one batch exactly as enqueuePreflightNotice does — for scenarios
+// that seed the marker row directly instead of running the hit pass.
+func pfEnqueueNoticeItem(t *testing.T, fs *fakeStore, intakeID, through string) {
+	t.Helper()
+	in, err := fs.IntakeByID(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := mustMarshal(store.OutboundPayload{Text: "已核对：已支持", ReplyTo: in.RootMessageID,
+		IntakeCard: &store.IntakeCard{Anchor: intakeCardKey(intakeID, through), Finished: true}})
+	if _, err := fs.EnqueueOutbox(context.Background(), store.Outbox{
+		Key: preflightNoticeKey(intakeID, through), Bot: in.Bot, ChatID: in.ChatID,
+		RootMessageID: in.RootMessageID, Payload: payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pfSeedDeliveredNotice seeds the marker scenario's notice item and
+// simulates its confirmed Feishu delivery (sent with a remote id plus the
+// atomic handled internal receipt).
+func pfSeedDeliveredNotice(t *testing.T, fs *fakeStore, intakeID, through string) {
+	t.Helper()
+	pfEnqueueNoticeItem(t, fs, intakeID, through)
+	pfDeliverPreflightNotice(t, fs, intakeID, through)
+}
+
+// pfAssertTurnNotAfterPreflight asserts the named turn was never annotated
+// AfterPreflight and that the internal receipt never reached the prompt.
+func pfAssertTurnNotAfterPreflight(t *testing.T, req Request, messageID, why string) {
+	t.Helper()
+	seen := false
+	for _, turn := range req.Turns {
+		if turn.MessageID == messageID {
+			seen = true
+			if turn.AfterPreflight {
+				t.Fatalf("%s: turn %s must not be annotated AfterPreflight", why, messageID)
+			}
+		}
+		if strings.Contains(turn.Text, store.PreflightReceiptText) || strings.HasPrefix(turn.MessageID, "preflight-receipt:") {
+			t.Fatalf("%s: internal delivery receipt leaked into the prompt: %+v", why, turn)
+		}
+	}
+	if !seen {
+		t.Fatalf("%s: turn %s missing from the request", why, messageID)
+	}
+}
+
+// captureWarnLogs swaps the default slog logger for a bounded capture
+// buffer; the previous logger is restored by cleanup.
+func captureWarnLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// findLogLine returns the first captured log line containing substr.
+func findLogLine(t *testing.T, logs, substr string) string {
+	t.Helper()
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, substr) {
+			return line
+		}
+	}
+	t.Fatalf("no log line containing %q in:\n%s", substr, logs)
+	return ""
+}
+
+// failingPreflightStore injects one planned storage failure per named
+// backend method, simulating durable preflight persistence failures. The
+// injected error carries the raw, unsanitized fixture cause.
+type failingPreflightStore struct {
+	*fakeStore
+	failCalls map[string]int
+	cause     string
+}
+
+func (f *failingPreflightStore) planned(method string) bool {
+	if f.cause == "" {
+		f.cause = "preflight inject: storage failure"
+	}
+	if f.failCalls[method] > 0 {
+		f.failCalls[method]--
+		return true
+	}
+	return false
+}
+
+func (f *failingPreflightStore) AddMessage(ctx context.Context, m store.Message) (bool, error) {
+	if m.Intent == assistantIntentPreflight && f.planned("AddMessage") {
+		return false, errors.New(f.cause)
+	}
+	return f.fakeStore.AddMessage(ctx, m)
+}
+
+func (f *failingPreflightStore) SetDuplicate(ctx context.Context, id, key string) error {
+	if key == "" && f.planned("SetDuplicate") {
+		return errors.New(f.cause)
+	}
+	return f.fakeStore.SetDuplicate(ctx, id, key)
+}
+
+func (f *failingPreflightStore) EnqueueOutbox(ctx context.Context, item store.Outbox) (bool, error) {
+	if strings.Contains(item.Key, ":preflight:") && f.planned("EnqueueOutbox") {
+		return false, errors.New(f.cause)
+	}
+	return f.fakeStore.EnqueueOutbox(ctx, item)
+}
+
+func (f *failingPreflightStore) MarkMessagesHandled(ctx context.Context, intakeID, through string) error {
+	if f.planned("MarkMessagesHandled") {
+		return errors.New(f.cause)
+	}
+	return f.fakeStore.MarkMessagesHandled(ctx, intakeID, through)
+}
+
+// failingReceiptStore fails exactly the internal delivery receipt append,
+// so the runner cannot verify delivery and must fail closed.
+type failingReceiptStore struct {
+	*fakeStore
+}
+
+func (f *failingReceiptStore) AddMessage(ctx context.Context, m store.Message) (bool, error) {
+	if m.Intent == store.PreflightReceiptIntent {
+		return false, errors.New("preflight inject: receipt append failed")
+	}
+	return f.fakeStore.AddMessage(ctx, m)
+}
+
 // pfValidDraft is a complete-enough draft for the create path.
 func pfValidDraft(title string) *Draft {
 	return &Draft{Title: title, Goal: "目标", AcceptanceCriteria: "验收标准"}
@@ -124,13 +332,22 @@ func pfAssertAnalysisFailure(t *testing.T, svc *Service, fs *fakeStore, gh *fake
 	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":analysis-retry:"+through); err != nil {
 		t.Fatalf("durable invalid-result feedback missing: %v", err)
 	}
+	// The failure feedback itself stays generic; preflight notices that
+	// legitimately exist alongside it are exempt from this check.
+	for _, item := range fs.notices() {
+		if !strings.Contains(item.Key, ":analysis-retry:") {
+			continue
+		}
+		var p store.OutboundPayload
+		if err := unmarshalPayload(item.Payload, &p); err != nil {
+			t.Fatalf("decode retry feedback: %v", err)
+		}
+		if !strings.Contains(p.Text, feedback) {
+			t.Fatalf("feedback must stay generic, got %q", p.Text)
+		}
+	}
 	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":reply:"+through); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("invalid output must not advance as a reply notice, got %v", err)
-	}
-	for _, text := range fs.noticeTexts() {
-		if !strings.Contains(text, feedback) {
-			t.Fatalf("feedback must stay generic, got %q", text)
-		}
 	}
 }
 
@@ -207,6 +424,8 @@ func TestPreflightRequesterClosureCancels(t *testing.T) {
 	in := pfSeedIntake(t, fs, "in_pf_cancel")
 	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我看看这个问题", true)
 	pfAddMarker(t, fs, in.ID, "m1", "已核对：已支持")
+	// Confirmed delivery: the receipt lands before m2, so m2 is eligible.
+	pfSeedDeliveredNotice(t, fs, in.ID, "m1")
 	pfAddUser(t, fs, in.ID, "m2", "ou_req", "不用建了，关闭吧", false)
 
 	svc.processIntake(context.Background(), in)
@@ -244,6 +463,7 @@ func TestPreflightThirdPartyClosureCannotCancel(t *testing.T) {
 	in := pfSeedIntake(t, fs, "in_pf_3rd")
 	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我看看这个问题", true)
 	pfAddMarker(t, fs, in.ID, "m1", "已核对：已支持")
+	pfSeedDeliveredNotice(t, fs, in.ID, "m1")
 	pfAddUser(t, fs, in.ID, "m2", "ou_other", "这个早就有了，关闭吧", false)
 
 	svc.processIntake(context.Background(), in)
@@ -270,6 +490,9 @@ func TestPreflightDifferenceThenAuthorizationCreates(t *testing.T) {
 	in := pfSeedIntake(t, fs, "in_pf_diff")
 	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", true)
 	pfAddMarker(t, fs, in.ID, "m1", "已核对：已支持")
+	// Confirmed delivery happens before the clarification: both m2 and m3
+	// are admitted after the receipt and stay citable evidence.
+	pfSeedDeliveredNotice(t, fs, in.ID, "m1")
 	// An earlier handled clarification: the runner already replied to it in
 	// a prior round, but it stays citable evidence for the pending complete.
 	pfAddUser(t, fs, in.ID, "m2", "ou_req", diffTurn, true)
@@ -324,6 +547,22 @@ func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
 				Intent: IntentComplete, Reply: "好的",
 				DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
 				Draft: pfValidDraft("x"), PreflightDifference: "好的",
+				PreflightDifferenceMessageID: "m2",
+			},
+			through: "m2",
+		},
+		{
+			// Exact F1 regression: a verbatim whole-message citation of a
+			// punctuation-joined combination of go-ahead formulas is still
+			// only a generic authorization, never a business difference.
+			name: "generic combination citation",
+			turns: []store.Message{
+				{MessageID: "m2", SenderOpenID: "ou_req", Text: "好的，可以了，开始吧"},
+			},
+			result: Result{
+				Intent: IntentComplete, Reply: "好的",
+				DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+				Draft: pfValidDraft("x"), PreflightDifference: "好的，可以了，开始吧",
 				PreflightDifferenceMessageID: "m2",
 			},
 			through: "m2",
@@ -432,6 +671,10 @@ func TestPreflightRejectsUnverifiableAuthorizations(t *testing.T) {
 			in := pfSeedIntake(t, fs, "in_pf_bad")
 			pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", true)
 			pfAddMarker(t, fs, in.ID, "m1", markerText)
+			// Confirmed delivery: every rejection below must come from the
+			// case's own defect (authorship, turn order, phrase matching,
+			// result shape), not from a missing delivery barrier.
+			pfSeedDeliveredNotice(t, fs, in.ID, "m1")
 			for _, m := range tc.turns {
 				pfAddUser(t, fs, in.ID, m.MessageID, m.SenderOpenID, m.Text, false)
 			}
@@ -544,13 +787,16 @@ func TestPreflightResumeKeepsNewerMessagesForNextBatch(t *testing.T) {
 	in := pfSeedIntake(t, fs, "in_pf_resume2")
 	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
 	pfAddMarker(t, fs, in.ID, "m1", "已核对：已支持")
-	pfAddUser(t, fs, in.ID, "m2", "ou_req", "还要支持导出Excel", false)
 
 	// Pass 1: crash recovery finishes the original batch only.
 	svc.processIntake(context.Background(), in)
 	if ag.callCount() != 0 {
 		t.Fatalf("model calls = %d, want 0 during resume", ag.callCount())
 	}
+	// Confirmed delivery of the resumed notice happens before the next
+	// requester turn is admitted: the receipt is the eligibility barrier.
+	pfDeliverPreflightNotice(t, fs, in.ID, "m1")
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "还要支持导出Excel", false)
 	rows, err := fs.Messages(context.Background(), in.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -639,6 +885,9 @@ func TestPreflightResetsStaleDuplicateSelectionAndRedupes(t *testing.T) {
 	if _, err := fs.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight:m1"); err != nil {
 		t.Fatalf("preflight notice missing: %v", err)
 	}
+	// The notice is delivered before the post-notice rounds: every later
+	// authorization round is admitted after the delivery receipt.
+	pfDeliverPreflightNotice(t, fs, in.ID, "m1")
 
 	// Round 2: post-notice difference keeps collecting (pending preserved).
 	pfAddUser(t, fs, in.ID, "m2", "ou_req", "其实还要支持导出Excel，现在的导出只有CSV格式", false)
@@ -722,6 +971,11 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	if ag.callCount() != 0 {
 		t.Fatalf("model calls = %d, want 0 during resume", ag.callCount())
 	}
+	// Confirmed delivery through the REAL completion path: the atomic
+	// handled internal receipt is committed by store.CompleteOutbox itself.
+	if err := db.CompleteOutbox(ctx, "notice:intake:"+in.ID+":preflight:pm1", "om_pf_1"); err != nil {
+		t.Fatalf("complete preflight notice: %v", err)
+	}
 	if _, err := db.OutboxItem(context.Background(), "notice:intake:"+in.ID+":preflight:pm1"); err != nil {
 		t.Fatalf("resume notice missing from SQLite: %v", err)
 	}
@@ -730,9 +984,13 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	var markerIntent string
+	var receiptSeen bool
 	for _, r := range rows {
 		if r.MessageID == "preflight:pm1" {
 			markerIntent = r.Intent
+		}
+		if r.Intent == store.PreflightReceiptIntent && r.Handled {
+			receiptSeen = true
 		}
 		if r.MessageID == "pm1" && !r.Handled {
 			t.Fatal("resume must advance the watermark in SQLite")
@@ -740,6 +998,9 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 	}
 	if markerIntent != assistantIntentPreflight {
 		t.Fatalf("marker intent = %q, want %q (existing schema)", markerIntent, assistantIntentPreflight)
+	}
+	if !receiptSeen {
+		t.Fatal("confirmed delivery must persist the atomic handled receipt row")
 	}
 
 	// A post-notice turn reaches the next batch pending and annotated.
@@ -762,5 +1023,487 @@ func TestPreflightMarkerSurvivesRestartSQLite(t *testing.T) {
 		if turn.MessageID == "pm2" && !turn.AfterPreflight {
 			t.Fatal("post-notice turn must be annotated AfterPreflight")
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F2 delivery barrier: both COMPLETE and CANCEL require an eligible
+// requester decision admitted strictly after the confirmed delivery of the
+// specific preflight notice. The receipt committed by store.CompleteOutbox
+// is the position barrier; queued-before-delivery turns stay ineligible
+// forever; everything unproven fails closed. Real SQLite throughout.
+// ---------------------------------------------------------------------------
+
+// pfBarrierSQLite opens a real store, runs the preflight hit for m1 and
+// returns the pieces the barrier scenarios share.
+func pfBarrierSQLite(t *testing.T, ag *fakeAgent, gh *fakeGH, intakeID string) (*Service, *store.Store, store.Intake) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	svc, _, _ := newTestService(t, db, ag, gh)
+	// The real store stamps created_at from its own clock, so shrink the
+	// debounce window instead of backdating the seeded turns.
+	svc.opts.Debounce = time.Millisecond
+	in := store.Intake{
+		ID: intakeID, Bot: testRoute.Bot, ChatID: testRoute.ChatID,
+		Repo: testRoute.Repo, RootMessageID: "om_" + intakeID,
+		RequesterOpenID: "ou_req", State: StateCollecting,
+	}
+	ctx := context.Background()
+	if _, err := db.CreateIntake(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddMessage(ctx, store.Message{
+		IntakeID: in.ID, MessageID: "m1", SenderOpenID: "ou_req", Role: RoleUser,
+		Text: "帮我加一个导出功能", CreatedAt: time.Now().Add(-time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	svc.processIntake(ctx, in)
+	if ag.callCount() != 1 {
+		t.Fatalf("model calls = %d, want 1 (preflight hit)", ag.callCount())
+	}
+	item, err := db.OutboxItem(ctx, preflightNoticeKey(in.ID, "m1"))
+	if err != nil || item.Status != store.OutboxPending {
+		t.Fatalf("notice item = %+v (err=%v), want pending", item, err)
+	}
+	return svc, db, in
+}
+
+// pfAddSQLiteTurn admits one requester turn into the real store. The real
+// store stamps created_at from its own clock, so each admission also lets
+// the shrunken debounce window elapse.
+func pfAddSQLiteTurn(t *testing.T, db *store.Store, intakeID, id, text string) {
+	t.Helper()
+	if _, err := db.AddMessage(context.Background(), store.Message{
+		IntakeID: intakeID, MessageID: id, SenderOpenID: "ou_req", Role: RoleUser,
+		Text: text, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+}
+
+// A requester turn already QUEUED before the preflight notice was confirmed
+// delivered stays ineligible even though it is processed after delivery; a
+// fresh reply after the delivery receipt authorizes the pending COMPLETE,
+// and the combination-plus-grounded-difference turn (F1) carries a citable
+// business difference. The internal receipt never reaches the prompt.
+func TestPreflightBarrierSQLiteCompleteIntent(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_bar_c")
+
+	// Queued while the notice was still pending delivery.
+	const queuedDifference = "还要支持 UTF-16 编码，请新建 Issue"
+	pfAddSQLiteTurn(t, db, in.ID, "m2", queuedDifference)
+	// Confirmed delivery through the REAL completion path: the atomic
+	// receipt lands strictly after m2's admission.
+	if err := db.CompleteOutbox(context.Background(), preflightNoticeKey(in.ID, "m1"), "om_pf_1"); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh reply after the delivery receipt: combination go-ahead plus a
+	// literally grounded business difference in the same message.
+	pfAddSQLiteTurn(t, db, in.ID, "m3", "好的，可以了，开始吧，另外还要支持 GBK 编码的导出")
+
+	// A fresh decision cannot authorize a difference admitted before delivery.
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+		Draft:                        pfValidDraft("导出UTF-16"),
+		PreflightDifference:          queuedDifference,
+		PreflightDifferenceMessageID: "m2",
+	})
+	svc.processIntake(context.Background(), in)
+	got, err := db.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting || gh.attempts != 0 {
+		t.Fatalf("queued citation authorized promotion: intake=%+v err=%v write attempts=%d", got, err, gh.attempts)
+	}
+
+	ag.results = append(ag.results, Result{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+		Draft:                        pfValidDraft("导出GBK"),
+		PreflightDifference:          "另外还要支持 GBK 编码的导出",
+		PreflightDifferenceMessageID: "m3",
+	})
+	svc.processIntake(context.Background(), in)
+
+	if ag.callCount() != 3 {
+		t.Fatalf("model calls = %d, want 3", ag.callCount())
+	}
+	req := ag.calls[2]
+	for _, turn := range req.Turns {
+		switch turn.MessageID {
+		case "m3":
+			if !turn.AfterPreflight {
+				t.Fatal("fresh post-receipt reply must be annotated AfterPreflight")
+			}
+		case "m2":
+			if turn.AfterPreflight {
+				t.Fatal("turn queued before the confirmed delivery must stay ineligible")
+			}
+		}
+		if strings.Contains(turn.Text, store.PreflightReceiptText) {
+			t.Fatalf("internal delivery receipt leaked into the prompt: %+v", turn)
+		}
+	}
+	if n := gh.createCount(); n != 1 {
+		t.Fatalf("CreateIssue calls = %d, want 1", n)
+	}
+	got, err = db.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StatePromoted {
+		t.Fatalf("intake state = %v (err=%v), want promoted", got, err)
+	}
+}
+
+// The same barrier for the CANCEL intent: a queued-before-delivery closure
+// is refused; a fresh post-receipt closure cancels.
+func TestPreflightBarrierSQLiteCancelIntent(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_bar_x")
+
+	pfAddSQLiteTurn(t, db, in.ID, "m2", "不用建了，关闭吧")
+	if err := db.CompleteOutbox(context.Background(), preflightNoticeKey(in.ID, "m1"), "om_pf_1"); err != nil {
+		t.Fatal(err)
+	}
+	pfAddSQLiteTurn(t, db, in.ID, "m3", "好的，不用建了，关闭吧")
+
+	// The model must not be able to lift the queued closure past the
+	// barrier: citing m2 fails validation and nothing is cancelled.
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	if ag.callCount() != 2 {
+		t.Fatalf("model calls = %d, want 2", ag.callCount())
+	}
+	pfAssertTurnNotAfterPreflight(t, ag.calls[1], "m2", "queued closure")
+	got, err := db.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want still collecting", got, err)
+	}
+	if n := gh.attempts; n != 0 {
+		t.Fatalf("GitHub write attempts = %d, want 0", n)
+	}
+
+	// A fresh post-receipt closure cancels.
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	got, err = db.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCancelled {
+		t.Fatalf("intake state = %v (err=%v), want cancelled", got, err)
+	}
+}
+
+// Fail closed on the EMPTY-ACK shape: a notice completed without a remote
+// message id never proves delivery, so even a fresh reply cannot authorize.
+func TestPreflightBarrierSQLiteEmptyAckFailsClosed(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	svc, db, in := pfBarrierSQLite(t, ag, gh, "in_bar_ack")
+
+	if err := db.CompleteOutbox(context.Background(), preflightNoticeKey(in.ID, "m1"), ""); err != nil {
+		t.Fatal(err)
+	}
+	pfAddSQLiteTurn(t, db, in.ID, "m2", "不用建了，关闭吧")
+
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	pfAssertTurnNotAfterPreflight(t, ag.calls[1], "m2", "empty-ack notice")
+	got, err := db.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want still collecting", got, err)
+	}
+}
+
+// Fail closed on a notice PARKED past the retry deadline: the delivery is
+// unproven forever, so a fresh reply cannot authorize either intent.
+func TestPreflightBarrierParkedNoticeFailsClosed(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	fs := newFakeStore()
+	svc, _, _ := newTestService(t, fs, ag, gh)
+	in := pfSeedIntake(t, fs, "in_bar_park")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
+	svc.processIntake(context.Background(), in)
+	pfForceNoticeStatus(t, fs, in.ID, "m1", store.OutboxParked, "")
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "不用建了，关闭吧", false)
+
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m2", "没有通过校验")
+}
+
+// A notice confirmed delivered before receipts existed (legacy sent-with-id
+// row) gets a FRESH, never-backdated barrier: turns already stored stay
+// ineligible; only admissions after the receipt establish authorization.
+func TestPreflightBarrierLegacyNoticeFreshBarrierWithoutBackdating(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	fs := newFakeStore()
+	svc, _, _ := newTestService(t, fs, ag, gh)
+	in := pfSeedIntake(t, fs, "in_bar_legacy")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
+	svc.processIntake(context.Background(), in)
+	// Delivered before receipts existed; the requester already answered
+	// while the receipt was still missing.
+	pfMarkNoticeDeliveredLegacy(t, fs, in.ID, "m1")
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "不用建了，关闭吧", false)
+
+	// First pass after the upgrade: establishes the fresh barrier at the
+	// tail — m2 predates it and must not authorize.
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m2", "没有通过校验")
+	if intent, ok := pfMessageIntent(t, fs, in.ID, store.PreflightReceiptMessageID(preflightNoticeKey(in.ID, "m1"))); !ok || intent != store.PreflightReceiptIntent {
+		t.Fatalf("legacy receipt row = %q (ok=%v), want %q", intent, ok, store.PreflightReceiptIntent)
+	}
+
+	// A turn admitted after the receipt authorizes: the session recovers
+	// with one fresh confirmation instead of deadlocking.
+	pfAddUser(t, fs, in.ID, "m3", "ou_req", "刚看到了，不用建了，关闭吧", false)
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	got, err := fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCancelled {
+		t.Fatalf("intake state = %v (err=%v), want cancelled", got, err)
+	}
+}
+
+// Storage failure while establishing the legacy receipt: fail closed, keep
+// the batch pending with backoff, no create; the next healthy pass recovers.
+func TestPreflightBarrierReceiptFailureFailsClosed(t *testing.T) {
+	ag := &fakeAgent{results: []Result{pfHitResult()}}
+	gh := &fakeGH{}
+	fs := newFakeStore()
+	wrapped := &failingReceiptStore{fakeStore: fs}
+	svc, _, _ := newTestService(t, wrapped, ag, gh)
+	in := pfSeedIntake(t, fs, "in_bar_rcfail")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
+	svc.processIntake(context.Background(), in)
+	pfMarkNoticeDeliveredLegacy(t, fs, in.ID, "m1")
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "不用建了，关闭吧", false)
+
+	logs := captureWarnLogs(t)
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+	})
+	svc.processIntake(context.Background(), in)
+	pfAssertAnalysisFailure(t, svc, fs, gh, in, "m2", "没有通过校验")
+	line := findLogLine(t, logs.String(), "preflight delivery receipt could not be established")
+	if !strings.Contains(line, "receipt append failed") {
+		t.Fatalf("sanitized cause missing from log: %s", line)
+	}
+	if _, ok := pfMessageIntent(t, fs, in.ID, store.PreflightReceiptMessageID(preflightNoticeKey(in.ID, "m1"))); ok {
+		t.Fatal("failed receipt append must not leave a partial row")
+	}
+
+	// Recovery on a healthy store: the receipt is established at the tail
+	// (never backdated), so m3 — already admitted before it — still cannot
+	// authorize. The pass proves nothing was cancelled and the receipt row
+	// finally exists.
+	svc2, _, _ := newTestService(t, fs, ag, gh)
+	pfAddUser(t, fs, in.ID, "m3", "ou_req", "刚看到了，不用建了，关闭吧", false)
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m3", DecisionSenderOpenID: "ou_req",
+	})
+	svc2.processIntake(context.Background(), in)
+	got, err := fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCollecting {
+		t.Fatalf("intake state = %v (err=%v), want still collecting (receipt lands after m3)", got, err)
+	}
+	if _, ok := pfMessageIntent(t, fs, in.ID, store.PreflightReceiptMessageID(preflightNoticeKey(in.ID, "m1"))); !ok {
+		t.Fatal("healthy recovery must establish the receipt row")
+	}
+
+	// A turn admitted after the recovered receipt authorizes.
+	pfAddUser(t, fs, in.ID, "m4", "ou_req", "再确认一次，不用建了，关闭吧", false)
+	ag.results = append(ag.results, Result{
+		Intent: IntentCancel, Reply: "好的，不建了",
+		DecisionMessageID: "m4", DecisionSenderOpenID: "ou_req",
+	})
+	svc2.processIntake(context.Background(), in)
+	got, err = fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StateCancelled {
+		t.Fatalf("intake state = %v (err=%v), want cancelled after recovery", got, err)
+	}
+}
+
+// A literally grounded real difference rides on the same turn as a
+// punctuation-joined combination of go-ahead formulas: the business content
+// keeps the difference citable and the create path proceeds (F1 positive).
+func TestPreflightGroundedCombinationDifferenceCreates(t *testing.T) {
+	fs := newFakeStore()
+	ag := &fakeAgent{}
+	gh := &fakeGH{}
+	svc, _, _ := newTestService(t, fs, ag, gh)
+	in := pfSeedIntake(t, fs, "in_pf_combo")
+	pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", true)
+	pfAddMarker(t, fs, in.ID, "m1", "已核对：已支持")
+	pfSeedDeliveredNotice(t, fs, in.ID, "m1")
+	pfAddUser(t, fs, in.ID, "m2", "ou_req", "好的，可以了，开始吧，另外还要支持 GBK 编码", false)
+
+	ag.results = []Result{{
+		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
+		DecisionMessageID: "m2", DecisionSenderOpenID: "ou_req",
+		Draft:                        pfValidDraft("导出GBK"),
+		PreflightDifference:          "另外还要支持 GBK 编码",
+		PreflightDifferenceMessageID: "m2",
+	}}
+	svc.processIntake(context.Background(), in)
+
+	if n := gh.createCount(); n != 1 {
+		t.Fatalf("CreateIssue calls = %d, want 1", n)
+	}
+	got, err := fs.IntakeByID(context.Background(), in.ID)
+	if err != nil || got.State != StatePromoted {
+		t.Fatalf("intake state = %v (err=%v), want promoted", got, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F3: the four durable preflight persistence failures are logged with their
+// phase and the existing single-line redacted bounded sanitizer, keeping
+// backoff, replay recovery and no-create behavior intact.
+// ---------------------------------------------------------------------------
+
+func TestPreflightStorageFailuresLogRedactedPhaseAndRecover(t *testing.T) {
+	const secret = "ghp_sup3rsecret"
+	cause := "write failed " + secret + " via https://api.github.com/repos/x\nsecond line"
+	phases := []struct {
+		name          string
+		phase         string
+		method        string
+		seedDuplicate bool
+		// replayResume marks phases whose recovery finishes the original
+		// batch from the persisted marker without re-running the model.
+		replayResume bool
+	}{
+		{name: "marker append", phase: "preflight:marker", method: "AddMessage"},
+		{name: "duplicate reset", phase: "preflight:duplicate-reset", method: "SetDuplicate", seedDuplicate: true, replayResume: true},
+		{name: "notice enqueue", phase: "preflight:notice-enqueue", method: "EnqueueOutbox", seedDuplicate: true, replayResume: true},
+		{name: "watermark advance", phase: "preflight:watermark", method: "MarkMessagesHandled", seedDuplicate: true, replayResume: true},
+	}
+	for _, tc := range phases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GH_TOKEN", secret)
+			fs := newFakeStore()
+			wrapped := &failingPreflightStore{fakeStore: fs, failCalls: map[string]int{tc.method: 1}, cause: cause}
+			ag := &fakeAgent{results: []Result{pfHitResult()}}
+			gh := &fakeGH{}
+			svc, _, _ := newTestService(t, wrapped, ag, gh)
+			in := pfSeedIntake(t, fs, "in_pf_f3")
+			if tc.seedDuplicate {
+				if err := fs.SetDuplicate(context.Background(), in.ID, "1b-coach/mr-1b#7"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pfAddUser(t, fs, in.ID, "m1", "ou_req", "帮我加一个导出功能", false)
+
+			logs := captureWarnLogs(t)
+			svc.processIntake(context.Background(), in)
+
+			line := findLogLine(t, logs.String(), "phase="+tc.phase)
+			if !strings.Contains(line, "[REDACTED]") || !strings.Contains(line, "[URL]") {
+				t.Fatalf("cause not sanitized: %s", line)
+			}
+			if strings.Contains(line, secret) || strings.Contains(line, "api.github.com") {
+				t.Fatalf("secret or raw URL leaked into the log: %s", line)
+			}
+			if !strings.Contains(line, "second line") {
+				t.Fatalf("underlying cause dropped: %s", line)
+			}
+			// Single-line record: the newline was collapsed into a space.
+			if strings.Count(logs.String(), "write failed") != 1 {
+				t.Fatalf("cause spread over multiple lines: %q", logs.String())
+			}
+			if n := gh.createCount(); n != 0 {
+				t.Fatalf("CreateIssue calls = %d, want 0", n)
+			}
+			got, err := fs.IntakeByID(context.Background(), in.ID)
+			if err != nil || got.State != StateCollecting {
+				t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
+			}
+			svc.mu.Lock()
+			until, active := svc.failureBackoff[in.ID]
+			svc.mu.Unlock()
+			if !active || time.Now().After(until) {
+				t.Fatalf("failureBackoff not active: now=%v until=%v active=%v", time.Now(), until, active)
+			}
+			rows, err := fs.Messages(context.Background(), in.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.MessageID == "m1" && r.Handled {
+					t.Fatalf("batch advanced despite the %s failure", tc.phase)
+				}
+			}
+
+			// Recovery: the injected failure is over. Phases after the
+			// marker recover from the persisted marker WITHOUT re-running
+			// the model; a failed marker append re-runs the next batch.
+			wrapped.failCalls = map[string]int{}
+			if tc.replayResume {
+				svc.processIntake(context.Background(), in)
+				if ag.callCount() != 1 {
+					t.Fatalf("model calls after recovery = %d, want 1 (replay must not re-run the model)", ag.callCount())
+				}
+			} else {
+				ag.results = append(ag.results, pfHitResult())
+				svc.processIntake(context.Background(), in)
+				if ag.callCount() != 2 {
+					t.Fatalf("model calls after recovery = %d, want 2", ag.callCount())
+				}
+			}
+			if _, err := fs.OutboxItem(context.Background(), preflightNoticeKey(in.ID, "m1")); err != nil {
+				t.Fatalf("recovery notice missing: %v", err)
+			}
+			freshRows, err := fs.Messages(context.Background(), in.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range freshRows {
+				if r.MessageID == "m1" && !r.Handled {
+					t.Fatal("recovery must advance the watermark")
+				}
+			}
+			if tc.seedDuplicate {
+				got, err = fs.IntakeByID(context.Background(), in.ID)
+				if err != nil || got.DuplicateIssueKey != "" {
+					t.Fatalf("duplicate key = %q (err=%v), want reset on recovery", got.DuplicateIssueKey, err)
+				}
+			}
+			svc.mu.Lock()
+			_, stillActive := svc.failureBackoff[in.ID]
+			svc.mu.Unlock()
+			if stillActive {
+				t.Fatal("recovery must clear the failure backoff")
+			}
+		})
 	}
 }

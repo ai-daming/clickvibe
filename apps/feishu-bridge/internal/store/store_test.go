@@ -863,6 +863,159 @@ func TestOutboxRootCompletionFillsBinding(t *testing.T) {
 	}
 }
 
+// TestCompleteOutboxPreflightReceipt: confirmed delivery of a specific
+// preflight notice (nonempty remote id) atomically records exactly one
+// handled internal assistant receipt keyed to the outbox item. Empty
+// acknowledgements, progress-style keys and replay completions never
+// duplicate it, and a receipt write failure rolls the whole completion
+// back so the item stays pending.
+func TestCompleteOutboxPreflightReceipt(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedIntake(t, db, "intake-pf", "om_root")
+
+	noticeKey := "notice:intake:intake-pf:preflight:om_1"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: noticeKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_notice_1"); err != nil {
+		t.Fatalf("complete preflight notice: %v", err)
+	}
+	receiptID := PreflightReceiptMessageID(noticeKey)
+	rows, err := db.Messages(ctx, "intake-pf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].MessageID != receiptID || rows[0].Intent != PreflightReceiptIntent ||
+		rows[0].Role != RoleAssistant || !rows[0].Handled {
+		t.Fatalf("receipt row = %+v, want one handled %s row %s", rows, PreflightReceiptIntent, receiptID)
+	}
+	// Replay completion (same remote id) is idempotent and never duplicates.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_notice_1"); err != nil {
+		t.Fatalf("replay completion: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 1 {
+		t.Fatalf("receipt rows after replay = %d, want 1", n)
+	}
+
+	// A conflicting remote id stays ErrConflict.
+	if err := db.CompleteOutbox(ctx, noticeKey, "om_other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflicting completion = %v, want ErrConflict", err)
+	}
+
+	// An empty acknowledgement (rejected card) completes without a receipt.
+	ackKey := "notice:intake:intake-pf:preflight:om_2"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: ackKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, ackKey, ""); err != nil {
+		t.Fatalf("empty ack completion: %v", err)
+	}
+	item, err := db.OutboxItem(ctx, ackKey)
+	if err != nil || item.Status != OutboxSent || item.MessageID != "" {
+		t.Fatalf("empty ack item = %+v (err=%v), want sent with empty id", item, err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 1 {
+		t.Fatalf("empty ack must not write a receipt, got %d", n)
+	}
+
+	// Upgrade regression: completing the sent-empty notice with the real
+	// remote id fills the id and commits the receipt in that SAME
+	// transaction — the receipt exists immediately after the upgrade.
+	if err := db.CompleteOutbox(ctx, ackKey, "om_notice_2"); err != nil {
+		t.Fatalf("upgrade completion: %v", err)
+	}
+	item, err = db.OutboxItem(ctx, ackKey)
+	if err != nil || item.Status != OutboxSent || item.MessageID != "om_notice_2" {
+		t.Fatalf("upgraded item = %+v (err=%v), want sent with the real id", item, err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("receipt rows after upgrade = %d, want 2 (first notice + upgrade)", n)
+	}
+	// Replaying the upgrade with the same id stays idempotent.
+	if err := db.CompleteOutbox(ctx, ackKey, "om_notice_2"); err != nil {
+		t.Fatalf("upgrade replay: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("upgrade replay must not duplicate the receipt, got %d", n)
+	}
+
+	// A whitespace-only remote id proves nothing: no receipt.
+	wsKey := "notice:intake:intake-pf:preflight:om_3"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: wsKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, wsKey, "   "); err != nil {
+		t.Fatalf("whitespace completion: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("whitespace-only id must not write a receipt, got %d", n)
+	}
+
+	// Progress-style and ordinary reply keys never write receipts.
+	for _, key := range []string{
+		"notice:intake:intake-pf:card:om_1/update/1",
+		"notice:intake:intake-pf:card:om_1",
+		"notice:intake:intake-pf:reply:om_1",
+	} {
+		if _, err := db.EnqueueOutbox(ctx, Outbox{Key: key, Bot: "main-bot", ChatID: "oc_group",
+			Payload: []byte(`{"text":"x"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CompleteOutbox(ctx, key, "om_x"); err != nil {
+			t.Fatalf("complete %s: %v", key, err)
+		}
+	}
+	if n := countReceiptRows(t, db, "intake-pf"); n != 2 {
+		t.Fatalf("non-preflight keys must not write receipts, got %d", n)
+	}
+
+	// A receipt write failure fails the WHOLE completion atomically: the
+	// item stays pending and can be completed once the failure clears.
+	brokenKey := "notice:intake:intake-ghost:preflight:om_1"
+	if _, err := db.EnqueueOutbox(ctx, Outbox{Key: brokenKey, Bot: "main-bot", ChatID: "oc_group",
+		Payload: []byte(`{"text":"notice"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, brokenKey, "om_ghost"); err == nil {
+		t.Fatal("completion without a backing intake must fail")
+	}
+	item, err = db.OutboxItem(ctx, brokenKey)
+	if err != nil || item.Status != OutboxPending {
+		t.Fatalf("failed receipt must roll the completion back, got %+v (err=%v)", item, err)
+	}
+	if _, err := db.CreateIntake(ctx, Intake{
+		ID: "intake-ghost", Bot: "main-bot", ChatID: "oc_group", Repo: "1B-Coach/MR-1b",
+		RootMessageID: "om_ghost", RequesterOpenID: "ou_requester",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompleteOutbox(ctx, brokenKey, "om_ghost"); err != nil {
+		t.Fatalf("completion after recovery: %v", err)
+	}
+	if n := countReceiptRows(t, db, "intake-ghost"); n != 1 {
+		t.Fatalf("receipt rows after recovery = %d, want 1", n)
+	}
+}
+
+func countReceiptRows(t *testing.T, db *Store, intakeID string) int {
+	t.Helper()
+	rows, err := db.Messages(context.Background(), intakeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range rows {
+		if r.Intent == PreflightReceiptIntent {
+			n++
+		}
+	}
+	return n
+}
+
 func TestCursorPersistenceAndValidation(t *testing.T) {
 	ctx := context.Background()
 	db := openTestStore(t)

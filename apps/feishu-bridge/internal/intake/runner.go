@@ -203,12 +203,22 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	// so multi-turn pre-research sees the whole conversation; each turn
 	// carries its role and handled flag. The latest persisted preflight
 	// marker also yields the pending state and the authoritative
-	// AfterPreflight cut: requester/user turns that arrived after the notice
-	// are annotated, turns already sitting in the queue when the preflight
-	// batch was evaluated are never annotated.
+	// AfterPreflight cut: requester/user turns admitted strictly after the
+	// confirmed delivery of that specific preflight notice are annotated;
+	// turns already queued before the notice was delivered, and every turn
+	// while the notice is pending, parked or unverifiable, are never
+	// annotated. Internal delivery receipts are bookkeeping only and are
+	// filtered out of the model's turns entirely.
 	turns := make([]Turn, 0, len(all))
 	pendingPreflight := markerIdx >= 0
+	delivered := -1
+	if pendingPreflight {
+		delivered = s.preflightDeliveryBarrier(ctx, in.ID, all, markerIdx)
+	}
 	for i, r := range all {
+		if r.Role == RoleAssistant && r.Intent == store.PreflightReceiptIntent {
+			continue // internal delivery receipt: never shown to the model
+		}
 		turn := Turn{
 			MessageID:      r.MessageID,
 			SenderOpenID:   r.SenderOpenID,
@@ -216,7 +226,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			CreatedAt:      r.CreatedAt,
 			Role:           r.Role,
 			Handled:        r.Handled,
-			AfterPreflight: pendingPreflight && r.Role == RoleUser && i > markerIdx,
+			AfterPreflight: pendingPreflight && delivered >= 0 && r.Role == RoleUser && i > delivered,
 		}
 		for _, a := range atts {
 			if a.MessageID == r.MessageID {
@@ -827,9 +837,10 @@ func issueNumberFromKey(key string) int {
 const assistantIntentPreflight = "preflight_satisfied"
 
 // Preflight notices have independent keys so an earlier reply for the same
-// batch cannot shadow the evidence on recovery.
+// batch cannot shadow the evidence on recovery. The key layout is owned by
+// the store, which also commits the delivery receipt keyed to it.
 func preflightNoticeKey(intakeID, through string) string {
-	return "notice:intake:" + intakeID + ":preflight:" + through
+	return store.PreflightNoticeKey(intakeID, through)
 }
 
 func latestPreflightNotice(rows []store.Message) int {
@@ -839,6 +850,65 @@ func latestPreflightNotice(rows []store.Message) int {
 		}
 	}
 	return -1
+}
+
+// preflightDeliveryBarrier returns the admission-order position of the
+// matching handled internal delivery receipt after the latest preflight
+// marker, or -1 when no turn may count as admitted after a confirmed
+// delivery: the notice row is missing (the ordinary not-yet-enqueued
+// state; any other lookup failure is logged sanitized), still pending,
+// parked past the retry deadline, or was completed with an empty or
+// whitespace-only remote id. Everything fails closed — an authorization
+// that cannot be proven post-delivery is not an authorization.
+//
+// For a notice already confirmed delivered with a remote id but recorded
+// before receipts existed, a fresh barrier is safely established at the
+// CURRENT tail of the conversation — never backdated — so turns admitted
+// up to that moment stay ineligible until a fresh turn follows the
+// receipt.
+func (s *Service) preflightDeliveryBarrier(ctx context.Context, intakeID string, rows []store.Message, markerIdx int) int {
+	through, ok := strings.CutPrefix(rows[markerIdx].MessageID, "preflight:")
+	if !ok || through == "" {
+		return -1
+	}
+	key := preflightNoticeKey(intakeID, through)
+	item, err := s.be.OutboxItem(ctx, key)
+	if err != nil {
+		// A missing notice row is the ordinary not-yet-enqueued state; any
+		// other lookup failure is logged sanitized and fails closed.
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("preflight notice lookup failed; notice stays unproven",
+				"intake", intakeID, "error", ghDiagnostic(err.Error()))
+		}
+		return -1
+	}
+	if item.Status != store.OutboxSent || strings.TrimSpace(item.MessageID) == "" {
+		return -1
+	}
+	receiptID := store.PreflightReceiptMessageID(key)
+	for i, r := range rows {
+		if i > markerIdx && r.Role == RoleAssistant && r.Handled &&
+			r.Intent == store.PreflightReceiptIntent && r.MessageID == receiptID {
+			return i
+		}
+	}
+	if _, err := s.be.AddMessage(ctx, store.Message{
+		IntakeID:  intakeID,
+		MessageID: receiptID,
+		Role:      RoleAssistant,
+		Intent:    store.PreflightReceiptIntent,
+		Text:      store.PreflightReceiptText,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("preflight delivery receipt could not be established; notice stays unproven",
+				"intake", intakeID, "error", ghDiagnostic(err.Error()))
+		}
+		return -1
+	}
+	// The fresh receipt sits at the tail of the admission order: no turn
+	// already stored can be after it, and every later admission is.
+	return len(rows)
 }
 
 // unhandledPreflightBatch identifies the original batch if the persisted
@@ -871,6 +941,8 @@ func (s *Service) recordPreflightNotice(ctx context.Context, in *store.Intake, r
 		Intent:    assistantIntentPreflight,
 		CreatedAt: time.Now(),
 	}); err != nil {
+		slog.Warn("preflight marker append failed", "phase", "preflight:marker",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
 		s.deferFailure(in.ID)
 		return
 	}
@@ -882,6 +954,8 @@ func (s *Service) enqueuePreflightNotice(ctx context.Context, in *store.Intake, 
 	// subsequent request that describes a different scope.
 	if in.DuplicateIssueKey != "" {
 		if err := s.be.SetDuplicate(ctx, in.ID, ""); err != nil {
+			slog.Warn("preflight duplicate reset failed", "phase", "preflight:duplicate-reset",
+				"intake", in.ID, "error", ghDiagnostic(err.Error()))
 			s.deferFailure(in.ID)
 			return
 		}
@@ -889,10 +963,14 @@ func (s *Service) enqueuePreflightNotice(ctx context.Context, in *store.Intake, 
 	if err := s.enqueueIntakeCard(ctx, in, preflightNoticeKey(in.ID, through), text, store.IntakeCard{
 		Anchor: intakeCardKey(in.ID, through), Finished: true,
 	}); err != nil {
+		slog.Warn("preflight notice enqueue failed", "phase", "preflight:notice-enqueue",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
 		s.deferFailure(in.ID)
 		return
 	}
 	if err := s.be.MarkMessagesHandled(ctx, in.ID, through); err != nil {
+		slog.Warn("preflight watermark advance failed", "phase", "preflight:watermark",
+			"intake", in.ID, "error", ghDiagnostic(err.Error()))
 		s.deferFailure(in.ID)
 		return
 	}

@@ -309,11 +309,22 @@ func (s *Store) ListParkedOutbox(ctx context.Context) ([]Outbox, error) {
 // thread_id (threadID when given, else messageID). Action or reaction
 // completions may omit the message id. Repeated completion with the same
 // message id is idempotent; a conflicting id is ErrConflict.
+//
+// Completing a durable preflight notice with a nonempty remote id also
+// atomically records the handled internal assistant delivery receipt keyed
+// to that item: the position barrier the intake runner uses to admit only
+// turns that arrived after the requester could actually have seen the
+// notice. Progress updates and empty (or whitespace-only) acknowledgements
+// never commit a receipt. Upgrading a previously sent-empty notice to the
+// real remote id commits the receipt in that same transaction.
 func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threadID ...string) error {
 	thread := ""
 	if len(threadID) > 0 {
 		thread = threadID[0]
 	}
+	// Only a real, non-blank remote id proves delivery; whitespace-only
+	// ids are ignored for the preflight receipt.
+	confirmedID := strings.TrimSpace(messageID)
 	return s.Change(ctx, func(tx *Tx) error {
 		item, err := readOutboxTx(tx, key)
 		if err != nil {
@@ -327,6 +338,14 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 			if messageID != "" && item.MessageID == "" {
 				if _, err := tx.Exec("UPDATE outbox SET message_id=? WHERE key=?", messageID, key); err != nil {
 					return err
+				}
+				// Upgrading a previously empty acknowledgement to the real
+				// remote id is the same confirmed delivery: commit the preflight
+				// receipt in this same transaction.
+				if confirmedID != "" && IsPreflightNoticeKey(item.Key) {
+					if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
+						return err
+					}
 				}
 			}
 			return nil
@@ -380,6 +399,16 @@ func (s *Store) CompleteOutbox(ctx context.Context, key, messageID string, threa
 					" updated_at=?"+
 					" WHERE issue_key=? AND root_message_id=''",
 				messageID, threadValue, ms(s.now()), item.IssueKey); err != nil {
+				return err
+			}
+		}
+		// Confirmed delivery of a specific preflight notice: the atomic
+		// handled internal receipt. A receipt write failure fails the whole
+		// completion, so "sent" and "provably delivered" stay one durable
+		// fact; the item stays pending and Feishu's client-UUID dedupe keeps
+		// the eventual retry from double-sending.
+		if confirmedID != "" && IsPreflightNoticeKey(item.Key) {
+			if err := insertPreflightReceiptTx(tx, item.Key, s.now()); err != nil {
 				return err
 			}
 		}
