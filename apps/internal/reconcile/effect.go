@@ -45,6 +45,7 @@ const (
 const (
 	ResumeCommand       = "/resume"
 	ConfirmCommandText  = "/resume --confirm"
+	RetryMergeCommand   = "/retry-merge"
 	ResolveCommand      = "/resolve-unmerged"
 	ResolveCommandAlias = "/resolve_unmerged" // existing deterministic alias
 	CancelCommand       = "/cancel"
@@ -161,7 +162,7 @@ func (e Effect) Interpret(text string) (action string, confirmed bool, ok bool) 
 		if e.Allows(ResumeConfirm) {
 			return Resume, true, true
 		}
-	case ResolveCommand, ResolveCommandAlias:
+	case RetryMergeCommand, ResolveCommand, ResolveCommandAlias:
 		// Explicit recovery is a merge-only operation: delivery records
 		// never accept it on any surface, and the known-merged inspection
 		// phases recover through plain /resume only.
