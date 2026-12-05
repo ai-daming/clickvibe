@@ -23,7 +23,9 @@ export function ResyncRecoveryBadge() {
       data-state={recovery.status}
       className={cn(
         'inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border px-1.5 py-px text-xs font-medium',
-        failed ? 'border-red-300 bg-red-50 text-red-800' : 'border-amber-300 bg-amber-50 text-amber-800',
+        failed
+          ? 'border-red-300 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300'
+          : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300',
       )}
     >
       {!failed && <CircleDashed aria-hidden className="size-3 shrink-0 animate-spin" />}

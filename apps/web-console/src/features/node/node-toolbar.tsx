@@ -10,6 +10,7 @@ import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { Button } from '@/components/ui/button'
 import { asApiFailure, describeControlFailure, isUncertainWrite } from '@/lib/api-error'
 import { useSessionStore } from '@/session/store'
+import { ThemeSelect } from '@/theme/theme-control'
 import { isCurrentSession, refreshNodeInfo, useControlMutation } from './control-session'
 import { useKnownCapacity } from './known-capacity'
 
@@ -195,6 +196,11 @@ function SessionToolbar({ sessionId }: { sessionId: number }) {
           </Menu.Portal>
         </Menu.Root>
       </div>
+      {/* Mobile-only theme control: the sidebar select is desktop-only, so
+          signed-in mobile users reach it here on every section. */}
+      <div className="sm:hidden">
+        <ThemeSelect testId="theme-select-mobile" />
+      </div>
       {outcome && (
         <p
           role={outcome.error ? 'alert' : 'status'}
@@ -265,7 +271,7 @@ function NodeMetrics({ node }: { node: NodeInfo | undefined }) {
         <span
           role="alert"
           data-testid="node-unattached-alert"
-          className="inline-flex items-center gap-1 rounded-md border border-red-400 bg-red-100 px-2 py-1 font-semibold text-red-900"
+          className="inline-flex items-center gap-1 rounded-md border border-red-400 bg-red-100 px-2 py-1 font-semibold text-red-900 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
         >
           <TriangleAlert aria-hidden className="size-4 shrink-0" />
           {node.unattached_runners} unattached {node.unattached_runners === 1 ? 'runner' : 'runners'}
