@@ -469,24 +469,56 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 			wake := make(chan struct{}, 1)
 			dispatchDone := make(chan struct{})
 			dispatchCtx, stopDispatch := context.WithCancel(ctx)
-			t.Cleanup(func() { stopDispatch(); <-dispatchDone })
+			// Registered after the db.Close defer, so LIFO teardown cancels
+			// and joins the dispatch before the store closes.
+			defer func() {
+				stopDispatch()
+				<-dispatchDone
+			}()
+			// Runtime deferral only: close(enteredRepos) announces the first
+			// enabledRepos call, which then parks on the test-controlled release
+			// so db.HoldTask precedes the dispatcher's first claim. Startup stays
+			// ungated; the release wait selects on admission cancellation so a
+			// failed handshake cannot stall the join.
+			var enteredRepos chan struct{}
+			var releaseClaims chan struct{}
+			if !tc.preHeld {
+				enteredRepos = make(chan struct{})
+				releaseClaims = make(chan struct{})
+			}
+			var announced bool // dispatcher-local first-call guard
+			enabledRepos := func(admissionCtx context.Context) ([]string, error) {
+				if enteredRepos != nil && !announced {
+					announced = true
+					close(enteredRepos)
+					select {
+					case <-releaseClaims:
+					case <-admissionCtx.Done():
+						return nil, admissionCtx.Err()
+					}
+				}
+				return []string{repo}, nil
+			}
 			go func() {
 				defer close(dispatchDone)
-				DispatchOwned(dispatchCtx, ctx, db, 2,
-					func(context.Context) ([]string, error) { return []string{repo}, nil },
+				DispatchOwned(dispatchCtx, ctx, db, 2, enabledRepos,
 					func(_ context.Context, claimed store.Task) error {
-						executions <- claimed
-						return nil
+						select {
+						case executions <- claimed:
+							return nil
+						case <-dispatchCtx.Done():
+							return dispatchCtx.Err()
+						}
 					}, wake, nil)
 			}()
 			if !tc.preHeld {
-				// The deferral lands while the dispatch lifetime is live: the
-				// next admission pass must observe the synchronized hold.
-				db.HoldTask(held.ID, cause)
 				select {
-				case wake <- struct{}{}:
-				default:
+				case <-enteredRepos:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the dispatcher never reached its first admission pass")
 				}
+				db.HoldTask(held.ID, cause)
+				close(releaseClaims)
 			}
 			// Only the unrelated task is admitted; the held task is never
 			// claimed even though capacity remains.

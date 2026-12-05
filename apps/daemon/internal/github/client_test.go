@@ -215,6 +215,17 @@ esac
 	}
 }
 
+func TestPRLifecycleRejectsCrossRepositoryHead(t *testing.T) {
+	fakeGH(t, `[ "$1 $2" = "pr view" ] || exit 31
+printf '%s\n' '{"number":17,"url":"https://example.test/pull/17","state":"MERGED","headRefName":"candidate","headRefOid":"head","baseRefName":"main","baseRefOid":"base","isCrossRepository":true}'
+`)
+	c := New(nil)
+	if _, err := c.GetPRLifecycle(t.Context(), config.Repo{Repo: "testorg/project"}, 17); err == nil ||
+		!strings.Contains(err.Error(), "PR #17 head belongs to a different repository") {
+		t.Fatalf("cross-repository PR identity was not rejected: %v", err)
+	}
+}
+
 // countingGH installs a fake gh that records every invocation in the file
 // given by $RETRY_COUNTER_FILE. body runs after the counter is bumped.
 func countingGH(t *testing.T, counter string, body string) {
@@ -524,4 +535,65 @@ func TestSanitizeCLIErrorRedactsAndTruncates(t *testing.T) {
 			t.Fatalf("legacy formatting = %q", got)
 		}
 	})
+}
+
+// TestFindPRUsesNarrowDeliveryRead proves the branch-discovery read-back is
+// the narrow delivery read (identity, state, body): no required-checks
+// query, no mergeability polling — CI gate evidence stays reserved for the
+// review and merge boundaries.
+func TestFindPRUsesNarrowDeliveryRead(t *testing.T) {
+	fakeGH(t, `if [ "$1" = "api" ]; then
+  case "$*" in
+    *"repos/testorg/project/pulls"*)
+      printf '%s\n' '[[{"number":21,"html_url":"https://example.test/pull/21","title":"T","body":"B","state":"open","head":{"ref":"candidate","sha":"headsha","repo":{"full_name":"testorg/project"}},"base":{"ref":"main","sha":"basesha","repo":{"full_name":"testorg/project"}}}]]'
+      exit 0;;
+    *) echo "unexpected api call: $*" >&2; exit 31;;
+  esac
+fi
+if [ "$1 $2" = "pr view" ]; then
+  case "$*" in
+    *statusCheckRollup*|*mergeable*) echo "delivery read must stay narrow: $*" >&2; exit 33;;
+    *number,url,body,state,headRefName,headRefOid,baseRefName,baseRefOid*)
+      printf '%s\n' '{"number":21,"url":"https://example.test/pull/21","body":"B","state":"OPEN","headRefName":"candidate","headRefOid":"headsha","baseRefName":"main","baseRefOid":"basesha"}'
+      exit 0;;
+    *) echo "unexpected pr view fields: $*" >&2; exit 32;;
+  esac
+fi
+if [ "$1 $2" = "pr checks" ]; then
+  echo "delivery read-back must not query required checks" >&2
+  exit 34
+fi
+echo "unexpected call: $*" >&2
+exit 31
+`)
+	c := New(nil)
+	pr, found, err := c.FindPR(t.Context(), config.Repo{Repo: "testorg/project", BaseBranch: "main"}, "candidate")
+	if err != nil || !found || pr.Number != 21 || pr.Body != "B" || pr.State != "open" ||
+		pr.HeadSHA != "headsha" || pr.BaseBranch != "main" {
+		t.Fatalf("FindPR narrow delivery read: found=%t pr=%+v err=%v", found, pr, err)
+	}
+}
+
+// TestFindPRMergedPRIsDelivered proves a recovered unrecorded creation can
+// observe the merged state through the narrow delivery read, which is the
+// evidence the runner needs to settle a proven merge without any write.
+func TestFindPRMergedPRIsDelivered(t *testing.T) {
+	fakeGH(t, `if [ "$1" = "api" ]; then
+  case "$*" in
+    *"repos/testorg/project/pulls"*)
+      printf '%s\n' '[[{"number":22,"html_url":"https://example.test/pull/22","title":"T","body":"B","state":"closed","head":{"ref":"candidate","sha":"headsha","repo":{"full_name":"testorg/project"}},"base":{"ref":"main","sha":"basesha","repo":{"full_name":"testorg/project"}}}]]'
+      exit 0;;
+  esac
+fi
+if [ "$1 $2" = "pr view" ]; then
+  printf '%s\n' '{"number":22,"url":"https://example.test/pull/22","body":"B","state":"MERGED","headRefName":"candidate","headRefOid":"headsha","baseRefName":"main","baseRefOid":"basesha"}'
+  exit 0
+fi
+exit 31
+`)
+	c := New(nil)
+	pr, found, err := c.FindPR(t.Context(), config.Repo{Repo: "testorg/project", BaseBranch: "main"}, "candidate")
+	if err != nil || !found || pr.State != "merged" || pr.Number != 22 {
+		t.Fatalf("FindPR merged delivery read: found=%t pr=%+v err=%v", found, pr, err)
+	}
 }
