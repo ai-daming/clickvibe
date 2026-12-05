@@ -540,12 +540,12 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testRoute("compact")
-			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 8))
+			svc, st, daemon := frontDeskHarness(t, stateReconcile, testAttention(kindReconcile, 11, 2))
 			task := testTask(stateReconcile)
 			task.PendingEffect = tc.pendingEffect
-			daemon.setTask(task, testAttention(kindReconcile, 11, 8))
+			daemon.setTask(task, testAttention(kindReconcile, 11, 2))
 			daemon.setRuns(task.ID, []daemonclient.TaskRun{{Status: "finished"}}, true)
-			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 8),
+			detail := daemonclient.TaskDetail{Task: task, Attention: testAttention(kindReconcile, 11, 2),
 				Runs: []daemonclient.TaskRun{{Status: "finished"}}}
 			// A command that the journaled operation does not admit is not an
 			// action at all: non-approver senders then get the plain guidance.
@@ -576,6 +576,9 @@ func TestReconcileReplyHintsMatchPendingEffect(t *testing.T) {
 				}
 				for _, command := range []string{"/resume", "/resume --confirm", "/resolve-unmerged", "/cancel"} {
 					advertised := strings.Contains(text, command)
+					if command == "/resume" {
+						advertised = hasPlainResume(text)
+					}
 					want := false
 					switch command {
 					case "/resume":

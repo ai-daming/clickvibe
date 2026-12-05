@@ -572,6 +572,13 @@ func testRoute(mode string) config.Route {
 	}
 }
 
+// hasPlainResume reports whether text advertises the ordinary /resume
+// command, distinguishing it from the exact /resume --confirm literal:
+// "确认后回复 /resume --confirm" must not count as advertising /resume.
+func hasPlainResume(text string) bool {
+	return strings.Contains(strings.ReplaceAll(text, "/resume --confirm", ""), "/resume")
+}
+
 // outboxText fetches the pending payload stored under key and returns its
 // rendered text.
 func outboxText(t *testing.T, st *store.Store, key string) string {

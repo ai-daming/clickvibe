@@ -29,7 +29,8 @@ func TestRecoveryModelFreshness(t *testing.T) {
 		{name: "moved to running", change: "phase"},
 		{name: "replaced open attention", change: "attention"},
 		{name: "revised open attention", change: "attention revision"},
-		{name: "same phase active run", change: "run", want: []string{"/resume", "/resolve-unmerged"}},
+		// An active run fails closed for every suggestion, not just /cancel.
+		{name: "same phase active run", change: "run"},
 		{name: "same phase no merge effect", change: "effect", want: []string{"/resume", "/cancel"}},
 		{name: "refresh failed", change: "missing"},
 		{name: "refresh task scope mismatch", change: "repo"},
@@ -86,10 +87,84 @@ func TestRecoveryModelFreshness(t *testing.T) {
 				strings.Contains(text, "synthetic-model-secret") {
 				t.Fatalf("recovery must retain a safe cause: %q", text)
 			}
-			for _, command := range []string{"/resume", "/resolve-unmerged", "/cancel", "/steer", "/reply", "/approve"} {
+			for _, command := range []string{"/resume --confirm", "/resolve-unmerged", "/cancel", "/steer", "/reply", "/approve"} {
 				if strings.Contains(text, command) != slices.Contains(tc.want, command) {
 					t.Errorf("unexpected eligibility for %s in %q", command, text)
 				}
+			}
+			if hasPlainResume(text) != slices.Contains(tc.want, "/resume") {
+				t.Errorf("unexpected eligibility for /resume in %q", text)
+			}
+			if *reads != 2 || len(daemon.recorded()) != 0 {
+				t.Fatalf("got %d detail reads, writes %v", *reads, daemon.recorded())
+			}
+		})
+	}
+}
+
+// TestRecoveryRefreshSeesRunSettlementAndDeliveryBinding: the model-refresh
+// path re-reads run history and the attention binding, so interactive advice
+// flips with live facts. An active run suppresses every suggestion; once the
+// same run settles (or an unknown status appears), advice follows the
+// refreshed evidence; and /resume --confirm appears only while the open
+// attention revision equals the task revision — the daemon binds the
+// explicit delivery authorization to that equality — while plain /resume
+// and /cancel stay available either way. Merge suggestions are covered by
+// the proactive broadcast tests.
+func TestRecoveryRefreshSeesRunSettlementAndDeliveryBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		runsDuringRespond []daemonclient.TaskRun
+		bumpRevision      bool
+		wantPlainResume   bool
+		wantConfirm       bool
+		wantCancel        bool
+	}{
+		{
+			name:              "active run settles before the refresh",
+			runsDuringRespond: []daemonclient.TaskRun{{Status: "interrupted"}},
+			wantPlainResume:   true, wantConfirm: true, wantCancel: true,
+		},
+		{
+			name:              "run stays active",
+			runsDuringRespond: []daemonclient.TaskRun{{Status: "running"}},
+		},
+		{
+			name:              "unknown refreshed status fails closed",
+			runsDuringRespond: []daemonclient.TaskRun{{Status: "future-unknown-status"}},
+		},
+		{
+			name:              "settled runs but attention revision left behind",
+			runsDuringRespond: []daemonclient.TaskRun{},
+			bumpRevision:      true,
+			wantPlainResume:   true, wantCancel: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Attention revision matches the seeded task revision (2), so the
+			// delivery binding is live until a refresh moves the task ahead.
+			attention := testAttention(kindReconcile, 11, 2)
+			svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
+			task := testTask(stateReconcile)
+			task.PendingEffect = "push:def456"
+			daemon.setTask(task, attention)
+			daemon.setRuns(task.ID, []daemonclient.TaskRun{{Status: "running"}}, true)
+			reads := countRecoveryTaskReads(svc, daemon)
+			svc.Responder = recoveryResponder(func(_ context.Context, _ responder.Request) (responder.Result, error) {
+				if tc.bumpRevision {
+					task.Revision++
+				}
+				daemon.setTask(task, attention)
+				daemon.setRuns(task.ID, tc.runsDuringRespond, true)
+				return responder.Result{}, errors.New("temporary provider failure")
+			})
+			deliver(t, svc, testApprover, "现在怎么处理")
+			text := outboxText(t, st, outboxKey("hint", testIssue, "triage-failed", testMsgID))
+			if hasPlainResume(text) != tc.wantPlainResume ||
+				strings.Contains(text, "/resume --confirm") != tc.wantConfirm ||
+				strings.Contains(text, "/cancel") != tc.wantCancel ||
+				strings.Contains(text, "/resolve-unmerged") {
+				t.Fatalf("unexpected refreshed reconcile advice: %q", text)
 			}
 			if *reads != 2 || len(daemon.recorded()) != 0 {
 				t.Fatalf("got %d detail reads, writes %v", *reads, daemon.recorded())
@@ -115,7 +190,7 @@ func TestRecoveryRequestLocalFacts(t *testing.T) {
 			reads := countRecoveryTaskReads(svc, daemon)
 			deliver(t, svc, tc.sender, tc.text, tc.shape...)
 			text := outboxText(t, st, outboxKey("hint", testIssue, tc.tag, testMsgID))
-			if strings.Contains(text, "/resume") != tc.want || strings.Contains(text, "/reply") ||
+			if hasPlainResume(text) != tc.want || strings.Contains(text, "/reply") ||
 				strings.Contains(text, "/resolve-unmerged") {
 				t.Fatalf("unexpected recovery commands in %q", text)
 			}

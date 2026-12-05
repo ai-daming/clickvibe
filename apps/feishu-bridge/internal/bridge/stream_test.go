@@ -1204,18 +1204,21 @@ func TestColdSnapshotClaimsPromotedPlaceholder(t *testing.T) {
 func TestRecoveryBroadcastScope(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, mismatch string
+		runs                   []daemonclient.TaskRun
 		wantNotice, wantRole   bool
 	}{
-		{"task event", "task", "", true, true},
-		{"resync snapshot", "snapshot", "", true, true},
-		{"detached resync root", "root", "", true, true},
-		{"attention event", "attention", "", true, true},
-		{"attention already replaced", "attention", "attention", false, false},
-		{"attention revision changed", "attention", "revision", false, false},
-		{"snapshot detail wrong repo", "snapshot", "repo", false, false},
-		{"detached detail wrong issue", "root", "issue", false, false},
-		{"bound node mismatch", "task", "node", false, false},
-		{"broadcast without configured role", "task", "role", true, false},
+		{"task event", "task", "", []daemonclient.TaskRun{}, true, true},
+		{"resync snapshot", "snapshot", "", []daemonclient.TaskRun{}, true, true},
+		{"detached resync root", "root", "", []daemonclient.TaskRun{}, true, true},
+		{"attention event", "attention", "", []daemonclient.TaskRun{}, true, true},
+		{"attention already replaced", "attention", "attention", []daemonclient.TaskRun{}, false, false},
+		{"attention revision changed", "attention", "revision", []daemonclient.TaskRun{}, false, false},
+		{"snapshot detail wrong repo", "snapshot", "repo", []daemonclient.TaskRun{}, false, false},
+		{"detached detail wrong issue", "root", "issue", []daemonclient.TaskRun{}, false, false},
+		{"bound node mismatch", "task", "node", []daemonclient.TaskRun{}, false, false},
+		{"broadcast without configured role", "task", "role", []daemonclient.TaskRun{}, true, false},
+		{"task event with future-unknown run status", "task", "",
+			[]daemonclient.TaskRun{{Status: "future-unknown-status"}}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			route := testRoute("compact")
@@ -1259,7 +1262,7 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 				liveTask.IssueKey, liveTask.IssueNumber = "1b-coach/mr-1b#8", 8
 			}
 			daemon.setTask(liveTask, &liveAttention)
-			daemon.setRuns(liveTask.ID, []daemonclient.TaskRun{{Status: "future-unknown-status"}}, true)
+			daemon.setRuns(liveTask.ID, tc.runs, true)
 			var err error
 			switch tc.source {
 			case "root", "snapshot":
@@ -1299,7 +1302,8 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 			}
 			if strings.Contains(body, "项目管理员可回复") != tc.wantRole ||
 				strings.Contains(body, "/resume") != tc.wantRole ||
-				strings.Contains(body, "/resolve-unmerged") != tc.wantRole || strings.Contains(body, "/cancel") {
+				strings.Contains(body, "/resolve-unmerged") != tc.wantRole ||
+				strings.Contains(body, "/cancel") != tc.wantRole {
 				_, guidance, _ := strings.Cut(body, "\n")
 				t.Fatalf("unexpected recovery guidance: %q", guidance)
 			}

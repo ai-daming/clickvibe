@@ -23,8 +23,10 @@ import (
 // TestReconcileOutboxPhaseGuidance pins the reconcile failure notification:
 // the daemon-supplied cause renders as a single flattened line under an
 // explicit reconcile-phase header, the issue link stays the preserved
-// suffix, and the advertised admin commands stay phase-legal — /resolve-
-// unmerged only with a pending merge, /cancel only with settled runs.
+// suffix, and the advertised admin commands stay phase-legal — every
+// suggestion requires known-settled run history, /resolve-unmerged only
+// with a pending merge, and /resume --confirm only with the live attention
+// binding while merge fidelity and plain /resume ignore that equality.
 func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 	svc, _ := newTestService(t, testRoute("compact"))
 	binding := &store.Binding{
@@ -39,47 +41,75 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 	}
 	cause := "running阶段暂停，需要核对：\n执行进程失去响应\ngh: 凭据已省略 https://ci.example.com/job/9"
 	for _, tc := range []struct {
-		name         string
-		pending      string
-		runs         []daemonclient.TaskRun
-		wantCommands []string
-		absent       []string
+		name            string
+		pending         string
+		runs            []daemonclient.TaskRun
+		attentionRev    int64
+		wantGuidance    bool
+		wantPlainResume bool
+		wantConfirm     bool
+		wantUnmerged    bool
+		wantCancel      bool
 	}{
 		{
-			name:         "merge pending advertises resolve-unmerged",
-			pending:      "merge:pr/12",
-			runs:         []daemonclient.TaskRun{},
-			wantCommands: []string{"/resume", "/resolve-unmerged", "/cancel"},
+			name:            "merge pending advertises resolve-unmerged",
+			pending:         "merge:pr/12",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantUnmerged: true, wantCancel: true,
 		},
 		{
-			name:         "no pending effect hides resolve-unmerged",
-			runs:         []daemonclient.TaskRun{{Status: "finished"}},
-			wantCommands: []string{"/resume", "/cancel"},
-			absent:       []string{"/resolve-unmerged"},
+			name:            "no pending effect hides resolve-unmerged",
+			runs:            []daemonclient.TaskRun{{Status: "finished"}},
+			wantGuidance:    true,
+			wantPlainResume: true, wantCancel: true,
 		},
 		{
-			name:         "non-merge pending effect hides resolve-unmerged",
-			pending:      "push:refs/heads/preview",
-			runs:         []daemonclient.TaskRun{},
-			wantCommands: []string{"/resume", "/cancel"},
-			absent:       []string{"/resolve-unmerged"},
+			name:            "non-merge pending effect hides resolve-unmerged",
+			pending:         "push:refs/heads/preview",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantConfirm: true, wantCancel: true,
 		},
 		{
-			name:         "starting run hides cancel",
+			name:            "stale binding hides the delivery confirm only",
+			attentionRev:    3,
+			pending:         "push:refs/heads/preview",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantCancel: true,
+		},
+		{
+			name:            "merge fidelity ignores the binding",
+			attentionRev:    3,
+			pending:         "merge:pr/12",
+			runs:            []daemonclient.TaskRun{},
+			wantGuidance:    true,
+			wantPlainResume: true, wantUnmerged: true, wantCancel: true,
+		},
+		{
+			name:         "starting run hides every command",
 			pending:      "merge:pr/12",
 			runs:         []daemonclient.TaskRun{{Status: "starting"}},
-			wantCommands: []string{"/resume", "/resolve-unmerged"},
-			absent:       []string{"/cancel"},
+			wantGuidance: false,
 		},
 		{
-			name:         "missing run history hides cancel",
-			wantCommands: []string{"/resume"},
-			absent:       []string{"/cancel", "/resolve-unmerged"},
+			name:         "missing run history hides every command",
+			wantGuidance: false,
+		},
+		{
+			name:         "unknown future status hides every command",
+			pending:      "merge:pr/12",
+			runs:         []daemonclient.TaskRun{{Status: "future-unknown-status"}},
+			wantGuidance: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.attentionRev == 0 {
+				tc.attentionRev = 2
+			}
 			detail := daemonclient.TaskDetail{
-				Task: testTask(stateReconcile), Runs: tc.runs, Attention: testAttention(kindReconcile, 7, 2),
+				Task: testTask(stateReconcile), Runs: tc.runs, Attention: testAttention(kindReconcile, 7, tc.attentionRev),
 			}
 			detail.ReconcileReason = cause
 			detail.PendingEffect = tc.pending
@@ -94,9 +124,14 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 			if !ok {
 				t.Fatalf("unreachable")
 			}
-			line, cmds, ok := strings.Cut(body, "\n项目管理员可回复 ")
-			if !ok {
-				t.Fatalf("admin command guidance missing: %q", payload.Text)
+			line, cmds, hasCmds := strings.Cut(body, "\n项目管理员可回复 ")
+			if hasCmds != tc.wantGuidance {
+				t.Fatalf("admin command guidance presence = %t, want %t: %q", hasCmds, tc.wantGuidance, payload.Text)
+			}
+			if !hasCmds {
+				// Unsettled run history suppresses the whole menu; the cause
+				// must still render and the link stays the suffix.
+				line, _, _ = strings.Cut(body, "\n"+issueLink)
 			}
 			if strings.Contains(line, "\n") {
 				t.Fatalf("failure cause must render as one line: %q", line)
@@ -107,15 +142,14 @@ func TestReconcileOutboxPhaseGuidance(t *testing.T) {
 			if !strings.HasSuffix(payload.Text, "\n"+issueLink) {
 				t.Fatalf("issue link must be the preserved suffix: %q", payload.Text)
 			}
-			for _, cmd := range tc.wantCommands {
-				if !strings.Contains(cmds, cmd) {
-					t.Fatalf("guidance must advertise %s for pending %q: %q", cmd, tc.pending, cmds)
-				}
+			if !hasCmds {
+				return
 			}
-			for _, cmd := range tc.absent {
-				if strings.Contains(cmds, cmd) {
-					t.Fatalf("guidance must not advertise %s for pending %q: %q", cmd, tc.pending, cmds)
-				}
+			if hasPlainResume(cmds) != tc.wantPlainResume ||
+				strings.Contains(cmds, "/resume --confirm") != tc.wantConfirm ||
+				strings.Contains(cmds, "/resolve-unmerged") != tc.wantUnmerged ||
+				strings.Contains(cmds, "/cancel") != tc.wantCancel {
+				t.Fatalf("unexpected reconcile guidance for pending %q: %q", tc.pending, cmds)
 			}
 		})
 	}

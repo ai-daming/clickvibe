@@ -618,22 +618,54 @@ func TestNaturalApprovalFreshnessGuard(t *testing.T) {
 	}
 }
 
-func TestReconcileTriageFailureOnlyOffersCancelWithSettledRuns(t *testing.T) {
+// TestReconcileTriageFailureOnlyOffersSettledCommands: triage failures in
+// reconcile keep the redacted cause and offer exactly the commands lawful
+// under the current task facts. Every suggestion requires known-settled run
+// history (missing, null, active or unknown statuses fail closed), and the
+// explicit delivery /resume --confirm additionally requires the open
+// attention revision to equal the task revision, while plain /resume and
+// /cancel stay available either way and merge keeps advertising
+// /resolve-unmerged without any equality.
+func TestReconcileTriageFailureOnlyOffersSettledCommands(t *testing.T) {
 	for _, tc := range []struct {
-		name                             string
-		pending                          string
-		runs                             []daemonclient.TaskRun
-		present, wantCancel, wantResolve bool
+		name            string
+		pending         string
+		runs            []daemonclient.TaskRun
+		present         bool
+		attentionRev    int64
+		wantPlainResume bool
+		wantConfirm     bool
+		wantUnmerged    bool
+		wantCancel      bool
 	}{
-		{name: "omitted runs", pending: "merge:pr/12", wantResolve: true},
-		{name: "null runs", present: true},
-		{name: "running", pending: "merge:pr/12", runs: []daemonclient.TaskRun{{Status: "running"}}, present: true, wantResolve: true},
-		{name: "starting", runs: []daemonclient.TaskRun{{Status: "starting"}}, present: true},
-		{name: "empty runs", runs: []daemonclient.TaskRun{}, present: true, wantCancel: true},
-		{name: "settled historical runs", pending: "push:branch", runs: []daemonclient.TaskRun{{Status: "failed"}}, present: true, wantCancel: true},
+		{name: "omitted run history fails closed", pending: "merge:pr/12"},
+		{name: "null run history fails closed", present: true},
+		{name: "active run fails closed", pending: "merge:pr/12",
+			runs: []daemonclient.TaskRun{{Status: "running"}}, present: true},
+		{name: "starting run fails closed",
+			runs: []daemonclient.TaskRun{{Status: "starting"}}, present: true},
+		{name: "unknown future status fails closed", pending: "merge:pr/12",
+			runs: []daemonclient.TaskRun{{Status: "future-unknown-status"}}, present: true},
+		{name: "empty explicit history settles", runs: []daemonclient.TaskRun{}, present: true,
+			wantPlainResume: true, wantCancel: true},
+		{name: "settled historical run", pending: "push:branch",
+			runs: []daemonclient.TaskRun{{Status: "failed"}}, present: true,
+			wantPlainResume: true, wantCancel: true},
+		{name: "live binding advertises the delivery confirm", pending: "push:branch",
+			runs: []daemonclient.TaskRun{}, present: true, attentionRev: 2,
+			wantPlainResume: true, wantConfirm: true, wantCancel: true},
+		{name: "stale binding keeps the delivery confirm hidden", pending: "push:branch",
+			runs: []daemonclient.TaskRun{}, present: true, attentionRev: 9,
+			wantPlainResume: true, wantCancel: true},
+		{name: "merge fidelity ignores the binding", pending: "merge:pr/12",
+			runs: []daemonclient.TaskRun{}, present: true, attentionRev: 9,
+			wantPlainResume: true, wantUnmerged: true, wantCancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			attention := testAttention(kindReconcile, 11, 8)
+			if tc.attentionRev == 0 {
+				tc.attentionRev = 8
+			}
+			attention := testAttention(kindReconcile, 11, tc.attentionRev)
 			svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
 			task := testTask(stateReconcile)
 			task.PendingEffect = tc.pending
@@ -642,8 +674,10 @@ func TestReconcileTriageFailureOnlyOffersCancelWithSettledRuns(t *testing.T) {
 			svc.Responder = stubErr(errors.New("unavailable"))
 			deliver(t, svc, testApprover, "现在怎么处理")
 			hint := outboxText(t, st, "hint:"+testIssue+":triage-failed:"+testMsgID)
-			if !strings.Contains(hint, "/resume") || strings.Contains(hint, "/cancel") != tc.wantCancel ||
-				strings.Contains(hint, "/resolve-unmerged") != tc.wantResolve {
+			if hasPlainResume(hint) != tc.wantPlainResume ||
+				strings.Contains(hint, "/resume --confirm") != tc.wantConfirm ||
+				strings.Contains(hint, "/resolve-unmerged") != tc.wantUnmerged ||
+				strings.Contains(hint, "/cancel") != tc.wantCancel {
 				t.Fatalf("unexpected reconcile commands: %q", hint)
 			}
 			if got := daemon.recorded(); len(got) != 0 {

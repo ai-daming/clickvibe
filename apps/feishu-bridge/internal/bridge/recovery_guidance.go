@@ -90,13 +90,15 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 		}
 		return commands
 	case stateReconcile:
-		if !privileged {
+		// Every suggestion needs known terminal run history: the controller
+		// refuses recovery while a run is unsettled.
+		if !privileged || !reconcileRunsSettled(*detail) {
 			return nil
 		}
-		// The advertised commands mirror the shared effect policy for the
-		// journaled operation: /resume only for read-back recovery,
-		// /resume --confirm only for delivery writes, /resolve-unmerged only
-		// for a recorded merge, and /cancel gated on settled run evidence.
+		// Advertised commands mirror the shared effect policy: /resume only
+		// for read-back recovery, /resume --confirm only for delivery writes
+		// with the live attention binding, /resolve-unmerged only for a
+		// recorded merge, and /cancel for every recorded operation.
 		effect := reconcile.Parse(detail.PendingEffect)
 		var commands []string
 		if effect.Allows(reconcile.Resume) {
@@ -115,9 +117,14 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 		case reconcile.ResolveCommand:
 			commands = append(commands, "核实合并未完成且目标可用后，回复 "+confirm+" 明确授权恢复该操作")
 		case reconcile.ConfirmCommandText:
-			commands = append(commands, "核实操作未完成且目标可用后，回复 "+confirm+" （原样回复该命令）明确授权恢复该操作")
+			// Revision equality gates only the delivery confirm: the daemon
+			// binds that authorization to the live attention, so stale
+			// attentions are never advised to confirm.
+			if detail.Attention.Revision == detail.Revision {
+				commands = append(commands, "核实操作未完成且目标可用后，回复 "+confirm+" （原样回复该命令）明确授权恢复该操作")
+			}
 		}
-		if effect.Allows(reconcile.Cancel) && reconcileCancelAvailable(*detail) {
+		if effect.Allows(reconcile.Cancel) {
 			commands = append(commands, reconcile.CancelCommand+" 取消任务")
 		}
 		return commands
@@ -128,8 +135,10 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 	return nil
 }
 
-// Only known terminal statuses establish that every previous run settled.
-func reconcileCancelAvailable(detail daemonclient.TaskDetail) bool {
+// reconcileRunsSettled reports whether the run history is known terminal:
+// an explicit empty history settles, while absent, null or unknown statuses
+// close advice.
+func reconcileRunsSettled(detail daemonclient.TaskDetail) bool {
 	if detail.Runs == nil {
 		return false
 	}
