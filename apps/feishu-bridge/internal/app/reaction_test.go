@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,7 +24,7 @@ import (
 )
 
 // Offline app integration tests for the dynamic root reaction delivery loop
-// (#228). Every Feishu interaction runs against a local httptest server and
+// (#228). Feishu interactions use a local httptest server or fake transport and
 // desired states are seeded through the store exactly as the independent
 // SSE bridge worker records them in production. Controlled timeouts and a
 // cleanup-ordered release channel guarantee test servers and goroutines
@@ -288,15 +290,20 @@ type reactionHarness struct {
 func newReactionHarness(t *testing.T, botHTTP *http.Client, captureLogs bool) *reactionHarness {
 	t.Helper()
 	fe := newReactionFake(t)
+	return newReactionHarnessWithFake(t, fe, fe.srv.URL, botHTTP, captureLogs)
+}
+
+func newReactionHarnessWithFake(t *testing.T, fe *reactionFake, domain string, botHTTP *http.Client, captureLogs bool) *reactionHarness {
+	t.Helper()
 	// The daemon URL is never dialed by these tests: no discovery, no SSE.
-	cfg := testConfig(t, fe.srv.URL, "http://127.0.0.1:1")
+	cfg := testConfig(t, domain, "http://127.0.0.1:1")
 	db, err := store.Open(cfg.Database)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	bots := map[string]*feishu.Client{
 		testBotName: feishu.New(feishu.Options{
-			AppID: "cli_test", AppSecret: "s", Domain: fe.srv.URL, OpenID: "ou_bot",
+			AppID: "cli_test", AppSecret: "s", Domain: domain, OpenID: "ou_bot",
 			HTTPClient: botHTTP,
 		}),
 	}
@@ -954,11 +961,52 @@ func TestRootReactionConnectionCutAfterFullRequestParksUncertain(t *testing.T) {
 }
 
 func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
-	h := newReactionHarness(t, nil, false)
+	fake := &reactionFake{}
+	dispatched := make(chan struct{})
+	var dispatchOnce sync.Once
+	fake.create = func(http.ResponseWriter, *http.Request) bool {
+		dispatchOnce.Do(func() { close(dispatched) })
+		return true
+	}
+	handler := fake.mux()
+	fixtureCtx := t.Context()
+	// Dynamic writes require an *http.Transport. A pipe keeps its real
+	// cancellation path while allowing the fixture to run without TCP.
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			stop := context.AfterFunc(fixtureCtx, func() { _ = server.Close() })
+			defer stop()
+
+			reader := bufio.NewReader(server)
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			recorder := httptest.NewRecorder()
+			recorder.Code = 0
+			handler.ServeHTTP(recorder, req)
+			_ = req.Body.Close()
+			if recorder.Code == 0 {
+				// The stalled create sends no response. Cancellation closes
+				// the client end and test cleanup also releases this read.
+				_, _ = io.Copy(io.Discard, reader)
+				return
+			}
+			resp := recorder.Result()
+			defer resp.Body.Close()
+			resp.Close = true
+			_ = resp.Write(server)
+		}()
+		return client, nil
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+	h := newReactionHarnessWithFake(t, fake, "http://feishu.test", client, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	h.feishu.stallCreate()
 	issue := h.seedBoundIssue(t, 11, "om_shutd11")
 	h.setDesired(t, issue, "OK")
 
@@ -967,12 +1015,13 @@ func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 		defer close(done)
 		h.app.pollRootReactions(ctx, ctx)
 	}()
-	waitFor(t, "create request to reach the stall server", func() bool {
-		return h.feishu.countOps("create") == 1
-	})
+	select {
+	case <-dispatched:
+	case <-time.After(10 * time.Second):
+		t.Fatal("create request did not reach the fake")
+	}
 
-	// Let fixture cleanup release the stalled response so a successful
-	// acknowledgement cannot race the client's cancellation.
+	// The fake has recorded the write and will send no acknowledgement.
 	cancel()
 	select {
 	case <-done:
@@ -991,6 +1040,8 @@ func TestRootReactionCancelAfterDispatchParksWithoutRetry(t *testing.T) {
 		t.Fatalf("cancelled in-flight write must persist the uncertain state, got %q", state)
 	}
 	h.mustNotClaim(t)
+	// Let any unexpected retry complete so the dispatch count exposes it.
+	fake.reset()
 	fresh := context.Background()
 	h.app.pollRootReactions(fresh, fresh)
 	h.mustNotClaim(t)

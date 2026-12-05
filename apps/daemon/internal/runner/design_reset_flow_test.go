@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,6 +57,11 @@ func TestDesignResetThroughReviewDriftAndHumanReply(t *testing.T) {
 		!strings.Contains(f.prompts[3], "base_branch_stale") {
 		t.Fatalf("expected ordinary rework, Design Reset, then baseline synchronization; got %d Lead turns", len(f.prompts))
 	}
+	// The Done Gate reentry after lead_done is seeded: the turn carries both
+	// the persisted Design Reset brief and the drift message in one prompt.
+	if !strings.Contains(f.prompts[3], designResetBrief) {
+		t.Fatalf("the baseline sync turn lost the seeded Design Reset brief: %.400q", f.prompts[3])
+	}
 	attention, err := f.db.OpenAttention(f.ctx, paused.ID)
 	if err != nil || !strings.Contains(attention.Prompt, "Decide where public output is sanitized") {
 		t.Fatalf("pause is missing the architectural decision: %+v, %v", attention, err)
@@ -77,6 +83,42 @@ func TestDesignResetThroughReviewDriftAndHumanReply(t *testing.T) {
 		!strings.Contains(f.prompts[4], "Design Reset") ||
 		!strings.Contains(f.prompts[4], reply) ||
 		!strings.Contains(f.prompts[5], "Design Reset") {
-		t.Fatalf("expected the same Lead to continue Design Reset with the human direction; got %d Lead turns", len(f.prompts))
+		t.Fatalf("expected Design Reset seeds to carry the preserved report and the human direction; got %d Lead turns", len(f.prompts))
+	}
+	// Explicit session expectations (#248), not merely production-mirroring
+	// fixture logic: only the ordinary rework after the non-design verdict
+	// resumes the minted identity. Every boundary that seeds with the
+	// persisted Design Reset report starts a fresh backend session: the
+	// Design Reset rework, the Done Gate reentry (its seed still carries the
+	// reset brief next to the drift event), the human reply that resumes the
+	// parked phase with the report preserved, and the following rework.
+	resumes := make([]bool, len(f.leadLaunches))
+	for i, launch := range f.leadLaunches {
+		resumes[i] = launch.resume
+	}
+	wantResumes := []bool{false, true, false, false, false, false}
+	if !slices.Equal(resumes, wantResumes) {
+		t.Fatalf("Lead session launches = %v, want %v (false=fresh start, true=resume)", resumes, wantResumes)
+	}
+	if !f.leadLaunches[1].resume || f.leadLaunches[1].session == "" {
+		t.Fatalf("the ordinary rework did not resume a persisted identity: %+v", f.leadLaunches[1])
+	}
+	// The durable run rows confirm the identity hand-off: the ordinary pair
+	// shares one backend session, and every Design Reset boundary persists a
+	// new distinct identity minted by the fake backend driver.
+	runs, err := f.db.Runs(f.ctx, final.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := make([]string, 0, len(runs))
+	for _, run := range runs {
+		if run.Role == "lead" && run.Label != "worktree setup" {
+			sessions = append(sessions, run.SessionID)
+		}
+	}
+	if len(sessions) != 6 || sessions[0] == "" || sessions[0] != sessions[1] ||
+		sessions[2] == sessions[1] || sessions[3] == sessions[2] ||
+		sessions[4] == sessions[3] || sessions[5] == sessions[4] {
+		t.Fatalf("lead run sessions = %v, want 6 entries: one identity shared by the ordinary pair, then a distinct identity per Design Reset boundary", sessions)
 	}
 }

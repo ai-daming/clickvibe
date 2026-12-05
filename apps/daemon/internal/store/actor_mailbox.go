@@ -16,6 +16,8 @@ const (
 	// reuses the plain pending-mailbox semantics: pending messages coalesce in
 	// id order into the Lead's next turn (actor-orchestration.md §5.2).
 	MailboxBaseBranchStale = "base_branch_stale"
+	// MailboxCIChecksFailed reports failed CI checks to the Lead.
+	MailboxCIChecksFailed = "ci_checks_failed"
 )
 
 type ActorMessage struct {
