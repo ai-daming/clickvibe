@@ -84,11 +84,15 @@ type TaskRun struct {
 	Status string `json:"status"`
 }
 
-// Progress is the typed payload of run.progress events.
+// Progress is the typed payload of run.progress events. ActorID/Attempt
+// identify the persistent worker actor and its 1-based turn index; legacy
+// daemons omit both, so zero values mean unknown.
 type Progress struct {
 	RunID           int64     `json:"run_id"`
 	TaskID          string    `json:"task_id"`
 	Role            string    `json:"role"`
+	ActorID         string    `json:"actor_id,omitempty"`
+	Attempt         int64     `json:"attempt,omitempty"`
 	Label           string    `json:"label,omitempty"`
 	ElapsedMS       int64     `json:"elapsed_ms"`
 	ParentRunID     int64     `json:"parent_run_id,omitempty"`
@@ -101,10 +105,14 @@ type Progress struct {
 }
 
 // RunLifecycle is the published subset used for the topic progress card.
+// ActorID/Attempt are optional for legacy daemons: ActorID identifies the
+// persistent worker actor, Attempt its 1-based turn index.
 type RunLifecycle struct {
 	RunID      int64     `json:"run_id"`
 	TaskID     string    `json:"task_id"`
 	Role       string    `json:"role"`
+	ActorID    string    `json:"actor_id,omitempty"`
+	Attempt    int64     `json:"attempt,omitempty"`
 	Label      string    `json:"label"`
 	Status     string    `json:"status"`
 	Summary    string    `json:"result_summary"`

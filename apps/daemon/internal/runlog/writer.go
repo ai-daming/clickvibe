@@ -181,6 +181,13 @@ func (w *Writer) trace(ctx context.Context, entry Entry, progress func(string, i
 		"ts": entry.TS, "elapsed_ms": max(int64(0), entry.TS.Sub(w.Run.StartedAt).Milliseconds()),
 		"tokens_in": max(0, entry.TokensIn), "tokens_out": max(0, entry.TokensOut),
 	}
+	// Actor-backed runs (normal and resumed logging alike) enrich progress
+	// with the actor identity and its turn attempt. Legacy runs keep the
+	// bare payload: their attempt encodes review rounds, not actor turns.
+	if w.Run.ActorID != "" {
+		payload["actor_id"] = w.Run.ActorID
+		payload["attempt"] = w.Run.Attempt
+	}
 	if entry.Type == "thinking" {
 		summary := []rune(strings.Join(strings.Fields(entry.AnalysisSummary), " "))
 		if len(summary) > 160 {

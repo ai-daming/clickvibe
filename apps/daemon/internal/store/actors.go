@@ -183,6 +183,26 @@ func (tx *Tx) SaveActor(a *Actor) error {
 	return err
 }
 
+// ResetActorSession drops the durable backend session identity of the Lead
+// actor so its next turn starts a fresh backend session. SaveActor
+// deliberately preserves an existing session when handed an empty ID (its
+// COALESCE guard), so session rotation cannot clear identity through it;
+// this narrowly scoped helper exists only for the Lead control-round reset
+// and is called inside the same Store.Change transaction that begins the
+// fresh turn, before any driver can start against the old identity. It only
+// matches an idle or failed Lead actor — never a running or closed one —
+// and turn history is preserved: past actor_turns rows keep the session IDs
+// they ran with.
+func (tx *Tx) ResetActorSession(taskID, id string) error {
+	result, err := tx.Exec(`UPDATE task_actors SET session_id='', pid=0, process_start_time='', updated_at=?
+		WHERE task_id=? AND id=? AND role='lead' AND state IN (?, ?)`,
+		ns(time.Now().UTC()), taskID, id, ActorIdle, ActorFailed)
+	if err != nil {
+		return err
+	}
+	return requireOne(result)
+}
+
 func fileList(paths []string) []string {
 	if paths == nil {
 		return []string{}

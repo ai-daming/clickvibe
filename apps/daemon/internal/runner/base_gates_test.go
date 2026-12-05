@@ -11,6 +11,11 @@ package runner
 //     the approval; the merge endpoint must not be called for the stale candidate.
 //   - Anti-livelock: consecutive Done drifts are counted in base_drift_rounds
 //     (independent of ReviewRounds) and pause for a human at the limit.
+//   - Lead session rotation (controller_sessions.go leadSessionResetDue): a
+//     seeded Design Reset launch — the full reset brief in the seed prompt,
+//     never a merely quoted report fragment — must start a fresh backend
+//     session, and the fake backend mints and reports a distinct identity
+//     for it; every ordinary launch resumes the latest minted identity.
 //
 // These tests exercise the real Engine with a local bare origin and a PR host
 // whose BaseSHA always reflects the real current origin (read via git).
@@ -48,10 +53,39 @@ type strictPRHost struct {
 	// caches a stale base). Cleared on Lead resync.
 	frozenBase string
 
-	published  int
-	bodyEdits  int
-	mergeCalls int // MergePR invocations, including refused ones
-	merged     int
+	published       int
+	bodyEdits       int
+	mergeCalls      int // MergePR invocations, including refused ones
+	merged          int
+	issueClosed     bool
+	issueReads      int
+	issueCloseCalls int
+	// onMerge, when set, runs inside MergePR after the PUT has been
+	// acknowledged (the PR is already reported merged), modelling an external
+	// actor mutating the PR during the acknowledged merge.
+	onMerge func()
+	// readErrAfterMerge makes GetPR fail for a merged PR, modelling evidence
+	// that is unavailable exactly when the guard verifies the acknowledged
+	// merge. It never affects reads of an open PR.
+	readErrAfterMerge error
+	// dropMergeOID makes GetPR omit the merged commit OID, modelling a host
+	// that does not report mergeCommit for a merged PR.
+	dropMergeOID bool
+	// commitErr makes GetCommit fail outright (unavailable proof evidence).
+	commitErr error
+	// commitOverride, when set, can reshape the served commit evidence
+	// (identity, parent order, parent count) before it reaches the engine.
+	commitOverride func(*merge.Commit)
+	// commitReads counts the exact merged-commit GETs the engine performed.
+	commitReads int
+	// driftBeforeMaterialize, when set, advances origin main inside MergePR
+	// just before the merge parents are recorded, so the real merge commit
+	// lands on a drifted base although the guard verified the frozen one.
+	driftBeforeMaterialize bool
+	// loseMergePutResponse, when set, is returned by MergePR after the merge
+	// was materialized and acknowledged internally: an indeterminate write
+	// outcome the daemon can only resolve by reconciliation.
+	loseMergePutResponse error
 }
 
 func (h *strictPRHost) branchHead(branch string) string {
@@ -59,7 +93,25 @@ func (h *strictPRHost) branchHead(branch string) string {
 }
 
 func (h *strictPRHost) GetIssue(_ context.Context, r config.Repo, _ string) (discovery.Issue, error) {
-	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: "open"}, nil
+	h.issueReads++
+	state := "open"
+	if h.issueClosed {
+		state = "closed"
+	}
+	return discovery.Issue{Repo: r.Repo, Number: 1, Title: "Update docs", State: state}, nil
+}
+
+func (h *strictPRHost) CloseIssue(_ context.Context, _ config.Repo, number int) error {
+	h.issueCloseCalls++
+	if number != 1 || h.merged != 1 || h.issueClosed {
+		return fmt.Errorf("unexpected source issue closure")
+	}
+	h.issueClosed = true
+	return nil
+}
+
+func (h *strictPRHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return h.GetPR(ctx, repo, number)
 }
 
 func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
@@ -69,7 +121,33 @@ func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.Pul
 	if h.frozenBase != "" {
 		pr.BaseSHA = h.frozenBase
 	}
+	if h.dropMergeOID {
+		pr.MergeCommitOID = ""
+	}
+	if h.readErrAfterMerge != nil && pr.State == "merged" {
+		return merge.PullRequest{}, h.readErrAfterMerge
+	}
 	return pr, nil
+}
+
+// GetCommit reads the exact commit OID from the real local origin with
+// git rev-list --parents -n 1: the commit's own identity and its ordered
+// parent list in Git's order, never a ref or a show-format projection.
+// Injection points model unavailable evidence and a lying post-merge shape.
+func (h *strictPRHost) GetCommit(_ context.Context, _ config.Repo, oid string) (merge.Commit, error) {
+	h.commitReads++
+	if h.commitErr != nil {
+		return merge.Commit{}, h.commitErr
+	}
+	if !merge.ValidCommitOID(oid) {
+		return merge.Commit{}, fmt.Errorf("invalid merged commit identifier")
+	}
+	fields := strings.Fields(h.git(h.origin, "rev-list", "--parents", "-n", "1", oid))
+	commit := merge.Commit{SHA: fields[0], Parents: fields[1:]}
+	if h.commitOverride != nil {
+		h.commitOverride(&commit)
+	}
+	return commit, nil
 }
 
 func (h *strictPRHost) FindPR(_ context.Context, _ config.Repo, _ string) (merge.PullRequest, bool, error) {
@@ -104,13 +182,42 @@ func (h *strictPRHost) GetBranchSHA(_ context.Context, _ config.Repo, branch str
 
 func (h *strictPRHost) MergePR(_ context.Context, repo config.Repo, n int, sha string) error {
 	h.mergeCalls++
+	if h.driftBeforeMaterialize {
+		h.advanceOriginDirect("proof-drift")
+	}
 	current, err := h.GetPR(context.Background(), repo, n)
 	if err != nil || current.HeadSHA != sha || current.State != "open" {
 		return fmt.Errorf("merge started without the reviewed open PR")
 	}
-	h.pr.State = "merged"
+	// GitHub models the merge result as a real two-parent commit appended to
+	// the base branch: first parent the pre-merge origin base, second parent
+	// the merged PR head. The commit-tree CAS update keeps the origin base
+	// consistent with what the guard verified under its lock.
+	base := current.BaseSHA
+	tree := h.git(h.origin, "rev-parse", "refs/heads/"+current.BaseBranch+"^{tree}")
+	oid := h.git(h.origin, "commit-tree", tree, "-p", base, "-p", sha,
+		"-m", fmt.Sprintf("Merge PR #%d", n))
+	h.git(h.origin, "update-ref", "refs/heads/"+current.BaseBranch, oid, base)
+	h.pr.MergeCommitOID, h.pr.State = oid, "merged"
 	h.merged++
+	if h.onMerge != nil {
+		h.onMerge()
+	}
+	if h.loseMergePutResponse != nil {
+		return h.loseMergePutResponse
+	}
 	return nil
+}
+
+// advanceOriginDirect appends a base commit to origin main through the bare
+// repository, without any worktree clone: a maintainer push that never
+// touches the daemon's clones.
+func (h *strictPRHost) advanceOriginDirect(label string) {
+	h.t.Helper()
+	tree := h.git(h.origin, "rev-parse", "refs/heads/main^{tree}")
+	parent := h.branchHead("main")
+	oid := h.git(h.origin, "commit-tree", tree, "-p", parent, "-m", "base advance "+label)
+	h.git(h.origin, "update-ref", "refs/heads/main", oid, parent)
 }
 
 type strictObs struct {
@@ -141,6 +248,13 @@ type strictFixture struct {
 	prompts   []string
 	leadDir   string
 	taskID    string
+	// leadLaunches records the session contract of every fake Lead call so
+	// flows can pin rotation expectations explicitly.
+	leadLaunches []leadLaunch
+	// mintedLeadSessions drives mintLeadSession's distinct identities, and
+	// leadSessionLatest is the identity ordinary launches must resume.
+	mintedLeadSessions int
+	leadSessionLatest  string
 	// agentRuns counts every Agent.Run invocation; heavy work must only
 	// happen after capacity readmission.
 	agentRuns int
@@ -166,6 +280,10 @@ type strictFixture struct {
 
 func (f *strictFixture) advanceOrigin(label string) {
 	f.t.Helper()
+	// A completed merge advanced origin main through the bare repo without
+	// the editor clone knowing; sync before appending the next base commit.
+	f.git(f.editor, "fetch", "origin", "main")
+	f.git(f.editor, "reset", "--hard", "FETCH_HEAD")
 	file := filepath.Join(f.editor, fmt.Sprintf("base-%s.txt", label))
 	if err := os.WriteFile(file, []byte(label+"\n"), 0600); err != nil {
 		f.t.Fatal(err)
@@ -177,12 +295,70 @@ func (f *strictFixture) advanceOrigin(label string) {
 
 func (f *strictFixture) originBase() string { return f.host.branchHead("main") }
 
+// mergedParents returns the real ordered parents of the recorded two-parent
+// merge commit — git rev-list --parents on the exact OID, never a ref: index
+// 0 the pre-merge origin base, index 1 the merged PR head. Assertions read
+// the merge commit by its exact OID (as the proof gate does), not by origin
+// main's position, since a later base advance can build on top of it.
+func (f *strictFixture) mergedParents() (string, string) {
+	oid := f.host.pr.MergeCommitOID
+	if oid == "" {
+		f.t.Fatalf("fixture recorded no merged commit oid")
+	}
+	fields := strings.Fields(f.git(f.origin, "rev-list", "--parents", "-n", "1", oid))
+	if len(fields) != 3 {
+		f.t.Fatalf("recorded merge commit %s does not have two parents: %v", oid, fields)
+	}
+	return fields[1], fields[2]
+}
+
 // syncBase mirrors what a real Lead must do when told the base is stale:
 // merge the newest origin base into its main worktree task branch.
 func (f *strictFixture) syncBase() {
 	f.t.Helper()
 	f.git(f.leadDir, "fetch", "origin", "main")
 	f.git(f.leadDir, "merge", "--no-edit", "FETCH_HEAD")
+}
+
+// leadLaunch is one fake Lead call's session contract: a resume carries the
+// persisted identity, a fresh Start passes an empty one and the driver mints
+// the new backend identity afterwards.
+type leadLaunch struct {
+	resume  bool
+	session string
+}
+
+// mintLeadSession fabricates the next distinct backend session identity,
+// records it as the latest, and returns it: the fake backend reports it for
+// the fresh launch, so ordinary launches must resume exactly this one.
+func (f *strictFixture) mintLeadSession() string {
+	f.mintedLeadSessions++
+	f.leadSessionLatest = fmt.Sprintf("9f%08d-4c5e-8aa2-b088-%012d", f.mintedLeadSessions, f.mintedLeadSessions)
+	return f.leadSessionLatest
+}
+
+// sessionRotatingDriver adapts the shared fixture Lead driver to Lead
+// session rotation: a real backend mints and reports a fresh identity
+// whenever the daemon starts it without one (the first launch, or a seeded
+// Design Reset after the atomic ResetActorSession), and a resumed start
+// adopts the persisted identity so saveDriverIdentity keeps confirming it.
+// Every fresh Start mints a distinct identity, so an ordinary follow-up
+// launch always resumes the latest minted session.
+type sessionRotatingDriver struct {
+	fixtureLeadDriver
+	mint func() string
+}
+
+func (d *sessionRotatingDriver) Start(ctx context.Context, cfg SessionConfig) error {
+	switch {
+	case cfg.Resume && cfg.SessionID != "":
+		d.sessionID = cfg.SessionID
+	case !cfg.Resume && cfg.SessionID == "":
+		d.sessionID = d.mint()
+	default:
+		return fmt.Errorf("inconsistent Lead session launch: resume=%v session=%q", cfg.Resume, cfg.SessionID)
+	}
+	return d.fixtureLeadDriver.Start(ctx, cfg)
 }
 
 func newStrictFixture(t *testing.T, mode string) *strictFixture {
@@ -274,10 +450,23 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 				if f.leadCalls == 1 && (req.Resume || req.SessionID != "") {
 					return Result{}, errors.New("a new Lead incorrectly inherited a session")
 				}
-				if f.leadCalls > 1 && (!req.Resume || req.SessionID != leadSession) {
-					return Result{}, fmt.Errorf("Lead did not resume its actual session: %+v", req)
+				// Lead session rotation (controller_sessions.go): a seeded
+				// Design Reset launch drops the previous backend session and
+				// must arrive as a fresh Start, while an ordinary launch
+				// resumes the latest minted identity. The full reset brief is
+				// the marker: a quoted DESIGN_TRIPPED report alone (an ordinary
+				// rework seed) must keep resuming.
+				f.leadLaunches = append(f.leadLaunches, leadLaunch{resume: req.Resume, session: req.SessionID})
+				if f.leadCalls > 1 {
+					if strings.Contains(req.Prompt, designResetBrief) {
+						if req.Resume || req.SessionID != "" {
+							return Result{}, fmt.Errorf("a seeded Design Reset launch must start a fresh backend session: %+v", req)
+						}
+					} else if !req.Resume || req.SessionID != f.leadSessionLatest {
+						return Result{}, fmt.Errorf("Lead did not resume its latest session %q: %+v", f.leadSessionLatest, req)
+					}
 				}
-				if err := hooks.Session(leadSession); err != nil {
+				if err := hooks.Session(f.leadSessionLatest); err != nil {
 					return Result{}, err
 				}
 				path := filepath.Join(req.WorkDir, "readme.txt")
@@ -341,7 +530,10 @@ func newStrictFixture(t *testing.T, mode string) *strictFixture {
 			return Result{}, fmt.Errorf("unexpected role %s", req.Role.Backend)
 		})}
 	f.engine.NewDriver = func(config.Role) (SessionDriver, error) {
-		return &fixtureLeadDriver{fake: f.engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)}, nil
+		return &sessionRotatingDriver{
+			fixtureLeadDriver: fixtureLeadDriver{fake: f.engine.Agent.(fakeRole), sessionID: leadSession, events: make(chan SessionEvent, 4)},
+			mint:              f.mintLeadSession,
+		}, nil
 	}
 	now := time.Now().UTC()
 	if _, err := db.GetOrStartCursor(ctx, f.repo.Repo, now); err != nil {
@@ -414,21 +606,27 @@ func TestStrictBaseGateDoneGate(t *testing.T) {
 	t.Run("normal-path", func(t *testing.T) {
 		f := newStrictFixture(t, "auto-if-green")
 		f.driftOnLead = func(int) bool { return false }
+		frozenBase := f.originBase()
 		final := f.dispatch()
 		if final.State != store.Merged || f.host.published != 1 || f.host.merged != 1 ||
 			f.leadCalls != 1 || f.reviews != 1 || final.ReviewRounds != 1 {
 			t.Fatalf("normal path broken: state=%s published=%d merged=%d lead=%d reviews=%d rounds=%d",
 				final.State, f.host.published, f.host.merged, f.leadCalls, f.reviews, final.ReviewRounds)
 		}
-		if final.ReviewedBaseSHA != f.originBase() {
-			t.Fatalf("frozen base %q does not match the real origin base %q", final.ReviewedBaseSHA, f.originBase())
+		if final.ReviewedBaseSHA != frozenBase {
+			t.Fatalf("frozen base %q does not match the real origin base %q", final.ReviewedBaseSHA, frozenBase)
+		}
+		if f.host.commitReads != 1 {
+			t.Fatalf("finalization proof fetched the merged commit %d times, want exactly 1", f.host.commitReads)
 		}
 	})
 	t.Run("base-advanced-during-lead-turn", func(t *testing.T) {
 		f := newStrictFixture(t, "auto-if-green")
 		f.driftOnLead = func(call int) bool { return call == 1 }
 		final := f.dispatch()
-		staleBase := f.originBase()
+		// The merge itself advanced origin main; the drifted base the gates
+		// guarded is its real first parent.
+		staleBase, mergedHead := f.mergedParents()
 		// The first done must not have delivered any PR: no create/update call.
 		if f.host.published != 1 || f.host.merged != 1 {
 			t.Fatalf("strict Done Gate did not withhold the stale candidate and then deliver after sync: published=%d merged=%d",
@@ -457,6 +655,9 @@ func TestStrictBaseGateDoneGate(t *testing.T) {
 			t.Fatalf("synced delivery did not complete a proper review/merge: state=%s rounds=%d reviews=%d",
 				final.State, final.ReviewRounds, f.reviews)
 		}
+		if mergedHead != final.ReviewedSHA {
+			t.Fatalf("the real merge commit does not carry the reviewed head as second parent: %s vs %s", mergedHead, final.ReviewedSHA)
+		}
 	})
 }
 
@@ -473,7 +674,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		f.driftOnLead = func(int) bool { return false }
 		f.driftOnReview = func(call int) bool { return call == 1 }
 		final := f.dispatch()
-		staleBase := f.originBase()
+		// The merge itself advanced origin main; the drifted base the gates
+		// guarded is its real first parent.
+		staleBase, _ := f.mergedParents()
 		if f.host.merged != 1 || f.host.mergeCalls != 1 || final.State != store.Merged {
 			t.Fatalf("stale approval did not trigger strict rejection + recovery: state=%s merged=%d merge calls=%d task=%+v",
 				final.State, f.host.merged, f.host.mergeCalls, final)
@@ -511,7 +714,9 @@ func TestStrictBaseGateApproveGate(t *testing.T) {
 		f.freezeOnReview = func(call int) bool { return call == 1 }
 		f.driftOnReview = func(call int) bool { return call == 1 }
 		final := f.dispatch()
-		staleBase := f.originBase()
+		// The merge itself advanced origin main; the drifted base the gates
+		// guarded is its real first parent.
+		staleBase, _ := f.mergedParents()
 		if f.obs[0].originBase == staleBase {
 			t.Fatalf("fixture did not actually advance origin during the first review: %q", f.obs[0].originBase)
 		}
@@ -853,5 +1058,91 @@ func TestStrictMergingDriftWaitsForSlot(t *testing.T) {
 	}
 	if !strings.Contains(f.prompts[0], "base_branch_stale") || !strings.Contains(f.prompts[0], newBase) {
 		t.Fatalf("re-admitted Lead missed the stale event with head %s: %.400q", newBase, f.prompts[0])
+	}
+}
+
+// TestStrictMergingReadbackKeepsMergePending covers the blocking guard
+// readback on the real state machine: an acknowledged merge PUT whose fresh
+// snapshot does not prove merged state at the exact number, reviewed HEAD and
+// configured base — or whose verification read fails outright — must never
+// finalize. The task parks for reconciliation with the journaled merge
+// intent intact, zero Issue I/O and exactly one merge PUT.
+func TestStrictMergingReadbackKeepsMergePending(t *testing.T) {
+	readOutage := errors.New("fixture GitHub read outage: token [REDACTED]")
+	for _, tc := range []struct {
+		name   string
+		setup  func(f *strictFixture)
+		wantIn []string // substrings the reconcile prompt must carry
+	}{
+		{
+			name: "head-retargeted-to-another-base-during-acknowledged-put",
+			setup: func(f *strictFixture) {
+				// The retarget target must exist so the fake host can resolve
+				// its BaseSHA from the real origin.
+				f.git(f.editor, "push", "origin", "main:refs/heads/release")
+				f.host.onMerge = func() { f.host.pr.BaseBranch = "release" }
+			},
+			wantIn: []string{"readback observed base", `"release"`},
+		},
+		{
+			name: "readback-evidence-unavailable",
+			setup: func(f *strictFixture) {
+				f.host.readErrAfterMerge = readOutage
+			},
+			wantIn: []string{"verifying the merged PR failed", readOutage.Error()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			head := f.commitCandidate("candidate")
+			frozen := f.originBase()
+			f.seedPR17()
+			f.seedMergingAdmission(func(t *store.Task) {
+				t.Branch = strictIssueBranch
+				t.PRNumber = 17
+				t.ReviewedSHA, t.ReviewedBaseSHA = head, frozen
+				t.ResumeState = store.Merging
+			})
+			tc.setup(f)
+			task := f.claimMerging()
+
+			if err := f.engine.Run(f.ctx, task); err != nil {
+				t.Fatalf("engine run: %v", err)
+			}
+			parked, err := f.db.Task(f.ctx, f.taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parked.State != store.Reconcile || parked.ResumeState != store.Merging {
+				t.Fatalf("unproven merge did not park for reconciliation: state=%s resume=%s",
+					parked.State, parked.ResumeState)
+			}
+			if parked.PendingEffect != "merge:"+head || parked.ReconcileAction != "" {
+				t.Fatalf("the journaled merge intent was not preserved: %+v", parked)
+			}
+			if parked.ReviewedSHA != head || parked.ReviewedBaseSHA != frozen {
+				t.Fatalf("the frozen candidate was disturbed by an unproven merge: %+v", parked)
+			}
+			attention, err := f.db.OpenAttention(f.ctx, parked.ID)
+			if err != nil || attention.Kind != hitl.KindReconcileRequired {
+				t.Fatalf("reconciliation lacks a durable attention: %+v (%v)", attention, err)
+			}
+			for _, want := range tc.wantIn {
+				if !strings.Contains(attention.Prompt, want) {
+					t.Fatalf("reconcile prompt lacks the actionable cause %q: %s", want, attention.Prompt)
+				}
+			}
+			if f.host.mergeCalls != 1 || f.host.merged != 1 {
+				t.Fatalf("merge endpoint calls=%d confirmed=%d, want exactly one acknowledged PUT",
+					f.host.mergeCalls, f.host.merged)
+			}
+			if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
+				t.Fatalf("issue I/O ran before the merge was proven: reads=%d close calls=%d",
+					f.host.issueReads, f.host.issueCloseCalls)
+			}
+			if f.agentRuns != 0 {
+				t.Fatalf("an agent ran on the unproven merge path: %d", f.agentRuns)
+			}
+		})
 	}
 }

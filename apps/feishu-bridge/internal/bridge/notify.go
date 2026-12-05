@@ -11,6 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // This file implements the notification policy: which state transitions and
@@ -203,7 +204,14 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		body = mergeReadyHeader + mergeReviewSummary(detail.ReviewReport, mergeSummaryBudget(link)) + mergeReadyPrompt
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
-		body = "⚠️ 任务执行异常，进入人工核对阶段：" + s.recoveryDiagnostic(detail.ReconcileReason, reconcileCauseBudget)
+		// The daemon-supplied reason renders redacted and single-line; a
+		// pause whose task row never carried the reason falls back to the
+		// attention prompt, with legacy persisted command suffixes trimmed.
+		reason := s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(detail.ReconcileReason)), reconcileCauseBudget)
+		if reason == "" {
+			reason = s.recoveryDiagnostic(reconcile.Diagnostic(strings.TrimSpace(attention.PromptText)), reconcileCauseBudget)
+		}
+		body = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect) + reason
 		if s.Config != nil {
 			route, ok := s.Config.Route(binding.Bot, binding.ChatID)
 			if ok && taskMatchesBinding(&detail.Task, binding, route, binding.DaemonNodeID) &&
@@ -215,6 +223,20 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 	}
 	return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)),
 		composeOutbound(body, link, mentions))
+}
+
+// reconcileStageNote annotates the paused stage for known journaled
+// operations so both channels name the same stage; unknown records stay
+// unannotated. The known-merged phases recover inside the daemon's merging
+// phase, so they carry the same stage note as a recorded merge.
+func reconcileStageNote(pendingEffect string) string {
+	switch reconcile.Parse(pendingEffect).Kind {
+	case reconcile.Push, reconcile.CreatePR, reconcile.UpdatePRBody:
+		return "（开发执行阶段）"
+	case reconcile.Merge, reconcile.VerifyMerge, reconcile.CloseIssue:
+		return "（合并交付阶段）"
+	}
+	return ""
 }
 
 // Ready-to-merge prompt scaffolding. mergeSummaryBudget sizes the rendered

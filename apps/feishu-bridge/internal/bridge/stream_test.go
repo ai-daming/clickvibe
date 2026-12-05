@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -36,11 +37,18 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		pendingEffect string
+		wantResume    bool
+		wantConfirm   bool
 		wantUnmerged  bool
 	}{
-		{"no pending effect", "", false},
-		{"merge pending effect", "merge:abc123", true},
-		{"non-merge pending effect", "push:def456", false},
+		{"no pending effect", "", true, false, false},
+		{"unknown effect", "future:abc123", false, false, false},
+		{"missing identity", "merge:", false, false, false},
+		{"blank identity", "push: ", false, false, false},
+		{"merge pending effect", "merge:abc123", true, false, true},
+		{"push pending effect", "push:def456", true, true, false},
+		{"create PR pending effect", "create_pr:abc123", true, true, false},
+		{"update PR body pending effect", "update_pr_body:abc123", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, st := newTestService(t, testRoute("compact"))
@@ -50,6 +58,7 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 			eventTask := testTask(stateReconcile)
 			liveTask := eventTask
 			liveTask.PendingEffect = tc.pendingEffect
+			liveTask.ReconcileReason = strings.Repeat("操作结果不明。", maxFeishuText)
 			daemon.setTask(liveTask, testAttention(kindReconcile, attentionID, 2))
 			seedTaskBinding(t, st)
 			binding, err := st.BindingByIssue(t.Context(), testIssue)
@@ -64,13 +73,84 @@ func TestReconcileFetchedTaskOutboxRetainsPendingEffect(t *testing.T) {
 				t.Fatalf("reconcile outbox missing: %v", pendingKeys(t, st))
 			}
 			payload := decodePayload(t, item)
-			if !strings.Contains(payload.Text, "/resume") || !strings.Contains(payload.Text, "/cancel") {
-				t.Fatalf("reconcile prompt lost /resume or /cancel: %q", payload.Text)
+			assertReconcileCommands(t, payload.Text, tc.wantResume, tc.wantConfirm, tc.wantUnmerged)
+			// The notification outbox annotates the correct known stage.
+			if tc.wantConfirm && !strings.Contains(payload.Text, "（开发执行阶段）") {
+				t.Fatalf("reconcile outbox missing the development stage annotation: %q", payload.Text)
 			}
-			if got := strings.Contains(payload.Text, "/resolve-unmerged"); got != tc.wantUnmerged {
-				t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, tc.wantUnmerged, payload.Text)
+			if tc.wantUnmerged && !strings.Contains(payload.Text, "（合并交付阶段）") {
+				t.Fatalf("reconcile outbox missing the merge stage annotation: %q", payload.Text)
+			}
+			if !strings.Contains(payload.Text, "操作结果不明。") {
+				t.Fatalf("reconcile prompt lost the cause: %q", payload.Text)
 			}
 		})
+	}
+}
+
+type taskDetailTransport http.HandlerFunc
+
+func (f taskDetailTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	f(w, r)
+	return w.Result(), nil
+}
+
+func assertReconcileCommands(t *testing.T, text string, wantResume, wantConfirm, wantUnmerged bool) {
+	t.Helper()
+	if strings.Contains(text, "/resume") != wantResume || !strings.Contains(text, "/cancel") {
+		t.Fatalf("incorrect reconcile prompt, want resume=%t and cancel: %q", wantResume, text)
+	}
+	if got := strings.Contains(text, "/resolve-unmerged"); got != wantUnmerged {
+		t.Fatalf("/resolve-unmerged present = %t, want %t: %q", got, wantUnmerged, text)
+	}
+	if strings.Contains(text, "/resume --confirm") != wantConfirm {
+		t.Fatalf("incorrect explicit confirmation guidance, want confirm=%t: %q", wantConfirm, text)
+	}
+	// The read-back guidance only ships with a journaled operation; the
+	// no-effect prompt keeps the plain continue/cancel wording.
+	if (wantConfirm || wantUnmerged) && !strings.Contains(text, "/resume 回查已记录操作的结果") {
+		t.Fatalf("reconcile prompt missing the read-back guidance: %q", text)
+	}
+	if wantUnmerged {
+		for _, phrase := range []string{"核实合并未完成", "/resolve-unmerged 明确授权恢复"} {
+			if !strings.Contains(text, phrase) {
+				t.Fatalf("reconcile prompt missing %q: %q", phrase, text)
+			}
+		}
+	}
+}
+
+// TestReconcileOutboxFallsBackToAttentionPrompt proves the diagnostic
+// fallback: an empty task reconcile reason renders the attention prompt,
+// with legacy persisted command suffixes trimmed.
+func TestReconcileOutboxFallsBackToAttentionPrompt(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	const attentionID int64 = 10
+	task := testTask(stateReconcile)
+	task.PendingEffect = "push:def456"
+	task.ReconcileReason = ""
+	attention := testAttention(kindReconcile, attentionID, 2)
+	attention.PromptText = "The daemon stopped during the development stage. A durable operation was still pending. password=q7short If the remote write did not happen, use resume."
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	payload := decodePayload(t, svc.attentionOutbox(binding, daemonclient.TaskDetail{Task: task, Attention: attention}, *attention))
+	if !strings.Contains(payload.Text, "A durable operation was still pending.") ||
+		strings.Contains(payload.Text, "use resume") || strings.Contains(payload.Text, "If the remote write") ||
+		strings.Contains(payload.Text, "q7short") || !strings.Contains(payload.Text, "[REDACTED]") {
+		t.Fatalf("the attention fallback lost the diagnostic or leaked a legacy suffix: %q", payload.Text)
+	}
+}
+
+func TestNeedsInputOutboxOmitsRecoveryCommands(t *testing.T) {
+	svc, _ := newTestService(t, testRoute("compact"))
+	task := daemonclient.TaskDetail{Task: testTask(stateNeedsInput)}
+	attention := testAttention(kindNeedsInput, 10, 2)
+	binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
+	payload := decodePayload(t, svc.attentionOutbox(binding, task, *attention))
+	for _, command := range []string{"/resume", "/resolve-unmerged", "/cancel"} {
+		if strings.Contains(payload.Text, command) {
+			t.Fatalf("needs_input advertised %s: %q", command, payload.Text)
+		}
 	}
 }
 
@@ -391,6 +471,61 @@ func TestCompactSuppressesProgress(t *testing.T) {
 	}
 }
 
+func TestExecutionAnalyzingHeartbeatReconcilesLegacyWorker(t *testing.T) {
+	svc, st := newTestService(t)
+	anchor := executionCardKey(testIssue)
+	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
+	legacyStep := store.ExecutionStep{Text: "Worker #8（组件接入） · 正在分析", At: at}
+	previous, err := json.Marshal(store.OutboundPayload{IntakeCard: &store.IntakeCard{
+		Anchor: anchor, CardOnly: true, LastExecutionEvent: 100,
+		ExecutionSteps: []store.ExecutionStep{legacyStep},
+		Workers: []store.ExecutionWorker{{RunID: 8, Title: "Worker #8（组件接入）",
+			Status: "running", Activity: "正在分析", UpdatedAt: at}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueOutbox(t.Context(), store.Outbox{Key: anchor, Payload: previous}); err != nil {
+		t.Fatal(err)
+	}
+	ref := taskRef{issueKey: testIssue, state: stateRunning, rootMessage: "om_root", mode: "compact"}
+	node := &nodeState{taskIndex: map[string]taskRef{"t1": ref},
+		progress: map[string]*progressWindow{}, revs: map[string]int64{}}
+	heartbeat := daemonclient.Progress{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1,
+		Type: "thinking", TS: at.Add(time.Second),
+	}
+	sendRunFrame(t, svc, node, "101", "run.progress", heartbeat)
+	sendRunFrame(t, svc, node, "102", "run.progress", heartbeat)
+	item, payload := latestExecutionCard(t, st, anchor)
+	want := store.ExecutionWorker{RunID: 8, ActorID: "w-1", Turn: 1,
+		Label: "组件接入", Title: "🛠️ 组件接入", Status: "running", Activity: "正在分析", UpdatedAt: at}
+	if item.Key != anchor+"/update/101" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) ||
+		!slices.Equal(payload.IntakeCard.ExecutionSteps, []store.ExecutionStep{legacyStep}) {
+		t.Fatalf("heartbeat must persist actor metadata only: %s %+v", item.Key, payload.IntakeCard)
+	}
+
+	round2 := daemonclient.RunLifecycle{TaskID: "t1", Role: "worker", RunID: 9, ActorID: "w-1", Attempt: 2}
+	sendRunFrame(t, svc, node, "103", "run.started", round2)
+	round2.Status, round2.Summary, round2.FinishedAt = "completed", "交付完成", at.Add(2*time.Second)
+	sendRunFrame(t, svc, node, "104", "run.finished", round2)
+	sendRunFrame(t, svc, node, "105", "run.finished", daemonclient.RunLifecycle{
+		TaskID: "t1", Role: "worker", RunID: 8, ActorID: "w-1", Attempt: 1,
+		Status: "failed", Summary: "迟到的原因", FinishedAt: at.Add(3 * time.Second),
+	})
+	item, payload = latestExecutionCard(t, st, anchor)
+	want.RunID, want.Turn, want.Title = 9, 2, "🛠️ 组件接入（第 2 轮）"
+	want.Status, want.Activity, want.UpdatedAt = "completed", round2.Summary, round2.FinishedAt
+	if item.Key != anchor+"/update/104" || !slices.Equal(payload.IntakeCard.Workers, []store.ExecutionWorker{want}) {
+		t.Fatalf("want one completed row and zero running: %s %+v", item.Key, payload.IntakeCard.Workers)
+	}
+	if got := timelineTexts(payload.IntakeCard); !slices.Equal(got, []string{
+		legacyStep.Text, "已派发 🛠️ 组件接入（第 2 轮）", "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成",
+	}) {
+		t.Fatalf("unexpected round timeline: %q", got)
+	}
+}
+
 func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	svc, st := newTestService(t, testRoute("compact"))
 	daemon := newMockDaemon()
@@ -449,9 +584,9 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 		texts = append(texts, step.Text)
 	}
 	timeline := strings.Join(texts, "\n")
-	for _, want := range []string{"Lead 已开始", "已派发 Worker #8（组件接入）", "Worker #8（组件接入） · 正在分析",
-		"Worker #8（组件接入） · 运行构建", "Worker #8（组件接入） 未完成", "Worker #9（Flow 迁移） · 读取文件 web/src/FlowBoardPage.tsx",
-		"Worker #9（Flow 迁移） · " + search} {
+	for _, want := range []string{"Lead 已开始", "已派发 🛠️ 组件接入", "🛠️ 组件接入 · 正在分析",
+		"🛠️ 组件接入 · 运行构建", "🛠️ 组件接入 未完成", "🛠️ Flow 迁移 · 读取文件 web/src/FlowBoardPage.tsx",
+		"🛠️ Flow 迁移 · " + search} {
 		if !strings.Contains(timeline, want) {
 			t.Fatalf("timeline missing %q: %s", want, timeline)
 		}
@@ -461,6 +596,7 @@ func TestExecutionCardShowsDaemonWorkAndFoldsOnInput(t *testing.T) {
 	}
 	workers := open.IntakeCard.Workers
 	if len(workers) != 2 || workers[0].RunID != 8 || workers[0].Status != "failed" || workers[0].Activity != "缺少模型凭据" ||
+		workers[0].Title != "🛠️ 组件接入" ||
 		!workers[0].UpdatedAt.Equal(at.Add(time.Second)) ||
 		workers[1].RunID != 9 || workers[1].Activity != search {
 		t.Fatalf("worker inventory = %+v", workers)
@@ -1172,6 +1308,7 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 }
 
 func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
+	t.Setenv("ZAI_API_KEY", "synthetic-run-config")
 	svc, st, _ := frontDeskHarness(t, stateRunning, nil)
 	binding, err := st.BindingByIssue(t.Context(), testIssue)
 	if err != nil {
@@ -1183,7 +1320,7 @@ func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
 	}}
 	data, err := json.Marshal(daemonclient.RunLifecycle{
 		TaskID: task.ID, RunID: 7, Role: "worker", Status: "failed",
-		Summary: "worker disconnected\npassword='synthetic run secret'\rtoken=synthetic-run-token",
+		Summary: "worker disconnected\npassword='synthetic run secret'\rtoken=synthetic-run-token\npassword=q7short provider synthetic-run-config",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1201,7 +1338,7 @@ func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
 	}
 	for _, text := range []string{card.ExecutionSteps[0].Text, card.Workers[0].Activity} {
 		if !strings.Contains(text, "worker disconnected") || strings.ContainsAny(text, "\r\n") ||
-			strings.Contains(text, "synthetic") {
+			strings.Contains(text, "synthetic") || strings.Contains(text, "q7short") {
 			t.Fatalf("unsafe diagnostic: %q", text)
 		}
 	}

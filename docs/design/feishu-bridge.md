@@ -216,9 +216,11 @@ apps/feishu-bridge/
 | `ready_to_merge` | **精确匹配短审批词**且发信人 ∈ `merge_approvers`（无 @他人/附件、非问句、消息时间不早于当前 open attention） | 调 `POST /api/v1/tasks/{id}/actions/approve_merge` |
 | `ready_to_merge` | 精确匹配短审批词但发信人 ∉ `merge_approvers` | 温和提示「已收到，最终合并需由项目管理员确认」 |
 | `ready_to_merge` | **非短审批词的任意文本**（含「合并之前把按钮改蓝」等修改意见，任何人） | 只读分诊：提问直接回答；明确返工意见才调 `reply` 打回 `running`；自然语言的批准意图须再过同一组审批防误伤校验（授权、无 @他人/附件、非问句、open attention、时间戳新鲜）才调 `approve_merge` |
-| `reconcile` | `/resume`（仅 `merge_approvers` + 匹配的 open 对账 attention） | 调 `/actions/resume` |
-| `reconcile` | `/resolve-unmerged`（仅 `merge_approvers` + 有效对账 attention + 挂起效果为 `merge:`） | 调 `/actions/resolve_unmerged` |
+| `reconcile` | `/resume`（仅 `merge_approvers` + 匹配的 open 对账 attention；仅当共享效果策略允许回查恢复时是动作） | 调 `/actions/resume` |
+| `reconcile` | `/resume --confirm`（仅 `merge_approvers` + 有效对账 attention；仅当挂起效果为交付类写入 `push:` / `create_pr:` / `update_pr_body:` 时按共享效果策略接受；必须原样精确匹配该字面命令，且消息时间不早于当前 open attention 的可信时间戳，否则确定性提示） | 调 `/actions/resume`（带显式授权） |
+| `reconcile` | `/resolve-unmerged`（仅 `merge_approvers` + 有效对账 attention + 挂起效果为 `merge:` + 可信消息时间不早于该 attention） | 调 `/actions/resolve_unmerged` |
 | `reconcile` | `/cancel`（仅 `merge_approvers` + 有效对账 attention；由 Daemon 在事务内核对未收尾的执行进程；仅在任务详情提供执行记录且每条记录的状态均为已知终态时提示可用 /cancel） | 调 `/actions/cancel` |
+| `reconcile` | 其他自然语言 | 只读分诊：提问直接回答；模型路径只允许共享效果策略许可的普通恢复动作（回查、取消）；收尾与交付写入的显式授权仅接受用户原样发送的命令；已知指令的畸形或效果不兼容形式走确定性拒绝 |
 | `queued` / `waiting_deps` | `/cancel`（任何发信人） | 确定性只读提示「排队中的任务暂不支持在话题内取消」。不调用模型、不记录动作计划、不发送写请求 |
 | `queued` / `waiting_deps` | 自然语言 | 只读分诊，直接回答提问。`AllowedActions` 为空，收到动作意图时走只读恢复提示 |
 
@@ -230,7 +232,7 @@ apps/feishu-bridge/
 - `@他人` 或带附件的消息永远不触发特权动作（批准/恢复/未合并收尾/取消）；
 - 排队或等待依赖时，恢复提示不列出任何指令。只有具备有效对账 attention 的项目管理员可在对账阶段发出取消指令，Daemon 在事务内核对未收尾的执行进程。
 - 交互拒绝、分诊失败和对账通知共用指令资格与格式。提示使用与话题绑定的 Daemon 节点、任务、仓库和 Issue，以及当前阶段、精确匹配的 open attention、权限、挂起效果和执行记录。分诊返回后仅在生成恢复提示时限时重读任务并核对话题绑定。阶段或 attention 变化、读取失败或绑定不一致时保留脱敏原因并省略指令。同步拒绝可使用本次请求已核对的任务详情。正常答复、指令提交和确认沿用各自的读取路径。
-- 对账广播在实时事件和快照重同步路径均验证当前任务与 open attention，并明确由配置中的项目管理员（`merge_approvers`）回复。只有当前挂起效果为 `merge:` 才列出 `/resolve-unmerged`。失败诊断在渲染前按配置凭据及常见密码、Bearer、令牌等格式脱敏，再压成有长度上限的单行。冲突和未确认结果保留诊断，不提供重试指令。
+- 对账广播在实时事件和快照重同步路径核对当前任务与 open attention，按共享效果策略向项目管理员（`merge_approvers`）列出适用命令。已知合并后的检查阶段（`verify_merge`、`close_issue`）提供 `/resume` 回查，且仅在有已收尾执行记录时提示 `/cancel`。通知按挂起效果标注阶段。原因缺失时回退到 attention 提示文本并去掉旧版命令后缀。渲染前脱敏配置凭据及常见密码、Bearer、令牌，再压成有长度上限的单行。冲突和未确认结果保留诊断，不提供重试指令。
 - 修改类动作响应的任务 ID / 仓库与绑定不一致时视为不可信结果：不据此发确认，按未能确认处理。
 
 > **短审批词精确匹配规则（防误伤）**：将消息去掉 `@Bot`、首尾空白与中英文标点并转小写后，**整句完全等于**以下集合之一才算批准合并：`{"/approve", "/merge", "approve", "merge", "lgtm", "ok", "批准", "合并", "同意合并", "可以合并", "通过"}`。问句形式（如「合并？」「approve?」）是提问，只走只读分诊，绝不作为审批词；凡带有额外描述或修改要求的句子，一律按修改意见走返工，绝不误合并。

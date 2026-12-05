@@ -229,6 +229,49 @@ func TestCommitNoChanges(t *testing.T) {
 	}
 }
 
+func TestLeadWorkspaceClean(t *testing.T) {
+	origin := newOriginRepo(t)
+	w := newWorktrees(t, origin)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		num   int
+		name  string
+		edit  func(t *testing.T, ws Workspace)
+		clean bool
+	}{
+		{201, "clean", func(*testing.T, Workspace) {}, true},
+		{202, "untracked", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, "stray.txt"), []byte("x\n"), 0o644)
+		}, false},
+		{203, "tracked-edit", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, "README.md"), []byte("changed\n"), 0o644)
+		}, false},
+		{204, "staged", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, "staged.txt"), []byte("x\n"), 0o644)
+			gitT(t, ws.Dir, "add", "staged.txt")
+		}, false},
+		{205, "ignored-artifacts", func(t *testing.T, ws Workspace) {
+			os.WriteFile(filepath.Join(ws.Dir, ".gitignore"), []byte("build/\n"), 0o644)
+			gitT(t, ws.Dir, "add", ".gitignore")
+			gitT(t, ws.Dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-m", "ignore")
+			os.MkdirAll(filepath.Join(ws.Dir, "build"), 0o755)
+			os.WriteFile(filepath.Join(ws.Dir, "build", "out.txt"), []byte("artifact\n"), 0o644)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := mustPrepare(t, w, tc.num)
+			tc.edit(t, ws)
+			clean, err := w.LeadWorkspaceClean(ctx, ws)
+			if err != nil {
+				t.Fatalf("LeadWorkspaceClean: %v", err)
+			}
+			if clean != tc.clean {
+				t.Fatalf("clean = %v, want %v", clean, tc.clean)
+			}
+		})
+	}
+}
+
 func TestSubtaskIntegrateRemove(t *testing.T) {
 	origin := newOriginRepo(t)
 	w := newWorktrees(t, origin)
@@ -376,4 +419,100 @@ func TestPathTraversalRejected(t *testing.T) {
 // testRepoRepo builds a config.Repo with a hostile owner for traversal tests.
 func testRepoRepo(owner string) config.Repo {
 	return config.Repo{Repo: owner + "/demo", BaseBranch: "main"}
+}
+
+func TestManagedReviewCleanupKeepsConcurrentSiblings(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 5)
+	other := mustPrepare(t, w, 50)
+	first := prepareManagedReview(t, w, lead)
+	second := prepareManagedReview(t, w, lead)
+	cli := CLI{StateDir: w.StateDir}
+	prepare := func(ws Workspace) managedPaths {
+		t.Helper()
+		paths, _, err := cli.prepareManagedPaths(t.Context(), ws.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	leadPaths := prepare(lead)
+	firstPaths := prepare(first)
+	otherPaths := prepare(other)
+
+	if err := os.Remove(firstPaths.tempDir); err != nil {
+		t.Fatal(err)
+	}
+	// Cleanup must unlink the redirected review leaf without entering it.
+	if err := os.Symlink(otherPaths.tempDir, firstPaths.tempDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.CleanupReview(t.Context(), other, first); err == nil {
+		t.Fatal("cleanup accepted a review from a different issue")
+	}
+	done := make(chan error, 1)
+	go func() { done <- w.CleanupReview(t.Context(), lead, first) }()
+	secondPaths := prepare(second)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{first.Dir, firstPaths.tempDir} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("review path remains %s: %v", path, err)
+		}
+	}
+	for _, path := range []string{second.Dir, secondPaths.tempDir, leadPaths.tempDir, otherPaths.tempDir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("review cleanup affected %s: %v", path, err)
+		}
+	}
+}
+
+func TestManagedReviewCleanupRejectsRedirectedIssueAncestor(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 6)
+	review := prepareManagedReview(t, w, lead)
+	repoTemp := filepath.Join(w.StateDir, "agent-tmp", "octo__demo")
+	if err := os.MkdirAll(repoTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	target := filepath.Join(outside, filepath.Base(review.Dir))
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repoTemp, "issue-6")); err != nil {
+		t.Fatal(err)
+	}
+	err := w.CleanupReview(t.Context(), lead, review)
+	if err == nil || !strings.Contains(err.Error(), "reject symlink") {
+		t.Fatalf("redirected issue ancestor: %v", err)
+	}
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("review cleanup entered redirected issue: %v", err)
+	}
+}
+
+// TestRemoveReviewManagedTempValidatesIdentity covers the scoped helper's
+// refusals on real managed paths: a review leaf that passes the pathname
+// shape check but violates the managed review identity, and a non-review
+// checkout, must be refused exactly like CleanupReview before any managed
+// state is touched. The removal scope, interrupted real Git removal,
+// sibling/task survival and no-StateDir behavior are exercised at the
+// committed recovery level.
+func TestRemoveReviewManagedTempValidatesIdentity(t *testing.T) {
+	w := newManagedWorktrees(t)
+	lead := mustPrepare(t, w, 9)
+	first := prepareManagedReview(t, w, lead)
+	// A review leaf that passes the pathname shape check but violates the
+	// managed review identity (no numeric suffix) must be refused.
+	foreign := Workspace{Dir: filepath.Join(filepath.Dir(first.Dir), "issue-9-unmanaged")}
+	err := w.removeReviewManagedTemp(t.Context(), lead, foreign)
+	if err == nil || !strings.Contains(err.Error(), "invalid managed checkout identity") {
+		t.Fatalf("accepted an unmanaged review checkout: %v", err)
+	}
+	if err := w.removeReviewManagedTemp(t.Context(), lead, lead); err == nil ||
+		!strings.Contains(err.Error(), "non-review worktree") {
+		t.Fatalf("accepted a non-review checkout: %v", err)
+	}
 }

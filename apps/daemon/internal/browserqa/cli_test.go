@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,32 +97,123 @@ func TestInvalidBrowserScenarios(t *testing.T) {
 	}
 }
 
+func TestServiceReadinessRetainsHTTPStatusWhenFinalProbeHitsDeadline(t *testing.T) {
+	portFile := filepath.Join(t.TempDir(), "port")
+	if err := os.WriteFile(portFile, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		probes := 0
+		client := &http.Client{Transport: readinessTransport(func(req *http.Request) (*http.Response, error) {
+			probes++
+			if probes == 1 {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		app := &localProcess{done: make(chan struct{})}
+
+		_, err := waitReadyWithClient(ctx, app, portFile, "/healthz", client)
+		if probes < 2 || !errors.Is(err, context.DeadlineExceeded) ||
+			!strings.HasSuffix(err.Error(), "last check: health endpoint returned HTTP 503") {
+			t.Fatalf("readiness returned %v after %d probes", err, probes)
+		}
+	})
+}
+
+type readinessTransport func(*http.Request) (*http.Response, error)
+
+func (transport readinessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
 func TestServiceReadinessFailureIncludesBoundedRootCause(t *testing.T) {
-	for _, fixture := range []struct {
-		mode string
-		want string
+	t.Setenv("QA_TEST_FIXTURE", "1")
+	t.Setenv("FIXTURE_SECRET", "private-fixture-value")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	spec := scenario{Path: "/", Service: helperService("startup_error", "")}
+	_, err := runScenario(ctx, nil, spec, t.TempDir(), t.TempDir())
+	if err == nil || !strings.HasPrefix(err.Error(), "Browser QA service readiness: service exited:") {
+		t.Fatalf("readiness error = %v", err)
+	}
+	_, stderr, found := strings.Cut(err.Error(), "; stderr: ")
+	if !found || !strings.HasPrefix(stderr, "fixture stderr token=[REDACTED]") ||
+		strings.Contains(err.Error(), "private-fixture-value") || strings.Contains(stderr, "\n") ||
+		len([]rune(stderr)) > 321 || !strings.HasSuffix(stderr, "…") {
+		t.Fatalf("invalid readiness stderr: %v", err)
+	}
+}
+
+type probeTransport func(*http.Request) (*http.Response, error)
+
+func (transport probeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
+func TestWaitReadyPreservesCompletedProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		cause  error
+		want   string
 	}{
-		{"unhealthy", "health endpoint returned HTTP 503"},
-		{"invalid_port", "invalid service port"},
+		{"HTTP 503", http.StatusServiceUnavailable, nil, "health endpoint returned HTTP 503"},
+		{"HTTP 503 with cancel cause", http.StatusServiceUnavailable, errors.New("fixture interrupted"), "health endpoint returned HTTP 503"},
+		{"client timeout", 0, nil, "context deadline exceeded"},
 	} {
-		t.Run(fixture.mode, func(t *testing.T) {
-			t.Setenv("QA_TEST_FIXTURE", "1")
-			t.Setenv("FIXTURE_SECRET", "private-fixture-value")
-			ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
-			defer cancel()
-			spec := scenario{Path: "/", Service: helperService(fixture.mode, "")}
-			_, err := runScenario(ctx, nil, spec, t.TempDir(), t.TempDir())
-			if !errors.Is(err, context.DeadlineExceeded) ||
-				!strings.Contains(err.Error(), fixture.want) ||
-				!strings.Contains(err.Error(), "fixture stderr") ||
-				strings.Contains(err.Error(), "private-fixture-value") {
-				t.Fatalf("readiness error = %v", err)
+		t.Run(tc.name, func(t *testing.T) {
+			deadline, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancelCause(deadline)
+			defer cancel(nil)
+			requests := 0
+			client := &http.Client{
+				Timeout: 100 * time.Millisecond,
+				Transport: probeTransport(func(req *http.Request) (*http.Response, error) {
+					if req.Method != http.MethodGet || req.URL.String() != "http://127.0.0.1:12345/healthz" {
+						t.Errorf("unexpected probe %s %s", req.Method, req.URL)
+					}
+					requests++
+					switch {
+					case requests == 1 && tc.status != 0:
+						return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+					case requests == 2:
+						cancel(tc.cause)
+					}
+					<-req.Context().Done()
+					return nil, context.Cause(req.Context())
+				}),
+			}
+			portFile := filepath.Join(t.TempDir(), "port")
+			if err := os.WriteFile(portFile, []byte("12345"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := waitReadyWithClient(ctx, &localProcess{done: make(chan struct{})}, portFile, "/healthz", client)
+			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("readiness error = %v, want cancellation with %q", err, tc.want)
 			}
 		})
 	}
 }
 
-// This test binary doubles as a local foreground HTTP fixture.
+func TestWaitReadyReportsInvalidServicePort(t *testing.T) {
+	portFile := filepath.Join(t.TempDir(), "port")
+	if err := os.WriteFile(portFile, []byte("invalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
+	_, err := waitReady(ctx, &localProcess{done: make(chan struct{})}, portFile, "/healthz")
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "invalid service port") {
+		t.Fatalf("readiness error = %v", err)
+	}
+}
+
+// This test binary doubles as a local foreground service fixture.
 func TestHTTPFixture(t *testing.T) {
 	if os.Getenv("QA_TEST_FIXTURE") != "1" {
 		return
@@ -129,12 +221,9 @@ func TestHTTPFixture(t *testing.T) {
 	mode, marker := os.Args[len(os.Args)-2], os.Args[len(os.Args)-1]
 	portPath := os.Getenv("BROWSER_QA_PORT_FILE")
 	fmt.Fprintln(os.Stderr, "fixture stderr token=private-fixture-value")
-	if mode == "invalid_port" {
-		if err := os.WriteFile(portPath, []byte("invalid"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Minute)
-		return
+	if mode == "startup_error" {
+		fmt.Fprintln(os.Stderr, strings.Repeat("fixture detail ", 30))
+		os.Exit(1)
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("HOST"), os.Getenv("PORT")))
 	if err != nil {
@@ -147,10 +236,10 @@ func TestHTTPFixture(t *testing.T) {
 	if err := os.Rename(portPath+".tmp", portPath); err != nil {
 		t.Fatal(err)
 	}
-	var markClick sync.Once
+	var markRequest sync.Once
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if marker != "" && (r.URL.Path == "/change" || r.URL.Path == "/drop") {
-			markClick.Do(func() {
+			markRequest.Do(func() {
 				data, _ := json.Marshal(appMarker{PID: os.Getpid(), Port: port})
 				if err := os.WriteFile(marker+".tmp", data, 0o600); err != nil {
 					panic(err)
@@ -162,11 +251,7 @@ func TestHTTPFixture(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/healthz":
-			if mode == "unhealthy" {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			} else {
-				w.WriteHeader(http.StatusNoContent)
-			}
+			w.WriteHeader(http.StatusNoContent)
 		case "/":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			fmt.Fprint(w, "<button id=go>Go</button><p id=status>Ready</p>")

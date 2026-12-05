@@ -355,6 +355,48 @@ func TestUnauthorizedNaturalApproveAndResume(t *testing.T) {
 	})
 }
 
+func TestNaturalReconcileUsesOnlyOrdinaryActions(t *testing.T) {
+	t.Run("resume never forwards model or user text as command authorization", func(t *testing.T) {
+		attention := testAttention(kindReconcile, 11, 8)
+		svc, _, daemon := frontDeskHarness(t, stateReconcile, attention)
+		task := testTask(stateReconcile)
+		task.PendingEffect = "push:refs/heads/preview"
+		daemon.setTask(task, attention)
+		svc.Responder = stubIntent(responder.IntentResume, "/resume --confirm")
+
+		deliver(t, svc, testApprover, "请回查上一次的执行结果")
+		calls := daemon.recorded()
+		if len(calls) != 1 || !strings.HasSuffix(calls[0].Path, "/actions/resume") ||
+			!strings.Contains(calls[0].Body, `"attention_id":11`) ||
+			!strings.Contains(calls[0].Body, `"revision":8`) || strings.Contains(calls[0].Body, `"text"`) {
+			t.Fatalf("expected an ordinary resume with attention CAS: %+v", calls)
+		}
+	})
+	t.Run("a model cannot authorize merge recovery", func(t *testing.T) {
+		attention := testAttention(kindReconcile, 11, 8)
+		svc, st, daemon := frontDeskHarness(t, stateReconcile, attention)
+		task := testTask(stateReconcile)
+		task.PendingEffect = "merge:pr/12"
+		daemon.setTask(task, attention)
+		svc.Responder = recoveryResponder(func(_ context.Context, req responder.Request) (responder.Result, error) {
+			for _, action := range req.AllowedActions {
+				if action == responder.IntentResolveUnmerged {
+					t.Fatalf("model was offered explicit recovery: %+v", req.AllowedActions)
+				}
+			}
+			return responder.Result{Intent: responder.IntentResolveUnmerged}, nil
+		})
+
+		deliver(t, svc, testApprover, "请收尾上一次的合并")
+		if calls := daemon.recorded(); len(calls) != 0 {
+			t.Fatalf("model attempted explicit recovery: %+v", calls)
+		}
+		if _, err := st.LoadAction(t.Context(), store.ActionKey(testBot, testMsgID)); !isNotFound(err) {
+			t.Fatalf("model persisted a recovery plan, err=%v", err)
+		}
+	})
+}
+
 // TestNaturalApprovalCarriesAttentionCAS: the accepted natural approval posts
 // the open attention's id and revision (CAS) and acknowledges under the
 // outcome key.

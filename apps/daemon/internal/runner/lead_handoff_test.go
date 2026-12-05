@@ -2,11 +2,16 @@ package runner
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +20,9 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"modernc.org/libc"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // fakeWorktrees implements WorktreeManager for resume tests. Every remote or
@@ -49,6 +57,13 @@ func (f *fakeWorktrees) FetchBase(context.Context, config.Repo, Workspace) (stri
 func (f *fakeWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {
 	return true, nil
 }
+func (f *fakeWorktrees) LeadWorkspaceClean(context.Context, Workspace) (bool, error) {
+	return true, nil
+}
+
+func (f *fakeWorktrees) Cleanup(context.Context, config.Repo, int) error {
+	return nil
+}
 
 func checkpointDir(t *testing.T) (string, string) {
 	t.Helper()
@@ -63,7 +78,7 @@ func checkpointDir(t *testing.T) (string, string) {
 func TestLeadCheckpointRoundTrip(t *testing.T) {
 	_, logs := checkpointDir(t)
 	ws := Workspace{Dir: filepath.Join(logs, "ws"), Branch: "cv/issue-3", BaseSHA: "abc123"}
-	path, err := writeLeadCheckpoint(logs, "task-1", ws, "abc123", false)
+	path, err := writeLeadCheckpoint(logs, "task-1", ws, "abc123", 0, false)
 	if err != nil {
 		t.Fatalf("write checkpoint: %v", err)
 	}
@@ -88,17 +103,24 @@ func TestLeadCheckpointRoundTrip(t *testing.T) {
 	if gotPath != path {
 		t.Fatalf("read returned %s, want %s", gotPath, path)
 	}
-	if got.Workspace != ws || got.Before != "abc123" {
+	if got.Workspace != ws || got.Before != "abc123" || got.StartupClosedPR != 0 {
 		t.Fatalf("round trip mismatch: %+v", got)
 	}
-	// Rewriting the same task atomically replaces the checkpoint.
+	// Rewriting the same task atomically replaces the checkpoint, including
+	// the closed-startup-PR marker.
 	ws2 := Workspace{Dir: filepath.Join(logs, "ws2"), Branch: "cv/issue-3", BaseSHA: "def456"}
-	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", false); err != nil {
+	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", 0, false); err != nil {
 		t.Fatalf("rewrite checkpoint: %v", err)
 	}
 	got, _, err = readLeadCheckpoint(logs, "task-1")
 	if err != nil || got.Workspace != ws2 || got.Before != "def456" {
 		t.Fatalf("checkpoint was not replaced: %+v (%v)", got, err)
+	}
+	if _, err := writeLeadCheckpoint(logs, "task-1", ws2, "def456", 9, false); err != nil {
+		t.Fatalf("rewrite checkpoint with marker: %v", err)
+	}
+	if got, _, err = readLeadCheckpoint(logs, "task-1"); err != nil || got.StartupClosedPR != 9 {
+		t.Fatalf("closed-startup-PR marker did not round trip: %+v (%v)", got, err)
 	}
 	entries, err := os.ReadDir(logs)
 	if err != nil {
@@ -120,7 +142,7 @@ func TestLeadCheckpointMissingOrIncomplete(t *testing.T) {
 	if _, _, err := readLeadCheckpoint(logs, "task-none"); !os.IsNotExist(err) {
 		t.Fatalf("missing checkpoint must surface a not-exist error, got %v", err)
 	}
-	path, err := writeLeadCheckpoint(logs, "task-x", Workspace{Dir: "d", Branch: "b"}, "before", false)
+	path, err := writeLeadCheckpoint(logs, "task-x", Workspace{Dir: "d", Branch: "b"}, "before", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +165,7 @@ func TestLeadCheckpointMissingOrIncomplete(t *testing.T) {
 	}
 }
 
-func newResumeTask(t *testing.T, db *store.Store, repoName, branch string) store.Task {
+func newResumeTask(t *testing.T, db *store.Store, repoName, branch string, issue int) store.Task {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -151,7 +173,8 @@ func newResumeTask(t *testing.T, db *store.Store, repoName, branch string) store
 		t.Fatal(err)
 	}
 	if err := db.CommitDiscovery(ctx, repoName, now, []store.Task{{
-		Repo: repoName, IssueKey: repoName + "#7", IssueNumber: 7, Title: "resume fixture",
+		Repo: repoName, IssueKey: repoName + "#" + strconv.Itoa(issue),
+		IssueNumber: issue, Title: "resume fixture",
 		State: store.Queued, CreatedAt: now,
 	}}, nil); err != nil {
 		t.Fatal(err)
@@ -182,9 +205,9 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 	}
 	defer db.Close()
 	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
 	ws := Workspace{Dir: filepath.Join(root, "ws"), Branch: "cv/issue-7", BaseSHA: ""}
-	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", false); err != nil {
+	if _, err := writeLeadCheckpoint(logs, task.ID, ws, "before", 0, false); err != nil {
 		t.Fatal(err)
 	}
 	repo := config.Repo{Repo: repoName, BaseBranch: "main"}
@@ -213,10 +236,16 @@ func TestResumeActorsRejectsInvalidResumeInput(t *testing.T) {
 			{ActorID: "a1", TaskID: task.ID}, {ActorID: "a1", TaskID: task.ID}},
 			errParts: []string{"duplicate adopted shim"}},
 		"branch-mismatch": {branch: "cv/other", errParts: []string{"branch", "does not match"}},
+		"merged-state":    {branch: "cv/issue-7", errParts: []string{"resume requires a running or parked task"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			probe := task
 			probe.Branch = tc.branch
+			if name == "merged-state" {
+				// A converged task must never re-attach to a controller: the
+				// resume refuses before touching any engine state.
+				probe.State = store.Merged
+			}
 			logRoot := logs
 			if tc.logRoot != "" {
 				logRoot = tc.logRoot
@@ -280,30 +309,51 @@ func initGitWorkspace(t *testing.T, root, branch string) (string, string) {
 	return dir, head
 }
 
-func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
-	ctx, cancel := context.WithCancelCause(t.Context())
-	t.Cleanup(func() { cancel(errors.New("test finished")) })
-	root, logs := checkpointDir(t)
-	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	const repoName = "testorg/project"
-	task := newResumeTask(t, db, repoName, "cv/issue-7")
-	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
-	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
-	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	repo := config.Repo{Repo: repoName, BaseBranch: "main",
-		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}}}
+type resumeLeadDriver struct {
+	*mockDetached
+	sessionID string
+	release   chan struct{}
+}
 
-	// Seed a live worker actor with an active persisted turn and a raw log
-	// under the shared log root, so the resumed controller can adopt it.
+func (d *resumeLeadDriver) Start(ctx context.Context, cfg SessionConfig) error {
+	d.sessionID = d.mockSession.SessionID()
+	if cfg.Resume {
+		d.sessionID = cfg.SessionID
+	}
+	return d.mockDetached.Start(ctx, cfg)
+}
+
+func (d *resumeLeadDriver) Send(ctx context.Context, prompt string, mode SendMode) error {
+	select {
+	case <-d.release:
+		return d.mockDetached.Send(ctx, prompt, mode)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *resumeLeadDriver) SessionID() string { return d.sessionID }
+
+func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
+	testResumeActorsAttachesSameWorkspace(t, "", 0)
+}
+
+func TestResumeActorsDefersLeadSessionRotation(t *testing.T) {
+	t.Run("design reset with token guard disabled", func(t *testing.T) {
+		testResumeActorsAttachesSameWorkspace(t, designResetReport, 0)
+	})
+	t.Run("latest call at token threshold", func(t *testing.T) {
+		threshold := config.DefaultLeadSessionResetTokens
+		testResumeActorsAttachesSameWorkspace(t, normalReviewReport, threshold,
+			codexUsageLine(200000, 100000), codexUsageLine(400000, threshold))
+	})
+}
+
+// Seed a worker with an active, logged turn so the controller can adopt it.
+func seedResumedWorker(t *testing.T, ctx context.Context, db *store.Store, task store.Task, root, logs, head string) store.ActorTurn {
+	t.Helper()
 	var turn store.ActorTurn
-	err = db.Change(ctx, func(tx *store.Tx) error {
+	err := db.Change(ctx, func(tx *store.Tx) error {
 		worker := store.Actor{ID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Label: "w1",
 			Backend: "pi", SessionDir: filepath.Join(root, "worker-sessions"),
 			WorktreePath: filepath.Join(root, "worker-wt"), BaseSHA: head}
@@ -322,9 +372,67 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed worker: %v", err)
 	}
+	return turn
+}
+
+func testResumeActorsAttachesSameWorkspace(t *testing.T, report string, threshold int, usage ...string) {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(ErrHotDetach)
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repoName = "testorg/project"
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
+	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
+	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
+	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, 51, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := config.Repo{Repo: repoName, BaseBranch: "main", LeadSessionResetTokens: threshold,
+		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}}}
+
+	leadID := store.LeadActorID(task.ID)
+	var wantSession string
+	if report != "" {
+		wantSession = "persisted-lead-session"
+		task, err = db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.ReviewReport = report
+			task.ReplyText = "latest human reply"
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			lead := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+			lead.SessionID = wantSession
+			if err := tx.CreateActor(&lead); err != nil {
+				return err
+			}
+			_, err := tx.EnqueueActorMessage(store.ActorMessage{
+				TaskID: task.ID, ToActorID: leadID, Kind: "steer",
+				Payload: []byte(`{"message":"latest mailbox input"}`),
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h := leadResetHarness{ctx: ctx, db: db, task: task, repo: repo, root: root}
+		h.seedPriorLeadRound(t, wantSession, usage...)
+		task = h.task
+	}
+
+	turn := seedResumedWorker(t, ctx, db, task, root, logs, head)
 
 	var adoptedLead, adoptedWorker atomic.Pointer[shim.Meta]
-	var leadDriver = newMockDetached()
+	leadDriver := &resumeLeadDriver{mockDetached: newMockDetached(), release: make(chan struct{})}
 	engine := &Engine{Store: db, LogRoot: logs, GitHub: nil,
 		Worktrees:   &fakeWorktrees{t: t},
 		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
@@ -335,39 +443,67 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 			},
 			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
 				if anchor != turnAnchor(&turn) || cfg.WorkDir != filepath.Join(root, "worker-wt") {
-					t.Fatalf("unexpected attach config %+v anchor %q", cfg, anchor)
+					return nil, errors.New("unexpected worker attach configuration")
 				}
 				adoptedWorker.Store(&meta)
 				return newMockDetached(), nil
 			},
 		}}
-	var calls atomic.Int32
+	ready := make(chan error, 1)
 	exit := make(chan error, 1)
 	go func() {
 		exit <- engine.ResumeActors(ctx, task, []shim.Meta{
-			{ActorID: task.ID + "-w1", TaskID: task.ID, Role: "worker", ShimPID: 4242},
+			{ActorID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Dir: root, ShimPID: 4242},
 		}, func(err error) {
-			calls.Add(1)
+			ready <- err
 		})
+		close(exit)
 	}()
-	// Ready fires exactly once after the controller adopted the live worker
-	// and re-registered the fresh lead endpoint.
-	deadline := time.Now().Add(5 * time.Second)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("ready fired %d times, want exactly once", calls.Load())
+	defer func() {
+		cancel(ErrHotDetach)
+		<-exit
+	}()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatal(err)
 	}
 	if m := adoptedWorker.Load(); m == nil || m.ActorID != task.ID+"-w1" || m.Role != "worker" {
 		t.Fatalf("worker driver was not adopted: %+v", m)
 	}
-	// The fresh lead receives its prompt through the re-registered endpoint.
-	// A hot detach then hands the still-running controller to the next
-	// daemon: the resume error surfaces, no engine state is rewritten, and
-	// the checkpoint stays in place for the next ResumeActors.
+	// Inspect the persisted IDs before the first Send can report an identity.
+	if cfg := nextValue(t, ctx, leadDriver.starts); cfg.Resume != (wantSession != "") || cfg.SessionID != wantSession {
+		t.Errorf("Lead Start used Resume=%v SessionID=%q, want %v and %q",
+			cfg.Resume, cfg.SessionID, wantSession != "", wantSession)
+	}
+	if wantSession != "" {
+		stored, err := db.Task(ctx, task.ID)
+		if err != nil || stored.LeadSessionID != wantSession {
+			t.Errorf("task Lead session at Start = %q (%v), want %q", stored.LeadSessionID, err, wantSession)
+		}
+		actor, err := db.Actor(ctx, task.ID, leadID)
+		if err != nil || actor.SessionID != wantSession {
+			t.Errorf("actor Lead session at Start = %q (%v), want %q", actor.SessionID, err, wantSession)
+		}
+	}
+	close(leadDriver.release)
 	prompt := nextValue(t, ctx, leadDriver.initial)
-	_ = prompt
+	if wantSession != "" {
+		for _, want := range []string{
+			"issue #7", "Issue #7: resume fixture", "existing Lead conversation for the original requirements",
+			report, "latest human reply", "latest mailbox input",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("resume prompt missing %q", want)
+			}
+		}
+		if strings.Contains(strings.ToLower(prompt), "issue #0") {
+			t.Error("resume prompt includes Issue #0")
+		}
+	}
+	// The driver publishes the prompt before Send returns. Wait for the
+	// controller to persist driver identity and delivery receipts before detaching.
+	if err := engine.QuiesceActors(ctx); err != nil {
+		t.Fatalf("quiesce resumed actors: %v", err)
+	}
 	cancel(ErrHotDetach)
 	err = <-exit
 	if !errors.Is(err, context.Canceled) {
@@ -378,9 +514,188 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 		t.Fatalf("fresh lead endpoint was not re-registered: %+v", m)
 	}
 	// The same checkpointed workspace was reused, no remote issue read or
-	// worktree preparation happened, and the hot detach leaves the task and
-	// the checkpoint untouched for the next daemon.
+	// worktree preparation happened, and the hot detach preserves the task
+	// and records a clean checkpoint for the next daemon.
 	readCtx := context.WithoutCancel(ctx)
+	stored, err := db.Task(readCtx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != store.Running {
+		t.Fatalf("hot detach must not rewrite the task state: %s", stored.State)
+	}
+	actor, err := db.Actor(readCtx, task.ID, store.LeadActorID(task.ID))
+	if err != nil || actor.WorktreePath != wsDir {
+		t.Fatalf("lead actor workspace %s (%v), want %s", actor.WorktreePath, err, wsDir)
+	}
+	if wantSession != "" && (stored.LeadSessionID != wantSession || actor.SessionID != wantSession) {
+		t.Errorf("session IDs after detach: task=%q actor=%q, want %q", stored.LeadSessionID, actor.SessionID, wantSession)
+	}
+	if _, detached, closed := leadDriver.snapshot(); !detached || closed {
+		t.Fatalf("hot detach must detach (not close) the lead driver: detached=%v closed=%v", detached, closed)
+	}
+	ck, path, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil {
+		t.Fatalf("checkpoint must survive a hot detach: %v", err)
+	}
+	// Both checkpoint rewrites (the resume clean-slate rewrite and the hot
+	// detach rewrite) must carry the closed-startup-PR marker forward, so an
+	// adopted controller keeps refusing delivery to the known-closed PR.
+	if path != ckPath || ck.Workspace != ws || ck.Before != head || !ck.CleanDetach || ck.StartupClosedPR != 51 {
+		t.Fatalf("unexpected clean detach checkpoint at %s: %+v", path, ck)
+	}
+}
+
+var resumeInterruptCancel atomic.Pointer[context.CancelCauseFunc]
+
+var registerResumeInterrupt = sync.OnceValue(func() error {
+	return sqlite.RegisterFunction("test_resume_interrupt", &sqlite.FunctionImpl{
+		NArgs: 0,
+		MakeAggregate: func(ctx sqlite.FunctionContext) (sqlite.AggregateFunction, error) {
+			// modernc exposes the native function context to aggregate factories
+			// but has no public accessor for its sqlite3_context pointer. With
+			// no input rows, the factory receives the context used by Final.
+			native := reflect.ValueOf(ctx).FieldByName("ctx")
+			if !native.IsValid() || native.Kind() != reflect.Uintptr || native.Uint() == 0 {
+				return nil, errors.New("SQLite aggregate has no native context")
+			}
+			return resumeInterrupt{native: uintptr(native.Uint())}, nil
+		},
+	})
+})
+
+type resumeInterrupt struct{ native uintptr }
+
+func (f resumeInterrupt) Final(*sqlite.FunctionContext) {
+	cancel := resumeInterruptCancel.Load()
+	tls := libc.NewTLS()
+	defer tls.Close()
+	if cancel == nil {
+		sqlite3.Xsqlite3_result_error_code(tls, f.native, sqlite3.SQLITE_MISUSE)
+		return
+	}
+	// Cancel inside the mailbox query, then return SQLITE_INTERRUPT
+	// through SQLite's native result API.
+	(*cancel)(ErrHotDetach)
+	sqlite3.Xsqlite3_result_error_code(tls, f.native, sqlite3.SQLITE_INTERRUPT)
+}
+
+func (resumeInterrupt) Step(*sqlite.FunctionContext, []driver.Value) error          { return nil }
+func (resumeInterrupt) WindowInverse(*sqlite.FunctionContext, []driver.Value) error { return nil }
+func (resumeInterrupt) WindowValue(*sqlite.FunctionContext) (driver.Value, error)   { return nil, nil }
+
+func TestResumeActorsPreservesSQLiteInterrupt(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(ErrHotDetach)
+	if err := registerResumeInterrupt(); err != nil {
+		t.Fatal(err)
+	}
+	resumeInterruptCancel.Store(&cancel)
+	defer resumeInterruptCancel.Store(nil)
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repoName = "testorg/project"
+	task := newResumeTask(t, db, repoName, "cv/issue-7", 7)
+	wsDir, head := initGitWorkspace(t, root, "cv/issue-7")
+	ws := Workspace{Dir: wsDir, Branch: "cv/issue-7", BaseSHA: head}
+	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, head, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := config.Repo{Repo: repoName, BaseBranch: "main",
+		Roles: config.Roles{Lead: config.Role{Backend: "codex"}, Worker: config.Role{Backend: "pi"}}}
+
+	turn := seedResumedWorker(t, ctx, db, task, root, logs, head)
+	var adoptedLead, adoptedWorker atomic.Pointer[shim.Meta]
+	leadDriver := newMockDetached()
+	workerDriver := newMockDetached()
+	engine := &Engine{Store: db, LogRoot: logs, GitHub: nil,
+		Worktrees:   &fakeWorktrees{t: t},
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{
+			New: func(id ShimIdentity) DetachableSession {
+				adoptedLead.Store(&shim.Meta{ActorID: id.ActorID, TaskID: id.TaskID, Role: id.Role})
+				return leadDriver
+			},
+			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+				if anchor != turnAnchor(&turn) || cfg.WorkDir != filepath.Join(root, "worker-wt") {
+					return nil, errors.New("unexpected worker attach configuration")
+				}
+				adoptedWorker.Store(&meta)
+				return workerDriver, nil
+			},
+		}}
+	var calls int
+	var readyErr error
+	exit := make(chan error, 1)
+	go func() {
+		exit <- engine.ResumeActors(ctx, task, []shim.Meta{
+			{ActorID: task.ID + "-w1", TaskID: task.ID, Role: "worker", Dir: root, ShimPID: 4242},
+		}, func(err error) {
+			calls++
+			readyErr = err
+		})
+		close(exit)
+	}()
+	defer func() {
+		cancel(ErrHotDetach)
+		<-exit
+	}()
+	readCtx := context.WithoutCancel(ctx)
+	exitCtx, stopWait := context.WithTimeout(readCtx, 5*time.Second)
+	defer stopWait()
+	// The fresh lead receives its prompt after Ready. Queue two worker
+	// messages to wake the controller and interrupt its mailbox read.
+	nextValue(t, exitCtx, leadDriver.initial)
+	err = db.Change(ctx, func(tx *store.Tx) error {
+		message := store.ActorMessage{TaskID: task.ID, ToActorID: turn.ActorID,
+			Kind: "fixture", Payload: []byte(`{}`)}
+		if _, err := tx.EnqueueActorMessage(message); err != nil {
+			return err
+		}
+		second, err := tx.EnqueueActorMessage(message)
+		if err != nil {
+			return err
+		}
+		// QueryContext steps to the first row and ends its interrupt watcher.
+		// Raise the interrupt during Rows.Next on the second row so the driver
+		// reports SQLite's error through the production mailbox read.
+		_, err = tx.Exec(fmt.Sprintf(`CREATE TEMP VIEW actor_mailbox AS
+			SELECT id, task_id, to_actor_id, from_actor_id, kind, interrupt,
+				CASE WHEN id = %d THEN (SELECT test_resume_interrupt() WHERE 0)
+					ELSE payload_json END AS payload_json,
+				status, created_at, delivered_at
+			FROM main.actor_mailbox INDEXED BY idx_mailbox_pending`, second.ID))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed interrupting worker mailbox: %v", err)
+	}
+	err = nextValue(t, exitCtx, exit)
+	if calls != 1 || readyErr != nil {
+		t.Fatalf("ready fired %d times with error %v, want one successful call", calls, readyErr)
+	}
+	if m := adoptedWorker.Load(); m == nil || m.ActorID != task.ID+"-w1" || m.Role != "worker" {
+		t.Fatalf("worker driver was not adopted: %+v", m)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("hot detach resume error %v, want context canceled", err)
+	}
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_INTERRUPT {
+		t.Fatalf("hot detach resume error %v, want SQLite cause SQLITE_INTERRUPT", err)
+	}
+	if m := adoptedLead.Load(); m == nil || m.Role != "lead" || m.TaskID != task.ID ||
+		m.ActorID != store.LeadActorID(task.ID) {
+		t.Fatalf("fresh lead endpoint was not re-registered: %+v", m)
+	}
+	// The same checkpointed workspace was reused, no remote issue read or
+	// worktree preparation happened, and the hot detach preserves the task
+	// and checkpoint for the next daemon.
 	stored, err := db.Task(readCtx, task.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -395,18 +710,28 @@ func TestResumeActorsAttachesSameWorkspace(t *testing.T) {
 	if _, detached, closed := leadDriver.snapshot(); !detached || closed {
 		t.Fatalf("hot detach must detach (not close) the lead driver: detached=%v closed=%v", detached, closed)
 	}
-	if _, err := os.Stat(ckPath); err != nil {
-		t.Fatalf("checkpoint must survive a hot detach: %v", err)
+	if _, detached, closed := workerDriver.snapshot(); !detached || closed {
+		t.Fatalf("hot detach must detach (not close) the adopted worker: detached=%v closed=%v", detached, closed)
+	}
+	active, err := db.ActiveActorTurn(readCtx, task.ID, turn.ActorID)
+	if err != nil || active.ID != turn.ID {
+		t.Fatalf("active worker turn after hot detach = %+v (%v), want turn %d", active, err, turn.ID)
+	}
+	checkpoint, path, err := readLeadCheckpoint(logs, task.ID)
+	if err != nil || path != ckPath || checkpoint.Workspace != ws || checkpoint.Before != head || checkpoint.CleanDetach {
+		t.Fatalf("checkpoint after unquiesced hot detach = %+v (%s, %v), want unclean checkpoint for %+v", checkpoint, path, err, ws)
 	}
 }
 
 // TestLeadCheckpointCleanDetachRoundTrip verifies the clean-detach marker:
 // fresh checkpoints are false, and only an explicitly marked rewrite is
-// read back as true.
+// read back as true. It also proves older checkpoints without the
+// closed-startup-PR field decode as 0 (hot detach / older checkpoint
+// compatibility).
 func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	_, logs := checkpointDir(t)
 	ws := Workspace{Dir: filepath.Join(logs, "ws"), Branch: "cv/issue-3", BaseSHA: "abc123"}
-	path, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", false)
+	path, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,12 +739,105 @@ func TestLeadCheckpointCleanDetachRoundTrip(t *testing.T) {
 	if err != nil || got.CleanDetach {
 		t.Fatalf("fresh checkpoint must not be a clean detach: %+v (%v)", got, err)
 	}
-	if _, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", true); err != nil {
+	if _, err := writeLeadCheckpoint(logs, "task-clean", ws, "abc123", 7, true); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err = readLeadCheckpoint(logs, "task-clean")
-	if err != nil || !got.CleanDetach {
-		t.Fatalf("marked checkpoint must round-trip as a clean detach: %+v (%v)", got, err)
+	if err != nil || !got.CleanDetach || got.StartupClosedPR != 7 {
+		t.Fatalf("marked checkpoint must round-trip clean detach and PR marker: %+v (%v)", got, err)
+	}
+	// An older checkpoint JSON without the marker field keeps working and
+	// decodes as "no closed startup PR".
+	if err := os.WriteFile(path, []byte(`{"workspace":{"dir":"d","branch":"b"},"before":"x"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err = readLeadCheckpoint(logs, "task-clean"); err != nil || got.StartupClosedPR != 0 || got.CleanDetach {
+		t.Fatalf("older checkpoint without the marker must stay compatible: %+v (%v)", got, err)
 	}
 	removeLeadCheckpoint(path)
+}
+
+func TestResumeActorsPausesWhenNoChangesPRReadFails(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root, logs := checkpointDir(t)
+	db, err := store.Open(filepath.Join(root, "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := testRepo("unused")
+	worktrees := &reconWorktrees{Worktrees: newWorktrees(t, newOriginRepo(t))}
+	ws := mustPrepare(t, worktrees.Worktrees, 63)
+	task := newReconTask(t, db, ws.Branch, func(task *store.Task) { task.PRNumber = 63 })
+	checkpoint, err := writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := newLeadActor(task.ID, repo, filepath.Join(root, "lead-sessions"), ws)
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: actor.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&actor); err != nil {
+			return err
+		}
+		return tx.StartActorTurn(&turn, func(active *store.ActorTurn) error {
+			log, err := runlog.PrepareActorLog(logs, task, actor, active, "already sent")
+			if err != nil {
+				return err
+			}
+			return log.Close()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	host := &reconHost{t: t, failIssue: true, getPRErr: errors.New("HTTP 403: PR state unavailable")}
+	lead := newMockDetached()
+	engine := &Engine{
+		Store: db, LogRoot: logs, Worktrees: worktrees, GitHub: host,
+		ResolveRepo: func(context.Context, string) (config.Repo, error) { return repo, nil },
+		Detached: &DetachedSessions{
+			Attach: func(_ context.Context, cfg SessionConfig, meta shim.Meta, anchor string) (DetachableSession, error) {
+				if anchor != turnAnchor(&turn) || meta.ActorID != actor.ID || cfg.WorkDir != ws.Dir {
+					return nil, errors.New("unexpected Lead adoption identity")
+				}
+				return lead, nil
+			},
+		},
+	}
+	ready, done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		done <- engine.ResumeActors(ctx, task,
+			[]shim.Meta{{TaskID: task.ID, ActorID: actor.ID, Role: "lead", ShimPID: 4242}},
+			func(err error) { ready <- err })
+	}()
+	if err := nextValue(t, ctx, ready); err != nil {
+		t.Fatalf("could not adopt Lead: %v", err)
+	}
+	lead.events <- SessionEvent{Kind: SessionTurnFinished, Text: `{"status":"done","summary":"Delivered"}`}
+	if err := nextValue(t, ctx, done); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	stored, err := db.Task(ctx, task.ID)
+	if err != nil || stored.State != store.NeedsInput || stored.ResumeState != store.Running {
+		t.Fatalf("adopted Lead did not persist the pause: %+v (%v)", stored, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != "needs_input" {
+		t.Fatalf("failed recheck attention: %+v (%v)", attention, err)
+	}
+	for _, want := range []string{ErrNoChanges.Error(), "recheck recorded PR #63", "HTTP 403: PR state unavailable", "无需继续改动，结单", "暂不修复"} {
+		if !strings.Contains(attention.Prompt, want) {
+			t.Errorf("failed recheck prompt misses %q: %s", want, attention.Prompt)
+		}
+	}
+	if strings.Contains(attention.Prompt, "/resume") || strings.Contains(attention.Prompt, "/resolve-unmerged") {
+		t.Errorf("failed recheck prompt advertises reconcile commands: %s", attention.Prompt)
+	}
+	if host.getPRs != 1 || host.getIssues != 0 || worktrees.prepares != 0 || worktrees.commits != 1 || worktrees.pushes != 0 {
+		t.Fatalf("adoption repeated preflight or attempted delivery: reads=%d issue reads=%d prepares=%d commits=%d pushes=%d",
+			host.getPRs, host.getIssues, worktrees.prepares, worktrees.commits, worktrees.pushes)
+	}
+	if _, err := os.Stat(checkpoint); !os.IsNotExist(err) {
+		t.Fatalf("paused Lead kept a resumable checkpoint: %v", err)
+	}
 }

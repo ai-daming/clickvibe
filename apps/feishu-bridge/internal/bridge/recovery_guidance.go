@@ -12,6 +12,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 const (
@@ -92,12 +93,32 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 		if !privileged {
 			return nil
 		}
-		commands := []string{"/resume"}
-		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			commands = append(commands, "/resolve-unmerged")
+		// The advertised commands mirror the shared effect policy for the
+		// journaled operation: /resume only for read-back recovery,
+		// /resume --confirm only for delivery writes, /resolve-unmerged only
+		// for a recorded merge, and /cancel gated on settled run evidence.
+		effect := reconcile.Parse(detail.PendingEffect)
+		var commands []string
+		if effect.Allows(reconcile.Resume) {
+			switch effect.Kind {
+			case reconcile.None:
+				commands = append(commands, reconcile.ResumeCommand+" 继续暂停的阶段")
+			case reconcile.VerifyMerge:
+				commands = append(commands, reconcile.ResumeCommand+" 核对合并提交并完成交付")
+			case reconcile.CloseIssue:
+				commands = append(commands, reconcile.ResumeCommand+" 恢复源 Issue 关闭核对并完成交付")
+			default:
+				commands = append(commands, reconcile.ResumeCommand+" 回查已记录操作的结果")
+			}
 		}
-		if reconcileCancelAvailable(*detail) {
-			commands = append(commands, "/cancel")
+		switch confirm := effect.ConfirmCommand(); confirm {
+		case reconcile.ResolveCommand:
+			commands = append(commands, "核实合并未完成且目标可用后，回复 "+confirm+" 明确授权恢复该操作")
+		case reconcile.ConfirmCommandText:
+			commands = append(commands, "核实操作未完成且目标可用后，回复 "+confirm+" （原样回复该命令）明确授权恢复该操作")
+		}
+		if effect.Allows(reconcile.Cancel) && reconcileCancelAvailable(*detail) {
+			commands = append(commands, reconcile.CancelCommand+" 取消任务")
 		}
 		return commands
 	}
@@ -123,6 +144,16 @@ func reconcileCancelAvailable(detail daemonclient.TaskDetail) bool {
 }
 
 func recoveryNotice(text string, route config.Route, binding *store.Binding, detail *daemonclient.TaskDetail, msg *Message) string {
+	if detail != nil && detail.State == stateReconcile {
+		switch reconcile.Parse(detail.PendingEffect).Kind {
+		case reconcile.VerifyMerge:
+			text += " " + mergeVerificationHint
+		case reconcile.CloseIssue:
+			text += " PR 已合并，正在核对源 Issue 是否关闭。"
+		case reconcile.Invalid:
+			text += " 待确认的操作记录无效，请人工检查。"
+		}
+	}
 	commands := recoveryCommands(route, binding, detail, msg)
 	if len(commands) == 0 {
 		return text
@@ -158,13 +189,11 @@ var (
 	recoveryAuthorization  = regexp.MustCompile(`(?i)\b(?:bearer|basic)[\s:=]+[a-z0-9._~+/=-]+`)
 	recoveryAssignment     = regexp.MustCompile(`(?i)\b(?:authorization|cookie|[a-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key))["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;&}]+)`)
 	recoveryURLCredentials = regexp.MustCompile(`(?i)(://)[^\s/@]+:[^\s/@]+@`)
+	recoveryRunAssignment  = regexp.MustCompile(`(?i)(\b(?:authorization\s*[:=]\s*)?(?:bearer|basic)[\s:=]+)(?:\[REDACTED\]|[a-z0-9._~+/=-]+)|` + recoveryAssignment.String())
 	recoveryAPIKey         = regexp.MustCompile(`\b(?:sk-[a-zA-Z0-9_-]{16,}|AKIA[A-Z0-9]{16}|xox[a-z]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{30,})\b`)
 )
 
-// recoveryDiagnostic is shared by interactive and broadcast failures.
-// Redaction precedes flattening and clipping so neither can expose a
-// fragment of an otherwise recognizable credential.
-func (s *Service) recoveryDiagnostic(text string, budget int) string {
+func (s *Service) redactConfiguredRecoverySecrets(text string) string {
 	text = recoveryEscape.ReplaceAllString(text, "")
 	redact := func(secret string) {
 		if secret != "" {
@@ -194,9 +223,24 @@ func (s *Service) recoveryDiagnostic(text string, budget int) string {
 		}
 		return r
 	}, text)
+	return text
+}
+
+// recoveryDiagnostic redacts credentials before flattening and bounding notices.
+func (s *Service) recoveryDiagnostic(text string, budget int) string {
+	text = s.redactConfiguredRecoverySecrets(text)
 	text = recoveryURLCredentials.ReplaceAllString(text, "${1}[REDACTED]@")
 	text = recoveryAuthorization.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAssignment.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAPIKey.ReplaceAllString(text, "[REDACTED]")
 	return oneLine(intake.SanitizeSecretsKeepLinks(text), budget)
+}
+
+// recoveryRunSummary also masks short assignments while keeping the
+// authorization scheme that the execution projection shows to operators.
+func (s *Service) recoveryRunSummary(text string) string {
+	text = s.redactConfiguredRecoverySecrets(text)
+	text = recoveryRunAssignment.ReplaceAllString(text, "${1}[REDACTED]")
+	text = recoveryAPIKey.ReplaceAllString(text, "[REDACTED]")
+	return RedactCredentials(text)
 }

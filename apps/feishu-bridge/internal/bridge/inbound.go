@@ -13,6 +13,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 // reply/steer/action kinds used inside durable action plans.
@@ -20,9 +21,9 @@ const (
 	actReply           = "reply"
 	actSteer           = "steer"
 	actApproveMerge    = "approve_merge"
-	actResume          = "resume"
-	actResolveUnmerged = "resolve_unmerged"
-	actCancel          = "cancel"
+	actResume          = reconcile.Resume
+	actResolveUnmerged = reconcile.ResolveUnmerged
+	actCancel          = reconcile.Cancel
 )
 
 // handleBoundMessage dispatches one message inside a bound topic thread.
@@ -259,43 +260,45 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 	return err
 }
 
-// handleReconcileReply restricts reconcile commands to approvers with a
-// valid open reconcile attention, offers /resolve-unmerged only for a
-// pending merge effect, and triages every other message read-only.
-// /cancel is lawful for a pending effect too: the Daemon (not the bridge)
-// checks for unresolved active runs. Slash commands cease to be
-// authoritative when the message mentions others or carries attachments.
+// handleReconcileReply interprets exact commands against the journal on the
+// raw message. Explicit recovery requires a fresh trusted timestamp. Other
+// text goes through natural triage, which can request ordinary recovery.
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if cmd, payload, attempt := slashAttempt(msg.Text); attempt {
-		if !hasGuardDisqualifier(msg) {
-			var command string
-			switch cmd {
-			case "/resume":
-				command = actResume
-			case "/resolve-unmerged", "/resolve_unmerged":
-				if strings.HasPrefix(detail.PendingEffect, "merge:") {
-					command = actResolveUnmerged
-				}
-			case "/cancel":
-				command = actCancel
-			}
-			if command == "" || payload != "" {
-				// Unknown payload form, misplaced or effect-incompatible
-				// command (including question-marked tokens such as
-				// "/resume?"): deterministic guidance, never a model write.
-				return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
-			}
-			if !isApprover(route, msg.SenderOpenID) {
-				return s.enqueueHint(ctx, binding, msg,
-					"对账操作仅限项目管理员。", "not-approver")
-			}
-			if !validAttention(detail.Attention, detail.ID, kindReconcile) {
-				return s.enqueueStaleAttentionHint(ctx, binding, msg)
-			}
-			_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command, msg.Text)
-			return err
+	command := ""
+	confirmed := false
+	if !hasGuardDisqualifier(msg) {
+		if action, conf, ok := reconcile.Parse(detail.PendingEffect).Interpret(msg.Text); ok {
+			command, confirmed = action, conf
 		}
+	}
+	if command != "" {
+		if !isApprover(route, msg.SenderOpenID) {
+			return s.enqueueHint(ctx, binding, msg,
+				"对账操作仅限项目管理员。", "not-approver")
+		}
+		if !validAttention(detail.Attention, detail.ID, kindReconcile) {
+			return s.enqueueStaleAttentionHint(ctx, binding, msg)
+		}
+		if confirmed {
+			// Bind explicit recovery to the attention that was open when the
+			// operator sent the command (trusted-source freshness).
+			attention := detail.Attention
+			if approvalStale(msg, attention) {
+				s.logger().Info("recovery confirmation with stale or missing timestamp; prompting instead of authorizing",
+					"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", attention.CreatedAt)
+				return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+					"这条恢复授权可能不是针对当前核对请求的（时间戳较旧或缺失）。为防止误授权，本次未执行；请重新发送命令。", "stale-confirm")
+			}
+		}
+		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, command, msg.Text)
+		return err
+	}
+	if _, _, attempt := slashAttempt(msg.Text); attempt {
+		// Unknown payload form, misplaced or effect-incompatible command
+		// (including question-marked tokens such as "/resume?" and the exact
+		// "/resume --confirm" when the journal does not advertise it):
+		// deterministic guidance, never a model write.
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
 	return s.naturalTriage(ctx, binding, route, msg, client, detail)
@@ -328,12 +331,9 @@ func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding,
 // SafeText re-bounds sanitized model text for Feishu.
 const maxResponderReplyRunes = 2000
 
-// phaseAllowedActions lists the action intents the CURRENT state (and
-// pending effect) permits, using responder intent constants. Guarded
-// intents stay listed even for senders who cannot exercise them, so an
-// unauthorized request can be diagnosed; sender authorization is enforced
-// independently in Go before any write (both for explicit and natural
-// actions).
+// phaseAllowedActions lists the model intents the task phase permits.
+// Reconcile intents never include explicit recovery authorization. The
+// bridge checks sender authorization before dispatch.
 func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
 	switch detail.State {
 	case stateRunning, stateReviewing:
@@ -343,11 +343,11 @@ func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
 	case stateReadyMerge:
 		return []string{responder.IntentAnswer, responder.IntentApproveMerge}
 	case stateReconcile:
-		allowed := []string{responder.IntentResume, responder.IntentCancel}
-		if strings.HasPrefix(detail.PendingEffect, "merge:") {
-			allowed = append(allowed, responder.IntentResolveUnmerged)
+		effect := reconcile.Parse(detail.PendingEffect)
+		if effect.Allows(reconcile.Resume) {
+			return []string{responder.IntentResume, responder.IntentCancel}
 		}
-		return allowed
+		return []string{responder.IntentCancel}
 	case stateQueued, stateWaitingDeps:
 		// Queued-phase Feishu cancellation is disabled: no action intent is
 		// legal from these phases, so the responder downgrades any classified
@@ -461,9 +461,7 @@ func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route
 	case responder.IntentApproveMerge:
 		return s.applyNaturalApproval(ctx, binding, route, msg, client, detail)
 	case responder.IntentResume:
-		return s.applyReconcileIntent(ctx, binding, route, msg, client, detail, intent)
-	case responder.IntentResolveUnmerged:
-		return s.applyReconcileIntent(ctx, binding, route, msg, client, detail, intent)
+		return s.applyNaturalResume(ctx, binding, route, msg, client, detail)
 	case responder.IntentCancel:
 		return s.applyCancelIntent(ctx, binding, route, msg, client, detail)
 	default:
@@ -529,12 +527,10 @@ func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding,
 	return err
 }
 
-// applyReconcileIntent applies model-classified reconcile actions after
-// Go-side authorization: approvers only, mention/attachment disqualifiers
-// refuse the privileged intent, and resolve_unmerged only for a pending
-// merge effect.
-func (s *Service) applyReconcileIntent(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail, intent string) error {
+// applyNaturalResume requests the daemon's ordinary read-back recovery.
+// Leaving Text empty keeps the model path outside exact command interpretation.
+func (s *Service) applyNaturalResume(ctx context.Context, binding *store.Binding, route config.Route,
+	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if hasGuardDisqualifier(msg) {
 		s.logger().Info("natural reconcile action with disqualifiers; consuming without acting",
 			"issue_key", binding.IssueKey)
@@ -545,18 +541,10 @@ func (s *Service) applyReconcileIntent(ctx context.Context, binding *store.Bindi
 		return s.enqueueHint(ctx, binding, msg,
 			"对账操作仅限项目管理员。", "not-approver")
 	}
-	if intent == responder.IntentResolveUnmerged && !strings.HasPrefix(detail.PendingEffect, "merge:") {
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			"原请求缺少合并挂起收尾条件。", "reconcile-invalid")
-	}
 	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	action := actResume
-	if intent == responder.IntentResolveUnmerged {
-		action = actResolveUnmerged
-	}
-	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, action, msg.Text)
+	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actResume, "")
 	return err
 }
 
@@ -568,6 +556,10 @@ func approvalStale(msg Message, attention *daemonclient.Attention) bool {
 }
 
 const staleApprovalNotice = "这条确认的时间戳较旧或缺失，本次未执行审批。"
+
+// mergeVerificationHint names the known-merged verification phase for the
+// Feishu surfaces; the shared policy decides which actions it permits.
+const mergeVerificationHint = "PR 已合并，正在核对合并提交。"
 
 // hasGuardDisqualifier reports whether the message context disqualifies
 // approval words and authoritative slash commands: @mentioning others in

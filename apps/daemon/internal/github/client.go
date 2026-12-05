@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
@@ -49,12 +50,21 @@ func (e *commandError) retryable() bool {
 
 const stderrSummaryLimit = 240
 
+const (
+	redacted        = "[REDACTED]"
+	credentialValue = `[A-Za-z0-9._~+/=-]+`
+	credentialQuote = "[\"'`]"
+)
+
 var (
 	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
 	// PATs, including suffixes that contain underscores.
 	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	// "Bearer <token>" / "token <token>" authorization material, short values included.
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=-]+`)
+	// Authorization material, including short credentials.
+	authHeaderPattern      = regexp.MustCompile(`(?i)\b(bearer\s+|authorization["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+|token\s+)?)(?:\[REDACTED\]|` + credentialValue + `)`)
+	tokenAssignmentPattern = regexp.MustCompile(`(?i)\b((?:[a-z][a-z0-9_-]*[_-])?token` + credentialQuote + `?\s*[:=]\s*` + credentialQuote + `?)` + credentialValue)
+	tokenSchemePattern     = regexp.MustCompile(`(?i)\b(token\s+)(` + credentialQuote + `?)(` + credentialValue + `)`)
+	urlUserinfoPattern     = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
 )
 
 // Transient faults gh reports for backend hiccups (HTTP 5xx) and flaky
@@ -74,14 +84,54 @@ func isTransientCLIError(stderr string) bool {
 // in errors and notifications: whitespace is collapsed, credential-looking
 // strings are redacted, and long output is rune-truncated with an ellipsis.
 func sanitizeCLIError(stderr string) string {
-	line := strings.Join(strings.Fields(stderr), " ")
-	line = authHeaderPattern.ReplaceAllString(line, "$1 [REDACTED]")
-	line = ghTokenPattern.ReplaceAllString(line, "[REDACTED]")
+	return SummarizeDiagnostic(stderr)
+}
+
+// RedactDiagnostic removes credentials from GitHub evidence before it is logged or displayed.
+func RedactDiagnostic(detail string) string {
+	detail = urlUserinfoPattern.ReplaceAllString(detail, "${1}"+redacted+"@")
+	detail = authHeaderPattern.ReplaceAllString(detail, "${1}"+redacted)
+	detail = tokenAssignmentPattern.ReplaceAllString(detail, "${1}"+redacted)
+	detail = tokenSchemePattern.ReplaceAllStringFunc(detail, func(match string) string {
+		parts := tokenSchemePattern.FindStringSubmatch(match)
+		if parts[2] != "" {
+			return parts[1] + parts[2] + redacted
+		}
+		value := strings.TrimRight(parts[3], ".")
+		// Unquoted words following "token" can be part of the diagnosis
+		// or instructions. Explicit assignments always redact the value.
+		switch strings.ToLower(value) {
+		case "", "-", "=", "and", "before", "can", "cannot", "could", "expired", "expires",
+			"for", "from", "has", "if", "in", "invalid", "is", "missing", "must", "not", "or",
+			"rejected", "required", "revoked", "should", "to", "was", "when", "will", "with":
+			return match
+		}
+		return parts[1] + parts[2] + redacted + parts[3][len(value):]
+	})
+	return ghTokenPattern.ReplaceAllString(detail, redacted)
+}
+
+// SummarizeDiagnostic renders GitHub evidence as a redacted, bounded single line.
+func SummarizeDiagnostic(detail string) string {
+	line := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, detail)
+	line = RedactDiagnostic(strings.Join(strings.Fields(line), " "))
 	runes := []rune(line)
 	if len(runes) > stderrSummaryLimit {
 		return string(runes[:stderrSummaryLimit]) + "..."
 	}
 	return line
+}
+
+func contextErrorWithCLIDetail(err error, detail string) error {
+	if detail == "" {
+		return err
+	}
+	return fmt.Errorf("%w: %s", err, detail)
 }
 
 func (c *Client) Command(ctx context.Context, repo config.Repo, executable string, args ...string) ([]byte, error) {
@@ -97,8 +147,9 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			detail := sanitizeCLIError(c.Proxy.RedactURLCredentials(stderr.String()))
+			return nil, contextErrorWithCLIDetail(ctxErr, detail)
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
 			message := strings.TrimSpace(stderr.String())
@@ -108,7 +159,7 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 					(strings.HasPrefix(message, "no checks reported on the '") ||
 						strings.HasPrefix(message, "no required checks reported on the '")),
 				notFound:  strings.Contains(message, "(HTTP 404)"),
-				detail:    sanitizeCLIError(c.Proxy.RedactURLCredentials(message)),
+				detail:    sanitizeCLIError(message),
 				transient: isTransientCLIError(message),
 			}
 		}
@@ -150,24 +201,29 @@ func (c *Client) api(ctx context.Context, repo config.Repo, args ...string) ([]b
 // (the initial run plus two retries) with short production backoffs.
 var defaultReadRetryDelays = [2]time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 
-// runReadOnly executes a gh command that is safe to repeat (pure reads) and
-// retries transient CLI failures within the retry budget. Cancellation while
-// waiting propagates ctx.Err() immediately. Writes must never run through
-// this wrapper: replaying them could duplicate irreversible side effects.
+// runReadOnly retries transient CLI failures within the retry budget for pure
+// reads. Cancellation stops retries and retains any received CLI diagnostic.
+// Writes must never use this wrapper because replay can duplicate side effects.
 func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...string) ([]byte, error) {
 	delays := defaultReadRetryDelays
 	if c.retryDelays != nil {
 		delays = *c.retryDelays
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		out, err := c.run(ctx, repo, args...)
+		var exit *commandError
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(err, ctxErr) {
+				return out, err
+			}
+			if errors.As(err, &exit) {
+				return out, contextErrorWithCLIDetail(ctxErr, exit.detail)
+			}
 			return out, ctxErr
 		}
-		var exit *commandError
 		if attempt >= len(delays) || !errors.As(err, &exit) || !exit.retryable() {
 			return out, err
 		}
@@ -175,8 +231,10 @@ func (c *Client) runReadOnly(ctx context.Context, repo config.Repo, args ...stri
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return out, ctx.Err()
 		case <-timer.C:
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return out, contextErrorWithCLIDetail(ctxErr, exit.detail)
 		}
 	}
 }
