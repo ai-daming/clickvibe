@@ -101,6 +101,17 @@ If a material decision needs a human, return {"status":"needs_input","question":
 For either verdict, output a single JSON object. Workers keep running during human
 input; you will receive their queued events together with the reply.
 
+Only done enters daemon delivery and review. Return
+{"status":"no_changes","summary":"<why no code changes were made>"} only when the
+current turn received a fresh human needs_input reply consisting exactly of
+「无需继续改动，结单」 or 「暂不修复」. Present those exact standalone replies if
+asking for confirmation. After confirming the reply, check that the Lead worktree has no new commits
+and no staged, unstaged or untracked edits, and that no worker is running. A worker
+result, a review finding or your own judgement is never that authorization. Keep
+private human replies and steering out of the summary. no_changes ends the task
+locally without delivery: it is recorded as merged when the candidate is verified,
+otherwise cancelled.
+
 Strict baseline: before a candidate can enter review the daemon verifies that the task
 branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
 event, confirm no worker is running, then fetch origin/%s and merge it into the task

@@ -674,10 +674,19 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 	switch {
 	case verdict.Status == "done" && len(running) == 0:
 		return c.acceptLeadDone(rt, event, verdict)
+	case verdict.Status == "no_changes" && len(running) == 0:
+		return c.acceptLeadNoChanges(rt, event, verdict)
 	case verdict.Status == "done":
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
 			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
 				"message":         "Completion was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before reporting done.",
+				"running_workers": running,
+			})
+		})
+	case verdict.Status == "no_changes":
+		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]any{
+				"message":         "The no_changes verdict was rejected while Workers were running. End this Lead turn to receive their events, or explicitly stop those Workers before reporting no_changes.",
 				"running_workers": running,
 			})
 		})
@@ -726,6 +735,13 @@ func (c *TaskController) leadFinished(rt *controllerActor, event SessionEvent) e
 
 var errUndeliveredLeadInput = errors.New("Lead has undelivered mailbox input")
 
+// errUnauthorizedNoChanges is the private sentinel returned by the
+// acceptLeadNoChanges transaction when no persisted human answer backs the
+// Lead's explicit no-code closure. It rolls the turn settlement back so the
+// verdict is rejected through the normal nudge flow instead of ending the
+// task on an untrusted result.
+var errUnauthorizedNoChanges = errors.New("Lead reported no_changes without an authorized human reply")
+
 func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent, verdict leadResult) error {
 	id := rt.turn.ID
 	event.Text = verdict.Summary
@@ -755,6 +771,65 @@ func (c *TaskController) acceptLeadDone(rt *controllerActor, event SessionEvent,
 		// The remaining Worker results or human input can race the Lead's
 		// verdict. Preserve artifacts until the Lead gets that information.
 		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+	}
+	if err != nil {
+		return err
+	}
+	c.result = &ControllerResult{Verdict: verdict, LeadTurnID: id}
+	return nil
+}
+
+// acceptLeadNoChanges checks that the completed turn received a fresh
+// confirmation. The engine repeats the check when committing the terminal state.
+func (c *TaskController) acceptLeadNoChanges(rt *controllerActor, event SessionEvent, verdict leadResult) error {
+	id := rt.turn.ID
+	event.Text = verdict.Summary
+	err := c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadDone, func(tx *store.Tx) error {
+		task, err := tx.Task(c.task.ID)
+		if err != nil {
+			return err
+		}
+		c.task = task
+		if task.State != store.Running {
+			return store.ErrConflict
+		}
+		pending, err := tx.PendingActorMessages(c.task.ID, c.leadID)
+		if err != nil {
+			return err
+		}
+		if len(pending) > 0 {
+			return errUndeliveredLeadInput
+		}
+		return authorizeNoChanges(tx, task, id)
+	})
+	if errors.Is(err, errUndeliveredLeadInput) {
+		// The remaining Worker results or human input can race the Lead's
+		// verdict. Preserve artifacts until the Lead gets that information.
+		return c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, nil)
+	}
+	if errors.Is(err, errUnauthorizedNoChanges) {
+		// An unauthorized no_changes is an invalid verdict, not a ground for
+		// cancellation: reject it through the normal nudge flow, counting the
+		// turn as progress-free so a looping Lead still escalates.
+		exhausted := false
+		err = c.finishTurn(c.ctx, rt, event, store.ActorIdle, leadWaiting, func(tx *store.Tx) error {
+			messages, err := tx.PendingActorMessages(c.task.ID, c.leadID)
+			if err != nil || len(messages) > 0 {
+				return err
+			}
+			c.noProgress++
+			if c.noProgress >= 3 {
+				exhausted = true
+				return nil
+			}
+			return c.enqueueTx(tx, c.leadID, "", "system_nudge", false, map[string]string{
+				"message": "The no_changes verdict was rejected: this turn needs a fresh needs_input reply of exactly 无需继续改动，结单 or 暂不修复. Continue the work and report done, or report needs_input if a human decision is required.",
+			})
+		})
+		if err == nil && exhausted {
+			return errors.New("Lead reported unauthorized no_changes three times")
+		}
+		return err
 	}
 	if err != nil {
 		return err

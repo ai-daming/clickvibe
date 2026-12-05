@@ -94,6 +94,10 @@ type fakeReviewGitHub struct {
 	pr merge.PullRequest
 }
 
+func (f *fakeReviewGitHub) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
+	return f.GetPR(ctx, repo, number)
+}
+
 func (f *fakeReviewGitHub) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
 	return f.pr, nil
 }
