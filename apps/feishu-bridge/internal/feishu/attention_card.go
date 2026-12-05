@@ -164,5 +164,5 @@ func (c *Client) ReplyAttentionCard(ctx context.Context, root, key string, card 
 	if err != nil {
 		return SentMessage{}, err
 	}
-	return c.replyCard(ctx, "feishu reply attention card", root, key, content, beforeDispatch)
+	return c.replyAttention(ctx, "feishu reply attention card", root, key, "interactive", content, beforeDispatch)
 }

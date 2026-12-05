@@ -38,6 +38,8 @@ type OutboundPayload struct {
 	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
 	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
 	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
+	// AttentionNotBeforeMS also identifies the attempt that follows a confirmed throttle.
+	AttentionNotBeforeMS int64 `json:"attention_not_before_ms,omitempty"`
 	// ScanRepo marks a discovery-scan operation item for the named repo.
 	ScanRepo string `json:"scan_repo,omitempty"`
 	// ExecutionCardPatchMessageID is the dispatch checkpoint written only by
@@ -420,13 +422,15 @@ func (s *Store) PendingOutbox(ctx context.Context, limit int) ([]Outbox, error) 
 	if limit <= 0 {
 		return nil, errors.New("limit must be positive")
 	}
+	now := s.now()
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT "+outboxPrefix("o.", outboxColumns)+", b.bot, b.chat_id, b.root_message_id, b.thread_id"+
 			" FROM outbox o LEFT JOIN thread_bindings b ON b.issue_key = o.issue_key"+
 			" WHERE o.status = ?"+
 			" AND "+pendingOutboxSelectable+
+			" AND "+pendingOutboxAttentionReady+
 			" ORDER BY o.id LIMIT ?",
-		OutboxPending, limit)
+		OutboxPending, ms(now), ms(now.Add(-outboxRetryDeadline)), limit)
 	if err != nil {
 		return nil, err
 	}

@@ -73,7 +73,7 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		}
 	}
 	if p.AttentionCard != nil && p.AttentionDelivery.Dispatching() {
-		a.parkAttentionDelivery(item, p.AttentionDelivery, "dispatch checkpoint from a previous delivery attempt")
+		a.parkAttentionDelivery(item, p.AttentionDelivery, p.AttentionNotBeforeMS, "dispatch checkpoint from a previous delivery attempt")
 		return
 	}
 	// A journaled dispatch checkpoint (written by a prior process or

@@ -225,10 +225,11 @@ type exchangeEnvelope struct {
 // tenant credential that was sent; card callers use it to invalidate the
 // cache only when this exact credential was explicitly refused.
 type exchangeResult struct {
-	status    int
-	body      []byte
-	truncated bool   // body exceeded maxReactionAckBytes
-	usedToken string // credential on this exchange's Authorization header
+	status         int
+	rateLimitReset string // x-ogw-ratelimit-reset, interpreted only for attention throttles
+	body           []byte
+	truncated      bool   // body exceeded maxReactionAckBytes
+	usedToken      string // credential on this exchange's Authorization header
 }
 
 // decodeExchangeAck strictly decodes one endpoint response into the Feishu
@@ -402,7 +403,7 @@ func (c *Client) exchange(ctx context.Context, op, method, path string, body []b
 		return exchangeResult{}, &transportError{op: op, reason: reactionTransportCause(err), err: err}
 	}
 	defer resp.Body.Close()
-	res := exchangeResult{status: resp.StatusCode}
+	res := exchangeResult{status: resp.StatusCode, rateLimitReset: resp.Header.Get("x-ogw-ratelimit-reset")}
 	res.body, err = io.ReadAll(io.LimitReader(resp.Body, maxReactionAckBytes+1))
 	if err != nil {
 		// A response arrived, so the known status must survive the read
@@ -571,43 +572,6 @@ func (c *Client) exchangeThreadReply(ctx context.Context, op, root, key, msgType
 	}
 	path := "/open-apis/im/v1/messages/" + url.PathEscape(root) + "/reply"
 	return c.exchange(ctx, op, http.MethodPost, path, payload, beforeDispatch)
-}
-
-// ReplyAttentionText sends the already bounded fallback through the same
-// gated exchange as the attention card. Ordinary text keeps its SDK path.
-func (c *Client) ReplyAttentionText(ctx context.Context, root, key, text string, mentionOpenIDs []string, beforeDispatch func(context.Context) error) (SentMessage, error) {
-	const op = "feishu reply attention text"
-	content, err := json.Marshal(map[string]string{"text": textWithMentions(text, mentionOpenIDs)})
-	if err != nil {
-		return SentMessage{}, fmt.Errorf("%s: encode content", op)
-	}
-	res, err := c.exchangeThreadReply(ctx, op, root, key, "text", string(content), beforeDispatch)
-	if err != nil {
-		return SentMessage{}, err
-	}
-	// Interpret this write as a text acknowledgement, even if the numeric
-	// rejection code is one also recognized by the card API.
-	code, ok := probeSemanticCode(res.body, res.truncated)
-	if res.status == http.StatusOK && ok && code != nil && authInvalidCode(*code) {
-		c.tokens.invalidateIf(res.usedToken)
-	}
-	switch {
-	case !ok || code == nil:
-		return SentMessage{}, fmt.Errorf("%s: reply not confirmed status=%d code=unknown", op, res.status)
-	case res.status != http.StatusOK || *code != 0:
-		return SentMessage{}, fmt.Errorf("%s: reply not confirmed status=%d code=%d", op, res.status, *code)
-	}
-	var ack struct {
-		Data *struct {
-			MessageID *string `json:"message_id"`
-			RootID    *string `json:"root_id"`
-			ThreadID  *string `json:"thread_id"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(res.body, &ack) != nil || ack.Data == nil || ack.Data.MessageID == nil || !validMessageID(*ack.Data.MessageID) {
-		return SentMessage{}, fmt.Errorf("%s: missing message id status=%d code=%d", op, res.status, *code)
-	}
-	return SentMessage{MessageID: *ack.Data.MessageID, RootID: ptrStr(ack.Data.RootID), ThreadID: ptrStr(ack.Data.ThreadID)}, nil
 }
 
 func textWithMentions(text string, mentionOpenIDs []string) string {

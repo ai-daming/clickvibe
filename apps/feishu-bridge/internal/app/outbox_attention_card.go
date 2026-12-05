@@ -22,7 +22,7 @@ func (a *App) deliverAttention(ctx context.Context, item store.Outbox, client *f
 		sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 		claimed := false
 		sent, err := client.ReplyAttentionCard(sendCtx, root, item.Key, feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs,
-			a.attentionDispatchGate(item.Key, store.AttentionCardPending, store.AttentionCardDispatching, &claimed))
+			a.attentionDispatchGate(item.Key, store.AttentionCardPending, store.AttentionCardDispatching, p.AttentionNotBeforeMS, &claimed))
 		cancel()
 		if err == nil {
 			a.completeAttentionDelivery(item, sent)
@@ -31,10 +31,10 @@ func (a *App) deliverAttention(ctx context.Context, item store.Outbox, client *f
 		from := store.AttentionCardPending
 		switch {
 		case errors.Is(err, feishu.ErrAttentionCardInvalid):
-		case claimed && errors.Is(err, feishu.ErrIntakeCardRejected):
+		case claimed && errors.Is(err, feishu.ErrAttentionCardRefused):
 			from = store.AttentionCardDispatching
 		default:
-			a.handleAttentionFailure(item, store.AttentionCardDispatching, claimed, err)
+			a.handleAttentionFailure(item, store.AttentionCardDispatching, p.AttentionNotBeforeMS, claimed, err)
 			return
 		}
 
@@ -42,7 +42,7 @@ func (a *App) deliverAttention(ctx context.Context, item store.Outbox, client *f
 		// If persistence fails after dispatch, the old marker blocks a replay.
 		a.logger().Warn("attention card refused; selecting text fallback", "key", item.Key, "cause", err.Error())
 		err = a.persistRootReactionOutcome(func(persistCtx context.Context) error {
-			return a.Store.UpdateAttentionDelivery(persistCtx, item.Key, from, store.AttentionTextPending)
+			return a.Store.UpdateAttentionDelivery(persistCtx, item.Key, from, store.AttentionTextPending, p.AttentionNotBeforeMS)
 		})
 		if err != nil {
 			a.logger().Error("persist attention text fallback failed", "key", item.Key, "cause", store.RootReactionPersistenceCause(err))
@@ -60,17 +60,17 @@ func (a *App) deliverAttention(ctx context.Context, item store.Outbox, client *f
 	claimed := false
 	// This is a distinct message from the rejected card and has its own UUID.
 	sent, err := client.ReplyAttentionText(sendCtx, root, item.Key+"/text-fallback", p.Text, p.MentionOpenIDs,
-		a.attentionDispatchGate(item.Key, store.AttentionTextPending, store.AttentionTextDispatching, &claimed))
+		a.attentionDispatchGate(item.Key, store.AttentionTextPending, store.AttentionTextDispatching, p.AttentionNotBeforeMS, &claimed))
 	if err != nil {
-		a.handleAttentionFailure(item, store.AttentionTextDispatching, claimed, err)
+		a.handleAttentionFailure(item, store.AttentionTextDispatching, p.AttentionNotBeforeMS, claimed, err)
 		return
 	}
 	a.completeAttentionDelivery(item, sent)
 }
 
-func (a *App) attentionDispatchGate(key string, from, to store.AttentionDelivery, claimed *bool) func(context.Context) error {
+func (a *App) attentionDispatchGate(key string, from, to store.AttentionDelivery, notBeforeMS int64, claimed *bool) func(context.Context) error {
 	return func(ctx context.Context) error {
-		if err := a.Store.UpdateAttentionDelivery(ctx, key, from, to); err != nil {
+		if err := a.Store.UpdateAttentionDelivery(ctx, key, from, to, notBeforeMS); err != nil {
 			return errors.New(store.RootReactionPersistenceCause(err))
 		}
 		*claimed = true
@@ -78,17 +78,30 @@ func (a *App) attentionDispatchGate(key string, from, to store.AttentionDelivery
 	}
 }
 
-func (a *App) handleAttentionFailure(item store.Outbox, mode store.AttentionDelivery, claimed bool, err error) {
-	if claimed {
-		a.parkAttentionDelivery(item, mode, err.Error())
+func (a *App) handleAttentionFailure(item store.Outbox, mode store.AttentionDelivery, notBeforeMS int64, claimed bool, err error) {
+	if !claimed {
+		a.logger().Warn("attention delivery failed before dispatch; kept pending", "key", item.Key, "delivery", mode, "cause", err.Error())
 		return
 	}
-	a.logger().Warn("attention delivery failed before dispatch; kept pending", "key", item.Key, "delivery", mode, "cause", err.Error())
+	var throttle *feishu.AttentionReplyThrottled
+	if errors.As(err, &throttle) {
+		persistErr := a.persistRootReactionOutcome(func(ctx context.Context) error {
+			return a.Store.DeferAttentionDelivery(ctx, item.Key, mode, notBeforeMS, throttle.Delay)
+		})
+		if persistErr != nil {
+			a.logger().Error("persist attention throttle failed; checkpoint retained", "key", item.Key, "delivery", mode,
+				"cause", err.Error(), "persist_cause", store.RootReactionPersistenceCause(persistErr))
+			return
+		}
+		a.logger().Warn("attention delivery deferred", "key", item.Key, "delivery", mode, "cause", err.Error())
+		return
+	}
+	a.parkAttentionDelivery(item, mode, notBeforeMS, err.Error())
 }
 
-func (a *App) parkAttentionDelivery(item store.Outbox, mode store.AttentionDelivery, cause string) {
+func (a *App) parkAttentionDelivery(item store.Outbox, mode store.AttentionDelivery, notBeforeMS int64, cause string) {
 	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
-		return a.Store.ParkAttentionDelivery(ctx, item.Key, mode)
+		return a.Store.ParkAttentionDelivery(ctx, item.Key, mode, notBeforeMS)
 	})
 	if err != nil {
 		a.logger().Error("attention delivery parking failed", "key", item.Key, "delivery", mode,
