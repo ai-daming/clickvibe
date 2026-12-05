@@ -294,6 +294,17 @@ func newDashboardExchangeServer(t *testing.T) *dashboardExchangeServer {
 		}
 		respondJSON(w, s.pinsStatus, fmt.Sprintf(`{"code":%d,"msg":"private"}`, s.pinsCode))
 	})
+	mux.HandleFunc("/open-apis/im/v1/pins/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete {
+			t.Errorf("unpin endpoint must only receive DELETE, got %s", r.Method)
+		}
+		s.record("/unpin", []byte(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/pins/")))
+		if s.pinsStatus == 0 {
+			respondJSON(w, http.StatusOK, `{"code":0,"data":{}}`)
+			return
+		}
+		respondJSON(w, s.pinsStatus, fmt.Sprintf(`{"code":%d,"msg":"private"}`, s.pinsCode))
+	})
 	s.srv = httptest.NewServer(mux)
 	t.Cleanup(s.srv.Close)
 	return s
@@ -431,6 +442,7 @@ func TestDashboardPatchExchange(t *testing.T) {
 		invalidBody bool
 		gateErr     bool
 		wantMissing bool
+		wantExpired bool
 		wantRefused bool
 		wantErr     string
 	}{
@@ -439,8 +451,10 @@ func TestDashboardPatchExchange(t *testing.T) {
 			status: http.StatusBadRequest, cde: 230011, wantMissing: true},
 		{name: "official deleted code authorizes replacement",
 			status: http.StatusBadRequest, cde: 230110, wantMissing: true},
-		{name: "out-of-edit-window code remains a refusal",
-			status: http.StatusBadRequest, cde: 230031, wantRefused: true},
+		{name: "out-of-edit-window code is a distinct structured expiry",
+			status: http.StatusBadRequest, cde: 230031, wantExpired: true},
+		{name: "malformed envelope with the expiry code never expires",
+			status: http.StatusBadRequest, rawBody: "<html>230031</html>", wantRefused: true},
 		{name: "malformed envelope with a replacement code never replaces",
 			status: http.StatusBadRequest, rawBody: "<html>230011</html>", wantRefused: true},
 		{name: "wrong-typed message with a replacement code never replaces",
@@ -531,6 +545,13 @@ func TestDashboardPatchExchange(t *testing.T) {
 				if errors.Is(err, ErrDashboardCardRefused) {
 					t.Fatal("missing/recalled must be distinguishable from a plain refusal")
 				}
+			case tc.wantExpired:
+				if !errors.Is(err, ErrDashboardCardExpired) {
+					t.Fatalf("edit-window expiry: err=%v", err)
+				}
+				if errors.Is(err, ErrDashboardCardMissing) || errors.Is(err, ErrDashboardCardRefused) {
+					t.Fatalf("expiry must be distinguishable: %v", err)
+				}
 			case tc.wantRefused:
 				if !errors.Is(err, ErrDashboardCardRefused) || errors.Is(err, ErrDashboardCardMissing) {
 					t.Fatalf("refusal: err=%v", err)
@@ -563,12 +584,19 @@ func TestDashboardPinExchange(t *testing.T) {
 		status, cde  int
 		messageID    string
 		wantPosts    int
+		wantRefused  bool
 		wantErrPiece string
 	}{
 		{name: "pin acknowledged", messageID: "om_dash_card", wantPosts: 1},
 		{name: "pin refused is terminal", status: http.StatusBadRequest, cde: 230001,
 			messageID: "om_dash_card", wantPosts: 1, wantErrPiece: "rejected status=400"},
-		{name: "pin 5xx fails without retry", status: http.StatusInternalServerError, cde: 99991679,
+		{name: "structured 400 permission refusal is distinct", status: http.StatusBadRequest, cde: 230027,
+			messageID: "om_dash_card", wantPosts: 1, wantRefused: true},
+		{name: "structured 400 delivery permission refusal is distinct", status: http.StatusBadRequest, cde: 230046,
+			messageID: "om_dash_card", wantPosts: 1, wantRefused: true},
+		{name: "structured 403 missing scope refusal is distinct", status: http.StatusForbidden, cde: 99991672,
+			messageID: "om_dash_card", wantPosts: 1, wantRefused: true},
+		{name: "pin 5xx is uncertain, never a confirmed refusal", status: http.StatusInternalServerError, cde: 99991679,
 			messageID: "om_dash_card", wantPosts: 1, wantErrPiece: "rejected status=500"},
 		{name: "malformed acknowledgement fails", messageID: "om_dash_card", wantPosts: 1,
 			wantErrPiece: "malformed"},
@@ -618,6 +646,15 @@ func TestDashboardPinExchange(t *testing.T) {
 			} else if gates != 0 {
 				t.Fatalf("gates=%d: nothing may be attempted for an invalid message id", gates)
 			}
+			if tc.wantRefused {
+				if !errors.Is(err, ErrDashboardPinRefused) {
+					t.Fatalf("confirmed pin refusal: err=%v", err)
+				}
+				if strings.Contains(err.Error(), "private") {
+					t.Fatalf("unredacted pin error: %q", err)
+				}
+				return
+			}
 			if tc.wantErrPiece != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrPiece) {
 					t.Fatalf("pin failure: err=%v", err)
@@ -625,10 +662,108 @@ func TestDashboardPinExchange(t *testing.T) {
 				if strings.Contains(err.Error(), "private") {
 					t.Fatalf("unredacted pin error: %q", err)
 				}
+				if errors.Is(err, ErrDashboardPinRefused) {
+					t.Fatalf("unconfirmed outcome must never classify as a confirmed refusal: %v", err)
+				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("pin success: err=%v", err)
+			}
+		})
+	}
+}
+
+// TestDashboardUnpinExchange pins the strict one-shot unpin: exactly one
+// DELETE to /open-apis/im/v1/pins/:message_id with the after-prep gate,
+// only the strict HTTP 200 code=0 receipt confirms, every unconfirmed
+// result is an error — and a structured permission refusal is
+// distinguishable while 5xx/unknown/malformed never are.
+func TestDashboardUnpinExchange(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status, cde  int
+		messageID    string
+		wantDeletes  int
+		wantRefused  bool
+		wantErrPiece string
+	}{
+		{name: "unpin acknowledged", messageID: "om_dash_card", wantDeletes: 1},
+		{name: "structured 400 permission refusal is distinct", status: http.StatusBadRequest, cde: 230027,
+			messageID: "om_dash_card", wantDeletes: 1, wantRefused: true},
+		{name: "structured 400 delivery permission refusal is distinct", status: http.StatusBadRequest, cde: 230046,
+			messageID: "om_dash_card", wantDeletes: 1, wantRefused: true},
+		{name: "structured 403 missing scope refusal is distinct", status: http.StatusForbidden, cde: 99991672,
+			messageID: "om_dash_card", wantDeletes: 1, wantRefused: true},
+		{name: "generic 400 refusal is not a permission refusal", status: http.StatusBadRequest, cde: 230001,
+			messageID: "om_dash_card", wantDeletes: 1, wantErrPiece: "rejected status=400"},
+		{name: "5xx stays unconfirmed", status: http.StatusBadGateway, cde: 99991679,
+			messageID: "om_dash_card", wantDeletes: 1, wantErrPiece: "rejected status=502"},
+		{name: "malformed acknowledgement stays unconfirmed", messageID: "om_dash_card",
+			wantDeletes: 1, wantErrPiece: "malformed"},
+		{name: "invalid message id sends nothing", messageID: "javascript:", wantDeletes: 0,
+			wantErrPiece: "invalid message id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newDashboardExchangeServer(t)
+			if tc.name == "malformed acknowledgement stays unconfirmed" {
+				// Truncated body at 200: a well-formed envelope is required
+				// for confirmation, so this must stay unconfirmed.
+				s.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == tokenPath:
+						respondJSON(w, http.StatusOK, `{"code":0,"tenant_access_token":"t-dashboard","expire":7200}`)
+					case r.URL.Path == "/open-apis/im/v1/pins/om_dash_card" && r.Method == http.MethodDelete:
+						s.record("/unpin", []byte("om_dash_card"))
+						respondJSON(w, http.StatusOK, `{"code":0,"data":{"trunc`)
+					default:
+						t.Errorf("unexpected endpoint %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+			} else {
+				s.pinsStatus, s.pinsCode = tc.status, tc.cde
+			}
+			gates := 0
+			gate := func(context.Context) error {
+				gates++
+				return nil
+			}
+			err := s.client().UnpinDashboardCard(context.Background(), tc.messageID, gate)
+			unpins := s.bodies("/unpin")
+			if len(unpins) != tc.wantDeletes {
+				t.Fatalf("unpin calls=%d want=%d", len(unpins), tc.wantDeletes)
+			}
+			if tc.wantDeletes == 1 {
+				if unpins[0] != tc.messageID {
+					t.Fatalf("unpin path must carry the exact message id: %s", unpins[0])
+				}
+				if gates != 1 {
+					t.Fatalf("gates=%d: the gate must run exactly once per write", gates)
+				}
+			} else if gates != 0 {
+				t.Fatalf("gates=%d: nothing may be attempted for an invalid message id", gates)
+			}
+			if tc.wantRefused {
+				if !errors.Is(err, ErrDashboardPinRefused) {
+					t.Fatalf("confirmed unpin refusal: err=%v", err)
+				}
+				if strings.Contains(err.Error(), "private") {
+					t.Fatalf("unredacted unpin error: %q", err)
+				}
+				return
+			}
+			if tc.wantErrPiece != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrPiece) {
+					t.Fatalf("unpin failure: err=%v", err)
+				}
+				if errors.Is(err, ErrDashboardPinRefused) {
+					t.Fatalf("unconfirmed unpin must never classify as a confirmed refusal: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unpin success: err=%v", err)
 			}
 		})
 	}
@@ -645,11 +780,16 @@ func TestGetCardMessage(t *testing.T) {
 		return fmt.Sprintf(`{"code":0,"data":{"items":[{"message_id":%q,"msg_type":%q,"body":{"content":%q}}]}}`,
 			messageID, msgType, content)
 	}
+	itemsBodyDeleted := func(messageID string) string {
+		return fmt.Sprintf(`{"code":0,"data":{"items":[{"message_id":%q,"msg_type":"interactive","deleted":true,"body":{"content":""}}]}}`,
+			messageID)
+	}
 	for _, tc := range []struct {
 		name         string
 		status, cde  int
 		body         string
 		wantErrPiece string
+		wantMissing  bool
 	}{
 		{name: "read receipt", body: itemsBody("om_dash_card", "interactive", cardJSON)},
 		{name: "nonzero code fails", status: http.StatusOK, cde: 230002,
@@ -658,6 +798,14 @@ func TestGetCardMessage(t *testing.T) {
 		{name: "wrong type fails", body: itemsBody("om_dash_card", "text", "hello"), wantErrPiece: "not the requested card"},
 		{name: "id mismatch fails", body: itemsBody("om_other", "interactive", cardJSON), wantErrPiece: "not the requested card"},
 		{name: "empty content fails", body: itemsBody("om_dash_card", "interactive", ""), wantErrPiece: "not the requested card"},
+		{name: "official deleted marker proves disappearance", wantMissing: true,
+			body: itemsBodyDeleted("om_dash_card")},
+		{name: "official deletion code proves disappearance", wantMissing: true,
+			status: http.StatusBadRequest, cde: 230110, body: `{"code":230110,"msg":"private"}`},
+		{name: "generic 404 never proves disappearance", wantErrPiece: "read not confirmed status=404",
+			status: http.StatusNotFound, cde: 230002, body: `{"code":230002,"msg":"private"}`},
+		{name: "malformed deletion envelope never proves disappearance", wantErrPiece: "read not confirmed status=400",
+			status: http.StatusBadRequest, body: `<html>230110</html>`},
 		{name: "transport refusal bounded", status: http.StatusForbidden, cde: 99991672,
 			body: `{"code":99991672,"msg":"private"}`, wantErrPiece: "read not confirmed status=403"},
 	} {
@@ -665,12 +813,24 @@ func TestGetCardMessage(t *testing.T) {
 			s := newDashboardExchangeServer(t)
 			s.readStatus, s.readCode, s.readBody = tc.status, tc.cde, tc.body
 			got, err := s.client().GetCardMessage(context.Background(), "om_dash_card")
+			if tc.wantMissing {
+				if !errors.Is(err, ErrDashboardCardMissing) {
+					t.Fatalf("disappearance proof: got=%q err=%v", got, err)
+				}
+				if got != "" {
+					t.Fatalf("missing sentinel carries no content: %q", got)
+				}
+				return
+			}
 			if tc.wantErrPiece != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrPiece) {
 					t.Fatalf("read failure: got=%q err=%v", got, err)
 				}
 				if strings.Contains(err.Error(), "private") {
 					t.Fatalf("unredacted read error: %q", err)
+				}
+				if errors.Is(err, ErrDashboardCardMissing) {
+					t.Fatalf("generic read failure must never prove disappearance: %v", err)
 				}
 				return
 			}
@@ -701,5 +861,79 @@ func TestDashboardContentEqual(t *testing.T) {
 	}
 	if !DashboardContentEqual(a, a) {
 		t.Fatal("identical strings must compare equal")
+	}
+}
+
+// TestRenderDashboardCardUnverified pins the unverified disclosure: a
+// positive Unverified keeps the actionable orange view even with zero
+// confirmed items, discloses the exact unchecked count as its own body
+// notice (distinct from the display overflow), never renders the green
+// empty sentence — and a zero count renders byte-identically to the
+// production view.
+func TestRenderDashboardCardUnverified(t *testing.T) {
+	// Unverified-only view: orange header, no green empty sentence, the
+	// exact unchecked count, footer direction retained.
+	rendered, err := RenderDashboardCard(DashboardCardContent{Unverified: 3})
+	if err != nil {
+		t.Fatalf("render unverified-only: %v", err)
+	}
+	var skeleton struct {
+		Header struct {
+			Title    map[string]string `json:"title"`
+			Template string            `json:"template"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal([]byte(rendered), &skeleton); err != nil {
+		t.Fatalf("payload invalid: %v", err)
+	}
+	if skeleton.Header.Template != "orange" || skeleton.Header.Title["content"] != dashboardTitle {
+		t.Fatalf("unverified view must stay actionable orange: %s", rendered)
+	}
+	joined := strings.Join(dashboardElementTexts(t, rendered), "\n")
+	if strings.Contains(joined, dashboardEmptyLine) {
+		t.Fatalf("an unverified view must never render the green empty sentence:\n%s", joined)
+	}
+	if !strings.Contains(joined, "另有 3 个候选任务未逐项核对，看板可能不完整。") {
+		t.Fatalf("exact unchecked count missing:\n%s", joined)
+	}
+	if strings.Contains(joined, "未展示（共") {
+		t.Fatalf("the unverified notice is not the display overflow:\n%s", joined)
+	}
+	if !strings.Contains(joined, DigestFooter) {
+		t.Fatalf("actionable view keeps the closing direction:\n%s", joined)
+	}
+
+	// Unverified plus confirmed items: rows and the disclosure coexist.
+	withItems, err := RenderDashboardCard(DashboardCardContent{
+		Items:      dashboardTestContent().Items,
+		Unverified: 7,
+	})
+	if err != nil {
+		t.Fatalf("render unverified with items: %v", err)
+	}
+	joined = strings.Join(dashboardElementTexts(t, withItems), "\n")
+	if !strings.Contains(joined, "octo/demo#243") || !strings.Contains(joined, "另有 7 个候选任务未逐项核对") {
+		t.Fatalf("items and unverified disclosure must coexist:\n%s", joined)
+	}
+
+	// Unverified == 0 renders identically with and without the field.
+	base, err := RenderDashboardCard(DashboardCardContent{Items: dashboardTestContent().Items})
+	if err != nil {
+		t.Fatalf("render base: %v", err)
+	}
+	zero, err := RenderDashboardCard(DashboardCardContent{Items: dashboardTestContent().Items, Unverified: 0})
+	if err != nil {
+		t.Fatalf("render zero: %v", err)
+	}
+	if base != zero {
+		t.Fatal("Unverified=0 must not change the production rendering")
+	}
+	// And the fully empty view stays green exactly as before.
+	empty, err := RenderDashboardCard(DashboardCardContent{})
+	if err != nil {
+		t.Fatalf("render empty: %v", err)
+	}
+	if !strings.Contains(empty, `"template":"green"`) || !strings.Contains(empty, dashboardEmptyLine) {
+		t.Fatalf("zero unverified empty view must stay green: %s", empty)
 	}
 }

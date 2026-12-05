@@ -76,6 +76,26 @@ var ErrDashboardCardInvalid = errors.New("invalid dashboard card")
 // unchanged fingerprint. It never authorizes a replacement.
 var ErrDashboardCardRefused = errors.New("Feishu refused the dashboard card update")
 
+// ErrDashboardCardExpired reports the structured official response for a
+// PATCH whose target card is outside Feishu's 14-day edit window
+// (HTTP 400 code 230031, strict valid envelope only): the write was
+// definitively not applied and can never succeed against this card — a
+// documented operational limitation, never a replacement authorization.
+var ErrDashboardCardExpired = errors.New("dashboard card is outside the edit window")
+
+// dashboardEditWindowExpiredCode is the official Feishu PATCH business code
+// for "outside the 14-day edit window" (same catalogue as
+// dashboardReplacementCode above).
+const dashboardEditWindowExpiredCode = 230031
+
+// ErrDashboardPinRefused reports a Feishu-confirmed pin permission refusal:
+// a structured HTTP 400 carrying the permission codes 230027 or 230046, or
+// a structured HTTP 403 carrying the missing-scope code 99991672. Every
+// other outcome (5xx, unknown codes, malformed bodies, transport failures)
+// stays an unconfirmed error — the caller must treat it as uncertain, never
+// as a definitive refusal.
+var ErrDashboardPinRefused = errors.New("Feishu refused the dashboard pin for missing permissions")
+
 // dashboardReplacementCode reports the official Feishu PATCH business codes
 // that prove the target card message is gone: 230011 (recalled) and 230110
 // (deleted). Verified against the official im/v1 message patch catalogue
@@ -144,6 +164,12 @@ type DashboardCardContent struct {
 	// (actionable vs. green empty); non-empty titles are still bounded.
 	Title string
 	Items []DashboardItem
+	// Unverified is the number of candidate rows this view could not check
+	// against their live detail. A positive count keeps the card in its
+	// actionable (orange) view even with zero confirmed items — never a
+	// false green — and the renderer discloses the exact unchecked count as
+	// its own body notice, distinct from the payload display overflow.
+	Unverified int
 	// Notices are trusted caveat lines rendered before the closing
 	// direction (e.g. overflow disclosure). Degraded reads never PATCH a
 	// false-green view, so a green empty card carries no caveats by design.
@@ -157,9 +183,10 @@ type DashboardCardContent struct {
 // and the title are escaped and bounded; both validated links of an
 // admitted row are always rendered together.
 func RenderDashboardCard(content DashboardCardContent) (string, error) {
+	actionable := len(content.Items) > 0 || content.Unverified > 0
 	title := content.Title
 	if title == "" {
-		if len(content.Items) == 0 {
+		if !actionable {
 			title = dashboardTitleEmpty
 		} else {
 			title = dashboardTitle
@@ -170,14 +197,14 @@ func RenderDashboardCard(content DashboardCardContent) (string, error) {
 		return "", fmt.Errorf("%w: missing title", ErrDashboardCardInvalid)
 	}
 	template := "orange"
-	if len(content.Items) == 0 {
+	if !actionable {
 		template = "green"
 	}
 	markdown := func(text string) map[string]string {
 		return map[string]string{"tag": "markdown", "content": text}
 	}
-	elements := make([]any, 0, len(content.Items)+len(content.Notices)+4)
-	empty := len(content.Items) == 0
+	elements := make([]any, 0, len(content.Items)+len(content.Notices)+5)
+	empty := !actionable
 	if empty {
 		// The simple green empty view carries no closing direction.
 		elements = append(elements, markdown(dashboardEmptyLine))
@@ -222,6 +249,17 @@ func RenderDashboardCard(content DashboardCardContent) (string, error) {
 	if hidden := len(content.Items) - shown; hidden > 0 {
 		el := markdown(digestLine(
 			fmt.Sprintf("另有 %d 项未展示（共 %d 项）。", hidden, len(content.Items)), dashboardNoticeRunes))
+		elements = append(elements, el)
+		used += dashboardElementBytes(el)
+	}
+	if content.Unverified > 0 {
+		// The renderer-owned unverified disclosure: the exact count of
+		// candidate rows that could not be checked, kept separate from the
+		// payload display overflow above and from the app's trusted notices
+		// below. On an otherwise empty list it replaces the green empty
+		// sentence entirely (no false green).
+		el := markdown(digestLine(
+			fmt.Sprintf("另有 %d 个候选任务未逐项核对，看板可能不完整。", content.Unverified), dashboardNoticeRunes))
 		elements = append(elements, el)
 		used += dashboardElementBytes(el)
 	}
@@ -357,13 +395,18 @@ func (c *Client) PatchDashboardCard(ctx context.Context, messageID, content stri
 // codes, truncated bodies — stays an ambiguous "patch not confirmed"
 // failure that the caller must quarantine or reconcile by read-only GET
 // with proven remote equality. Raw body bytes are never echoed.
-func dashboardPatchCheck(op string, res exchangeResult) error {
-	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
+func validDashboardEnvelope(res exchangeResult) bool {
 	var body struct {
+		Code *int                       `json:"code"`
 		Msg  *string                    `json:"msg"`
 		Data map[string]json.RawMessage `json:"data"`
 	}
-	valid := probeOK && probeCode != nil && json.Unmarshal(res.body, &body) == nil
+	return !res.truncated && json.Unmarshal(res.body, &body) == nil && body.Code != nil
+}
+
+func dashboardPatchCheck(op string, res exchangeResult) error {
+	probeCode, probeOK := probeSemanticCode(res.body, res.truncated)
+	valid := validDashboardEnvelope(res)
 	code := "unknown"
 	if probeOK && probeCode != nil {
 		code = fmt.Sprint(*probeCode)
@@ -379,11 +422,16 @@ func dashboardPatchCheck(op string, res exchangeResult) error {
 	}
 	// The only replacement-authorized outcome: the official missing/recalled
 	// business code inside a structurally valid acknowledgement envelope at
-	// HTTP 400. Everything else at 400 — including 230031, the
-	// outside-the-edit-window refusal — is a definite not-applied refusal.
+	// HTTP 400. 230031 (outside the 14-day edit window) is a distinct
+	// structured refusal of the same strictness. Everything else at 400 —
+	// including malformed envelopes even with known codes — is a definite
+	// not-applied refusal.
 	if res.status == http.StatusBadRequest {
 		if valid && dashboardReplacementCode(*probeCode) {
 			return rejected(ErrDashboardCardMissing)
+		}
+		if valid && *probeCode == dashboardEditWindowExpiredCode {
+			return rejected(ErrDashboardCardExpired)
 		}
 		return rejected(ErrDashboardCardRefused)
 	}
@@ -428,11 +476,61 @@ func (c *Client) PinDashboardCard(ctx context.Context, messageID string, beforeD
 	if err != nil {
 		return err
 	}
-	// Success is exactly the strict shared acknowledgement contract
-	// (HTTP 200, explicit semantic code=0, well-formed bounded envelope).
-	// Every other outcome fails the pin — one-shot, never retried.
-	_, err = reactionAckCheck(op, res)
+	return dashboardPinAckCheck(op, res)
+}
+
+// dashboardPinAckCheck classifies one pin write (create or unpin) result.
+// Success is exactly the strict shared acknowledgement contract (HTTP 200,
+// explicit semantic code=0, well-formed bounded envelope). Every
+// unconfirmed result is an error. A structured Feishu permission refusal —
+// HTTP 400 carrying 230027 or 230046, or HTTP 403 carrying the
+// missing-scope code 99991672, each inside a well-formed envelope — wraps
+// ErrDashboardPinRefused so the caller can distinguish a confirmed refusal
+// from an uncertain outcome; 5xx, unknown codes, malformed bodies and
+// transport failures never do.
+func dashboardPinAckCheck(op string, res exchangeResult) error {
+	_, err := reactionAckCheck(op, res)
+	if !validDashboardEnvelope(res) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: malformed acknowledgement (status=%d code=0)", op, res.status)
+	}
+	if env, ok := decodeExchangeAck(res.body); ok && env.Code != nil {
+		if res.status == http.StatusBadRequest && (*env.Code == 230027 || *env.Code == 230046) {
+			return fmt.Errorf("%s: %w (status=%d code=%d)", op, ErrDashboardPinRefused, res.status, *env.Code)
+		}
+		if res.status == http.StatusForbidden && *env.Code == 99991672 {
+			return fmt.Errorf("%s: %w (status=%d code=%d)", op, ErrDashboardPinRefused, res.status, *env.Code)
+		}
+	}
 	return err
+}
+
+// UnpinDashboardCard removes the retired card's pin with exactly one HTTP
+// DELETE to /open-apis/im/v1/pins/:message_id (official contract:
+// https://open.feishu.cn/document/server-docs/im/v1/pin/delete). beforeDispatch
+// is the caller's durable gate, run by the shared strict one-shot exchange
+// after token and request preparation and immediately before the send —
+// no redirects, no retries. Only a strict HTTP 200 with explicit code=0
+// confirms the removal; there is no documented already-unpinned business
+// code, so every unconfirmed result — structured refusal, 5xx, malformed
+// envelope, transport failure — is an error the caller must park and later
+// reconcile by polling the exact card's GET disappearance, never by
+// blindly repeating the unpin. The card content itself is untouched.
+func (c *Client) UnpinDashboardCard(ctx context.Context, messageID string, beforeDispatch func(context.Context) error) error {
+	const op = "feishu unpin card"
+	if !validMessageID(messageID) {
+		return fmt.Errorf("%s: invalid message id", op)
+	}
+	// messageID is format-validated above; the escape is belt-and-braces so
+	// the segment can never change URL structure.
+	path := "/open-apis/im/v1/pins/" + url.PathEscape(messageID)
+	res, err := c.exchange(ctx, op, http.MethodDelete, path, nil, beforeDispatch)
+	if err != nil {
+		return err
+	}
+	return dashboardPinAckCheck(op, res)
 }
 
 // GetCardMessage reads one message by id over a single read-only GET and
@@ -459,6 +557,14 @@ func (c *Client) GetCardMessage(ctx context.Context, messageID string) (string, 
 	if err != nil {
 		return "", err
 	}
+	// The official GetMessage contract reports a deleted message as
+	// HTTP 400 code 230110 (the only business code this read maps to the
+	// missing sentinel) — strictly, inside a well-formed envelope.
+	if res.status == http.StatusBadRequest && validDashboardEnvelope(res) {
+		if env, ok := decodeExchangeAck(res.body); ok && env.Code != nil && *env.Code == 230110 {
+			return "", fmt.Errorf("%s: %w (status=%d code=%d)", op, ErrDashboardCardMissing, res.status, *env.Code)
+		}
+	}
 	if res.status != http.StatusOK || res.truncated {
 		code := "unknown"
 		if probeCode, ok := probeSemanticCode(res.body, res.truncated); ok && probeCode != nil {
@@ -467,7 +573,7 @@ func (c *Client) GetCardMessage(ctx context.Context, messageID string) (string, 
 		return "", fmt.Errorf("%s: read not confirmed status=%d code=%s", op, res.status, code)
 	}
 	probeCode, probeOK := probeSemanticCode(res.body, false)
-	if !probeOK || probeCode == nil || *probeCode != 0 {
+	if !validDashboardEnvelope(res) || !probeOK || probeCode == nil || *probeCode != 0 {
 		code := "unknown"
 		if probeOK && probeCode != nil {
 			code = fmt.Sprint(*probeCode)
@@ -490,7 +596,17 @@ func (c *Client) GetCardMessage(ctx context.Context, messageID string) (string, 
 		return "", fmt.Errorf("%s: unexpected read reply shape", op)
 	}
 	item := ack.Data.Items[0]
-	if item.MessageID != messageID || item.MsgType != "interactive" || item.Deleted || item.Body.Content == "" {
+	// The success receipt must be the EXACT requested item; its official
+	// deleted marker proves the card is gone. Wrong identity, a non-card
+	// type or an empty body are bounded failures — never a guessed success
+	// and never a missing sentinel.
+	if item.MessageID != messageID {
+		return "", fmt.Errorf("%s: reply is not the requested card", op)
+	}
+	if item.Deleted {
+		return "", fmt.Errorf("%s: %w (status=%d code=%d)", op, ErrDashboardCardMissing, res.status, *probeCode)
+	}
+	if item.MsgType != "interactive" || item.Body.Content == "" {
 		return "", fmt.Errorf("%s: reply is not the requested card", op)
 	}
 	return item.Body.Content, nil

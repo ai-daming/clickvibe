@@ -61,6 +61,10 @@ type dashboardFeishu struct {
 	creates                  []dashboardWrite
 	patches                  []dashboardWrite
 	pins                     []string
+	unpins                   []string
+	operations               []string
+	unpinStatus, unpinCode   int
+	getOutcomes              map[string]patchOutcome
 	createStatus, createCode int // 0 = success
 	createDelay              time.Duration
 	pinsStatus, pinsCode     int // 0 = success
@@ -71,7 +75,7 @@ type dashboardFeishu struct {
 
 func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 	t.Helper()
-	f := &dashboardFeishu{patchOutcomes: map[string]patchOutcome{}, remote: map[string]string{}}
+	f := &dashboardFeishu{patchOutcomes: map[string]patchOutcome{}, remote: map[string]string{}, getOutcomes: map[string]patchOutcome{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
 		respondDashboardJSON(w, http.StatusOK, `{"code":0,"tenant_access_token":"t-dashboard","expire":7200}`)
@@ -91,6 +95,7 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 		_ = json.Unmarshal(raw, &body)
 		f.mu.Lock()
 		index := len(f.creates)
+		f.operations = append(f.operations, "create")
 		f.creates = append(f.creates, dashboardWrite{uuid: body.UUID, msgType: body.MsgType, content: body.Content})
 		status, code, delay := f.createStatus, f.createCode, f.createDelay
 		f.mu.Unlock()
@@ -141,7 +146,12 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 		case http.MethodGet:
 			f.mu.Lock()
 			content, ok := f.remote[id]
+			outcome := f.getOutcomes[id]
 			f.mu.Unlock()
+			if outcome.status != 0 {
+				respondDashboardJSON(w, outcome.status, fmt.Sprintf(`{"code":%d,"msg":"private-refusal"}`, outcome.code))
+				return
+			}
 			if !ok {
 				respondDashboardJSON(w, http.StatusNotFound, `{"code":230002,"msg":"private-refusal"}`)
 				return
@@ -167,6 +177,7 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 		_ = json.Unmarshal(raw, &body)
 		f.mu.Lock()
 		f.pins = append(f.pins, body.MessageID)
+		f.operations = append(f.operations, "pin")
 		pinsStatus, pinsCode := f.pinsStatus, f.pinsCode
 		f.mu.Unlock()
 		if pinsStatus == 0 {
@@ -174,6 +185,17 @@ func newDashboardFeishu(t *testing.T) *dashboardFeishu {
 			return
 		}
 		respondDashboardJSON(w, pinsStatus, fmt.Sprintf(`{"code":%d,"msg":"private-refusal"}`, pinsCode))
+	})
+	mux.HandleFunc("DELETE /open-apis/im/v1/pins/{message_id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.unpins = append(f.unpins, r.PathValue("message_id"))
+		f.operations = append(f.operations, "unpin")
+		status, code := f.unpinStatus, f.unpinCode
+		f.mu.Unlock()
+		if status == 0 {
+			status = http.StatusOK
+		}
+		respondDashboardJSON(w, status, fmt.Sprintf(`{"code":%d,"msg":"private-refusal"}`, code))
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -335,7 +357,7 @@ func (e *dashboardEnv) failDetail(id string, status int) {
 
 func (e *dashboardEnv) pass(t *testing.T) {
 	t.Helper()
-	e.app.dashboardPass(context.Background())
+	e.app.dashboardPass(context.Background(), nil)
 }
 
 func (e *dashboardEnv) card(t *testing.T) *store.DashboardCard {
@@ -1124,7 +1146,7 @@ func TestDashboardPinRefusalKeepsCardOperable(t *testing.T) {
 	if pins := env.fe.recordedPins(); len(pins) != 1 {
 		t.Fatalf("the pin must be attempted exactly once: %v", pins)
 	}
-	if row := env.card(t); row.PinState != store.DashboardPinFailed {
+	if row := env.card(t); row.PinState != store.DashboardPinRefused {
 		t.Fatalf("failed pin row: %+v", row)
 	}
 	if !strings.Contains(env.log.text(), "dashboard pin failed; card remains operable") {
@@ -1245,5 +1267,189 @@ func TestDashboardItemLineDownstreamOverflow(t *testing.T) {
 	zero := dashboardItemLine(dashboardItemView{key: digestRepo + "#1", stage: "待批准合并"})
 	if !strings.Contains(zero, "下游阻塞 0 个") {
 		t.Fatalf("zero count must render: %s", zero)
+	}
+}
+
+func TestDashboardExpiredRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		pinStatus, pinCode     int
+		unpinStatus, unpinCode int
+		wantUnpin, wantPark    bool
+	}{
+		{name: "confirmed unpin preserves history", wantUnpin: true},
+		{name: "definitive pin refusal needs no unpin", pinStatus: 403, pinCode: 99991672},
+		{name: "uncertain pin needs unpin", pinStatus: 502, pinCode: 230046, wantUnpin: true},
+		{name: "uncertain unpin parks across restart", unpinStatus: 502, unpinCode: 230046, wantUnpin: true, wantPark: true},
+		{name: "unpin permission refusal parks", unpinStatus: 400, unpinCode: 230046, wantUnpin: true, wantPark: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newDashboardEnv(t)
+			snapshot, details := dashboardBlockedFixtures()
+			env.setTasks(snapshot, details)
+			env.fe.scriptPins(tc.pinStatus, tc.pinCode)
+			env.pass(t)
+			env.fe.scriptPins(0, 0)
+			env.fe.mu.Lock()
+			env.fe.unpinStatus, env.fe.unpinCode = tc.unpinStatus, tc.unpinCode
+			env.fe.mu.Unlock()
+			env.fe.scriptPatch("om_dash_1", patchOutcome{status: http.StatusBadRequest, code: 230031})
+			env.setTasks(nil, nil)
+			env.pass(t)
+
+			if tc.wantPark {
+				if row := env.card(t); row.State != store.DashboardUnpinning || row.MessageID != "om_dash_1" {
+					t.Fatalf("uncertain retirement must keep old identity: %+v", row)
+				}
+				env.reopen(t)
+				env.fe.mu.Lock()
+				env.fe.getOutcomes["om_dash_1"] = patchOutcome{status: http.StatusForbidden, code: 230110}
+				env.fe.mu.Unlock()
+				env.pass(t)
+				env.fe.mu.Lock()
+				unpins := len(env.fe.unpins)
+				env.fe.mu.Unlock()
+				if len(env.fe.recordedCreates()) != 1 || unpins != 1 {
+					t.Fatal("restart must neither resend unpin nor create, even on a misleading permission response")
+				}
+				if log := env.log.text(); !strings.Contains(log, "recall the old dashboard") || strings.Contains(log, "private-refusal") {
+					t.Fatal("missing actionable redacted retirement warning")
+				}
+				env.fe.mu.Lock()
+				env.fe.getOutcomes["om_dash_1"] = patchOutcome{status: http.StatusBadRequest, code: 230110}
+				env.fe.mu.Unlock()
+				env.pass(t)
+			}
+			want := "create,pin,create,pin"
+			if tc.wantUnpin {
+				want = "create,pin,unpin,create,pin"
+			}
+			env.fe.mu.Lock()
+			got := strings.Join(env.fe.operations, ",")
+			_, oldCardExists := env.fe.remote["om_dash_1"]
+			env.fe.mu.Unlock()
+			if got != want {
+				t.Fatalf("operations=%s, want %s", got, want)
+			}
+			if row := env.card(t); row.State != store.DashboardLive || row.MessageID != "om_dash_2" || !strings.Contains(row.Content, "无需人工介入") {
+				t.Fatalf("expected a green replacement: %+v", row)
+			}
+			if !oldCardExists {
+				t.Fatal("rotation must preserve the old card in chat history")
+			}
+		})
+	}
+}
+
+func TestDashboardCrashPatchReconcilesOnFirstPass(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		read patchOutcome
+		want string
+	}{
+		{name: "pending body", want: store.DashboardLive},
+		{name: "documented disappearance", read: patchOutcome{status: 400, code: 230110}, want: store.DashboardLive},
+		{name: "generic not found", read: patchOutcome{status: 404, code: 230110}, want: store.DashboardQuarantined},
+		{name: "permission refusal", read: patchOutcome{status: 400, code: 230050}, want: store.DashboardQuarantined},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newDashboardEnv(t)
+			snapshot, details := dashboardBlockedFixtures()
+			env.setTasks(snapshot, details)
+			env.pass(t)
+			card := env.card(t)
+			green, err := feishu.RenderDashboardCard(feishu.DashboardCardContent{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, acquired, err := env.db.BeginDashboardPatch(context.Background(), "main-bot", dashboardChat, card.MessageID, card.ContentHash, dashboardFingerprint(green), green); err != nil || !acquired {
+				t.Fatalf("seed patch marker: acquired=%v err=%v", acquired, err)
+			}
+			env.fe.setRemote(card.MessageID, green)
+			env.fe.mu.Lock()
+			env.fe.getOutcomes[card.MessageID] = tc.read
+			env.fe.mu.Unlock()
+			env.reopen(t)
+			env.setTasks(nil, nil)
+			env.pass(t)
+			if row := env.card(t); row.State != tc.want {
+				t.Fatalf("first pass left row in %s, want %s", row.State, tc.want)
+			}
+			wantCreates := 1
+			if tc.read.status == 400 && tc.read.code == 230110 {
+				wantCreates++
+			}
+			if len(env.fe.recordedCreates()) != wantCreates || len(env.fe.recordedPatches()) != 0 {
+				t.Fatal("unexpected write after reconciliation")
+			}
+		})
+	}
+}
+
+func TestDashboardReadRecoveryWithoutAnotherEvent(t *testing.T) {
+	original := dashboardReadRecovery
+	dashboardReadRecovery = 25 * time.Millisecond
+	t.Cleanup(func() { dashboardReadRecovery = original })
+
+	env := newDashboardEnv(t)
+	snapshot, details := dashboardBlockedFixtures()
+	env.setTasks(snapshot, details)
+	env.failSnapshot(http.StatusServiceUnavailable)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- env.app.runAttentionDashboard(ctx, ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitForDashboard(t, func() bool { return env.daemon.snapshotsGetTotal() > 0 }, "startup failed snapshot")
+	env.failSnapshot(0)
+	waitForDashboard(t, func() bool { return len(env.fe.recordedCreates()) == 1 }, "recovered startup creates")
+	env.failDetail("t1", http.StatusServiceUnavailable)
+	snapshot = snapshot[:2]
+	env.setTasks(snapshot, details)
+	snapshotCalls := env.daemon.snapshotsGetTotal()
+	env.bridge.NotifyDashboardRefresh()
+	waitForDashboard(t, func() bool { return env.daemon.snapshotsGetTotal() >= snapshotCalls+2 }, "idle recovery probes after failed event")
+	if len(env.fe.recordedPatches()) != 0 {
+		t.Fatal("incomplete detail reads must preserve the last good view")
+	}
+	env.failDetail("t1", 0)
+	waitForDashboard(t, func() bool { return len(env.fe.recordedPatches()) == 1 }, "recovered detail refreshes")
+}
+
+func TestDashboardWriteRefusalDoesNotScheduleReadRecovery(t *testing.T) {
+	env := newDashboardEnv(t)
+	snapshot, details := dashboardBlockedFixtures()
+	env.setTasks(snapshot, details)
+	env.pass(t)
+	env.fe.scriptPatch("om_dash_1", patchOutcome{status: http.StatusForbidden, code: 99991672})
+	env.setTasks(nil, nil)
+	if incomplete := env.app.dashboardPass(context.Background(), nil); len(incomplete) != 0 {
+		t.Fatal("a write refusal must not schedule automatic refresh")
+	}
+	if n := len(env.fe.recordedPatches()); n != 1 {
+		t.Fatalf("patches=%d, want a single refused write", n)
+	}
+}
+
+func TestDashboardCandidateOverflowDoesNotStarveRoute(t *testing.T) {
+	env := newDashboardEnv(t)
+	var snapshot []string
+	details := make(map[string]string)
+	for i := 1; i <= maxDigestDetailFetches+3; i++ {
+		id := fmt.Sprintf("task%d", i)
+		task := dashboardTaskJSON(id, fmt.Sprintf("%s#%d", digestRepo, i), digestRepo, "needs_input", "", "", i, nil)
+		snapshot = append(snapshot, task)
+		details[id] = digestDetailJSON(task, digestAttentionJSON(int64(i), id, "needs_input", digestFixtureClock))
+	}
+	env.setTasks(snapshot, details)
+	env.pass(t)
+	creates := env.fe.recordedCreates()
+	if len(creates) != 1 || !strings.Contains(creates[0].content, "另有 3 个候选任务未逐项核对") ||
+		strings.Contains(creates[0].content, "无需人工介入") {
+		t.Fatal("a capped scan must publish its confirmed work with a visible overflow notice")
 	}
 }

@@ -8,34 +8,10 @@ package app
 // once best-effort, then updated in place through strict one-shot PATCHes
 // guarded by durable content fingerprints.
 //
-// Dispatch safety model (mirrors the digest's invariant: never blindly
-// retry a write):
-//   - every create/PATCH acquires its durable dispatch marker (CAS on state
-//     + generation) inside the transport's beforeDispatch gate — after
-//     token + request preparation, immediately before the one HTTP request;
-//   - the acknowledged receipt commits the message id and the successful
-//     content hash atomically; a failed receipt persistence quarantines;
-//   - uncertain create outcomes quarantine durably (the card may or may not
-//     exist while we hold no message id — never re-created, never replaced,
-//     across restarts, until a human decides);
-//   - ambiguous PATCH outcomes quarantine durably or reconcile through a
-//     read-only GET with proven remote equality before releasing;
-//   - only the exact documented missing/recalled message response
-//     (Feishu code 230011 at HTTP 400) authorizes a replacement create —
-//     never a generic 404/403/429/5xx, auth failure, malformed or
-//     truncated reply, or timeout;
-//   - the pin is one-shot best-effort: its durable marker commits before
-//     the transport and never retries, so failures only log redacted
-//     warnings while the card remains operable.
-//
-// Refresh triggers are nonblocking capacity-one signals from the bridge
-// (startup bootstrap, SSE resync, task.updated, attention.changed). The
-// loop debounces on a bounded window, coalesces the burst, and a signal
-// arriving during an in-flight refresh is preserved for the next pass.
-// Frames that cannot affect the dashboard (run progress, heartbeats) never
-// signal. Incomplete required reads (node snapshot failures, detail GET
-// failures, exhausted budget) preserve the last good view — the card is
-// never refreshed into a false green or a silently incomplete list.
+// Persisted dispatch markers guard every write. Ambiguous PATCHes reconcile
+// by exact message reads. Expired messages rotate only after the old pin is
+// safely retired. Incomplete reads preserve the confirmed view and wake a
+// bounded recovery cadence for the affected routes.
 
 import (
 	"context"
@@ -57,7 +33,10 @@ import (
 // dashboardDebounce bounds the coalescing window between a wake signal and
 // the refresh pass. A package var so offline tests can shorten it without
 // touching production tuning.
-var dashboardDebounce = 2 * time.Second
+var (
+	dashboardDebounce     = 2 * time.Second
+	dashboardReadRecovery = 30 * time.Second
+)
 
 // dashboardReconcileTimeout bounds one read-only reconciliation GET.
 const dashboardReconcileTimeout = 15 * time.Second
@@ -94,15 +73,27 @@ func (a *App) runAttentionDashboard(drain, _ context.Context) error {
 	if err := a.Store.EnsureDashboardSchema(drain); err != nil {
 		return errors.New("dashboard schema: " + store.RootReactionPersistenceCause(err))
 	}
-	// Startup: one refresh immediately (the bridge bootstrap signal may
-	// still be in flight; the pass is idempotent and coalescing is free).
-	a.dashboardPass(drain)
+	// Only routes with incomplete required reads join the recovery cadence.
+	// An ordinary event still refreshes all enabled routes.
+	incomplete := a.dashboardPass(drain, nil)
 	for drain.Err() == nil {
-		if err := a.Bridge.DashboardRefresh(drain); err != nil {
-			return nil // shutdown: supervision drains
+		wait := drain
+		cancel := func() {}
+		if len(incomplete) > 0 {
+			wait, cancel = context.WithTimeout(drain, dashboardReadRecovery)
 		}
-		// Coalesce the burst within a fixed window. Once the pass starts,
-		// the mailbox holds any new signal for the next refresh.
+		err := a.Bridge.DashboardRefresh(wait)
+		cancel()
+		if drain.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			incomplete = a.dashboardPass(drain, incomplete)
+			continue
+		}
+		if err != nil {
+			return err
+		}
 		timer := time.NewTimer(dashboardDebounce)
 		select {
 		case <-drain.Done():
@@ -111,48 +102,49 @@ func (a *App) runAttentionDashboard(drain, _ context.Context) error {
 		case <-timer.C:
 		}
 		a.Bridge.CoalesceDashboardRefresh()
-		a.dashboardPass(drain)
+		incomplete = a.dashboardPass(drain, nil)
 	}
 	return nil
 }
 
-// dashboardPass performs one refresh over every enabled route, sharing one
-// bounded parallel snapshot pass (and the downstream dependent index) the
-// same way the scheduled digest does.
-func (a *App) dashboardPass(ctx context.Context) {
+// dashboardPass shares one snapshot fanout and returns the routes with
+// incomplete required reads. Pass nil to refresh every enabled route.
+func (a *App) dashboardPass(ctx context.Context, only map[int]bool) map[int]bool {
+	incomplete := make(map[int]bool)
 	var (
 		snapshots     *digestSnapshots
 		downstreamIDs map[string][]string
 	)
-	for _, route := range a.Config.Routes {
+	for i, route := range a.Config.Routes {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		if !route.AttentionDashboard {
+		if !route.AttentionDashboard || (only != nil && !only[i]) {
 			continue
 		}
 		client := a.Routing[lowerRepo(route.Repo)]
-		if client == nil {
-			a.logger().Warn("dashboard route has no owning daemon node", "repo", route.Repo)
-			continue
-		}
 		bot := a.Bots[route.Bot]
-		if bot == nil {
-			a.logger().Warn("dashboard route references unknown bot", "bot", route.Bot, "repo", route.Repo)
+		if client == nil || bot == nil {
+			a.logger().Warn("dashboard route lacks a daemon owner or bot", "repo", route.Repo, "bot", route.Bot)
 			continue
 		}
 		if snapshots == nil {
 			snapshots = a.digestNodeSnapshots(ctx)
 			for _, snapshot := range snapshots.byNode {
 				if !dashboardSnapshotComplete(snapshot) {
+					snapshots.failed = append(snapshots.failed, snapshot.nodeID)
 					a.logger().Warn("dashboard snapshot incomplete; keeping the last good view", "node", snapshot.nodeID)
-					return
 				}
 			}
-			downstreamIDs = digestDownstreamIDs(snapshots)
+			if !snapshots.partial() {
+				downstreamIDs = digestDownstreamIDs(snapshots)
+			}
 		}
-		a.dashboardRouteRefresh(ctx, bot, route, client, snapshots, downstreamIDs)
+		if a.dashboardRouteRefresh(ctx, bot, route, client, snapshots, downstreamIDs) {
+			incomplete[i] = true
+		}
 	}
+	return incomplete
 }
 
 func dashboardSnapshotComplete(snapshot *digestSnapshot) bool {
@@ -266,33 +258,34 @@ func dashboardItemLine(it dashboardItemView) string {
 // node's snapshot: candidates in attention states are confirmed against the
 // live detail's open attention (kind + task identity + canonical issue key,
 // state and repo) exactly like the scheduled digest. There is no minimum
-// age, no mentions and no binding reads. complete=false reports that a
-// required read failed or was skipped (own node invisible, any configured
-// node invisible — which would understate the downstream counts — or a
-// detail GET failure / exhausted budget); the caller must then preserve the
-// last good view instead of refreshing.
+// age, there are no mention or binding reads. Failed required reads keep
+// the last good view. Candidates beyond the detail display budget are
+// reported separately as unverified.
 func (a *App) dashboardRouteItems(ctx context.Context, client *daemonclient.Client, route config.Route,
-	snapshots *digestSnapshots, downstreamIDs map[string][]string) ([]dashboardItemView, bool) {
-	complete := snapshots != nil && !snapshots.partial()
-	if client == nil || snapshots == nil {
-		return nil, false
+	snapshots *digestSnapshots, downstreamIDs map[string][]string) ([]dashboardItemView, int, bool) {
+	if snapshots.partial() {
+		return nil, 0, false
 	}
+	complete := true
 	node := snapshots.snapshot(client.ID())
 	if node == nil {
 		// The route's own node is invisible: nothing can be confirmed live.
-		return nil, false
+		return nil, 0, false
 	}
 	routeRepo, err := store.CanonicalRepo(route.Repo)
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
 	// A slow node must not consume the pass: bound the whole per-route
 	// detail scan in addition to each GET's own timeout.
 	scanCtx, cancelScan := context.WithTimeout(ctx, digestRouteScanTimeout)
 	defer cancelScan()
 
-	var items []dashboardItemView
-	detailBudget := maxDigestDetailFetches
+	type candidate struct {
+		task      daemonclient.Task
+		key, kind string
+	}
+	var candidates []candidate
 	for _, task := range node.tasks {
 		kind, ok := digestAttentionStates[task.State]
 		if !ok || !strings.EqualFold(strings.TrimSpace(task.Repo), routeRepo) {
@@ -310,11 +303,17 @@ func (a *App) dashboardRouteItems(ctx context.Context, client *daemonclient.Clie
 			complete = false
 			continue
 		}
-		if scanCtx.Err() != nil || detailBudget == 0 {
+		candidates = append(candidates, candidate{task, listedKey, kind})
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].key < candidates[j].key })
+	limit := min(len(candidates), maxDigestDetailFetches)
+	var items []dashboardItemView
+	for _, candidate := range candidates[:limit] {
+		task, listedKey, kind := candidate.task, candidate.key, candidate.kind
+		if scanCtx.Err() != nil {
 			complete = false
 			continue
 		}
-		detailBudget--
 		detailCtx, cancel := context.WithTimeout(scanCtx, digestDetailTimeout)
 		detail, err := client.Task(detailCtx, task.ID)
 		cancel()
@@ -349,15 +348,14 @@ func (a *App) dashboardRouteItems(ctx context.Context, client *daemonclient.Clie
 			downstreamIDs: downstreamIDs[key],
 		})
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].key < items[j].key })
-	return items, complete
+	return items, len(candidates) - limit, complete
 }
 
 // dashboardCardContent renders the trusted card body for a scan result.
 // Zero items yields the green empty view; the renderer picks the header
 // title and color, and applies its own overflow budget.
-func dashboardCardContent(items []dashboardItemView) feishu.DashboardCardContent {
-	card := feishu.DashboardCardContent{}
+func dashboardCardContent(items []dashboardItemView, unverified int) feishu.DashboardCardContent {
+	card := feishu.DashboardCardContent{Unverified: unverified}
 	for _, it := range items {
 		card.Items = append(card.Items, feishu.DashboardItem{
 			Line:      dashboardItemLine(it),
@@ -397,113 +395,147 @@ func dashboardUUIDKey(bot, chatID, cause string) string {
 // route's live state: restart-safety quarantine, optional read-only
 // reconciliation, the bounded scan, and the guarded create/PATCH dispatch.
 func (a *App) dashboardRouteRefresh(ctx context.Context, bot *feishu.Client, route config.Route,
-	client *daemonclient.Client, snapshots *digestSnapshots, downstreamIDs map[string][]string) {
+	client *daemonclient.Client, snapshots *digestSnapshots, downstreamIDs map[string][]string) bool {
 	card, err := a.Store.DashboardCard(ctx, route.Bot, route.ChatID)
 	if err != nil {
 		a.logger().Warn("dashboard card lookup failed", "repo", route.Repo,
 			"cause", store.RootReactionPersistenceCause(err))
-		return
+		return false
 	}
 	if card != nil {
 		switch card.State {
 		case store.DashboardCreating, store.DashboardPatching:
-			// The serialized loop never observes its own dispatch, so an
-			// in-flight row is a previous run's crash leftover: its POST may
-			// or may not have landed and the outcome is unknown. Durable
-			// quarantine across restarts and replacement.
+			// A marker found outside a dispatch can be a crash leftover.
+			// Reconcile a known message immediately, even on an idle startup.
 			if err := a.Store.QuarantineDashboard(ctx, route.Bot, route.ChatID, card.Generation,
 				"in-flight write from a previous run"); err != nil {
 				a.logger().Warn("dashboard leftover quarantine failed", "repo", route.Repo,
 					"cause", store.RootReactionPersistenceCause(err))
-				return
+				return false
 			}
-			a.logger().Warn("dashboard card quarantined; in-flight write from a previous run", "repo", route.Repo)
-			return
-		case store.DashboardQuarantined:
-			if !a.dashboardReconcile(ctx, bot, route, card) {
-				return // still quarantined: no dispatch
+			card.State = store.DashboardQuarantined
+			fallthrough
+		case store.DashboardQuarantined, store.DashboardUnpinning:
+			var readIncomplete bool
+			card, readIncomplete = a.dashboardReconcile(ctx, bot, route, card)
+			if card == nil {
+				return readIncomplete
 			}
-			if card, err = a.Store.DashboardCard(ctx, route.Bot, route.ChatID); err != nil || card == nil ||
-				card.State != store.DashboardLive {
-				a.logger().Warn("dashboard card state after reconciliation is unusable", "repo", route.Repo,
-					"cause", store.RootReactionPersistenceCause(err))
-				return
-			}
-		}
-		// A live row whose pin never started (e.g. the process crashed after
-		// the create receipt) may still attempt its FIRST pin: the one-shot
-		// marker makes that attempt single-fire, while pinning, pinned and
-		// failed rows never repeat it.
-		if card.State == store.DashboardLive && card.MessageID != "" && card.PinState == store.DashboardPinPending {
-			a.dashboardDispatchPin(ctx, bot, route, card.MessageID)
 		}
 	}
 
-	items, complete := a.dashboardRouteItems(ctx, client, route, snapshots, downstreamIDs)
+	items, unverified, complete := a.dashboardRouteItems(ctx, client, route, snapshots, downstreamIDs)
 	if !complete {
-		// Preserve the last good view: never refresh into a false green or
-		// a silently incomplete list.
 		a.logger().Warn("dashboard reads incomplete; keeping the last good view", "repo", route.Repo)
-		return
+		return true
 	}
-	rendered, err := feishu.RenderDashboardCard(dashboardCardContent(items))
+	rendered, err := feishu.RenderDashboardCard(dashboardCardContent(items, unverified))
 	if err != nil {
 		a.logger().Warn("dashboard render failed; keeping the last good view", "repo", route.Repo, "cause", err.Error())
-		return
+		return false
 	}
 	hash := dashboardFingerprint(rendered)
-
+	if card != nil && card.State == store.DashboardRetiring {
+		if !a.dashboardRetire(ctx, bot, route, card) {
+			return false
+		}
+		card = dashboardReplacement(card)
+	}
 	switch {
 	case card == nil || card.State == store.DashboardAbsent:
-		if len(items) == 0 {
-			return // create only for actionable work
+		if len(items) == 0 && (card == nil || !strings.HasPrefix(card.Cause, store.DashboardReplacedCausePrefix)) {
+			return false // A new route needs confirmed actionable work to create.
 		}
 		a.dashboardDispatchCreate(ctx, bot, route, card, rendered, hash)
 	case card.State == store.DashboardLive:
-		if card.ContentHash == hash {
-			return // unchanged: the guarded fingerprint suppresses the PATCH
+		if card.ContentHash != hash {
+			a.dashboardDispatchPatch(ctx, bot, route, card, rendered, hash)
+		} else if card.PinState == store.DashboardPinPending {
+			a.dashboardDispatchPin(ctx, bot, route, card.MessageID)
 		}
-		a.dashboardDispatchPatch(ctx, bot, route, card, rendered, hash)
 	}
+	return false
 }
 
-// dashboardReconcile attempts the read-only reconciliation of a quarantined
-// card. It runs only for a quarantined PATCH whose message id and intended
-// content are both known — an uncertain create holds no message id and
-// stays quarantined for human action. The GET never retries within the
-// call; a failure keeps the quarantine for a later pass. The quarantine is
-// released only on proven remote equality with the intended (pending)
-// content — the read-only GET must show that the ambiguous PATCH is exactly
-// the current remote view. Equality with the last acknowledged view alone
-// proves nothing (a write that timed out may still be in flight server-side
-// and land later, and an old view cannot rule that out), so it never
-// releases; neither does any other remote content. The release presents the
-// quarantined attempt's identity (generation + pending fingerprint).
-func (a *App) dashboardReconcile(ctx context.Context, bot *feishu.Client, route config.Route, card *store.DashboardCard) bool {
+func dashboardReplacement(card *store.DashboardCard) *store.DashboardCard {
+	return &store.DashboardCard{State: store.DashboardAbsent, Cause: store.DashboardReplacedCausePrefix + card.MessageID}
+}
+
+// dashboardReconcile uses exact message disappearance or the intended PATCH
+// body as proof. Old content cannot rule out a delayed write.
+func (a *App) dashboardReconcile(ctx context.Context, bot *feishu.Client, route config.Route, card *store.DashboardCard) (*store.DashboardCard, bool) {
 	if card.MessageID == "" || card.PendingContent == "" || card.PendingHash == "" {
 		a.logger().Warn("dashboard card quarantined; uncertain create needs human reconciliation",
 			"repo", route.Repo, "cause", card.Cause)
-		return false
+		return nil, false
 	}
 	getCtx, cancel := context.WithTimeout(ctx, dashboardReconcileTimeout)
 	remote, err := bot.GetCardMessage(getCtx, card.MessageID)
 	cancel()
+	if errors.Is(err, feishu.ErrDashboardCardMissing) {
+		if err := a.Store.ReleaseDashboardReplacement(ctx, route.Bot, route.ChatID, card.Generation, card.MessageID); err != nil {
+			a.logger().Warn("dashboard disappearance receipt could not be saved", "repo", route.Repo,
+				"cause", store.RootReactionPersistenceCause(err))
+			return nil, false
+		}
+		return dashboardReplacement(card), false
+	}
+	if card.State == store.DashboardUnpinning {
+		a.logDashboardRetirement(route, card.MessageID, err)
+		return nil, false
+	}
 	if err != nil {
 		a.logger().Warn("dashboard reconciliation read failed; quarantine kept",
 			"repo", route.Repo, "cause", err.Error())
-		return false
+		return nil, true
 	}
-	if feishu.DashboardContentEqual(remote, card.PendingContent) {
-		if err := a.Store.ReleaseDashboardQuarantine(ctx, route.Bot, route.ChatID, card.Generation, card.PendingHash, card.PendingContent); err != nil {
-			a.logger().Warn("dashboard reconciliation release failed; quarantine kept", "repo", route.Repo,
-				"cause", store.RootReactionPersistenceCause(err))
+	if !feishu.DashboardContentEqual(remote, card.PendingContent) {
+		a.logger().Warn("dashboard reconciliation found a different remote view; quarantine kept", "repo", route.Repo)
+		return nil, false
+	}
+	if err := a.Store.ReleaseDashboardQuarantine(ctx, route.Bot, route.ChatID, card.Generation, card.PendingHash, card.PendingContent); err != nil {
+		a.logger().Warn("dashboard reconciliation release failed; quarantine kept", "repo", route.Repo,
+			"cause", store.RootReactionPersistenceCause(err))
+		return nil, false
+	}
+	card.State = store.DashboardLive
+	card.Content, card.ContentHash = card.PendingContent, card.PendingHash
+	return card, false
+}
+
+// dashboardRetire only releases an expired card after a confirmed unpin or
+// when the durable pin outcome proves the bridge never pinned this message.
+func (a *App) dashboardRetire(ctx context.Context, bot *feishu.Client, route config.Route, card *store.DashboardCard) bool {
+	if card.PinState != store.DashboardPinPending && card.PinState != store.DashboardPinRefused {
+		unpinCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+		err := bot.UnpinDashboardCard(unpinCtx, card.MessageID, func(gateCtx context.Context) error {
+			if err := a.Store.BeginDashboardUnpin(gateCtx, route.Bot, route.ChatID, card.Generation, card.MessageID); err != nil {
+				return errors.New("dashboard unpin claim: " + store.RootReactionPersistenceCause(err))
+			}
+			return nil
+		})
+		cancel()
+		if err != nil {
+			a.logDashboardRetirement(route, card.MessageID, err)
 			return false
 		}
-		a.logger().Info("dashboard card reconciled; quarantined patch is the remote view", "repo", route.Repo)
-		return true
 	}
-	a.logger().Warn("dashboard reconciliation found a different remote view; quarantine kept", "repo", route.Repo)
-	return false
+	if err := a.persistRootReactionOutcome(func(persistCtx context.Context) error {
+		return a.Store.ReleaseDashboardUnpinned(persistCtx, route.Bot, route.ChatID, card.Generation, card.MessageID)
+	}); err != nil {
+		a.logDashboardRetirement(route, card.MessageID, errors.New(store.RootReactionPersistenceCause(err)))
+		return false
+	}
+	return true
+}
+
+func (a *App) logDashboardRetirement(route config.Route, messageID string, err error) {
+	cause := "old dashboard message still exists"
+	if err != nil {
+		cause = err.Error()
+	}
+	a.logger().Warn("dashboard rotation parked; ask a chat administrator to recall the old dashboard, then restart the bridge if no task event arrives",
+		"repo", route.Repo, "message_id", messageID, "cause", cause)
 }
 
 // dashboardDispatchCreate performs the card create with the durable CAS
@@ -614,6 +646,9 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 			return
 		}
 		a.logger().Info("dashboard card updated", "repo", route.Repo)
+		if card.PinState == store.DashboardPinPending {
+			a.dashboardDispatchPin(ctx, bot, route, card.MessageID)
+		}
 	case errors.Is(err, errDashboardClaimBlocked):
 		a.logger().Warn("dashboard patch blocked; claimed elsewhere", "repo", route.Repo)
 	case !claimed:
@@ -633,11 +668,20 @@ func (a *App) dashboardDispatchPatch(ctx context.Context, bot *feishu.Client, ro
 				"cause", store.RootReactionPersistenceCause(rerr))
 			return
 		}
-		replacement := &store.DashboardCard{
-			Bot: route.Bot, ChatID: route.ChatID,
-			Cause: store.DashboardReplacedCausePrefix + card.MessageID,
+		a.dashboardDispatchCreate(ctx, bot, route, dashboardReplacement(card), rendered, hash)
+	case errors.Is(err, feishu.ErrDashboardCardExpired):
+		if rerr := persist(func(persistCtx context.Context) error {
+			return a.Store.MarkDashboardRetiring(persistCtx, route.Bot, route.ChatID, generation, card.MessageID)
+		}); rerr != nil {
+			a.logger().Warn("dashboard expiration persist failed", "repo", route.Repo,
+				"cause", store.RootReactionPersistenceCause(rerr))
+			return
 		}
-		a.dashboardDispatchCreate(ctx, bot, route, replacement, rendered, hash)
+		retiring := *card
+		retiring.Generation = generation
+		if a.dashboardRetire(ctx, bot, route, &retiring) {
+			a.dashboardDispatchCreate(ctx, bot, route, dashboardReplacement(card), rendered, hash)
+		}
 	case errors.Is(err, feishu.ErrDashboardCardRefused):
 		// Definite not-applied refusal: the card stays operable with its
 		// acknowledged view; the next refresh retries from the same
@@ -688,6 +732,9 @@ func (a *App) dashboardDispatchPin(ctx context.Context, bot *feishu.Client, rout
 		return
 	}
 	ferr := a.persistRootReactionOutcome(func(persistCtx context.Context) error {
+		if errors.Is(err, feishu.ErrDashboardPinRefused) {
+			return a.Store.RefuseDashboardPin(persistCtx, route.Bot, route.ChatID, messageID)
+		}
 		return a.Store.FinishDashboardPin(persistCtx, route.Bot, route.ChatID, messageID, err == nil)
 	})
 	if ferr != nil {

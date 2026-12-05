@@ -407,3 +407,262 @@ func TestDashboardSchemaFreshDatabaseHasTable(t *testing.T) {
 		t.Fatalf("fresh database lacks dashboard_cards: tables=%d err=%v", tables, err)
 	}
 }
+
+// seedDashboardLive creates a live card row and returns its generation.
+func seedDashboardLive(t *testing.T, db *Store, bot, chat, messageID string) string {
+	t.Helper()
+	gen, acquired, err := db.BeginDashboardCreate(context.Background(), bot, chat, "hash-a", "content-a")
+	if err != nil || !acquired {
+		t.Fatalf("seed create: %v %v", acquired, err)
+	}
+	if err := db.CompleteDashboardCreate(context.Background(), bot, chat, gen, messageID); err != nil {
+		t.Fatalf("seed receipt: %v", err)
+	}
+	return gen
+}
+
+// seedDashboardPatching moves a live card into patching and returns the
+// patch generation.
+func seedDashboardPatching(t *testing.T, db *Store, bot, chat, messageID, pinState string) string {
+	t.Helper()
+	seedDashboardLive(t, db, bot, chat, messageID)
+	ctx := context.Background()
+	if pinState != DashboardPinPending {
+		if acquired, err := db.BeginDashboardPin(ctx, bot, chat, messageID); err != nil || !acquired {
+			t.Fatalf("seed pin: %v %v", acquired, err)
+		}
+	}
+	switch pinState {
+	case DashboardPinRefused:
+		if err := db.RefuseDashboardPin(ctx, bot, chat, messageID); err != nil {
+			t.Fatal(err)
+		}
+	case DashboardPinPinned, DashboardPinFailed:
+		if err := db.FinishDashboardPin(ctx, bot, chat, messageID, pinState == DashboardPinPinned); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gen, acquired, err := db.BeginDashboardPatch(context.Background(), bot, chat, messageID, "hash-a", "hash-b", "content-b")
+	if err != nil || !acquired {
+		t.Fatalf("seed patch: %v %v", acquired, err)
+	}
+	return gen
+}
+
+// TestDashboardRetireUnpinRefuseLifecycle pins the retiring → unpinning
+// lifecycle and the pin refusal marker: every step is an exact CAS on
+// state + generation + message id (+ pin marker), wrong identities are
+// conflicts, and only a dispatched, not-definitively-refused pin may unpin.
+func TestDashboardRetireUnpinRefuseLifecycle(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	bot, chat := dashboardKey("main-bot", "oc_chat")
+
+	pgen := seedDashboardPatching(t, db, bot, chat, "om_card_1", DashboardPinPinning)
+
+	// Marking retiring requires the exact generation and message id.
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, "wrong-gen", "om_card_1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign generation retiring: %v", err)
+	}
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_other"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("wrong message id retiring: %v", err)
+	}
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, "", "om_card_1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("empty identity retiring: %v", err)
+	}
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+		t.Fatalf("mark retiring: %v", err)
+	}
+	card, err := db.DashboardCard(ctx, bot, chat)
+	if err != nil || card.State != DashboardRetiring || card.Generation != pgen || card.PinState != DashboardPinPinning {
+		t.Fatalf("retiring row: %+v err=%v", card, err)
+	}
+	// Retiring is terminal for the dispatch path: no new patch may begin.
+	if _, acquired, err := db.BeginDashboardPatch(ctx, bot, chat, "om_card_1", "hash-b", "hash-c", "c"); err != nil || acquired {
+		t.Fatalf("patch while retiring: %v %v", acquired, err)
+	}
+
+	// Unpinning requires a dispatched (pinning/pinned), not refused pin.
+	if err := db.BeginDashboardUnpin(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+		t.Fatalf("begin unpin from pinning: %v", err)
+	}
+	card, err = db.DashboardCard(ctx, bot, chat)
+	if err != nil || card.State != DashboardUnpinning {
+		t.Fatalf("unpinning row: %+v err=%v", card, err)
+	}
+
+	// A refused pin is never unpin-eligible: seed a second route.
+	pgen2 := seedDashboardPatching(t, db, "other-bot", "oc_other", "om_card_2", DashboardPinRefused)
+	if err := db.RefuseDashboardPin(ctx, "other-bot", "oc_other", "om_card_2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("refusal is terminal: %v", err)
+	}
+	card, err = db.DashboardCard(ctx, "other-bot", "oc_other")
+	if err != nil || card.PinState != DashboardPinRefused {
+		t.Fatalf("refused pin row: %+v err=%v", card, err)
+	}
+	if err := db.MarkDashboardRetiring(ctx, "other-bot", "oc_other", pgen2, "om_card_2"); err != nil {
+		t.Fatalf("mark retiring 2: %v", err)
+	}
+	if err := db.BeginDashboardUnpin(ctx, "other-bot", "oc_other", pgen2, "om_card_2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("refused pin must not unpin: %v", err)
+	}
+}
+
+// TestDashboardReplacementReleaseFromRetiringStates pins the
+// proven-disappearance release across every card-holding state, its exact
+// generation + message id identity, and the pin reset.
+func TestDashboardReplacementReleaseFromRetiringStates(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range []string{DashboardPatching, DashboardQuarantined, DashboardRetiring, DashboardUnpinning} {
+		t.Run(state, func(t *testing.T) {
+			db := openTestStore(t)
+			bot, chat := dashboardKey("main-bot", "oc_chat")
+			pinState := DashboardPinPending
+			if state == DashboardUnpinning {
+				pinState = DashboardPinFailed
+			}
+			pgen := seedDashboardPatching(t, db, bot, chat, "om_card_1", pinState)
+			switch state {
+			case DashboardQuarantined:
+				if err := db.QuarantineDashboard(ctx, bot, chat, pgen, "patch unknown"); err != nil {
+					t.Fatal(err)
+				}
+			case DashboardRetiring:
+				if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+					t.Fatal(err)
+				}
+			case DashboardUnpinning:
+				if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.BeginDashboardUnpin(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Identity: a foreign generation or the wrong message id never
+			// releases; an empty generation is refused outright.
+			if err := db.ReleaseDashboardReplacement(ctx, bot, chat, "wrong-gen", "om_card_1"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("foreign generation release: %v", err)
+			}
+			if err := db.ReleaseDashboardReplacement(ctx, bot, chat, pgen, "om_other"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("wrong message id release: %v", err)
+			}
+			if err := db.ReleaseDashboardReplacement(ctx, bot, chat, "", "om_card_1"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("empty generation release: %v", err)
+			}
+			if err := db.ReleaseDashboardReplacement(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+				t.Fatalf("proven disappearance release: %v", err)
+			}
+			card, err := db.DashboardCard(ctx, bot, chat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if card.State != DashboardAbsent || card.MessageID != "" || card.ContentHash != "" ||
+				card.Content != "" || card.PendingHash != "" || card.Generation != "" ||
+				card.PinState != DashboardPinPending ||
+				card.Cause != DashboardReplacedCausePrefix+"om_card_1" {
+				t.Fatalf("released row: %+v", card)
+			}
+		})
+	}
+}
+
+// TestDashboardUnpinnedFastPath pins the guarded no-pin release: retiring
+// releases only while the pin was never dispatched (pending) or was
+// definitively refused, or from unpinning after the affirmative ack; a
+// dispatched pin (pinning/pinned) must take the unpin round trip instead.
+func TestDashboardUnpinnedFastPath(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	bot, chat := dashboardKey("main-bot", "oc_chat")
+
+	// retiring + pending: the fast path releases.
+	pgen := seedDashboardPatching(t, db, bot, chat, "om_card_1", DashboardPinPending)
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+		t.Fatal(err)
+	}
+	if acquired, err := db.BeginDashboardPin(ctx, bot, chat, "om_card_1"); err != nil || acquired {
+		t.Fatalf("pin must not start during retirement: %v %v", acquired, err)
+	}
+	if err := db.ReleaseDashboardUnpinned(ctx, bot, chat, "wrong-gen", "om_card_1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign generation: %v", err)
+	}
+	if err := db.ReleaseDashboardUnpinned(ctx, bot, chat, pgen, "om_card_1"); err != nil {
+		t.Fatalf("pending fast path: %v", err)
+	}
+	card, err := db.DashboardCard(ctx, bot, chat)
+	if err != nil || card.State != DashboardAbsent || card.PinState != DashboardPinPending ||
+		card.Cause != DashboardReplacedCausePrefix+"om_card_1" {
+		t.Fatalf("released row: %+v err=%v", card, err)
+	}
+
+	// retiring + refused: the fast path releases too.
+	pgen = seedDashboardPatching(t, db, bot, chat, "om_card_2", DashboardPinRefused)
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_card_2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReleaseDashboardUnpinned(ctx, bot, chat, pgen, "om_card_2"); err != nil {
+		t.Fatalf("refused fast path: %v", err)
+	}
+
+	// retiring + pinned: NOT the fast path — the unpin round trip owns it.
+	pgen = seedDashboardPatching(t, db, bot, chat, "om_card_3", DashboardPinPinned)
+	if err := db.MarkDashboardRetiring(ctx, bot, chat, pgen, "om_card_3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReleaseDashboardUnpinned(ctx, bot, chat, pgen, "om_card_3"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("dispatched pin must not fast-path: %v", err)
+	}
+	// After the unpin begins, the affirmative-ack release works.
+	if err := db.BeginDashboardUnpin(ctx, bot, chat, pgen, "om_card_3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReleaseDashboardUnpinned(ctx, bot, chat, pgen, "om_card_3"); err != nil {
+		t.Fatalf("unpinning affirmative release: %v", err)
+	}
+	card, err = db.DashboardCard(ctx, bot, chat)
+	if err != nil || card.State != DashboardAbsent {
+		t.Fatalf("row after affirmative release: %+v err=%v", card, err)
+	}
+}
+
+// TestDashboardRetiringSurvivesReopen pins that the retiring, unpinning and
+// pin-refused markers are durable across SQLite close+reopen, with their
+// generation identity intact.
+func TestDashboardRetiringSurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bridge.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgen := seedDashboardPatching(t, db, "main-bot", "oc_chat", "om_card_1", DashboardPinPinning)
+	if err := db.MarkDashboardRetiring(ctx, "main-bot", "oc_chat", pgen, "om_card_1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BeginDashboardUnpin(ctx, "main-bot", "oc_chat", pgen, "om_card_1"); err != nil {
+		t.Fatal(err)
+	}
+	seedDashboardPatching(t, db, "other-bot", "oc_other", "om_card_2", DashboardPinRefused)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	card, err := reopened.DashboardCard(ctx, "main-bot", "oc_chat")
+	if err != nil || card.State != DashboardUnpinning || card.Generation != pgen ||
+		card.MessageID != "om_card_1" || card.PinState != DashboardPinPinning {
+		t.Fatalf("unpinning lost across reopen: %+v err=%v", card, err)
+	}
+	other, err := reopened.DashboardCard(ctx, "other-bot", "oc_other")
+	if err != nil || other.PinState != DashboardPinRefused {
+		t.Fatalf("pin refusal lost across reopen: %+v err=%v", other, err)
+	}
+	// The reopened unpinning row is still releasable by exact identity.
+	if err := reopened.ReleaseDashboardReplacement(ctx, "main-bot", "oc_chat", pgen, "om_card_1"); err != nil {
+		t.Fatalf("release after reopen: %v", err)
+	}
+}

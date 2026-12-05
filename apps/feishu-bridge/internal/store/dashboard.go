@@ -44,6 +44,14 @@ const (
 	// PATCH, or failed receipt persistence). Never dispatched again until
 	// the documented reconciliation or a human action releases it.
 	DashboardQuarantined = "quarantined"
+	// DashboardRetiring: the exact card message was proven missing/recalled
+	// (or is otherwise being retired); the unpin-or-fast-path release decides
+	// between a clean replacement release and an unpin round trip.
+	DashboardRetiring = "retiring"
+	// DashboardUnpinning: the one-shot unpin DELETE for the retired card's
+	// old pin is (or was) in flight; the strict receipt or the proven GET
+	// disappearance releases the replacement.
+	DashboardUnpinning = "unpinning"
 )
 
 // Dashboard pin marker states (dashboard_cards.pin_state). The pin is
@@ -55,6 +63,10 @@ const (
 	DashboardPinPinning = "pinning"
 	DashboardPinPinned  = "pinned"
 	DashboardPinFailed  = "failed"
+	// DashboardPinRefused records a Feishu-confirmed pin permission refusal
+	// (structured 400/403 business codes): terminal for the pin, and one of
+	// the pin states the retiring fast path may release from.
+	DashboardPinRefused = "refused"
 )
 
 // DashboardReplacedCausePrefix marks the replacement lineage stored in
@@ -335,12 +347,19 @@ func (s *Store) ReleaseDashboardPatch(ctx context.Context, bot, chatID, generati
 }
 
 // ReleaseDashboardReplacement performs the authorized replacement release:
-// the exact documented missing/recalled message response proved the card
-// is gone, so the row returns to absent with every card field cleared and
-// the pin reset — the next actionable refresh creates a fresh card. The
-// replaced message id is recorded as the replacement lineage in cause so
-// the replacement create's UUID stays distinct from the dead card's.
+// an exact disappearance of THIS card message was proven — either by the
+// official missing/recalled PATCH response, or by the strict read-only GET
+// (deleted marker / exact deletion code) — so the row returns to absent
+// from any of the card-holding states (patching, quarantined, retiring,
+// unpinning). The release must present the nonempty owning generation and
+// the exact replaced message id; the pin marker is reset to pending so the
+// fresh card is pinned anew, and the replaced message id is recorded as the
+// replacement lineage in cause so the replacement create's UUID stays
+// distinct from the dead card's.
 func (s *Store) ReleaseDashboardReplacement(ctx context.Context, bot, chatID, generation, oldMessageID string) error {
+	if generation == "" {
+		return fmt.Errorf("%w: dashboard replacement requires the owning generation", ErrConflict)
+	}
 	if oldMessageID == "" {
 		return fmt.Errorf("%w: dashboard replacement requires the replaced message id", ErrConflict)
 	}
@@ -349,8 +368,9 @@ func (s *Store) ReleaseDashboardReplacement(ctx context.Context, bot, chatID, ge
 		res, err := tx.Exec(
 			"UPDATE dashboard_cards SET state='absent', message_id='', content_hash='', content='', "+
 				"pending_hash='', pending_content='', generation='', pin_state=?, cause=?, updated_at=? "+
-				"WHERE bot=? AND chat_id=? AND state='patching' AND generation=?",
-			DashboardPinPending, dashboardCause(cause), ms(s.now()), bot, chatID, generation)
+				"WHERE bot=? AND chat_id=? AND message_id=? AND generation=? "+
+				"AND state IN ('patching','quarantined','retiring','unpinning')",
+			DashboardPinPending, dashboardCause(cause), ms(s.now()), bot, chatID, oldMessageID, generation)
 		if err != nil {
 			return err
 		}
@@ -421,6 +441,30 @@ func (s *Store) ReleaseDashboardQuarantine(ctx context.Context, bot, chatID, gen
 	})
 }
 
+// RefuseDashboardPin records a Feishu-confirmed pin permission refusal
+// (structured 400/403 business codes surfaced by the transport as
+// ErrDashboardPinRefused) with the same CAS shape as FinishDashboardPin:
+// only an in-flight pinning marker for the exact message id transitions,
+// to the terminal DashboardPinRefused. Like every post-pending pin state it
+// is never retried.
+func (s *Store) RefuseDashboardPin(ctx context.Context, bot, chatID, messageID string) error {
+	return s.Change(ctx, func(tx *Tx) error {
+		res, err := tx.Exec(
+			"UPDATE dashboard_cards SET pin_state=?, updated_at=? "+
+				"WHERE bot=? AND chat_id=? AND message_id=? AND pin_state='pinning'",
+			DashboardPinRefused, ms(s.now()), bot, chatID, messageID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: dashboard pin refusal raced or was already terminal", ErrConflict)
+		}
+		return nil
+	})
+}
+
 // BeginDashboardPin compare-and-sets the one-shot pin marker
 // pending → pinning for the exact card message id. acquired=false (or a
 // stale pinning left by a crashed process) means the pin was already
@@ -430,7 +474,7 @@ func (s *Store) BeginDashboardPin(ctx context.Context, bot, chatID, messageID st
 	err := s.Change(ctx, func(tx *Tx) error {
 		res, err := tx.Exec(
 			"UPDATE dashboard_cards SET pin_state='pinning', updated_at=? "+
-				"WHERE bot=? AND chat_id=? AND message_id=? AND pin_state='pending'",
+				"WHERE bot=? AND chat_id=? AND message_id=? AND state='live' AND pin_state='pending'",
 			ms(s.now()), bot, chatID, messageID)
 		if err != nil {
 			return err
@@ -465,6 +509,89 @@ func (s *Store) FinishDashboardPin(ctx context.Context, bot, chatID, messageID s
 			return err
 		} else if n != 1 {
 			return fmt.Errorf("%w: dashboard pin finalize raced or was already terminal", ErrConflict)
+		}
+		return nil
+	})
+}
+
+// MarkDashboardRetiring compare-and-sets an in-flight PATCH row to
+// retiring: the exact card message was proven missing/recalled (official
+// PATCH disappearance response), so the row leaves the dispatching path and
+// enters the unpin-or-fast-path release. Only the owning generation and the
+// exact message id may mark it.
+func (s *Store) MarkDashboardRetiring(ctx context.Context, bot, chatID, generation, messageID string) error {
+	if generation == "" || messageID == "" {
+		return fmt.Errorf("%w: dashboard retiring requires the owning generation and the exact message id", ErrConflict)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		res, err := tx.Exec(
+			"UPDATE dashboard_cards SET state='retiring', updated_at=? "+
+				"WHERE bot=? AND chat_id=? AND state='patching' AND generation=? AND message_id=?",
+			ms(s.now()), bot, chatID, generation, messageID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: dashboard retiring raced or was superseded", ErrConflict)
+		}
+		return nil
+	})
+}
+
+// BeginDashboardUnpin compare-and-sets retiring → unpinning, and only when
+// the old card's pin might have landed. Older failed markers include
+// uncertain outcomes. A pending or refused pin needs no unpin round trip
+// — the guarded fast path (ReleaseDashboardUnpinned) releases directly.
+func (s *Store) BeginDashboardUnpin(ctx context.Context, bot, chatID, generation, messageID string) error {
+	if generation == "" || messageID == "" {
+		return fmt.Errorf("%w: dashboard unpin requires the owning generation and the exact message id", ErrConflict)
+	}
+	return s.Change(ctx, func(tx *Tx) error {
+		res, err := tx.Exec(
+			"UPDATE dashboard_cards SET state='unpinning', updated_at=? "+
+				"WHERE bot=? AND chat_id=? AND state='retiring' AND generation=? AND message_id=? "+
+				"AND pin_state IN ('pinning','pinned','failed')",
+			ms(s.now()), bot, chatID, generation, messageID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: dashboard unpin raced or the old pin was never dispatched", ErrConflict)
+		}
+		return nil
+	})
+}
+
+// ReleaseDashboardUnpinned is the stronger-guarded no-pin fast path. It
+// releases the replacement only from retiring while the pin was never
+// dispatched (pending) or was definitively refused, or from unpinning after
+// the affirmative unpin receipt the caller presents; the owning generation
+// and the exact message id are mandatory. Any other state or pin marker is
+// a conflict — the proven-disappearance release
+// (ReleaseDashboardReplacement) owns those transitions.
+func (s *Store) ReleaseDashboardUnpinned(ctx context.Context, bot, chatID, generation, messageID string) error {
+	if generation == "" || messageID == "" {
+		return fmt.Errorf("%w: dashboard unpinned release requires the owning generation and the exact message id", ErrConflict)
+	}
+	cause := DashboardReplacedCausePrefix + messageID
+	return s.Change(ctx, func(tx *Tx) error {
+		res, err := tx.Exec(
+			"UPDATE dashboard_cards SET state='absent', message_id='', content_hash='', content='', "+
+				"pending_hash='', pending_content='', generation='', pin_state=?, cause=?, updated_at=? "+
+				"WHERE bot=? AND chat_id=? AND generation=? AND message_id=? "+
+				"AND ((state='retiring' AND pin_state IN ('pending','refused')) OR state='unpinning')",
+			DashboardPinPending, dashboardCause(cause), ms(s.now()), bot, chatID, generation, messageID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("%w: dashboard unpinned release raced or is not eligible", ErrConflict)
 		}
 		return nil
 	})
