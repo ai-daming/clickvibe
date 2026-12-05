@@ -281,3 +281,85 @@ func TestValidateBaseURLRejectsCredentialsQueryFragment(t *testing.T) {
 		t.Fatalf("clean URL must pass: %v", err)
 	}
 }
+
+// ---------- front_desk_report_dirs ----------
+
+func TestFrontDeskReportDirsDefaultEmptyKeepsOldConfigsCompatible(t *testing.T) {
+	cfg := loadBase(t)
+	if len(cfg.FrontDeskReportDirs) != 0 {
+		t.Fatalf("front_desk_report_dirs must default to empty, got %v", cfg.FrontDeskReportDirs)
+	}
+	// Old config documents must keep parsing without the new key.
+	if _, err := Parse([]byte(strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite"))); err != nil {
+		t.Fatalf("config without front_desk_report_dirs must parse: %v", err)
+	}
+}
+
+func TestFrontDeskReportDirsParsedAndPreserved(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	withDirs := strings.Replace(fill, `"daemons"`,
+		`"front_desk_report_dirs": ["~/pr-reports", "/var/lib/clickvibe/reports"], "daemons"`, 1)
+	cfg, err := Parse([]byte(withDirs))
+	if err != nil {
+		t.Fatalf("valid front_desk_report_dirs must parse: %v", err)
+	}
+	want := []string{"~/pr-reports", "/var/lib/clickvibe/reports"}
+	if len(cfg.FrontDeskReportDirs) != len(want) {
+		t.Fatalf("dirs = %v, want %v", cfg.FrontDeskReportDirs, want)
+	}
+	for i := range want {
+		if cfg.FrontDeskReportDirs[i] != want[i] {
+			t.Fatalf("dirs[%d] = %q, want %q", i, cfg.FrontDeskReportDirs[i], want[i])
+		}
+	}
+}
+
+func TestFrontDeskReportDirsValidation(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	cases := map[string]string{
+		"empty entry":     `"front_desk_report_dirs": [""], "daemons"`,
+		"blank entry":     `"front_desk_report_dirs": ["   "], "daemons"`,
+		"relative path":   `"front_desk_report_dirs": ["reports"], "daemons"`,
+		"dot relative":    `"front_desk_report_dirs": ["./reports"], "daemons"`,
+		"traversal abs":   `"front_desk_report_dirs": ["/var/reports/../secrets"], "daemons"`,
+		"traversal home":  `"front_desk_report_dirs": ["~/../other"], "daemons"`,
+		"traversal inner": `"front_desk_report_dirs": ["/var/reports/sub/../../secrets"], "daemons"`,
+	}
+	for name, injection := range cases {
+		raw := strings.Replace(fill, `"daemons"`, injection, 1)
+		if _, err := Parse([]byte(raw)); err == nil {
+			t.Fatalf("%s must be rejected", name)
+		}
+	}
+	// Valid absolute and home-relative entries still pass.
+	ok := strings.Replace(fill, `"daemons"`,
+		`"front_desk_report_dirs": ["/var/reports", "~/pr-reports"], "daemons"`, 1)
+	if _, err := Parse([]byte(ok)); err != nil {
+		t.Fatalf("absolute and ~ entries must parse: %v", err)
+	}
+	// Entries are trimmed by applyDefaults.
+	spaced := strings.Replace(fill, `"daemons"`,
+		`"front_desk_report_dirs": ["  /var/reports  "], "daemons"`, 1)
+	cfg, err := Parse([]byte(spaced))
+	if err != nil {
+		t.Fatalf("padded entry must parse: %v", err)
+	}
+	if len(cfg.FrontDeskReportDirs) != 1 || cfg.FrontDeskReportDirs[0] != "/var/reports" {
+		t.Fatalf("entry must be trimmed, got %q", cfg.FrontDeskReportDirs)
+	}
+}
+
+func TestFrontDeskReportDirsCloneIsDeep(t *testing.T) {
+	t.Setenv("TEST_DAEMON_TOKEN", "tok")
+	t.Setenv("TEST_BOT_SECRET", "sec")
+	cfg := loadBase(t)
+	cfg.FrontDeskReportDirs = []string{"/var/reports"}
+	resolved, err := cfg.ResolveSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved.FrontDeskReportDirs[0] = "/mutated"
+	if cfg.FrontDeskReportDirs[0] != "/var/reports" {
+		t.Fatal("ResolveSecrets must deep-copy front_desk_report_dirs")
+	}
+}

@@ -91,6 +91,13 @@ type Config struct {
 	Bots             map[string]Bot `json:"bots"`
 	Routes           []Route        `json:"routes"`
 	IntakeAgent      IntakeAgent    `json:"intake_agent"`
+	// FrontDeskReportDirs is the optional whitelist of directories the
+	// bound-thread front-desk responder may read report files from when a
+	// task's review report references local files (e.g. pr-reports).
+	// Each entry must be an absolute or home-relative (~) path without
+	// path traversal; the default is empty, which disables report file
+	// reading entirely (inline summaries only).
+	FrontDeskReportDirs []string `json:"front_desk_report_dirs,omitempty"`
 }
 
 // Reasonable upper bounds so downstream byte/time multiplications
@@ -207,6 +214,9 @@ func (c Config) RepoRoute(repo string) (Route, bool) {
 
 func (c *Config) applyDefaults() {
 	c.SkillsDir = strings.TrimSpace(c.SkillsDir)
+	for i := range c.FrontDeskReportDirs {
+		c.FrontDeskReportDirs[i] = strings.TrimSpace(c.FrontDeskReportDirs[i])
+	}
 	dbDir := ""
 	if c.Database != "" {
 		dbDir = filepath.Dir(c.Database)
@@ -296,6 +306,27 @@ func (c Config) Validate() error {
 	}
 	if agent.FetchMinIntervalSeconds > durationSecondsLimit {
 		return fmt.Errorf("intake_agent.fetch_min_interval_seconds must not exceed %d", durationSecondsLimit)
+	}
+	seenReportDir := make(map[string]bool, len(c.FrontDeskReportDirs))
+	for i, dir := range c.FrontDeskReportDirs {
+		if dir == "" {
+			return fmt.Errorf("front_desk_report_dirs[%d] must not be empty", i)
+		}
+		if strings.ContainsRune(dir, 0) {
+			return fmt.Errorf("front_desk_report_dirs[%d] must not contain a NUL byte", i)
+		}
+		if !filepath.IsAbs(dir) && !strings.HasPrefix(dir, "~") {
+			return fmt.Errorf("front_desk_report_dirs[%d] %q must be an absolute or home-relative (~) path", i, dir)
+		}
+		for _, part := range strings.Split(dir, "/") {
+			if part == ".." {
+				return fmt.Errorf("front_desk_report_dirs[%d] %q must not contain path traversal", i, dir)
+			}
+		}
+		if seenReportDir[dir] {
+			return fmt.Errorf("front_desk_report_dirs[%d] %q duplicates an earlier entry", i, dir)
+		}
+		seenReportDir[dir] = true
 	}
 	if len(c.Bots) == 0 {
 		return errors.New("at least one bot must be configured")
@@ -455,6 +486,7 @@ func sortedBotNames(bots map[string]Bot) []string {
 func (c Config) clone() Config {
 	out := c
 	out.Daemons = append([]Daemon(nil), c.Daemons...)
+	out.FrontDeskReportDirs = append([]string(nil), c.FrontDeskReportDirs...)
 	out.Routes = make([]Route, len(c.Routes))
 	for i, route := range c.Routes {
 		route.MergeApprovers = append([]string(nil), route.MergeApprovers...)

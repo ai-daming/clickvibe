@@ -545,10 +545,20 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 	}
 	argv = append(argv, "--")
 	argv = append(argv, fileArgs...)
-	cctx, cancel := context.WithTimeout(ctx, p.timeout)
+	// A caller-provided deadline tighter than the agent timeout wins; the
+	// effective bound is reported verbatim on timeout.
+	timeout := p.timeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remain := time.Until(deadline); remain > 0 && remain < timeout {
+			timeout = remain
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, argv...)
 	cmd.Dir = workDir
+	// Bound the drain window for pipes inherited by grandchildren.
+	cmd.WaitDelay = piWaitDelay
 	cmd.Env = p.piEnv(extraEnv)
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr limitedBuffer
@@ -574,13 +584,25 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 			runErr = cmd.Wait()
 		}
 	}
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		// WaitDelay elapsed draining lingering grandchild pipes after a
+		// successful exit; the captured output stands and is not a failure.
+		runErr = nil
+	}
 	if runErr != nil {
 		if cctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("pi: timeout after %s", p.timeout)
+			return nil, fmt.Errorf("pi: timeout after %s", timeout)
+		}
+		if ctx.Err() != nil {
+			// Parent cancellation: preserve errors.Is(ctx.Err()) for callers
+			// instead of erasing the cause behind a generic exec failure.
+			return nil, fmt.Errorf("pi: %w (%s)", ctx.Err(), errKind(runErr))
+		}
+		if stdout.limitExceeded {
+			return nil, errors.New("pi: output exceeded bound")
 		}
 		// Never surface raw subprocess output (may contain model-echoed
-		// credentials or arbitrary data); report a bounded generic reason.
-		_ = stderr
+		// credentials or arbitrary data).
 		return nil, fmt.Errorf("pi: invocation failed (%s)", errKind(runErr))
 	}
 	if streamErr != nil {
@@ -591,6 +613,10 @@ func (p *PiAgent) runPi(ctx context.Context, workDir string, base []string, prom
 	}
 	return stdout.b, nil
 }
+
+// piWaitDelay bounds the post-kill I/O drain window in runPi before Wait
+// force-closes lingering pipes.
+const piWaitDelay = time.Second
 
 // Pi emits newline-delimited events. Limit buffering even for a large tool
 // result or an end-of-run event containing all earlier turns. Only the last
