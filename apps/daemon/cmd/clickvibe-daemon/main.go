@@ -180,7 +180,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	client := github.New(repos.Resolve)
 	client.Proxy = cfg.Proxy
 	scanner := &discovery.Scanner{Source: client, Store: db}
-	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, Env: client.Environment, Proxy: cfg.Proxy}
+	worktrees := &runner.Worktrees{Root: cfg.WorkRoot, StateDir: cfg.StateDir, Env: client.Environment, Proxy: cfg.Proxy}
 	manager, err := worker.Listen(runCtx, worker.Options{
 		Store: db, LogRoot: cfg.LogRoot, StateDir: cfg.StateDir, CIDiagnostics: client.CIDiagnostics,
 	})
@@ -192,7 +192,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("resolve daemon executable for detached runners: %w", err)
 	}
-	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary}
+	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
 	// Admission and execution stop first. Cancel any in-flight audit POST

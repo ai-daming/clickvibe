@@ -115,6 +115,14 @@ apps/daemon/
 
 必填的 `state_dir` 下固定使用 `daemon.sqlite`、`worktrees/` 和 `logs/`，分别存放任务数据库、Git 工作区和运行日志。
 
+Lead、Worker 和 Reviewer 共用 `<state_dir>/cache/go-build` 作为 `GOCACHE`。任务的 `TMPDIR` 为 `<state_dir>/agent-tmp/<owner>__<repo>/issue-<num>/task`，Lead 恢复时沿用该路径。独立评审在同一 Issue 目录下使用自己的 `issue-<num>-<id>` 子目录。这些路径均位于 Git 工作区之外。任务终态和独立评审结束时仍按各自生命周期回收临时目录。
+
+Daemon 启动时及之后每小时在后台维护这些目录。临时目录以 Issue 目录最后一次启动刷新的 mtime 为准，超过 7 天且本地记录确认没有使用者时回收，已移出配置的仓库也会扫描。非终态任务（包括带 Worker 的 `needs_input`）、待启动或仍在运行的进程，以及进程归属未确认的目录均保留。仓库目录保留为启动与回收共用的 flock 锁 inode。
+
+Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片内超过 5 天加 1 小时的 Go action 和 data 对象，包括常规的单文件可执行产物目录。额外一小时用于兼容 Go 的 mtime 更新时间粒度。维护保留其他文件、符号链接和缓存元数据，无需宿主机安装 Go。
+
+此变更无需修改现有配置或迁移历史临时文件。升级前已脱离 Daemon 的会话继续沿用启动时的环境，新启动的会话使用托管路径。回收范围限于上述 `state_dir` 目录。
+
 二进制内置完整的 `clickvibe-pr-analyze` 审查协议和引用文档。可选的 `skills_dir` 指向覆盖目录。字段省略、为空或有效目录中没有 `clickvibe-pr-analyze` 时使用内置版本。有覆盖时从该目录读取 `SKILL.md` 和全部引用文件。目录无效、文件缺失或不可读会在启动时报告路径和原因。
 
 顶层可选字段 `proxy` 在 Daemon 启动时读取，可使用字符串 `"proxy": "http://127.0.0.1:7890"`，或对象 `"proxy": {"url": "socks5h://127.0.0.1:1080", "no_proxy": [".internal.example"]}`。支持 `http`、`https`、`socks5` 和 `socks5h`。

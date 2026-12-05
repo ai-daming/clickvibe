@@ -323,10 +323,12 @@ func (e *Engine) holdReviewerCIHandoff(taskID string, cause error) {
 // proof. Any failure before the scratch cleanup preserves the frozen
 // sidecar, scratch and recovery run, and the returned error stops successor
 // and Lead progression. An already removed scratch — a previous pass removed
-// it but failed at the sidecar — is tolerated so the cleanup stays
-// idempotent. The caller releases the Store hold only after it captured the
-// post-cleanup task row, so a direct Claim can never start a second
-// execution between the release and reading the queued reply.
+// it but failed before unlinking the continuation — still finishes its
+// interrupted managed temp removal through the same validated, scoped
+// cleanup as CleanupReview, so the cleanup stays idempotent. The caller
+// releases the Store hold only after it captured the post-cleanup task row,
+// so a direct Claim can never start a second execution between the release
+// and reading the queued reply.
 func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *reviewerSession,
 	ws, scratch Workspace, run store.Run,
 ) error {
@@ -371,6 +373,16 @@ func (e *Engine) cleanupReviewerCIHandoffFiles(ctx context.Context, ws, scratch 
 			}
 			if slices.Contains(strings.Split(listing, "\x00"), "worktree "+scratch.Dir) {
 				return errors.New("runner: missing review scratch still has a Git worktree registration")
+			}
+			// The Git registration is gone. Without a StateDir the prior
+			// behavior removes only the continuation below; otherwise finish
+			// the interrupted removal with the same validated, scoped managed
+			// temp cleanup as CleanupReview, before the continuation may be
+			// deleted.
+			if wt.StateDir != "" {
+				if err := wt.removeReviewManagedTemp(ctx, ws, scratch); err != nil {
+					return err
+				}
 			}
 		}
 	} else if err != nil {
