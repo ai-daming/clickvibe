@@ -12,14 +12,15 @@ import (
 
 func TestControlServerWebUI(t *testing.T) {
 	handler := newControlHandler(config.Config{ControlToken: "fixture-token"}, service.Repos{}, &service.Runtime{}, func() {})
+	const consoleTitle = "<title>ClickVibe Web Console</title>"
 	for _, test := range []struct {
 		target string
 		status int
 		mime   string
 		body   string
 	}{
-		{"/", 200, "text/html", "<h1>ClickVibe Web Console</h1>"},
-		{"/tasks/issue-1", 200, "text/html", "<h1>ClickVibe Web Console</h1>"},
+		{"/", 200, "text/html", consoleTitle},
+		{"/tasks/issue-1", 200, "text/html", consoleTitle},
 		{"/../index.html", 400, "text/plain", "invalid path"},
 		{"/%2e%2e%2findex.html", 400, "text/plain", "invalid path"},
 		{"/api/v1/node/info", 401, "application/json", "unauthorized"},
@@ -63,7 +64,7 @@ func TestControlHandlerAPIBoundary(t *testing.T) {
 	}))
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/apiary", nil))
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "<h1>ClickVibe Web Console</h1>") {
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "<title>ClickVibe Web Console</title>") {
 		t.Fatalf("status %d, body %q", response.Code, response.Body.String())
 	}
 }

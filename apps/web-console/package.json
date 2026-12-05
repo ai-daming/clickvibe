@@ -1,0 +1,46 @@
+{
+  "name": "@clickvibe/web-console",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "ClickVibe daemon Web Console: standalone Vite + React 19 SPA embedded into apps/daemon/internal/webui/dist.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build && node scripts/ensure-embed-keep.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "biome lint src scripts qa vite.config.ts",
+    "format:check": "biome format src scripts qa vite.config.ts",
+    "check": "biome check src scripts qa vite.config.ts && tsc -b && vitest run"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "@tanstack/react-query": "^5.108.4",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "1.86.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router": "^7.18.7",
+    "tailwind-merge": "^3.7.3",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.10",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.3",
+    "vite": "^6.4.2",
+    "vitest": "^3.2.7"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": ">=22.13"
+  }
+}
