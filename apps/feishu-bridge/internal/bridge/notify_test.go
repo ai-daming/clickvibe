@@ -12,6 +12,7 @@ package bridge
 // stream tests; these exercise attentionOutbox directly.
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -528,11 +529,39 @@ func TestAttentionAppendixHeadings(t *testing.T) {
 }
 
 func TestAttentionCardBrowserFixture(t *testing.T) {
-	p := renderReadyToMerge(t, "## Review findings\n\n- **Core finding** preserves the `receipt`.\n\n# B. 技术证据附录\n\nAppendix evidence",
-		"https://github.com/ai-daming/clickvibe/pull/238")
-	wire, err := feishu.RenderAttentionCard(feishu.AttentionCardContent(*p.AttentionCard), p.MentionOpenIDs)
+	// Marshal the actual two-layer verdict the daemon persists for the
+	// existing scenario: the decision brief carries the visible core, the
+	// summary carries the B appendix, and the PR link stays the footer.
+	report, err := json.Marshal(map[string]string{
+		"decision":      "APPROVE",
+		"baseline":      "abc123def",
+		"breakerState":  "NORMAL",
+		"scopeAudit":    "COMPLETE",
+		"decisionBrief": "## Review findings\n\n- **Core finding** preserves the `receipt`.",
+		"summary":       "# B. 技术证据附录\n\nAppendix evidence",
+	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	const link = "https://github.com/ai-daming/clickvibe/pull/238"
+	p := renderReadyToMerge(t, string(report), link)
+	card := p.AttentionCard
+	if card == nil || !strings.Contains(card.Core, "## Review findings") ||
+		!strings.Contains(card.Core, "- **Core finding** preserves the `receipt`.") ||
+		card.Appendix != "Appendix evidence" || card.Link != link {
+		t.Fatalf("two-layer fixture card lost its exact visible layers: %+v", card)
+	}
+	if strings.Contains(p.Text, "Appendix evidence") {
+		t.Fatalf("text fallback must keep the appendix out: %q", p.Text)
+	}
+	wire, err := feishu.RenderAttentionCard(feishu.AttentionCardContent(*card), p.MentionOpenIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, visible := range []string{"- **Core finding** preserves the `receipt`.", "Appendix evidence", "[查看 PR](" + link + ")"} {
+		if !strings.Contains(wire, visible) {
+			t.Fatalf("rendered fixture lost visible %q", visible)
+		}
 	}
 	t.Logf("attention card JSON %s", wire)
 }

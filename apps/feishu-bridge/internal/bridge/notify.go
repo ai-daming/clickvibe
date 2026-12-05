@@ -186,18 +186,19 @@ func (s *Service) mergedOutbox(binding *store.Binding, task daemonclient.Task) s
 // attentionOutbox stores both the card and its plain-text fallback in one row.
 func (s *Service) attentionOutbox(binding *store.Binding,
 	detail daemonclient.TaskDetail, attention daemonclient.Attention) store.Outbox {
-	var content, prefix, instructions, contentLabel string
+	var prefix, instructions, contentLabel string
 	var mentions []string
+	var core, appendix string
 	switch attention.Kind {
 	case kindNeedsInput:
 		mentions = mentionList(binding.RequesterOpenID)
 		prefix = "任务想跟你确认几个问题："
 		instructions = "请在此话题回复。"
-		content = attention.PromptText
+		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
 	case kindReadyToMerge:
 		prefix = mergeReadyHeader
 		instructions = mergeReadyPrompt
-		content = mergeReviewSummary(detail.ReviewReport)
+		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 	case kindReconcile:
 		mentions = mentionList(binding.RequesterOpenID)
 		prefix = "⚠️ 任务执行异常，需要人工核对" + reconcileStageNote(detail.PendingEffect)
@@ -207,11 +208,10 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			reason = reconcileDiagnostic(attention.PromptText)
 		}
 		if reason != "" {
-			content, contentLabel = reason, "原因："
+			contentLabel = "原因："
+			core, appendix = splitAttentionAppendix(reason)
 		}
 	}
-
-	core, appendix := splitAttentionAppendix(content)
 	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
 	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
 
@@ -363,76 +363,6 @@ func (f *reviewContentField) UnmarshalJSON(raw []byte) error {
 	}
 	f.usable = true
 	return nil
-}
-
-// reviewContent projects the readable content fields of a review report for
-// tagged-struct decoding with daemon review.Parse matching semantics.
-type reviewContent struct {
-	DecisionBrief reviewContentField `json:"decisionBrief"`
-	Summary       reviewContentField `json:"summary"`
-}
-
-// mergeReviewSummary renders detail.ReviewReport as a human-readable merge
-// summary. A complete Markdown JSON envelope (the
-// ```json code block form accepted by the daemon review protocol) is
-// unwrapped before parsing. Structured Review JSON shows decisionBrief (then
-// summary) with real newlines, matching the daemon review.Parse tagged
-// struct field semantics: keys fold case-insensitively (Unicode-aware, e.g.
-// "Summary" or "ſummary" match "summary") with exact keys preferred, the
-// last matching string in input order wins for a field, and null never
-// clears a string already decoded into the same field. Historical plain
-// text, malformed JSON, partial or unexpected JSON (including null), and
-// valid objects without a recognized review shape render the trimmed
-// original; review-shaped reports with empty content render a readable
-// placeholder.
-func mergeReviewSummary(report string) string {
-	trimmed := strings.TrimSpace(report)
-	if trimmed == "" {
-		return emptyReviewSummary
-	}
-	// Recognize the complete Markdown JSON envelope accepted by the daemon
-	// review protocol (apps/daemon/internal/review/protocol.go Parse): an
-	// exact ```json\n opener plus \n``` closer after trimming. An opener
-	// without the closer is a partial envelope: keep the original text.
-	candidate := trimmed
-	if body, opened := strings.CutPrefix(trimmed, "```json\n"); opened {
-		inner, closed := strings.CutSuffix(body, "\n```")
-		if !closed {
-			return report
-		}
-		candidate = inner
-	}
-	// Single decode into the tagged projection: an error (plain text,
-	// malformed/truncated JSON, arrays, scalars) or a nil pointer (top-level
-	// null) keeps the original text, so a non-nil result is a decoded object.
-	var content *reviewContent
-	if err := json.Unmarshal([]byte(candidate), &content); err != nil || content == nil {
-		return report
-	}
-	// Literal escaped newlines (double-escaped JSON from model output)
-	// become real newlines. Keep indentation for the appendix splitter.
-	normalize := func(text string) string {
-		return strings.ReplaceAll(strings.ReplaceAll(text, "\\r\\n", "\n"), "\\n", "\n")
-	}
-	// decisionBrief is preferred; a blank or unusable field falls through to
-	// summary, so blank last strings still permit the fallback.
-	for _, field := range []*reviewContentField{&content.DecisionBrief, &content.Summary} {
-		if !field.usable {
-			continue // never decoded as a string: unusable without a valid sibling
-		}
-		if text := normalize(field.text); strings.TrimSpace(text) != "" {
-			return text
-		}
-	}
-	if content.DecisionBrief.usable || content.Summary.usable || emptyObjectLiteral(candidate) {
-		// Recognized review shape with empty content (e.g. blank
-		// decisionBrief/summary) or an empty object (emptyObjectLiteral
-		// tolerates whitespace left by the fence unwrap): placeholder rather
-		// than exposing the raw metadata/evidence envelope.
-		return emptyReviewSummary
-	}
-	// Valid JSON object without readable fields or review shape: original text.
-	return report
 }
 
 // emptyObjectLiteral reports whether candidate is an empty JSON object:
