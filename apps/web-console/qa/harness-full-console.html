@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <title>ClickVibe Full Console Browser QA</title>
+  <style>
+    body { font: 15px system-ui; margin: 12px; }
+    #results { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 12px; margin: 12px 0; }
+    output { color: #166534; }
+    output[data-failed] { color: #991b1b; }
+    iframe { display: block; border: 1px solid #94a3b8; }
+  </style>
+  <h1>Full Console Web Console</h1>
+  <button id="run">Run the full console acceptance sequence</button>
+  <div id="results" aria-live="polite"></div>
+  <div id="previews"></div>
+  <script type="module" src="/qa/harness-full-console.mjs"></script>
+</html>

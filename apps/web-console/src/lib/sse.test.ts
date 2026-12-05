@@ -586,16 +586,16 @@ describe('connectEventStream', () => {
 
   it('reports live while a healthy stream stays open', async () => {
     // Server that streams events and keep-alives forever (like the daemon).
-    let interval: ReturnType<typeof setInterval> | undefined
+    let keepAlive: ReturnType<typeof setInterval> | undefined
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const encoder2 = new TextEncoder()
         controller.enqueue(encoder2.encode('retry: 3000\n\n'))
         controller.enqueue(encoder2.encode('id: 1\nevent: task.updated\ndata: {}\n\n'))
-        interval = setInterval(() => controller.enqueue(encoder2.encode(': keep-alive\n\n')), 50)
+        keepAlive = setInterval(() => controller.enqueue(encoder2.encode(': keep-alive\n\n')), 50)
       },
       cancel() {
-        clearInterval(interval)
+        clearInterval(keepAlive)
       },
     })
     const { fetchImpl } = fetchQueue([

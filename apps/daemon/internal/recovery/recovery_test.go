@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
@@ -55,7 +56,7 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "worker", Stage: "wave"}, func(run *store.Run) error {
+	run, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "worker-secret-note", Stage: "wave"}, func(run *store.Run) error {
 		run.LogPath = filepath.Join(filepath.Dir(database), "worker.ndjson")
 		return nil
 	})
@@ -78,8 +79,27 @@ func TestRestartRetainsUncertainEffectAndChecksProcessIdentity(t *testing.T) {
 	}
 	task, err = db.Task(ctx, task.ID)
 	if err != nil || task.State != store.Reconcile || task.PendingEffect != effect ||
-		task.ResumeState != store.Running || !strings.Contains(task.ReconcileReason, "from worker is still running") {
+		task.ResumeState != store.Running || !strings.Contains(task.ReconcileReason, "from worker-secret-note is still running") {
 		t.Fatalf("recovery evidence: %+v err=%v", task, err)
+	}
+	// The identifier-shaped private role stays local: the outbound pause
+	// projects the actual human stage, the actual pid and the actual
+	// liveness fact with the generic wording — never the stored label.
+	comments := &startupComments{}
+	poller := &hitl.Poller{Store: db, GitHub: comments,
+		Resolve: func(context.Context, string) (config.Repo, error) {
+			return config.Repo{Enabled: true, GitHubCommentFeedback: true, AuthorizedResponders: []string{"maintainer"}}, nil
+		}}
+	if err := poller.Tick(ctx); err != nil || len(comments.comments) != 1 {
+		t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
+	}
+	body := comments.comments[0].Body
+	warning := fmt.Sprintf("Prior process %d is still running.", child.Process.Pid)
+	if !strings.Contains(body, warning) ||
+		!strings.Contains(body, "The daemon stopped during the development stage.") ||
+		!strings.Contains(body, "A durable operation was still pending.") ||
+		strings.Contains(body, "worker-secret-note") || strings.Contains(body, "(running)") {
+		t.Fatalf("outbound pause leaked the private role or lost the sanitized blocker: %q", body)
 	}
 	check := func() error {
 		return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
@@ -364,6 +384,7 @@ func TestStartupDeadReviewRequeuesWithoutRerunning(t *testing.T) {
 
 type startupComments struct {
 	comments []github.Comment
+	posted   chan struct{} // optional; signaled on every POST for cross-goroutine waits
 }
 
 func (f *startupComments) Actor(context.Context, config.Repo) (string, error) { return "bot", nil }
@@ -375,6 +396,12 @@ func (f *startupComments) Comments(context.Context, config.Repo, int) ([]github.
 func (f *startupComments) PostComment(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
 	comment := github.Comment{ID: 1, Author: "bot", Body: body, CreatedAt: time.Unix(1, 0)}
 	f.comments = append(f.comments, comment)
+	if f.posted != nil {
+		select {
+		case f.posted <- struct{}{}:
+		default:
+		}
+	}
 	return comment, nil
 }
 
@@ -597,6 +624,15 @@ func TestStartupAmbiguousActorProcessFailsClosedToReconcile(t *testing.T) {
 	if err != nil || current.State != store.Reconcile {
 		t.Fatalf("ambiguous process must reconcile without killing: %+v (%v)", current, err)
 	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase, cause, ok := audit.PauseEvidence(attention)
+	if !ok || phase != store.Running || !strings.Contains(cause.String(), "Prior process 4242 could not be verified.") ||
+		strings.Contains(cause.String(), worker.ID) {
+		t.Fatalf("ambiguous process evidence lost its blocker or exposed the actor ID: %q", cause.String())
+	}
 	got, err := db.Actor(ctx, task.ID, worker.ID)
 	if err != nil || got.PID != 4242 || got.ProcessStartTime != "ambiguous-marker" {
 		t.Fatalf("ambiguous actor evidence must be retained: %+v (%v)", got, err)
@@ -762,8 +798,10 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 				t.Fatalf("stored reconcile attention: %+v (%v) reason=%q", attention, err, reason)
 			}
 			// The channel projects the inspection-only guidance from the
-			// shared policy: known-merged wording, /resume and the valid
-			// /cancel — never /resolve-unmerged or the delivery confirm.
+			// shared policy: the validated phase, the actual sanitized startup
+			// cause bound at the pause, known-merged wording, `/resume` and the
+			// valid `/cancel` — never `/resolve-unmerged` or the delivery
+			// confirm, and never the local prompt or raw marker.
 			comments := &startupComments{}
 			poller := &hitl.Poller{Store: db, GitHub: comments,
 				Resolve: func(context.Context, string) (config.Repo, error) {
@@ -773,11 +811,25 @@ func TestStartupVerifyMergeReconcilesWithResumeGuidance(t *testing.T) {
 				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
 			}
 			body := comments.comments[0].Body
-			if !strings.Contains(body, reason) || !strings.Contains(body, "The PR was observed merged") ||
+			if !strings.Contains(body, "Phase: Merge") ||
+				!strings.Contains(body, "The daemon stopped during the merge delivery stage.") ||
+				!strings.Contains(body, "A durable operation was still pending.") ||
+				!strings.Contains(body, "The PR was observed merged") ||
 				!strings.Contains(body, "verify the merge commit") ||
 				strings.Count(body, "`/resume`") != 1 || strings.Count(body, "`/cancel`") != 1 ||
 				strings.Contains(body, "/retry-merge") || strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
 				t.Fatalf("channel projection disagrees with the known-merged policy: %q", body)
+			}
+			// The local startup prompt stays local: the raw state token and the
+			// raw effect marker never cross to GitHub.
+			if strings.Contains(body, reason) || strings.Contains(body, "(merging)") || strings.Contains(body, effect) {
+				t.Fatalf("channel projection leaked the local prompt or raw marker: %q", body)
+			}
+			if tc.live {
+				warning := "Process 0 from merger is still running."
+				if !strings.Contains(body, warning) || strings.Index(body, warning) > strings.Index(body, "/resume") {
+					t.Fatalf("channel projection must keep the live process blocker before the recovery guidance: %q", body)
+				}
 			}
 			check := func() error {
 				return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
@@ -910,8 +962,10 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 				t.Fatalf("stored reconcile attention: %+v (%v) reason=%q", attention, err, reason)
 			}
 			// The channel projects the inspection-only guidance from the
-			// shared policy: known-merged wording, /resume and the valid
-			// /cancel — never /resolve-unmerged or the delivery confirm.
+			// shared policy: the validated phase, the actual sanitized startup
+			// cause bound at the pause, known-merged wording, `/resume` and the
+			// valid `/cancel` — never `/resolve-unmerged` or the delivery
+			// confirm, and never the local prompt or raw marker.
 			comments := &startupComments{}
 			poller := &hitl.Poller{Store: db, GitHub: comments,
 				Resolve: func(context.Context, string) (config.Repo, error) {
@@ -921,11 +975,25 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 				t.Fatalf("publish startup attention: %v, %v", comments.comments, err)
 			}
 			body := comments.comments[0].Body
-			if !strings.Contains(body, reason) || !strings.Contains(body, "The PR has already merged") ||
+			if !strings.Contains(body, "Phase: Merge") ||
+				!strings.Contains(body, "The daemon stopped during the merge delivery stage.") ||
+				!strings.Contains(body, "A durable operation was still pending.") ||
+				!strings.Contains(body, "The PR has already merged") ||
 				!strings.Contains(body, "recover the source issue closure") ||
 				strings.Count(body, "`/resume`") != 1 || strings.Count(body, "`/cancel`") != 1 ||
 				strings.Contains(body, "/retry-merge") || strings.Contains(body, "/resolve-unmerged") || strings.Contains(body, "/resume --confirm") {
 				t.Fatalf("channel projection disagrees with the known-merged policy: %q", body)
+			}
+			// The local startup prompt stays local: the raw state token and the
+			// raw effect marker never cross to GitHub.
+			if strings.Contains(body, reason) || strings.Contains(body, "(merging)") || strings.Contains(body, effect) {
+				t.Fatalf("channel projection leaked the local prompt or raw marker: %q", body)
+			}
+			if tc.live {
+				warning := "Process 0 from merger is still running."
+				if !strings.Contains(body, warning) || strings.Index(body, warning) > strings.Index(body, "/resume") {
+					t.Fatalf("channel projection must keep the live process blocker before the recovery guidance: %q", body)
+				}
 			}
 			check := func() error {
 				return db.Change(ctx, func(tx *store.Tx) error { return CheckTask(ctx, tx, task.ID) })
@@ -972,5 +1040,115 @@ func TestStartupIssueClosureReconcilesWithResumeGuidance(t *testing.T) {
 				t.Fatalf("guard must finalize the run after process exit: %+v (%v)", got, err)
 			}
 		})
+	}
+}
+
+// TestStartupPauseEnqueuesDurableAuditMilestoneOnce covers the disabled
+// HITL feedback mode for a startup reconcile pause: the Poller publishes
+// the pause through the shared persisted-attention entry point
+// (Publisher.EnqueueReconcile), repeated ticks stay deduplicated by the
+// durable outbox, and the delivered milestone renders the same durable
+// evidence — the validated phase and the actual sanitized startup cause —
+// without any recovery commands or local prompt text.
+func TestStartupPauseEnqueuesDurableAuditMilestoneOnce(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const repo = "fixture/disabled-audit"
+	const effect = "verify_merge:head123"
+	task := fixtureTask(t, ctx, db, repo)
+	if _, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.Branch = "issue-1"
+		task.State, task.ResumeState = store.Merging, store.Merging
+		task.PendingEffect, task.ReviewedSHA, task.PRNumber = effect, "head123", 17
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.StartLoggedRun(ctx, store.Run{TaskID: task.ID, Role: "merger", Stage: "merge"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	previous := processState
+	processState = func(context.Context, int, string) (bool, bool) { return false, false }
+	defer func() { processState = previous }()
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Task(ctx, task.ID)
+	if err != nil || current.State != store.Reconcile || current.PendingEffect != effect {
+		t.Fatalf("startup did not reconcile: %+v (%v)", current, err)
+	}
+	attention, err := db.OpenAttention(ctx, task.ID)
+	if err != nil || attention.Kind != hitl.KindReconcileRequired || attention.Revision != current.Revision {
+		t.Fatalf("open attention: %+v (%v)", attention, err)
+	}
+	comments := &startupComments{posted: make(chan struct{}, 1)}
+	publisher := audit.NewPublisher(db, comments, func(_ context.Context, ref string) (config.Repo, error) {
+		return config.Repo{Repo: ref, Enabled: false}, nil
+	}, nil)
+	poller := &hitl.Poller{Store: db, GitHub: comments, Publisher: publisher,
+		Resolve: func(context.Context, string) (config.Repo, error) {
+			return config.Repo{Repo: repo, Enabled: true, GitHubCommentFeedback: false}, nil
+		}}
+	// Repeated ticks enqueue the milestone exactly once (durable dedup).
+	for range 3 {
+		if err := poller.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := db.AuditEvents(ctx, 10)
+	if err != nil || len(events) != 1 || events[0].Kind != store.AuditReconcile || events[0].Round != attention.Revision {
+		t.Fatalf("durable enqueue did not deduplicate: %+v (%v)", events, err)
+	}
+	if !strings.Contains(events[0].Evidence, "The daemon stopped during the merge delivery stage.") ||
+		strings.Contains(events[0].Evidence, "(merging)") || strings.Contains(events[0].Evidence, effect) {
+		t.Fatalf("milestone evidence lost the sanitized cause: %s", events[0].Evidence)
+	}
+	// The publisher drains exactly one POST carrying the same evidence and
+	// no recovery commands. The wait reads the POST signal, not the slice,
+	// so the publisher goroutine stays race-free; cancel and join are
+	// deferred so any test timeout still joins the goroutine.
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		publisher.Run(runCtx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-comments.posted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("publisher never posted the milestone")
+	}
+	cancel()
+	<-done
+	if len(comments.comments) != 1 {
+		t.Fatalf("milestone POSTs = %d", len(comments.comments))
+	}
+	body := comments.comments[0].Body
+	if !strings.Contains(body, "Phase: Merge") ||
+		!strings.Contains(body, "A durable operation was still pending.") ||
+		!strings.Contains(body, audit.ReconcileMarkerLine(task.ID, attention.Revision)) ||
+		strings.Contains(body, "`/resume`") || strings.Contains(body, "/retry-merge") ||
+		strings.Contains(body, effect) || strings.Contains(body, "(merging)") {
+		t.Fatalf("milestone body disagrees with the durable evidence: %q", body)
+	}
+	// Mode flip back to enabled HITL feedback stays deduplicated: the
+	// once-only reconcile journal already holds the delivered milestone, so
+	// the channel posts no second prompt for the same pause.
+	poller.Resolve = func(context.Context, string) (config.Repo, error) {
+		return config.Repo{Repo: repo, Enabled: true, GitHubCommentFeedback: true, AuthorizedResponders: []string{"maintainer"}}, nil
+	}
+	if err := poller.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(comments.comments) != 1 {
+		t.Fatalf("mode flip duplicated the delivered pause: %d POSTs", len(comments.comments))
 	}
 }

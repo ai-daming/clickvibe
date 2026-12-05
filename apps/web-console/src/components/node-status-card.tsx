@@ -36,7 +36,7 @@ export function NodeStatusCard() {
       <div
         data-testid="node-card"
         role="alert"
-        className="mb-4 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 shadow-sm"
+        className="mb-4 rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 shadow-sm dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
       >
         <div className="flex items-start gap-2">
           <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -81,7 +81,7 @@ function SnapshotCard({
           v{data.version}
         </span>
         {data.draining && (
-          <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-xs font-medium text-amber-800">
+          <span className="rounded-full border border-amber-300 bg-amber-50 px-1.5 py-px text-xs font-medium text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300">
             draining
           </span>
         )}

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -16,9 +19,11 @@ import (
 )
 
 const (
-	commentRef   = "github_comment"
+	commentRef   = store.AttentionCommentRef
 	markerPrefix = "<!-- clickvibe:attention "
 )
+
+var githubRepoSlug = regexp.MustCompile(`^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/[a-zA-Z0-9_.-]+$`)
 
 // GHClient is the GitHub issue comment surface used by the poller.
 type GHClient interface {
@@ -31,6 +36,7 @@ type GHClient interface {
 type Poller struct {
 	Store         *store.Store
 	GitHub        GHClient
+	Publisher     *audit.Publisher
 	Resolve       func(context.Context, string) (config.Repo, error)
 	BeforeResolve func(context.Context, *store.Tx, string) error
 }
@@ -70,30 +76,57 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	}
 	existingRef := attention.ExternalRefs[commentRef]
 	shouldNotify := repo.Enabled && repo.GitHubCommentFeedback
-	if p.GitHub == nil || (!shouldNotify && existingRef == "") {
+	if !shouldNotify && existingRef == "" {
+		if repo.Enabled && p.Publisher != nil && attention.Kind == KindReconcileRequired &&
+			task.State == store.Reconcile && audit.ReconcilePhase(task) != "" {
+			// The disabled fallback publishes through the same shared
+			// persisted-attention entry point the daemon-wide fail path uses.
+			return nil, p.Publisher.EnqueueReconcile(ctx, task, attention.Revision)
+		}
+		return nil, nil
+	}
+	if p.GitHub == nil {
 		return nil, nil
 	}
 	bot, err := p.GitHub.Actor(ctx, repo)
 	if err != nil {
-		return nil, err
+		return nil, p.pollError(ctx, attention, task, "resolve GitHub comment actor", err)
 	}
 	if bot == "" {
 		return nil, errors.New("GitHub comment actor is not known")
 	}
 	comments, err := p.GitHub.Comments(ctx, repo, task.IssueNumber)
 	if err != nil {
-		return nil, err
+		return nil, p.pollError(ctx, attention, task, "read GitHub issue comments", err)
 	}
 	marker := attentionMarker(attention)
+	var auditMarker string
+	if attention.Kind == KindReconcileRequired {
+		auditMarker = audit.ReconcileMarkerLine(task.ID, attention.Revision)
+	}
 	sort.Slice(comments, func(i, j int) bool { return earlierComment(comments[i], comments[j]) })
 	for i, comment := range comments {
 		id := strconv.FormatInt(comment.ID, 10)
-		if !strings.EqualFold(comment.Author, bot) || !hasMarkerLine(comment.Body, marker) ||
-			(existingRef != "" && existingRef != "attempted" && existingRef != id) {
+		if comment.ID <= 0 || !strings.EqualFold(comment.Author, bot) ||
+			(!hasMarkerLine(comment.Body, marker) && (auditMarker == "" || !hasMarkerLine(comment.Body, auditMarker))) ||
+			(existingRef != "" && existingRef != store.AttentionRefAttempted && existingRef != id) {
 			continue
 		}
 		if existingRef != id {
-			if err := p.Store.AttentionRef(ctx, attention.ID, commentRef, id); err != nil {
+			var bound bool
+			err := p.Store.Change(ctx, func(tx *store.Tx) error {
+				current, err := matchingAttention(tx, attention)
+				if err != nil || current.ID == 0 {
+					return err
+				}
+				ref := current.ExternalRefs[commentRef]
+				if ref != "" && ref != store.AttentionRefAttempted && ref != id {
+					return nil
+				}
+				bound = true
+				return writeCommentRef(tx, current, id)
+			})
+			if err != nil || !bound {
 				return nil, err
 			}
 		}
@@ -102,7 +135,7 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	if !shouldNotify || existingRef != "" {
 		return nil, nil
 	}
-	return nil, p.Notify(ctx, attention, task)
+	return nil, p.ask(ctx, attention, repo, task)
 }
 
 func attentionMarker(attention store.Attention) string {
@@ -117,61 +150,138 @@ func (p *Poller) Notify(ctx context.Context, attention store.Attention, task sto
 	if p.GitHub == nil || !repo.Enabled || !repo.GitHubCommentFeedback {
 		return nil
 	}
-	return p.ask(ctx, attention, repo, task, attentionMarker(attention))
+	return p.ask(ctx, attention, repo, task)
 }
 
-func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config.Repo, task store.Task, marker string) error {
+func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config.Repo, task store.Task) error {
 	var claimed bool
 	if err := p.Store.Change(ctx, func(tx *store.Tx) error {
-		current, err := tx.OpenAttention(attention.TaskID)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
+		current, err := matchingAttention(tx, attention)
+		if err != nil || current.ID == 0 {
 			return err
 		}
-		if current.ID != attention.ID || current.Revision != attention.Revision || current.ExternalRefs[commentRef] != "" {
+		if current.Kind == KindReconcileRequired {
+			task, err = tx.Task(current.TaskID)
+			if err != nil || task.State != store.Reconcile {
+				return err
+			}
+			ok, err := tx.ClaimReconcileAuditMarker(current.TaskID, current.Revision)
+			if err != nil || !ok {
+				return err
+			}
+		} else if current.ExternalRefs[commentRef] != "" {
 			return nil
 		}
-		if current.ExternalRefs == nil {
-			current.ExternalRefs = map[string]string{}
-		}
-		current.ExternalRefs[commentRef] = "attempted"
-		raw, err := json.Marshal(current.ExternalRefs)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("UPDATE attentions SET external_refs_json=? WHERE id=? AND status='open'", string(raw), attention.ID)
-		claimed = err == nil
-		return err
+		attention = current
+		claimed = true
+		return writeCommentRef(tx, current, store.AttentionRefAttempted)
 	}); err != nil || !claimed {
 		return err
 	}
 
+	body := attention.Prompt
+	link := task.PRURL
 	var instructions string
+	var privacy *audit.Privacy
 	switch attention.Kind {
 	case KindNeedsInput:
 		instructions = "Reply here with your answer."
 	case KindReadyToMerge:
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
+		// One pre-write snapshot (after the durable claim, before the POST)
+		// judges the post warning. The prompt body renders through the single
+		// centralized evidence reader — the reserved versioned ref for fresh
+		// pauses, the metadata-only legacy fallback otherwise; prose trust is
+		// never inferred from the prompt or its labels.
+		privacy, _ = audit.LoadPrivacy(ctx, p.Store, task)
+		phase, cause := audit.AttentionReconcileEvidence(task, attention)
+		body = strings.TrimRight(audit.RenderReconcile(phase, cause), "\n")
+		link = reconcilePRLink(task, repo)
 		instructions = reconcileInstructions(task)
 	}
-	body := attention.Prompt
-	if attention.Kind == KindReconcileRequired {
-		body = reconcile.Diagnostic(body)
+	if link != "" {
+		body += "\n\n" + link
 	}
-	if task.PRURL != "" {
-		body += "\n\n" + task.PRURL
-	}
-	body += "\n\n" + instructions + "\n\n" + marker
+	body += "\n\n" + instructions + "\n\n" + attentionMarker(attention)
 	comment, err := p.GitHub.PostComment(ctx, repo, task.IssueNumber, body)
 	if err != nil {
-		// The persisted attempt prevents a duplicate write. A later poll can
-		// still find the marker if GitHub accepted the comment before timing out.
+		// The attempt is durable even if GitHub accepted the comment before
+		// the failure. A later poll may bind its marker to resume parsing.
+		if privacy != nil {
+			return safeReconcileError("post reconciliation comment", privacy, err)
+		}
 		return err
 	}
+	if comment.ID <= 0 {
+		return errors.New("GitHub did not return a comment ID after posting")
+	}
 	return p.Store.AttentionRef(ctx, attention.ID, commentRef, strconv.FormatInt(comment.ID, 10))
+}
+
+func matchingAttention(tx *store.Tx, expected store.Attention) (store.Attention, error) {
+	current, err := tx.OpenAttention(expected.TaskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Attention{}, nil
+	}
+	if err != nil || current.ID != expected.ID || current.Revision != expected.Revision || current.Kind != expected.Kind {
+		return store.Attention{}, err
+	}
+	return current, nil
+}
+
+func writeCommentRef(tx *store.Tx, attention store.Attention, ref string) error {
+	if attention.ExternalRefs == nil {
+		attention.ExternalRefs = map[string]string{}
+	}
+	attention.ExternalRefs[commentRef] = ref
+	raw, err := json.Marshal(attention.ExternalRefs)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("UPDATE attentions SET external_refs_json=? WHERE id=? AND status='open'", string(raw), attention.ID)
+	return err
+}
+
+func reconcilePRLink(task store.Task, repo config.Repo) string {
+	_, name, _ := strings.Cut(task.Repo, "/")
+	if task.PRNumber <= 0 || !strings.EqualFold(task.Repo, repo.Repo) || len(task.Repo) > 140 ||
+		!githubRepoSlug.MatchString(task.Repo) || name == "." || name == ".." {
+		return ""
+	}
+	return fmt.Sprintf("https://github.com/%s/pull/%d", task.Repo, task.PRNumber)
+}
+
+type reconcileDiagnosticError struct {
+	diagnostic string
+	contextErr error
+}
+
+func (e reconcileDiagnosticError) Error() string { return e.diagnostic }
+func (e reconcileDiagnosticError) Unwrap() error { return e.contextErr }
+
+func (p *Poller) pollError(ctx context.Context, attention store.Attention, task store.Task, operation string, err error) error {
+	if attention.Kind != KindReconcileRequired {
+		return err
+	}
+	// A read can expire during backoff. Give the local privacy lookup a
+	// bounded context of its own so the final diagnostic can retain safe
+	// evidence from the failed attempt.
+	privacyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	privacy, _ := audit.LoadPrivacy(privacyCtx, p.Store, task)
+	return safeReconcileError(operation, privacy, err)
+}
+
+func safeReconcileError(operation string, privacy *audit.Privacy, err error) error {
+	safe := reconcileDiagnosticError{diagnostic: operation + ": " + privacy.Diagnostic(err).String()}
+	switch {
+	case errors.Is(err, context.Canceled):
+		safe.contextErr = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		safe.contextErr = context.DeadlineExceeded
+	}
+	return safe
 }
 
 func firstResponse(attention store.Attention, repo config.Repo, bot, marker string, comments []github.Comment, pendingEffect string) *HumanResponse {
@@ -179,11 +289,18 @@ func firstResponse(attention store.Attention, repo config.Repo, bot, marker stri
 		if !authorized(comment.Author, bot, repo.AuthorizedResponders) {
 			continue
 		}
-		// Only a trailing marker line is stripped: a marker embedded inside
-		// a command corrupts it, so such text is never an action.
+		// The exact live attention marker is a quoted anchor: it strips for
+		// reconcile and ordinary replies alike, and the reply prose is then
+		// judged normally. Any other reserved suffix — a foreign attention
+		// anchor or an audit marker — is never reply prose.
 		text := strings.TrimSpace(comment.Body)
-		if hasMarkerLine(text, marker) {
-			text = strings.TrimSpace(strings.TrimSuffix(text, marker))
+		start := strings.LastIndex(text, "\n") + 1
+		line := strings.TrimSpace(text[start:])
+		if line == marker {
+			text = strings.TrimSpace(text[:start])
+		} else if strings.HasSuffix(line, " -->") &&
+			(strings.HasPrefix(line, markerPrefix) || strings.HasPrefix(line, audit.MarkerPrefix)) {
+			continue
 		}
 		if text == "" || strings.Contains(text, markerPrefix) {
 			continue

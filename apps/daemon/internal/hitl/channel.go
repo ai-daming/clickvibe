@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -24,8 +25,17 @@ type FeedbackChannel interface {
 
 // ControlAPI opens an attention and publishes it to SSE in the same
 // transaction as the task transition. Its ingress pushes responses to Apply.
+//
+// ProduceReconcileEvidence, when set, binds fresh reconcile pause evidence
+// inside the transition transaction: it receives the in-transaction task
+// (already saved with its current revision) and the attention about to be
+// created, and returns the reserved versioned cause-ref payload already
+// rendered by the outbound audit layer (audit.BindPauseCause), or "" to
+// keep the legacy metadata-only pause. It is never invoked for other
+// attention kinds, and a nil producer keeps the plain legacy behavior.
 type ControlAPI struct {
-	Store *store.Store
+	Store                    *store.Store
+	ProduceReconcileEvidence func(ctx context.Context, tx *store.Tx, task store.Task, attention store.Attention) (string, error)
 }
 
 func (ControlAPI) Name() string { return ChannelControlAPI }
@@ -42,7 +52,32 @@ func (c ControlAPI) Notify(ctx context.Context, att store.Attention, task store.
 	default:
 		return ErrInvalid
 	}
-	return c.Store.SetAttention(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt)
+	if c.ProduceReconcileEvidence == nil || att.Kind != KindReconcileRequired {
+		return c.Store.SetAttention(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt)
+	}
+	produce := c.ProduceReconcileEvidence
+	return c.Store.SetAttentionEvidence(ctx, task.ID, task.State, waiting, att.Kind, att.Prompt,
+		func(tx *store.Tx, current store.Task) (string, error) {
+			return produce(ctx, tx, current, att)
+		})
+}
+
+// ReconcileCauseEvidence adapts one fresh pause cause into the
+// ControlAPI.ProduceReconcileEvidence seam: inside the transition
+// transaction it renders the cause through the outbound audit envelope
+// (audit.BindPauseCause) and returns the reserved versioned payload bound
+// to the attention's exact revision. A nil cause keeps the legacy
+// metadata-only pause. The same adapter serves the startup recovery and the
+// scheduler reconcile pauses; callers decide which causes carry explicit
+// enough provenance to bind — sharing the adapter never widens what is
+// trusted.
+func ReconcileCauseEvidence(cause error) func(context.Context, *store.Tx, store.Task, store.Attention) (string, error) {
+	return func(ctx context.Context, tx *store.Tx, task store.Task, _ store.Attention) (string, error) {
+		if cause == nil {
+			return "", nil
+		}
+		return audit.BindPauseCause(ctx, tx, task, cause), nil
+	}
 }
 
 func (ControlAPI) PollResponses(context.Context) ([]HumanResponse, error) { return nil, nil }

@@ -176,6 +176,9 @@ func TestSocketPathRejectsUnsafeDirectories(t *testing.T) {
 	if err := os.MkdirAll(link, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
+	if err := os.Chmod(link, 0o755); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
 	if _, err := SocketPath(root, "shims", "x"); err == nil {
 		t.Fatal("SocketPath must reject a group/other-accessible namespace directory")
 	}

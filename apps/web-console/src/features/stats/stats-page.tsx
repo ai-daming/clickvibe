@@ -142,7 +142,7 @@ function FailurePanel({ error, onRetry }: { error: Error; onRetry: () => void })
     <div
       role="alert"
       data-testid="stats-error"
-      className="rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 shadow-sm"
+      className="rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 shadow-sm dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300"
     >
       <div className="flex items-start gap-2">
         <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -185,7 +185,7 @@ export function StaleBanner({
     <div
       role="status"
       data-testid="stats-stale"
-      className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 shadow-sm"
+      className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 shadow-sm dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
     >
       <div className="flex items-start gap-2">
         <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />

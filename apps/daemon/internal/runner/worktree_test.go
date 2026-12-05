@@ -516,3 +516,139 @@ func TestRemoveReviewManagedTempValidatesIdentity(t *testing.T) {
 		t.Fatalf("accepted a non-review checkout: %v", err)
 	}
 }
+
+// TestGitExitFailureTypedDiagnostic pins the shared capture contract for the
+// Git adapter: a real push exit failure surfaces as a typed
+// github.Diagnostic that keeps the Git-vs-gh attribution, the single-shot
+// invocation identity, a bounded redacted local Error text, and the intact
+// pre-redaction stderr handed off only through the complete capture; the
+// idempotent fetch keeps the read-mode identity on its typed failure.
+func TestGitExitFailureTypedDiagnostic(t *testing.T) {
+	origin := newOriginRepo(t)
+	ctx := context.Background()
+	w := newWorktrees(t, origin)
+	w.Proxy = config.Proxy{URL: "socks5h://proxy-user:proxy-secret@proxy.example:1080"}
+	ws := mustPrepare(t, w, 31)
+	head, err := w.Head(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := installCountedGitShim(t)
+	t.Setenv("CV_SHIM_PUSH_FAILS", "999")
+	const stderr = "fatal: unable to access 'https://github.com/octo/demo.git/': Could not resolve host: github.com\n" +
+		"* Could not resolve proxy using socks5h://proxy-user:proxy-secret@proxy.example:1080\n"
+	writeShimMessage(t, state, 0, strings.TrimSuffix(stderr, "\n"))
+
+	err = w.PushSHA(ctx, testRepo("unused"), ws, head)
+	var d github.Diagnostic
+	if err == nil || !errors.As(err, &d) {
+		t.Fatalf("push failure is not a typed Diagnostic: %v", err)
+	}
+	if got := d.PersistLabel(); got != "git push attempt=1 exit=128 stderr=complete" {
+		t.Errorf("git attribution label = %q", got)
+	}
+	if d.Mode() != github.ModeSingle || d.Attempt() != 1 {
+		t.Errorf("push identity = %s/%d, want single-shot/1", d.Mode(), d.Attempt())
+	}
+	if code, exited := d.ExitCode(); !exited || code != 128 {
+		t.Errorf("exit = (%d, %v), want (128, true)", code, exited)
+	}
+	if d.Cancelled() != nil {
+		t.Error("exit failure must not carry a cancellation")
+	}
+	if got := d.StderrState(); got != github.SourceComplete {
+		t.Errorf("capture state = %q, want %q", got, github.SourceComplete)
+	}
+	source, complete := d.Stderr()
+	if !complete || source != stderr {
+		t.Errorf("intact source = %q (complete=%v), want the exact pre-redaction capture", source, complete)
+	}
+	msg := err.Error()
+	for _, want := range []string{"git push", "exit 128", "Could not resolve host: github.com"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("local error lost %q: %q", want, msg)
+		}
+	}
+	for _, leaked := range []string{"proxy-secret", "proxy-user"} {
+		if strings.Contains(msg, leaked) {
+			t.Errorf("local error exposed %q: %q", leaked, msg)
+		}
+	}
+	for verb, rendered := range map[string]string{
+		"%v": fmt.Sprintf("%v", err), "%+v": fmt.Sprintf("%+v", err), "%q": fmt.Sprintf("%q", err),
+	} {
+		if strings.Contains(rendered, "proxy-secret") {
+			t.Errorf("%s formatting leaked the intact source: %q", verb, rendered)
+		}
+	}
+	if n := shimAttempts(t, state, "push"); n != 1 {
+		t.Errorf("push attempts = %d, want exactly one (writes never retry)", n)
+	}
+	// Owning representations of the intact capture cannot leak it through
+	// recursive formatting: gitResult carries the capture on an exported
+	// field (unexported fields skip Formatters) and the error formats via a
+	// value receiver even when dereferenced.
+	var sink github.StderrCapture
+	sink.ReadFrom(strings.NewReader("proxy-user:proxy-secret@example.internal\n"))
+	res := gitResult{detail: "git push: exit 128: redacted", code: 128, Capture: sink.Capture(false)}
+	for verb, rendered := range map[string]string{
+		"gitResult %#v": fmt.Sprintf("%#v", res),
+		"error %#v":     fmt.Sprintf("%#v", *err.(*gitExitError)),
+		"capture %#v":   fmt.Sprintf("%#v", sink.Capture(false)),
+	} {
+		if strings.Contains(rendered, "proxy-secret") {
+			t.Errorf("%s leaked the intact source: %q", verb, rendered)
+		}
+	}
+
+	// The idempotent base fetch keeps the read-mode identity: a permanent
+	// diagnostic fails on the first attempt without replaying, and the typed
+	// failure still attributes itself to Git.
+	w2 := newWorktrees(t, origin)
+	useRetryDelays(w2, time.Millisecond, time.Millisecond)
+	ws2 := mustPrepare(t, w2, 32)
+	t.Setenv("CV_SHIM_FETCH_FAILS", "999")
+	writeShimMessage(t, state, 0,
+		"fatal: unable to access 'https://github.com/octo/demo.git/': Authentication failed for 'https://github.com/octo/demo.git/'")
+	fetchesBefore := shimAttempts(t, state, "fetch")
+	_, err = w2.FetchBase(ctx, testRepo("unused"), ws2)
+	if err == nil || !errors.As(err, &d) {
+		t.Fatalf("fetch failure is not a typed Diagnostic: %v", err)
+	}
+	if d.Mode() != github.ModeRead || d.Attempt() != 1 {
+		t.Errorf("fetch identity = %s/%d, want read/1", d.Mode(), d.Attempt())
+	}
+	if got := d.PersistLabel(); got != "git fetch attempt=1 exit=128 stderr=complete" {
+		t.Errorf("fetch attribution label = %q", got)
+	}
+	if n := shimAttempts(t, state, "fetch") - fetchesBefore; n != 1 {
+		t.Errorf("fetch attempts = %d, want exactly one (permanent failures never retry)", n)
+	}
+}
+
+func TestGitStagedDiffSignalWithholdsUnfinishedStderr(t *testing.T) {
+	w := newWorktrees(t, newOriginRepo(t))
+	ws := mustPrepare(t, w, 33)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("CV_TEST_REAL_GIT", realGit)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, dir, "git", `#!/bin/sh
+if [ "$7" = diff ]; then
+    printf 'staged diff interrupted mid-record' >&2
+    kill -TERM "$$"
+fi
+exec "$CV_TEST_REAL_GIT" "$@"
+`)
+	_, err = w.Commit(t.Context(), ws)
+	var diagnostic github.Diagnostic
+	if !errors.As(err, &diagnostic) || !strings.Contains(err.Error(), "staged diff interrupted") {
+		t.Fatalf("interrupted diff lost its local error: %v", err)
+	}
+	if source, complete := diagnostic.Stderr(); complete || source != "" || diagnostic.StderrState() != github.SourceTruncated {
+		t.Fatalf("interrupted diff handed off partial stderr: state=%s source=%q", diagnostic.StderrState(), source)
+	}
+}

@@ -11,10 +11,12 @@ const LABELS: Record<StreamStatus['state'], string> = {
 }
 
 const STYLES: Record<StreamStatus['state'], string> = {
-  connecting: 'border-amber-300 bg-amber-50 text-amber-800',
-  live: 'border-emerald-300 bg-emerald-50 text-emerald-800',
-  reconnecting: 'border-amber-300 bg-amber-50 text-amber-800',
-  disconnected: 'border-red-300 bg-red-50 text-red-800',
+  connecting:
+    'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300',
+  live: 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300',
+  reconnecting:
+    'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300',
+  disconnected: 'border-red-300 bg-red-50 text-red-800 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300',
   unauthorized: 'border-border bg-muted text-muted-foreground',
 }
 

@@ -1,0 +1,232 @@
+{
+  "path": "/qa/harness-task-detail.html",
+  "service": {
+    "command": [
+      "node",
+      "apps/web-console/qa/server.mjs"
+    ],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    {
+      "action": "expect_visible",
+      "selector": "#harness-ready"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-login"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#auth-status",
+      "text": "logged in"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-detail"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-detail",
+      "text": "detail ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-error"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-error",
+      "text": "task GET error ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-layout"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-layout",
+      "text": "mobile layout ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-tabs"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-tabs",
+      "text": "360 tabs ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-logs"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-logs",
+      "text": "log views ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-stream"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-stream",
+      "text": "sse cursor ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-active-follow"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-active-follow",
+      "text": "active follow ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-stream-resume"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-stream-resume",
+      "text": "sse resume ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-actor"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-actor",
+      "text": "actor selection ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-select"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-select",
+      "text": "legacy selector ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-write"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-write",
+      "text": "legal write ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-init"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-init",
+      "text": "window init ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-history"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-history",
+      "text": "window history ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-live"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-live",
+      "text": "window live ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-park"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-park",
+      "text": "window park ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-window-finish"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-window-finish",
+      "text": "window finish ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-init"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-init",
+      "text": "heavy init ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-live"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-live",
+      "text": "heavy live ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-history"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-history",
+      "text": "heavy history ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-download"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-download",
+      "text": "heavy download ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-heavy-switch"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-heavy-switch",
+      "text": "heavy switch ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-review"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-review",
+      "text": "review ok"
+    },
+    {
+      "action": "click",
+      "selector": "#btn-desktop"
+    },
+    {
+      "action": "expect_text",
+      "selector": "#m-desktop",
+      "text": "desktop columns ok"
+    }
+  ]
+}
