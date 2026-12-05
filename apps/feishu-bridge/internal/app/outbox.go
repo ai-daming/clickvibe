@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -73,6 +72,17 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 			return
 		}
 	}
+	// A journaled dispatch checkpoint (written by a prior process or
+	// version) makes the row ambiguous: park it locally against its durable
+	// target — before any Feishu call, route decision or attempt clock —
+	// keeping the checkpoint visible. Only a definite rejection observed on
+	// a live gated PATCH call may ever convert such a row to text.
+	if p.IntakeCard != nil && p.ExecutionCardPatchMessageID != "" {
+		a.parkCardPatch(item, p.ExecutionCardPatchMessageID, p.IntakeCard.Phase,
+			"dispatch checkpoint journaled by a prior process",
+			cardPatchWording(strings.HasPrefix(p.IntakeCard.Anchor, "execution-card:")))
+		return
+	}
 
 	// Discovery scan items are daemon mutations, not Feishu sends: they have
 	// no Feishu expiry and only complete after the daemon accepted them.
@@ -137,13 +147,19 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 	}
 	if err != nil {
 		if ctx.Err() == nil {
-			a.logger().Error("feishu send failed; kept pending", "key", item.Key)
+			// The client's error surface is the shared bounded, redacted
+			// contract (typed transport causes, status and semantic codes —
+			// never URLs, bodies or credentials), so the cause is safe to log
+			// beside the key.
+			a.logger().Error("feishu send failed; kept pending", "key", item.Key,
+				"cause", err.Error())
 		}
 		return
 	}
 
 	if err := a.Store.CompleteOutbox(ctx, item.Key, sent.MessageID, sent.ThreadID); err != nil {
-		a.logger().Error("complete outbox failed", "key", item.Key)
+		a.logger().Error("complete outbox failed", "key", item.Key,
+			"cause", store.RootReactionPersistenceCause(err))
 		return
 	}
 
@@ -167,32 +183,48 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, "execution-card:")
-	root := p.ReplyTo
-	if execution && root == "" {
-		// The external issue can begin before its topic root is sent.
-		root = item.RootMessageID
-	}
+	phrases := cardPatchWording(execution)
+	// Shared topic rule: an ordinary row's topic is its payload reply; an
+	// execution row falls back to its effective root (PendingOutbox filled a
+	// blank raw root from the binding).
+	root := store.EffectiveCardPatchRoot(p, item.RootMessageID, "")
 	complete := func(messageID string) {
 		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
-			a.logger().Error("complete intake card outbox failed", "key", item.Key)
+			a.logger().Error("complete intake card outbox failed", "key", item.Key,
+				"phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
 		}
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	content := feishu.IntakeCardContent{
 		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
-		Finished: card.Finished, WaitingForInput: card.WaitingForInput,
+		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
 	}
 	if repo, number, ok := strings.Cut(item.IssueKey, "#"); ok {
 		content.IssueURL = "https://github.com/" + repo + "/issues/" + number
 	}
 	if item.Key == card.Anchor {
 		sent, err := client.ReplyIntakeCard(sendCtx, root, item.Key, content)
-		if err == nil {
+		switch {
+		case err == nil:
 			complete(sent.MessageID)
-		} else if errors.Is(err, feishu.ErrIntakeCardRejected) {
-			a.logger().Warn("intake card unavailable", "error", err)
+		case errors.Is(err, feishu.ErrIntakeCardRejected):
+			a.logger().Warn("intake card unavailable",
+				"key", item.Key, "phase", card.Phase, "error", err)
 			complete("")
+		default:
+			// Every other safe failure — a pre-dispatch token error with its
+			// HTTP status (e.g. an auth endpoint 503), a typed transport
+			// cause, or a bounded semantic refusal — is logged with the key
+			// and the create phase. The row stays pending for the ordinary
+			// retry: a pre-dispatch failure sent nothing, while a
+			// post-dispatch one may have landed and is still safe to retry
+			// because the create is keyed by the row's stable idempotency
+			// UUID, which Feishu deduplicates.
+			if ctx.Err() == nil {
+				a.logger().Warn("intake card create failed; kept pending",
+					"key", item.Key, "phase", card.Phase, "cause", err.Error())
+			}
 		}
 		return true
 	}
@@ -203,20 +235,22 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	if anchor.Status == store.OutboxPending {
 		return true
 	}
-	sameRoot := anchor.RootMessageID == root || (execution && anchor.RootMessageID == "" && anchor.IssueKey == item.IssueKey)
-	if anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID || !sameRoot {
-		if card.Finished && !card.CardOnly && p.Text != "" {
+	if !store.CardPatchRootEligible(anchor, root, execution, item.IssueKey) ||
+		anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID {
+		if cardPatchTextBearing(card, p) {
 			return false
 		}
 		complete("")
 		return true
 	}
 	if execution {
-		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, math.MaxInt)
+		newer, err := a.Store.HasNewerExecutionCardUpdate(ctx, item, anchor, root)
 		if err != nil {
+			a.logger().Warn("execution card coalescing lookup failed; kept pending",
+				"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
 			return true
 		}
-		if latest.ID > item.ID {
+		if newer {
 			complete("")
 			return true
 		}
@@ -234,22 +268,209 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			content.Timeline = cardTimeline(card)
 		}
 	}
-	err = client.UpdateIntakeCard(sendCtx, anchor.MessageID, content)
-	if err == nil {
-		complete(anchor.MessageID)
-		return true
+	// Every progress-card update — execution-card phase rows and ordinary
+	// Intake rows alike — goes through the one strict gated PATCH path: the
+	// durable claim runs inside the client's beforeDispatch gate and every
+	// uncertain outcome parks the row instead of ever replaying a write.
+	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete, phrases)
+}
+
+// cardPatchTextBearing reports whether an ordinary final snapshot must keep
+// its durable text when the card write can no longer happen: the exact
+// fallback precondition shared by the definite-rejection and superseded
+// paths (a finished, non-CardOnly card carrying non-empty text).
+func cardPatchTextBearing(card *store.IntakeCard, p store.OutboundPayload) bool {
+	return card.Finished && !card.CardOnly && p.Text != ""
+}
+
+// cardPatchPhrases carries the operation prefix ("execution card" or
+// "intake card") from which the shared gated card-PATCH helper builds its
+// diagnostic messages: execution rows keep their established strings,
+// ordinary Intake rows log the correct operation.
+type cardPatchPhrases struct{ op string }
+
+// cardPatchWording returns the wording for an execution-card row (true) or
+// an ordinary Intake progress row (false).
+func cardPatchWording(execution bool) cardPatchPhrases {
+	if execution {
+		return cardPatchPhrases{op: "execution card"}
 	}
-	if ctx.Err() != nil {
-		return true
-	}
-	a.logger().Warn("update intake card failed", "key", item.Key, "error", err)
-	if (!execution && !card.Finished) || errors.Is(err, feishu.ErrIntakeCardRejected) {
-		if card.Finished && !card.CardOnly && p.Text != "" {
+	return cardPatchPhrases{op: "intake card"}
+}
+
+func (ph cardPatchPhrases) parked() string { return ph.op + " parked for human verification" }
+
+func (ph cardPatchPhrases) blocked() string {
+	return ph.op + " patch blocked before dispatch; kept pending"
+}
+
+func (ph cardPatchPhrases) rejected() string { return ph.op + " patch rejected" }
+
+func (ph cardPatchPhrases) parkFailed() string {
+	return ph.op + " park failed; claimed row stays pending for a local park"
+}
+
+func (ph cardPatchPhrases) claimFailed() string { return ph.op + " patch claim failed" }
+
+// errCardPatchClaimBlocked blocks the HTTP PATCH when the durable claim
+// finds the row already journaled for the same target: the earlier
+// claimant's dispatch outcome is unknown, so this attempt must not write.
+var errCardPatchClaimBlocked = errors.New("card patch already claimed for this target")
+
+// deliverCardPatch delivers one progress-card update row (execution-card
+// phase rows and ordinary Intake rows alike) through the durable
+// single-write PATCH contract and reports whether the item is handled (true)
+// or the ordinary final text send should proceed (false). The claim
+// (BeginExecutionCardPatch) runs inside the client's beforeDispatch gate,
+// immediately before the one HTTP PATCH: nothing is journaled for a write
+// that never reaches the wire, and a CAS miss returns a sentinel that blocks
+// the request. The checkpoint transaction is also authoritative for
+// supersession: a first claim is refused (ErrOutboxSuperseded) when a
+// strictly newer snapshot of the same anchored card already reached the same
+// effective recipient and durable target — supersession is distinct from
+// "already claimed" and from storage errors, and a superseded text-bearing
+// final leaves the transaction already converted to ordinary text. An
+// acknowledged PATCH completes with the anchor receipt; a
+// definite Feishu refusal (wrapped ErrIntakeCardRejected) is logged with its
+// bounded status and Feishu code and keeps the prior fallback rules — the
+// durable text conversion (PrepareCardPatchTextFallback) runs BEFORE the
+// fallback text may be sent, and until it persists the journaled marker
+// still blocks any PATCH and no text goes out; every uncertain outcome after
+// a successful claim (torn connection, cancellation after dispatch, 5xx,
+// unparseable response) parks the row against its journaled target for local
+// human verification — never replayed, never read back, never replaced by
+// fallback text, never given a fabricated receipt. A pre-dispatch failure
+// (auth, cancellation before the gate, claim store error) sends nothing and
+// leaves the row unclaimed and pending so a later poll can attempt its first
+// PATCH. The claim store error is converted to the shared typed bounded
+// persistence category before the transport wraps it, so no raw driver SQL,
+// trigger text, path or injected content can reach a log line through the
+// wrapped cause.
+func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string), phrases cardPatchPhrases) bool {
+	claimed := false
+	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+	defer cancel()
+	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
+		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID)
+		if err != nil {
+			if errors.Is(err, store.ErrOutboxSuperseded) {
+				// The authoritative checkpoint refused the claim before any
+				// reservation: a newer snapshot already reached this target,
+				// so no request may be sent either.
+				return err
+			}
+			// The raw store error can embed driver SQL, trigger messages,
+			// table or file names and arbitrary injected content: convert
+			// it to the typed bounded category here, before the transport
+			// wraps the cause and every later logger renders it verbatim.
+			return fmt.Errorf("%s: %s", phrases.claimFailed(),
+				store.RootReactionPersistenceCause(err))
+		}
+		if !first {
+			return errCardPatchClaimBlocked
+		}
+		claimed = true
+		return nil
+	})
+	switch {
+	case err == nil:
+		complete(messageID)
+	case errors.Is(err, feishu.ErrIntakeCardRejected):
+		// Feishu definitively processed and refused the write, so no
+		// uncertainty remains and the prior fallback rules apply unchanged.
+		// The typed cause carries the bounded status and Feishu code.
+		a.logger().Warn(phrases.rejected(),
+			"key", item.Key, "phase", card.Phase, "error", err)
+		if cardPatchTextBearing(card, p) {
+			// Convert the claimed row to an ordinary text row BEFORE the
+			// fallback send: the row key (the stable Feishu client UUID) and
+			// recipient survive byte-exact, so the send stays idempotent.
+			// Until the conversion persists, the journaled marker still
+			// blocks every future PATCH and no text may be sent — the next
+			// poll parks the row locally before any Feishu call.
+			if ferr := a.Store.PrepareCardPatchTextFallback(ctx, item.Key, messageID); ferr != nil {
+				if ctx.Err() == nil {
+					a.logger().Warn("card patch text fallback not prepared; claimed row stays pending",
+						"key", item.Key, "phase", card.Phase, "cause", err.Error(),
+						"persist_cause", store.RootReactionPersistenceCause(ferr))
+				}
+				return true
+			}
 			return false
 		}
 		complete("")
+	case errors.Is(err, store.ErrOutboxSuperseded):
+		// The checkpoint refused the first claim before any reservation or
+		// request; the transaction already resolved the durable state (a
+		// text-bearing final left it converted to ordinary text).
+		if cardPatchTextBearing(card, p) {
+			// Ordinary stale finals keep the durable text fallback: the
+			// ordinary send proceeds below with the row's stable idempotency
+			// UUID, and later retries never re-enter the PATCH/claim path.
+			if ctx.Err() == nil {
+				a.logger().Warn("stale card patch superseded; keeping durable text fallback",
+					"key", item.Key, "phase", card.Phase, "cause", err.Error())
+			}
+			return false
+		}
+		// Stale progress (and card-only finals): mark locally done without
+		// a fabricated receipt. A persistence failure leaves it pending
+		// with its durable supersession evidence.
+		if cerr := a.Store.CompleteOutbox(ctx, item.Key, ""); cerr != nil && ctx.Err() == nil {
+			a.logger().Warn("complete superseded card patch failed; row stays pending",
+				"key", item.Key, "phase", card.Phase, "cause", err.Error(),
+				"persist_cause", store.RootReactionPersistenceCause(cerr))
+			return true
+		}
+		if ctx.Err() == nil {
+			a.logger().Warn("stale card patch superseded; resolved locally without a receipt",
+				"key", item.Key, "phase", card.Phase, "cause", err.Error())
+		}
+		return true
+	case errors.Is(err, errCardPatchClaimBlocked):
+		// This attempt sent nothing, but the earlier claimant may already
+		// have dispatched: the row is ambiguous, so park it like any other
+		// claimed row.
+		a.parkCardPatch(item, messageID, card.Phase, err.Error(), phrases)
+	case claimed:
+		// Dispatched but not acknowledged: the write may have landed (a
+		// cancellation after dispatch obscures the receipt too). Park for
+		// human verification.
+		a.parkCardPatch(item, messageID, card.Phase, err.Error(), phrases)
+	default:
+		// Failed before any dispatch (auth, cancellation, claim store
+		// error): nothing was sent and the row stayed unclaimed and
+		// pending, so a later poll can attempt its first PATCH.
+		if ctx.Err() == nil {
+			a.logger().Warn(phrases.blocked(),
+				"key", item.Key, "phase", card.Phase, "error", err)
+		}
 	}
 	return true
+}
+
+// parkCardPatch parks a claimed progress-card row against its journaled
+// target for local human verification, on a short detached context (the
+// shared persistence window of persistRootReactionOutcome) so an app
+// shutdown cannot lose the park. ParkExecutionCardPatch re-verifies the
+// stored target in the parking transaction itself. If the park cannot
+// persist, the marker still blocks every future PATCH and the next poll or
+// restart parks the row locally before any Feishu call. A failed park keeps
+// the remote failure cause alongside the typed bounded persist category;
+// neither ever echoes raw driver or trigger text.
+func (a *App) parkCardPatch(item store.Outbox, target, phase, cause string, phrases cardPatchPhrases) {
+	err := a.persistRootReactionOutcome(func(ctx context.Context) error {
+		return a.Store.ParkExecutionCardPatch(ctx, item.Key, target)
+	})
+	log := a.logger()
+	if err != nil {
+		log.Warn(phrases.parkFailed(),
+			"key", item.Key, "phase", phase, "message", target, "cause", cause,
+			"persist_cause", store.RootReactionPersistenceCause(err))
+		return
+	}
+	log.Warn(phrases.parked(),
+		"key", item.Key, "phase", phase, "message", target, "cause", cause)
 }
 
 func cardWorkerSummary(card *store.IntakeCard) []string {
@@ -399,7 +620,8 @@ func (a *App) deliverReaction(ctx context.Context, item store.Outbox, client *fe
 		return
 	}
 	if err := a.Store.CompleteOutbox(ctx, item.Key, ""); err != nil {
-		a.logger().Error("complete reaction outbox failed", "key", item.Key)
+		a.logger().Error("complete reaction outbox failed",
+			"key", item.Key, "cause", store.RootReactionPersistenceCause(err))
 	}
 }
 
@@ -425,6 +647,7 @@ func (a *App) deliverScan(ctx context.Context, item store.Outbox, p store.Outbou
 		return
 	}
 	if err := a.Store.CompleteOutbox(ctx, item.Key, ""); err != nil {
-		a.logger().Error("complete scan outbox failed", "key", item.Key)
+		a.logger().Error("complete scan outbox failed",
+			"key", item.Key, "cause", store.RootReactionPersistenceCause(err))
 	}
 }

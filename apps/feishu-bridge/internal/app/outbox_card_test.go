@@ -1,0 +1,704 @@
+package app
+
+// Regression tests for the app execution-card PATCH wiring (issue #237, PR
+// #244 review rounds 1–2). The durable claim (BeginExecutionCardPatch) runs
+// inside the client's beforeDispatch gate immediately before the single HTTP
+// PATCH, and the store owns the park (ParkExecutionCardPatch) for ambiguous
+// outcomes. These tests pin the app loop: exactly one PATCH per update row
+// and zero readback GETs on every path, completion with the anchor receipt
+// only on the acknowledgement, safe bounded logs (typed cause, key, phase,
+// refusal status/code — never URLs, card bodies or tokens), parked human
+// verification for uncertain or already-journaled rows, pre-dispatch
+// failures left unclaimed and pending for a later first PATCH, and the
+// unchanged definite-rejection behavior including the finished-text
+// fallback.
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
+)
+
+const (
+	execCardMessage   = "om_phase"
+	execCardAnchor    = "execution-card:" + testRepo + "#17"
+	execCardUpdateKey = execCardAnchor + "/update/state/reviewing/2"
+	reviewingHeader   = "点点正在审查代码"
+	execCardToken     = "local-test-token"
+	execCardPatchPath = "/open-apis/im/v1/messages/" + execCardMessage
+)
+
+// execCardFixture models the one Feishu card message an execution-card
+// update row patches: the PATCH handler applies the reviewing card, then
+// acknowledges, drops the response (torn connection, ack loss), refuses it,
+// or answers ambiguously; the tenant-token endpoint can fail once to model
+// a pre-dispatch recovery. There is no readback GET endpoint — every path
+// must reach its outcome with PATCHes only, and the counter proves zero
+// GETs. It also captures the app log for safe-cause assertions.
+type execCardFixture struct {
+	logs          bytes.Buffer
+	auths         atomic.Int32
+	patches       atomic.Int32
+	reads         atomic.Int32
+	dropFirst     bool   // apply the card, then tear the connection
+	failFirstAuth bool   // first tenant-token request answers 503
+	patchStatus   int    // nonzero: respond with this refusal/5xx status
+	patchBody     string // body for patchStatus, or a malformed 200 body
+}
+
+func newExecCardHarness(t *testing.T, fx *execCardFixture) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.app.Logger = slog.New(slog.NewTextHandler(&fx.logs, nil))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open-apis/auth/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if fx.failFirstAuth && fx.auths.Add(1) == 1 {
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"tenant_access_token":"`+execCardToken+`","expire":7200}`)
+	})
+	mux.HandleFunc(execCardPatchPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPatch:
+			var body struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !strings.Contains(body.Content, reviewingHeader) {
+				http.Error(w, "missing reviewing header", http.StatusBadRequest)
+				return
+			}
+			// Model a committed PATCH whose response is then shaped per case.
+			fx.patches.Add(1)
+			if fx.dropFirst && fx.patches.Load() == 1 {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+			if fx.patchStatus != 0 {
+				w.WriteHeader(fx.patchStatus)
+				fmt.Fprint(w, fx.patchBody)
+				return
+			}
+			if fx.patchBody != "" {
+				fmt.Fprint(w, fx.patchBody)
+				return
+			}
+			fmt.Fprint(w, `{"code":0,"msg":"ok"}`)
+		case http.MethodGet:
+			fx.reads.Add(1)
+			http.Error(w, "no readback expected", http.StatusNotImplemented)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	mux.HandleFunc("/open-apis/im/v1/messages/om_root1/reply", func(w http.ResponseWriter, r *http.Request) {
+		// Ordinary text sends (the finished rejection fallback path replies
+		// on the topic root through the SDK Reply endpoint).
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"msg":"ok","data":{"message_id":"om_sent_new","root_id":"om_root","thread_id":"om_thread"}}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	h.app.Bots[testBotName] = feishu.New(feishu.Options{AppID: "cli_exec_card", AppSecret: "local-test-secret", Domain: srv.URL})
+	return h
+}
+
+// queueExecCardRow enqueues the anchor card row (completed with receipt
+// om_phase) plus one pending reviewing update row, mirroring the reviewer
+// repro of a phase PATCH whose acknowledgement may be lost.
+func queueExecCardRow(t *testing.T, ctx context.Context, h *harness, updateKey, text string, cardOnly bool) {
+	t.Helper()
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "running"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: execCardAnchor, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, execCardAnchor, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+	payload, err = json.Marshal(store.OutboundPayload{ReplyTo: "om_root1", Text: text,
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: cardOnly, Phase: "reviewing", Finished: text != ""}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: updateKey, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func execCardRowState(t *testing.T, ctx context.Context, h *harness, key string) (status, messageID, marker string) {
+	t.Helper()
+	item, err := h.db.OutboxItem(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p store.OutboundPayload
+	if len(item.Payload) > 0 && json.Unmarshal(item.Payload, &p) == nil {
+		marker = p.ExecutionCardPatchMessageID
+	}
+	return item.Status, item.MessageID, marker
+}
+
+func TestExecutionCardCoalescingKeepsRecipientScope(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	sameChat := execCardAnchor + "/update/3"
+	foreignChat := execCardAnchor + "/update/4"
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	queueExecCardRow(t, ctx, h, sameChat, "", true)
+	snapshot, err := h.db.OutboxItem(ctx, sameChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: foreignChat, Bot: testBotName, ChatID: "oc_other", RootMessageID: "om_root1", Payload: snapshot.Payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+	if status, receipt, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("coalesced row: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, sameChat); status != store.OutboxSent || receipt != execCardMessage {
+		t.Fatalf("newest scoped row: status=%s receipt=%q", status, receipt)
+	}
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 {
+		t.Fatalf("PATCH=%d GET=%d, want 1/0", fx.patches.Load(), fx.reads.Load())
+	}
+}
+
+// TestExecutionCardCoalescingKeepsTopicScope pins the root-scope rule
+// adjacent to the recipient-scope test above: a strictly newer update row of
+// the same anchor in the same bot/chat but a DIFFERENT topic (payload reply)
+// must not coalesce the older same-topic row — the wrong-topic row can never
+// patch (its own anchor eligibility fails), so coalescing on it would lose
+// the update entirely.
+func TestExecutionCardCoalescingKeepsTopicScope(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	sameTopic := execCardAnchor + "/update/3"
+	foreignTopic := execCardAnchor + "/update/4"
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	queueExecCardRow(t, ctx, h, sameTopic, "", true)
+	snapshot, err := h.db.OutboxItem(ctx, sameTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sp store.OutboundPayload
+	if err := json.Unmarshal(snapshot.Payload, &sp); err != nil {
+		t.Fatal(err)
+	}
+	sp.ReplyTo = "om_other_topic"
+	wrongTopic, err := json.Marshal(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+		Key: foreignTopic, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_other_topic", Payload: wrongTopic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pollOutbox(t, ctx)
+	// The oldest same-topic row coalesces into its newer same-topic
+	// sibling; the wrong-topic row coalesces nothing and cannot patch.
+	if status, receipt, marker := execCardRowState(t, ctx, h, execCardUpdateKey); status != store.OutboxSent || receipt != "" || marker != "" {
+		t.Fatalf("oldest same-topic row coalesced: status=%s receipt=%q marker=%q", status, receipt, marker)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, sameTopic); status != store.OutboxSent || receipt != execCardMessage {
+		t.Fatalf("same-topic newest row: status=%s receipt=%q", status, receipt)
+	}
+	if status, receipt, _ := execCardRowState(t, ctx, h, foreignTopic); status != store.OutboxSent || receipt != "" {
+		t.Fatalf("wrong-topic row: status=%s receipt=%q, want completed without receipt", status, receipt)
+	}
+	if fx.patches.Load() != 1 || fx.reads.Load() != 0 {
+		t.Fatalf("PATCH=%d GET=%d, want exactly the same-topic PATCH", fx.patches.Load(), fx.reads.Load())
+	}
+}
+
+// execCardFaultMarker is the RAISE(ABORT) message of the injected trigger.
+// It models exactly the private driver/trigger content a raw SQLite error
+// can carry: no log line may ever echo it.
+const execCardFaultMarker = "exec-card-trigger-private-marker"
+
+// execCardStoreFault installs a real SQLite failure: a BEFORE UPDATE
+// trigger on the outbox table that aborts any UPDATE matching when with
+// RAISE(ABORT, execCardFaultMarker) inside the store transaction. The
+// returned func drops the trigger so a later poll can recover; the raw
+// connection is closed by t.Cleanup.
+func execCardStoreFault(t *testing.T, h *harness, when string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", h.app.Config.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	stmt := "CREATE TRIGGER exec_card_store_fault BEFORE UPDATE ON outbox WHEN " + when +
+		" BEGIN SELECT RAISE(ABORT, '" + execCardFaultMarker + "'); END;"
+	if _, err := db.ExecContext(t.Context(), stmt); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := db.ExecContext(t.Context(), "DROP TRIGGER exec_card_store_fault"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// execCardDecisions are the mutually exclusive log decisions of the
+// execution-card PATCH path.
+var execCardDecisions = []string{
+	"parked for human verification",
+	"execution card patch rejected",
+	"blocked before dispatch",
+	"execution card park failed",
+	"complete intake card outbox failed",
+}
+
+// requireSafeExecCardLog asserts the app log carries the wanted fragments,
+// logs each listed decision exactly once and no other decision at all, and
+// never leaks the token, the Feishu URL path or the card body.
+func requireSafeExecCardLog(t *testing.T, fx *execCardFixture, want []string, decisions ...string) {
+	t.Helper()
+	logText := fx.logs.String()
+	for _, want := range want {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("safe log missing %q in %q", want, logText)
+		}
+	}
+	allowed := map[string]bool{}
+	for _, d := range decisions {
+		allowed[d] = true
+	}
+	for _, decision := range execCardDecisions {
+		got := strings.Count(logText, decision)
+		if allowed[decision] && got != 1 {
+			t.Fatalf("decision %q logged %d times, want exactly 1: %q", decision, got, logText)
+		}
+		if !allowed[decision] && got != 0 {
+			t.Fatalf("unexpected decision %q logged %d times: %q", decision, got, logText)
+		}
+	}
+	for _, forbidden := range []string{"open-apis", reviewingHeader, execCardToken} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("safe log leaked %q: %q", forbidden, logText)
+		}
+	}
+}
+
+// TestReview244ExecutionCardAckLoss adapts the PR #244 reviewer repro: the
+// server applies the reviewing card, then tears the connection before the
+// acknowledgement. The first poll must park the row for human verification
+// with the preserved dispatch checkpoint and no receipt, behind one bounded,
+// safe app log; later polls must leave it parked with the same checkpoint —
+// exactly one PATCH and zero GETs across all polls.
+func TestReview244ExecutionCardAckLoss(t *testing.T) {
+	fx := &execCardFixture{dropFirst: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+	if status != store.OutboxParked || messageID != "" {
+		t.Fatalf("after ack loss: status=%q messageID=%q, want parked without receipt", status, messageID)
+	}
+	if marker != execCardMessage {
+		t.Fatalf("dispatch checkpoint %q, want %q", marker, execCardMessage)
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("first poll PATCHes=%d, want 1", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("first poll GETs=%d, want 0", got)
+	}
+	requireSafeExecCardLog(t, fx,
+		[]string{
+			`msg="execution card parked for human verification"`,
+			execCardUpdateKey,
+			"phase=reviewing",
+			`cause="feishu patch execution card: connection`,
+		},
+		"parked for human verification")
+
+	for i := 0; i < 2; i++ {
+		h.pollOutbox(t, ctx)
+		status, messageID, _ = execCardRowState(t, ctx, h, execCardUpdateKey)
+		if status != store.OutboxParked || messageID != "" {
+			t.Fatalf("poll %d disturbed the parked row: status=%q messageID=%q", i+2, status, messageID)
+		}
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("parked row re-PATCHed: PATCHes=%d, want 1", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("parked row read back: GETs=%d, want 0", got)
+	}
+	if got := strings.Count(fx.logs.String(), "parked for human verification"); got != 1 {
+		t.Fatalf("park decision logged %d times, want 1", got)
+	}
+}
+
+// TestExecutionCardPatchPreDispatchRecovers models a transient auth failure:
+// the first poll fails before dispatch, so the row stays pending with an
+// empty checkpoint and zero PATCHes; the next poll attempts its first PATCH
+// and completes with the anchor receipt — one PATCH, zero GETs in total.
+func TestExecutionCardPatchPreDispatchRecovers(t *testing.T) {
+	fx := &execCardFixture{failFirstAuth: true}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+	if status != store.OutboxPending || messageID != "" || marker != "" {
+		t.Fatalf("after auth failure: status=%q messageID=%q marker=%q, want pending, empty receipt and checkpoint", status, messageID, marker)
+	}
+	if got := fx.auths.Load(); got != 1 {
+		t.Fatalf("first poll auths=%d, want 1", got)
+	}
+	if got := fx.patches.Load(); got != 0 {
+		t.Fatalf("first poll PATCHes=%d, want 0", got)
+	}
+	requireSafeExecCardLog(t, fx,
+		[]string{
+			`msg="execution card patch blocked before dispatch; kept pending"`,
+			execCardUpdateKey,
+			"phase=reviewing",
+			"status=503",
+		},
+		"blocked before dispatch")
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker = execCardRowState(t, ctx, h, execCardUpdateKey)
+	if status != store.OutboxSent || messageID != execCardMessage {
+		t.Fatalf("after recovery: status=%q messageID=%q, want sent as %q", status, messageID, execCardMessage)
+	}
+	if marker != execCardMessage {
+		t.Fatalf("dispatch checkpoint %q, want %q", marker, execCardMessage)
+	}
+	if got := fx.patches.Load(); got != 1 {
+		t.Fatalf("total PATCHes=%d, want exactly 1", got)
+	}
+	if got := fx.reads.Load(); got != 0 {
+		t.Fatalf("total GETs=%d, want 0", got)
+	}
+}
+
+// TestExecutionCardClaimedSnapshotParksWithoutFeishu simulates a prior
+// process interrupted right after its durable claim: the update row already
+// carries the journaled checkpoint. The next poll must park it locally
+// without auth, PATCH or GET — no Feishu call of any kind — and keep the
+// checkpoint visible for the human follow-up.
+func TestExecutionCardClaimedSnapshotParksWithoutFeishu(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	if claimed, err := h.db.BeginExecutionCardPatch(ctx, execCardUpdateKey, execCardMessage); err != nil || !claimed {
+		t.Fatalf("prior-process claim: claimed=%v err=%v", claimed, err)
+	}
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+	if status != store.OutboxParked || messageID != "" {
+		t.Fatalf("claimed snapshot: status=%q messageID=%q, want parked without receipt", status, messageID)
+	}
+	if marker != execCardMessage {
+		t.Fatalf("dispatch checkpoint %q, want %q", marker, execCardMessage)
+	}
+	if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load(); got != 0 {
+		t.Fatalf("claimed snapshot touched feishu: auth+PATCH+GET=%d, want 0", got)
+	}
+	requireSafeExecCardLog(t, fx,
+		[]string{
+			`msg="execution card parked for human verification"`,
+			execCardUpdateKey,
+			"phase=reviewing",
+			"dispatch checkpoint journaled by a prior process",
+		},
+		"parked for human verification")
+}
+
+// TestExecutionCardPatchOutboxOutcomes covers the remaining exits: the plain
+// success path completes on the acknowledgement with zero GETs; a definite
+// Feishu refusal keeps the prior behavior (receipt-less completion for
+// execution CardOnly rows, ordinary finished-text fallback otherwise) with
+// the bounded status and Feishu code logged safely; 5xx and unparseable
+// responses stay uncertain and park the row for human verification.
+func TestExecutionCardPatchOutboxOutcomes(t *testing.T) {
+	rejection := http.StatusForbidden
+	rejectionBody := `{"code":99991672,"msg":"permission denied"}`
+	cases := []struct {
+		name        string
+		patchStatus int
+		patchBody   string
+		text        string
+		cardOnly    bool
+		wantStatus  string
+		wantMessage string // final receipt; "" for the receipt-less completion
+		wantMarker  string // journaled checkpoint after the outcome
+		wantLog     []string
+		decision    string
+	}{
+		{
+			name: "ack completes with receipt and zero reads", cardOnly: true,
+			wantStatus: store.OutboxSent, wantMessage: execCardMessage, wantMarker: execCardMessage,
+			decision: "",
+		},
+		{
+			name: "rejection completes cardonly without receipt", cardOnly: true,
+			patchStatus: rejection, patchBody: rejectionBody,
+			wantStatus: store.OutboxSent, wantMessage: "", wantMarker: execCardMessage,
+			wantLog:  []string{"status=403", "code=99991672"},
+			decision: "execution card patch rejected",
+		},
+		{
+			// The durable text conversion removes the card payload and the
+			// journaled marker from the delivered text row, so no second card
+			// PATCH can ever be attempted for the final response.
+			name: "rejection falls back to finished text", cardOnly: false,
+			patchStatus: rejection, patchBody: rejectionBody, text: "评审完成，可合并。",
+			wantStatus: store.OutboxSent, wantMessage: "om_sent_new", wantMarker: "",
+			wantLog:  []string{"status=403", "code=99991672"},
+			decision: "execution card patch rejected",
+		},
+		{
+			name: "5xx stays uncertain and parks", cardOnly: true,
+			patchStatus: http.StatusInternalServerError, patchBody: `{"code":0}`,
+			wantStatus: store.OutboxParked, wantMessage: "", wantMarker: execCardMessage,
+			wantLog:  []string{"patch not confirmed status=500"},
+			decision: "parked for human verification",
+		},
+		{
+			name: "malformed response stays uncertain and parks", cardOnly: true,
+			patchBody:  `not json at all`,
+			wantStatus: store.OutboxParked, wantMessage: "", wantMarker: execCardMessage,
+			wantLog:  []string{"patch not confirmed status=200"},
+			decision: "parked for human verification",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{patchStatus: tc.patchStatus, patchBody: tc.patchBody}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			queueExecCardRow(t, ctx, h, execCardUpdateKey, tc.text, tc.cardOnly)
+
+			h.pollOutbox(t, ctx)
+			h.pollOutbox(t, ctx) // parked or completed rows are never revisited
+
+			status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+			if status != tc.wantStatus || messageID != tc.wantMessage {
+				t.Fatalf("status=%q messageID=%q, want %q/%q", status, messageID, tc.wantStatus, tc.wantMessage)
+			}
+			if marker != tc.wantMarker {
+				t.Fatalf("dispatch checkpoint %q, want %q", marker, tc.wantMarker)
+			}
+			if got := fx.patches.Load(); got != 1 {
+				t.Fatalf("PATCHes=%d, want exactly 1", got)
+			}
+			if got := fx.reads.Load(); got != 0 {
+				t.Fatalf("GETs=%d, want 0", got)
+			}
+			if tc.decision != "" {
+				requireSafeExecCardLog(t, fx, []string{execCardUpdateKey, "phase=reviewing"}, tc.decision)
+				for _, fragment := range tc.wantLog {
+					if !strings.Contains(fx.logs.String(), fragment) {
+						t.Fatalf("safe log missing %q in %q", fragment, fx.logs.String())
+					}
+				}
+			} else if fx.logs.Len() != 0 {
+				t.Fatalf("success path logged %q, want silence", fx.logs.String())
+			}
+		})
+	}
+}
+
+// TestReview244ExecutionCardPersistenceFailures drives three real SQLite
+// failures through the execution-card PATCH persistence exits via a
+// RAISE(ABORT) trigger on the outbox table: the durable target claim
+// (BeginExecutionCardPatch), the park (ParkExecutionCardPatch) and the
+// receipt write (CompleteOutbox after the acknowledged PATCH). Every log
+// line must carry only the shared typed bounded persistence category —
+// never the trigger's private text — and the park failure must keep the
+// remote cause beside the store cause. After the fault clears, the durable
+// state and the single-PATCH/zero-GET boundary must survive: the claim
+// failure retries its first PATCH to a clean send, while the park and
+// receipt failures resume from the journaled checkpoint with a local park
+// (the ambiguous row is never re-PATCHed).
+func TestReview244ExecutionCardPersistenceFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		when    string // trigger WHEN clause on the outbox UPDATE
+		ackLoss bool   // apply the PATCH, then tear the connection (park case)
+	}{
+		{"claim", "NEW.payload <> OLD.payload", false},
+		{"park", "NEW.status = 'parked'", true},
+		{"ack_completion", "NEW.status = 'sent'", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &execCardFixture{dropFirst: tc.ackLoss}
+			h := newExecCardHarness(t, fx)
+			ctx := t.Context()
+			queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+			dropFault := execCardStoreFault(t, h, tc.when)
+
+			h.pollOutbox(t, ctx)
+
+			status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+			wantPatch := int32(1)
+			wantMarker := execCardMessage
+			decision := "execution card park failed"
+			want := []string{
+				"constraint violation",
+				`persist_cause="constraint violation"`,
+			}
+			switch tc.name {
+			case "claim":
+				wantPatch, wantMarker = 0, ""
+				decision = "blocked before dispatch"
+				want = []string{
+					"constraint violation",
+					"execution card patch claim failed: constraint violation",
+				}
+			case "ack_completion":
+				// The receipt write has no remote cause to keep: the PATCH
+				// was already acknowledged, so only the store category logs.
+				decision = "complete intake card outbox failed"
+				want = []string{"constraint violation"}
+			}
+			if status != store.OutboxPending || messageID != "" || marker != wantMarker {
+				t.Fatalf("after fault: status=%q messageID=%q marker=%q, want pending without receipt, marker %q",
+					status, messageID, marker, wantMarker)
+			}
+			if got := fx.patches.Load(); got != wantPatch {
+				t.Fatalf("PATCHes=%d, want %d", got, wantPatch)
+			}
+			if got := fx.reads.Load(); got != 0 {
+				t.Fatalf("GETs=%d, want 0", got)
+			}
+			requireSafeExecCardLog(t, fx, append(want, execCardUpdateKey, "phase=reviewing"), decision)
+			if strings.Contains(fx.logs.String(), execCardFaultMarker) {
+				t.Error("log exposed raw SQLite trigger text")
+			}
+			if tc.name == "park" && !strings.Contains(fx.logs.String(),
+				`cause="feishu patch execution card: connection`) {
+				t.Error("park failure lost the remote cause next to the store cause")
+			}
+
+			dropFault()
+			h.pollOutbox(t, ctx)
+
+			wantStatus, wantMessage := store.OutboxParked, ""
+			recovered := []string{"parked for human verification", decision}
+			if tc.name == "claim" {
+				wantStatus, wantMessage = store.OutboxSent, execCardMessage
+				recovered = []string{decision}
+			}
+			status, messageID, marker = execCardRowState(t, ctx, h, execCardUpdateKey)
+			if status != wantStatus || messageID != wantMessage || marker != execCardMessage {
+				t.Fatalf("after recovery: status=%q messageID=%q marker=%q, want %q/%q with checkpoint %q",
+					status, messageID, marker, wantStatus, wantMessage, execCardMessage)
+			}
+			if got := fx.patches.Load(); got != 1 {
+				t.Fatalf("total PATCHes=%d after recovery, want exactly 1", got)
+			}
+			if got := fx.reads.Load(); got != 0 {
+				t.Fatalf("total GETs=%d after recovery, want 0", got)
+			}
+			requireSafeExecCardLog(t, fx, nil, recovered...)
+		})
+	}
+}
+
+// TestExecutionCardJournaledParksAcrossReopen pins the journal rule for
+// execution-card updates: an older row whose dispatch checkpoint a prior
+// process journaled parks for human verification — even when a strictly
+// newer snapshot of the same anchored card already confirmed the same
+// target — across an actual SQLite reopen, with the checkpoint retained and
+// zero Feishu calls of any kind.
+func TestExecutionCardJournaledParksAcrossReopen(t *testing.T) {
+	fx := &execCardFixture{}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	queueExecCardRow(t, ctx, h, execCardUpdateKey, "", true)
+	// Prior process journaled its dispatch checkpoint before dying.
+	if claimed, err := h.db.BeginExecutionCardPatch(ctx, execCardUpdateKey, execCardMessage); err != nil || !claimed {
+		t.Fatalf("prior-process claim: claimed=%v err=%v", claimed, err)
+	}
+	// A newer update row of the same anchored card already confirmed the
+	// same target.
+	newerKey := execCardAnchor + "/update/state/reviewing/3"
+	payload, err := json.Marshal(store.OutboundPayload{ReplyTo: "om_root1",
+		IntakeCard: &store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "reviewing"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{Key: newerKey, Bot: testBotName, ChatID: testChatID,
+		RootMessageID: "om_root1", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.CompleteOutbox(ctx, newerKey, execCardMessage); err != nil {
+		t.Fatal(err)
+	}
+
+	path := h.app.Config.Database
+	if err := h.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.db = db
+	h.app.Store = db
+
+	h.pollOutbox(t, ctx)
+
+	status, messageID, marker := execCardRowState(t, ctx, h, execCardUpdateKey)
+	if status != store.OutboxParked || messageID != "" || marker != execCardMessage {
+		t.Fatalf("journaled row: status=%q receipt=%q marker=%q, want parked with checkpoint", status, messageID, marker)
+	}
+	if got := fx.auths.Load() + fx.patches.Load() + fx.reads.Load(); got != 0 {
+		t.Fatalf("park touched feishu: auth+PATCH+GET=%d, want 0", got)
+	}
+	requireSafeExecCardLog(t, fx,
+		[]string{
+			`msg="execution card parked for human verification"`,
+			execCardUpdateKey,
+			"phase=reviewing",
+			"message=" + execCardMessage,
+			"dispatch checkpoint journaled by a prior process",
+		},
+		"parked for human verification")
+}
