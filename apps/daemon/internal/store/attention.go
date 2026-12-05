@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -58,22 +59,8 @@ func (s *Store) OpenAttention(ctx context.Context, id string) (Attention, error)
 		" FROM attentions WHERE task_id=? AND status='open'", id))
 }
 
-// ResolvedReplies returns the response texts recorded on the task's resolved
-// attentions, newest first, bounded to limit entries. These are the earlier
-// human replies and merge-queue feedback that hitl.Apply overwrote on the
-// task row but that stay durable here; the outbound audit privacy envelope
-// reads them so a historical reply quoted back by a later reviewer report
-// cannot reach GitHub. A pure local read of existing rows — no scheduling
-// semantics, no remote calls — it never returns open attention prompts and
-// never mutates anything. The caller bounds usage: a result of exactly limit
-// entries says nothing about older rows beyond the cut.
-func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT response_text FROM attentions
-		WHERE task_id=? AND status='resolved' AND response_text<>''
-		ORDER BY id DESC LIMIT ?`, taskID, limit)
+// scanResolvedReplies drains bounded reply rows, newest first.
+func scanResolvedReplies(rows *sql.Rows, err error) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +74,42 @@ func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) (
 		replies = append(replies, reply)
 	}
 	return replies, rows.Err()
+}
+
+const resolvedRepliesQuery = `SELECT response_text FROM attentions
+	WHERE task_id=? AND status='resolved' AND response_text<>''
+	ORDER BY id DESC LIMIT ?`
+
+// ResolvedReplies is the transaction-scoped read backing the outbound audit
+// privacy envelope: a pause producer loads the latest task and this reply
+// history INSIDE its own transaction, so the sanitized pause evidence is
+// bound in the same atomic commit as the attention (issue #224). Same
+// contract as Store.ResolvedReplies — a pure local read, newest first,
+// bounded to limit; never returns open attention prompts, never mutates.
+func (tx *Tx) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	// The context is part of the envelope's ReplySource signature; the
+	// transaction's own lifetime governs the statement.
+	_ = ctx
+	return scanResolvedReplies(tx.Query(resolvedRepliesQuery, taskID, limit))
+}
+
+// ResolvedReplies returns the response texts recorded on the task's resolved
+// attentions, newest first, bounded to limit entries. These are the earlier
+// human replies and merge-queue feedback that hitl.Apply overwrote on the
+// task row but that stay durable here; the outbound audit privacy envelope
+// reads them so a historical reply quoted back by a later reviewer report
+// cannot reach GitHub. A pure local read of existing rows — no scheduling
+// semantics, no remote calls — it never returns open attention prompts and
+// never mutates anything. The caller bounds usage: a result of exactly limit
+// entries says nothing about older rows beyond the cut.
+func (s *Store) ResolvedReplies(ctx context.Context, taskID string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	return scanResolvedReplies(s.db.QueryContext(ctx, resolvedRepliesQuery, taskID, limit))
 }
 
 func (s *Store) OpenAttentions(ctx context.Context) ([]Attention, error) {
@@ -112,8 +135,26 @@ func (a Attention) HasReviewerCIHandoff() bool {
 	return a.ExternalRefs[reviewerHandoffRef] != ""
 }
 
+// NewAttention creates an attention without external refs.
 func (tx *Tx) NewAttention(task Task, kind, prompt string) error {
 	return tx.newAttention(task, kind, prompt, map[string]string{})
+}
+
+// NewReconcileAttention is the narrow constructor for a reconcile pause: it
+// fixes the kind, requires a resumable reconcile state, and accepts only the
+// reserved versioned pause-cause ref (AttentionCauseRef), which the pause
+// producer binds in this same transaction. Arbitrary external refs are never
+// accepted here.
+func (tx *Tx) NewReconcileAttention(task Task, prompt string, refs map[string]string) error {
+	if task.State != Reconcile || task.ResumeState == "" {
+		return errors.New("reconcile attention requires a resumable reconcile state")
+	}
+	for key := range refs {
+		if key != AttentionCauseRef {
+			return fmt.Errorf("reserved attention ref %q is not accepted here", key)
+		}
+	}
+	return tx.newAttention(task, AttentionReconcile, prompt, refs)
 }
 
 // NewReviewerCIAttention binds the attention to the exact frozen reviewer handoff.
@@ -176,7 +217,10 @@ func (s *Store) LegacyReviewerCIAttention(ctx context.Context, taskID, promptPre
 }
 
 func (s *Store) AttentionRef(ctx context.Context, id int64, key, value string) error {
-	if key == reviewerHandoffRef {
+	if key == reviewerHandoffRef || key == AttentionCauseRef {
+		// Reserved immutable refs: the reviewer handoff is settled at
+		// creation and the pause cause is bound only inside the creating
+		// pause transaction; neither is ever rewritten afterwards.
 		return ErrConflict
 	}
 	return s.Change(ctx, func(tx *Tx) error {

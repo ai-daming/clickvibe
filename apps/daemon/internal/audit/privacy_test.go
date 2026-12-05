@@ -66,6 +66,90 @@ func TestTextRecognizedSensitiveShapes(t *testing.T) {
 		wantWith    []string // substrings that must survive
 	}{
 		{
+			name:        "github fine-grained pat",
+			in:          "rejected github_pat_Synthetic_11Secret22",
+			wantWith:    []string{"rejected [REDACTED]"},
+			wantWithout: "github_pat_Synthetic",
+		},
+		{
+			name:        "authorization header value",
+			in:          "gh: comment rejected (HTTP 502): Authorization: SynthOpaqueValue",
+			wantWith:    []string{"(HTTP 502): Authorization: [REDACTED]"},
+			wantWithout: "SynthOpaqueValue",
+		},
+		{
+			name:        "unterminated authorization value",
+			in:          `connection refused; Authorization: "partial secret-tail`,
+			wantWith:    []string{"connection refused; Authorization: [REDACTED]"},
+			wantWithout: "secret-tail",
+		},
+		{
+			name:        "basic userinfo diagnostic",
+			in:          "connection refused; Authorization: Basic test-user:secret-tail",
+			wantWith:    []string{"connection refused; Authorization: Basic [REDACTED]"},
+			wantWithout: "secret-tail",
+		},
+		{
+			name:        "percent encoded token suffix",
+			in:          "connection refused; SERVICE_TOKEN=prefix%3Dsecret-tail",
+			wantWith:    []string{"connection refused; SERVICE_TOKEN=[REDACTED]"},
+			wantWithout: "secret-tail",
+		},
+		{
+			name:        "quoted local path containing whitespace",
+			in:          `could not read "/home/operator/Private Workspace/output.db"`,
+			wantWith:    []string{`could not read "[REDACTED]"`},
+			wantWithout: "Workspace",
+		},
+		{
+			name:        "control whitespace between bearer and value",
+			in:          "connection refused; Bearer\u0085secret-tail",
+			wantWith:    []string{"connection refused; Bearer\u0085[REDACTED]"},
+			wantWithout: "secret-tail",
+		},
+		{
+			name:        "quoted token assignment keeps key",
+			in:          `request {"api_token": "quoted-secret-42"} failed`,
+			wantWith:    []string{"{\"api_token\": \"[REDACTED]\"} failed"},
+			wantWithout: "quoted-secret-42",
+		},
+		{
+			name:        "single-qualified assignment keeps key",
+			in:          "export MY_TOKEN='single-quoted-secret' and retry",
+			wantWith:    []string{"export MY_TOKEN='[REDACTED]' and retry"},
+			wantWithout: "single-quoted-secret",
+		},
+		{
+			name:        "token scheme with quoted value consumed whole",
+			in:          "use token \"abc123secret\" when calling the API",
+			wantWith:    []string{"use token \"[REDACTED]\" when calling"},
+			wantWithout: "abc123secret",
+		},
+		{
+			name:        "socks5h userinfo keeps scheme",
+			in:          "proxy diagnostic socks5h://user:pass@proxy.example.net:1080 (HTTP 502)",
+			wantWith:    []string{"proxy diagnostic socks5h://[REDACTED]@proxy.example.net:1080 (HTTP 502)"},
+			wantWithout: "user:pass",
+		},
+		{
+			name:        "unterminated quoted assignment redacts to end of line",
+			in:          "Authorization: \"prefix opaqueUnterminated224 tail",
+			wantWith:    []string{"Authorization: [REDACTED]"},
+			wantWithout: "opaqueUnterminated224",
+		},
+		{
+			name:        "url-escaped and userinfo-colon values consumed",
+			in:          "Authorization: Basic synthetic-user:opaqueBasicSuffix224 then SERVICE_TOKEN=prefix%3DopaqueAssignedSuffix224",
+			wantWith:    []string{"Authorization: Basic [REDACTED] then SERVICE_TOKEN=[REDACTED]"},
+			wantWithout: "opaqueAssignedSuffix224",
+		},
+		{
+			name:        "standalone basic value consumed",
+			in:          "egress Basic opaqueStandaloneBasic224",
+			wantWith:    []string{"egress Basic [REDACTED]"},
+			wantWithout: "opaqueStandaloneBasic224",
+		},
+		{
 			name:        "github token",
 			in:          "auth failed for ghp_Abc123Def ghi_xyz",
 			wantWith:    []string{"auth failed for [REDACTED] ghi_xyz"},
@@ -338,6 +422,83 @@ func diagnosticFixture(t *testing.T, script string, proxy config.Proxy) error {
 		t.Fatal("fixture invocation unexpectedly succeeded")
 	}
 	return err
+}
+
+// TestDiagnosticAppliesSharedCLICredentialClasses pins the frozen contract
+// that the audit pipeline redacts exactly the CLI credential classes shared
+// from github/diagnostic.go: an Authorization header value quoted by a real
+// gh failure is redacted in the rendered cause while the actionable status
+// and diagnosis survive — including when a private transcript forces the
+// wholesale withhold and only the framed status may survive.
+func TestDiagnosticAppliesSharedCLICredentialClasses(t *testing.T) {
+	p := healthyEnvelope(t)
+
+	t.Run("authorization value redacted, diagnosis kept", func(t *testing.T) {
+		err := diagnosticFixture(t, `printf 'gh: comment rejected (HTTP 502): Authorization: SynthOpaqueValue\n' >&2
+exit 1
+`, config.Proxy{})
+		got := p.Diagnostic(err)
+		for _, want := range []string{"HTTP 502", "Authorization: [REDACTED]"} {
+			if !strings.Contains(got.String(), want) {
+				t.Fatalf("Diagnostic = %q, want it to contain %q", got.String(), want)
+			}
+		}
+		if strings.Contains(got.String(), "SynthOpaqueValue") || got.Reason() != "" {
+			t.Fatalf("Diagnostic leaked the credential or withheld: %q reason=%q", got.String(), got.Reason())
+		}
+	})
+	t.Run("private reply quoted by the failure keeps framed status", func(t *testing.T) {
+		t.Setenv("CV_224_PRIVATE_REPLY", "the live private reply")
+		err := diagnosticFixture(t, `printf 'gh: comment rejected (HTTP 502): %s\n' "$CV_224_PRIVATE_REPLY" >&2
+exit 1
+`, config.Proxy{})
+		live, loadErr := LoadPrivacy(context.Background(), stubSource{replies: []string{"newer historical reply"}},
+			taskFixture("the live private reply", nil))
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		got := live.Diagnostic(err)
+		if !strings.Contains(got.String(), "HTTP 502") || got.Reason() != reasonPrivate {
+			t.Fatalf("Diagnostic = %q reason=%q, want framed status with %q", got.String(), got.Reason(), reasonPrivate)
+		}
+		if strings.Contains(got.String(), "live private reply") {
+			t.Fatalf("Diagnostic leaked the private reply: %q", got.String())
+		}
+	})
+	t.Run("multi-line complete stderr frames on the normalized original", func(t *testing.T) {
+		// The complete typed stderr is matched BEFORE folding: the private
+		// reply quoted on a later line withholds the field wholesale, while
+		// the framed status keeps its attribution from indices on the
+		// normalized original first line.
+		t.Setenv("CV_224_PRIVATE_REPLY", "the live private reply")
+		err := diagnosticFixture(t, `printf 'gh: comment rejected (HTTP 502): ok\n%s\n' "$CV_224_PRIVATE_REPLY" >&2
+exit 1
+`, config.Proxy{})
+		live, loadErr := LoadPrivacy(context.Background(), stubSource{replies: []string{"newer historical reply"}},
+			taskFixture("the live private reply", nil))
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		got := live.Diagnostic(err)
+		if !strings.Contains(got.String(), "HTTP 502") || got.Reason() != reasonPrivate {
+			t.Fatalf("Diagnostic = %q reason=%q, want framed status with %q", got.String(), got.Reason(), reasonPrivate)
+		}
+		if strings.Contains(got.String(), "live private reply") {
+			t.Fatalf("Diagnostic leaked the private reply: %q", got.String())
+		}
+	})
+	t.Run("quoted transcript spanning a fold boundary still matches", func(t *testing.T) {
+		// A transcript entry quoted back with a line break inside it matches
+		// the complete stderr before folding, so the newline cannot hide it.
+		t.Setenv("CV_224_PRIVATE_REPLY", "steer the review scope")
+		err := diagnosticFixture(t, `printf 'gh: denied (HTTP 503): steer the\nreview scope please\n' >&2
+exit 1
+`, config.Proxy{})
+		got := healthyEnvelope(t).Diagnostic(err)
+		if got.Reason() != reasonPrivate || strings.Contains(got.String(), "steer the") {
+			t.Fatalf("Diagnostic = %q reason=%q, want pre-fold transcript match", got.String(), got.Reason())
+		}
+	})
 }
 
 // TestDiagnosticCompleteTypedCLI pins the fresh typed path: a complete

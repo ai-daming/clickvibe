@@ -355,10 +355,17 @@ func TestPublisherReviewRedactionAndNonblockingEnqueue(t *testing.T) {
 	}
 }
 
+// TestPublisherReconcileGatesRevisionAndWithholdsLegacyCause pins the only
+// shared persisted-attention enqueue entry point: the milestone is rendered
+// from the open attention's centralized evidence — for a legacy attention
+// the established safe numeric HTTP/exit metadata is retained while prompt
+// prose stays withheld; a revision that does not match the open attention is
+// refused outright and never enqueued.
 func TestPublisherReconcileGatesRevisionAndWithholdsLegacyCause(t *testing.T) {
 	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
 	task := seedPublisherTask(t, db)
-	requirePublisherOK(t, db.SetAttention(t.Context(), task.ID, store.Reviewing, store.Reconcile, store.AttentionReconcile, "private legacy prompt"))
+	legacyCause := "paused stage: HTTP 503 " + publisherReply
+	requirePublisherOK(t, db.SetAttention(t.Context(), task.ID, store.Reviewing, store.Reconcile, store.AttentionReconcile, legacyCause))
 	task, err := db.Task(t.Context(), task.ID)
 	requirePublisherOK(t, err)
 	attention, err := db.OpenAttention(t.Context(), task.ID)
@@ -372,9 +379,11 @@ func TestPublisherReconcileGatesRevisionAndWithholdsLegacyCause(t *testing.T) {
 		cancel()
 		return github.Comment{}, nil
 	}), nil, nil)
-	cause := errors.New("HTTP 503 " + publisherReply)
-	requirePublisherOK(t, p.EnqueueReconcile(ctx, task, attention.Revision+1, cause))
-	requirePublisherOK(t, p.EnqueueReconcile(ctx, task, attention.Revision, cause))
+	// A stale revision never enters the outbox.
+	if err := p.EnqueueReconcile(ctx, task, attention.Revision+1); err == nil {
+		t.Fatal("stale reconcile revision accepted")
+	}
+	requirePublisherOK(t, p.EnqueueReconcile(ctx, task, attention.Revision))
 	waitPublisher(t, startPublisher(ctx, p))
 	body := waitPublisher(t, posts)
 	for _, want := range []string{"Phase: Code review", "http=503", ReconcileMarkerLine(task.ID, attention.Revision)} {
@@ -382,10 +391,105 @@ func TestPublisherReconcileGatesRevisionAndWithholdsLegacyCause(t *testing.T) {
 			t.Errorf("body missing %q: %s", want, body)
 		}
 	}
-	for _, forbidden := range []string{publisherReply, "private legacy prompt", "/resolve-unmerged"} {
+	for _, forbidden := range []string{publisherReply, "/resolve-unmerged"} {
 		if strings.Contains(body, forbidden) {
-			t.Errorf("reconcile body contains %q", forbidden)
+			t.Errorf("reconcile body contains %q: %s", forbidden, body)
 		}
+	}
+}
+
+// TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly
+// covers the evidence route of the #224 reset: the pause milestone is
+// enqueued from the attention's durable ref via the single reader
+// (PauseEvidence) and renders with its bounded cause; a prior-schema row
+// (version 1, stored by an older binary with evidence bytes) drains in FIFO
+// order as metadata-only — decision/version/ordering preserved, stored
+// document never rendered.
+func TestPublisherReconcileEvidenceRouteAndPriorVersionsDrainMetadataOnly(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	ctx := t.Context()
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`INSERT INTO tasks
+			(id,issue_key,repo,issue_number,title,state,created_at,updated_at,reply_text,review_report,pr_body)
+			VALUES ('task-1','org/repo#8','org/repo',8,'unrelated title','reviewing',0,0,?,
+			        'unrelated review report','unrelated PR body')`, publisherReply)
+		if err != nil {
+			return err
+		}
+		task, err := tx.Task("task-1")
+		if err != nil {
+			return err
+		}
+		task.State, task.ResumeState = store.Reconcile, store.Reviewing
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		// The fresh pause producer binds the sanitized cause to the reserved
+		// versioned ref inside the same transaction; the stored prompt is
+		// legacy prose that must never render.
+		refs := map[string]string{store.AttentionCauseRef: BindPauseCause(ctx, tx, task,
+			errors.New("HTTP 503 "+publisherReply))}
+		return tx.NewReconcileAttention(task, "legacy private pause prose", refs)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := db.Task(ctx, "task-1")
+	requirePublisherOK(t, err)
+	attention, err := db.OpenAttention(ctx, task.ID)
+	requirePublisherOK(t, err)
+	phase, cause, ok := PauseEvidence(attention)
+	if !ok || phase != store.Reviewing || !strings.Contains(cause.String(), "http=503") {
+		t.Fatalf("PauseEvidence = %q %q ok=%v", phase, cause.String(), ok)
+	}
+	if strings.Contains(cause.String(), publisherReply) {
+		t.Fatalf("reader leaked the legacy cause: %q", cause.String())
+	}
+
+	// A prior-schema review row with evidence bytes, stored directly as an
+	// older binary would have left it.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		_, err := tx.Exec(`INSERT INTO audit_events
+			(task_id,marker_key,kind,round,decision,evidence_json,version,created_at)
+			VALUES ('task-1','review/run=5','review',5,'APPROVE','{"summary":"private legacy evidence"}',1,0)`)
+		return err
+	}))
+	// The current schema refuses new evidence under a prior version.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		err := tx.EnqueueAuditEvent(store.AuditEvent{TaskID: task.ID, Key: "review/run=6", Kind: store.AuditReview,
+			Round: 6, Evidence: `{"summary":"x"}`, Version: store.AuditEventVersion - 1})
+		if err == nil || !strings.Contains(err.Error(), "current evidence version") {
+			return fmt.Errorf("stale-version evidence accepted: %v", err)
+		}
+		return nil
+	}))
+
+	var bodies []string
+	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+		bodies = append(bodies, body)
+		return github.Comment{}, nil
+	}), nil, nil)
+	// The evidence-route milestone renders the persisted attention evidence:
+	// the bounded cause and phase, never the prompt prose.
+	requirePublisherOK(t, p.EnqueueReconcile(ctx, task, attention.Revision))
+	for p.dispatchNext(ctx) {
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("POSTs = %d, want 2 (FIFO prior review then reconcile): %v", len(bodies), bodies)
+	}
+	priorBody, reconcileBody := bodies[0], bodies[1]
+	for _, want := range []string{"Phase: Code review", "http=503", ReconcileMarkerLine(task.ID, attention.Revision)} {
+		if !strings.Contains(reconcileBody, want) {
+			t.Errorf("reconcile body missing %q: %s", want, reconcileBody)
+		}
+	}
+	for _, forbidden := range []string{publisherReply, "legacy private pause prose"} {
+		if strings.Contains(reconcileBody, forbidden) {
+			t.Errorf("reconcile body contains %q: %s", forbidden, reconcileBody)
+		}
+	}
+	if !strings.Contains(priorBody, "Reviewer run: 5") || !strings.Contains(priorBody, "Decision: APPROVE") ||
+		strings.Contains(priorBody, "private legacy evidence") {
+		t.Errorf("prior-version row rendered untrusted evidence: %s", priorBody)
 	}
 }
 
@@ -412,7 +516,15 @@ func TestPublisherPreservesUnpreparedEventAfterStaleHead(t *testing.T) {
 				return config.Repo{Repo: slug}, nil
 			}, slog.New(slog.NewTextHandler(&warnings, nil)))
 			const staleRevision = 7 // No matching open attention.
-			requirePublisherOK(t, p.EnqueueReconcile(ctx, task, staleRevision, nil))
+			// A reconcile head whose open attention no longer matches (lost
+			// race between the enqueue read and the attention resolution) is
+			// inserted directly, as the claim-time skip + rollback mechanics
+			// require; the shared EnqueueReconcile entry point refuses such a
+			// revision up front.
+			requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+				return tx.EnqueueAuditEvent(store.AuditEvent{TaskID: task.ID,
+					Key: ReconcileMarkerKey(staleRevision), Kind: store.AuditReconcile, Round: staleRevision})
+			}))
 			requirePublisherOK(t, p.EnqueueMerge(ctx, task, 7, publisherHead))
 			if p.dispatchNext(ctx) || resolveCalls != 2 {
 				t.Fatalf("expected preparation to stop at the event after the stale head, got %d resolutions", resolveCalls)
@@ -545,5 +657,23 @@ func TestPublisherUntrustedEvidenceFallsBackToMetadata(t *testing.T) {
 		if !strings.Contains(body, "Reviewer run: 9") || strings.Contains(body, "old body") || strings.Contains(body, "/pull/") {
 			t.Errorf("version %d rendered non-static body: %q", event.Version, body)
 		}
+	}
+}
+
+func TestPauseEvidenceRoundTripsBoundedCause(t *testing.T) {
+	want := bound(strings.Repeat("actionable failure detail ", 20), maxCauseRunes)
+	attention := store.Attention{
+		TaskID: "task-1", Kind: store.AttentionReconcile, Revision: 9,
+		ExternalRefs: map[string]string{store.AttentionCauseRef: encodePauseCause(pauseCausePayload{
+			Version: pauseCauseVersion, TaskID: "task-1", Revision: 9, Phase: store.Reviewing, Cause: want,
+		})},
+	}
+	phase, cause, ok := PauseEvidence(attention)
+	if !ok || phase != store.Reviewing || cause.String() != want {
+		t.Fatalf("bounded evidence failed to round trip: phase=%q ok=%v", phase, ok)
+	}
+	attention.Revision++
+	if _, _, ok := PauseEvidence(attention); ok {
+		t.Fatal("evidence crossed its attention revision")
 	}
 }

@@ -248,7 +248,7 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 		return e.pauseForNoChanges(ctx, &task, cause)
 	}
 	prompt := fmt.Sprintf("%s阶段暂停，需要核对：%s", stageLabel(task.State), summarizeExecutionError(cause.Error()))
-	err := e.setAttention(ctx, &task, store.Reconcile, "reconcile_required", prompt, func(t *store.Task) {
+	err := e.setAttentionWithCause(ctx, &task, store.Reconcile, "reconcile_required", prompt, cause, func(t *store.Task) {
 		t.ReconcileReason = prompt
 		t.ResumeState = task.State
 		t.ReconcileAction = ""
@@ -265,8 +265,9 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 			if !repo.Enabled || repo.GitHubCommentFeedback {
 				return nil
 			}
-			// setAttention creates the open attention with the saved task revision.
-			return e.Publisher.EnqueueReconcile(ctx, task, task.Revision, cause)
+			// The milestone renders from the same persisted-attention
+			// evidence both Poller modes read — never from the live cause.
+			return e.Publisher.EnqueueReconcile(ctx, task, task.Revision)
 		})
 	}
 	return nil
@@ -285,6 +286,21 @@ func (e *Engine) enqueueAudit(ctx context.Context, task store.Task, milestone st
 
 func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind, text string,
 	update func(*store.Task)) error {
+	return e.setAttentionWithCause(ctx, task, state, kind, text, nil, update)
+}
+
+// setAttentionWithCause commits the state transition, the attention and —
+// for a fresh pause with a typed cause — its durable evidence in ONE
+// transaction: the outbound privacy envelope is loaded INSIDE the
+// transaction from the latest task row and the resolved reply history
+// (tx.ResolvedReplies), the bounded Safe cause is bound to the reserved
+// versioned immutable ref (store.AttentionCauseRef) tied to the attention
+// revision. A privacy read failure fails the envelope closed WITHOUT
+// aborting the transition. The single durable reader (audit.PauseEvidence)
+// then serves the Publisher and both HITL modes across restarts and mode
+// changes; the stored prompt text itself is never trusted as prose.
+func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, state, kind, text string,
+	cause error, update func(*store.Task)) error {
 	var changed store.Task
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
 		current, err := tx.Task(task.ID)
@@ -302,8 +318,18 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 		if err := tx.SaveTask(&current); err != nil {
 			return err
 		}
-		if err := tx.NewAttention(current, kind, text); err != nil {
-			return err
+		if kind == store.AttentionReconcile {
+			refs := map[string]string{}
+			if cause != nil {
+				refs[store.AttentionCauseRef] = audit.BindPauseCause(ctx, tx, current, cause)
+			}
+			if err := tx.NewReconcileAttention(current, text, refs); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.NewAttention(current, kind, text); err != nil {
+				return err
+			}
 		}
 		changed = current
 		return nil

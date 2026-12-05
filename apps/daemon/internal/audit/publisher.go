@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -90,6 +91,10 @@ func validateTarget(task store.Task) error {
 }
 
 // EnqueueReview saves a milestone identified by the actual reviewer run.
+// The outbound envelope is judged against the LATEST persisted task row and
+// its resolved reply history, read in ONE local SQLite snapshot, so a stale
+// runner task snapshot can never leak steering or replies stored after the
+// snapshot was taken.
 func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID int64, round, pr int, head string, verdict review.Verdict) error {
 	if err := validateTarget(task); err != nil {
 		return err
@@ -97,7 +102,12 @@ func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID in
 	if runID <= 0 || round <= 0 || pr <= 0 || !headPattern.MatchString(head) || decisionLabel(verdict.Decision) == "" {
 		return errors.New("invalid audit review metadata")
 	}
-	privacy, _ := LoadPrivacy(ctx, p.store, task)
+	privacy, err := p.envelopeSnapshot(ctx, task.ID)
+	if err != nil {
+		// The snapshot read itself failed: the envelope fails closed and the
+		// dynamic fields are withheld; typed review metadata stays available.
+		privacy = &Privacy{suspect: reasonUnreadable}
+	}
 	safeLine := func(text string) string {
 		return foldLine(privacy.Text(text).String())
 	}
@@ -140,6 +150,29 @@ func (p *Publisher) EnqueueReview(ctx context.Context, task store.Task, runID in
 	}, evidence)
 }
 
+// envelopeSnapshot loads the latest persisted task and its resolved reply
+// history in ONE local SQLite transaction, so the outbound envelope is
+// judged against exactly the state a concurrent steering write can no longer
+// race ahead of.
+func (p *Publisher) envelopeSnapshot(ctx context.Context, taskID string) (*Privacy, error) {
+	var privacy *Privacy
+	err := p.store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(taskID)
+		if err != nil {
+			return err
+		}
+		privacy, err = LoadPrivacy(ctx, tx, current)
+		return err
+	})
+	if err != nil {
+		if privacy == nil {
+			privacy = &Privacy{suspect: reasonUnreadable}
+		}
+		return privacy, err
+	}
+	return privacy, nil
+}
+
 // EnqueueMerge saves a milestone identified by the PR and its merged head.
 func (p *Publisher) EnqueueMerge(ctx context.Context, task store.Task, pr int, head string) error {
 	if err := validateTarget(task); err != nil {
@@ -155,20 +188,41 @@ func (p *Publisher) EnqueueMerge(ctx context.Context, task store.Task, pr int, h
 	}, struct{}{})
 }
 
-// EnqueueReconcile saves a pause milestone for the exact attention revision.
-// Wrap a legacy persisted string with errors.New to preserve its provenance.
-func (p *Publisher) EnqueueReconcile(ctx context.Context, task store.Task, revision int64, cause error) error {
+// EnqueueReconcile is the only shared persisted-attention enqueue entry
+// point: it reads the exact open reconcile attention for the requested
+// revision and renders the centralized evidence (AttentionReconcileEvidence)
+// that both HITL channel modes consume — the reserved versioned ref for
+// fresh pauses, the metadata-only legacy fallback otherwise. There is no
+// cause-taking bypass: a pause milestone is always rendered from what
+// crossed SQLite atomically with the attention.
+func (p *Publisher) EnqueueReconcile(ctx context.Context, task store.Task, revision int64) error {
 	if err := validateTarget(task); err != nil {
 		return err
 	}
-	phase := ReconcilePhase(task)
-	if revision <= 0 || phase == "" {
+	if revision <= 0 {
 		return errors.New("invalid audit reconciliation metadata")
 	}
-	safe := ReconcileCause(ctx, p.store, task, cause)
+	attention, err := p.store.OpenAttention(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("read open attention for task %q: %w", task.ID, err)
+	}
+	if attention.Kind != store.AttentionReconcile || attention.Revision != revision {
+		return fmt.Errorf("open attention %w: want reconcile revision %d, got %d", store.ErrConflict, revision, attention.Revision)
+	}
+	phase, cause := AttentionReconcileEvidence(task, attention)
+	return p.enqueueReconcileEvidence(ctx, task, revision, phase, cause)
+}
+
+// enqueueReconcileEvidence persists one pause milestone for the exact
+// attention revision from the already-centralized phase and Safe cause; an
+// empty cause renders the metadata-only phase-only milestone.
+func (p *Publisher) enqueueReconcileEvidence(ctx context.Context, task store.Task, revision int64, phase string, cause Safe) error {
+	if revision <= 0 || phaseLabel(phase) == "" {
+		return errors.New("invalid audit reconciliation metadata")
+	}
 	return p.enqueue(ctx, store.AuditEvent{
 		TaskID: task.ID, Kind: store.AuditReconcile, Key: ReconcileMarkerKey(revision), Round: revision,
-	}, reconcileEvidence{Phase: phase, Cause: safe.String()})
+	}, reconcileEvidence{Phase: phase, Cause: cause.String()})
 }
 
 func (p *Publisher) enqueue(ctx context.Context, event store.AuditEvent, evidence any) error {
@@ -393,6 +447,107 @@ func ReconcileCause(ctx context.Context, db ReplySource, task store.Task, cause 
 	return privacy.Diagnostic(cause)
 }
 
+// pauseCauseVersion versions the payload bound into the reserved attention
+// cause ref. Readers treat any other version — and any payload they cannot
+// fully validate — as metadata-only.
+const pauseCauseVersion = 2
+
+// maxPauseCauseRefRunes bounds the whole reserved-ref payload. The writer
+// bounds the cause to maxCauseRunes; anything larger or unparseable is
+// refused by the reader.
+const maxPauseCauseRefRunes = 1024
+
+// pauseCausePayload is the versioned document bound under the reserved
+// attention cause ref (store.AttentionCauseRef) in the same transaction
+// that creates the attention: the exact task/revision identity, the
+// execution phase the pause replays, and the bounded already-safe cause
+// rendered by the outbound privacy envelope.
+type pauseCausePayload struct {
+	Version  int    `json:"v"`
+	TaskID   string `json:"task"`
+	Revision int64  `json:"rev"`
+	Phase    string `json:"phase"`
+	Cause    string `json:"cause,omitempty"`
+}
+
+// BindPauseCause renders one fresh pause cause through the outbound privacy
+// envelope and returns the value for the reserved attention cause ref. The
+// envelope is loaded INSIDE the caller's transaction from the latest task
+// row (post-mutation, so its resume phase is bound) and the resolved reply
+// history, making the pause evidence atomic with the attention row. It never
+// fails: a privacy read failure fails the envelope closed without aborting
+// the transition, and the ref then carries the typed metadata-only label.
+func BindPauseCause(ctx context.Context, tx ReplySource, task store.Task, cause error) string {
+	privacy, _ := LoadPrivacy(ctx, tx, task)
+	return encodePauseCause(pauseCausePayload{
+		Version:  pauseCauseVersion,
+		TaskID:   task.ID,
+		Revision: task.Revision,
+		Phase:    ReconcilePhase(task),
+		Cause:    bound(privacy.Diagnostic(cause).String(), maxCauseRunes),
+	})
+}
+
+func encodePauseCause(payload pauseCausePayload) string {
+	var encoded strings.Builder
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(payload); err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(encoded.String(), "\n")
+}
+
+// PauseEvidence is the single durable reader for a reconcile pause: it reads
+// the phase and bounded already-safe cause bound to the attention's exact
+// revision via the reserved immutable ref. The payload must be one bounded,
+// single-line, complete, current-version JSON document whose task/revision
+// identity matches the attention exactly; ok is false — and every consumer
+// (Publisher enqueue, both HITL modes, after restarts and mode changes)
+// must then render metadata-only — otherwise. Prose trust is never inferred
+// from the stored prompt or its labels.
+func PauseEvidence(attention store.Attention) (phase string, cause Safe, ok bool) {
+	raw := attention.ExternalRefs[store.AttentionCauseRef]
+	if raw == "" || utf8.RuneCountInString(raw) > maxPauseCauseRefRunes ||
+		strings.ContainsAny(raw, "\n\r") {
+		return "", Safe{}, false
+	}
+	var payload pauseCausePayload
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil {
+		return "", Safe{}, false
+	}
+	// Complete: exactly one document, no trailing bytes.
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return "", Safe{}, false
+	}
+	if payload.Version != pauseCauseVersion || payload.TaskID != attention.TaskID ||
+		payload.Revision != attention.Revision || payload.Revision <= 0 ||
+		phaseLabel(payload.Phase) == "" || utf8.RuneCountInString(payload.Cause) > maxCauseRunes+len("...") ||
+		strings.ContainsAny(payload.Cause, "\n\r") {
+		return "", Safe{}, false
+	}
+	return payload.Phase, Safe{text: payload.Cause}, true
+}
+
+// AttentionReconcileEvidence is the centralized pause-evidence reader shared
+// by the Publisher enqueue and both HITL channel modes: a fresh pause reads
+// the reserved versioned ref written atomically with the attention; a legacy
+// attention (older stored prompts, static and recovery-only producers) falls
+// back to the metadata-only withheld label with the established safe numeric
+// HTTP/exit metadata retained — prompt prose is never trusted or rendered.
+func AttentionReconcileEvidence(task store.Task, attention store.Attention) (string, Safe) {
+	if phase, cause, ok := PauseEvidence(attention); ok {
+		return phase, cause
+	}
+	legacy := Safe{text: labelPersisted, reason: reasonPersisted}
+	if status := safeStatus(attention.Prompt); status != "" {
+		legacy = Safe{text: labelPersisted + " (" + status + ")", reason: reasonPersisted}
+	}
+	return ReconcilePhase(task), legacy
+}
+
 // RenderReconcile renders the shared phase and already-safe cause for HITL.
 func RenderReconcile(phase string, cause Safe) string {
 	label := phaseLabel(phase)
@@ -407,6 +562,11 @@ func RenderReconcile(phase string, cause Safe) string {
 }
 
 func decodeEvidence(event store.AuditEvent, dst any) bool {
+	// Only the current evidence schema is parsed. Every prior version — the
+	// migrated legacy rows (version 0, from the removed dispatcher and the
+	// schema v9/v10 lineages) and the reset's own version 1 — stays
+	// metadata-only: claims, version, ordering and the archive are
+	// preserved, but stored documents are never rendered.
 	if event.Version != store.AuditEventVersion || utf8.RuneCountInString(event.Evidence) > maxEvidence ||
 		!strings.HasPrefix(strings.TrimSpace(event.Evidence), "{") || !json.Valid([]byte(event.Evidence)) {
 		return false

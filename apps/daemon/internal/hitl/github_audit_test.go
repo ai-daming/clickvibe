@@ -2,6 +2,7 @@ package hitl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -123,12 +124,21 @@ esac
 			if strings.Count(body, "POST\n") != 1 {
 				t.Fatalf("uncertain direct POST repeated: %s", body)
 			}
-			for _, want := range []string{"Phase: Code review", "http=502", "/resume", "https://github.com/example/project/pull/19"} {
+			for _, want := range []string{"Phase: Code review", "/resume", "https://github.com/example/project/pull/19"} {
 				if !strings.Contains(body, want) {
 					t.Errorf("prompt missing %q: %s", want, body)
 				}
 			}
-			for _, unwanted := range []string{tc.reply, "untrusted phase", task.PRURL, "/resolve-unmerged"} {
+			// The attention was stored as an older legacy prompt (no reserved
+			// cause ref): its prose never renders — exactly like the withheld
+			// stderr — while the centralized legacy fallback retains the
+			// established safe numeric status metadata.
+			for _, want := range []string{"http=502", "[withheld:"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("prompt missing %q: %s", want, body)
+				}
+			}
+			for _, unwanted := range []string{tc.reply, "untrusted phase", "(HTTP 502)", task.PRURL, "/resolve-unmerged"} {
 				if strings.Contains(body, unwanted) {
 					t.Errorf("prompt contains %q: %s", unwanted, body)
 				}
@@ -320,6 +330,119 @@ func TestGitHubReplyReservedMarkersDoNotSuppressOrdinaryProse(t *testing.T) {
 	}
 }
 
+// bindReconcilePause mirrors the fresh-pause producers: it pauses the task
+// inside one transaction and binds the sanitized cause to the reserved
+// versioned immutable ref, the way runner.Engine.fail and the handoff pause
+// do. The producer process is then gone — any later rendering must come
+// from SQLite alone.
+func bindReconcilePause(t *testing.T, ctx context.Context, db *store.Store, task store.Task, prompt string, cause error) (store.Attention, store.Task) {
+	t.Helper()
+	requireReconcileOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.State, current.ResumeState, current.ReconcileReason = store.Reconcile, task.State, prompt
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		refs := map[string]string{store.AttentionCauseRef: audit.BindPauseCause(ctx, tx, current, cause)}
+		return tx.NewReconcileAttention(current, prompt, refs)
+	}))
+	attention, err := db.OpenAttention(ctx, task.ID)
+	requireReconcileOK(t, err)
+	fresh, err := db.Task(ctx, task.ID)
+	requireReconcileOK(t, err)
+	return attention, fresh
+}
+
+// freshPauseFixture installs a fake gh whose failure keeps the actionable
+// DNS diagnosis and returns the typed CLI cause for the pause.
+func freshPauseFixture(t *testing.T) error {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	requireReconcileOK(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+printf 'gh: could not resolve host github.com (HTTP 502)\n' >&2
+exit 1
+`), 0700))
+	_, err := github.New(nil).Command(context.Background(), config.Repo{Repo: testRepo}, "gh", "fixture")
+	if err == nil || !strings.Contains(err.Error(), "could not resolve host") {
+		t.Fatalf("CLI control: %v", err)
+	}
+	return err
+}
+
+// TestReconcileGitHubFreshPauseCauseAcrossRestartAndModeFlip covers the
+// fresh pause evidence in both HITL routes: the GitHub-comment channel —
+// here driven by a poller that never saw the producer process, i.e. a
+// restart — renders the durable ref evidence without any prompt parsing; a
+// second restarted poller reuses the same evidence without a second POST;
+// and the disabled fallback publishes the same evidence through the audit
+// outbox. The untrusted prompt text never renders in either route.
+func TestReconcileGitHubFreshPauseCauseAcrossRestartAndModeFlip(t *testing.T) {
+	const prompt = "untrusted legacy pause prose about confidential matters"
+	t.Run("live restart", func(t *testing.T) {
+		ctx, db, task := fixture(t, store.Reviewing)
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "push:expected-head"
+			task.PRNumber = 19
+			return nil
+		})
+		requireReconcileOK(t, err)
+		attention, task := bindReconcilePause(t, ctx, db, task, prompt, freshPauseFixture(t))
+
+		// First contact after the producer is gone: a fresh poller renders
+		// from SQLite only, keeping the actionable diagnosis.
+		gh := &fakeGitHub{}
+		first := &Poller{Store: db, GitHub: gh, Resolve: repoResolver(true)}
+		requireReconcileOK(t, first.Notify(ctx, attention, task))
+		if gh.posts != 1 {
+			t.Fatalf("POST count = %d", gh.posts)
+		}
+		body := gh.comments[0].Body
+		for _, want := range []string{"Phase: Code review", "could not resolve host github.com (HTTP 502)",
+			"https://github.com/example/project/pull/19"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("pause body missing %q: %s", want, body)
+			}
+		}
+		for _, unwanted := range []string{prompt, "confidential", "[withheld:"} {
+			if strings.Contains(body, unwanted) {
+				t.Fatalf("pause body contains %q: %s", unwanted, body)
+			}
+		}
+
+		// A restarted poller on the same SQLite state: no second POST, the
+		// reply anchor binds to the one delivered comment.
+		second := &Poller{Store: db, GitHub: &fakeGitHub{comments: gh.comments}, Resolve: repoResolver(true)}
+		requireReconcileOK(t, second.Tick(ctx))
+		if gh.posts != 1 {
+			t.Fatalf("restart reposted: %d", gh.posts)
+		}
+	})
+	t.Run("fallback mode flip", func(t *testing.T) {
+		ctx, db, task := fixture(t, store.Reviewing)
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "push:expected-head"
+			return nil
+		})
+		requireReconcileOK(t, err)
+		attention, _ := bindReconcilePause(t, ctx, db, task, prompt, freshPauseFixture(t))
+		disabled := &Poller{Store: db, Publisher: audit.NewPublisher(db, nil, repoResolver(false), nil), Resolve: repoResolver(false)}
+		requireReconcileOK(t, disabled.Tick(ctx))
+		events, err := db.AuditEvents(ctx, 10)
+		requireReconcileOK(t, err)
+		if len(events) != 1 || events[0].Round != attention.Revision {
+			t.Fatalf("fallback events: %+v, %v", events, err)
+		}
+		if !strings.Contains(events[0].Evidence, "could not resolve host github.com (HTTP 502)") ||
+			strings.Contains(events[0].Evidence, "confidential") {
+			t.Fatalf("fallback evidence lost the shared reader's evidence: %s", events[0].Evidence)
+		}
+	})
+}
+
 func TestReconcileGitHubGETBackoffWarningUsesAuditPrivacy(t *testing.T) {
 	for _, endpoint := range []string{"actor", "comments"} {
 		t.Run(endpoint, func(t *testing.T) {
@@ -377,39 +500,82 @@ exit 1
 	}
 }
 
-// TestReconcileGitHubPauseStripsLegacySuffixOnce pins the one distinct
-// integrated pause assertion: a legacy persisted prompt still advertising a
-// command suffix is stripped exactly once before the #224 privacy render,
-// so the posted pause carries the safe cause, the validated PR link and the
-// shared policy's own instructions — never the raw prompt or its suffix.
-func TestReconcileGitHubPauseStripsLegacySuffixOnce(t *testing.T) {
-	ctx, db, task := fixture(t, store.Running)
-	task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
-		task.PendingEffect = "push:abc123"
-		task.PRNumber = 19
-		task.PRURL = "https://private.example/unsafe-pr-url"
-		return nil
-	})
-	requireReconcileOK(t, err)
+// TestReconcileGitHubLegacyPromptIsMetadataOnly pins the stored-prompt
+// contract: an attention persisted without the reserved cause ref (older
+// stored prompts, static and recovery-only producers) renders through the
+// centralized legacy fallback in both the live channel and the audit
+// fallback — phase, the established safe numeric HTTP/exit metadata, the
+// validated PR link and the shared policy's own instructions only. Its
+// prose and its legacy command suffixes never render, and prose trust is
+// never inferred from the prompt or its labels.
+func TestReconcileGitHubLegacyPromptIsMetadataOnly(t *testing.T) {
 	const prompt = "untrusted stage context: confidential evidence (HTTP 502). If the remote write did not happen, use resume."
-	attention, task := openReconcile(t, ctx, db, task, prompt)
-	gh := &fakeGitHub{}
-	poller := &Poller{Store: db, GitHub: gh, Resolve: repoResolver(true)}
-	requireReconcileOK(t, poller.Notify(ctx, attention, task))
-	if gh.posts != 1 {
-		t.Fatalf("POST count = %d", gh.posts)
-	}
-	body := gh.comments[0].Body
-	for _, want := range []string{"Phase: Development", "http=502",
-		"https://github.com/example/project/pull/19", "`/resume --confirm`"} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("pause body missing %q: %s", want, body)
+	t.Run("live", func(t *testing.T) {
+		ctx, db, task := fixture(t, store.Running)
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "push:abc123"
+			task.PRNumber = 19
+			task.PRURL = "https://private.example/unsafe-pr-url"
+			return nil
+		})
+		requireReconcileOK(t, err)
+		attention, task := openReconcile(t, ctx, db, task, prompt)
+		gh := &fakeGitHub{}
+		poller := &Poller{Store: db, GitHub: gh, Resolve: repoResolver(true)}
+		requireReconcileOK(t, poller.Notify(ctx, attention, task))
+		if gh.posts != 1 {
+			t.Fatalf("POST count = %d", gh.posts)
 		}
-	}
-	for _, unwanted := range []string{"confidential", "untrusted", "(HTTP 502)", task.PRURL,
-		"use resume", "If the remote write"} {
-		if strings.Contains(body, unwanted) {
-			t.Fatalf("pause body contains %q: %s", unwanted, body)
+		body := gh.comments[0].Body
+		for _, want := range []string{"Phase: Development",
+			"https://github.com/example/project/pull/19", "`/resume --confirm`"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("pause body missing %q: %s", want, body)
+			}
 		}
-	}
+		// The centralized legacy fallback retains the safe numeric status.
+		for _, want := range []string{"http=502", "[withheld: stored failure detail]"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("pause body missing %q: %s", want, body)
+			}
+		}
+		for _, unwanted := range []string{"confidential", "untrusted", "(HTTP 502)", task.PRURL,
+			"use resume", "If the remote write"} {
+			if strings.Contains(body, unwanted) {
+				t.Fatalf("pause body contains %q: %s", unwanted, body)
+			}
+		}
+	})
+	t.Run("fallback", func(t *testing.T) {
+		ctx, db, task := fixture(t, store.Running)
+		task, err := db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+			task.PendingEffect = "push:abc123"
+			return nil
+		})
+		requireReconcileOK(t, err)
+		attention, _ := openReconcile(t, ctx, db, task, prompt)
+		disabled := &Poller{Store: db, Publisher: audit.NewPublisher(db, nil, repoResolver(false), nil), Resolve: repoResolver(false)}
+		requireReconcileOK(t, disabled.Tick(ctx))
+		events, err := db.AuditEvents(ctx, 10)
+		requireReconcileOK(t, err)
+		if len(events) != 1 || events[0].Kind != store.AuditReconcile || events[0].Round != attention.Revision {
+			t.Fatalf("fallback milestone: %+v, %v", events, err)
+		}
+		var evidence struct {
+			Phase string `json:"phase"`
+			Cause string `json:"cause"`
+		}
+		if !json.Valid([]byte(events[0].Evidence)) || strings.Contains(events[0].Evidence, "confidential") ||
+			strings.Contains(events[0].Evidence, "(HTTP 502)") {
+			t.Fatalf("fallback evidence leaked prompt prose: %s", events[0].Evidence)
+		}
+		if err := json.Unmarshal([]byte(events[0].Evidence), &evidence); err != nil {
+			t.Fatal(err)
+		}
+		// The centralized legacy fallback retains the safe numeric metadata
+		// only; the prompt's prose never crosses.
+		if evidence.Phase != store.Running || evidence.Cause != "[withheld: stored failure detail] (http=502)" {
+			t.Fatalf("fallback evidence = %+v, want legacy numeric metadata only", evidence)
+		}
+	})
 }

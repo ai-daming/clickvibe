@@ -1147,7 +1147,9 @@ func TestMigrateDraftV9PreservesAuditStateAndAddsCIRepairRounds(t *testing.T) {
 	// the completed-audit pre-probe skips the archive pass, so the stale
 	// unclaimed reconcile row stays retired. The legacy-retired ref stays
 	// metadata-only at version 0 and the runtime event keeps its decision,
-	// evidence, and version.
+	// evidence, and stored version 1 — a prior evidence schema that this
+	// binary preserves byte-for-byte (claims/version/ordering/archive) but
+	// renders metadata-only, never parsing its stored document.
 	events, err := db.AuditEvents(ctx, 10)
 	if err != nil || len(events) != 2 {
 		t.Fatalf("retained outbox after draft v9 migration: %+v, %v", events, err)
@@ -1157,7 +1159,7 @@ func TestMigrateDraftV9PreservesAuditStateAndAddsCIRepairRounds(t *testing.T) {
 		t.Fatalf("legacy-retired ref changed: %+v", events[0])
 	}
 	if events[1].Key != "review/run=3" || events[1].Decision != AuditApprove ||
-		events[1].Evidence != `{"summary":"sanitized bounded evidence"}` || events[1].Version != AuditEventVersion {
+		events[1].Evidence != `{"summary":"sanitized bounded evidence"}` || events[1].Version != 1 {
 		t.Fatalf("runtime evidence event changed: %+v", events[1])
 	}
 	if dump := dumpTable(t, db, "audit_events"); strings.Contains(dump, f16Credential) {

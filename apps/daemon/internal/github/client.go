@@ -69,25 +69,6 @@ func (e *commandError) retryable() bool {
 
 const stderrSummaryLimit = 240
 
-const (
-	redacted        = "[REDACTED]"
-	credentialValue = `[A-Za-z0-9._~+/=-]+`
-	credentialQuote = "[\"'`]"
-)
-
-var (
-	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
-	// PATs, including suffixes that contain underscores.
-	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	// Authorization material, including short credentials.
-	authHeaderPattern      = regexp.MustCompile(`(?i)\b(bearer\s+|authorization["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+|token\s+)?)(?:\[REDACTED\]|` + credentialValue + `)`)
-	tokenAssignmentPattern = regexp.MustCompile(`(?i)\b((?:[a-z][a-z0-9_-]*[_-])?token` + credentialQuote + `?\s*[:=]\s*` + credentialQuote + `?)` + credentialValue)
-	tokenSchemePattern     = regexp.MustCompile(`(?i)\b(token\s+)(` + credentialQuote + `?)(` + credentialValue + `)`)
-	urlUserinfoPattern     = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)[^/\s?#"<>]+@`)
-)
-
-// Transient faults gh reports for backend hiccups (HTTP 5xx) and flaky
-// networks, matched case-insensitively against the folded stderr.
 var transientStderrPattern = regexp.MustCompile(`(?i)\bhttp 5(?:00|02|03|04)\b|\bconnection reset\b|\beof\b|\bi/o timeout\b|\btls handshake timeout\b|\btemporary failure\b|\bcould not resolve host\b`)
 
 // Permanent statuses must never be replayed, even when the same stderr also
@@ -106,28 +87,12 @@ func sanitizeCLIError(stderr string) string {
 	return SummarizeDiagnostic(stderr)
 }
 
-// RedactDiagnostic removes credentials from GitHub evidence before it is logged or displayed.
+// RedactDiagnostic removes credentials from GitHub evidence before it is
+// logged or displayed: it applies exactly the value spans exposed by
+// CredentialSpans, unioned in one sweep, so the CLI error text and the
+// outbound privacy envelope share one credential vocabulary and one edit set.
 func RedactDiagnostic(detail string) string {
-	detail = urlUserinfoPattern.ReplaceAllString(detail, "${1}"+redacted+"@")
-	detail = authHeaderPattern.ReplaceAllString(detail, "${1}"+redacted)
-	detail = tokenAssignmentPattern.ReplaceAllString(detail, "${1}"+redacted)
-	detail = tokenSchemePattern.ReplaceAllStringFunc(detail, func(match string) string {
-		parts := tokenSchemePattern.FindStringSubmatch(match)
-		if parts[2] != "" {
-			return parts[1] + parts[2] + redacted
-		}
-		value := strings.TrimRight(parts[3], ".")
-		// Unquoted words following "token" can be part of the diagnosis
-		// or instructions. Explicit assignments always redact the value.
-		switch strings.ToLower(value) {
-		case "", "-", "=", "and", "before", "can", "cannot", "could", "expired", "expires",
-			"for", "from", "has", "if", "in", "invalid", "is", "missing", "must", "not", "or",
-			"rejected", "required", "revoked", "should", "to", "was", "when", "will", "with":
-			return match
-		}
-		return parts[1] + parts[2] + redacted + parts[3][len(value):]
-	})
-	return ghTokenPattern.ReplaceAllString(detail, redacted)
+	return ApplyCredentialSpans(detail, CredentialSpans(detail))
 }
 
 // SummarizeDiagnostic renders GitHub evidence as a redacted, bounded single line.

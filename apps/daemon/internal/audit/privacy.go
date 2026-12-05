@@ -276,16 +276,20 @@ func (p *Privacy) Diagnostic(err error) Safe {
 	if errors.As(err, &d) {
 		label := d.PersistLabel()
 		if source, ok := d.Stderr(); ok {
-			field := foldLine(source)
+			// The complete typed stderr is matched in full, on its normalized
+			// original, BEFORE any folding; folding only shapes the rendered
+			// text afterwards, and status framing reads its indices from the
+			// normalized original first line.
+			field := normalizeField(source)
 			text, reason := p.evaluate(field)
 			if reason != "" {
-				if status := p.framedHTTPStatus(source, field); status != "" {
+				if status := p.framedHTTPStatus(field); status != "" {
 					label += " (" + status + ")"
 				}
 				return Safe{bound(label, maxCauseRunes), reason}
 			}
 			if text != "" {
-				return Safe{bound(label+": "+text, maxCauseRunes), ""}
+				return Safe{bound(label+": "+foldLine(text), maxCauseRunes), ""}
 			}
 		}
 		return Safe{bound(label, maxCauseRunes), ""}
@@ -363,16 +367,21 @@ func (p *Privacy) evaluate(field string) (string, string) {
 	return text, ""
 }
 
-// ghHTTPFrame matches a status in the CLI's diagnostic header, before
-// any echoed payload. A status elsewhere in stderr has no such provenance.
+// ghHTTPFrame matches a status in the CLI's diagnostic header, before any
+// echoed payload. It is anchored on the normalized original first line, and
+// its indices are read from that same normalized original, so folding and
+// truncation can never shift a status attribution.
 var ghHTTPFrame = regexp.MustCompile(`^gh: [^():]{1,120} \(HTTP ([1-5][0-9]{2})\)(?:$|[:;,] )`)
 
-func (p *Privacy) framedHTTPStatus(source, field string) string {
+func (p *Privacy) framedHTTPStatus(field string) string {
 	if p.suspect != "" {
 		return ""
 	}
-	line, _, _ := strings.Cut(source, "\n")
-	frame := ghHTTPFrame.FindStringSubmatchIndex(foldLine(line))
+	line := field
+	if end := strings.IndexAny(line, "\r\n"); end >= 0 {
+		line = line[:end]
+	}
+	frame := ghHTTPFrame.FindStringSubmatchIndex(line)
 	if frame == nil || p.quotesTranscriptBefore(field, frame[3]+1) {
 		return ""
 	}
@@ -412,7 +421,7 @@ func normalizeField(raw string) string {
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\n' || r == '\t' || r == '\r':
+		case unicode.IsSpace(r):
 			return r
 		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
 			return -1
@@ -493,7 +502,11 @@ func sweep(field string) (text string, reason string, ok bool) {
 
 // collect runs every detector on field and gathers their match coordinates.
 // Overlaps are expected (a credential value that is itself a path or URL):
-// the sweep unions them, so collection order never matters.
+// the sweep unions them, so collection order never matters. The credential
+// classes are the ones shared with github.RedactDiagnostic via
+// github.CredentialSpans — Authorization variants, quoted/qualified token
+// assignments, token schemes, GitHub token prefixes and URL userinfo —
+// applied as ranges on this same normalized original.
 func collect(field string) ([]edit, bool) {
 	var edits []edit
 	add := func(e edit) bool {
@@ -503,25 +516,40 @@ func collect(field string) ([]edit, bool) {
 		edits = append(edits, e)
 		return true
 	}
+	for _, span := range github.CredentialSpans(field) {
+		// The shared CLI classes arrive as value-only ranges; the fixed
+		// placeholder is substituted directly, so no safe key or scheme
+		// prefix is ever re-inserted over a credential.
+		if !add(edit{span.Start, span.End, redactedPlaceholder}) {
+			return nil, false
+		}
+	}
 	for _, loc := range kvSecretPattern.FindAllStringSubmatchIndex(field, -1) {
-		// Keep key and separator, replace only the value span.
-		if !add(edit{loc[0], loc[1], field[loc[0]:loc[8]] + "[REDACTED]"}) {
+		// Audit's own non-token secret keys: keep key and separator, replace
+		// only the value span (quoted JSON values consumed whole).
+		if !add(edit{loc[8], loc[1], redactedPlaceholder}) {
 			return nil, false
 		}
 	}
-	for _, loc := range ghTokenPattern.FindAllStringIndex(field, -1) {
-		if !add(edit{loc[0], loc[1], "[REDACTED]"}) {
+	for _, loc := range egressURLUserinfo.FindAllStringSubmatchIndex(field, -1) {
+		// Egress-only URL schemes beyond the shared CLI families.
+		if !add(edit{loc[2], loc[3], redactedPlaceholder}) {
 			return nil, false
 		}
 	}
-	for _, loc := range authPattern.FindAllStringSubmatchIndex(field, -1) {
-		// Keep the scheme word, replace the credential value.
-		if !add(edit{loc[0], loc[1], field[loc[2]:loc[3]] + " [REDACTED]"}) {
+	for _, loc := range basicAuthPattern.FindAllStringSubmatchIndex(field, -1) {
+		// Egress-only standalone Basic coverage (the shared CLI classes only
+		// match Basic behind an Authorization key).
+		if !add(edit{loc[2], loc[3], redactedPlaceholder}) {
 			return nil, false
 		}
 	}
-	for _, loc := range urlCredentialPattern.FindAllStringSubmatchIndex(field, -1) {
-		if !add(edit{loc[0], loc[1], field[loc[2]:loc[3]] + "[REDACTED]@"}) {
+	for _, loc := range quotedPathPattern.FindAllStringSubmatchIndex(field, -1) {
+		start, end := loc[2], loc[3]
+		if start < 0 {
+			start, end = loc[4], loc[5]
+		}
+		if !add(edit{start, end, redactedPlaceholder}) {
 			return nil, false
 		}
 	}
@@ -602,35 +630,39 @@ func apply(text string, edits []edit) string {
 	return b.String()
 }
 
-// Sensitive shapes. Every pattern matches against the same normalized
-// original; the sweep unions their coordinates, so no ordering between them
-// is load-bearing.
+// Sensitive shapes. The CLI credential classes (Authorization variants,
+// quoted/qualified token assignments, token schemes, GitHub token prefixes,
+// URL userinfo) come from github.CredentialSpans alone — no local copies.
+// Everything here is audit's own vocabulary, matched against the same
+// normalized original; the sweep unions all coordinates, so no ordering
+// between detectors is load-bearing.
 
 var (
-	// key=value / key: value secret assignments, quoted values included; the
-	// quoted alternatives consume complete JSON-escaped strings, so the whole
-	// value is redacted in one piece. The leading (?:\b|_) accepts
-	// underscore-joined env-var keys (GITHUB_TOKEN=...) as well as bare words.
-	kvSecretPattern = regexp.MustCompile(`(?i)(?:\b|_)(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b("?)((?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*))("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;'")\]]+)`)
+	// redactedPlaceholder is the only substitution the sweep makes.
+	redactedPlaceholder = "[REDACTED]"
+	// key=value / key: value assignments for audit's own NON-token secret
+	// keys (GitHub's classes own every token-shaped key); quoted values
+	// consume complete JSON-escaped strings, so the whole value is redacted
+	// in one piece.
+	kvSecretPattern = regexp.MustCompile(`(?i)(?:\b|_)(api[-_]?key|secret|password|passwd|passphrase|client[-_]?secret|private[-_]?key|credentials?)\b("?)((?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*))("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;'")\]]+)`)
 	// A sensitive key still introducing a quoted value after the sweep means
 	// the quoted value could not be proven consumed (unterminated string,
-	// exotic escape): the field fails closed.
-	kvResiduePattern = regexp.MustCompile(`(?i)(?:\b|_)(api[-_]?key|secret|password|passwd|passphrase|token|access[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|credentials?)\b"?(?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*)['"]`)
-	// GitHub OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_) and fine-grained PATs,
-	// including suffixes containing underscores.
-	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
-	// Bearer/basic/token authorization material, short values included, with
-	// a Unicode-aware separator so "Bearer<NBSP><value>" cannot slip through.
-	authPattern = regexp.MustCompile(`(?i)\b(bearer|basic|token)[\s\p{Z}\x{0085}]+[A-Za-z0-9._~+/=-]+`)
-	// URL-embedded credentials (https://user:pass@host). The scheme set
-	// covers every form the daemon's proxy masking contract handles plus the
-	// egress-only ssh/git schemes, with and without a password part. A path,
-	// query or fragment between scheme and @ never matches, so safe URL
-	// suffixes and repo refs stay intact.
-	urlCredentialPattern = regexp.MustCompile(`(?i)((?:https?|ssh|git|socks5h?)://)(?:[^\s:@/]+:[^\s@/]+|[^\s:?#"<>/]+)@`)
+	// exotic escape): the field fails closed. The shared CLI detector handles its own
+	// unterminated values.
+	kvResiduePattern = regexp.MustCompile(`(?i)(?:\b|_)(?:[a-z][a-z0-9_-]*[_-])?(api[-_]?key|secret|password|passwd|passphrase|client[-_]?secret|private[-_]?key|credentials?)\b"?(?:[\s\p{Z}\x{0085}]*[:=][\s\p{Z}\x{0085}]*)['"]`)
+	// Egress-only URL schemes beyond the shared CLI families, value-only
+	// span; a path, query or fragment between scheme and @ never matches, so
+	// safe URL suffixes and repo refs stay intact.
+	egressURLUserinfo = regexp.MustCompile(`(?i)(?:ssh|git)://([^/\s?"<>]+)@`)
+	// Standalone Basic credentials — Basic outside an Authorization key is
+	// egress-only coverage; a Unicode-aware separator so
+	// "Basic<NBSP><value>" cannot slip through.
+	basicAuthPattern = regexp.MustCompile(`(?i)\bbasic[\s\v\p{Z}\x{0085}]+([A-Za-z0-9._~+%:/=@-]+)`)
 	// Sensitive local absolute paths: homes, temp, system, container and
 	// workspace roots; repo-relative references are preserved.
-	absPathPattern = regexp.MustCompile(`(?i)/(?:home|users|user|root|tmp|temp|var|private|mnt|media|srv|opt|etc|data|usr|library|logs|config|run|app|apps|workspace|workspaces|builds?|deploys?|services?|downloads?)/[^\s"'<>()\[\]{};,]+`)
+	absPathInQuote    = `(?:/[^"'\r\n/]+/[^"'\r\n]+|~/[^"'\r\n]+|[a-z]:\\[^"'\r\n]+)`
+	quotedPathPattern = regexp.MustCompile(`(?i)"(` + absPathInQuote + `)"|'(` + absPathInQuote + `)'`)
+	absPathPattern    = regexp.MustCompile(`(?i)/(?:home|users|user|root|tmp|temp|var|private|mnt|media|srv|opt|etc|data|usr|library|logs|config|run|app|apps|workspace|workspaces|builds?|deploys?|services?|downloads?)/[^\s"'<>()\[\]{};,]+`)
 	// Nonstandard absolute POSIX paths (two or more segments) anchored on a
 	// token boundary, so URLs, dates and repo-relative references stay
 	// intact.

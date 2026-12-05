@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -276,6 +278,93 @@ func TestExecutionAuditReconcileUsesLiveCauseWithFeedbackOff(t *testing.T) {
 				!strings.Contains(event.Evidence, "interrupted: deadline exceeded") ||
 				strings.Contains(event.Evidence, "private operation text")) {
 				t.Fatalf("reconcile evidence = %+v", event)
+			}
+		})
+	}
+}
+
+// TestExecutionAuditFreshPauseBindsCauseAtomically covers the fresh pause
+// contract of Engine.fail: the bounded Safe cause crosses SQLite atomically
+// with the attention as the reserved versioned ref tied to the exact
+// attention revision, so both HITL routes and a restarted poller render the
+// same durable evidence — the actionable typed CLI diagnosis kept, the
+// private reply and the credential withheld. A fail-closed envelope (reply
+// history over cap) never aborts the transition and stores only the typed
+// metadata label.
+func TestExecutionAuditFreshPauseBindsCauseAtomically(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		history   int
+		wantCause bool
+	}{
+		{name: "healthy envelope keeps the diagnosis", wantCause: true},
+		{name: "over-cap history fails closed", history: 65},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, repo, _, _ := newReviewerFixture(t)
+			if tc.history > 0 {
+				if err := engine.Store.Change(t.Context(), func(tx *store.Tx) error {
+					for range tc.history {
+						if err := tx.NewAttention(task, store.NeedsInput, "fixture question"); err != nil {
+							return err
+						}
+						attention, err := tx.OpenAttention(task.ID)
+						if err != nil {
+							return err
+						}
+						if err := tx.ResolveAttention(attention, "control_api", "private historical reply"); err != nil {
+							return err
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const private = "synthetic private steering withheld from the pause"
+			if _, err := engine.Store.UpdateTask(t.Context(), task.ID, task.State, func(task *store.Task) error {
+				task.ReplyText = private
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CV_224_PAUSE_PRIVATE", private)
+			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+printf 'gh: could not resolve host github.com (HTTP 502), Authorization: Bearer syntheticPauseCredential\n' >&2
+exit 1
+`), 0700); err != nil {
+				t.Fatal(err)
+			}
+			c := github.New(engine.ResolveRepo)
+			_, err := c.Command(t.Context(), repo, "gh", "fixture")
+			if err == nil || !strings.Contains(err.Error(), "could not resolve host") {
+				t.Fatalf("CLI control: %v", err)
+			}
+			if err := engine.fail(t.Context(), task, err); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := engine.Store.Task(t.Context(), task.ID)
+			if err != nil || fresh.State != store.Reconcile || fresh.ResumeState != store.Reviewing {
+				t.Fatalf("state=%s resume=%s err=%v", fresh.State, fresh.ResumeState, err)
+			}
+			attention, err := engine.Store.OpenAttention(t.Context(), task.ID)
+			if err != nil || attention.Kind != store.AttentionReconcile {
+				t.Fatalf("attention = %+v, %v", attention, err)
+			}
+			phase, bound, ok := audit.PauseEvidence(attention)
+			if !ok || phase != store.Reviewing {
+				t.Fatalf("PauseEvidence ok=%v phase=%q: fresh cause did not cross SQLite atomically", ok, phase)
+			}
+			if tc.wantCause && !strings.Contains(bound.String(), "could not resolve host github.com (HTTP 502)") {
+				t.Errorf("bound evidence lost the safe actionable diagnosis: %q", bound.String())
+			}
+			if !tc.wantCause && (strings.Contains(bound.String(), "could not resolve host") || strings.Contains(bound.String(), "502")) {
+				t.Errorf("fail-closed envelope leaked stderr prose: %q", bound.String())
+			}
+			if strings.Contains(bound.String(), private) || strings.Contains(bound.String(), "syntheticPauseCredential") {
+				t.Errorf("bound evidence leaked private reply or credential: %q", bound.String())
 			}
 		})
 	}

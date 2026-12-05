@@ -60,9 +60,13 @@ const (
 )
 
 // AuditEventVersion is the evidence schema version stamped on current outbox
-// rows. Migrated legacy rows carry version 0; renderers treat any absent or
-// unknown version as static-only.
-const AuditEventVersion = 1
+// rows. Version 0 marks legacy rows migrated from the removed dispatcher
+// (including databases converged from the schema v9/v10 lineages), and
+// version 1 is the prior reset schema: both stay stored verbatim — claims,
+// version, ordering and the archive untouched — but renderers treat them as
+// static-only (metadata-only), never parsing their evidence. Only the
+// current version's documented JSON document may be rendered.
+const AuditEventVersion = 2
 
 // Bounds. The outbox has no global pending cap: a sustained milestone
 // backlog must never discard valid accepted milestones, so admission is
@@ -91,6 +95,15 @@ const (
 	// AttentionReconcile is the attention kind a reconcile milestone must
 	// match (exact revision and kind) to be claimable.
 	AttentionReconcile = "reconcile_required"
+	// AttentionCauseRef is the reserved external_refs key carrying the
+	// versioned, bounded, already-sanitized pause cause written ATOMICALLY
+	// with the attention row by the fresh-pause producers (issue #224). The
+	// key is versioned; the value's format is owned by the outbound audit
+	// envelope (audit.BindPauseCause / audit.PauseEvidence). The ref is
+	// immutable: it is written only inside the creating pause transaction
+	// and never rewritten afterwards, so the safe evidence stays tied to
+	// the exact attention revision across restarts and channel-mode changes.
+	AttentionCauseRef = "pause_cause_v2"
 )
 
 // AuditEvent is one durable outbound milestone: routing metadata plus an
@@ -193,6 +206,13 @@ func (e AuditEvent) validate() error {
 	}
 	if e.Evidence == "" {
 		return nil
+	}
+	// Evidence is only ever written under the version this binary renders;
+	// prior schemas (0 and 1) stay metadata-only and never accept new
+	// evidence, so a stale producer cannot smuggle an unrenderable document
+	// into the outbox.
+	if e.Version != AuditEventVersion {
+		return fmt.Errorf("audit evidence requires the current evidence version %d", AuditEventVersion)
 	}
 	if utf8.RuneCountInString(e.Evidence) > maxAuditEvidenceRunes {
 		return fmt.Errorf("audit evidence exceeds %d runes", maxAuditEvidenceRunes)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -57,6 +59,172 @@ const (
 // consumers via Diagnostic.Stderr. Larger captures keep their redacted
 // Error() summary but are marked SourceTruncated and never handed off.
 const stderrSourceLimit = 8 * 1024
+
+const (
+	redacted = "[REDACTED]"
+)
+
+// The CLI credential classes (issue #224): every credential RedactDiagnostic
+// removes from gh stderr. They live here because they are shared verbatim
+// with the outbound privacy envelope (internal/audit), which unions the same
+// byte ranges into its own sweep on ITS normalized original before mutation,
+// folding or truncation — see CredentialSpans. Every span covers ONLY the
+// sensitive value: safe keys, auth schemes and URL schemes stay outside the
+// spans as ordinary text, so no replacement can ever re-insert a prefix over
+// another detector's match.
+var (
+	// credentialSeparator matches the whitespace class the outbound envelope
+	// folds, so separators hidden behind control-space folds still read.
+	credentialSeparator = `[\s\v\p{Z}\x{0085}]*`
+	// credentialValueSpacing is the spacing that may follow an auth-scheme
+	// word before its value, including Unicode spaces.
+	credentialValueSpacing = `[\s\v\p{Z}\x{0085}]+`
+	// A quoted credential may contain spaces or escaped delimiters. If its
+	// closing quote is missing, the value extends to the end of the capture.
+	credentialQuotedValue     = `"(?:[^"\\]|\\[\s\S])*(?:"|\\?\z)|'(?:[^'\\]|\\[\s\S])*(?:'|\\?\z)|` + "`[^`]*(?:`|$)"
+	credentialKeyQuote        = "[\"'`]?"
+	credentialValue           = `(?:` + credentialQuotedValue + `|\[REDACTED\]|[A-Za-z0-9._~+/=-]+)`
+	credentialAssignmentValue = `(?:` + credentialQuotedValue + `|\[REDACTED\]|[A-Za-z0-9._~+/:=%@-]+)`
+
+	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
+	// PATs, including suffixes that contain underscores. The whole token is
+	// the secret.
+	ghTokenPattern = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]+`)
+	// Authorization material: a bare auth-scheme word or an Authorization
+	// (any casing/quoting) assignment, with an optional inner scheme word.
+	credentialAuthHeader = regexp.MustCompile(`(?im)\b(?:bearer` + credentialValueSpacing + `|authorization` + credentialKeyQuote + credentialSeparator + `[:=]` + credentialSeparator + `(?:(?:bearer|basic|token)` + credentialValueSpacing + `)?)(` + credentialAssignmentValue + `)`)
+	// Qualified/bare token assignments (api_token=, "SERVICE_TOKEN":, …).
+	credentialTokenAssign = regexp.MustCompile(`(?im)\b(?:[a-z][a-z0-9_-]*[_-])?token` + credentialKeyQuote + credentialSeparator + `[:=]` + credentialSeparator + `(` + credentialAssignmentValue + `)`)
+	// The "token <value>" scheme form; bare single words are screened
+	// against the diagnosis whitelist at span time.
+	credentialTokenScheme = regexp.MustCompile(`(?im)\btoken` + credentialValueSpacing + `(` + credentialValue + `)`)
+	// URL userinfo for the CLI/proxy scheme families.
+	credentialURLUserinfo = regexp.MustCompile(`(?i)\b(?:https?|socks5h?)://([^/\s?#"<>]+)@`)
+)
+
+// CredentialSpan is one credential-class match on the exact text passed to
+// CredentialSpans: the absolute byte range [Start,End) of the SENSITIVE
+// VALUE only — safe keys, schemes and surrounding prose are never part of a
+// span, and every consumer substitutes the same fixed placeholder, so no
+// safe prefix can be re-inserted over another detector's match.
+type CredentialSpan struct {
+	Start, End int
+}
+
+// CredentialSpans returns every CLI credential-class value on text —
+// Authorization variants, complete quoted and qualified token assignments
+// (multiword and escaped content included), token schemes, GitHub token
+// prefixes and URL userinfo — as byte ranges on the ORIGINAL input.
+// Consumers that must judge or render the same text through another pipeline
+// (the audit privacy envelope's single-sweep edit set) use these ranges
+// instead of re-deriving their own credential classes, so exactly one
+// credential vocabulary exists. Overlapping ranges are the caller's to
+// union.
+func CredentialSpans(text string) []CredentialSpan {
+	var spans []CredentialSpan
+	add := func(start, end int) {
+		if start < 0 || end > len(text) || start >= end {
+			return
+		}
+		spans = append(spans, CredentialSpan{start, end})
+	}
+	// valueSpan returns the span of one credential VALUE match: the quote
+	// delimiters of a quoted form are syntax, not secret, and stay outside
+	// the span so the rendered evidence keeps them readable.
+	valueSpan := func(start, end int) (int, int) {
+		if end > start {
+			if q := text[start]; q == '"' || q == '\'' || q == '`' {
+				if text[end-1] == q {
+					return start + 1, end - 1
+				}
+			}
+		}
+		return start, end
+	}
+	for _, loc := range credentialURLUserinfo.FindAllStringSubmatchIndex(text, -1) {
+		add(loc[2], loc[3])
+	}
+	for _, loc := range credentialAuthHeader.FindAllStringSubmatchIndex(text, -1) {
+		s, e := valueSpan(loc[2], loc[3])
+		add(s, e)
+	}
+	for _, loc := range credentialTokenAssign.FindAllStringSubmatchIndex(text, -1) {
+		s, e := valueSpan(loc[2], loc[3])
+		add(s, e)
+	}
+	for _, loc := range credentialTokenScheme.FindAllStringSubmatchIndex(text, -1) {
+		value := text[loc[2]:loc[3]]
+		// Quoted values always redact, consumed whole (delimiters stay
+		// outside the span). A bare single word following "token" can be
+		// part of the diagnosis or instructions; only words outside the
+		// whitelist are credentials, and a trailing sentence period is not
+		// part of the secret — it stays readable.
+		if strings.ContainsAny(value, "\"'`") {
+			s, e := valueSpan(loc[2], loc[3])
+			add(s, e)
+			continue
+		}
+		trimmed := strings.TrimRight(value, ".")
+		if schemeWordIsDiagnosis(strings.ToLower(trimmed)) {
+			continue
+		}
+		add(loc[2], loc[2]+len(trimmed))
+	}
+	for _, loc := range ghTokenPattern.FindAllStringIndex(text, -1) {
+		add(loc[0], loc[1])
+	}
+	return spans
+}
+
+// schemeWordIsDiagnosis reports whether a bare word after "token" is
+// diagnosis prose rather than a credential.
+func schemeWordIsDiagnosis(word string) bool {
+	switch word {
+	case "", "-", "=", "and", "before", "can", "cannot", "could", "expired", "expires",
+		"for", "from", "has", "if", "in", "invalid", "is", "missing", "must", "not", "or",
+		"rejected", "required", "revoked", "should", "to", "was", "when", "will", "with":
+		return true
+	}
+	return false
+}
+
+// ApplyCredentialSpans substitutes every span with the fixed placeholder in
+// one left-to-right union sweep: overlapping ranges collapse, and the text
+// outside the spans — keys, schemes, prose — is preserved verbatim.
+func ApplyCredentialSpans(text string, spans []CredentialSpan) string {
+	if len(spans) == 0 {
+		return text
+	}
+	sorted := make([]CredentialSpan, len(spans))
+	copy(sorted, spans)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Start != sorted[j].Start {
+			return sorted[i].Start < sorted[j].Start
+		}
+		return sorted[i].End > sorted[j].End
+	})
+	var b strings.Builder
+	cursor := 0
+	cur := sorted[0]
+	emit := func(span CredentialSpan) {
+		b.WriteString(text[cursor:span.Start])
+		b.WriteString(redacted)
+		cursor = span.End
+	}
+	for _, next := range sorted[1:] {
+		if next.Start < cur.End {
+			if next.End > cur.End {
+				cur.End = next.End
+			}
+			continue
+		}
+		emit(cur)
+		cur = next
+	}
+	emit(cur)
+	b.WriteString(text[cursor:])
+	return b.String()
+}
 
 // Diagnostic is the typed, egress-safe view of one gh invocation failure or
 // cancellation. Both concrete failure kinds of the package implement it, so

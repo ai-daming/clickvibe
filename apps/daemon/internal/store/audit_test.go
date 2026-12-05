@@ -82,6 +82,10 @@ func TestAuditEventValidation(t *testing.T) {
 			"invalid audit event version"},
 		{"legacy version with evidence", AuditEvent{TaskID: "t", Key: "review/run=1", Kind: AuditReview, Round: 1,
 			Evidence: `{}`}, "no evidence"},
+		{"prior version with evidence", AuditEvent{TaskID: "t", Key: "review/run=1", Kind: AuditReview, Round: 1,
+			Evidence: `{"summary":"stale"}`, Version: AuditEventVersion - 1}, "current evidence version"},
+		{"prior version metadata-only", AuditEvent{TaskID: "t", Key: "review/run=1", Kind: AuditReview, Round: 1,
+			Version: AuditEventVersion - 1}, ""},
 		{"scalar evidence", AuditEvent{TaskID: "t", Key: "review/run=1", Kind: AuditReview, Round: 1,
 			Evidence: `"just text"`, Version: AuditEventVersion}, "JSON object"},
 		{"broken evidence", AuditEvent{TaskID: "t", Key: "review/run=1", Kind: AuditReview, Round: 1,
@@ -102,6 +106,103 @@ func TestAuditEventValidation(t *testing.T) {
 				t.Fatalf("validate err = %v, want containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestReservedCauseRefImmutable pins the reserved-ref contract: the pause
+// cause ref is written only inside the creating pause transaction
+// (NewReconcileAttention) and can never be rewritten through the update path, so
+// the safe evidence stays tied to the exact attention revision.
+func TestReservedCauseRefImmutable(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 10)
+	seedAuditTask(t, db, "t-cause")
+	if err := db.Change(ctx, func(tx *Tx) error {
+		task, err := tx.Task("t-cause")
+		if err != nil {
+			return err
+		}
+		task.State, task.ResumeState = Reconcile, Reviewing
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		// Binding the ref inside the creating transaction is the one
+		// allowed write; it commits atomically with the attention row.
+		refs := map[string]string{AttentionCauseRef: `{"v":2,"phase":"reviewing"}`}
+		return tx.NewReconcileAttention(task, "paused", refs)
+	}); err != nil {
+		t.Fatalf("creating transaction with refs: %v", err)
+	}
+	bound, err := db.OpenAttention(ctx, "t-cause")
+	if err != nil || bound.ExternalRefs[AttentionCauseRef] != `{"v":2,"phase":"reviewing"}` {
+		t.Fatalf("bound ref = %+v, %v", bound.ExternalRefs, err)
+	}
+	if err := db.AttentionRef(ctx, bound.ID, AttentionCauseRef, `{"v":1}`); !errors.Is(err, ErrConflict) {
+		t.Fatalf("cause ref rewrite = %v, want ErrConflict", err)
+	}
+	// Ordinary comment refs stay writable; the reserved ref is untouched.
+	if err := db.AttentionRef(ctx, bound.ID, AttentionCommentRef, "12"); err != nil {
+		t.Fatalf("comment ref update: %v", err)
+	}
+	again, err := db.OpenAttention(ctx, "t-cause")
+	if err != nil || again.ExternalRefs[AttentionCauseRef] != `{"v":2,"phase":"reviewing"}` ||
+		again.ExternalRefs[AttentionCommentRef] != "12" {
+		t.Fatalf("refs after updates = %+v, %v", again.ExternalRefs, err)
+	}
+}
+
+// TestTxResolvedRepliesSharesEnvelopeRead pins the transaction-scoped read
+// the pause producers use: the reply history is visible to the envelope
+// INSIDE the caller's transaction (satisfying the audit ReplySource), so the
+// sanitized pause evidence can be bound atomically with the attention.
+func TestTxResolvedRepliesSharesEnvelopeRead(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t, 10)
+	seedAuditTask(t, db, "t-history")
+	if err := db.Change(ctx, func(tx *Tx) error {
+		task, err := tx.Task("t-history")
+		if err != nil {
+			return err
+		}
+		for _, reply := range []string{"older private reply", "newer private reply"} {
+			if err := tx.NewAttention(task, NeedsInput, "question"); err != nil {
+				return err
+			}
+			attention, err := tx.OpenAttention("t-history")
+			if err != nil {
+				return err
+			}
+			if err := tx.ResolveAttention(attention, "control_api", reply); err != nil {
+				return err
+			}
+		}
+		replies, err := tx.ResolvedReplies(ctx, "t-history", 10)
+		if err != nil || len(replies) != 2 || replies[0] != "newer private reply" || replies[1] != "older private reply" {
+			t.Fatalf("in-transaction replies = %v, %v", replies, err)
+		}
+		bounded, err := tx.ResolvedReplies(ctx, "t-history", 1)
+		if err != nil || len(bounded) != 1 || bounded[0] != "newer private reply" {
+			t.Fatalf("bounded in-transaction replies = %v, %v", bounded, err)
+		}
+		if open, err := tx.ResolvedReplies(ctx, "t-history", 0); open != nil || err != nil {
+			t.Fatalf("zero limit = %v, %v", open, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An open attention's prompt is never part of the reply history.
+	if err := db.SetAttention(ctx, "t-history", Reviewing, Reconcile, AttentionReconcile, "open prompt text"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Change(ctx, func(tx *Tx) error {
+		replies, err := tx.ResolvedReplies(ctx, "t-history", 10)
+		if err != nil || len(replies) != 2 || strings.Contains(strings.Join(replies, " "), "open prompt") {
+			t.Fatalf("resolved replies after open attention = %v, %v", replies, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

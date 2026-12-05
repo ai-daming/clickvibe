@@ -630,6 +630,93 @@ func TestTransientCLIErrorClassification(t *testing.T) {
 	}
 }
 
+// TestCredentialSpansMatchRedactDiagnostic pins the sharing contract behind
+// the #224 outbound envelope: CredentialSpans exposes exactly the classes
+// RedactDiagnostic applies — Authorization variants, complete quoted and
+// qualified token assignments (multiword, escaped, backtick), token schemes
+// (including the diagnosis-word whitelist), GitHub token prefixes and URL
+// userinfo — as value-only byte ranges. The safe keys, schemes and prose
+// stay outside every span, so applying the unioned spans reproduces
+// RedactDiagnostic byte-for-byte and can never re-insert a safe prefix over
+// a credential.
+func TestCredentialSpansMatchRedactDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"authorization header", "gh: comment rejected (HTTP 502): Authorization: SynthOpaqueValue"},
+		{"authorization bearer line", "Authorization: Bearer fixture-value\nAuthorization: token a"},
+		{"lowercase quoted header", `error: {"authorization": "basic abc123def456"}`},
+		{"quoted multiword header value", `"authorization": "Custom opaqueQuotedAuth224"`},
+		{"escaped quoted header value", `"authorization": "ab\"cd opaqueEscape224"`},
+		{"control-fold header", "Authorization:\vBearer\u0085opaqueControlSpace224"},
+		{"unicode-fold header", "AUTHORIZATION:\n\tBearer\u00a0opaqueFold224"},
+		{"qualified double-quoted assignment", `payload {"api_token": "quoted-secret-42"} failed`},
+		{"qualified single-quoted assignment", "export MY_TOKEN='single-quoted-secret' and retry"},
+		{"qualified backtick assignment", "service-token = `opaqueBacktick224`"},
+		{"github token as qualified key", "ghp_overlapSecret224_TOKEN=opaqueValue224"},
+		{"unterminated quoted header value", "Authorization: \"prefix opaqueUnterminated224"},
+		{"bare value with userinfo colon", "Authorization: Basic synthetic-user:opaqueBasicSuffix224"},
+		{"url-escaped assignment value", "SERVICE_TOKEN=prefix%3DopaqueAssignedSuffix224"},
+		{"bare assignment", "export GITHUB_TOKEN=abc123secret before retry"},
+		{"token scheme quoted", "use token \"abc123secret\" when calling the API"},
+		{"token scheme quoted multiword", `ToKeN "first-part opaqueQuotedTokenScheme224"`},
+		{"token scheme single-quoted", "ToKeN 'opaqueTokenScheme224'"},
+		{"token scheme prose words untouched", "the token expired, token missing, token was rejected"},
+		{"github token prefixes", "creds ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890_ end"},
+		{"https userinfo", "Mirror https://fixture:credential@example.test/path"},
+		{"socks5h userinfo", "proxy socks5h://user:pass@proxy.example.net:1080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := CredentialSpans(tc.in)
+			for _, span := range spans {
+				if span.Start < 0 || span.End > len(tc.in) || span.Start >= span.End {
+					t.Fatalf("span out of bounds: %+v", span)
+				}
+			}
+			redacted := RedactDiagnostic(tc.in)
+			// Unioned span application reproduces the redactor byte-for-byte:
+			// one vocabulary, one edit set, no prefix re-insertion.
+			if got := ApplyCredentialSpans(tc.in, spans); got != redacted {
+				t.Fatalf("spans applied = %q, RedactDiagnostic = %q", got, redacted)
+			}
+		})
+	}
+}
+
+// TestExitFailureKeepsActionableDNSWithoutCredentials pins the actionable
+// failure contract for a single-shot write: the typed Error keeps the
+// actionable DNS diagnosis and the framed status as one bounded redacted
+// line, never the credential, while the intact source stays available for
+// the egress-only hand-off.
+func TestExitFailureKeepsActionableDNSWithoutCredentials(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "calls")
+	countingGH(t, counter, `printf 'gh: could not resolve host github.com (HTTP 502), Bearer syntheticDnsCredential\n' >&2
+exit 1
+`)
+	c := New(nil)
+	_, err := c.Command(context.Background(), config.Repo{Repo: "testorg/project"}, "gh", "fixture")
+	if err == nil || !strings.Contains(err.Error(), "could not resolve host github.com (HTTP 502)") ||
+		strings.Contains(err.Error(), "syntheticDnsCredential") {
+		t.Fatalf("typed error lost the actionable DNS diagnosis or leaked: %v", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Fatalf("typed error is not a single line: %v", err)
+	}
+	var d Diagnostic
+	if !errors.As(err, &d) || d.Attempt() != 1 || d.Mode() != ModeSingle {
+		t.Fatalf("typed identity lost: %v", err)
+	}
+	code, exited := d.ExitCode()
+	if !exited || code != 1 {
+		t.Fatalf("exit identity = %d %v", code, exited)
+	}
+	source, complete := d.Stderr()
+	if !complete || !strings.Contains(source, "syntheticDnsCredential") {
+		t.Fatalf("complete capture must hand off the raw source to egress: %q %v", source, complete)
+	}
+}
+
 func TestRedactDiagnosticPreservesMultilineWording(t *testing.T) {
 	input := "The registry token expired. Rotate the token before retrying.\n" +
 		"Log reported token opaqueFixtureValue01.\n" +

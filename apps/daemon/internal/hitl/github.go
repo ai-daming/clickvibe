@@ -79,7 +79,9 @@ func (p *Poller) pollAttention(ctx context.Context, attention store.Attention) (
 	if !shouldNotify && existingRef == "" {
 		if repo.Enabled && p.Publisher != nil && attention.Kind == KindReconcileRequired &&
 			task.State == store.Reconcile && audit.ReconcilePhase(task) != "" {
-			return nil, p.Publisher.EnqueueReconcile(ctx, task, attention.Revision, errors.New(attention.Prompt))
+			// The disabled fallback publishes through the same shared
+			// persisted-attention entry point the daemon-wide fail path uses.
+			return nil, p.Publisher.EnqueueReconcile(ctx, task, attention.Revision)
 		}
 		return nil, nil
 	}
@@ -188,12 +190,13 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
 	case KindReconcileRequired:
 		// One pre-write snapshot (after the durable claim, before the POST)
-		// judges both the rendered cause and any post warning. The prompt's
-		// legacy command suffixes are stripped once before the privacy
-		// render, so the shared body policy sanitizes exactly once.
+		// judges the post warning. The prompt body renders through the single
+		// centralized evidence reader — the reserved versioned ref for fresh
+		// pauses, the metadata-only legacy fallback otherwise; prose trust is
+		// never inferred from the prompt or its labels.
 		privacy, _ = audit.LoadPrivacy(ctx, p.Store, task)
-		body = strings.TrimRight(audit.RenderReconcile(audit.ReconcilePhase(task),
-			privacy.Diagnostic(errors.New(reconcile.Diagnostic(attention.Prompt)))), "\n")
+		phase, cause := audit.AttentionReconcileEvidence(task, attention)
+		body = strings.TrimRight(audit.RenderReconcile(phase, cause), "\n")
 		link = reconcilePRLink(task, repo)
 		instructions = reconcileInstructions(task)
 	}
