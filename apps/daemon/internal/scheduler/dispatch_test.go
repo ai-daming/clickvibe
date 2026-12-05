@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -469,20 +470,50 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 			wake := make(chan struct{}, 1)
 			dispatchDone := make(chan struct{})
 			dispatchCtx, stopDispatch := context.WithCancel(ctx)
-			t.Cleanup(func() { stopDispatch(); <-dispatchDone })
+			// The runtime branch synchronizes the deferral with the first
+			// admission pass: dispatchEntered proves DispatchOwned has entered
+			// its admission loop, and the first enabledRepos call stays parked
+			// until holdRegistered, so the hold is always in place before the
+			// first eligible ClaimExcluding. The wait is cancellation-aware, so
+			// a failing test cannot deadlock the dispatch goroutine.
+			var enteredOnce sync.Once
+			dispatchEntered := make(chan struct{})
+			holdRegistered := make(chan struct{})
+			enabledRepos := func(callbackCtx context.Context) ([]string, error) {
+				if tc.preHeld {
+					return []string{repo}, nil
+				}
+				enteredOnce.Do(func() { close(dispatchEntered) })
+				select {
+				case <-holdRegistered:
+					return []string{repo}, nil
+				case <-callbackCtx.Done():
+					return nil, callbackCtx.Err()
+				}
+			}
+			// Registered after defer db.Close() above so a failing test cancels
+			// and joins the dispatch before the store is closed.
+			defer func() { stopDispatch(); <-dispatchDone }()
 			go func() {
 				defer close(dispatchDone)
-				DispatchOwned(dispatchCtx, ctx, db, 2,
-					func(context.Context) ([]string, error) { return []string{repo}, nil },
+				DispatchOwned(dispatchCtx, ctx, db, 2, enabledRepos,
 					func(_ context.Context, claimed store.Task) error {
 						executions <- claimed
 						return nil
 					}, wake, nil)
 			}()
 			if !tc.preHeld {
-				// The deferral lands while the dispatch lifetime is live: the
-				// next admission pass must observe the synchronized hold.
+				// The deferral lands while the dispatch lifetime is live: let
+				// DispatchOwned enter its admission loop first, then register
+				// the hold so the parked callback resumes into a claim pass
+				// that already observes the synchronized hold.
+				select {
+				case <-dispatchEntered:
+				case <-ctx.Done():
+					t.Fatalf("dispatch never entered its admission loop: %v", ctx.Err())
+				}
 				db.HoldTask(held.ID, cause)
+				close(holdRegistered)
 				select {
 				case wake <- struct{}{}:
 				default:
