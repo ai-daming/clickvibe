@@ -5,6 +5,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useSessionStore } from '@/session/store'
+import { ThemeSelect } from '@/theme/theme-control'
 
 /**
  * Bearer-token login gate.
@@ -41,7 +42,7 @@ export function LoginGate() {
           <div
             role="alert"
             data-testid="boot-error"
-            className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"
+            className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300"
           >
             <div className="flex items-start gap-2">
               <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
@@ -60,8 +61,8 @@ export function LoginGate() {
             data-testid={notice.kind === 'expired' ? 'expired-notice' : 'login-error'}
             className={
               notice.kind === 'expired'
-                ? 'mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900'
-                : 'mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900'
+                ? 'mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-300'
+                : 'mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-900 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300'
             }
           >
             <div className="flex items-start gap-2">
@@ -115,6 +116,10 @@ export function LoginGate() {
             locally after the daemon verifies it.
           </p>
         </form>
+
+        <div className="mt-4">
+          <ThemeSelect testId="theme-select-login" />
+        </div>
       </div>
     </main>
   )

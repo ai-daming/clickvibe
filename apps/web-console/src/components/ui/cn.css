@@ -33,7 +33,7 @@
   }
 
   .cn-button-variant-destructive {
-    @apply bg-destructive text-destructive-foreground hover:bg-destructive/90;
+    @apply bg-destructive text-destructive-foreground hover:bg-destructive-hover;
   }
 
   .cn-button-variant-link {

@@ -7,6 +7,7 @@ import { queryClient } from '@/api/query-client'
 import { LoginGate } from '@/components/login-gate'
 import { AppRoutes } from '@/routes/app-routes'
 import { useSessionStore } from '@/session/store'
+import { ThemeProvider } from '@/theme/theme-control'
 import './styles.css'
 import './components/ui/cn.css'
 
@@ -33,12 +34,14 @@ void useSessionStore.getState().bootstrap()
 
 createRoot(container).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <SessionGate>
-          <AppRoutes />
-        </SessionGate>
-      </BrowserRouter>
-    </QueryClientProvider>
+    <ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <SessionGate>
+            <AppRoutes />
+          </SessionGate>
+        </BrowserRouter>
+      </QueryClientProvider>
+    </ThemeProvider>
   </StrictMode>,
 )
