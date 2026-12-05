@@ -848,3 +848,17 @@ func (c *TaskController) workerSessionDir(id string) string {
 func shortActorSummary(text string) string {
 	return safeAttentionReport(strings.TrimSpace(text))
 }
+
+// actorTurnSummary selects the shared summary for a terminal session event:
+// a nonnil Err (diagnostic even when the event is marked aborted) renders as
+// the single-line, redacted, length-bounded failure summary, so the root
+// cause is never overwritten by midway model text; successful and nil-error
+// aborted turns keep their existing event text summary. The persisted actor
+// turn, the actor LastSummary, the derived run.finished event and the worker
+// mailbox payload all render it.
+func actorTurnSummary(event SessionEvent) string {
+	if event.Err != nil {
+		return failureSummary(event.Err.Error())
+	}
+	return shortActorSummary(event.Text)
+}

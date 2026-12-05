@@ -590,16 +590,14 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 	turn := *rt.turn
 	turn.DurationMS = time.Since(started).Milliseconds()
 	turn.TokensIn, turn.TokensOut = max(turn.TokensIn, event.Usage.In), max(turn.TokensOut, event.Usage.Out)
-	turn.Summary, turn.Status = shortActorSummary(event.Text), store.TurnDone
+	turn.Status = store.TurnDone
 	switch {
 	case event.Aborted:
 		turn.Status = store.TurnAborted
 	case event.Err != nil:
 		turn.Status = store.TurnFailed
 	}
-	if event.Err != nil && turn.Summary == "" {
-		turn.Summary = shortActorSummary(event.Err.Error())
-	}
+	turn.Summary = actorTurnSummary(event)
 	actor := rt.actor
 	actor.State, actor.LastAction, actor.LastSummary = state, action, turn.Summary
 	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
