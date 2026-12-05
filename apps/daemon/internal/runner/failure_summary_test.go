@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -35,6 +37,68 @@ func TestFailureSummaryBoundaries(t *testing.T) {
 		{"expiry prose", "401 Unauthorized: access token expired", "401 Unauthorized: access token expired"},
 		{"inline authorization", "401 upstream: Proxy-Authorization: Digest username=abc, response=def\nretry later",
 			"401 upstream: Proxy-Authorization: " + mask + " retry later"},
+		// Issue #251 design reset: unquoted colon headers are ambiguous, so
+		// the opaque value spans to end of line even with a diagnostic prefix
+		// or a leading quote or bracket, while an empty header leaves the next
+		// independent diagnostic intact.
+		{"prefixed raw header", "401 upstream X-Api-Key: synthetic-head] synthetic-tail\nretry later",
+			"401 upstream X-Api-Key: " + mask + " retry later"},
+		{"prefixed raw header with quoted opaque tail", `401 upstream X-Api-Key: "quoted-head" opaque tail`,
+			"401 upstream X-Api-Key: " + mask},
+		{"prefixed raw header with leading bracket", "401 upstream X-Api-Key: [bracket-head tail",
+			"401 upstream X-Api-Key: " + mask},
+		{"prefixed empty header line before independent 429", "401 upstream X-Api-Key:\n429 Too Many Requests",
+			"401 upstream X-Api-Key: 429 Too Many Requests"},
+		{"empty header with trailing spaces", "upstream failure\nX-Api-Key:  \n429 Too Many Requests",
+			"upstream failure X-Api-Key: 429 Too Many Requests"},
+		// Go fmt map spellings share the same ambiguous colon-header scope.
+		{"ambiguous map quote value", fmt.Sprintf("401 upstream: %v", http.Header{"X-Api-Key": {`"head] tail`}}),
+			"401 upstream: map[X-Api-Key:" + mask},
+		{"ambiguous map second value", fmt.Sprintf("401 upstream: %v", http.Header{"X-Api-Key": {"head]", "second"}}) + "\n429 Too Many Requests",
+			"401 upstream: map[X-Api-Key:" + mask + " 429 Too Many Requests"},
+		// Quoted keys and values keep their grammar boundaries, including the
+		// authorization scheme that would mask to end of line unquoted.
+		{"quoted key keeps grammar outside", `{"Authorization":"Bearer abc","ttl":5}`,
+			`{"Authorization":"` + mask + `","ttl":5}`},
+		{"quoted key bare colon value", `"token": abc,def tail`, `"token": ` + mask + `,def tail`},
+		{"quoted assignment value", `retry 'api_key'='plain value' view=wide`, `retry 'api_key'='` + mask + `' view=wide`},
+		{"quoted key bare auth assignment", `'Authorization'=Basic abc def`, `'Authorization'=` + mask},
+		{"quoted key bare auth colon", `"Authorization": Basic abc, done`, `"Authorization": ` + mask},
+		{"quoted auth assignment value", `Authorization="Bearer abc def"; retry`, `Authorization="` + mask + `"; retry`},
+		// Non-query unquoted Authorization and Proxy-Authorization assignments
+		// are compound values that span to end of line for every scheme; other
+		// assignment keys keep the plain grammar.
+		{"authorization assignment basic", "401 upstream Authorization=Basic synthetic-user:synthetic-password\nretry later",
+			"401 upstream Authorization=" + mask + " retry later"},
+		{"authorization assignment digest", `Authorization=Digest username="a b", uri=/x, response=hex`,
+			"Authorization=" + mask},
+		{"authorization assignment token", "deployment refused: 401\nAuthorization=Token beadfeedcafeexample extra",
+			"deployment refused: 401 Authorization=" + mask},
+		{"authorization assignment bearer", "Authorization=Bearer sk-abc def; retry", "Authorization=" + mask},
+		{"proxy authorization assignment", "Proxy-Authorization=Basic cHJveHk6c2VjcmV0 extra", "Proxy-Authorization=" + mask},
+		{"auth token assignment keeps grammar", "status auth_token=abc def view=wide", "status auth_token=" + mask + " def view=wide"},
+		// URL query grammar preserves delimiters and neighbors: a query
+		// authorization parameter never gains the opaque end-of-line rule,
+		// apostrophes stay value data, and a double quote still delimits.
+		{"query authorization keeps neighbors", "https://host/path?authorization=opaque&view=wide&mode=read",
+			"https://host/path?authorization=" + mask + "&view=wide&mode=read"},
+		{"query proxy authorization keeps neighbors", "https://host/?proxy-authorization=opaque&view=wide",
+			"https://host/?proxy-authorization=" + mask + "&view=wide"},
+		{"query auth apostrophe is data", `https://host/?authorization=it's&view=wide`,
+			`https://host/?authorization=` + mask + `&view=wide`},
+		{"query double quote delimits url", `https://host/?token=ab"cd&view=wide`,
+			`https://host/?token=` + mask + `"cd&view=wide`},
+		{"query neighbors preserved", "https://h/?a=1&api_key=secret&b=2", "https://h/?a=1&api_key=" + mask + "&b=2"},
+		// Fallback spans union with the field spans in original coordinates.
+		{"authorization assignment over github token", "401 Authorization=Basic ghp_fixture123 tail",
+			"401 Authorization=" + mask},
+		{"bearer fallback and prefixed header", "Bearer ghp_fixture1\n401 upstream X-Api-Key: opaque tail",
+			"Bearer " + mask + " 401 upstream X-Api-Key: " + mask},
+		{"url fallback overlaps query authorization", "https://user:ghs_fixture7@host/?authorization=ghs_fixture8&view=wide",
+			"https://" + mask + "@host/?authorization=" + mask + "&view=wide"},
+		// Unicode values redact on rune boundaries within either scope.
+		{"unicode prefixed header value", "401 upstream X-Api-Key: 界界] tail", "401 upstream X-Api-Key: " + mask},
+		{"unicode query value", "https://host/?token=界界&view=wide", "https://host/?token=" + mask + "&view=wide"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := failureSummary(tc.diagnostic); got != tc.want {
@@ -61,5 +125,24 @@ func TestFailureSummaryRedactsBeforeRuneBound(t *testing.T) {
 	want := prefix + " X-Api-Key: [REDACTED]..."
 	if got := failureSummary(diagnostic); got != want || utf8.RuneCountInString(got) != 243 || !utf8.ValidString(got) {
 		t.Errorf("summary = %q, want %q", got, want)
+	}
+}
+
+// TestFailureSummaryPrefixedHeaderTruncation pins that a prefixed opaque
+// header value is redacted before normalization and that truncation then
+// cuts on rune boundaries without ever exposing the masked value.
+func TestFailureSummaryPrefixedHeaderTruncation(t *testing.T) {
+	prefix := strings.Repeat("界", 210)
+	diagnostic := prefix + "\n401 upstream X-Api-Key: " + strings.Repeat("opaque", 100) + "\nretry now"
+	want := prefix + " 401 upstream X-Api-Key: [REDA..."
+	got := failureSummary(diagnostic)
+	if got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "opaque") {
+		t.Errorf("summary leaked the masked value past the truncation point: %q", got)
+	}
+	if utf8.RuneCountInString(got) != 243 || !utf8.ValidString(got) {
+		t.Errorf("summary exceeded the bound or broke a rune: %d runes", utf8.RuneCountInString(got))
 	}
 }

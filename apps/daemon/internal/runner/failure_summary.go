@@ -16,7 +16,6 @@ const (
 
 var (
 	failureField = regexp.MustCompile(`(?i)\b((?:x[-_])?(?:api[-_]?keys?|access[-_]?tokens?|refresh[-_]?tokens?|auth[-_]?tokens?|client[-_]?secrets?|passwords?|passwds?|credentials?|secrets?|tokens?)|(?:proxy-)?authorization)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
-	failureGoMap = regexp.MustCompile(`\bmap\[`)
 	// Each fallback captures only the sensitive part.
 	failureFallbacks = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\bbearer[\p{Zs}\t]+([A-Za-z0-9._~+/=%:-]+)`),
@@ -72,9 +71,10 @@ func redactFailureLine(line string) string {
 	return redacted.String()
 }
 
+// failureFieldSpans returns the sensitive spans for one logical line in
+// original line coordinates.
 func failureFieldSpans(line string) []failureSpan {
 	var spans []failureSpan
-	goMap := failureGoMap.FindStringIndex(line)
 	for _, match := range failureField.FindAllStringSubmatchIndex(line, -1) {
 		key, start := match[0], match[1]
 		if start == len(line) || (len(spans) > 0 && key < spans[len(spans)-1].end) {
@@ -85,31 +85,26 @@ func failureFieldSpans(line string) []failureSpan {
 			continue
 		}
 		header := line[match[6]] == ':'
-		if header && !quotedKey {
-			// fmt prints header values without escaping. A bracket in an opaque
-			// value is indistinguishable from a closing bracket.
-			mapField := goMap != nil && goMap[1] <= key && line[start] == '['
-			rawHeader := strings.TrimSpace(line[:key]) == ""
-			if mapField || rawHeader {
-				return append(spans, failureSpan{start, len(line)})
-			}
-		}
-
+		rawHeader := header && !quotedKey
 		inQuery := !header && key > 0 && strings.ContainsRune("?&", rune(line[key-1]))
+		name := strings.ToLower(line[match[2]:match[3]])
+		authorization := name == "authorization" || name == "proxy-authorization"
 		value := line[start:]
 		switch {
-		case value[0] == '"' || (!inQuery && value[0] == '\''):
+		case !rawHeader && (value[0] == '"' || (!inQuery && value[0] == '\'')):
 			end := failureQuotedEnd(value)
 			if end > 1 {
 				spans = append(spans, failureSpan{start + 1, start + end})
 			}
-			continue
-		case header && strings.HasSuffix(strings.ToLower(line[key:match[3]]), "authorization"):
+		case rawHeader || (authorization && !inQuery):
+			// Ambiguous value: mask to end of line, intentionally losing any
+			// same-line text after it.
 			return append(spans, failureSpan{start, len(line)})
-		}
-		end := failureBareEnd(value, header, quotedKey, inQuery)
-		if end > 0 {
-			spans = append(spans, failureSpan{start, start + end})
+		default:
+			end := failureBareEnd(value, header, quotedKey, inQuery)
+			if end > 0 {
+				spans = append(spans, failureSpan{start, start + end})
+			}
 		}
 	}
 	return spans

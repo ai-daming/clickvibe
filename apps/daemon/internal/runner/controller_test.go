@@ -763,6 +763,13 @@ func assertFailureSummary(t *testing.T, surface, summary string, fixture failure
 // the worker_failed mailbox payload must agree on one redacted, single-line,
 // bounded diagnostic carrying the error cause, never the partial text.
 func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("synthetic-user", "synthetic-password")
+	basicHeader := req.Header.Get("Authorization")
+	basicCredential := strings.TrimPrefix(basicHeader, "Basic ")
 	for _, fixture := range []failureFixture{
 		{
 			name:    "rate limit json",
@@ -849,6 +856,34 @@ func TestTaskControllerWorkerFailureSummariesSurfaceRedactedCause(t *testing.T) 
 			partial: "Checking the response status.",
 			errText: "upstream failure\nX-Api-Key:\n429 Too Many Requests",
 			markers: []string{"upstream failure", "429 Too Many Requests"},
+		},
+		// Issue #251 verification probe regressions on the real turn/actor/
+		// run.finished/mailbox harness: an unquoted Authorization assignment
+		// masks the whole Basic compound credential (scheme whitespace is not
+		// a boundary), and a prefixed raw header masks its opaque value even
+		// across a bracket; both keep both independent diagnostics.
+		{
+			name:    "authorization assignment basic compound",
+			partial: "Retrying the upstream call with rotated credentials.",
+			errText: "401 upstream Authorization=" + basicHeader + "\nretry later",
+			markers: []string{"401 upstream", "retry later"},
+			secrets: append(
+				credentialProbes("basic credential", basicCredential, 20, 10),
+				secretProbe{"full basic compound", basicHeader},
+				secretProbe{"basic scheme", "Basic "},
+				secretProbe{"raw credential", "synthetic-user:synthetic-password"},
+			),
+		},
+		{
+			name:    "prefixed raw header opaque space",
+			partial: "Inspecting the upstream response headers.",
+			errText: "401 upstream X-Api-Key: synthetic-head] synthetic-tail\nretry later",
+			markers: []string{"401 upstream", "retry later"},
+			secrets: []secretProbe{
+				{"full header value", "synthetic-head] synthetic-tail"},
+				{"header head", "synthetic-head"},
+				{"header tail", "synthetic-tail"},
+			},
 		},
 		{
 			name:    "expired token diagnostic",
