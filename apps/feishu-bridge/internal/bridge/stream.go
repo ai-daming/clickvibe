@@ -308,7 +308,11 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			return nil
 		}
 		actor := executionRole(progress.Role, progress.RunID, progress.Label)
-		worker := executionWorker(progress.Role, progress.RunID, progress.Label, "running", activity, progress.TS)
+		turn := executionActorTurn(progress.ActorID, progress.Attempt)
+		if progress.Role == "worker" {
+			actor = executionWorkerTitle(progress.Label, turn)
+		}
+		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
 		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, actor+" · "+activity, "", progress.TS, worker)
 	case "run.started", "run.finished":
 		var run daemonclient.RunLifecycle
@@ -320,13 +324,8 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				return err
 			}
 		}
-		status, at := "running", run.StartedAt
-		var result string
-		if ev.Type == "run.finished" {
-			status, at, result = run.Status, run.FinishedAt, oneLine(run.Summary, 120)
-		}
-		worker := executionWorker(run.Role, run.RunID, run.Label, status, result, at)
-		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, executionRunLine(ev.Type, run), "", at, worker)
+		line, at, worker := executionRunUpdate(ev.Type, run)
+		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, line, "", at, worker)
 	default:
 		return nil // heartbeat, wave and unknown frames carry no notification
 	}

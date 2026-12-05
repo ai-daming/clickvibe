@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
@@ -273,9 +274,10 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		lines = append(lines, fmt.Sprintf("另外 %d 个 Worker 已在本轮派发", start))
 	}
 	for _, worker := range card.Workers[start:] {
-		status := worker.Activity
+		var status string
 		switch worker.Status {
 		case "running":
+			status = bridge.RedactCredentials(worker.Activity)
 			if status == "" {
 				status = "已派发"
 			}
@@ -285,7 +287,9 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 			status = "未完成"
 		}
 		if worker.Status != "running" && worker.Activity != "" {
-			status += " · " + worker.Activity
+			// Legacy persisted rows predate the bridge-side redaction, so the
+			// rendered failure cause is filtered defensively here too.
+			status += " · " + bridge.SanitizeSummary(worker.Activity, 120)
 		}
 		if runes := []rune(status); len(runes) > 180 {
 			status = string(runes[:179]) + "…"
@@ -317,7 +321,9 @@ func withExecutionRoleIcon(line string) string {
 	case "Lead":
 		return prefix + "🧑‍✈️ " + name
 	case "Worker":
-		return prefix + "🛠️ " + name
+		// Legacy persisted "Worker #<id>…" titles/lines lose the misleading
+		// global run id here; current 🛠️-prefixed text passes through.
+		return prefix + bridge.DisplayWorkerTitle(name)
 	case "Review":
 		return prefix + "🔍 " + name
 	default:
@@ -331,7 +337,7 @@ func cardTimeline(card *store.IntakeCard) []string {
 	}
 	lines := make([]string, 0, len(card.Timeline)+len(card.ExecutionSteps))
 	for _, line := range card.Timeline {
-		lines = append(lines, withExecutionRoleIcon(line))
+		lines = append(lines, bridge.RedactCredentials(withExecutionRoleIcon(line)))
 	}
 	for _, step := range card.ExecutionSteps {
 		prefix := ""
@@ -345,7 +351,7 @@ func cardTimeline(card *store.IntakeCard) []string {
 			}
 			prefix += " · "
 		}
-		line := prefix + withExecutionRoleIcon(step.Text)
+		line := prefix + bridge.RedactCredentials(withExecutionRoleIcon(step.Text))
 		if step.Count > 1 {
 			line += fmt.Sprintf(" ×%d", step.Count)
 		}
