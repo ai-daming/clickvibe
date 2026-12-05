@@ -1,6 +1,41 @@
 import { useEffect, useRef, useState } from 'react'
-import { connectEventStream, type StreamStatus } from '@/lib/sse'
+import { connectEventStream, type SSEMessage, type StreamStatus } from '@/lib/sse'
 import { useSessionStore } from '@/session/store'
+
+type Subscription = {
+  sessionId: number
+  listener: (message: SSEMessage) => void
+  onResync?: (() => void) | undefined
+}
+
+const subscriptions = new Set<Subscription>()
+
+export function subscribeToEvents(listener: (message: SSEMessage) => void, onResync?: () => void): () => void {
+  const { sessionId } = useSessionStore.getState()
+  const subscription = { sessionId, listener, onResync }
+  subscriptions.add(subscription)
+  const unsubscribeSession = useSessionStore.subscribe((state) => {
+    if (state.sessionId !== sessionId) unsubscribe()
+  })
+  function unsubscribe() {
+    subscriptions.delete(subscription)
+    unsubscribeSession()
+  }
+  return unsubscribe
+}
+
+export function dispatchStreamEvent(sessionId: number, message?: SSEMessage) {
+  for (const subscription of [...subscriptions]) {
+    if (useSessionStore.getState().sessionId !== sessionId) return
+    if (subscription.sessionId !== sessionId || !subscriptions.has(subscription)) continue
+    try {
+      if (message) subscription.listener(message)
+      else subscription.onResync?.()
+    } catch {
+      // Subscriber failures must not interrupt cursor advancement or other listeners.
+    }
+  }
+}
 
 export function useEventStream() {
   const sessionId = useSessionStore((state) => state.sessionId)
@@ -22,7 +57,7 @@ export function useEventStream() {
       setLastEventId: (id) => {
         resume.value = id
       },
-      onEvent: () => {},
+      onEvent: (message) => dispatchStreamEvent(sessionId, message),
       onResync: () => {
         if (!current()) return
         // One session-scoped recovery per resync, owned by the session
@@ -31,6 +66,7 @@ export function useEventStream() {
         // recovery runs, so the in-flight retry schedule is never reset,
         // cancelled or postponed.
         useSessionStore.getState().beginResync(sessionId)
+        dispatchStreamEvent(sessionId)
       },
       onStatus: (next) => {
         if (current()) setStatus(next)
