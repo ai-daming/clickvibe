@@ -82,20 +82,27 @@ func TestMaintenancePreservesPersistedAgentOwners(t *testing.T) {
 	if err := db.FinishRun(ctx, uncertain); err != nil {
 		t.Fatal(err)
 	}
-	seed(5, store.Cancelled)
+	// A cancelled task can still owe Reviewer cleanup after its runs exit.
+	held := seed(5, store.Cancelled)
+	db.HoldTask(held.ID, "Reviewer cleanup pending")
 	startWorker(seed(7, store.Cancelled))
 	stale := now.Add(-agentTempRetention - time.Hour)
 	repoPath := filepath.Join(state, "agent-tmp", "owner__removed")
+	otherIssue5 := filepath.Join(state, "agent-tmp", "other__repo", "issue-5")
 	issuePath := func(number int) string {
 		return filepath.Join(repoPath, fmt.Sprintf("issue-%d", number))
 	}
 	for i := 1; i <= 7; i++ {
 		makeOldAgentScope(t, issuePath(i), stale)
 	}
+	makeOldAgentScope(t, otherIssue5, stale)
 	m := Maintenance{Repos: Repos{Store: db}, Worktrees: &runner.Worktrees{StateDir: state}}
 	m.sweepAgentStorage(ctx, now)
-	checkMaintenancePaths(t, true, issuePath(1), issuePath(2), issuePath(3), issuePath(4), issuePath(7), repoPath)
-	checkMaintenancePaths(t, false, issuePath(5), issuePath(6))
+	checkMaintenancePaths(t, true, issuePath(1), issuePath(2), issuePath(3), issuePath(4), issuePath(5), issuePath(7), repoPath)
+	checkMaintenancePaths(t, false, issuePath(6), otherIssue5)
+	db.ReleaseTaskHold(held.ID)
+	m.sweepAgentStorage(ctx, now)
+	checkMaintenancePaths(t, false, issuePath(5))
 }
 
 func TestMaintenanceRunSweepsAgentStorageAtStartup(t *testing.T) {
