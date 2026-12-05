@@ -13,7 +13,13 @@
  */
 
 import { describeSessionFailure, parseDaemonError, redactSecrets, toSingleLine } from './api-error'
-import { authorizationHeaders, EVENTS_STREAM_PATH } from './http'
+import {
+  authorizationHeaders,
+  createRequestDeadline,
+  EVENTS_STREAM_PATH,
+  type RequestDeadline,
+  raceWithDeadline,
+} from './http'
 
 export interface SSEMessage {
   /** Most recent committed event ID, or an empty string after a reset. */
@@ -60,11 +66,19 @@ export interface EventStreamOptions extends EventStreamCallbacks {
   maxAttempts?: number
   jitterRatio?: number
   /**
-   * A connection that carried traffic and stayed open at least this long
-   * counts as healthy and resets the backoff ladder on close. Instant
-   * short-lived streams (or a bare `retry:` prelude) never reset it.
+   * A connection that carried traffic and closed normally after at least
+   * this long counts as healthy and resets the backoff ladder on close.
+   * Instant short-lived streams (or a bare `retry:` prelude) never reset it,
+   * and neither does a connection that died in an idle timeout.
    */
   healthyOpenMs?: number
+  /**
+   * Fresh per-attempt transport budget, comfortably above the daemon's 15s
+   * keep-alive. It bounds pending response headers and non-401 error bodies
+   * overall (a trickling body cannot stall it), and reaps a live body that
+   * receives no bytes — keep-alives included — for this long.
+   */
+  attemptTimeoutMs?: number
 }
 
 export interface EventStreamHandle {
@@ -79,6 +93,8 @@ const DEFAULTS = {
   retryFieldFloorMs: 500,
   retryFieldCeilingMs: 30000,
   healthyOpenMs: 1000,
+  /** Per-attempt transport budget: ~3 missed daemon keep-alives. */
+  attemptTimeoutMs: 45_000,
   /** Cap on error-body reads; redaction still runs on the raw bytes. */
   maxErrorBodyBytes: 32 * 1024,
 }
@@ -103,6 +119,8 @@ export class SSEParser {
   private skipLF = false
   lastEventId: string
   sawActivity = false
+  /** Raw count of activity events (comments + dispatched frames). */
+  activityCount = 0
   retryMs: number | undefined
 
   constructor(lastEventId = '') {
@@ -159,6 +177,7 @@ export class SSEParser {
     }
     if (line.startsWith(':')) {
       this.sawActivity = true
+      this.activityCount += 1
       return
     }
     const colon = line.indexOf(':')
@@ -191,6 +210,7 @@ export class SSEParser {
       return
     }
     this.sawActivity = true
+    this.activityCount += 1
     events.push({ id: this.eventId, event: this.eventType || 'message', data: this.dataLines.join('\n') })
     this.dataLines = []
     this.eventType = ''
@@ -225,16 +245,23 @@ export function parseResyncFrame(data: string): ResyncFrame | undefined {
  *   received event id via the `Last-Event-ID` request header. The daemon's
  *   `retry:` hint acts as a sticky floor; the ladder still grows to
  *   `maxDelayMs`.
- * - Only connections that stayed healthy (traffic + open for at least
- *   `healthyOpenMs`) reset the ladder; a bare `retry:` prelude or an instant
- *   short-lived stream never does.
+ * - Only connections that closed normally after traffic (`healthyOpenMs`)
+ * reset the ladder; a bare `retry:` prelude, an instant short-lived stream,
+ * or an idle timeout never does.
+ * - Every attempt runs under a fresh transport deadline (`attemptTimeoutMs`,
+ * default 45s, comfortably above the daemon's 15s keep-alive): pending
+ * headers and error bodies give up on the overall budget, while a live body
+ * is reaped only when no bytes arrive for that long. Timed-out attempts
+ * retry on the same bounded ladder with an explicit reason.
  * - On `event: resync` it validates the payload, adopts the exact
  *   `stream_cursor` string as the resume point and reconnects immediately.
  *   Repeated resyncs without a healthy connection in between fall onto the
  *   backoff ladder instead of spinning.
- * - On HTTP 401 it stops permanently and reports `unauthorized` with the
- *   session-expiry guidance; other HTTP errors surface the daemon's nested
- *   `error.code`/`error.message` (redacted, bounded) as the retry reason.
+ * - On HTTP 401 it stops permanently from the status line alone (the error
+ *   body is never awaited and gets cancelled) and reports `unauthorized`
+ *   with the session-expiry guidance; other HTTP errors surface the daemon's
+ *   nested `error.code`/`error.message` (redacted, bounded) as the retry
+ *   reason.
  */
 export function connectEventStream(options: EventStreamOptions): EventStreamHandle {
   const fetchImpl = options.fetchImpl ?? fetch
@@ -244,6 +271,8 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
   const maxAttempts = options.maxAttempts ?? DEFAULTS.maxAttempts
   const jitterRatio = options.jitterRatio ?? DEFAULTS.jitterRatio
   const healthyOpenMs = options.healthyOpenMs ?? DEFAULTS.healthyOpenMs
+  const attemptTimeoutMs = options.attemptTimeoutMs ?? DEFAULTS.attemptTimeoutMs
+  const attemptSeconds = Math.max(1, Math.round(attemptTimeoutMs / 1000))
 
   const controller = new AbortController()
   let closed = false
@@ -316,7 +345,14 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
         serverHintMs = outcome.retryHintMs
       }
       const healthy =
-        outcome.kind === 'retry' && outcome.sawTraffic === true && performance.now() - startedAt >= healthyOpenMs
+        outcome.kind === 'retry' &&
+        outcome.sawTraffic === true &&
+        (outcome.timedOut !== true
+          ? // Normal close: the whole open duration counts as health evidence.
+            performance.now() - startedAt >= healthyOpenMs
+          : // Idle timeout: only sustained parsed activity before the silent
+            // window counts — a single initial event then silence does not.
+            (outcome.activityChunks ?? 0) >= 2 && (outcome.activitySpanMs ?? 0) >= healthyOpenMs)
       if (healthy) {
         attempt = 0
         resyncStreak = 0
@@ -402,77 +438,138 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
     | { kind: 'unauthorized'; reason: string }
     | { kind: 'disconnected'; reason: string }
     | { kind: 'resync'; streamCursor: string }
-    | { kind: 'retry'; reason: string; retryHintMs?: number | undefined; sawTraffic?: boolean | undefined }
+    | {
+        kind: 'retry'
+        reason: string
+        retryHintMs?: number | undefined
+        sawTraffic?: boolean | undefined
+        /** Set when the attempt ended in a transport timeout, not a close. */
+        timedOut?: boolean | undefined
+        /** Idle-timeout health evidence: span of parsed activity (ms). */
+        activitySpanMs?: number | undefined
+        /** Idle-timeout health evidence: chunks carrying parsed activity. */
+        activityChunks?: number | undefined
+      }
 
   async function openStream(): Promise<OpenOutcome> {
     const token = options.token()
     const resume = options.lastEventId()
-    let response: Response
+    // Fresh per-attempt budget covering pending headers and error bodies.
+    const deadline = createRequestDeadline(attemptTimeoutMs, controller.signal)
     try {
-      response = await fetchImpl(EVENTS_STREAM_PATH, {
-        method: 'GET',
-        headers: {
-          ...authorizationHeaders(token),
-          Accept: 'text/event-stream',
-          // Resume exactly where the stream left off; an int64-safe string.
-          ...(resume !== '' ? { 'Last-Event-ID': resume } : {}),
-        },
-        signal: controller.signal,
-        // Never leak credentials or caching semantics into the stream request.
-        credentials: 'omit',
-        cache: 'no-store',
-        redirect: 'error',
-      })
-    } catch (cause: unknown) {
-      if (closed) return { kind: 'retry', reason: 'stream closed' }
-      return { kind: 'retry', reason: `network error: ${describeCause(cause)}` }
-    }
-
-    if (closed) {
-      void response.body?.cancel().catch(() => {})
-      return { kind: 'retry', reason: 'stream closed' }
-    }
-
-    if (!response.ok) {
-      // Redact-and-bound the daemon's nested error payload into a safe,
-      // actionable reason; 401 is terminal and carries session-expiry
-      // guidance for the gate.
-      const bodyText = await readErrorBody(response)
-      if (closed) return { kind: 'retry', reason: 'stream closed' }
-      const failure = parseDaemonError(response.status, bodyText, token)
-      const reason = describeSessionFailure(failure)
-      if (response.status === 401) return { kind: 'unauthorized', reason }
-      return { kind: response.status >= 500 ? 'retry' : 'disconnected', reason }
-    }
-    const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
-    if (contentType !== 'text/event-stream') {
-      void response.body?.cancel().catch(() => {})
-      return { kind: 'retry', reason: 'Unexpected response content type. Expected text/event-stream.' }
-    }
-    if (!response.body) {
-      return { kind: 'retry', reason: 'response carried no body to stream' }
-    }
-
-    try {
-      const result = await consumeStream(response.body)
-      if (closed) return { kind: 'retry', reason: 'stream closed' }
-      if (result.resyncCursor !== undefined) return { kind: 'resync', streamCursor: result.resyncCursor }
-      return {
-        kind: 'retry',
-        reason: 'connection closed by daemon',
-        retryHintMs: result.retryHintMs,
-        sawTraffic: result.sawTraffic,
+      let pending: Promise<Response> | undefined
+      let response: Response
+      try {
+        pending = fetchImpl(EVENTS_STREAM_PATH, {
+          method: 'GET',
+          headers: {
+            ...authorizationHeaders(token),
+            Accept: 'text/event-stream',
+            // Resume exactly where the stream left off; an int64-safe string.
+            ...(resume !== '' ? { 'Last-Event-ID': resume } : {}),
+          },
+          signal: deadline.signal,
+          // Never leak credentials or caching semantics into the stream request.
+          credentials: 'omit',
+          cache: 'no-store',
+          redirect: 'error',
+        })
+        response = await raceWithDeadline(pending, deadline)
+      } catch (cause: unknown) {
+        // A hung injected fetch may still resolve later; never leave its
+        // body open once we have stopped waiting for it.
+        if (pending !== undefined) {
+          void pending
+            .then((settled) => {
+              void settled.body?.cancel().catch(() => {})
+            })
+            .catch(() => {})
+        }
+        if (closed) return { kind: 'retry', reason: 'stream closed' }
+        if (deadline.timedOut) {
+          return {
+            kind: 'retry',
+            reason: `timed out waiting for response headers after ${attemptSeconds}s`,
+            timedOut: true,
+          }
+        }
+        return { kind: 'retry', reason: `network error: ${describeCause(cause)}` }
       }
-    } catch (cause: unknown) {
-      // Abort during a chunk read (close()) or a broken body: stay quiet on
-      // deliberate closure, otherwise reconnect with a safe reason.
-      if (closed) return { kind: 'retry', reason: 'stream closed' }
-      return { kind: 'retry', reason: `stream read error: ${describeCause(cause)}` }
+
+      if (closed) {
+        void response.body?.cancel().catch(() => {})
+        return { kind: 'retry', reason: 'stream closed' }
+      }
+
+      if (!response.ok) {
+        if (response.status === 401) {
+          // Terminal from the status line alone: a hung error body must not
+          // delay the sign-in gate, so cancel it and report immediately.
+          void response.body?.cancel().catch(() => {})
+          return { kind: 'unauthorized', reason: describeSessionFailure({ kind: 'unauthorized' }) }
+        }
+        // Redact-and-bound the daemon's nested error payload into a safe,
+        // actionable reason; the body read shares the overall attempt budget
+        // so a trickle cannot stall the reconnect loop.
+        const bodyText = await readErrorBody(response, deadline)
+        if (closed) return { kind: 'retry', reason: 'stream closed' }
+        if (deadline.timedOut) {
+          // The status line was the only complete part of this response:
+          // retry with it, without parsing a truncated body.
+          return {
+            kind: 'retry',
+            reason: `timed out reading the HTTP ${response.status} error body after ${attemptSeconds}s`,
+            timedOut: true,
+          }
+        }
+        const failure = parseDaemonError(response.status, bodyText, token)
+        const reason = describeSessionFailure(failure)
+        return { kind: response.status >= 500 ? 'retry' : 'disconnected', reason }
+      }
+      const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+      if (contentType !== 'text/event-stream') {
+        void response.body?.cancel().catch(() => {})
+        return { kind: 'retry', reason: 'Unexpected response content type. Expected text/event-stream.' }
+      }
+      if (!response.body) {
+        return { kind: 'retry', reason: 'response carried no body to stream' }
+      }
+
+      // The live body is governed by the idle watchdog from here on; freeze
+      // the overall countdown so a healthy long-lived stream is never
+      // misclassified as timed out when it eventually closes.
+      deadline.holdTimer()
+      try {
+        const result = await consumeStream(response.body)
+        if (closed) return { kind: 'retry', reason: 'stream closed' }
+        if (result.resyncCursor !== undefined) return { kind: 'resync', streamCursor: result.resyncCursor }
+        return {
+          kind: 'retry',
+          reason: result.idle
+            ? `timed out: no data for ${attemptSeconds}s (daemon sends keep-alives every 15s)`
+            : 'connection closed by daemon',
+          retryHintMs: result.retryHintMs,
+          sawTraffic: result.sawTraffic,
+          timedOut: result.idle,
+          activitySpanMs: result.idle ? result.activitySpanMs : undefined,
+          activityChunks: result.idle ? result.activityChunks : undefined,
+        }
+      } catch (cause: unknown) {
+        // Abort during a chunk read (close()) or a broken body: stay quiet on
+        // deliberate closure, otherwise reconnect with a safe reason.
+        if (closed) return { kind: 'retry', reason: 'stream closed' }
+        return { kind: 'retry', reason: `stream read error: ${describeCause(cause)}` }
+      }
+    } finally {
+      deadline.dispose()
     }
   }
 
-  /** Read an error body up to a transport-safety cap; redaction happens later. */
-  async function readErrorBody(response: Response): Promise<string> {
+  /**
+   * Read an error body within the overall attempt budget (no per-chunk
+   * reset: a trickle cannot extend it); redaction happens later.
+   */
+  async function readErrorBody(response: Response, deadline: RequestDeadline): Promise<string> {
     const reader = response.body?.getReader()
     if (!reader) return ''
     if (closed) {
@@ -481,12 +578,18 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
       return ''
     }
     activeReader = reader
+    const decoder = new TextDecoder()
+    let text = ''
+    let remaining = DEFAULTS.maxErrorBodyBytes
     try {
-      const decoder = new TextDecoder()
-      let text = ''
-      let remaining = DEFAULTS.maxErrorBodyBytes
       while (remaining > 0) {
-        const { done, value } = await reader.read()
+        const chunk = await raceWithDeadline(reader.read(), deadline)
+        if (deadline.timedOut) {
+          // Budget spent: give back whatever arrived so far.
+          void reader.cancel().catch(() => {})
+          return text
+        }
+        const { done, value } = chunk
         if (done) return text + decoder.decode()
         text += decoder.decode(value.subarray(0, remaining), { stream: true })
         remaining -= value.length
@@ -494,7 +597,10 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
       void reader.cancel().catch(() => {})
       return ''
     } catch {
-      return ''
+      // Deadline expiry or a broken body: give back whatever arrived so far
+      // instead of discarding a parseable partial payload.
+      void reader.cancel().catch(() => {})
+      return text
     } finally {
       if (activeReader === reader) activeReader = undefined
       reader.releaseLock()
@@ -506,28 +612,66 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
     resyncCursor: string | undefined
     retryHintMs: number | undefined
     sawTraffic: boolean
+    idle: boolean
+    activitySpanMs: number | undefined
+    activityChunks: number
   }> {
     const decoder = new TextDecoder()
     const parser = new SSEParser(options.lastEventId())
     const reader = body.getReader()
     activeReader = reader
+    // Idle watchdog: a live body must deliver bytes — daemon keep-alives
+    // included — within attemptTimeoutMs of the last non-empty chunk, or the
+    // connection counts as dead. The budget restarts on every non-empty
+    // chunk, so a genuinely streaming connection is never reaped. The timer
+    // callback sets `idle` and cancels the reader, which settles the pending
+    // read — no per-chunk promise racing.
+    let idle = false
+    let activityChunks = 0
+    let firstActivityAt: number | undefined
+    let lastActivityAt: number | undefined
+    function onIdle() {
+      idle = true
+      void reader.cancel().catch(() => {})
+    }
+    let idleTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(onIdle, attemptTimeoutMs)
+    const armIdle = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      idleTimer = setTimeout(onIdle, attemptTimeoutMs)
+    }
     try {
       for (;;) {
         const { done, value } = await reader.read()
-        if (done || closed) break
+        if (done || closed || idle) break
+        // Empty chunks neither prove liveness nor restart the watchdog.
+        if (value.length === 0) continue
+        armIdle()
         if (!liveEmitted) {
           liveEmitted = true
           options.onStatus({ state: 'live' })
         }
         // stream:true keeps multi-byte characters split across chunks intact.
+        const activityBefore = parser.activityCount
         for (const message of parser.push(decoder.decode(value, { stream: true }))) {
           const cursor = applyMessage(message)
           if (cursor !== undefined) {
             // Resync: the daemon closed its side; tear ours down promptly
             // (before completion) so the socket does not linger.
             void reader.cancel().catch(() => {})
-            return { resyncCursor: cursor, retryHintMs: parser.retryMs, sawTraffic: parser.sawActivity }
+            return {
+              resyncCursor: cursor,
+              retryHintMs: parser.retryMs,
+              sawTraffic: parser.sawActivity,
+              idle: false,
+              activitySpanMs: undefined,
+              activityChunks: 0,
+            }
           }
+        }
+        if (parser.activityCount > activityBefore) {
+          activityChunks += 1
+          lastActivityAt = performance.now()
+          if (firstActivityAt === undefined) firstActivityAt = lastActivityAt
         }
         if (parser.lastEventId === '' || isInt64Cursor(parser.lastEventId)) {
           options.setLastEventId(parser.lastEventId)
@@ -539,7 +683,14 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
         const cursor = applyMessage(message)
         if (cursor !== undefined) {
           void reader.cancel().catch(() => {})
-          return { resyncCursor: cursor, retryHintMs: parser.retryMs, sawTraffic: parser.sawActivity }
+          return {
+            resyncCursor: cursor,
+            retryHintMs: parser.retryMs,
+            sawTraffic: parser.sawActivity,
+            idle: false,
+            activitySpanMs: undefined,
+            activityChunks: 0,
+          }
         }
       }
       parser.flush()
@@ -547,8 +698,13 @@ export function connectEventStream(options: EventStreamOptions): EventStreamHand
         resyncCursor: undefined,
         retryHintMs: parser.retryMs,
         sawTraffic: parser.sawActivity,
+        idle,
+        activitySpanMs:
+          firstActivityAt !== undefined && lastActivityAt !== undefined ? lastActivityAt - firstActivityAt : undefined,
+        activityChunks,
       }
     } finally {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
       if (activeReader === reader) activeReader = undefined
       reader.releaseLock()
     }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   connectEventStream,
@@ -39,6 +39,9 @@ function fetchQueue(
   return { fetchImpl, calls }
 }
 
+/** A queue entry that hangs forever, even ignoring abort signals. */
+const hangEternally = (): Promise<Response> => new Promise<Response>(() => {})
+
 /** A fetch promise that hangs forever until the stream signal is aborted. */
 function hangForever(call: FetchCall): Promise<Response> {
   return new Promise((_resolve, reject) => {
@@ -56,6 +59,19 @@ function sseResponse(chunks: Array<string | Uint8Array>): Response {
         controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk)
       }
       controller.close()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+/** SSE response that emits chunks then stalls open (never closes). */
+function sseStallResponse(chunks: Array<string | Uint8Array>): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk)
+      }
+      // Deliberately never closes: the idle watchdog must reap it.
     },
   })
   return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
@@ -267,7 +283,7 @@ describe('connectEventStream', () => {
       hangForever,
     ])
     const { harness, handle } = startStream(fetchImpl)
-    await flush(20)
+    await flush(80)
     // 500 failure (backoff 500) -> instant traffic-carrying close does NOT
     // reset the ladder (attempt 2 -> 1000) -> hanging third attempt.
     expect(harness.delays).toEqual([500, 1000])
@@ -292,7 +308,7 @@ describe('connectEventStream', () => {
   it('replays committed id-only frames and drops the header after an empty id', async () => {
     const { fetchImpl, calls } = fetchQueue([sseResponse(['id: 12\r\r']), sseResponse(['id:\n\n']), hangForever])
     const { handle, harness } = startStream(fetchImpl)
-    await flush(20)
+    await flush(80)
     expect(calls).toHaveLength(3)
     expect(header(calls[1]!.init, 'Last-Event-ID')).toBe('12')
     expect(header(calls[2]!.init, 'Last-Event-ID')).toBeNull()
@@ -312,9 +328,8 @@ describe('connectEventStream', () => {
     const { harness, handle } = startStream(fetchImpl)
     await flush(12)
     expect(harness.unauthorized).toHaveLength(1)
-    // Explicit session expiry guidance pointing at sign-in.
+    // Terminal straight from the response headers, with sign-in guidance.
     expect(harness.unauthorized[0]).toContain('401')
-    expect(harness.unauthorized[0]).toContain('missing or invalid bearer token')
     expect(harness.unauthorized[0]).toContain('Sign in again')
     expect(harness.statuses.at(-1)).toMatchObject({ state: 'unauthorized' })
     // No retry after the terminal 401.
@@ -330,7 +345,7 @@ describe('connectEventStream', () => {
       hangForever,
     ])
     const { harness, handle } = startStream(fetchImpl)
-    await flush(30)
+    await flush(120)
     expect(harness.resyncs).toEqual([
       { reason: 'cursor_outside_window', streamCursor: VALID_CURSOR },
       { reason: 'cursor_outside_window', streamCursor: VALID_CURSOR },
@@ -365,7 +380,7 @@ describe('connectEventStream', () => {
       hangForever,
     ])
     const { harness, handle } = startStream(fetchImpl)
-    await flush(16)
+    await flush(60)
     expect(harness.resyncs).toEqual([{ reason: 'cursor_outside_window', streamCursor: VALID_CURSOR }])
     expect(cancelled).toBe(true)
     expect(header((calls[1] as FetchCall).init, 'Last-Event-ID')).toBe(VALID_CURSOR)
@@ -376,7 +391,7 @@ describe('connectEventStream', () => {
   it('ignores resync frames with invalid cursors or reasons', async () => {
     const { fetchImpl, calls } = fetchQueue([sseResponse([resyncFrame(OVERFLOW_CURSOR)]), hangForever])
     const { harness, handle } = startStream(fetchImpl)
-    await flush(16)
+    await flush(60)
     expect(harness.resyncs).toEqual([])
     // Invalid frames degrade to ordinary events; the close schedules a
     // regular reconnect instead of a cursor-based one.
@@ -391,7 +406,7 @@ describe('connectEventStream', () => {
   it('ignores malformed resync frames and falls back to regular retries', async () => {
     const { fetchImpl, calls } = fetchQueue([sseResponse(['event: resync\ndata: not-json\n\n'])])
     const { harness, handle } = startStream(fetchImpl, { maxAttempts: 1 })
-    await flush(16)
+    await flush(60)
     expect(harness.resyncs).toEqual([])
     expect(harness.events).toEqual([{ id: '', event: 'resync', data: 'not-json' }])
     expect(calls).toHaveLength(2)
@@ -401,7 +416,7 @@ describe('connectEventStream', () => {
   it('honors the daemon retry hint as a sticky floor under the ladder', async () => {
     const { fetchImpl } = fetchQueue([sseResponse(['retry: 3000\n\n']), sseResponse([])])
     const { harness, handle } = startStream(fetchImpl, { maxAttempts: 2 })
-    await flush(16)
+    await flush(60)
     // Instant streams never reset the ladder, and the hint only lifts the
     // floor: attempt 0 -> max(3000, 500), attempt 1 -> max(3000, 1000).
     expect(harness.delays).toEqual([3000, 3000])
@@ -416,7 +431,7 @@ describe('connectEventStream', () => {
       hangForever,
     ])
     const { harness, handle } = startStream(fetchImpl)
-    await flush(24)
+    await flush(120)
     expect(harness.delays).toEqual([500, 1000, 2000])
     handle.close()
   })
@@ -429,7 +444,7 @@ describe('connectEventStream', () => {
       hangForever,
     ])
     const { harness, handle } = startStream(fetchImpl, { healthyOpenMs: 0 })
-    await flush(24)
+    await flush(120)
     expect(harness.delays).toEqual([500, 500, 1000])
     handle.close()
   })
@@ -452,7 +467,7 @@ describe('connectEventStream', () => {
   it('reports disconnected with a safe reason after exhausting attempts', async () => {
     const { fetchImpl, calls } = fetchQueue([])
     const { harness, handle } = startStream(fetchImpl, { maxAttempts: 2 })
-    await flush(16)
+    await flush(80)
     expect(harness.delays).toEqual([500, 1000])
     expect(calls).toHaveLength(3)
     const finalStatus = harness.statuses.at(-1)
@@ -533,5 +548,261 @@ describe('connectEventStream', () => {
     expect(cancelled).toBe(true)
     // No reconnecting/disconnected spam after deliberate closure.
     expect(harness.delays).toEqual([])
+  })
+})
+
+describe('transport deadlines (fake timers)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('reports a useful reason when response headers hang, then retries on the ladder', async () => {
+    vi.useFakeTimers()
+    const { fetchImpl, calls } = fetchQueue([hangEternally, hangEternally, hangEternally])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 1000 })
+    await vi.advanceTimersByTimeAsync(1000)
+    const first = reconnecting(harness)
+    expect(first.attempt).toBe(1)
+    expect(first.delayMs).toBe(500)
+    expect(first.reason).toContain('timed out waiting for response headers after 1s')
+    await vi.advanceTimersByTimeAsync(1000)
+    // The timeout drove the existing bounded retry ladder.
+    expect(harness.delays).toEqual([500, 1000])
+    expect(calls).toHaveLength(3)
+    handle.close()
+    await flush()
+    // No deadline timers, listeners or readers survive the close.
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('bounds a trickling non-401 error body by the overall attempt budget', async () => {
+    vi.useFakeTimers()
+    let trickle: ReadableStreamDefaultController<Uint8Array> | undefined
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        trickle = controller
+        controller.enqueue(encoder.encode('{"error":{"code":"internal_'))
+        // Never closes on its own; more bytes drip in below.
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(stream, { status: 500, headers: { 'content-type': 'application/json' } }),
+      hangEternally,
+    ])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 1000 })
+    await vi.advanceTimersByTimeAsync(400)
+    trickle?.enqueue(encoder.encode('error"}}'))
+    // Bytes arrived, yet the overall budget still expires at 1s: a trickle
+    // cannot stall the reconnect loop.
+    await vi.advanceTimersByTimeAsync(600)
+    const status = reconnecting(harness)
+    expect(status.attempt).toBe(1)
+    // The timeout surfaces the explicit HTTP status instead of parsing the
+    // truncated body.
+    expect(status.reason).toContain('HTTP 500')
+    expect(status.reason).toContain('timed out reading')
+    expect(status.reason).not.toContain('internal_error')
+    expect(harness.delays).toEqual([500])
+    expect(calls).toHaveLength(2)
+    // The stalled reader was released on timeout.
+    expect(cancelled).toBe(true)
+    handle.close()
+    await flush()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('reaps an idle live body after the budget without granting health credit', async () => {
+    vi.useFakeTimers()
+    const { fetchImpl, calls } = fetchQueue([
+      sseStallResponse(['id: 1\ndata: {}\n\n']),
+      sseStallResponse(['id: 2\ndata: {}\n\n']),
+      sseStallResponse(['id: 3\ndata: {}\n\n']),
+    ])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 1000, healthyOpenMs: 0, maxAttempts: 2 })
+    await vi.advanceTimersByTimeAsync(1000)
+    await vi.advanceTimersByTimeAsync(1000)
+    await vi.advanceTimersByTimeAsync(1000)
+    const status = reconnecting(harness)
+    expect(status.reason).toContain('timed out: no data for 1s')
+    expect(status.reason).toContain('keep-alives every 15s')
+    // Traffic arrived on every attempt, yet the ladder kept growing:
+    // waiting through an idle timeout is not evidence of sustained health.
+    expect(harness.delays).toEqual([500, 1000])
+    expect(harness.lastEventId).toBe('3')
+    handle.close()
+    await flush()
+    expect(vi.getTimerCount()).toBe(0)
+    // Repeated nonproductive attempts actually exhaust the bounded ladder.
+    const finalStatus = harness.statuses.at(-1)
+    if (finalStatus?.state !== 'disconnected') return expect.fail()
+    expect(finalStatus.reason).toContain('gave up after 2 reconnect attempts')
+    expect(finalStatus.reason).toContain('timed out: no data for 1s')
+    expect(calls).toHaveLength(3)
+  })
+
+  it('stays live while keep-alives continue and times out once they stop', async () => {
+    vi.useFakeTimers()
+    let pump: ReadableStreamDefaultController<Uint8Array> | undefined
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        pump = controller
+        controller.enqueue(encoder.encode('id: 1\ndata: {}\n\n'))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const { fetchImpl, calls } = fetchQueue([
+      new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      hangEternally,
+    ])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 2000 })
+    await vi.advanceTimersByTimeAsync(1000)
+    pump?.enqueue(encoder.encode(': keep-alive\n\n'))
+    await vi.advanceTimersByTimeAsync(1000)
+    pump?.enqueue(encoder.encode(': keep-alive\n\n'))
+    await vi.advanceTimersByTimeAsync(1000)
+    // 3s in with a keep-alive every 1s (budget 2s): still live, no reconnect.
+    expect(harness.statuses.at(-1)).toMatchObject({ state: 'live' })
+    expect(harness.delays).toEqual([])
+    expect(harness.events).toEqual([{ id: '1', event: 'message', data: '{}' }])
+    // Keep-alives stop: the idle budget reaps the stalled stream.
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(reconnecting(harness).reason).toContain('timed out: no data for 2s')
+    expect(harness.delays).toEqual([500])
+    handle.close()
+    await flush()
+    expect(cancelled).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(calls).toHaveLength(2)
+  })
+
+  it('resets the ladder when sustained activity precedes an idle timeout, and exhausts on stalls', async () => {
+    vi.useFakeTimers()
+    const pumps: Array<ReadableStreamDefaultController<Uint8Array> | undefined> = []
+    const makeStream = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          pumps.push(controller)
+        },
+      })
+    const sseOk = () => new Response(makeStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const { fetchImpl, calls } = fetchQueue([sseOk, sseOk, sseOk])
+    const { harness, handle } = startStream(fetchImpl, {
+      attemptTimeoutMs: 500,
+      healthyOpenMs: 100,
+      maxAttempts: 1,
+    })
+    const evt = (id: number) => encoder.encode(`id: ${id}\nevent: task.updated\ndata: {}\n\n`)
+
+    // Connection 1: activity spans 150ms, exceeding the health threshold, then
+    // silence. Sustained health before the silent window resets the ladder.
+    await flush(16)
+    pumps[0]?.enqueue(evt(21))
+    await vi.advanceTimersByTimeAsync(150)
+    pumps[0]?.enqueue(encoder.encode(': keep-alive\n\n'))
+    await vi.advanceTimersByTimeAsync(500)
+    let reconnects = harness.statuses.filter((entry) => entry.state === 'reconnecting')
+    expect(reconnects).toHaveLength(1)
+    expect(reconnects[0]).toMatchObject({ state: 'reconnecting', attempt: 1, delayMs: 500 })
+
+    // Connection 2: same prolonged traffic then silence — attempt 1 again.
+    await flush(16)
+    pumps[1]?.enqueue(evt(22))
+    await vi.advanceTimersByTimeAsync(150)
+    pumps[1]?.enqueue(encoder.encode(': keep-alive\n\n'))
+    await vi.advanceTimersByTimeAsync(500)
+    reconnects = harness.statuses.filter((entry) => entry.state === 'reconnecting')
+    expect(reconnects).toHaveLength(2)
+    expect(reconnects[1]).toMatchObject({ state: 'reconnecting', attempt: 1, delayMs: 500 })
+    expect(harness.delays).toEqual([500, 500])
+    // Exact cursor resumed across each healthy idle reset.
+    expect(header((calls[1] as FetchCall).init, 'Last-Event-ID')).toBe('21')
+    expect(header((calls[2] as FetchCall).init, 'Last-Event-ID')).toBe('22')
+
+    // Connection 3: a single initial event then a stall never proves
+    // health — with maxAttempts: 1 the nonproductive attempt actually
+    // exhausts instead of retrying forever.
+    await flush(16)
+    pumps[2]?.enqueue(evt(23))
+    await vi.advanceTimersByTimeAsync(500)
+    const finalStatus = harness.statuses.at(-1)
+    if (finalStatus?.state !== 'disconnected') return expect.fail()
+    expect(finalStatus.reason).toContain('gave up after 1 reconnect attempts')
+    expect(harness.lastEventId).toBe('23')
+    expect(harness.events.map((event) => event.id)).toEqual(['21', '22', '23'])
+    handle.close()
+    await flush()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('treats 401 as terminal from headers alone, cancelling a hung error body', async () => {
+    vi.useFakeTimers()
+    let cancelled = false
+    const hungBody = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        cancelled = true
+      },
+    })
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(hungBody, { status: 401, headers: { 'content-type': 'application/json' } }),
+      sseResponse(['id: 9\ndata: should-never-arrive\n\n']),
+    ])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 45_000 })
+    // No timer advancement at all: terminality must not wait on the body.
+    await flush(16)
+    expect(harness.unauthorized).toHaveLength(1)
+    expect(harness.unauthorized[0]).toContain('HTTP 401')
+    expect(harness.unauthorized[0]).toContain('Sign in again')
+    expect(harness.statuses.at(-1)).toMatchObject({ state: 'unauthorized' })
+    expect(cancelled).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+    handle.close()
+  })
+
+  it('preserves the cursor across hung attempts and recovers on a healthy reconnect', async () => {
+    vi.useFakeTimers()
+    const { fetchImpl, calls } = fetchQueue([
+      sseResponse(['id: 7\nevent: task.updated\ndata: {}\n\n']), // closes right after traffic
+      hangEternally, // headers hang past the budget
+      sseResponse(['id: 8\nevent: task.updated\ndata: {}\n\n']), // healthy close: ladder reset
+      hangEternally,
+      hangEternally,
+      hangEternally,
+    ])
+    const { harness, handle } = startStream(fetchImpl, { attemptTimeoutMs: 1000, healthyOpenMs: 0 })
+    await flush(80)
+    expect(harness.delays).toEqual([500])
+    await vi.advanceTimersByTimeAsync(1000)
+    const timeoutStatus = harness.statuses.find(
+      (entry) =>
+        entry.state === 'reconnecting' && entry.reason.includes('timed out waiting for response headers after 1s'),
+    )
+    if (timeoutStatus?.state !== 'reconnecting') return expect.fail()
+    // The resume cursor survived the hung attempt.
+    expect(header((calls[1] as FetchCall).init, 'Last-Event-ID')).toBe('7')
+    await flush(80)
+    expect(harness.lastEventId).toBe('8')
+    expect(header((calls[2] as FetchCall).init, 'Last-Event-ID')).toBe('7')
+    // A genuinely healthy close reset the recovery budget: the next failure
+    // restarts from the base delay instead of a grown rung.
+    expect(harness.delays).toEqual([500, 1000, 500])
+    await vi.advanceTimersByTimeAsync(1000)
+    const last = harness.statuses.filter((entry) => entry.state === 'reconnecting').at(-1)
+    if (last?.state !== 'reconnecting') return expect.fail()
+    expect(last.attempt).toBe(2)
+    expect(last.reason).toContain('timed out waiting for response headers after 1s')
+    expect(header((calls[3] as FetchCall).init, 'Last-Event-ID')).toBe('8')
+    handle.close()
+    await flush()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

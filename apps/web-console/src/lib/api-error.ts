@@ -31,15 +31,25 @@ export function toSingleLine(text: string, maxChars = MAX_DIAGNOSTIC_CHARS): str
 
 export function redactSecrets(text: string, token: string): string {
   const safe = token ? text.split(token).join('***') : text
-  return safe
-    .replace(/\b((?:https?|socks5h?):\/\/)[^/\s?#"'<>]+@/gi, '$1***@')
-    .replace(/\b(?:gh[pousr]|github_pat|sk_(?:live|test)|xox[baprs])[-_][\w-]+/gi, '***')
-    .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, '***')
-    .replace(/\b(bearer|basic)\s+(?!token\b)[^\s"',;()<>]+/gi, '$1 ***')
-    .replace(
-      /\b([\w.-]*(?:password|passwd|token|secret|api[ _-]?key|authorization|cookie))["']?\s*[:=]\s*(?!bearer\s|basic\s)(?:"[^"]*"|'[^']*'|[^\s&;,)}]+)/gi,
-      '$1=***',
-    )
+  return (
+    safe
+      .replace(/\b((?:https?|socks5h?):\/\/)[^/\s?#"'<>]+@/gi, '$1***@')
+      .replace(/\b(?:gh[pousr]|github_pat|sk_(?:live|test)|xox[baprs])[-_][\w-]+/gi, '***')
+      .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, '***')
+      // Bearer/basic credentials: redact the value unless it is the plaintext
+      // word `token` standing alone — at end, whitespace or prose delimiters
+      // (`Bearer token,` / `token)`), with sentence punctuation counting only
+      // when itself followed by a delimiter or end (`Bearer token.` stays
+      // prose; `Bearer token.foo` is treated as a credential).
+      .replace(
+        /\b(bearer|basic)\s+(?!token(?=$|\s|[,;)\]}'"]|[.,!?:](?=$|\s|[,;)\]}'"])))(?:"[^"]*"|'[^']*'|[^\s"',;()<>]+)/gi,
+        '$1 ***',
+      )
+      .replace(
+        /\b([\w.-]*(?:password|passwd|token|secret|api[ _-]?key|authorization|cookie))["']?\s*[:=]\s*(?!bearer\s|basic\s)(?:"[^"]*"|'[^']*'|[^\s&;,)}]+)/gi,
+        '$1=***',
+      )
+  )
 }
 
 export function parseDaemonError(status: number, body: string, token: string): ApiFailure {

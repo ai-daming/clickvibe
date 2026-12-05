@@ -45,6 +45,45 @@ describe('redactSecrets', () => {
   it('leaves short normal words alone', () => {
     expect(redactSecrets('internal error while waiting', '')).toBe('internal error while waiting')
   })
+
+  it('redacts token-prefixed bearer credentials the old guard leaked', () => {
+    expect(redactSecrets('Authorization: Bearer token-other-secret; denied', TOKEN)).toBe(
+      'Authorization: Bearer ***; denied',
+    )
+    expect(redactSecrets('Bearer token.foo rejected', TOKEN)).toBe('Bearer *** rejected')
+    expect(redactSecrets('Bearer token+foo rejected', TOKEN)).toBe('Bearer *** rejected')
+    expect(redactSecrets('Bearer token_foo rejected', TOKEN)).toBe('Bearer *** rejected')
+    expect(redactSecrets('Bearer token-abc123def456, retry', TOKEN)).toBe('Bearer ***, retry')
+  })
+
+  it('preserves the plaintext word token after bearer', () => {
+    expect(redactSecrets('missing or invalid bearer token.', TOKEN)).toBe('missing or invalid bearer token.')
+    expect(redactSecrets('missing bearer token; header required', TOKEN)).toBe('missing bearer token; header required')
+    expect(redactSecrets('send the bearer token) again', TOKEN)).toBe('send the bearer token) again')
+    expect(redactSecrets('Bearer token! Retry', TOKEN)).toBe('Bearer token! Retry')
+  })
+
+  it('keeps unrelated token prose readable', () => {
+    const guidance = 'token-based rotation is on; token expired; send the bearer token'
+    expect(redactSecrets(guidance, TOKEN)).toBe(guidance)
+  })
+
+  it('redacts common-form and quoted bearer credentials', () => {
+    expect(redactSecrets('authorization: Bearer abcdef1234567890 fed', TOKEN)).toBe('authorization: Bearer *** fed')
+    expect(redactSecrets('authorization: Bearer "tok-ab12cd34ef56"; done', TOKEN)).toBe(
+      'authorization: Bearer ***; done',
+    )
+  })
+
+  it('keeps credential-shaped timeout guidance bounded, single line and readable', () => {
+    const failure = networkFailure(new Error(`deadline hit for Bearer token-abc123def456\n${'x'.repeat(400)}`), TOKEN)
+    expect(failure.kind).toBe('network')
+    if (failure.kind !== 'network') return expect.fail()
+    expect(failure.cause).not.toContain('token-abc123def456')
+    expect(failure.cause).toContain('deadline hit')
+    expect(failure.cause).not.toContain('\n')
+    expect(failure.cause.length).toBeLessThanOrEqual(160)
+  })
 })
 
 describe('parseDaemonError', () => {
