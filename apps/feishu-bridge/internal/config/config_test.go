@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -115,7 +116,6 @@ func TestLoadValidationErrors(t *testing.T) {
 		"bad notify mode": strings.Replace(fill, `"allow_intake": true`, `"allow_intake": true, "notify_mode": "loud"`, 1),
 		"bad daemon url":  strings.Replace(fill, `"base_url": "http://127.0.0.1:7857"`, `"base_url": "127.0.0.1:7857"`, 1),
 		"bad env name":    strings.Replace(fill, `"token_env": "TEST_DAEMON_TOKEN"`, `"token_env": "9BAD ENV"`, 1),
-		"empty approver":  strings.Replace(fill, `"merge_approvers": ["ou_admin"]`, `"merge_approvers": ["ou_admin", ""]`, 1),
 		"negative number": strings.Replace(fill, `"gh_config_dir": "/etc/clickvibe/gh-1b"`, `"gh_config_dir": "/etc/clickvibe/gh-1b", "max_attachment_mb": -1`, 1),
 		"duplicate bot/chat": strings.Replace(fill,
 			`"merge_approvers": ["ou_admin"]`,
@@ -152,6 +152,75 @@ func TestDaemonAndBotIdentityUniqueness(t *testing.T) {
 		t.Fatal("duplicate bot identities must fail")
 	}
 	_ = bot
+}
+
+// ---------- merge_approvers normalization ----------
+
+// Fixture open ids: validApprover is genuinely Feishu-valid (ou_ plus 32
+// alphanumerics); paddedApprover is a different otherwise-valid id wrapped
+// in whitespace — malformed for the mention filter, yet retained exactly.
+var (
+	validApprover     = "ou_" + strings.Repeat("a", 32)
+	paddedApprover    = " " + "ou_" + strings.Repeat("b", 32) + "\t"
+	malformedApprover = "not-an-open-id"
+)
+
+// TestMergeApproversDropBlankKeepExactValues covers Parse: whitespace-only
+// merge_approvers values (empty, spaces, newline/tab, fullwidth space) are
+// ignored, while every nonblank string is retained verbatim — including the
+// malformed id and the padded otherwise-valid id, which the shared Feishu
+// mention validation gates at render time instead of at config load.
+func TestMergeApproversDropBlankKeepExactValues(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	withValues := strings.Replace(fill, `"merge_approvers": ["ou_admin"]`,
+		`"merge_approvers": [`+strconv.Quote(validApprover)+`, "", "   ", "\n\t\u3000", `+
+			strconv.Quote(malformedApprover)+`, `+strconv.Quote(paddedApprover)+`]`, 1)
+	cfg, err := Parse([]byte(withValues))
+	if err != nil {
+		t.Fatalf("blank and malformed approvers must parse: %v", err)
+	}
+	want := []string{validApprover, malformedApprover, paddedApprover}
+	if got := cfg.Routes[0].MergeApprovers; !slices.Equal(got, want) {
+		t.Fatalf("merge_approvers = %q, want exact nonblank values %q", got, want)
+	}
+}
+
+// TestMergeApproversAllBlankKeepsRouteUsable covers Parse with no usable
+// approver at all: every whitespace-only value is dropped, the route stays
+// valid, and no entry survives.
+func TestMergeApproversAllBlankKeepsRouteUsable(t *testing.T) {
+	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	for name, raw := range map[string]string{
+		"empty only":     `"merge_approvers": [""]`,
+		"all whitespace": `"merge_approvers": ["", " ", "\t\n\u3000"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Parse([]byte(strings.Replace(fill, `"merge_approvers": ["ou_admin"]`, raw, 1)))
+			if err != nil {
+				t.Fatalf("%s must parse without a usable approver: %v", name, err)
+			}
+			if got := cfg.Routes[0].MergeApprovers; len(got) != 0 {
+				t.Fatalf("merge_approvers = %q, want no entries", got)
+			}
+		})
+	}
+}
+
+// TestLoadIgnoresBlankMergeApprovers covers the Load path end to end:
+// blank values are dropped, the Feishu-valid id survives, and the padded
+// otherwise-valid id is retained exactly — spaces and all — so the mention
+// filter stays the single gatekeeper.
+func TestLoadIgnoresBlankMergeApprovers(t *testing.T) {
+	source := strings.Replace(baseConfigJSON, `"merge_approvers": ["ou_admin"]`,
+		`"merge_approvers": ["", `+strconv.Quote(validApprover)+`, "\t", `+strconv.Quote(paddedApprover)+`]`, 1)
+	cfg, err := Load(writeTempConfig(t, strings.ReplaceAll(source, "`DB`", filepath.ToSlash(filepath.Join(t.TempDir(), "bridge.sqlite")))))
+	if err != nil {
+		t.Fatalf("Load must ignore blank approvers: %v", err)
+	}
+	want := []string{validApprover, paddedApprover}
+	if got := cfg.Routes[0].MergeApprovers; !slices.Equal(got, want) {
+		t.Fatalf("merge_approvers = %q, want exact retention of %q", got, want)
+	}
 }
 
 func TestRouteLookup(t *testing.T) {

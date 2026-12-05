@@ -214,7 +214,13 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		core, appendix = reviewNeedsInputLayers(detail.ReviewReport, attention.PromptText)
 	case kindReadyToMerge:
 		prefix = mergeReadyHeader
-		instructions = mergeReadyPrompt
+		// Reuse the scoped, valid approver mention audience: the approval
+		// prefix rides only with at least one valid configured approver,
+		// while the shared rework sentence stays on every route.
+		instructions = mergeReadyRework
+		if len(mentions) > 0 {
+			instructions = mergeReadyApprovalPrefix + instructions
+		}
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 	case kindReconcile:
 		prefix = "⚠️ 任务执行异常，进入人工核对阶段：" + reconcileStageNote(detail.PendingEffect)
@@ -341,9 +347,16 @@ func reconcileStageNote(pendingEffect string) string {
 }
 
 const (
-	mergeReadyHeader   = "✅ 任务已完成，等待合并审批。\n改动摘要："
-	mergeReadyPrompt   = "回复「批准」即可合并；直接回复修改意见会打回返工。\n（也可回复 /approve）"
-	emptyReviewSummary = "（审查报告为空）"
+	mergeReadyHeader = "✅ 任务已完成，等待合并审批。\n改动摘要："
+	// mergeReadyRework is the shared, always-available rework sentence for
+	// every route; mergeReadyApprovalPrefix is prepended only when the
+	// scoped route carries at least one valid configured approver (the
+	// audience mentioned natively) and names who may approve and by which
+	// standalone command. Degraded scopes therefore omit every approval
+	// command.
+	mergeReadyApprovalPrefix = "仅项目管理员/合并审批人可单独回复「批准」或 /approve 批准合并；"
+	mergeReadyRework         = "直接回复修改意见（或 /reply 意见）会打回返工。"
+	emptyReviewSummary       = "（审查报告为空）"
 )
 
 // reviewContentField is one review report content field decoded tolerantly:

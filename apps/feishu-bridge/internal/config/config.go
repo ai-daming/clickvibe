@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -67,13 +68,18 @@ type Bot struct {
 
 // Route maps one Feishu chat to one GitHub repository.
 type Route struct {
-	Bot            string   `json:"bot"`
-	ChatID         string   `json:"chat_id"`
-	Repo           string   `json:"repo"`
-	BaseBranch     string   `json:"base_branch"`
-	GHConfigDir    string   `json:"gh_config_dir"`
-	NotifyMode     string   `json:"notify_mode"`
-	AllowIntake    bool     `json:"allow_intake"`
+	Bot         string `json:"bot"`
+	ChatID      string `json:"chat_id"`
+	Repo        string `json:"repo"`
+	BaseBranch  string `json:"base_branch"`
+	GHConfigDir string `json:"gh_config_dir"`
+	NotifyMode  string `json:"notify_mode"`
+	AllowIntake bool   `json:"allow_intake"`
+	// MergeApprovers lists the Feishu open ids allowed to approve merges.
+	// Parsing drops whitespace-only entries (they carry no recipient) and
+	// keeps every other value verbatim, including malformed ones: the
+	// shared Feishu mention validation gates actual native mentions at
+	// render time, so config never silently rewrites what operators wrote.
 	MergeApprovers []string `json:"merge_approvers"`
 }
 
@@ -312,6 +318,12 @@ func (c *Config) applyDefaults() {
 		if c.Routes[i].NotifyMode == "" {
 			c.Routes[i].NotifyMode = DefaultNotifyMode
 		}
+		// Whitespace-only entries are dropped in place (ResolveSecrets has
+		// already cloned the slice); nonblank values are preserved exactly,
+		// malformed ones included, for the render-time mention filter.
+		c.Routes[i].MergeApprovers = slices.DeleteFunc(c.Routes[i].MergeApprovers, func(approver string) bool {
+			return strings.TrimSpace(approver) == ""
+		})
 	}
 	for name, bot := range c.Bots {
 		if bot.Domain == "" {
@@ -562,11 +574,6 @@ func (c Config) Validate() error {
 		}
 		if route.BaseBranch == "" {
 			return fmt.Errorf("routes[%d].base_branch is required", i)
-		}
-		for j, approver := range route.MergeApprovers {
-			if strings.TrimSpace(approver) == "" {
-				return fmt.Errorf("routes[%d].merge_approvers[%d] must not be empty", i, j)
-			}
 		}
 		chatKey := route.Bot + "\x00" + route.ChatID
 		if prev, ok := seenBotChat[chatKey]; ok {

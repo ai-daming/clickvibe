@@ -360,7 +360,13 @@ func TestNotificationMatrix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
-			svc, st := newTestService(t, testRoute(tc.mode))
+			// The approval notice must advertise the approval flow through a
+			// production-like, well-formed approver audience (F1): the legacy
+			// synthetic ou_admin route id is filtered as malformed, so this
+			// matrix uses the legal fixture approvers instead.
+			route := testRoute(tc.mode)
+			route.MergeApprovers = []string{fixtureApprover, fixtureApproverB}
+			svc, st := newTestService(t, route)
 			daemon := newMockDaemon()
 			seedBinding(t, st, testIssue, fixtureRequester, "")
 			if err := st.UpdateBindingTask(context.Background(), testIssue, testNode, "t1"); err != nil {
@@ -472,6 +478,12 @@ func TestNotificationMatrix(t *testing.T) {
 				}
 				if !strings.Contains(payload.Text, "批准") {
 					t.Fatalf("ready_to_merge must explain the approval flow: %q", payload.Text)
+				}
+				if !strings.Contains(payload.Text, "「批准」") || !strings.Contains(payload.Text, "/approve") {
+					t.Fatalf("ready_to_merge must advertise the approval commands to the configured approvers: %q", payload.Text)
+				}
+				if want := []string{fixtureApprover, fixtureApproverB}; !slices.Equal(payload.MentionOpenIDs, want) {
+					t.Fatalf("ready_to_merge mentions = %v, want %v", payload.MentionOpenIDs, want)
 				}
 			}
 			if tc.wantRework {

@@ -302,14 +302,24 @@ const (
 	approveVerdictSuffix = `,"findings":["细节一"],"structuredFindings":[{"severity":"LOW","blocking":false,"summary":"细节二"}]}`
 )
 
-// renderReadyToMerge renders one ready_to_merge payload for a review report.
+// approverService returns a service whose only route is the production-like
+// scoped fixture route (approverRouteConfig): a real bot+chat binding with
+// well-formed configured merge approvers, so the approval guidance and its
+// native mention audience behave exactly as in production.
+func approverService() *Service {
+	return &Service{Config: &config.Config{Routes: []config.Route{approverRouteConfig()}}}
+}
+
+// renderReadyToMerge renders one ready_to_merge payload for a review report
+// through that scoped fixture route, so the approval commands, their native
+// mentions and the fallback budget all see the production audience.
 func renderReadyToMerge(t *testing.T, report, link string) store.OutboundPayload {
 	t.Helper()
 	detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
 	detail.ReviewReport = report
 	detail.PRURL = link
-	item := (&Service{}).attentionOutbox(&store.Binding{IssueKey: testIssue},
-		detail, daemonclient.Attention{ID: 12, Kind: kindReadyToMerge})
+	item := approverService().attentionOutbox(attentionSenderBinding(), detail,
+		daemonclient.Attention{ID: 12, Kind: kindReadyToMerge})
 	return decodePayload(t, item)
 }
 
@@ -328,6 +338,9 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 	prompt, ok := strings.CutSuffix(tail, "\n"+prLink)
 	if !ok || strings.TrimSpace(header) == "" {
 		t.Fatalf("control must be header + summary + prompt + link suffix: %q", control.Text)
+	}
+	if !strings.Contains(prompt, "/approve") || !strings.Contains(prompt, "「批准」") {
+		t.Fatalf("the scoped fixture prompt must advertise the approval commands: %q", prompt)
 	}
 
 	bareVerdict := func(middle string) string { return approveVerdictPrefix + middle + approveVerdictSuffix }
@@ -685,6 +698,167 @@ func TestReadyToMergeOutboxRendering(t *testing.T) {
 	}
 }
 
+// TestReadyToMergeApprovalCommandGate pins the F1 policy: the standalone
+// approval commands (「批准」 and /approve) appear on the card instructions
+// and the plain-text fallback only when the binding is scoped to its route
+// and that route carries at least one valid configured approver — the exact
+// audience that also becomes the native mention list. Unscoped bindings
+// (including a TaskID mismatch against a route with valid approvers) and
+// empty, blank-only or malformed-only approver routes — including an
+// otherwise-valid id padded with whitespace — omit every approval command,
+// keep the shared rework affordance (/reply and a plain rework reply), and
+// preserve the summary and the GitHub link on both surfaces. The native
+// card/text wire rendering of both audience states is pinned separately by
+// TestReadyToMergeApprovalWireAudience.
+func TestReadyToMergeApprovalCommandGate(t *testing.T) {
+	const brief = "批准合并：回滚开关已就绪。"
+	const report = `{"decision":"APPROVE","decisionBrief":"` + brief + `","summary":"冗长证据不应出现。"}`
+	scoped := func(approvers []string) *Service {
+		route := testRoute("compact")
+		route.MergeApprovers = approvers
+		return &Service{Config: &config.Config{Routes: []config.Route{route}}}
+	}
+	for _, tc := range []struct {
+		name         string
+		svc          *Service
+		staleTask    bool // TaskID mismatch leaves even the valid route unscoped
+		wantApprove  bool
+		wantMentions []string
+	}{
+		{name: "configured valid approvers advertise approval", svc: scoped([]string{fixtureApprover, fixtureApproverB}),
+			wantApprove: true, wantMentions: []string{fixtureApprover, fixtureApproverB}},
+		{name: "missing approvers omit approval", svc: scoped(nil)},
+		{name: "blank-only approvers omit approval", svc: scoped([]string{"", "   ", "\n\t\u3000"})},
+		{name: "malformed-only approvers omit approval",
+			svc: scoped([]string{testApprover, "ou_" + strings.Repeat("x", 33), " " + fixtureApprover + " "})},
+		{name: "unscoped binding omits approval", svc: &Service{}},
+		{name: "task mismatch leaves valid approvers unscoped", svc: scoped([]string{fixtureApprover, fixtureApproverB}),
+			staleTask: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
+			detail.ReviewReport = report
+			detail.PRURL = prLink
+			binding := attentionSenderBinding()
+			if tc.staleTask {
+				binding.TaskID = "superseded_task"
+			}
+			payload := decodePayload(t, tc.svc.attentionOutbox(binding, detail,
+				daemonclient.Attention{ID: 12, Kind: kindReadyToMerge}))
+			card := payload.AttentionCard
+			if card == nil || card.Link != prLink {
+				t.Fatalf("card missing or its link lost: %+v", card)
+			}
+			if !strings.HasSuffix(payload.Text, "\n"+prLink) {
+				t.Fatalf("text lost the preserved link suffix: %q", payload.Text)
+			}
+			if !strings.Contains(payload.Text, brief) || strings.Contains(payload.Text, "冗长证据不应出现") {
+				t.Fatalf("text lost its summary or exposed the appendix: %q", payload.Text)
+			}
+			if !strings.Contains(card.Core, mergeReadyHeader+"\n\n"+brief) {
+				t.Fatalf("card lost its summary core: %q", card.Core)
+			}
+			for _, surface := range []string{card.Instructions, payload.Text} {
+				if !strings.Contains(surface, "/reply") || !strings.Contains(surface, "打回返工") {
+					t.Fatalf("rework affordance with /reply lost on %q", surface)
+				}
+				if tc.wantApprove {
+					if !strings.Contains(surface, "仅项目管理员/合并审批人") ||
+						!strings.Contains(surface, "「批准」") || !strings.Contains(surface, "/approve") {
+						t.Fatalf("approval guidance missing on a configured route: %q", surface)
+					}
+					continue
+				}
+				for _, command := range []string{"「批准」", "/approve", "/merge"} {
+					if strings.Contains(surface, command) {
+						t.Fatalf("approval command %q leaked on a route without valid approvers: %q", command, surface)
+					}
+				}
+			}
+			if !slices.Equal(payload.MentionOpenIDs, tc.wantMentions) {
+				t.Fatalf("mentions = %v, want %v", payload.MentionOpenIDs, tc.wantMentions)
+			}
+		})
+	}
+}
+
+// TestReadyToMergeApprovalWireAudience is the transport regression for the
+// same gate: the real card and text senders against the local mock Feishu.
+// With configured approvers both wires carry their native tags and the full
+// approval guidance; without any valid configured approver both wires carry
+// zero at-tags and no approval command, while the rework affordance and the
+// PR link stay visible.
+func TestReadyToMergeApprovalWireAudience(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		approvers   []string
+		wantTags    []string
+		wantApprove bool
+	}{
+		{name: "configured approvers", approvers: []string{fixtureApprover, fixtureApproverB},
+			wantTags: []string{fixtureApprover, fixtureApproverB}, wantApprove: true},
+		{name: "no valid approver", approvers: []string{testApprover}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := approverRouteConfig()
+			route.MergeApprovers = tc.approvers
+			svc := &Service{Config: &config.Config{Routes: []config.Route{route}}}
+			detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
+			detail.ReviewReport = "批准合并：补丁恢复外部测试服务。"
+			detail.PRURL = prLink
+			payload := decodePayload(t, svc.attentionOutbox(attentionSenderBinding(), detail,
+				daemonclient.Attention{ID: 12, Kind: kindReadyToMerge}))
+			card := feishu.AttentionCardContent(*payload.AttentionCard)
+			m := newMockFeishu(t)
+			client := m.client()
+			ctx := context.Background()
+			if _, err := client.SendAttentionCard(ctx, "oc_chat", "notify:gate-card", card, payload.MentionOpenIDs, nil); err != nil {
+				t.Fatalf("SendAttentionCard: %v", err)
+			}
+			cardWire := cardElements(t, wireTextContent(t, m.createBody(t)))
+			assertApprovalWire(t, cardWire, tc.wantTags, tc.wantApprove)
+			if _, err := client.SendAttentionText(ctx, "oc_chat", "notify:gate-text", payload.Text, payload.MentionOpenIDs, nil); err != nil {
+				t.Fatalf("SendAttentionText: %v", err)
+			}
+			assertApprovalWire(t, wireTextBody(t, m.createBody(t)), tc.wantTags, tc.wantApprove)
+		})
+	}
+}
+
+// assertApprovalWire pins one decoded wire body (card elements or decoded
+// text content): native tags exactly for the trusted audience — cards use
+// <at id=…> elements, the text fallback trailing <at user_id="…"> tags —
+// no approval command (and no tag at all) on a route without valid
+// configured approvers, and the rework affordance plus PR link always
+// present.
+func assertApprovalWire(t *testing.T, wire string, wantTags []string, wantApprove bool) {
+	t.Helper()
+	tags := strings.Count(wire, "<at id=") + strings.Count(wire, `<at user_id="`)
+	if tags != len(wantTags) {
+		t.Fatalf("wire tags = %d, want %d (%.400q)", tags, len(wantTags), wire)
+	}
+	for _, id := range wantTags {
+		if !strings.Contains(wire, "<at id="+id+"></at>") &&
+			!strings.Contains(wire, `<at user_id="`+id+`"></at>`) {
+			t.Fatalf("wire lost the trusted tag for %s: %.400q", id, wire)
+		}
+	}
+	if !strings.Contains(wire, "/reply") || !strings.Contains(wire, "打回返工") || !strings.Contains(wire, prLink) {
+		t.Fatalf("wire lost the rework affordance or the PR link: %.400q", wire)
+	}
+	if wantApprove {
+		if !strings.Contains(wire, "「批准」") || !strings.Contains(wire, "/approve") {
+			t.Fatalf("wire lost the approval commands: %.400q", wire)
+		}
+		return
+	}
+	for _, command := range []string{"「批准」", "/approve", "/merge"} {
+		if strings.Contains(wire, command) {
+			t.Fatalf("wire leaked approval command %q without valid approvers: %.400q", command, wire)
+		}
+	}
+}
+
 func TestAttentionCardProducer(t *testing.T) {
 	for _, kind := range []string{kindNeedsInput, kindReadyToMerge, kindReconcile} {
 		for _, link := range []string{prLink, "", "https://github.com/owner/repo/pull/12)\n[forged](https://example.test)", "https://github.com/owner/../pull/12", issueLink} {
@@ -696,8 +870,10 @@ func TestAttentionCardProducer(t *testing.T) {
 				detail.ReviewReport = "## Core\n- **Finding** with `receipt`\n" + strings.Repeat("界🙂", 2500) +
 					"\n## B. 技术证据附录\nAppendix begins\n" + strings.Repeat("証🙂", 2500)
 				attention := daemonclient.Attention{ID: 12, Kind: kind, PromptText: detail.ReviewReport}
-				binding := &store.Binding{IssueKey: testIssue, RequesterOpenID: testRequester}
-				p := decodePayload(t, (&Service{}).attentionOutbox(binding, detail, attention))
+				// The production-like scoped route keeps the approval prompt
+				// (and its budget math) on the real configured-approver path;
+				// the nil-run reconcile guidance stays empty either way.
+				p := decodePayload(t, approverService().attentionOutbox(attentionSenderBinding(), detail, attention))
 				wantLink := issueLink
 				if link == prLink {
 					wantLink = prLink
