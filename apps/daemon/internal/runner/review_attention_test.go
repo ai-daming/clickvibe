@@ -308,7 +308,7 @@ func TestReviewAttentionFindingsBudget(t *testing.T) {
 		}
 		verdict := attentionVerdict(t, map[string]any{
 			"summary": "附录式总结", "structuredFindings": structured})
-		block := reviewFindingsSection(verdict, task)
+		block := reviewFindingsSection(verdict, task, "")
 		if runes := len([]rune(block)); runes > reviewFindingsLimit {
 			t.Fatalf("many blockers exceeded the overall budget: %d runes", runes)
 		}
@@ -333,7 +333,7 @@ func TestReviewAttentionFindingsBudget(t *testing.T) {
 				{"severity": "WARNING", "summary": "F9 follow-up 二"},
 			},
 		})
-		block := reviewFindingsSection(verdict, task)
+		block := reviewFindingsSection(verdict, task, "")
 		cAt, f7At, f9At := strings.Index(block, "F3 critical"),
 			strings.Index(block, "F7 follow-up"), strings.Index(block, "F9 follow-up")
 		if cAt < 0 || f7At < 0 || f9At < 0 || !(cAt < f7At && f7At < f9At) {
@@ -341,5 +341,193 @@ func TestReviewAttentionFindingsBudget(t *testing.T) {
 				cAt, f7At, f9At, block)
 		}
 		requireCleanPrompt(t, block, []string{"附录式总结"}, nil)
+	})
+}
+
+// attentionLongFinding builds one realistic long finding summary whose full
+// line only fits the overall findings budget when the budget has room left.
+func attentionLongFinding(label string, tail string) string {
+	return label + " " + strings.Repeat("证", 340) + tail
+}
+
+// TestReviewWaitAttentionPrioritizesReferencedLateFinding drives the real
+// WAIT pause through enough long findings to overflow the strict budget
+// (>1600 runes) with the referenced F10 last (#233): exact brief labels
+// (F10, not F1) jump ahead of the unreferenced long blockers and render
+// complete, the brief's clearly headed 技术证据附录 appendix is stripped so
+// its F99 reference never competes, the bounded prompt fits Feishu's main
+// block, and the raw report keeps the appendix verbatim.
+func TestReviewWaitAttentionPrioritizesReferencedLateFinding(t *testing.T) {
+	f := newStrictFixture(t, "auto-if-green")
+	f.repo.MaxReviewRounds = 1
+	long := []structuredFindingStep{
+		{severity: "CRITICAL", summary: attentionLongFinding("F1", "尾部一"), blocking: true},
+		{severity: "CRITICAL", summary: attentionLongFinding("F2", "尾部二"), blocking: true},
+		{severity: "CRITICAL", summary: attentionLongFinding("F3", "尾部三"), blocking: true},
+		{severity: "CRITICAL", summary: attentionLongFinding("F4", "尾部四"), blocking: true},
+		{severity: "CRITICAL", summary: attentionLongFinding("F5", "尾部五"), blocking: true},
+		{severity: "CRITICAL", summary: "F10 迁移脚本缺少回滚路径；回滚哨兵", blocking: true},
+	}
+	s := f.playVerdicts(t, []reviewVerdictStep{{
+		decision: review.Wait, breakerState: "NORMAL", summary: "外部服务阻断",
+		decisionBrief: "等待配额审批：先修 F10 迁移回滚。\n\n## B. 技术证据附录\n\n附录引用 F99。" +
+			strings.Repeat("证据。", 200),
+		structured: long,
+	}})
+	final := f.dispatch()
+	if final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewRounds != 0 {
+		t.Fatalf("WAIT verdict did not park for a human: state=%s resume=%s rounds=%d",
+			final.State, final.ResumeState, final.ReviewRounds)
+	}
+	prompt := openPrompt(t, f, final.ID)
+	requireCleanPrompt(t, prompt,
+		[]string{"技术证据附录", "附录引用 F99", "证据。", "尾部五", "/resolve-unmerged", "审查轮次上限"},
+		[]string{"审查遇到需要人工处理的阻断", "等待配额审批：先修 F10 迁移回滚。",
+			"- F10 迁移脚本缺少回滚路径；回滚哨兵", "尾部一", "尾部四"})
+	// Exact label matching: the brief cites F10 only, so the late referenced
+	// finding leads ahead of the unreferenced long F1 (a prefix bug would
+	// pull F1 into the reference tier ahead of it).
+	f10At, f1At := strings.Index(prompt, "- F10 迁移"), strings.Index(prompt, "- F1 证")
+	if f10At < 0 || f1At < 0 || f10At > f1At {
+		t.Fatalf("referenced late F10 did not lead: f10=%d f1=%d\n%s", f10At, f1At, prompt)
+	}
+	// The budget was real: the last unreferenced entry lost its tail.
+	if !strings.HasSuffix(prompt, "…") {
+		t.Fatalf("overflowing findings lost the omission marker: %.200q", prompt)
+	}
+	if runes := len([]rune(prompt)); runes > 2600 {
+		t.Fatalf("WAIT attention prompt exceeded Feishu's main block: %d runes", runes)
+	}
+	// The persisted report stays the exact raw verdict JSON, appendix included.
+	if final.ReviewReport != s.lastRaw || !strings.Contains(final.ReviewReport, "技术证据附录") ||
+		!strings.Contains(final.ReviewReport, "附录引用 F99") {
+		t.Fatalf("raw ReviewReport was altered: %.400q", final.ReviewReport)
+	}
+}
+
+// TestReviewAttentionLegacyReferencedLateFinding covers the legacy-only
+// fallback (#233): without usable structured entries, a brief-referenced
+// late F10 still jumps ahead of earlier long findings that overflow the
+// strict budget, rendering complete while the overflowing tail is cut.
+func TestReviewAttentionLegacyReferencedLateFinding(t *testing.T) {
+	task := &store.Task{}
+	verdict := attentionVerdict(t, map[string]any{
+		"summary":       "附录式总结",
+		"decisionBrief": "先处理 F10 迁移回滚。",
+		"findings": []string{
+			attentionLongFinding("F1", "尾部一"), attentionLongFinding("F2", "尾部二"),
+			attentionLongFinding("F3", "尾部三"), attentionLongFinding("F4", "尾部四"),
+			attentionLongFinding("F5", "尾部五"), "F10 迁移脚本缺少回滚路径；回滚哨兵",
+		},
+	})
+	content := reviewAttentionContent(verdict, task)
+	requireCleanPrompt(t, content, []string{"尾部五"},
+		[]string{"先处理 F10 迁移回滚。", "- F10 迁移脚本缺少回滚路径；回滚哨兵", "尾部一", "尾部四"})
+	f10At, f1At := strings.Index(content, "- F10 迁移"), strings.Index(content, "- F1 证")
+	if f10At < 0 || f1At < 0 || f10At > f1At {
+		t.Fatalf("legacy referenced F10 did not lead: f10=%d f1=%d\n%s", f10At, f1At, content)
+	}
+	if !strings.HasSuffix(content, "…") {
+		t.Fatalf("overflowing legacy findings lost the omission marker: %.200q", content)
+	}
+}
+
+// TestReviewAttentionMixedStructuredAndLegacyFindings checks that structured
+// entries win for duplicate labels and only referenced legacy entries are added.
+func TestReviewAttentionMixedStructuredAndLegacyFindings(t *testing.T) {
+	task := &store.Task{}
+	t.Run("duplicate-prefers-structured-and-supplements-referenced-only", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"summary":       "附录式总结",
+			"decisionBrief": "**F10** 与 `F9` 都必须先处理。",
+			"findings": []string{
+				"F10 旧式重复条目", "F11 无关旧式条目", "F9 旧式补充：指标缺失",
+			},
+			"structuredFindings": []map[string]any{
+				{"severity": "CRITICAL", "summary": "[F10] 结构化回滚条目", "blocking": true},
+				{"severity": "CRITICAL", "summary": "回滚检查与 F9 有关。"},
+			},
+		})
+		content := reviewAttentionContent(verdict, task)
+		requireCleanPrompt(t, content, []string{"旧式重复条目", "无关旧式条目"},
+			[]string{"- [F10] 结构化回滚条目", "- F9 旧式补充：指标缺失"})
+		f10At, f9At := strings.Index(content, "- [F10] 结构化"), strings.Index(content, "- F9 旧式补充")
+		unrelatedAt := strings.Index(content, "- 回滚检查")
+		if f10At < 0 || f9At <= f10At || unrelatedAt <= f9At {
+			t.Fatalf("expected referenced blocker, referenced legacy entry, then unrelated blocker: %s", content)
+		}
+	})
+	t.Run("unusable-structured-label-supplements-from-legacy", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"summary":       "附录式总结",
+			"decisionBrief": "F1 与 F10 都要先处理。",
+			"findings":      []string{"F10 旧式补充条目", "F11 无关旧式条目"},
+			"structuredFindings": []map[string]any{
+				{"severity": "CRITICAL", "summary": "F1 可用条目", "blocking": true},
+				{"severity": "WARNING", "summary": "   "},
+			},
+		})
+		content := reviewAttentionContent(verdict, task)
+		requireCleanPrompt(t, content, []string{"无关旧式条目"},
+			[]string{"- F1 可用条目", "- F10 旧式补充条目"})
+	})
+}
+
+// TestReviewAttentionBriefAppendixBounds pins the brief-side appendix rules
+// (#233): a clearly headed 技术证据附录 appendix is stripped from the shown
+// brief and its references never drive priority, a fenced code example is
+// not a true heading, and references are derived from the untruncated brief
+// even when the rendered bound cuts the label away.
+func TestReviewAttentionBriefAppendixBounds(t *testing.T) {
+	task := &store.Task{}
+	structured := []map[string]any{
+		{"severity": "CRITICAL", "summary": "F99 附录误引条目", "blocking": true},
+		{"severity": "CRITICAL", "summary": "F10 主文引用条目", "blocking": true},
+	}
+	referencedFirst := func(t *testing.T, content string) {
+		t.Helper()
+		f10At, f99At := strings.Index(content, "- F10 主文引用条目"), strings.Index(content, "- F99 附录误引条目")
+		if f10At < 0 || f99At < 0 || f10At > f99At {
+			t.Fatalf("appendix reference F99 wrongly outranked the main-body F10: f10=%d f99=%d\n%s",
+				f10At, f99At, content)
+		}
+	}
+	t.Run("appendix-stripped-and-references-from-main-body", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"summary": "附录式总结",
+			"decisionBrief": "主文引用 F10。\n\n## B. 技术证据附录\n\n附录引用 F99。" +
+				strings.Repeat("证据。", 120),
+			"structuredFindings": structured,
+		})
+		content := reviewAttentionContent(verdict, task)
+		requireCleanPrompt(t, content, []string{"技术证据附录", "附录引用", "证据。"},
+			[]string{"主文引用 F10。", "- F10 主文引用条目"})
+		referencedFirst(t, content)
+	})
+	t.Run("fenced-marker-is-not-a-heading", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"summary":            "附录式总结",
+			"decisionBrief":      "主文引用 F10。\n\n```text\n## B. 技术证据附录\n示例正文，无标签。\n```\n\n正文仍在主文。",
+			"structuredFindings": structured,
+		})
+		content := reviewAttentionContent(verdict, task)
+		// The fenced example stays part of the main body, so the brief is not
+		// split and the main-body reference still leads.
+		requireCleanPrompt(t, content, nil,
+			[]string{"## B. 技术证据附录", "示例正文，无标签。", "正文仍在主文。", "- F10 主文引用条目"})
+		referencedFirst(t, content)
+	})
+	t.Run("references-survive-brief-truncation", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"summary":            "附录式总结",
+			"decisionBrief":      strings.Repeat("简报。", 300) + "末尾引用 F10。",
+			"structuredFindings": structured,
+		})
+		content := reviewAttentionContent(verdict, task)
+		// The rendered brief is bounded at its own limit, yet the label beyond
+		// the cut still drives priority.
+		requireCleanPrompt(t, content, []string{"末尾引用"},
+			[]string{strings.Repeat("简报。", 250), "- F10 主文引用条目"})
+		referencedFirst(t, content)
 	})
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -301,72 +303,144 @@ func clampMarkdownText(text string, limit int) string {
 
 // Check private quotations in normalized text and redact credentials in the
 // original, where the redactor can still detect control-obscured credentials.
-func sanitizeAttentionComponent(text string, task *store.Task, limit int) string {
+// The result stays untruncated so appendix boundaries and finding labels are
+// derived from the full component; callers bound what they render.
+func sanitizeAttentionComponent(text string, task *store.Task) string {
 	normalized := strings.TrimSpace(safeAttentionReport(text))
 	if normalized == "" || suppressPrivateComponent(normalized, task) {
 		return ""
 	}
-	redacted := strings.TrimSpace(safeAttentionReport(github.RedactDiagnostic(text)))
-	return clampMarkdownText(redacted, limit)
+	return strings.TrimSpace(safeAttentionReport(github.RedactDiagnostic(text)))
 }
 
-// reviewFindingsSection renders the finding list: structured summaries with
-// blocking or CRITICAL entries first (stable within each group); legacy
-// string findings are used only when no structured summary survives
-// sanitization.
-func reviewFindingsSection(verdict *review.Verdict, task *store.Task) string {
-	var blocking, followUp []string
+// The Feishu bridge splits needs_input bodies at this exact headed appendix
+// marker (optional B. part) outside code fences; the daemon strips the same
+// boundary from the decision brief so references and rendering come from the
+// main body only.
+var (
+	attentionAppendixHeading = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(?:B\.[ \t]*)?技术证据附录(?:[ \t]+#+)?[ \t]*$`)
+	attentionCodeFence       = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
+)
+
+// stripAttentionAppendix returns the main body before a clearly headed
+// 技术证据附录 appendix, ignoring markers inside fenced code examples.
+func stripAttentionAppendix(text string) string {
+	var fence string
+	for rest := text; rest != ""; {
+		line, next, _ := strings.Cut(rest, "\n")
+		line = strings.TrimSuffix(line, "\r")
+		marker := attentionCodeFence.FindStringSubmatch(line)
+		switch {
+		case fence != "":
+			// A closing fence must use the opener's character, have at least
+			// as many markers, and carry only trailing whitespace.
+			if marker != nil && strings.HasPrefix(marker[1], fence) && strings.Trim(marker[2], " \t") == "" {
+				fence = ""
+			}
+		case marker != nil:
+			// Backtick info strings cannot contain backticks.
+			if marker[1][0] == '~' || !strings.ContainsRune(marker[2], '`') {
+				fence = marker[1]
+			}
+		case attentionAppendixHeading.MatchString(line):
+			return strings.TrimSpace(text[:len(text)-len(rest)])
+		}
+		rest = next
+	}
+	return strings.TrimSpace(text)
+}
+
+var (
+	reviewFindingReference = regexp.MustCompile(`\bF[0-9]+\b`)
+	reviewFindingLabel     = regexp.MustCompile(`^F[0-9]+\b`)
+)
+
+// A leading label identifies the entry. An ID mentioned later in its prose
+// may refer to a different finding.
+func reviewFindingID(text string) string {
+	return reviewFindingLabel.FindString(strings.TrimLeft(text, " \t#*-+_[`("))
+}
+
+func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief string) string {
+	refs := make(map[string]bool)
+	for _, id := range reviewFindingReference.FindAllString(brief, -1) {
+		refs[id] = true
+	}
+
+	type findingEntry struct {
+		text     string
+		priority int
+	}
+	var entries []findingEntry
+	seen := make(map[string]bool)
+	add := func(text, id string, blocking bool) {
+		// References take precedence, with blockers first within each group.
+		priority := 0
+		if refs[id] {
+			priority += 2
+		}
+		if blocking {
+			priority++
+		}
+		entries = append(entries, findingEntry{text: "- " + clampMarkdownText(text, reviewFindingLimit), priority: priority})
+		seen[id] = true
+	}
+
 	for _, finding := range verdict.StructuredFindings {
-		text := sanitizeAttentionComponent(finding.Summary, task, reviewFindingLimit)
+		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" {
+			blocking := finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL")
+			add(text, reviewFindingID(text), blocking)
+		}
+	}
+	// Keep the full legacy list when structured text is unavailable. Otherwise
+	// only supplement referenced IDs that have no usable structured entry.
+	hasStructured := len(entries) > 0
+	for _, finding := range verdict.Findings {
+		text := sanitizeAttentionComponent(finding, task)
 		if text == "" {
 			continue
 		}
-		if finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL") {
-			blocking = append(blocking, "- "+text)
-		} else {
-			followUp = append(followUp, "- "+text)
+		id := reviewFindingID(text)
+		if !hasStructured || (refs[id] && !seen[id]) {
+			add(text, id, false)
 		}
 	}
-	if len(blocking)+len(followUp) > 0 {
-		return boundFindingsList(append(blocking, followUp...), reviewFindingsLimit)
+
+	slices.SortStableFunc(entries, func(a, b findingEntry) int {
+		return b.priority - a.priority
+	})
+	lines := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		lines = append(lines, entry.text)
 	}
-	var legacy []string
-	for _, finding := range verdict.Findings {
-		if text := sanitizeAttentionComponent(finding, task, reviewFindingLimit); text != "" {
-			legacy = append(legacy, "- "+text)
-		}
-	}
-	return boundFindingsList(legacy, reviewFindingsLimit)
+	return boundFindingsList(lines, reviewFindingsLimit)
 }
 
 // boundFindingsList joins one Markdown entry per line inside the strict
-// budget: complete entries are prioritized, and when the budget is full one
-// final entry is truncated with an omission marker while space remains.
+// budget: complete entries first in the given order, then one truncated
+// tail entry while space for a useful partial remains.
 func boundFindingsList(entries []string, limit int) string {
-	joined := ""
+	var kept []string
+	used := 0
 	for _, entry := range entries {
-		candidate := entry
-		if joined != "" {
-			candidate = joined + "\n" + entry
+		if used > 0 {
+			used++ // line separator
 		}
-		if len([]rune(candidate)) <= limit {
-			joined = candidate
+		remaining := limit - used
+		if remaining <= 0 {
+			break
+		}
+		if runes := len([]rune(entry)); runes <= remaining {
+			kept = append(kept, entry)
+			used += runes
 			continue
 		}
-		remaining := limit - len([]rune(joined))
-		if joined != "" {
-			remaining--
-		}
 		if remaining >= reviewFindingPartialMin {
-			sep := ""
-			if joined != "" {
-				sep = "\n"
-			}
-			joined += sep + clampMarkdownText(entry, remaining)
+			kept = append(kept, clampMarkdownText(entry, remaining))
 		}
 		break
 	}
-	return joined
+	return strings.Join(kept, "\n")
 }
 
 // reviewAttentionContent is the shared human-facing body for both review
@@ -376,21 +450,19 @@ func boundFindingsList(entries []string, limit int) string {
 // carry useful content; with nothing usable left it falls back to the
 // sanitized Summary and finally to a fixed informative line.
 func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
-	var body strings.Builder
-	if brief := sanitizeAttentionComponent(verdict.DecisionBrief, task, reviewBriefLimit); brief != "" {
-		body.WriteString(brief)
-	}
-	if findings := reviewFindingsSection(verdict, task); findings != "" {
-		if body.Len() > 0 {
-			body.WriteString("\n\n")
+	brief := sanitizeAttentionComponent(verdict.DecisionBrief, task)
+	mainBrief := stripAttentionAppendix(brief)
+	if findings := reviewFindingsSection(verdict, task, mainBrief); findings != "" {
+		if mainBrief == "" {
+			return findings
 		}
-		body.WriteString(findings)
+		return clampMarkdownText(mainBrief, reviewBriefLimit) + "\n\n" + findings
 	}
-	if body.Len() > 0 {
-		return body.String()
+	if brief != "" {
+		return clampMarkdownText(brief, reviewBriefLimit)
 	}
-	if summary := sanitizeAttentionComponent(verdict.Summary, task, reviewSummaryLimit); summary != "" {
-		return summary
+	if summary := sanitizeAttentionComponent(verdict.Summary, task); summary != "" {
+		return clampMarkdownText(summary, reviewSummaryLimit)
 	}
 	return reviewAttentionFallback
 }
