@@ -315,7 +315,7 @@ func wireModel(raw json.RawMessage) string {
 
 func (d *stdioDriver) activity(turn *driverTurn, typ, action string, raw json.RawMessage, summary string) {
 	d.markStarted(turn)
-	d.emit(SessionEvent{Kind: SessionActivity, SessionID: d.session, Model: d.turnModel(turn), Usage: turn.parse.usage, Trace: runlog.Entry{
+	d.emit(SessionEvent{Kind: SessionActivity, SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef, Usage: turn.parse.usage, Trace: runlog.Entry{
 		TS: time.Now(), Type: typ, Action: action, Detail: raw, AnalysisSummary: summary,
 		TokensIn: turn.parse.usage.In, TokensOut: turn.parse.usage.Out,
 	}})

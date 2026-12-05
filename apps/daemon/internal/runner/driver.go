@@ -54,10 +54,15 @@ type SessionEvent struct {
 	// Model is the backend-reported model actually in effect for the
 	// turn's events. It is empty until a backend reports one; a reported
 	// literal "default" is ignored in favour of a later real name.
-	Model   string
-	Err     error
-	Aborted bool
-	Trace   runlog.Entry
+	Model string
+	// PiModelRef is the provider-qualified companion of Model captured
+	// from Pi assistant events ("provider/" + raw ID, joined verbatim).
+	// It stays empty until an observation validates completely, so the
+	// bare Model keeps driving attribution, notably standalone runs.
+	PiModelRef string
+	Err        error
+	Aborted    bool
+	Trace      runlog.Entry
 	// SourceSeq is the shim journal seq of the raw frame the event was
 	// derived from (hot-upgrade.md §5.5). It is zero for direct pipes
 	// and lets the database dedup events re-emitted by a replay.
@@ -88,6 +93,7 @@ type driverTurn struct {
 	started      bool
 	id           string
 	model        string
+	modelRef     string // provider-qualified Pi ref, joined from one validated frame
 	parse        parseState
 	chunks       strings.Builder
 	abortPending bool
@@ -615,7 +621,7 @@ func reportedSessionModel(driver SessionDriver) string {
 func (d *stdioDriver) markStarted(turn *driverTurn) {
 	if !turn.started {
 		turn.started = true
-		d.emit(SessionEvent{Kind: SessionTurnStarted, SessionID: d.session, Model: d.turnModel(turn)})
+		d.emit(SessionEvent{Kind: SessionTurnStarted, SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef})
 	}
 }
 
@@ -626,7 +632,7 @@ func (d *stdioDriver) finish(turn *driverTurn, aborted bool, err error) {
 	d.markStarted(turn)
 	d.emit(SessionEvent{
 		Kind: SessionTurnFinished, Text: turn.parse.text, Usage: turn.parse.usage,
-		SessionID: d.session, Model: d.turnModel(turn), Err: err, Aborted: aborted,
+		SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef, Err: err, Aborted: aborted,
 	})
 	d.turn = nil
 	close(turn.done)

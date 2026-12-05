@@ -138,7 +138,7 @@ func TestPiTurnModelCarriedOnEvents(t *testing.T) {
 	d.mu.Lock()
 	d.turn, d.proto, d.session = &driverTurn{done: make(chan struct{})}, piProtocol{}, "sess"
 	d.mu.Unlock()
-	d.onLine([]byte(`{"type":"message_end","message":{"role":"assistant","model":" glm-5.3-flash ","stopReason":"toolUse","content":[{"type":"text","text":"checking"}]}}`))
+	d.onLine([]byte(`{"type":"message_end","message":{"role":"assistant","provider":" fixture-two ","model":" glm-5.3-flash ","stopReason":"toolUse","content":[{"type":"text","text":"checking"}]}}`))
 	d.onLine([]byte(`{"type":"agent_settled"}`))
 	events := snapshotEvents(d)
 	if len(events) == 0 || events[0].Kind != SessionTurnStarted || events[len(events)-1].Kind != SessionTurnFinished {
@@ -147,6 +147,9 @@ func TestPiTurnModelCarriedOnEvents(t *testing.T) {
 	for _, event := range events {
 		if event.Model != "glm-5.3-flash" {
 			t.Fatalf("%s carried model %q, want glm-5.3-flash", event.Kind, event.Model)
+		}
+		if event.PiModelRef != "fixture-two/glm-5.3-flash" {
+			t.Fatalf("%s carried Pi model reference %q", event.Kind, event.PiModelRef)
 		}
 		if event.SessionID != "sess" {
 			t.Fatalf("%s changed the session identity to %q", event.Kind, event.SessionID)
@@ -165,9 +168,48 @@ func TestPiTurnModelCarriedOnEvents(t *testing.T) {
 		t.Fatalf("second turn never finished: %v", eventKinds(d))
 	}
 	for _, event := range second {
-		if event.Model != "" {
-			t.Fatalf("second turn %s inherited model %q", event.Kind, event.Model)
+		if event.Model != "" || event.PiModelRef != "" {
+			t.Fatalf("second turn %s inherited model %q ref %q", event.Kind, event.Model, event.PiModelRef)
 		}
+	}
+}
+
+func TestPiTurnModelReferenceRequiresCompleteObservation(t *testing.T) {
+	for _, tc := range []struct{ name, later, wantRef string }{
+		{"same model", `"provider":"fixture-two","model":"shared-model"`, "fixture-two/shared-model"},
+		{"different model", `"provider":"fixture-two","model":"other-model"`, ""},
+		{"missing provider", `"model":"shared-model"`, ""},
+		{"blank provider", `"provider":" ","model":"shared-model"`, ""},
+		{"object provider", `"provider":{"id":"fixture-two"},"model":"shared-model"`, ""},
+		{"slash-only provider", `"provider":"/","model":"shared-model"`, ""},
+		{"control character in provider", `"provider":"fix\ture","model":"shared-model"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewSessionDriver("").(*stdioDriver)
+			d.turn, d.proto = &driverTurn{done: make(chan struct{})}, piProtocol{}
+			d.onLine([]byte(`{"type":"message_end","message":{"role":"assistant","provider":"fixture-one","model":"/"}}`))
+			d.onLine([]byte(`{"type":"message_end","message":{"role":"assistant","model":"shared-model"}}`))
+			d.onLine([]byte(`{"type":"message_end","message":{"role":"assistant",` + tc.later + `}}`))
+			d.onLine([]byte(`{"type":"agent_settled"}`))
+			events := snapshotEvents(d)
+			wantKinds := []string{SessionTurnStarted, SessionActivity, SessionActivity, SessionActivity, SessionActivity, SessionTurnFinished}
+			if len(events) != len(wantKinds) {
+				t.Fatalf("unexpected event stream: %v", eventKinds(d))
+			}
+			for i, event := range events {
+				var wantModel, wantRef string
+				if i >= 2 {
+					wantModel = "shared-model"
+				}
+				if i >= 3 {
+					wantRef = tc.wantRef
+				}
+				if event.Kind != wantKinds[i] || event.Model != wantModel || event.PiModelRef != wantRef || event.Err != nil {
+					t.Fatalf("event %d = %s model %q ref %q err %v, want %s model %q ref %q", i,
+						event.Kind, event.Model, event.PiModelRef, event.Err, wantKinds[i], wantModel, wantRef)
+				}
+			}
+		})
 	}
 }
 
@@ -176,8 +218,10 @@ func TestPiModelLenientPayloads(t *testing.T) {
 		{"string message", `{"type":"message_end","message":"plain text"}`},
 		{"numeric model", `{"type":"message_end","message":{"role":"assistant","model":42}}`},
 		{"object model", `{"type":"message_end","message":{"role":"assistant","model":{"id":"m"}}}`},
-		{"default model", `{"type":"message_end","message":{"role":"assistant","model":"default"}}`},
+		{"missing model", `{"type":"message_end","message":{"role":"assistant","provider":"fixture-two"}}`},
+		{"default model", `{"type":"message_end","message":{"role":"assistant","provider":"fixture-two","model":"default"}}`},
 		{"blank model", `{"type":"message_end","message":{"role":"assistant","model":"  "}}`},
+		{"control character in model", `{"type":"message_end","message":{"role":"assistant","provider":"fixture-two","model":"sha\u0000red"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := NewSessionDriver("").(*stdioDriver)
@@ -194,8 +238,8 @@ func TestPiModelLenientPayloads(t *testing.T) {
 				t.Fatalf("payload broke the event stream: %v", eventKinds(d))
 			}
 			for _, event := range events {
-				if event.Model != "" {
-					t.Fatalf("%s recorded model %q", event.Kind, event.Model)
+				if event.Model != "" || event.PiModelRef != "" {
+					t.Fatalf("%s recorded model %q ref %q", event.Kind, event.Model, event.PiModelRef)
 				}
 				if event.Err != nil {
 					t.Fatalf("%s surfaced %v", event.Kind, event.Err)
@@ -279,11 +323,9 @@ func TestModelCarriedAcrossReplayEmit(t *testing.T) {
 	d.srcSeq.Store(7)
 	d.srcIdx.Store(3)
 	d.emitFloor = 5
-	turn := &driverTurn{model: "glm-5.3-flash", done: make(chan struct{})}
-	d.mu.Lock()
-	d.session = "sess"
-	d.activity(turn, "message", "tick", json.RawMessage(`{}`), "")
-	d.mu.Unlock()
+	d.session, d.proto = "sess", piProtocol{}
+	d.turn = &driverTurn{done: make(chan struct{})}
+	d.onLine([]byte(`{"type":"message_end","message":{"role":"assistant","provider":"fixture-two","model":"fixture-two/shared-model"}}`))
 	events := snapshotEvents(d)
 	if len(events) != 2 || events[0].Kind != SessionTurnStarted || events[1].Kind != SessionActivity {
 		t.Fatalf("unexpected replayed events: %v", eventKinds(d))
@@ -295,8 +337,8 @@ func TestModelCarriedAcrossReplayEmit(t *testing.T) {
 			started.SourceSeq, started.SourceIndex, activity.SourceSeq, activity.SourceIndex)
 	}
 	for _, event := range []SessionEvent{started, activity} {
-		if event.Model != "glm-5.3-flash" || event.SessionID != "sess" {
-			t.Fatalf("%s carried model %q session %q", event.Kind, event.Model, event.SessionID)
+		if event.Model != "fixture-two/shared-model" || event.PiModelRef != "fixture-two/fixture-two/shared-model" || event.SessionID != "sess" {
+			t.Fatalf("%s carried model %q ref %q session %q", event.Kind, event.Model, event.PiModelRef, event.SessionID)
 		}
 	}
 }

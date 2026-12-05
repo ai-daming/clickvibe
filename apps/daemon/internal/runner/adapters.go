@@ -55,6 +55,7 @@ type eventUsage struct {
 
 type eventMessage struct {
 	Role         string          `json:"role"`
+	Provider     json.RawMessage `json:"provider"`
 	Model        json.RawMessage `json:"model"`
 	StopReason   string          `json:"stopReason"`
 	ErrorMessage string          `json:"errorMessage"`

@@ -8,11 +8,39 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/google/uuid"
 )
 
 type piProtocol struct{}
+
+// observePiModel keeps the first valid model ID for display. A later frame
+// can supply its provider if it reports the same model ID.
+func (t *driverTurn) observePiModel(message eventMessage) {
+	id := wireModel(message.Model)
+	if !validPiModelPart(id) {
+		return
+	}
+	if t.model == "" {
+		t.model = id
+	}
+	if t.modelRef != "" || t.model != id {
+		return
+	}
+	var provider string
+	if json.Unmarshal(message.Provider, &provider) != nil {
+		return
+	}
+	if provider = strings.TrimSpace(provider); validPiModelPart(provider) {
+		// Pi reports raw IDs, including namespaces that start with the provider name.
+		t.modelRef = provider + "/" + id
+	}
+}
+
+func validPiModelPart(value string) bool {
+	return strings.Trim(value, "/") != "" && !strings.ContainsFunc(value, unicode.IsControl)
+}
 
 func piArgs(cfg SessionConfig) ([]string, error) {
 	args := []string{"--mode", "rpc", "--no-extensions", "--no-mcp", "--no-skills"}
@@ -20,6 +48,8 @@ func piArgs(cfg SessionConfig) ([]string, error) {
 		args = append(args, "--tools", "read,grep,find,ls")
 	}
 	if model := sessionModel(cfg); model != "" {
+		// Stored selections may be legacy explicit values. Preserve their spelling
+		// and any existing qualification independently of the current repo default.
 		args = append(args, "--model", model)
 	}
 	if cfg.SessionID != "" {
@@ -107,9 +137,7 @@ func (piProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverFrame, r
 	}
 	if ev.Type == "message_end" && ev.Message.Role == "assistant" {
 		turn.parse.lastError = ""
-		if turn.model == "" {
-			turn.model = wireModel(ev.Message.Model)
-		}
+		turn.observePiModel(ev.Message)
 	}
 	if err := turn.parse.consume(ev, Hooks{}); err != nil {
 		turn.parse.lastError = err.Error()

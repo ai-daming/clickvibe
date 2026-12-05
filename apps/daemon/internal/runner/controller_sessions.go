@@ -501,7 +501,7 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 		}
 		if rt.stop != nil {
 			if rt.stop.closing {
-				if err := c.saveActorModel(rt, event.Model); err != nil {
+				if err := c.saveActorModel(rt, persistedModel(rt.actor.Backend, event)); err != nil {
 					return err
 				}
 			}
@@ -512,7 +512,7 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 	if rt.turn == nil {
 		return nil
 	}
-	if err := c.saveActorModel(rt, event.Model); err != nil {
+	if err := c.saveActorModel(rt, persistedModel(rt.actor.Backend, event)); err != nil {
 		return err
 	}
 	if event.Usage.In > rt.turn.TokensIn || event.Usage.Out > rt.turn.TokensOut {
@@ -530,6 +530,15 @@ func (c *TaskController) sessionEvent(rt *controllerActor, event SessionEvent) e
 		return c.saveDriverIdentity(c.ctx, rt)
 	}
 	return nil
+}
+
+// persistedModel requires a provider for Pi observations so an incomplete
+// report leaves the model selection to Pi's saved session.
+func persistedModel(backend string, event SessionEvent) string {
+	if backend == "pi" {
+		return event.PiModelRef
+	}
+	return event.Model
 }
 
 func (c *TaskController) saveActorModel(rt *controllerActor, reported string) error {
@@ -627,8 +636,8 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 	actor := rt.actor
 	actor.State, actor.LastAction, actor.LastSummary = state, action, turn.Summary
 	err := c.config.Store.Change(ctx, func(tx *store.Tx) error {
-		if !store.ModelUnresolved(event.Model) && store.ModelUnresolved(actor.Model) {
-			model, err := tx.ResolveActorModel(turn, event.Model)
+		if reported := persistedModel(actor.Backend, event); !store.ModelUnresolved(reported) && store.ModelUnresolved(actor.Model) {
+			model, err := tx.ResolveActorModel(turn, reported)
 			if err != nil {
 				return err
 			}

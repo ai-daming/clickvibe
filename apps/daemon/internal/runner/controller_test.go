@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -545,7 +546,7 @@ func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
 	if model := sessionModel(nextValue(t, h.ctx, initial.starts)); model != "" {
 		t.Fatalf("backend-default worker start carried a model override: %q", model)
 	}
-	initial.settle(t, SessionEvent{Text: "first turn", Usage: Usage{In: 12, Out: 3}, Model: "reported-worker-model"})
+	initial.settle(t, SessionEvent{Text: "first turn", Usage: Usage{In: 12, Out: 3}, Model: "reported-worker-model", PiModelRef: "fixture/reported-worker-model"})
 	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
 	nextValue(t, h.ctx, initial.exited)
 
@@ -558,7 +559,7 @@ func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
 	if !cfg.Resume || cfg.WorkDir != worker.WorktreePath || cfg.SessionID != "mock-thread" {
 		t.Fatalf("reclaimed actor did not reopen its original session/worktree: %+v", cfg)
 	}
-	if model := sessionModel(cfg); model != "reported-worker-model" {
+	if model := sessionModel(cfg); model != "fixture/reported-worker-model" {
 		t.Fatalf("resumed start did not reuse the first turn's reported model: %q", model)
 	}
 	if prompt := nextValue(t, h.ctx, resumed.initial); prompt != "new assignment" {
@@ -567,6 +568,82 @@ func TestTaskControllerReclaimsAndResumesIdleSession(t *testing.T) {
 	h.apply(t, "cancel", "")
 	if exit := nextValue(t, h.ctx, h.exit); exit.err != nil || !exit.outcome.Cancelled {
 		t.Fatalf("cancel: %+v", exit)
+	}
+}
+
+func TestPiActorModelResumeArguments(t *testing.T) {
+	h := newControllerHarness(t, 0)
+	cfg := ControllerConfig{Task: h.task, Store: h.db, Repo: config.Repo{
+		Repo:  "test/actors",
+		Roles: config.Roles{Worker: config.Role{Backend: "pi", Model: "default"}},
+	}}
+	for _, tc := range []struct {
+		name, stored, providerField, reported, wantStored, wantFlag string
+	}{
+		{"first provider", "", `"provider":"fixture-one",`, "shared-model", "fixture-one/shared-model", "fixture-one/shared-model"},
+		{"second provider", "default", `"provider":"fixture-two",`, "shared-model", "fixture-two/shared-model", "fixture-two/shared-model"},
+		{"missing provider", "default", "", "shared-model", "default", ""},
+		{"literal default", "default", `"provider":"fixture-two",`, "default", "default", ""},
+		{"legacy explicit bare", "legacy-model", `"provider":"fixture-two",`, "shared-model", "legacy-model", "legacy-model"},
+		{"explicit qualified", "fixture-one/explicit-model", `"provider":"fixture-two",`, "shared-model", "fixture-one/explicit-model", "fixture-one/explicit-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const sessionID = "c194bb29-a6f5-4e73-9b3c-82a908335717"
+			sessionPath := filepath.Join(dir, "fixture_"+sessionID+".jsonl")
+			header := fmt.Sprintf(`{"type":"session","id":%q,"cwd":%q}`, sessionID, dir)
+			if err := os.WriteFile(sessionPath, []byte(header+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			actor := store.Actor{ID: tc.name, TaskID: h.task.ID, Role: "worker", Backend: "pi", Model: tc.stored,
+				SessionID: sessionID, SessionDir: dir, WorktreePath: dir}
+			turn := store.ActorTurn{TaskID: actor.TaskID, ActorID: actor.ID, TriggerKind: "initial"}
+			if err := h.db.Change(h.ctx, func(tx *store.Tx) error {
+				if err := tx.CreateActor(&actor); err != nil {
+					return err
+				}
+				return tx.StartActorTurn(&turn, nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			driver := NewSessionDriver("").(*stdioDriver)
+			driver.turn, driver.proto, driver.session = &driverTurn{done: make(chan struct{})}, piProtocol{}, sessionID
+			line := fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant",%s"model":%q}}`, tc.providerField, tc.reported)
+			driver.onLine([]byte(line))
+			driver.onLine([]byte(`{"type":"agent_settled"}`))
+			events := snapshotEvents(driver)
+			finished := events[len(events)-1]
+			if finished.Kind != SessionTurnFinished || finished.SessionID != sessionID {
+				t.Fatalf("Pi terminal event = %+v", finished)
+			}
+			controller := NewTaskController(cfg)
+			if err := controller.finishTurn(h.ctx, &controllerActor{actor: actor, turn: &turn}, finished, store.ActorIdle, "worker_finished", nil); err != nil {
+				t.Fatal(err)
+			}
+			projected, err := h.db.Run(h.ctx, actor.TaskID, turn.ID)
+			if err != nil || projected.Model != tc.wantStored || projected.SessionID != sessionID {
+				t.Fatalf("projected model and session = %q, %q (%v)", projected.Model, projected.SessionID, err)
+			}
+
+			persisted, err := h.db.Actor(h.ctx, actor.TaskID, actor.ID)
+			if err != nil || persisted.Model != tc.wantStored || persisted.SessionID != sessionID {
+				t.Fatalf("persisted model and session = %q, %q (%v)", persisted.Model, persisted.SessionID, err)
+			}
+			recreated := NewTaskController(cfg)
+			args, err := piArgs(recreated.sessionConfig(&controllerActor{actor: persisted}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantSuffix := []string{"--session", sessionPath}
+			if tc.wantFlag != "" {
+				wantSuffix = append([]string{"--model", tc.wantFlag}, wantSuffix...)
+			}
+			// The fixed RPC options precede the model and session selection.
+			if !slices.Equal(args[5:], wantSuffix) {
+				t.Fatalf("resume args = %v, want model/session args %v", args, wantSuffix)
+			}
+		})
 	}
 }
 
@@ -1087,13 +1164,13 @@ func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	driver.events <- SessionEvent{Kind: SessionActivity, Model: "pi-actual"}
+	driver.events <- SessionEvent{Kind: SessionActivity, Model: "pi-actual", PiModelRef: "fixture/pi-actual"}
 	for {
 		active, err := h.db.Run(h.ctx, h.task.ID, activeTurn.ID)
 		if err != nil || active.Status != "running" {
 			t.Fatalf("active worker history = %+v, err = %v", active, err)
 		}
-		if active.Model == "pi-actual" {
+		if active.Model == "fixture/pi-actual" {
 			break
 		}
 		select {
@@ -1103,7 +1180,7 @@ func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 		}
 	}
 	text := "Implemented the fix in a.txt\nAdded regression coverage for the failure path."
-	driver.settle(t, SessionEvent{Text: text, Usage: Usage{In: 12, Out: 3}, Model: "pi-later"})
+	driver.settle(t, SessionEvent{Text: text, Usage: Usage{In: 12, Out: 3}, Model: "pi-later", PiModelRef: "fixture/pi-later"})
 	h.awaitActor(t, worker.WorkerID, store.ActorIdle)
 
 	turn := h.lastTurn(t, worker.WorkerID)
@@ -1114,7 +1191,7 @@ func TestTaskControllerWorkerSuccessSummaryKeepsStreamedText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if actor.State != store.ActorIdle || actor.LastAction != "worker_finished" || actor.Model != "pi-actual" {
+	if actor.State != store.ActorIdle || actor.LastAction != "worker_finished" || actor.Model != "fixture/pi-actual" {
 		t.Fatalf("successful worker actor: state=%s action=%s model=%s", actor.State, actor.LastAction, actor.Model)
 	}
 	eventSummary, eventStatus := h.runFinishedSummary(t, turn.ID)
