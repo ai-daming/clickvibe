@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,9 +22,24 @@ type nodeState struct {
 	resynced  bool
 	taskIndex map[string]taskRef         // daemon task id -> bound task reference
 	progress  map[string]*progressWindow // issue key -> aggregation window
+	// Keep the burst window bounded even during a long-running task.
+	transport     [128]recentTransportNotice
+	transportNext int
 	// revs tracks the highest task revision observed per task id within the
 	// active run so stale frames can never regress a fresh state decision.
 	revs map[string]int64
+}
+
+const transportNoticeWindow = 5 * time.Second
+
+type transportNoticeKey struct {
+	notice store.ExecutionNotice
+	kind   transportNoticeKind
+}
+
+type recentTransportNotice struct {
+	key transportNoticeKey
+	at  time.Time
 }
 
 type taskRef struct {
@@ -295,6 +311,13 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			s.logger().Warn("malformed run.progress payload dropped", "err", err)
 			return nil
 		}
+		kind, activity := transportUnknown, ""
+		if progress.Type == transportNoticeType {
+			kind, activity = transportNotice(progress.Action)
+			if kind == transportUnknown {
+				return nil
+			}
+		}
 		if _, ok := st.taskIndex[progress.TaskID]; !ok {
 			// Lazy live hydration: resumed streams skip the snapshot, so the
 			// first progress frame for an unknown task hydrates the index.
@@ -302,18 +325,24 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 				return err
 			}
 		}
-		s.recordProgress(st, ev.ID, &progress)
-		activity := executionActivity(progress)
-		if activity == "" {
-			return nil
+		if kind == transportUnknown {
+			s.recordProgress(st, ev.ID, &progress)
+			activity = executionActivity(progress)
+			if activity == "" {
+				return nil
+			}
 		}
 		actor := executionRole(progress.Role, progress.RunID, progress.Label)
 		turn := executionActorTurn(progress.ActorID, progress.Attempt)
 		if progress.Role == "worker" {
 			actor = executionWorkerTitle(progress.Label, turn)
 		}
+		line := actor + " · " + activity
 		worker := executionWorker(progress.Role, progress.RunID, progress.ActorID, turn, progress.Label, actor, "running", activity, progress.TS)
-		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, actor+" · "+activity, "", progress.TS, worker)
+		if kind != transportUnknown {
+			return s.recordTransportNotice(ctx, st, ev.ID, progress, kind, line, worker)
+		}
+		return s.recordExecutionLine(ctx, st.taskIndex[progress.TaskID], ev.ID, line, "", progress.TS, worker)
 	case "run.started", "run.finished":
 		var run daemonclient.RunLifecycle
 		if err := decodeEventPayload(ev.Data, &run); err != nil || run.TaskID == "" {
@@ -323,6 +352,9 @@ func (s *Service) handleEvent(ctx context.Context, st *nodeState, ev daemonclien
 			if err := s.hydrateProgressTask(ctx, st, run.TaskID); err != nil {
 				return err
 			}
+		}
+		if ev.Type == "run.finished" {
+			run.Summary = s.recoveryRunSummary(run.Summary)
 		}
 		line, at, worker := executionRunUpdate(ev.Type, run)
 		return s.recordExecutionLine(ctx, st.taskIndex[run.TaskID], ev.ID, line, "", at, worker)
@@ -459,17 +491,6 @@ func (s *Service) processSnapshotTask(ctx context.Context, st *nodeState, task *
 		if !s.ownedByThisNode(st, task) || !requiresAttention(task.State) {
 			return nil // old unbound running/queued history stays silent
 		}
-		// Only an actual current open attention justifies a topic.
-		detail, err := st.client.Task(ctx, task.ID)
-		if err != nil {
-			if isMissingTask(err) {
-				return nil
-			}
-			return err
-		}
-		if !sameTask(&detail.Task, task) || !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
-			return nil // attention already resolved or superseded
-		}
 		return s.processExternalTask(ctx, st, task)
 	}
 	if err != nil {
@@ -543,6 +564,9 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 		return nil
 	}
 	root, ok, err := s.externalRootOutbox(ctx, route, task, st.client)
+	if isMissingTask(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -551,6 +575,7 @@ func (s *Service) processExternalTask(ctx context.Context, st *nodeState, task *
 	}
 	binding, err := s.Store.ReserveExternalBinding(ctx, store.Binding{
 		IssueKey:     task.IssueKey,
+		TaskID:       task.ID,
 		DaemonNodeID: st.client.ID(),
 		Bot:          route.Bot,
 		ChatID:       route.ChatID,
@@ -598,7 +623,10 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 	if !startCandidatesFor(route.NotifyMode, task.State) {
 		return store.Outbox{}, false, nil
 	}
-	placeholder := store.Binding{IssueKey: task.IssueKey, Bot: route.Bot, ChatID: route.ChatID}
+	placeholder := store.Binding{
+		IssueKey: task.IssueKey, Bot: route.Bot, ChatID: route.ChatID,
+		TaskID: task.ID, DaemonNodeID: client.ID(),
+	}
 	switch {
 	case task.State == stateMerged:
 		return s.mergedOutbox(&placeholder, *task), true, nil
@@ -609,7 +637,8 @@ func (s *Service) externalRootOutbox(ctx context.Context, route config.Route,
 		if err != nil {
 			return store.Outbox{}, false, err
 		}
-		if !sameTask(&detail.Task, task) || detail.State != task.State ||
+		if !taskMatchesBinding(&detail.Task, &placeholder, route, client.ID()) ||
+			detail.State != task.State || detail.Revision < task.Revision ||
 			!validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) {
 			return store.Outbox{}, false, nil // attention already resolved
 		}
@@ -634,7 +663,8 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 		}
 		return err
 	}
-	if !validAttention(detail.Attention, detail.ID, attentionKindFor(detail.State)) || detail.Attention.ID != attention.ID {
+	if detail.ID != attention.TaskID || attention.Kind != attentionKindFor(detail.State) ||
+		!sameOpenAttention(detail.Attention, attention) {
 		return nil // stale event; the current attention (if any) will notify
 	}
 	if !s.ownedByThisNode(st, &detail.Task) {
@@ -647,14 +677,27 @@ func (s *Service) handleAttentionEvent(ctx context.Context, st *nodeState, atten
 	if err != nil {
 		return err
 	}
-	if binding.DaemonNodeID != st.client.ID() || (binding.TaskID != "" && binding.TaskID != detail.ID) {
-		return nil
-	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
-	if !ok {
+	if !ok || !taskMatchesBinding(&detail.Task, binding, route, st.client.ID()) {
 		return nil
 	}
-	return s.notifyIndexedTask(ctx, st, route, binding, detail.Task)
+	// Use this exact event-matched open attention for both the progress
+	// projection and the notice. A second Task read could select its replacement.
+	var final string
+	switch detail.State {
+	case stateNeedsInput:
+		final = executionWaitingText
+	case stateReadyMerge:
+		final = "验证结束 · 等待合并审批"
+	case stateReconcile:
+		final = "本轮执行暂停 · 等待人工核对"
+	}
+	ref := boundTaskRef(route, binding, &detail.Task)
+	if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", detail.State, detail.Revision), "", final, detail.UpdatedAt, nil); err != nil {
+		return err
+	}
+	s.indexTask(st, route, binding, &detail.Task)
+	return s.recordAttentionNotification(ctx, binding, detail)
 }
 
 // indexTask records the bound task reference and prunes terminal state.
@@ -764,6 +807,23 @@ func (s *Service) hydrateProgressTask(ctx context.Context, st *nodeState, id str
 	}
 	s.indexTask(st, *route, binding, &task)
 	return nil
+}
+
+func (s *Service) recordTransportNotice(ctx context.Context, st *nodeState, eventID string, progress daemonclient.Progress, kind transportNoticeKind, line string, worker *store.ExecutionWorker) error {
+	notice := executionNoticeIdentity(progress.TaskID, progress.ActorID, progress.Role, progress.RunID)
+	key := transportNoticeKey{notice: notice, kind: kind}
+	now := s.now()
+	for _, last := range st.transport {
+		if last.key == key && now.Sub(last.at) < transportNoticeWindow {
+			return nil
+		}
+	}
+	stored, err := s.enqueueExecutionLine(ctx, st.taskIndex[progress.TaskID], eventID, line, "", progress.TS, worker, notice)
+	if err == nil && stored {
+		st.transport[st.transportNext] = recentTransportNotice{key: key, at: now}
+		st.transportNext = (st.transportNext + 1) % len(st.transport)
+	}
+	return err
 }
 
 // tickLoop periodically submits a maintenance closure to the coordinator.
