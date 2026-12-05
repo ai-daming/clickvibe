@@ -640,6 +640,75 @@ func TestIntakeCardJSONMergedLegacyAndNonMerged(t *testing.T) {
 	}
 }
 
+func TestIntakeCardJSONMergedStatsLines(t *testing.T) {
+	const pr = "https://github.com/acme/widget/pull/9"
+	base := IntakeCardContent{
+		Phase: "merged", Finished: true,
+		MergedIssue: "#292", MergedTitle: "合并统计", MergedLink: pr,
+		Timeline: []string{"🧑‍✈️ Lead 已开始"},
+	}
+	decodeStatDiv := func(t *testing.T, raw json.RawMessage, want string, what string) {
+		t.Helper()
+		var div struct {
+			Tag  string        `json:"tag"`
+			Text plainTextJSON `json:"text"`
+		}
+		if err := json.Unmarshal(raw, &div); err != nil {
+			t.Fatalf("%s invalid: %v", what, err)
+		}
+		if div.Tag != "div" || div.Text.Tag != "plain_text" {
+			t.Fatalf("%s = (%q, %q), want a plain_text div", what, div.Tag, div.Text.Tag)
+		}
+		if div.Text.Content != want {
+			t.Fatalf("%s content = %q, want %q", what, div.Text.Content, want)
+		}
+		if strings.ContainsAny(div.Text.Content, "\n\t\r\x00\x1b\u200f") {
+			t.Fatalf("%s content carries hostile characters: %q", what, div.Text.Content)
+		}
+	}
+
+	testingCard := base
+	testingCard.MergedTiming = "🧑‍✈️ Lead 2 轮\nworker\t×2 隐\u200f形"
+	testingCard.MergedTokens = "  🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M · <at id=all> & [model](link)  "
+	env := decodeCard(t, testingCard)
+	if len(env.Body.Elements) != 4 {
+		t.Fatalf("merged body elements = %d, want summary row, timing, tokens and panel", len(env.Body.Elements))
+	}
+	if line := decodeMergedSummary(t, env, 0, pr); line != "✅ #292：合并统计" {
+		t.Fatalf("merged summary = %q", line)
+	}
+	decodeStatDiv(t, env.Body.Elements[1], "🧑‍✈️ Lead 2 轮 worker ×2 隐形", "timing")
+	decodeStatDiv(t, env.Body.Elements[2], "🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M · <at id=all> & [model](link)", "tokens")
+	panel := decodeMergedPanel(t, env, 3)
+	if panel.Expanded || panel.Header.Title.Content != "处理过程" {
+		t.Errorf("last element = (expanded:%v header:%q)", panel.Expanded, panel.Header.Title.Content)
+	}
+
+	testingCard.MergedTiming = strings.Repeat("耗", 500)
+	testingCard.MergedTokens = strings.Repeat("入\n", 700)
+	env = decodeCard(t, testingCard)
+	if len(env.Body.Elements) != 4 {
+		t.Fatalf("bounded body elements = %d, want 4", len(env.Body.Elements))
+	}
+	decodeStatDiv(t, env.Body.Elements[1], strings.Repeat("耗", 399)+"…", "bounded timing")
+	decodeStatDiv(t, env.Body.Elements[2], strings.Repeat("入 ", 499)+"入…", "bounded tokens")
+
+	// Empty statistics keep the compact two-element layout untouched.
+	env = decodeCard(t, base)
+	if len(env.Body.Elements) != 2 {
+		t.Fatalf("empty-stats body elements = %d, want summary row + panel", len(env.Body.Elements))
+	}
+
+	// Non-merged phases ignore the statistics fields entirely.
+	legacy := base
+	legacy.Phase = "running"
+	legacy.MergedTiming, legacy.MergedTokens = "总耗时 2分13秒", "输入 1,234"
+	env = decodeCard(t, legacy)
+	if body := joinedElements(env); strings.Contains(body, "总耗时") || strings.Contains(body, "输入 1,234") {
+		t.Fatalf("non-merged body leaked statistics: %s", body)
+	}
+}
+
 // --- Issue #237 round 2: execution-progress card PATCH over the strict
 // single-request exchange machinery, gated by a beforeDispatch hook.
 

@@ -344,3 +344,74 @@ func requireJSONKeys(t *testing.T, raw []byte, keys string) map[string]json.RawM
 	}
 	return fields
 }
+
+func TestTaskDetailShowsResolvedActorAndReviewerModels(t *testing.T) {
+	db := openStore(t, 100)
+	task := insertTask(t, db)
+	ctx := t.Context()
+	lead := store.Actor{
+		ID: store.LeadActorID(task.ID), TaskID: task.ID, Role: "lead",
+		Backend: "codex", Model: "default", SessionID: "lead-session",
+	}
+	turn := store.ActorTurn{TaskID: task.ID, ActorID: lead.ID, TriggerKind: "initial"}
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		if err := tx.CreateActor(&lead); err != nil {
+			return err
+		}
+		if err := tx.StartActorTurn(&turn, nil); err != nil {
+			return err
+		}
+		_, err := tx.ResolveActorModel(turn, "gpt-fixture")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := db.StartRun(ctx, store.Run{
+		TaskID: task.ID, Role: "reviewer", Backend: "pi", SessionID: "review-session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ResolveRunModel(ctx, reviewer, "review-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Options{Store: db, Token: "test-token"})
+	check := func(leadStatus, reviewStatus string) {
+		t.Helper()
+		rec := nodeRequest(h, http.MethodGet, "/api/v1/tasks/"+task.ID, "", nil)
+		requireCode(t, rec, http.StatusOK)
+		var detail struct {
+			Runs []store.Run
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatal(err)
+		}
+		if len(detail.Runs) != 2 {
+			t.Fatalf("run history = %+v", detail.Runs)
+		}
+		for _, run := range detail.Runs {
+			switch run.ID {
+			case turn.ID:
+				if run.ActorID != lead.ID || run.Model != "gpt-fixture" || run.Status != leadStatus {
+					t.Fatalf("lead history = %+v", run)
+				}
+			case reviewer.ID:
+				if run.Role != "reviewer" || run.Model != "review-fixture" || run.Status != reviewStatus {
+					t.Fatalf("reviewer history = %+v", run)
+				}
+			default:
+				t.Fatalf("unexpected run %+v", run)
+			}
+		}
+	}
+	check("running", "starting")
+	lead.State, turn.Status = store.ActorIdle, store.TurnDone
+	if err := db.Change(ctx, func(tx *store.Tx) error { return tx.FinishActorTurn(&turn, lead) }); err != nil {
+		t.Fatal(err)
+	}
+	reviewer.Status = "done"
+	if err := db.FinishRun(ctx, reviewer); err != nil {
+		t.Fatal(err)
+	}
+	check("done", "done")
+}

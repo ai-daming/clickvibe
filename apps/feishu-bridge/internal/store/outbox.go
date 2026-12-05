@@ -157,6 +157,9 @@ type IntakeCard struct {
 	// absent.
 	PRURL       string `json:"pr_url,omitempty"`
 	MergedTitle string `json:"merged_title,omitempty"`
+	// Merged statistics appear between the title and collapsed detail panel.
+	MergedTiming string `json:"merged_timing,omitempty"`
+	MergedTokens string `json:"merged_tokens,omitempty"`
 	// Groups carries the per-actor rolling detail windows of issue #288:
 	// Lead, every worker and the reviewer each keep their own bounded list
 	// of detailed activities instead of interleaving in ExecutionSteps.

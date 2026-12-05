@@ -111,6 +111,7 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 		d.finish(turn, false, errors.New("Claude switched the session identity"))
 		return
 	}
+	p.captureInitModel(d, frame)
 	traceType, action := classify("claude", ev), ev.Type
 	if frame.Type == "stream_event" {
 		var stream struct {
@@ -183,6 +184,25 @@ func (p *claudeProtocol) consume(d *stdioDriver, turn *driverTurn, frame driverF
 	}
 	d.activity(turn, traceType, action, raw, "")
 	p.finishIfIdle(d, turn)
+}
+
+// captureInitModel also handles init frames that arrive before a prompt.
+// The caller holds the driver lock.
+func (p *claudeProtocol) captureInitModel(d *stdioDriver, frame driverFrame) {
+	if frame.Type != "system" {
+		return
+	}
+	var subtype string
+	if json.Unmarshal(frame.Subtype, &subtype) != nil || subtype != "init" {
+		return
+	}
+	if frame.SessionRef != "" && (p.sessionID != "" && p.sessionID != frame.SessionRef ||
+		d.config.SessionID != "" && d.config.SessionID != frame.SessionRef) {
+		return
+	}
+	if model := wireModel(frame.Model); model != "" {
+		d.model = model
+	}
 }
 
 // claudeToolAction extracts the published action from one tool_use input:

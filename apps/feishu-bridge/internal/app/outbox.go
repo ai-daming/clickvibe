@@ -262,6 +262,8 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 		if len(card.PRURL) <= 2048 && safeExecutionCardText(card.PRURL) == card.PRURL {
 			content.MergedLink = card.PRURL
 		}
+		content.MergedTiming = safeExecutionCardText(card.MergedTiming)
+		content.MergedTokens = safeExecutionCardText(card.MergedTokens)
 		if issueKey == "" && execution {
 			issueKey = anchorIssueKey(card.Anchor)
 		}

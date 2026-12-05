@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -41,6 +42,12 @@ type Run struct {
 	Summary          string     `json:"result_summary,omitempty"`
 	StartedAt        time.Time  `json:"started_at"`
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+}
+
+// ModelUnresolved identifies empty and default model names.
+func ModelUnresolved(model string) bool {
+	model = strings.TrimSpace(model)
+	return model == "" || model == "default"
 }
 
 func (s *Store) StartRun(ctx context.Context, run Run) (Run, error) {
@@ -148,6 +155,22 @@ func (s *Store) SetRunSession(ctx context.Context, id int64, sessionID string) e
 		}
 		return requireOne(result)
 	})
+}
+
+// ResolveRunModel records a backend-reported model on an active standalone run.
+// The stored value takes precedence over stale callers or later observations.
+func (s *Store) ResolveRunModel(ctx context.Context, run Run, reported string) (string, error) {
+	reported = strings.TrimSpace(reported)
+	if ModelUnresolved(reported) || !ModelUnresolved(run.Model) {
+		return run.Model, nil
+	}
+	var model string
+	err := s.Change(ctx, func(tx *Tx) error {
+		return tx.QueryRow(`UPDATE task_runs SET model=CASE WHEN trim(model) IN ('','default') THEN ? ELSE model END
+			WHERE id=? AND task_id=? AND status IN ('starting','running') RETURNING model`,
+			reported, run.ID, run.TaskID).Scan(&model)
+	})
+	return model, ifMissing(err)
 }
 
 func (s *Store) RecordRunProgress(ctx context.Context, run Run, action string, in, out int, payload any) error {

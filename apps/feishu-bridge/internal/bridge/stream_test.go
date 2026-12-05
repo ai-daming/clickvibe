@@ -2214,3 +2214,90 @@ func TestDashboardSignalTriggers(t *testing.T) {
 		t.Fatalf("attention.changed signal: %v", err)
 	}
 }
+
+func TestMergedCardLifecycleStatsGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		existing   bool
+		wantGETs   int
+	}{
+		{"eligible", "compact", true, 1},
+		{"quiet with an existing card", "quiet", true, 0},
+		{"absent card", "compact", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			route := testRoute(tc.mode)
+			svc, db := newTestService(t, route)
+			binding := seedBinding(t, db, testIssue, testRequester, stateRunning)
+			running := testTask(stateRunning)
+			if err := db.UpdateBindingTask(ctx, testIssue, testNode, running.ID); err != nil {
+				t.Fatal(err)
+			}
+			merged := testTask(stateMerged)
+			merged.Revision = running.Revision + 1
+			gets := 0
+			client := daemonclient.New(testNode, "http://daemon", "test-token", &http.Client{
+				Transport: taskDetailTransport(func(w http.ResponseWriter, r *http.Request) {
+					gets++
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/"+merged.ID {
+						t.Errorf("unexpected task request %s %s", r.Method, r.URL.Path)
+					}
+					writeJSON(w, http.StatusOK, daemonclient.TaskDetail{
+						Task: merged, Runs: []daemonclient.TaskRun{{Role: "lead", DurationMS: 60_000}},
+					})
+				}),
+			})
+			svc.Owners[testRepo] = client
+			node := &nodeState{
+				client: client, taskIndex: make(map[string]taskRef),
+				revs: make(map[string]int64), progress: make(map[string]*progressWindow),
+			}
+			send := func(id, kind string, payload any) {
+				t.Helper()
+				data, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.handleEvent(ctx, node, daemonclient.Event{ID: id, Type: kind, Data: data}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if tc.existing {
+				// A quiet route can inherit a card created before its mode changed.
+				ref := boundTaskRef(testRoute("compact"), binding, &running)
+				if err := svc.recordExecutionLine(ctx, ref, "1", "started", "", time.Time{}, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				send("2", "task.updated", running)
+				progress := daemonclient.Progress{TaskID: running.ID, Role: "worker", RunID: 1, Type: "thinking"}
+				lifecycle := daemonclient.RunLifecycle{TaskID: running.ID, Role: "worker", RunID: 1}
+				send("3", "run.started", lifecycle)
+				send("4", "run.progress", progress)
+				lifecycle.Status = "done"
+				send("5", "run.finished", lifecycle)
+				if gets != 0 {
+					t.Fatalf("active state and run frames triggered %d GETs", gets)
+				}
+			}
+			send("6", "task.updated", merged)
+			send("7", "task.updated", merged)
+			if tc.wantGETs != 0 {
+				// Leave the merged receipt behind a newer card snapshot. Model
+				// a replay after restarting the revision index.
+				cancelled := testTask(stateCancelled)
+				cancelled.Revision = merged.Revision + 1
+				send("8", "task.updated", cancelled)
+				clear(node.revs)
+				send("9", "task.updated", merged)
+			}
+			if gets != tc.wantGETs {
+				t.Fatalf("task detail GETs = %d, want %d", gets, tc.wantGETs)
+			}
+			if _, err := db.OutboxItem(ctx, notifyKey(testIssue, "merged", "")); err != nil {
+				t.Fatalf("merged delivery notice: %v", err)
+			}
+		})
+	}
+}

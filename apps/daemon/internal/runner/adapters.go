@@ -54,12 +54,14 @@ type eventUsage struct {
 }
 
 type eventMessage struct {
-	Role         string     `json:"role"`
-	StopReason   string     `json:"stopReason"`
-	ErrorMessage string     `json:"errorMessage"`
-	Content      []content  `json:"content"`
-	Usage        eventUsage `json:"usage"`
-	Text         string     `json:"-"`
+	Role         string          `json:"role"`
+	Provider     json.RawMessage `json:"provider"`
+	Model        json.RawMessage `json:"model"`
+	StopReason   string          `json:"stopReason"`
+	ErrorMessage string          `json:"errorMessage"`
+	Content      []content       `json:"content"`
+	Usage        eventUsage      `json:"usage"`
+	Text         string          `json:"-"`
 }
 
 func (m *eventMessage) UnmarshalJSON(data []byte) error {

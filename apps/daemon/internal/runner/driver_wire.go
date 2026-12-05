@@ -18,6 +18,8 @@ type driverFrame struct {
 	ID         json.RawMessage `json:"id"`
 	Method     string          `json:"method"`
 	Type       string          `json:"type"`
+	Subtype    json.RawMessage `json:"subtype"`
+	Model      json.RawMessage `json:"model"`
 	Params     json.RawMessage `json:"params"`
 	Result     json.RawMessage `json:"result"`
 	Error      json.RawMessage `json:"error"`
@@ -230,10 +232,15 @@ func (d *stdioDriver) onLine(line []byte) {
 			}
 		}
 		d.proto.consume(d, turn, frame, json.RawMessage(bytes.Clone(line)))
-	} else if d.transport != nil {
-		if cmd, historic := d.takeHistoricCommandReply(frame); historic {
-			// Session handshakes can complete while no turn is open.
-			d.applyHistoricReply(frame, cmd)
+	} else {
+		if d.transport != nil {
+			if cmd, historic := d.takeHistoricCommandReply(frame); historic {
+				// Session handshakes can complete while no turn is open.
+				d.applyHistoricReply(frame, cmd)
+			}
+		}
+		if p, ok := d.proto.(*claudeProtocol); ok {
+			p.captureInitModel(d, frame)
 		}
 	}
 	if d.transport != nil && d.session == "" {
@@ -291,9 +298,24 @@ func (d *stdioDriver) writeReply(reply map[string]any) {
 	}()
 }
 
+// wireModel leniently extracts a usable model name from a wire field:
+// anything but a JSON string decodes to "", and an empty name or the
+// literal "default" is ignored, so unknown or wrong-typed payload
+// shapes can never break text, usage, or identity decoding.
+func wireModel(raw json.RawMessage) string {
+	var model string
+	if json.Unmarshal(raw, &model) != nil {
+		return ""
+	}
+	if model = strings.TrimSpace(model); model == "" || model == "default" {
+		return ""
+	}
+	return model
+}
+
 func (d *stdioDriver) activity(turn *driverTurn, typ, action string, raw json.RawMessage, summary string) {
 	d.markStarted(turn)
-	d.emit(SessionEvent{Kind: SessionActivity, SessionID: d.session, Usage: turn.parse.usage, Trace: runlog.Entry{
+	d.emit(SessionEvent{Kind: SessionActivity, SessionID: d.session, Model: d.turnModel(turn), PiModelRef: turn.modelRef, Usage: turn.parse.usage, Trace: runlog.Entry{
 		TS: time.Now(), Type: typ, Action: action, Detail: raw, AnalysisSummary: summary,
 		TokensIn: turn.parse.usage.In, TokensOut: turn.parse.usage.Out,
 	}})

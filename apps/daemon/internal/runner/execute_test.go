@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,80 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
+
+func TestDirectReviewerPersistsBackendModel(t *testing.T) {
+	for _, tc := range []struct {
+		name, configured, field, want string
+	}{
+		{"default", "default", `"model":" pi-fixture ",`, "pi-fixture"},
+		{"explicit", "pinned-model", `"model":"pi-fixture",`, "pinned-model"},
+		{"missing", "", "", ""},
+		{"unknown", "default", `"model":{"id":"unknown"},`, "default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, task, _, _, ws := newReviewerFixture(t)
+			engine.Agent = CLI{}
+			bin := t.TempDir()
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			writeScript(t, bin, "pi", `#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+    *'"type":"get_state"'*) printf '%s\n' '{"id":"1","success":true,"data":{"sessionId":"review-fixture"}}' ;;
+    *'"type":"prompt"'*) printf '%s\n' '{"type":"message_end","message":{"role":"assistant",`+tc.field+`"content":[{"type":"text","text":"review complete"}]}}' '{"id":"2","success":true,"data":{"disposition":"handled"}}' ;;
+    esac
+done
+`)
+			err := engine.runAgent(t.Context(), &task, reviewerRecord(&task), AgentRequest{
+				Role: config.Role{Backend: "pi", Model: tc.configured}, WorkDir: ws,
+				ReadOnly: true, Prompt: "review",
+			}, func(result Result, run *store.Run) error {
+				active, err := engine.Store.Run(t.Context(), task.ID, run.ID)
+				if err != nil || active.Status != "running" || active.Model != tc.want ||
+					active.SessionID != "review-fixture" || result.Text != "review complete" {
+					t.Fatalf("active run = %+v, result = %+v, err = %v", active, result, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs, err := engine.Store.Runs(t.Context(), task.ID, false)
+			if err != nil || len(runs) != 1 || runs[0].Model != tc.want || runs[0].Status != "done" {
+				t.Fatalf("reviewer history = %+v, err = %v", runs, err)
+			}
+		})
+	}
+}
+
+func TestDirectReviewerPersistsHandshakeModelWhenPromptFails(t *testing.T) {
+	engine, task, _, _, ws := newReviewerFixture(t)
+	engine.Agent = CLI{}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeScript(t, bin, "codex", `#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread"},"model":"gpt-fixture"}}' ;;
+    *'"method":"turn/start"'*) printf '%s\n' '{"id":3,"error":{"message":"prompt rejected"}}' ;;
+    esac
+done
+`)
+	err := engine.runAgent(t.Context(), &task, reviewerRecord(&task), AgentRequest{
+		Role: config.Role{Backend: "codex", Model: "default"}, WorkDir: ws,
+		ReadOnly: true, Prompt: "review",
+	}, func(Result, *store.Run) error {
+		t.Fatal("completion called after a rejected prompt")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "prompt rejected") {
+		t.Fatalf("run error = %v", err)
+	}
+	runs, err := engine.Store.Runs(t.Context(), task.ID, false)
+	if err != nil || len(runs) != 1 || runs[0].Model != "gpt-fixture" || runs[0].Status != "failed" || runs[0].SessionID != "thread" {
+		t.Fatalf("failed reviewer history = %+v, err = %v", runs, err)
+	}
+}
 
 func TestStageLabel(t *testing.T) {
 	for state, want := range map[string]string{

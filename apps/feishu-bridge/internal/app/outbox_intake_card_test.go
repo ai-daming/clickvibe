@@ -1153,3 +1153,66 @@ func TestIntakeCardFinishHistoryReadFailureRecoversWithSafeCause(t *testing.T) {
 		t.Fatal("recovered delivery did not PATCH the hydrated final card exactly once")
 	}
 }
+
+func TestMergedCardPatchCarriesSanitizedStatsLines(t *testing.T) {
+	const pr = "https://github.com/octo/demo/pull/9"
+	const storedTokens = "🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M/出 8.1K · 🛠️ Worker(claude-sonnet-4-5) 入 1.1M/出 22K"
+	storedTiming := "总耗时 2分13秒\nworker 输出附带 ghp_ABCDEFGHIJKLMNOPQRSTUV 泄漏\n"
+	fx := &execCardFixture{patchAccept: mergedCardHeader}
+	h := newExecCardHarness(t, fx)
+	ctx := t.Context()
+	card := store.IntakeCard{Anchor: execCardAnchor, CardOnly: true, Phase: "merged", Finished: true,
+		PRURL: pr, MergedTitle: "合并统计", Timeline: []string{"🧑‍✈️ Lead 已开始"},
+		MergedTiming: storedTiming, MergedTokens: storedTokens}
+	updateKey := queueMergedCardRow(t, ctx, h, card, mergedIssueKey)
+
+	h.pollOutbox(t, ctx)
+	requireMergedRowState(t, ctx, h, fx, updateKey)
+
+	var patch mergedCardPatchJSON
+	if err := json.Unmarshal([]byte(fx.lastPatchContent()), &patch); err != nil {
+		t.Fatalf("merged patch content invalid: %v", err)
+	}
+	if text := assertMergedSummaryRow(t, patch.Body.Elements[0], pr); text != "✅ #17：合并统计" {
+		t.Fatalf("merged summary = %q, want the compact clickable row", text)
+	}
+	wantDivs := []string{
+		"总耗时 2分13秒 worker 输出附带 [REDACTED] 泄漏",
+		"🪙 Token：🧑‍✈️ Lead(gpt) 入 3.2M/出 8.1K · 🛠️ Worker(claude-sonnet-4-5) 入 1.1M/出 22K",
+	}
+	if len(patch.Body.Elements) != len(wantDivs)+2 {
+		t.Fatalf("merged body elements = %d, want summary row + %d stats lines + panel",
+			len(patch.Body.Elements), len(wantDivs))
+	}
+	for i, want := range wantDivs {
+		var div struct {
+			Tag  string `json:"tag"`
+			Text struct {
+				Tag     string `json:"tag"`
+				Content string `json:"content"`
+			} `json:"text"`
+		}
+		if err := json.Unmarshal(patch.Body.Elements[i+1], &div); err != nil {
+			t.Fatalf("stats div %d invalid: %v", i, err)
+		}
+		if div.Tag != "div" || div.Text.Tag != "plain_text" || div.Text.Content != want {
+			t.Fatalf("stats div %d = (%q, %q, %q), want a plain_text div %q",
+				i, div.Tag, div.Text.Tag, div.Text.Content, want)
+		}
+		if strings.ContainsAny(div.Text.Content, "\n\t\r\x00") {
+			t.Fatalf("stats div %d carries hostile characters: %q", i, div.Text.Content)
+		}
+	}
+	var panel struct {
+		Tag      string `json:"tag"`
+		Expanded bool   `json:"expanded"`
+	}
+	if err := json.Unmarshal(patch.Body.Elements[len(patch.Body.Elements)-1], &panel); err != nil {
+		t.Fatalf("merged panel invalid: %v", err)
+	}
+	if panel.Tag != "collapsible_panel" || panel.Expanded {
+		t.Fatalf("merged panel = (%q, expanded:%v), want a default-collapsed collapsible_panel last",
+			panel.Tag, panel.Expanded)
+	}
+
+}
