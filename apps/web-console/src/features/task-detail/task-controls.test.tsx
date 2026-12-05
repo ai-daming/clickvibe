@@ -1,7 +1,13 @@
 import { renderToString } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 
-import { type ActionDrafts, type ActionFailureView, TaskControls, updateDraft } from './task-controls'
+import {
+  type ActionDrafts,
+  type ActionFailureView,
+  type HeldResolutionView,
+  TaskControls,
+  updateDraft,
+} from './task-controls'
 import {
   type ControlSnapshot,
   describeActionFailure,
@@ -26,7 +32,7 @@ function attention(kind = 'needs_input', revision = 7, id = 42): NonNullable<Con
 interface RenderOptions {
   busyAction?: TaskActionId | null
   failure?: ActionFailureView | null
-  heldRetry?: TaskActionId | null
+  heldResolutions?: Partial<Record<TaskActionId, HeldResolutionView>> | undefined
   snapshotFresh?: boolean
   drafts?: ActionDrafts
 }
@@ -39,7 +45,7 @@ function renderControls(state: ControlSnapshot, options: RenderOptions = {}): st
       plan={planTaskActions(state)}
       busyAction={options.busyAction ?? null}
       failure={options.failure ?? null}
-      heldRetry={options.heldRetry ?? null}
+      heldResolutions={options.heldResolutions}
       snapshotFresh={options.snapshotFresh ?? true}
       drafts={options.drafts ?? {}}
       onDraftChange={() => {}}
@@ -198,7 +204,14 @@ describe('TaskControls rendering', () => {
       }),
     }
     const html = renderControls(state, {
-      failure: { actionId: 'reply', actionLabel: 'Send reply', message, ambiguous: false },
+      failure: {
+        actionId: 'reply',
+        actionLabel: 'Send reply',
+        message,
+        recovery: null,
+        ambiguous: false,
+        hold: null,
+      },
     })
     expect(html).toContain('role="alert"')
     expect(html).toContain('data-testid="action-error"')
@@ -213,9 +226,55 @@ describe('TaskControls rendering', () => {
         attention: attention('reconcile_required'),
       }),
     }
-    const html = renderControls(state, { heldRetry: 'resume' })
+    const html = renderControls(state, { heldResolutions: { resume: { kind: 'reuse' } } })
     expect(html).toContain('data-testid="action-retry-note"')
     expect(html).toContain('same Idempotency-Key')
+  })
+
+  it('disables a held identical draft with the reason when the guard changed, and offers recovery separately', () => {
+    const state = {
+      ...snapshot({
+        task: { id: 't-1', state: 'reconcile', revision: 7, pending_effect: 'merge:abc', reviewed_sha: '' },
+        attention: attention('reconcile_required'),
+      }),
+    }
+    const html = renderControls(state, {
+      heldResolutions: {
+        resume: { kind: 'blocked', reason: 'Resume is paused because the previous attempt outcome is unknown.' },
+      },
+      failure: {
+        actionId: 'resume',
+        actionLabel: 'Resume',
+        message: 'Resume could not be confirmed (timed out) — the outcome is unknown.',
+        recovery:
+          'Resume outcome is unknown. The refreshed task is unchanged (rev 7, Reconcile required); an explicit retry reuses the same Idempotency-Key.',
+        ambiguous: true,
+        hold: null,
+      },
+    })
+    const button = /<button[^>]*data-testid="action-resume"[^>]*>/.exec(html)?.[0] ?? ''
+    expect(button).toContain('disabled=""')
+    expect(html).toContain('data-testid="action-retry-blocked"')
+    expect(html).toContain('previous attempt outcome is unknown')
+    expect(html).toContain('data-testid="action-recovery"')
+    expect(html).toContain('unchanged (rev 7, Reconcile required)')
+  })
+
+  it('renders the preserved draft read-only in the alert once the action disappeared', () => {
+    const state = snapshot() // running: no reply action in the plan anymore
+    const html = renderControls(state, {
+      failure: {
+        actionId: 'reply',
+        actionLabel: 'Send reply',
+        message: 'Send reply could not be confirmed — the outcome is unknown.',
+        recovery: null,
+        ambiguous: true,
+        hold: null,
+      },
+      drafts: { reply: 'the reviewer draft that survived' },
+    })
+    expect(html).toContain('data-testid="action-error-draft"')
+    expect(html).toContain('the reviewer draft that survived')
   })
   it('renders controlled drafts so text survives failures and tab toggles', () => {
     const state = {

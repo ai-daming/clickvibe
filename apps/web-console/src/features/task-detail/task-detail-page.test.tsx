@@ -55,6 +55,7 @@ const DETAIL: TaskDetailData = {
       session_id: 's1',
       pid: 0,
       attempt: 1,
+      actor_id: 'l-1',
       target_files: [],
       changed_files: ['src/a.ts'],
       tokens_in: 1200,
@@ -62,7 +63,6 @@ const DETAIL: TaskDetailData = {
       duration_ms: 252000,
       started_at: '2026-02-10T08:01:00Z',
       finished_at: '2026-02-10T08:05:12Z',
-      actor_id: '',
       trigger_kind: 'task',
       role: 'lead',
       stage: 'plan',
@@ -140,6 +140,8 @@ const DETAIL: TaskDetailData = {
       session_id: 's3',
       pid: 4242,
       attempt: 2,
+      actor_id: 'a-2',
+      parent_run_id: 3,
       target_files: ['src/x.ts'],
       changed_files: ['src/x.ts'],
       tokens_in: 900,
@@ -155,6 +157,23 @@ const DETAIL: TaskDetailData = {
 const ACTORS: TaskActorsData = {
   task_id: 't-abc',
   actors: [
+    {
+      id: 'l-1',
+      role: 'lead',
+      label: 'lead · orchestration',
+      backend: 'codex',
+      model: 'gpt-5',
+      state: 'idle',
+      worktree_path: '',
+      base_sha: 'abc1234def',
+      target_files: [],
+      changed_files: ['src/a.ts'],
+      last_action: 'plan',
+      last_summary: 'Planned the task detail route and panels.',
+      created_at: '2026-02-10T08:00:00Z',
+      updated_at: '2026-02-10T08:05:12Z',
+      closed_at: '0001-01-01T00:00:00Z',
+    },
     {
       id: 'a-1',
       role: 'worker',
@@ -182,11 +201,11 @@ const ACTORS: TaskActorsData = {
       worktree_path: '',
       base_sha: 'abc1234def',
       target_files: [],
-      changed_files: [],
-      last_action: '',
-      last_summary: '',
+      changed_files: ['src/x.ts'],
+      last_action: 'review',
+      last_summary: 'Findings recorded in the review gate.',
       created_at: '2026-02-10T08:00:00Z',
-      updated_at: '2026-02-10T09:30:00Z',
+      updated_at: '2026-02-10T09:25:05Z',
       closed_at: '0001-01-01T00:00:00Z',
     },
   ],
@@ -362,6 +381,29 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
     expect(html).toContain('1.2k in / 340 out')
   })
 
+  it('nests the reviewer actor li inside the lead actor li, with every run still reachable once', () => {
+    const html = renderPage()
+    const leadAt = html.indexOf('data-actor-id="l-1"')
+    const reviewerAt = html.indexOf('data-actor-id="a-2"')
+    const workerAt = html.indexOf('data-actor-id="a-1"')
+    expect(leadAt).toBeGreaterThan(-1)
+    expect(workerAt).toBeGreaterThan(-1)
+    expect(html).toContain('data-testid="actor-children"')
+    expect(html).toMatch(/data-actor-id="l-1" data-depth="0"/)
+    expect(html).toMatch(/data-actor-id="a-1" data-depth="0"/)
+    // The reviewer's own li nests inside the lead li (after it, before the
+    // next root) via its resolved parent evidence on run 20 → 3.
+    expect(html).toMatch(/data-actor-id="a-2" data-depth="1"/)
+    expect(reviewerAt).toBeGreaterThan(leadAt)
+    expect(reviewerAt).toBeLessThan(workerAt)
+    // The nested reviewer is reachable through its own latest button (run 20).
+    expect(html.slice(leadAt, workerAt)).toMatch(/data-testid="actor-latest"[^>]*data-run-id="20"/)
+    // The flat run list and selector still reach every run exactly once.
+    for (const id of ['3', '9', '15', '18', '20']) {
+      expect(html.match(new RegExp(`data-testid="run-item" data-run-id="${id}"`, 'g')) ?? []).toHaveLength(1)
+    }
+  })
+
   it('selects the newest run by default and passes taskId/runId/backend to LogPanel', () => {
     const html = renderPage()
     expect(html).toContain('data-testid="run-select"')
@@ -379,27 +421,29 @@ describe('TaskDetailPage composition (mobile below 1024px)', () => {
 
   it('renders the latest-actor button and per-turn buttons from task.runs.actor_id', () => {
     const html = renderPage()
-    const latest = /<button([^>]*)data-testid="actor-latest"([^>]*)>/.exec(html)
-    expect(latest).not.toBeNull()
-    const latestAttrs = `${latest?.[1] ?? ''}${latest?.[2] ?? ''}`
-    expect(latestAttrs).toContain('type="button"')
-    expect(latestAttrs).toContain('data-run-id="15"')
-    expect(latestAttrs).not.toContain('disabled')
+    // The lead actor opens its own latest run (3).
+    expect(html).toMatch(/data-testid="actor-latest"[^>]*data-run-id="3"/)
+    // The worker's latest button opens run 15; the older turn 9 has its own
+    // distinct native button.
+    const workerBlock = html.slice(html.indexOf('data-actor-id="a-1"'))
+    expect(workerBlock).toMatch(/data-testid="actor-latest"[^>]*data-run-id="15"/)
     expect(textOf(html)).toContain('2 turns')
-    // Individual turns: one distinct native button per associated run.
     const turn9 = /<button([^>]*)data-run-id="9"([^>]*)>/.exec(html)
     expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('data-testid="actor-turn"')
     expect(`${turn9?.[1] ?? ''}${turn9?.[2] ?? ''}`).toContain('aria-pressed="false"')
     // Buttons never nest and contain only phrasing elements.
-    const latestInner = /<button[^>]*data-testid="actor-latest"[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] ?? ''
+    const latestInner =
+      /<button[^>]*data-testid="actor-latest"[^>]*data-run-id="3"[^>]*>([\s\S]*?)<\/button>/.exec(html)?.[1] ?? ''
     expect(latestInner).not.toContain('<button')
     expect(latestInner).not.toContain('<div')
     expect(latestInner).not.toContain('<p')
-    // The reviewer has no recorded turns: still keyboard-visible but disabled.
-    const a2 = /data-actor-id="a-2"[\s\S]*?<button((?:[^>])*)>/.exec(html)?.[1] ?? ''
-    expect(a2).toContain('disabled=""')
-    expect(a2).toContain('data-turns="0"')
-    expect(a2).toContain('data-testid="actor-latest"')
+    // The nested reviewer owns turn 20 and is enabled with it.
+    const reviewerBlock = html.slice(html.indexOf('data-actor-id="a-2"'))
+    const reviewerLatest = /<button([^>]*)data-testid="actor-latest"([^>]*)data-run-id="20"([^>]*)>/.exec(reviewerBlock)
+    expect(reviewerLatest).not.toBeNull()
+    const reviewerAttrs = `${reviewerLatest?.[1] ?? ''}${reviewerLatest?.[2] ?? ''}${reviewerLatest?.[3] ?? ''}`
+    expect(reviewerAttrs).toContain('data-turns="1"')
+    expect(reviewerAttrs).not.toContain('disabled')
   })
 
   it('renders selected run timing, tokens and changed files', () => {
@@ -605,12 +649,19 @@ describe('panel wiring', () => {
     expect(ActorPanel).toBeTypeOf('function')
   })
 
-  it('offers a local actionable retry for a failed refresh even with cached data', () => {
-    const html = renderToString(<TaskRefreshError onRetry={() => {}} />)
+  it('offers a local actionable retry for a failed refresh even with cached data, naming the actual GET failure', () => {
+    const html = renderToString(
+      <TaskRefreshError
+        failure={{ kind: 'server', status: 500, code: 'internal_error', message: 'internal error' }}
+        onRetry={() => {}}
+      />,
+    )
     expect(html).toContain('data-testid="task-refresh-error"')
     expect(html).toContain('data-testid="task-refresh-retry"')
     expect(html).toContain('Retry refresh')
     expect(html).toContain('outdated')
+    expect(html).toContain('data-testid="task-refresh-error-cause"')
+    expect(html).toContain('HTTP 500 internal_error')
   })
 })
 

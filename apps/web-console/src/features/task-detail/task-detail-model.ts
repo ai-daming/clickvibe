@@ -301,7 +301,7 @@ export interface MailboxMessage {
 
 /** Runs count as active exactly when their store status is starting/running. */
 export function activeRunCount(runs: readonly TaskRun[]): number {
-  return runs.filter((run) => run.status === 'starting' || run.status === 'running').length
+  return runs.filter(runIsActive).length
 }
 
 /** Project a full task detail payload onto the control-policy snapshot. */
@@ -688,6 +688,225 @@ export function latestActorRunId(runs: readonly TaskRun[], actorId: string): num
 }
 
 // ---------------------------------------------------------------------------
+// Lead → Worker/Reviewer actor hierarchy (flat parent_run_id only)
+// ---------------------------------------------------------------------------
+
+/** One node of the actor forest: an actor, its turns and nested children. */
+export interface ActorForestNode {
+  actor: TaskActor
+  /** The actor's own recorded turns (actor_id match), newest first. */
+  turns: TaskRun[]
+  /** Actorless runs whose parent resolves to this actor, newest first. */
+  delegatedRuns: TaskRun[]
+  /** Child actors nested under this one, in original actor order. */
+  children: ActorForestNode[]
+}
+
+/** A run's parent evidence resolves only under the daemon's tree guards. */
+function parentRunOf(run: TaskRun, byId: Map<number, TaskRun>): TaskRun | undefined {
+  if (run.parent_run_id === undefined) return undefined
+  const parent = byId.get(run.parent_run_id)
+  // Exact store.BuildRunTree guards: same task, strictly earlier id.
+  return parent !== undefined && parent.task_id === run.task_id && parent.id < run.id ? parent : undefined
+}
+
+/**
+ * Build the Lead → Worker/Reviewer actor forest for the ActorPanel.
+ *
+ * Evidence comes ONLY from flat `task.runs` `parent_run_id` fields (the
+ * daemon's run_tree projection is deliberately not consulted — the flat
+ * fields are sufficient and avoid conflicting wire evidence), mirroring the
+ * strict store.BuildRunTree guards:
+ * - an actor's turns are grouped by `actor_id`, newest (highest run id)
+ *   first;
+ * - a child actor nests under a parent actor only when ALL of its resolved
+ *   cross-actor parent evidence agrees on that one parent;
+ * - missing parent ids, unresolved or ambiguous evidence, and cycles in the
+ *   collapsed actor graph keep the involved actors as visible roots;
+ * - actors are deduped by id (first occurrence wins, original order kept).
+ *
+ * Actorless delegated runs whose parent resolves to a known actor attach to
+ * that actor (`delegatedRuns`) as selectable legacy run items — never by
+ * guessing from `role`. Everything unresolved simply stays un-nested: every
+ * run remains reachable through the existing run list and selector.
+ */
+export function buildActorForest(actors: readonly TaskActor[], runs: readonly TaskRun[]): ActorForestNode[] {
+  const actorById = new Map<string, TaskActor>()
+  const ordered: TaskActor[] = []
+  for (const actor of actors) {
+    if (actorById.has(actor.id)) continue
+    actorById.set(actor.id, actor)
+    ordered.push(actor)
+  }
+  const runById = new Map(runs.map((run) => [run.id, run]))
+  const turnsOf = new Map<string, TaskRun[]>()
+  for (const run of runs) {
+    if (run.actor_id === undefined || run.actor_id === '') continue
+    const list = turnsOf.get(run.actor_id)
+    if (list === undefined) turnsOf.set(run.actor_id, [run])
+    else list.push(run)
+  }
+  for (const list of turnsOf.values()) list.sort((a, b) => b.id - a.id)
+
+  // Collapsed cross-actor parent evidence: an actor maps to at most one
+  // parent actor, and only on unanimous resolved evidence.
+  const parentOf = new Map<string, string>()
+  for (const actor of ordered) {
+    let parent: string | undefined
+    let resolved = 0
+    let ambiguous = false
+    for (const run of turnsOf.get(actor.id) ?? []) {
+      const parentRun = parentRunOf(run, runById)
+      const owner = parentRun?.actor_id
+      // Only resolved, known, CROSS-ACTOR parents count as evidence.
+      if (parentRun === undefined || owner === undefined || owner === '' || !actorById.has(owner)) continue
+      if (owner === actor.id) continue
+      if (parent === undefined) parent = owner
+      else if (parent !== owner) {
+        ambiguous = true
+        break
+      }
+      resolved += 1
+    }
+    if (!ambiguous && resolved > 0 && parent !== undefined) parentOf.set(actor.id, parent)
+  }
+
+  // Cycle detection over the collapsed parent graph; cycle members stay roots.
+  const mark = new Map<string, 'visiting' | 'done'>()
+  const cyclic = new Set<string>()
+  const visit = (id: string, path: string[]): void => {
+    const state = mark.get(id)
+    if (state === 'done') return
+    if (state === 'visiting') {
+      for (const member of path.slice(path.indexOf(id))) cyclic.add(member)
+      return
+    }
+    mark.set(id, 'visiting')
+    const parent = parentOf.get(id)
+    if (parent !== undefined) visit(parent, [...path, id])
+    mark.set(id, 'done')
+  }
+  for (const actor of ordered) visit(actor.id, [])
+
+  const childrenOf = new Map<string, TaskActor[]>()
+  for (const actor of ordered) {
+    if (cyclic.has(actor.id)) continue
+    const parent = parentOf.get(actor.id)
+    // Cycle members stay roots themselves, but still accept non-cycle children
+    // (a child under a root-rendered parent cannot close a cycle).
+    if (parent === undefined) continue
+    const siblings = childrenOf.get(parent)
+    if (siblings === undefined) childrenOf.set(parent, [actor])
+    else siblings.push(actor)
+  }
+
+  // Actorless delegated runs attach under the actor that owns their parent.
+  const delegatedOf = new Map<string, TaskRun[]>()
+  for (const run of runs) {
+    if (run.actor_id !== undefined && run.actor_id !== '') continue
+    const parentRun = parentRunOf(run, runById)
+    const owner = parentRun?.actor_id
+    if (owner === undefined || owner === '' || !actorById.has(owner)) continue
+    const list = delegatedOf.get(owner)
+    if (list === undefined) delegatedOf.set(owner, [run])
+    else list.push(run)
+  }
+  for (const list of delegatedOf.values()) list.sort((a, b) => b.id - a.id)
+
+  const nodeOf = new Map<string, ActorForestNode>()
+  for (const actor of ordered) {
+    nodeOf.set(actor.id, {
+      actor,
+      turns: turnsOf.get(actor.id) ?? [],
+      delegatedRuns: delegatedOf.get(actor.id) ?? [],
+      children: [],
+    })
+  }
+  for (const [parent, children] of childrenOf) {
+    nodeOf.get(parent)!.children = children.map((child) => nodeOf.get(child.id)!)
+  }
+  return ordered
+    .filter((actor) => !parentOf.has(actor.id) || cyclic.has(actor.id))
+    .map((actor) => nodeOf.get(actor.id)!)
+}
+
+/** Runs count as active exactly when their store status is starting/running. */
+export function runIsActive(run: Pick<TaskRun, 'status'>): boolean {
+  return run.status === 'starting' || run.status === 'running'
+}
+
+/**
+ * Honest per-run duration display: active runs have no duration yet,
+ * finished runs show their recorded duration, and a run without a usable
+ * recorded duration renders as unavailable instead of a fake zero.
+ */
+export function describeTurnDuration(run: Pick<TaskRun, 'status' | 'duration_ms' | 'finished_at'>): string {
+  if (runIsActive(run)) return 'active'
+  if (run.finished_at === undefined || run.duration_ms <= 0) return '—'
+  return formatDuration(run.duration_ms)
+}
+
+export interface ActorTurnTotals {
+  turns: number
+  /** True while any of the actor's turns is starting/running. */
+  active: boolean
+  /** Summed finished durations; null while active, empty, or incomplete. */
+  durationMs: number | null
+  /** Summed token counts; null when the actor has no recorded turns. */
+  tokensIn: number | null
+  tokensOut: number | null
+  /** Union of the actor's changed files, first-seen order, no duplicates. */
+  changedFiles: string[]
+}
+
+/**
+ * Aggregate one actor's recorded turns. Values stay honest: a running turn
+ * makes the duration total unknown (it is still accruing), and a finished
+ * turn without a recorded duration makes it incomplete, so both surface as
+ * null rather than a silently partial sum.
+ */
+export function actorTurnTotals(turns: readonly TaskRun[]): ActorTurnTotals {
+  const active = turns.some(runIsActive)
+  // Totals stay honest: a running turn is still accruing, a finished turn
+  // without a recorded duration leaves the duration sum incomplete, and a
+  // turn without a usable token count leaves the token sum unknown — all
+  // surface as null instead of a silently partial number.
+  const completeDurations = turns.every((turn) => turn.finished_at !== undefined && turn.duration_ms > 0)
+  const durationMs =
+    turns.length === 0 || active || !completeDurations ? null : turns.reduce((sum, turn) => sum + turn.duration_ms, 0)
+  const completeTokens = turns.every((turn) => Number.isFinite(turn.tokens_in) && Number.isFinite(turn.tokens_out))
+  const tokensIn = turns.length === 0 || !completeTokens ? null : turns.reduce((sum, turn) => sum + turn.tokens_in, 0)
+  const tokensOut = turns.length === 0 || !completeTokens ? null : turns.reduce((sum, turn) => sum + turn.tokens_out, 0)
+  return {
+    turns: turns.length,
+    active,
+    durationMs,
+    tokensIn,
+    tokensOut,
+    changedFiles: [...new Set(turns.flatMap((turn) => turn.changed_files))],
+  }
+}
+
+/** One-line honest totals for an actor card: turns, duration, tokens. */
+export function describeActorTotals(totals: ActorTurnTotals): string {
+  if (totals.turns === 0) return ''
+  const parts = [`${totals.turns} turn${totals.turns === 1 ? '' : 's'}`]
+  if (totals.active) parts.push('active')
+  else if (totals.durationMs !== null) parts.push(formatDuration(totals.durationMs))
+  else parts.push('—')
+  if (totals.tokensIn !== null && totals.tokensOut !== null) {
+    // Active usage is still accruing: the shown tokens are only what has
+    // been recorded so far.
+    parts.push(
+      totals.active
+        ? `${formatTokens(totals.tokensIn, totals.tokensOut)} (recorded so far)`
+        : formatTokens(totals.tokensIn, totals.tokensOut),
+    )
+  }
+  return parts.join(' · ')
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic display formatting
 // ---------------------------------------------------------------------------
 
@@ -705,14 +924,16 @@ export function formatDuration(ms: number): string {
   return `${days}d ${String(totalHours % 24).padStart(2, '0')}h`
 }
 
-/** Compact token counts: 0, 999, 1.0k, 12.5k, 1.2m. */
+/** Compact token count: 0, 999, 1.0k, 12.5k, 1.2m — missing or non-finite as —. */
 export function formatTokenCount(count: number): string {
-  if (!Number.isFinite(count) || count <= 0) return '0'
+  if (!Number.isFinite(count)) return '—'
+  if (count <= 0) return '0'
   if (count < 1000) return String(count)
   if (count < 1_000_000) return `${(count / 1000).toFixed(count < 10_000 ? 1 : 0)}k`
   return `${(count / 1_000_000).toFixed(1)}m`
 }
 
+/** Per-direction token display; a missing side renders as —, never a fake 0. */
 export function formatTokens(tokensIn: number, tokensOut: number): string {
   return `${formatTokenCount(tokensIn)} in / ${formatTokenCount(tokensOut)} out`
 }
@@ -754,9 +975,12 @@ export function isAmbiguousFailure(failure: ApiFailure): boolean {
 /** The exact snapshot fields an idempotent retry is guarded against. */
 export interface ActionRetryGuard {
   taskId: string
+  state: string
   revision: number
   attentionId: number | null
   attentionRevision: number | null
+  attentionKind: string | null
+  attentionStatus: string | null
   pendingEffect: string
 }
 
@@ -773,26 +997,33 @@ export interface HeldActionRetry {
 export function retryGuardFromSnapshot(snapshot: ControlSnapshot): ActionRetryGuard {
   return {
     taskId: snapshot.task.id,
+    state: snapshot.task.state,
     revision: snapshot.task.revision,
     attentionId: snapshot.attention?.id ?? null,
     attentionRevision: snapshot.attention?.revision ?? null,
+    attentionKind: snapshot.attention?.kind ?? null,
+    attentionStatus: snapshot.attention?.status ?? null,
     pendingEffect: snapshot.task.pending_effect ?? '',
   }
 }
 
 /**
  * A held retry applies only when the user repeats the exact same intent and
- * the snapshot is unchanged in every guarded field (task revision, attention
- * id + revision, pending effect). Otherwise a fresh key must be generated.
+ * the snapshot is unchanged in every guarded field (task state + revision,
+ * attention id + revision + kind + status, pending effect). Otherwise a
+ * fresh key must be generated.
  */
 export function heldRetryMatches(held: HeldActionRetry, endpoint: ActionEndpoint, snapshot: ControlSnapshot): boolean {
   if (held.endpoint !== endpoint) return false
   const guard = retryGuardFromSnapshot(snapshot)
   return (
     held.guard.taskId === guard.taskId &&
+    held.guard.state === guard.state &&
     held.guard.revision === guard.revision &&
     held.guard.attentionId === guard.attentionId &&
     held.guard.attentionRevision === guard.attentionRevision &&
+    held.guard.attentionKind === guard.attentionKind &&
+    held.guard.attentionStatus === guard.attentionStatus &&
     held.guard.pendingEffect === guard.pendingEffect
   )
 }
@@ -801,6 +1032,10 @@ export function heldRetryMatches(held: HeldActionRetry, endpoint: ActionEndpoint
  * Bounded, single-line, action-scoped failure text. The ApiFailure message /
  * cause was already secret-redacted at parse time; here it is composed with
  * the failing action and state-appropriate guidance, then re-bounded.
+ *
+ * An ambiguous failure (transport, unreadable response, 5xx) is ALWAYS
+ * phrased as an unknown outcome: a network failure never claims the daemon
+ * did not receive the write.
  */
 export function describeActionFailure(actionLabel: string, failure: ApiFailure): string {
   switch (failure.kind) {
@@ -810,13 +1045,11 @@ export function describeActionFailure(actionLabel: string, failure: ApiFailure):
       const code = failure.code || 'error'
       if (failure.status === 409) {
         return clip(
-          `${actionLabel} conflicts with the current task state (HTTP 409 ${code}): ${failure.message} — refresh the task, review the new state, then retry.`,
+          `${actionLabel} conflicts with the current task state (HTTP 409 ${code}): ${failure.message} — refresh the task and review the new state.`,
         )
       }
       if (failure.status >= 500) {
-        return clip(
-          `${actionLabel} failed (HTTP ${failure.status} ${code}): ${failure.message} — the outcome is unknown; an explicit retry reuses the same Idempotency-Key.`,
-        )
+        return clip(`${actionLabel} outcome is unknown (HTTP ${failure.status} ${code}): ${failure.message}`)
       }
       return clip(`${actionLabel} was rejected (HTTP ${failure.status} ${code}): ${failure.message}`)
     }
@@ -825,13 +1058,42 @@ export function describeActionFailure(actionLabel: string, failure: ApiFailure):
         return clip(`${actionLabel} was rejected (HTTP ${failure.status}). ${failure.message}`)
       }
       return clip(
-        `${actionLabel} finished but the response was unreadable (HTTP ${failure.status}): ${failure.message} — refresh the task before further actions.`,
+        `${actionLabel} outcome is unknown. The response was unreadable (HTTP ${failure.status}): ${failure.message}`,
       )
     case 'network':
-      return clip(
-        `${actionLabel} did not reach the daemon (${failure.cause}) — the outcome is unknown; an explicit retry reuses the same Idempotency-Key.`,
-      )
+      return clip(`${actionLabel} could not be confirmed. The outcome is unknown: ${failure.cause}`)
   }
+}
+
+/**
+ * Recovery guidance after an ambiguous failure, described from the CURRENT
+ * fresh snapshot under the exact submit policy: the held intent may replay
+ * only when the plan still offers the enabled action, every guarded field
+ * (revision, attention id + revision, pending effect) is unchanged, and the
+ * rebuilt request body is byte-exact. Kept separate from the original
+ * diagnostic so truncation cannot hide either part.
+ */
+export function describeActionRecovery(actionLabel: string, held: HeldActionRetry, snapshot: ControlSnapshot): string {
+  const action = planTaskActions(snapshot).find((candidate) => candidate.id === held.endpoint)
+  if (action === undefined) {
+    return clip(
+      `${actionLabel} is no longer available while the task is ${humanizeTaskState(snapshot.task.state).toLowerCase()}; review the refreshed task before acting.`,
+    )
+  }
+  if (!action.enabled) {
+    const reason = action.disabledReason ?? ''
+    return clip(
+      `${actionLabel} is paused: ${reason !== '' ? `${reason} ` : ''}Review the refreshed task before acting.`,
+    )
+  }
+  const resolution = resolveAttempt(held, action, snapshot, held.text)
+  if (resolution.kind === 'reuse') {
+    return clip(
+      `${actionLabel} outcome is unknown. The refreshed task is unchanged (rev ${snapshot.task.revision}, ${humanizeTaskState(snapshot.task.state)}); an explicit retry reuses the same Idempotency-Key.`,
+    )
+  }
+  if (resolution.kind === 'blocked') return resolution.reason
+  return clip(`${actionLabel} outcome is unknown; review the refreshed task before acting.`)
 }
 
 function clip(text: string): string {
@@ -865,6 +1127,14 @@ export function resolveAttempt(
   snapshot: ControlSnapshot,
   rawText: string,
 ): AttemptResolution {
+  // The strict state/effect plan gates every resolution: a disabled action is
+  // blocked outright with the daemon-mirrored reason, held intent or not.
+  if (!plan.enabled) {
+    return {
+      kind: 'blocked',
+      reason: plan.disabledReason ?? `${plan.label} is not available in the current task state.`,
+    }
+  }
   const validated = validateActionText(plan, rawText)
   if (!validated.ok) return { kind: 'blocked', reason: validated.reason }
   if (held === null) return { kind: 'fresh' }

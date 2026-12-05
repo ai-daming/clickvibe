@@ -3,11 +3,16 @@ import { describe, expect, it } from 'vitest'
 import { type ApiFailure, MAX_DIAGNOSTIC_CHARS } from '@/lib/api-error'
 import {
   activeRunCount,
+  actorTurnTotals,
   buildActionRequest,
+  buildActorForest,
   type ControlSnapshot,
   describeActionFailure,
+  describeActionRecovery,
+  describeActorTotals,
   describePendingEffect,
   describeRun,
+  describeTurnDuration,
   effectAllowsResolveUnmerged,
   effectAllowsResume,
   formatDuration,
@@ -24,8 +29,10 @@ import {
   planTaskActions,
   resolveAttempt,
   retryGuardFromSnapshot,
+  runIsActive,
   selectRunId,
   stripLegacyDiagnostic,
+  type TaskActor,
   type TaskRun,
   taskStateTone,
   toControlSnapshot,
@@ -609,6 +616,13 @@ describe('formatting helpers', () => {
     expect(formatTokenCount(count)).toBe(expected)
   })
 
+  it('renders missing or non-finite token counts as —', () => {
+    expect(formatTokenCount(Number.NaN)).toBe('—')
+    expect(formatTokenCount(Number.POSITIVE_INFINITY)).toBe('—')
+    expect(formatTokens(Number.NaN, 340)).toBe('— in / 340 out')
+    expect(formatTokens(1200, Number.NaN)).toBe('1.2k in / — out')
+  })
+
   it('formats token pairs', () => {
     expect(formatTokens(1200, 340)).toBe('1.2k in / 340 out')
     expect(formatTokens(0, 0)).toBe('0 in / 0 out')
@@ -662,19 +676,25 @@ describe('heldRetryMatches guard', () => {
   )
   const guard = retryGuardFromSnapshot(state)
 
-  it('captures task revision, attention id/revision and pending effect', () => {
+  it('captures task state, revision, attention id/revision/kind/status and pending effect', () => {
     expect(guard).toEqual({
       taskId: 't-1',
+      state: 'reconcile',
       revision: 7,
       attentionId: 42,
       attentionRevision: 7,
+      attentionKind: 'reconcile_required',
+      attentionStatus: 'open',
       pendingEffect: 'push:abc',
     })
     expect(retryGuardFromSnapshot(withTask({ state: 'queued' }))).toEqual({
       taskId: 't-1',
+      state: 'queued',
       revision: 7,
       attentionId: null,
       attentionRevision: null,
+      attentionKind: null,
+      attentionStatus: null,
       pendingEffect: '',
     })
   })
@@ -690,9 +710,15 @@ describe('heldRetryMatches guard', () => {
   })
 
   it.each([
+    ['task state changed', withTask({ state: 'merging' }, state)],
     ['task revision changed', withTask({ revision: 8 }, state)],
     ['attention id changed', withAttention(attention('reconcile_required', 7, 43), state)],
     ['attention revision changed', withAttention(attention('reconcile_required', 8, 42), state)],
+    ['attention kind changed', withAttention(attention('needs_input', 7, 42), state)],
+    [
+      'attention status changed',
+      withAttention({ ...attention('reconcile_required', 7, 42), status: 'resolved' }, state),
+    ],
     ['pending effect changed', withTask({ pending_effect: 'merge:abc' }, state)],
     ['attention cleared', withAttention(null, state)],
   ])('rejects when %s', (_name, changed) => {
@@ -701,7 +727,7 @@ describe('heldRetryMatches guard', () => {
 })
 
 describe('describeActionFailure', () => {
-  it('frames 409 as a definitive conflict with refresh guidance and the redacted cause', () => {
+  it('frames 409 as a definitive conflict with refresh guidance and the redacted cause, without unconditional retry guidance', () => {
     const text = describeActionFailure('Send reply', {
       kind: 'server',
       status: 409,
@@ -712,10 +738,11 @@ describe('describeActionFailure', () => {
     expect(text).toContain('HTTP 409 conflict')
     expect(text).toContain('state or configuration changed')
     expect(text).toContain('refresh')
+    expect(text).not.toContain('retry')
     expect(text).not.toContain('Idempotency-Key')
   })
 
-  it('frames 500 as an unknown outcome that reuses the same Idempotency-Key', () => {
+  it('reports the unknown 500 outcome and leaves retry guidance to snapshot recovery', () => {
     const text = describeActionFailure('Approve merge', {
       kind: 'server',
       status: 500,
@@ -723,24 +750,29 @@ describe('describeActionFailure', () => {
       message: 'internal error',
     })
     expect(text).toContain('HTTP 500 internal_error')
-    expect(text).toContain('Idempotency-Key')
+    expect(text).not.toContain('Idempotency-Key')
     expect(text).toContain('unknown')
   })
 
-  it('frames network failures with the bounded cause', () => {
+  it('frames network failures with the bounded cause, never claiming the daemon missed the write', () => {
     const text = describeActionFailure('Cancel task', { kind: 'network', cause: 'timed out after 10s' })
-    expect(text).toContain('did not reach the daemon')
+    expect(text).toContain('could not be confirmed')
     expect(text).toContain('timed out after 10s')
+    expect(text).toContain('unknown')
+    expect(text).not.toContain('Idempotency-Key')
+    expect(text).not.toContain('did not reach')
+    expect(text).not.toContain('was not applied')
   })
 
-  it('frames unreadable success envelopes as applied-but-unverified', () => {
+  it('reports the unknown outcome when the success envelope is unreadable', () => {
     const text = describeActionFailure('Resume', {
       kind: 'malformed',
       status: 200,
       message: 'Expected a JSON task envelope.',
     })
     expect(text).toContain('unreadable')
-    expect(text).toContain('refresh')
+    expect(text).toContain('outcome is unknown')
+    expect(text).not.toContain('Idempotency-Key')
   })
 
   it('handles the session-expired case', () => {
@@ -837,6 +869,30 @@ describe('resolveAttempt', () => {
     const reply = planMap(replyState).get('reply')!
     expect(resolveAttempt(null, reply, replyState, '   ').kind).toBe('blocked')
   })
+
+  it('blocks a disabled action outright with the daemon-mirrored reason, held intent or not', () => {
+    // Reconcile with active prior runs: resume stays in the plan but disabled.
+    const reconcile = withTask(
+      { state: 'reconcile', pending_effect: 'push:x', revision: 7 },
+      withAttention(attention('reconcile_required', 7, 5)),
+    )
+    const resume = planMap(reconcile).get('resume')!
+    const heldResume = {
+      key: 'held-key',
+      endpoint: 'resume' as const,
+      body: buildActionRequest(resume, reconcile, '').body,
+      text: '',
+      guard: retryGuardFromSnapshot(reconcile),
+    }
+    const busy: ControlSnapshot = { ...reconcile, activeRuns: 1 }
+    const disabled = planMap(busy).get('resume')!
+    const resolution = resolveAttempt(heldResume, disabled, busy, '')
+    expect(resolution.kind).toBe('blocked')
+    if (resolution.kind === 'blocked') {
+      expect(resolution.reason).toContain('Prior runs have not been reconciled')
+    }
+    expect(resolveAttempt(null, disabled, busy, '').kind).toBe('blocked')
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -876,5 +932,314 @@ describe('stripLegacyDiagnostic', () => {
     expect(stripLegacyDiagnostic('Does the steering note also apply to /resume?')).toBe(
       'Does the steering note also apply to /resume?',
     )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Lead → Worker/Reviewer actor forest (flat parent_run_id evidence)
+// ---------------------------------------------------------------------------
+
+function actor(id: string, role: string, overrides: Partial<TaskActor> = {}): TaskActor {
+  return {
+    id,
+    role,
+    label: role + ' · ' + id,
+    backend: 'codex',
+    model: 'gpt',
+    state: 'idle',
+    worktree_path: '',
+    base_sha: '',
+    target_files: [],
+    changed_files: [],
+    last_action: '',
+    last_summary: '',
+    created_at: '2026-02-10T08:00:00Z',
+    updated_at: '2026-02-10T09:00:00Z',
+    closed_at: '0001-01-01T00:00:00Z',
+    ...overrides,
+  }
+}
+
+function owned(overrides: Partial<TaskRun> & Pick<TaskRun, 'id' | 'actor_id'>): TaskRun {
+  return { ...run({ id: overrides.id }), ...overrides }
+}
+
+describe('buildActorForest', () => {
+  it('nests a child actor under its unanimous cross-actor parent', () => {
+    const actors = [actor('lead-1', 'lead'), actor('worker-1', 'worker'), actor('reviewer-1', 'reviewer')]
+    const runs = [
+      owned({ id: 3, actor_id: 'lead-1', role: 'lead' }),
+      owned({ id: 9, actor_id: 'worker-1', role: 'worker' }),
+      owned({ id: 15, actor_id: 'worker-1', role: 'worker' }),
+      owned({ id: 20, actor_id: 'reviewer-1', role: 'reviewer', parent_run_id: 3 }),
+    ]
+    const forest = buildActorForest(actors, runs)
+    expect(forest.map((root) => root.actor.id)).toEqual(['lead-1', 'worker-1'])
+    expect(forest[0]!.turns.map((turn) => turn.id)).toEqual([3])
+    expect(forest[1]!.turns.map((turn) => turn.id)).toEqual([15, 9])
+    expect(forest[1]!.children).toEqual([])
+    const reviewer = forest[0]!.children[0]
+    expect(reviewer?.actor.id).toBe('reviewer-1')
+    expect(reviewer?.turns.map((turn) => turn.id)).toEqual([20])
+  })
+
+  it('groups and sorts turns newest first, independently of list order', () => {
+    const actors = [actor('a-1', 'worker')]
+    const runs = [owned({ id: 15, actor_id: 'a-1' }), owned({ id: 9, actor_id: 'a-1' })]
+    expect(buildActorForest(actors, runs)[0]!.turns.map((turn) => turn.id)).toEqual([15, 9])
+  })
+
+  it('nests actorless delegated runs under the actor owning the parent run, newest first', () => {
+    const actors = [actor('lead-1', 'lead')]
+    const runs = [
+      owned({ id: 3, actor_id: 'lead-1', role: 'lead' }),
+      owned({ id: 12, actor_id: '', role: 'reviewer', parent_run_id: 3 }),
+      owned({ id: 8, actor_id: '', role: 'reviewer', parent_run_id: 3 }),
+    ]
+    const forest = buildActorForest(actors, runs)
+    expect(forest[0]!.children).toEqual([])
+    expect(forest[0]!.delegatedRuns.map((entry) => entry.id)).toEqual([12, 8])
+  })
+
+  it.each([
+    ['missing parent id', [owned({ id: 12, actor_id: '', parent_run_id: 99 })]],
+    ['cross-task parent', [owned({ id: 12, actor_id: '', task_id: 't-other', parent_run_id: 3 })]],
+    ['parent with a later id', [owned({ id: 3, actor_id: '' }), owned({ id: 12, actor_id: '', parent_run_id: 3 })]],
+    ['actorless parent run', [owned({ id: 3, actor_id: '' }), owned({ id: 12, actor_id: '', parent_run_id: 3 })]],
+  ])('keeps a delegated run with %s un-nested', (_name, extraRuns) => {
+    const runs = [owned({ id: 3, actor_id: 'lead-1' }), ...extraRuns]
+    const forest = buildActorForest([actor('lead-1', 'lead')], runs)
+    expect(forest[0]!.delegatedRuns).toEqual([])
+  })
+
+  it('keeps actors with missing or same-actor parent evidence as roots', () => {
+    const actors = [actor('lead-1', 'lead'), actor('worker-1', 'worker')]
+    const runs = [
+      owned({ id: 3, actor_id: 'lead-1' }),
+      owned({ id: 9, actor_id: 'worker-1', parent_run_id: 99 }), // missing parent id
+      owned({ id: 12, actor_id: 'worker-1', parent_run_id: 9 }), // parent owned by the same actor
+    ]
+    const forest = buildActorForest(actors, runs)
+    expect(forest.map((root) => root.actor.id)).toEqual(['lead-1', 'worker-1'])
+    expect(forest.every((root) => root.children.length === 0)).toBe(true)
+  })
+
+  it('keeps an actor with ambiguous parent evidence as a root', () => {
+    const actors = [actor('lead-1', 'lead'), actor('lead-2', 'lead'), actor('worker-1', 'worker')]
+    const runs = [
+      owned({ id: 3, actor_id: 'lead-1' }),
+      owned({ id: 4, actor_id: 'lead-2' }),
+      owned({ id: 9, actor_id: 'worker-1', parent_run_id: 3 }),
+      owned({ id: 10, actor_id: 'worker-1', parent_run_id: 4 }),
+    ]
+    const forest = buildActorForest(actors, runs)
+    expect(forest.map((root) => root.actor.id)).toEqual(['lead-1', 'lead-2', 'worker-1'])
+    expect(forest.every((root) => root.children.length === 0)).toBe(true)
+  })
+
+  it('breaks cycles in the collapsed actor graph: both members stay visible roots', () => {
+    const actors = [actor('a-1', 'worker'), actor('a-2', 'reviewer')]
+    const runs = [
+      owned({ id: 3, actor_id: 'a-2' }),
+      owned({ id: 5, actor_id: 'a-1', parent_run_id: 3 }), // a-1 under a-2…
+      owned({ id: 7, actor_id: 'a-2', parent_run_id: 5 }), // …and a-2 under a-1: cycle
+    ]
+    const forest = buildActorForest(actors, runs)
+    expect(forest.map((root) => root.actor.id)).toEqual(['a-1', 'a-2'])
+    expect(forest.every((root) => root.children.length === 0)).toBe(true)
+    expect(
+      forest
+        .flatMap((root) => root.turns)
+        .map((turn) => turn.id)
+        .sort((a, b) => a - b),
+    ).toEqual([3, 5, 7])
+  })
+
+  it('keeps an actor pointing into a cycle as a child of its cycle-member parent', () => {
+    const actors = [actor('a-1', 'worker'), actor('a-2', 'reviewer'), actor('a-3', 'worker')]
+    const runs = [
+      owned({ id: 3, actor_id: 'a-2' }),
+      owned({ id: 5, actor_id: 'a-1', parent_run_id: 3 }),
+      owned({ id: 7, actor_id: 'a-2', parent_run_id: 5 }), // a-1 ↔ a-2 cycle
+      owned({ id: 9, actor_id: 'a-3', parent_run_id: 7 }), // a-3 → a-2 (cycle member, rendered at root)
+    ]
+    const forest = buildActorForest(actors, runs)
+    expect(forest.map((root) => root.actor.id)).toEqual(['a-1', 'a-2'])
+    expect(forest[1]!.children.map((child) => child.actor.id)).toEqual(['a-3'])
+  })
+
+  it('retains multi-level noncyclic descendants of cycle members (regression)', () => {
+    const actors = [actor('a-1', 'worker'), actor('a-2', 'reviewer'), actor('a-3', 'worker'), actor('a-4', 'reviewer')]
+    const runs = [
+      owned({ id: 3, actor_id: 'a-2' }),
+      owned({ id: 5, actor_id: 'a-1', parent_run_id: 3 }), // a-1 ↔ a-2 cycle
+      owned({ id: 7, actor_id: 'a-2', parent_run_id: 5 }),
+      owned({ id: 9, actor_id: 'a-3', parent_run_id: 7 }), // child of the cycle member
+      owned({ id: 11, actor_id: 'a-4', parent_run_id: 9 }), // grandchild
+    ]
+    const forest = buildActorForest(actors, runs)
+    // Both cycle members stay visible roots and NO descendant is dropped.
+    expect(forest.map((root) => root.actor.id)).toEqual(['a-1', 'a-2'])
+    const a2 = forest[1]!
+    expect(a2.children.map((child) => child.actor.id)).toEqual(['a-3'])
+    expect(a2.children[0]!.children.map((child) => child.actor.id)).toEqual(['a-4'])
+  })
+
+  it('dedupes repeated actor ids and keeps the first occurrence', () => {
+    const actors = [actor('a-1', 'worker'), { ...actor('a-1', 'worker'), label: 'duplicate' }]
+    const runs = [owned({ id: 3, actor_id: 'a-1' })]
+    const forest = buildActorForest(actors, runs)
+    expect(forest).toHaveLength(1)
+    expect(forest[0]!.actor.label).not.toBe('duplicate')
+  })
+
+  it('ignores parent evidence pointing at an unknown actor', () => {
+    const actors = [actor('worker-1', 'worker')]
+    const runs = [owned({ id: 3, actor_id: 'ghost-1' }), owned({ id: 9, actor_id: 'worker-1', parent_run_id: 3 })]
+    const forest = buildActorForest(actors, runs)
+    expect(forest[0]!.children).toEqual([])
+  })
+})
+
+describe('honest duration/token counts', () => {
+  it('describes turn durations honestly', () => {
+    expect(describeTurnDuration({ status: 'running', duration_ms: 0 })).toBe('active')
+    expect(describeTurnDuration({ status: 'starting', duration_ms: 0 })).toBe('active')
+    expect(describeTurnDuration({ status: 'done', duration_ms: 252000, finished_at: '2026-02-10T08:05:12Z' })).toBe(
+      '4m 12s',
+    )
+    expect(describeTurnDuration({ status: 'interrupted', duration_ms: 0 })).toBe('—')
+    expect(describeTurnDuration({ status: 'done', duration_ms: 0, finished_at: '2026-02-10T08:00:00Z' })).toBe('—')
+    expect(runIsActive({ status: 'running' })).toBe(true)
+    expect(runIsActive({ status: 'done' })).toBe(false)
+    expect(formatDuration(-1)).toBe('—')
+  })
+
+  it('sums finished turns and unions changed files per actor', () => {
+    const totals = actorTurnTotals([
+      run({
+        id: 9,
+        status: 'interrupted',
+        duration_ms: 2100,
+        tokens_in: 40,
+        tokens_out: 12,
+        changed_files: [],
+        finished_at: '2026-02-10T08:10:02Z',
+      }),
+      run({
+        id: 15,
+        duration_ms: 61000,
+        tokens_in: 610,
+        tokens_out: 204,
+        changed_files: ['src/a.ts'],
+        finished_at: '2026-02-10T09:01:01Z',
+      }),
+    ])
+    expect(totals).toEqual({
+      turns: 2,
+      active: false,
+      durationMs: 63100,
+      tokensIn: 650,
+      tokensOut: 216,
+      changedFiles: ['src/a.ts'],
+    })
+    expect(describeActorTotals(totals)).toBe('2 turns · 1m 03s · 650 in / 216 out')
+    expect(totals.changedFiles).toEqual(['src/a.ts'])
+  })
+
+  it('surfaces active and missing values instead of fake numbers', () => {
+    const active = actorTurnTotals([run({ status: 'running', duration_ms: 0 })])
+    expect(active).toMatchObject({ turns: 1, active: true, durationMs: null, tokensIn: 0, tokensOut: 0 })
+    // Active usage is explicitly marked as recorded so far.
+    expect(describeActorTotals(active)).toBe('1 turn · active · 0 in / 0 out (recorded so far)')
+    const incomplete = actorTurnTotals([run({ status: 'interrupted', duration_ms: 0 })])
+    expect(incomplete.durationMs).toBeNull()
+    expect(describeActorTotals(incomplete)).toBe('1 turn · — · 0 in / 0 out')
+    expect(actorTurnTotals([])).toMatchObject({ turns: 0, durationMs: null, tokensIn: null, tokensOut: null })
+    expect(describeActorTotals(actorTurnTotals([]))).toBe('')
+  })
+
+  it('keeps aggregate token counts unknown when a turn lacks usable counts', () => {
+    const missing: TaskRun = { ...run({ tokens_in: 40, tokens_out: 12 }), tokens_in: Number.NaN }
+    const totals = actorTurnTotals([run({ tokens_in: 40, tokens_out: 12 }), missing])
+    expect(totals.tokensIn).toBeNull()
+    expect(totals.tokensOut).toBeNull()
+    // The em dash covers both unknown totals without inventing a fake zero.
+    expect(describeActorTotals(totals)).toBe('2 turns · —')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Recovery after ambiguous failures (from the CURRENT fresh snapshot)
+// ---------------------------------------------------------------------------
+
+describe('describeActionRecovery', () => {
+  const base = withTask({ state: 'needs_input', revision: 11 }, withAttention(attention('needs_input', 11, 42)))
+  const reply = planMap(base).get('reply')!
+  const heldReply = {
+    key: 'key-1',
+    endpoint: 'reply' as const,
+    body: buildActionRequest(reply, base, 'ship it').body,
+    text: 'ship it',
+    guard: retryGuardFromSnapshot(base),
+  }
+
+  it('offers the same-key retry when the refreshed snapshot is unchanged', () => {
+    const text = describeActionRecovery('Send reply', heldReply, base)
+    expect(text).toContain('outcome is unknown')
+    expect(text).toContain('unchanged (rev 11, Needs input)')
+    expect(text).toContain('Idempotency-Key')
+    expect(text).not.toContain('no longer available')
+  })
+
+  it('withholds the retry offer when the revision advanced', () => {
+    const advanced = withTask({ revision: 12 }, base)
+    const text = describeActionRecovery('Send reply', heldReply, advanced)
+    expect(text).toContain('paused')
+    expect(text).toContain('11 → 12')
+    expect(text).not.toContain('Idempotency-Key')
+  })
+
+  it('withholds the retry offer when the attention binding changed at the same revision', () => {
+    const moved = withAttention(attention('needs_input', 11, 43), base)
+    expect(describeActionRecovery('Send reply', heldReply, moved)).toContain('paused')
+    const cleared = withAttention(null, base)
+    expect(describeActionRecovery('Send reply', heldReply, cleared)).toContain('paused')
+  })
+
+  it('reports plan incompatibility when the action is disabled at an identical guard', () => {
+    // Same revision, same attention, same pending effect — but prior runs are
+    // still active, so the reconcile plan disables the action.
+    const reconcile = withTask(
+      { state: 'reconcile', pending_effect: 'push:x', revision: 7 },
+      withAttention(attention('reconcile_required', 7, 5)),
+    )
+    const resume = planMap(reconcile).get('resume')!
+    const heldResume = {
+      key: 'key-2',
+      endpoint: 'resume' as const,
+      body: buildActionRequest(resume, reconcile, '').body,
+      text: '',
+      guard: retryGuardFromSnapshot(reconcile),
+    }
+    const incompatible: ControlSnapshot = { ...reconcile, activeRuns: 1 }
+    const text = describeActionRecovery('Resume', heldResume, incompatible)
+    expect(text).toContain('paused')
+    expect(text).toContain('Prior runs have not been reconciled')
+    expect(text).not.toContain('Idempotency-Key')
+  })
+
+  it('reports the disappeared action against the advanced state without a retry offer', () => {
+    const running = withTask({ state: 'running', revision: 12 }, withAttention(null, base))
+    const text = describeActionRecovery('Send reply', heldReply, running)
+    expect(text).toContain('no longer available while the task is running')
+    expect(text).toContain('review the refreshed task')
+    expect(text).not.toContain('Idempotency-Key')
+  })
+
+  it('stays single-line and bounded', () => {
+    const text = describeActionRecovery('Send reply', heldReply, base)
+    expect(text).not.toContain('\n')
+    expect(text.length).toBeLessThanOrEqual(MAX_DIAGNOSTIC_CHARS + 4)
   })
 })

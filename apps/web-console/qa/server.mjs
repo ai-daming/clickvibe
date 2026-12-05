@@ -44,7 +44,12 @@ const MIME = {
 /** Requests to the fixture API, for exact GET/Bearer/write assertions. */
 const requestLog = []
 
-const fixture = createTaskFixture()
+/**
+ * Mutable fixture instance. /qa/reset-fixture recreates it (pristine task
+ * state, attention, runs and logs) so each action-failure flow starts from
+ * the same needs_input snapshot regardless of execution order.
+ */
+let fixture = createTaskFixture()
 
 /** Connected SSE clients of /api/v1/events/stream (per-connection id cursor). */
 const sseClients = new Set()
@@ -92,6 +97,12 @@ function emitSse(kind, taskId, runId) {
       }
       return { emitted: kind, clients: sseClients.size }
     }
+    case 'updated': {
+      // A real lifecycle frame for the fixture task: the app must invalidate
+      // and refetch the (reset) snapshot without any navigation.
+      for (const client of [...sseClients]) writeSseFrame(client, 'task.updated', { task_id: taskId })
+      return { emitted: kind, task_id: taskId, clients: sseClients.size }
+    }
     case 'drop': {
       // Clean end-of-stream (no transport error frame): the app must treat
       // the premature close as a disconnect and resume with Last-Event-ID.
@@ -107,7 +118,7 @@ function emitSse(kind, taskId, runId) {
       return { emitted: kind, dropped: sseClients.size }
     }
     default:
-      return { error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop' } }
+      return { error: { code: 'bad_kind', message: 'kind must be progress|finish|unrelated|drop|updated' } }
   }
 }
 
@@ -345,6 +356,11 @@ const server = createServer((req, res) => {
   }
   if (pathname === '/qa/reset') {
     requestLog.length = 0
+    sendJSON(res, 200, { reset: true })
+    return
+  }
+  if (pathname === '/qa/reset-fixture') {
+    fixture = createTaskFixture()
     sendJSON(res, 200, { reset: true })
     return
   }

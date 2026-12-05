@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { ApiFailure } from '@/lib/api-error'
 import { ActorPanel } from './actor-panel'
-import type { MailboxMessage, TaskActor, TaskRun } from './task-detail-model'
+import type { ActorForestNode, MailboxMessage, TaskActor, TaskRun } from './task-detail-model'
 
 const ACTOR: TaskActor = {
   id: 'a-1',
@@ -68,9 +68,13 @@ function render(props: Partial<Parameters<typeof ActorPanel>[0]> = {}): string {
       onSelectActor={props.onSelectActor}
       onSelectActorRun={props.onSelectActorRun}
       selectedRunId={props.selectedRunId}
-      turns={props.turns}
+      forest={props.forest}
     />,
   )
+}
+
+function node(actor: TaskActor, overrides: Partial<ActorForestNode> = {}): ActorForestNode {
+  return { actor, turns: [], delegatedRuns: [], children: [], ...overrides }
 }
 
 /** renderToString splits adjacent text nodes with comments; strip for text assertions. */
@@ -167,7 +171,7 @@ describe('ActorPanel', () => {
         onSelectActor={() => {}}
         onSelectActorRun={() => {}}
         selectedRunId={9}
-        turns={new Map([['a-1', turns]])}
+        forest={[node(ACTOR, { turns })]}
       />,
     )
     // Latest button (newest run first) with phrasing-only content.
@@ -200,12 +204,132 @@ describe('ActorPanel', () => {
         error={null}
         onRetry={() => {}}
         onSelectActor={() => {}}
-        turns={new Map()}
+        forest={[node(ACTOR)]}
       />,
     )
     const latest = /<button([^>]*)data-testid="actor-latest"([^>]*)>/.exec(html)
     expect(`${latest?.[1] ?? ''}${latest?.[2] ?? ''}`).toContain('disabled=""')
     expect(`${latest?.[1] ?? ''}${latest?.[2] ?? ''}`).toContain('data-turns="0"')
     expect(html).not.toContain('data-testid="actor-turn"')
+  })
+
+  it('shows honest per-turn counts and per-actor totals', () => {
+    const { finished_at: _omit, ...unfinishedTurn } = TURN_NEWEST
+    const turns = [
+      { ...TURN_NEWEST, changed_files: ['src/a.ts'] },
+      { ...unfinishedTurn, id: 9, status: 'interrupted', duration_ms: 0, changed_files: [] },
+    ]
+    const html = renderToString(
+      <ActorPanel
+        actors={[ACTOR]}
+        mailbox={[]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        onSelectActor={() => {}}
+        onSelectActorRun={() => {}}
+        selectedRunId={15}
+        forest={[node(ACTOR, { turns })]}
+      />,
+    )
+    // Finished turn: recorded duration; interrupted turn without a recorded
+    // duration: an honest em dash instead of a fake zero.
+    expect(textOf(html)).toContain('1m 01s · 40 in / 20 out · 1 file')
+    expect(textOf(html)).toContain('— · 40 in / 20 out')
+    // The missing turn duration keeps the actor total unknown.
+    expect(textOf(html)).toContain('2 turns · — · 80 in / 40 out · 1 file changed')
+  })
+
+  it('marks running turns as active in per-turn counts and actor totals', () => {
+    const { finished_at: _omit, ...unfinishedTurn } = TURN_NEWEST
+    const turns = [{ ...unfinishedTurn, status: 'running', duration_ms: 0, changed_files: ['src/a.ts'] }]
+    const html = renderToString(
+      <ActorPanel
+        actors={[ACTOR]}
+        mailbox={[]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        onSelectActor={() => {}}
+        onSelectActorRun={() => {}}
+        selectedRunId={15}
+        forest={[node(ACTOR, { turns })]}
+      />,
+    )
+    expect(textOf(html)).toContain('1 turn · active · 40 in / 20 out (recorded so far) · 1 file changed')
+  })
+})
+
+describe('ActorPanel actor forest', () => {
+  const LEAD = { ...ACTOR, id: 'lead-1', role: 'lead', label: 'lead · orchestration' }
+  const REVIEWER = { ...ACTOR, id: 'reviewer-1', role: 'reviewer', label: 'reviewer · gate' }
+
+  it('nests the child actor li inside the resolved parent actor li', () => {
+    const html = renderToString(
+      <ActorPanel
+        actors={[LEAD, ACTOR, REVIEWER]}
+        mailbox={[]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        onSelectActor={() => {}}
+        forest={[
+          node(LEAD, {
+            turns: [{ ...TURN_NEWEST, id: 3 }],
+            children: [node(REVIEWER, { turns: [{ ...TURN_NEWEST, id: 20 }] })],
+          }),
+          node(ACTOR, { turns: [{ ...TURN_NEWEST, id: 15 }] }),
+        ]}
+      />,
+    )
+    const leadAt = html.indexOf('data-actor-id="lead-1"')
+    const reviewerAt = html.indexOf('data-actor-id="reviewer-1"')
+    const workerAt = html.indexOf('data-actor-id="a-1"')
+    expect(leadAt).toBeGreaterThan(-1)
+    // The reviewer li renders after (inside) the lead li and carries depth 1.
+    expect(reviewerAt).toBeGreaterThan(leadAt)
+    expect(html).toContain('data-testid="actor-children"')
+    expect(html).toMatch(/data-actor-id="reviewer-1" data-depth="1"/)
+    // The worker stays an independent root at depth 0.
+    expect(workerAt).toBeGreaterThan(-1)
+    expect(html).toMatch(/data-actor-id="a-1" data-depth="0"/)
+    // Every actor renders exactly once.
+    expect(html.match(/data-actor-id="reviewer-1"/g)).toHaveLength(1)
+    // Buttons are never nested inside each other.
+    const leadButton = /<button[^>]*data-testid="actor-latest"[^>]*>[\s\S]*?<\/button>/.exec(html)?.[0] ?? ''
+    expect(leadButton.slice(leadButton.indexOf('>') + 1)).not.toContain('<button')
+  })
+
+  it('renders actorless delegated runs as selectable legacy run items with honest counts', () => {
+    const delegated: TaskRun = {
+      ...TURN_NEWEST,
+      id: 20,
+      actor_id: '',
+      trigger_kind: 'task',
+      role: 'reviewer',
+      duration_ms: 305000,
+      finished_at: '2026-02-10T09:25:05Z',
+      tokens_in: 860,
+      tokens_out: 160,
+      changed_files: ['src/a.ts', 'src/b.ts'],
+    }
+    const html = renderToString(
+      <ActorPanel
+        actors={[LEAD]}
+        mailbox={[]}
+        isLoading={false}
+        error={null}
+        onRetry={() => {}}
+        onSelectActor={() => {}}
+        onSelectActorRun={() => {}}
+        selectedRunId={20}
+        forest={[node(LEAD, { turns: [{ ...TURN_NEWEST, id: 3 }], delegatedRuns: [delegated] })]}
+      />,
+    )
+    expect(html).toContain('data-testid="actor-delegated"')
+    expect(html).toMatch(/data-testid="actor-delegated" data-run-id="20"/)
+    expect(html).toContain('aria-pressed="true"')
+    expect(textOf(html)).toContain('Run #20')
+    expect(textOf(html)).toContain('5m 05s · 860 in / 160 out')
   })
 })

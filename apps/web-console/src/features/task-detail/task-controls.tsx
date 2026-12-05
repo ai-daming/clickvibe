@@ -15,7 +15,7 @@
  *   reuses the same Idempotency-Key; the key/body choice stays in the page.
  */
 
-import type { PlannedAction, TaskActionId, TaskState } from './task-detail-model'
+import type { HeldActionRetry, PlannedAction, TaskActionId, TaskState } from './task-detail-model'
 import { describePendingEffect, humanizeTaskState, parsePendingEffect, validateActionText } from './task-detail-model'
 
 /** Controlled drafts keyed by action id; owned by the page. */
@@ -25,9 +25,16 @@ export interface ActionFailureView {
   actionId: TaskActionId
   actionLabel: string
   message: string
+  /** Separate recovery guidance from the CURRENT fresh snapshot (or null while pending/failed). */
+  recovery: string | null
   /** True when the outcome is unknown (network/5xx/malformed). */
   ambiguous: boolean
+  /** The persisted hold for the failed ambiguous intent, kept for recovery derivation. */
+  hold: HeldActionRetry | null
 }
+
+/** How a held ambiguous attempt resolves against the current snapshot. */
+export type HeldResolutionView = { kind: 'reuse' } | { kind: 'blocked'; reason: string }
 
 export interface TaskControlsProps {
   state: TaskState
@@ -36,8 +43,13 @@ export interface TaskControlsProps {
   plan: PlannedAction[]
   busyAction: TaskActionId | null
   failure: ActionFailureView | null
-  /** Action id whose held ambiguous retry still matches this snapshot. */
-  heldRetry: TaskActionId | null
+  /**
+   * Held ambiguous-attempt resolution per action id (only present on a fresh
+   * snapshot): 'reuse' offers the same-key retry note; 'blocked' disables the
+   * button for the identical draft with the reason. An edited draft has no
+   * entry and stays submittable.
+   */
+  heldResolutions?: Partial<Record<TaskActionId, HeldResolutionView>> | undefined
   /** False while waiting for the first successful snapshot after a failure. */
   snapshotFresh: boolean
   drafts: ActionDrafts
@@ -51,8 +63,21 @@ export function updateDraft(drafts: ActionDrafts, actionId: TaskActionId, value:
   return { ...drafts, [actionId]: value }
 }
 
+/**
+ * The failed action's preserved draft, rendered read-only inside the alert
+ * once the action (and with it its live textarea) has disappeared from the
+ * refreshed plan; null while the draft is still editable in place.
+ */
+function preservedDraftOf(failure: ActionFailureView, plan: PlannedAction[], drafts: ActionDrafts): string | null {
+  const draft = drafts[failure.actionId] ?? ''
+  if (draft === '') return null
+  const action = plan.find((candidate) => candidate.id === failure.actionId)
+  if (action !== undefined && action.requiresText) return null
+  return draft
+}
+
 function globalDisabledReason(busyAction: TaskActionId | null, snapshotFresh: boolean): string | null {
-  if (!snapshotFresh) return 'Waiting for a fresh task snapshot after the last failure'
+  if (!snapshotFresh) return 'Waiting for a fresh task snapshot'
   if (busyAction !== null) return 'Another action is in flight'
   return null
 }
@@ -68,7 +93,7 @@ export function TaskControls({
   plan,
   busyAction,
   failure,
-  heldRetry,
+  heldResolutions,
   snapshotFresh,
   drafts,
   onDraftChange,
@@ -94,7 +119,7 @@ export function TaskControls({
             className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800"
             data-testid="controls-stale"
           >
-            Refreshing…
+            Snapshot stale
           </span>
         )}
       </div>
@@ -115,7 +140,17 @@ export function TaskControls({
           data-action={failure.actionId}
           className="wrap-anywhere rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs text-red-800"
         >
-          <p>{failure.message}</p>
+          <p data-testid="action-error-message">{failure.message}</p>
+          {failure.recovery !== null && failure.recovery !== '' && (
+            <p className="mt-1" data-testid="action-recovery">
+              {failure.recovery}
+            </p>
+          )}
+          {preservedDraftOf(failure, plan, drafts) !== null && (
+            <p className="mt-1" data-testid="action-error-draft">
+              Preserved draft: <span className="wrap-anywhere">{preservedDraftOf(failure, plan, drafts)}</span>
+            </p>
+          )}
           <button
             type="button"
             className="mt-1.5 min-h-7 rounded-md border border-red-300 bg-white px-2 py-0.5 font-medium hover:bg-red-100"
@@ -134,15 +169,17 @@ export function TaskControls({
       ) : (
         <ul className="flex min-w-0 flex-col gap-3" data-testid="controls-list">
           {plan.map((action) => {
+            const held = heldResolutions?.[action.id]
+            const heldBlocked = held?.kind === 'blocked'
             const disabled = !action.enabled || globalReason !== null
-            const reason = action.disabledReason ?? globalReason ?? ''
+            const reason = heldBlocked ? held.reason : (action.disabledReason ?? globalReason ?? '')
             const draft = drafts[action.id] ?? ''
             const validation = action.requiresText
               ? validateActionText(action, draft)
               : { ok: true as const, value: '' }
             const textBlocker = !disabled && !validation.ok ? validation.reason : null
-            const finalDisabled = disabled || textBlocker !== null
-            const title = finalDisabled ? reason || textBlocker || '' : action.hint
+            const finalDisabled = disabled || textBlocker !== null || heldBlocked
+            const title = heldBlocked ? reason : finalDisabled ? reason || textBlocker || '' : action.hint
             return (
               <li key={action.id} className="flex min-w-0 flex-col gap-1" data-action-item={action.id}>
                 {action.requiresText && (
@@ -179,9 +216,14 @@ export function TaskControls({
                   >
                     {busyAction === action.id ? 'Working…' : action.label}
                   </button>
-                  {heldRetry === action.id && !finalDisabled && (
+                  {held?.kind === 'reuse' && !finalDisabled && (
                     <span className="text-xs text-amber-800" data-testid="action-retry-note" data-action={action.id}>
                       Last outcome unknown — retrying reuses the same Idempotency-Key
+                    </span>
+                  )}
+                  {heldBlocked && (
+                    <span className="text-xs text-amber-800" data-testid="action-retry-blocked" data-action={action.id}>
+                      {held.reason}
                     </span>
                   )}
                 </div>

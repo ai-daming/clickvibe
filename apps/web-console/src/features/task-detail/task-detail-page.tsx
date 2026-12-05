@@ -36,33 +36,21 @@ import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
-import { type ActionDrafts, type ActionFailureView, TaskControls, updateDraft } from './task-controls'
+import { type ActionDrafts, type HeldResolutionView, TaskControls, updateDraft } from './task-controls'
+import { invalidateTaskQueries, taskActorsKey, taskDetailKey, useTaskActors, useTaskDetail } from './task-detail-api'
 import {
-  createActionIdempotencyKey,
-  invalidateTaskQueries,
-  postTaskAction,
-  taskActorsKey,
-  taskDetailKey,
-  useTaskActors,
-  useTaskDetail,
-} from './task-detail-api'
-import {
-  buildActionRequest,
-  describeActionFailure,
+  buildActorForest,
+  describeActionRecovery,
   describeRun,
   type EventRefreshScope,
   formatDuration,
   formatTimestamp,
   formatTokens,
-  type HeldActionRetry,
   humanizeTaskState,
-  isAmbiguousFailure,
   latestActorRunId,
   matchTaskEvent,
-  type PlannedAction,
   planTaskActions,
   resolveAttempt,
-  retryGuardFromSnapshot,
   selectRunId,
   stripLegacyDiagnostic,
   type TaskActionId,
@@ -73,6 +61,8 @@ import {
   toControlSnapshot,
   validateActionText,
 } from './task-detail-model'
+import { actionIntent, useTaskActions } from './use-task-actions'
+
 export interface TaskDetailPageProps {
   taskId: string
   LogPanel: ComponentType<{ taskId: string; runId: number; backend?: string }>
@@ -121,113 +111,13 @@ const BADGE_TONES: Record<string, string> = {
   unknown: 'border-border bg-muted text-muted-foreground',
 }
 
-interface WriteState {
-  busyAction: TaskActionId | null
-  failure: ActionFailureView | null
-  held: ReadonlyMap<string, HeldActionRetry>
-}
-
-function actionIntent(action: PlannedAction, text: string): string {
-  return JSON.stringify([action.id, text])
-}
-
-function useTaskActions(taskId: string) {
-  const queryClient = useQueryClient()
-  const [write, setWrite] = useState<WriteState>({ busyAction: null, failure: null, held: new Map() })
-  const busy = useRef(false)
-  const held = useRef(new Map<string, HeldActionRetry>())
-
-  const submit = async (
-    renderedAction: PlannedAction,
-    rawText: string,
-    renderedDetail: TaskDetailData,
-  ): Promise<void> => {
-    if (busy.current) return
-    const session = useSessionStore.getState()
-    if (session.token === null) return
-    const isCurrentSession = () => useSessionStore.getState().sessionId === session.sessionId
-
-    // Reject clicks from a superseded render or an invalidated snapshot,
-    // including a refresh that is paused or has failed with cached data.
-    const query = queryClient.getQueryState<TaskDetailData>(taskDetailKey(taskId))
-    if (
-      query?.status !== 'success' ||
-      query.fetchStatus !== 'idle' ||
-      query.isInvalidated ||
-      query.data !== renderedDetail
-    )
-      return
-    const snapshot = toControlSnapshot(renderedDetail)
-    const action = planTaskActions(snapshot).find((candidate) => candidate.id === renderedAction.id)
-    if (!action?.enabled) return
-    const validation = validateActionText(action, rawText)
-    if (!validation.ok) return
-
-    // Holds are independent for each normalized draft. Dismissing a message
-    // or submitting a different draft cannot forget an unknown outcome.
-    const intent = actionIntent(action, validation.value)
-    const resolution = resolveAttempt(held.current.get(intent) ?? null, action, snapshot, validation.value)
-    if (resolution.kind === 'blocked') {
-      setWrite((current) => ({
-        ...current,
-        failure: { actionId: action.id, actionLabel: action.label, message: resolution.reason, ambiguous: false },
-      }))
-      return
-    }
-    const key = resolution.kind === 'reuse' ? resolution.key : createActionIdempotencyKey()
-    const body =
-      resolution.kind === 'reuse' ? resolution.body : buildActionRequest(action, snapshot, validation.value).body
-
-    busy.current = true
-    setWrite((current) => ({ ...current, busyAction: action.id, failure: null }))
-    let failure: ActionFailureView | null = null
-    try {
-      await postTaskAction({ token: session.token, taskId, endpoint: action.endpoint, body, idempotencyKey: key })
-      held.current.delete(intent)
-    } catch (cause) {
-      if (!isCurrentSession()) return
-      const diagnostic = asApiFailure(cause, session.token)
-      if (diagnostic.kind === 'unauthorized') {
-        useSessionStore.getState().expire(describeSessionFailure(diagnostic))
-        return
-      }
-      const ambiguous = isAmbiguousFailure(diagnostic)
-      if (ambiguous) {
-        held.current.set(intent, {
-          key,
-          endpoint: action.endpoint,
-          body,
-          text: validation.value,
-          guard: retryGuardFromSnapshot(snapshot),
-        })
-      } else {
-        held.current.delete(intent)
-      }
-      failure = {
-        actionId: action.id,
-        actionLabel: action.label,
-        message: describeActionFailure(action.label, diagnostic),
-        ambiguous,
-      }
-    } finally {
-      if (isCurrentSession()) {
-        invalidateTaskQueries(queryClient, taskId)
-        setWrite({ busyAction: null, failure, held: new Map(held.current) })
-      }
-      busy.current = false
-    }
-  }
-
-  const dismissFailure = () => setWrite((current) => ({ ...current, failure: null }))
-  return { write, submit, dismissFailure }
-}
-
 /**
  * The task detail page. Stable testids: `task-detail-page`, `back-link`,
  * `task-state-badge`, `task-revision`, `task-tabs`, `panel-logs`,
- * `panel-actors`, `panel-details`, `tab-<id>`, `run-list`, `run-select`,
- * `selected-run`, `review-report`, `attention-card`, `log-panel-container`,
- * `task-retry`, `task-refresh-error`.
+ * `panel-actors`, `panel-details`, `tab-<id>`, `run-list`, `run-node`,
+ * `run-children`, `run-select`, `selected-run`, `review-report`,
+ * `attention-card`, `log-panel-container`, `task-retry`,
+ * `task-refresh-error`.
  */
 export function TaskDetailPage(props: TaskDetailPageProps) {
   return <TaskDetail key={props.taskId} {...props} />
@@ -250,16 +140,38 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
 
   const snapshotFresh = detailQuery.isSuccess && detailQuery.fetchStatus === 'idle'
   const refreshFailed = detail !== null && detailQuery.isError
-  const heldRetry =
-    snapshot === null
-      ? null
-      : (planTaskActions(snapshot).find((action) => {
-          const text = drafts[action.id] ?? ''
-          const validated = validateActionText(action, text)
-          if (!validated.ok) return false
-          const hold = write.held.get(actionIntent(action, validated.value))
-          return hold !== undefined && resolveAttempt(hold, action, snapshot, text).kind === 'reuse'
-        })?.id ?? null)
+  // Held ambiguous-attempt resolution per action, mirroring the submit policy
+  // exactly (plan enabled-ness, guarded revision/attention/effect, byte-exact
+  // body). Only computed on a FRESH snapshot: while the refresh is pending or
+  // has failed with cached data there is no retry offer at all. An edited
+  // draft has no hold under its new intent and stays submittable.
+  const heldResolutions = useMemo(() => {
+    if (snapshot === null || !snapshotFresh) return {}
+    const map: Partial<Record<TaskActionId, HeldResolutionView>> = {}
+    for (const action of planTaskActions(snapshot)) {
+      const text = drafts[action.id] ?? ''
+      const validated = validateActionText(action, text)
+      if (!validated.ok) continue
+      const hold = write.held.get(actionIntent(action, validated.value))
+      if (hold === undefined) continue
+      const resolution = resolveAttempt(hold, action, snapshot, text)
+      if (resolution.kind === 'reuse') map[action.id] = { kind: 'reuse' }
+      else if (resolution.kind === 'blocked') map[action.id] = { kind: 'blocked', reason: resolution.reason }
+    }
+    return map
+  }, [snapshot, snapshotFresh, drafts, write.held])
+
+  // Recovery for an ambiguous failure is derived at RENDER time from the
+  // CURRENT fresh snapshot under the exact submit policy: a later SSE or
+  // query refresh immediately re-evaluates (and suppresses) a stale replay.
+  // No separate readback GET is issued; while the snapshot is pending or a
+  // cached refresh failed, the original failure stays untouched.
+  const failureView = useMemo(() => {
+    const failure = write.failure
+    if (failure === null || failure.hold === null) return failure
+    if (!snapshotFresh || snapshot === null) return failure
+    return { ...failure, recovery: describeActionRecovery(failure.actionLabel, failure.hold, snapshot) }
+  }, [write.failure, snapshotFresh, snapshot])
 
   // Task-scoped SSE refreshes: match by payload with an early return before
   // parsing unrelated/log progress; a resync invalidates the whole snapshot.
@@ -294,17 +206,10 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
   const runId = selectRunId(runs, selectedRun)
   const selected = runs.find((run) => run.id === runId) ?? null
   const actors = actorsQuery.data?.actors ?? []
-  // Each actor's individually recorded turns in the shared namespace, newest
-  // first, so the panel can offer the latest-actor button plus one button
-  // per older turn.
-  const actorTurns = useMemo(() => {
-    const map = new Map<string, TaskRun[]>()
-    for (const actor of actors) {
-      const own = runs.filter((run) => run.actor_id === actor.id).sort((a, b) => b.id - a.id)
-      map.set(actor.id, own)
-    }
-    return map
-  }, [actors, runs])
+  // Lead → Worker/Reviewer actor forest from flat parent_run_id evidence:
+  // turns grouped/sorted per actor, unanimous cross-actor parents nested,
+  // everything unresolved kept as a visible root.
+  const forest = useMemo(() => buildActorForest(actors, runs), [actors, runs])
 
   /**
    * Selecting a run (actor card, actor turn or legacy selector) lands in the
@@ -474,7 +379,7 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
               onSelectActor={selectActor}
               onSelectActorRun={selectRun}
               selectedRunId={runId}
-              turns={actorTurns}
+              forest={forest}
             />
           </div>
         </div>
@@ -536,7 +441,9 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
           data-testid="panel-details"
         >
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
-            {refreshFailed && <TaskRefreshError onRetry={() => void detailQuery.refetch()} />}
+            {refreshFailed && (
+              <TaskRefreshError failure={asApiFailure(detailQuery.error)} onRetry={() => void detailQuery.refetch()} />
+            )}
             {detail === null ? (
               detailQuery.isError ? (
                 <TaskReadError failure={asApiFailure(detailQuery.error)} onRetry={() => void detailQuery.refetch()} />
@@ -559,8 +466,8 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
                       pendingEffect={snapshot.task.pending_effect ?? ''}
                       plan={planTaskActions(snapshot)}
                       busyAction={write.busyAction}
-                      failure={write.failure}
-                      heldRetry={heldRetry}
+                      failure={failureView}
+                      heldResolutions={heldResolutions}
                       snapshotFresh={snapshotFresh}
                       drafts={drafts}
                       onDraftChange={(actionId, value) =>
@@ -775,11 +682,12 @@ function TaskOverview({
 }
 
 /**
- * Local actionable retry for a failed refresh after a write: cached data
- * stays on screen, so this banner explains the staleness and re-runs the
- * detail query.
+ * Local actionable retry for a failed refresh: cached data stays on screen,
+ * so this generic banner explains the staleness with the actual redacted GET
+ * failure cause and re-runs the detail query. It never attributes the
+ * failure to a previous action.
  */
-export function TaskRefreshError({ onRetry }: { onRetry: () => void }) {
+export function TaskRefreshError({ failure, onRetry }: { failure: ApiFailure | null; onRetry: () => void }) {
   return (
     <div
       role="status"
@@ -787,9 +695,13 @@ export function TaskRefreshError({ onRetry }: { onRetry: () => void }) {
       className="wrap-anywhere rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-800"
     >
       <p>
-        The refresh after the last action failed — the snapshot below may be outdated. Review it before acting, or retry
-        the refresh.
+        The task refresh failed — the snapshot below may be outdated. Review it before acting, or retry the refresh.
       </p>
+      {failure !== null && (
+        <p className="wrap-anywhere mt-1" data-testid="task-refresh-error-cause">
+          {describeSessionFailure(failure)}
+        </p>
+      )}
       <button
         type="button"
         onClick={onRetry}

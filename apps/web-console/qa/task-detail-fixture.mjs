@@ -11,11 +11,21 @@
 // - Actor `actor-worker-1` owns turns 9 and 15, so "latest associated run"
 //   must resolve to 15 (highest ID), not the first list entry.
 // - Run 20 is the newest run overall and is the default selection.
+// - The Lead → Worker/Reviewer actor hierarchy in the ActorPanel derives
+//   from flat `parent_run_id` evidence only: run 20 (actor-reviewer) and
+//   turn 15 (actor-worker-1) both point at run 3 (actor-lead), so BOTH the
+//   reviewer li and the worker li nest inside the lead li; the parentless
+//   legacy turn 9 alone would leave the worker as a root. The soak run 18
+//   is actorless and undelegated, so it stays in the flat run
+//   list/selector only.
+// - Counts stay honest: legacy turn 9 was interrupted before finishing
+//   ("—", no duration), while finished turns show recorded durations.
 
 export const TASK_ID = 'qa-task-270'
 export const OTHER_TASK_ID = 'qa-task-other'
 export const MISSING_TASK_ID = 'qa-task-missing'
-const ACTOR_ID = 'actor-worker-1'
+/** The fixture worker actor id (the lead/reviewer ids are literal strings). */
+export const ACTOR_ID = 'actor-worker-1'
 export const TOKEN = 'fixture-valid-token'
 export const TOKEN_KEY = 'clickvibe.console.token'
 
@@ -174,12 +184,16 @@ const RUNS = [
     duration_ms: 252000,
     started_at: '2026-02-10T08:01:00Z',
     finished_at: '2026-02-10T08:05:12Z',
-    actor_id: '',
+    actor_id: 'actor-lead',
     trigger_kind: 'task',
     role: 'lead',
     stage: 'plan',
   },
   {
+    // Legacy actor turn interrupted before its result was recorded: no
+    // finished_at/duration, so per-turn counts must show an honest "—". It
+    // also carries no parent_run_id: conservative legacy evidence, so the
+    // worker actor's nesting rests solely on turn 15.
     id: 9,
     task_id: TASK_ID,
     status: 'interrupted',
@@ -192,9 +206,8 @@ const RUNS = [
     changed_files: [],
     tokens_in: 40,
     tokens_out: 12,
-    duration_ms: 2100,
+    duration_ms: 0,
     started_at: '2026-02-10T08:10:00Z',
-    finished_at: '2026-02-10T08:10:02Z',
     actor_id: ACTOR_ID,
     trigger_kind: 'turn',
     role: 'worker',
@@ -208,6 +221,7 @@ const RUNS = [
     session_id: 'qa-session-15',
     pid: 103,
     attempt: 1,
+    parent_run_id: 3,
     target_files: ['src/routes/app-routes.tsx'],
     changed_files: ['src/features/task-detail/task-detail-route.tsx'],
     tokens_in: 610,
@@ -221,7 +235,8 @@ const RUNS = [
   },
   {
     // Many-line soak run (exactly SOAK_RUN_LINES NDJSON rows, fifty pages),
-    // reached only via the legacy selector; its ID stays below run 20 so the
+    // reached only via the legacy selector; actorless and undelegated, so it
+    // stays in the flat run list/selector. Its ID stays below run 20 so the
     // default selection is unchanged. The log window below matches the
     // per-line soak timestamps (06:00:00Z + one second per line).
     id: 18,
@@ -245,6 +260,9 @@ const RUNS = [
     stage: 'soak',
   },
   {
+    // Reviewer run owned by the reviewer actor, delegated by the lead plan
+    // run (parent_run_id 3) — the parent evidence that nests the reviewer
+    // actor li inside the lead actor li.
     id: 20,
     task_id: TASK_ID,
     status: 'done',
@@ -253,6 +271,7 @@ const RUNS = [
     session_id: 'qa-session-20',
     pid: 104,
     attempt: 1,
+    parent_run_id: 3,
     target_files: ['src/routes/app-routes.tsx'],
     changed_files: ['src/routes/app-routes.tsx', 'src/components/app-shell.tsx'],
     tokens_in: 860,
@@ -260,7 +279,7 @@ const RUNS = [
     duration_ms: 305000,
     started_at: '2026-02-10T09:20:00Z',
     finished_at: '2026-02-10T09:25:05Z',
-    actor_id: '',
+    actor_id: 'actor-reviewer',
     trigger_kind: 'task',
     role: 'reviewer',
     stage: 'review',
@@ -283,6 +302,40 @@ const ACTORS = [
     last_summary: 'Wired the route to the lazy detail feature.',
     created_at: '2026-02-10T08:00:00Z',
     updated_at: '2026-02-10T09:01:01Z',
+    closed_at: ZERO_TIME,
+  },
+  {
+    id: 'actor-lead',
+    role: 'lead',
+    label: 'lead · task orchestration',
+    backend: 'codex',
+    model: 'gpt-5',
+    state: 'idle',
+    worktree_path: '',
+    base_sha: '0123456789abcdef0123456789abcdef01234567',
+    target_files: ['src/routes/app-routes.tsx'],
+    changed_files: ['src/routes/app-routes.tsx'],
+    last_action: 'plan',
+    last_summary: 'Planned the task detail route and panels.',
+    created_at: '2026-02-10T08:00:00Z',
+    updated_at: '2026-02-10T08:05:12Z',
+    closed_at: ZERO_TIME,
+  },
+  {
+    id: 'actor-reviewer',
+    role: 'reviewer',
+    label: 'reviewer · review gate',
+    backend: 'codex',
+    model: 'gpt-5',
+    state: 'idle',
+    worktree_path: '',
+    base_sha: '0123456789abcdef0123456789abcdef01234567',
+    target_files: ['src/routes/app-routes.tsx'],
+    changed_files: ['src/routes/app-routes.tsx', 'src/components/app-shell.tsx'],
+    last_action: 'review',
+    last_summary: 'Findings recorded in the review report.',
+    created_at: '2026-02-10T08:00:00Z',
+    updated_at: '2026-02-10T09:25:05Z',
     closed_at: ZERO_TIME,
   },
 ]

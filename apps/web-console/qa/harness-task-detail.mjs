@@ -5,7 +5,24 @@
 // committed fixture state in ./task-detail-fixture.mjs. Every button runs a
 // self-contained assertion group and publishes a "… ok" status string that
 // the scenario asserts verbatim (grouped statuses, like harness-shell).
-import { MISSING_TASK_ID, REPLY_TEXT, SOAK_RUN_LINES, TASK_ID, TOKEN, TOKEN_KEY } from './task-detail-fixture.mjs'
+//
+// Two scenario files drive it:
+// - task-detail.scenario.json — layout, logs, SSE, selection, legal write,
+//   the 10k soak run and the desktop columns;
+// - task-detail-actions.scenario.json — the Lead → Worker/Reviewer run
+//   hierarchy with honest counts, plus the action-failure policy (409
+//   conflict, 500 with explicit same-key replay, applied-but-discarded
+//   response with snapshot GET readback, failing refresh) using per-frame
+//   fetch interception so no real 4xx/5xx ever reaches the wire.
+import {
+  ACTOR_ID,
+  MISSING_TASK_ID,
+  REPLY_TEXT,
+  SOAK_RUN_LINES,
+  TASK_ID,
+  TOKEN,
+  TOKEN_KEY,
+} from './task-detail-fixture.mjs'
 
 // The console's run-log page size (run-log-api.ts PAGE_SIZE): every log page
 // fetch is offset=N&limit=200, so the committed soak run spans exactly
@@ -142,6 +159,12 @@ function buttonByText(frame, text) {
 async function emit(kind, runId) {
   const query = runId === undefined ? 'kind=' + kind : `kind=${kind}&task_id=${TASK_ID}&run_id=${runId}`
   return fetch('/qa/emit?' + query).then((res) => res.json())
+}
+
+/** Pristine fixture task state + empty request log for one flow. */
+async function resetFixture() {
+  await fetch('/qa/reset-fixture').then((res) => res.json())
+  await fetch('/qa/reset')
 }
 
 // --- Boot: every frame reaches the login gate ------------------------------
@@ -430,13 +453,16 @@ async function flowActor() {
       Boolean,
     )
     if (!textOf(FRAME_390, '[data-testid="actor-list"]').includes('2 turns')) problems.push('turn count missing')
-    const turnButton = (runId) => q(FRAME_390, `[data-testid="actor-turn"][data-run-id="${runId}"]`)
+    // The worker actor's own card and turns — the lead/reviewer actors also
+    // render latest buttons, so generic selectors are scoped explicitly.
+    const workerCard = (selector) => q(FRAME_390, `[data-testid="actor-item"][data-actor-id="${ACTOR_ID}"] ${selector}`)
+    const turnButton = (runId) => workerCard(`[data-testid="actor-turn"][data-run-id="${runId}"]`)
     if (!turnButton(15) || !turnButton(9)) problems.push('individual turn buttons missing')
     const logsTab = () => q(FRAME_390, '[data-testid="tab-logs"]')
 
     // Latest associated run (highest shared run ID) from the ActorPanel.
     const beforeLatest = await requests()
-    clickIn(FRAME_390, '[data-testid="actor-latest"]')
+    clickIn(FRAME_390, `[data-testid="actor-item"][data-actor-id="${ACTOR_ID}"] [data-testid="actor-latest"]`)
     await waitFor(() => q(FRAME_390, '[data-testid="run-select"]')?.value === '15', Boolean)
     if (doc(FRAME_390).activeElement !== logsTab()) problems.push('logs tab not focused after latest selection')
     if (logsTab()?.getAttribute('aria-selected') !== 'true') problems.push('logs tab not selected')
@@ -484,7 +510,7 @@ async function flowActor() {
     }
     // Pressed states: the individual turn is pressed, the latest button is not.
     if (turnButton(9)?.getAttribute('aria-pressed') !== 'true') problems.push('turn 9 not pressed')
-    if (q(FRAME_390, '[data-testid="actor-latest"]')?.getAttribute('aria-pressed') !== 'false') {
+    if (workerCard('[data-testid="actor-latest"]')?.getAttribute('aria-pressed') !== 'false') {
       problems.push('latest button pressed while an older turn is selected')
     }
     if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
@@ -521,10 +547,372 @@ async function flowSelect() {
   }
 }
 
+// --- F1: Lead → Worker/Reviewer actor hierarchy with honest counts ----------
+// The ActorPanel nests the reviewer actor li inside the lead actor li via
+// flat parent_run_id evidence (run 20 → run 3), keeps the worker as a root,
+// and the legacy selector + flat run list still reach every run.
+async function flowHierarchy() {
+  try {
+    await waitForPage(FRAME_DESK)
+    await waitFor(() => qa(FRAME_DESK, '[data-testid="actor-item"]').length > 0, Boolean)
+    const problems = []
+    const actorItem = (id) => q(FRAME_DESK, `[data-testid="actor-item"][data-actor-id="${id}"]`)
+    // Real actor IDs for lead/worker/reviewer, each present exactly once.
+    for (const id of ['actor-lead', ACTOR_ID, 'actor-reviewer']) {
+      const matches = qa(FRAME_DESK, `[data-testid="actor-item"][data-actor-id="${id}"]`).length
+      if (matches !== 1) problems.push('actor li ' + id + ' x' + matches)
+    }
+    const depthOf = (id) => actorItem(id)?.getAttribute('data-depth')
+    if (depthOf('actor-lead') !== '0') problems.push('lead depth ' + depthOf('actor-lead'))
+    // The reviewer li AND the worker li are NESTED inside the lead li (run
+    // 20's and turn 15's parent_run_id 3 resolve to the lead actor).
+    const leadChildren = actorItem('actor-lead')?.querySelectorAll(
+      '[data-testid="actor-children"] > [data-testid="actor-item"]',
+    )
+    const nestedIds = [...(leadChildren ?? [])].map((li) => li.getAttribute('data-actor-id')).sort()
+    if (JSON.stringify(nestedIds) !== JSON.stringify([ACTOR_ID, 'actor-reviewer'].sort())) {
+      problems.push('lead nested children ' + JSON.stringify(nestedIds))
+    }
+    if (depthOf('actor-reviewer') !== '1') problems.push('reviewer depth ' + depthOf('actor-reviewer'))
+    if (depthOf(ACTOR_ID) !== '1') problems.push('worker nested depth ' + depthOf(ACTOR_ID))
+    // Exactly one nesting level under the lead; no deeper actors exist.
+    const reviewerNested = actorItem('actor-reviewer')?.querySelector('[data-testid="actor-children"]')
+    if (reviewerNested !== null && reviewerNested !== undefined) problems.push('unexpected deeper nesting')
+    // Real actor IDs drive the run association: latest buttons per actor.
+    const latestOf = (id) => actorItem(id)?.querySelector('[data-testid="actor-latest"]')?.getAttribute('data-run-id')
+    if (latestOf('actor-lead') !== '3') problems.push('lead latest ' + latestOf('actor-lead'))
+    if (latestOf(ACTOR_ID) !== '15') problems.push('worker latest ' + latestOf(ACTOR_ID))
+    if (latestOf('actor-reviewer') !== '20') problems.push('reviewer latest ' + latestOf('actor-reviewer'))
+    // Honest counts: finished durations, interrupted turn as an em dash.
+    const totalsOf = (id) =>
+      textOf(FRAME_DESK, `[data-testid="actor-item"][data-actor-id="${id}"] [data-testid="actor-totals"]`)
+    const leadTotals = totalsOf('actor-lead')
+    if (leadTotals !== '1 turn · 4m 12s · 1.2k in / 340 out · 1 file changed')
+      problems.push('lead totals ' + leadTotals)
+    const workerTotals = totalsOf(ACTOR_ID)
+    if (workerTotals !== '2 turns · — · 650 in / 216 out · 1 file changed')
+      problems.push('worker totals ' + workerTotals)
+    const reviewerTotals = totalsOf('actor-reviewer')
+    if (reviewerTotals !== '1 turn · 5m 05s · 860 in / 160 out · 2 files changed') {
+      problems.push('reviewer totals ' + reviewerTotals)
+    }
+    const turn9 = textOf(FRAME_DESK, '[data-testid="actor-turn"][data-run-id="9"]')
+    if (!turn9.includes('— · 40 in / 12 out')) problems.push('turn 9 counts ' + turn9)
+    const turn15 = textOf(FRAME_DESK, '[data-testid="actor-turn"][data-run-id="15"]')
+    if (!turn15.includes('1m 01s · 610 in / 204 out')) problems.push('turn 15 counts ' + turn15)
+    // The direct legacy selector + flat run list still reach every run.
+    const options = qa(FRAME_DESK, '[data-testid="run-select"] option').map((option) => option.value)
+    if (JSON.stringify(options) !== JSON.stringify(['3', '9', '15', '18', '20'])) {
+      problems.push('selector options ' + JSON.stringify(options))
+    }
+    if (qa(FRAME_DESK, '[data-testid="run-item"]').length !== 5) problems.push('flat run items changed')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-hierarchy', true, 'hierarchy ok')
+  } catch (error) {
+    mark('m-hierarchy', false, 'hierarchy FAIL: ' + error.message)
+  }
+}
+
+// --- F2: action-failure policy (per-frame fetch interception) ---------------
+//
+// The wrapper answers ONLY the scripted failure cases in-page (a real 4xx/5xx
+// would be reported by the QA driver); everything else passes through to the
+// fixture server, whose request log proves what actually reached the daemon.
+function installActionWrapper(frame) {
+  const W = win(frame)
+  if (W.__qaActionWrapper) return W.__qaAction
+  const originalFetch = W.fetch.bind(W)
+  const state = {
+    post: 'passthrough',
+    detailGet: 'passthrough',
+    posts: [],
+    appliedRevision: null,
+    detailGets: 0,
+  }
+  const errorResponse = (status, code, message) =>
+    new W.Response(JSON.stringify({ error: { code, message } }), {
+      status,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    })
+  const wrapped = (input, init) => {
+    const url = new URL(String(input), W.location.origin)
+    const method = (init && init.method) || 'GET'
+    if (method === 'GET' && url.pathname === `/api/v1/tasks/${TASK_ID}`) state.detailGets += 1
+    if (method === 'POST' && url.pathname === `/api/v1/tasks/${TASK_ID}/reply`) {
+      state.posts.push({
+        key: new Headers((init && init.headers) || undefined).get('Idempotency-Key'),
+        body: String((init && init.body) ?? ''),
+      })
+      if (state.post === '409') {
+        return Promise.resolve(
+          errorResponse(409, 'stale_state', 'attention already resolved; retry check password=fixture-secret'),
+        )
+      }
+      if (state.post === '500') {
+        return Promise.resolve(errorResponse(500, 'internal_error', 'verifier crashed for password=fixture-secret'))
+      }
+      if (state.post === 'lost-response') {
+        // Forward the write to the real fixture server, confirm it applied,
+        // then discard the response: the page must treat the outcome as
+        // unknown and recover through the snapshot GET readback.
+        return originalFetch(input, init).then(async (response) => {
+          if (response.ok) {
+            const payload = await response.json()
+            state.appliedRevision = payload && payload.task ? payload.task.revision : null
+          }
+          throw new TypeError('Failed to fetch')
+        })
+      }
+    }
+    if (method === 'GET' && url.pathname === `/api/v1/tasks/${TASK_ID}` && state.detailGet === '500') {
+      return Promise.resolve(errorResponse(500, 'internal_error', 'snapshot unavailable for password=fixture-secret'))
+    }
+    return originalFetch(input, init)
+  }
+  W.__qaActionWrapper = true
+  W.fetch = wrapped
+  W.__qaAction = state
+  return state
+}
+
+/**
+ * Reset the fixture and drive the app back onto the pristine needs_input
+ * snapshot through a real task.updated SSE frame (no navigation, so the QA
+ * report stays free of aborted in-flight requests). The interception rules
+ * are armed only after the app has settled on the fresh snapshot.
+ */
+async function beginActionFlow(rules) {
+  await resetFixture()
+  const state = installActionWrapper(FRAME_390)
+  Object.assign(state, {
+    post: 'passthrough',
+    detailGet: 'passthrough',
+    posts: [],
+    appliedRevision: null,
+    detailGets: 0,
+  })
+  await emit('updated')
+  await waitFor(() => {
+    const refreshing = q(FRAME_390, '[data-testid="controls-stale"]') !== null
+    return !refreshing && q(FRAME_390, '[data-testid="action-reply"]') !== null
+  }, Boolean)
+  // A previous flow's failure note must not leak into this flow's assertions.
+  if (q(FRAME_390, '[data-testid="action-error-dismiss"]') !== null) {
+    clickIn(FRAME_390, '[data-testid="action-error-dismiss"]')
+    await waitFor(
+      () => q(FRAME_390, '[data-testid="action-error"]'),
+      (el) => el === null,
+    )
+  }
+  Object.assign(state, rules)
+  state.detailGets = 0
+  clickIn(FRAME_390, '[data-testid="tab-controls"]')
+  await waitFor(() => q(FRAME_390, '[data-testid="action-reply"]') !== null, Boolean)
+  return state
+}
+
+function assertBoundedSingleLine(problems, diagnostic) {
+  if (/[\r\n]/.test(diagnostic) || diagnostic.length > 300) problems.push('not a bounded single line')
+  if (diagnostic.includes('did not reach the daemon')) problems.push('claimed the daemon missed the write')
+}
+
+/** Server-provided failure bodies carry the fixture secret; check redaction. */
+function assertRedacted(problems, diagnostic) {
+  if (!diagnostic.includes('password=***')) problems.push('secret not redacted')
+  if (diagnostic.includes('fixture-secret')) problems.push('secret leaked')
+}
+
+const realReplyPosts = (entries) =>
+  countMatching(entries, (entry) => entry.method === 'POST' && entry.path === `/api/v1/tasks/${TASK_ID}/reply`)
+
+// --- F2 409: definitive conflict, redacted cause, no unconditional retry -----
+async function flowConflict409() {
+  try {
+    const state = await beginActionFlow({ post: '409' })
+    typeInto(FRAME_390, '[data-testid="action-text-reply"]', REPLY_TEXT)
+    clickIn(FRAME_390, '[data-testid="action-reply"]')
+    await waitFor(
+      () => textOf(FRAME_390, '[data-testid="action-error-message"]'),
+      (text) => text.length > 0,
+    )
+    const diagnostic = textOf(FRAME_390, '[data-testid="action-error-message"]')
+    const problems = []
+    if (!diagnostic.includes('HTTP 409') || !diagnostic.includes('stale_state')) problems.push('missing 409 detail')
+    if (!diagnostic.includes('refresh the task and review the new state')) problems.push('no recovery guidance')
+    if (diagnostic.includes('then retry')) problems.push('unconditional retry guidance')
+    assertBoundedSingleLine(problems, diagnostic)
+    assertRedacted(problems, diagnostic)
+    if (textOf(FRAME_390, '[data-testid="action-text-reply"]') !== REPLY_TEXT) problems.push('draft was not preserved')
+    if (state.posts.length !== 1) problems.push('expected exactly one POST, saw ' + state.posts.length)
+    if (q(FRAME_390, '[data-testid="action-retry-note"]') !== null) {
+      problems.push('a definitive conflict must not offer a same-key replay')
+    }
+    // Definitive 4xx rejections get no recovery description of their own.
+    if (q(FRAME_390, '[data-testid="action-recovery"]') !== null) problems.push('unexpected recovery for a 409')
+    // Phase-valid recovery: after the automatic refresh the needs_input
+    // controls return with the same open attention.
+    await waitFor(() => q(FRAME_390, '[data-testid="action-reply"]')?.disabled === false, Boolean)
+    if (textOf(FRAME_390, '[data-testid="controls-state"]') !== 'Needs input') {
+      problems.push('controls state ' + textOf(FRAME_390, '[data-testid="controls-state"]'))
+    }
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-conflict409', true, 'conflict 409 ok')
+  } catch (error) {
+    mark('m-conflict409', false, 'conflict 409 FAIL: ' + error.message)
+  }
+}
+
+// --- F2 500: unknown outcome, one POST, explicit retry offer after refresh ---
+// The exact-body/same-key replay itself is proven in unit tests; the browser
+// case only verifies the OFFER that appears once the refresh settles.
+async function flowReplay500() {
+  try {
+    const state = await beginActionFlow({ post: '500' })
+    typeInto(FRAME_390, '[data-testid="action-text-reply"]', REPLY_TEXT)
+    clickIn(FRAME_390, '[data-testid="action-reply"]')
+    await waitFor(
+      () => textOf(FRAME_390, '[data-testid="action-recovery"]'),
+      (text) => text.includes('unchanged (rev 11'),
+    )
+    const diagnostic = textOf(FRAME_390, '[data-testid="action-error-message"]')
+    const recovery = textOf(FRAME_390, '[data-testid="action-recovery"]')
+    const problems = []
+    if (!diagnostic.includes('HTTP 500') || !diagnostic.includes('internal_error')) problems.push('missing 500 detail')
+    if (!diagnostic.includes('outcome is unknown')) problems.push('no unknown-outcome framing')
+    if (!diagnostic.includes('verifier crashed for password=***')) problems.push('original cause missing')
+    assertBoundedSingleLine(problems, diagnostic)
+    assertRedacted(problems, diagnostic)
+    // Recovery is a SEPARATE element from the original cause, so truncation
+    // cannot hide either.
+    if (!recovery.includes('unchanged (rev 11, Needs input)')) problems.push('readback recovery missing')
+    if (!recovery.includes('Idempotency-Key')) problems.push('no replay key guidance')
+    if (textOf(FRAME_390, '[data-testid="action-text-reply"]') !== REPLY_TEXT) problems.push('draft was not preserved')
+    if (state.posts.length !== 1) problems.push('expected exactly one POST, saw ' + state.posts.length)
+    if (q(FRAME_390, '[data-testid="action-retry-note"]') === null) problems.push('held replay note missing')
+    if (q(FRAME_390, '[data-testid="action-retry-blocked"]') !== null) {
+      problems.push('unchanged snapshot must not block the held draft')
+    }
+    if (state.detailGets !== 1) {
+      problems.push('expected exactly one refresh GET through the task query, saw ' + state.detailGets)
+    }
+    // No automatic second write: the POST count stays at one after settling.
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 800))
+    if (state.posts.length !== 1) problems.push('an automatic retry POST was sent')
+    mark('m-replay500', true, 'replay 500 ok')
+  } catch (error) {
+    mark('m-replay500', false, 'replay 500 FAIL: ' + error.message)
+  }
+}
+
+// --- F2 lost response: write applied, response discarded, query refreshes ---
+async function flowLostResponse() {
+  try {
+    const state = await beginActionFlow({ post: 'lost-response' })
+    typeInto(FRAME_390, '[data-testid="action-text-reply"]', REPLY_TEXT)
+    clickIn(FRAME_390, '[data-testid="action-reply"]')
+    await waitFor(
+      () => textOf(FRAME_390, '[data-testid="action-error-message"]'),
+      (text) => text.length > 0,
+    )
+    const diagnostic = textOf(FRAME_390, '[data-testid="action-error-message"]')
+    const problems = []
+    if (!diagnostic.includes('could not be confirmed')) problems.push('no unconfirmed framing')
+    if (!diagnostic.includes('outcome is unknown')) problems.push('no unknown-outcome framing')
+    if (!diagnostic.includes('Failed to fetch')) problems.push('real cause missing')
+    if (diagnostic.includes('Idempotency-Key')) problems.push('original failure offered replay on an advanced task')
+    assertBoundedSingleLine(problems, diagnostic)
+    if (diagnostic.includes('fixture-valid-token')) problems.push('token echoed back')
+    // The write DID reach the fixture before the response was discarded.
+    if (state.appliedRevision !== 12) problems.push('fixture did not record the applied write')
+    if (state.posts.length !== 1) problems.push('expected exactly one POST, saw ' + state.posts.length)
+    // The invalidated task query refreshes status and phase in order.
+    await waitFor(
+      () => textOf(FRAME_390, '[data-testid="task-revision"]'),
+      (text) => text === 'rev 12',
+    )
+    // Recovery is described from the CURRENT fresh snapshot: the reply action
+    // is gone in the Running phase, so no retry offer is rendered.
+    await waitFor(
+      () => textOf(FRAME_390, '[data-testid="action-recovery"]'),
+      (text) => text.includes('no longer available while the task is running'),
+    )
+    if (textOf(FRAME_390, '[data-testid="controls-state"]') !== 'Running') {
+      problems.push('controls did not reach Running')
+    }
+    if (q(FRAME_390, '[data-testid="action-steer"]') === null) problems.push('steer control missing')
+    if (q(FRAME_390, '[data-testid="action-text-reply"]') !== null) {
+      problems.push('answered reply control still offered')
+    }
+    if (q(FRAME_390, '[data-testid="action-retry-note"]') !== null) {
+      problems.push('stale replay note on an advanced task')
+    }
+    // The preserved draft stays visible read-only inside the alert.
+    if (q(FRAME_390, '[data-testid="action-error-draft"]') === null) problems.push('preserved draft missing')
+    if (!textOf(FRAME_390, '[data-testid="action-error-draft"]').includes(REPLY_TEXT)) {
+      problems.push('preserved draft lost its text')
+    }
+    const recorded = await requests()
+    if (realReplyPosts(recorded) !== 1) problems.push('expected one real POST, saw ' + realReplyPosts(recorded))
+    if (state.detailGets < 1) problems.push('refresh GET through the task query missing')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-lost-response', true, 'lost response ok')
+  } catch (error) {
+    mark('m-lost-response', false, 'lost response FAIL: ' + error.message)
+  }
+}
+
+// --- F2 failing refresh: original failure kept; banner carries the cause ----
+async function flowRefreshFailure() {
+  try {
+    const state = await beginActionFlow({ post: '500', detailGet: '500' })
+    typeInto(FRAME_390, '[data-testid="action-text-reply"]', REPLY_TEXT)
+    clickIn(FRAME_390, '[data-testid="action-reply"]')
+    await waitFor(
+      () => textOf(FRAME_390, '[data-testid="action-error-message"]'),
+      (text) => text.includes('verifier crashed'),
+    )
+    const diagnostic = textOf(FRAME_390, '[data-testid="action-error-message"]')
+    const problems = []
+    // The ORIGINAL redacted diagnostic stays; a pending or failed refresh
+    // never adds a recovery description (and never retries the write).
+    if (!diagnostic.includes('verifier crashed for password=***')) problems.push('initial cause missing')
+    if (diagnostic.includes('refresh also failed') || diagnostic.includes('task refresh also failed')) {
+      problems.push('recovery text was merged into the original failure')
+    }
+    if (q(FRAME_390, '[data-testid="action-recovery"]') !== null) problems.push('recovery offered on a failed refresh')
+    assertBoundedSingleLine(problems, diagnostic)
+    assertRedacted(problems, diagnostic)
+    if (textOf(FRAME_390, '[data-testid="action-text-reply"]') !== REPLY_TEXT) problems.push('draft was not preserved')
+    if (state.posts.length !== 1) problems.push('expected exactly one POST, saw ' + state.posts.length)
+    // No retry offer while the snapshot is stale/failed.
+    if (q(FRAME_390, '[data-testid="action-retry-note"]') !== null)
+      problems.push('retry offered without a fresh snapshot')
+    // The generic background cached-refresh banner carries the same redacted
+    // GET failure once the bounded retries give up (~3s: 1s + 2s backoff) —
+    // with no attribution to the previous action.
+    await waitFor(() => q(FRAME_390, '[data-testid="task-refresh-error"]'), Boolean)
+    const banner = textOf(FRAME_390, '[data-testid="task-refresh-error"]')
+    const bannerCause = textOf(FRAME_390, '[data-testid="task-refresh-error-cause"]')
+    if (banner.includes('after the last action')) problems.push('banner attributes the failure to the action')
+    if (bannerCause === '' || !bannerCause.includes('HTTP 500') || !bannerCause.includes('password=***')) {
+      problems.push('banner cause ' + bannerCause)
+    }
+    if (bannerCause.includes('fixture-secret')) problems.push('banner leaked the secret')
+    if (state.posts.length !== 1) problems.push('a retry POST was sent automatically')
+    if (problems.length > 0) throw new Error('problems: ' + problems.join('; '))
+    mark('m-refresh-failure', true, 'refresh failure ok')
+  } catch (error) {
+    mark('m-refresh-failure', false, 'refresh failure FAIL: ' + error.message)
+  } finally {
+    const state = win(FRAME_390).__qaAction
+    if (state) Object.assign(state, { post: 'passthrough', detailGet: 'passthrough' })
+  }
+}
+
 // --- Legal write on the wire: headers, body, refresh after success ----------
 async function flowWrite() {
   try {
-    await fetch('/qa/reset')
+    await resetFixture()
     clickIn(FRAME_390, '[data-testid="tab-controls"]')
     await waitFor(() => q(FRAME_390, '[data-testid="action-reply"]'), Boolean)
     typeInto(FRAME_390, '[data-testid="action-text-reply"]', REPLY_TEXT)
@@ -798,6 +1186,11 @@ $('btn-logs').addEventListener('click', () => void flowLogs())
 $('btn-stream').addEventListener('click', () => void flowStream())
 $('btn-actor').addEventListener('click', () => void flowActor())
 $('btn-select').addEventListener('click', () => void flowSelect())
+$('btn-hierarchy').addEventListener('click', () => void flowHierarchy())
+$('btn-conflict409').addEventListener('click', () => void flowConflict409())
+$('btn-replay500').addEventListener('click', () => void flowReplay500())
+$('btn-lost-response').addEventListener('click', () => void flowLostResponse())
+$('btn-refresh-failure').addEventListener('click', () => void flowRefreshFailure())
 $('btn-write').addEventListener('click', () => void flowWrite())
 $('btn-virtual').addEventListener('click', () => void flowVirtual())
 $('btn-review').addEventListener('click', () => void flowReview())
