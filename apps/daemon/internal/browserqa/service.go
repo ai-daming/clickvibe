@@ -39,15 +39,7 @@ func runScenario(ctx context.Context, d driver, spec scenario, cwd, run string) 
 	stopOnCancel := context.AfterFunc(ctx, func() { app.stop(time.Second) })
 	defer stopOnCancel()
 
-	// The child owns the ephemeral bind. Probing only its published port avoids
-	// the listen-close-rebind race between parallel worktrees.
-	client := &http.Client{
-		Timeout:       400 * time.Millisecond,
-		Transport:     &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	defer client.CloseIdleConnections()
-	origin, err := waitReady(ctx, app, client, portFile, spec.Service.Ready)
+	origin, err := waitReady(ctx, app, portFile, spec.Service.Ready)
 	if err != nil {
 		app.stop(time.Second)
 		detail := diagnostic(app.stderr.String())
@@ -89,7 +81,19 @@ func serviceEnvironment(portFile string) []string {
 	return append(env, "HOST=127.0.0.1", "PORT=0", "BROWSER_QA_PORT_FILE="+portFile)
 }
 
-func waitReady(ctx context.Context, p *localProcess, client *http.Client, portFile, path string) (string, error) {
+func waitReady(ctx context.Context, p *localProcess, portFile, path string) (string, error) {
+	// The child owns the ephemeral bind. Probing only its published port avoids
+	// the listen-close-rebind race between parallel worktrees.
+	client := &http.Client{
+		Timeout:       400 * time.Millisecond,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	return waitReadyWithClient(ctx, p, portFile, path, client)
+}
+
+func waitReadyWithClient(ctx context.Context, p *localProcess, portFile, path string, client *http.Client) (string, error) {
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	last := "service has not published a local port"
