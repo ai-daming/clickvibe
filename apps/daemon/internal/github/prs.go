@@ -1,12 +1,14 @@
 package github
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -453,15 +455,7 @@ func branchAlreadyDeleted(out []byte) bool {
 // any stderr redaction or truncation. Error text and body contents cannot
 // substitute for the response status. Headers and body stay local.
 func includedAPIResponse(out []byte) (int, []byte) {
-	line, _, ok := bytes.Cut(out, []byte("\n"))
-	if !ok {
-		return 0, nil
-	}
-	separator := []byte("\n\n")
-	if bytes.HasSuffix(line, []byte("\r")) {
-		separator = []byte("\r\n\r\n")
-	}
-	_, body, ok := bytes.Cut(out, separator)
+	line, headersAndBody, ok := bytes.Cut(out, []byte("\n"))
 	if !ok {
 		return 0, nil
 	}
@@ -477,5 +471,13 @@ func includedAPIResponse(out []byte) (int, []byte) {
 	if err != nil || status < 100 || status > 599 {
 		return 0, nil
 	}
-	return status, body
+	// gh writes the status line with LF and the headers with CRLF. Read
+	// through the blank header line and keep any buffered body bytes.
+	source := bytes.NewReader(headersAndBody)
+	buffered := bufio.NewReader(source)
+	if _, err := textproto.NewReader(buffered).ReadMIMEHeader(); err != nil {
+		return 0, nil
+	}
+	consumed := len(headersAndBody) - source.Len() - buffered.Buffered()
+	return status, headersAndBody[consumed:]
 }

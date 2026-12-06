@@ -51,14 +51,17 @@ func TestDeleteBranchSingleShot(t *testing.T) {
 		exit                            string
 	}{
 		{name: "deleted", stdout: "HTTP/2.0 204 No Content\n\n", exit: "0"},
-		{name: "404", stdout: "HTTP/2.0 404 Not Found\n\n", stderr: "gh: Not Found (HTTP 404)", exit: "1"},
-		{name: "missing ref 422", stdout: "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n\r\n{\"message\":\"Reference does not exist\"}", stderr: "gh: Reference does not exist (HTTP 422)", exit: "1"},
-		{name: "unrelated 422", stdout: "HTTP/2.0 422 Unprocessable Entity\n\n{\"message\":\"Protected branch cannot be deleted\"}", stderr: "gh: Protected branch cannot be deleted (HTTP 422)", wantError: "Protected branch cannot be deleted", exit: "1"},
+		{name: "404", stdout: "HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n\r\n{\"message\":\"Not Found\"}", stderr: "gh: Not Found (HTTP 404)", exit: "1"},
+		{name: "404 without headers", stdout: "HTTP/2.0 404 Not Found\n\r\n", stderr: "gh: Not Found (HTTP 404)", exit: "1"},
+		{name: "missing ref 422", stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\r\n\r\n{\n\n\"message\":\"Reference does not exist\"}", stderr: "gh: Reference does not exist (HTTP 422)", exit: "1"},
+		{name: "unrelated 422", stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\r\n\r\n{\"message\":\"Protected branch cannot be deleted\"}", stderr: "gh: Protected branch cannot be deleted", wantError: "delete remote branch (HTTP 422)", exit: "1"},
 		{name: "422 mentions missing ref", stdout: "HTTP/2.0 422 Unprocessable Entity\n\n{\"message\":\"Validation failed: Reference does not exist\"}", stderr: "gh: Reference does not exist (HTTP 422)", wantError: "HTTP 422", exit: "1"},
-		{name: "403 mentions 404", stdout: "HTTP/2.0 403 Forbidden\n\n{\"message\":\"Upstream issue (HTTP 404)\"}", stderr: "gh: Upstream issue (HTTP 404)", wantError: "HTTP 403", exit: "1"},
+		{name: "403 mentions 404", stdout: "HTTP/2.0 403 Forbidden\nContent-Type: application/json\r\n\r\n{\"message\":\"Upstream issue (HTTP 404)\"}", stderr: "gh: Upstream issue (HTTP 404)", wantError: "HTTP 403", exit: "1"},
 		{name: "503 with secret", stdout: "HTTP/2.0 503 Service Unavailable\n\n{\"message\":\"Reference does not exist\"}", stderr: "gh: Service Unavailable (HTTP 503)\nAuthorization: Bearer " + secret + "\n" + strings.Repeat("x", 500), wantError: "Service Unavailable (HTTP 503) Authorization: Bearer [REDACTED]", exit: "1"},
 		{name: "transport mentions 404", stderr: "gh: connection reset reading request label (HTTP 404)", wantError: "connection reset", exit: "1"},
-		{name: "incomplete 422", stdout: "HTTP/2.0 422 Unprocessable Entity\n\n{\"message\":\"Reference does not exist\"", stderr: "gh: Reference does not exist (HTTP 422)", wantError: "HTTP 422", exit: "1"},
+		{name: "incomplete 422 body", stdout: "HTTP/2.0 422 Unprocessable Entity\nContent-Type: application/json\r\n\r\n{\"message\":\"Reference does not exist\"", stderr: "gh: Reference does not exist (HTTP 422)", wantError: "HTTP 422", exit: "1"},
+		{name: "incomplete 404 framing", stdout: "HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n", stderr: "gh: Not Found (HTTP 404)", wantError: "Not Found (HTTP 404)", exit: "1"},
+		{name: "404 with missing header terminator before body", stdout: "HTTP/2.0 404 Not Found\nContent-Type: application/json\r\n{\n\n\"message\":\"Not Found\"}", stderr: "gh: Not Found (HTTP 404)", wantError: "Not Found (HTTP 404)", exit: "1"},
 		{name: "missing stderr", stderr: "\t\n", wantError: "check CLI authentication and connectivity", exit: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
