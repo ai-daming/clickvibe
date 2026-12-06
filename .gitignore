@@ -3,8 +3,6 @@ node_modules/
 .pnpm-store/
 
 # build output
-lib/
-!/apps/web-console/src/lib/
 /dist/
 /apps/daemon/dist/
 /apps/feishu-bridge/dist/
