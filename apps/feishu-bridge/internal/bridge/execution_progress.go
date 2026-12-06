@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -10,11 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -40,7 +44,7 @@ func executionRole(role string, id int64, label string) string {
 // never mistaken for a role token; legacy "Worker #<id>…" text keeps
 // rendering through the narrowly scoped role-icon compatibility path.
 func executionWorkerTitle(label string, turn int) string {
-	name := oneLine(label, 60)
+	name := SanitizeSummary(label, 60)
 	if name == "" {
 		name = "Worker"
 	}
@@ -89,23 +93,116 @@ func DisplayWorkerTitle(title string) string {
 }
 
 // secretFragments matches credentials that execution card text may still
-// carry. Explicit Bearer values need no minimum length.
+// carry. Explicit Bearer values need no minimum length; short secret
+// assignments (token=abc) and env-style assignments (GOFLAGS=...) are
+// covered so clipped command text never keeps even a short value.
 var secretFragments = regexp.MustCompile(
 	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
 		`(\bbearer\s+)[^\s"']+|` +
-		`((?:authorization|api[_-]?key|access[_-]?token|token|secret|password)["':= ]{1,3})[^\s"']{8,}|` +
+		`((?:authorization|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)["':= ]{1,3})[^\s"']{8,}|` +
+		`((?i:\b(?:access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)=))[^\s"']{1,}|` +
+		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))[^\s"']{4,}|` +
 		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
+
+// workerSendPayload matches the private instruction payload behind a
+// cv-worker send: everything after the fixed verb stays hidden.
+var workerSendPayload = regexp.MustCompile(`(?is)(\bcv-worker\s+send\s+).*$`)
+
+const apiKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key`
+
+var (
+	apiKeyAssignment = regexp.MustCompile(`(?i)\b` + apiKeyName + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
+	quotedAPIKeyName = regexp.MustCompile(`(?i)\A` + apiKeyName + `\z`)
+)
+
+// Find keys on the original text so a credential containing a key never
+// interrupts its enclosing value. Keep the key and any balanced quotes.
+func redactAPIKeyAssignments(text string) string {
+	hits := apiKeyAssignment.FindAllStringIndex(text, -1)
+	if len(hits) == 0 {
+		return text
+	}
+	var result strings.Builder
+	cursor := 0
+	for i, hit := range hits {
+		if hit[0] < cursor {
+			continue
+		}
+		at := apiKeyValueStart(text, hit[1])
+		if at == len(text) || (i+1 < len(hits) && hits[i+1][0] == at) {
+			continue
+		}
+		start, end := at, len(text)
+		switch quote := text[at]; quote {
+		case '\'', '"', '`':
+			if close := quotedAPIKeyValueEnd(text, at, quote); close >= 0 {
+				after := apiKeyValueStart(text, close+1)
+				if after < len(text) && (text[after] == ':' || text[after] == '=') &&
+					quotedAPIKeyName.MatchString(text[at+1:close]) {
+					continue // the value slot holds the next quoted key
+				}
+				start, end = at+1, close
+			}
+		default:
+			plainStart := at
+			if rest, ok := strings.CutPrefix(text[at:], "[REDACTED]"); ok {
+				plainStart = len(text) - len(rest)
+			}
+			if size := strings.IndexFunc(text[plainStart:], func(r rune) bool {
+				return unicode.IsSpace(r) || strings.ContainsRune(`"'`+"`"+`,;)}]>&`, r)
+			}); size >= 0 {
+				end = plainStart + size
+			}
+		}
+		if start == end {
+			continue
+		}
+		result.WriteString(text[cursor:start])
+		result.WriteString("[REDACTED]")
+		cursor = end
+	}
+	result.WriteString(text[cursor:])
+	return result.String()
+}
+
+func apiKeyValueStart(text string, at int) int {
+	for i, r := range text[at:] {
+		if !unicode.IsSpace(r) {
+			return at + i
+		}
+	}
+	return len(text)
+}
+
+func quotedAPIKeyValueEnd(text string, at int, quote byte) int {
+	for i := at + 1; i < len(text); i++ {
+		if text[i] == '\\' && quote != '`' {
+			i++
+		} else if text[i] == quote {
+			return i
+		}
+	}
+	return -1
+}
 
 // RedactCredentials masks credentials while preserving the text's formatting.
 func RedactCredentials(text string) string {
-	return secretFragments.ReplaceAllString(text, "${1}${2}[REDACTED]")
+	return redactCredentialFragments(redactAPIKeyAssignments(text))
+}
+
+func redactCredentialFragments(text string) string {
+	return workerSendPayload.ReplaceAllString(
+		secretFragments.ReplaceAllString(text, "${1}${2}${3}${4}[REDACTED]"),
+		"${1}[REDACTED]")
 }
 
 // SanitizeSummary flattens and redacts a summary before bounding it to max
-// runes. The app renderer also calls it for legacy persisted worker summaries.
+// runes. Redaction runs BEFORE the fold so a multiline quoted credential is
+// masked whole rather than split across the folded separators. The app
+// renderer also calls it for legacy persisted worker summaries.
 func SanitizeSummary(line string, max int) string {
-	flat := strings.Join(strings.Fields(line), " ")
-	return truncateRunes(RedactCredentials(flat), max)
+	flat := strings.Join(strings.Fields(RedactCredentials(line)), " ")
+	return truncateRunes(flat, max)
 }
 
 // executionSummary folds a run result summary into one bounded redacted
@@ -146,6 +243,85 @@ func executionRunLine(event string, run daemonclient.RunLifecycle) string {
 	}
 }
 
+// executionOutcomeText renders the bare outcome without the actor prefix:
+// the grouped detail window carries the actor title in its group header
+// (issue #288), so only the outcome and its redacted summary remain. Empty
+// for statuses without a displayable outcome (the timeline line gates the
+// same cases).
+func executionOutcomeText(run daemonclient.RunLifecycle) string {
+	switch run.Status {
+	case "failed", "interrupted", "cancelled", "stopped", "aborted", "unknown":
+		text := "未完成"
+		if summary := executionSummary(run.Summary); summary != "" {
+			text += " · " + summary
+		}
+		return text
+	case "done", "completed", "succeeded":
+		if summary := executionSummary(run.Summary); run.Role == "worker" && summary != "" {
+			return "已完成 · " + summary
+		}
+		return "已完成"
+	default:
+		return ""
+	}
+}
+
+// executionGroupRole normalizes a wire role into the grouped detail
+// window's closed role set. Lead and Reviewer keep their stable role
+// groups; every execution unit (worker, merge and anything new) groups by
+// its own actor/run identity under the worker role.
+func executionGroupRole(role string) string {
+	switch role {
+	case "lead":
+		return "lead"
+	case "reviewer", "review":
+		return "reviewer"
+	default:
+		return "worker"
+	}
+}
+
+// executionDetail is one per-actor detail event flowing into the grouped
+// rolling window (issue #288). Text is the bare detail without the actor
+// prefix (the group header carries it).
+type executionDetail struct {
+	role    string
+	actorID string
+	runID   int64
+	title   string
+	text    string
+}
+
+// executionRunDetail builds the grouped detail behind a run.started /
+// run.finished frame; nil when the frame carries no displayable detail.
+// A dispatch never resets the window: the actor's details roll across
+// attempts so the stable identity keeps its own history.
+func executionRunDetail(event string, run daemonclient.RunLifecycle) *executionDetail {
+	role := executionGroupRole(run.Role)
+	turn := executionActorTurn(run.ActorID, run.Attempt)
+	title := executionRole(run.Role, run.RunID, run.Label)
+	if run.Role == "worker" {
+		title = executionWorkerTitle(run.Label, turn)
+	}
+	if run.Label == "worktree setup" {
+		role, title = "worker", "工作目录初始化"
+	}
+	detail := executionDetail{role: role, actorID: run.ActorID, runID: run.RunID, title: title}
+	if event == "run.started" {
+		if run.Role == "worker" {
+			detail.text = "已派发"
+		} else {
+			detail.text = "已开始"
+		}
+		return &detail
+	}
+	detail.text = executionOutcomeText(run)
+	if detail.text == "" {
+		return nil
+	}
+	return &detail
+}
+
 // executionActorTurn gates the wire attempt as an actor turn: without an
 // actor id the attempt never claims a turn (legacy frames stay turnless).
 func executionActorTurn(actor string, attempt int64) int {
@@ -158,7 +334,8 @@ func executionActorTurn(actor string, attempt int64) int {
 // executionRunUpdate renders the timeline line and aggregated worker row for
 // one run.started/run.finished frame. Worker rows carry the actor identity
 // and its 1-based turn so subsequent turns collapse onto one row per actor.
-func executionRunUpdate(event string, run daemonclient.RunLifecycle) (string, time.Time, *store.ExecutionWorker) {
+// The returned detail feeds the actor's grouped rolling window (issue #288).
+func executionRunUpdate(event string, run daemonclient.RunLifecycle) (string, time.Time, *store.ExecutionWorker, *executionDetail) {
 	at := run.StartedAt
 	if event == "run.finished" {
 		at = run.FinishedAt
@@ -173,29 +350,55 @@ func executionRunUpdate(event string, run daemonclient.RunLifecycle) (string, ti
 		status, result = run.Status, executionSummary(run.Summary)
 	}
 	return executionRunLine(event, run), at,
-		executionWorker(run.Role, run.RunID, run.ActorID, turn, run.Label, title, status, result, at)
+		executionWorker(run.Role, run.RunID, run.ActorID, turn, run.Label, title, status, result, at),
+		executionRunDetail(event, run)
 }
 
 var (
-	gitActivity    = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
-	workerActivity = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
-	fileSearch     = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
-	packageAction  = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint|view|info)(?:[\s:;&|'"]|$)`)
-	searchLine     = strings.NewReplacer("\n", `\n`, "\r", `\r`, "\t", `\t`)
+	gitActivity            = regexp.MustCompile(`(?:^|[\s;&|'"])git +(?:--no-pager +)?(status|diff|log|show)(?:[\s;&|'"]|$)`)
+	workerActivity         = regexp.MustCompile(`(?:^|[\s;&|'"/])cv-worker +(spawn|send|abort|close|list|status|logs)(?:[\s;&|'"]|$)`)
+	fileSearch             = regexp.MustCompile(`(?:^|[\s;&|'"])(rg|grep|find|ls)(?:[\s;&|'"]|$)`)
+	packageAction          = regexp.MustCompile(`(?:^|[\s;&|'"])(?:npm|pnpm|yarn)\s+(?:--(?:prefix|dir)\s+\S+\s+)?(?:run\s+)?(ci|install|build|test|typecheck|lint|view|info)(?:[\s:;&|'"]|$)`)
+	searchFlagQuotes       = strings.NewReplacer("\\\n", "", `"`, "", "'", "", `\`, "")
+	quotedSearchCredential = regexp.MustCompile(`(?i)\b(?:authorization|cookie|[a-z0-9_-]*(?:token|secret|password|api[_-]?key)|passwd|pwd|pass|pw|auth)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
 )
 
 func executionSearchCommands(action string) (string, bool) {
 	source := strings.TrimPrefix(action, "bash ")
 	commands, err := searchCommands(source, true)
-	return truncateRunes(searchLine.Replace(strings.Join(commands, "；")), 512), err == nil
+	if err != nil {
+		return "", false
+	}
+	for i, command := range commands {
+		if strings.ContainsFunc(command, func(r rune) bool { return unicode.IsControl(r) && !unicode.IsSpace(r) }) {
+			return "", false
+		}
+		command = redactAPIKeyAssignments(command)
+		line := strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return ' '
+			}
+			return r
+		}, command)
+		// Consume quoted assignments before the Bearer pass can hide a key
+		// and leave its quoted value behind. Mask opaque Bearer values before
+		// intake's narrower patterns, which also cover configured tokens.
+		line = quotedSearchCredential.ReplaceAllString(line, "[REDACTED]")
+		commands[i] = intake.SanitizeSecretsKeepLinks(redactCredentialFragments(line))
+	}
+	return truncateRunes(strings.Join(commands, "；"), 512), true
 }
 
 func searchCommands(source string, unwrapShell bool) ([]string, error) {
 	var commands []string
+	var nestedErr error
 	err := syntax.NewParser().Stmts(strings.NewReader(source), func(stmt *syntax.Stmt) bool {
 		syntax.Walk(stmt, func(node syntax.Node) bool {
+			if nestedErr != nil {
+				return false
+			}
 			switch node.(type) {
-			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.Redirect:
+			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.Redirect, *syntax.FuncDecl:
 				return false
 			}
 			call, ok := node.(*syntax.CallExpr)
@@ -212,7 +415,8 @@ func searchCommands(source string, unwrapShell bool) ([]string, error) {
 				if unwrapShell && len(call.Args) == 3 && slices.Contains([]string{"-c", "-lc", "-cl"}, call.Args[1].Lit()) {
 					if parts := call.Args[2].Parts; len(parts) == 1 {
 						if script, ok := parts[0].(*syntax.SglQuoted); ok && !script.Dollar {
-							nested, _ := searchCommands(script.Value, false)
+							var nested []string
+							nested, nestedErr = searchCommands(script.Value, false)
 							commands = append(commands, nested...)
 						}
 					}
@@ -220,31 +424,58 @@ func searchCommands(source string, unwrapShell bool) ([]string, error) {
 			}
 			return false
 		})
-		return true
+		return nestedErr == nil
 	})
+	if err == nil {
+		err = nestedErr
+	}
 	return commands, err
 }
 
 func searchCommandText(source string, words []*syntax.Word) string {
 	args := make([]string, 0, len(words))
-	find := filepath.Base(words[0].Lit()) == "find"
+	binary := filepath.Base(words[0].Lit())
 	for _, word := range words {
-		if find && slices.Contains([]string{"-exec", "-execdir", "-ok", "-okdir"}, word.Lit()) {
+		arg := source[word.Pos().Offset():word.End().Offset()]
+		flag := searchFlagQuotes.Replace(arg)
+		if binary == "find" && slices.Contains([]string{"-exec", "-execdir", "-ok", "-okdir"}, flag) ||
+			binary == "rg" && (flag == "--pre" || strings.HasPrefix(flag, "--pre=")) {
 			args = append(args, "…")
 			break
 		}
-		arg := source[word.Pos().Offset():word.End().Offset()]
+		dynamicOption := false
 		syntax.Walk(word, func(node syntax.Node) bool {
-			switch node.(type) {
+			switch part := node.(type) {
+			case *syntax.SglQuoted:
+				dynamicOption = dynamicOption || part.Dollar && (binary == "find" || binary == "rg")
+			case *syntax.ParamExp, *syntax.ArithmExp:
+				dynamicOption = dynamicOption || binary == "find"
 			case *syntax.CmdSubst, *syntax.ProcSubst:
+				dynamicOption = dynamicOption || binary == "find"
 				arg = "…"
 				return false
 			}
 			return true
 		})
+		if dynamicOption {
+			// This argument can introduce an execution option.
+			args = append(args, "…")
+			break
+		}
 		args = append(args, arg)
 	}
 	return strings.Join(args, " ")
+}
+
+// executionThinkingPending is the detail text of an empty thinking event
+// (issue #288): consecutive empty thinking of one actor dedups into this
+// single marker instead of occupying a fresh detail slot each time. The
+// pre-#288 wording stays a recognized marker so legacy persisted worker
+// rows keep deduping.
+const executionThinkingPending = "正在思考"
+
+func executionEmptyThinking(activity string) bool {
+	return activity == executionThinkingPending || activity == "正在分析"
 }
 
 func executionActivity(progress daemonclient.Progress) string {
@@ -253,21 +484,41 @@ func executionActivity(progress daemonclient.Progress) string {
 		_, text := transportNotice(progress.Action)
 		return text
 	case "thinking":
-		if summary := oneLine(progress.AnalysisSummary, 160); summary != "" {
-			return "分析摘要 · " + summary
+		// Only the explicitly public commentary / provider reasoning summary
+		// flows here; it is redacted and bounded before clipping.
+		if summary := SanitizeSummary(progress.AnalysisSummary, 160); summary != "" {
+			return executionThinkingPending + " · " + summary
 		}
-		return "正在分析"
+		return executionThinkingPending
 	case "file_edit", "file_read":
-		verb := "读取文件"
+		verb := "读取"
 		if progress.Type == "file_edit" {
-			verb = "修改文件"
+			verb = "修改"
 		}
 		path, ok := strings.CutPrefix(progress.Action, progress.Type+" ")
 		if ok && filepath.IsLocal(path) && !strings.ContainsAny(path, "\r\n\t") {
-			return verb + " " + oneLine(path, 100)
+			return verb + " " + oneLine(RedactCredentials(path), 100)
 		}
 	case "bash":
-		// Keep general shell actions summarized and expose only file-search arguments.
+		// A newer daemon suppresses an unsafe detail to the bare class and
+		// attaches the closed-vocabulary command kind instead; the exact kind
+		// maps to the same generic verbs the legacy projections render. Bare
+		// bash without a kind, legacy details and safely projected details
+		// keep their existing rendering below.
+		if progress.Action == "bash" {
+			switch progress.CommandKind {
+			case "test":
+				return "运行测试"
+			case "build":
+				return "运行构建"
+			case "install":
+				return "安装依赖"
+			case "git":
+				return "检查代码改动"
+			}
+		}
+		// Worker-send instructions stay private: only the fixed generic
+		// label surfaces, never the instruction payload.
 		command := strings.ToLower(progress.Action)
 		if match := workerActivity.FindStringSubmatch(command); len(match) != 0 {
 			switch match[1] {
@@ -283,6 +534,22 @@ func executionActivity(progress daemonclient.Progress) string {
 				return "查询 Worker 状态"
 			case "logs":
 				return "检查 Worker 日志"
+			}
+		}
+		// Issue #288: only recognized, conservatively shaped calls (go
+		// test/build/install, package build/test/install, lint tools and git checks)
+		// project their concrete redacted detail through the shell AST.
+		// Arbitrary commands, compound unrelated segments, "--"/"-" tails,
+		// assignments, redirection, heredocs and substitutions never project
+		// — they keep the generic verb, or no line at all.
+		// A legacy action at the old 1024-rune cap may be a cut prefix.
+		atLimit := utf8.RuneCountInString(progress.Action) >= 1024
+		if !atLimit && !strings.ContainsAny(progress.Action, "\r\n") {
+			if projected := executionSafeCommand(strings.TrimPrefix(progress.Action, "bash ")); projected != "" {
+				if verb := executionCommandVerb(strings.Fields(projected)); verb != "" {
+					return verb + " · " + projected
+				}
+				return ""
 			}
 		}
 		if match := packageAction.FindStringSubmatch(command); len(match) != 0 {
@@ -315,14 +582,207 @@ func executionActivity(progress daemonclient.Progress) string {
 			return "检查代码改动（git " + match[1] + "）"
 		}
 		if match := fileSearch.FindStringSubmatch(command); len(match) != 0 {
+			if atLimit {
+				return "查找项目文件（" + match[1] + "）"
+			}
 			if search, complete := executionSearchCommands(progress.Action); search != "" {
 				return "查找项目文件 · " + search
 			} else if !complete {
 				return "查找项目文件（" + match[1] + "）"
 			}
 		}
+	case "error", "tool_error", "stderr":
+		// Brief tool and transport diagnostics may surface, redacted and
+		// bounded like every public summary.
+		return SanitizeSummary(progress.Action, 160)
 	}
 	return ""
+}
+
+// recognizedProjectableCommand reports whether the call's binary and
+// subcommand belong to the safe projection set: go test/build/install, lint and
+// test tools, package build/test/install and git status/diff/log/show.
+func recognizedProjectableCommand(words []string) bool {
+	switch filepath.Base(strings.ToLower(words[0])) {
+	case "go":
+		return len(words) > 1 && slices.Contains([]string{"test", "build", "install"}, words[1])
+	case "tsc", "eslint", "vitest", "pytest":
+		return true
+	case "npm", "pnpm", "yarn", "bun":
+		rest := words[1:]
+		for i := 0; i < len(rest); i++ {
+			word := rest[i]
+			if strings.HasPrefix(word, "-") {
+				// A value-carrying flag consumes the next word as its value;
+				// every word is charset-validated above either way.
+				if !strings.Contains(word, "=") && i+1 < len(rest) && !strings.HasPrefix(rest[i+1], "-") {
+					i++
+				}
+				continue
+			}
+			switch {
+			case slices.Contains([]string{"install", "ci", "build", "test", "lint", "typecheck", "view", "info"}, word):
+				return true
+			case word == "run" && i+1 < len(rest) && !strings.HasPrefix(rest[i+1], "-"):
+				return true
+			default:
+				return false // any other target stays hidden
+			}
+		}
+		return false
+	case "git":
+		rest := words[1:]
+		if len(rest) > 0 && rest[0] == "--no-pager" {
+			rest = rest[1:]
+		}
+		return len(rest) > 0 && slices.Contains([]string{"status", "diff", "log", "show"}, rest[0])
+	}
+	return false
+}
+
+// executionCommandVerb maps a projected call to its human-readable verb;
+// empty when the projected binary carries no safe verb (never shown).
+func executionCommandVerb(words []string) string {
+	switch filepath.Base(strings.ToLower(words[0])) {
+	case "go":
+		if len(words) > 1 {
+			switch words[1] {
+			case "test":
+				return "运行测试"
+			case "build":
+				return "运行构建"
+			case "install":
+				return "安装依赖"
+			}
+		}
+	case "tsc":
+		return "运行类型检查"
+	case "vitest", "pytest":
+		return "运行测试"
+	case "eslint":
+		return "运行 lint"
+	case "npm", "pnpm", "yarn", "bun":
+		for _, word := range words[1:] {
+			if strings.HasPrefix(word, "-") {
+				continue
+			}
+			switch word {
+			case "install", "ci":
+				return "安装依赖"
+			case "view", "info":
+				return "查询依赖信息"
+			case "build":
+				return "运行构建"
+			case "test":
+				return "运行测试"
+			case "typecheck":
+				return "运行类型检查"
+			case "lint":
+				return "运行 lint"
+			case "run":
+				continue // the script name decides; scan on
+			}
+		}
+	case "git":
+		return "检查代码改动"
+	}
+	return ""
+}
+
+// safeCommandWord accepts only conservative tokens: plain flags with
+// optional safe values, and relative targets. Shell metacharacters,
+// substitutions, globs, assignment words and path traversal are refused
+// outright; embedded dots (./..., main...HEAD) stay fine.
+func safeCommandWord(text string) bool {
+	if text == "--" || text == "-" || text == ".." || strings.HasPrefix(text, "../") ||
+		strings.HasSuffix(text, "/..") || strings.Contains(text, "/../") ||
+		strings.ContainsAny(text, "$`*?[]{}\"'<>&|;#") {
+		return false
+	}
+	if regexpFlaglike.MatchString(text) {
+		flag, value, assigned := strings.Cut(text, "=")
+		if assigned {
+			switch flag {
+			case "-count", "-parallel":
+				_, err := strconv.ParseUint(value, 10, 31)
+				return err == nil
+			case "--dir", "--prefix", "-run":
+				return !strings.HasPrefix(value, "-") && safeCommandWord(value)
+			case "--porcelain":
+				return value == "v1" || value == "v2"
+			default:
+				return false
+			}
+		}
+		return slices.Contains([]string{
+			"-run", "-count", "-race", "-v", "-short", "-cover", "-failfast", "-parallel",
+			"--noEmit", "--dir", "--prefix", "--frozen-lockfile", "--offline", "--no-pager",
+			"--short", "--stat", "--name-only", "--name-status", "--cached", "--oneline",
+			"--porcelain", "--staged", "--quiet",
+		}, flag)
+	}
+	return filepath.IsLocal(text) && regexpTargetlike.MatchString(text)
+}
+
+var (
+	regexpFlaglike   = regexp.MustCompile(`^--?[A-Za-z0-9][A-Za-z0-9._-]*(=[A-Za-z0-9@/._~-]+)?$`)
+	regexpTargetlike = regexp.MustCompile(`^[A-Za-z0-9@/._+~-]+$`)
+)
+
+// executionSafeCommand projects one recognized, conservatively shaped call
+// out of a bash action: a single plain command — no compound or unrelated
+// segments, assignments, redirection, heredocs, background work or
+// substitutions — whose words are all conservative flags or relative
+// targets and whose binary belongs to the safe set. Anything else,
+// unparsable scripts included, stays hidden (""). Redaction runs before
+// clipping so no credential fragment survives at the cut.
+func executionSafeCommand(source string) string {
+	return projectExecutionCommand(source, true)
+}
+
+func projectExecutionCommand(source string, unwrap bool) string {
+	if strings.TrimSpace(source) == "" {
+		return ""
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(source), "")
+	if err != nil {
+		return ""
+	}
+	stmts := file.Stmts
+	if len(stmts) != 1 {
+		return ""
+	}
+	stmt := stmts[0]
+	if len(stmt.Redirs) != 0 || stmt.Background || stmt.Negated ||
+		stmt.Cmd == nil {
+		return ""
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 || len(call.Args) > 12 || len(call.Assigns) != 0 {
+		return ""
+	}
+	switch filepath.Base(call.Args[0].Lit()) {
+	case "bash", "sh", "zsh":
+		if unwrap && len(call.Args) == 3 && slices.Contains([]string{"-c", "-lc", "-cl"}, call.Args[1].Lit()) &&
+			len(call.Args[2].Parts) == 1 {
+			if script, ok := call.Args[2].Parts[0].(*syntax.SglQuoted); ok && !script.Dollar {
+				return projectExecutionCommand(script.Value, false)
+			}
+		}
+		return ""
+	}
+	words := make([]string, 0, len(call.Args))
+	for _, word := range call.Args {
+		text := source[word.Pos().Offset():word.End().Offset()]
+		if !safeCommandWord(text) {
+			return ""
+		}
+		words = append(words, text)
+	}
+	if !recognizedProjectableCommand(words) {
+		return ""
+	}
+	return SanitizeSummary(strings.Join(words, " "), 200)
 }
 
 const transportNoticeType = "transport_notice"
@@ -378,7 +838,7 @@ func executionWorker(role string, id int64, actor string, turn int, label, title
 	if role != "worker" || id == 0 {
 		return nil
 	}
-	return &store.ExecutionWorker{RunID: id, ActorID: actor, Turn: turn, Label: label, Title: title,
+	return &store.ExecutionWorker{RunID: id, ActorID: actor, Turn: turn, Label: SanitizeSummary(label, 60), Title: title,
 		Status: status, Activity: activity, UpdatedAt: at}
 }
 
@@ -467,7 +927,8 @@ func updateExecutionWorker(card *store.IntakeCard, update store.ExecutionWorker)
 	keepOutcome := update.Status == "running" && match.hasTerminalOutcome(update.RunID)
 	enrichActor := previous.ActorID == "" && update.ActorID != ""
 	heartbeat := !newTurn && update.Status == "running" && previous.Status == "running" &&
-		update.Activity == "正在分析" && previous.Activity == "正在分析"
+		executionEmptyThinking(update.Activity) && executionEmptyThinking(previous.Activity) &&
+		executionGroupEndsInThinking(card.Groups, previous.ActorID, previous.RunID)
 	// An unchanged activity still needs a snapshot when it enriches or
 	// reconciles the worker row.
 	if (keepOutcome || heartbeat) && duplicate == -1 && !enrichActor && update.Turn <= previous.Turn {
@@ -546,22 +1007,219 @@ func trimExecutionHistory(card *store.IntakeCard) {
 	}
 }
 
+// matchExecutionGroup finds the group an actor's detail event belongs to:
+// the stable role group for Lead and Reviewer, the persistent worker actor
+// wherever its group sits, and the legacy exact run id otherwise — never
+// carrying identities across distinct legacy runs. It reports -1 when no
+// group matches.
+func matchExecutionGroup(groups []store.ExecutionGroup, role, actorID string, runID int64) int {
+	if role != "worker" {
+		return slices.IndexFunc(groups, func(group store.ExecutionGroup) bool {
+			return group.Role == role
+		})
+	}
+	if actorID != "" {
+		if index := slices.IndexFunc(groups, func(group store.ExecutionGroup) bool {
+			return group.Role == "worker" && group.ActorID == actorID
+		}); index != -1 {
+			return index
+		}
+	}
+	return slices.IndexFunc(groups, func(group store.ExecutionGroup) bool {
+		return group.Role == "worker" && group.RunID == runID && (actorID == "" || group.ActorID == "")
+	})
+}
+
+// executionGroupLastAt reports the group's freshest evidence for eviction:
+// its latest event time, or the zero time when it has none.
+func executionGroupLastAt(group store.ExecutionGroup) time.Time {
+	if n := len(group.Events); n > 0 && !group.Events[n-1].At.IsZero() {
+		return group.Events[n-1].At
+	}
+	return time.Time{}
+}
+
+// trimExecutionGroups caps the card's completed and untracked worker
+// groups at ExecutionGroupLimit (issue #288), evicting the group whose
+// latest event is oldest (earliest position breaks ties). Lead and
+// Reviewer role groups and still-running worker groups — their Workers
+// identity — survive regardless of age, so active work always keeps its
+// grouped window however many finished workers accumulated.
+func trimExecutionGroups(card *store.IntakeCard) {
+	for {
+		oldest, completed := -1, 0
+		for i := range card.Groups {
+			if card.Groups[i].Role != "worker" || card.Groups[i].IsRunning(card.Workers) {
+				continue
+			}
+			completed++
+			if oldest == -1 || executionGroupLastAt(card.Groups[i]).Before(executionGroupLastAt(card.Groups[oldest])) {
+				oldest = i
+			}
+		}
+		if oldest == -1 || completed <= store.ExecutionGroupLimit {
+			return
+		}
+		card.Groups = slices.Delete(card.Groups, oldest, oldest+1)
+	}
+}
+
+// appendExecutionDetail folds one detail event into its actor's rolling
+// group window (issue #288). Consecutive identical events share one
+// counted entry, a consecutive empty thinking never occupies a second
+// slot (the marker state resets whenever any other detail or transport
+// notice lands first), and each group keeps only the latest
+// ExecutionGroupDetailLimit events. Worker groups follow the aggregated
+// rows: an actor detail binds a legacy run-only group to its actor, and a
+// duplicate run-only group of the same run reconciles into the existing
+// actor group. It reports whether the card changed.
+func appendExecutionDetail(card *store.IntakeCard, detail executionDetail, at time.Time, title string) bool {
+	index := matchExecutionGroup(card.Groups, detail.role, detail.actorID, detail.runID)
+	changed := false
+	if index == -1 {
+		if detail.text == "" {
+			return false
+		}
+		index = len(card.Groups)
+		card.Groups = append(card.Groups, store.ExecutionGroup{
+			Role: detail.role, ActorID: detail.actorID, RunID: detail.runID, Title: title,
+		})
+	} else if detail.role == "worker" && detail.actorID != "" {
+		group := &card.Groups[index]
+		if group.ActorID == "" {
+			group.ActorID = detail.actorID
+			changed = true
+		} else if duplicate := slices.IndexFunc(card.Groups, func(group store.ExecutionGroup) bool {
+			return group.Role == "worker" && group.ActorID == "" && group.RunID == detail.runID
+		}); duplicate != -1 {
+			for _, event := range card.Groups[duplicate].Events {
+				if !slices.Contains(group.Events, event) {
+					group.Events = append(group.Events, event)
+				}
+			}
+			group.Events = group.Events[max(0, len(group.Events)-store.ExecutionGroupDetailLimit):]
+			card.Groups = slices.Delete(card.Groups, duplicate, duplicate+1)
+			if duplicate < index {
+				index--
+			}
+			changed = true
+		}
+	}
+	group := &card.Groups[index]
+	if title != "" && title != group.Title {
+		group.Title = title
+		changed = true
+	}
+	if detail.role == "worker" && detail.runID != 0 && detail.runID != group.RunID {
+		group.RunID = detail.runID
+		changed = true
+	}
+	if detail.text == "" {
+		return changed
+	}
+	if n := len(group.Events); detail.text == executionThinkingPending && n > 0 &&
+		group.Events[n-1].Text == executionThinkingPending {
+		return changed
+	}
+	step := store.ExecutionStep{Text: detail.text, At: at}
+	if n := len(group.Events); n > 0 && group.Events[n-1].Text == step.Text && !step.At.IsZero() &&
+		!group.Events[n-1].At.IsZero() && !step.At.Before(group.Events[n-1].At) {
+		last := &group.Events[n-1]
+		if last.Since.IsZero() {
+			last.Since = last.At
+		}
+		last.At, last.Count = step.At, max(last.Count, 1)+1
+		trimExecutionGroups(card)
+		return true
+	}
+	group.Events = append(group.Events, step)
+	if n := len(group.Events); n > store.ExecutionGroupDetailLimit {
+		group.Events = group.Events[n-store.ExecutionGroupDetailLimit:]
+	}
+	trimExecutionGroups(card)
+	return true
+}
+
+// executionGroupEndsInThinking reports whether the worker's grouped window
+// currently ends in the empty-thinking marker. Groups without any window
+// (legacy cards) keep the row-level dedup, so a window whose last event is
+// a detail or transport notice lets the next empty thinking through even
+// though notices never touch the worker row.
+func executionGroupEndsInThinking(groups []store.ExecutionGroup, actorID string, runID int64) bool {
+	index := matchExecutionGroup(groups, "worker", actorID, runID)
+	if index == -1 {
+		return true
+	}
+	events := groups[index].Events
+	return len(events) > 0 && events[len(events)-1].Text == executionThinkingPending
+}
+
+// runningExecutionGroups keeps the grouped detail windows of still-running
+// workers across a resume via ExecutionGroup.IsRunning. Role groups and
+// finished actors rebuild from the fresh round's events.
+func runningExecutionGroups(groups []store.ExecutionGroup, workers []store.ExecutionWorker) []store.ExecutionGroup {
+	kept := make([]store.ExecutionGroup, 0, len(groups))
+	for _, group := range groups {
+		if group.IsRunning(workers) {
+			kept = append(kept, group)
+		}
+	}
+	return kept
+}
+
 // executionMergedTitleMax bounds the single-line issue title carried on a
 // merged compact snapshot (same budget as the standalone start message).
 const executionMergedTitleMax = 120
 
+const mergedStatsTimeout = 500 * time.Millisecond
+
+type mergedStats struct {
+	task   daemonclient.Task
+	client *daemonclient.Client
+}
+
+// resolveMergedStats falls back to the notification's wall time if the
+// run history is unavailable.
+func (s *Service) resolveMergedStats(ctx context.Context, source mergedStats) (string, string) {
+	lookupCtx, cancel := context.WithTimeout(ctx, mergedStatsTimeout)
+	detail, err := source.client.Task(lookupCtx, source.task.ID)
+	cancel()
+	if err == nil {
+		switch {
+		case len(detail.Runs) == 0:
+			err = errors.New("empty run history")
+		case !sameTask(&detail.Task, &source.task):
+			err = errors.New("merged task detail identity mismatch")
+		}
+	}
+	if err != nil {
+		s.logger().Warn("merged stats unavailable; using notification timestamps",
+			"cause", s.recoveryDiagnostic(source.client.ErrorSummary(err), recoveryCauseBudget),
+			"issue_key", s.recoveryDiagnostic(source.task.IssueKey, 120))
+		return s.summarizeMergedStats(source.task, nil)
+	}
+	// Prefer the notification's timestamp pair, which marks the merge.
+	task := source.task
+	if mergedWallMS(task) == 0 {
+		task.CreatedAt, task.UpdatedAt = detail.CreatedAt, detail.UpdatedAt
+	}
+	return s.summarizeMergedStats(task, detail.Runs)
+}
+
 // recordExecutionLine persists one execution-progress snapshot and enqueues
 // its card write; the latest outbox snapshot is the card's durable timeline
-// and worker activities keep filling it while the Lead awaits an answer.
-func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker) error {
-	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, store.ExecutionNotice{})
+// and worker activities keep filling it while the Lead awaits an answer. A
+// non-nil detail feeds the actor's grouped rolling window (issue #288).
+func (s *Service) recordExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail) error {
+	_, err := s.enqueueExecutionLine(ctx, ref, eventID, line, final, at, worker, detail, store.ExecutionNotice{}, nil)
 	return err
 }
 
 // enqueueExecutionLine persists one execution snapshot. A non-zero notice
 // identity marks a transport notice, so consecutive identical notices share
-// one durable timeline group.
-func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, notice store.ExecutionNotice) (bool, error) {
+// one durable timeline group. Ordinary detail events flow into their
+// actor's grouped rolling window instead of the shared timeline.
+func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID, line, final string, at time.Time, worker *store.ExecutionWorker, detail *executionDetail, notice store.ExecutionNotice, stats *mergedStats) (bool, error) {
 	if ref.issueKey == "" || ref.mode == config.NotifyQuiet || eventID == "" {
 		return false, nil
 	}
@@ -624,17 +1282,14 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 						card.Workers = append(card.Workers, previousWorker)
 					}
 				}
+				card.Groups = runningExecutionGroups(old.Groups, card.Workers)
 				appendExecutionStep(&card, store.ExecutionStep{Text: executionResumedText, At: at})
 			case resumeCheck && old.Phase == ref.state:
 				// Same active phase already persisted: nothing to update.
 				return false, nil
 			case final != "" || waiting || !old.Finished:
-				card.Workers, card.OmittedSteps = old.Workers, old.OmittedSteps
-				for _, oldLine := range old.Timeline {
-					appendExecutionStep(&card, store.ExecutionStep{Text: oldLine})
-				}
-				card.ExecutionSteps = append(card.ExecutionSteps, old.ExecutionSteps...)
-				trimExecutionHistory(&card)
+				card.Workers, card.OmittedSteps, card.Groups = old.Workers, old.OmittedSteps, old.Groups
+				card.Timeline, card.ExecutionSteps = old.Timeline, old.ExecutionSteps
 			}
 		}
 	}
@@ -644,6 +1299,7 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 		card.LastExecutionEvent = id
 	}
+	var resolvedTitle string
 	if worker != nil && !transport {
 		resolved, ok := updateExecutionWorker(&card, *worker)
 		if !ok {
@@ -651,20 +1307,64 @@ func (s *Service) enqueueExecutionLine(ctx context.Context, ref taskRef, eventID
 		}
 		if resolved == "" {
 			line = ""
-		} else if resolved != worker.Title {
-			// Keep the generated line in sync with the row's resolved title.
-			line = strings.Replace(line, worker.Title, resolved, 1)
+			if detail != nil {
+				if index := matchExecutionWorker(card.Workers, *worker).index; index != -1 {
+					identity := *detail
+					identity.text = ""
+					appendExecutionDetail(&card, identity, at, card.Workers[index].Title)
+				}
+			}
+		} else {
+			resolvedTitle = resolved
+			if resolved != worker.Title {
+				// Keep the generated line in sync with the row's resolved title.
+				line = strings.Replace(line, worker.Title, resolved, 1)
+			}
 		}
 	}
 	if transport {
-		// Two distinct actors can share one display title; the identity
-		// keeps their notice groups apart.
-		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at, Notice: notice})
+		// Issue #288: transport notices roll into their actor's grouped
+		// window under their fixed safe labels; the throttle ring and the
+		// terminal/superseded checks above are unchanged, and counts and
+		// time ranges survive through the group's consecutive fold. Two
+		// distinct actors can share one display title; the identity keeps
+		// their windows apart.
+		if detail != nil {
+			title := detail.title
+			if resolvedTitle != "" {
+				title = resolvedTitle
+			}
+			appendExecutionDetail(&card, *detail, at, title)
+		} else {
+			appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at, Notice: notice})
+		}
+	} else if line != "" && detail != nil {
+		// Issue #288: ordinary detail events roll into their actor's own
+		// window instead of the shared mixed timeline. The worker row's
+		// resolved title wins over the frame's so a labelless update keeps
+		// the known label. A deduped consecutive empty thinking changes
+		// nothing and skips the whole snapshot.
+		title := detail.title
+		if resolvedTitle != "" {
+			title = resolvedTitle
+		}
+		if !appendExecutionDetail(&card, *detail, at, title) && worker == nil {
+			return false, nil
+		}
 	} else if line != "" {
 		appendExecutionStep(&card, store.ExecutionStep{Text: line, At: at})
 	}
 	if waiting && final == "" {
 		final = executionWaitingText
+	}
+	if stats != nil {
+		// A merged update can already exist behind a newer snapshot.
+		if _, err := s.Store.OutboxItem(ctx, key); err == nil {
+			return false, nil
+		} else if !isNotFound(err) {
+			return false, err
+		}
+		card.MergedTiming, card.MergedTokens = s.resolveMergedStats(ctx, *stats)
 	}
 	encoded, err := encodePayload(store.OutboundPayload{Text: final, ReplyTo: ref.rootMessage, IntakeCard: &card})
 	if err != nil {
@@ -695,7 +1395,11 @@ func (s *Service) notifyIndexedTask(ctx context.Context, st *nodeState, route co
 	// so same-active replays stay suppressed.
 	if final != "" || (executionActive(task.State) && task.State != binding.LastNotifiedState) {
 		ref := boundTaskRef(route, binding, &task)
-		if err := s.recordExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil); err != nil {
+		var stats *mergedStats
+		if task.State == stateMerged && st.client != nil {
+			stats = &mergedStats{task: task, client: st.client}
+		}
+		if _, err := s.enqueueExecutionLine(ctx, ref, fmt.Sprintf("state/%s/%d", task.State, task.Revision), "", final, task.UpdatedAt, nil, nil, store.ExecutionNotice{}, stats); err != nil {
 			return err
 		}
 	}

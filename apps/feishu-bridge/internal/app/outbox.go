@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -126,8 +127,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 		a.deliverAttention(ctx, item, client, p)
 		return
 	}
-	if p.IntakeCard != nil && a.deliverIntakeCard(ctx, item, client, p) {
-		return
+	if p.IntakeCard != nil {
+		if a.deliverIntakeCard(ctx, item, client, &p) {
+			return
+		}
+	} else if strings.HasPrefix(item.Key, executionCardAnchorPrefix) {
+		p.Text = safeExecutionCardText(p.Text)
 	}
 
 	// Reaction-only rows carry no text: they react on the exact target
@@ -221,14 +226,17 @@ func anchorIssueKey(anchor string) string {
 
 // deliverIntakeCard returns false when the ordinary final text should be
 // sent. A progress write is optional, while final responses stay durable.
-func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p store.OutboundPayload) bool {
+// The payload pointer lets the definite-rejection and superseded conversion
+// paths swap the durable fallback text in, so the send below delivers the
+// exact persisted text now and on every retry.
+func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *feishu.Client, p *store.OutboundPayload) bool {
 	card := p.IntakeCard
 	execution := strings.HasPrefix(card.Anchor, executionCardAnchorPrefix)
 	phrases := cardPatchWording(execution)
 	// Shared topic rule: an ordinary row's topic is its payload reply; an
 	// execution row falls back to its effective root (PendingOutbox filled a
 	// blank raw root from the binding).
-	root := store.EffectiveCardPatchRoot(p, item.RootMessageID, "")
+	root := store.EffectiveCardPatchRoot(*p, item.RootMessageID, "")
 	complete := func(messageID string) {
 		if err := a.Store.CompleteOutbox(ctx, item.Key, messageID); err != nil && ctx.Err() == nil {
 			a.logger().Error("complete intake card outbox failed", "key", item.Key,
@@ -240,12 +248,22 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	content := feishu.IntakeCardContent{
 		Summary: cardWorkerSummary(card), Timeline: cardTimeline(card), Result: p.Text,
 		Finished: card.Finished, WaitingForInput: card.WaitingForInput, Phase: card.Phase,
+		Groups: cardGroups(card), Execution: hasExecutionCardContent(card),
+	}
+	if content.Execution {
+		content.Result = safeExecutionCardText(content.Result)
+	} else {
+		content.Result = bridge.RedactCredentials(content.Result)
 	}
 	issueKey := item.IssueKey
 	merged := card.Phase == mergedPhase
 	if merged {
-		content.MergedTitle = card.MergedTitle
-		content.MergedLink = card.PRURL
+		content.MergedTitle = safeExecutionCardText(card.MergedTitle)
+		if len(card.PRURL) <= 2048 && safeExecutionCardText(card.PRURL) == card.PRURL {
+			content.MergedLink = card.PRURL
+		}
+		content.MergedTiming = safeExecutionCardText(card.MergedTiming)
+		content.MergedTokens = safeExecutionCardText(card.MergedTokens)
 		if issueKey == "" && execution {
 			issueKey = anchorIssueKey(card.Anchor)
 		}
@@ -288,9 +306,53 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 	if anchor.Status == store.OutboxPending {
 		return true
 	}
+	if card.Finished && (len(card.Timeline) == 0 || len(card.ExecutionSteps) == 0 ||
+		len(card.Groups) == 0 || len(card.Workers) == 0) {
+		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			a.logger().Warn("hydrate finish card history failed; kept pending",
+				"key", item.Key, "phase", card.Phase, "cause", store.RootReactionPersistenceCause(err))
+			return true
+		}
+		var progress store.OutboundPayload
+		if json.Unmarshal(latest.Payload, &progress) == nil && progress.IntakeCard != nil {
+			// Hydration fills only what is missing (issue #288): Groups,
+			// Workers and legacy history on final cards — history already
+			// present on the final snapshot is never overwritten.
+			if len(card.Timeline) == 0 {
+				card.Timeline = progress.IntakeCard.Timeline
+			}
+			if len(card.ExecutionSteps) == 0 {
+				card.ExecutionSteps = progress.IntakeCard.ExecutionSteps
+				card.OmittedSteps = progress.IntakeCard.OmittedSteps
+			}
+			if len(card.Groups) == 0 {
+				card.Groups = progress.IntakeCard.Groups
+			}
+			if len(card.Workers) == 0 {
+				card.Workers = progress.IntakeCard.Workers
+			}
+			content.Timeline = cardTimeline(card)
+			content.Summary = cardWorkerSummary(card)
+			content.Groups = cardGroups(card)
+			content.Execution = hasExecutionCardContent(card)
+			if content.Execution {
+				content.Result = safeExecutionCardText(p.Text)
+			}
+		}
+	}
+	// The text-bearing fallback is built from the same sanitized sections
+	// the card carries, before the claim, so the superseded conversion can
+	// persist it inside the claim transaction and the definite-rejection
+	// conversion inside its own.
+	fallback := ""
+	if cardPatchTextBearing(card, p) {
+		fallback = cardFallbackText(card, p.Text, len(p.MentionOpenIDs))
+	}
 	if !store.CardPatchRootEligible(anchor, root, execution, item.IssueKey) ||
 		anchor.MessageID == "" || anchor.Bot != item.Bot || anchor.ChatID != item.ChatID {
 		if cardPatchTextBearing(card, p) {
+			p.Text = fallback
 			return false
 		}
 		complete("")
@@ -308,31 +370,18 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			return true
 		}
 	}
-	if card.Finished && len(card.Timeline) == 0 && len(card.ExecutionSteps) == 0 {
-		latest, err := a.Store.LatestIntakeCardProgress(ctx, card.Anchor, item.ID)
-		if err != nil {
-			return true
-		}
-		var progress store.OutboundPayload
-		if json.Unmarshal(latest.Payload, &progress) == nil && progress.IntakeCard != nil {
-			card.Timeline = progress.IntakeCard.Timeline
-			card.ExecutionSteps = progress.IntakeCard.ExecutionSteps
-			card.OmittedSteps = progress.IntakeCard.OmittedSteps
-			content.Timeline = cardTimeline(card)
-		}
-	}
 	// Every progress-card update — execution-card phase rows and ordinary
 	// Intake rows alike — goes through the one strict gated PATCH path: the
 	// durable claim runs inside the client's beforeDispatch gate and every
 	// uncertain outcome parks the row instead of ever replaying a write.
-	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete, phrases)
+	return a.deliverCardPatch(ctx, item, client, card, p, content, anchor.MessageID, complete, phrases, fallback)
 }
 
 // cardPatchTextBearing reports whether an ordinary final snapshot must keep
 // its durable text when the card write can no longer happen: the exact
 // fallback precondition shared by the definite-rejection and superseded
 // paths (a finished, non-CardOnly card carrying non-empty text).
-func cardPatchTextBearing(card *store.IntakeCard, p store.OutboundPayload) bool {
+func cardPatchTextBearing(card *store.IntakeCard, p *store.OutboundPayload) bool {
 	return card.Finished && !card.CardOnly && p.Text != ""
 }
 
@@ -382,29 +431,31 @@ var errCardPatchClaimBlocked = errors.New("card patch already claimed for this t
 // strictly newer snapshot of the same anchored card already reached the same
 // effective recipient and durable target — supersession is distinct from
 // "already claimed" and from storage errors, and a superseded text-bearing
-// final leaves the transaction already converted to ordinary text. An
-// acknowledged PATCH completes with the anchor receipt; a
-// definite Feishu refusal (wrapped ErrIntakeCardRejected) is logged with its
-// bounded status and Feishu code and keeps the prior fallback rules — the
-// durable text conversion (PrepareCardPatchTextFallback) runs BEFORE the
-// fallback text may be sent, and until it persists the journaled marker
-// still blocks any PATCH and no text goes out; every uncertain outcome after
-// a successful claim (torn connection, cancellation after dispatch, 5xx,
-// unparseable response) parks the row against its journaled target for local
-// human verification — never replayed, never read back, never replaced by
-// fallback text, never given a fabricated receipt. A pre-dispatch failure
-// (auth, cancellation before the gate, claim store error) sends nothing and
-// leaves the row unclaimed and pending so a later poll can attempt its first
-// PATCH. The claim store error is converted to the shared typed bounded
-// persistence category before the transport wraps it, so no raw driver SQL,
-// trigger text, path or injected content can reach a log line through the
-// wrapped cause.
-func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string), phrases cardPatchPhrases) bool {
+// final leaves the transaction already converted to ordinary text. The
+// text-bearing conversions persist the exact prebuilt fallback text
+// (final text plus the card's sanitized sections) so the ordinary send now
+// and on every retry delivers that identical text. An acknowledged PATCH
+// completes with the anchor receipt; a definite Feishu refusal (wrapped
+// ErrIntakeCardRejected) is logged with its bounded status and Feishu code
+// and keeps the prior fallback rules — the durable text conversion
+// (PrepareCardPatchTextFallback) runs BEFORE the fallback text may be sent,
+// and until it persists the journaled marker still blocks any PATCH and no
+// text goes out; every uncertain outcome after a successful claim (torn
+// connection, cancellation after dispatch, 5xx, unparseable response) parks
+// the row against its journaled target for local human verification — never
+// replayed, never read back, never replaced by fallback text, never given a
+// fabricated receipt. A pre-dispatch failure (auth, cancellation before the
+// gate, claim store error) sends nothing and leaves the row unclaimed and
+// pending so a later poll can attempt its first PATCH. The claim store
+// error is converted to the shared typed bounded persistence category
+// before the transport wraps it, so no raw driver SQL, trigger text, path
+// or injected content can reach a log line through the wrapped cause.
+func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *feishu.Client, card *store.IntakeCard, p *store.OutboundPayload, content feishu.IntakeCardContent, messageID string, complete func(string), phrases cardPatchPhrases, fallback string) bool {
 	claimed := false
 	sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
-		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID)
+		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID, fallback)
 		if err != nil {
 			if errors.Is(err, store.ErrOutboxSuperseded) {
 				// The authoritative checkpoint refused the claim before any
@@ -438,10 +489,12 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			// Convert the claimed row to an ordinary text row BEFORE the
 			// fallback send: the row key (the stable Feishu client UUID) and
 			// recipient survive byte-exact, so the send stays idempotent.
-			// Until the conversion persists, the journaled marker still
-			// blocks every future PATCH and no text may be sent — the next
-			// poll parks the row locally before any Feishu call.
-			if ferr := a.Store.PrepareCardPatchTextFallback(ctx, item.Key, messageID); ferr != nil {
+			// The exact rendered fallback is persisted in that transaction
+			// and sent below, so now and on every retry the identical text
+			// goes out. Until the conversion persists, the journaled marker
+			// still blocks every future PATCH and no text may be sent — the
+			// next poll parks the row locally before any Feishu call.
+			if ferr := a.Store.PrepareCardPatchTextFallback(ctx, item.Key, messageID, fallback); ferr != nil {
 				if ctx.Err() == nil {
 					a.logger().Warn("card patch text fallback not prepared; claimed row stays pending",
 						"key", item.Key, "phase", card.Phase, "cause", err.Error(),
@@ -449,6 +502,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 				}
 				return true
 			}
+			p.Text = fallback
 			return false
 		}
 		complete("")
@@ -457,13 +511,16 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		// request; the transaction already resolved the durable state (a
 		// text-bearing final left it converted to ordinary text).
 		if cardPatchTextBearing(card, p) {
-			// Ordinary stale finals keep the durable text fallback: the
-			// ordinary send proceeds below with the row's stable idempotency
-			// UUID, and later retries never re-enter the PATCH/claim path.
+			// Ordinary stale finals keep the durable text fallback — the
+			// exact rendered fallback already persisted by the claim
+			// transaction: the ordinary send proceeds below with the row's
+			// stable idempotency UUID, and later retries never re-enter the
+			// PATCH/claim path.
 			if ctx.Err() == nil {
 				a.logger().Warn("stale card patch superseded; keeping durable text fallback",
 					"key", item.Key, "phase", card.Phase, "cause", err.Error())
 			}
+			p.Text = fallback
 			return false
 		}
 		// Stale progress (and card-only finals): mark locally done without
@@ -561,7 +618,7 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		var status string
 		switch worker.Status {
 		case "running":
-			status = bridge.RedactCredentials(worker.Activity)
+			status = safeExecutionCardText(worker.Activity)
 			if status == "" {
 				status = "已派发"
 			}
@@ -573,12 +630,12 @@ func cardWorkerSummary(card *store.IntakeCard) []string {
 		if worker.Status != "running" && worker.Activity != "" {
 			// Legacy persisted rows predate the bridge-side redaction, so the
 			// rendered failure cause is filtered defensively here too.
-			status += " · " + bridge.SanitizeSummary(worker.Activity, 120)
+			status += " · " + bridge.SanitizeSummary(safeExecutionCardText(worker.Activity), 120)
 		}
 		if runes := []rune(status); len(runes) > 180 {
 			status = string(runes[:179]) + "…"
 		}
-		prefix := withExecutionRoleIcon(worker.Title) + " · "
+		prefix := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(worker.Title)), cardGroupTitleCap) + " · "
 		if !worker.UpdatedAt.IsZero() {
 			prefix += executionTime(worker.UpdatedAt) + " · "
 		}
@@ -615,34 +672,58 @@ func withExecutionRoleIcon(line string) string {
 	}
 }
 
+func hasExecutionCardContent(card *store.IntakeCard) bool {
+	return strings.HasPrefix(card.Anchor, executionCardAnchorPrefix) ||
+		len(card.Workers) != 0 || len(card.ExecutionSteps) != 0 || len(card.Groups) != 0
+}
+
+var privateExecutionPayload = regexp.MustCompile(`(?is)(^|[·：]\s*|\n)(?:bash\s+|运行命令\s*·\s*|(?:\S*/)?cv-worker\s+send\s+|向 Worker 发送指令\s*·\s*).+`)
+
+// Legacy snapshots can contain raw command bodies, including multiline instructions.
+func safeExecutionCardText(text string) string {
+	return privateExecutionPayload.ReplaceAllString(bridge.RedactCredentials(text), "${1}[REDACTED]")
+}
+
+func formatExecutionCardStep(step store.ExecutionStep, text string) string {
+	if !step.At.IsZero() {
+		at := executionTime(step.At)
+		if step.Count > 1 && !step.Since.IsZero() {
+			if first := executionTime(step.Since); first != at {
+				at = first + "–" + at
+			}
+		}
+		text = at + " · " + text
+	}
+	if step.Count > 1 {
+		text += fmt.Sprintf(" ×%d", step.Count)
+	}
+	return text
+}
+
+// cardTimeline renders the legacy shared history: the pre-group Timeline
+// lines plus the ExecutionSteps entries (transport notices, resume and
+// folded history). The per-actor grouped sections (issue #288) are a
+// separate concern rendered by cardGroups.
 func cardTimeline(card *store.IntakeCard) []string {
-	if len(card.ExecutionSteps) == 0 && !strings.HasPrefix(card.Anchor, "execution-card:") {
-		return card.Timeline
+	if !hasExecutionCardContent(card) {
+		lines := make([]string, 0, len(card.Timeline))
+		for _, line := range card.Timeline {
+			lines = append(lines, bridge.RedactCredentials(line))
+		}
+		return lines
 	}
 	lines := make([]string, 0, len(card.Timeline)+len(card.ExecutionSteps))
 	for _, line := range card.Timeline {
-		lines = append(lines, bridge.RedactCredentials(withExecutionRoleIcon(line)))
+		lines = append(lines, safeExecutionCardText(withExecutionRoleIcon(line)))
 	}
 	for _, step := range card.ExecutionSteps {
-		prefix := ""
-		if !step.At.IsZero() {
-			prefix = executionTime(step.At)
-			if step.Count > 1 && !step.Since.IsZero() {
-				first := executionTime(step.Since)
-				if first != prefix {
-					prefix = first + "–" + prefix
-				}
-			}
-			prefix += " · "
-		}
-		line := prefix + bridge.RedactCredentials(withExecutionRoleIcon(step.Text))
-		if step.Count > 1 {
-			line += fmt.Sprintf(" ×%d", step.Count)
-		}
-		lines = append(lines, line)
+		lines = append(lines, formatExecutionCardStep(step, safeExecutionCardText(withExecutionRoleIcon(step.Text))))
 	}
 	// Keep the full card comfortably within Feishu's JSON size guidance,
-	// including the Worker summary and JSON escaping.
+	// including the Worker summary and JSON escaping. The per-actor grouped
+	// sections are capped separately by the renderer's exact twice-encoded
+	// wire budget (feishu.intakeCardJSON), so this window only bounds the
+	// legacy history.
 	const historyBytes = 12 * 1024
 	var used int
 	first := len(lines)
@@ -658,6 +739,128 @@ func cardTimeline(card *store.IntakeCard) []string {
 		return append([]string{fmt.Sprintf("另有 %d 条较早记录", omitted)}, lines[first:]...)
 	}
 	return lines
+}
+
+// cardGroupLineCap bounds one grouped activity line and cardGroupTitleCap
+// one group title at render time (issue #288).
+const (
+	cardGroupTitleCap = 60
+	cardGroupLineCap  = 200
+)
+
+// cardGroups renders the per-actor grouped detail sections (issue #288) as
+// sanitized title+lines pairs for the Feishu card and the text fallback.
+// Persisted values are defended at render time: credentials are redacted
+// BEFORE the literal rune clip (never flattened, so text renders as
+// persisted), and a group without a usable header or without any activity
+// is dropped whole so no header or activity is ever orphaned.
+func cardGroups(card *store.IntakeCard) []feishu.IntakeCardGroup {
+	if len(card.Groups) == 0 {
+		return nil
+	}
+	groups := make([]feishu.IntakeCardGroup, 0, len(card.Groups))
+	for _, group := range card.Groups {
+		title := clipCardRunes(safeExecutionCardText(withExecutionRoleIcon(group.Title)), cardGroupTitleCap)
+		if title == "" {
+			continue
+		}
+		events := group.Events[max(0, len(group.Events)-store.ExecutionGroupDetailLimit):]
+		lines := make([]string, 0, len(events))
+		for _, step := range events {
+			text := clipCardRunes(safeExecutionCardText(step.Text), cardGroupLineCap)
+			if text == "" {
+				continue
+			}
+			lines = append(lines, formatExecutionCardStep(step, text))
+		}
+		if len(lines) == 0 {
+			continue // never render a bare header without its activities
+		}
+		rendered := feishu.IntakeCardGroup{Title: title, Lines: lines, UpdatedAt: events[len(events)-1].At}
+		switch {
+		case group.Role == "lead" || group.Role == "reviewer":
+			rendered.Priority = 2
+		case group.IsRunning(card.Workers):
+			rendered.Priority = 1
+		}
+		groups = append(groups, rendered)
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	return groups
+}
+
+// clipCardRunes bounds s to max runes with an ellipsis. Callers redact
+// first, so the clip can never expose a secret fragment at the cut.
+func clipCardRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "…"
+}
+
+// cardFallbackText builds the durable plain-text fallback for a finished
+// text-bearing snapshot from the same sanitized sections the card carries:
+// the final text comes first and is never clipped, then the worker summary,
+// the grouped per-actor sections and the legacy timeline fill the remaining
+// ordinary outgoing text budget. Sections that do not fit are dropped with
+// a single ellipsis marker; the text stays inside the transport budget so
+// the send never clips again.
+func cardFallbackText(card *store.IntakeCard, final string, mentions int) string {
+	if !hasExecutionCardContent(card) {
+		return bridge.RedactCredentials(final)
+	}
+	// The fallback must be as safe as the card it replaces: the final text
+	// is redacted (never clipped) before it anchors the rendered sections.
+	text := safeExecutionCardText(final)
+	sections := cardFallbackSections(card)
+	if len(sections) == 0 {
+		return text
+	}
+	room := feishu.PlainOutgoingBudget(mentions) - len([]rune(text)) - 2 // separating newlines
+	if room <= 0 {
+		return text
+	}
+	used, kept := 0, 0
+	for _, line := range sections {
+		cost := len([]rune(line)) + 1
+		if used+cost > room-1 { // one rune of headroom for the ellipsis
+			break
+		}
+		used += cost
+		kept++
+	}
+	if kept == 0 {
+		return text
+	}
+	joined := text + "\n" + strings.Join(sections[:kept], "\n")
+	if kept < len(sections) {
+		joined += "\n…"
+	}
+	// The converted execution row passes through the text redactor on
+	// later polls. Persist the same canonical text as that replay path.
+	return safeExecutionCardText(joined)
+}
+
+// cardFallbackSections collects the card's sanitized sections in render
+// order: worker summary rows, grouped per-actor detail, legacy timeline.
+func cardFallbackSections(card *store.IntakeCard) []string {
+	lines := cardWorkerSummary(card)
+	for i := range lines {
+		lines[i] = safeExecutionCardText(lines[i])
+	}
+	for _, group := range cardGroups(card) {
+		// A display clip can cut a redaction marker or quote. Normalize
+		// each already-redacted field before adjoining other history.
+		group.Title = safeExecutionCardText(group.Title)
+		for i := range group.Lines {
+			group.Lines[i] = safeExecutionCardText(group.Lines[i])
+		}
+		lines = append(lines, group.Title+"\n"+strings.Join(group.Lines, "\n"))
+	}
+	return append(lines, cardTimeline(card)...)
 }
 
 // deliverReaction performs one reaction-only outbox item against the exact

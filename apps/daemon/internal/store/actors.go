@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -181,6 +182,20 @@ func (tx *Tx) SaveActor(a *Actor) error {
 			a.PID, a.ProcessStartTime, a.SessionID, a.TaskID, a.ID)
 	}
 	return err
+}
+
+// ResolveActorModel records the actual model for a running actor, guarded by
+// the exact turn that reported it. Actor-backed history reads this same row.
+func (tx *Tx) ResolveActorModel(turn ActorTurn, reported string) (string, error) {
+	reported = strings.TrimSpace(reported)
+	var model string
+	err := tx.QueryRow(`UPDATE task_actors SET model=CASE
+			WHEN ? NOT IN ('','default') AND trim(model) IN ('','default') THEN ? ELSE model END
+		WHERE task_id=? AND id=? AND state='running'
+		AND EXISTS(SELECT 1 FROM actor_turns WHERE id=? AND task_id=? AND actor_id=? AND status='running')
+		RETURNING model`, reported, reported, turn.TaskID, turn.ActorID,
+		turn.ID, turn.TaskID, turn.ActorID).Scan(&model)
+	return model, ifMissing(err)
 }
 
 // ResetActorSession drops the durable backend session identity of the Lead

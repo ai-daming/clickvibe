@@ -62,7 +62,8 @@ type reviewContinuation struct {
 	TaskWorkspace    string              `json:"task_workspace"`
 	ScratchWorkspace string              `json:"scratch_workspace"`
 	Backend          string              `json:"backend"`
-	Model            string              `json:"model"`
+	ConfiguredModel  string              `json:"model"`
+	Model            string              `json:"-"` // recorded run model, for recovery binding validation
 	PRDigest         string              `json:"pr_digest"`
 	Result           *reviewerTurnResult `json:"result,omitempty"`
 	CIRoute          *detachedCIRoute    `json:"ci_route,omitempty"`
@@ -138,6 +139,11 @@ func loadReviewContinuation(run store.Run, task *store.Task) (reviewContinuation
 	}
 	if err := validateReviewLayout(b.TaskWorkspace, b.ScratchWorkspace); err != nil {
 		return b, err
+	}
+	b.Model = b.ConfiguredModel
+	if store.ModelUnresolved(b.ConfiguredModel) && !store.ModelUnresolved(run.Model) {
+		// Keep the configured value in the frozen binding and its CI digest.
+		b.Model = run.Model
 	}
 	return b, nil
 }
@@ -305,7 +311,7 @@ func (e *Engine) reviewDetached(ctx context.Context, task *store.Task, repo conf
 	binding := reviewContinuation{
 		Version: continuationVersion, RunID: run.ID, TaskID: task.ID, Repo: task.Repo, PRNumber: task.PRNumber,
 		CandidateHEAD: head, FrozenBase: frozen, TaskWorkspace: ws.Dir, ScratchWorkspace: scratch.Dir,
-		Backend: record.Backend, Model: record.Model, PRDigest: digest,
+		Backend: record.Backend, ConfiguredModel: record.Model, PRDigest: digest,
 	}
 	if err := saveReviewContinuation(run, binding); err != nil {
 		err = fmt.Errorf("persist detached reviewer continuation: %w", err)
@@ -340,8 +346,12 @@ func (e *Engine) reviewDetached(ctx context.Context, task *store.Task, repo conf
 	}
 	session.SetTurnAnchor(strconv.FormatInt(run.ID, 10))
 	if err := session.Send(ctx, prompt, SendSteer); err != nil {
+		cause := fmt.Errorf("prompt detached reviewer: %w", err)
+		if !hotDetach(ctx, err) {
+			cause = errors.Join(cause, e.saveReviewerModel(ctx, &run, session.SessionID(), reportedSessionModel(session.DetachableSession)))
+		}
 		return e.failDetachedLaunch(ctx, session, writer, run, ws, scratch,
-			fmt.Errorf("prompt detached reviewer: %w", err))
+			cause)
 	}
 	verdict, result, err := e.consumeReviewerTurn(ctx, session, writer, &run, scratch, head)
 	if err != nil {
@@ -530,12 +540,17 @@ func finishReviewerRun(ctx context.Context, writer *runlog.Writer, run store.Run
 func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSession, writer *runlog.Writer,
 	run *store.Run, scratch Workspace, head string,
 ) (*review.Verdict, *reviewerTurnResult, error) {
-	hooks := Hooks{Trace: func(entry runlog.Entry) error {
-		if entry.Type == "" {
-			return nil
-		}
-		return writer.Trace(ctx, entry)
-	}}
+	hooks := Hooks{
+		Trace: func(entry runlog.Entry) error {
+			if entry.Type == "" {
+				return nil
+			}
+			return writer.Trace(ctx, entry)
+		},
+		Model: func(id, model string) error {
+			return e.saveReviewerModel(ctx, run, id, model)
+		},
+	}
 	res, err := waitSingleTurn(ctx, session, hooks)
 	if err != nil {
 		if errors.Is(err, ErrHotDetach) || hotDetach(ctx, err) {
@@ -575,6 +590,21 @@ func (e *Engine) consumeReviewerTurn(ctx context.Context, session DetachableSess
 	}, nil
 }
 
+func (e *Engine) saveReviewerModel(ctx context.Context, run *store.Run, id, model string) error {
+	if store.ModelUnresolved(model) {
+		return nil
+	}
+	if id != "" && run.SessionID != "" && id != run.SessionID {
+		return fmt.Errorf("reviewer turn session identity %q does not match the stored run identity %q", id, run.SessionID)
+	}
+	resolved, err := e.Store.ResolveRunModel(ctx, *run, model)
+	if err != nil {
+		return fmt.Errorf("persist reviewer model: %w", err)
+	}
+	run.Model = resolved
+	return nil
+}
+
 // parseStoredReviewerResult parses and validates the typed result stored in
 // the frozen continuation; any mismatch fails closed.
 func parseStoredReviewerResult(binding reviewContinuation) (*review.Verdict, error) {
@@ -610,14 +640,13 @@ func outcomeApplied(task *store.Task, binding reviewContinuation, parsed *review
 	}
 }
 
-// resumeReviewerRole keeps the full reviewer role (including Sandbox) for a
-// resumed session, falling back to the persisted backend/model when the repo
-// configuration changed between restarts.
-func resumeReviewerRole(repo config.Repo, run store.Run) config.Role {
-	if repo.Roles.Reviewer.Backend == run.Backend && repo.Roles.Reviewer.Model == run.Model {
+// resumeReviewerRole reuses the repo role when its backend and model match
+// the frozen launch configuration.
+func resumeReviewerRole(repo config.Repo, binding reviewContinuation) config.Role {
+	if repo.Roles.Reviewer.Backend == binding.Backend && repo.Roles.Reviewer.Model == binding.ConfiguredModel {
 		return repo.Roles.Reviewer
 	}
-	return config.Role{Backend: run.Backend, Model: run.Model}
+	return config.Role{Backend: binding.Backend, Model: binding.ConfiguredModel}
 }
 
 // ResumeReviewer reattaches the exact detached Reviewer run. Both live and
@@ -703,7 +732,7 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 	} else if err := e.proveReviewWorkspaces(ctx, repo, ws, scratch, binding); err != nil {
 		return err
 	}
-	cfg := SessionConfig{Role: resumeReviewerRole(repo, run), WorkDir: scratch.Dir, SessionID: run.SessionID}
+	cfg := SessionConfig{Role: resumeReviewerRole(repo, binding), WorkDir: scratch.Dir, SessionID: run.SessionID}
 	if ciRouted && cfg.SessionID == "" {
 		cfg.SessionID = binding.Result.SessionID
 	}

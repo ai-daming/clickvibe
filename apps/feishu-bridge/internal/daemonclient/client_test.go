@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -219,6 +220,34 @@ func TestTaskDetailWithAndWithoutAttention(t *testing.T) {
 	}
 	if detail.PendingEffect != "" {
 		t.Errorf("Task(t-2).PendingEffect = %q, want empty", detail.PendingEffect)
+	}
+}
+
+func TestTaskDetailDecodesRunStatsFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireBearer(t, r)
+		fmt.Fprint(w, `{"id":"t-1","runs":[
+			{"role":"worker","actor_id":"w-1","backend":"pi","model":"gpt-5.2","status":"done",
+			 "tokens_in":3200000,"tokens_out":8100,"duration_ms":2880000,
+			 "started_at":"2025-01-02T03:10:00Z","finished_at":"2025-01-02T03:58:00Z"},
+			{"status":"interrupted","finished_at":null}
+		]}`)
+	}))
+	defer srv.Close()
+
+	detail, err := newNodeClient(t, srv).Task(t.Context(), "t-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2025, 1, 2, 3, 10, 0, 0, time.UTC)
+	want := []TaskRun{
+		{Role: "worker", ActorID: "w-1", Backend: "pi", Model: "gpt-5.2", Status: "done",
+			TokensIn: 3_200_000, TokensOut: 8100, DurationMS: 2_880_000,
+			StartedAt: started, FinishedAt: started.Add(48 * time.Minute)},
+		{Status: "interrupted"},
+	}
+	if !reflect.DeepEqual(detail.Runs, want) {
+		t.Fatalf("runs = %+v, want %+v", detail.Runs, want)
 	}
 }
 

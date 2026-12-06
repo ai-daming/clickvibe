@@ -715,13 +715,17 @@ func (d *stdioDriver) applyHistoricReply(frame driverFrame, cmd string) {
 	case "codex":
 		switch cmd {
 		case "initialize", "thread/start", "thread/resume":
-			var res struct {
-				Thread struct {
-					ID string `json:"id"`
-				} `json:"thread"`
-			}
+			var res codexThreadReply
 			if json.Unmarshal(frame.Result, &res) == nil {
-				d.setSessionLocked(res.Thread.ID)
+				id := res.Thread.ID
+				d.setSessionLocked(id)
+				if cmd == "initialize" || (len(frame.Error) != 0 && string(frame.Error) != "null") ||
+					id == "" || id != d.session || (d.config.SessionID != "" && id != d.config.SessionID) {
+					return
+				}
+				if model := wireModel(res.Model); model != "" {
+					d.model = model
+				}
 			}
 		case "turn/start":
 			// A historically failed turn/start must causally finish the

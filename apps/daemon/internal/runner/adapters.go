@@ -40,9 +40,10 @@ type parseState struct {
 }
 
 type content struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-	Name string `json:"name"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`
+	Input json.RawMessage `json:"input"`
 }
 
 type eventUsage struct {
@@ -53,12 +54,14 @@ type eventUsage struct {
 }
 
 type eventMessage struct {
-	Role         string     `json:"role"`
-	StopReason   string     `json:"stopReason"`
-	ErrorMessage string     `json:"errorMessage"`
-	Content      []content  `json:"content"`
-	Usage        eventUsage `json:"usage"`
-	Text         string     `json:"-"`
+	Role         string          `json:"role"`
+	Provider     json.RawMessage `json:"provider"`
+	Model        json.RawMessage `json:"model"`
+	StopReason   string          `json:"stopReason"`
+	ErrorMessage string          `json:"errorMessage"`
+	Content      []content       `json:"content"`
+	Usage        eventUsage      `json:"usage"`
+	Text         string          `json:"-"`
 }
 
 func (m *eventMessage) UnmarshalJSON(data []byte) error {
@@ -95,8 +98,9 @@ type cliEvent struct {
 		} `json:"changes"`
 	} `json:"item"`
 	ContentBlock struct {
-		Type string `json:"type"`
-		Name string `json:"name"`
+		Type  string          `json:"type"`
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
 	} `json:"content_block"`
 	Usage   eventUsage      `json:"usage"`
 	Message eventMessage    `json:"message"`

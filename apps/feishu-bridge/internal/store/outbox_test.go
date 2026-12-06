@@ -1501,3 +1501,138 @@ func TestCompleteOutboxRefusesOversizedPreflightProof(t *testing.T) {
 		t.Fatalf("oversized proofs produced %d receipts, want 0", n)
 	}
 }
+
+// --- Issue #288: the exact rendered fallback text persists inside the
+// existing conversion transactions, so the ordinary send now and on every
+// retry delivers that identical text. ---
+
+// TestPrepareCardPatchTextFallbackPersistsExactText pins the optional
+// fallback text: it replaces the payload text inside the definite-rejection
+// conversion transaction, the card and marker keys are removed, unknown
+// payload keys survive byte-exact and the row stays a pending ordinary
+// text row with its routing intact.
+func TestPrepareCardPatchTextFallbackPersistsExactText(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedOutboxRow(t, db, executionTestUpdateKey, []byte(`{"text":"评审完成，可合并。","reply_to":"om_topic_root",`+
+		`"unknown_future":{"keep":"me"},`+
+		`"intake_card":{"anchor":"`+executionTestAnchor+`","finished":true}}`))
+	if claimed, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	const fallback = "评审完成，可合并。\n🛠️ 组件接入\n23:46:14 · 已完成 · 交付"
+	if err := db.PrepareCardPatchTextFallback(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); err != nil {
+		t.Fatal(err)
+	}
+	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" || p.ReplyTo != "om_topic_root" {
+		t.Fatalf("converted payload lost routing or kept card data: %+v payload=%s", p, item.Payload)
+	}
+	if p.Text != fallback {
+		t.Fatalf("persisted fallback text = %q, want the exact rendered text %q", p.Text, fallback)
+	}
+	if !strings.Contains(string(item.Payload), `"unknown_future":{"keep":"me"}`) {
+		t.Fatalf("conversion dropped unknown payload keys: %s", item.Payload)
+	}
+	if item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("conversion touched status or receipt: %+v", item)
+	}
+}
+
+// TestBeginExecutionCardPatchSupersededPersistsFallbackText pins the stale
+// conversion leg: the refusing first claim converts the text-bearing final
+// inside its transaction to the exact rendered fallback, not the original
+// payload text.
+func TestBeginExecutionCardPatchSupersededPersistsFallbackText(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+	seedOutboxRow(t, db, executionTestUpdateKey, []byte(`{"text":"评审完成，可合并。","reply_to":"om_topic_root",`+
+		`"intake_card":{"anchor":"`+executionTestAnchor+`","finished":true}}`))
+	outboxEvidenceRow(t, db, executionTestAnchor+"/update/900", executionTestAnchor, "main-bot", "oc_group", true)
+	if err := db.CompleteOutbox(ctx, executionTestAnchor+"/update/900", executionTestCardMsg); err != nil {
+		t.Fatal(err)
+	}
+	const fallback = "评审完成，可合并。\n🧑‍✈️ Lead\n23:46:13 · 已开始"
+	if _, err := db.BeginExecutionCardPatch(ctx, executionTestUpdateKey, executionTestCardMsg, fallback); !errors.Is(err, ErrOutboxSuperseded) {
+		t.Fatalf("claim error %v, want ErrOutboxSuperseded", err)
+	}
+	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard != nil || p.ExecutionCardPatchMessageID != "" || p.Text != fallback ||
+		item.Status != OutboxPending || item.MessageID != "" {
+		t.Fatalf("stale conversion lost the exact fallback: %+v payload=%s", p, item.Payload)
+	}
+}
+
+// TestIntakeCardMergedStatsOptionalRoundtrip covers the issue #292 optional
+// merged statistics fields on the durable payload: a legacy payload without
+// merged_timing/merged_tokens decodes with empty fields and marshals back
+// without the keys (omitempty), while populated values survive a durable
+// enqueue → read roundtrip verbatim.
+func TestIntakeCardMergedStatsOptionalRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t)
+
+	// Legacy merged payload: only the pre-#292 keys, decoded unchanged.
+	seedOutboxRow(t, db, executionTestUpdateKey, []byte(`{"text":"","reply_to":"om_topic_root",`+
+		`"intake_card":{"anchor":"`+executionTestAnchor+`","phase":"merged",`+
+		`"pr_url":"https://github.com/octo/demo/pull/9","merged_title":"合并交付"}}`))
+	item, err := db.OutboxItem(ctx, executionTestUpdateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy OutboundPayload
+	if err := json.Unmarshal(item.Payload, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.IntakeCard == nil || legacy.IntakeCard.Phase != "merged" ||
+		legacy.IntakeCard.MergedTitle != "合并交付" ||
+		legacy.IntakeCard.MergedTiming != "" || legacy.IntakeCard.MergedTokens != "" {
+		t.Fatalf("legacy decode = %+v, want empty MergedTiming/MergedTokens", legacy.IntakeCard)
+	}
+
+	// omitempty: a card without the fields marshals without the new keys.
+	data, err := json.Marshal(OutboundPayload{Text: "x", IntakeCard: &IntakeCard{
+		Anchor: executionTestAnchor, Phase: "merged", PRURL: "https://github.com/octo/demo/pull/9",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "merged_timing") || strings.Contains(string(data), "merged_tokens") {
+		t.Fatalf("empty stats keys leaked into the payload: %s", data)
+	}
+
+	// Populated fields survive a durable enqueue → read roundtrip.
+	const timing, tokens = "总耗时 2分13秒", "输入 1,234 · 输出 567"
+	payload, err := json.Marshal(OutboundPayload{Text: "x", IntakeCard: &IntakeCard{
+		Anchor: executionTestAnchor, Phase: "merged", MergedTiming: timing, MergedTokens: tokens,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOutboxRow(t, db, executionTestAnchor+"/update/292", payload)
+	item, err = db.OutboxItem(ctx, executionTestAnchor+"/update/292")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p OutboundPayload
+	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.IntakeCard == nil || p.IntakeCard.MergedTiming != timing || p.IntakeCard.MergedTokens != tokens {
+		t.Fatalf("roundtrip lost the stats: %+v payload=%s", p.IntakeCard, item.Payload)
+	}
+}

@@ -1730,3 +1730,23 @@ func TestCaptureFormattingNeverLeaksSource(t *testing.T) {
 		t.Errorf("sink metadata = %q, want the fixed token", got)
 	}
 }
+
+func TestRedactDiagnosticAPIKeyAssignments(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`received API_KEY = "first second" then retried`, `received API_KEY = "[REDACTED]" then retried`},
+		{`received "service-api-key" : 'first\' second' then retried`, `received "service-api-key" : '[REDACTED]' then retried`},
+		{`received 'SERVICE_APIKEY' = "ghp_overlapSecret288 \"rest` + "\n" + `tail" done`, `received 'SERVICE_APIKEY' = "[REDACTED]" done`},
+		{`received apikey = "clipped assignment`, `received apikey = [REDACTED]`},
+		{`API_KEY= "service_api-key": 'first second' next`, `API_KEY= "service_api-key": '[REDACTED]' next`},
+		{`API_KEY = opaque then continue`, `API_KEY = [REDACTED] then continue`},
+		{`rotate the API key before retrying`, `rotate the API key before retrying`},
+	} {
+		got := RedactDiagnostic(tc.input)
+		if got != tc.want {
+			t.Errorf("RedactDiagnostic(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+		if twice := RedactDiagnostic(got); twice != got {
+			t.Errorf("redaction changed on replay: %q → %q", got, twice)
+		}
+	}
+}
