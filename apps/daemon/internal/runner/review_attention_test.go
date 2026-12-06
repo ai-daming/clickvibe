@@ -794,38 +794,53 @@ func (r *reviewAttentionCommentRecorder) PostComment(_ context.Context, _ config
 
 func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 	const (
-		password    = "fixture-db-password-987654"
-		token       = "fixture-api-token-987654"
-		privateKey  = "fixture-private-key-445679"
-		evidence    = "离线核对证据。"
-		literalHead = "fixture-literal-payload-head"
-		literalTail = "fixture-literal-payload-tail"
-		foldedHead  = "fixture-folded-payload-head"
-		foldedTail  = "fixture-folded-payload-tail"
+		password          = "fixture-db-password-987654"
+		token             = "fixture-api-token-987654"
+		privateKey        = "fixture-private-key-445679"
+		evidence          = "离线核对证据。"
+		literalHead       = "fixture-literal-payload-head"
+		literalTail       = "fixture-literal-payload-tail"
+		foldedHead        = "fixture-folded-payload-head"
+		foldedTail        = "fixture-folded-payload-tail"
+		dottedLiteralHead = "fixture-dotted-literal-payload-head"
+		dottedLiteralTail = "fixture-dotted-literal-payload-tail"
+		dottedFoldedHead  = "fixture-dotted-folded-payload-head"
+		dottedFoldedTail  = "fixture-dotted-folded-payload-tail"
 	)
-	for _, decision := range []string{review.Wait, review.ChangesRequired} {
-		t.Run(decision, func(t *testing.T) {
+	for _, pause := range []struct {
+		decision, intro, resume string
+		rounds                  int
+	}{
+		{review.Wait, "审查遇到需要人工处理的阻断。", store.Reviewing, 0},
+		{review.ChangesRequired, "达到配置的审查轮次上限。", store.Running, 1},
+	} {
+		t.Run(pause.decision, func(t *testing.T) {
 			f := newStrictFixture(t, "auto-if-green")
 			f.repo.MaxReviewRounds = 1
 			feedbackRepo := f.repo
 			feedbackRepo.Enabled = true
 			feedbackRepo.GitHubCommentFeedback = true
 			s := f.playVerdicts(t, []reviewVerdictStep{{
-				decision: decision, breakerState: "NORMAL",
+				decision: pause.decision, breakerState: "NORMAL",
 				summary: "需人工核对。\n\n## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"" + privateKey + "\"" +
-					"\n\"service-token\": >2+\n    token: \"" + foldedHead + "\n  " + foldedTail + "\nstatus: synced",
+					"\n\"service-token\": >2+\n    token: \"" + foldedHead + "\n  " + foldedTail + "\nstatus: synced" +
+					"\n\"Registry.Auth.Api-Token\": >2+\n    " + dottedFoldedHead + "\n  " + dottedFoldedTail + "\nfolded_mode: verify",
 				decisionBrief: "先处理 F1 数据库配置。",
 				structured: []structuredFindingStep{{
 					severity: "WARNING", blocking: true,
 					summary: "F1 数据库配置仍使用旧凭据。\nDB_PASSWORD=" + password + "\napi_token: " + token +
-						"\napi_token: |-\n    " + literalHead + "\n    " + literalTail + "\nmode: audit",
+						"\napi_token: |-\n    " + literalHead + "\n    " + literalTail + "\nmode: audit" +
+						"\nregistry.api_token: |-\n    " + dottedLiteralHead + "\n    " + dottedLiteralTail + "\nregistry.mode: audit",
 				}, {
 					severity: "WARNING",
 					summary:  "F2 验证回滚配置。",
 				}},
 			}})
 			parked := f.dispatch()
-			if parked.State != store.NeedsInput || parked.ReviewReport != s.lastRaw {
+			if parked.State != store.NeedsInput || parked.ResumeState != pause.resume || parked.ReviewRounds != pause.rounds {
+				t.Fatalf("unexpected review pause: state=%s resume=%s rounds=%d", parked.State, parked.ResumeState, parked.ReviewRounds)
+			}
+			if parked.ReviewReport != s.lastRaw {
 				t.Fatal("review did not pause with the byte-identical raw report")
 			}
 			attention, err := f.db.OpenAttention(f.ctx, parked.ID)
@@ -839,21 +854,39 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 			if err := poller.Notify(f.ctx, attention, parked); err != nil {
 				t.Fatal(err)
 			}
-			for _, secret := range []string{password, token, privateKey, literalHead, literalTail, foldedHead, foldedTail} {
-				if !strings.Contains(parked.ReviewReport, secret) || strings.Contains(endpoint.body, secret) {
-					t.Error("synthetic credential was missing from the raw report or reached the comment")
+			for i, secret := range []string{
+				password, token, privateKey, literalHead, literalTail, foldedHead, foldedTail,
+				dottedLiteralHead, dottedLiteralTail, dottedFoldedHead, dottedFoldedTail,
+			} {
+				if !strings.Contains(parked.ReviewReport, secret) {
+					t.Errorf("synthetic credential %d was missing from the raw report", i)
+				}
+				if strings.Contains(endpoint.body, secret) {
+					t.Errorf("synthetic credential %d reached the comment", i)
 				}
 			}
 			for _, want := range []string{
-				"F1 数据库配置仍使用旧凭据", "F2 验证回滚配置。", "Reply here with your answer.",
+				pause.intro, "F1 数据库配置仍使用旧凭据", "F2 验证回滚配置。", "Reply here with your answer.",
 				"DB_PASSWORD=[REDACTED]\napi_token: [REDACTED]\n",
 				"api_token: |-\n    [REDACTED]\nmode: audit",
 				"## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"[REDACTED]\"",
 				"\"service-token\": >2+\n    [REDACTED]\nstatus: synced",
+				"registry.api_token: |-\n    [REDACTED]\nregistry.mode: audit",
+				"\"Registry.Auth.Api-Token\": >2+\n    [REDACTED]\nfolded_mode: verify",
 			} {
 				if !strings.Contains(endpoint.body, want) {
 					t.Errorf("comment lost %q", want)
 				}
+			}
+			for _, invalid := range []string{"/approve", "/merge", "/resolve-unmerged"} {
+				if strings.Contains(endpoint.body, invalid) {
+					t.Errorf("comment offered invalid action %q", invalid)
+				}
+			}
+			resumed := f.hitl("reply", "按清单修复")
+			if resumed.State != store.Queued || resumed.ResumeState != pause.resume ||
+				resumed.ReviewRounds != pause.rounds || resumed.ReviewReport != parked.ReviewReport {
+				t.Fatal("reply did not retain the review resume state, round count, and raw report")
 			}
 		})
 	}
@@ -917,6 +950,17 @@ func TestReviewAttentionDelimitedConfigValues(t *testing.T) {
 			name:  "yaml folded with explicit indentation",
 			input: `"db_password": >2+\n    fixture-first-line\n  fixture-second-line\nstatus: verify\nnotes: |\n  keep this safety step`,
 			want:  "\"db_password\": >2+\n    [REDACTED]\nstatus: verify\nnotes: |\n  keep this safety step",
+		},
+		{
+			name: "yaml token key forms",
+			input: "token: |\n  fixture-bare-value\n" +
+				"'registry.token': >\n  fixture-qualified-value\n" +
+				"registry.api_token: fixture-scalar-value\n" +
+				"registry.token_label: |\n  read-only access",
+			want: "token: |\n  [REDACTED]\n" +
+				"'registry.token': >\n  [REDACTED]\n" +
+				"registry.api_token: [REDACTED]\n" +
+				"registry.token_label: |\n  read-only access",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

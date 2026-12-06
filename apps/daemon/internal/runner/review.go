@@ -325,8 +325,9 @@ func attentionComparison(text string) string {
 }
 
 // Match explicit assignments to common credential names, optionally qualified
-// by a prefix. Token assignments follow the shared detector's key family.
-var reviewConfigAssignKey = regexp.MustCompile(`(?i)\b(?:(?:[\w.-]*[_.-])?(?:password|passwd|secret|(?:api|private|access)[_. -]?key)|(?:[a-z0-9_-]*[_-])?token)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
+// by a prefix so whole dotted mapping keys (e.g. auth.token) match. Token
+// assignments follow the shared detector's key family.
+var reviewConfigAssignKey = regexp.MustCompile(`(?i)\b(?:[\w.-]*[_.-])?(?:password|passwd|secret|(?:api|private|access)[_. -]?key|token)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
 
 var (
 	reviewBacktickRun     = regexp.MustCompile("`+")
