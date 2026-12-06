@@ -1,6 +1,6 @@
 {
   "name": "clickvibe",
-  "version": "0.2.0-alpha.0",
+  "version": "1.0.0",
   "packageManager": "pnpm@11.21.0",
   "description": "ClickVibe 2.0: DSH-native Wish-to-Delivery multi-agent control plane with pluggable Planner, Executor, and Reviewer roles.",
   "type": "module",

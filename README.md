@@ -6,50 +6,69 @@
   </picture>
 </p>
 
-# ClickVibe 2.0
+# ClickVibe 1.0
 
-> **Wish-to-Delivery（从许愿到交付）**：让业务专家专注定义问题，把「写代码与交付」沉到水面以下变成无人值守的异构多 Agent 闭环。
+> **Wish-to-Delivery（从许愿到交付）**：把「写代码、修 CI、做审查、合并交付」沉到水面以下，做成 7×24 无人值守的异构多 Agent 自治工程生产线——让人类回收注意力，只保留契约与业务判断力。
 
-## 愿景与核心理念
+## 为什么做 ClickVibe？
 
-我们不希望人被困在「写代码、盯进度、处理工程琐事」里，而是让**业务专家在日常沟通工具（如飞书）里把需求讨论明白，聊完就彻底撒手，直接进入下一个业务点**——就像身边坐着一位懂技术的 CTO 与一支随时待命的研发小队：
+AI 写代码越来越快，但同步盯屏反而让人更累：频繁切上下文、高频微决策、疲惫后沦为“橡皮图章”。ClickVibe 选择从 **Human-in-the-Loop** 转向 **Human-on-the-Loop**：
 
-1. **讨论即技术把控（Intake & Guardrails）**：业务人员在飞书群（如「点点」Bot）或 DSH 对话中讨论诉求；Agent 边听边默默读代码库做技术体检，用纯业务语言追问缺失的边界与验收标准，把坑在讨论阶段填平；
-2. **聊明白就撒手（Contract Lock）**：需求对齐后自动沉淀为结构化 Issue / 契约，业务人员无需再盯实现细节，立刻切去推进下一个业务点；
-3. **后台黑盒自治交付（Hands-Off Delivery）**：常驻调度器驱动异构多 Agent 团队（强模型 Lead 统筹 + 便宜高速 Worker 池并发施工 + 独立 Reviewer / 真实环境自验）异步完成编码、纠偏、测试与合并；
-4. **严格隔离「工程问题」与「业务问题」**：依赖冲突、编译报错、Worker 重试等工程脏活在后台内部自愈（极端异常仅通知管理员），绝不拿底层技术术语打扰业务人员；只有真正的业务歧义才翻译成业务语言回问，最终把可看、可点的成品交回业务验收。
+1. **讨论即技术体检（Intake & Contract Lock）**：在飞书群（「点点」Bot）用自然语言讨论需求；Agent 边听边只读查代码库，补齐缺失边界与验收标准，锁定结构化 GitHub Issue 契约（见 [docs/issue-contract.md](docs/issue-contract.md)）后人即可彻底撒手。
+2. **后台黑盒自治交付（Hands-Off Delivery）**：常驻 Go Daemon 驱动异构多 Agent 团队在独立 Git worktree 中并发施工、自动修复 CI、经过独立对抗式 Review 与真浏览器 QA 门禁，验证全绿后自动合并并关闭源 Issue。
+3. **严格隔离「工程问题」与「业务问题」**：依赖冲突、编译报错、单测失败、Worker 重试等工程脏活全部在后台自愈；只有真正的业务歧义或外部环境阻塞才暂停请求人工决策。
 
-## 单一插件 + 图形化角色配置
+---
 
-用户只需安装一个 `clickvibe` 插件，即可在 ClickVibe Web 面板的 **「角色设置」** 中通过下拉框（或编辑 `~/.clickvibe/config.yaml`）自由为每个角色指定后端与模型，免重启热生效：
+## 核心组件（v1.0.0）
 
-- **`planner`**（需求澄清与编排大脑）：可绑定任意 ACP Agent（如 `agy acp` / Gemini 4 Neon）、Codex、Claude Code 或 DSH 内置模型；
-- **`executor`**（静默干活 Worker）：可绑定 DSH 内置模型（DeepSeek）、Pi、Codex、Claude Code 或 ACP；
-- **`reviewer`**（验收把关）：默认继承 `planner`，也可单独配置交叉审查模型。
+| 组件 | 路径 | 职责 |
+| :--- | :--- | :--- |
+| **Go Daemon** | `apps/daemon/` | 单二进制常驻调度器：多仓轮询与依赖门控（`Depends-on` / Sub-Issues）、Actor + Mailbox 编排、Codex 贴身监督 Pi Worker、冲突感知文件护栏、CI 失败自动诊断与有界修复、独立 Reviewer 严格基线门禁、无头 Playwright Browser QA、热升级 `shim` 无损接管与崩溃对账。 |
+| **Web Console** | `apps/web-console/` | Vite + React 19 控制台 SPA，编译后通过 `//go:embed` 内嵌进 `clickvibe-daemon`：实时任务看板、SSE 日志流、Actor/Mailbox 观测、多仓库热配置、节点容量与统计视图。 |
+| **Feishu Bridge** | `apps/feishu-bridge/` | 飞书机器人「点点」：需求澄清与自动建单、按 Actor 分组的实时进度卡片、合并态交付统计（总耗时/角色轮次/真实模型 Token）、群内置顶待处理汇总卡、管理员审批与对账指令。 |
+| **Skills** | `skills/` | 内置 `clickvibe-grill`、`clickvibe-pr-analyze`、`clickvibe-dev-avatar` 等可复用协作与评审协议。 |
 
-预设配置模板见 [`presets/`](presets/)。
+---
 
-## 常驻 Daemon（Go）
+## 快速构建与部署
 
-常驻服务由 [`apps/daemon/`](apps/daemon/) 构建为 Go 单二进制。它负责发现 GitHub Issue、跨仓调度、PR 交付和崩溃恢复，可独立于 DSH 运行。
-
-- 组件边界和交付路线见 [ClickVibe 架构总纲](docs/architecture-and-daemon-design.md)，执行、配置和运维见 [Daemon 详细设计](docs/design/daemon.md)，事件驱动多 Agent 调度见 [Actor + Mailbox 调度重构设计](docs/design/actor-orchestration.md)。
-- 配置见 [配置样例](apps/daemon/deploy/config.example.json)。Linux 部署使用 [systemd 单元](apps/daemon/deploy/clickvibe-daemon.service)，构建可运行 `./apps/daemon/deploy/build-linux.sh`，产物写入 `apps/daemon/dist/`。
-- 在节点上用 `clickvibe-daemon --config /etc/clickvibe/config.json --status` 查看任务和待核对记录。
-- 客户端接口见 [Control API 和 SSE 契约](docs/contracts/daemon-api.openapi.yaml)。
-
-## 开发与校验
+### 1. 构建 Web Console + Go 二进制
 
 ```sh
-pnpm run build
-pnpm run check
-pnpm test
+# 1) 构建内嵌 Web Console（产物输出到 apps/daemon/internal/webui/dist）
+pnpm --dir apps/web-console install --frozen-lockfile
+pnpm --dir apps/web-console build
+
+# 2) 构建 Daemon 与 Feishu Bridge（可按需注入版本号）
+cd apps/daemon && go build -trimpath -ldflags="-s -w -X main.version=v1.0.0" -o dist/clickvibe-daemon ./cmd/clickvibe-daemon
+cd ../feishu-bridge && go build -trimpath -ldflags="-s -w -X main.version=v1.0.0" -o dist/clickvibe-feishu ./cmd/clickvibe-feishu
 ```
 
-Go Daemon 在独立的 CI job 中校验。本地可运行：
+Linux 交叉编译脚本见 [apps/daemon/deploy/build-linux.sh](apps/daemon/deploy/build-linux.sh)，systemd 单元与配置样例见 [apps/daemon/deploy/](apps/daemon/deploy/)。
+
+### 2. 运行测试
 
 ```sh
-cd apps/daemon
-go vet ./...
-go test ./...
+# Daemon 全量测试
+cd apps/daemon && go test ./...
+
+# Feishu Bridge 全量测试
+cd apps/feishu-bridge && go test ./...
+
+# Web Console 类型检查与单测
+pnpm --dir apps/web-console check
 ```
+
+---
+
+## 设计与契约文档
+
+- Issue 数据契约：[docs/issue-contract.md](docs/issue-contract.md)
+- Daemon 详细设计：[docs/design/daemon.md](docs/design/daemon.md)
+- Actor + Mailbox 多 Agent 编排：[docs/design/actor-orchestration.md](docs/design/actor-orchestration.md)
+- 飞书桥接设计：[docs/design/feishu-bridge.md](docs/design/feishu-bridge.md)
+- Web Console 设计：[docs/design/web-console.md](docs/design/web-console.md)
+- 无头浏览器 QA：[docs/design/browser-qa.md](docs/design/browser-qa.md)
+- 热升级设计：[docs/design/hot-upgrade.md](docs/design/hot-upgrade.md)
+- Control API & SSE OpenAPI 契约：[docs/contracts/daemon-api.openapi.yaml](docs/contracts/daemon-api.openapi.yaml)
