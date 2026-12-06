@@ -59,6 +59,7 @@ type reconHost struct {
 	getIssues       int
 	deletedBranches []string
 	onLifecycleRead func()
+	onDeleteBranch  func(context.Context, config.Repo)
 }
 
 func (h *reconHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
@@ -132,7 +133,10 @@ func (h *reconHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string
 	return h.branchSHA(branch)
 }
 
-func (h *reconHost) DeleteBranch(_ context.Context, _ config.Repo, branch string) error {
+func (h *reconHost) DeleteBranch(ctx context.Context, repo config.Repo, branch string) error {
+	if h.onDeleteBranch != nil {
+		h.onDeleteBranch(ctx, repo)
+	}
 	h.deletedBranches = append(h.deletedBranches, branch)
 	return nil
 }
@@ -1338,6 +1342,66 @@ func claimReconcileResume(t *testing.T, db *store.Store, task store.Task) store.
 		t.Fatalf("claim: ok=%t err=%v", ok, err)
 	}
 	return claimed
+}
+
+func TestResumeWithoutPendingEffectSettlesMergedBeforeCleanup(t *testing.T) {
+	ctx := t.Context()
+	engine, host, rw, ws, head, ckPath, db, task, repo := concludeFixture(t, 296)
+	repo.Repo = task.Repo
+	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
+	engine.NewDriver = func(config.Role) (SessionDriver, error) {
+		t.Error("unexpected Lead driver on the reconcile recovery path")
+		return nil, errors.New("unexpected driver")
+	}
+	host.failIssue = true
+	host.getPRErr = errors.New("fixture: lifecycle read failed")
+	if err := engine.Run(ctx, task); err != nil {
+		t.Fatalf("failed-lifecycle run: %v", err)
+	}
+	paused, err := db.Task(ctx, task.ID)
+	if err != nil || paused.State != store.Reconcile || paused.PendingEffect != "" || paused.ReconcileAction != "" ||
+		!strings.Contains(paused.ReconcileReason, "lifecycle read failed") {
+		t.Fatalf("failed PR lifecycle read did not pause for reconcile: %+v (%v)", paused, err)
+	}
+	if host.getPRs != 1 || len(host.deletedBranches) != 0 {
+		t.Fatalf("failed preflight made %d PR reads and attempted deletes %v", host.getPRs, host.deletedBranches)
+	}
+	claimed := claimReconcileResume(t, db, paused)
+	if claimed.State != store.Running || claimed.PendingEffect != "" ||
+		claimed.ReconcileAction != reconcile.Resume || claimed.ReconcileReason != "" {
+		t.Fatalf("unexpected resumed admission: %+v", claimed)
+	}
+	host.getPRErr = nil
+	host.pr = mergedPR(task.PRNumber, ws.Branch, repo.BaseBranch)
+	host.pr.HeadSHA = head
+	host.onDeleteBranch = func(ctx context.Context, target config.Repo) {
+		if target.Repo != task.Repo {
+			t.Errorf("branch cleanup targeted %q, want %q", target.Repo, task.Repo)
+		}
+		atDelete, err := db.Task(ctx, task.ID)
+		if err != nil || atDelete.State != store.Merged || atDelete.PendingEffect != "" ||
+			atDelete.ReconcileReason != "" || atDelete.ReconcileAction != "" {
+			t.Errorf("branch deletion ran before the merged terminal row: %+v (%v)", atDelete, err)
+		}
+	}
+	if err := engine.Run(ctx, claimed); err != nil {
+		t.Fatalf("resumed run: %v", err)
+	}
+	got, err := db.Task(ctx, task.ID)
+	if err != nil || got.State != store.Merged || got.PRURL != host.pr.URL ||
+		got.PendingEffect != "" || got.ReconcileReason != "" || got.ReconcileAction != "" || got.BaseDriftRounds != 0 {
+		t.Fatalf("the resumed preflight did not settle the proven merge: %+v (%v)", got, err)
+	}
+	if len(host.deletedBranches) != 1 || host.deletedBranches[0] != ws.Branch {
+		t.Fatalf("cleanup = %v, want %s exactly once", host.deletedBranches, ws.Branch)
+	}
+	if host.getPRs != 2 || host.getIssues != 0 || rw.prepares != 0 || rw.commits != 0 || rw.pushes != 0 {
+		t.Fatalf("recovery boundary violated: getPRs=%d getIssues=%d prepares=%d commits=%d pushes=%d",
+			host.getPRs, host.getIssues, rw.prepares, rw.commits, rw.pushes)
+	}
+	if _, err := os.Stat(ckPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale lead checkpoint survived the resumed settle: %v", err)
+	}
 }
 
 // TestRecoverUnrecordedCreationSettlesProvenMerge covers the F8 recovery:
