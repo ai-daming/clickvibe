@@ -794,10 +794,14 @@ func (r *reviewAttentionCommentRecorder) PostComment(_ context.Context, _ config
 
 func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 	const (
-		password   = "fixture-db-password-987654"
-		token      = "fixture-api-token-987654"
-		privateKey = "fixture-private-key-445679"
-		evidence   = "离线核对证据。"
+		password    = "fixture-db-password-987654"
+		token       = "fixture-api-token-987654"
+		privateKey  = "fixture-private-key-445679"
+		evidence    = "离线核对证据。"
+		literalHead = "fixture-literal-payload-head"
+		literalTail = "fixture-literal-payload-tail"
+		foldedHead  = "fixture-folded-payload-head"
+		foldedTail  = "fixture-folded-payload-tail"
 	)
 	for _, decision := range []string{review.Wait, review.ChangesRequired} {
 		t.Run(decision, func(t *testing.T) {
@@ -808,11 +812,16 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 			feedbackRepo.GitHubCommentFeedback = true
 			s := f.playVerdicts(t, []reviewVerdictStep{{
 				decision: decision, breakerState: "NORMAL",
-				summary:       "需人工核对。\n\n## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"" + privateKey + "\"",
+				summary: "需人工核对。\n\n## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"" + privateKey + "\"" +
+					"\n\"service-token\": >2+\n    token: \"" + foldedHead + "\n  " + foldedTail + "\nstatus: synced",
 				decisionBrief: "先处理 F1 数据库配置。",
 				structured: []structuredFindingStep{{
 					severity: "WARNING", blocking: true,
-					summary: "F1 数据库配置仍使用旧凭据。\nDB_PASSWORD=" + password + "\napi_token: " + token,
+					summary: "F1 数据库配置仍使用旧凭据。\nDB_PASSWORD=" + password + "\napi_token: " + token +
+						"\napi_token: |-\n    " + literalHead + "\n    " + literalTail + "\nmode: audit",
+				}, {
+					severity: "WARNING",
+					summary:  "F2 验证回滚配置。",
 				}},
 			}})
 			parked := f.dispatch()
@@ -830,15 +839,17 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 			if err := poller.Notify(f.ctx, attention, parked); err != nil {
 				t.Fatal(err)
 			}
-			for _, secret := range []string{password, token, privateKey} {
+			for _, secret := range []string{password, token, privateKey, literalHead, literalTail, foldedHead, foldedTail} {
 				if !strings.Contains(parked.ReviewReport, secret) || strings.Contains(endpoint.body, secret) {
 					t.Error("synthetic credential was missing from the raw report or reached the comment")
 				}
 			}
 			for _, want := range []string{
-				"F1 数据库配置仍使用旧凭据", "Reply here with your answer.",
-				"DB_PASSWORD=[REDACTED]", "api_token: [REDACTED]",
+				"F1 数据库配置仍使用旧凭据", "F2 验证回滚配置。", "Reply here with your answer.",
+				"DB_PASSWORD=[REDACTED]\napi_token: [REDACTED]\n",
+				"api_token: |-\n    [REDACTED]\nmode: audit",
 				"## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"[REDACTED]\"",
+				"\"service-token\": >2+\n    [REDACTED]\nstatus: synced",
 			} {
 				if !strings.Contains(endpoint.body, want) {
 					t.Errorf("comment lost %q", want)

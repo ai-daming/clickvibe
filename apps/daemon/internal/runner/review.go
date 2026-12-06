@@ -325,15 +325,16 @@ func attentionComparison(text string) string {
 }
 
 // Match explicit assignments to common credential names, optionally qualified
-// by a prefix such as db_, db. or x-. Keep the key and separator readable.
-var reviewConfigAssignKey = regexp.MustCompile(`(?i)\b(?:[\w.-]*[_.-])?(?:password|passwd|secret|(?:api|private|access)[_. -]?key)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
+// by a prefix. Token assignments follow the shared detector's key family.
+var reviewConfigAssignKey = regexp.MustCompile(`(?i)\b(?:(?:[\w.-]*[_.-])?(?:password|passwd|secret|(?:api|private|access)[_. -]?key)|(?:[a-z0-9_-]*[_-])?token)(["']?)[\p{Zs}\t]*([:=])[\p{Zs}\t]*`)
 
 var (
 	reviewBacktickRun     = regexp.MustCompile("`+")
 	reviewYAMLBlockMarker = regexp.MustCompile(`^[|>]([1-9][+-]?|[+-][1-9]?)?(?:[ \t]+(?:#.*)?)?$`)
 )
 
-func reviewConfigSpans(text string) []github.CredentialSpan {
+func reviewAttentionCredentialSpans(text string) []github.CredentialSpan {
+	shared := github.CredentialSpans(text, false)
 	var spans []github.CredentialSpan
 	keys := reviewConfigAssignKey.FindAllStringSubmatchIndex(text, -1)
 	for i, key := range keys {
@@ -362,11 +363,20 @@ func reviewConfigSpans(text string) []github.CredentialSpan {
 				keyStart--
 			}
 			if block, ok := reviewConfigYAMLBlock(text, keyStart, start); ok {
+				// YAML determines the value boundaries. A diagnostic span can
+				// mistake the marker for a value or read past the body into a sibling.
+				shared = slices.DeleteFunc(shared, func(span github.CredentialSpan) bool {
+					return span.Start == start || (span.Start >= block.Start && span.Start < block.End)
+				})
 				if block.End > block.Start {
 					spans = append(spans, block)
 				}
 				continue
 			}
+		}
+		// The shared scanner handles token assignments outside YAML blocks.
+		if strings.HasSuffix(strings.ToLower(text[key[0]:key[2]]), "token") {
+			continue
 		}
 
 		end := len(text)
@@ -394,7 +404,7 @@ func reviewConfigSpans(text string) []github.CredentialSpan {
 			spans = append(spans, github.CredentialSpan{Start: start, End: end})
 		}
 	}
-	return spans
+	return append(shared, spans...)
 }
 
 // Match a Markdown code span on the assignment line. A run that closes an
@@ -482,8 +492,7 @@ func sanitizeAttentionComponent(text string, task *store.Task) string {
 	if normalized == "" || suppressPrivateComponent(normalized, task, attentionComparison) {
 		return ""
 	}
-	// Collect both sets on the same source before replacing any value.
-	spans := append(github.CredentialSpans(text, false), reviewConfigSpans(text)...)
+	spans := reviewAttentionCredentialSpans(text)
 	return strings.TrimSpace(safeAttentionReport(github.ApplyCredentialSpans(text, spans)))
 }
 
