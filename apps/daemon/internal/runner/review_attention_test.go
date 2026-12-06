@@ -803,9 +803,10 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 		foldedHead        = "fixture-folded-payload-head"
 		foldedTail        = "fixture-folded-payload-tail"
 		dottedLiteralHead = "fixture-dotted-literal-payload-head"
-		dottedLiteralTail = "fixture-dotted-literal-payload-tail"
+		dottedLiteralTail = "fixture-dotted-literal-payload-token"
 		dottedFoldedHead  = "fixture-dotted-folded-payload-head"
-		dottedFoldedTail  = "fixture-dotted-folded-payload-tail"
+		dottedFoldedTail  = "fixture-dotted-folded-payload-token"
+		subsequentToken   = "fixture-subsequent-token-value"
 	)
 	for _, pause := range []struct {
 		decision, intro, resume string
@@ -830,7 +831,7 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 					severity: "WARNING", blocking: true,
 					summary: "F1 数据库配置仍使用旧凭据。\nDB_PASSWORD=" + password + "\napi_token: " + token +
 						"\napi_token: |-\n    " + literalHead + "\n    " + literalTail + "\nmode: audit" +
-						"\nregistry.api_token: |-\n    " + dottedLiteralHead + "\n    " + dottedLiteralTail + "\nregistry.mode: audit",
+						"\nregistry.api_token: |-\n    " + dottedLiteralHead + "\n    " + dottedLiteralTail + "\nregistry.mode: audit\napi_token: " + subsequentToken,
 				}, {
 					severity: "WARNING",
 					summary:  "F2 验证回滚配置。",
@@ -856,7 +857,7 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 			}
 			for i, secret := range []string{
 				password, token, privateKey, literalHead, literalTail, foldedHead, foldedTail,
-				dottedLiteralHead, dottedLiteralTail, dottedFoldedHead, dottedFoldedTail,
+				dottedLiteralHead, dottedLiteralTail, dottedFoldedHead, dottedFoldedTail, subsequentToken,
 			} {
 				if !strings.Contains(parked.ReviewReport, secret) {
 					t.Errorf("synthetic credential %d was missing from the raw report", i)
@@ -871,7 +872,7 @@ func TestReviewAttentionPauseCommentCredentialPrivacy(t *testing.T) {
 				"api_token: |-\n    [REDACTED]\nmode: audit",
 				"## B. 技术证据附录\n\n" + evidence + "\ntls_private_key: \"[REDACTED]\"",
 				"\"service-token\": >2+\n    [REDACTED]\nstatus: synced",
-				"registry.api_token: |-\n    [REDACTED]\nregistry.mode: audit",
+				"registry.api_token: |-\n    [REDACTED]\nregistry.mode: audit\napi_token: [REDACTED]",
 				"\"Registry.Auth.Api-Token\": >2+\n    [REDACTED]\nfolded_mode: verify",
 			} {
 				if !strings.Contains(endpoint.body, want) {
@@ -950,6 +951,11 @@ func TestReviewAttentionDelimitedConfigValues(t *testing.T) {
 			name:  "yaml folded with explicit indentation",
 			input: `"db_password": >2+\n    fixture-first-line\n  fixture-second-line\nstatus: verify\nnotes: |\n  keep this safety step`,
 			want:  "\"db_password\": >2+\n    [REDACTED]\nstatus: verify\nnotes: |\n  keep this safety step",
+		},
+		{
+			name:  "yaml block tail before sibling",
+			input: "api_token: |- # rotate\n  fixture-body-token\nmode: audit\napi_token: fixture-subsequent-value",
+			want:  "api_token: |- # rotate\n  [REDACTED]\nmode: audit\napi_token: [REDACTED]",
 		},
 		{
 			name: "yaml token key forms",

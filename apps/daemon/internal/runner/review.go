@@ -335,7 +335,8 @@ var (
 )
 
 func reviewAttentionCredentialSpans(text string) []github.CredentialSpan {
-	shared := github.CredentialSpans(text, false)
+	var masked []byte
+	markers := make(map[int]struct{})
 	var spans []github.CredentialSpan
 	keys := reviewConfigAssignKey.FindAllStringSubmatchIndex(text, -1)
 	for i, key := range keys {
@@ -364,13 +365,20 @@ func reviewAttentionCredentialSpans(text string) []github.CredentialSpan {
 				keyStart--
 			}
 			if block, ok := reviewConfigYAMLBlock(text, keyStart, start); ok {
-				// YAML determines the value boundaries. A diagnostic span can
-				// mistake the marker for a value or read past the body into a sibling.
-				shared = slices.DeleteFunc(shared, func(span github.CredentialSpan) bool {
-					return span.Start == start || (span.Start >= block.Start && span.Start < block.End)
-				})
+				// The shared scanner can mistake even an empty block's marker for a value.
+				markers[start] = struct{}{}
 				if block.End > block.Start {
 					spans = append(spans, block)
+					if masked == nil {
+						masked = []byte(text)
+					}
+					// Keep byte offsets and line breaks. Commas prevent body text
+					// from becoming a shared credential key, scheme, or plain value.
+					for at := block.Start; at < block.End; at++ {
+						if masked[at] != '\n' {
+							masked[at] = ','
+						}
+					}
 				}
 				continue
 			}
@@ -405,6 +413,15 @@ func reviewAttentionCredentialSpans(text string) []github.CredentialSpan {
 			spans = append(spans, github.CredentialSpan{Start: start, End: end})
 		}
 	}
+	scanText := text
+	if masked != nil {
+		scanText = string(masked)
+	}
+	shared := github.CredentialSpans(scanText, false)
+	shared = slices.DeleteFunc(shared, func(span github.CredentialSpan) bool {
+		_, isMarker := markers[span.Start]
+		return isMarker
+	})
 	return append(shared, spans...)
 }
 
