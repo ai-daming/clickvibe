@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -278,8 +279,8 @@ func classifyRecoveredPR(task *store.Task, repo config.Repo, pr merge.PullReques
 
 // settleRecoveredPR settles one recovered creation purely from the shared
 // read-back verdict: a proven merged PR converges terminally while storing
-// the discovered identity with zero remote mutations; a closed-unmerged or
-// moved/wrong PR never settles or writes; an open matching PR advances
+// the discovered identity, then runs post-merge branch cleanup. A closed-unmerged
+// or moved/wrong PR never settles or writes. An open matching PR advances
 // review after the queued authorization is consumed under the recovery CAS,
 // and a mismatching body only arms a separately authorized body repair.
 func (e *Engine) settleRecoveredPR(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest, head string) error {
@@ -289,11 +290,7 @@ func (e *Engine) settleRecoveredPR(ctx context.Context, task *store.Task, repo c
 	}
 	switch state {
 	case "merged":
-		if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
-			return recoveryConflict(err)
-		}
-		e.dropStaleLeadCheckpoint(task.ID)
-		return nil
+		return e.finalizeRecoveredMergedTask(ctx, task, repo, pr)
 	case "closed":
 		return closedRecoveryPR(pr.Number)
 	}
@@ -337,11 +334,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 			if err := deliveryCandidateErr(effect, pr); err != nil {
 				return err
 			}
-			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
-				return recoveryConflict(err)
-			}
-			e.dropStaleLeadCheckpoint(task.ID)
-			return nil
+			return e.finalizeRecoveredMergedTask(ctx, task, repo, pr)
 		case "closed":
 			return closedRecoveryPR(pr.Number)
 		case "open":
@@ -414,11 +407,7 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 		case "merged":
 			// A merge landing between the lifecycle and delivery reads
 			// settles under the same shared verdict; no body edit follows.
-			if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
-				return recoveryConflict(err)
-			}
-			e.dropStaleLeadCheckpoint(task.ID)
-			return nil
+			return e.finalizeRecoveredMergedTask(ctx, task, repo, pr)
 		case "closed":
 			return closedRecoveryPR(pr.Number)
 		}
@@ -815,7 +804,41 @@ func (e *Engine) finalizeMerge(ctx context.Context, task *store.Task, repo confi
 	if err := e.commitMergedTask(ctx, task, pr); err != nil {
 		return fmt.Errorf("record merge and source issue closure: %w", err)
 	}
+	e.cleanupMergedBranch(ctx, task, repo, pr)
 	return nil
+}
+
+// finalizeRecoveredMergedTask runs delivery cleanup after the terminal CAS.
+// Lead lifecycle callers use finalizeMergedTask for local settlement.
+func (e *Engine) finalizeRecoveredMergedTask(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) error {
+	if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
+		return recoveryConflict(err)
+	}
+	e.dropStaleLeadCheckpoint(task.ID)
+	e.cleanupMergedBranch(ctx, task, repo, pr)
+	return nil
+}
+
+// cleanupMergedBranch uses the repo-scoped PR readers' same-repository
+// evidence. Only the caller that committed Merged runs this one-shot cleanup.
+func (e *Engine) cleanupMergedBranch(ctx context.Context, task *store.Task, repo config.Repo, pr merge.PullRequest) {
+	if task.State != store.Merged || pr.State != "merged" || !pr.SameRepositoryHead || pr.HeadSHA == "" ||
+		repo.Repo == "" || !strings.EqualFold(task.Repo, repo.Repo) ||
+		repo.BaseBranch == "" || task.Branch == repo.BaseBranch || !strings.HasPrefix(task.Branch, "clickvibe/") ||
+		!matchesTaskPRBranches(task, repo, pr) {
+		return
+	}
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return
+	}
+	defer leave()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := e.GitHub.DeleteBranch(ctx, repo, task.Branch); err != nil {
+		slog.Warn("runner: post-merge branch cleanup failed",
+			"task", task.ID, "pr", pr.Number, "error", github.SummarizeDiagnostic(err.Error()))
+	}
 }
 
 // proveMergedCommit is the one merge-proof gate in front of all finalization

@@ -21,11 +21,14 @@ package runner
 // checked against Git's own parent order.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -110,8 +113,9 @@ func requireProofReconcile(t *testing.T, f *strictFixture, stored store.Task, wa
 	if !strings.Contains(attention.Prompt, cause) {
 		t.Fatalf("reconcile prompt lacks the actionable cause %q: %s", cause, attention.Prompt)
 	}
-	if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 {
-		t.Fatalf("issue I/O ran before the merge was proven: reads=%d closes=%d", f.host.issueReads, f.host.issueCloseCalls)
+	if f.host.issueReads != 0 || f.host.issueCloseCalls != 0 || len(f.host.deletedBranches) != 0 {
+		t.Fatalf("cleanup or issue I/O ran before the merge was proven: reads=%d closes=%d deletes=%v",
+			f.host.issueReads, f.host.issueCloseCalls, f.host.deletedBranches)
 	}
 	if f.agentRuns != 0 || f.host.bodyEdits != 0 {
 		t.Fatalf("an agent or PR edit ran on the unproven merge path: agents=%d edits=%d", f.agentRuns, f.host.bodyEdits)
@@ -171,6 +175,9 @@ func TestMergeProofGateGuardedSuccess(t *testing.T) {
 		if f.host.issueReads != 2 || f.host.issueCloseCalls != 1 || !f.host.issueClosed {
 			t.Fatalf("source issue closure did not inspect, close and read back: reads=%d closes=%d", f.host.issueReads, f.host.issueCloseCalls)
 		}
+		if !slices.Equal(f.host.deletedBranches, []string{strictIssueBranch}) {
+			t.Fatalf("guarded merge cleanup = %v, want %s once", f.host.deletedBranches, strictIssueBranch)
+		}
 	})
 	t.Run("origin-move-after-valid-merge-still-finalizes", func(t *testing.T) {
 		f, head, frozen := newProofFixture(t)
@@ -195,6 +202,99 @@ func TestMergeProofGateGuardedSuccess(t *testing.T) {
 			t.Fatalf("the proven merge commit does not carry the frozen base as first parent: %s", base)
 		}
 	})
+}
+
+func TestPostMergeBranchCleanupAfterRecovery(t *testing.T) {
+	for _, kind := range []string{"merge", "verify_merge", "close_issue"} {
+		t.Run(kind, func(t *testing.T) {
+			f, head, frozen := newProofFixture(t)
+			materializeMerge(t, f, head)
+			seedProofAdmission(f, head, frozen, kind+":"+head, "resume")
+			task := f.claimMerging()
+			var logs bytes.Buffer
+			oldLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(oldLogger) })
+			const secret = "ghp_fixture_delete_secret"
+			f.host.onDeleteBranch = func(ctx context.Context, repo config.Repo, branch string) error {
+				if repo.Repo != f.repo.Repo || branch != strictIssueBranch || !f.host.issueClosed {
+					t.Fatalf("incorrect cleanup target or premature issue closure: %s, %s, closed=%t", repo.Repo, branch, f.host.issueClosed)
+				}
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("cleanup request has no deadline")
+				}
+				stored, err := f.db.Task(ctx, task.ID)
+				if err != nil || stored.State != store.Merged || stored.PendingEffect != "" ||
+					stored.ReconcileAction != "" || stored.ReconcileReason != "" {
+					t.Fatalf("cleanup ran before durable merge completion: %+v (%v)", stored, err)
+				}
+				return errors.New("HTTP 503 connection reset\nAuthorization: Bearer " + secret + "\n" + strings.Repeat("x", 500))
+			}
+			if err := f.engine.Run(f.ctx, task); err != nil {
+				t.Fatalf("best-effort cleanup caused the task to fail: %v", err)
+			}
+			if f.host.mergeCalls != 0 || f.host.commitReads != 1 || !slices.Equal(f.host.deletedBranches, []string{strictIssueBranch}) {
+				t.Fatalf("recovery attempted merges=%d, proof reads=%d, branch deletes=%v", f.host.mergeCalls, f.host.commitReads, f.host.deletedBranches)
+			}
+			stored, err := f.db.Task(f.ctx, task.ID)
+			if err != nil || stored.State != store.Merged || stored.PendingEffect != "" ||
+				stored.ReconcileAction != "" || stored.ReconcileReason != "" {
+				t.Fatalf("cleanup failure disturbed completion: %+v (%v)", stored, err)
+			}
+			if _, err := f.db.OpenAttention(f.ctx, task.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("cleanup failure created a recovery attention: %v", err)
+			}
+			warning := logs.String()
+			for _, part := range []string{"level=WARN", "post-merge branch cleanup failed", task.ID, "pr=17", "HTTP 503 connection reset", "[REDACTED]"} {
+				if !strings.Contains(warning, part) {
+					t.Fatalf("cleanup warning lacks %q: %s", part, warning)
+				}
+			}
+			if strings.Count(warning, "\n") != 1 || len(warning) > 500 || strings.Contains(warning, secret) {
+				t.Fatal("cleanup warning was not bounded, folded and redacted")
+			}
+			if err := f.engine.recoverEffect(f.ctx, &task, f.repo); !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("stale admission did not conflict: %v", err)
+			}
+			if len(f.host.deletedBranches) != 1 {
+				t.Fatalf("stale admission repeated the delete: %v", f.host.deletedBranches)
+			}
+		})
+	}
+}
+
+func TestPostMergeBranchCleanupRejectsUnverifiedBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name, branch, head, base, state string
+		changeRepo, unverifiedHeadRepo  bool
+	}{
+		{name: "empty branch", base: "main", state: "merged"},
+		{name: "configured base", branch: "main", head: "main", base: "main", state: "merged"},
+		{name: "ClickVibe configured base", branch: strictIssueBranch, head: strictIssueBranch, base: strictIssueBranch, state: "merged"},
+		{name: "non-ClickVibe", branch: "feature", head: "feature", base: "main", state: "merged"},
+		{name: "head mismatch", branch: strictIssueBranch, head: "clickvibe/other", base: "main", state: "merged"},
+		{name: "repo mismatch", branch: strictIssueBranch, head: strictIssueBranch, base: "main", state: "merged", changeRepo: true},
+		{name: "unverified PR head repo", branch: strictIssueBranch, head: strictIssueBranch, base: "main", state: "merged", unverifiedHeadRepo: true},
+		{name: "open", branch: strictIssueBranch, head: strictIssueBranch, base: "main", state: "open"},
+		{name: "closed without merge", branch: strictIssueBranch, head: strictIssueBranch, base: "main", state: "closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := config.Repo{Repo: "fixture/repo", BaseBranch: tc.base}
+			task := store.Task{Repo: repo.Repo, Branch: tc.branch, PRNumber: 17, State: store.Merged}
+			if tc.changeRepo {
+				task.Repo = "fixture/other"
+			}
+			pr := mergedPR(17, tc.head, tc.base)
+			pr.State = tc.state
+			pr.SameRepositoryHead = !tc.unverifiedHeadRepo
+			host := &fakePRHost{}
+			engine := Engine{GitHub: host}
+			engine.cleanupMergedBranch(t.Context(), &task, repo, pr)
+			if len(host.deletedBranches) != 0 {
+				t.Fatalf("cleanup deleted an unverified branch: %v", host.deletedBranches)
+			}
+		})
+	}
 }
 
 // TestMergeProofGateRejectsUnprovenMerge covers the failure paths: a drifted

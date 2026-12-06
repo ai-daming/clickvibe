@@ -40,8 +40,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
-// reconHost is a GitHub fake with read counters; every remote write fails the
-// test: none of the reconciliation paths may publish anything.
+// reconHost counts lifecycle reads and post-terminal branch cleanup.
+// Delivery mutations other than cleanup fail the test.
 type reconHost struct {
 	t *testing.T
 
@@ -57,6 +57,7 @@ type reconHost struct {
 	failIssue       bool
 	getPRs          int
 	getIssues       int
+	deletedBranches []string
 	onLifecycleRead func()
 }
 
@@ -131,6 +132,11 @@ func (h *reconHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string
 	return h.branchSHA(branch)
 }
 
+func (h *reconHost) DeleteBranch(_ context.Context, _ config.Repo, branch string) error {
+	h.deletedBranches = append(h.deletedBranches, branch)
+	return nil
+}
+
 // reconWorktrees counts delivery mutations around the real local Worktrees.
 type reconWorktrees struct {
 	*Worktrees
@@ -203,6 +209,7 @@ func mergedPR(number int, branch, base string) merge.PullRequest {
 		Number: number, URL: fmt.Sprintf("https://example.test/pull/%d", number),
 		State: "merged", HeadBranch: branch, BaseBranch: base,
 		HeadSHA: "external-merged-8f2c41aa", BaseSHA: "base9999shaft",
+		SameRepositoryHead: true,
 	}
 }
 
@@ -225,6 +232,7 @@ func TestLeadPreflightConvergesProvenMerge(t *testing.T) {
 		latest.ReconcileAction = "resume"
 		latest.BaseDriftRounds = 2
 	})
+	repo.Repo = task.Repo
 	seededLeadActor(t, db, repo, ws, task.ID)
 	ckPath, err := writeLeadCheckpoint(logs, task.ID, ws, ws.BaseSHA, 0, false)
 	if err != nil {
@@ -241,9 +249,9 @@ func TestLeadPreflightConvergesProvenMerge(t *testing.T) {
 	if task.PendingEffect != "" || task.ReconcileReason != "" || task.ReconcileAction != "" || task.BaseDriftRounds != 0 {
 		t.Fatalf("stale journal and reconcile bookkeeping survived the convergence: %+v", task)
 	}
-	if host.getPRs != 1 || host.getIssues != 0 || rw.prepares != 0 || rw.commits != 0 || rw.pushes != 0 {
-		t.Fatalf("preflight boundary violated: getPRs=%d getIssues=%d prepares=%d commits=%d pushes=%d",
-			host.getPRs, host.getIssues, rw.prepares, rw.commits, rw.pushes)
+	if host.getPRs != 1 || host.getIssues != 0 || rw.prepares != 0 || rw.commits != 0 || rw.pushes != 0 || len(host.deletedBranches) != 0 {
+		t.Fatalf("preflight boundary violated: getPRs=%d getIssues=%d prepares=%d commits=%d pushes=%d deletes=%v",
+			host.getPRs, host.getIssues, rw.prepares, rw.commits, rw.pushes, host.deletedBranches)
 	}
 	actor, err := db.Actor(ctx, task.ID, store.LeadActorID(task.ID))
 	if err != nil || actor.State != store.ActorClosed {
@@ -494,6 +502,7 @@ func TestRunPhaseProvenMergeClearsStalePendingEffect(t *testing.T) {
 		latest.PRNumber = 24
 		latest.PendingEffect = "push:stale0000sha"
 	})
+	repo.Repo = task.Repo
 	// The interrupted delivery attempt left its Lead checkpoint behind; the
 	// durable merge in the pending-effect path must serve it too.
 	ckPath, err := writeLeadCheckpoint(logs, task.ID, Workspace{Dir: "d", Branch: task.Branch}, "before", 0, false)
@@ -509,6 +518,9 @@ func TestRunPhaseProvenMergeClearsStalePendingEffect(t *testing.T) {
 	}
 	if host.getPRs != 1 {
 		t.Fatalf("runPhase performed %d PR reads, want exactly the preflight one", host.getPRs)
+	}
+	if len(host.deletedBranches) != 1 || host.deletedBranches[0] != task.Branch {
+		t.Fatalf("stale push recovery cleanup = %v, want %s once", host.deletedBranches, task.Branch)
 	}
 	if _, err := os.Stat(ckPath); !os.IsNotExist(err) {
 		t.Fatalf("stale lead checkpoint survived the pending-effect merge: %v", err)
@@ -529,8 +541,8 @@ func TestRunPhaseProvenMergeClearsStalePendingEffect(t *testing.T) {
 	if err := engine2.runPhase(ctx, &task2, repo); err == nil || !strings.Contains(err.Error(), "identity does not match") {
 		t.Fatalf("mismatched merged PR was not rejected: %v", err)
 	}
-	if task2.State != store.Running || task2.PendingEffect != "push:stale0000sha" {
-		t.Fatalf("rejection mutated the task or its journal record: %+v", task2)
+	if task2.State != store.Running || task2.PendingEffect != "push:stale0000sha" || len(host2.deletedBranches) != 0 {
+		t.Fatalf("rejection mutated the task, journal or branch: task=%+v deletes=%v", task2, host2.deletedBranches)
 	}
 	if _, err := os.Stat(ckPath2); err != nil {
 		t.Fatalf("rejection served the lead checkpoint: %v", err)
@@ -702,6 +714,7 @@ func TestConcludeNoChangesCancelsWithoutDelivery(t *testing.T) {
 func TestConcludeNoChangesMergesProvenPR(t *testing.T) {
 	ctx := t.Context()
 	engine, host, rw, ws, before, ckPath, db, task, repo := concludeFixture(t, 32)
+	repo.Repo = task.Repo
 	task = claimAfterNoChangesReply(t, db, task, "无需继续改动，结单")
 	turnID := completeNoChangesTurn(t, db, task, repo, ws)
 	host.pr = mergedPR(32, ws.Branch, repo.BaseBranch)
@@ -711,8 +724,8 @@ func TestConcludeNoChangesMergesProvenPR(t *testing.T) {
 	if task.State != store.Merged || task.PendingEffect != "" {
 		t.Fatalf("proven merge was not finalized at the explicit closure: %+v", task)
 	}
-	if rw.commits != 0 || rw.pushes != 0 {
-		t.Fatalf("merged closure ran delivery mutations: commits=%d pushes=%d", rw.commits, rw.pushes)
+	if rw.commits != 0 || rw.pushes != 0 || len(host.deletedBranches) != 0 {
+		t.Fatalf("merged closure ran delivery mutations: commits=%d pushes=%d deletes=%v", rw.commits, rw.pushes, host.deletedBranches)
 	}
 	actor, err := db.Actor(ctx, task.ID, store.LeadActorID(task.ID))
 	if err != nil || actor.State != store.ActorClosed {
@@ -1332,11 +1345,12 @@ func claimReconcileResume(t *testing.T, db *store.Store, task store.Task) store.
 // unique PR at the exact journaled candidate is already merged. The full
 // cold-startup → HITL → claim → engine path must settle the task terminally
 // with the discovered PR identity, clearing stale effect/reconcile state and
-// the leftover Lead checkpoint, with zero remote mutations and no body
-// repair.
+// the leftover Lead checkpoint. The only remote mutation is the terminal
+// branch cleanup.
 func TestRecoverUnrecordedCreationSettlesProvenMerge(t *testing.T) {
 	ctx := t.Context()
 	engine, _, rw, ws, head, ckPath, db, task, repo := concludeFixture(t, 72)
+	repo.Repo = task.Repo
 	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
 	host := &fakePRHost{branchHead: func(string) string { return head },
 		pr: mergedPR(72, ws.Branch, repo.BaseBranch)}
@@ -1374,6 +1388,9 @@ func TestRecoverUnrecordedCreationSettlesProvenMerge(t *testing.T) {
 	if host.published != 0 || host.bodyEdits != 0 || host.merged != 0 || rw.pushes != 0 || rw.prepares != 0 || rw.commits != 0 {
 		t.Fatalf("settling a proven merge mutated state: creates=%d edits=%d merges=%d pushes=%d prepares=%d commits=%d",
 			host.published, host.bodyEdits, host.merged, rw.pushes, rw.prepares, rw.commits)
+	}
+	if len(host.deletedBranches) != 1 || host.deletedBranches[0] != ws.Branch {
+		t.Fatalf("recovered creation cleanup = %v, want %s once", host.deletedBranches, ws.Branch)
 	}
 	actor, err := db.Actor(ctx, got.ID, store.LeadActorID(got.ID))
 	if err != nil || actor.State != store.ActorClosed {
@@ -1687,6 +1704,7 @@ func TestPlainResumeConfirmsMatchingBodyWithoutWrite(t *testing.T) {
 func TestRecoveredBodyUpdateSettlesMergeArrivingBetweenReads(t *testing.T) {
 	ctx := t.Context()
 	engine, _, rw, ws, head, _, db, task, repo := concludeFixture(t, 77)
+	repo.Repo = task.Repo
 	engine.ResolveRepo = func(_ context.Context, _ string) (config.Repo, error) { return repo, nil }
 	host := &fakePRHost{branchHead: func(string) string { return head },
 		pr: mergedPR(77, ws.Branch, repo.BaseBranch)}
@@ -1720,6 +1738,9 @@ func TestRecoveredBodyUpdateSettlesMergeArrivingBetweenReads(t *testing.T) {
 	}
 	if got.State != store.Merged || got.PendingEffect != "" || got.PRNumber != 77 {
 		t.Fatalf("the between-reads merge was not settled: %+v", got)
+	}
+	if len(host.deletedBranches) != 1 || host.deletedBranches[0] != ws.Branch {
+		t.Fatalf("delivery recovery cleanup = %v, want %s once", host.deletedBranches, ws.Branch)
 	}
 	if host.bodyEdits != 0 || host.published != 0 || rw.pushes != 0 {
 		t.Fatalf("settling between reads wrote: edits=%d creates=%d pushes=%d",

@@ -43,6 +43,7 @@ type fakePRHost struct {
 	issueIsPR          bool
 	issueClosedByMerge bool
 	issueCloseCalls    int
+	deletedBranches    []string
 	onMerge            func(context.Context)
 	onCloseIssue       func(context.Context)
 	observedHeadBranch string
@@ -79,6 +80,7 @@ func (h *fakePRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullR
 		h.onRead()
 	}
 	actual := h.pr
+	actual.SameRepositoryHead = true
 	actual.HeadSHA = h.branchHead(actual.HeadBranch)
 	if h.observedHeadBranch != "" {
 		actual.HeadBranch = h.observedHeadBranch
@@ -118,6 +120,11 @@ func (h *fakePRHost) UpdatePRBody(_ context.Context, _ config.Repo, number int, 
 func (h *fakePRHost) GetBranchSHA(_ context.Context, _ config.Repo, branch string) (string, bool, error) {
 	sha := h.branchHead(branch)
 	return sha, sha != "", nil
+}
+
+func (h *fakePRHost) DeleteBranch(_ context.Context, _ config.Repo, branch string) error {
+	h.deletedBranches = append(h.deletedBranches, branch)
+	return nil
 }
 
 // GetCommit serves exact commit evidence from the wired local origin (if
@@ -850,6 +857,8 @@ func (h finalizationHost) GetIssue(ctx context.Context, repo config.Repo, key st
 func (h finalizationHost) CloseIssue(ctx context.Context, repo config.Repo, number int) error {
 	return h.closeIssue(ctx, repo, number)
 }
+
+func (h finalizationHost) DeleteBranch(context.Context, config.Repo, string) error { return nil }
 
 // TestMergedTaskTerminalEntriesArePhaseGated pins the explicit phase
 // boundary between the two terminal entries: finalizeMergedTask is the

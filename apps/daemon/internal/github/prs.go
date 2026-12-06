@@ -1,10 +1,12 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -18,19 +20,18 @@ type prMergeCommit struct {
 }
 
 type prIdentity struct {
-	Number            int    `json:"number"`
-	URL               string `json:"url"`
-	Title             string `json:"title"`
-	Body              string `json:"body"`
-	State             string `json:"state"`
-	HeadRefName       string `json:"headRefName"`
-	HeadRefOid        string `json:"headRefOid"`
-	BaseRefName       string `json:"baseRefName"`
-	BaseRefOid        string `json:"baseRefOid"`
-	Mergeable         string `json:"mergeable"`
-	MergeStateStatus  string `json:"mergeStateStatus"`
-	IsDraft           bool   `json:"isDraft"`
-	IsCrossRepository bool   `json:"isCrossRepository"`
+	Number           int    `json:"number"`
+	URL              string `json:"url"`
+	Title            string `json:"title"`
+	Body             string `json:"body"`
+	State            string `json:"state"`
+	HeadRefName      string `json:"headRefName"`
+	HeadRefOid       string `json:"headRefOid"`
+	BaseRefName      string `json:"baseRefName"`
+	BaseRefOid       string `json:"baseRefOid"`
+	Mergeable        string `json:"mergeable"`
+	MergeStateStatus string `json:"mergeStateStatus"`
+	IsDraft          bool   `json:"isDraft"`
 }
 
 type prPayload struct {
@@ -39,6 +40,12 @@ type prPayload struct {
 	// comparison stays stable regardless of its presence.
 	MergeCommit *prMergeCommit        `json:"mergeCommit"`
 	Checks      []merge.CheckEvidence `json:"statusCheckRollup"`
+	// A missing or null flag cannot authorize branch deletion.
+	IsCrossRepository *bool `json:"isCrossRepository"`
+}
+
+func (p prPayload) crossRepository() bool {
+	return p.IsCrossRepository != nil && *p.IsCrossRepository
 }
 
 // prFields is the full evidence read reserved for the live merge guard and
@@ -75,7 +82,7 @@ func (c *Client) GetPRLifecycle(ctx context.Context, repo config.Repo, number in
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
-	if p.IsCrossRepository {
+	if p.crossRepository() {
 		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
 	}
 	pr := p.toPR()
@@ -97,7 +104,7 @@ func (c *Client) GetPRDelivery(ctx context.Context, repo config.Repo, number int
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
-	if p.IsCrossRepository {
+	if p.crossRepository() {
 		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
 	}
 	pr := p.toPR()
@@ -115,7 +122,7 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 		return merge.PullRequest{}, err
 	}
 	pr := p.toPR()
-	if p.IsCrossRepository {
+	if p.crossRepository() {
 		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
 	}
 	if pr.State != "open" {
@@ -141,10 +148,10 @@ func (c *Client) GetPR(ctx context.Context, repo config.Repo, number int) (merge
 	if err != nil {
 		return merge.PullRequest{}, err
 	}
+	if latest.crossRepository() {
+		return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
+	}
 	if p.prIdentity != latest.prIdentity {
-		if latest.IsCrossRepository {
-			return merge.PullRequest{}, fmt.Errorf("PR #%d head belongs to a different repository", number)
-		}
 		pr = latest.toPR()
 		pr.ChecksPending = pr.State == "open"
 		pr.Conflicting = latest.IsDraft || latest.Mergeable == "CONFLICTING" || latest.MergeStateStatus == "DIRTY"
@@ -160,7 +167,7 @@ func (p prPayload) toPR() merge.PullRequest {
 		Number: p.Number, URL: p.URL, Title: p.Title, Body: p.Body, State: strings.ToLower(p.State),
 		HeadBranch: p.HeadRefName, HeadSHA: p.HeadRefOid, BaseBranch: p.BaseRefName, BaseSHA: p.BaseRefOid,
 		Mergeable: p.Mergeable, MergeStatus: p.MergeStateStatus, IsDraft: p.IsDraft, Checks: p.Checks,
-		MergeCommitOID: p.mergeCommitOID(),
+		MergeCommitOID: p.mergeCommitOID(), SameRepositoryHead: p.IsCrossRepository != nil && !*p.IsCrossRepository,
 	}
 }
 
@@ -403,4 +410,72 @@ func (c *Client) GetBranchSHA(ctx context.Context, repo config.Repo, branch stri
 		return "", false, fmt.Errorf("GitHub did not confirm exact branch identity")
 	}
 	return result.Object.SHA, true, nil
+}
+
+// DeleteBranch deletes one exact branch ref in the configured repository.
+// GitHub may already have deleted it automatically when the PR merged.
+func (c *Client) DeleteBranch(ctx context.Context, repo config.Repo, branch string) error {
+	if branch == "" {
+		return fmt.Errorf("delete remote branch: a branch name is required")
+	}
+	path := "repos/" + repoSlug(repo) + "/git/refs/heads/" + url.PathEscape(branch)
+	out, err := c.commandWithResult(ctx, repo, ModeSingle, 1, branchAlreadyDeleted,
+		"gh", "api", "--hostname", "github.com", path, "--method", "DELETE", "--include")
+	if err == nil {
+		return nil
+	}
+	if status, _ := includedAPIResponse(out); status != 0 {
+		return fmt.Errorf("delete remote branch (HTTP %d): %w", status, err)
+	}
+	var exit *commandError
+	if errors.As(err, &exit) && exit.detail == "" {
+		return fmt.Errorf("delete remote branch: gh returned no diagnostic output; check CLI authentication and connectivity: %w", err)
+	}
+	return fmt.Errorf("delete remote branch: %w", err)
+}
+
+func branchAlreadyDeleted(out []byte) bool {
+	status, body := includedAPIResponse(out)
+	switch status {
+	case http.StatusNotFound:
+		return true
+	case http.StatusUnprocessableEntity:
+		var response struct {
+			Message string `json:"message"`
+		}
+		return json.Unmarshal(body, &response) == nil && response.Message == "Reference does not exist"
+	default:
+		return false
+	}
+}
+
+// includedAPIResponse reads the status from gh api --include framing, before
+// any stderr redaction or truncation. Error text and body contents cannot
+// substitute for the response status. Headers and body stay local.
+func includedAPIResponse(out []byte) (int, []byte) {
+	line, _, ok := bytes.Cut(out, []byte("\n"))
+	if !ok {
+		return 0, nil
+	}
+	separator := []byte("\n\n")
+	if bytes.HasSuffix(line, []byte("\r")) {
+		separator = []byte("\r\n\r\n")
+	}
+	_, body, ok := bytes.Cut(out, separator)
+	if !ok {
+		return 0, nil
+	}
+	protocol, rest, _ := strings.Cut(string(line), " ")
+	if _, _, ok := http.ParseHTTPVersion(protocol); !ok {
+		return 0, nil
+	}
+	code, _, _ := strings.Cut(strings.TrimSuffix(rest, "\r"), " ")
+	if len(code) != 3 {
+		return 0, nil
+	}
+	status, err := strconv.Atoi(code)
+	if err != nil || status < 100 || status > 599 {
+		return 0, nil
+	}
+	return status, body
 }

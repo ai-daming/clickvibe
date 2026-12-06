@@ -38,6 +38,7 @@ type deliveryHost struct {
 	created           int
 	merged            int
 	issueClosed       bool
+	branchDeletes     int
 }
 
 func (h *deliveryHost) GetIssue(_ context.Context, repo config.Repo, _ string) (discovery.Issue, error) {
@@ -56,6 +57,14 @@ func (h *deliveryHost) CloseIssue(_ context.Context, repo config.Repo, number in
 	return nil
 }
 
+func (h *deliveryHost) DeleteBranch(_ context.Context, repo config.Repo, branch string) error {
+	if repo.Repo != fixtureRepo || branch != fixtureBranch || !h.issueClosed {
+		return errors.New("unexpected post-merge branch cleanup")
+	}
+	h.branchDeletes++
+	return nil
+}
+
 func (h *deliveryHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	return h.GetPR(ctx, repo, number)
 }
@@ -67,6 +76,7 @@ func (h *deliveryHost) GetPR(ctx context.Context, repo config.Repo, _ int) (merg
 	}
 	pr := h.pr
 	pr.HeadSHA = sha
+	pr.SameRepositoryHead = true
 	if h.checksPendingPoll > 0 {
 		h.checksPendingPoll--
 		pr.MergeStatus, pr.ChecksGreen, pr.ChecksPending = "UNSTABLE", false, true
@@ -512,9 +522,9 @@ func TestLeadUsesRealWorkerCLIAndReturnsToSameCandidateAfterFeedback(t *testing.
 	}
 	request("POST", route+"/actions/approve_merge", "{}")
 	final := dispatch()
-	if final.State != store.Merged || host.created != 1 || host.merged != 1 || !host.issueClosed || git(origin, "show", fixtureBranch+":a.txt") != "refined a" ||
+	if final.State != store.Merged || host.created != 1 || host.merged != 1 || !host.issueClosed || host.branchDeletes != 1 || git(origin, "show", fixtureBranch+":a.txt") != "refined a" ||
 		git(origin, "show", fixtureBranch+":b.txt") != "repaired b" {
-		t.Fatalf("wrong delivery outcome: %+v, created=%d, merged=%d", final, host.created, host.merged)
+		t.Fatalf("wrong delivery outcome: %+v, created=%d, merged=%d, branch deletes=%d", final, host.created, host.merged, host.branchDeletes)
 	}
 	// The local origin must carry the recorded merge as a real two-parent
 	// commit (pre-merge base first, reviewed head second), matching the

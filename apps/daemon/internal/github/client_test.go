@@ -44,6 +44,67 @@ func TestClientEnvironmentWithProxy(t *testing.T) {
 	}
 }
 
+func TestDeleteBranchSingleShot(t *testing.T) {
+	const secret = "ghp_fixture_delete_secret"
+	for _, tc := range []struct {
+		name, stdout, stderr, wantError string
+		exit                            string
+	}{
+		{name: "deleted", stdout: "HTTP/2.0 204 No Content\n\n", exit: "0"},
+		{name: "404", stdout: "HTTP/2.0 404 Not Found\n\n", stderr: "gh: Not Found (HTTP 404)", exit: "1"},
+		{name: "missing ref 422", stdout: "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\n\r\n{\"message\":\"Reference does not exist\"}", stderr: "gh: Reference does not exist (HTTP 422)", exit: "1"},
+		{name: "unrelated 422", stdout: "HTTP/2.0 422 Unprocessable Entity\n\n{\"message\":\"Protected branch cannot be deleted\"}", stderr: "gh: Protected branch cannot be deleted (HTTP 422)", wantError: "Protected branch cannot be deleted", exit: "1"},
+		{name: "422 mentions missing ref", stdout: "HTTP/2.0 422 Unprocessable Entity\n\n{\"message\":\"Validation failed: Reference does not exist\"}", stderr: "gh: Reference does not exist (HTTP 422)", wantError: "HTTP 422", exit: "1"},
+		{name: "403 mentions 404", stdout: "HTTP/2.0 403 Forbidden\n\n{\"message\":\"Upstream issue (HTTP 404)\"}", stderr: "gh: Upstream issue (HTTP 404)", wantError: "HTTP 403", exit: "1"},
+		{name: "503 with secret", stdout: "HTTP/2.0 503 Service Unavailable\n\n{\"message\":\"Reference does not exist\"}", stderr: "gh: Service Unavailable (HTTP 503)\nAuthorization: Bearer " + secret + "\n" + strings.Repeat("x", 500), wantError: "Service Unavailable (HTTP 503) Authorization: Bearer [REDACTED]", exit: "1"},
+		{name: "transport mentions 404", stderr: "gh: connection reset reading request label (HTTP 404)", wantError: "connection reset", exit: "1"},
+		{name: "incomplete 422", stdout: "HTTP/2.0 422 Unprocessable Entity\n\n{\"message\":\"Reference does not exist\"", stderr: "gh: Reference does not exist (HTTP 422)", wantError: "HTTP 422", exit: "1"},
+		{name: "missing stderr", stderr: "\t\n", wantError: "check CLI authentication and connectivity", exit: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("FIXTURE_CALLS", calls)
+			t.Setenv("FIXTURE_STDOUT", tc.stdout)
+			t.Setenv("FIXTURE_STDERR", tc.stderr)
+			t.Setenv("FIXTURE_EXIT", tc.exit)
+			fakeGH(t, `printf '%s\n' "$GH_CONFIG_DIR" "$@" >> "$FIXTURE_CALLS"
+printf '%s' "$FIXTURE_STDOUT"
+printf '%s\n' "$FIXTURE_STDERR" >&2
+exit "$FIXTURE_EXIT"
+`)
+			client := New(nil)
+			diagnostics := 0
+			client.OnDiagnostic = func(_ context.Context, d Diagnostic) {
+				diagnostics++
+				if d.Mode() != ModeSingle || d.Attempt() != 1 {
+					t.Errorf("unexpected diagnostic mode %s, attempt %d", d.Mode(), d.Attempt())
+				}
+			}
+			err := client.DeleteBranch(t.Context(), config.Repo{Repo: "testorg/project", GHConfigDir: "/fixture/gh"}, "clickvibe/issue-275")
+			if tc.wantError == "" {
+				if err != nil || diagnostics != 0 {
+					t.Fatalf("delete result = %v with %d diagnostics", err, diagnostics)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || diagnostics != 1 {
+					t.Fatalf("delete result = %v with %d diagnostics, want %q and one diagnostic", err, diagnostics, tc.wantError)
+				}
+				if detail := err.Error(); len(detail) > 340 || strings.ContainsAny(detail, "\r\n") || strings.Contains(detail, secret) {
+					t.Fatal("delete error was not bounded, folded and redacted")
+				}
+			}
+			got, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "/fixture/gh\napi\n--hostname\ngithub.com\nrepos/testorg/project/git/refs/heads/clickvibe%2Fissue-275\n--method\nDELETE\n--include\n"
+			if string(got) != want {
+				t.Fatalf("expected one repo-scoped DELETE, got %q", got)
+			}
+		})
+	}
+}
+
 // F21: an authenticated proxy's own failure diagnostic survives end to end.
 // The capture stays intact (SourceComplete) — the daemon never edits its own
 // source — and the credentials the configured proxy injected are redacted
@@ -791,8 +852,18 @@ exit 31
 	c := New(nil)
 	pr, err := c.GetPRLifecycle(context.Background(), repo, 17)
 	if err != nil || pr.State != "merged" || pr.MergeCommitOID != mergedOID ||
-		pr.HeadSHA != "head-sha" || pr.BaseBranch != "main" || pr.Body != "" {
+		pr.HeadSHA != "head-sha" || pr.BaseBranch != "main" || pr.Body != "" || !pr.SameRepositoryHead {
 		t.Fatalf("narrow lifecycle merged snapshot = %+v, error = %v", pr, err)
+	}
+	for _, snapshot := range []string{
+		strings.Replace(mergedSnapshot, `"isCrossRepository":false,`, "", 1),
+		strings.Replace(mergedSnapshot, `"isCrossRepository":false`, `"isCrossRepository":null`, 1),
+	} {
+		t.Setenv("LIFECYCLE_SNAPSHOT", snapshot)
+		pr, err := c.GetPRLifecycle(t.Context(), repo, 17)
+		if err != nil || pr.State != "merged" || pr.SameRepositoryHead {
+			t.Fatalf("missing repository evidence must preserve lifecycle state without authorizing cleanup: %+v (%v)", pr, err)
+		}
 	}
 	// Open PRs report a null mergeCommit; the OID stays empty.
 	openSnapshot := strings.Replace(mergedSnapshot, `"state":"MERGED"`, `"state":"OPEN"`, 1)
