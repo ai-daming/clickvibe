@@ -63,6 +63,8 @@ type strictPRHost struct {
 	issueClosed     bool
 	issueReads      int
 	issueCloseCalls int
+	deletedBranches []string
+	onDeleteBranch  func(context.Context, config.Repo, string) error
 	// onMerge, when set, runs inside MergePR after the PUT has been
 	// acknowledged (the PR is already reported merged), modelling an external
 	// actor mutating the PR during the acknowledged merge.
@@ -113,12 +115,21 @@ func (h *strictPRHost) CloseIssue(_ context.Context, _ config.Repo, number int) 
 	return nil
 }
 
+func (h *strictPRHost) DeleteBranch(ctx context.Context, repo config.Repo, branch string) error {
+	h.deletedBranches = append(h.deletedBranches, branch)
+	if h.onDeleteBranch != nil {
+		return h.onDeleteBranch(ctx, repo, branch)
+	}
+	return nil
+}
+
 func (h *strictPRHost) GetPRLifecycle(ctx context.Context, repo config.Repo, number int) (merge.PullRequest, error) {
 	return h.GetPR(ctx, repo, number)
 }
 
 func (h *strictPRHost) GetPR(_ context.Context, _ config.Repo, _ int) (merge.PullRequest, error) {
 	pr := h.pr
+	pr.SameRepositoryHead = true
 	pr.HeadSHA = h.branchHead(pr.HeadBranch)
 	pr.BaseSHA = h.branchHead(pr.BaseBranch)
 	if h.frozenBase != "" {

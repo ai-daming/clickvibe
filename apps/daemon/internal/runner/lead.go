@@ -17,6 +17,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
 
 const (
@@ -43,10 +44,9 @@ var errTaskParked = errors.New("runner: task parked for drain at the controller 
 // lead keeps the task controller alive across Lead and Worker turns, then
 // hands the verified Lead worktree to the existing delivery phase.
 func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) error {
-	// Fresh Lead preflight: a recorded PR may already be merged — possibly
-	// externally onto a non-default base — which ends the task without any
-	// Lead session, worktree preparation or remote write. A PR closed without
-	// merge initially pauses with valid instructions (reopen the same PR
+	// A recorded PR may already be merged, which ends the task before any
+	// Lead session or worktree preparation. A PR closed without merge
+	// initially pauses with valid instructions (reopen the same PR
 	// before requesting delivery, or explicitly confirm no further code);
 	// after a human reply the Lead is allowed to run, and the closed startup
 	// snapshot keeps a normal done verdict from pushing to the known-closed
@@ -56,6 +56,12 @@ func (e *Engine) lead(ctx context.Context, task *store.Task, repo config.Repo) e
 		return err
 	}
 	if merged {
+		// HITL clears the reason when it queues a plain resume. That
+		// admission also gets branch cleanup after the terminal CAS.
+		if task.State == store.Running && task.PendingEffect == "" &&
+			task.ReconcileAction == reconcile.Resume && task.ReconcileReason == "" {
+			return e.finalizeRecoveredMergedTask(ctx, task, repo, pr)
+		}
 		if err := e.finalizeMergedTask(ctx, task, pr); err != nil {
 			return err
 		}

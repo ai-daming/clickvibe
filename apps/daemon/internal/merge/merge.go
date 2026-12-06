@@ -92,6 +92,10 @@ type PullRequest struct {
 	BaseBranch string
 	HeadBranch string
 
+	// SameRepositoryHead requires explicit evidence that the PR head
+	// belongs to the base repository before deleting its branch.
+	SameRepositoryHead bool
+
 	// MergeCommitOID is the merge commit GitHub reports for a merged PR
 	// (`gh pr view mergeCommit.oid`). The guard itself never consumes it;
 	// the delivery finalization uses it as the authoritative anchor for the

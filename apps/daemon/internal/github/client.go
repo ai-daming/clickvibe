@@ -151,6 +151,13 @@ func (c *Client) Command(ctx context.Context, repo config.Repo, executable strin
 }
 
 func (c *Client) command(ctx context.Context, repo config.Repo, mode string, attempt int, executable string, args ...string) ([]byte, error) {
+	return c.commandWithResult(ctx, repo, mode, attempt, nil, executable, args...)
+}
+
+// commandWithResult lets an operation consume an expected nonzero result
+// before it is reported as a diagnostic. Cancellation and other exit
+// statuses retain the ordinary command handling.
+func (c *Client) commandWithResult(ctx context.Context, repo config.Repo, mode string, attempt int, acceptResponse func([]byte) bool, executable string, args ...string) ([]byte, error) {
 	if !validRepo(repo.Repo) {
 		return nil, fmt.Errorf("invalid GitHub repository identity")
 	}
@@ -176,6 +183,9 @@ func (c *Client) command(ctx context.Context, repo config.Repo, mode string, att
 		}
 		if exit, ok := err.(*exec.ExitError); ok {
 			code := exit.ExitCode()
+			if code == 1 && acceptResponse != nil && acceptResponse(stdout.Bytes()) {
+				return stdout.Bytes(), nil
+			}
 			message := strings.TrimSpace(stderr.Output())
 			failure := &commandError{
 				mode: mode, attempt: attempt,

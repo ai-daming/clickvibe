@@ -34,6 +34,7 @@ type GitHub interface {
 	CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error)
 	UpdatePRBody(context.Context, config.Repo, int, string) error
 	GetBranchSHA(context.Context, config.Repo, string) (string, bool, error)
+	DeleteBranch(context.Context, config.Repo, string) error
 }
 
 type WorktreeManager interface {
@@ -64,7 +65,7 @@ type WorktreeManager interface {
 // Engine drives the Lead-based execution kernel. The Lead agent owns dynamic
 // decomposition and delegation (via the cv-worker toolchain injected through
 // TaskEnvironment); the daemon owns every remote write (branch push, PR,
-// merge) and gates them behind durable pending-effect records.
+// merge) and gates delivery writes behind durable pending-effect records.
 type Engine struct {
 	Store          *store.Store
 	Publisher      *audit.Publisher
