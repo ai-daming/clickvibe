@@ -4,11 +4,19 @@ info:
   version: 1.3.0
   description: |
     Go ClickVibe Daemon 的控制 API，包含 Lead / Worker / Reviewer 执行树、日志与人工反馈。
+    控制端点（含 SSE）接受机器 Bearer 令牌或 Web 会话 Cookie。显式 Bearer 优先，
+    无效时返回原有 401 和 WWW-Authenticate: Bearer。有效 Bearer 无需 Cookie 或 CSRF 头。
+    Cookie 认证的 POST、PUT、PATCH、DELETE 需要 Sec-Fetch-Site: same-origin
+    或与请求有效协议和 Host 匹配的 Origin。默认端口等价。任一头明确跨源或格式无效时返回
+    403 csrf_rejected。有效 Cookie 在距上次刷新超过 24 小时后滑动至 30 天，刷新发生在 CSRF 检查之后。
+    安全属性由 TLS 或大小写不敏感的 X-Forwarded-Proto: https 决定。
 servers:
   - url: http://127.0.0.1:7857
 security:
   - bearerAuth: []
+  - sessionCookie: []
 tags:
+  - name: auth
   - name: node
   - name: repos
   - name: discovery
@@ -17,6 +25,133 @@ tags:
   - name: stats
 
 paths:
+  /api/v1/auth/status:
+    get:
+      tags: [auth]
+      summary: 查询 Web 初始化及当前会话状态
+      description: 无需认证。只根据 Cookie 判断会话，忽略 Bearer。响应禁止缓存。
+      operationId: getAuthStatus
+      security: []
+      responses:
+        '200':
+          description: 当前 Web 会话状态。会话滑动续期时重新设置 Cookie。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+            Set-Cookie: { $ref: '#/components/headers/WebSessionCookie' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebAuthStatus' }
+        '500': { $ref: '#/components/responses/AuthInternal' }
+
+  /api/v1/auth/setup:
+    post:
+      tags: [auth]
+      summary: 初始化首个管理员及其会话
+      description: 无需预先配置令牌。初始化由数据库事务保证仅成功一次。请求来源规则与登录相同。
+      operationId: postAuthSetup
+      security: []
+      requestBody: { $ref: '#/components/requestBodies/WebCredentials' }
+      responses:
+        '201': { $ref: '#/components/responses/WebSessionCreated' }
+        '400': { $ref: '#/components/responses/AuthInvalidRequest' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
+        '409':
+          description: 已有 Web 用户（already_initialized）。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/AuthInternal' }
+
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: 登录并创建 Web 会话
+      description: |
+        无需认证。仅接受 application/json。没有 Origin 和 Sec-Fetch-Site 的客户端也可以调用。
+        任一头明确跨源或格式无效时拒绝请求。
+        同一来源 IP 连续失败 10 次后冷却 60 秒，成功登录重置计数。
+        TCP 使用连接的远端 IP。可选的代理专用 Unix 监听器仅使用所选代理写入的单个 IP，
+        缺失或无效时使用共享计数桶。
+      operationId: postAuthLogin
+      security: []
+      requestBody: { $ref: '#/components/requestBodies/WebCredentials' }
+      responses:
+        '200': { $ref: '#/components/responses/WebSessionCreated' }
+        '400': { $ref: '#/components/responses/AuthInvalidRequest' }
+        '401':
+          description: 账号不存在、已禁用、密码不符或验证期间凭据变化统一返回 invalid_credentials。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
+        '429':
+          description: 登录受限（rate_limited），按 Retry-After 指示等待后再试。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+              description: 重试前需等待的秒数。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/AuthInternal' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: 注销当前 Web 会话
+      operationId: postAuthLogout
+      security:
+        - sessionCookie: []
+      responses:
+        '204':
+          description: 会话已撤销，Cookie 已清除（Max-Age=0）。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+            Set-Cookie: { $ref: '#/components/headers/WebSessionCookie' }
+        '401': { $ref: '#/components/responses/WebSessionUnauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
+        '500': { $ref: '#/components/responses/AuthInternal' }
+
+  /api/v1/auth/password:
+    post:
+      tags: [auth]
+      summary: 修改密码并撤销同一账号的其他会话
+      description: 接收最多 4096 字节的严格 JSON 对象。
+      operationId: postAuthPassword
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, format: password }
+                new_password: { $ref: '#/components/schemas/NewWebPassword' }
+      responses:
+        '204':
+          description: 密码已更新，当前会话仍有效。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+        '400': { $ref: '#/components/responses/AuthInvalidRequest' }
+        '401':
+          description: 会话无效或凭据已变化（unauthorized），或当前密码错误（invalid_credentials）。
+          headers:
+            Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
+        '500': { $ref: '#/components/responses/AuthInternal' }
+
   /api/v1/node/info:
     get:
       tags: [node]
@@ -66,6 +201,7 @@ paths:
                   etag: { type: string }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
 
@@ -88,6 +224,7 @@ paths:
         '200': { $ref: '#/components/responses/DrainState' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
 
@@ -102,6 +239,7 @@ paths:
         '200': { $ref: '#/components/responses/DrainState' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
 
@@ -130,6 +268,7 @@ paths:
                   shutting_down: { type: boolean, const: true }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
         '503':
@@ -192,6 +331,7 @@ paths:
                 $ref: '#/components/schemas/RepoConfigEnvelope'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -228,6 +368,7 @@ paths:
                   status: { type: string, enum: [queued] }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '404':
           description: 指定 repo 未知
           content:
@@ -409,6 +550,7 @@ paths:
                 $ref: '#/components/schemas/TaskEnvelope'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -438,6 +580,7 @@ paths:
                 $ref: '#/components/schemas/TaskEnvelope'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -477,6 +620,7 @@ paths:
                 $ref: '#/components/schemas/TaskEnvelope'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CSRFRejected' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -550,6 +694,11 @@ paths:
 
 components:
   headers:
+    AuthNoStore:
+      schema: { type: string, const: no-store }
+    WebSessionCookie:
+      description: clickvibe_session，HttpOnly、SameSite=Lax、Path=/、HTTPS 时加 Secure。
+      schema: { type: string }
     IdempotentReplay:
       description: 命中幂等键重放时返回 true
       schema: { type: string, const: 'true' }
@@ -560,6 +709,27 @@ components:
       scheme: bearer
       description: 不透明 Bearer 令牌（含 SSE）
       bearerFormat: opaque
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: clickvibe_session
+      description: Web 会话 Cookie。写操作需要同源证据。认证端点的退出与改密仅使用此方式。
+
+  requestBodies:
+    WebCredentials:
+      required: true
+      description: 最多 4096 字节的严格 JSON 对象，拒绝未知或重复字段。初始化时密码必须满足 NewWebPassword 规则。
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [username, password]
+            properties:
+              username:
+                type: string
+                description: 去除首尾 ASCII 空白并转小写后为 1–64 个 ASCII 字节，以字母或数字开头，可包含点、下划线和连字符。
+              password: { type: string, format: password }
 
   parameters:
     Owner:
@@ -584,6 +754,40 @@ components:
       schema: { type: string }
 
   responses:
+    WebSessionCreated:
+      description: Web 会话已创建。返回公开用户字段。
+      headers:
+        Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+        Set-Cookie: { $ref: '#/components/headers/WebSessionCookie' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/WebUser' }
+    AuthInvalidRequest:
+      description: 请求格式、媒体类型或字段值不符合要求（invalid_request）。
+      headers:
+        Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    WebSessionUnauthorized:
+      description: 缺少有效 Web 会话（unauthorized）。
+      headers:
+        Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    CSRFRejected:
+      description: 同源检查未通过（csrf_rejected）。认证端点响应禁止缓存。
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    AuthInternal:
+      description: 通用内部错误（internal_error），不返回诊断详情。
+      headers:
+        Cache-Control: { $ref: '#/components/headers/AuthNoStore' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     DrainState:
       description: 已持久化的排空状态
       headers:
@@ -623,6 +827,34 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
 
   schemas:
+    NewWebPassword:
+      type: string
+      format: password
+      description: 12–72 UTF-8 字节，禁止 NUL，保留所有空白。
+    WebUser:
+      type: object
+      additionalProperties: false
+      required: [id, username, role]
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        role: { type: string }
+    WebAuthStatus:
+      type: object
+      additionalProperties: false
+      required: [initialized, authenticated]
+      properties:
+        initialized: { type: boolean, description: 数据库中至少存在一个 Web 账号。 }
+        authenticated: { type: boolean, description: 请求携带有效 Web 会话 Cookie。 }
+        user: { $ref: '#/components/schemas/WebUser' }
+      if:
+        properties:
+          authenticated: { const: true }
+      then:
+        required: [user]
+      else:
+        not:
+          required: [user]
     Error:
       type: object
       required: [error]

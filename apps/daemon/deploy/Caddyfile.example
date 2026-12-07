@@ -9,6 +9,11 @@ console.example.com {
 	# uncomment the next line for Caddy's own internal CA.
 	# tls internal
 
+	# For standalone Caddy with per-client login limits, provision the proxy
+	# directory and enable login_proxy with provider "caddy" in the daemon
+	# config first (see docs/design/daemon.md). Then replace the upstream
+	# below with unix//run/clickvibe-proxy/control.sock and uncomment both
+	# header_up lines for the Unix listener.
 	reverse_proxy 127.0.0.1:7857 {
 		# text/event-stream is flushed to the client immediately by default.
 		# flush_interval -1 would additionally keep proxying after the client
@@ -19,6 +24,8 @@ console.example.com {
 		}
 		header_up -Accept-Encoding
 		# Authorization, Last-Event-ID and the X-Accel-Buffering response
-		# header pass through unchanged. Add no header rewrites here.
+		# header pass through unchanged. Caddy sets X-Forwarded-Proto.
+		# header_up Host {hostport}
+		# header_up X-Forwarded-For {remote_host}
 	}
 }
