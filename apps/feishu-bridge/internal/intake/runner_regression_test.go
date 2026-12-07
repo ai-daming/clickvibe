@@ -452,7 +452,7 @@ func TestHistoricalIntakeCardSupersession(t *testing.T) {
 	if err != nil || len(unhandledUserRows(rows)) != 0 {
 		t.Fatalf("batch B left unhandled: %v, %v", rows, err)
 	}
-	final, err := e.db.OutboxItem(ctx, anchor+"/superseded")
+	final, err := e.db.OutboxItem(ctx, anchor+"/recovery-close")
 	if err != nil {
 		t.Fatalf("batch A has no durable closure: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestIntakeTerminalPathsRetireCurrentAndHistoricalCards(t *testing.T) {
 				stopDrain()
 				if mode == "operation canceled" {
 					stopOp()
-					wantFinal = intakeCardKey(e.intake.ID, "msg_2") + "/superseded"
+					wantFinal = intakeCardKey(e.intake.ID, "msg_2") + "/recovery-close"
 				} else {
 					close(agent.release)
 				}
@@ -543,7 +543,7 @@ func TestIntakeTerminalPathsRetireCurrentAndHistoricalCards(t *testing.T) {
 			} else {
 				e.svc.processIntake(ctx, e.intake)
 			}
-			for _, key := range []string{intakeCardKey(e.intake.ID, "msg_1") + "/superseded", wantFinal} {
+			for _, key := range []string{intakeCardKey(e.intake.ID, "msg_1") + "/recovery-close", wantFinal} {
 				row, err := e.db.OutboxItem(ctx, key)
 				var p store.OutboundPayload
 				if err != nil || json.Unmarshal(row.Payload, &p) != nil || p.IntakeCard == nil || !p.IntakeCard.Finished {
@@ -552,7 +552,7 @@ func TestIntakeTerminalPathsRetireCurrentAndHistoricalCards(t *testing.T) {
 			}
 			if mode == "failure" {
 				e.svc.processIntake(ctx, e.intake)
-				if _, err := e.db.OutboxItem(ctx, intakeCardKey(e.intake.ID, "msg_2")+"/superseded"); !errors.Is(err, store.ErrNotFound) {
+				if _, err := e.db.OutboxItem(ctx, intakeCardKey(e.intake.ID, "msg_2")+"/recovery-close"); !errors.Is(err, store.ErrNotFound) {
 					t.Fatalf("same-through retry added a redundant final: %v", err)
 				}
 			}

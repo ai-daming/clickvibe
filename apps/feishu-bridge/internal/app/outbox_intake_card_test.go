@@ -1249,10 +1249,10 @@ func (g *receiptCreateRecorder) CreateIssue(ctx context.Context, config, repo st
 }
 
 func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
-	for _, mode := range []string{"confirmed", "missing delivery ID", "rejected", "ambiguous"} {
+	for _, mode := range []string{"confirmed", "missing delivery ID", "rejected", "ambiguous", "rejected superseded"} {
 		t.Run(mode, func(t *testing.T) {
 			fx := &intakeCardFixture{dropFirstPatch: mode == "ambiguous"}
-			if mode == "rejected" {
+			if mode == "rejected" || mode == "rejected superseded" {
 				fx.patchStatus = http.StatusBadRequest
 				fx.patchBody = `{"code":230099,"msg":"private body"}`
 			}
@@ -1273,6 +1273,18 @@ func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
 			}
 			if err := h.db.CompleteOutbox(ctx, old, oldID); err != nil {
 				t.Fatal(err)
+			}
+			if mode == "rejected superseded" {
+				const business = old + "/superseded"
+				queueIntakeCardRow(t, ctx, h, business, "本轮提交已暂停，点点会按最新消息继续处理。",
+					&store.IntakeCard{Anchor: old, Finished: true, CardOnly: true})
+				h.pollOutbox(t, ctx)
+				if status, receipt, target := intakeCardRowState(t, ctx, h, business); status != store.OutboxSent ||
+					receipt != "" || target != oldID || fx.patches.Load() != 1 {
+					t.Fatalf("rejected business final: %s %q %q, PATCH=%d", status, receipt, target, fx.patches.Load())
+				}
+				reopenStoreForTest(t, h)
+				t.Cleanup(func() { h.db.Close() })
 			}
 			if mode == "confirmed" {
 				queueIntakeCardRow(t, ctx, h, next, "", &store.IntakeCard{Anchor: next, Phase: "intake"})
@@ -1301,7 +1313,7 @@ func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
 			for range 3 {
 				h.pollOutbox(t, ctx)
 			}
-			status, remoteID, marker := intakeCardRowState(t, ctx, h, old+"/superseded")
+			status, remoteID, marker := intakeCardRowState(t, ctx, h, old+"/recovery-close")
 			switch mode {
 			case "ambiguous":
 				if status != store.OutboxParked || marker != oldID || remoteID != "" {
@@ -1318,9 +1330,22 @@ func TestHistoricalIntakeClosureAndCreateReceipt(t *testing.T) {
 				}
 				requireIntakeCardLog(t, fx, []string{"remote Intake card closure unconfirmed", "phase=intake:close"}, []string{"private body"})
 			}
-			wantPatches := map[string]int32{"confirmed": 2, "rejected": 1, "ambiguous": 1}[mode]
+			wantPatches := map[string]int32{"confirmed": 2, "rejected": 1, "ambiguous": 1, "rejected superseded": 2}[mode]
 			if fx.patches.Load() != wantPatches || fx.reads.Load() != 0 || gh.creates.Load() != 1 {
 				t.Fatalf("PATCH=%d GET=%d creates=%d", fx.patches.Load(), fx.reads.Load(), gh.creates.Load())
+			}
+			if mode == "rejected superseded" {
+				current, err := h.db.IntakeByID(ctx, in.ID)
+				if err != nil || current.State != intake.StatePromoted {
+					t.Fatalf("promotion did not settle independently of closure: %+v, %v", current, err)
+				}
+				if marker != oldID || len(fx.patchPaths) != 2 ||
+					fx.patchPaths[0] != "/open-apis/im/v1/messages/"+oldID || fx.patchPaths[1] != fx.patchPaths[0] {
+					t.Fatalf("closure changed its saved target: %q, paths=%v", marker, fx.patchPaths)
+				}
+				if !strings.Contains(fx.patchBodies[1], "本轮处理结束") {
+					t.Fatalf("next batch did not send the completed card: %s", fx.patchBodies[1])
+				}
 			}
 			row, err := h.db.OutboxItem(ctx, receipt)
 			var p store.OutboundPayload
@@ -1443,7 +1468,7 @@ func TestHistoricalIntakeStartupAndPendingAnchor(t *testing.T) {
 				t.Fatalf("late progress acquired delivery evidence: %s %s %s", status, message, marker)
 			}
 			if state == "substantive final" {
-				if _, err := h.db.OutboxItem(ctx, anchor+"/superseded"); err != store.ErrNotFound {
+				if _, err := h.db.OutboxItem(ctx, anchor+"/recovery-close"); err != store.ErrNotFound {
 					t.Fatalf("startup replaced substantive final: %v", err)
 				}
 				if !strings.Contains(fx.patchBodies[0], "保留真实结果") {
@@ -1491,7 +1516,7 @@ func TestIntakeStartupClosureDeliveryEvidence(t *testing.T) {
 			ctx := t.Context()
 			const anchor = "notice:intake:in_339_recovery:card:msg_1"
 			const final = anchor + "/hold"
-			const closure = anchor + "/superseded"
+			const closure = anchor + "/recovery-close"
 			const closureText = "本轮分析已中断。"
 			sweep := func() {
 				t.Helper()
@@ -1602,6 +1627,182 @@ func TestIntakeStartupClosureDeliveryEvidence(t *testing.T) {
 				t.Logf("completed_card_json=%s", envelope.Content)
 				t.Logf("card_posts=%d patches=%d text_posts=%d gets=%d patch_paths=%v",
 					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load(), fx.patchPaths)
+			}
+		})
+	}
+}
+
+func TestIntakeClosureRecoverySharedBusinessKey(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		patches         int32
+		businessStatus  string
+		businessReceipt string
+		businessTarget  string
+		recovery        bool
+		recoveryReceipt string
+	}{
+		{"queued", 1, store.OutboxSent, intakeCardMessage, intakeCardMessage, false, ""},
+		{"rejected", 2, store.OutboxSent, "", intakeCardMessage, true, intakeCardMessage},
+		{"confirmed", 1, store.OutboxSent, intakeCardMessage, intakeCardMessage, false, ""},
+		{"journaled", 0, store.OutboxParked, "", intakeCardMessage, false, ""},
+		{"parked unknown", 1, store.OutboxParked, "", intakeCardMessage, false, ""},
+		{"missing anchor receipt", 0, store.OutboxSent, "", "", true, ""},
+		{"legacy recovery rejected", 1, store.OutboxSent, "", intakeCardMessage, false, ""},
+		{"confirmed after staging", 1, store.OutboxSent, intakeCardMessage, intakeCardMessage, true, ""},
+		{"journaled after staging", 0, store.OutboxParked, "", intakeCardMessage, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := &intakeCardFixture{
+				rejectFirstPatch: tc.name == "rejected" || tc.name == "legacy recovery rejected",
+				dropFirstPatch:   tc.name == "parked unknown",
+				patchBody:        `{"code":230099,"msg":"private rejection detail"}`,
+			}
+			h := newIntakeCardHarness(t, fx)
+			t.Cleanup(func() { h.db.Close() })
+			ctx := t.Context()
+			const anchor = "notice:intake:in_shared:card:msg_1"
+			const business = anchor + "/superseded"
+			const recovery = anchor + "/recovery-close"
+			const businessText = "本轮提交已暂停，点点会按最新消息继续处理。"
+			const closureText = "本轮分析已中断。"
+
+			sweep := func() {
+				t.Helper()
+				if err := h.db.CloseIntakeCards(ctx, "", "", closureText); err != nil {
+					t.Fatal(err)
+				}
+			}
+			queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+			wantCreates := int32(1)
+			if tc.name == "missing anchor receipt" {
+				if err := h.db.CompleteOutbox(ctx, anchor, ""); err != nil {
+					t.Fatal(err)
+				}
+				wantCreates = 0
+			} else {
+				h.pollOutbox(t, ctx)
+			}
+			if strings.HasSuffix(tc.name, "after staging") {
+				sweep()
+			}
+
+			text := businessText
+			card := &store.IntakeCard{Anchor: anchor, Finished: true, CardOnly: true}
+			if tc.name == "legacy recovery rejected" {
+				card.Phase = "intake:close"
+				text = closureText
+			}
+			queueIntakeCardRow(t, ctx, h, business, text, card)
+			switch tc.name {
+			case "queued":
+				// The startup sweep must leave this business write eligible.
+			case "journaled", "journaled after staging":
+				if first, err := h.db.BeginExecutionCardPatch(ctx, business, intakeCardMessage); !first || err != nil {
+					t.Fatalf("journal claim = %v, %v", first, err)
+				}
+			case "confirmed after staging":
+				row, err := h.db.OutboxItem(ctx, business)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.app.deliver(ctx, row)
+			default:
+				h.pollOutbox(t, ctx)
+			}
+
+			for range 3 {
+				reopenStoreForTest(t, h)
+				sweep()
+				sweep()
+				h.pollOutbox(t, ctx)
+			}
+			if status, receipt, target := intakeCardRowState(t, ctx, h, business); status != tc.businessStatus ||
+				receipt != tc.businessReceipt || target != tc.businessTarget {
+				t.Fatalf("legacy row = %s %q %q", status, receipt, target)
+			}
+			if tc.recovery {
+				status, receipt, target := intakeCardRowState(t, ctx, h, recovery)
+				if status != store.OutboxSent || receipt != tc.recoveryReceipt || target != tc.recoveryReceipt {
+					t.Fatalf("recovery row = %s %q %q", status, receipt, target)
+				}
+			} else if _, err := h.db.OutboxItem(ctx, recovery); err != store.ErrNotFound {
+				t.Fatalf("unexpected recovery row: %v", err)
+			}
+			if fx.cardCreates.Load() != wantCreates || fx.patches.Load() != tc.patches ||
+				fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+				t.Fatalf("card POST=%d PATCH=%d text POST=%d GET=%d",
+					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
+			}
+			for _, path := range fx.patchPaths {
+				if path != "/open-apis/im/v1/messages/"+intakeCardMessage {
+					t.Fatalf("PATCH target = %s", path)
+				}
+			}
+			if tc.name == "rejected" {
+				var envelope struct{ Content string }
+				if err := json.Unmarshal([]byte(fx.patchBodies[1]), &envelope); err != nil ||
+					!json.Valid([]byte(envelope.Content)) ||
+					!strings.Contains(envelope.Content, "本轮处理结束") ||
+					!strings.Contains(envelope.Content, closureText) ||
+					!strings.Contains(fx.patchBodies[0], businessText) {
+					t.Fatalf("business and recovery payloads = %v, %v", fx.patchBodies, err)
+				}
+				t.Logf("completed_card_json=%s", envelope.Content)
+				t.Logf("card_posts=%d patches=%d text_posts=%d gets=%d patch_paths=%v",
+					fx.cardCreates.Load(), fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load(), fx.patchPaths)
+			}
+		})
+	}
+}
+
+func TestIntakeClosureRecoveryIgnoresLegacyRowOutsideAnchorScope(t *testing.T) {
+	for _, field := range []string{"bot", "chat", "root", "anchor", "unfinished"} {
+		t.Run(field, func(t *testing.T) {
+			fx := &intakeCardFixture{}
+			h := newIntakeCardHarness(t, fx)
+			t.Cleanup(func() { h.db.Close() })
+			ctx := t.Context()
+			const anchor = "notice:intake:in_scope:card:msg_1"
+			const oldRecovery = anchor + "/superseded"
+			queueIntakeCardRow(t, ctx, h, anchor, "", &store.IntakeCard{Anchor: anchor, Phase: "intake"})
+			h.pollOutbox(t, ctx)
+
+			row := store.Outbox{Key: oldRecovery, Bot: testBotName, ChatID: testChatID, RootMessageID: "om_root1"}
+			card := &store.IntakeCard{Anchor: anchor, Phase: "intake:close", Finished: true, CardOnly: true}
+			switch field {
+			case "bot":
+				row.Bot = "other-bot"
+			case "chat":
+				row.ChatID = "other-chat"
+			case "root":
+				row.RootMessageID = "om_other_root"
+			case "anchor":
+				card.Anchor = "notice:intake:in_scope:card:msg_other"
+			case "unfinished":
+				card.Finished = false
+			}
+			var err error
+			row.Payload, err = json.Marshal(store.OutboundPayload{ReplyTo: row.RootMessageID, IntakeCard: card})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.db.EnqueueOutbox(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.CompleteOutbox(ctx, oldRecovery, ""); err != nil {
+				t.Fatal(err)
+			}
+			reopenStoreForTest(t, h)
+			if err := h.db.CloseIntakeCards(ctx, "", "", "本轮分析已中断。"); err != nil {
+				t.Fatal(err)
+			}
+			h.pollOutbox(t, ctx)
+			if status, receipt, target := intakeCardRowState(t, ctx, h, anchor+"/recovery-close"); status != store.OutboxSent ||
+				receipt != intakeCardMessage || target != intakeCardMessage || fx.patches.Load() != 1 ||
+				fx.textReplies.Load() != 0 || fx.reads.Load() != 0 {
+				t.Fatalf("recovery = %s %q %q PATCH=%d text POST=%d GET=%d",
+					status, receipt, target, fx.patches.Load(), fx.textReplies.Load(), fx.reads.Load())
 			}
 		})
 	}

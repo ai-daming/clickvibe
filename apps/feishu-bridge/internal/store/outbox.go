@@ -680,6 +680,12 @@ func replacePayloadText(payload []byte, text string) ([]byte, error) {
 const intakeCardKeyPrefix = "notice:intake:"
 const intakeCardClosurePhase = "intake:close"
 
+// The dedicated recovery key permits one closure opportunity per anchor.
+const (
+	intakeRecoveryCloseSuffix       = "/recovery-close"
+	intakeLegacyRecoveryCloseSuffix = "/superseded"
+)
+
 func intakeProgress(p OutboundPayload) bool {
 	card := p.IntakeCard
 	return card != nil && recognizedIntakeAnchor(card.Anchor) && card.Phase == "intake" &&
@@ -715,6 +721,15 @@ const intakePatchAmbiguous = `f.status IN ('pending','parked') AND
 const intakeFinalDelivery = `((` + intakeFinalPending + `) OR (` + intakeFinalConfirmed +
 	`) OR (` + intakeFinishedCard + ` AND ` + intakePatchAmbiguous + `))`
 
+// A finished recovery payload consumes the automatic closure opportunity
+// even after local completion with an empty receipt. The phase identifies
+// legacy recovery rows that share the /superseded suffix with business finals.
+const intakeRecoveryCloseRow = `CASE WHEN json_valid(f.payload) THEN
+	f.key IN (a.key||'` + intakeLegacyRecoveryCloseSuffix + `', a.key||'` + intakeRecoveryCloseSuffix + `') AND
+	json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+	json_extract(f.payload,'$.intake_card.finished')=1 AND
+	json_extract(f.payload,'$.intake_card.phase')='` + intakeCardClosurePhase + `' END`
+
 const intakeProgressAnchor = `CASE WHEN json_valid(a.payload) THEN
 	json_extract(a.payload,'$.intake_card.anchor')=a.key AND
 	json_extract(a.payload,'$.intake_card.phase')='intake' AND
@@ -737,7 +752,8 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 	return s.Change(ctx, func(tx *Tx) error {
 		rows, err := tx.Query("SELECT "+outboxPrefix("a.", outboxColumns)+
 			" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND "+intakeProgressAnchor+
-			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+" AND "+intakeFinalDelivery+") ORDER BY a.id",
+			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+
+			" AND ("+intakeFinalDelivery+" OR ("+intakeRecoveryCloseRow+"))) ORDER BY a.id",
 			prefix, prefix[:len(prefix)-1]+";", keep)
 		if err != nil {
 			return err
@@ -767,7 +783,7 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 				return err
 			}
 			_, err = enqueueOutboxTx(tx, Outbox{
-				Key: anchor.Key + "/superseded", Bot: anchor.Bot, ChatID: anchor.ChatID,
+				Key: anchor.Key + intakeRecoveryCloseSuffix, Bot: anchor.Bot, ChatID: anchor.ChatID,
 				ThreadID: anchor.ThreadID, RootMessageID: anchor.RootMessageID, Payload: payload,
 			}, s.now())
 			if err != nil {
