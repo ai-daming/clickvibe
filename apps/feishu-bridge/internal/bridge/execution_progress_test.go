@@ -668,6 +668,18 @@ func TestExecutionTerminalLegacyRunEnrichesWithoutRestarting(t *testing.T) {
 	}
 }
 
+func TestExecutionReplyLineHandlesInvalidUTF8AndMultilineCredentials(t *testing.T) {
+	reply := daemonclient.HumanReply{
+		Source:  "web_console",
+		Summary: "保留\xff\x00\u202e\n接口 api-key=\"secret-first-line\nsecret-second-line\"",
+	}
+	line, reason := executionReplyLine(reply)
+	const want = "收到回复（Web Console）：保留� 接口 [REDACTED]"
+	if line != want || reason != "" {
+		t.Fatalf("reply line = %q (%s), want %q", line, reason, want)
+	}
+}
+
 func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	token := "ghp_" + strings.Repeat("x", 36)
 	cases := []struct{ in, want string }{
@@ -994,7 +1006,7 @@ func TestMergedStatsUnavailableKeepsCardAndNotice(t *testing.T) {
 			if err := svc.recordExecutionLine(ctx, ref, "1", "started", "", task.CreatedAt, nil, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := svc.notifyIndexedTask(ctx, &nodeState{client: client}, route, binding, task); err != nil {
+			if err := svc.notifyIndexedTask(ctx, &nodeState{client: client}, route, binding, task, nil); err != nil {
 				t.Fatal(err)
 			}
 			_, payload := latestExecutionCard(t, st, executionCardKey(testIssue))

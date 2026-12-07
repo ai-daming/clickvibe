@@ -9,10 +9,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/bridge"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
@@ -34,13 +38,14 @@ func testLogger() *slog.Logger {
 // feishuFake records transport calls without retaining payload text in
 // failures; tests assert on endpoints and target ids only.
 type feishuFake struct {
-	mu       sync.Mutex
-	replies  []string // target message ids of /reply calls
-	reacts   [][2]string
-	creates  int
-	cards    []testCardWrite
-	srv      *httptest.Server
-	failNext string // when non-empty, next create/reply returns 500
+	mu            sync.Mutex
+	replies       []string // target message ids of /reply calls
+	reacts        [][2]string
+	creates       int
+	cards         []testCardWrite
+	srv           *httptest.Server
+	failNext      string // when non-empty, next create/reply returns 500
+	failNextPatch bool
 }
 
 type testCardWrite struct {
@@ -105,6 +110,11 @@ func (f *feishuFake) handler() http.Handler {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.cards = append(f.cards, testCardWrite{r.Method, rest, body.Content})
+			if f.failNextPatch {
+				f.failNextPatch = false
+				http.Error(w, "temporary patch failure", http.StatusBadGateway)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"code":0,"msg":"ok"}`)
 		case strings.HasSuffix(rest, "/reactions"):
@@ -142,6 +152,173 @@ func cardHeader(t *testing.T, content string) (title, template string) {
 		t.Fatalf("decode card header: %v", err)
 	}
 	return env.Header.Title.Content, env.Header.Template
+}
+
+func TestExecutionReplyCardsFromSSE(t *testing.T) {
+	const (
+		issue   = testRepo + "#7"
+		anchor  = "execution-card:" + issue
+		root    = "om_root1"
+		rootKey = "test:execution:reply:root"
+		secret  = "synthetic-local-credential"
+	)
+	long := "保留现有结构\n仅改\x00\u202e导出。 " + strings.Repeat("中文", 75)
+	bounded := string([]rune("保留现有结构 仅改导出。 " + strings.Repeat("中文", 75))[:119]) + "…"
+	for _, tc := range []struct {
+		name, source, summary, line string
+		failPatch, direct           bool
+	}{
+		{"web", "web_console", long, "收到回复（Web Console）：" + bounded, false, false},
+		{"github", "github_comment", "仅同步 API\nBearer\u00a0" + secret, "收到回复（GitHub）：仅同步 API Bearer [REDACTED]", true, false},
+		{"feishu", "feishu", "<只读> **原样**", "收到回复（飞书）：<只读> **原样**", false, false},
+		{"missing", "web_console", " \n\u202e ", "已收到回复，继续执行", false, false},
+		{"legacy", "", "", "已收到回复，继续执行", false, false},
+		{"direct", "feishu", "沿用现有接口", "收到回复（飞书）：沿用现有接口", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := t.Context()
+			if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+				IssueKey: issue, Bot: testBotName, ChatID: testChatID, TaskID: testTaskID, DaemonNodeID: testNodeID,
+			}, store.Outbox{Key: rootKey}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.CompleteOutbox(ctx, rootKey, root); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.db.RecordNotification(ctx, issue, "needs_input", 5, store.Outbox{}); err != nil {
+				t.Fatal(err)
+			}
+			paused, err := json.Marshal(store.OutboundPayload{ReplyTo: root, IntakeCard: &store.IntakeCard{
+				Anchor: anchor, Phase: "needs_input", Finished: true, WaitingForInput: true, CardOnly: true,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.db.EnqueueOutbox(ctx, store.Outbox{
+				Key: anchor, IssueKey: issue, Bot: testBotName, ChatID: testChatID, RootMessageID: root, Payload: paused,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h.pollOutbox(t, ctx)
+
+			nodeCtx, cancel := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() { done <- h.app.Bridge.RunNode(nodeCtx, h.app.Nodes[testNodeID]) }()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			h.daemon.setDetail(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unnecessary daemon read: %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			})
+			send := func(id string, event daemonclient.TaskUpdated) {
+				t.Helper()
+				h.daemon.sendTaskUpdated(t, id, event)
+				waitFor(t, "reply event cursor "+id, func() bool {
+					cursor, err := h.db.Cursor(ctx, testNodeID)
+					return err == nil && cursor == id
+				})
+			}
+			at := time.Date(2026, 12, 7, 6, 32, 37, 0, time.UTC)
+			event := daemonclient.TaskUpdated{Task: daemonclient.Task{
+				ID: testTaskID, IssueKey: issue, Repo: testRepo, IssueNumber: 7,
+				Title: "确认导出范围", State: "queued", Revision: 12, CreatedAt: at, UpdatedAt: at,
+			}}
+			if tc.name != "legacy" {
+				event.HumanReply = &daemonclient.HumanReply{Source: tc.source, Summary: tc.summary}
+			}
+			if tc.direct {
+				event.State = "running"
+			}
+			send("11", event)
+			queuedReply := event.HumanReply != nil && !tc.direct
+			if queuedReply {
+				h.feishu.mu.Lock()
+				h.feishu.failNextPatch = tc.failPatch
+				h.feishu.mu.Unlock()
+				h.pollOutbox(t, ctx)
+				h.pollOutbox(t, ctx)
+				h.feishu.mu.Lock()
+				writes := slices.Clone(h.feishu.cards)
+				h.feishu.mu.Unlock()
+				if len(writes) != 2 || writes[1].method != http.MethodPatch {
+					t.Fatalf("queued card writes = %d, want the existing card and one PATCH", len(writes))
+				}
+				checkExecutionReplyCard(t, tc.name+"-queued", writes[1].content, "等待调度", tc.line, secret)
+				if tc.failPatch {
+					item, err := h.db.OutboxItem(ctx, anchor+"/update/11")
+					if err != nil || item.Status != store.OutboxParked {
+						t.Fatalf("ambiguous Feishu PATCH = %s, %v", item.Status, err)
+					}
+				}
+			}
+
+			if !tc.direct {
+				event.HumanReply = nil
+				event.State, event.Revision = "running", 13
+				send("12", event)
+			}
+			h.pollOutbox(t, ctx)
+			h.feishu.mu.Lock()
+			writes := slices.Clone(h.feishu.cards)
+			h.feishu.mu.Unlock()
+			wantWrites := 2
+			if queuedReply {
+				wantWrites++
+			}
+			if len(writes) != wantWrites || writes[wantWrites-1].method != http.MethodPost || writes[wantWrites-1].target != root {
+				t.Fatalf("resumed card writes = %d, want %d with a new card in the original thread", len(writes), wantWrites)
+			}
+			checkExecutionReplyCard(t, tc.name+"-running", writes[wantWrites-1].content, "点点正在开发中", tc.line, secret)
+			h.daemon.mu.Lock()
+			defer h.daemon.mu.Unlock()
+			if len(h.daemon.actions) != 0 || len(h.daemon.scans) != 0 {
+				t.Fatal("reply display called a Daemon mutation")
+			}
+		})
+	}
+}
+
+func checkExecutionReplyCard(t *testing.T, name, content, header, line, secret string) {
+	t.Helper()
+	if got, _ := cardHeader(t, content); got != header {
+		t.Errorf("header = %q, want %q", got, header)
+	}
+	type element struct {
+		Text struct {
+			Tag, Content string
+		}
+		Elements []element
+	}
+	var card struct{ Body element }
+	if err := json.Unmarshal([]byte(content), &card); err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	var visit func([]element)
+	visit = func(elements []element) {
+		for _, node := range elements {
+			for _, text := range strings.Split(node.Text.Content, "\n") {
+				_, step, _ := strings.Cut(text, " · ")
+				if node.Text.Tag == "plain_text" && step == line {
+					hits++
+				}
+			}
+			visit(node.Elements)
+		}
+	}
+	visit(card.Body.Elements)
+	if hits != 1 || !utf8.ValidString(content) || strings.Contains(content, secret) ||
+		(line != "已收到回复，继续执行" && strings.Contains(content, "已收到回复，继续执行")) {
+		t.Fatalf("expected one safe, literal reply line %q, found %d in %s", line, hits, content)
+	}
+	if dir := os.Getenv("CLICKVIBE_REPLY_CARD_FIXTURE_DIR"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestIntakeCardOutboxUpdatesAndFoldsOneTopicReply(t *testing.T) {
@@ -598,9 +775,9 @@ func (d *daemonFake) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// sendEvent queues one task.updated SSE frame; it fails the test when the
+// sendTaskUpdated queues one task.updated SSE frame; it fails the test when the
 // running node does not consume it in time.
-func (d *daemonFake) sendTaskUpdated(t *testing.T, id string, task daemonclient.Task) {
+func (d *daemonFake) sendTaskUpdated(t *testing.T, id string, task any) {
 	t.Helper()
 	data, err := json.Marshal(task)
 	if err != nil {

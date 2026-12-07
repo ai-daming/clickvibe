@@ -67,6 +67,8 @@ func intakeCardHeader(card IntakeCardContent) (title, template string) {
 	switch card.Phase {
 	case "intake":
 		return "点点正在分析需求", "blue"
+	case "queued":
+		return "等待调度", "grey"
 	case "running":
 		return "点点正在开发中", "blue"
 	case "reviewing":
