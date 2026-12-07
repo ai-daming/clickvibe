@@ -71,6 +71,22 @@ func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []str
 		review = "Prior review evidence.\n" + priorReview + "\n"
 		scoping = designResetBrief
 	}
+	baselinePolicy := fmt.Sprintf(`Strict baseline: before a candidate can enter review the daemon verifies that the task
+branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
+event, confirm no worker is running, then fetch origin/%s and merge it into the task
+branch in the Lead worktree. Resolve conflicts, run targeted integration checks on the
+merged result against the refreshed base, and report done again. Never rewrite published
+history. Once the branch has a PR, the daemon pushes without force. Sync by merging
+the base branch instead of rebasing.
+Sync rounds do not consume review rounds; after %d consecutive drifts the task
+pauses for a human decision.`, repo.BaseBranch, repo.BaseBranch, maxBaseDriftRounds)
+	checkBrief := ciRepairBrief
+	if repo.GitMergeQueue != nil {
+		baselinePolicy = "ClickVibe integrates the reviewed commit with the current target in its Git merge queue. " +
+			"Ordinary target advancement is resolved by that queue. If a git_merge_queue_repair mailbox event arrives, " +
+			"follow its diagnostics, preserve published work, and send the corrected candidate back for independent review."
+		checkBrief = ""
+	}
 	return fmt.Sprintf(`You own GitHub issue #%d in %s (base branch %s) end to end.
 Read the repository and decide the plan. Delegate substantive code and test changes and
 change-appropriate verification using cv-worker spawn --label LABEL --task-file PATH
@@ -140,21 +156,12 @@ private human replies and steering out of the summary. no_changes ends the task
 locally without delivery: it is recorded as merged when the candidate is verified,
 otherwise cancelled.
 
-Strict baseline: before a candidate can enter review the daemon verifies that the task
-branch contains the latest origin/%s. When the daemon sends a base_branch_stale mailbox
-event, confirm no worker is running, then fetch origin/%s and merge it into the task
-branch in the Lead worktree. Resolve conflicts, run targeted integration checks on the
-merged result against the refreshed base, and report done again. Never rewrite published
-history. Once the branch has a PR, the daemon pushes without force. Sync by merging
-the base branch instead of rebasing.
-Sync rounds do not consume review rounds; after %d consecutive drifts the task
-pauses for a human decision.
+%s
 
 %s
 
 %s
-%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, repo.BaseBranch, repo.BaseBranch,
-		maxBaseDriftRounds, ciRepairBrief, review, requirements(issue, steering, reply))
+%s`, issue.Number, repo.Repo, repo.BaseBranch, scoping, base, baselinePolicy, checkBrief, review, requirements(issue, steering, reply))
 }
 
 func workerAssignmentPrompt(spec WorkerSpec, role config.Role) string {
@@ -192,7 +199,15 @@ type reviewRunEvidence struct {
 	Status      string `json:"status"`
 }
 
+const legacyReviewerChecks = `The daemon starts this review only after the required checks for
+this exact candidate passed, so treat the frozen base and head SHAs and the attached CI
+snapshot as the CI record.`
+
 func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, legacyReviewerChecks)
+}
+
+func reviewerPromptWithChecks(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff, checksPremise string) string {
 	checks, _ := json.Marshal(pr.Checks)
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
@@ -200,9 +215,7 @@ Produce its two-layer Chinese report and structured verdict. The daemon owns the
 The daemon fetched the attached GitHub snapshot, including the PR title and body, for
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
 You are in an independent writable temporary worktree at the exact HEAD, and temporary
-outputs are allowed. The daemon starts this review only after the required checks for
-this exact candidate passed, so treat the frozen base and head SHAs and the attached CI
-snapshot as the CI record. For relevant passing jobs, read the candidate workflow
+outputs are allowed. %s For relevant passing jobs, read the candidate workflow
 steps or available run evidence to confirm what they cover. Cite the job that covers
 each build, typecheck, or test check instead of rerunning it. A green rollup,
 a job name, or evidence for another candidate or baseline does not prove that coverage.
@@ -263,7 +276,7 @@ Daemon run records before this review: %s
 Prior review evidence (empty for first review): %s
 
 Exact committed diff:
-%s`, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
+%s`, checksPremise, skill, issue.Number, issue.Title, issue.Body, task.ReplyText, strings.Join(task.Steering, "\n"),
 		pr.Number, pr.URL, pr.Title, pr.Body, pr.BaseSHA, pr.HeadSHA, pr.State, pr.Mergeable, pr.MergeStatus, pr.IsDraft,
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport, diff)
 }

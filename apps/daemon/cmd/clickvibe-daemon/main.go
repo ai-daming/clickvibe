@@ -24,6 +24,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/recovery"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runner"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
@@ -54,6 +55,11 @@ func run(args []string) error {
 }
 
 func runWithUserIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if len(args) != 0 && args[0] == "git-deliver" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return runGitDeliver(ctx, args[1:], stdout, stderr)
+	}
 	if len(args) != 0 && args[0] == "shim" {
 		return runShim(args[1:])
 	}
@@ -236,6 +242,9 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 			return runner.NewSessionDriverWithCLI(*agent), nil
 		},
 	}
+	gitQueue := mergequeue.New(db, mergequeue.Git{Root: filepath.Join(cfg.StateDir, "git-integrations")}, cfg.GitMergeQueueMaxChecks)
+	gitQueue.BeginPublish = engine.BeginGitQueuePublish
+	engine.MergeQueue = gitQueue
 	poller := &hitl.Poller{
 		Store: db, GitHub: client, Resolve: repos.Resolve, Publisher: publisher,
 		BeforeResolve: recovery.CheckTask,

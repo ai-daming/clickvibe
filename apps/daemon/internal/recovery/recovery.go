@@ -29,8 +29,9 @@ var processState = func(ctx context.Context, pid int, marker string) (live, ambi
 //     and moves the task to reconcile (it is never killed here);
 //   - a confirmed-dead (or never-started) running/reviewing task without a
 //     pending effect is requeued with its resume state preserved;
-//   - merging or any pending effect goes to reconcile with the phase and
-//     the interruption cause in the prompt.
+//   - approved Git queue entries are requeued to reconcile through Git;
+//   - legacy merging or any pending effect goes to reconcile with the phase
+//     and the interruption cause in the prompt.
 func Startup(ctx context.Context, db *store.Store, attached ...map[string]bool) error {
 	skip := make(map[string]bool)
 	for _, ids := range attached {
@@ -217,6 +218,15 @@ func startupCauseText(task store.Task, blocker string) string {
 // inspection.
 func settleTask(ctx context.Context, db *store.Store, task store.Task, protected map[string]string) error {
 	reason, isProtected := protected[task.ID]
+	if !isProtected && task.State == store.Merging && task.PendingEffect == "" && task.ReviewedSHA != "" {
+		lane, err := db.ManagedMergeQueueLane(ctx, task.ID, task.ReviewedSHA)
+		if err != nil {
+			return fmt.Errorf("find interrupted Git merge queue entry: %w", err)
+		}
+		if lane != "" {
+			return requeueTask(ctx, db, task)
+		}
+	}
 	// The fresh startup producer binds the sanitized outbound facts to the
 	// reserved versioned ref inside the pause transaction (explicit fresh
 	// provenance, judged through the audit privacy envelope); the local

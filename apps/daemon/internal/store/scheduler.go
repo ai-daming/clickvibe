@@ -65,12 +65,17 @@ func IsActive(state string) bool {
 // Slot accounting for the claim path is broader than the engine's coding
 // activity: the effective max_concurrent_tasks limit (hot-upgrade.md §8.1)
 // applies to every executing task — coding work (running, reviewing), an
-// executing merge, and needs_input tasks with a running Worker.
+// executing legacy merge, and needs_input tasks with a running Worker.
+// Once admitted to the Git queue, candidate preparation and publication
+// have their own limits; waiting for that lane releases the task slot.
 const taskCodingActive = "state IN ('running','reviewing')"
 const taskRunningWorkers = `EXISTS (SELECT 1 FROM task_actors
 	WHERE task_id=tasks.id AND role='worker' AND state='running')`
 const taskSlotHeld = "(" + taskCodingActive + " OR (state='needs_input' AND " + taskRunningWorkers + "))"
-const taskSlotActive = "(state IN ('running','reviewing','" + Merging + "') OR (state='needs_input' AND " + taskRunningWorkers + "))"
+const taskWaitingForGitQueue = `EXISTS (SELECT 1 FROM merge_queue
+	WHERE managed=1 AND task_id=tasks.id AND head=tasks.reviewed_sha AND state IN ('queued','publishing'))`
+const taskSlotActive = "(" + taskCodingActive + " OR (state='" + Merging + "' AND NOT " +
+	taskWaitingForGitQueue + ") OR (state='needs_input' AND " + taskRunningWorkers + "))"
 
 // queuedMergeHandoff matches a queued task parked for the daemon-owned merge
 // phase by approve_merge.

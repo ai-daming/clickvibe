@@ -52,7 +52,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if drifted {
 		return e.handleBaseDrift(ctx, task, repo, ws, task.ReviewedBaseSHA, frozen)
 	}
-	if pr.BaseSHA != frozen {
+	if pr.BaseSHA != frozen && repo.GitMergeQueue == nil {
 		return fmt.Errorf("PR base %s does not match the frozen review baseline %s", pr.BaseSHA, frozen)
 	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
@@ -61,24 +61,32 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		}
 		return e.afterReview(ctx, task, repo, ws)
 	}
-	// The reviewer protocol requires live green gates at the frozen baseline.
-	// Wait for CI here so its pending status does not trigger Lead rework.
-	// Stage drain may yield only here: the verdict is not yet recorded.
-	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
-	if err != nil {
-		switch {
-		case errors.Is(err, baseDriftHandled):
-			return nil
-		case errors.Is(err, errDrainYield):
-			return e.parkAndStop(ctx, task)
+	if repo.GitMergeQueue == nil {
+		// The reviewer protocol requires live green gates at the frozen baseline.
+		// Wait for CI here so its pending status does not trigger Lead rework.
+		// Stage drain may yield only here: the verdict is not yet recorded.
+		pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
+		if err != nil {
+			switch {
+			case errors.Is(err, baseDriftHandled):
+				return nil
+			case errors.Is(err, errDrainYield):
+				return e.parkAndStop(ctx, task)
+			}
+			return err
 		}
-		return err
 	}
 	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
 		return err
 	}
-	ws.BaseSHA = pr.BaseSHA
+	if repo.GitMergeQueue != nil {
+		// The frozen review baseline is the pinned merge-base, not the
+		// platform-reported PR base.
+		ws.BaseSHA = frozen
+	} else {
+		ws.BaseSHA = pr.BaseSHA
+	}
 	diff, err := e.Worktrees.Diff(ctx, ws)
 	if err != nil {
 		return err
@@ -107,10 +115,10 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		// The detached path owns the scratch checkout until the post-review
 		// gates completed and the outcome is durable.
 		return e.reviewDetached(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
-			record, reviewerPrompt(skill, issue, pr, execution, *task, diff))
+			record, queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
 	}
 	verdict, reviewText, runID, err := e.runReviewer(ctx, task, repo, ws, head, record,
-		reviewerPrompt(skill, issue, pr, execution, *task, diff))
+		queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
 	if err != nil || task.State != store.Reviewing {
 		return err
 	}
@@ -141,20 +149,22 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
 	if verdict.Decision == review.Approve || latest.BaseSHA != frozen {
-		// GitHub's PR snapshot can lag origin. Every approval needs a fresh
-		// Git check even when the PR still reports the frozen base SHA.
-		latestBase, drifted, err := e.confirmBaseDrift(ctx, repo, ws, frozen)
-		if err != nil {
-			return err
-		}
-		if drifted {
-			return e.handleBaseDrift(ctx, task, repo, ws, frozen, latestBase)
-		}
-		if latest.BaseSHA != frozen {
-			return fmt.Errorf("PR base %s does not match the frozen review baseline %s", latest.BaseSHA, frozen)
+		if repo.GitMergeQueue == nil {
+			// GitHub's PR snapshot can lag origin. Every approval needs a fresh
+			// Git check even when the PR still reports the frozen base SHA.
+			latestBase, drifted, err := e.confirmBaseDrift(ctx, repo, ws, frozen)
+			if err != nil {
+				return err
+			}
+			if drifted {
+				return e.handleBaseDrift(ctx, task, repo, ws, frozen, latestBase)
+			}
+			if latest.BaseSHA != frozen {
+				return fmt.Errorf("PR base %s does not match the frozen review baseline %s", latest.BaseSHA, frozen)
+			}
 		}
 	}
-	if verdict.Decision == review.Approve {
+	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
 		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
 		// so CI pending/failure observed after the reviewer turn is honored.
 		// The verdict is not durable yet, so this wait never yields to a
@@ -967,6 +977,17 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace, pr merge.PullRequest,
 ) error {
+	if repo.GitMergeQueue != nil {
+		// The queue's combined CheckCommand replaces the hosted-CI baseline
+		// gate: never withhold the approved candidate on a hosted PR still
+		// waiting for a latest-base revision.
+		if repo.MergePolicy == "manual" {
+			// The repair count stays until the queue lands: an approval wait
+			// never resets accumulated repair budget.
+			return e.readyForApproval(ctx, task, nil)
+		}
+		return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
+	}
 	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
 		switch {
 		case errors.Is(err, baseDriftHandled):

@@ -1,0 +1,294 @@
+package runner
+
+// Native Git merge queue integration (opt-in via repo.GitMergeQueue).
+//
+// Scope: the runner keeps the hosted Issue/PR as the review/issue adapter.
+// What changes is delivery: instead of the hosted PR merge guard, the queue
+// (Engine.MergeQueue, implemented by the parent-owned internal/mergequeue
+// store) integrates the exact reviewed HEAD into the live base and runs the
+// combined CheckCommand. Result.Candidate is the Git-proven landing SHA and
+// is the only merge proof consumed here — never the hosted PR's merged
+// state, and no synthetic hosted merge proof is ever formed. Because the
+// queue builds the exact reviewed source commit onto the live base, base
+// movement no longer invalidates a previously approved change: the strict
+// baseline gates are replaced by the pinned workspace base (the merge-base
+// frozen at Done) wherever they would otherwise spin the Lead on drift.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+// mailboxGitQueueRepair carries queue-owned integration failures and moved
+// heads to the Lead. It is never a hosted-CI report: the summary names the
+// queue's own Git conflict or CheckCommand outcome.
+const mailboxGitQueueRepair = "git_merge_queue_repair"
+
+// MergeQueue is the native Git merge queue owned by the parent package.
+// Submit is idempotent per (lane, head): the queue store persists the push
+// intent and recovers it across daemon restarts, so an interrupted or
+// unknown-outcome attempt revisits Submit instead of replaying any remote
+// merge in the daemon.
+type MergeQueue interface {
+	Submit(context.Context, mergequeue.Request) (mergequeue.Result, error)
+}
+
+// BeginGitQueuePublish exposes the engine's hot-exit effect barrier to the
+// coordinator's merge queue publishing path, so a hot detach waits for an
+// admitted Submit exactly like every other staged remote write.
+func (e *Engine) BeginGitQueuePublish(ctx context.Context) (context.Context, func(), error) {
+	return e.beginEffect(ctx)
+}
+
+// gitQueueRepairEvent is the redacted mailbox payload for a queue repair or
+// a moved reviewed head. It names the exact head, the lane and a bounded,
+// redacted summary plus a concrete reproduction or sync instruction — never
+// a hosted-CI attribution.
+type gitQueueRepairEvent struct {
+	Lane    string `json:"lane"`
+	Branch  string `json:"branch"`
+	Ref     string `json:"ref"`
+	Head    string `json:"head"`
+	Reason  string `json:"reason"`
+	Summary string `json:"summary"`
+}
+
+// queueAwareReviewerPrompt replaces the false green-CI premise for queue
+// repos with the honest queue premise, naming the actual pinned merge-base
+// frozen at Done. Legacy prompts stay byte-identical.
+func queueAwareReviewerPrompt(repo config.Repo, skill string, issue issue.Issue, pr merge.PullRequest,
+	runs []reviewRunEvidence, task store.Task, diff, frozen string) string {
+	if repo.GitMergeQueue == nil {
+		return reviewerPrompt(skill, issue, pr, runs, task, diff)
+	}
+	pr.BaseSHA = frozen
+	queuePremise := fmt.Sprintf("This repository uses the native Git merge queue: the final integration\n"+
+		"(merging the candidate into the latest base and running the check command) has NOT run\n"+
+		"yet at review time. The daemon pinned this review at merge-base %s; treat the frozen\n"+
+		"base and head SHAs as the review record and do not wait for platform baseline snapshots\n"+
+		"or required-check rollups. Every other independent review requirement (diff, test\n"+
+		"assertions, acceptance evidence) is unchanged.", shortSHA(frozen))
+	return reviewerPromptWithChecks(skill, issue, pr, runs, task, diff, queuePremise)
+}
+
+// queueRequest builds the exact landing intent from the frozen review state
+// and the repo's queue configuration. Ref identifies the reviewed source;
+// Branch is the configured destination.
+func queueRequest(repo config.Repo, task *store.Task) mergequeue.Request {
+	q := repo.GitMergeQueue
+	return mergequeue.Request{
+		Managed:        true,
+		Lane:           mergequeue.Lane(repo.Repo, repo.BaseBranch, q.Remote),
+		TaskID:         task.ID,
+		Remote:         q.Remote,
+		Branch:         repo.BaseBranch,
+		Ref:            "refs/heads/" + task.Branch,
+		Head:           task.ReviewedSHA,
+		CheckCommand:   q.CheckCommand,
+		BatchSize:      q.BatchSize,
+		ParallelChecks: q.ParallelChecks,
+	}
+}
+
+// queueMerge is the native merge-delivery entry for queue repos. The manual
+// approval policy and the exact reviewed HEAD requirement are preserved
+// unchanged; only the landing mechanism differs from the legacy guard.
+func (e *Engine) queueMerge(ctx context.Context, task *store.Task, repo config.Repo) error {
+	if repo.GitMergeQueue == nil {
+		return errors.New("runner: merge requires a configured repo.GitMergeQueue")
+	}
+	if e.MergeQueue == nil {
+		return errors.New("runner: the repo is configured for the Git merge queue but the engine has no MergeQueue")
+	}
+	if task.ReviewedSHA == "" {
+		return fmt.Errorf("merge requires an approved review at the exact HEAD")
+	}
+	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
+		return e.readyForApproval(ctx, task, nil)
+	}
+	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
+		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
+	}
+	req := queueRequest(repo, task)
+	result, err := e.MergeQueue.Submit(ctx, req)
+	if err != nil {
+		// ErrNeedsRepair and ErrChangeMoved route with bounded work; every
+		// other outcome — including ErrPublishUnknown and transient
+		// failures — pauses recoverably through e.fail WITHOUT any daemon
+		// merge replay. The resume re-enters Merging and revisits the
+		// idempotent Submit, whose persisted intent the queue store owns.
+		return e.routeQueueOutcome(ctx, task, repo, req, err)
+	}
+	// The queue's Git-proven candidate is the landing proof; a missing or
+	// malformed one is an unknown outcome, never a silent success.
+	if result.Candidate == "" || !merge.ValidCommitOID(result.Candidate) {
+		return fmt.Errorf("%w: the queue returned no valid landing candidate for %s",
+			mergequeue.ErrPublishUnknown, shortSHA(task.ReviewedSHA))
+	}
+	return e.finalizeQueueLanding(ctx, task, repo)
+}
+
+// routeQueueOutcome turns typed queue failures into bounded, actionable
+// routes. No route performs a remote merge write, and no route introduces a
+// base-drift-specific manual pause: base movement is the queue's concern.
+func (e *Engine) routeQueueOutcome(ctx context.Context, task *store.Task, repo config.Repo,
+	req mergequeue.Request, cause error) error {
+	switch {
+	case errors.Is(cause, mergequeue.ErrNeedsRepair):
+		// An owned Git conflict or failed CheckCommand is candidate work.
+		return e.routeQueueRepair(ctx, task, repo, req, cause, queueRepairReason)
+	case errors.Is(cause, mergequeue.ErrChangeMoved):
+		// The reviewed head moved externally: the approval is stale. Clear
+		// it and rerun the Lead/review on the moved head.
+		return e.routeQueueRepair(ctx, task, repo, req, cause, queueMovedReason)
+	default:
+		// Unknown outcome: never blind retry, never journal a new intent.
+		// The reconcile pause carries the structured, bounded cause and the
+		// resume revisits the idempotent Submit.
+		return cause
+	}
+}
+
+const (
+	queueRepairReason = "合并队列集成失败：Git 冲突或 CheckCommand 未通过。可复现：在候选 HEAD 上运行 CheckCommand，或将任务分支同步到最新基线后修复冲突再交付。"
+	queueMovedReason  = "已审查的分支头被外部移动，过期批准已清除。请将任务分支与远程最新状态同步后重走独立审查。"
+)
+
+// routeQueueRepair routes a queue-owned failure back to the Lead with an
+// explicit git_merge_queue_repair mailbox event. All three review identity
+// fields are cleared under the managed CAS, so no stale approval survives.
+// The candidate/CI repair budget bounds the automatic repairs; at the limit
+// the task pauses for a human with both diagnostics. No route performs a
+// remote write and none introduces a base-drift pause.
+func (e *Engine) routeQueueRepair(ctx context.Context, task *store.Task, repo config.Repo,
+	req mergequeue.Request, cause error, reason string) error {
+	limit := repo.MaxCIRepairRounds
+	summary := summarizeExecutionError(cause.Error())
+	var updated store.Task
+	err := e.Store.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		if current.State != store.Merging || current.PendingEffect != task.PendingEffect ||
+			current.ReviewedSHA != task.ReviewedSHA || current.Branch != task.Branch ||
+			current.ReviewedBaseSHA != task.ReviewedBaseSHA {
+			return store.ErrConflict
+		}
+		automatic := errors.Is(cause, mergequeue.ErrNeedsRepair) && current.CIRepairRounds < limit
+		moved := errors.Is(cause, mergequeue.ErrChangeMoved)
+		current.ReviewedSHA, current.ApprovedSHA, current.ReviewedBaseSHA = "", "", ""
+		current.ReconcileReason, current.ReconcileAction = "", ""
+		switch {
+		case automatic:
+			current.CIRepairRounds++
+			current.State, current.ResumeState = store.Queued, store.Running
+		case moved:
+			// A moved head never consumes the repair budget: the stale
+			// approval is external, not candidate rework.
+			current.State, current.ResumeState = store.Queued, store.Running
+		default:
+			current.State, current.ResumeState = store.NeedsInput, store.Running
+		}
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		updated = current
+		if !automatic && !moved {
+			budget := "自动修复额度已用完"
+			if limit == 0 {
+				budget = "此仓库已禁用自动修复"
+			}
+			prompt := fmt.Sprintf("合并队列集成失败。HEAD %s。原因：%s。%s。请处理外部阻断或回复修复指示，Lead 将继续开发。",
+				shortSHA(req.Head), summary, budget)
+			return tx.NewAttention(current, store.NeedsInput, prompt)
+		}
+		// The event lands only on an existing Lead actor: a missing actor is
+		// a recoverable failure, not a reason to fabricate queue-side state.
+		lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
+		if err != nil {
+			return err
+		}
+		payload, err := json.Marshal(gitQueueRepairEvent{
+			Lane: req.Lane, Branch: req.Branch, Ref: req.Ref, Head: req.Head,
+			Reason: reason, Summary: summary,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = tx.EnqueueActorMessage(store.ActorMessage{
+			TaskID: task.ID, ToActorID: lead.ID, Kind: mailboxGitQueueRepair, Payload: payload,
+		})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("route merge queue repair to Lead: %w (cause: %v)", err, cause)
+	}
+	*task = updated
+	return nil
+}
+
+// finalizeQueueLanding is the queue landing finalization. The proof gate is
+// the queue's own Git-proven Candidate — the hosted PR shape is never
+// consulted, and no synthetic hosted merge proof is formed. The local
+// PR identity is audit metadata only. Source-issue closure runs inside the
+// hot-exit effect barrier and reuses the journaled close_issue recovery:
+// an open issue with an existing marker never repeats CloseIssue and asks
+// the human to confirm the issue state before /resume; a fresh successful
+// Submit journals the closure intent before the single CloseIssue and its
+// authoritative readback; a closed issue completes without any write. No
+// verify_merge marker is written: Submit reopens the queue's durable
+// result safely after an inspection error.
+func (e *Engine) finalizeQueueLanding(ctx context.Context, task *store.Task, repo config.Repo) error {
+	if task.State != store.Merging {
+		return fmt.Errorf("%w: queue landing finalization requires the merging phase", store.ErrConflict)
+	}
+	// Local audit metadata only: never treated as hosted merge evidence.
+	pr := merge.PullRequest{Number: task.PRNumber, URL: task.PRURL, HeadSHA: task.ReviewedSHA}
+	ctx, leave, err := e.beginEffect(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
+	state, err := e.sourceIssueState(ctx, task, repo)
+	if err != nil {
+		return fmt.Errorf("inspect source issue after queue landing: %w", err)
+	}
+	if state == "closed" {
+		// Already closed (e.g. confirmed manually after a paused closure):
+		// complete without any Issue write.
+		return e.commitMergedTask(ctx, task, pr)
+	}
+	if strings.HasPrefix(task.PendingEffect, "close_issue:") {
+		// A journaled closure attempt already ran and the issue is still
+		// open: no repeat CloseIssue. The human confirms the issue state
+		// before /resume; the queue's durable landing result is unaffected.
+		return fmt.Errorf("source issue #%d is still open after the journaled closure attempt; confirm the issue state on GitHub before /resume — the queue landing stays durable and Submit re-verifies safely",
+			task.IssueNumber)
+	}
+	// Fresh successful landing: journal the closure intent before the one
+	// CloseIssue, then confirm with the authoritative readback.
+	if err := e.recordIssueClosure(ctx, task); err != nil {
+		return fmt.Errorf("record source issue closure intent: %w", err)
+	}
+	if err := e.GitHub.CloseIssue(ctx, repo, task.IssueNumber); err != nil {
+		return fmt.Errorf("close source issue after queue landing: %w", err)
+	}
+	state, err = e.sourceIssueState(ctx, task, repo)
+	if err != nil {
+		return fmt.Errorf("read back source issue after closure: %w", err)
+	}
+	if state != "closed" {
+		return fmt.Errorf("read back source issue after closure: GitHub did not confirm it closed")
+	}
+	return e.commitMergedTask(ctx, task, pr)
+}

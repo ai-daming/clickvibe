@@ -93,6 +93,11 @@ func (w *Worktrees) cloneURL(repo config.Repo) string {
 	if w.resolveURL != nil {
 		return w.resolveURL(repo)
 	}
+	// A queue-configured remote determines the clone URL for its opt-in
+	// repo; the test override above still wins.
+	if q := repo.GitMergeQueue; q != nil && strings.TrimSpace(q.Remote) != "" {
+		return q.Remote
+	}
 	return fmt.Sprintf("https://github.com/%s/%s.git", repoOwner(repo), repoName(repo))
 }
 

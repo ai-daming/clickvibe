@@ -317,6 +317,16 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 	if task.State != hitl.EffectPhase(effect.Kind) || strings.TrimSpace(task.Branch) == "" {
 		return fmt.Errorf("durable operation does not match the current phase or task branch")
 	}
+	if repo.GitMergeQueue != nil && effect.Kind == reconcile.CloseIssue {
+		// Queue repos never reinterpret legacy merge:/verify_merge: intents:
+		// only a journaled close_issue recovery finalizes, under the same
+		// explicit resume authorization and exact reviewed-HEAD identity the
+		// legacy path requires.
+		if task.ReconcileAction != "resume" || task.ReviewedSHA != effect.Identity {
+			return store.ErrConflict
+		}
+		return e.finalizeQueueLanding(ctx, task, repo)
+	}
 
 	// Running recovery uses the same lifecycle evidence as fresh Lead
 	// startup. Merge recovery keeps its exact-head PR read and merge guard.
@@ -562,6 +572,11 @@ func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo c
 	if current != head {
 		return false, fmt.Errorf("local HEAD differs from the recorded operation")
 	}
+	if repo.GitMergeQueue != nil {
+		// The queue owns integration: the exact branch/HEAD intent is all a
+		// replay needs; base movement is the queue's combined check concern.
+		return true, nil
+	}
 	base, err := e.Worktrees.FetchBase(ctx, repo, ws)
 	if err != nil {
 		return false, err
@@ -605,6 +620,12 @@ func storedReviewBaseline(report string) string {
 }
 
 func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) error {
+	if repo.GitMergeQueue != nil {
+		// Native Git merge queue lane: the exact reviewed HEAD is submitted
+		// for integration into the live base; the manual approval policy and
+		// the reviewed-HEAD requirement are enforced inside queueMerge.
+		return e.queueMerge(ctx, task, repo)
+	}
 	if task.ReviewedSHA == "" {
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}

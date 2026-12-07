@@ -1,0 +1,549 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/mergequeue"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
+)
+
+// landingHead is a fixed full 40-hex OID used as the reviewed head and the
+// queue's proven landing candidate.
+const landingHead = "0123456789abcdef0123456789abcdef01234567"
+
+type fakeQueue struct {
+	t        *testing.T
+	result   mergequeue.Result
+	err      error
+	requests []mergequeue.Request
+}
+
+func (q *fakeQueue) Submit(_ context.Context, req mergequeue.Request) (mergequeue.Result, error) {
+	q.requests = append(q.requests, req)
+	return q.result, q.err
+}
+
+// queueGitHub is a minimal GitHub fake for the queue delivery path. Any
+// hosted-PR lifecycle read fails loudly: the queue landing must never form
+// or trust hosted merge evidence.
+type queueGitHub struct {
+	issueState string
+	closeCalls int
+	lifecycle  int
+}
+
+func (g *queueGitHub) GetIssue(_ context.Context, r config.Repo, _ string) (issue.Issue, error) {
+	return issue.Issue{Repo: r.Repo, Number: 1, State: g.issueState}, nil
+}
+
+func (g *queueGitHub) CloseIssue(_ context.Context, _ config.Repo, number int) error {
+	g.closeCalls++
+	if g.issueState == "closed" {
+		return errors.New("unexpected repeated source issue closure")
+	}
+	g.issueState = "closed"
+	return nil
+}
+
+func (g *queueGitHub) GetPRLifecycle(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	g.lifecycle++
+	return merge.PullRequest{}, errors.New("hosted PR lifecycle read must not serve queue landing proof")
+}
+
+func (g *queueGitHub) GetPR(context.Context, config.Repo, int) (merge.PullRequest, error) {
+	return merge.PullRequest{}, errors.New("unexpected GetPR")
+}
+func (g *queueGitHub) GetCommit(context.Context, config.Repo, string) (merge.Commit, error) {
+	return merge.Commit{}, errors.New("unexpected GetCommit")
+}
+func (g *queueGitHub) FindPR(context.Context, config.Repo, string) (merge.PullRequest, bool, error) {
+	return merge.PullRequest{}, false, errors.New("unexpected FindPR")
+}
+func (g *queueGitHub) CreatePR(context.Context, config.Repo, string, string, string) (merge.PullRequest, error) {
+	return merge.PullRequest{}, errors.New("unexpected CreatePR")
+}
+func (g *queueGitHub) UpdatePRBody(context.Context, config.Repo, int, string) error {
+	return errors.New("unexpected UpdatePRBody")
+}
+func (g *queueGitHub) GetBranchSHA(context.Context, config.Repo, string) (string, bool, error) {
+	return "", false, errors.New("unexpected GetBranchSHA")
+}
+func (g *queueGitHub) DeleteBranch(context.Context, config.Repo, string) error {
+	return errors.New("unexpected DeleteBranch")
+}
+
+// queueWorktrees rejects every operation: the queue delivery path touches no
+// worktree.
+type queueWorktrees struct{ t *testing.T }
+
+func (w *queueWorktrees) fail(what string) error {
+	w.t.Helper()
+	w.t.Fatalf("queue delivery must not touch the worktree: %s", what)
+	return errors.New(what)
+}
+func (w *queueWorktrees) Prepare(context.Context, config.Repo, int) (Workspace, error) {
+	return Workspace{}, w.fail("Prepare")
+}
+func (w *queueWorktrees) PrepareReview(context.Context, Workspace, string) (Workspace, error) {
+	return Workspace{}, w.fail("PrepareReview")
+}
+func (w *queueWorktrees) CleanupReview(context.Context, Workspace, Workspace) error {
+	return w.fail("CleanupReview")
+}
+func (w *queueWorktrees) Head(context.Context, Workspace) (string, error) {
+	return "", w.fail("Head")
+}
+func (w *queueWorktrees) Diff(context.Context, Workspace) (string, error) {
+	return "", w.fail("Diff")
+}
+func (w *queueWorktrees) Commit(context.Context, Workspace) (string, error) {
+	return "", w.fail("Commit")
+}
+func (w *queueWorktrees) LeadChangedFiles(context.Context, Workspace, string, string) ([]string, error) {
+	return nil, w.fail("LeadChangedFiles")
+}
+func (w *queueWorktrees) PushSHA(context.Context, config.Repo, Workspace, string) error {
+	return w.fail("PushSHA")
+}
+func (w *queueWorktrees) FetchBase(context.Context, config.Repo, Workspace) (string, error) {
+	return "", w.fail("FetchBase")
+}
+func (w *queueWorktrees) ContainsBase(context.Context, Workspace, string) (bool, error) {
+	return false, w.fail("ContainsBase")
+}
+func (w *queueWorktrees) LeadWorkspaceClean(context.Context, Workspace) (bool, error) {
+	return false, w.fail("LeadWorkspaceClean")
+}
+func (w *queueWorktrees) Cleanup(context.Context, config.Repo, int) error {
+	return w.fail("Cleanup")
+}
+
+type queueFixture struct {
+	t      *testing.T
+	ctx    context.Context
+	db     *store.Store
+	engine *Engine
+	host   *queueGitHub
+	queue  *fakeQueue
+	repo   config.Repo
+	taskID string
+}
+
+func newQueueFixture(t *testing.T, policy string) *queueFixture {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	db, err := store.Open(t.TempDir()+"/state.sqlite", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	host := &queueGitHub{issueState: "open"}
+	queue := &fakeQueue{t: t, result: mergequeue.Result{Candidate: landingHead}}
+	repo := config.Repo{
+		Repo: "testorg/project", BaseBranch: "main", MergePolicy: policy,
+		GitMergeQueue: &config.GitMergeQueue{Remote: "/tmp/queue-origin.git",
+			CheckCommand: "make ci", BatchSize: 4, ParallelChecks: 2},
+		Roles: config.Roles{Lead: config.Role{Backend: "codex"}},
+	}
+	f := &queueFixture{
+		t: t, ctx: ctx, db: db, host: host, queue: queue, repo: repo,
+		engine: &Engine{Store: db, GitHub: host, Worktrees: &queueWorktrees{t: t}, MergeQueue: queue},
+	}
+	return f
+}
+
+// seedMergingTask inserts a merging-phase task with a recorded hosted PR and
+// an approved review at the exact head. Task IDs are derived from the issue
+// key exactly like store.insertTask.
+func (f *queueFixture) seedMergingTask(approved bool) store.Task {
+	f.t.Helper()
+	issueKey := strings.ToLower(f.repo.Repo + "#1")
+	hash := sha256.Sum256([]byte(issueKey))
+	id := fmt.Sprintf("t-%x", hash[:16])
+	task := store.Task{
+		ID: id, IssueKey: issueKey, Repo: f.repo.Repo, IssueNumber: 1,
+		Title: "Update docs", State: store.Merging, Branch: "clickvibe/issue-1",
+		PRNumber: 17, PRURL: "https://example.test/pull/17",
+		ReviewedSHA: landingHead, ReviewedBaseSHA: "1111111111111111111111111111111111111111",
+	}
+	if approved {
+		task.ApprovedSHA = landingHead
+	}
+	now := time.Now().UTC()
+	if _, err := f.db.GetOrStartCursor(f.ctx, f.repo.Repo, now); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.db.CommitDiscovery(f.ctx, f.repo.Repo, now, []store.Task{{
+		IssueKey: task.IssueKey, Repo: task.Repo, IssueNumber: 1,
+		Title: task.Title, State: store.Queued, CreatedAt: now,
+	}}, nil); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.State, current.Branch = task.State, task.Branch
+		current.PRNumber, current.PRURL = task.PRNumber, task.PRURL
+		current.ReviewedSHA, current.ReviewedBaseSHA = task.ReviewedSHA, task.ReviewedBaseSHA
+		current.ApprovedSHA = task.ApprovedSHA
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		f.taskID = current.ID
+		return nil
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	return task
+}
+
+// seedLeadActor registers the Lead actor so queue repair mailbox events land.
+func (f *queueFixture) seedLeadActor(task store.Task) {
+	f.t.Helper()
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		actor := newLeadActor(task.ID, f.repo, "sessions/1", Workspace{Dir: "ws"})
+		return tx.CreateActor(&actor)
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *queueFixture) load() store.Task {
+	f.t.Helper()
+	task, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return task
+}
+
+func TestQueueRequestBranchVsRefAndFields(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	req := queueRequest(f.repo, &task)
+	if !req.Managed {
+		t.Fatal("queue request must be daemon-managed")
+	}
+	if req.Branch != f.repo.BaseBranch {
+		t.Fatalf("request Branch %q must be the target branch %q", req.Branch, f.repo.BaseBranch)
+	}
+	if req.Ref != "refs/heads/clickvibe/issue-1" {
+		t.Fatalf("request Ref %q must be the full refs/heads form of the task branch", req.Ref)
+	}
+	if req.Head != landingHead || req.TaskID != task.ID || req.Remote != f.repo.GitMergeQueue.Remote {
+		t.Fatalf("request identity mismatch: %+v", req)
+	}
+	if req.CheckCommand != "make ci" || req.BatchSize != 4 || req.ParallelChecks != 2 {
+		t.Fatalf("queue configuration did not reach the request: %+v", req)
+	}
+	wantLane := mergequeue.Lane(f.repo.Repo, f.repo.BaseBranch, f.repo.GitMergeQueue.Remote)
+	if req.Lane != wantLane {
+		t.Fatalf("lane %q does not match mergequeue.Lane %q", req.Lane, wantLane)
+	}
+}
+
+func TestQueueMergeMissingQueueFailsBeforeSubmit(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	e := &Engine{Store: f.db, GitHub: f.host, Worktrees: &queueWorktrees{t: t}}
+	err := e.merge(f.ctx, &task, f.repo)
+	if err == nil || !strings.Contains(err.Error(), "no MergeQueue") {
+		t.Fatalf("missing queue must fail clearly before Submit, got %v", err)
+	}
+	if len(f.queue.requests) != 0 || f.host.closeCalls != 0 {
+		t.Fatalf("no submit or issue write may happen without a queue: submits=%d closes=%d",
+			len(f.queue.requests), f.host.closeCalls)
+	}
+}
+
+func TestQueueMergeLandsAndClosesIssue(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	if err := f.engine.merge(f.ctx, &task, f.repo); err != nil {
+		t.Fatalf("queue merge: %v", err)
+	}
+	if len(f.queue.requests) != 1 {
+		t.Fatalf("exactly one Submit expected, got %d", len(f.queue.requests))
+	}
+	if f.host.lifecycle != 0 {
+		t.Fatalf("hosted PR lifecycle evidence must not serve queue proof: %d reads", f.host.lifecycle)
+	}
+	if f.host.issueState != "closed" || f.host.closeCalls != 1 {
+		t.Fatalf("source issue closure: state=%s closes=%d", f.host.issueState, f.host.closeCalls)
+	}
+	final := f.load()
+	if final.State != store.Merged || final.PendingEffect != "" {
+		t.Fatalf("landing did not converge terminally: state=%s effect=%q", final.State, final.PendingEffect)
+	}
+	if final.PRURL != task.PRURL || final.PRNumber != task.PRNumber {
+		t.Fatalf("terminal write lost the hosted PR identity: %+v", final)
+	}
+}
+
+func TestQueueMergeRejectsApprovalOffReviewedHead(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	// Simulate a stale approval recorded before the baseline changed: the
+	// approved head differs from the current reviewed head.
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.ApprovedSHA = "2222222222222222222222222222222222222222"
+		return tx.SaveTask(&current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task = f.load()
+	err := f.engine.merge(f.ctx, &task, f.repo)
+	if err == nil || !strings.Contains(err.Error(), "approval does not match") {
+		t.Fatalf("stale approval must be refused, got %v", err)
+	}
+	if len(f.queue.requests) != 0 {
+		t.Fatalf("no Submit may run on a mismatched approval: %d", len(f.queue.requests))
+	}
+}
+
+func TestQueueMergeManualPolicyWaitsForApproval(t *testing.T) {
+	f := newQueueFixture(t, "manual")
+	task := f.seedMergingTask(false)
+	if err := f.engine.merge(f.ctx, &task, f.repo); err != nil {
+		t.Fatalf("manual merge gate: %v", err)
+	}
+	if len(f.queue.requests) != 0 {
+		t.Fatalf("manual policy must not submit before approval: %d", len(f.queue.requests))
+	}
+	if final := f.load(); final.State != store.ReadyToMerge {
+		t.Fatalf("manual policy must park at ready_to_merge, got %s", final.State)
+	}
+}
+
+func TestQueueUnknownOutcomePausesWithoutWrite(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	f.queue.err = mergequeue.ErrPublishUnknown
+	if err := f.engine.merge(f.ctx, &task, f.repo); err == nil {
+		t.Fatal("unknown outcome must surface for the reconcile pause")
+	}
+	if len(f.queue.requests) != 1 || f.host.closeCalls != 0 {
+		t.Fatalf("unknown outcome: submits=%d closes=%d — no blind retry or issue write",
+			len(f.queue.requests), f.host.closeCalls)
+	}
+	if final := f.load(); final.State == store.Merged || final.PendingEffect != "" {
+		t.Fatalf("unknown outcome must not write terminal state: %+v", final)
+	}
+}
+
+func TestQueueNeedsRepairRoutesToLead(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	f.repo.MaxCIRepairRounds = 2
+	task := f.seedMergingTask(true)
+	f.queue.err = mergequeue.ErrNeedsRepair
+	// Without a Lead actor the mailbox route fails closed and recoverably.
+	if err := f.engine.merge(f.ctx, &task, f.repo); err == nil ||
+		!strings.Contains(err.Error(), "route merge queue repair") {
+		t.Fatalf("missing lead actor must surface recoverably, got %v", err)
+	}
+	// Register the actor and route directly: the bounded repair route requeues.
+	f.seedLeadActor(task)
+	if err := f.engine.routeQueueRepair(f.ctx, &task, f.repo, queueRequest(f.repo, &task),
+		mergequeue.ErrNeedsRepair, queueRepairReason); err != nil {
+		t.Fatalf("route repair: %v", err)
+	}
+	final := f.load()
+	if final.State != store.Queued || final.ResumeState != store.Running {
+		t.Fatalf("repair must requeue the Lead: %+v", final)
+	}
+	if final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewedBaseSHA != "" {
+		t.Fatalf("repair must clear all three review identity fields: %+v", final)
+	}
+	if final.CIRepairRounds != 1 {
+		t.Fatalf("repair count must persist until landing: %d", final.CIRepairRounds)
+	}
+	if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+		lead, err := tx.Actor(task.ID, store.LeadActorID(task.ID))
+		if err != nil {
+			return err
+		}
+		msgs, err := tx.PendingActorMessages(task.ID, lead.ID)
+		if err != nil {
+			return err
+		}
+		if len(msgs) == 0 || msgs[len(msgs)-1].Kind != mailboxGitQueueRepair {
+			t.Fatalf("lead mailbox lacks the git_merge_queue_repair event: %+v", msgs)
+		}
+		if strings.Contains(string(msgs[len(msgs)-1].Payload), "make ci") {
+			t.Fatalf("repair event exposed the configured check command: %s", msgs[len(msgs)-1].Payload)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueueChangeMovedClearsApprovalAndRequeues(t *testing.T) {
+	f := newQueueFixture(t, "auto-if-green")
+	task := f.seedMergingTask(true)
+	f.seedLeadActor(task)
+	f.queue.err = mergequeue.ErrChangeMoved
+	if err := f.engine.routeQueueRepair(f.ctx, &task, f.repo, queueRequest(f.repo, &task),
+		mergequeue.ErrChangeMoved, queueMovedReason); err != nil {
+		t.Fatalf("route moved: %v", err)
+	}
+	final := f.load()
+	if final.State != store.Queued || final.ResumeState != store.Running {
+		t.Fatalf("moved head must requeue the Lead rerun: %+v", final)
+	}
+	if final.ReviewedSHA != "" || final.ApprovedSHA != "" || final.ReviewedBaseSHA != "" {
+		t.Fatalf("moved head must clear the stale approval: %+v", final)
+	}
+	if final.CIRepairRounds != 0 {
+		t.Fatalf("an external move must not consume the repair budget: %d", final.CIRepairRounds)
+	}
+}
+
+func TestQueueCloseRecovery(t *testing.T) {
+	t.Run("confirmed-closed-completes", func(t *testing.T) {
+		f := newQueueFixture(t, "auto-if-green")
+		task := f.seedMergingTask(true)
+		f.host.issueState = "closed"
+		if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			current.PendingEffect = "close_issue:" + landingHead
+			current.ReconcileAction = "resume"
+			return tx.SaveTask(&current)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task = f.load()
+		if err := f.engine.recoverEffect(f.ctx, &task, f.repo); err != nil {
+			t.Fatalf("close recovery: %v", err)
+		}
+		if len(f.queue.requests) != 0 || f.host.closeCalls != 0 {
+			t.Fatalf("confirmed closure must not re-Submit or re-Close: submits=%d closes=%d",
+				len(f.queue.requests), f.host.closeCalls)
+		}
+		if final := f.load(); final.State != store.Merged || final.PendingEffect != "" {
+			t.Fatalf("recovery did not converge: state=%s effect=%q", final.State, final.PendingEffect)
+		}
+	})
+	t.Run("open-issue-with-marker-demands-confirmation", func(t *testing.T) {
+		f := newQueueFixture(t, "auto-if-green")
+		task := f.seedMergingTask(true)
+		if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			current.PendingEffect = "close_issue:" + landingHead
+			current.ReconcileAction = "resume"
+			return tx.SaveTask(&current)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task = f.load()
+		err := f.engine.recoverEffect(f.ctx, &task, f.repo)
+		if err == nil || !strings.Contains(err.Error(), "confirm the issue state") {
+			t.Fatalf("open issue under a close marker must demand confirmation, got %v", err)
+		}
+		if f.host.closeCalls != 0 || len(f.queue.requests) != 0 {
+			t.Fatalf("no repeat CloseIssue and no Submit under the marker: closes=%d submits=%d",
+				f.host.closeCalls, len(f.queue.requests))
+		}
+		if final := f.load(); final.State != store.Merging {
+			t.Fatalf("task must stay merging until the human confirms: %+v", final)
+		}
+	})
+	t.Run("legacy-merge-intent-untouched", func(t *testing.T) {
+		f := newQueueFixture(t, "auto-if-green")
+		task := f.seedMergingTask(true)
+		if err := f.db.Change(f.ctx, func(tx *store.Tx) error {
+			current, err := tx.Task(task.ID)
+			if err != nil {
+				return err
+			}
+			current.PendingEffect = "merge:" + landingHead
+			current.ReconcileAction = ""
+			return tx.SaveTask(&current)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task = f.load()
+		if err := f.engine.recoverEffect(f.ctx, &task, f.repo); err == nil {
+			t.Fatal("a queue repo must not silently finalize a legacy merge intent")
+		}
+		if len(f.queue.requests) != 0 {
+			t.Fatalf("legacy merge recovery must not Submit: %d", len(f.queue.requests))
+		}
+		_ = reconcile.Parse("merge:" + landingHead) // keep the reconcile import contract visible
+	})
+}
+
+type gitQueueIssueAdapter struct{ *strictPRHost }
+
+func (h gitQueueIssueAdapter) CloseIssue(_ context.Context, repo config.Repo, number int) error {
+	h.issueCloseCalls++
+	if number != 1 || h.issueClosed {
+		return fmt.Errorf("unexpected issue closure")
+	}
+	h.git(h.origin, "merge-base", "--is-ancestor", h.branchHead(h.pr.HeadBranch), h.branchHead(repo.BaseBranch))
+	h.issueClosed = true
+	return nil
+}
+
+func TestQueueEngineDeliversWithRealGit(t *testing.T) {
+	t.Run("latest-target-after-development-and-review", func(t *testing.T) {
+		f := newQueueEndToEndFixture(t, "test -f base-drift-lead-1.txt && test -f base-drift-review-1.txt")
+		f.driftOnLead = func(call int) bool { return call == 1 }
+		f.driftOnReview = func(call int) bool { return call == 1 }
+		final := f.dispatch()
+		if final.State != store.Merged || f.host.mergeCalls != 0 || f.host.issueCloseCalls != 1 ||
+			f.leadCalls != 1 || f.reviews != 1 || final.BaseDriftRounds != 0 {
+			t.Fatalf("native landing failed after baseline moved: task=%+v Lead=%d reviews=%d merge calls=%d issue closures=%d",
+				final, f.leadCalls, f.reviews, f.host.mergeCalls, f.host.issueCloseCalls)
+		}
+		f.git(f.origin, "merge-base", "--is-ancestor", final.ReviewedSHA, f.originBase())
+	})
+	t.Run("automatic-repair-and-new-independent-review", func(t *testing.T) {
+		f := newQueueEndToEndFixture(t, "grep -qx fixed readme.txt")
+		final := f.dispatch()
+		if final.State != store.Merged || f.host.mergeCalls != 0 || f.host.issueCloseCalls != 1 ||
+			f.leadCalls != 2 || f.reviews != 2 {
+			t.Fatalf("native landing did not recover from a failed integration check: task=%+v Lead=%d reviews=%d",
+				final, f.leadCalls, f.reviews)
+		}
+		if text := f.git(f.origin, "show", "refs/heads/main:readme.txt"); text != "fixed" {
+			t.Fatalf("a different candidate landed: %q", text)
+		}
+	})
+}
+
+func newQueueEndToEndFixture(t *testing.T, command string) *strictFixture {
+	t.Helper()
+	f := newStrictFixture(t, "auto-if-green")
+	f.repo.MaxCIRepairRounds = 2
+	f.repo.GitMergeQueue = &config.GitMergeQueue{
+		Remote: f.origin, CheckCommand: command, BatchSize: 2, ParallelChecks: 2,
+	}
+	f.engine.GitHub = gitQueueIssueAdapter{f.host}
+	f.engine.MergeQueue = mergequeue.New(f.db, mergequeue.Git{Root: filepath.Join(f.root, "integrations")}, 2)
+	return f
+}

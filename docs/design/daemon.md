@@ -260,6 +260,24 @@ stateDiagram-v2
 - **`ready_to_merge` 人工返工**：在 `manual` 模式下等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
 - **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断进入 `reconcile`。
 
+#### Git 合并队列
+
+仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy` 仍控制是否需要人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
+
+- `remote` 指定 Git 远端，`check_command` 在临时集成 worktree 中执行。命令需要覆盖该仓库的集成检查，可生成构建产物。队列只发布通过检查的固定候选提交。
+- `batch_size` 默认 4，`parallel_checks` 默认 2。队列按仓库和目标分支保存通过独立审查的 Git 提交，按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，限制并行集成检查。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
+- 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。
+- 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
+
+独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。
+
+```sh
+clickvibe-daemon git-deliver --config config.json --repo local/example \
+  --task issue-123 --ref refs/heads/change-123 --head <reviewed-sha>
+```
+
+该命令走相同的 Git 队列并输出实际发布的候选 SHA，使用独立配置与状态目录，或在对应 Daemon 已停止时使用其状态目录。重复使用相同任务与审查 SHA 可以恢复先前的交付记录。
+
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **连续设计熔断**由 `max_consecutive_design_trips`（默认 `2`）限制。可通过 `defaults`、仓库配置或 Repo 配置 API 的热覆写设置。设为 `0` 时关闭提前暂停，Design Reset 继续生效。配置负值会报错。已有任务迁移后从零开始计连续轮次。
