@@ -7,7 +7,7 @@ import (
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/discovery"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -55,7 +55,7 @@ Name the check and the human action needed. Omit credential values and private l
 The daemon owns all remote writes, including pushes, PR changes, and workflow reruns.`
 
 // leadPrompt describes the Lead's responsibilities across event-driven turns.
-func leadPrompt(repo config.Repo, issue discovery.Issue, base string, steering []string, reply, priorReview string) string {
+func leadPrompt(repo config.Repo, issue issue.Issue, base string, steering []string, reply, priorReview string) string {
 	review := ""
 	if priorReview != "" {
 		review = "Prior review evidence. Address actionable findings and verify the candidate.\n" + priorReview + "\n"
@@ -163,7 +163,7 @@ type reviewRunEvidence struct {
 	Status      string `json:"status"`
 }
 
-func reviewerPrompt(skill string, issue discovery.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
+func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs []reviewRunEvidence, task store.Task, diff string) string {
 	checks, _ := json.Marshal(pr.Checks)
 	execution, _ := json.Marshal(runs)
 	return fmt.Sprintf(`Read the repository and follow the ClickVibe PR review protocol below.
@@ -217,7 +217,7 @@ Exact committed diff:
 		pr.ChecksGreen, pr.ChecksPending, checks, execution, task.ReviewReport, diff)
 }
 
-func requirements(issue discovery.Issue, steering []string, reply string) string {
+func requirements(issue issue.Issue, steering []string, reply string) string {
 	return fmt.Sprintf("\nIssue #%d: %s\n%s\n\nHuman answer:\n%s\n\nSteering:\n%s",
 		issue.Number, issue.Title, issue.Body, reply, strings.Join(steering, "\n"))
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/issue"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -17,20 +18,8 @@ import (
 // cursor on every scan (spec §4.1).
 const OverlapWindow = 10 * time.Minute
 
-// Issue is a normalized issue (or PR marker) as returned by a Source.
-type Issue struct {
-	Repo          string
-	Number        int
-	Title         string
-	Body          string
-	State         string
-	Labels        []string
-	CreatedAt     time.Time
-	IsPullRequest bool
-	// Dependencies are GitHub-native (sub-issue / tracked) dependencies
-	// supplied by the Source in normalized "owner/repo#number" form.
-	Dependencies []string
-}
+// Issue is the normalized issue (or PR marker) returned by a Source.
+type Issue = issue.Issue
 
 // Source abstracts GitHub access so it can be mocked in tests.
 // The config.Repo value is the identity for all GitHub calls; the adapter
