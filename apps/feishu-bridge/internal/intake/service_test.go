@@ -716,6 +716,59 @@ func TestAgentStructuredResultValidation(t *testing.T) {
 	}
 }
 
+func TestMalformedScopeRestatementQueuesSafeRetry(t *testing.T) {
+	dir := t.TempDir()
+	bare := initOrigin(t)
+	output := `{"intent":"supplement","reply":"private-model-reply","scope_restatement":{"private-model-field":true}}`
+	fakePi(t, dir, fmt.Sprintf(`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`, output))
+	agent := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(dir, "cache")})
+	agent.bin = filepath.Join(dir, "fakepi")
+	agent.githubRepo = func(string) string { return bare }
+	fs, gh := newFakeStore(), &fakeGH{}
+	route := testRoute
+	route.BaseBranch = "v2"
+	route.GHConfigDir = ""
+	svc := New(Options{Routes: []config.Route{route}, Agent: agent, GitHub: gh, backend: fs})
+
+	ctx := t.Context()
+	in := store.Intake{
+		ID: "bad-restatement", Bot: route.Bot, ChatID: route.ChatID, Repo: route.Repo,
+		RootMessageID: "om_scope", RequesterOpenID: "ou_req", State: StateCollecting,
+	}
+	if _, err := fs.CreateIntake(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.AddMessage(ctx, store.Message{
+		IntakeID: in.ID, MessageID: in.RootMessageID, SenderOpenID: in.RequesterOpenID,
+		Role: RoleUser, Text: "修复登录按钮", CreatedAt: time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc.processIntake(ctx, in)
+
+	reply, err := fs.OutboxItem(ctx, "notice:intake:bad-restatement:analysis-retry:om_scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload store.OutboundPayload
+	if err := unmarshalPayload(reply.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Text != "本轮分析未完成，点点会重试。" || payload.ReplyTo != in.RootMessageID ||
+		payload.IntakeCard == nil || !payload.IntakeCard.Finished {
+		t.Fatalf("unexpected retry reply: %+v", payload)
+	}
+	rows, err := fs.Messages(ctx, in.ID)
+	if err != nil || len(rows) != 1 || rows[0].Handled {
+		t.Fatalf("expected only the pending user turn, got %+v, err=%v", rows, err)
+	}
+	current, err := fs.IntakeByID(ctx, in.ID)
+	if err != nil || current.State != StateCollecting || gh.attempts != 0 {
+		t.Fatalf("expected a collecting intake with no issue creation, got %+v, err=%v, attempts=%d", current, err, gh.attempts)
+	}
+}
+
 // 4. Binding persisted together with receipt and durable scan items in one
 // atomic CompletePromotion; ReplyTo is the root message id; scan payload
 // carries scan_repo.
