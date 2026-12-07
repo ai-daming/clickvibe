@@ -103,6 +103,14 @@ type Roles struct {
 	Reviewer Role `json:"reviewer"`
 }
 
+// GitMergeQueue opts a repository into ClickVibe's Git-native delivery.
+type GitMergeQueue struct {
+	Remote         string `json:"remote"`
+	CheckCommand   string `json:"check_command"`
+	BatchSize      int    `json:"batch_size,omitempty"`
+	ParallelChecks int    `json:"parallel_checks,omitempty"`
+}
+
 // Repo is the fully-resolved per-repository configuration. Defaults are
 // applied on top of the top-level "defaults" block; repo entries may
 // sparsely override any member.
@@ -124,6 +132,8 @@ type Repo struct {
 	GitHubCommentFeedback     bool     `json:"github_comment_feedback"`
 	AuthorizedResponders      []string `json:"authorized_responders"`
 	Roles                     Roles    `json:"roles"`
+
+	GitMergeQueue *GitMergeQueue `json:"git_merge_queue,omitempty"`
 }
 
 // ValidateStartup requires the API token for serving and validates login_proxy.
@@ -149,6 +159,8 @@ type Config struct {
 	LoginProxy         *LoginProxy `json:"-"`
 	MaxConcurrentTasks int         `json:"max_concurrent_tasks"`
 	Repos              []Repo      `json:"repos"`
+
+	GitMergeQueueMaxChecks int `json:"git_merge_queue_max_checks"`
 }
 
 // defaultsDoc mirrors the top-level "defaults" block in JSON. Pointer and
@@ -176,6 +188,8 @@ type defaultsDoc struct {
 	// Repo is parsed only so we can reject it: the defaults block must not
 	// define a shared default repo identifier.
 	Repo string `json:"repo,omitempty"`
+
+	GitMergeQueue *GitMergeQueue `json:"git_merge_queue,omitempty"`
 }
 
 // hotOverrideDoc is the only set of members accepted in an HTTP override
@@ -202,6 +216,8 @@ type rawDoc struct {
 	MaxConcurrentTasks *int              `json:"max_concurrent_tasks"`
 	Defaults           *defaultsDoc      `json:"defaults"`
 	Repos              []json.RawMessage `json:"repos"`
+
+	GitMergeQueueMaxChecks *int `json:"git_merge_queue_max_checks,omitempty"`
 }
 
 // ReloadCapacity validates protected_paths and returns the only SIGHUP
@@ -274,6 +290,13 @@ func Parse(data []byte) (Config, error) {
 		}
 		cfg.MaxConcurrentTasks = *raw.MaxConcurrentTasks
 	}
+	cfg.GitMergeQueueMaxChecks = 4
+	if raw.GitMergeQueueMaxChecks != nil {
+		if *raw.GitMergeQueueMaxChecks < 1 || *raw.GitMergeQueueMaxChecks > 256 {
+			return Config{}, fmt.Errorf("config: git_merge_queue_max_checks must be between 1 and 256")
+		}
+		cfg.GitMergeQueueMaxChecks = *raw.GitMergeQueueMaxChecks
+	}
 	cfg.Listen = strings.TrimSpace(raw.Listen)
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
@@ -297,6 +320,9 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("config: defaults must not set repo; declare each repo in repos[]")
 	}
 
+	if raw.Defaults != nil && raw.Defaults.GitMergeQueue != nil {
+		return Config{}, fmt.Errorf("config: declare git_merge_queue separately for each repository")
+	}
 	def := resolveDefaults(raw.Defaults)
 
 	// Validate defaults even if every repo supplies an override.
@@ -577,6 +603,16 @@ func validateRepo(r Repo) error {
 	if !validMergePolicies[strings.TrimSpace(r.MergePolicy)] {
 		return fmt.Errorf("merge_policy %q must be one of manual, auto-if-green", r.MergePolicy)
 	}
+	if queue := r.GitMergeQueue; queue != nil {
+		if strings.TrimSpace(queue.Remote) == "" || strings.HasPrefix(queue.Remote, "-") ||
+			queue.Remote != strings.TrimSpace(queue.Remote) || strings.ContainsFunc(queue.Remote, unicode.IsControl) ||
+			strings.TrimSpace(queue.CheckCommand) == "" {
+			return fmt.Errorf("git_merge_queue requires a Git remote and a check_command")
+		}
+		if queue.BatchSize < 1 || queue.BatchSize > 128 || queue.ParallelChecks < 1 || queue.ParallelChecks > 32 {
+			return fmt.Errorf("git_merge_queue batch_size must be 1–128 and parallel_checks 1–32")
+		}
+	}
 	if err := validateProtectedPaths(r.ProtectedPaths); err != nil {
 		return err
 	}
@@ -660,6 +696,16 @@ func buildRepo(def Repo, data []byte) (Repo, error) {
 		}
 		applyDefaultsOverlay(&repo, &ov)
 		repo.Repo = strings.TrimSpace(ov.Repo)
+		if ov.GitMergeQueue != nil {
+			queue := *ov.GitMergeQueue
+			if queue.BatchSize == 0 {
+				queue.BatchSize = 4
+			}
+			if queue.ParallelChecks == 0 {
+				queue.ParallelChecks = 2
+			}
+			repo.GitMergeQueue = &queue
+		}
 	}
 	if err := validateRepo(repo); err != nil {
 		return Repo{}, err

@@ -1152,3 +1152,42 @@ func TestStartupPauseEnqueuesDurableAuditMilestoneOnce(t *testing.T) {
 		t.Fatalf("mode flip duplicated the delivered pause: %d POSTs", len(comments.comments))
 	}
 }
+
+func TestStartupRequeuesManagedGitMergeForAutomaticReconciliation(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.sqlite"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task := fixtureTask(t, ctx, db, "acme/test")
+	head := strings.Repeat("a", 40)
+	task, err = db.UpdateTask(ctx, task.ID, task.State, func(task *store.Task) error {
+		task.State, task.ResumeState, task.ReviewedSHA = store.Merging, store.Running, head
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := db.EnqueueMerge(ctx, store.MergeQueueEntry{
+		Lane: "lane", TaskID: task.ID, Ref: "refs/heads/change", Head: head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMergeQueueState(ctx, []store.MergeQueueEntry{entry}, store.MergeQueued, store.MergePublishing,
+		strings.Repeat("b", 40), strings.Repeat("c", 40), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := Startup(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	task, err = db.Task(ctx, task.ID)
+	if err != nil || task.State != store.Queued || task.ResumeState != store.Merging {
+		t.Fatalf("expected automatic resumption of native merge, got %+v (%v)", task, err)
+	}
+	current, err := db.MergeQueueEntry(ctx, entry.Lane, entry.TaskID)
+	if err != nil || current.State != store.MergePublishing {
+		t.Fatalf("expected saved Git delivery proof, got %+v (%v)", current, err)
+	}
+}
