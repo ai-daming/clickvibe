@@ -98,6 +98,25 @@ func boundAttentionCardBlock(text string) string {
 	return string(runes[:firstTooLarge-1]) + "…"
 }
 
+// BoundAttentionCardCore applies the same card block byte budget to an
+// already sanitized core block (trusted intro, blank line, body), so
+// producers clip once and every surface carries the same review body.
+func BoundAttentionCardCore(core string) string {
+	return boundAttentionCardBlock(core)
+}
+
+// Review-pause display phases (issue #300): the two daemon-generated review
+// prompts store these phases for a specialized orange header. Display only:
+// stored fields, routing and dispatch stay keyed on the needs_input kind.
+const (
+	// PhaseReviewWait pauses review on a human blocker; handling it and
+	// replying in-thread resumes the review.
+	PhaseReviewWait = "review_wait"
+	// PhaseReviewRoundLimit marks the review round limit reached; a human
+	// decision in-thread resumes development.
+	PhaseReviewRoundLimit = "review_round_limit"
+)
+
 // ErrAttentionCardInvalid identifies a local failure before any Feishu write.
 var ErrAttentionCardInvalid = errors.New("invalid attention card")
 
@@ -105,7 +124,7 @@ var ErrAttentionCardInvalid = errors.New("invalid attention card")
 func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (string, error) {
 	phase := card.Phase
 	switch phase {
-	case "needs_input", "ready_to_merge":
+	case "needs_input", "ready_to_merge", PhaseReviewWait, PhaseReviewRoundLimit:
 	case "reconcile_required":
 		phase = "reconcile"
 	default:
@@ -126,7 +145,7 @@ func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (st
 		return map[string]string{"tag": "markdown", "content": text}
 	}
 	// Account for the bridge's trusted introductory text above the bounded core.
-	elements := []any{markdown(boundAttentionCardBlock(AttentionMarkdown(card.Core, AttentionCoreRunes+128)))}
+	elements := []any{markdown(BoundAttentionCardCore(AttentionMarkdown(card.Core, AttentionCoreRunes+128)))}
 	if appendix := AttentionMarkdown(card.Appendix, AttentionAppendixRunes); appendix != "" {
 		elements = append(elements, map[string]any{
 			"tag": "collapsible_panel", "expanded": false,
@@ -150,7 +169,7 @@ func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (st
 		elements = append(elements, markdown("[查看 "+linkKind+"]("+card.Link+")"))
 	}
 
-	title, color := intakeCardHeader(IntakeCardContent{Phase: phase})
+	title, color := attentionCardHeader(phase)
 	data, err := json.Marshal(map[string]any{
 		"schema": "2.0", "config": map[string]bool{"update_multi": true},
 		"header": map[string]any{"title": plain(title), "template": color},
@@ -166,6 +185,18 @@ func RenderAttentionCard(card AttentionCardContent, mentionOpenIDs []string) (st
 		return "", fmt.Errorf("%w: reply exceeds the byte budget", ErrAttentionCardInvalid)
 	}
 	return string(data), nil
+}
+
+// attentionCardHeader resolves the review-pause phases to their specialized
+// orange headers and delegates the rest to the shared intake header table.
+func attentionCardHeader(phase string) (title, template string) {
+	switch phase {
+	case PhaseReviewWait:
+		return "审查等待人工处理", "orange"
+	case PhaseReviewRoundLimit:
+		return "已达到审查轮次上限", "orange"
+	}
+	return intakeCardHeader(IntakeCardContent{Phase: phase})
 }
 
 func (c *Client) ReplyAttentionCard(ctx context.Context, root, key string, card AttentionCardContent, mentions []string, beforeDispatch func(context.Context) error) (SentMessage, error) {

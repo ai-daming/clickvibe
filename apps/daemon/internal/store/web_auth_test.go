@@ -55,7 +55,7 @@ func TestWebAuthMigratesVersion10AndPreservesRows(t *testing.T) {
 	}
 	defer db.Close()
 	var version, repairRounds int
-	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 11 {
+	if err := db.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("upgraded schema version = %d, err = %v", version, err)
 	}
 	if err := db.db.QueryRow("SELECT ci_repair_rounds FROM tasks WHERE id='old-task'").Scan(&repairRounds); err != nil || repairRounds != 3 {

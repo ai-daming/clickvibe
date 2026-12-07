@@ -458,3 +458,37 @@ func TestRepoAdmissionSerializesConcurrentClaims(t *testing.T) {
 		t.Fatalf("concurrent calls made %d claims, second task = %+v (%v)", claims, got, err)
 	}
 }
+
+func TestGitMergeQueueWaitingDoesNotConsumeDevelopmentSlot(t *testing.T) {
+	db := openSchedulerFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	repo := "org/git-queue"
+	landing := seedClaimTask(t, db, repo, 1, now)
+	coding := seedClaimTask(t, db, repo, 2, now.Add(time.Second))
+	head := strings.Repeat("a", 40)
+	landing, err := db.UpdateTask(ctx, landing.ID, landing.State, func(task *Task) error {
+		task.State, task.ReviewedSHA = Merging, head
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, claimed, err := db.Claim(ctx, 1, []string{repo}); err != nil || claimed {
+		t.Fatalf("a merging task with no queue entry still holds its slot: claimed=%t err=%v", claimed, err)
+	}
+	entry, err := db.EnqueueMerge(ctx, MergeQueueEntry{
+		Lane: "lane", TaskID: landing.ID, Ref: "refs/heads/change", Head: head, Managed: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMergeQueueState(ctx, []MergeQueueEntry{entry}, MergeQueued, MergePublishing,
+		strings.Repeat("b", 40), strings.Repeat("c", 40), ""); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := db.Claim(ctx, 1, []string{repo})
+	if err != nil || !ok || claimed.ID != coding.ID {
+		t.Fatalf("native merge queue still blocks development: task=%+v ok=%t err=%v", claimed, ok, err)
+	}
+}

@@ -30,6 +30,14 @@ import {
   mergeTaskDetail,
   OPEN_ATTENTION_PROMPT,
   OTHER_TASK_ID,
+  PROTECTED_FINAL_REVISION,
+  PROTECTED_FIRST_REVISION,
+  PROTECTED_FULL_PATHS,
+  PROTECTED_NEXT_REVISION,
+  PROTECTED_REPLACEMENT_PATH,
+  PROTECTED_REPLACEMENT_PATHS,
+  PROTECTED_TASK_ID,
+  protectedTaskDetail,
   runLogReply,
   TASK_ID,
   TASK_REVISION,
@@ -42,6 +50,12 @@ const QA_DIR = here
 
 const TASKS_SNAPSHOT = { tasks: [], stream_cursor: '0' }
 const REPO_CONFIG_ETAG = '"qa-config-etag-1"'
+let protectedRevision = PROTECTED_FIRST_REVISION
+const protectedPathsByRevision = {
+  [PROTECTED_FIRST_REVISION]: PROTECTED_FULL_PATHS,
+  [PROTECTED_NEXT_REVISION]: PROTECTED_REPLACEMENT_PATHS,
+  [PROTECTED_FINAL_REVISION]: [PROTECTED_REPLACEMENT_PATH],
+}
 
 // --- Full-console scenario fixtures (strictly opt-in; see /qa/full/*) -----
 // The default mode above keeps the empty snapshot every existing scenario
@@ -335,7 +349,15 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     }
     if (taskId === MISSING_TASK_ID) notFound(res, 'task not found')
     else if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskDetail())
-    else if (taskId !== TASK_ID) notFound(res, 'task not found')
+    else if (taskId === PROTECTED_TASK_ID) {
+      const paths = protectedPathsByRevision[protectedRevision]
+      const previewSize = protectedRevision === PROTECTED_FIRST_REVISION ? 0 : 1
+      sendJSON(
+        res,
+        200,
+        protectedTaskDetail(protectedRevision, { paths: paths.slice(0, previewSize), total: paths.length }),
+      )
+    } else if (taskId !== TASK_ID) notFound(res, 'task not found')
     else sendJSON(res, 200, fixture.taskDetail())
     return
   }
@@ -345,8 +367,16 @@ async function serveTaskApi(req, res, taskId, rest, url) {
       return
     }
     if (taskId === MERGE_TASK_ID) sendJSON(res, 200, mergeTaskActors())
+    else if (taskId === PROTECTED_TASK_ID) sendJSON(res, 200, { ...mergeTaskActors(), task_id: taskId })
     else if (taskId !== TASK_ID) notFound(res, 'task not found')
     else sendJSON(res, 200, fixture.taskActors())
+    return
+  }
+  const approvalMatch = /^\/approval-paths\/(\d+)$/.exec(rest)
+  if (taskId === PROTECTED_TASK_ID && approvalMatch && req.method === 'GET') {
+    const paths = protectedPathsByRevision[Number(approvalMatch[1])]
+    if (paths === undefined) notFound(res, 'approval evidence not found')
+    else sendJSON(res, 200, { paths, total: paths.length })
     return
   }
   const logsMatch = /^\/runs\/(\d+)\/logs$/.exec(rest)
@@ -580,6 +610,11 @@ async function handleRequest(req, res) {
   if (pathname === '/qa/reset-fixture') {
     fixture = createTaskFixture()
     sendJSON(res, 200, { reset: true })
+    return
+  }
+  if (pathname === '/qa/protected-approval/advance' && req.method === 'POST') {
+    protectedRevision = Math.min(protectedRevision + 1, PROTECTED_FINAL_REVISION)
+    sendJSON(res, 200, emitSse('updated', PROTECTED_TASK_ID, 0))
     return
   }
   if (pathname === '/qa/requests') {

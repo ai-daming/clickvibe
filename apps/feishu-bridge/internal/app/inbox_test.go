@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,15 +18,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/intake"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
-
-type inboxResponderFunc func(context.Context, responder.Request) (responder.Result, error)
-
-func (f inboxResponderFunc) Respond(ctx context.Context, req responder.Request) (responder.Result, error) {
-	return f(ctx, req)
-}
 
 type inboxDaemonTransport func(*http.Request) (*http.Response, error)
 
@@ -86,14 +81,151 @@ func runTestInbox(t *testing.T, a *App) (context.CancelFunc, <-chan struct{}) {
 	return stop, done
 }
 
-func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {
-	var steerWrites, otherWrites atomic.Int32
+func TestInboxApprovalPathsUnavailableAllowsApproval(t *testing.T) {
+	ctx := t.Context()
+	const (
+		issue       = testRepo + "#7"
+		root        = "om_approval_root"
+		thread      = "omt_approval"
+		command     = "/approval-paths 7 2 23"
+		failureJSON = `{"error":{"code":"evidence_unavailable","message":"evidence/shard-7 password=proof-secret; Bearer simulated-token"}}`
+	)
+	now := time.Now()
+	lookup := baseMessage("lookup-event", "om_lookup", testRequester, now)
+	lookup.RootID, lookup.ThreadID, lookup.Text = root, thread, command
+	approval := baseMessage("approve-event", "om_approve", testApprover, now)
+	approval.RootID, approval.ThreadID, approval.Text = root, thread, "/approve"
+	hintKey := "hint:" + issue + ":approval-paths:" + lookup.MessageID
+	task, err := json.Marshal(daemonclient.TaskDetail{
+		Task: daemonclient.Task{ID: testTaskID, IssueKey: issue, Repo: testRepo, IssueNumber: 7, State: "ready_to_merge", Revision: 7},
+		Attention: &daemonclient.Attention{
+			ID: 12, TaskID: testTaskID, Kind: "ready_to_merge", Status: "open",
+			Revision: 7, CreatedAt: now.Add(-time.Minute),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var h *harness
+	var gets, posts atomic.Int32
+	inboundStatus := func(ctx context.Context, event string) (string, error) {
+		var status string
+		err := h.db.Change(ctx, func(tx *store.Tx) error {
+			return tx.QueryRow("SELECT status FROM inbound_events WHERE bot=? AND event_id=?", testBotName, event).Scan(&status)
+		})
+		return status, err
+	}
+	h = newInboxHarness(t, inboxDaemonTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, ""
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/tasks/t1":
+			body = string(task)
+		case "GET /api/v1/tasks/t1/approval-paths/7":
+			gets.Add(1)
+			if start := r.URL.Query().Get("start"); start != "2" {
+				t.Errorf("evidence start = %q, want 2", start)
+			}
+			status, body = http.StatusServiceUnavailable, failureJSON
+		case "POST /api/v1/tasks/t1/actions/approve_merge":
+			posts.Add(1)
+			headStatus, err := inboundStatus(r.Context(), lookup.EventID)
+			if err != nil || headStatus != store.InboundComplete {
+				t.Errorf("approval POST before evidence inbox ack: status=%q error=%v", headStatus, err)
+			}
+			items, err := h.db.PendingOutbox(r.Context(), 20)
+			if err != nil || !slices.ContainsFunc(items, func(item store.Outbox) bool { return item.Key == hintKey }) {
+				t.Errorf("approval POST before durable evidence hint: error=%v", err)
+			}
+			var payload daemonclient.Command
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil ||
+				payload.AttentionID != 12 || payload.Revision != 7 || payload.Text != approval.Text {
+				t.Errorf("approval command = %+v, error=%v", payload, err)
+			}
+			if key := r.Header.Get("Idempotency-Key"); key != store.ActionKey(testBotName, approval.MessageID) {
+				t.Errorf("approval used the wrong idempotency key: %q", key)
+			}
+			status = http.StatusNoContent
+		default:
+			t.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
+			status = http.StatusNotFound
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+	bot := h.app.Config.Bots[testBotName]
+	bot.AppSecret = "fixture-inbox-bot-credential"
+	h.app.Config.Bots[testBotName] = bot
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: issue, TaskID: testTaskID, DaemonNodeID: testNodeID,
+		Bot: testBotName, ChatID: testChatID, RootMessageID: root, ThreadID: thread, RequesterOpenID: testRequester,
+	}, store.Outbox{Key: issue}); err != nil {
+		t.Fatal(err)
+	}
+	h.admit(t, ctx, lookup)
+	h.admit(t, ctx, approval)
+	duplicate := lookup
+	duplicate.EventID = "lookup-redelivery"
+	h.admit(t, ctx, duplicate)
+	if pending := h.pendingInbound(t, ctx); len(pending) != 2 || !pending[lookup.MessageID] || !pending[approval.MessageID] {
+		t.Fatalf("unexpected durable admissions: %v", pending)
+	}
+	runTestInbox(t, h.app)
+	waitFor(t, "same-topic lookup and approval acks", func() bool { return len(h.pendingInbound(t, ctx)) == 0 })
+	if status, err := inboundStatus(ctx, approval.EventID); err != nil || status != store.InboundComplete {
+		t.Fatalf("approval ack status=%q error=%v", status, err)
+	}
+	if gets.Load() != 1 || posts.Load() != 1 {
+		t.Fatalf("evidence GETs=%d, approval POSTs=%d, want one each", gets.Load(), posts.Load())
+	}
+	items, err := h.db.PendingOutbox(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hints := 0
+	for _, item := range items {
+		if !strings.HasPrefix(item.Key, "hint:"+issue+":approval-paths:") {
+			continue
+		}
+		hints++
+		var hint store.OutboundPayload
+		if err := json.Unmarshal(item.Payload, &hint); err != nil {
+			t.Fatal(err)
+		}
+		if item.Key != hintKey || item.RootMessageID != root || item.ThreadID != thread ||
+			!slices.Equal(hint.MentionOpenIDs, []string{testRequester}) {
+			t.Fatal("diagnostic hint has the wrong key, topic, or requester")
+		}
+		if !strings.Contains(hint.Text, "HTTP 503") || !strings.HasSuffix(hint.Text, "\n"+command) ||
+			!strings.Contains(hint.Text, "evidence/shard-7") || strings.Contains(hint.Text, "proof-secret") ||
+			strings.Contains(hint.Text, "simulated-token") || strings.Count(hint.Text, "\n") != 1 ||
+			len(hint.Text) > 600 {
+			t.Fatalf("unsafe or incomplete diagnostic hint: %.200q", hint.Text)
+		}
+	}
+	if hints != 1 {
+		t.Fatalf("diagnostic hints = %d, want 1", hints)
+	}
+}
+
+func TestInboxLaterPollSlashWhileTaskReadBlockedAndDrain(t *testing.T) {
+	var steerWrites, otherWrites, slowReads atomic.Int32
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
 	h := newInboxHarness(t, inboxDaemonTransport(func(r *http.Request) (*http.Response, error) {
 		body := "{}"
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/v1/tasks/t1":
 			body = `{"id":"t1","issue_key":"octo/demo#7","repo":"octo/demo","issue_number":7,"state":"running","revision":1}`
 		case "GET /api/v1/tasks/t2":
+			op := r.Context()
+			if slowReads.Add(1) == 1 {
+				started <- op
+			}
+			select {
+			case <-release:
+			case <-op.Done():
+				return nil, op.Err()
+			}
 			body = `{"id":"t2","issue_key":"octo/demo#8","repo":"octo/demo","issue_number":8,"state":"running","revision":1}`
 		case "POST /api/v1/tasks/t1/steer":
 			steerWrites.Add(1)
@@ -115,20 +247,6 @@ func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var calls atomic.Int32
-	started := make(chan context.Context, 1)
-	release := make(chan struct{})
-	h.app.Bridge.Responder = inboxResponderFunc(func(op context.Context, req responder.Request) (responder.Result, error) {
-		if calls.Add(1) == 1 {
-			started <- op
-		}
-		select {
-		case <-release:
-			return responder.Result{Intent: responder.IntentChat, Reply: "你好"}, nil
-		case <-op.Done():
-			return responder.Result{}, op.Err()
-		}
-	})
 	slow := baseMessage("slow", "om_slow_reply", testRequester, time.Now())
 	slow.RootID, slow.Text = "om_slow", "现在进展如何？"
 	h.admit(t, ctx, slow)
@@ -137,10 +255,10 @@ func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {
 	select {
 	case running = <-started:
 	case <-time.After(5 * time.Second):
-		t.Fatal("slow classifier did not start")
+		t.Fatal("slow task read did not start")
 	}
 
-	// Arrive after the first poll has already started the classifier. The
+	// Arrive after the first poll has already started the slow task read. The
 	// reply carrying just the stored thread alias must wait for its root.
 	sameTopic := baseMessage("same", "om_same_reply", testRequester, time.Now())
 	sameTopic.ThreadID, sameTopic.Text = "omt_slow", "同主题后续"
@@ -160,8 +278,8 @@ func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {
 		return !h.pendingInbound(t, ctx)[fast.MessageID]
 	})
 	pending := h.pendingInbound(t, ctx)
-	if calls.Load() != 1 || !pending[slow.MessageID] || !pending[sameTopic.MessageID] {
-		t.Fatalf("classifier calls=%d, pending=%v", calls.Load(), pending)
+	if slowReads.Load() != 1 || !pending[slow.MessageID] || !pending[sameTopic.MessageID] {
+		t.Fatalf("slow task reads=%d, pending=%v", slowReads.Load(), pending)
 	}
 	if steerWrites.Load() != 1 || otherWrites.Load() != 0 {
 		t.Fatalf("daemon writes during block: steer=%d other=%d", steerWrites.Load(), otherWrites.Load())
@@ -183,20 +301,36 @@ func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {
 		t.Fatal("inbox did not finish its durable ack during drain")
 	}
 	pending = h.pendingInbound(t, ctx)
-	if pending[slow.MessageID] || !pending[sameTopic.MessageID] || calls.Load() != 1 {
-		t.Fatalf("drain must ack the admitted row and leave its successor pending, calls=%d pending=%v", calls.Load(), pending)
+	if pending[slow.MessageID] || !pending[sameTopic.MessageID] || slowReads.Load() != 1 {
+		t.Fatalf("drain must ack the admitted row and leave its successor pending, calls=%d pending=%v", slowReads.Load(), pending)
 	}
 }
 
-func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
+func TestInboxReservedSlashWithAllGeneralTaskReadsBlocked(t *testing.T) {
 	const otherBot, otherChat = "other-bot", "oc_other"
 	const firstSlow, queued, fast, scopedBot, scopedChat, overflow = 20, 28, 29, 30, 31, 32
 	posted := make(chan int, 16)
+	slowReads := make(chan int, inboxConcurrency)
+	extraReads := make(chan int, 16)
+	releaseReads := make(chan struct{})
 	releaseSlash := make(chan struct{})
 	h := newInboxHarness(t, inboxDaemonTransport(func(r *http.Request) (*http.Response, error) {
 		var issue int
 		if _, err := fmt.Sscanf(r.URL.Path, "/api/v1/tasks/t%d", &issue); err != nil {
 			return nil, fmt.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
+		}
+		if r.Method == http.MethodGet {
+			switch {
+			case issue >= firstSlow && issue < queued:
+				slowReads <- issue
+				select {
+				case <-releaseReads:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+			case issue == queued || issue == overflow:
+				extraReads <- issue
+			}
 		}
 		body := fmt.Sprintf(`{"id":"t%d","issue_key":"%s#%d","repo":"%s","issue_number":%d,"state":"running","revision":2}`, issue, testRepo, issue, testRepo, issue)
 		if r.Method == http.MethodPost {
@@ -250,17 +384,6 @@ func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
 		msg.Text = text
 		return msg
 	}
-	enterModel := make(chan string, 16)
-	releaseModels := make(chan struct{})
-	h.app.Bridge.Responder = inboxResponderFunc(func(op context.Context, req responder.Request) (responder.Result, error) {
-		enterModel <- req.Text
-		select {
-		case <-releaseModels:
-			return responder.Result{Intent: responder.IntentChat, Reply: "你好"}, nil
-		case <-op.Done():
-			return responder.Result{}, op.Err()
-		}
-	})
 	var slowIDs []string
 	for i := range inboxConcurrency {
 		issue := firstSlow + i
@@ -278,9 +401,9 @@ func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
 	stop, done := runTestInbox(t, h.app)
 	for range inboxConcurrency {
 		select {
-		case <-enterModel:
+		case <-slowReads:
 		case <-time.After(5 * time.Second):
-			t.Fatal("failed to fill the general slots with responders")
+			t.Fatal("failed to fill the general slots with blocked task reads")
 		}
 	}
 
@@ -302,7 +425,7 @@ func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
 				t.Fatalf("steer task = %d, want %d", got, issue)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatalf("steer task %d did not dispatch with all responders blocked", issue)
+			t.Fatalf("steer task %d did not dispatch with all general task reads blocked", issue)
 		}
 	}
 	explicit := message("fast", "/steer 缩短标题")
@@ -324,8 +447,8 @@ func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
 	select {
 	case issue := <-posted:
 		t.Fatalf("task %d wrote while every slot was occupied", issue)
-	case text := <-enterModel:
-		t.Fatalf("extra model call while general slots were occupied: %q", text)
+	case issue := <-extraReads:
+		t.Fatalf("task %d read while every slot was occupied", issue)
 	case <-time.After(2 * inboxPollInterval):
 	}
 	pending := h.pendingInbound(t, ctx)
@@ -336,7 +459,7 @@ func TestInboxReservedSlashWithAllClassifiersBusy(t *testing.T) {
 	}
 
 	stop()
-	close(releaseModels)
+	close(releaseReads)
 	waitFor(t, "general slots to finish during drain", func() bool {
 		pending := h.pendingInbound(t, ctx)
 		for _, id := range slowIDs {

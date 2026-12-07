@@ -177,6 +177,19 @@ func (e *Engine) confirmBaseDrift(ctx context.Context, repo config.Repo,
 // to the Lead instead of creating approvals without a baseline.
 func (e *Engine) reviewBaseline(ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace) (string, bool, error) {
+	if repo.GitMergeQueue != nil {
+		// Queue freeze: the reviewed base is the pinned merge-base stored at
+		// Done; a legacy row without one adopts the workspace base. The
+		// queue owns live-base integration, so Git drift never detours
+		// review here.
+		if task.ReviewedBaseSHA != "" {
+			return task.ReviewedBaseSHA, false, nil
+		}
+		if err := e.update(ctx, task, func(t *store.Task) { t.ReviewedBaseSHA = ws.BaseSHA }); err != nil {
+			return "", false, err
+		}
+		return ws.BaseSHA, false, nil
+	}
 	latest, err := e.Worktrees.FetchBase(ctx, repo, ws)
 	if err != nil {
 		return "", false, err

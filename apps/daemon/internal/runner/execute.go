@@ -67,12 +67,15 @@ type WorktreeManager interface {
 // TaskEnvironment); the daemon owns every remote write (branch push, PR,
 // merge) and gates delivery writes behind durable pending-effect records.
 type Engine struct {
-	Store          *store.Store
-	Publisher      *audit.Publisher
-	GitHub         GitHub
-	Worktrees      WorktreeManager
-	Agent          AgentRunner
-	Guard          *merge.Guard
+	Store     *store.Store
+	Publisher *audit.Publisher
+	GitHub    GitHub
+	Worktrees WorktreeManager
+	Agent     AgentRunner
+	Guard     *merge.Guard
+	// MergeQueue, when non-nil together with repo.GitMergeQueue, owns the
+	// native Git merge queue lane for that opt-in repo.
+	MergeQueue     MergeQueue
 	SkillsDir      string
 	ResolveRepo    func(context.Context, string) (config.Repo, error)
 	CIPollInterval time.Duration
@@ -169,7 +172,7 @@ func (e *Engine) parkQueued(ctx context.Context, task *store.Task) (bool, error)
 		if !store.IsActive(current.State) || current.PendingEffect != "" {
 			return nil
 		}
-		if current.ResumeState == "" {
+		if current.ResumeState == "" || current.State == store.Merging {
 			current.ResumeState = current.State
 		}
 		current.State = store.Queued
@@ -335,7 +338,7 @@ func (e *Engine) settleAuditTx(milestone, taskID string, auditErr error) {
 
 func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind, text string,
 	update func(*store.Task)) error {
-	return e.commitTaskTx(ctx, task, state, kind, text, nil, update, nil)
+	return e.commitTaskTx(ctx, task, state, kind, text, nil, update, nil, nil)
 }
 
 // setAttentionWithCause commits the state transition, the attention and —
@@ -350,7 +353,7 @@ func (e *Engine) setAttention(ctx context.Context, task *store.Task, state, kind
 // changes; the stored prompt text itself is never trusted as prose.
 func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, state, kind, text string,
 	cause error, update func(*store.Task)) error {
-	return e.commitTaskTx(ctx, task, state, kind, text, cause, update, nil)
+	return e.commitTaskTx(ctx, task, state, kind, text, cause, update, nil, nil)
 }
 
 // commitTaskTx is the extracted setAttentionWithCause transaction: one
@@ -359,7 +362,7 @@ func (e *Engine) setAttentionWithCause(ctx context.Context, task *store.Task, st
 // review outbox step whose isolated failure keeps the committed task
 // progress and settles through the shared merge postcommit warning/wake.
 func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind, text string,
-	cause error, update func(*store.Task), milestone auditTxStep) error {
+	cause error, update func(*store.Task), milestone auditTxStep, paths []string) error {
 	var changed store.Task
 	var auditErr error
 	err := e.Store.Change(ctx, func(tx *store.Tx) error {
@@ -392,6 +395,10 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 				refs[store.AttentionCauseRef] = audit.BindPauseCause(ctx, tx, current, cause)
 			}
 			if err := tx.NewReconcileAttention(current, text, refs); err != nil {
+				return err
+			}
+		case kind == store.AttentionReadyToMerge && len(paths) != 0:
+			if err := tx.NewProtectedPathsAttention(current, text, paths); err != nil {
 				return err
 			}
 		default:

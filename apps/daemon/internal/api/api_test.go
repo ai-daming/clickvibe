@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -462,5 +463,93 @@ func TestManualApprovalReplaysWithoutAnotherTransition(t *testing.T) {
 	claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
 	if err != nil || !ok || claimed.ID != task.ID || claimed.State != store.Merging {
 		t.Fatalf("approved task was not claimed for merging: %+v ok=%v error=%v", claimed, ok, err)
+	}
+}
+
+func TestProtectedApprovalPathsReadAtExactRevision(t *testing.T) {
+	db := openStore(t, 100)
+	task := insertTask(t, db)
+	paths := []string{"core/schema  v2.sql"}
+	for i := range 90 {
+		paths = append(paths, "core/"+strconv.Itoa(i)+"-"+strings.Repeat("界<&\\", 140)+".sql")
+	}
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		task.State = store.ReadyToMerge
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		return tx.NewProtectedPathsAttention(task, "protected approval", paths)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler := New(Options{Store: db, Token: "test-token"})
+	headers := map[string]string{"Authorization": authHeader}
+	taskURL := "/api/v1/tasks/" + task.ID
+	evidenceURL := taskURL + "/approval-paths/" + strconv.FormatInt(task.Revision, 10)
+	requireCode(t, request(handler, "GET", evidenceURL, "", nil), http.StatusUnauthorized)
+	requireCode(t, request(handler, "GET", taskURL+"/approval-paths/"+strconv.FormatInt(task.Revision+1, 10), "", headers), http.StatusNotFound)
+	requireCode(t, request(handler, "GET", "/api/v1/tasks/unknown/approval-paths/"+strconv.FormatInt(task.Revision, 10), "", headers), http.StatusNotFound)
+	var detail struct {
+		Attention struct {
+			ProtectedPaths struct {
+				Paths []string
+				Total int
+			} `json:"protected_paths"`
+			ExternalRefs map[string]string `json:"external_refs"`
+		}
+	}
+	rec := request(handler, "GET", taskURL, "", headers)
+	requireCode(t, rec, http.StatusOK)
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	projection := detail.Attention.ProtectedPaths
+	if projection.Total != len(paths) || len(projection.Paths) == 0 || len(projection.Paths) >= len(paths) ||
+		!slices.Equal(projection.Paths, paths[:len(projection.Paths)]) || len(detail.Attention.ExternalRefs) != 0 {
+		t.Fatalf("detail did not retain a bounded path prefix: got %d of %d", len(projection.Paths), projection.Total)
+	}
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		attention, err := tx.OpenAttention(task.ID)
+		if err != nil {
+			return err
+		}
+		return tx.ResolveAttention(attention, hitl.ChannelControlAPI, "fixture")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"", paths},
+		{"?start=91", paths[90:]},
+	} {
+		rec := request(handler, "GET", evidenceURL+tc.query, "", headers)
+		requireCode(t, rec, http.StatusOK)
+		var evidence struct {
+			Paths []string
+			Total int
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &evidence); err != nil || evidence.Total != len(paths) ||
+			!slices.Equal(evidence.Paths, tc.want) {
+			t.Fatalf("retrieval %q: got %d of %d, err=%v", tc.query, len(evidence.Paths), evidence.Total, err)
+		}
+	}
+	const legacy = "保护路径审批 · 命中受保护路径 \"core/schema  v2.sql\"…"
+	if err := db.Change(t.Context(), func(tx *store.Tx) error {
+		if err := tx.SaveTask(&task); err != nil {
+			return err
+		}
+		return tx.NewAttention(task, hitl.KindReadyToMerge, legacy)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacyURL := taskURL + "/approval-paths/" + strconv.FormatInt(task.Revision, 10)
+	requireCode(t, request(handler, "GET", legacyURL, "", headers), http.StatusNotFound)
+	legacyDetail := request(handler, "GET", taskURL, "", headers)
+	requireCode(t, legacyDetail, http.StatusOK)
+	if strings.Contains(legacyDetail.Body.String(), "protected_paths") ||
+		!strings.Contains(legacyDetail.Body.String(), "core/schema  v2.sql") {
+		t.Fatal("legacy detail changed or exposed legacy text as structured evidence")
 	}
 }

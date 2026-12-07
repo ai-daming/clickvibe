@@ -317,6 +317,16 @@ func (e *Engine) recoverEffect(ctx context.Context, task *store.Task, repo confi
 	if task.State != hitl.EffectPhase(effect.Kind) || strings.TrimSpace(task.Branch) == "" {
 		return fmt.Errorf("durable operation does not match the current phase or task branch")
 	}
+	if repo.GitMergeQueue != nil && effect.Kind == reconcile.CloseIssue {
+		// Queue repos never reinterpret legacy merge:/verify_merge: intents:
+		// only a journaled close_issue recovery finalizes, under the same
+		// explicit resume authorization and exact reviewed-HEAD identity the
+		// legacy path requires.
+		if task.ReconcileAction != "resume" || task.ReviewedSHA != effect.Identity {
+			return store.ErrConflict
+		}
+		return e.finalizeQueueLanding(ctx, task, repo)
+	}
 
 	// Running recovery uses the same lifecycle evidence as fresh Lead
 	// startup. Merge recovery keeps its exact-head PR read and merge guard.
@@ -562,6 +572,11 @@ func (e *Engine) checkDeliveryBase(ctx context.Context, task *store.Task, repo c
 	if current != head {
 		return false, fmt.Errorf("local HEAD differs from the recorded operation")
 	}
+	if repo.GitMergeQueue != nil {
+		// The queue owns integration: the exact branch/HEAD intent is all a
+		// replay needs; base movement is the queue's combined check concern.
+		return true, nil
+	}
 	base, err := e.Worktrees.FetchBase(ctx, repo, ws)
 	if err != nil {
 		return false, err
@@ -605,11 +620,17 @@ func storedReviewBaseline(report string) string {
 }
 
 func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) error {
+	if repo.GitMergeQueue != nil {
+		// Native Git merge queue lane: the exact reviewed HEAD is submitted
+		// for integration into the live base; the manual approval policy and
+		// the reviewed-HEAD requirement are enforced inside queueMerge.
+		return e.queueMerge(ctx, task, repo)
+	}
 	if task.ReviewedSHA == "" {
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
-		return e.readyForApproval(ctx, task, nil)
+		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
 		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
@@ -655,6 +676,12 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		// never advance the base between the check and the merge.
 		return e.Worktrees.FetchBase(ctx, repo, ws)
 	}
+	// Exact human authorization covers this candidate (including an explicit
+	// replay of the still-journaled merge). The guard still checks all SHAs.
+	authorizedReplay := task.PendingEffect == "merge:"+task.ReviewedSHA &&
+		task.ReconcileAction == reconcile.ResolveUnmerged
+	checkPaths := repo.MergePolicy == "auto-if-green" && len(repo.ProtectedPaths) > 0 &&
+		task.ApprovedSHA == "" && !authorizedReplay
 	for {
 		var writer *runlog.Writer
 		var leave func()
@@ -662,6 +689,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		pr, err := e.Guard.Merge(waitCtx, repo, task.PRNumber, task.ReviewedSHA, task.ReviewedBaseSHA, fetchBase, func() error {
 			if err := waitCtx.Err(); err != nil {
 				return err
+			}
+			if checkPaths {
+				if err := e.checkProtectedPaths(waitCtx, task, repo, fetchBase); err != nil {
+					return err
+				}
+				if err := waitCtx.Err(); err != nil {
+					return err
+				}
 			}
 			// Carry the same admission into issue closure, which may continue
 			// after the merge guard releases its lock and its CI deadline.
@@ -702,6 +737,14 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		}
 		if err == nil {
 			return e.finalizeMerge(effectCtx, task, repo, pr)
+		}
+		var approval *protectedPathsApproval
+		if errors.As(err, &approval) {
+			return e.readyForApproval(ctx, task, nil, approval)
+		}
+		var observedMerge *mergedDuringFilesRead
+		if errors.As(err, &observedMerge) {
+			return e.finalizeMerge(ctx, task, repo, observedMerge.pr)
 		}
 		var staleBase *merge.BaseBranchStaleError
 		if errors.As(err, &staleBase) {
@@ -1032,6 +1075,12 @@ func readyToMergePrompt(task *store.Task) string {
 	return "审查已通过，请确认是否合并 " + task.PRURL + "。"
 }
 
-func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task)) error {
-	return e.setAttention(ctx, task, store.ReadyToMerge, "ready_to_merge", readyToMergePrompt(task), update)
+func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task), policy *protectedPathsApproval) error {
+	prompt := readyToMergePrompt(task)
+	var paths []string
+	if policy != nil {
+		prompt = hitl.ProtectedPathsApprovalPrefix + policy.reason + "\n" + prompt
+		paths = policy.paths
+	}
+	return e.commitTaskTx(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, nil, update, nil, paths)
 }

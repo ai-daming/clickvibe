@@ -25,6 +25,7 @@ import {
 import { createRequestDeadline, getJson, NODE_INFO_TIMEOUT_MS, raceWithDeadline } from '@/lib/http'
 import { useSessionStore } from '@/session/store'
 import type {
+  ApprovalPaths,
   MailboxMessage,
   TaskActor,
   TaskAttention,
@@ -165,6 +166,50 @@ function isTaskActors(value: unknown): value is TaskActorsData {
         typeof message === 'object' && message !== null && typeof (message as MailboxMessage).id === 'number',
     )
   )
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/tasks/{id}/approval-paths/{revision}
+// ---------------------------------------------------------------------------
+
+/** Validate optional evidence separately so it cannot invalidate a task snapshot. */
+export function readApprovalPathsPreview(value: unknown): ApprovalPaths | null {
+  if (typeof value !== 'object' || value === null) return null
+  const candidate = value as Partial<ApprovalPaths>
+  const { paths, total } = candidate
+  if (
+    !Array.isArray(paths) ||
+    !paths.every((path) => typeof path === 'string') ||
+    typeof total !== 'number' ||
+    !Number.isSafeInteger(total) ||
+    total <= 0 ||
+    paths.length > total
+  )
+    return null
+  return { paths, total }
+}
+
+/** Read the unpaged saved list for an attention revision in one cookie-authenticated attempt. */
+export async function fetchApprovalPaths(
+  taskId: string,
+  revision: number,
+  fetchImpl?: typeof fetch | undefined,
+  signal?: AbortSignal | undefined,
+): Promise<ApprovalPaths> {
+  const data = await getJson<unknown>({
+    path: `/api/v1/tasks/${encodeURIComponent(taskId)}/approval-paths/${revision}`,
+    fetchImpl,
+    signal,
+  })
+  const evidence = readApprovalPathsPreview(data)
+  if (evidence === null || evidence.paths.length !== evidence.total) {
+    throw {
+      kind: 'malformed',
+      status: 200,
+      message: 'The protected-path list was incomplete or malformed.',
+    } satisfies ApiFailure
+  }
+  return evidence
 }
 
 // ---------------------------------------------------------------------------
