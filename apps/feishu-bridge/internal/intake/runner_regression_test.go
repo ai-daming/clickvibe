@@ -310,3 +310,84 @@ func TestRegressionSetDuplicateFailureKeepsBackoffAndSkipsCreateIssue(t *testing
 		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
 	}
 }
+
+func TestScopeRestatementReplyAndRequesterPromotion(t *testing.T) {
+	const restatement = "本次给看板加图片导出，不包含 PDF 和定时报表。"
+	const reply = "可以按这个范围建单吗？"
+	for _, tc := range []struct {
+		name, field, want string
+	}{
+		{"present", `,"scope_restatement":"  ` + restatement + `  "`, restatement + "\n\n" + reply},
+		{"omitted", "", reply},
+		{"null", `,"scope_restatement":null`, reply},
+		{"blank", `,"scope_restatement":" \t "`, reply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `{"intent":"supplement","reply":"` + reply + `","issue_draft":null` + tc.field + "}"
+			var first Result
+			if err := parseBoundedJSON([]byte(input), &first); err != nil {
+				t.Fatal(err)
+			}
+
+			fs, gh := newFakeStore(), &fakeGH{}
+			ag := &fakeAgent{results: []Result{first, {
+				Intent: IntentComplete, DecisionMessageID: "om_confirm", DecisionSenderOpenID: "ou_req",
+				Draft: &Draft{
+					Title: "看板导出图片", Goal: "支持下载看板的 PNG 图片",
+					NonGoals: "PDF 和定时报表", AcceptanceCriteria: "导出按钮可下载 PNG",
+				},
+			}}}
+			svc, _, _ := newTestService(t, fs, ag, gh)
+			ctx := t.Context()
+			in := store.Intake{
+				ID: "scope", Bot: testRoute.Bot, ChatID: testRoute.ChatID, Repo: testRoute.Repo,
+				RootMessageID: "om_scope", RequesterOpenID: "ou_req", State: StateCollecting,
+			}
+			if _, err := fs.CreateIntake(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+			addTurn := func(id, text string) {
+				t.Helper()
+				if _, err := fs.AddMessage(ctx, store.Message{
+					IntakeID: in.ID, MessageID: id, SenderOpenID: in.RequesterOpenID,
+					Role: RoleUser, Text: text, CreatedAt: time.Now().Add(-time.Second),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			addTurn(in.RootMessageID, "主要是想导出图片")
+			svc.processIntake(ctx, in)
+
+			notices := fs.notices()
+			if len(notices) != 1 || notices[0].Key != "notice:intake:scope:reply:om_scope" {
+				t.Fatalf("expected one confirmation notice, got %+v", notices)
+			}
+			var card store.OutboundPayload
+			if err := unmarshalPayload(notices[0].Payload, &card); err != nil {
+				t.Fatal(err)
+			}
+			if card.Text != tc.want || card.ReplyTo != in.RootMessageID || card.IntakeCard == nil || !card.IntakeCard.Finished {
+				t.Fatalf("confirmation card = %+v, want %q in the original topic", card, tc.want)
+			}
+			rows, err := fs.Messages(ctx, in.ID)
+			if err != nil || len(rows) != 2 || !rows[0].Handled || rows[1].Role != RoleAssistant || rows[1].Text != card.Text {
+				t.Fatalf("history = %+v, err=%v, want handled turn and assistant text %q", rows, err, card.Text)
+			}
+			current, err := fs.IntakeByID(ctx, in.ID)
+			if err != nil || current.State != StateCollecting || gh.attempts != 0 {
+				t.Fatalf("expected collecting before confirmation, got %+v, err=%v, attempts=%d", current, err, gh.attempts)
+			}
+
+			addTurn("om_confirm", "可以了，新建吧")
+			svc.processIntake(ctx, in)
+			current, err = fs.IntakeByID(ctx, in.ID)
+			if err != nil || current.State != StatePromoted || gh.createCount() != 1 {
+				t.Fatalf("expected one promotion, got %+v, err=%v, creates=%d", current, err, gh.createCount())
+			}
+			if body := gh.created[0].Body; !strings.Contains(body, "支持下载看板的 PNG 图片") ||
+				!strings.Contains(body, "## Non-goals\n\nPDF 和定时报表") || strings.Contains(body, restatement) {
+				t.Fatalf("unexpected issue body: %q", body)
+			}
+		})
+	}
+}

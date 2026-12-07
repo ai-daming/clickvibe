@@ -79,6 +79,32 @@ func TestParseBoundedJSONNoDecoderChain(t *testing.T) {
 	}
 }
 
+func TestParseBoundedJSONMalformedScopeRestatement(t *testing.T) {
+	var res Result
+	err := parseBoundedJSON([]byte(`{"intent":"supplement","scope_restatement":{"private-model-value":true}}`), &res)
+	if err == nil || !strings.HasPrefix(err.Error(), "output JSON does not match the result schema (near byte ") ||
+		strings.Contains(err.Error(), "private-model-value") || errors.Unwrap(err) != nil {
+		t.Fatalf("expected static schema diagnostic without raw model text, got %v", err)
+	}
+}
+
+func TestBuildIntakePromptScopeRestatement(t *testing.T) {
+	prompt := buildIntakePrompt(Request{}, nil, protocol.Intake{})
+	for _, want := range []string{
+		`"reply":"给群里的人话回复，一两句","scope_restatement":`,
+		"scope_restatement（可选）",
+		"仅在 supplement 或 unclear 的建单前确认回复中、且范围已明确可供确认时填写",
+		"用一两句平实中文重述目标和已商定的范围外事项",
+		"在 reply 中保留原有的建单确认请求",
+		"issue_draft 可为 null",
+		"已有有效授权时按原有建单规则处理",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q", want)
+		}
+	}
+}
+
 func TestParseDedupeNonNegative(t *testing.T) {
 	var r DedupeResult
 	if err := parseBoundedJSON([]byte(`{"duplicate_issue":7}`), &r); err != nil || r.DuplicateIssue != 7 {
