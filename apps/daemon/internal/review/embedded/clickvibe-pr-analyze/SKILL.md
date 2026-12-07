@@ -75,10 +75,15 @@ Every finding MUST record:
   - `WARNING`: meaningful abnormal behavior or operational risk — only set `blocking: true` when reachable via normal flow or a **single common failure** (e.g., network timeout, upstream 5xx, process crash/normal restart) without an adequate safety net. Edge cases that require **multiple independent rare external faults to coincide** (e.g., hot-upgrade timing combined with concurrent manual config deletion or a manually locked git worktree) and do not cause silent data corruption or security exposure MUST be non-blocking (`blocking: false`) and recorded as follow-up — being reproducible via fault injection does not by itself justify blocking merge.
   - `INFORMATIONAL`: clarity/maintainability improvement — non-blocking (`blocking: false`)
 - `confidence`: `1`–`10` (omit below 5 unless exceptional)
-- `location`: exact file path and line at reviewed HEAD
+- `summary`: plain-language statement of the finding
+- verified location at the reviewed HEAD, when available
 - `contractAnchor`: which Contract AC / invariant / requirement is violated
 - `evidence`: observed code path, reproduction, or command output (strictly separate **Fact** vs **Inference** vs **Recommendation**)
 - `impact`, `minimalClosure`, and `nonGoal`
+
+In the Daemon verdict, use `findings` objects with a brief `summary`. For a verified anchor, add the repository-relative `path` and a single positive integer `line` on the right side of the diff at the reviewed HEAD. Omit both coordinates when unavailable or unverified. Keep `severity`, `blocking`, and `summary` in `structuredFindings`.
+
+The optional `verification` string array records each command or CI check and its actual result. Record evidence gaps in the report.
 
 ## 6. Two-layer Chinese report & Strict LGTM gate
 
