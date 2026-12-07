@@ -276,6 +276,11 @@ func (d *stdioDriver) launch(ctx context.Context, cmd *exec.Cmd) error {
 		// Only an ambiguous identity inspection preempts startup. A known
 		// zombie or absent child still delivers its stderr and EOF through
 		// the normal protocol path, which produces the usual diagnostics.
+		// The reader/reaper must start before Close: Close waits on d.done,
+		// which only readProcess can close, so closing first would hang
+		// forever on the SIGTERM grace wait.
+		go d.deliverEvents()
+		go d.readProcess()
 		d.lifecycleMu.Unlock()
 		_ = d.Close()
 		return fmt.Errorf("identify %s session: %w", d.config.Role.Backend, identityErr)
@@ -290,11 +295,22 @@ func (d *stdioDriver) launch(ctx context.Context, cmd *exec.Cmd) error {
 // initialize runs the protocol handshake over whatever transport the
 // driver uses (local pipes or shim write_stdin).
 func (d *stdioDriver) initialize(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, driverRequestTimeout)
-	defer cancel()
+	// The Codex protocol owns its own timed handshake budgets (split per
+	// phase, reported as *codexHandshakeError); wrapping it in the generic
+	// driverRequestTimeout would cut those budgets short, so only the other
+	// backends get the outer deadline here.
+	if _, codex := d.proto.(*codexProtocol); !codex {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, driverRequestTimeout)
+		defer cancel()
+	}
 	if err := d.proto.init(ctx, d); err != nil {
-		if d.transport != nil && errors.Is(context.Cause(ctx), ErrHotDetach) {
-			_ = d.Detach()
+		if errors.Is(err, ErrHotDetach) || errors.Is(context.Cause(ctx), ErrHotDetach) {
+			if d.transport != nil {
+				_ = d.Detach()
+			} else {
+				_ = d.Close()
+			}
 			return ErrHotDetach
 		}
 		_ = d.Close()
@@ -606,9 +622,10 @@ func (d *stdioDriver) setSessionModel(model string) {
 }
 
 // reportedSessionModel recovers a handshake observation if the first prompt
-// fails before the driver can report it on a turn event.
+// fails before the driver can report it on a turn event. It resolves the
+// selected concrete driver behind retry wrappers too.
 func reportedSessionModel(driver SessionDriver) string {
-	if d, ok := driver.(*stdioDriver); ok {
+	if d, _ := selectedStdioDriver(driver); d != nil {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		return d.model
@@ -753,12 +770,19 @@ func (d *stdioDriver) onStderr(line []byte) {
 			TS: time.Now(), Type: "stderr", Detail: detail,
 		}})
 	} else if d.session == "" {
-		d.startupError = detail
+		// Blank startup lines carry no diagnostic value; the bounded,
+		// redacted detail is preserved only when it says something.
+		if strings.TrimSpace(detail) != "" {
+			d.startupError = detail
+		}
 	}
 }
 
 func (cli CLI) RunSession(ctx context.Context, req AgentRequest, hooks Hooks) (Result, error) {
 	driver := NewSessionDriverWithCLI(cli)
+	if req.Role.Backend == "codex" {
+		driver = newCodexRetryDriver(driver.(*stdioDriver))
+	}
 	defer driver.Close()
 	if err := driver.Start(ctx, req); err != nil {
 		return Result{}, err

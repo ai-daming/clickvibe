@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,70 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
+
+func TestEligibleRunnersIgnoresRetiredReviewerHandshake(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	const repo = "fixture/handshake-retry"
+	now := time.Now().UTC()
+	if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CommitDiscovery(ctx, repo, now, []store.Task{{
+		IssueKey: repo + "#1", Repo: repo, IssueNumber: 1, State: store.Reviewing,
+	}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err := db.Tasks(ctx, store.Filter{State: store.Reviewing})
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("load reviewing task: %v (%d)", err, len(tasks))
+	}
+	task := tasks[0]
+	run, err := db.StartRun(ctx, store.Run{TaskID: task.ID, Role: "reviewer", Stage: store.Reviewing, Backend: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newExitedShim := func(dir string, pid int, anchors []shim.Anchor) shim.Meta {
+		t.Helper()
+		meta := shim.Meta{
+			Dir: dir, ShimID: filepath.Base(dir), ProtocolVersion: shim.ProtocolVersion,
+			TaskID: task.ID, Role: "reviewer", RunID: strconv.FormatInt(run.ID, 10), Kind: shim.KindDuplex,
+			StartedAt: now, ChildPID: pid, ChildStartTime: "test-child", ShimPID: pid + 1, ShimStartTime: "test-shim",
+			TurnAnchors: anchors,
+		}
+		for name, value := range map[string]any{"meta.json": meta, "exit.json": shim.Exit{FinishedAt: now}} {
+			data, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return meta
+	}
+	failed := newExitedShim(t.TempDir(), 9999991, nil)
+	picked := newExitedShim(t.TempDir(), 9999993, []shim.Anchor{{ID: failed.RunID, Seq: 1}})
+	if err := db.SetProcess(ctx, run.ID, picked.ChildPID, picked.ChildStartTime); err != nil {
+		t.Fatal(err)
+	}
+	records := []shim.Meta{failed, picked}
+	if _, err := eligibleRunners(ctx, db, task, records); err == nil || !strings.Contains(err.Error(), "disagree about the child identity") {
+		t.Fatalf("adoption did not report the mismatched unmarked shim: %v", err)
+	}
+	if err := shim.MarkRetiredHandshake(failed); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := eligibleRunners(ctx, db, task, records)
+	if err != nil || plan.reviewer == nil || plan.reviewer.ShimID != picked.ShimID {
+		t.Fatalf("adoption selected reviewer %v, want %s (%v)", plan.reviewer, picked.ShimID, err)
+	}
+}
 
 func TestNodeInfoCountsUnattachedRunnerRecords(t *testing.T) {
 	ctx := t.Context()
