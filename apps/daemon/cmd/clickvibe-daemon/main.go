@@ -190,13 +190,13 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	defer stopExecutions(runner.ErrHotDetach)
 	requestCtx, stopRequests := context.WithCancel(context.Background())
 	defer stopRequests()
-	// SIGHUP reloads hot node settings without disturbing normal work; the
+	// SIGHUP reloads hot node and repository settings; the
 	// handler runs on its own bounded lifecycle channel.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 	reloadDone := make(chan struct{})
-	repos := service.Repos{Config: cfg, Store: db}
+	repos := service.NewRepos(cfg, db)
 	client := github.New(repos.Resolve)
 	client.Proxy = cfg.Proxy
 	scanner := &discovery.Scanner{Source: client, Store: db}
@@ -276,7 +276,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	}
 	go func() {
 		defer close(reloadDone)
-		reloadOnSignal(ctx, hup, configPath, db, runtime.RequestWake)
+		reloadOnSignal(ctx, hup, configPath, repos, runtime.RequestWake)
 	}()
 	done := runtime.StartOwned(ctx, runCtx, adopted)
 	var serveErr error
@@ -332,32 +332,31 @@ func quiesceExecution(engine *runner.Engine, manager *worker.Manager) error {
 	return result
 }
 
-// reloadOnSignal applies SIGHUP config reloads: only the hot node field
-// max_concurrent_tasks is read and validated; a valid file durably replaces
-// the API capacity override under a store transaction and wakes the scheduler,
-// an invalid one keeps the active configuration and logs a concise sanitized
-// cause (path, size or JSON syntax only — never file contents or credentials).
-// It returns when the serve context is cancelled; each reload is bounded by a
-// timeout derived from that context so no write outlives serving.
-func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, db *store.Store, wake func()) {
+// reloadOnSignal validates the entire hot configuration before persisting
+// node capacity, publishing the repo baseline and waking the scheduler.
+func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, repos service.Repos, wake func()) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-hup:
-			capacity, err := config.ReloadCapacity(path)
+		case _, ok := <-hup:
+			if !ok {
+				return
+			}
+			settings, err := config.ReloadSettings(path)
 			if err != nil {
 				log.Printf("config reload skipped, keeping active config: %v", err)
 				continue
 			}
 			persistCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err = db.Change(persistCtx, func(tx *store.Tx) error { return tx.SetNodeCapacity(capacity) })
+			err = repos.Store.Change(persistCtx, func(tx *store.Tx) error { return tx.SetNodeCapacity(settings.Capacity) })
 			cancel()
 			if err != nil {
-				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %v", err)
+				log.Printf("config reload skipped, keeping active config: persist max_concurrent_tasks: %s", github.SummarizeDiagnostic(err.Error()))
 				continue
 			}
-			log.Printf("config reload applied: max_concurrent_tasks=%d", capacity)
+			repos.PublishFileCaps(settings.RepoCaps)
+			log.Printf("config reload applied: max_concurrent_tasks=%d", settings.Capacity)
 			if wake != nil {
 				wake()
 			}
@@ -417,6 +416,9 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)
 			if errors.Is(err, service.ErrInvalidConfig) {
+				if response, ok := ctx.Value(repoConfigResponseKey{}).(*repoConfigResponse); ok {
+					response.invalidCap = errors.Is(err, config.ErrInvalidMaxActiveTasks)
+				}
 				err = fmt.Errorf("%w: %v", api.ErrInvalid, err)
 			}
 			return updated, next, err
@@ -448,10 +450,38 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 	return controlHandler(handler)
 }
 
+type repoConfigResponseKey struct{}
+
+// repoConfigResponse adds the fixed cap validation message after the API
+// applies its usual authentication, preconditions and transaction handling.
+type repoConfigResponse struct {
+	http.ResponseWriter
+	invalidCap bool
+}
+
+func (w *repoConfigResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *repoConfigResponse) Write(body []byte) (int, error) {
+	if !w.invalidCap {
+		return w.ResponseWriter.Write(body)
+	}
+	_, err := fmt.Fprintf(w.ResponseWriter, "{\"error\":{\"code\":\"invalid_request\",\"message\":%q}}\n",
+		config.ErrInvalidMaxActiveTasks.Error())
+	if err != nil {
+		return 0, err
+	}
+	return len(body), nil
+}
+
 func controlHandler(apiHandler http.Handler) http.Handler {
 	ui := webui.New()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/repos/") && strings.HasSuffix(r.URL.Path, "/config") {
+				response := &repoConfigResponse{ResponseWriter: w}
+				apiHandler.ServeHTTP(response, r.WithContext(context.WithValue(r.Context(), repoConfigResponseKey{}, response)))
+				return
+			}
 			apiHandler.ServeHTTP(w, r)
 			return
 		}

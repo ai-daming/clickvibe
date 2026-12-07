@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -16,15 +17,43 @@ import (
 type Repos struct {
 	Config config.Config
 	Store  *store.Store
+	// Every value copy of a reloadable Repos shares this baseline snapshot.
+	baseline *atomic.Pointer[config.Config]
+}
+
+// NewRepos enables file-cap reloads for the returned Repos and its value copies.
+func NewRepos(cfg config.Config, db *store.Store) Repos {
+	return Repos{Config: cfg, Store: db, baseline: new(atomic.Pointer[config.Config])}
+}
+
+// PublishFileCaps replaces the baseline caps of the startup-managed repos.
+// Call it after successfully persisting the rest of the reload.
+func (r Repos) PublishFileCaps(caps map[string]int) {
+	next := r.Config
+	next.Repos = append([]config.Repo(nil), r.Config.Repos...)
+	for i := range next.Repos {
+		next.Repos[i].MaxActiveTasks = caps[strings.ToLower(strings.TrimSpace(next.Repos[i].Repo))]
+	}
+	r.baseline.Store(&next)
+}
+
+func (r Repos) fileConfig() config.Config {
+	if r.baseline != nil {
+		if cfg := r.baseline.Load(); cfg != nil {
+			return *cfg
+		}
+	}
+	return r.Config
 }
 
 func (r Repos) Get(ctx context.Context, name string) (config.Repo, string, error) {
-	base, ok := r.Config.FindRepo(name)
+	base, ok := r.fileConfig().FindRepo(name)
 	if !ok {
 		return config.Repo{}, "", store.ErrNotFound
 	}
 	overlay, err := r.Store.Override(ctx, base.Repo)
-	return withOverride(base, overlay, err)
+	repo, etag, _, err := withOverride(base, overlay, err)
+	return repo, etag, err
 }
 
 func (r Repos) Resolve(ctx context.Context, name string) (config.Repo, error) {
@@ -33,9 +62,11 @@ func (r Repos) Resolve(ctx context.Context, name string) (config.Repo, error) {
 }
 
 func (r Repos) All(ctx context.Context) ([]config.Repo, error) {
-	repos := make([]config.Repo, 0, len(r.Config.Repos))
-	for _, base := range r.Config.Repos {
-		repo, err := r.Resolve(ctx, base.Repo)
+	baselines := r.fileConfig().Repos
+	repos := make([]config.Repo, 0, len(baselines))
+	for _, base := range baselines {
+		overlay, err := r.Store.Override(ctx, base.Repo)
+		repo, _, _, err := withOverride(base, overlay, err)
 		if err != nil {
 			return nil, err
 		}
@@ -50,16 +81,18 @@ type hotConfig struct {
 	RequiredLabel             string       `json:"required_label"`
 	GitHubCommentFeedback     bool         `json:"github_comment_feedback"`
 	MaxWorkersPerTask         int          `json:"max_workers_per_task"`
+	MaxActiveTasks            *int         `json:"max_active_tasks,omitempty"`
 	WorkerTurnTimeoutMinutes  int          `json:"worker_turn_timeout_minutes"`
 	MaxConsecutiveDesignTrips int          `json:"max_consecutive_design_trips"`
 	Enabled                   bool         `json:"enabled"`
 }
 
-func persistedConfig(repo config.Repo) ([]byte, error) {
+func persistedConfig(repo config.Repo, capOverride *int) ([]byte, error) {
 	return json.Marshal(hotConfig{
 		MergePolicy: repo.MergePolicy, Roles: repo.Roles, RequiredLabel: repo.RequiredLabel,
 		GitHubCommentFeedback:     repo.GitHubCommentFeedback,
 		MaxWorkersPerTask:         repo.MaxWorkersPerTask,
+		MaxActiveTasks:            capOverride,
 		WorkerTurnTimeoutMinutes:  repo.WorkerTurnTimeoutMinutes,
 		MaxConsecutiveDesignTrips: repo.MaxConsecutiveDesignTrips,
 		Enabled:                   repo.Enabled,
@@ -71,49 +104,64 @@ func tag(payload []byte) string {
 	return fmt.Sprintf("\"%x\"", hash)
 }
 
-func withOverride(base config.Repo, override store.Override, err error) (config.Repo, string, error) {
+// A positive inherited cap changes the representation even when the stored
+// version stays the same. Keep legacy tags for the original cap-free response.
+func repoETag(version string, capOverride *int, effectiveCap int) string {
+	if capOverride == nil && effectiveCap > 0 {
+		return tag(fmt.Appendf(nil, "%s\x00max_active_tasks=%d", version, effectiveCap))
+	}
+	return version
+}
+
+func withOverride(base config.Repo, override store.Override, err error) (config.Repo, string, *int, error) {
 	if errors.Is(err, store.ErrNotFound) {
-		payload, err := persistedConfig(base)
-		return base, tag(payload), err
+		payload, err := persistedConfig(base, nil)
+		return base, repoETag(tag(payload), nil, base.MaxActiveTasks), nil, err
 	}
 	if err != nil {
-		return config.Repo{}, "", err
+		return config.Repo{}, "", nil, err
 	}
-	repo, err := base.WithOverride(override.Payload)
+	repo, capOverride, err := base.WithOverrideAndCap(override.Payload)
+	if err != nil {
+		return config.Repo{}, "", nil, err
+	}
 	etag := override.ETag
 	// Expose ASCII tags so clients can send the JSON value back byte-for-byte
 	// in a Fetch If-Match header.
 	if !config.IsStrongRepoETag(etag) || strings.IndexFunc(etag, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
 		etag = tag(override.Payload)
 	}
-	return repo, etag, err
+	return repo, repoETag(etag, capOverride, repo.MaxActiveTasks), capOverride, nil
 }
 
 func (r Repos) Update(_ context.Context, tx *store.Tx, name, expected string, payload []byte) (config.Repo, string, error) {
-	base, ok := r.Config.FindRepo(name)
+	base, ok := r.fileConfig().FindRepo(name)
 	if !ok {
 		return config.Repo{}, "", store.ErrNotFound
 	}
 	overlay, err := tx.Override(base.Repo)
-	current, etag, err := withOverride(base, overlay, err)
+	current, etag, capOverride, err := withOverride(base, overlay, err)
 	if err != nil {
 		return config.Repo{}, "", err
 	}
 	if etag != expected {
 		return config.Repo{}, "", store.ErrConflict
 	}
-	updated, err := current.WithOverride(payload)
+	updated, updatedCap, err := current.WithOverrideAndCap(payload)
 	if err != nil {
-		return config.Repo{}, "", fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		return config.Repo{}, "", fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	data, err := persistedConfig(updated)
+	if updatedCap != nil {
+		capOverride = updatedCap
+	}
+	data, err := persistedConfig(updated, capOverride)
 	if err != nil {
 		return config.Repo{}, "", err
 	}
 	next := tag(data)
 	// The store compares the raw token, which may differ from the exposed tag.
 	err = tx.PutOverride(base.Repo, overlay.ETag, store.Override{Payload: data, ETag: next})
-	return updated, next, err
+	return updated, repoETag(next, capOverride, updated.MaxActiveTasks), err
 }
 
 var ErrInvalidConfig = errors.New("invalid repository configuration")
