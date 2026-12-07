@@ -24,14 +24,15 @@ For local pre-PR ClickVibe deliveries, save under `~/.clickvibe/pr-reports/local
 
 ## 2. Freeze the review baseline
 
-- For GitHub PRs: fetch live metadata via `gh pr view` and freeze exact `baseRefOid`, `headRefOid`, `mergeable`, `mergeStateStatus`, `isDraft`, `statusCheckRollup`, and linked Issues. Branch names alone are never a baseline.
+- For standalone GitHub PR reviews: fetch live metadata via `gh pr view` and freeze exact `baseRefOid`, `headRefOid`, `mergeable`, `mergeStateStatus`, `isDraft`, `statusCheckRollup`, and linked Issues. Branch names alone are never a baseline.
+- When invoked by the ClickVibe Daemon: use the GitHub snapshot it supplies for the exact candidate head/base — CI, merge gates, PR metadata, and linked Issues come from that snapshot instead of being re-fetched, and make no independent remote calls for metadata it already covers. Validate that the snapshot pins the exact reviewed head and base before relying on it.
 - For ClickVibe local deliveries: freeze `contract.fingerprint` and current `git rev-parse HEAD` (if git repo).
 - Treat these merge gates explicitly:
   - `CONFLICTING` / `DIRTY`: merge blocked
   - `isDraft`: not ready for approval or merge
   - `BLOCKED` / `UNSTABLE` / pending / failed / cancelled / missing required checks: not green
   - `UNKNOWN`: unresolved, never equivalent to clean
-- If HEAD changes mid-review, refresh live facts and re-assess against the exact new HEAD; never mix evidence across heads.
+- If the candidate head or base moves mid-review, or the metadata source cannot be validated, never mix evidence across heads and never reuse coverage computed against stale refs: standalone reviews refresh live facts themselves; in Daemon mode report the stale/unverifiable evidence and leave refreshing and final gating to the Daemon.
 
 ## 3. First-review vs Re-review & Circuit Breaker Preflight
 
@@ -58,6 +59,11 @@ Perform all 5 passes:
 3. Implementation completeness, Contract alignment, and architecture fit
 4. Compatibility, migration, tests, operations, and scope drift (see the [Vacuous Test Audit](references/checklist.md#vacuous-test-audit))
 5. Adversarial second pass for boundary conditions and failure paths. When external CLI/API calls, error wrapping, retries, or user notifications change, verify that errors retain the redacted `stderr` or root cause, execution hot paths exclude scheduling-only lookups, remote writes avoid unsafe retries, and recovery instructions match the current phase.
+
+Treat CI checks and local commands as evidence, not verdicts:
+- Overall green is gate state, not proof that tests, assertions, or coverage ran. A passing check counts as execution evidence only from this same candidate/base, when its workflow/job evidence shows the verification ran and covers the criterion; a green job name alone proves neither optional-step execution nor required coverage. Covered commands need not be rerun.
+- Independently inspect the diff, relevant test assertions, and acceptance risks. Run targeted local verification only for evidence gaps, specific failures, required independent reproduction or real-entry acceptance, and prior blocking findings' reproductions plus the current delta. Local green never substitutes for required GitHub CI or stale, missing, pending, failed, or cancelled checks.
+- Record per verification item in the existing B6 table: source/revision, actual check or command, result, and covered criterion or remaining gap.
 
 Apply the **Occam gate** to any proposed new abstraction/layer: name the acceptance criterion it closes, its real consumer, and why existing mechanisms cannot express it.
 

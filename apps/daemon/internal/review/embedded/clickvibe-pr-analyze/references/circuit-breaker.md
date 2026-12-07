@@ -185,6 +185,6 @@ Record the exception and its evidence in the closure ledger so a later review ca
 
 Reports should show `NORMAL`, `DESIGN_TRIPPED`, `EVIDENCE_TRIPPED`, or `RELEASED` and include the decision frame whenever the state is not `NORMAL`.
 
-Every re-review report also shows scope-audit completeness. A contextual request such as “重新 review” starts a fresh skill invocation and breaker preflight against the live head; it never inherits a prior `RELEASED`, `COMPLETE`, or green-CI claim without revalidation.
+Every re-review report also shows scope-audit completeness. A contextual request such as “重新 review” starts a fresh skill invocation and breaker preflight against the current baseline (live head for standalone reviews, the Daemon-supplied same-baseline snapshot otherwise); it never inherits a prior `RELEASED`, `COMPLETE`, or green-CI claim without revalidation.
 
 Do not claim that the breaker would have saved a specific number of review rounds unless a controlled comparison exists. Project-specific retrospectives may discuss counterfactual estimates, but they are examples, not universal rules.
