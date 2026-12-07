@@ -5,7 +5,8 @@
 // Configuration parsing is deliberately separated from filesystem startup
 // validation: Parse/Load only interpret JSON; ValidateSkills checks that the
 // reviewer protocol is readable when the service starts, and
-// Config.ValidateStartup enforces that the control API token is present.
+// Config.ValidateStartup enforces that the control API token is present and
+// that the optional login_proxy block is well-formed.
 package config
 
 import (
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 )
@@ -62,6 +64,20 @@ var validSandboxes = map[string]bool{
 	SandboxWorkspaceWrite:   true,
 	SandboxDangerFullAccess: true,
 	SandboxReadOnly:         true,
+}
+
+// Provider names accepted for the login_proxy block. Comparison is exact
+// (case- and whitespace-sensitive).
+const (
+	LoginProxyCaddy      = "caddy"
+	LoginProxyCloudflare = "cloudflare"
+)
+
+// LoginProxy configures the startup-only Unix control listener and selects
+// which proxy-supplied header to use for login rate limiting.
+type LoginProxy struct {
+	Socket   string `json:"socket"`
+	Provider string `json:"provider"`
 }
 
 // PiDelegate configures a Codex worker to act as a local supervisor that
@@ -110,28 +126,29 @@ type Repo struct {
 	Roles                     Roles    `json:"roles"`
 }
 
-// ValidateStartup requires the API token for serving. Offline commands can
-// still load the configuration without a token.
+// ValidateStartup requires the API token for serving and validates login_proxy.
+// Offline commands can still load the configuration without a token.
 func (c Config) ValidateStartup() error {
 	if c.ControlToken == "" {
 		return fmt.Errorf("config: environment variable %s is not set or empty", ControlTokenEnv)
 	}
-	return nil
+	return validateLoginProxy(c.LoginProxy)
 }
 
 // Config is the top-level daemon configuration.
 type Config struct {
-	NodeID             string `json:"node_id"`
-	StateDir           string `json:"state_dir"`
-	Database           string `json:"-"`
-	WorkRoot           string `json:"-"`
-	LogRoot            string `json:"-"`
-	SkillsDir          string `json:"skills_dir,omitempty"`
-	Listen             string `json:"listen"`
-	ControlToken       string `json:"-"`
-	Proxy              Proxy  `json:"-"`
-	MaxConcurrentTasks int    `json:"max_concurrent_tasks"`
-	Repos              []Repo `json:"repos"`
+	NodeID             string      `json:"node_id"`
+	StateDir           string      `json:"state_dir"`
+	Database           string      `json:"-"`
+	WorkRoot           string      `json:"-"`
+	LogRoot            string      `json:"-"`
+	SkillsDir          string      `json:"skills_dir,omitempty"`
+	Listen             string      `json:"listen"`
+	ControlToken       string      `json:"-"`
+	Proxy              Proxy       `json:"-"`
+	LoginProxy         *LoginProxy `json:"-"`
+	MaxConcurrentTasks int         `json:"max_concurrent_tasks"`
+	Repos              []Repo      `json:"repos"`
 }
 
 // defaultsDoc mirrors the top-level "defaults" block in JSON. Pointer and
@@ -181,6 +198,7 @@ type rawDoc struct {
 	SkillsDir          string            `json:"skills_dir"`
 	Listen             string            `json:"listen"`
 	Proxy              json.RawMessage   `json:"proxy,omitempty"`
+	LoginProxy         *LoginProxy       `json:"login_proxy,omitempty"`
 	MaxConcurrentTasks *int              `json:"max_concurrent_tasks"`
 	Defaults           *defaultsDoc      `json:"defaults"`
 	Repos              []json.RawMessage `json:"repos"`
@@ -270,6 +288,10 @@ func Parse(data []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	cfg.LoginProxy = raw.LoginProxy
+	if err := validateLoginProxy(cfg.LoginProxy); err != nil {
+		return Config{}, err
+	}
 
 	if raw.Defaults != nil && strings.TrimSpace(raw.Defaults.Repo) != "" {
 		return Config{}, fmt.Errorf("config: defaults must not set repo; declare each repo in repos[]")
@@ -321,6 +343,33 @@ func decodeConfig(data []byte, dst any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(dst)
+}
+
+func validateLoginProxy(p *LoginProxy) error {
+	if p == nil {
+		return nil
+	}
+	if p.Socket == "" {
+		return fmt.Errorf("config: login_proxy.socket is required")
+	}
+	if strings.ContainsFunc(p.Socket, unicode.IsControl) {
+		return fmt.Errorf("config: login_proxy.socket must not contain control characters")
+	}
+	if strings.TrimSpace(p.Socket) != p.Socket {
+		return fmt.Errorf("config: login_proxy.socket must not have surrounding whitespace")
+	}
+	if !filepath.IsAbs(p.Socket) {
+		return fmt.Errorf("config: login_proxy.socket must be an absolute filesystem path")
+	}
+	if p.Socket == string(filepath.Separator) || filepath.Clean(p.Socket) != p.Socket {
+		return fmt.Errorf("config: login_proxy.socket must be a clean path to a socket file")
+	}
+	switch p.Provider {
+	case LoginProxyCaddy, LoginProxyCloudflare:
+		return nil
+	default:
+		return fmt.Errorf("config: login_proxy.provider must be %q or %q", LoginProxyCaddy, LoginProxyCloudflare)
+	}
 }
 
 // resolveDefaults turns the optional top-level defaults block into a fully

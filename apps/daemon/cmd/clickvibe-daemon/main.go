@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -34,6 +35,7 @@ import (
 var version = "dev"
 
 const eventRetention = 10000
+const defaultConfigPath = "/etc/clickvibe/config.json"
 
 func main() {
 	log.SetPrefix("clickvibe-daemon: ")
@@ -48,6 +50,10 @@ func main() {
 }
 
 func run(args []string) error {
+	return runWithUserIO(args, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runWithUserIO(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) != 0 && args[0] == "shim" {
 		return runShim(args[1:])
 	}
@@ -60,7 +66,13 @@ func run(args []string) error {
 		return worker.CLI(ctx, args[1:], os.Stdout)
 	}
 	flags := flag.NewFlagSet("clickvibe-daemon", flag.ContinueOnError)
-	configPath := flags.String("config", "/etc/clickvibe/config.json", "daemon JSON configuration")
+	flags.SetOutput(stderr)
+	flags.Usage = func() {
+		fmt.Fprintln(stderr, "Usage of clickvibe-daemon:")
+		flags.PrintDefaults()
+		fmt.Fprintln(stderr, "  user list | user reset-password <username> (see user --help)")
+	}
+	configPath := flags.String("config", defaultConfigPath, "daemon JSON configuration")
 	status := flags.Bool("status", false, "read a status snapshot and exit")
 	resume := flags.String("resume", "", "queue a reconciled task after checking the remote outcome")
 	resolve := flags.String("resolve-unmerged", "", "confirm a task is unmerged and queue reconciliation")
@@ -69,6 +81,12 @@ func run(args []string) error {
 			return nil
 		}
 		return err
+	}
+	if flags.Arg(0) == "user" {
+		if *status || *resume != "" || *resolve != "" {
+			return errors.New("user commands cannot be combined with --status, --resume, or --resolve-unmerged")
+		}
+		return runUser(flags.Args()[1:], *configPath, stdin, stdout, stderr)
 	}
 	if flags.NArg() != 0 || (*status && (*resume != "" || *resolve != "")) || (*resume != "" && *resolve != "") {
 		return errors.New("use at most one of --status, --resume, --resolve-unmerged")
@@ -350,23 +368,42 @@ func reloadOnSignal(ctx context.Context, hup <-chan os.Signal, path string, db *
 func controlServer(ctx context.Context, cfg config.Config, repos service.Repos, runtime *service.Runtime, requestShutdown func()) (*controlHTTP, <-chan error, error) {
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
-		return nil, nil, fmt.Errorf("control API: %w", err)
+		return nil, nil, fmt.Errorf("control API TCP listener: %s", github.SummarizeDiagnostic(err.Error()))
+	}
+	listeners := []net.Listener{listener}
+	var sourceHeader string
+	if cfg.LoginProxy != nil {
+		proxy, header, err := listenLoginProxy(*cfg.LoginProxy)
+		if err != nil {
+			_ = listener.Close()
+			return nil, nil, fmt.Errorf("control API login proxy: %s", github.SummarizeDiagnostic(err.Error()))
+		}
+		listeners = append(listeners, proxy)
+		sourceHeader = header
 	}
 	server := &controlHTTP{Server: &http.Server{
+		Addr:              listener.Addr().String(),
 		Handler:           newControlHandler(cfg, repos, runtime, requestShutdown),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return api.WithLoginProxySource(ctx, conn, sourceHeader)
+		},
 	}, idle: make(map[net.Conn]struct{})}
 	server.ConnState = server.trackConnection
-	listening := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		listening <- err
-	}()
+	listening := make(chan error, len(listeners))
+	for _, listener := range listeners {
+		go func() {
+			err := server.Serve(listener)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			} else if err != nil {
+				err = fmt.Errorf("control API %s listener: %s", listener.Addr().Network(), github.SummarizeDiagnostic(err.Error()))
+			}
+			listening <- err
+		}()
+	}
 	return server, listening, nil
 }
 

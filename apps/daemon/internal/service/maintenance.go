@@ -38,10 +38,7 @@ func (m Maintenance) Run(ctx context.Context) {
 		}
 		if now := time.Now(); !now.Before(nextStorageSweep) {
 			nextStorageSweep = now.Add(time.Hour)
-			if err := m.expireLogs(ctx, now); err != nil && ctx.Err() == nil {
-				log.Printf("expire run logs: %v", err)
-			}
-			m.sweepAgentStorage(ctx, now)
+			m.sweepStorage(ctx, now)
 		}
 		select {
 		case <-ticker.C:
@@ -49,6 +46,16 @@ func (m Maintenance) Run(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (m Maintenance) sweepStorage(ctx context.Context, now time.Time) {
+	if err := m.expireLogs(ctx, now); err != nil && ctx.Err() == nil {
+		log.Printf("expire run logs: %v", err)
+	}
+	if _, err := m.Repos.Store.DeleteExpiredWebSessions(ctx, now); err != nil && ctx.Err() == nil {
+		log.Printf("expire web sessions: %v", err)
+	}
+	m.sweepAgentStorage(ctx, now)
 }
 
 func (m Maintenance) cleanTerminalResources(ctx context.Context) error {
