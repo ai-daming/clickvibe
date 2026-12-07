@@ -328,6 +328,7 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 				return
 			}
 			res.Intent = IntentUnclear
+			res.ScopeRestatement = ""
 		}
 	}
 
@@ -364,7 +365,11 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			s.recordAssistantAndAdvance(ctx, &in, "", through)
 			return
 		}
-		s.noticeAndAdvance(ctx, &in, res.Reply, through)
+		reply := res.Reply
+		if restatement := strings.TrimSpace(res.ScopeRestatement); restatement != "" {
+			reply = restatement + "\n\n" + reply
+		}
+		s.noticeAndAdvance(ctx, &in, reply, through)
 	}
 }
 

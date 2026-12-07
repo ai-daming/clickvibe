@@ -19,7 +19,6 @@ function readySession() {
   useSessionStore.setState({
     phase: 'ready',
     sessionId: SESSION_ID,
-    token: 'tok',
     notice: null,
     bootError: null,
     loginBusy: false,
@@ -90,7 +89,7 @@ describe('StatsPage states (SSR)', () => {
   })
 
   afterEach(() => {
-    useSessionStore.setState({ phase: 'anonymous', sessionId: 0, token: null, notice: null, resync: null })
+    useSessionStore.setState({ phase: 'anonymous', sessionId: 0, notice: null, resync: null })
   })
 
   it('renders a loading panel while the window has no snapshot yet', () => {
@@ -170,7 +169,7 @@ describe('StatsPage states (SSR)', () => {
   })
 
   it('renders tokenless observers as pending without crashing', () => {
-    useSessionStore.setState({ phase: 'anonymous', sessionId: SESSION_ID + 1, token: null })
+    useSessionStore.setState({ phase: 'anonymous', sessionId: SESSION_ID + 1 })
     expect(pageMarkup(makeClient())).toContain('data-testid="stats-loading"')
   })
 })
@@ -181,7 +180,7 @@ describe('StatsPage failure and staleness (SSR)', () => {
   })
 
   afterEach(() => {
-    useSessionStore.setState({ phase: 'anonymous', sessionId: 0, token: null, notice: null, resync: null })
+    useSessionStore.setState({ phase: 'anonymous', sessionId: 0, notice: null, resync: null })
   })
 
   async function cacheFailure(client: QueryClient, failure: unknown) {

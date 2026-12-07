@@ -9,7 +9,7 @@ import { useSessionStore } from '@/session/store'
 import { type CapacityState, capacityEditorOptions, reconcileCapacityState, saveCapacityState } from './capacity-state'
 
 const token = 'private-console-token'
-let session = { sessionId: 1, token }
+let session = { sessionId: 1 }
 
 function nodeInfo(overrides: Partial<NodeInfo> = {}): NodeInfo {
   return {
@@ -36,7 +36,7 @@ function getState(sessionId = session.sessionId) {
 }
 
 function save(value = '7') {
-  return saveCapacityState(queryClient, session, value, (capacity) => saveNodeCapacity({ token }, capacity))
+  return saveCapacityState(queryClient, session, value, (capacity) => saveNodeCapacity({}, capacity))
 }
 
 function check() {
@@ -81,7 +81,7 @@ const DRAINING_READBACK =
 let fetchMock: ReturnType<typeof vi.fn<typeof globalThis.fetch>>
 
 beforeEach(() => {
-  session = { sessionId: 1, token }
+  session = { sessionId: 1 }
   useSessionStore.setState({ phase: 'ready', ...session })
   seedNode()
   fetchMock = vi.fn<typeof globalThis.fetch>()
@@ -89,7 +89,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  useSessionStore.getState().logout()
+  useSessionStore.getState().expire()
   queryClient.clear()
   vi.unstubAllGlobals()
   vi.useRealTimers()
@@ -144,7 +144,7 @@ describe('session node capacity state', () => {
     // Explicit GET node/info reconciliation: the observed effective capacity matches.
     await check()
     expect(methods()).toEqual(['PUT', 'GET'])
-    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBe(`Bearer ${token}`)
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get('Authorization')).toBeNull()
     const resolved = returning.getCurrentResult().data
     expect(resolved?.draft).toBeUndefined()
     expect(resolved?.needsCheck).toBeUndefined()
@@ -171,14 +171,16 @@ describe('session node capacity state', () => {
 
   it('does not settle a held PUT into a new login or restore its draft across sessions', async () => {
     const { pending, release } = promiseResponse()
-    fetchMock.mockReturnValueOnce(pending).mockResolvedValueOnce(Response.json(nodeInfo()))
+    fetchMock
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(Response.json({ id: 1, username: 'admin', role: 'admin' }))
     const leave = observe().subscribe(() => {})
     const saving = save('7')
     const oldId = session.sessionId
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     expect(getState(oldId)).toBeUndefined()
-    expect(await useSessionStore.getState().login(token)).toBe(true)
-    session = { sessionId: useSessionStore.getState().sessionId, token }
+    expect(await useSessionStore.getState().login('admin', token)).toBe(true)
+    session = { sessionId: useSessionStore.getState().sessionId }
     expect(session.sessionId).not.toBe(oldId)
 
     // The stale PUT actually committed server-side, but it belongs to the dead session.
@@ -187,8 +189,8 @@ describe('session node capacity state', () => {
     expect(getState(oldId)).toBeUndefined()
     expect(getState()).toBeUndefined()
     expect(queryClient.getQueryData<number>(knownCapacityKey(session.sessionId))).toBeUndefined()
-    expect(queryClient.getQueryData<NodeInfo>(NODE_INFO_KEY)?.slots.capacity).toBe(3)
-    expect(methods()).toEqual(['PUT', 'GET'])
+    expect(queryClient.getQueryData<NodeInfo>(NODE_INFO_KEY)).toBeUndefined()
+    expect(methods()).toEqual(['PUT', 'POST'])
     leave()
   })
 

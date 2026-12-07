@@ -22,7 +22,6 @@ function readySession() {
   useSessionStore.setState({
     phase: 'ready',
     sessionId: SESSION_ID,
-    token: 'tok',
     notice: null,
     bootError: null,
     loginBusy: false,
@@ -124,32 +123,40 @@ describe('node info query function session guards', () => {
   })
 
   const unauthorizedFetch: typeof fetch = async () =>
-    new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'missing or invalid bearer token' } }), {
+    new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'missing or invalid web session' } }), {
       status: 401,
     })
 
   it('expires the session on a 401 and clears the recovery state', async () => {
     readySession()
+    queryClient.setQueryData(['protected'], 'old result')
     expect(useSessionStore.getState().beginResync(SESSION_ID)).toBe(true)
-    const queryFn = createNodeInfoQueryFn('tok', SESSION_ID, unauthorizedFetch)
+    const queryFn = createNodeInfoQueryFn(SESSION_ID, unauthorizedFetch)
     const controller = new AbortController()
     await expect(queryFn({ signal: controller.signal })).rejects.toMatchObject({ kind: 'unauthorized' })
     const session = useSessionStore.getState()
-    expect(session.phase).toBe('anonymous')
+    expect(queryClient.getQueryData(['protected'])).toBeUndefined()
     expect(session.notice?.kind).toBe('expired')
     expect(session.notice?.message).toContain('Sign in again')
     expect(session.resync).toBeNull()
-    expect(session.token).toBeNull()
+    expect(session.phase).toBe('anonymous')
     expect(controller.signal.aborted).toBe(false)
   })
 
   it('ignores a late 401 callback from a superseded session', async () => {
     readySession()
-    const stale = createNodeInfoQueryFn('tok', SESSION_ID - 1, unauthorizedFetch)
-    const controller = new AbortController()
-    await expect(stale({ signal: controller.signal })).rejects.toMatchObject({ kind: 'unauthorized' })
-    expect(useSessionStore.getState().phase).toBe('ready')
-    expect(useSessionStore.getState().token).toBe('tok')
+    let resolve!: (response: Response) => void
+    const response = new Promise<Response>((done) => {
+      resolve = done
+    })
+    const stale = createNodeInfoQueryFn(SESSION_ID, () => response)
+    const pending = stale({ signal: new AbortController().signal })
+    useSessionStore.setState({ phase: 'ready', sessionId: SESSION_ID + 1, notice: null })
+    queryClient.setQueryData(['protected'], 'new result')
+    resolve(await unauthorizedFetch('/api/v1/node/info'))
+    await expect(pending).rejects.toMatchObject({ kind: 'unauthorized' })
+    expect(useSessionStore.getState()).toMatchObject({ phase: 'ready', sessionId: SESSION_ID + 1, notice: null })
+    expect(queryClient.getQueryData(['protected'])).toBe('new result')
   })
 
   it('treats a caller abort as deliberate cancellation, not expiry', async () => {
@@ -157,7 +164,7 @@ describe('node info query function session guards', () => {
     expect(useSessionStore.getState().beginResync(SESSION_ID)).toBe(true)
     const controller = new AbortController()
     controller.abort()
-    const aborted = createNodeInfoQueryFn('tok', SESSION_ID, unauthorizedFetch)
+    const aborted = createNodeInfoQueryFn(SESSION_ID, unauthorizedFetch)
     await expect(aborted({ signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' })
     const session = useSessionStore.getState()
     expect(session.phase).toBe('ready')
@@ -188,7 +195,7 @@ it('coalesces resyncs during the Query retry delay and prevents another GET on l
     await vi.advanceTimersByTimeAsync(500)
     expect(request).toHaveBeenCalledTimes(2)
 
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     await vi.advanceTimersByTimeAsync(60_000)
     expect(request).toHaveBeenCalledTimes(2)
     expect(queryClient.getQueryData(NODE_INFO_KEY)).toBeUndefined()

@@ -35,7 +35,7 @@ export async function readRepoEditor(
   signal: AbortSignal,
   refresh = false,
 ) {
-  if (!isCurrentSession(session) || session.token === null || signal.aborted) return
+  if (!isCurrentSession(session) || signal.aborted) return
   const { queryKey } = repoEditorOptions(session.sessionId, repo)
   const previous = cache.getQueryData<RepoEditorState>(queryKey)
   if (previous?.saving || (!refresh && previous)) return
@@ -43,7 +43,7 @@ export async function readRepoEditor(
     !signal.aborted && isCurrentSession(session) && cache.getQueryData<RepoEditorState>(queryKey) === previous
 
   try {
-    const result = await fetchRepoConfig({ repo, token: session.token, signal })
+    const result = await fetchRepoConfig({ repo, signal })
     if (!canApply()) return
     cache.setQueryData<RepoEditorState>(queryKey, {
       draft: loadRepoDraft(result, previous?.draft),

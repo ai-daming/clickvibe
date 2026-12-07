@@ -5,7 +5,7 @@ import {
   networkFailure,
   parseDaemonError,
 } from '@/lib/api-error'
-import { authorizationHeaders, createRequestDeadline, type RequestDeadline, raceWithDeadline } from '@/lib/http'
+import { createRequestDeadline, type RequestDeadline, raceWithDeadline } from '@/lib/http'
 import { RUN_LOG_PAGE_SIZE, RUN_LOG_WINDOW_BYTES, type RunLogLine } from './run-log-window'
 
 // The daemon's scanner caps each line, including the delimiter, at 16 MiB.
@@ -18,7 +18,6 @@ const REQUEST_TIMEOUT_MS = 10_000
 interface RunLogRequest {
   taskId: string
   runId: number
-  token: string
   signal: AbortSignal
   fetchImpl?: typeof fetch
 }
@@ -97,7 +96,7 @@ async function readText(response: Response, deadline: RequestDeadline, cap: numb
 }
 
 async function getRunLog<T>(
-  { taskId, runId, token, signal, fetchImpl = fetch }: RunLogRequest,
+  { taskId, runId, signal, fetchImpl = fetch }: RunLogRequest,
   query: string,
   accept: string,
   read: (response: Response, deadline: RequestDeadline) => Promise<T>,
@@ -109,9 +108,9 @@ async function getRunLog<T>(
   try {
     pending = fetchImpl(`/api/v1/tasks/${encodeURIComponent(taskId)}/runs/${runId}/logs?${query}`, {
       method: 'GET',
-      headers: { ...authorizationHeaders(token), Accept: accept },
+      headers: { Accept: accept },
       signal: deadline.signal,
-      credentials: 'omit',
+      credentials: 'same-origin',
       cache: 'no-store',
       redirect: 'error',
     })
@@ -122,9 +121,9 @@ async function getRunLog<T>(
         body = await readText(response, deadline, MAX_ERROR_BYTES, 'run log error response')
       } catch (cause) {
         signal.throwIfAborted()
-        throw knownStatusBodyFailure(response.status, cause, token)
+        throw knownStatusBodyFailure(response.status, cause)
       }
-      throw parseDaemonError(response.status, body, token)
+      throw parseDaemonError(response.status, body)
     }
     const result = await read(response, deadline)
     signal.throwIfAborted()
@@ -133,7 +132,7 @@ async function getRunLog<T>(
     if (response && !response.bodyUsed) void response.body?.cancel().catch(() => {})
     if (!response) void pending?.then((late) => late.body?.cancel()).catch(() => {})
     signal.throwIfAborted()
-    throw response ? asApiFailure(cause, token) : networkFailure(cause, token)
+    throw response ? asApiFailure(cause) : networkFailure(cause)
   } finally {
     deadline.dispose()
   }

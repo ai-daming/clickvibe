@@ -67,6 +67,7 @@ func TestIntakeCardJSONPhaseHeaders(t *testing.T) {
 		{"merging", "点点正在合并 PR", "wathet"},
 		{"needs_input", "等待补充信息", "orange"},
 		{"ready_to_merge", "等待合并审批", "orange"},
+		{"queued", "等待调度", "grey"},
 		{"reconcile", "需要人工核对", "red"},
 		{"merged", "已完成并合并", "green"},
 		{"cancelled", "本轮处理结束", "grey"},

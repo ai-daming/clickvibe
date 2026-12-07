@@ -1,8 +1,10 @@
-import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
-import type { ComponentType } from 'react'
+import { BarChart3, BellRing, CheckCircle2, ListTodo, Settings2, TriangleAlert } from 'lucide-react'
+import { type ComponentType, useState } from 'react'
 import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
 import type { NodeInfo } from '@/api/node'
 import { useNodeInfo } from '@/api/use-node-info'
+import { AccountMenu } from '@/components/account-menu'
+import { ChangePasswordDialog } from '@/components/change-password'
 import { CommandPalette } from '@/components/command-palette'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { StreamStatusPill } from '@/components/stream-status-pill'
@@ -12,7 +14,7 @@ import { formatDaemonVersion } from '@/lib/format-daemon-version'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { useEventStream } from '@/stream/use-event-stream'
-import { ThemeSelect } from '@/theme/theme-control'
+import { ThemeSelect, useTheme } from '@/theme/theme-control'
 
 interface NavItem {
   to: string
@@ -40,16 +42,24 @@ const NAV_ITEMS: NavItem[] = [
  * navigation and its reserved bottom padding disappear while the one-line
  * header keeps the stream connection feedback visible. The desktop sidebar
  * is unaffected.
+ *
+ * Account actions (change password, sign out) live in the account menu:
+ * sidebar footer on desktop, header avatar on mobile. Account-scoped
+ * feedback renders once at shell level so it is visible on both layouts.
  */
 export function AppShell() {
   const { status, reconnect } = useEventStream()
-  const logout = useSessionStore((s) => s.logout)
+  const [passwordOpen, setPasswordOpen] = useState(false)
   const { pathname } = useLocation()
   const { data: node } = useNodeInfo()
+  const { resolved } = useTheme()
+  const wordmarkSrc = `/clickvibe-logo-${resolved}.svg`
   const isTaskDetail = matchPath('/tasks/:id', pathname) !== null
 
   return (
     <div className="flex h-dvh bg-background">
+      {!passwordOpen && <AccountNotice />}
+      <ChangePasswordDialog open={passwordOpen} onOpenChange={setPasswordOpen} />
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded focus:bg-primary focus:min-h-10 focus:px-3 focus:py-2 focus:text-primary-foreground"
@@ -59,13 +69,10 @@ export function AppShell() {
 
       {/* Desktop sidebar */}
       <aside className="hidden w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar sm:flex">
-        <div className="flex items-center gap-2 px-4 pb-3 pt-4">
-          <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <MousePointerClick aria-hidden className="size-4" />
-          </span>
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-semibold">ClickVibe</span>
-            <span className="block truncate text-xs text-muted-foreground">Web Console</span>
+        <div className="flex flex-col gap-1 px-4 pb-3 pt-4">
+          <BrandWordmark key={wordmarkSrc} src={wordmarkSrc} className="h-10 w-[152px]" testId="shell-wordmark" />
+          <span className="block truncate text-xs text-muted-foreground" data-testid="shell-subtitle">
+            Web Console
           </span>
         </div>
         <nav aria-label="Primary" data-testid="sidebar-nav" className="flex-1 space-y-1 overflow-y-auto px-2 py-2">
@@ -90,16 +97,7 @@ export function AppShell() {
         <div className="border-t border-sidebar-border px-3 py-3">
           <NodeIdentity node={node} />
           <ThemeSelect testId="theme-select-sidebar" className="mt-2" />
-          <Button
-            variant="outline"
-            size="sm"
-            className="mt-2 w-full justify-start"
-            onClick={logout}
-            data-testid="logout"
-          >
-            <LogOut aria-hidden className="size-4" />
-            Sign out
-          </Button>
+          <AccountMenu onChangePassword={() => setPasswordOpen(true)} />
         </div>
       </aside>
 
@@ -107,10 +105,12 @@ export function AppShell() {
         {/* Node status bar (desktop) / one-line header (mobile) */}
         <header className="flex h-12 shrink-0 items-center gap-2 overflow-hidden whitespace-nowrap border-b bg-card px-3 sm:h-14 sm:px-4">
           <span className="flex min-w-0 items-center gap-1.5 sm:hidden">
-            <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
-              <MousePointerClick aria-hidden className="size-3.5" />
-            </span>
-            <span className="shrink-0 truncate text-sm font-semibold">ClickVibe</span>
+            <BrandWordmark
+              key={wordmarkSrc}
+              src={wordmarkSrc}
+              className="h-[30px] w-28"
+              testId="shell-wordmark-mobile"
+            />
             {node && (
               <span className="min-w-0 truncate text-xs text-muted-foreground" data-testid="mobile-node-version">
                 {formatDaemonVersion(node.version)}
@@ -121,16 +121,7 @@ export function AppShell() {
           <span className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
             <CommandPalette />
             <StreamStatusPill status={status} />
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="Sign out"
-              onClick={logout}
-              className="sm:hidden"
-              data-testid="logout-mobile"
-            >
-              <LogOut aria-hidden className="size-4" />
-            </Button>
+            <AccountMenu mobile onChangePassword={() => setPasswordOpen(true)} />
           </span>
         </header>
 
@@ -192,6 +183,51 @@ export function AppShell() {
         )}
       </div>
     </div>
+  )
+}
+
+/**
+ * Global toast for account-scoped feedback (sign-out and password change
+ * results). Fixed placement keeps it visible above the header on mobile
+ * and desktop alike, no matter which surface triggered it.
+ */
+function AccountNotice() {
+  const notice = useSessionStore((s) => s.accountNotice)
+  if (notice === null) return null
+  return (
+    <div
+      role={notice.kind === 'error' ? 'alert' : 'status'}
+      data-testid="account-notice"
+      className={cn(
+        'fixed inset-x-3 top-14 z-50 max-w-sm rounded-lg border p-3 text-sm shadow-lg sm:inset-x-auto sm:right-4 sm:top-16 sm:w-96',
+        notice.kind === 'error'
+          ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300'
+          : 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-300',
+      )}
+    >
+      <div className="flex items-start gap-2">
+        {notice.kind === 'error' ? (
+          <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+        ) : (
+          <CheckCircle2 aria-hidden className="mt-0.5 size-4 shrink-0" />
+        )}
+        <p className="min-w-0 wrap-anywhere">{notice.message}</p>
+      </div>
+    </div>
+  )
+}
+
+/** Keyed by source so a theme change resets the image error state. */
+function BrandWordmark({ src, className, testId }: { src: string; className: string; testId: string }) {
+  const [failed, setFailed] = useState(false)
+  return (
+    <span data-testid={testId} className={cn('inline-flex shrink-0 items-center', className)}>
+      {failed ? (
+        <span className="text-sm font-semibold">ClickVibe</span>
+      ) : (
+        <img src={src} alt="ClickVibe" className="h-full w-full object-contain" onError={() => setFailed(true)} />
+      )}
+    </span>
   )
 }
 

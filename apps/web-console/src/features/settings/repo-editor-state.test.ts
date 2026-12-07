@@ -10,7 +10,7 @@ const other = 'owner/other'
 const token = 'private-console-token'
 const draft = '{"required_label":"requested"}'
 const original = { required_label: 'original' }
-let session = { sessionId: 1, token }
+let session = { sessionId: 1 }
 
 function getState(name = repo, sessionId = session.sessionId) {
   return queryClient.getQueryData<RepoEditorState>(repoEditorOptions(sessionId, name).queryKey)
@@ -29,7 +29,7 @@ function edit(name = repo) {
 
 function save(name = repo) {
   return saveRepoEditor(queryClient, session, name, ({ override, etag }) =>
-    saveRepoConfig({ repo: name, token }, override, etag),
+    saveRepoConfig({ repo: name }, override, etag),
   )
 }
 
@@ -54,12 +54,12 @@ function promiseResponse() {
 }
 
 beforeEach(() => {
-  session = { sessionId: 1, token }
+  session = { sessionId: 1 }
   useSessionStore.setState({ phase: 'ready', ...session })
 })
 
 afterEach(() => {
-  useSessionStore.getState().logout()
+  useSessionStore.getState().expire()
   queryClient.clear()
   vi.unstubAllGlobals()
   vi.useRealTimers()
@@ -162,35 +162,23 @@ describe('session repository editor state', () => {
     leaveAgain()
   })
 
-  it('does not restore a pending draft or settle it into a new login using the same token', async () => {
+  it('does not restore a pending draft or settle it into a new login using the same username', async () => {
     const { pending, release } = promiseResponse()
     const fetch = vi
       .fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(configResponse())
       .mockReturnValueOnce(pending)
-      .mockResolvedValueOnce(
-        Response.json({
-          node_id: 'fixture',
-          version: '1',
-          healthy: true,
-          slots: { used: 0, capacity: 1 },
-          draining: false,
-          active_runners: 0,
-          unattached_runners: 0,
-          repos: [repo],
-          backends: {},
-        }),
-      )
+      .mockResolvedValueOnce(Response.json({ id: 1, username: 'admin', role: 'admin' }))
       .mockResolvedValueOnce(configResponse({ required_label: 'new session' }, '"new-session"'))
     vi.stubGlobal('fetch', fetch)
     await read()
     edit()
     const saving = save()
     const oldId = session.sessionId
-    useSessionStore.getState().logout()
+    useSessionStore.getState().expire()
     expect(getState()).toBeUndefined()
-    expect(await useSessionStore.getState().login(token)).toBe(true)
-    session = { sessionId: useSessionStore.getState().sessionId, token }
+    expect(await useSessionStore.getState().login('admin', token)).toBe(true)
+    session = { sessionId: useSessionStore.getState().sessionId }
     expect(session.sessionId).not.toBe(oldId)
     await read()
     release(errorResponse(500, 'Late failure'))
@@ -198,7 +186,7 @@ describe('session repository editor state', () => {
     expect(getState(repo, oldId)).toBeUndefined()
     expect(getState()).toMatchObject({ draft: { etag: '"new-session"' } })
     expect(getState()?.notice).toBeUndefined()
-    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT', 'GET', 'GET'])
+    expect(fetch.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT', 'POST', 'GET'])
   })
 
   it('retains a definite HTTP 400 diagnostic and draft without requiring Refresh', async () => {

@@ -838,7 +838,6 @@ async function recoverTaskAttention(
   epoch: number,
   controller: AbortController,
 ): Promise<void> {
-  const token = useSessionStore.getState().token ?? ''
   for (let attempt = 1; attempt <= RECOVERY_ATTEMPTS; attempt++) {
     if (attempt > 1) {
       await recoverySleep(RECOVERY_BACKOFF_MS, controller.signal)
@@ -848,12 +847,12 @@ async function recoverTaskAttention(
     if (captured === undefined) return // task moved on; the next commit re-evaluates
     let detail: TaskDetail
     try {
-      detail = await fetchTaskDetail(token, pending.id, recoveryHooks.fetchImpl, controller.signal)
+      detail = await fetchTaskDetail(pending.id, recoveryHooks.fetchImpl, controller.signal)
     } catch (cause: unknown) {
       if (controller.signal.aborted || timeline.epoch !== epoch) return
       const session = useSessionStore.getState()
-      if (session.sessionId !== sessionId) return
-      const failure = asApiFailure(cause, token)
+      if (session.phase !== 'ready' || session.sessionId !== sessionId) return
+      const failure = asApiFailure(cause)
       if (failure.kind === 'unauthorized') {
         session.expire(describeSessionFailure(failure))
         return

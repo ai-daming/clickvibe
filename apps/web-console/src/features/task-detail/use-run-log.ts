@@ -52,7 +52,6 @@ export function matchesRunLogEvent(message: SSEMessage, taskId: string, runId: n
 
 interface RunLogIdentity {
   sessionId: number
-  token: string
   taskId: string
   runId: number
   /** Seed: runs with starting/running status publish their first page live. */
@@ -65,7 +64,7 @@ function canRefetch(failure: ApiFailure) {
   )
 }
 
-export function createRunLogResource({ sessionId, token, taskId, runId, active }: RunLogIdentity) {
+export function createRunLogResource({ sessionId, taskId, runId, active }: RunLogIdentity) {
   const listeners = new Set<() => void>()
   let snapshot = emptySnapshot
   let logRequest: { operation: Operation; controller: AbortController } | undefined
@@ -77,7 +76,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId, active }
 
   const isCurrent = () => {
     const session = useSessionStore.getState()
-    return session.sessionId === sessionId && session.token === token
+    return session.phase === 'ready' && session.sessionId === sessionId
   }
 
   function update(patch: Partial<RunLogSnapshot>) {
@@ -86,7 +85,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId, active }
   }
 
   function failure(cause: unknown): ApiFailure {
-    const diagnostic = asApiFailure(cause, token)
+    const diagnostic = asApiFailure(cause)
     if (diagnostic.kind === 'unauthorized') useSessionStore.getState().expire(describeSessionFailure(diagnostic))
     return diagnostic
   }
@@ -114,7 +113,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId, active }
     const { signal } = controller
     logRequest = { operation, controller }
     const current = () => !signal.aborted && isCurrent() && logRequest?.controller === controller
-    const request = { taskId, runId, token, signal }
+    const request = { taskId, runId, signal }
     const visible = snapshot.window
     const end = windowEnd(visible)
     const olderEnd = operation === 'older' ? visible.start : undefined
@@ -216,7 +215,7 @@ export function createRunLogResource({ sessionId, token, taskId, runId, active }
     promptRequest = controller
     update({ prompt: { loading: true } })
     try {
-      const value = await fetchRunPrompt({ token, taskId, runId, signal })
+      const value = await fetchRunPrompt({ taskId, runId, signal })
       if (!signal.aborted && isCurrent()) update({ prompt: { value, loading: false } })
     } catch (cause) {
       if (signal.aborted || !isCurrent()) return
@@ -289,15 +288,15 @@ export function createRunLogResource({ sessionId, token, taskId, runId, active }
 
 export function useRunLog(taskId: string, runId: number, showPrompt: boolean, active: boolean) {
   const sessionId = useSessionStore((state) => state.sessionId)
-  const token = useSessionStore((state) => state.token)
+  const ready = useSessionStore((state) => state.phase === 'ready')
   const resource = useMemo(
     () =>
-      token && Number.isSafeInteger(runId) && runId > 0
-        ? createRunLogResource({ sessionId, token, runId, taskId, active })
+      ready && Number.isSafeInteger(runId) && runId > 0
+        ? createRunLogResource({ sessionId, runId, taskId, active })
         : undefined,
     // Default-follow is seeded once per identity (session/task/run): a
     // status-only prop change must retain the resource, window and intent.
-    [sessionId, token, runId, taskId],
+    [sessionId, ready, runId, taskId],
   )
   const snapshot = useSyncExternalStore(
     resource?.subscribe ?? subscribeEmpty,

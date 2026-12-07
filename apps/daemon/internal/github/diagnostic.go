@@ -164,6 +164,8 @@ var (
 	// Assignments allow a qualified prefix ending in _ or -, for example
 	// ACCESS_TOKEN, SERVICE_API_KEY and "prod-api-key".
 	credentialAssignmentKey  = `(?:[a-z0-9_-]*[_-])?(?:token|api[_-]?key)`
+	credentialKeyName        = credentialAssignmentKey + `|` + privateKeyName
+	credentialPrivateKey     = regexp.MustCompile(`(?i)\b` + privateKeyName + credentialKeyQuote + credentialSeparator + `[:=]`)
 	credentialAuthHeaderKey  = regexp.MustCompile(`(?im)\b(?:bearer` + credentialValueSpacing + `|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
 	credentialAssignKey      = regexp.MustCompile(`(?im)\b` + credentialAssignmentKey + credentialKeyQuote + credentialSeparator + `[:=]`)
 	credentialTokenSchemeKey = regexp.MustCompile(`(?im)\btoken` + credentialValueSpacing)
@@ -177,11 +179,11 @@ var (
 	// credentialNextKey recognizes the next UNQUOTED credential key sitting
 	// directly in a candidate's value slot (any casing, qualified or bare);
 	// quoted keys chain through parseCredentialValue's quoted branch.
-	credentialNextKey = regexp.MustCompile(`(?i)\A["'` + "`" + `]?` + credentialSeparator + `(?:(?:bearer|token)` + credentialValueSpacing + `|` + credentialAssignmentKey + credentialKeyQuote + credentialSeparator + `[:=]|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
+	credentialNextKey = regexp.MustCompile(`(?i)\A["'` + "`" + `]?` + credentialSeparator + `(?:(?:bearer|token)` + credentialValueSpacing + `|(?:` + credentialKeyName + `)` + credentialKeyQuote + credentialSeparator + `[:=]|authorization` + credentialKeyQuote + credentialSeparator + `[:=])`)
 	// A quoted form closing straight into an assignment separator chains
 	// only when its content is itself a credential key ("token":, "api_token":,
 	// "api_key":).
-	quotedCredentialKeyShape = regexp.MustCompile(`(?i)\A(?:` + credentialAssignmentKey + `|authorization)\z`)
+	quotedCredentialKeyShape = regexp.MustCompile(`(?i)\A(?:` + credentialKeyName + `|authorization)\z`)
 
 	// gh OAuth tokens (ghp_/gho_/ghu_/ghs_/ghr_ prefixes) and fine-grained
 	// PATs, including suffixes that contain underscores. The whole token is
@@ -196,6 +198,7 @@ var (
 const (
 	authHeaderValue           = iota // Authorization: [Bearer/Basic/Token] <value>
 	credentialAssignmentValue        // …TOKEN[:=] <value>
+	privateKeyValue                  // …PRIVATE_KEY[:=] <value>
 	tokenSchemeValue                 // token <value>; bare words are screened
 	basicSchemeValue                 // Basic <value>; audit-only standalone form
 )
@@ -207,6 +210,7 @@ var credentialKeyCandidates = []struct {
 }{
 	{credentialAuthHeaderKey, authHeaderValue},
 	{credentialAssignKey, credentialAssignmentValue},
+	{credentialPrivateKey, privateKeyValue},
 	{credentialTokenSchemeKey, tokenSchemeValue},
 }
 
@@ -272,7 +276,7 @@ func separatorRun(text string) int {
 // scanQuotedCredential measures one quoted credential form starting at the
 // quote at. Escapes are honored for the straight quote forms; the backtick
 // form is a plain scan, matching the grammar's quoted-value class.
-func scanQuotedCredential(text string, at int) (close int, closed bool) {
+func scanQuotedCredential(text string, at int, doubleSingleQuote bool) (close int, closed bool) {
 	q := text[at]
 	for i := at + 1; i < len(text); i++ {
 		if q != '`' && text[i] == '\\' {
@@ -280,6 +284,10 @@ func scanQuotedCredential(text string, at int) (close int, closed bool) {
 			continue
 		}
 		if text[i] == q {
+			if doubleSingleQuote && q == '\'' && i+1 < len(text) && text[i+1] == q {
+				i++ // YAML single-quoted scalars escape a quote by doubling it.
+				continue
+			}
 			return i, true
 		}
 	}
@@ -341,7 +349,7 @@ func scanBracketedCredential(text string, at int) (close int, closed bool) {
 	var stack []byte
 	for i := at; i < len(text); i++ {
 		if q := text[i]; q == '"' || q == '\'' || q == '`' {
-			end, ok := scanQuotedCredential(text, i)
+			end, ok := scanQuotedCredential(text, i, false)
 			if !ok {
 				return -1, false // unclosed quote: incomplete
 			}
@@ -395,7 +403,7 @@ func CredentialSpans(text string, includeStandaloneBasic bool) []CredentialSpan 
 // stripped view would delete, i.e. one no whitespace class covers.
 func hasNonSpaceControl(detail string) bool {
 	for _, r := range detail {
-		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+		if (unicode.IsControl(r) && !unicode.IsSpace(r)) || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -411,7 +419,7 @@ func credentialControlViews(detail string) (compact, separated string, positions
 	positions = make([]int, 0, len(detail))
 	for i := 0; i < len(detail); {
 		r, size := utf8.DecodeRuneInString(detail[i:])
-		if unicode.IsControl(r) && !unicode.IsSpace(r) {
+		if (unicode.IsControl(r) && !unicode.IsSpace(r)) || unicode.Is(unicode.Cf, r) {
 			for j := i; j < i+size; j++ {
 				spaced[j] = ' '
 			}
@@ -429,7 +437,7 @@ func credentialControlViews(detail string) (compact, separated string, positions
 // credentialSpans matches one view. It discovers keys independently so an
 // empty value cannot consume the next credential key.
 func credentialSpans(text string, includeStandaloneBasic bool) []CredentialSpan {
-	var spans []CredentialSpan
+	spans := privatePEMSpans(text)
 	add := func(start, end int) {
 		if start < 0 || end > len(text) || start >= end {
 			return
@@ -474,6 +482,10 @@ func parseCredentialValue(text string, boundary, family int) (start, end int, ok
 	if at >= len(text) {
 		return 0, 0, false
 	}
+	if family == privateKeyValue && text[at] == '`' {
+		start, end := privateKeyBacktickValue(text, at)
+		return start, end, start < end
+	}
 	if q := text[at]; q == '"' || q == '\'' || q == '`' {
 		// A quoted form: a value is consumed whole with its delimiters kept
 		// readable; an unclosed quote fails closed — the value extends to
@@ -481,7 +493,7 @@ func parseCredentialValue(text string, boundary, family int) (start, end int, ok
 		// closes straight into an assignment separator and its content is
 		// itself a credential key ("token":), it is that next key, not a
 		// value, and it matches on its own.
-		close, closed := scanQuotedCredential(text, at)
+		close, closed := scanQuotedCredential(text, at, family == privateKeyValue)
 		if !closed {
 			return at, len(text), true
 		}
@@ -490,9 +502,21 @@ func parseCredentialValue(text string, boundary, family int) (start, end int, ok
 			quotedCredentialKeyShape.MatchString(text[at+1:close]) {
 			return 0, 0, false
 		}
+		if family == privateKeyValue && privateKeyQuotedSuffix(text[close+1:]) {
+			return at, len(text), true
+		}
 		return at + 1, close, true
 	}
-	if family == authHeaderValue || family == credentialAssignmentValue {
+	if family == privateKeyValue && strings.HasPrefix(text[at:], "-----") {
+		if loc := privatePEMMarker.FindStringSubmatchIndex(text[at:]); loc != nil &&
+			loc[0] == 0 && strings.EqualFold(text[at+loc[2]:at+loc[3]], "BEGIN") {
+			return 0, 0, false // the PEM span owns this value
+		}
+	}
+	if family == privateKeyValue && strings.HasPrefix(text[at:], "<<") {
+		return at, len(text), true
+	}
+	if family == authHeaderValue || family == credentialAssignmentValue || family == privateKeyValue {
 		if bracketCloser(text[at]) != 0 {
 			// An explicit assignment may carry a bracketed object-like value
 			// (<…>, […], {…}, (…)); it must not fall through unmasked.
@@ -509,11 +533,17 @@ func parseCredentialValue(text string, boundary, family int) (start, end int, ok
 	if credentialNextKey.MatchString(text[at:]) {
 		return 0, 0, false
 	}
+	if family == privateKeyValue && strings.HasPrefix(text[at:], ">") {
+		return at, len(text), true
+	}
 	if len(credentialPlainValue.FindStringIndex(text[at:])) != 2 {
 		return 0, 0, false
 	}
 	_, headSize := utf8.DecodeRuneInString(text[at:])
 	end = scanPlainCredential(text, at+headSize)
+	if family == privateKeyValue && ambiguousPrivateKeyValue(text, boundary, at, end) {
+		return at, len(text), true
+	}
 	if family == tokenSchemeValue {
 		// A bare single word following "token" can be part of the diagnosis
 		// or instructions: trailing sentence punctuation is stripped solely

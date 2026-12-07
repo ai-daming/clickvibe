@@ -71,8 +71,11 @@ export function useTaskActions(taskId: string) {
   ): Promise<void> => {
     if (busy.current) return
     const session = useSessionStore.getState()
-    if (session.token === null) return
-    const isCurrentSession = () => useSessionStore.getState().sessionId === session.sessionId
+    if (session.phase !== 'ready') return
+    const isCurrentSession = () => {
+      const current = useSessionStore.getState()
+      return current.phase === 'ready' && current.sessionId === session.sessionId
+    }
 
     // Reject clicks from a superseded render or an invalidated snapshot,
     // including a refresh that is paused or has failed with cached data.
@@ -116,11 +119,11 @@ export function useTaskActions(taskId: string) {
     setWrite((current) => ({ ...current, busyAction: action.id, failure: null }))
     let failure: ActionFailureView | null = null
     try {
-      await postTaskAction({ token: session.token, taskId, endpoint: action.endpoint, body, idempotencyKey: key })
+      await postTaskAction({ taskId, endpoint: action.endpoint, body, idempotencyKey: key })
       held.current.delete(intent)
     } catch (cause) {
       if (!isCurrentSession()) return
-      const diagnostic = asApiFailure(cause, session.token)
+      const diagnostic = asApiFailure(cause)
       if (diagnostic.kind === 'unauthorized') {
         useSessionStore.getState().expire(describeSessionFailure(diagnostic))
         return
