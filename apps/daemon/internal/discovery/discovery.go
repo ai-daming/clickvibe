@@ -352,14 +352,21 @@ func (s *Scanner) Scan(ctx context.Context, repo config.Repo) error {
 		if s.depsSatisfied(ctx, repo, key, deps, &checks) {
 			state = StateQueued
 		}
+		// Record the declared task-level base branch (issue #338): discovery
+		// only parses the metadata; Git syntax and remote existence checks
+		// stay in the execution phase. An empty branch with a non-empty
+		// diagnostic marks a broken declaration for Attention at execution.
+		baseBranch, baseBranchErr := issue.ParseBaseBranch(is.Body)
 		tasks = append(tasks, store.Task{
-			IssueKey:    key,
-			Repo:        repo.Repo,
-			IssueNumber: is.Number,
-			Title:       is.Title,
-			State:       state,
-			CreatedAt:   is.CreatedAt,
-			DependsOn:   deps,
+			IssueKey:        key,
+			Repo:            repo.Repo,
+			IssueNumber:     is.Number,
+			Title:           is.Title,
+			State:           state,
+			CreatedAt:       is.CreatedAt,
+			DependsOn:       deps,
+			BaseBranch:      baseBranch,
+			BaseBranchError: baseBranchErr,
 		})
 	}
 

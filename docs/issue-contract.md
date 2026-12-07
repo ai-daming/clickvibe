@@ -62,6 +62,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
   - 正文包含 `<!-- clickvibe:ignore -->`。
 - **准入标签**：若目标仓库配置了 `required_label`，则仅在打上该标签后进入队列。
 - **依赖门控**：正文中的 `Depends-on: #N`（或跨仓 `owner/repo#N`）与原生 Sub-Issues 未关闭前，任务停留在 `waiting_deps`（不占并发槽位）。
+- **目标分支**。可在 Issue 正文中添加一条独立的纯文本元数据行 `Base Branch: <branch>`，例如 `Base Branch: release/2.x`。分支名写成一个无空白的值，元数据行放在列表、引用、代码块和 HTML 注释之外。沿用仓库的 `base_branch` 时省略整行。显式留空、重复声明或格式错误会在执行时进入 Attention。
+  - Discovery 首次保存任务时记录该声明。请在 Issue 首次进入调度前确定目标；后续重扫和正文编辑不会改写已记录的声明。执行阶段校验目标分支的格式和远端存在性，并持久化绑定实际目标。详见 Daemon 设计 §3.3 和 §6.4。
 
 ---
 
@@ -70,7 +72,7 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 | 影响分类 | ClickVibe 中的典型触发项 | 下游影响 |
 | :--- | :--- | :--- |
 | `framingAffecting` | 改变问题动机、推翻原问题证据或业务目标 | 需重新确认需求合理性；已有设计/实现/Review 均失效 |
-| `contractAffecting` | 修改 Goal、Non-goals、AC 语义、直接依赖（`Depends-on`/Sub-Issues）、排除/准入标签 | 已有未合并实现与独立 Review 均需重新校验或返工 |
+| `contractAffecting` | 修改 Goal、Non-goals、AC 语义、直接依赖（`Depends-on`/Sub-Issues）、排除/准入标签、新增或移除或修改 `Base Branch` 声明 | 已有未合并实现与独立 Review 均需重新校验或返工 |
 | `designAffecting` | 修改架构影响级别、Design Doc 锚点、工程不变量、Schema/API/CLI 契约 | 已有架构确认与未合并实现/Review 需重新对齐 |
 | `acceptanceEvidence` | 勾选 AC Checkbox 并补充对应 PR/测试/日志证据（不改 AC 语义） | 不使既有 Review 失效 |
 | `historyOnly` | 仅追加调查记录、进展、风险或决策背景评论 | 不改正文契约，不强制升级旧 Issue 格式 |
@@ -95,6 +97,8 @@ Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产
 ## 6. 标准 Issue 模板
 
 ```markdown
+<!-- 可选。需要覆写仓库默认分支时，在注释之外单独一行填写 Base Branch: release/2.x -->
+
 ## Problem & Evidence
 - <背景与需要解决的问题；附上可核对的事实锚点（代码路径、日志、设计文档或关联 Issue）>
 

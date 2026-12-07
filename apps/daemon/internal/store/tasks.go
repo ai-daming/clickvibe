@@ -19,6 +19,9 @@ type Task struct {
 	State                  string    `json:"state"`
 	DependsOn              []string  `json:"depends_on"`
 	Branch                 string    `json:"branch,omitempty"`
+	BaseBranch             string    `json:"base_branch"`
+	BaseBranchError        string    `json:"base_branch_error,omitempty"`
+	EffectiveBaseBranch    string    `json:"effective_base_branch,omitempty"`
 	PRNumber               int       `json:"pr_number,omitempty"`
 	PRURL                  string    `json:"pr_url,omitempty"`
 	PRBody                 string    `json:"-"`
@@ -48,7 +51,7 @@ const taskFields = `id, issue_key, repo, issue_number, title, state, depends_on_
 	ci_repair_rounds, consecutive_design_trips, steering_json,
 	reconcile_reason, created_at, updated_at, revision, resume_state, lead_session_id,
 	pending_effect, reviewed_base_sha, reply_text, review_report, approved_sha, reconcile_action,
-	setup_complete, pr_body`
+	setup_complete, pr_body, base_branch, base_branch_error, effective_base_branch`
 
 type rowScanner interface {
 	Scan(...any) error
@@ -64,7 +67,8 @@ func readTask(row rowScanner) (Task, error) {
 		&task.ConsecutiveDesignTrips, &steering, &task.ReconcileReason,
 		&createdAt, &updatedAt, &task.Revision, &task.ResumeState, &task.LeadSessionID, &task.PendingEffect,
 		&task.ReviewedBaseSHA, &task.ReplyText, &task.ReviewReport, &task.ApprovedSHA,
-		&task.ReconcileAction, &task.SetupComplete, &task.PRBody)
+		&task.ReconcileAction, &task.SetupComplete, &task.PRBody,
+		&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
 	if err != nil {
 		return Task{}, ifMissing(err)
 	}
@@ -177,14 +181,19 @@ func (tx *Tx) insertTask(task Task, now time.Time) error {
 	}
 	task.Steering = []string{}
 	task.CIRepairRounds = task.ciRepairRoundsForSave()
+	// Discovery cannot bind: the effective branch stays unbound, and any
+	// transient value is cleared before the discovery event is emitted.
+	task.EffectiveBaseBranch = ""
 	dependencies, err := encode(task.DependsOn)
 	if err != nil {
 		return err
 	}
 	result, err := tx.Exec(`INSERT INTO tasks(id,issue_key,repo,issue_number,title,state,depends_on_json,
-		created_at,updated_at,ci_repair_rounds) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_key) DO NOTHING`,
+		created_at,updated_at,ci_repair_rounds,base_branch,base_branch_error)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_key) DO NOTHING`,
 		task.ID, task.IssueKey, task.Repo, task.IssueNumber, task.Title, task.State,
-		dependencies, ns(task.CreatedAt), ns(now), task.CIRepairRounds)
+		dependencies, ns(task.CreatedAt), ns(now), task.CIRepairRounds,
+		task.BaseBranch, task.BaseBranchError)
 	if err != nil {
 		return err
 	}
@@ -222,25 +231,29 @@ func (tx *Tx) SaveTaskWithHumanReply(task *Task, reply HumanReply) error {
 }
 
 func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
+	// Reload the persisted branch fields for the task and its event. Discovery
+	// owns the declaration, and BindBaseBranch owns the effective branch.
 	steering, err := encode(task.Steering)
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
 	ciRepairRounds := task.ciRepairRoundsForSave()
-	result, err := tx.Exec(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
+	err = tx.QueryRow(`UPDATE tasks SET state=?,branch=?,pr_number=?,pr_url=?,reviewed_sha=?,
 		review_rounds=?,base_drift_rounds=?,ci_repair_rounds=?,consecutive_design_trips=?,
 		steering_json=?,reconcile_reason=?,updated_at=?,revision=revision+1,
 		resume_state=?,lead_session_id=?,pending_effect=?,reviewed_base_sha=?,reply_text=?,
-		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?`,
+		review_report=?,approved_sha=?,reconcile_action=?,setup_complete=?,pr_body=? WHERE id=? AND revision=?
+		RETURNING base_branch, base_branch_error, effective_base_branch`,
 		task.State, task.Branch, task.PRNumber, task.PRURL, task.ReviewedSHA, task.ReviewRounds,
 		task.BaseDriftRounds, ciRepairRounds, task.ConsecutiveDesignTrips, steering, task.ReconcileReason, ns(now),
 		task.ResumeState, task.LeadSessionID, task.PendingEffect, task.ReviewedBaseSHA, task.ReplyText, task.ReviewReport,
-		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody, task.ID, task.Revision)
-	if err != nil {
-		return err
+		task.ApprovedSHA, task.ReconcileAction, task.SetupComplete, task.PRBody, task.ID, task.Revision).
+		Scan(&task.BaseBranch, &task.BaseBranchError, &task.EffectiveBaseBranch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConflict
 	}
-	if err := requireOne(result); err != nil {
+	if err != nil {
 		return err
 	}
 	task.Revision++
@@ -257,6 +270,47 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 		}
 	}
 	return tx.Event("task.updated", task.ID, taskUpdatedEvent{Task: &eventTask, HumanReply: reply})
+}
+
+// BindBaseBranch pins the validated target and commits the task update event
+// in the same transaction. The caller supplies BaseBranch when declared or
+// the repository default when omitted. Subsequent calls with a nonblank
+// candidate return the stored target even if the default has changed.
+func (s *Store) BindBaseBranch(ctx context.Context, id, branch string) (string, error) {
+	var effective string
+	err := s.Change(ctx, func(tx *Tx) error {
+		task, err := tx.Task(id)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(branch) == "" {
+			return ErrBaseBranchRequired
+		}
+		if task.EffectiveBaseBranch != "" {
+			effective = task.EffectiveBaseBranch
+			return nil
+		}
+		if task.BaseBranchError != "" {
+			return ErrBaseBranchMetadata
+		}
+		if task.BaseBranch != "" && task.BaseBranch != branch {
+			return ErrBaseBranchMismatch
+		}
+		result, err := tx.Exec(`UPDATE tasks SET effective_base_branch=?
+			WHERE id=? AND effective_base_branch=''`, branch, id)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+		effective = branch
+		return tx.SaveTask(&task)
+	})
+	if err != nil {
+		return "", err
+	}
+	return effective, nil
 }
 
 func (tx *Tx) eventSteering(taskID, steering string) ([]string, error) {
