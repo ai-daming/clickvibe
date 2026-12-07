@@ -91,7 +91,8 @@ function shellLayoutReport(frame, mobile) {
 
   const header = d.querySelector('header')
   if (mobile) {
-    push(header && header.clientHeight <= 64, `mobile header one-line (h=${header ? header.clientHeight : 'n/a'}px)`)
+    const headerHeight = header?.getBoundingClientRect().height
+    push(headerHeight === 48, `mobile header one-line (h=${headerHeight ?? 'n/a'}px)`)
     push(header && header.scrollWidth <= header.clientWidth, 'mobile header no internal overflow')
 
     const tabs = d.querySelector('[data-testid="bottom-tabs"]')
@@ -164,6 +165,86 @@ async function runShellLayoutChecks() {
     )
   } catch (error) {
     mark('shell-layout-status', false, 'shell layout FAIL: ' + error.message)
+  }
+}
+
+function isVisible(element) {
+  const rect = element?.getBoundingClientRect()
+  return (
+    rect?.width > 0 && rect.height > 0 && element.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+  )
+}
+
+async function assertWordmark(frame, brandSelector, theme) {
+  const root = doc(frame).documentElement
+  const source = new URL(`/clickvibe-logo-${theme}.svg`, root.baseURI).href
+  return waitFor(function loadedWordmark() {
+    const logos = q(frame, brandSelector)?.querySelectorAll('img')
+    const image = logos?.[0]
+    if (
+      root.dataset.theme === theme &&
+      root.classList.contains('dark') === (theme === 'dark') &&
+      logos?.length === 1 &&
+      isVisible(image) &&
+      image.complete &&
+      image.naturalWidth > 0 &&
+      image.currentSrc === source &&
+      image.alt === 'ClickVibe' &&
+      !image.closest('[aria-hidden="true"], [inert]')
+    ) {
+      return image
+    }
+    return null
+  }, Boolean)
+}
+
+async function runBrandChecks() {
+  let context = ''
+  try {
+    for (const frame of frames) {
+      const mobile = frame !== $('frame-desk')
+      const brandSelector = mobile ? '[data-testid="shell-wordmark-mobile"]' : '[data-testid="shell-wordmark"]'
+      const themeSelectId = mobile ? 'theme-select-mobile' : 'theme-select-sidebar'
+      const select = q(frame, `[data-testid="${themeSelectId}"]`)
+      const W = win(frame)
+      const pickTheme = (theme) => {
+        select.value = theme
+        select.dispatchEvent(new W.Event('change', { bubbles: true }))
+      }
+      const checkTheme = (theme, phase) => {
+        context = `${W.innerWidth}px ${phase}`
+        pickTheme(theme)
+        return assertWordmark(frame, brandSelector, theme)
+      }
+      await checkTheme('light', 'light logo')
+      const darkImage = await checkTheme('dark', 'dark logo')
+
+      context = `${W.innerWidth}px image-error fallback`
+      const brand = q(frame, brandSelector)
+      const before = brand.getBoundingClientRect()
+      // Exercise the mounted React image error handler without a network error in the QA report.
+      darkImage.dispatchEvent(new W.Event('error'))
+      await waitFor(() => {
+        const fallback = brand.firstElementChild
+        return fallback?.tagName === 'SPAN' && fallback.textContent === 'ClickVibe' && isVisible(fallback)
+      }, Boolean)
+      const after = brand.getBoundingClientRect()
+      if (before.width !== after.width || before.height !== after.height || brand.scrollWidth > brand.clientWidth) {
+        throw new Error('fallback does not fit the original wordmark slot')
+      }
+      const layout = shellLayoutReport(frame, mobile)
+      if (!layout.ok) throw new Error(layout.lines.filter((line) => line.startsWith('FAIL')).join(' | '))
+      if (!mobile) {
+        const subtitle = q(frame, '[data-testid="shell-subtitle"]')
+        if (subtitle?.textContent !== 'Web Console' || !isVisible(subtitle)) {
+          throw new Error('missing visible Web Console subtitle')
+        }
+      }
+      await checkTheme('light', 'logo recovery')
+    }
+    mark('brand-status', true, 'brand ok')
+  } catch (error) {
+    mark('brand-status', false, `brand FAIL: ${context} ${error.message}`)
   }
 }
 
@@ -398,6 +479,9 @@ async function flowLogout() {
 
 $('btn-login').addEventListener('click', () => {
   void flowLogin()
+})
+$('btn-brand').addEventListener('click', () => {
+  void runBrandChecks()
 })
 $('btn-requests').addEventListener('click', () => {
   void flowRequests()
