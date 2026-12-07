@@ -9,10 +9,13 @@ tunnel: 00000000-0000-0000-0000-000000000000
 credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
 
 ingress:
-  # One loopback origin serves the whole site. cloudflared flushes
+  # One origin serves the whole site. cloudflared flushes
   # Content-Type text/event-stream responses live.
   - hostname: console.example.com
     service: http://127.0.0.1:7857
+    # For per-client login limits, provision the proxy directory and enable
+    # login_proxy with provider "cloudflare" first (see docs/design/daemon.md).
+    # Then replace the service above with unix:/run/clickvibe-proxy/control.sock.
     # Optional JWT validation on the origin hop. Keep commented until the
     # Access application exists, then insert your team name and AUD tag.
     # originRequest:
