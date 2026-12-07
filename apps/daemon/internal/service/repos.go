@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -69,6 +70,19 @@ func tag(payload []byte) string {
 	return fmt.Sprintf("\"%x\"", hash)
 }
 
+// IsStrongRepoETag reports whether s is one strong entity tag that can round-trip through JSON.
+func IsStrongRepoETag(s string) bool {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' || !utf8.ValidString(s) {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		if b := s[i]; b <= ' ' || b == '"' || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func withOverride(base config.Repo, override store.Override, err error) (config.Repo, string, error) {
 	if errors.Is(err, store.ErrNotFound) {
 		payload, err := persistedConfig(base)
@@ -78,7 +92,11 @@ func withOverride(base config.Repo, override store.Override, err error) (config.
 		return config.Repo{}, "", err
 	}
 	repo, err := base.WithOverride(override.Payload)
-	return repo, override.ETag, err
+	etag := override.ETag
+	if !IsStrongRepoETag(etag) {
+		etag = tag(override.Payload)
+	}
+	return repo, etag, err
 }
 
 func (r Repos) Update(_ context.Context, tx *store.Tx, name, expected string, payload []byte) (config.Repo, string, error) {
@@ -103,6 +121,7 @@ func (r Repos) Update(_ context.Context, tx *store.Tx, name, expected string, pa
 		return config.Repo{}, "", err
 	}
 	next := tag(data)
+	// The store compares the raw token, which may differ from the exposed tag.
 	err = tx.PutOverride(base.Repo, overlay.ETag, store.Override{Payload: data, ETag: next})
 	return updated, next, err
 }

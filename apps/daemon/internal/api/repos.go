@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -44,6 +45,12 @@ func (s *server) handlePutRepoConfig(w http.ResponseWriter, r *http.Request) {
 	ifMatch := r.Header.Get("If-Match")
 	if ifMatch == "" {
 		writeError(w, http.StatusBadRequest, "missing_if_match", "If-Match header is required")
+		return
+	}
+	// Exactly one header value carrying one RFC strong quoted opaque tag;
+	// rejected before the body or the idempotency journal are touched.
+	if values := r.Header.Values("If-Match"); len(values) != 1 || !service.IsStrongRepoETag(values[0]) {
+		writeError(w, http.StatusBadRequest, "invalid_if_match", "If-Match must be a single strong ETag")
 		return
 	}
 
