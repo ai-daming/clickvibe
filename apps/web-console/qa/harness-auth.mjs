@@ -8,6 +8,7 @@ import { OPEN_ATTENTION_PROMPT, TASK_ID } from './task-detail-fixture.mjs'
 
 const WRONG_PASSWORD = 'qa-fixture-wrong-password'
 const NEXT_PASSWORD = 'qa-fixture-updated-password'
+const LOST_ACK_PASSWORD = 'qa-fixture-reconciled-password'
 const STREAM = '/api/v1/events/stream'
 const frame = document.createElement('iframe')
 frame.title = 'Console under test'
@@ -114,6 +115,44 @@ function assertCookieHidden() {
       .some((cookie) => cookie.trim().startsWith('clickvibe_session=')),
     'Session cookie is visible to script',
   )
+}
+
+async function verifyPasswordInIsolatedContext() {
+  const isolated = document.createElement('iframe')
+  isolated.title = 'Isolated sign-in verification'
+  isolated.credentialless = true
+  isolated.style.display = 'none'
+  let loaded = false
+  isolated.addEventListener(
+    'load',
+    () => {
+      loaded = true
+    },
+    { once: true },
+  )
+  isolated.src = '/qa/healthz'
+  document.body.append(isolated)
+  try {
+    await waitFor('isolated sign-in context', () => loaded)
+    const window = isolated.contentWindow
+    const readStatus = async () => (await window.fetch('/api/v1/auth/status', { cache: 'no-store' })).json()
+    check(!(await readStatus()).authenticated, 'Verification context shared the console cookie')
+    const response = await window.fetch('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: USERNAME, password: LOST_ACK_PASSWORD }),
+    })
+    check(response.status === 200, 'Password from the unacknowledged write could not sign in')
+    check((await response.json()).username === USERNAME, 'Verification signed into a different account')
+    check((await readStatus()).authenticated, 'Verification context did not receive its own session cookie')
+    const verification = (await authEntries('login')).at(-1)
+    check(
+      verification?.passwordMatches && !verification.sessionPresent && !verification.authorizationPresent,
+      'Verification sign-in did not use an isolated cookie jar',
+    )
+  } finally {
+    isolated.remove()
+  }
 }
 
 async function stage(id, fn) {
@@ -323,6 +362,49 @@ async function run() {
     check((await status()).authenticated, 'Password change ended the current session')
   })
 
+  await stage('applied-password-lost-ack', async () => {
+    await api('/qa/auth-lose-next-password-ack', 'POST')
+    await account('change-password')
+    await waitFor('fresh password form', () => q('current-password'))
+    fill('current-password', NEXT_PASSWORD)
+    fill('new-password', LOST_ACK_PASSWORD)
+    fill('confirm-new-password', LOST_ACK_PASSWORD)
+    const before = (await api('/qa/auth-requests')).requests.length
+    click('change-password-submit')
+    await waitFor('pending password outcome', () => q('password-change-pending'))
+    const pending = text('password-change-pending')
+    check(
+      pending.includes('lost the password change acknowledgement') && !/retry/i.test(pending),
+      'Pending feedback lost the original cause or advised a retry',
+    )
+    check(live() && !q('current-password') && !q('change-password-submit'), 'Pending outcome allowed another write')
+    click('password-change-close')
+    await waitFor('closed pending dialog', () => !q('change-password-dialog'))
+    await account('change-password')
+    await waitFor('pending outcome after reopening', () => q('password-change-pending'))
+    check(!q('current-password') && !q('change-password-submit'), 'Reopening exposed a password form')
+    const attempts = (await api('/qa/auth-requests')).requests.slice(before)
+    check(
+      attempts.length === 1 &&
+        attempts[0].path === '/api/v1/auth/password' &&
+        attempts[0].method === 'POST' &&
+        attempts[0].status === 503 &&
+        attempts[0].applied &&
+        attempts[0].sessionValid &&
+        !attempts[0].authorizationPresent,
+      'Expected one applied write and no automatic verification request',
+    )
+    await verifyPasswordInIsolatedContext()
+    check((await status()).authenticated, 'Isolated verification displaced the current session')
+    const verified = (await api('/qa/auth-requests')).requests.length
+    click('password-change-confirm-new')
+    await waitFor('confirmed password outcome', () => !q('change-password-dialog') && live())
+    check(
+      (await api('/qa/auth-requests')).requests.length === verified,
+      'Operator confirmation sent an auth request from the active session',
+    )
+  })
+
   await stage('protected-expiry', async () => {
     const before = (await protectedEntries()).filter(({ path }) => path === STREAM).length
     await api('/qa/auth-expire', 'POST')
@@ -341,14 +423,14 @@ async function run() {
   })
 
   await stage('updated-login-logout', async () => {
-    signIn(NEXT_PASSWORD)
+    signIn(LOST_ACK_PASSWORD)
     await waitFor('new password sign-in', () => live() && text('node-id') === 'qa-node')
     const attempts = await authEntries('login')
     check(
-      attempts.length === 4 &&
-        attempts[3].method === 'POST' &&
-        attempts[3].status === 200 &&
-        attempts[3].passwordMatches,
+      attempts.length === 5 &&
+        attempts[4].method === 'POST' &&
+        attempts[4].status === 200 &&
+        attempts[4].passwordMatches,
       'Updated password did not open a session',
     )
     await account('logout')

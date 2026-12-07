@@ -35,10 +35,18 @@ interface JsonWriteOptions extends JsonGetOptions {
   body?: unknown
   ifMatch?: string
   noContent?: boolean
+  /** Exact protocol codes that distinguish a rejected write from an expired session. */
+  unauthorizedCodes?: readonly string[]
 }
 
 type JsonRequestOptions =
-  | (JsonGetOptions & { method?: 'GET'; body?: never; ifMatch?: never; noContent?: never })
+  | (JsonGetOptions & {
+      method?: 'GET'
+      body?: never
+      ifMatch?: never
+      noContent?: never
+      unauthorizedCodes?: never
+    })
   | JsonWriteOptions
 
 interface JsonResponse<T> {
@@ -140,6 +148,7 @@ async function requestJson<T>({
   body: payload,
   ifMatch,
   noContent,
+  unauthorizedCodes,
 }: JsonRequestOptions): Promise<JsonResponse<T>> {
   // An already-aborted caller must not reach the network at all.
   if (signal?.aborted) throw signal.reason
@@ -189,7 +198,11 @@ async function requestJson<T>({
     }
     const bodyText = await readBody(response, secrets, deadline, signal)
     if (!response.ok) {
-      throw withRetryAfter(parseDaemonError(response.status, bodyText, secrets), response)
+      const failure = parseDaemonError(response.status, bodyText, secrets)
+      if (failure.kind === 'unauthorized' && unauthorizedCodes !== undefined) {
+        throw { ...failure, code: exactDaemonCode(bodyText, unauthorizedCodes) } satisfies ApiFailure
+      }
+      throw withRetryAfter(failure, response)
     }
     try {
       return { data: JSON.parse(bodyText) as T, etag: response.headers.get('ETag'), status: response.status }
@@ -203,6 +216,15 @@ async function requestJson<T>({
     }
   } finally {
     deadline.dispose()
+  }
+}
+
+function exactDaemonCode(body: string, recognized: readonly string[]): string {
+  try {
+    const envelope = JSON.parse(body) as { error?: { code?: unknown } } | null
+    return recognized.find((code) => code === envelope?.error?.code) ?? ''
+  } catch {
+    return ''
   }
 }
 

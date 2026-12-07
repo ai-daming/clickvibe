@@ -4,6 +4,8 @@ import { asApiFailure, describeSessionFailure, MAX_DIAGNOSTIC_CHARS, toSingleLin
 
 export const PASSWORD_UPDATED_MESSAGE = 'Password updated. Other signed-in sessions were signed out.'
 
+export const PASSWORD_CHANGE_CONFIRMED_MESSAGE = 'Sign-in with the new password confirmed.'
+
 function compose(prefix: string, detail: string, action: string): string {
   if (!detail) return `${prefix}. ${action}`
   const budget = MAX_DIAGNOSTIC_CHARS - prefix.length - action.length - 4
@@ -238,5 +240,52 @@ export function describeWrongCurrentPassword(failure: AuthFailure): string {
     'The daemon rejected the current password (HTTP 401)',
     message,
     'Check the current password, then try again.',
+  )
+}
+
+function diagnosticOf(failure: AuthFailure): string {
+  if (failure.kind === 'network') return failure.cause
+  return failure.message || statusLabel(failure)
+}
+
+type UnauthorizedFailure = Extract<AuthFailure, { kind: 'unauthorized' }>
+
+function ambiguousPasswordCause(failure: UnauthorizedFailure): string {
+  return failure.message || 'The response lacked a recognized daemon error code.'
+}
+
+export function describeAmbiguousPasswordRejection(failure: UnauthorizedFailure): string {
+  return compose(
+    'The password change returned an unclear HTTP 401',
+    ambiguousPasswordCause(failure),
+    'You are still signed in. Check the daemon or proxy before trying again.',
+  )
+}
+
+export function describeAmbiguousPasswordExpiry(failure: UnauthorizedFailure): string {
+  return compose(
+    'Your previous session is no longer active (HTTP 401)',
+    ambiguousPasswordCause(failure),
+    'Sign in again to continue.',
+  )
+}
+
+export function describeAmbiguousPasswordCheckFailure(failure: UnauthorizedFailure, probe: AuthFailure): string {
+  // Bound each cause separately so both are visible.
+  const original = toSingleLine(ambiguousPasswordCause(failure), 55)
+  const probeCause = toSingleLine(diagnosticOf(probe), 55)
+  return compose(
+    'The password change returned an unclear HTTP 401',
+    `${original}; the session status check also failed: ${probeCause}`,
+    'Keep this session open and check the daemon or proxy.',
+  )
+}
+
+export function describePasswordChangePending(failure: AuthFailure): string {
+  const httpStatus = failure.kind === 'network' ? '' : ` (${statusLabel(failure)})`
+  return compose(
+    `Password change outcome pending confirmation${httpStatus}`,
+    diagnosticOf(failure),
+    'Verify which password works before making another change.',
   )
 }

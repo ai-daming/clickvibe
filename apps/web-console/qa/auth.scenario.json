@@ -50,6 +50,11 @@
     },
     {
       "action": "expect_text",
+      "selector": "#applied-password-lost-ack",
+      "text": "PASS applied-password-lost-ack"
+    },
+    {
+      "action": "expect_text",
       "selector": "#protected-expiry",
       "text": "PASS protected-expiry"
     },

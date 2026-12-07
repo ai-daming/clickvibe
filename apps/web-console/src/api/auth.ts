@@ -30,6 +30,7 @@ export type AuthFailure =
 interface AuthCallOptions {
   fetchImpl?: typeof fetch | undefined
   signal?: AbortSignal | undefined
+  secrets?: readonly string[] | undefined
 }
 
 function authFailure(cause: unknown, options: AuthCallOptions): never {
@@ -126,7 +127,11 @@ async function updateSession(
     method: 'POST',
     path,
     noContent: true,
-    ...(body && { body, secrets: [body.current_password, body.new_password] }),
+    ...(body && {
+      body,
+      secrets: [body.current_password, body.new_password],
+      unauthorizedCodes: ['invalid_credentials', 'unauthorized'],
+    }),
   }).catch((cause) => authFailure(cause, options))
   if (status !== 204) malformed(status, 'Expected the daemon to acknowledge this request with HTTP 204.')
 }

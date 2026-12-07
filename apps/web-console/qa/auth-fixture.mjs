@@ -137,6 +137,7 @@ export function createAuthFixture({ blank = false, sendJSON }) {
   let account = blank ? null : { username: FIXTURE_USERNAME, password: FIXTURE_PASSWORD }
   /** Login cooldown window: further attempts get 429 until this instant passes. */
   let loginLockedUntil = 0
+  let loseNextPasswordAck = false
 
   const userOf = () => (account === null ? null : { id: 1, username: account.username, role: 'admin' })
 
@@ -181,7 +182,7 @@ export function createAuthFixture({ blank = false, sendJSON }) {
       'Cache-Control': 'no-store',
       ...extraHeaders,
     }
-    const expectedFailure = blank && [401, 409, 429].includes(status)
+    const expectedFailure = blank && [401, 409, 429, 503].includes(status)
     if (expectedFailure) headers['X-QA-Auth-Status'] = String(status)
     res.writeHead(expectedFailure ? 200 : status, headers)
     res.end(body)
@@ -343,6 +344,12 @@ export function createAuthFixture({ blank = false, sendJSON }) {
     for (const value of [...sessions.keys()]) {
       if (value !== session.value) sessions.delete(value)
     }
+    if (loseNextPasswordAck) {
+      loseNextPasswordAck = false
+      record(req, pathname, 503, { ...matches, applied: true })
+      reject(res, 503, 'upstream_unavailable', 'The proxy lost the password change acknowledgement.')
+      return
+    }
     record(req, pathname, 204, matches)
     sendNoContent(res)
   }
@@ -355,6 +362,11 @@ export function createAuthFixture({ blank = false, sendJSON }) {
    */
   async function handle(req, res, url) {
     const pathname = url.pathname
+    if (blank && pathname === '/qa/auth-lose-next-password-ack' && req.method === 'POST') {
+      loseNextPasswordAck = true
+      sendJSON(res, 200, { armed: true })
+      return true
+    }
     if (pathname === '/qa/auth-requests') {
       if (req.method !== 'GET') {
         sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })

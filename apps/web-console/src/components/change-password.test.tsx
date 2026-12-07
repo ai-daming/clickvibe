@@ -41,3 +41,19 @@ it('labels the account and all password inputs with password-manager autocomplet
   expect(html).toContain('value="admin"')
   expect(html).toContain('data-testid="change-password-submit"')
 })
+
+it('renders explicit verification and no password form for a pending change', () => {
+  Object.assign(initial, { phase: 'ready', passwordChangePending: 'Password change outcome pending confirmation.' })
+  const html = renderToStaticMarkup(<ChangePasswordDialog open onOpenChange={() => {}} />)
+
+  expect(html).toContain('Password change outcome pending confirmation.')
+  expect(html).toContain('Keep this session open.')
+  expect(html).toContain('private window or separate browser profile')
+  expect(html).toContain('If the new password is rejected')
+  expect(html).toContain('rate-limit or connection guidance')
+  expect(html).toContain('I signed in with the new password')
+  expect(html).toContain('Only the previous password worked')
+  expect(html).toContain('Close and verify later')
+  expect(html).not.toContain('<form')
+  expect(html).not.toContain('type="password"')
+})

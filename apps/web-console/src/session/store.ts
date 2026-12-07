@@ -12,15 +12,21 @@ import {
 } from '@/api/auth'
 import { NODE_INFO_KEY } from '@/api/node'
 import { queryClient } from '@/api/query-client'
-import { describeSessionFailure } from '@/lib/api-error'
+import { describeSessionFailure, isUncertainWrite } from '@/lib/api-error'
 import {
   describeAccountFailure,
+  describeAmbiguousPasswordCheckFailure,
+  describeAmbiguousPasswordExpiry,
+  describeAmbiguousPasswordRejection,
   describeBootFailure,
+  describePasswordChangePending,
   describeSessionExpired,
   describeSetupFailure,
   describeSignInFailure,
   describeWrongCurrentPassword,
+  PASSWORD_CHANGE_CONFIRMED_MESSAGE,
   PASSWORD_UPDATED_MESSAGE,
+  toApiFailure,
   toAuthFailure,
 } from '@/session/auth'
 import {
@@ -48,10 +54,17 @@ import {
  * Failure rules:
  * - Wrong current password (401 `invalid_credentials` on `/auth/password`)
  *   keeps the session active — only the account notice surfaces.
- * - Any other 401 (`unauthorized`) expires the session locally: the notice is
- *   `expired`, the cache is cleared and the user is asked to sign in again.
- * - Uncertain account writes (network/5xx) never close the session and are
- *   never auto-retried; the error notice names the explicit recovery.
+ * - 401 `unauthorized` expires the session locally: the notice is `expired`,
+ *   the cache is cleared and the user is asked to sign in again.
+ * - Any other ambiguous 401 (unknown or blank code, truncated or unreadable
+ *   body) is settled with exactly one bounded `GET /auth/status` sharing the
+ *   operation id and abort signal, never retried: the same user keeps the
+ *   session and cache with feedback that assumes no bad password, an
+ *   anonymous or different user closes the session with sign-in guidance and
+ *   the original diagnostic, and a failed probe keeps the session with both
+ *   safe diagnoses.
+ * - An uncertain password write keeps the session open and blocks further
+ *   password writes until the operator confirms which password signs in.
  */
 
 export type SessionPhase = 'boot' | 'setup' | 'anonymous' | 'ready'
@@ -99,6 +112,12 @@ export interface SessionState {
   loginBusy: boolean
   accountBusy: AccountAction | null
   accountNotice: AccountNotice | null
+  /**
+   * Set when a password write settled with an unknown outcome: the request
+   * is never retried and `changePassword` is blocked until the user
+   * reconciles which password signs in via `reconcilePasswordChange`.
+   */
+  passwordChangePending: string | null
   /** Epoch ms after which a rate-limited sign-in may be retried manually; never auto-retried. */
   retryAt: number | null
   /** Session-scoped resync recovery; null when no recovery is active. */
@@ -116,6 +135,14 @@ export interface SessionState {
   logout(): Promise<boolean>
   /** Change the password; true only when the daemon accepted the change. */
   changePassword(current: string, next: string): Promise<boolean>
+  /**
+   * Resolve a pending uncertain password change once the user has confirmed
+   * which password actually signs in: "new" completes the change with a
+   * verified success notice, "previous" reopens the form with a clean notice.
+   * Pure state transition (no I/O, no retry); true only when a pending
+   * outcome was cleared for the ready session while no account write runs.
+   */
+  reconcilePasswordChange(result: 'new' | 'previous'): boolean
   /** Terminal 401 from the stream or queries: close everything, ask to re-sign. */
   expire(reason?: string): void
   /**
@@ -179,6 +206,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         loginBusy: false,
         accountBusy: null,
         accountNotice: null,
+        passwordChangePending: null,
         retryAt: null,
         resync: null,
       })
@@ -199,6 +227,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         loginBusy: false,
         accountBusy: null,
         accountNotice: null,
+        passwordChangePending: null,
         retryAt: null,
         resync: null,
       })
@@ -216,6 +245,7 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
       loginBusy: false,
       accountBusy: null,
       accountNotice: null,
+      passwordChangePending: null,
       retryAt: null,
       resync: null,
 
@@ -367,6 +397,9 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
       async changePassword(currentPassword, nextPassword) {
         const current = get()
         if (current.phase !== 'ready' || current.loginBusy || current.accountBusy !== null) return false
+        // An uncertain change must be reconciled first: retrying blind could
+        // rotate the password a second time or mask the earlier outcome.
+        if (current.passwordChangePending !== null) return false
         if (currentPassword === '') {
           set({ accountNotice: { kind: 'error', message: 'Enter your current password.' } })
           return false
@@ -391,9 +424,46 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
             })
             return false
           }
-          if (failure.kind === 'unauthorized') {
-            // The session itself was revoked: terminal expiry, cache cleared.
+          if (failure.kind === 'unauthorized' && failure.code === 'unauthorized') {
+            // The daemon named the session itself as invalid: terminal expiry,
+            // cache cleared.
             closeSession({ kind: 'expired', message: describeSessionExpired(failure) })
+            return false
+          }
+          if (failure.kind === 'unauthorized') {
+            // Check the current session once with the same operation guard.
+            let status: AuthStatus
+            try {
+              status = await fetchAuthStatus({ fetchImpl, signal, secrets: [currentPassword, nextPassword] })
+            } catch (probeCause: unknown) {
+              if (id !== sequence) return false
+              set({
+                accountBusy: null,
+                accountNotice: {
+                  kind: 'error',
+                  message: describeAmbiguousPasswordCheckFailure(failure, toAuthFailure(probeCause)),
+                },
+              })
+              return false
+            }
+            if (id !== sequence) return false
+            if (status.user !== null && status.user.id === current.user?.id) {
+              set({
+                accountBusy: null,
+                accountNotice: { kind: 'error', message: describeAmbiguousPasswordRejection(failure) },
+              })
+            } else {
+              closeSession({ kind: 'expired', message: describeAmbiguousPasswordExpiry(failure) })
+            }
+            return false
+          }
+          if (isUncertainWrite(toApiFailure(failure))) {
+            const message = describePasswordChangePending(failure)
+            set({
+              accountBusy: null,
+              passwordChangePending: message,
+              accountNotice: { kind: 'error', message },
+            })
             return false
           }
           set({
@@ -404,6 +474,18 @@ export function createSessionStore(deps: SessionStoreDeps = {}) {
         }
         if (id !== sequence) return false
         set({ accountBusy: null, accountNotice: { kind: 'success', message: PASSWORD_UPDATED_MESSAGE } })
+        return true
+      },
+
+      reconcilePasswordChange(result) {
+        const current = get()
+        if (current.phase !== 'ready' || current.accountBusy !== null || current.passwordChangePending === null) {
+          return false
+        }
+        set({
+          passwordChangePending: null,
+          accountNotice: result === 'new' ? { kind: 'success', message: PASSWORD_CHANGE_CONFIRMED_MESSAGE } : null,
+        })
         return true
       },
 

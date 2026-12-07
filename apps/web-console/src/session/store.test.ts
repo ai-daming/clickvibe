@@ -15,6 +15,20 @@ function serverError(status: number, code: string, message: string, headers?: He
   return Response.json({ error: { code, message } }, { status, ...(headers && { headers }) })
 }
 
+function brokenPasswordResponse() {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":'))
+      },
+      pull(controller) {
+        controller.error(new Error(`proxy cut the body for ${PASSWORD} and ${NEXT}\n${'x'.repeat(400)}`))
+      },
+    }),
+    { status: 401 },
+  )
+}
+
 function fixture() {
   const fetchImpl = vi.fn<typeof fetch>()
   const cache = new QueryClient()
@@ -207,7 +221,7 @@ describe('account writes', () => {
     await f.boot(READY)
     f.cache.setQueryData(NODE_INFO_KEY, 'snapshot')
     f.fetchImpl.mockResolvedValueOnce(serverError(401, code, 'Daemon diagnostic'))
-    expect(await f.state().changePassword('invalid_credentials', NEXT)).toBe(false)
+    expect(await f.state().changePassword(code, NEXT)).toBe(false)
     expect(f.state().phase).toBe(phase)
     if (phase === 'ready') {
       expect(f.state().accountNotice?.message).toContain('current password')
@@ -219,21 +233,190 @@ describe('account writes', () => {
     expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH])
   })
 
-  it.each(['network', '503'])('keeps the session on a password-write %s without retrying', async (failure) => {
+  it.each([
+    [READY, 'ready'],
+    [ANONYMOUS, 'anonymous'],
+    [{ ...READY, user: { ...USER, id: 2 } }, 'anonymous'],
+  ] as const)('checks session status after a broken password 401 and moves to %s', async (status, phase) => {
     const f = fixture()
     await f.boot(READY)
-    const detail = `upstream reset ${PASSWORD} and ${NEXT}\n${'x'.repeat(400)}`
-    if (failure === 'network') f.fetchImpl.mockRejectedValueOnce(new TypeError(detail))
-    else f.fetchImpl.mockResolvedValueOnce(serverError(503, 'unavailable', detail))
+    const { sessionId } = f.state()
+    f.cache.setQueryData(NODE_INFO_KEY, 'snapshot')
+    f.fetchImpl.mockResolvedValueOnce(brokenPasswordResponse()).mockResolvedValueOnce(Response.json(status))
+
     expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
-    expect(f.state()).toMatchObject({ phase: 'ready', accountBusy: null, accountNotice: { kind: 'error' } })
-    const message = f.state().accountNotice?.message ?? ''
-    expect(message).toContain('upstream reset')
+
+    expect(f.state()).toMatchObject({ phase, accountBusy: null })
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe(phase === 'ready' ? 'snapshot' : undefined)
+    const message = (phase === 'ready' ? f.state().accountNotice?.message : f.state().notice?.message) ?? ''
+    expect(message).toContain('proxy cut the body')
     expect(message).not.toContain(PASSWORD.trim())
     expect(message).not.toContain(NEXT)
     expect(message).not.toMatch(/[\r\n]/)
     expect(message.length).toBeLessThanOrEqual(280)
+    if (phase === 'ready') {
+      expect(f.state().sessionId).toBe(sessionId)
+      expect(message).not.toMatch(/rejected the current password|sign in again/i)
+    } else {
+      expect(message).toMatch(/sign in again/i)
+    }
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_STATUS_PATH])
+    expect(f.fetchImpl.mock.calls[2]?.[1]).toMatchObject({ method: 'GET', credentials: 'same-origin' })
+  })
+
+  it('keeps the session when the one status probe after a broken password 401 fails', async () => {
+    const f = fixture()
+    await f.boot(READY)
+    f.cache.setQueryData(NODE_INFO_KEY, 'snapshot')
+    f.fetchImpl.mockResolvedValueOnce(brokenPasswordResponse())
+    f.fetchImpl.mockRejectedValueOnce(new Error(`status connection reset for ${NEXT}`))
+
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+
+    const message = f.state().accountNotice?.message ?? ''
+    expect(message).toContain('proxy cut the body')
+    expect(message).toContain('status connection reset')
+    expect(message).not.toContain(NEXT)
+    expect(message.length).toBeLessThanOrEqual(280)
+    expect(f.state()).toMatchObject({ phase: 'ready', user: USER, accountBusy: null, notice: null })
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe('snapshot')
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_STATUS_PATH])
+  })
+
+  it.each([
+    ['proxy envelope', () => new Response('<html>gateway</html>', { status: 401 })],
+    ['unrecognized code', () => serverError(401, ' unauthorized ', 'Unexpected daemon error')],
+  ] as const)('checks status after a password 401 with a %s', async (_kind, response) => {
+    const f = fixture()
+    await f.boot(READY)
+    f.fetchImpl.mockResolvedValueOnce(response()).mockResolvedValueOnce(Response.json(READY))
+
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.state().phase).toBe('ready')
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_STATUS_PATH])
+  })
+
+  it('aborts a superseded status probe and ignores a stale unauthenticated response', async () => {
+    const f = fixture()
+    await f.boot(READY)
+    f.fetchImpl.mockResolvedValueOnce(brokenPasswordResponse())
+    let finish!: (response: Response) => void
+    let start!: (signal: AbortSignal | null | undefined) => void
+    const called = new Promise<AbortSignal | null | undefined>((resolve) => {
+      start = resolve
+    })
+    f.fetchImpl.mockImplementationOnce((_path, options) => {
+      start(options?.signal)
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    })
+    const writing = f.state().changePassword(PASSWORD, NEXT)
+    const signal = await called
+    f.state().expire()
+    expect(signal?.aborted).toBe(true)
+
+    const newUser = { ...USER, id: 2 }
+    f.fetchImpl.mockResolvedValueOnce(Response.json(newUser))
+    expect(await f.state().login('admin', PASSWORD)).toBe(true)
+    const { sessionId } = f.state()
+    f.cache.setQueryData(NODE_INFO_KEY, 'new snapshot')
+    finish(Response.json(ANONYMOUS))
+    expect(await writing).toBe(false)
+    expect(f.state()).toMatchObject({ phase: 'ready', user: newUser, sessionId, accountNotice: null, notice: null })
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe('new snapshot')
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_STATUS_PATH, AUTH_LOGIN_PATH])
+  })
+
+  it.each(['network', '503', 'malformed success'])(
+    'keeps the session on a password-write %s without retrying',
+    async (failure) => {
+      const f = fixture()
+      await f.boot(READY)
+      const detail = `upstream reset ${PASSWORD} and ${NEXT}\n${'x'.repeat(400)}`
+      if (failure === 'network') f.fetchImpl.mockRejectedValueOnce(new TypeError(detail))
+      else if (failure === '503') f.fetchImpl.mockResolvedValueOnce(serverError(503, 'unavailable', detail))
+      else f.fetchImpl.mockResolvedValueOnce(Response.json({ unexpected: true }))
+      expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+      expect(f.state()).toMatchObject({ phase: 'ready', accountBusy: null, accountNotice: { kind: 'error' } })
+      const message = f.state().passwordChangePending ?? ''
+      expect(message).toMatch(/pending confirmation/i)
+      expect(message).toContain(failure === 'malformed success' ? 'HTTP 204' : 'upstream reset')
+      expect(message).not.toContain(PASSWORD.trim())
+      expect(message).not.toContain(NEXT)
+      expect(message).not.toMatch(/[\r\n]/)
+      expect(message).not.toMatch(/retry/i)
+      expect(message.length).toBeLessThanOrEqual(280)
+      expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+      expect(f.state().passwordChangePending).toBe(message)
+      expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH])
+    },
+  )
+
+  it('blocks another write after the daemon applies the password change but loses its acknowledgement', async () => {
+    const f = fixture()
+    await f.boot(READY)
+    const { sessionId } = f.state()
+    f.cache.setQueryData(NODE_INFO_KEY, 'snapshot')
+    let daemonPassword = PASSWORD
+    f.fetchImpl.mockImplementationOnce(async (_path, options) => {
+      const { current_password, new_password } = JSON.parse(String(options?.body))
+      expect(current_password).toBe(daemonPassword)
+      daemonPassword = new_password
+      throw new TypeError(`acknowledgement lost after applying ${new_password}`)
+    })
+
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(f.state().passwordChangePending).toContain('acknowledgement lost')
+    expect(f.state().passwordChangePending).not.toContain(NEXT)
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(daemonPassword).toBe(NEXT)
+    expect(f.state().reconcilePasswordChange('new')).toBe(true)
+    expect(f.state().reconcilePasswordChange('new')).toBe(false)
+    expect(f.state()).toMatchObject({
+      phase: 'ready',
+      sessionId,
+      passwordChangePending: null,
+      accountNotice: { kind: 'success' },
+    })
+    expect(f.cache.getQueryData(NODE_INFO_KEY)).toBe('snapshot')
     expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH])
+  })
+
+  it('allows a fresh change only after the operator confirms the previous password still works', async () => {
+    const f = fixture()
+    await f.boot(READY)
+    f.fetchImpl.mockRejectedValueOnce(new TypeError('connection reset'))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+    expect(await f.state().changePassword('', NEXT)).toBe(false)
+    expect(f.state().reconcilePasswordChange('previous')).toBe(true)
+    expect(f.state()).toMatchObject({ passwordChangePending: null, accountNotice: null })
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH])
+
+    f.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(true)
+    expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_PASSWORD_PATH])
+  })
+
+  it('reports a password-write deadline as pending and clears it on sign-out', async () => {
+    vi.useFakeTimers()
+    try {
+      const f = fixture()
+      await f.boot(READY)
+      f.fetchImpl.mockReturnValueOnce(new Promise(() => {}))
+      const change = f.state().changePassword(PASSWORD, NEXT)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(await change).toBe(false)
+      expect(f.state().passwordChangePending).toContain('timed out after 10s')
+      expect(await f.state().changePassword(PASSWORD, NEXT)).toBe(false)
+      f.fetchImpl.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      expect(await f.state().logout()).toBe(true)
+      expect(f.state()).toMatchObject({ phase: 'anonymous', passwordChangePending: null })
+      expect(f.state().reconcilePasswordChange('previous')).toBe(false)
+      expect(f.paths()).toEqual([AUTH_STATUS_PATH, AUTH_PASSWORD_PATH, AUTH_LOGOUT_PATH])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each(['network', '503'])('keeps the session on a logout %s without retrying', async (failure) => {
