@@ -34,16 +34,12 @@ function isNodeInfo(value: unknown): value is NodeInfo {
   )
 }
 
-/**
- * Verify a token by fetching node info. Returns the parsed snapshot or a
- * structured failure; the caller decides between login/session phases.
- */
+/** Fetch and validate the current node snapshot. */
 export async function fetchNodeInfo(
-  token: string,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<NodeInfo> {
-  const info = await getJson<unknown>({ token, path: NODE_INFO_PATH, fetchImpl, signal })
+  const info = await getJson<unknown>({ path: NODE_INFO_PATH, fetchImpl, signal })
   if (!isNodeInfo(info)) {
     throw {
       kind: 'malformed',

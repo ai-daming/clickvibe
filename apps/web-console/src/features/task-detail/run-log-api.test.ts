@@ -4,7 +4,6 @@ import { fetchRunLogPage, fetchRunPrompt, MAX_RUN_LOG_LINE_BYTES, MAX_RUN_PROMPT
 const request = {
   taskId: 'task/with space',
   runId: 17,
-  token: 'qa-test-secret',
 }
 
 it('uses scoped GETs and preserves raw NDJSON line contents', async () => {
@@ -26,7 +25,7 @@ it('uses scoped GETs and preserves raw NDJSON line contents', async () => {
     '/api/v1/tasks/task%2Fwith%20space/runs/17/logs?offset=7&limit=200',
     expect.objectContaining({
       method: 'GET',
-      headers: { Authorization: 'Bearer qa-test-secret', Accept: 'application/x-ndjson' },
+      headers: { Accept: 'application/x-ndjson' },
       redirect: 'error',
     }),
   )
@@ -89,7 +88,7 @@ it('requests the prompt separately and keeps its original content', async () => 
   expect(fetchImpl).toHaveBeenCalledWith(
     '/api/v1/tasks/task%2Fwith%20space/runs/17/logs?prompt=true',
     expect.objectContaining({
-      headers: { Authorization: 'Bearer qa-test-secret', Accept: 'text/markdown' },
+      headers: { Accept: 'text/markdown' },
     }),
   )
 })

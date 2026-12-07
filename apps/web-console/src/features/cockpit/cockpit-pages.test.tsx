@@ -47,7 +47,6 @@ function seed(tasks: TaskRecord[]): void {
   useSessionStore.setState({
     phase: 'ready',
     sessionId: useSessionStore.getState().sessionId + 1,
-    token: 'tok',
     notice: null,
     bootError: null,
     loginBusy: false,

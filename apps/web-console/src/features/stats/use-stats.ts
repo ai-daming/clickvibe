@@ -10,19 +10,19 @@ import { useSessionStore } from '@/session/store'
  * Retry/delay policy is intentionally not overridden here: the app-wide
  * defaults already give this idempotent GET bounded transient retries.
  */
-export function createStatsQueryFn(
-  range: StatsRange,
-  token: string,
-  sessionId: number,
-  fetchImpl?: typeof fetch | undefined,
-) {
+export function createStatsQueryFn(range: StatsRange, sessionId: number, fetchImpl?: typeof fetch | undefined) {
   return async ({ signal }: { signal: AbortSignal }): Promise<StatsSnapshot> => {
     try {
-      return await fetchStats(range, token, fetchImpl, signal)
+      return await fetchStats(range, fetchImpl, signal)
     } catch (cause: unknown) {
       const session = useSessionStore.getState()
-      const failure = asApiFailure(cause, token)
-      if (!signal.aborted && failure.kind === 'unauthorized' && session.sessionId === sessionId) {
+      const failure = asApiFailure(cause)
+      if (
+        !signal.aborted &&
+        failure.kind === 'unauthorized' &&
+        session.phase === 'ready' &&
+        session.sessionId === sessionId
+      ) {
         session.expire(describeSessionFailure(failure))
       }
       throw cause
@@ -31,7 +31,7 @@ export function createStatsQueryFn(
 }
 
 export function useStats(range: StatsRange) {
-  const token = useSessionStore((state) => state.token)
+  const ready = useSessionStore((state) => state.phase === 'ready')
   const sessionId = useSessionStore((state) => state.sessionId)
   return useQuery({
     // One cache entry per window: switching tabs keeps each snapshot warm
@@ -39,6 +39,6 @@ export function useStats(range: StatsRange) {
     queryKey: statsQueryKey(range),
     // Tokenless observers must never reach the network (the session gate
     // keeps this page mounted only while signed in; this is defense in depth).
-    queryFn: token === null ? skipToken : createStatsQueryFn(range, token, sessionId),
+    queryFn: ready ? createStatsQueryFn(range, sessionId) : skipToken,
   })
 }

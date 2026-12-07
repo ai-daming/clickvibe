@@ -206,12 +206,11 @@ export function parseTaskDetail(body: unknown): TaskDetail {
  * post-snapshot attention recovery (never on render or heartbeat paths).
  */
 export async function fetchTaskDetail(
-  token: string,
   id: string,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<TaskDetail> {
-  const body = await getJson<unknown>({ token, path: taskDetailPath(id), fetchImpl, signal })
+  const body = await getJson<unknown>({ path: taskDetailPath(id), fetchImpl, signal })
   const detail = parseTaskDetail(body)
   if (detail.task.id !== id) throw malformed('The task detail returned a different task.')
   return detail
@@ -239,10 +238,9 @@ export function parseTasksSnapshot(body: unknown): TasksSnapshot {
  * `[]`; the snapshot cursor stays an exact string.
  */
 export async function fetchTasks(
-  token: string,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<TasksSnapshot> {
-  const body = await getJson<unknown>({ token, path: TASKS_PATH, fetchImpl, signal })
+  const body = await getJson<unknown>({ path: TASKS_PATH, fetchImpl, signal })
   return parseTasksSnapshot(body)
 }

@@ -129,6 +129,7 @@ type controllerActor struct {
 	// boundary and consumed by the next beginTurn, which then drops the
 	// durable session identity inside the turn-start transaction.
 	resetSession bool
+	replyRecap   replyRecapState
 }
 
 func NewTaskController(cfg ControllerConfig) *TaskController {
@@ -397,6 +398,16 @@ func (c *TaskController) initialize() error {
 					return c.initFailure(err)
 				}
 				rt.turn, rt.log = rt.latest, log
+				if actor.ID == c.leadID && log.PromptHasPrefix(c.config.LogRoot, leadReplyRecapPrompt(rt.turn.ID, "")) {
+					switch {
+					case rt.turn.LastAction == "reply_recap":
+						rt.replyRecap = replyRecapPublished
+					case rt.turn.LastAction != "" || log.ReplyRecapClaimed():
+						rt.replyRecap = replyRecapClosed
+					default:
+						rt.replyRecap = replyRecapPending
+					}
+				}
 			} else if c.task.State != store.Cancelled {
 				return c.initFailure(fmt.Errorf("actor %s still has a running turn after recovery", actor.ID))
 			} else {
@@ -497,7 +508,7 @@ func (c *TaskController) markMailDirty() {
 	}
 }
 
-func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, create bool) error {
+func (c *TaskController) beginTurn(rt *controllerActor, trigger string, prompt *string, create, recap bool) error {
 	if err := c.ctx.Err(); err != nil {
 		// No new turn is accepted once the controller context is cancelled;
 		// during a hot detach the running processes stay owned by the shim.
@@ -558,7 +569,10 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 			}
 		}
 		return tx.StartActorTurn(&turn, func(turn *store.ActorTurn) error {
-			log, err = runlog.PrepareActorLog(c.config.LogRoot, task, rt.actor, turn, prompt)
+			if recap {
+				*prompt = leadReplyRecapPrompt(turn.ID, *prompt)
+			}
+			log, err = runlog.PrepareActorLog(c.config.LogRoot, task, rt.actor, turn, *prompt)
 			return err
 		})
 	})
@@ -570,7 +584,10 @@ func (c *TaskController) beginTurn(rt *controllerActor, trigger, prompt string, 
 		// view; a failed transaction leaves the previous state untouched.
 		c.task = *clearedTask
 	}
-	rt.turn, rt.latest, rt.log = &turn, &turn, log
+	rt.turn, rt.latest, rt.log, rt.replyRecap = &turn, &turn, log, replyRecapNone
+	if recap {
+		rt.replyRecap = replyRecapPending
+	}
 	rt.actor.State, rt.deferSteer, rt.lastActivity = store.ActorRunning, false, time.Now()
 	if resetSession {
 		// The in-memory identity must reflect the committed fresh state

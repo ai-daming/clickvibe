@@ -1,12 +1,14 @@
 export const MAX_DIAGNOSTIC_CHARS = 280
 
 export type ApiFailure =
-  | { kind: 'unauthorized'; status?: 401; code?: string; message?: string }
-  | { kind: 'server'; status: number; code: string; message: string }
-  | { kind: 'malformed'; status: number; message: string }
-  | { kind: 'network'; cause: string }
+  | { kind: 'unauthorized'; status?: 401; code?: string; message?: string; retryAfterSeconds?: number }
+  | { kind: 'server'; status: number; code: string; message: string; retryAfterSeconds?: number }
+  | { kind: 'malformed'; status: number; message: string; retryAfterSeconds?: number }
+  | { kind: 'network'; cause: string; retryAfterSeconds?: number }
 
-export function asApiFailure(cause: unknown, token = ''): ApiFailure {
+export type Secrets = string | readonly string[]
+
+export function asApiFailure(cause: unknown, secrets: Secrets = ''): ApiFailure {
   if (
     typeof cause === 'object' &&
     cause !== null &&
@@ -15,7 +17,7 @@ export function asApiFailure(cause: unknown, token = ''): ApiFailure {
   ) {
     return cause as ApiFailure
   }
-  return networkFailure(cause, token)
+  return networkFailure(cause, secrets)
 }
 
 export function isRetryable(failure: ApiFailure): boolean {
@@ -29,8 +31,14 @@ export function toSingleLine(text: string, maxChars = MAX_DIAGNOSTIC_CHARS): str
   return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line
 }
 
-export function redactSecrets(text: string, token: string): string {
-  const safe = token ? text.split(token).join('***') : text
+export function redactSecrets(text: string, secrets: Secrets = ''): string {
+  const values = typeof secrets === 'string' ? [secrets] : secrets
+  const variants = values
+    .filter(Boolean)
+    .flatMap((secret) => [secret, JSON.stringify(secret).slice(1, -1)])
+    .sort((left, right) => right.length - left.length)
+    .map((secret) => secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const safe = variants.length ? text.replace(new RegExp(variants.join('|'), 'g'), '***') : text
   return (
     safe
       .replace(/\b((?:https?|socks5h?):\/\/)[^/\s?#"'<>]+@/gi, '$1***@')
@@ -52,22 +60,25 @@ export function redactSecrets(text: string, token: string): string {
   )
 }
 
-export function parseDaemonError(status: number, body: string, token: string): ApiFailure {
+export function parseDaemonError(status: number, body: string, secrets: Secrets = ''): ApiFailure {
   let parsed: { error?: { code?: unknown; message?: unknown } } | undefined
   try {
     parsed = JSON.parse(body)
   } catch {
     // A reverse proxy can return HTML or an empty body.
   }
-  const code = safeField(parsed?.error?.code, token, 64)
-  const message = safeField(parsed?.error?.message, token, 192)
+  const rawCode = parsed?.error?.code
+  // The password endpoint uses this fixed code to distinguish a rejected
+  // password from session expiry, even if a submitted value matches the code.
+  const code = status === 401 && rawCode === 'invalid_credentials' ? rawCode : safeField(rawCode, secrets, 64)
+  const message = safeField(parsed?.error?.message, secrets, 192)
   if (status === 401) return { kind: 'unauthorized', code, message }
   if (code || message) return { kind: 'server', status, code, message }
   return { kind: 'malformed', status, message: 'Expected a Daemon JSON error response.' }
 }
 
-function safeField(value: unknown, token: string, limit: number): string {
-  return typeof value === 'string' ? toSingleLine(redactSecrets(value, token), limit) : ''
+function safeField(value: unknown, secrets: Secrets, limit: number): string {
+  return typeof value === 'string' ? toSingleLine(redactSecrets(value, secrets), limit) : ''
 }
 
 /**
@@ -77,18 +88,19 @@ function safeField(value: unknown, token: string, limit: number): string {
  * a bounded, redacted, single-line message via the existing safeField
  * pipeline. The partial body itself is never exposed.
  */
-export function knownStatusBodyFailure(status: number, cause: unknown, token: string): ApiFailure {
+export function knownStatusBodyFailure(status: number, cause: unknown, secrets: Secrets = ''): ApiFailure {
   const detail =
-    safeField(cause instanceof Error ? cause.message : String(cause ?? ''), token, 192) || 'The error body read failed.'
+    safeField(cause instanceof Error ? cause.message : String(cause ?? ''), secrets, 192) ||
+    'The error body read failed.'
   if (status === 401) return { kind: 'unauthorized', status, message: detail }
   return { kind: 'server', status, code: '', message: detail }
 }
 
-export function networkFailure(cause: unknown, token: string): ApiFailure {
+export function networkFailure(cause: unknown, secrets: Secrets = ''): ApiFailure {
   const detail = cause instanceof Error ? cause.message : String(cause ?? '')
   return {
     kind: 'network',
-    cause: safeField(detail, token, 160) || 'request failed before a response was received',
+    cause: safeField(detail, secrets, 160) || 'request failed before a response was received',
   }
 }
 
@@ -96,35 +108,6 @@ function describe(prefix: string, detail: string, action: string): string {
   if (!detail) return `${prefix}. ${action}`
   const clipped = toSingleLine(detail, MAX_DIAGNOSTIC_CHARS - prefix.length - action.length - 4)
   return `${prefix}: ${clipped} ${action}`
-}
-
-export function describeLoginFailure(failure: ApiFailure): string {
-  switch (failure.kind) {
-    case 'unauthorized':
-      return describe(
-        `The daemon rejected this token (HTTP 401 ${failure.code || 'unauthorized'})`,
-        failure.message || '',
-        'Check the daemon control token and try again.',
-      )
-    case 'server':
-      return describe(
-        `The daemon failed while verifying the token (HTTP ${failure.status}${failure.code ? ` ${failure.code}` : ''})`,
-        failure.message,
-        'Retry, then check the daemon logs if it persists.',
-      )
-    case 'network':
-      return describe(
-        'Cannot reach the daemon',
-        failure.cause,
-        'Check that the daemon is running and reachable, then retry.',
-      )
-    case 'malformed':
-      return describe(
-        `The daemon returned an unexpected response (HTTP ${failure.status})`,
-        failure.message,
-        'Check the daemon or proxy, then retry.',
-      )
-  }
 }
 
 export function describeSessionFailure(failure: ApiFailure): string {

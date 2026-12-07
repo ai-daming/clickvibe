@@ -27,7 +27,9 @@ export default defineConfig({
       // Relative /api/v1 requests from the SPA hit the local daemon during dev.
       '/api/v1': {
         target: daemonOrigin,
-        changeOrigin: true,
+        // Cookie-auth writes compare the browser Origin with Host and protocol.
+        changeOrigin: false,
+        xfwd: true,
       },
     },
   },

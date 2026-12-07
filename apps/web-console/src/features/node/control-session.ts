@@ -5,16 +5,15 @@ import { useSessionStore } from '@/session/store'
 
 export interface ControlSession {
   sessionId: number
-  token: string | null
 }
 
-export function isCurrentSession({ sessionId, token }: ControlSession): boolean {
+export function isCurrentSession({ sessionId }: ControlSession): boolean {
   const current = useSessionStore.getState()
-  return current.phase === 'ready' && token !== null && current.sessionId === sessionId && current.token === token
+  return current.phase === 'ready' && current.sessionId === sessionId
 }
 
 export function controlFailure(cause: unknown, session: ControlSession) {
-  const failure = asApiFailure(cause, session.token ?? '')
+  const failure = asApiFailure(cause)
   if (failure.kind === 'unauthorized' && isCurrentSession(session)) {
     useSessionStore.getState().expire(describeSessionFailure(failure))
   }
@@ -24,7 +23,7 @@ export function controlFailure(cause: unknown, session: ControlSession) {
 export function useControlMutation<Input, Result>(
   session: ControlSession,
   operation: readonly string[],
-  request: (token: string, input: Input) => Promise<Result>,
+  request: (input: Input) => Promise<Result>,
 ) {
   const cache = useQueryClient()
   const mutationKey = ['control', session.sessionId, ...operation]
@@ -35,9 +34,9 @@ export function useControlMutation<Input, Result>(
     retry: false,
     networkMode: 'always',
     mutationFn: async (input: Input) => {
-      if (session.token === null || !isCurrentSession(session)) throw new Error('Sign in again to continue.')
+      if (!isCurrentSession(session)) throw new Error('Sign in again to continue.')
       try {
-        return await request(session.token, input)
+        return await request(input)
       } catch (cause) {
         throw controlFailure(cause, session)
       }

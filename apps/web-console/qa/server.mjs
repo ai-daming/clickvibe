@@ -4,7 +4,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 //
 // Serves the BUILT web console (apps/daemon/internal/webui/dist) with the
 // same SPA fallback behavior as the daemon's embed handler, plus a fixture
-// control API under /api/v1 that mirrors the daemon contract (bearer token,
+// control API under /api/v1 that mirrors the daemon contract (session cookie,
 // nested error payloads, SSE stream with keep-alives), and a /qa/* harness
 // root. Launched by the Browser QA CLI with HOST=127.0.0.1, PORT=0 and
 // BROWSER_QA_PORT_FILE; the chosen port is published atomically.
@@ -12,18 +12,18 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 // Task-detail scenario support (see ./task-detail-fixture.mjs):
 // - GET  /api/v1/tasks/{id}, /tasks/{id}/actors, /tasks/{id}/runs/{run}/logs
 // - POST /tasks/{id}/{reply,steer} and /tasks/{id}/actions/{action} — every
-//   legal write is recorded verbatim (headers + body) into /qa/requests
+//   legal write is recorded verbatim (safe auth metadata, action headers and body) into /qa/requests
 // - /qa/emit?kind=progress|finish|unrelated|drop|updated|signal controls the
 //   SSE stream so the harness can assert cursor-based appends, unrelated-
 //   event ignores, disconnect resume, and matched-event parking/behaviour.
 import { createServer } from 'node:http'
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createAuthFixture } from './auth-fixture.mjs'
 import { createM2Fixture, repoPath, statsSnapshot } from './m2-fixture.mjs'
 import {
   ATTENTION_ID,
   createTaskFixture,
-  TOKEN as FIXTURE_TOKEN,
   MERGE_TASK_ID,
   MISSING_TASK_ID,
   mergeTaskActors,
@@ -37,9 +37,8 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url))
 const DIST_DIR = resolve(process.env.QA_DIST_DIR ?? join(here, '..', '..', 'daemon', 'internal', 'webui', 'dist'))
+const CONSOLE_INDEX = join(DIST_DIR, 'index.html')
 const QA_DIR = here
-const VALID_TOKEN = FIXTURE_TOKEN
-const BEARER_PREFIX = 'Bearer '
 
 const TASKS_SNAPSHOT = { tasks: [], stream_cursor: '0' }
 const REPO_CONFIG_ETAG = '"qa-config-etag-1"'
@@ -157,7 +156,7 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
 }
 
-/** Requests to the fixture API, for exact GET/Bearer/write assertions. */
+/** Requests to the fixture API, for exact GET, cookie and write assertions. */
 const requestLog = []
 
 /**
@@ -230,11 +229,19 @@ function emitSse(kind, taskId, runId) {
     case 'attention': {
       // A real lifecycle frame for the fixture task's open needs_input
       // attention: the cockpit folds it into the attention overlay so the
-      // queue renders the exact fixture prompt.
-      for (const client of [...sseClients]) writeSseFrame(client, 'attention.changed', { ...FULL_ATTENTION_FRAME })
+      // queue renders the exact fixture prompt. In auth mode the frame
+      // carries a distinct live-update prompt so the harness can prove the
+      // render came from this frame (the original prompt is already
+      // recoverable through scoped API reads).
+      const frame =
+        mode === 'auth'
+          ? { ...FULL_ATTENTION_FRAME, id: ATTENTION_ID + 1, prompt_text: OPEN_ATTENTION_PROMPT + ' (live update)' }
+          : FULL_ATTENTION_FRAME
+      for (const client of [...sseClients]) writeSseFrame(client, 'attention.changed', frame)
       return { emitted: kind, task_id: FULL_ATTENTION_FRAME.task_id, clients: sseClients.size }
     }
     case 'drop': {
+      const dropped = sseClients.size
       // Clean end-of-stream (no transport error frame): the app must treat
       // the premature close as a disconnect and resume with Last-Event-ID.
       for (const client of [...sseClients]) {
@@ -246,7 +253,7 @@ function emitSse(kind, taskId, runId) {
           client.res.destroy()
         }
       }
-      return { emitted: kind, dropped: sseClients.size }
+      return { emitted: kind, dropped }
     }
     default:
       return {
@@ -278,21 +285,21 @@ function sendJSON(res, status, body) {
   res.end(data)
 }
 
-function bearerOf(req) {
-  const header = req.headers.authorization ?? ''
-  return header.startsWith(BEARER_PREFIX) ? header.slice(BEARER_PREFIX.length) : ''
-}
-
-function startEventStream(res) {
+function startEventStream(req, res) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     'X-Accel-Buffering': 'no',
   })
   res.write('retry: 3000\n\n')
-  const client = { res, nextId: 0, keepAlive: null }
+  const cursor = Number(req.headers['last-event-id'] ?? 0)
+  const client = { res, nextId: Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, keepAlive: null }
   // One unrelated initial frame: the app must not refresh anything for it.
   writeSseFrame(client, 'task.updated', { task_id: OTHER_TASK_ID })
+  if (mode === 'shell') {
+    res.end()
+    return
+  }
   client.keepAlive = setInterval(() => {
     try {
       res.write(': keep-alive\n\n')
@@ -314,15 +321,11 @@ function notFound(res, message) {
 }
 
 async function serveTaskApi(req, res, taskId, rest, url) {
-  if (bearerOf(req) !== VALID_TOKEN) {
-    sendJSON(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } })
-    return
-  }
   if (req.method === 'GET') {
     requestLog.push({
       path: pathname0(req) + url.search,
       method: 'GET',
-      authorization: req.headers.authorization ?? null,
+      ...auth.metadata(req),
     })
   }
   if (rest === null || rest === '' || rest === '/') {
@@ -389,7 +392,7 @@ async function serveTaskApi(req, res, taskId, rest, url) {
     requestLog.push({
       path: pathname0(req) + url.search,
       method: 'POST',
-      authorization: req.headers.authorization ?? null,
+      ...auth.metadata(req),
       contentType,
       idempotencyKey: idempotencyKey === '' ? null : idempotencyKey,
       body: raw,
@@ -424,6 +427,34 @@ function pathname0(req) {
   return req.url === undefined ? '' : new URL(req.url, 'http://invalid').pathname
 }
 
+// Serialized into the shell fixture document before the app modules run.
+function installShellStreamFixture() {
+  const nativeFetch = window.fetch.bind(window)
+  window.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input, window.location.href)
+    if (url.origin !== window.location.origin || url.pathname !== '/api/v1/events/stream') {
+      return nativeFetch(input, init)
+    }
+
+    // Synchronous effect cleanup can cancel a connection before it reaches the wire.
+    await Promise.resolve()
+    const signal = init?.signal === undefined && input instanceof Request ? input.signal : init?.signal
+    signal?.throwIfAborted()
+    const response = await nativeFetch(input, init)
+    if (!response.ok) return response
+
+    // Complete the credentialed HTTP exchange before the app sees Live. Navigation
+    // and logout can then cancel the local reader after the HTTP response has ended.
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes)
+      },
+    })
+    return new Response(body, { status: response.status, headers: response.headers })
+  }
+}
+
 function serveFile(res, filePath, cacheable) {
   let data
   try {
@@ -432,6 +463,15 @@ function serveFile(res, filePath, cacheable) {
     res.writeHead(404, { 'Content-Type': 'text/plain' })
     res.end('not found')
     return
+  }
+  if (mode === 'shell' && filePath === CONSOLE_INDEX) {
+    const charset = '<meta charset="UTF-8" />'
+    const index = data.toString('utf8')
+    if (!index.includes(charset)) {
+      sendJSON(res, 500, { error: { code: 'fixture_error', message: 'index.html has no charset meta marker' } })
+      return
+    }
+    data = Buffer.from(index.replace(charset, () => `${charset}<script>(${installShellStreamFixture})();</script>`))
   }
   const headers = { 'Content-Type': MIME[extname(filePath).toLowerCase()] ?? 'application/octet-stream' }
   if (cacheable) headers['Cache-Control'] = 'public, max-age=31536000, immutable'
@@ -454,14 +494,36 @@ function serveConsole(res, pathname) {
       return
     }
   }
-  serveFile(res, join(DIST_DIR, 'index.html'), false)
+  serveFile(res, CONSOLE_INDEX, false)
 }
 
-const handleM2 = process.argv[2] === 'm2' ? createM2Fixture(NODE_INFO, BEARER_PREFIX + VALID_TOKEN, sendJSON) : null
+const mode = process.argv[2]
+const auth = createAuthFixture({ blank: mode === 'auth', sendJSON })
+const handleM2 = mode === 'm2' ? createM2Fixture(NODE_INFO, auth.metadata, sendJSON) : null
 
 async function handleRequest(req, res) {
   const url = new URL(req.url ?? '/', 'http://invalid')
   const pathname = decodeURIComponent(url.pathname)
+  if (await auth.handle(req, res, url)) return
+  if (pathname.startsWith('/api/')) {
+    const metadata = auth.metadata(req)
+    if (metadata.authorizationPresent || !metadata.sessionValid || !auth.writeAllowed(req)) {
+      requestLog.push({
+        path: pathname + url.search,
+        method: req.method,
+        ...metadata,
+        ...(pathname === '/api/v1/events/stream' && { lastEventId: req.headers['last-event-id'] ?? null }),
+      })
+      if (metadata.authorizationPresent) {
+        auth.reject(res, 400, 'unexpected_authorization', 'Fixture requires cookie authentication')
+      } else if (!metadata.sessionValid) {
+        auth.reject(res, 401, 'unauthorized', 'missing or invalid web session')
+      } else {
+        auth.reject(res, 403, 'csrf_rejected', 'same-origin request required')
+      }
+      return
+    }
+  }
   if (handleM2 && (await handleM2(req, res, url))) return
 
   if (pathname === '/qa/healthz') {
@@ -551,14 +613,10 @@ async function handleRequest(req, res) {
     requestLog.push({
       path: pathname + url.search,
       method: req.method,
-      authorization: req.headers.authorization ?? null,
+      ...auth.metadata(req),
     })
     if (req.method !== 'GET') {
       sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
-      return
-    }
-    if (bearerOf(req) !== VALID_TOKEN) {
-      sendJSON(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } })
       return
     }
     sendJSON(res, 200, NODE_INFO)
@@ -568,38 +626,29 @@ async function handleRequest(req, res) {
     requestLog.push({
       path: pathname + url.search,
       method: req.method,
-      authorization: req.headers.authorization ?? null,
+      ...auth.metadata(req),
       lastEventId: req.headers['last-event-id'] ?? null,
     })
-    if (req.method !== 'GET' || bearerOf(req) !== VALID_TOKEN) {
-      sendJSON(res, req.method === 'GET' ? 401 : 405, {
-        error: {
-          code: req.method === 'GET' ? 'unauthorized' : 'method_not_allowed',
-          message: 'missing or invalid bearer token',
-        },
-      })
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
       return
     }
-    startEventStream(res)
+    startEventStream(req, res)
     return
   }
   const taskMatch = TASK_API.exec(pathname)
   if (taskMatch) {
-    void serveTaskApi(req, res, decodeURIComponent(taskMatch[1] ?? ''), taskMatch[2] ?? null, url)
+    await serveTaskApi(req, res, decodeURIComponent(taskMatch[1] ?? ''), taskMatch[2] ?? null, url)
     return
   }
   if (['/api/v1/tasks', '/api/v1/stats', repoPath].includes(pathname)) {
     requestLog.push({
       path: pathname + url.search,
       method: req.method,
-      authorization: req.headers.authorization ?? null,
+      ...auth.metadata(req),
     })
     if (req.method !== 'GET') {
       sendJSON(res, 405, { error: { code: 'method_not_allowed', message: 'GET only' } })
-      return
-    }
-    if (bearerOf(req) !== VALID_TOKEN) {
-      sendJSON(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } })
       return
     }
     if (pathname === '/api/v1/tasks') {
@@ -625,7 +674,7 @@ async function handleRequest(req, res) {
 const server = createServer((req, res) => {
   void handleRequest(req, res).catch((error) => {
     if (res.headersSent) res.destroy(error)
-    else sendJSON(res, 500, { error: { code: 'fixture_error', message: error.message } })
+    else sendJSON(res, 500, { error: { code: 'fixture_error', message: 'Unexpected fixture request failure' } })
   })
 })
 
