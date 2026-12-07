@@ -1,12 +1,14 @@
 import { BarChart3, BellRing, ListTodo, LogOut, MousePointerClick, Settings2 } from 'lucide-react'
 import type { ComponentType } from 'react'
 import { matchPath, NavLink, Outlet, useLocation } from 'react-router'
+import type { NodeInfo } from '@/api/node'
 import { useNodeInfo } from '@/api/use-node-info'
 import { CommandPalette } from '@/components/command-palette'
 import { ResyncRecoveryBadge } from '@/components/resync-recovery-badge'
 import { StreamStatusPill } from '@/components/stream-status-pill'
 import { Button } from '@/components/ui/button'
 import { NodeToolbar } from '@/features/node/node-toolbar'
+import { formatDaemonVersion } from '@/lib/format-daemon-version'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { useEventStream } from '@/stream/use-event-stream'
@@ -43,6 +45,7 @@ export function AppShell() {
   const { status, reconnect } = useEventStream()
   const logout = useSessionStore((s) => s.logout)
   const { pathname } = useLocation()
+  const { data: node } = useNodeInfo()
   const isTaskDetail = matchPath('/tasks/:id', pathname) !== null
 
   return (
@@ -85,7 +88,7 @@ export function AppShell() {
           ))}
         </nav>
         <div className="border-t border-sidebar-border px-3 py-3">
-          <NodeIdentity />
+          <NodeIdentity node={node} />
           <ThemeSelect testId="theme-select-sidebar" className="mt-2" />
           <Button
             variant="outline"
@@ -107,9 +110,14 @@ export function AppShell() {
             <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
               <MousePointerClick aria-hidden className="size-3.5" />
             </span>
-            <span className="truncate text-sm font-semibold">ClickVibe</span>
+            <span className="shrink-0 truncate text-sm font-semibold">ClickVibe</span>
+            {node && (
+              <span className="min-w-0 truncate text-xs text-muted-foreground" data-testid="mobile-node-version">
+                {formatDaemonVersion(node.version)}
+              </span>
+            )}
           </span>
-          <DesktopNodeStatus />
+          <DesktopNodeStatus node={node} />
           <span className="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
             <CommandPalette />
             <StreamStatusPill status={status} />
@@ -188,15 +196,16 @@ export function AppShell() {
 }
 
 /** Node identity in the sidebar footer (desktop). */
-function NodeIdentity() {
-  const { data } = useNodeInfo()
+function NodeIdentity({ node }: { node: NodeInfo | undefined }) {
   const recovery = useSessionStore((state) => state.resync)
   return (
     <div className="min-w-0 text-xs text-muted-foreground" data-testid="sidebar-node">
-      {data ? (
+      {node ? (
         <>
-          <span className="block truncate font-medium text-sidebar-foreground">{data.node_id}</span>
-          <span className="block truncate">v{data.version}</span>
+          <span className="block truncate font-medium text-sidebar-foreground">{node.node_id}</span>
+          <span className="block truncate" data-testid="sidebar-node-version">
+            {formatDaemonVersion(node.version)}
+          </span>
         </>
       ) : (
         <span className="block truncate">Node status unavailable</span>
@@ -212,18 +221,19 @@ function NodeIdentity() {
 }
 
 /** Node identity and recovery marker in the desktop top bar. */
-function DesktopNodeStatus() {
-  const { data } = useNodeInfo()
-  if (!data) return null
+function DesktopNodeStatus({ node }: { node: NodeInfo | undefined }) {
+  if (!node) return null
   return (
     <span className="hidden min-w-0 items-center gap-3 text-sm sm:flex" data-testid="header-node-status">
       <span className="flex min-w-0 items-center gap-1.5">
         <span
           aria-hidden
-          className={cn('size-2 shrink-0 rounded-full', data.healthy ? 'bg-emerald-500' : 'bg-red-500')}
+          className={cn('size-2 shrink-0 rounded-full', node.healthy ? 'bg-emerald-500' : 'bg-red-500')}
         />
-        <span className="truncate font-medium">{data.node_id}</span>
-        <span className="max-w-24 truncate text-xs text-muted-foreground">v{data.version}</span>
+        <span className="truncate font-medium">{node.node_id}</span>
+        <span className="max-w-24 truncate text-xs text-muted-foreground" data-testid="desktop-node-version">
+          {formatDaemonVersion(node.version)}
+        </span>
       </span>
       <ResyncRecoveryBadge />
     </span>
