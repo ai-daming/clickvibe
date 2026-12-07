@@ -37,11 +37,12 @@ export interface JsonGetOptions {
   path: string
   fetchImpl?: typeof fetch | undefined
   signal?: AbortSignal | undefined
+  timeoutMs?: number
   /** Credential material to redact from surfaced diagnostics. */
   secrets?: readonly string[] | undefined
 }
 
-interface JsonWriteOptions extends JsonGetOptions {
+interface JsonWriteOptions extends Omit<JsonGetOptions, 'timeoutMs'> {
   method: 'POST' | 'PUT'
   body?: unknown
   ifMatch?: string
@@ -75,6 +76,7 @@ interface JsonResponse<T> {
  */
 export interface RequestDeadline {
   readonly signal: AbortSignal
+  readonly timeoutMs: number
   /** True once the countdown expired (not when the caller aborted). */
   readonly timedOut: boolean
   /** Freeze the countdown while keeping caller-abort propagation alive. */
@@ -96,6 +98,7 @@ export function createRequestDeadline(timeoutMs: number, caller?: AbortSignal | 
   else caller?.addEventListener('abort', propagateCallerAbort, { once: true })
   const deadline: RequestDeadline = {
     signal: controller.signal,
+    timeoutMs,
     get timedOut() {
       return timedOut
     },
@@ -138,7 +141,7 @@ export async function getJson<T>(options: JsonGetOptions): Promise<T> {
 }
 
 export function getJsonResponse<T>(options: JsonGetOptions): Promise<JsonResponse<T>> {
-  return requestJson<T>(options)
+  return requestJson<T>(options, options.timeoutMs)
 }
 
 export function writeJson<T>(options: JsonWriteOptions): Promise<JsonResponse<T>> {
@@ -152,20 +155,23 @@ function idempotencyKey(): string {
   return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')
 }
 
-async function requestJson<T>({
-  path,
-  fetchImpl = fetch,
-  signal,
-  secrets,
-  method = 'GET',
-  body: payload,
-  ifMatch,
-  noContent,
-  unauthorizedCodes,
-}: JsonRequestOptions): Promise<JsonResponse<T>> {
+async function requestJson<T>(
+  {
+    path,
+    fetchImpl = fetch,
+    signal,
+    secrets,
+    method = 'GET',
+    body: payload,
+    ifMatch,
+    noContent,
+    unauthorizedCodes,
+  }: JsonRequestOptions,
+  timeoutMs = NODE_INFO_TIMEOUT_MS,
+): Promise<JsonResponse<T>> {
   // An already-aborted caller must not reach the network at all.
   if (signal?.aborted) throw signal.reason
-  const deadline = createRequestDeadline(NODE_INFO_TIMEOUT_MS, signal)
+  const deadline = createRequestDeadline(timeoutMs, signal)
   try {
     let pending: Promise<Response> | undefined
     let response: Response
@@ -202,7 +208,7 @@ async function requestJson<T>({
           .catch(() => {})
       }
       if (signal?.aborted) throw cause
-      if (deadline.timedOut) throw requestTimeoutFailure()
+      if (deadline.timedOut) throw requestTimeoutFailure(deadline)
       throw networkFailure(cause, secrets)
     }
 
@@ -251,8 +257,8 @@ function exactDaemonCode(body: string, recognized: readonly string[]): string {
   }
 }
 
-function requestTimeoutFailure(): ApiFailure {
-  return { kind: 'network', cause: `timed out after ${NODE_INFO_TIMEOUT_MS / 1000}s (request deadline)` }
+function requestTimeoutFailure(deadline: RequestDeadline): ApiFailure {
+  return { kind: 'network', cause: `timed out after ${deadline.timeoutMs / 1000}s (request deadline)` }
 }
 
 async function readBody(
@@ -266,7 +272,7 @@ async function readBody(
   } catch (cause: unknown) {
     if (signal?.aborted) throw cause
     if (!response.ok) throw withRetryAfter(knownStatusBodyFailure(response.status, cause, secrets), response)
-    if (deadline.timedOut) throw requestTimeoutFailure()
+    if (deadline.timedOut) throw requestTimeoutFailure(deadline)
     throw networkFailure(cause, secrets)
   }
 }
