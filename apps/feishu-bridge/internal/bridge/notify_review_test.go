@@ -1333,7 +1333,7 @@ func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
 	bytePadding := strings.Repeat("&", 1750)
 	fittingLegacy := strings.Repeat("通过。", 340) + "\n\n" + short
 	summary := cause + "\n" + credentials + heading + evidence
-	summaryLead := strings.Repeat(reportOnly, 65) + "\n\n"
+	summaryLead := strings.Repeat(strings.TrimSuffix(reportOnly, "。")+"，", 300) + reportOnly + "\n\n"
 	legacyRunes := runePadding + "\n\n" + short
 	legacyBytes := bytePadding + "\n\n" + short
 	visibleBytes := bytePadding[:1500] + "\n\n" + short + "\n\n" + bytePadding[:300]
@@ -1428,6 +1428,49 @@ func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
 			if (tc.name == "visible blocker stays in place" || tc.body == visibleBytes) &&
 				body != boundReviewPauseCore(reviewWaitIntro, sanitized) {
 				t.Fatal("an already visible blocker triggered recovery")
+			}
+		})
+	}
+}
+
+func TestReviewWaitParaphrasedBlockerWire(t *testing.T) {
+	const opening = "已核对单元测试。"
+	const cause = "测试服务配额不足，集成测试无法运行。"
+	const paraphrase = "额度不足，集成测试尚未启动。"
+	const evidence = "额度服务回执已记录。"
+	const appendix = "\n\n## B. 技术证据附录\n\n" + evidence
+	const summary = opening + "\n\n" + paraphrase + "\n\n请回复 /resolve-unmerged。"
+	brief := opening + "\n\n" + strings.Repeat("候选版本的编译通过。", 300) + "\n\n" + cause
+	if shown := boundReviewPauseCore(reviewWaitIntro, brief); !strings.Contains(shown, opening) || strings.Contains(shown, cause) {
+		t.Fatal("fixture must display the shared opening and clip the original blocker")
+	}
+	report := wireVerdict(t, map[string]any{"decision": "WAIT", "decisionBrief": brief, "summary": summary + appendix})
+	for _, tc := range []struct {
+		name, prompt string
+	}{
+		{"current handoff", reviewWaitHeading + "\n \n" + paraphrase + "\n\n" + opening + appendix},
+		{"exact legacy", reviewWaitPromptPrefix + safeAttentionReport(brief)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := renderNeedsInput(t, report, tc.prompt)
+			wire := renderCardWire(t, p)
+			core, fallback := reviewWireCore(t, wire), reviewFallbackWireText(t, p)
+			for _, surface := range []string{core, fallback} {
+				if strings.Count(surface, paraphrase) != 1 || strings.Count(surface, opening) != 1 ||
+					strings.Contains(surface, cause) || strings.Contains(surface, evidence) {
+					t.Fatalf("unexpected visible WAIT content: %.250q", surface)
+				}
+			}
+			body := strings.TrimPrefix(core, reviewWaitIntro+"\n\n")
+			if fallback != reviewWaitIntro+"\n"+body+"\n"+reviewWaitInstructions+"\n"+prLink ||
+				!strings.Contains(wire, reviewWaitInstructions) ||
+				strings.Contains(wire+fallback, "/resolve-unmerged") ||
+				strings.Contains(wire+fallback, "decisionBrief") {
+				t.Fatal("card and fallback diverged, exposed unsafe content, or lost the trusted reply instruction")
+			}
+			if p.AttentionCard.Appendix != evidence || !strings.Contains(wire, `"expanded":false`) ||
+				strings.Count(wire, evidence) != 1 {
+				t.Fatalf("unexpected folded appendix: %q", p.AttentionCard.Appendix)
 			}
 		})
 	}

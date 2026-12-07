@@ -57,20 +57,14 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 		return brief, false
 	}
 	if shown := visible(brief); shown != brief {
-		retained, missing, context := sharedClippedClauses(brief, summary, shown)
-		if core := recoverClippedClauses(brief, retained, missing, context, visible); core != "" {
+		retained, missing := sharedClippedClauses(brief, summary, shown)
+		// A shared clause may be context. Give summary-only clauses first
+		// claim on recovery space, alongside any exact matches that were cut.
+		novel := summaryOnlyClauses(brief, summary)
+		if core := recoverClippedClauses(brief, retained, append(novel, missing...), visible); core != "" {
 			return core, true
 		}
-		if actionFiltered && len(retained) != 0 {
-			// Filtering can remove the entire blocker. Offer summary-only
-			// clauses while keeping any confirmed blocker already on screen.
-			fallback := summaryOnlyClauses(brief, summary)
-			if core := recoverClippedClauses(brief, retained, fallback, nil, visible); core != "" {
-				return core, true
-			}
-			return brief, false
-		}
-		if !actionFiltered && (len(retained) != 0 || len(missing) != 0) {
+		if len(retained) != 0 || len(missing) != 0 {
 			return brief, false
 		}
 	} else if !actionFiltered {
@@ -113,36 +107,30 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 
 // sharedClippedClauses identifies matches in the original brief so a
 // truncated fragment cannot be mistaken for a visible complete clause.
-func sharedClippedClauses(brief, summary, shown string) (retained, missing, context []string) {
+func sharedClippedClauses(brief, summary, shown string) (retained, missing []string) {
 	full := visibleClauseKeys(brief, len(brief))
 	shownKeys := visibleClauseKeys(brief, commonPrefixLen(brief, shown))
-	for _, paragraph := range strings.Split(summary, "\n\n") {
-		before := len(missing)
-		for _, line := range strings.Split(paragraph, "\n") {
-			for _, part := range clauses(line) {
-				key := clauseKey(part)
-				if full[key] == "" {
-					continue
-				}
-				delete(full, key)
-				if original := shownKeys[key]; original != "" {
-					retained = append(retained, original)
-				} else {
-					missing = append(missing, strings.TrimSpace(part))
-				}
+	for _, line := range strings.Split(summary, "\n") {
+		for _, part := range clauses(line) {
+			key := clauseKey(part)
+			if full[key] == "" {
+				continue
+			}
+			delete(full, key)
+			if original := shownKeys[key]; original != "" {
+				retained = append(retained, original)
+			} else {
+				missing = append(missing, strings.TrimSpace(part))
 			}
 		}
-		if len(missing) > before {
-			context = append(context, paragraph)
-		}
 	}
-	return retained, missing, context
+	return retained, missing
 }
 
 // recoverClippedClauses returns an empty core when nothing can be recovered
 // alongside the confirmed visible clauses.
-func recoverClippedClauses(brief string, retained, missing, context []string, visible func(string) string) string {
-	if len(missing) == 0 {
+func recoverClippedClauses(brief string, retained, recovery []string, visible func(string) string) string {
+	if len(recovery) == 0 {
 		return ""
 	}
 
@@ -166,13 +154,12 @@ func recoverClippedClauses(brief string, retained, missing, context []string, vi
 		}
 		return true
 	}
-	prefix := strings.Join(missing, "\n")
-	candidate := join(prefix)
-	if !keepsMatches(candidate, missing) {
+	candidate := join(strings.Join(recovery, "\n"))
+	if !keepsMatches(candidate, recovery) {
 		// Give the confirmed visible clauses first claim on a tight budget.
 		// A large missing clause need not prevent a later one from fitting.
 		promoted := append([]string(nil), retained...)
-		for _, part := range missing {
+		for _, part := range recovery {
 			trial := strings.Join(append(promoted, part), "\n")
 			if strings.HasPrefix(visible(trial+"\n\n…"), trial) {
 				promoted = append(promoted, part)
@@ -181,19 +168,9 @@ func recoverClippedClauses(brief string, retained, missing, context []string, vi
 		if len(promoted) == len(retained) {
 			return ""
 		}
-		prefix = strings.Join(promoted, "\n")
-		candidate = join(prefix)
+		candidate = join(strings.Join(promoted, "\n"))
 		if !keepsMatches(candidate, promoted[len(retained):]) {
 			return ""
-		}
-		if len(promoted) < len(retained)+len(missing) {
-			return candidate
-		}
-	}
-	if extra := distinctClauses(brief, strings.Join(context, "\n\n")); extra != "" {
-		withContext := join(prefix + "\n" + extra)
-		if keepsMatches(withContext, missing) {
-			return withContext
 		}
 	}
 	return candidate

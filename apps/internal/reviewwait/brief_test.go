@@ -115,6 +115,7 @@ func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
 	const visibleBlocker = "A maintainer must grant access."
 	const clippedBlocker = "Quota exhausted."
 	const context = "Report-only context."
+	oversizedContext := strings.Repeat("More report context, ", 50) + context
 	lead := opening + "\n\n" + strings.Repeat("The baseline matches. ", 26) + "\n\n"
 	brief := lead + visibleBlocker + "\n\n" + strings.Repeat("More detail. ", 100) + "\n\n" + clippedBlocker
 	limit := utf8.RuneCountInString(lead+visibleBlocker) + 1
@@ -124,10 +125,20 @@ func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
 	}
 
 	t.Run("distinct context cannot displace a visible blocker", func(t *testing.T) {
-		summary := strings.Repeat(context+" ", 35) + "\n\n" + visibleBlocker + "\n\nFollow-up notes."
+		summary := oversizedContext + "\n\n" + visibleBlocker
 		core, used := Compose(brief, summary, false, boundTestProse, visible)
 		if used || core != brief {
-			t.Fatal("summary context altered the original display")
+			t.Fatal("oversized summary context altered the original display")
+		}
+	})
+	t.Run("a fitting competing summary preserves the visible blocker", func(t *testing.T) {
+		const fallback = "Quota must be restored."
+		summary := opening + "\n\n" + visibleBlocker + "\n\n" + fallback
+		core, used := Compose(brief, summary, false, boundTestProse, visible)
+		shown := visible(core)
+		if !used || strings.Count(shown, opening) != 1 || strings.Count(shown, visibleBlocker) != 1 ||
+			strings.Count(shown, fallback) != 1 {
+			t.Fatalf("recovery failed to preserve the blocker at the display edge: %q", shown)
 		}
 	})
 	t.Run("a cut immediately before punctuation leaves an incomplete clause", func(t *testing.T) {
@@ -138,7 +149,7 @@ func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
 		}
 	})
 	t.Run("a shared opening cannot hide a later blocker", func(t *testing.T) {
-		summary := opening + "\n\n" + strings.Repeat(context+" ", 35) + "\n\n" + visibleBlocker + "\n\n" + clippedBlocker
+		summary := opening + "\n\n" + oversizedContext + "\n\n" + visibleBlocker + "\n\n" + clippedBlocker
 		core, used := Compose(brief, summary, false, boundTestProse, visible)
 		shown := visible(core)
 		if !used || strings.Count(shown, visibleBlocker) != 1 || strings.Count(shown, clippedBlocker) != 1 ||
@@ -155,6 +166,39 @@ func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
 			t.Fatalf("an oversized clause prevented recovery: %q", shown)
 		}
 	})
+}
+
+func TestComposeRecoversParaphrasedBlocker(t *testing.T) {
+	const opening = "Unit tests passed."
+	const blocker = "Quota exhausted."
+	const paraphrase = "The test service has no remaining credits."
+	const context = "The runner used the same image as the base revision."
+	brief := opening + "\n\n" + strings.Repeat("Long review details. ", 60) + "\n\n" + context + "\n\n" + blocker
+	for _, tc := range []struct {
+		name, summary string
+		limit         int
+		wantContext   bool
+	}{
+		{"shared opening", opening + "\n" + paraphrase, 800, false},
+		{"exact clipped context alongside the paraphrase", opening + "\n" + context + "\n" + paraphrase, 800, true},
+		{"clipped context competing for recovery space", opening + "\n" + context + "\n" + paraphrase,
+			utf8.RuneCountInString(opening + "\n" + context + "\n\n…"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			visible := func(text string) string { return boundTestProse(text, tc.limit) }
+			original := visible(brief)
+			if !strings.Contains(original, opening) || strings.Contains(original, context) || strings.Contains(original, blocker) {
+				t.Fatal("fixture must clip both the context and original blocker")
+			}
+			core, used := Compose(brief, tc.summary, false, boundTestProse, visible)
+			shown := visible(core)
+			if !used || strings.Count(shown, opening) != 1 || strings.Count(shown, paraphrase) != 1 ||
+				strings.Contains(shown, blocker) ||
+				strings.Contains(shown, context) != tc.wantContext || strings.Count(shown, context) > 1 {
+				t.Fatalf("unexpected recovered content: %q", shown)
+			}
+		})
+	}
 }
 
 func TestComposeUsesSummaryForCleanOversizedBrief(t *testing.T) {

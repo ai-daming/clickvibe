@@ -1245,6 +1245,7 @@ func TestReviewWaitPauseRecoversBlockerWithSurvivingReply(t *testing.T) {
 func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 	const opening = "已核对单元测试。"
 	const cause = "测试服务配额不足，集成测试无法运行。"
+	const paraphrase = "额度不足，集成测试尚未启动。"
 	const reply = "恢复配额后请回复「配额已恢复」。"
 	const heading = "\n\n## B. 技术证据附录\n\n"
 	const evidence = "额度服务回执已记录。"
@@ -1253,19 +1254,22 @@ func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 	const reportOnly = "维护者可另行查看申请状态。"
 	long := strings.Repeat("候选和基准的编译均通过。", 100)
 	visibleLead := opening + "\n\n" + strings.Repeat("候选和基准的编译均通过。", 45) + "\n\n"
-	summaryLead := strings.Repeat(reportOnly, 42) + "\n\n"
+	summaryLead := strings.Repeat(strings.TrimSuffix(reportOnly, "。")+"，", 100) + reportOnly + "\n\n"
 	for _, tc := range []struct {
-		name, brief, mainSummary  string
-		blocker, example, clipped bool
+		name, brief, mainSummary string
+		wantCause                string
+		example, clipped         bool
 	}{
-		{"clean long", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply, summary, true, false, true},
-		{"clean short", opening + "\n\n" + cause + "\n\n" + reply, cause, true, true, false},
-		{"already visible", opening + "\n\n" + cause + "\n\n" + reply + "\n\n" + long, cause, true, true, true},
+		{"clean long", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply, summary, cause, false, true},
+		{"paraphrased blocker after shared opening", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply,
+			opening + "\n\n" + paraphrase, paraphrase, false, true},
+		{"clean short", opening + "\n\n" + cause + "\n\n" + reply, opening + "\n\n" + paraphrase, cause, true, false},
+		{"already visible", opening + "\n\n" + cause + "\n\n" + reply + "\n\n" + long, cause, cause, true, true},
 		{"visible blocker with distinct lead-ins", visibleLead + cause + "\n\n" + reply + "\n\n" + long,
-			summaryLead + cause, true, true, true},
+			summaryLead + cause, cause, true, true},
 		{"clipped blocker after a shared opening", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply,
-			opening + "\n\n" + summaryLead + summary, true, false, true},
-		{"unusable summary", opening + "\n\n" + long + "\n\n" + cause, `{"decision":"WAIT","summary":"raw-verdict"}`, false, false, true},
+			opening + "\n\n" + summaryLead + summary, cause, false, true},
+		{"unusable summary", opening + "\n\n" + long + "\n\n" + cause, `{"decision":"WAIT","summary":"raw-verdict"}`, "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newStrictFixture(t, "auto-if-green")
@@ -1279,11 +1283,10 @@ func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 			}
 			prompt := openPrompt(t, f, final.ID)
 			core, appendix := reviewAttentionTestLayers(t, prompt)
-			count := 0
-			if tc.blocker {
-				count = 1
-			}
-			if strings.Count(core, cause) != count || strings.Contains(core, reply) != tc.example ||
+			visibleCause := strings.Count(core, cause) + strings.Count(core, paraphrase)
+			if (tc.wantCause == "" && visibleCause != 0) ||
+				(tc.wantCause != "" && (visibleCause != 1 || !strings.Contains(core, tc.wantCause))) ||
+				strings.Contains(core, reply) != tc.example ||
 				strings.Contains(core, "部分内容已截断。") != tc.clipped || appendix != evidence {
 				t.Fatalf("unexpected WAIT layers: core=%.250q appendix=%q", core, appendix)
 			}
