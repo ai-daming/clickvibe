@@ -50,29 +50,38 @@ async function readError(response) {
     let text = '';
     let bytes = 0;
     try {
-        while (bytes < maxErrorBytes) {
+        while (true) {
             const { done, value } = await reader.read();
             if (done) return text + decoder.decode();
-            text += decoder.decode(value.subarray(0, maxErrorBytes - bytes), { stream: true });
             bytes += value.length;
+            if (bytes > maxErrorBytes) return '';
+            text += decoder.decode(value, { stream: true });
         }
-        return text;
     } finally {
         await reader.cancel().catch(() => {});
     }
 }
 
+function scalarCode(value) {
+    return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+}
+
 function classify(status, body) {
     let error;
+    let message = body;
     try {
         const parsed = JSON.parse(body);
         error = parsed?.error ?? parsed;
+        message = typeof error?.message === 'string' ? error.message : '';
     } catch {}
-    const code = String(error?.code ?? '');
-    const type = String(error?.type ?? '');
+    const code = scalarCode(error?.code);
+    const type = scalarCode(error?.type);
     const hasCode = (pattern) => pattern.test(code) || pattern.test(type);
-    const message = typeof error?.message === 'string' ? error.message : body;
-    if ([401, 403].includes(status) || [401, 403].includes(Number(error?.status)) || hasCode(/^(401|403|invalid_api_key|authentication_error|permission_denied)$/i)
+    // Render only local diagnostic text. Provider fields can contain credentials.
+    if (code === 'invalid_stop_sequence' || type === 'invalid_stop_sequence') {
+        return ['invalid_stop_sequence: requested stop sequence is invalid', false];
+    }
+    if ([401, 403].includes(status) || ['401', '403'].includes(scalarCode(error?.status)) || hasCode(/^(401|403|invalid_api_key|authentication_error|permission_denied)$/i)
         || /unauthori[sz]ed|forbidden|authentication fail|(?:invalid|incorrect) api key|invalid access token/i.test(message)) {
         return ['authentication or permission denied', false];
     }
@@ -88,8 +97,11 @@ function classify(status, body) {
         return ['provider quota or billing limit', false];
     }
     if (code === '1302') return ['provider rate limit (code 1302)', true];
-    if (status === 429 || hasCode(/^(rate_limit_exceeded|rate_limit_error|too_many_requests)$/i)
-        || /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$|rate[ _-]?limit(?:ed|.{0,32}(?:exceed|reach|retry))|too many requests|request frequency limit/i.test(message)) {
+    if (status === 429 || hasCode(/^(rate_limit_exceeded|rate_limit_error|too_many_requests)$/i)) {
+        return ['provider rate limit', true];
+    }
+    // A hard HTTP client error needs an explicit limiter code to be replayed.
+    if (status >= 500 && /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$|rate[ _-]?limit(?:ed|.{0,32}(?:exceed|reach|retry))|too many requests|request frequency limit/i.test(message)) {
         return ['provider rate limit', true];
     }
     return ['provider rejected the inference request', false];

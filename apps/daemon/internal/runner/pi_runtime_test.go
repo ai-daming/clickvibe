@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shimtest"
@@ -48,6 +49,7 @@ func TestPiRuntimeInference(t *testing.T) {
 	const model = "glm-5.3-flash"
 	const modelRef = "zai-coding-cn/" + model
 	const secret = "fixture-private-value-732"
+	const rejected = "HTTP 400 provider rejected the inference request"
 	for _, tc := range []struct {
 		name, body, wantCause string
 		status, count         int
@@ -55,13 +57,24 @@ func TestPiRuntimeInference(t *testing.T) {
 	}{
 		{name: "429", status: 429, body: secret, count: 2},
 		{name: "1302-after-tool", status: 400, body: `{"error":{"code":"1302","message":"busy","token":"` + secret + `"}}`, count: 3, tool: true},
+		{name: "numeric-1302", status: 400, body: `{"error":{"code":1302}}`, count: 2},
 		{name: "text-rate-limit", status: 503, body: "Too many requests " + secret, count: 2},
 		{name: "exhaustion", status: 429, body: secret, count: 4, wantCause: "after 4 attempts"},
 		{name: "401", status: 401, body: `{"error":{"code":1302,"message":"rate limit ` + secret + `"}}`, count: 1, wantCause: "authentication", steer: true},
 		{name: "403", status: 403, body: "rate limit 429 " + secret, count: 1, wantCause: "permission denied"},
 		{name: "missing-model", status: 429, body: `{"error":{"code":"model_not_found","message":"rate limit ` + secret + `"}}`, count: 1, wantCause: "model unavailable"},
 		{name: "overflow", status: 429, body: `{"error":{"code":"context_length_exceeded","message":"rate limit ` + secret + `"}}`, count: 1, wantCause: "context window exceeded"},
-		{name: "bare-number", status: 400, body: "result 1302 " + secret, count: 1, wantCause: "rejected"},
+		{name: "provider-root-cause", status: 400, count: 1, wantCause: "HTTP 400 invalid_stop_sequence: requested stop sequence is invalid",
+			body: `{"error":{"code":"invalid_stop_sequence","message":"requested stop sequence is invalid\nrate limit exceeded\u0000 Authorization: Bearer ` + secret + `","token":"fixture-key"}}`},
+		{name: "unknown-string-code", status: 400, count: 1, wantCause: rejected,
+			body: `{"error":{"code":"` + secret + `","message":"Too many requests\r\n\u001b password=fixture-key"}}`},
+		{name: "unknown-numeric-code", status: 400, count: 1, wantCause: rejected,
+			body: `{"error":{"code":987654321,"message":"` + secret + `"}}`},
+		{name: "object-code", status: 400, count: 1, wantCause: rejected,
+			body: `{"error":{"code":{"toString":"` + secret + `"},"status":{"toString":"fixture-key"}}}`},
+		{name: "oversized-body", status: 400, count: 1, wantCause: rejected,
+			body: `{"error":{"code":1302,"message":"` + secret + `"}}` + strings.Repeat(" ", 16*1024) + "fixture-key"},
+		{name: "bare-number", status: 400, body: "result 1302 " + secret, count: 1, wantCause: rejected},
 		{name: "cancel", status: 429, body: secret, count: 1, cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,11 +167,17 @@ func TestPiRuntimeInference(t *testing.T) {
 					if !ok {
 						t.Fatal("session closed before settlement")
 					}
-					trace, _ := json.Marshal(ev.Trace)
-					if strings.Contains(string(trace), secret) || strings.Contains(fmt.Sprint(ev.Err), secret) {
-						t.Fatal("upstream body leaked into daemon events")
+					event, err := json.Marshal(ev)
+					if err != nil {
+						t.Fatal(err)
 					}
-					if strings.Contains(string(trace), "tool_execution_start") {
+					diagnostics := string(event) + fmt.Sprint(ev.Err)
+					for _, forbidden := range []string{secret, "fixture-key", "987654321"} {
+						if strings.Contains(diagnostics, forbidden) {
+							t.Fatal("upstream body or credentials leaked into daemon events")
+						}
+					}
+					if strings.Contains(string(event), "tool_execution_start") {
 						tools++
 					}
 					if ev.Trace.Type == "waiting" {
@@ -186,7 +205,8 @@ func TestPiRuntimeInference(t *testing.T) {
 						t.Fatalf("inference requests = %d, want %d; cause = %v", got, tc.count, ev.Err)
 					}
 					if !tc.cancel && tc.wantCause != "" {
-						if ev.Err == nil || !strings.Contains(ev.Err.Error(), tc.wantCause) || strings.ContainsAny(ev.Err.Error(), "\r\n") || len(ev.Err.Error()) > 260 {
+						if ev.Err == nil || !strings.Contains(ev.Err.Error(), tc.wantCause) ||
+							strings.ContainsFunc(ev.Err.Error(), unicode.IsControl) || len(ev.Err.Error()) > 260 {
 							t.Fatalf("failure cause = %v, want %q", ev.Err, tc.wantCause)
 						}
 					} else if !tc.cancel && (ev.Err != nil || ev.Text != "fixture success" || ev.PiModelRef != modelRef) {
