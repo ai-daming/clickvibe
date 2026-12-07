@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,7 +67,10 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 	if dir == "" {
 		return errors.New("shim: --dir is required")
 	}
+	var cfg launchConfig
 	fail := func(err error) error {
+		msg := redactPaths(err.Error(), cfg.SocketPath, dir, cfg.Path, cfg.Dir)
+		err = errors.New(trimErr(msg))
 		reportStartupError(startErrFile, err)
 		return err
 	}
@@ -74,7 +78,6 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 	if err != nil {
 		return fail(fmt.Errorf("shim: read launch pipe: %w", err))
 	}
-	var cfg launchConfig
 	if err := json.Unmarshal(cfgData, &cfg); err != nil {
 		return fail(fmt.Errorf("shim: parse launch config: %s", trimErr(err.Error())))
 	}
@@ -149,7 +152,7 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
-		stopErr := killChildGroup(child)
+		stopErr := killChildGroup(child, false)
 		_, _ = child.Process.Wait()
 		return fail(errors.Join(cause, stopErr))
 	}
@@ -219,7 +222,11 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		go s.feedOneshot(cfg.Input)
 	}
 
-	return s.serveEndpoint(listener, socket, child)
+	err = s.serveEndpoint(listener, socket, child)
+	if err != nil && !regularStderr() {
+		reportRuntimeError(err)
+	}
+	return err
 }
 
 type ownedPath struct {
@@ -371,7 +378,7 @@ wait:
 		signalErr = s.stopChild(child, cause)
 		if signalErr != nil {
 			// Report even if the child cannot be stopped and Wait is delayed.
-			fmt.Fprintln(os.Stderr, s.shutdownError(signalErr))
+			reportRuntimeError(s.shutdownError(cause, signalErr))
 		}
 	}
 	<-s.exitDone
@@ -389,7 +396,37 @@ func (s *server) shutdownError(causes ...error) error {
 	if len(notes) == 0 {
 		return nil
 	}
-	return fmt.Errorf("shim: shutdown: %s", joinErrText(notes...))
+	return errors.New(trimErr("shim: shutdown: " + joinErrText(notes...)))
+}
+
+// Use the local system logger when Launch cannot inherit stderr. A single
+// datagram with a deadline avoids retaining a supervisor's log stream or
+// depending on the launching daemon to still be alive.
+func reportRuntimeError(err error) {
+	if regularStderr() {
+		_, _ = fmt.Fprintln(os.Stderr, err)
+		return
+	}
+	path := "/dev/log"
+	if runtime.GOOS == "darwin" {
+		path = "/var/run/syslog"
+	}
+	_ = writeRuntimeSyslog(path, err)
+}
+
+func writeRuntimeSyslog(path string, err error) error {
+	deadline := time.Now().Add(100 * time.Millisecond)
+	conn, dialErr := (&net.Dialer{Deadline: deadline}).Dial("unixgram", path)
+	if dialErr != nil {
+		return dialErr
+	}
+	defer conn.Close()
+	if deadlineErr := conn.SetWriteDeadline(deadline); deadlineErr != nil {
+		return deadlineErr
+	}
+	// Syslog facility daemon (3), severity error (3).
+	_, writeErr := fmt.Fprintf(conn, "<27>%s clickvibe-shim[%d]: %s", time.Now().Format(time.Stamp), os.Getpid(), err)
+	return writeErr
 }
 
 // reportStartupError writes the single redacted startup-error record
@@ -543,9 +580,15 @@ func realStreamErr(err error) bool {
 // killChildGroup is only called while our direct child is unreaped, so
 // its PID cannot be recycled. If the group cannot be verified or
 // stopped, fall back to the direct child without touching another group.
-func killChildGroup(child *exec.Cmd) error {
+func killChildGroup(child *exec.Cmd, exited bool) error {
 	pid := child.Process.Pid
 	pgid, err := sysproc.ProcessGroup(pid)
+	if exited && errors.Is(err, sysproc.ErrProcessAbsent) {
+		// Some kernels hide zombies from getpgid. Start created this
+		// group with Setpgid, and the unreaped leader still reserves
+		// its ID even if only descendants remain in the group.
+		pgid, err = pid, nil
+	}
 	switch {
 	case err != nil:
 		err = fmt.Errorf("resolve child group: %w", err)
@@ -553,6 +596,9 @@ func killChildGroup(child *exec.Cmd) error {
 		err = fmt.Errorf("child group changed from %d to %d", pid, pgid)
 	default:
 		if err = sysproc.SignalGroup(pgid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, sysproc.ErrProcessAbsent) {
+				return nil
+			}
 			err = fmt.Errorf("terminate child group: %w", err)
 		}
 	}
@@ -612,7 +658,7 @@ func (s *server) stopChild(child *exec.Cmd, cause error) error {
 	if s.reaping {
 		return nil
 	}
-	err := killChildGroup(child)
+	err := killChildGroup(child, s.exitObserved)
 	s.stopCause = s.shutdownError(cause, err).Error()
 	return err
 }
@@ -649,6 +695,19 @@ func (s *server) awaitChild(child *exec.Cmd, outDone, errDone chan error) {
 
 	var notes []string
 	var pumpErrs []error
+	stopAfterStreamError := func(phase string, err error) {
+		if !realStreamErr(err) {
+			return
+		}
+		pumpErrs = append(pumpErrs, err)
+		s.stateMu.Lock()
+		signalErr := killChildGroup(child, false)
+		s.stateMu.Unlock()
+		if signalErr != nil {
+			pumpErrs = append(pumpErrs, signalErr)
+			reportRuntimeError(s.shutdownError(fmt.Errorf("%s: %w", phase, err), signalErr))
+		}
+	}
 	// While the child is live, watch the pump results too: a real
 	// stream error (journal append/sync failure such as ENOSPC, or a
 	// pipe read error) means nobody is draining that pipe anymore and
@@ -660,16 +719,10 @@ func (s *server) awaitChild(child *exec.Cmd, outDone, errDone chan error) {
 		case <-childExit:
 			goto exited
 		case err := <-out:
-			if realStreamErr(err) {
-				pumpErrs = append(pumpErrs, err)
-				pumpErrs = append(pumpErrs, killChildGroup(child))
-			}
+			stopAfterStreamError("drain child stdout", err)
 			out = nil // this pump is finished; nil-mask its channel
 		case err := <-errs:
-			if realStreamErr(err) {
-				pumpErrs = append(pumpErrs, err)
-				pumpErrs = append(pumpErrs, killChildGroup(child))
-			}
+			stopAfterStreamError("drain child stderr", err)
 			errs = nil
 		}
 	}
@@ -680,9 +733,15 @@ exited:
 
 	drained := s.awaitPumps(&out, &errs, s.opts.drainGrace, &pumpErrs)
 	if !drained {
-		// Optional group kill only while the child is unreaped and the
-		// group identity still matches.
-		pumpErrs = append(pumpErrs, killChildGroup(child))
+		// Descendants still holding a pipe need to be stopped before
+		// the forced drain.
+		s.stateMu.Lock()
+		err := killChildGroup(child, true)
+		s.stateMu.Unlock()
+		if err != nil {
+			pumpErrs = append(pumpErrs, err)
+			reportRuntimeError(s.shutdownError(err))
+		}
 		s.awaitPumps(&out, &errs, s.opts.killGrace, &pumpErrs)
 		// Force-close the pipes so any surviving reader goroutine
 		// unblocks, then join unconditionally. Channels already nil-masked
@@ -706,10 +765,18 @@ exited:
 	s.stdinMu.Unlock()
 
 	s.stateMu.Lock()
+	// EOF on both pipes does not prove that the group is empty.
+	// Check it before Wait can release the leader's PID.
+	groupErr := killChildGroup(child, true)
 	s.reaping = true
 	stopCause := s.stopCause
 	s.stateMu.Unlock()
 	waitErr := child.Wait()
+	if groupErr != nil {
+		note := s.shutdownError(fmt.Errorf("clean up child group before reap: %w", groupErr))
+		reportRuntimeError(note)
+		notes = append(notes, note.Error())
+	}
 	info := Exit{FinishedAt: nowUTC()}
 	if ps := child.ProcessState; ps != nil {
 		info.ExitCode = ps.ExitCode()
@@ -738,7 +805,7 @@ exited:
 		info.Error = joinErrText(info.Error, stopCause)
 		if err := s.j.setExit(info); err != nil {
 			s.exitErr = fmt.Errorf("record exit state: %w", err)
-			fmt.Fprintln(os.Stderr, s.shutdownError(s.exitErr))
+			reportRuntimeError(s.shutdownError(s.exitErr))
 		}
 	}
 	close(s.exitDone)

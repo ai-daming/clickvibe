@@ -822,6 +822,53 @@ func TestEndpointLossReportsJournalFailure(t *testing.T) {
 	}
 }
 
+func TestShutdownDiagnosticToLocalSyslog(t *testing.T) {
+	dir := shortTempDir(t)
+	socket := filepath.Join(dir, "syslog.sock")
+	listener, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: socket, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &server{dir: dir, meta: &Meta{SocketPath: socket}}
+	cause := s.shutdownError(fmt.Errorf("inspect %s: %w\r\n%s", dir, os.ErrNotExist, strings.Repeat("x", 400)))
+	if err := writeRuntimeSyslog(socket, cause); err != nil {
+		t.Fatal(err)
+	}
+	var buf [512]byte
+	n, _, err := listener.ReadFromUnix(buf[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := fmt.Sprintf(" clickvibe-shim[%d]: ", os.Getpid())
+	header, line, ok := strings.Cut(string(buf[:n]), tag)
+	if !ok || !strings.HasPrefix(header, "<27>") ||
+		!strings.HasPrefix(line, "shim: shutdown: inspect <state>: "+os.ErrNotExist.Error()) ||
+		len(line) > 300 || strings.Contains(line, dir) || strings.ContainsAny(line, "\r\n") {
+		t.Fatalf("unexpected syslog diagnostic %q", buf[:n])
+	}
+	if err := writeRuntimeSyslog(filepath.Join(dir, "missing.sock"), cause); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing syslog socket: %v", err)
+	}
+	t.Run("closed before delivery", func(t *testing.T) {
+		closed := filepath.Join(dir, "closed.sock")
+		closedListener, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: closed, Net: "unixgram"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := closedListener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRuntimeSyslog(closed, cause); err == nil {
+			t.Fatal("delivery to a bound socket closed before delivery unexpectedly succeeded")
+		}
+	})
+}
+
 func endpointTestServer(t *testing.T) (*server, *net.UnixListener, ownedPath) {
 	t.Helper()
 	dir := shortTempDir(t)
@@ -1219,7 +1266,7 @@ func TestKillChildGroupFallsBackToDirectChild(t *testing.T) {
 
 	pid := cmd.Process.Pid
 	testPgrp := syscall.Getpgrp()
-	err := killChildGroup(cmd)
+	err := killChildGroup(cmd, false)
 	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("child group changed from %d to %d", pid, testPgrp)) {
 		t.Fatalf("killChildGroup = %v, want group mismatch %d -> %d", err, pid, testPgrp)
 	}
@@ -1433,7 +1480,9 @@ func fakeShimServer(t *testing.T, sock string) <-chan *request {
 
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "sk")
+	// Literal /tmp keeps socket paths short even when TMPDIR inherits a
+	// long test temp dir that would overflow the unix socket address.
+	dir, err := os.MkdirTemp("/tmp", "sk")
 	if err != nil {
 		t.Fatal(err)
 	}

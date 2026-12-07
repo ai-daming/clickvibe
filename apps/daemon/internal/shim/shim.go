@@ -184,11 +184,16 @@ func writeJSONAtomic(path string, v any) error {
 // errors never contain env or argv, and the cap guards against
 // pathological text.
 func trimErr(msg string) string {
-	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = strings.NewReplacer("\n", " ", "\r", " ").Replace(msg)
 	if len(msg) > 300 {
 		msg = msg[:300]
 	}
 	return msg
+}
+
+func regularStderr() bool {
+	info, err := os.Stderr.Stat()
+	return err == nil && info.Mode().IsRegular()
 }
 
 // redactPaths removes executable paths from an error message so no
@@ -335,6 +340,12 @@ func launchForTest(ctx context.Context, binary, runtimeDir string, spec LaunchSp
 	sysproc.SetDetached(cmd)
 	cmd.ExtraFiles = []*os.File{pipeR, errW} // fd 3, fd 4
 	cmd.Env = []string{}
+	// A regular log file can outlive its original writer. A supervisor
+	// pipe or stream cannot: keeping it open would delay reader EOF and
+	// a shim write could block or get SIGPIPE after the reader detaches.
+	if regularStderr() {
+		cmd.Stderr = os.Stderr
+	}
 	if err := cmd.Start(); err != nil {
 		closeAll := []*os.File{pipeR, pipeW, errR, errW}
 		for _, f := range closeAll {
