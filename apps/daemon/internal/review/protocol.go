@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +15,12 @@ const (
 	ChangesRequired = "CHANGES_REQUIRED"
 	Wait            = "WAIT"
 )
+
+// FindingLocation holds a candidate anchor on the reviewed HEAD side of the diff.
+type FindingLocation struct {
+	Path string
+	Line int
+}
 
 type Verdict struct {
 	Decision           string   `json:"decision"`
@@ -27,6 +35,11 @@ type Verdict struct {
 		Summary  string `json:"summary"`
 		Blocking bool   `json:"blocking"`
 	} `json:"structuredFindings"`
+	// FindingLocations aligns exactly with Findings by index; findings with
+	// missing or invalid optional location data keep the zero location.
+	FindingLocations []FindingLocation `json:"-"`
+	// Verification carries optional command or CI check results.
+	Verification []string `json:"verification,omitempty"`
 }
 
 type reviewFinding struct {
@@ -35,8 +48,12 @@ type reviewFinding struct {
 	Severity string `json:"severity"`
 	Blocking bool   `json:"blocking"`
 	Location string `json:"location"`
-	Impact   string `json:"impact"`
-	Fact     string `json:"fact"`
+	// RawPath and RawLine decode permissively so invalid optional location
+	// data cannot reject the whole verdict.
+	RawPath json.RawMessage `json:"path"`
+	RawLine json.RawMessage `json:"line"`
+	Impact  string          `json:"impact"`
+	Fact    string          `json:"fact"`
 }
 
 type findingList []reviewFinding
@@ -57,6 +74,22 @@ func (findings *findingList) UnmarshalJSON(raw []byte) error {
 	}
 	*findings = decoded
 	return nil
+}
+
+// parseVerification keeps usable entries from the optional evidence array.
+func parseVerification(raw json.RawMessage) []string {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var results []string
+	for _, entry := range entries {
+		var result string
+		if json.Unmarshal(entry, &result) == nil && strings.TrimSpace(result) != "" {
+			results = append(results, result)
+		}
+	}
+	return results
 }
 
 func (f *reviewFinding) unmarshalEntry(raw json.RawMessage) error {
@@ -91,6 +124,28 @@ func (f *reviewFinding) unmarshalEntry(raw json.RawMessage) error {
 	return nil
 }
 
+func (f reviewFinding) resolveLocation() FindingLocation {
+	var path string
+	var line int
+	if f.RawPath == nil && f.RawLine == nil {
+		// A single colon followed by a decimal line also accepts legacy reports.
+		var lineText string
+		path, lineText, _ = strings.Cut(f.Location, ":")
+		parsed, err := strconv.Atoi(lineText)
+		if err != nil || strings.HasPrefix(lineText, "+") {
+			return FindingLocation{}
+		}
+		line = parsed
+	} else if json.Unmarshal(f.RawPath, &path) != nil || json.Unmarshal(f.RawLine, &line) != nil {
+		return FindingLocation{}
+	}
+	if line <= 0 || !fs.ValidPath(path) || path == "." || strings.TrimSpace(path) == "" ||
+		strings.ContainsAny(path, "\x00\r\n") {
+		return FindingLocation{}
+	}
+	return FindingLocation{Path: path, Line: line}
+}
+
 func Parse(raw string) (*Verdict, error) {
 	raw = strings.TrimSpace(raw)
 	if body, ok := strings.CutPrefix(raw, "```json\n"); ok {
@@ -104,13 +159,15 @@ func Parse(raw string) (*Verdict, error) {
 	// metadata from reviewers that put objects directly in that field.
 	var reply struct {
 		Verdict
-		Findings findingList     `json:"findings"`
-		Passed   json.RawMessage `json:"passed"`
+		Findings     findingList     `json:"findings"`
+		Verification json.RawMessage `json:"verification"`
+		Passed       json.RawMessage `json:"passed"`
 	}
 	if err := json.Unmarshal([]byte(raw), &reply); err != nil {
 		return nil, fmt.Errorf("invalid review verdict: %w", err)
 	}
 	verdict := &reply.Verdict
+	verdict.Verification = parseVerification(reply.Verification)
 	if reply.Passed != nil {
 		return nil, errors.New("review verdict must use decision")
 	}
@@ -148,8 +205,10 @@ func Parse(raw string) (*Verdict, error) {
 	}
 	if reply.Findings != nil {
 		verdict.Findings = make([]string, len(reply.Findings))
+		verdict.FindingLocations = make([]FindingLocation, len(reply.Findings))
 		for i, finding := range reply.Findings {
 			verdict.Findings[i] = finding.Summary
+			verdict.FindingLocations[i] = finding.resolveLocation()
 		}
 	}
 	return verdict, nil

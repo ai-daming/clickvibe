@@ -1,0 +1,18 @@
+{
+  "path": "/qa/harness-maintenance.html",
+  "service": {
+    "command": ["node", "apps/web-console/qa/server.mjs", "maintenance"],
+    "ready": "/qa/healthz"
+  },
+  "steps": [
+    { "action": "click", "selector": "#run" },
+    { "action": "expect_text", "selector": "#desktop", "text": "Desktop navigation, catalog and required inputs verified" },
+    { "action": "expect_text", "selector": "#failure", "text": "Full preview, redacted failure and reload recovery verified" },
+    { "action": "expect_text", "selector": "#wire", "text": "Exact authenticated replay verified: 2 preview POSTs, 2 create POSTs, 1 synthetic publication" },
+    { "action": "expect_text", "selector": "#mobile", "text": "Mobile navigation, layout, receipt, warning and Tasks link verified" },
+    { "action": "expect_text", "selector": "#pending-desktop", "text": "Persistent pending offers guarded recovery at 1280px" },
+    { "action": "expect_text", "selector": "#pending-mobile", "text": "Pending survives reload and offers guarded recovery at 390px" },
+    { "action": "expect_text", "selector": "#pending-wire", "text": "Two manual pending retries used the exact original body and key" },
+    { "action": "expect_text", "selector": "#pending-exit", "text": "Confirmed local exit sent zero maintenance POSTs and requires a fresh preview" }
+  ]
+}

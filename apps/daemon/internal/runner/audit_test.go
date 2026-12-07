@@ -28,6 +28,15 @@ func (f auditCommentEndpoint) PostComment(ctx context.Context, repo config.Repo,
 	return f(ctx, repo, issue, body)
 }
 
+type auditReviewEndpoint struct {
+	auditCommentEndpoint
+	review func(context.Context, config.Repo, int, github.PRReviewRequest) (github.PRReviewResult, error)
+}
+
+func (f auditReviewEndpoint) PublishPRReview(ctx context.Context, repo config.Repo, pr int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+	return f.review(ctx, repo, pr, req)
+}
+
 type auditMergeHost struct {
 	*strictPRHost
 	reviewPostStarted <-chan struct{}
@@ -69,27 +78,30 @@ func TestExecutionAuditAllowsMergeWhileReviewPostIsBlocked(t *testing.T) {
 	f.taskID = task.ID
 	reviewPostStarted := make(chan struct{})
 	reviewPostReturned := make(chan struct{})
-	reviewPosts := make(chan string, 1)
-	endpoint := auditCommentEndpoint(func(ctx context.Context, repo config.Repo, issue int, body string) (github.Comment, error) {
+	reviewPosts := make(chan github.PRReviewRequest, 1)
+	endpoint := auditReviewEndpoint{auditCommentEndpoint: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+		t.Errorf("unexpected Issue post before restart: %q", body)
+		return github.Comment{}, nil
+	}, review: func(ctx context.Context, repo config.Repo, pr int, req github.PRReviewRequest) (github.PRReviewResult, error) {
 		select {
 		case <-reviewPostStarted:
 			t.Error("publisher made a second POST before restart")
-			return github.Comment{}, nil
+			return github.PRReviewResult{}, nil
 		default:
 		}
 		defer close(reviewPostReturned)
-		if repo.Repo != f.repo.Repo || issue != 1 {
-			t.Errorf("review POST target = %s#%d", repo.Repo, issue)
+		if repo.Repo != f.repo.Repo || pr <= 0 || req.Event != "APPROVE" {
+			t.Errorf("review POST target = %s#%d, event %q", repo.Repo, pr, req.Event)
 		}
 		saved, err := f.db.Task(ctx, task.ID)
-		if err != nil || saved.ReviewRounds != 1 || saved.ReviewedSHA == "" {
+		if err != nil || saved.ReviewRounds != 1 || saved.PRNumber != pr || saved.ReviewedSHA != req.Head {
 			t.Errorf("review POST started before commit: state=%s rounds=%d err=%v", saved.State, saved.ReviewRounds, err)
 		}
-		reviewPosts <- body
+		reviewPosts <- req
 		close(reviewPostStarted)
 		<-ctx.Done()
-		return github.Comment{}, ctx.Err()
-	})
+		return github.PRReviewResult{}, ctx.Err()
+	}}
 	f.engine.Guard = merge.New(auditMergeHost{f.host, reviewPostStarted})
 	f.engine.Publisher = audit.NewPublisher(f.db, endpoint, f.engine.ResolveRepo, nil)
 	stop := startRunnerAudit(t, f.engine.Publisher)
@@ -118,8 +130,8 @@ func TestExecutionAuditAllowsMergeWhileReviewPostIsBlocked(t *testing.T) {
 		t.Fatalf("load actual reviewer run: %v", err)
 	}
 	reviewKey := fmt.Sprintf("review/run=%d", run.ID)
-	if body := <-reviewPosts; !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(final.ID, store.AuditReview, reviewKey)) {
-		t.Fatalf("review POST did not use run %d: %q", run.ID, body)
+	if req := <-reviewPosts; req.Marker != audit.MarkerLine(final.ID, store.AuditReview, reviewKey) {
+		t.Fatalf("review POST did not use run %d: %+v", run.ID, req)
 	}
 	stop()
 
@@ -815,13 +827,21 @@ func TestExecutionAuditCommitsChangesRequiredWithMilestone(t *testing.T) {
 	// The dispatcher starts only after the committed milestone and the
 	// dropped probe are verified, so no concurrent drain races the assertions.
 	posts := make(chan string, 2)
-	engine.Publisher = audit.NewPublisher(engine.Store, auditCommentEndpoint(func(_ context.Context, got config.Repo, issue int, body string) (github.Comment, error) {
+	reviews := make(chan github.PRReviewRequest, 2)
+	endpoint := auditReviewEndpoint{auditCommentEndpoint: func(_ context.Context, got config.Repo, issue int, body string) (github.Comment, error) {
 		if got.Repo != repo.Repo || issue != task.IssueNumber {
-			t.Errorf("review POST target = %s#%d", got.Repo, issue)
+			t.Errorf("Issue POST target = %s#%d", got.Repo, issue)
 		}
 		posts <- body
 		return github.Comment{ID: 1}, nil
-	}), engine.ResolveRepo, nil)
+	}, review: func(_ context.Context, got config.Repo, pr int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+		if got.Repo != repo.Repo || pr != task.PRNumber {
+			t.Errorf("Review POST target = %s#%d", got.Repo, pr)
+		}
+		reviews <- req
+		return github.PRReviewResult{ID: 123}, nil
+	}}
+	engine.Publisher = audit.NewPublisher(engine.Store, endpoint, engine.ResolveRepo, nil)
 
 	// The deferred foreign key requires the exact known marker at the verdict
 	// commit, so the previous two-transaction producer fails the state write.
@@ -872,8 +892,13 @@ func TestExecutionAuditCommitsChangesRequiredWithMilestone(t *testing.T) {
 	body := waitAuditPost(t, posts)
 	if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(task.ID, store.AuditReview, key)) ||
 		!strings.Contains(body, "REQUEST_CHANGES (round 1)") ||
-		strings.Contains(body, private) {
+		!strings.Contains(body, "#pullrequestreview-123") || strings.Contains(body, private) || strings.Contains(body, "add it") {
 		t.Fatalf("changes-required POST = %s", body)
+	}
+	req := <-reviews
+	if req.Event != "REQUEST_CHANGES" || req.Head != binding.CandidateHEAD || len(req.Findings) != 1 ||
+		!strings.Contains(req.Findings[0].Body, "add it") || strings.Contains(req.Body, private) {
+		t.Fatalf("changes-required Review = %+v", req)
 	}
 
 	// The legacy replay entry and the durable claim never duplicate the
@@ -1096,10 +1121,17 @@ func TestExecutionAuditReviewMilestoneIdentifiesExactRun(t *testing.T) {
 	// The dispatcher starts only after both verdicts committed, so the outbox
 	// assertions see the FIFO pair before the drain retires the rows.
 	posts := make(chan string, 2)
-	engine.Publisher = audit.NewPublisher(engine.Store, auditCommentEndpoint(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+	reviews := make(chan github.PRReviewRequest, 2)
+	var reviewID int64
+	endpoint := auditReviewEndpoint{auditCommentEndpoint: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
 		posts <- body
 		return github.Comment{ID: 1}, nil
-	}), engine.ResolveRepo, nil)
+	}, review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+		reviews <- req
+		reviewID++
+		return github.PRReviewResult{ID: reviewID}, nil
+	}}
+	engine.Publisher = audit.NewPublisher(engine.Store, endpoint, engine.ResolveRepo, nil)
 
 	runReview := func() store.Run {
 		session := &fakeDetachable{events: make(chan SessionEvent), pid: 42, marker: "start-42"}
@@ -1158,10 +1190,14 @@ func TestExecutionAuditReviewMilestoneIdentifiesExactRun(t *testing.T) {
 		}
 	}
 	stop := startRunnerAudit(t, engine.Publisher)
-	for _, key := range []string{first, second} {
+	for i, key := range []string{first, second} {
 		body := waitAuditPost(t, posts)
-		if !strings.HasSuffix(strings.TrimSpace(body), audit.MarkerLine(task.ID, store.AuditReview, key)) {
+		marker := audit.MarkerLine(task.ID, store.AuditReview, key)
+		if !strings.HasSuffix(strings.TrimSpace(body), marker) || !strings.Contains(body, fmt.Sprintf("#pullrequestreview-%d", i+1)) {
 			t.Fatalf("POST did not carry %s: %s", key, body)
+		}
+		if req := <-reviews; req.Marker != marker || req.Event != "COMMENT" || !strings.Contains(req.Body, "WAIT (round 1)") {
+			t.Fatalf("WAIT Review did not carry %s: %+v", key, req)
 		}
 	}
 	if len(posts) != 0 {
