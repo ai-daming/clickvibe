@@ -16,6 +16,11 @@ function configPath(repo: string): string {
   return `/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/config`
 }
 
+function isStrongEtag(value: unknown): value is string {
+  // RFC 9110 opaque-tag syntax, including the quoted empty tag.
+  return typeof value === 'string' && /^"[!#-~\x80-\xFF]*"$/.test(value)
+}
+
 function configResult(data: unknown, header: string | null, status: number): RepoConfig {
   if (
     data &&
@@ -25,9 +30,10 @@ function configResult(data: unknown, header: string | null, status: number): Rep
     typeof data.config === 'object' &&
     !Array.isArray(data.config)
   ) {
-    const etag = header || ('etag' in data && typeof data.etag === 'string' ? data.etag : '')
-    // Require a specific strong ETag. A wildcard would not protect the draft.
-    if (/^"[^"\r\n]*"$/.test(etag)) return { config: data.config as Record<string, unknown>, etag }
+    // A proxy can weaken the response header while the JSON ETag stays strong.
+    const bodyEtag = 'etag' in data ? data.etag : undefined
+    const etag = isStrongEtag(header) ? header : isStrongEtag(bodyEtag) ? bodyEtag : undefined
+    if (etag !== undefined) return { config: data.config as Record<string, unknown>, etag }
   }
   throw {
     kind: 'malformed',
@@ -46,7 +52,7 @@ export async function saveRepoConfig(
   override: Record<string, unknown>,
   etag: string,
 ): Promise<RepoConfig> {
-  if (!/^"[^"\r\n]*"$/.test(etag)) throw new Error('Load the repository configuration before saving.')
+  if (!isStrongEtag(etag)) throw new Error('Load the repository configuration before saving.')
   const result = await writeJson<unknown>({
     ...options,
     path: configPath(repo),

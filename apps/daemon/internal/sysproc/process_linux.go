@@ -28,9 +28,17 @@ var bootID = sync.OnceValues(func() (string, error) {
 // pid reuse. The marker format is unchanged from previous releases so
 // recorded markers keep matching.
 func inspectProcess(pid int) (procState, error) {
-	statRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	return inspectProcessWithReadFile(pid, os.ReadFile)
+}
+
+// inspectProcessWithReadFile is inspectProcess with an injectable read
+// function for deterministic tests. Besides ENOENT on open, a procfs
+// stat read can also fail with ESRCH when the process exits between
+// open and read; both mean the process is absent.
+func inspectProcessWithReadFile(pid int, readFile func(string) ([]byte, error)) (procState, error) {
+	statRaw, err := readFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
 			return procState{}, ErrProcessAbsent
 		}
 		return procState{}, fmt.Errorf("sysproc: read /proc/%d/stat: %w", pid, err)
