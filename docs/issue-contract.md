@@ -1,8 +1,14 @@
 # ClickVibe Issue Contract
 
-本文是 ClickVibe 产品级 GitHub Issue 数据契约，供飞书需求澄清与建单、Daemon Lead 和独立 Reviewer 共同使用。Feishu Bridge 内置此契约和 `clickvibe-grill`，由 Go 程序根据已确认的结构化草稿写入 GitHub。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
+本文是 ClickVibe 产品级 GitHub Issue 数据契约，供飞书建单、Daemon Lead 和独立 Reviewer 共同使用。开发者可选用本地 `$gh-issue` 辅助维护 Issue。
 
 Daemon 保留 Opt-out 准入，人工手写的普通 Issue 照常可入队。产品入口创建 Issue 或执行 `contractAffecting` 更新时适用本契约。
+
+### 飞书 Intake 的使用阶段
+
+- 阶段 1 由内置的 `clickvibe-grill` 协助轻量澄清业务目标、范围和关键歧义。范围清楚时，以自然语言复述并请原提出人明确授权建单。这一阶段无需生成结构化草稿或完整 Issue 契约。
+- 获得有效授权后，阶段 2 以只读方式整理对话、附件及可核实的事实，生成符合第 1 节的最小业务 Issue 草稿。仅当缺失的业务信息妨碍形成可验证的 Issue 时才追问。Bridge 校验草稿，按现有查重与建单流程写入 GitHub。详见 [飞书 Intake 详细规格](./design/feishu-bridge.md#6-飞书多轮需求收集与建单intake-详细规格)。
+- 飞书草稿在已知无架构影响时写 `Architecture impact: none`，缺少判断依据时写 `unknown`。技术方案、模块锚点和适用的技术约束交由 Lead 按第 2 节补齐，供独立 Reviewer 核对。飞书 Intake 没有单独的 Spec 阶段。
 
 ---
 

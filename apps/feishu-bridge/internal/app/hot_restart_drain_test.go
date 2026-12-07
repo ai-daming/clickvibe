@@ -256,19 +256,13 @@ func runJoined(t *testing.T, done <-chan error, grace time.Duration) {
 	}
 }
 
-// admitConfirmedTopic runs the real admission callback + inbox path for one
-// @Bot topic opener and the explicit requester confirmation in that thread.
+// admitConfirmedTopic admits a single explicitly authorized topic opener.
 func admitConfirmedTopic(t *testing.T, h *harness, ctx context.Context, suffix string) {
 	t.Helper()
-	now := time.Now()
-	opener := baseMessage("ev-opener-"+suffix, "om_opener_"+suffix, testRequester, now)
+	opener := baseMessage("ev-opener-"+suffix, "om_opener_"+suffix, testRequester, time.Now())
 	opener.MentionedBot = true
-	opener.Text = "帮我提个需求：加一个导出按钮"
-	confirm := baseMessage("ev-confirm-"+suffix, "om_confirm_"+suffix, testRequester, now)
-	confirm.RootID = opener.MessageID
-	confirm.Text = "可以了"
+	opener.Text = "请新建 Issue：为页面加一个导出按钮"
 	h.admit(t, ctx, opener)
-	h.admit(t, ctx, confirm)
 	h.pollInbound(t, ctx)
 }
 

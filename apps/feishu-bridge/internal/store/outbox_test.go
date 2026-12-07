@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1634,5 +1635,70 @@ func TestIntakeCardMergedStatsOptionalRoundtrip(t *testing.T) {
 	}
 	if p.IntakeCard == nil || p.IntakeCard.MergedTiming != timing || p.IntakeCard.MergedTokens != tokens {
 		t.Fatalf("roundtrip lost the stats: %+v payload=%s", p.IntakeCard, item.Payload)
+	}
+}
+
+func TestCompleteOutboxRecordsOnlyConfirmedPlainScopeDelivery(t *testing.T) {
+	ctx := t.Context()
+	db := openTestStore(t)
+	in := seedIntake(t, db, "in_scope_delivery", "om_scope_root")
+	tests := []struct {
+		name, id string
+		change   func(*OutboundPayload)
+		proven   bool
+	}{
+		{name: "plain", id: "om_reply", proven: true},
+		{name: "empty"},
+		{name: "whitespace", id: " "},
+		{name: "other topic", id: "om_other", change: func(p *OutboundPayload) { p.ReplyTo = "wrong-topic" }},
+		{name: "card", id: "om_card", change: func(p *OutboundPayload) { p.IntakeCard = &IntakeCard{Finished: true} }},
+		{name: "oversized", id: "om_clipped", change: func(p *OutboundPayload) {
+			p.Text = strings.Repeat("字", feishu.MaxPlainOutgoingRunes+1)
+		}},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			through := fmt.Sprintf("om_scope_%d", i)
+			key := "notice:intake:" + in.ID + ":scope:" + through
+			payload := OutboundPayload{Text: "请核对业务范围，确认建单。", ReplyTo: in.RootMessageID}
+			if tc.change != nil {
+				tc.change(&payload)
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.EnqueueOutbox(ctx, Outbox{Key: key, Bot: in.Bot, ChatID: in.ChatID, Payload: body}); err != nil {
+				t.Fatal(err)
+			}
+			count := func() int {
+				t.Helper()
+				rows, err := db.Messages(ctx, in.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var n int
+				for _, r := range rows {
+					if r.MessageID == IntakeScopeReceiptMessageID(key) {
+						n++
+						if r.Intent != IntakeScopeReceiptIntent || r.Role != RoleAssistant || !r.Handled || r.CreatedAt.IsZero() {
+							t.Fatalf("invalid delivery receipt: %+v", r)
+						}
+					}
+				}
+				return n
+			}
+			if count() != 0 {
+				t.Fatal("enqueue created a delivery receipt")
+			}
+			for range 2 {
+				if err := db.CompleteOutbox(ctx, key, tc.id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := count(); got > 1 || (got == 1) != tc.proven {
+				t.Fatalf("delivery receipts = %d, want one = %v", got, tc.proven)
+			}
+		})
 	}
 }
