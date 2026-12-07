@@ -109,3 +109,50 @@ func TestComposeUsesTheCallerDisplayBound(t *testing.T) {
 		})
 	}
 }
+
+func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
+	const opening = "Unit tests passed."
+	const visibleBlocker = "A maintainer must grant access."
+	const clippedBlocker = "Quota exhausted."
+	const context = "Report-only context."
+	lead := opening + "\n\n" + strings.Repeat("The baseline matches. ", 26) + "\n\n"
+	brief := lead + visibleBlocker + "\n\n" + strings.Repeat("More detail. ", 100) + "\n\n" + clippedBlocker
+	limit := utf8.RuneCountInString(lead+visibleBlocker) + 1
+	visible := func(text string) string { return boundTestProse(text, limit) }
+	if !strings.Contains(visible(brief), visibleBlocker) || strings.Contains(visible(brief), clippedBlocker) {
+		t.Fatal("fixture must display the first blocker through its final punctuation")
+	}
+
+	t.Run("distinct context cannot displace a visible blocker", func(t *testing.T) {
+		summary := strings.Repeat(context+" ", 35) + "\n\n" + visibleBlocker + "\n\nFollow-up notes."
+		core, used := Compose(brief, summary, false, boundTestProse, visible)
+		if used || core != brief {
+			t.Fatal("summary context altered the original display")
+		}
+	})
+	t.Run("a cut immediately before punctuation leaves an incomplete clause", func(t *testing.T) {
+		visible := func(text string) string { return boundTestProse(text, limit-1) }
+		core, used := Compose(brief, visibleBlocker, false, boundTestProse, visible)
+		if !used || strings.Count(visible(core), visibleBlocker) != 1 {
+			t.Fatalf("an incomplete clause suppressed recovery: %q", visible(core))
+		}
+	})
+	t.Run("a shared opening cannot hide a later blocker", func(t *testing.T) {
+		summary := opening + "\n\n" + strings.Repeat(context+" ", 35) + "\n\n" + visibleBlocker + "\n\n" + clippedBlocker
+		core, used := Compose(brief, summary, false, boundTestProse, visible)
+		shown := visible(core)
+		if !used || strings.Count(shown, visibleBlocker) != 1 || strings.Count(shown, clippedBlocker) != 1 ||
+			strings.Count(shown, opening) != 1 || strings.Contains(shown, context) {
+			t.Fatalf("recovery lost or repeated a confirmed clause: %q", shown)
+		}
+	})
+	t.Run("an oversized shared clause leaves room for a fitting blocker", func(t *testing.T) {
+		oversized := strings.Repeat("Unbounded reviewer context ", limit) + "ends here."
+		summary := opening + "\n\n" + visibleBlocker + "\n\n" + oversized + "\n\n" + clippedBlocker
+		core, used := Compose(brief+"\n\n"+oversized, summary, false, boundTestProse, visible)
+		shown := visible(core)
+		if !used || strings.Count(shown, visibleBlocker) != 1 || strings.Count(shown, clippedBlocker) != 1 {
+			t.Fatalf("an oversized clause prevented recovery: %q", shown)
+		}
+	})
+}

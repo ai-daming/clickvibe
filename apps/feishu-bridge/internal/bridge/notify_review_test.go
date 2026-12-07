@@ -1325,19 +1325,34 @@ func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
 	const secret = "review-wait-fixture-secret"
 	const credentials = "api_token: " + secret
 	const unrelated = "不相关的报告发现。"
-	const short = "已核对单元测试。\n\n" + cause + "\n" + credentials + "\n\n" + example
+	const reportOnly = "报告申请状态已记录。"
+	const opening = "已核对单元测试。"
+	const blockerSection = cause + "\n" + credentials + "\n\n" + example
+	const short = opening + "\n\n" + blockerSection
 	runePadding := strings.Repeat("测试通过。", 550)
 	bytePadding := strings.Repeat("&", 1750)
 	fittingLegacy := strings.Repeat("通过。", 340) + "\n\n" + short
 	summary := cause + "\n" + credentials + heading + evidence
+	summaryLead := strings.Repeat(reportOnly, 65) + "\n\n"
 	legacyRunes := runePadding + "\n\n" + short
 	legacyBytes := bytePadding + "\n\n" + short
+	visibleBytes := bytePadding[:1500] + "\n\n" + short + "\n\n" + bytePadding[:300]
+	clippedBytes := opening + "\n\n" + bytePadding + "\n\n" + blockerSection
 	// The same text takes a different path through the two production caps.
 	if len([]rune(legacyRunes)) <= feishu.AttentionCoreRunes ||
 		len([]rune(legacyBytes)) >= feishu.AttentionCoreRunes ||
 		feishu.AttentionCardCoreFits(reviewWaitIntro+"\n\n"+legacyBytes) ||
 		!feishu.AttentionCardCoreFits(reviewWaitIntro+"\n\n"+fittingLegacy) {
 		t.Fatal("invalid rune/byte clipping fixtures")
+	}
+	for _, body := range []string{visibleBytes, clippedBytes} {
+		sanitized, _ := (&Service{}).sanitizeReviewPause(body, false, true)
+		shown := boundReviewPauseCore(reviewWaitIntro, sanitized)
+		wantVisible := body == visibleBytes
+		if utf8.RuneCountInString(sanitized) >= feishu.AttentionCoreRunes || shown == sanitized ||
+			strings.Contains(shown, cause) != wantVisible || strings.Contains(shown, example) != wantVisible {
+			t.Fatal("expected byte-only clipping with the blocker and example on the specified side of the bound")
+		}
 	}
 	for _, tc := range []struct {
 		name, body, reportBrief, summary, decision  string
@@ -1353,6 +1368,10 @@ func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
 			blocker: true, appendix: true, redacted: true},
 		{name: "exact legacy byte-only clipping", body: legacyBytes, reportBrief: legacyBytes, summary: summary,
 			blocker: true, appendix: true, redacted: true},
+		{name: "visible blocker with distinct byte-clipped context", body: visibleBytes, reportBrief: visibleBytes,
+			summary: summaryLead + summary, blocker: true, reply: true, appendix: true, redacted: true},
+		{name: "byte-clipped blocker after a shared opening", body: clippedBytes, reportBrief: clippedBytes,
+			summary: opening + "\n\n" + summaryLead + summary, blocker: true, appendix: true, redacted: true},
 		{name: "visible blocker stays in place", body: short + "\n\n" + runePadding,
 			reportBrief: short + "\n\n" + runePadding, summary: summary,
 			blocker: true, reply: true, appendix: true, redacted: true},
@@ -1386,7 +1405,7 @@ func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
 			for _, surface := range []string{core, fallback} {
 				if strings.Count(surface, cause) != count || strings.Contains(surface, example) != tc.reply ||
 					strings.Contains(surface, "[REDACTED]") != tc.redacted ||
-					strings.Contains(surface, evidence) || strings.Contains(surface, unrelated) ||
+					strings.Contains(surface, evidence) || strings.Contains(surface, unrelated) || strings.Contains(surface, reportOnly) ||
 					strings.Contains(surface, "raw-verdict") {
 					t.Fatalf("unexpected visible WAIT content: %.250q", surface)
 				}
@@ -1406,7 +1425,7 @@ func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
 			if tc.body == fittingLegacy && body != sanitized {
 				t.Fatal("legacy text that fits the production budget was clipped")
 			}
-			if tc.name == "visible blocker stays in place" &&
+			if (tc.name == "visible blocker stays in place" || tc.body == visibleBytes) &&
 				body != boundReviewPauseCore(reviewWaitIntro, sanitized) {
 				t.Fatal("an already visible blocker triggered recovery")
 			}

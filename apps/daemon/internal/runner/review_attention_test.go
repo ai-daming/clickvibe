@@ -1250,7 +1250,10 @@ func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 	const evidence = "额度服务回执已记录。"
 	const secret = "review-wait-fixture-secret"
 	const summary = cause + "\napi_token: " + secret
+	const reportOnly = "维护者可另行查看申请状态。"
 	long := strings.Repeat("候选和基准的编译均通过。", 100)
+	visibleLead := opening + "\n\n" + strings.Repeat("候选和基准的编译均通过。", 45) + "\n\n"
+	summaryLead := strings.Repeat(reportOnly, 42) + "\n\n"
 	for _, tc := range []struct {
 		name, brief, mainSummary  string
 		blocker, example, clipped bool
@@ -1258,6 +1261,10 @@ func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 		{"clean long", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply, summary, true, false, true},
 		{"clean short", opening + "\n\n" + cause + "\n\n" + reply, cause, true, true, false},
 		{"already visible", opening + "\n\n" + cause + "\n\n" + reply + "\n\n" + long, cause, true, true, true},
+		{"visible blocker with distinct lead-ins", visibleLead + cause + "\n\n" + reply + "\n\n" + long,
+			summaryLead + cause, true, true, true},
+		{"clipped blocker after a shared opening", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply,
+			opening + "\n\n" + summaryLead + summary, true, false, true},
 		{"unusable summary", opening + "\n\n" + long + "\n\n" + cause, `{"decision":"WAIT","summary":"raw-verdict"}`, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1280,12 +1287,12 @@ func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
 				strings.Contains(core, "部分内容已截断。") != tc.clipped || appendix != evidence {
 				t.Fatalf("unexpected WAIT layers: core=%.250q appendix=%q", core, appendix)
 			}
-			requireCleanPrompt(t, core, []string{evidence, "raw-verdict"}, []string{opening, "处理后回复即可重新审查。"})
+			requireCleanPrompt(t, core, []string{evidence, "raw-verdict", reportOnly}, []string{opening, "处理后回复即可重新审查。"})
 			requireCleanPrompt(t, prompt, []string{secret, "/resolve-unmerged"}, nil)
 			if tc.clipped && !strings.Contains(core, reviewWaitReplyGuide) {
 				t.Fatal("clipped WAIT lost the trusted reply guidance")
 			}
-			if tc.name == "clean long" && !strings.Contains(core, "[REDACTED]") {
+			if strings.Contains(tc.mainSummary, secret) && !strings.Contains(core, "[REDACTED]") {
 				t.Fatal("recovered reason dropped its redacted context")
 			}
 			if tc.example && !strings.Contains(core, tc.brief[:strings.Index(tc.brief, reply)+len(reply)]) {
