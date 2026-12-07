@@ -6,12 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 	"github.com/ai-daming/clickvibe/apps/internal/reconcile"
 )
@@ -89,7 +87,7 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 			"话题与任务状态暂时不一致，请稍后再试或联系管理员核对。", "node-mismatch")
 	}
 
-	// Recover a saved action before reading the task or classifying again.
+	// Recover a saved action before reading the current task.
 	replayed, err := s.replaySavedPlan(ctx, binding, msg, client)
 	if err != nil || replayed {
 		return err
@@ -125,18 +123,14 @@ func (s *Service) handleBoundMessage(ctx context.Context, binding *store.Binding
 	case stateReconcile:
 		return s.handleReconcileReply(ctx, binding, route, msg, client, detail)
 	case stateQueued, stateWaitingDeps:
-		return s.handleQueuedReply(ctx, binding, route, msg, client, detail)
+		return s.handleQueuedReply(ctx, binding, route, msg, detail)
 	default:
 		return s.enqueueHint(ctx, binding, msg,
 			"任务当前状态（"+s.recoveryDiagnostic(stateLabel(detail.State), 40)+"）不接受新的指令，请等待下一步进展通知。", "state")
 	}
 }
 
-// handleRunningReply routes running/reviewing replies: the explicit
-// "/steer <意见>" command bypasses the model and queue reads entirely; any
-// other text goes through read-only triage so questions are answered and
-// only clearly classified steering reaches the Daemon. /cancel is never
-// treated as steering here.
+// handleRunningReply accepts explicit steering while the task is executing.
 func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
@@ -148,25 +142,22 @@ func (s *Service) handleRunningReply(ctx context.Context, binding *store.Binding
 		return err
 	}
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
-		// Misplaced or malformed slash attempt: deterministic guidance,
-		// never a model call and never a write.
+		// Misplaced or malformed slash attempts receive deterministic guidance.
 		if cmd == "/cancel" {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
 				"任务正在执行中，暂不能取消。", "cancel-running")
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	return s.naturalTriage(ctx, binding, route, msg, client, detail)
+	text := "任务正在执行中，进展会在本话题同步。"
+	if detail.State == stateReviewing {
+		text = "任务正在审查中，进展会在本话题同步。"
+	}
+	return s.enqueueRecovery(ctx, binding, route, msg, &detail, text, "phase-guidance")
 }
 
-// handleNeedsInputReply routes answers to the open question: "/reply <答复>"
-// is the explicit decision command (model bypass); natural text is triaged
-// read-only first so pure questions are answered instead of hijacking the
-// run, and only a clear answer intent reaches the Daemon. /cancel is only
-// honored in reconcile (approver with the open attention CAS); queued-phase
-// Feishu cancellation is disabled entirely, so it is never applied here. A
-// needs_input state without the expected matching open attention gets a
-// stale prompt: no fallback steering and no model call.
+// handleNeedsInputReply routes both ordinary text and explicit replies to
+// the current open attention. Known slash attempts keep their command semantics.
 func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isCancelCommand(msg.Text) {
@@ -178,36 +169,22 @@ func (s *Service) handleNeedsInputReply(ctx context.Context, binding *store.Bind
 			"issue_key", binding.IssueKey)
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	if payload, ok := slashPayload(msg.Text, "/reply"); ok {
-		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, payload)
-		return err
-	}
-	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
+	payload := msg.Text
+	if explicit, ok := slashPayload(msg.Text, "/reply"); ok {
+		payload = explicit
+	} else if cmd, _, attempt := slashAttempt(msg.Text); attempt {
 		if cmd == "/cancel" {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail,
 				"当前阶段不接受取消。", "cancel-needsinput")
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	return s.naturalTriage(ctx, binding, route, msg, client, detail)
+	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, payload)
+	return err
 }
 
-// handleReadyToMergeReply implements the anti-false-approval matrix:
-//
-//   - exact standalone approval words from a merge_approver approve, but
-//     only when the message carries no mention/attachment disqualifier and
-//     a nonzero CreatedAt not older than the open attention's CreatedAt
-//     (trusted-source freshness); older/missing timestamps consume with a
-//     prompt and never approve;
-//   - question-mark forms ("合并？", "approve?") are questions, never
-//     approval words: they go through read-only triage;
-//   - "/reply <意见>" is the explicit rework command (model bypass);
-//   - approval words from non-approvers get a reminder without any write;
-//   - everything else goes through read-only triage: informational
-//     questions are answered, a clear rework intent (answer) sends the
-//     exact user text back via /reply, and a natural approval intent is
-//     re-checked in Go (approver, no disqualifiers, non-question form,
-//     open attention, fresh timestamp) before any write.
+// handleReadyToMergeReply accepts exact approval words and explicit rework.
+// Discussion, including questions, receives guidance for the open attention.
 func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	if isApprovalWord(msg.Text) && !hasGuardDisqualifier(msg) {
@@ -232,7 +209,8 @@ func (s *Service) handleReadyToMergeReply(ctx context.Context, binding *store.Bi
 			"issue_key", binding.IssueKey)
 		return s.enqueueStaleAttentionHint(ctx, binding, msg)
 	}
-	return s.naturalTriage(ctx, binding, route, msg, client, detail)
+	return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+		"任务正在等待合并确认，进展会在本话题同步。", "phase-guidance")
 }
 
 // approveReadyToMerge is the deterministic approval path for exact
@@ -264,8 +242,7 @@ func (s *Service) approveReadyToMerge(ctx context.Context, binding *store.Bindin
 // raw message. Feishu's case-insensitive /retry-merge spelling is wired to
 // the canonical /resolve-unmerged the daemon validates. Explicit recovery —
 // and plain /resume on the journaled delivery writes — requires a fresh
-// trusted timestamp. Other text goes through natural triage, which can
-// request ordinary recovery.
+// trusted timestamp.
 func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
 	command := ""
@@ -312,10 +289,11 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 		// Unknown payload form, misplaced or effect-incompatible command
 		// (including question-marked tokens such as "/resume?", quoted or
 		// inline-code forms, and sentences embedding a recovery command):
-		// deterministic phase guidance, never a model call and never a write.
+		// deterministic phase guidance.
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	return s.naturalTriage(ctx, binding, route, msg, client, detail)
+	return s.enqueueRecovery(ctx, binding, route, msg, &detail,
+		"任务暂停，正在等待核对。", "phase-guidance")
 }
 
 // queuedCancelUnavailable is the scoped, read-only guidance for every
@@ -323,259 +301,20 @@ func (s *Service) handleReconcileReply(ctx context.Context, binding *store.Bindi
 // these phases, so no alternate route is offered.
 const queuedCancelUnavailable = "排队中的任务暂不支持在话题内取消；任务开始执行或有进展时会在本话题同步。"
 
-// handleQueuedReply keeps queued/waiting_deps topics mutation-free: Feishu
-// cancellation is disabled in these phases, so every /cancel form — any
-// sender, payload, casing or mention/attachment disqualifier — consumes with
-// the same scoped read-only guidance: no model call, no durable plan, no
-// write, no command menu. Other slash attempts get deterministic guidance,
-// and natural text still goes through read-only triage so bound Q&A keeps
-// working.
+// handleQueuedReply only provides status and scoped command guidance.
 func (s *Service) handleQueuedReply(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
+	msg Message, detail daemonclient.TaskDetail) error {
 	if cmd, _, attempt := slashAttempt(msg.Text); attempt {
 		if cmd == "/cancel" {
 			return s.enqueueRecovery(ctx, binding, route, msg, &detail, queuedCancelUnavailable, "cancel-queued")
 		}
 		return s.enqueueRecovery(ctx, binding, route, msg, &detail, slashRejection, "slash-invalid")
 	}
-	return s.naturalTriage(ctx, binding, route, msg, client, detail)
-}
-
-// maxResponderReplyRunes mirrors the responder's own validated reply bound;
-// SafeText re-bounds sanitized model text for Feishu.
-const maxResponderReplyRunes = 2000
-
-// phaseAllowedActions lists the model intents the task phase permits.
-// Reconcile intents never include explicit recovery authorization. The
-// bridge checks sender authorization before dispatch.
-func phaseAllowedActions(detail daemonclient.TaskDetail) []string {
-	switch detail.State {
-	case stateRunning, stateReviewing:
-		return []string{responder.IntentSteer}
-	case stateNeedsInput:
-		return []string{responder.IntentAnswer}
-	case stateReadyMerge:
-		return []string{responder.IntentAnswer, responder.IntentApproveMerge}
-	case stateReconcile:
-		effect := reconcile.Parse(detail.PendingEffect)
-		if effect.Allows(reconcile.Resume) {
-			return []string{responder.IntentResume, responder.IntentCancel}
-		}
-		return []string{responder.IntentCancel}
-	case stateQueued, stateWaitingDeps:
-		// Queued-phase Feishu cancellation is disabled: no action intent is
-		// legal from these phases, so the hint offers none and the responder
-		// rejects any classified action deterministically; the bridge-side
-		// guard in applyIntent stays the authorization authority.
-		return nil
+	text := "任务正在排队，开始执行或有进展时会在本话题同步。"
+	if detail.State == stateWaitingDeps {
+		text = "任务正在等待依赖完成，进展会在本话题同步。"
 	}
-	return nil
-}
-
-// naturalTriage classifies one natural-language (non-command) bound-thread
-// message via the read-only responder and maps the outcome onto
-// phase-legal dispatches. It never mutates on its own: every action intent
-// must be phase-eligible AND pass the Go-side authorization/CAS gates in
-// applyIntent before reaching dispatchAction/dispatchAttentionAction.
-// Failure modes are conservative: a nil responder, a model failure, a
-// phase-ineligible action classification (the responder rejects it with a
-// deterministic error and no model reply) or an unknown intent consumes the
-// message with a redacted single-line cause plus only the slash actions
-// that are lawful right now — no fallback writes, no action plan.
-func (s *Service) naturalTriage(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if s.Responder == nil {
-		s.logger().Warn("no responder configured; consuming natural message conservatively",
-			"issue_key", binding.IssueKey, "state", detail.State)
-		return s.enqueueRecovery(ctx, binding, route, msg, &detail,
-			triageFailure("自动理解服务未配置"), "triage-unavailable")
-	}
-	res, err := s.Responder.Respond(ctx, s.responderRequest(ctx, binding, msg, client, detail))
-	if err != nil {
-		cause := reconcileDiagnostic(s.recoveryDiagnostic(err.Error(), recoveryCauseBudget))
-		s.logger().Warn("natural message triage failed",
-			"issue_key", binding.IssueKey, "state", detail.State, "cause", cause)
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, triageFailure(cause), "triage-failed")
-	}
-	return s.applyIntent(ctx, binding, route, msg, client, detail, res.Intent, res.Reply)
-}
-
-// responderRequest builds the bounded, read-only triage input from the
-// validated task detail, the current open prompt and the live (bounded,
-// best-effort) queue snapshot.
-func (s *Service) responderRequest(ctx context.Context, binding *store.Binding, msg Message,
-	client *daemonclient.Client, detail daemonclient.TaskDetail) responder.Request {
-	return responder.Request{
-		Text:           msg.Text,
-		State:          detail.State,
-		IssueKey:       binding.IssueKey,
-		Title:          detail.Title,
-		PRURL:          detail.PRURL,
-		ReviewReport:   detail.ReviewReport,
-		Attention:      attentionContext(detail.Attention),
-		Queue:          boundQueueSummary(ctx, client, detail.Task),
-		AllowedActions: phaseAllowedActions(detail),
-	}
-}
-
-// attentionContext renders the open attention (kind plus bounded prompt) as
-// trusted one-line context for the classifier.
-func attentionContext(a *daemonclient.Attention) string {
-	if a == nil {
-		return ""
-	}
-	return a.Kind + "：" + oneLine(a.PromptText, 240)
-}
-
-// applyIntent maps one classified intent onto its dispatch. Informational
-// outcomes are answered BEFORE any phase-action filtering; every action
-// intent must then be phase-eligible AND pass the Go-side
-// authorization/CAS gates before reaching the Daemon.
-func (s *Service) applyIntent(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail,
-	intent, reply string) error {
-	switch intent {
-	case responder.IntentChat, responder.IntentClarify, responder.IntentReply:
-		if strings.TrimSpace(reply) == "" {
-			return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-				triageFailure("模型返回了空回复"), "triage-invalid")
-		}
-		// Informational: a deterministic outbox key, never an action plan,
-		// never steering, and never subject to phase-action filtering.
-		// Untrusted model text is sanitized before render.
-		text := responder.SafeText(reply)
-		if detail.State == stateReconcile {
-			text = reconcileDiagnostic(text)
-		}
-		return s.enqueueHint(ctx, binding, msg, truncateRunes(text, maxResponderReplyRunes), "ask")
-	}
-	if !slices.Contains(phaseAllowedActions(detail), intent) {
-		// The responder rejects ineligible actions with a deterministic error
-		// already (consumed through the recovery path above); this guard
-		// keeps the bridge honest even against a misbehaving classifier. A
-		// cancel classified against a now-stale queued detail also lands
-		// here: the recovery refresh re-reads the task, so a queue→running
-		// interleave can never serve stale queued advice.
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			triageFailure("模型返回了不可用意图"), "triage-invalid")
-	}
-	if isQuestionForm(msg.Text) {
-		// Ordinary question-mark forms stay read-only under ANY returned
-		// action intent: a misclassified question must never mutate the
-		// task. Explicit slash commands remain the deterministic path.
-		s.logger().Info("question-form message classified as action; staying read-only",
-			"issue_key", binding.IssueKey, "state", detail.State, "intent", responder.SafeText(intent))
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			"你想了解这个操作，还是确认要执行它？", "triage-question")
-	}
-	switch intent {
-	case responder.IntentAnswer:
-		// needs_input decision or ready_to_merge rework: the exact user
-		// text goes to the Daemon with the attention CAS; attention gates
-		// were validated by the caller before triage.
-		_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actReply, msg.Text)
-		return err
-	case responder.IntentSteer:
-		_, err := s.dispatchAction(ctx, binding, msg, client, actSteer, daemonclient.Command{Text: msg.Text}, "")
-		return err
-	case responder.IntentApproveMerge:
-		return s.applyNaturalApproval(ctx, binding, route, msg, client, detail)
-	case responder.IntentResume:
-		return s.applyNaturalResume(ctx, binding, route, msg, client, detail)
-	case responder.IntentCancel:
-		return s.applyCancelIntent(ctx, binding, route, msg, client, detail)
-	default:
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			triageFailure("模型返回了未知意图"), "triage-invalid")
-	}
-}
-
-// applyNaturalApproval applies a model-classified approval only after the
-// same guards as the deterministic path: no mention/attachment
-// disqualifiers, no question form, sender is an approver, exact open
-// attention, fresh timestamp.
-func (s *Service) applyNaturalApproval(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if hasGuardDisqualifier(msg) || isQuestionForm(msg.Text) {
-		// Discussion-shaped or question-shaped text never approves: consume
-		// with the explicit confirmation affordance instead.
-		s.logger().Info("natural approval with disqualifiers; consuming without approving",
-			"issue_key", binding.IssueKey)
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			"为防止误合并，带有 @他人、附件或问号的确认未执行。", "approval-ambiguous")
-	}
-	if !isApprover(route, msg.SenderOpenID) {
-		return s.enqueueHint(ctx, binding, msg, "已收到，最终合并需由项目管理员确认。", "not-approver")
-	}
-	if !validAttention(detail.Attention, detail.ID, kindReadyToMerge) {
-		s.logger().Info("natural approval without matching open attention; consuming with stale prompt",
-			"issue_key", binding.IssueKey)
-		return s.enqueueStaleAttentionHint(ctx, binding, msg)
-	}
-	if approvalStale(msg, detail.Attention) {
-		s.logger().Info("natural approval with stale or missing timestamp; prompting instead of approving",
-			"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", detail.Attention.CreatedAt)
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, staleApprovalNotice, "stale-approval")
-	}
-	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actApproveMerge, msg.Text)
-	return err
-}
-
-// applyCancelIntent applies a model-classified cancel. Only reconcile is
-// phase-eligible (the only AllowedActions entry for cancel), so the phase
-// gate routes reconcile cancels here: approver-only with the open attention
-// CAS (the Daemon itself checks for unresolved active runs — the bridge adds
-// no pending-effect exclusion). Queued-phase cancellation has no entry point
-// here. Dangerous destructive actions never fire on disqualified
-// (mention/attachment) or question-shaped messages.
-func (s *Service) applyCancelIntent(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if hasGuardDisqualifier(msg) || isQuestionForm(msg.Text) {
-		s.logger().Info("natural cancel with disqualifiers; consuming without acting",
-			"issue_key", binding.IssueKey)
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			"为防止误操作，带有 @他人、附件或问号的取消请求未执行。", "cancel-ambiguous")
-	}
-	if !isApprover(route, msg.SenderOpenID) {
-		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员。", "not-approver")
-	}
-	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
-		return s.enqueueStaleAttentionHint(ctx, binding, msg)
-	}
-	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actCancel, "")
-	return err
-}
-
-// applyNaturalResume requests the daemon's ordinary read-back recovery.
-// Leaving Text empty keeps the model path outside exact command interpretation.
-func (s *Service) applyNaturalResume(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, detail daemonclient.TaskDetail) error {
-	if hasGuardDisqualifier(msg) {
-		s.logger().Info("natural reconcile action with disqualifiers; consuming without acting",
-			"issue_key", binding.IssueKey)
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail,
-			"为防止误操作，带有 @他人或附件的对账请求未执行。", "reconcile-ambiguous")
-	}
-	if !isApprover(route, msg.SenderOpenID) {
-		return s.enqueueHint(ctx, binding, msg,
-			"对账操作仅限项目管理员。", "not-approver")
-	}
-	if !validAttention(detail.Attention, detail.ID, kindReconcile) {
-		return s.enqueueStaleAttentionHint(ctx, binding, msg)
-	}
-	// Ordinary natural resume carries the same trusted-timestamp freshness
-	// gate as an explicit plain /resume when the journaled operation is a
-	// delivery write (push / create_pr / update_pr_body): model
-	// classification never bypasses the gate. Read-only merge resume, the
-	// known-merged inspection phases and cancel intents stay ungated.
-	if reconcile.Parse(detail.PendingEffect).Allows(reconcile.ResumeConfirm) && approvalStale(msg, detail.Attention) {
-		s.logger().Info("natural delivery resume with stale or missing timestamp; prompting instead of authorizing",
-			"issue_key", binding.IssueKey, "msg_at", msg.CreatedAt, "attention_at", detail.Attention.CreatedAt)
-		return s.enqueueModelRecovery(ctx, binding, route, msg, client, detail, staleRecoveryNotice, "stale-confirm")
-	}
-	_, err := s.dispatchAttentionAction(ctx, binding, msg, client, detail, actResume, "")
-	return err
+	return s.enqueueRecovery(ctx, binding, route, msg, &detail, text, "phase-guidance")
 }
 
 // approvalStale reports whether the approving message predates the current
@@ -771,11 +510,14 @@ func (s *Service) runPlan(ctx context.Context, binding *store.Binding, msg Messa
 		return false, ctx.Err()
 	}
 	// Upstream error text is attacker- and operator-influenced: neutralize
-	// embedded known slash advice before rendering, keeping the bounded
-	// redacted cause (same pipeline as the triage failure path).
+	// embedded known slash advice before rendering the bounded redacted cause.
 	cause := reconcileDiagnostic(s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget))
 	var apiErr *daemonclient.Error
-	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
+	errors.As(err, &apiErr)
+	if isNeedsInputPlan(plan) {
+		return false, s.recordReplyFailure(ctx, binding, msg, client, plan, apiErr, cause)
+	}
+	if apiErr != nil && apiErr.Status >= 400 && apiErr.Status < 500 {
 		s.logger().Warn("action refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
 		text := "指令未被执行（" + cause + "）。请查看话题内最新进展后再试。"
 		switch {
@@ -804,6 +546,9 @@ func (s *Service) reconcileActionAttempt(ctx context.Context, binding *store.Bin
 		cause = reconcileDiagnostic(s.recoveryDiagnostic(cause+"，任务核对失败："+summary, recoveryCauseBudget))
 	}
 	text := uncertainActionHint(plan.Kind, cause)
+	if isNeedsInputPlan(plan) {
+		text = needsInputFailurePhase + text
+	}
 	route, ok := s.Config.Route(binding.Bot, binding.ChatID)
 	if err == nil && ok && taskMatchesBinding(&detail.Task, binding, route, client.ID()) {
 		text += "当前任务阶段为" + s.recoveryDiagnostic(stateLabel(detail.State), 40) + "。"
@@ -878,7 +623,7 @@ func (s *Service) acknowledge(ctx context.Context, binding *store.Binding, msg M
 	default:
 		return nil
 	}
-	if queuedResult {
+	if queuedResult && plan.Kind != actSteer && plan.Kind != actCancel {
 		// The live snapshot is best-effort enrichment: a failed or empty read
 		// keeps the base acknowledgement unchanged, and a snapshot older than
 		// the action result never claims a still-queued state (bound_queue

@@ -15,7 +15,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -440,51 +439,7 @@ func externalRoute() config.Route {
 	}
 }
 
-// stubIntent returns a stubResponder that classifies every message as the
-// given intent with a fixed public reply.
-func stubIntent(intent, reply string) *stubResponder {
-	return &stubResponder{result: responder.Result{Intent: intent, Reply: reply}}
-}
-
-// stubErr returns a stubResponder that always fails; any model call under it
-// is a bug in bypass/guard paths.
-func stubErr(err error) *stubResponder { return &stubResponder{err: err} }
-
 // newTestService builds a Service over a temp SQLite store.
-// stubResponder is the injectable offline classifier for bridge tests: it
-// records every request and returns a scripted result or error.
-type stubResponder struct {
-	mu     sync.Mutex
-	calls  []responder.Request
-	result responder.Result
-	err    error
-}
-
-func (s *stubResponder) Respond(_ context.Context, req responder.Request) (responder.Result, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls = append(s.calls, req)
-	if s.err != nil {
-		return responder.Result{}, s.err
-	}
-	return s.result, nil
-}
-
-func (s *stubResponder) callCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.calls)
-}
-
-func (s *stubResponder) lastRequest() responder.Request {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.calls) == 0 {
-		return responder.Request{}
-	}
-	return s.calls[len(s.calls)-1]
-}
-
 func newTestService(t *testing.T, routes ...config.Route) (*Service, *store.Store) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "bridge.sqlite"))
