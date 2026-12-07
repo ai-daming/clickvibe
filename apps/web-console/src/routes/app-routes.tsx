@@ -4,6 +4,7 @@ import { Navigate, Route, Routes } from 'react-router'
 
 import { AppShell } from '@/components/app-shell'
 import { AttentionPage, TasksPage } from '@/features/cockpit'
+import { MaintenancePage } from '@/features/maintenance/maintenance-page'
 import { SettingsPage } from '@/features/settings/settings-page'
 import { StatsPage } from '@/features/stats/stats-page'
 
@@ -50,6 +51,7 @@ export function AppRoutes() {
           }
         />
         <Route path="attention" element={<AttentionPage />} />
+        <Route path="maintenance" element={<MaintenancePage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="stats" element={<StatsPage />} />
         <Route path="*" element={<NotFound />} />

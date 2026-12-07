@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maintenance Playbooks QA</title>
+<style>
+body { font: 14px system-ui, sans-serif; margin: 12px; }
+iframe { display: block; border: 0; }
+#result { white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Maintenance Playbooks QA</h1>
+<button id="run" type="button">Run checks</button>
+<p id="result" role="status">Ready</p>
+<iframe id="console" title="Built ClickVibe console" width="1280" height="570"></iframe>
+<script type="module" src="/qa/harness-maintenance.mjs"></script>
+</body>
+</html>

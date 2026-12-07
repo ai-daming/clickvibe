@@ -433,3 +433,37 @@ describe('optional secrets redaction', () => {
     expect(failure.message).not.toContain('hunter2')
   })
 })
+
+describe('write idempotency options', () => {
+  it('sends a supplied key and serialized bytes while ordinary writes keep generated keys', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ ok: true }))
+    const path = '/api/v1/maintenance/issues'
+    const serializedBody = '{ "target_scope": "src" }\n'
+    await writeJson({ path, method: 'POST', idempotencyKey: 'stable-key', serializedBody, fetchImpl })
+    await writeJson({ path, method: 'POST', body: { target_scope: 'src' }, fetchImpl })
+    await writeJson({ path, method: 'POST', body: { target_scope: 'src' }, fetchImpl })
+    const requests = fetchImpl.mock.calls.map(([, init]) => ({
+      body: init?.body,
+      key: new Headers(init?.headers).get('Idempotency-Key'),
+    }))
+    expect(requests[0]).toEqual({ body: serializedBody, key: 'stable-key' })
+    expect(requests[1]).toEqual({ body: '{"target_scope":"src"}', key: expect.any(String) })
+    expect(new Set(requests.map(({ key }) => key)).size).toBe(3)
+  })
+
+  it('generates valid unpredictable keys when HTTP exposes getRandomValues without randomUUID', async () => {
+    const getRandomValues = crypto.getRandomValues.bind(crypto)
+    vi.stubGlobal('crypto', { getRandomValues })
+    try {
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ ok: true }))
+      const options = { path: '/api/v1/control', method: 'POST' as const, fetchImpl }
+      await writeJson(options)
+      await writeJson(options)
+      const keys = fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get('Idempotency-Key'))
+      expect(keys).toEqual([expect.stringMatching(/^[a-f0-9]{32}$/), expect.stringMatching(/^[a-f0-9]{32}$/)])
+      expect(keys[0]).not.toBe(keys[1])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

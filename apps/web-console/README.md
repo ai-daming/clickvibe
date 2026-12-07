@@ -1,8 +1,28 @@
 # ClickVibe Web Console
 
-Use the ClickVibe Web Console to monitor node health and live task updates, review the attention queue, manage node capacity and repository overrides, and view delivery and token statistics. Tasks, individual task details, Attention, Settings and Stats support direct URLs. The console uses a desktop sidebar and a fixed four-tab bar below 640px. On a focused task row, `j` and `k` move between rows and Enter opens the focused task. On desktop, Cmd+K or Ctrl+K opens the task search palette. Choose System, Light or Dark from the theme selector. The console saves the preference when local storage is available.
+Use the ClickVibe Web Console to monitor node health and live task updates, review the attention queue, manage node capacity and repository overrides, and view delivery and token statistics. Tasks, individual task details, Attention, Settings, Stats and Maintenance Playbooks support direct URLs. The console uses a desktop sidebar and a fixed four-tab bar below 640px. On a focused task row, `j` and `k` move between rows and Enter opens the focused task. On desktop, Cmd+K or Ctrl+K opens the task search palette. Choose System, Light or Dark from the theme selector. The console saves the preference when local storage is available.
 
 To open the console in a standalone window, use your browser's install or Add to Home Screen command on the deployed HTTPS console. See the [deployment guide](../daemon/deploy/) for the HTTPS proxy templates.
+
+## Maintenance Playbooks
+
+Open Maintenance Playbooks from the desktop sidebar or the book icon in the mobile header. Select a managed
+repository and a playbook, enter the target scope, and put each optional non-goal or constraint on its own line.
+Preview Contract displays the daemon-rendered title and complete Markdown. Editing any field clears the preview.
+Create Maintenance Issue submits the previewed request and shows the confirmed GitHub issue and a Tasks link.
+Discovery is asynchronous. If the daemon reports a scan warning, follow its guidance before expecting the issue in Tasks.
+
+The console keeps one creation record per origin and browser tab, including the exact request and key. It saves
+the record before sending the POST. The record survives route changes and same-tab reloads when session storage is
+available. It remains until you clear it through a permitted action or the browser discards the tab's session storage.
+If session storage is unavailable, the guard lasts for the current document and survives in-app navigation.
+Draft form fields and unsubmitted previews live only on the page.
+
+After a lost response, Retry same creation sends the original bytes and key so the daemon can consult its durable
+journal. A pending record may stay pending. A recorded GitHub failure stays failed when replayed. Check GitHub
+before starting any new creation after an uncertain outcome. The console cannot verify that check or recover a key
+lost through tab closure, cleared or unavailable storage, or use of another browser. The daemon journal persists
+independently of browser state.
 
 ## Development
 
@@ -72,4 +92,11 @@ done
 - **Task Detail** exercises direct task routes, actor and log views, cursor-backed log navigation, and live updates on the built console.
 - **Task Detail Actions** checks task writes, wire bodies and idempotency keys, redacted failure notices, and recovery through the available actions.
 
-Each scenario serves the built files and writes a report and screenshot to a private temporary directory outside Git. The 1m timeout applies to each scenario. All eight reports should have empty console, page and network diagnostic lists.
+- **Maintenance** runs the built console at 1280px and 390px. It verifies navigation, required inputs, the daemon-shaped
+  catalog, the complete preview, and a simulated lost create response. It reloads the tab, recovers the original intent,
+  and checks the receipt, scan warning and Tasks link. The local ledger asserts two preview POSTs and two create POSTs
+  with identical creation keys and bodies for one synthetic publication. The fixture converts a managed response to HTTP 502 at the app fetch boundary.
+  Run `"$CLICKVIBE_BROWSER_QA" browser-qa --scenario apps/web-console/qa/maintenance.scenario.json --timeout 1m`
+  from the repository root.
+
+Each scenario serves the built files and writes a report and screenshot to a private temporary directory outside Git. The 1m timeout applies to each scenario. Reports should have empty console, page and network diagnostic lists.
