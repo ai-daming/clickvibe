@@ -46,9 +46,19 @@ func TestRenderPlaybooks(t *testing.T) {
 		want []string
 	}{
 		{"prune-code", []string{"30%–50%", "before/after LOC", "same scope and counting method", "exact LOC command", "passing behavior tests", "avoid padding"}},
-		{"bugs-to-proptests", []string{"recent in-scope bug fixes", "map each selected fix", "failing on the pre-fix revision", "equivalent failing case", "reproducible input or seed"}},
+		{"bugs-to-proptests", []string{
+			"## Goal\n- Turn recent in-scope bug fixes into property or fuzz tests",
+			"- [ ] Add property or fuzz tests for the selected fixes", "map each selected fix",
+			"failing on the pre-fix revision", "equivalent failing case", "reproducible input or seed",
+		}},
 		{"invariants-audit", []string{"assumptions", "proof tied to the implementation", "reproducible counterexample", "expected and observed behavior"}},
-		{"rules-audit", []string{"AGENTS.md, rules, and documentation", "document path and section", "existing or added check", "compliant case passing", "representative violation failing"}},
+		{"rules-audit", []string{
+			"AGENTS.md, rules, and documentation", "document path and section", "existing or added check",
+			"add executable tests, lints, or code checks for uncovered rules",
+			"For each uncovered rule, add an executable test, lint, or code check",
+			"Document a gap only when automation is impractical within that scope, and cite evidence for why",
+			"compliant case passing", "representative violation failing",
+		}},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
 			req := maintenance.Request{Repo: "ai-daming/clickvibe", PlaybookID: tc.id, TargetScope: "apps/daemon/internal/api"}

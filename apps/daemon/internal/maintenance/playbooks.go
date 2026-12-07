@@ -83,9 +83,9 @@ var catalog = [...]playbookTemplate{
 			Description: "Trace recent fixes to executable regression properties.",
 		},
 		problem: "Recent fixes and gaps in regression coverage are unknown. Inspect the selected scope's history and cite the candidate fixes and the failures they addressed.",
-		goal:    "Express properties behind recent in-scope bug fixes as executable tests with traceable regression cases.",
+		goal:    "Turn recent in-scope bug fixes into property or fuzz tests with traceable regression cases.",
 		criteria: []string{
-			"Record the revisions or PRs examined and map each selected fix to the input, property, and test that cover its failure mode.",
+			"Add property or fuzz tests for the selected fixes. Record the revisions or PRs examined and map each selected fix to the input, property, and test that cover its failure mode.",
 			"Show each test failing on the pre-fix revision and passing on the fixed revision, or supply an equivalent failing case with its rationale and the passing fixed result.",
 			"Keep a reproducible input or seed for each demonstrated failure and run the scoped test suite.",
 		},
@@ -113,9 +113,9 @@ var catalog = [...]playbookTemplate{
 			Description: "Trace written engineering rules to enforceable checks and evidence.",
 		},
 		problem: "Which written rules apply and whether they are enforced is unknown. Inventory the relevant AGENTS.md, rules, and documentation under or governing the requested scope.",
-		goal:    "Trace applicable unstructured rules to enforceable checks or document explicit enforcement gaps.",
+		goal:    "Trace applicable unstructured rules to existing checks and add executable tests, lints, or code checks for uncovered rules that can reasonably be automated within the requested scope.",
 		criteria: []string{
-			"Map each applicable rule to its document path and section, the behavior it governs, and its existing or added check. Cite evidence for any gap or exception.",
+			"Map each applicable rule to its document path and section, the behavior it governs, and its existing or added check. For each uncovered rule, add an executable test, lint, or code check if it can reasonably be automated within the requested scope. Document a gap only when automation is impractical within that scope, and cite evidence for why.",
 			"For each claimed enforcement check, show a compliant case passing and a representative violation failing with the expected diagnostic.",
 			"Record the normal enforcement entry point, such as the repository test command or CI check, and any remaining manual verification.",
 		},
