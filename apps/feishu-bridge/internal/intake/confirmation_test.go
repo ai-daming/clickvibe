@@ -78,6 +78,41 @@ func TestDirectCreateRequiresExplicitUnquotedCommand(t *testing.T) {
 	}
 }
 
+// scopeConfirmation only accepts whole normalized replies. Near misses,
+// quoted, negated or extended variants must stay in conversation.
+func TestScopeConfirmationAcceptsOnlyDocumentedWholeReplies(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{confirmIssueText, true},
+		{"确认建单。", true},
+		{"按刚才说的范围建 Issue", true},
+		{"按刚才说的范围建 issue", true},
+		{"确认创建 issue", true},
+		{"就按这个范围建单", true},
+		{"按这个范围新建 issue", true},
+		{"confirm issue creation", true},
+		{"请确认建单", false},
+		{"确认建单吧", false},
+		{"确认建单前请补充截图", false},
+		{"「确认建单」", false},
+		{"不要按刚才说的范围建 Issue", false},
+		{"按刚才说的范围建 Issue 吧", false},
+		{"好的，按刚才说的范围建 Issue", false},
+		{"按刚才说的范围建 Issue，另外换个标题", false},
+		{"按刚才说的范围建", false},
+		{"按这个范围建 issue", false},
+		{"先按刚才说的范围建 issue", false},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			if got := scopeConfirmation(tc.text); got != tc.want {
+				t.Fatalf("scopeConfirmation(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunnerDirectCreateVetoAndAuthorization(t *testing.T) {
 	const direct = "请新建 Issue：修复导出按钮"
 	for _, tc := range []struct {
@@ -138,11 +173,21 @@ func TestRunnerDirectCreateVetoAndAuthorization(t *testing.T) {
 }
 
 func TestScopeAuthorizationBarriers(t *testing.T) {
+	for _, confirmation := range []string{confirmIssueText, "按刚才说的范围建 Issue"} {
+		t.Run(confirmation, func(t *testing.T) {
+			checkScopeAuthorizationBarriers(t, confirmation)
+		})
+	}
+}
+
+func checkScopeAuthorizationBarriers(t *testing.T, confirmation string) {
+	t.Helper()
 	for _, scenario := range []string{
 		"delivered", "queued", "parked", "sent empty", "missing receipt", "sent before receipt",
 		"admitted before receipt", "unrelated assistant reply", "non-owner decision", "older decision",
 		"attachment-only supplement", "handled third-party supplement", "attachment on confirmation",
 		"scope snapshot superseded during inference", "quoted confirmation", "negated confirmation", "unknown time",
+		"preflight pending delivery", "confirmation admitted before preflight receipt",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			fs, gh := newFakeStore(), &fakeGH{}
@@ -161,6 +206,10 @@ func TestScopeAuthorizationBarriers(t *testing.T) {
 				if _, err := fs.AddMessage(t.Context(), m); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if scenario == "preflight pending delivery" || scenario == "confirmation admitted before preflight receipt" {
+				pfAddUser(t, fs, in.ID, "preflight-input", in.RequesterOpenID, "请更新网页 Logo", true)
+				pfAddMarker(t, fs, in.ID, "preflight-input", "已核对：桌面 Logo 已更新")
 			}
 			add(store.Message{MessageID: "logo", Role: RoleUser, SenderOpenID: in.RequesterOpenID,
 				Text: "把网页控制台的 logo 换成新版", Handled: true})
@@ -190,7 +239,7 @@ func TestScopeAuthorizationBarriers(t *testing.T) {
 				receipt()
 			}
 			owner := store.Message{MessageID: "owner", Role: RoleUser, SenderOpenID: in.RequesterOpenID,
-				Text: confirmIssueText, SentAt: at.Add(time.Second)}
+				Text: confirmation, SentAt: at.Add(time.Second)}
 			switch scenario {
 			case "sent before receipt":
 				owner.SentAt = at.Add(-time.Second)
@@ -211,11 +260,17 @@ func TestScopeAuthorizationBarriers(t *testing.T) {
 			case "non-owner decision":
 				owner.SenderOpenID = "ou_other"
 			case "quoted confirmation":
-				owner.Text = "「确认建单」"
+				owner.Text = "「" + confirmation + "」"
 			case "negated confirmation":
-				owner.Text = "不要确认建单"
+				owner.Text = "不要" + confirmation
 			}
 			add(owner)
+			if scenario == "preflight pending delivery" {
+				pfEnqueueNoticeItem(t, fs, in.ID, "preflight-input")
+			}
+			if scenario == "confirmation admitted before preflight receipt" {
+				pfSeedDeliveredNotice(t, fs, in.ID, "preflight-input")
+			}
 			if scenario == "admitted before receipt" {
 				receipt()
 			}

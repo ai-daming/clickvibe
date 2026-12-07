@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -13,11 +14,20 @@ import (
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
-const summaryTimeoutPhase = "intake-summary-timeout"
+const (
+	summaryTimeoutPhase         = "intake-summary-timeout"
+	summaryFailureIntent        = "intake-summary-failure"
+	summaryFailurePrefix        = "summary-failure:"
+	documentedScopeConfirmation = "按刚才说的范围建 issue"
+)
 
+// scopeConfirmation matches the canonical and documented whole replies only.
+// decisionText normalizes casing and trailing sentence punctuation; anything
+// else (quotes, prefixes, negations, extra words) fails closed.
 func scopeConfirmation(text string) bool {
 	switch decisionText(text) {
-	case confirmIssueText, "确认创建 issue", "就按这个范围建单", "按这个范围新建 issue", "confirm issue creation":
+	case confirmIssueText, "确认创建 issue", "就按这个范围建单", "按这个范围新建 issue",
+		documentedScopeConfirmation, "confirm issue creation":
 		return true
 	}
 	return false
@@ -29,6 +39,49 @@ func summaryTimedOut(err error) bool {
 	}
 	cause := strings.TrimPrefix(err.Error(), "pi: ")
 	return errors.Is(err, context.DeadlineExceeded) || strings.HasPrefix(cause, "timeout after ")
+}
+
+// Persist the rejected summary before advancing the batch or enqueueing
+// feedback, so local delivery failures can resume without another model call.
+func (s *Service) recordSummaryFailure(ctx context.Context, in *store.Intake, through, text string) {
+	if _, err := s.be.AddMessage(ctx, store.Message{
+		IntakeID: in.ID, MessageID: summaryFailurePrefix + through,
+		Role: RoleAssistant, Intent: summaryFailureIntent, Text: text,
+	}); err != nil {
+		slog.Warn("could not record rejected intake summary", "intake", in.ID, "phase", "建单摘要", "error", ghDiagnostic(err.Error()))
+		s.deferFailure(in.ID)
+		return
+	}
+	s.deliverSummaryFailure(ctx, in, through, text)
+}
+
+func (s *Service) replaySummaryFailure(ctx context.Context, in *store.Intake, rows, batch []store.Message) bool {
+	for _, row := range rows {
+		if row.Role != RoleAssistant || row.Intent != summaryFailureIntent {
+			continue
+		}
+		through, ok := strings.CutPrefix(row.MessageID, summaryFailurePrefix)
+		if ok && slices.ContainsFunc(batch, func(user store.Message) bool { return user.MessageID == through }) {
+			s.deliverSummaryFailure(ctx, in, through, row.Text)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) deliverSummaryFailure(ctx context.Context, in *store.Intake, through, text string) {
+	err := s.enqueueIntakeCard(ctx, in, intakeAnalysisFailureKey(in.ID, through), text, store.IntakeCard{
+		Anchor: intakeCardKey(in.ID, through), Finished: true, Phase: summaryFailureIntent,
+	})
+	if err == nil {
+		err = s.be.MarkMessagesHandled(ctx, in.ID, through)
+	}
+	if err != nil {
+		slog.Warn("could not finalize rejected intake summary", "intake", in.ID, "phase", "建单摘要", "error", ghDiagnostic(err.Error()))
+		s.deferFailure(in.ID)
+		return
+	}
+	s.clearFailure(in.ID)
 }
 
 // A retry only carries forward a pre-write timeout of the preceding exact

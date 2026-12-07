@@ -223,3 +223,144 @@ func TestRunnerCreateTimeoutIsNeverRetriedByRepeatedDirectRequest(t *testing.T) 
 		t.Fatalf("uncertain create replay: intake=%+v err=%v model=%d attempts=%d", got, err, ag.callCount(), gh.attempts)
 	}
 }
+
+type failedSummaryNoticeStore struct {
+	*fakeStore
+	failOnce bool
+}
+
+func (f *failedSummaryNoticeStore) EnqueueOutbox(ctx context.Context, item store.Outbox) (bool, error) {
+	if f.failOnce && strings.Contains(item.Key, ":analysis-retry:") {
+		f.failOnce = false
+		return false, errors.New("enqueue unavailable\nAuthorization: Bearer secret-fixture")
+	}
+	return f.fakeStore.EnqueueOutbox(ctx, item)
+}
+
+func TestPendingPreflightInvalidSummaryWaitsForFreshScope(t *testing.T) {
+	const difference = "还要支持 GBK 编码的导出"
+	const alias = "按刚才说的范围建 Issue"
+	const freshDifference = "还要允许选择分隔符"
+	complete := Result{Intent: IntentComplete, DecisionMessageID: "confirm", DecisionSenderOpenID: "ou_req",
+		Draft: pfValidDraft("导出 GBK"), PreflightDifference: difference, PreflightDifferenceMessageID: "scope"}
+	incomplete := complete
+	incomplete.Draft = &Draft{Title: "导出 GBK"}
+	confirmationOnly := complete
+	confirmationOnly.PreflightDifference = "按刚才说的范围"
+	confirmationOnly.PreflightDifferenceMessageID = "confirm"
+	_, malformed := parseIntakePhaseResult([]byte(`{"intent":"private-model-value",BROKEN}`), phaseSummary)
+	for _, tc := range []struct {
+		name, cause string
+		res         Result
+		err         error
+		failEnqueue bool
+	}{
+		{name: "Pi JSON", cause: "output is not valid JSON", err: malformed},
+		{name: "incomplete draft", cause: "minimum business draft", res: incomplete, failEnqueue: true},
+		{name: "alias as difference", cause: "generic authorization phrase", res: confirmationOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, gh := newFakeStore(), &fakeGH{}
+			be := &failedSummaryNoticeStore{fakeStore: fs}
+			ag := &summaryFailureAgent{res: tc.res, err: tc.err}
+			var dedupeCalls int
+			ag.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
+				dedupeCalls++
+				return DedupeResult{}, nil
+			}
+			s, _, _ := newTestService(t, be, ag, gh)
+			in := pfSeedIntake(t, fs, "invalid-preflight-summary")
+			pfAddUser(t, fs, in.ID, "original", in.RequesterOpenID, "请支持导出", true)
+			pfAddMarker(t, fs, in.ID, "original", "已核对：支持 UTF-8 导出")
+			pfSeedDeliveredNotice(t, fs, in.ID, "original")
+			pfAddUser(t, fs, in.ID, "scope", in.RequesterOpenID, difference, false)
+			if err := fs.AddAttachment(ctx, store.Attachment{IntakeID: in.ID, MessageID: "scope",
+				FileName: "export.png", FileType: AttachmentKindImage}); err != nil {
+				t.Fatal(err)
+			}
+			s.recordScopeReply(ctx, &in, scopeReplyText(Result{ScopeRestatement: difference, Reply: "仅修改导出。"}), "scope", scopeIntent)
+			deliverFakeScopeByRoot(t, fs, in.RootMessageID, "scope")
+			pfAddUser(t, fs, in.ID, "confirm", in.RequesterOpenID, alias, false)
+
+			be.failOnce = tc.failEnqueue
+			s.processIntake(ctx, in)
+			if ag.callCount() != 1 || ag.calls[0].phase != phaseSummary || !ag.calls[0].PendingPreflight {
+				t.Fatalf("summary setup did not reach the intended phase: %+v", ag.calls)
+			}
+			key := intakeAnalysisFailureKey(in.ID, "confirm")
+			if tc.failEnqueue {
+				if _, err := fs.OutboxItem(ctx, key); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("expected failure to enqueue notice: %v", err)
+				}
+				// This turn arrives while the failure notice is still pending.
+				pfAddUser(t, fs, in.ID, "fresh-scope", in.RequesterOpenID, freshDifference, false)
+			}
+
+			s.clearFailure(in.ID)
+			s, _, _ = newTestService(t, be, ag, gh)
+			s.processIntake(ctx, in)
+			got, err := fs.IntakeByID(ctx, in.ID)
+			if err != nil || got.State != StateCollecting || ag.callCount() != 1 || dedupeCalls != 0 ||
+				len(gh.cfgDirs) != 0 || gh.createCount() != 0 {
+				t.Fatalf("invalid summary triggered work after restart: intake=%+v err=%v model=%d dedupe=%d GitHub=%v creates=%d",
+					got, err, ag.callCount(), dedupeCalls, gh.cfgDirs, gh.createCount())
+			}
+			notices := fs.noticeTexts()
+			if len(notices) != 3 || !strings.Contains(notices[1], "回复「确认建单」") {
+				t.Fatalf("unexpected offline scope and summary notices: %q", notices)
+			}
+			notice := notices[2]
+			if !strings.HasPrefix(notice, "建单摘要") || !strings.Contains(notice, tc.cause) ||
+				!strings.Contains(notice, "请补充") || !strings.Contains(notice, confirmIssueText) ||
+				strings.ContainsAny(notice, "\r\n") || len([]rune(notice)) > 360 ||
+				strings.Contains(notice, "secret-fixture") || strings.Contains(notice, "private-model-value") ||
+				strings.Contains(notice, "点点会重试") {
+				t.Fatalf("unexpected recovery guidance: %q", notice)
+			}
+
+			if !tc.failEnqueue {
+				s.processIntake(ctx, in)
+				if ag.callCount() != 1 || len(fs.noticeTexts()) != 3 {
+					t.Fatal("same batch replayed the model or duplicated the notice")
+				}
+				pfAddUser(t, fs, in.ID, "fresh-scope", in.RequesterOpenID, freshDifference, false)
+			}
+			rows, err := fs.Messages(ctx, in.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var userIDs []string
+			for _, row := range rows {
+				if row.Role == RoleUser {
+					userIDs = append(userIDs, row.MessageID)
+					if row.MessageID == "fresh-scope" && row.Handled {
+						t.Fatal("replay consumed newer owner input")
+					}
+				}
+			}
+			if strings.Join(userIDs, " ") != "original scope confirm fresh-scope" || len(fs.atts) != 1 {
+				t.Fatalf("lost messages or attachments: %v, %+v", userIDs, fs.atts)
+			}
+
+			ag.res = Result{Intent: IntentSupplement, ScopeRestatement: difference + "，" + freshDifference, Reply: "已补充范围。"}
+			ag.err = nil
+			s.clearFailure(in.ID)
+			s.processIntake(ctx, in)
+			if ag.callCount() != 2 || ag.calls[1].phase != phaseDiscussion || gh.createCount() != 0 {
+				t.Fatal("fresh supplement should resume scope discussion")
+			}
+			deliverFakeScopeByRoot(t, fs, in.RootMessageID, "fresh-scope")
+			pfAddUser(t, fs, in.ID, "fresh-confirm", in.RequesterOpenID, confirmIssueText, false)
+			ag.res = complete
+			ag.res.DecisionMessageID = "fresh-confirm"
+			ag.res.PreflightDifference = freshDifference
+			ag.res.PreflightDifferenceMessageID = "fresh-scope"
+			s.processIntake(ctx, in)
+			if ag.callCount() != 3 || ag.calls[2].phase != phaseSummary || gh.createCount() != 1 {
+				t.Fatalf("fresh delivered scope and owner authorization failed to recover: calls=%d creates=%d",
+					ag.callCount(), gh.createCount())
+			}
+		})
+	}
+}

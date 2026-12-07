@@ -503,6 +503,7 @@ func TestGenericAuthorizationExcerptBoundaries(t *testing.T) {
 		"好的、可以了、开始吧", "好,可以了,开始吧", "「好的」「可以了」「开始吧」",
 		"好的 可以了 开始吧", "开始吧，按差异新建", "同意新建，开工", "OK，go",
 		"好的，可以了，开始吧！", "！！！好的！！！",
+		"嗯， 「按刚才说的范围建 Issue」", "确认建单",
 	} {
 		if !isGenericAuthorizationExcerpt(generic) {
 			t.Errorf("generic authorization %q not detected", generic)
@@ -515,6 +516,7 @@ func TestGenericAuthorizationExcerptBoundaries(t *testing.T) {
 		"要支持 GBK 编码", "开始吧，但要 GBK 编码", "同意，但仅限导出场景", "开始 吧",
 		"好的，可以了，开始吧，另外还要支持 GBK 编码", "可以了，前提是保留现有导出格式",
 		"开始吧✨", "新建吧，但标题要改",
+		"按刚才说的范围建 Issue，另外还要支持 GBK 编码",
 	} {
 		if isGenericAuthorizationExcerpt(business) {
 			t.Errorf("business difference %q wrongly flagged as generic authorization", business)

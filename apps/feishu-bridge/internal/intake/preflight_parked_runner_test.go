@@ -533,15 +533,25 @@ func TestReviewPreflightRecoveryFreshCreationWithVerbatimDifference(t *testing.T
 		t.Fatalf("stale citation state = %v (err=%v), want collecting", got, err)
 	}
 	retry, err := db.OutboxItem(ctx, "notice:intake:"+in.ID+":analysis-retry:m4")
-	if err != nil || !strings.Contains(string(retry.Payload), "重新发送") {
+	if err != nil || !strings.Contains(string(retry.Payload), "请补充预检尚未覆盖的具体差异") ||
+		!strings.Contains(string(retry.Payload), "等新的范围回复送达") {
 		t.Fatalf("proven-state feedback missing the fresh-reply ask (err=%v payload=%s)", err, retry.Payload)
 	}
+	calls := ag.callCount()
+	svc.clearFailure(in.ID)
+	svc.processIntake(ctx, in)
+	if ag.callCount() != calls {
+		t.Fatal("invalid citation retried unchanged batch after recovered delivery")
+	}
 
-	// The verbatim genuine uncovered difference from the fresh turn creates
-	// exactly one issue.
+	// A new confirmation after scope delivery can use the genuine uncovered
+	// difference from the earlier post-recovery turn.
+	pfSubmitSQLiteTurn(t, svc, in, "m5", "GBK 导出适用于桌面客户端", time.Now())
+	seedSQLiteScope(t, svc, db, in, "m5")
+	pfSubmitSQLiteTurn(t, svc, in, "m6", "按刚才说的范围建 Issue", time.Now())
 	ag.results = append(ag.results, Result{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m4", DecisionSenderOpenID: in.RequesterOpenID,
+		DecisionMessageID: "m6", DecisionSenderOpenID: in.RequesterOpenID,
 		Draft:                        pfValidDraft("导出GBK"),
 		PreflightDifference:          "另外还要支持 GBK 编码的导出",
 		PreflightDifferenceMessageID: "m3",

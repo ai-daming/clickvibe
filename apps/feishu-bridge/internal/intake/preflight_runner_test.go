@@ -1403,7 +1403,7 @@ func TestPreflightBarrierSQLiteCompleteIntent(t *testing.T) {
 	pfSubmitSQLiteTurn(t, svc, in, "m3", "嗯，好的，可以了，开始吧，另外还要支持 GBK 编码的导出", time.Now())
 
 	seedSQLiteScope(t, svc, db, in, "m3")
-	pfSubmitSQLiteTurn(t, svc, in, "m4", confirmIssueText, time.Now())
+	pfSubmitSQLiteTurn(t, svc, in, "m4", "按刚才说的范围建 Issue", time.Now())
 
 	// A fresh decision cannot authorize a difference admitted before delivery.
 	ag.results = append(ag.results, Result{
@@ -1418,10 +1418,21 @@ func TestPreflightBarrierSQLiteCompleteIntent(t *testing.T) {
 	if err != nil || got.State != StateCollecting || gh.attempts != 0 {
 		t.Fatalf("queued citation authorized promotion: intake=%+v err=%v write attempts=%d", got, err, gh.attempts)
 	}
+	svc.clearFailure(in.ID)
+	svc.processIntake(context.Background(), in)
+	if ag.callCount() != 2 {
+		t.Fatalf("invalid citation retried unchanged batch: model calls = %d", ag.callCount())
+	}
+
+	// A new clarification and a delivered scope give the owner a fresh
+	// decision to authorize. The earlier, eligible difference stays citable.
+	pfSubmitSQLiteTurn(t, svc, in, "m5", "GBK 导出适用于桌面客户端", time.Now())
+	seedSQLiteScope(t, svc, db, in, "m5")
+	pfSubmitSQLiteTurn(t, svc, in, "m6", confirmIssueText, time.Now())
 
 	ag.results = append(ag.results, Result{
 		Intent: IntentComplete, Reply: "好的，把差异整理成新需求",
-		DecisionMessageID: "m4", DecisionSenderOpenID: "ou_req",
+		DecisionMessageID: "m6", DecisionSenderOpenID: "ou_req",
 		Draft:                        pfValidDraft("导出GBK"),
 		PreflightDifference:          "另外还要支持 GBK 编码的导出",
 		PreflightDifferenceMessageID: "m3",

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -176,11 +177,16 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	if err != nil {
 		return
 	}
-	all := rows
-	batch := unhandledUserRows(all)
+	batch := unhandledUserRows(rows)
 	if len(batch) == 0 {
 		return
 	}
+	if s.replaySummaryFailure(ctx, &in, rows, batch) {
+		return
+	}
+	all := slices.DeleteFunc(rows, func(row store.Message) bool {
+		return row.Role == RoleAssistant && row.Intent == summaryFailureIntent
+	})
 	// Crash recovery for a partially persisted preflight notice: when the
 	// latest preflight marker's original batch is still unhandled, finish
 	// exactly that original batch (re-enqueue under the same dedupe key and
@@ -352,16 +358,25 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 		if ctx.Err() == nil {
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", phase, "error", cause)
 		}
-		if !pendingPreflight {
-			if summaryTimeout {
-				guide := "请需求提出人原样重发刚才的建单指令。"
-				if scopeConfirmation(last.Text) {
-					guide = "请需求提出人原样重发刚才的确认消息。"
-				}
-				s.recordAnalysisFailure(ctx, &in, last.MessageID,
-					fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase)
-				return
+		if summaryTimeout {
+			guide := "请需求提出人原样重发刚才的建单指令。"
+			if scopeConfirmation(last.Text) {
+				guide = "请需求提出人原样重发刚才的确认消息。"
 			}
+			s.recordAnalysisFailure(ctx, &in, last.MessageID,
+				fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase)
+			return
+		}
+		if req.phase == phaseSummary && ctx.Err() == nil &&
+			(!pendingPreflight || noticeState == preflightNoticeProven) {
+			guide := "请补充信息，等新的范围回复送达后由需求提出人回复「" + confirmIssueText + "」。"
+			if pendingPreflight {
+				guide = "请补充预检尚未覆盖的具体差异，等新的范围回复送达后由需求提出人回复「" + confirmIssueText + "」。"
+			}
+			s.recordSummaryFailure(ctx, &in, last.MessageID, fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide))
+			return
+		}
+		if !pendingPreflight {
 			s.analysisFailure(ctx, &in, last.MessageID,
 				fmt.Sprintf("%s：%s（%s）。请补充信息或重新发送需求。", phase, failureLabel, cause))
 			return

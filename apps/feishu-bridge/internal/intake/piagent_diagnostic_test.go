@@ -68,3 +68,24 @@ func TestPiGitReadFailureRetainsBoundedRedactedCause(t *testing.T) {
 		t.Fatalf("git read failure cause = %v", err)
 	}
 }
+
+func TestPiSummaryRejectsMalformedAndIncompleteResults(t *testing.T) {
+	for _, tc := range []struct{ name, output, cause string }{
+		{"malformed", `{"intent":"private-model-value",BROKEN}`, "output is not valid JSON"},
+		{"incomplete", `{"intent":"complete","decision_message_id":"confirm","decision_sender_open_id":"owner"}`, "minimum business draft"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fakePi(t, dir, tc.output)
+			p := NewPiAgent(PiOptions{})
+			p.bin = filepath.Join(dir, "fakepi")
+			_, err := p.Intake(t.Context(), Request{
+				phase: phaseSummary, authority: summaryAuthority{messageID: "confirm"}, RequesterOpenID: "owner",
+			})
+			if err == nil || !strings.HasPrefix(err.Error(), "pi intake: ") || !strings.Contains(err.Error(), tc.cause) ||
+				strings.Contains(err.Error(), "private-model-value") || strings.ContainsAny(err.Error(), "\r\n") {
+				t.Fatalf("unexpected production Pi summary error: %v", err)
+			}
+		})
+	}
+}
