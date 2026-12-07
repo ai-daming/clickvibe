@@ -132,7 +132,7 @@ func (rt *Runtime) StartOwned(ctx, runCtx context.Context, adopted []scheduler.A
 	group.Add(2)
 	go func() {
 		defer group.Done()
-		scheduler.DispatchOwned(ctx, runCtx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.enabledRepos, dispatch, rt.wake, adopted)
+		scheduler.DispatchOwned(ctx, runCtx, rt.Repos.Store, rt.MaxConcurrentTasks, rt.repoAdmissions, dispatch, rt.wake, adopted)
 	}()
 	go func() {
 		defer group.Done()
@@ -180,15 +180,15 @@ func (rt *Runtime) scanRepo(ctx context.Context, name string, signal <-chan stru
 	}
 }
 
-func (rt *Runtime) enabledRepos(ctx context.Context) ([]string, error) {
+func (rt *Runtime) repoAdmissions(ctx context.Context) ([]store.RepoAdmission, error) {
 	repos, err := rt.Repos.All(ctx)
 	if err != nil {
 		return nil, err
 	}
-	enabled := make([]string, 0, len(repos))
+	enabled := make([]store.RepoAdmission, 0, len(repos))
 	for _, repo := range repos {
 		if repo.Enabled {
-			enabled = append(enabled, repo.Repo)
+			enabled = append(enabled, store.RepoAdmission{Repo: repo.Repo, MaxActiveTasks: repo.MaxActiveTasks})
 		}
 	}
 	return enabled, nil

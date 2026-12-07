@@ -244,8 +244,8 @@ func readReloadDoc(path string) (reloadDoc, int, error) {
 		}
 		return reloadDoc{}, 0, fmt.Errorf("config: read reload file: %w", err)
 	}
-	var doc reloadDoc
-	if err := json.Unmarshal(data, &doc); err != nil {
+	var doc *reloadDoc
+	if err := json.Unmarshal(data, &doc); err != nil || doc == nil {
 		return reloadDoc{}, 0, fmt.Errorf("config: expected a valid JSON object (%d bytes)", len(data))
 	}
 	capacity := defaultMaxConcurrentTasks
@@ -254,7 +254,7 @@ func readReloadDoc(path string) (reloadDoc, int, error) {
 			return reloadDoc{}, 0, fmt.Errorf("config: max_concurrent_tasks must be a positive integer")
 		}
 	}
-	return doc, capacity, nil
+	return *doc, capacity, nil
 }
 
 // ReloadCapacity reads the node capacity, applying the startup default if omitted.

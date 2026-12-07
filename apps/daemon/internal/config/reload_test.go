@@ -55,6 +55,15 @@ func TestReloadSettingsRejectsCapsWithBoundedErrors(t *testing.T) {
 	}
 }
 
+func TestReloadSettingsRejectsNullDocument(t *testing.T) {
+	path := writeTempConfig(t, " \nnull\t")
+	got, err := ReloadSettings(path)
+	const want = "config: expected a valid JSON object (7 bytes)"
+	if got.Capacity != 0 || got.RepoCaps != nil || err == nil || err.Error() != want {
+		t.Fatalf("ReloadSettings = %+v, err = %v, want empty settings and %q", got, err, want)
+	}
+}
+
 func writeTempConfig(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.json")

@@ -37,8 +37,8 @@ type Options struct {
 	// renewal and login rate limiting. Nil means time.Now.
 	Now func() time.Time
 
-	// Wake is invoked after a successful node-level mutation commits so the
-	// scheduler performs an immediate admission pass. It must never block.
+	// Wake signals the scheduler after relevant control API mutations commit.
+	// It must never block.
 	Wake func()
 	// ActiveRunners optionally overrides the node-info runner count; callers
 	// fall back to the database slot count when unset.
@@ -184,7 +184,11 @@ func (s *server) mapError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrConflict):
 		writeError(w, http.StatusConflict, "conflict", "state or configuration changed")
 	case errors.Is(err, ErrInvalid):
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid request")
+		message := "invalid request"
+		if errors.Is(err, config.ErrInvalidMaxActiveTasks) {
+			message = config.ErrInvalidMaxActiveTasks.Error()
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request", message)
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 	}

@@ -54,7 +54,7 @@ type Adopted struct {
 // DispatchOwned stops admitting work with admissionCtx while already-owned
 // executions retain runCtx until the daemon has settled its remote writes.
 // Adopted executions are registered before the first claim. repoAdmissions
-// supplies the local effective repository configuration for each pass.
+// supplies the local effective repository configuration before each claim.
 func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capacity int,
 	repoAdmissions func(context.Context) ([]store.RepoAdmission, error),
 	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
@@ -103,18 +103,14 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 	}
 	for admissionCtx.Err() == nil {
 		repos, err := repoAdmissions(admissionCtx)
-		if err == nil {
-			for admissionCtx.Err() == nil {
-				var task store.Task
-				var claimed bool
-				sessionsMu.Lock()
-				task, claimed, err = db.ClaimReposExcluding(admissionCtx, capacity, repos, store.ClaimExclusion{
-					Tracked: tracked,
-				})
-				if err != nil || !claimed {
-					sessionsMu.Unlock()
-					break
-				}
+		if err == nil && admissionCtx.Err() == nil {
+			var task store.Task
+			var claimed bool
+			sessionsMu.Lock()
+			task, claimed, err = db.ClaimReposExcluding(admissionCtx, capacity, repos, store.ClaimExclusion{
+				Tracked: tracked,
+			})
+			if claimed {
 				if _, live := sessions[task.ID]; live {
 					sessions[task.ID] = true
 					sessionsMu.Unlock()
@@ -124,7 +120,9 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 				tracked[task.ID] = task.Revision
 				sessionsMu.Unlock()
 				track(task, func() error { return execute(runCtx, task) })
+				continue
 			}
+			sessionsMu.Unlock()
 		}
 		if err != nil && admissionCtx.Err() == nil {
 			log.Printf("scheduler: %v", err)

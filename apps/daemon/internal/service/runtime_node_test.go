@@ -1,37 +1,158 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
-
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
-func newTestRuntime(t *testing.T) (*Runtime, *store.Store) {
+func newTestRuntime(t *testing.T, cfg config.Config) (*Runtime, *store.Store) {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "state.db"), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	rt := NewRuntime(Repos{
-		Config: configForTest(), Store: db,
-	})
-	return rt, db
+	return NewRuntime(NewRepos(cfg, db)), db
 }
 
 func configForTest() config.Config {
 	return config.Config{NodeID: "node-test", MaxConcurrentTasks: 3}
 }
 
+func TestRuntimeDispatchUsesEffectiveRepoCaps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const capped, other = "org/capped", "org/other"
+	cfg, err := config.Parse([]byte(`{
+		"node_id":"node-test","state_dir":"state","max_concurrent_tasks":4,
+		"repos":[{"repo":"org/capped","max_active_tasks":1},{"repo":"org/other","enabled":false}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, db := newTestRuntime(t, cfg)
+	repos := rt.Repos
+	update := func(repo, payload string) {
+		t.Helper()
+		_, etag, err := repos.Get(ctx, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Change(ctx, func(tx *store.Tx) error {
+			_, _, err := repos.Update(ctx, tx, repo, etag, []byte(payload))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue := func(repo string, count int) {
+		t.Helper()
+		now := time.Now()
+		if _, err := db.GetOrStartCursor(ctx, repo, now); err != nil {
+			t.Fatal(err)
+		}
+		tasks := make([]store.Task, 0, count)
+		for issue := 1; issue <= count; issue++ {
+			tasks = append(tasks, store.Task{Repo: repo, IssueKey: fmt.Sprintf("%s#%d", repo, issue),
+				IssueNumber: issue, State: store.Queued, CreatedAt: now})
+		}
+		if err := db.CommitDiscovery(ctx, repo, now, tasks, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update(capped, `{"max_active_tasks":2}`)
+	update(other, `{"enabled":true}`)
+	queue(capped, 3)
+
+	started := make(chan store.Task, 5)
+	finished := make(chan error, 1)
+	release := map[string]chan struct{}{
+		capped + "#1": make(chan struct{}),
+		capped + "#2": make(chan struct{}),
+	}
+	rt.Discover = func(context.Context, config.Repo) error { return nil }
+	rt.Execute = func(ctx context.Context, task store.Task) error {
+		started <- task
+		select {
+		case <-release[task.IssueKey]:
+			_, err := db.UpdateTask(ctx, task.ID, store.Running, func(current *store.Task) error {
+				current.State = store.Merged
+				return nil
+			})
+			finished <- err
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	done := rt.Start(ctx)
+	defer func() {
+		cancel()
+		<-done
+	}()
+	nextStarted := func() store.Task {
+		t.Helper()
+		select {
+		case task := <-started:
+			return task
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for an admitted task")
+			return store.Task{}
+		}
+	}
+	finish := func(key string) {
+		t.Helper()
+		close(release[key])
+		select {
+		case err := <-finished:
+			if err != nil {
+				t.Fatalf("finish %s: %v", key, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s to finish", key)
+		}
+	}
+	first, second := nextStarted(), nextStarted()
+	if first.Repo != capped || second.Repo != capped || first.IssueNumber+second.IssueNumber != 3 {
+		t.Fatalf("SQLite's cap of 2 should admit %s #1 and #2, got %s and %s", capped, first.IssueKey, second.IssueKey)
+	}
+
+	update(capped, `{"max_active_tasks":1}`)
+	repos.PublishFileCaps(map[string]int{other: 1})
+	queue(other, 2)
+	rt.RequestWake()
+	if got := nextStarted().IssueKey; got != other+"#1" {
+		t.Fatalf("a free global slot should admit the other repo, got %s", got)
+	}
+	if active, err := db.ActiveCount(ctx); err != nil || active != 3 {
+		t.Fatalf("active slots after shrink = %d (%v), want both existing tasks and one cross-repo claim under global capacity 4", active, err)
+	}
+	finish(capped + "#1")
+	rt.RequestWake()
+	select {
+	case task := <-started:
+		t.Fatalf("unexpected admission while both repos are at cap: %s", task.IssueKey)
+	case <-time.After(400 * time.Millisecond): // Allow the scheduler's 250 ms poll as well as its explicit wake.
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	finish(capped + "#2")
+	if got := nextStarted().IssueKey; got != capped+"#3" {
+		t.Fatalf("admission should resume below the reduced cap, got %s", got)
+	}
+}
+
 // TestDrainModeResolvesPersistedSettings covers the runner-facing hook.
 func TestDrainModeResolvesPersistedSettings(t *testing.T) {
 	ctx := t.Context()
-	rt, db := newTestRuntime(t)
+	rt, db := newTestRuntime(t, configForTest())
 
 	mode, err := rt.DrainMode(ctx)
 	if err != nil || mode != "" {
@@ -53,7 +174,7 @@ func TestDrainModeResolvesPersistedSettings(t *testing.T) {
 }
 
 func TestRequestWakeIsBufferedAndNonBlocking(t *testing.T) {
-	rt, _ := newTestRuntime(t)
+	rt, _ := newTestRuntime(t, configForTest())
 	for i := 0; i < 10; i++ {
 		rt.RequestWake() // must never block even though the buffer holds one
 	}
@@ -68,7 +189,7 @@ func TestRequestWakeIsBufferedAndNonBlocking(t *testing.T) {
 // max(claimed, live) computation using a real running task fixture.
 func TestActiveRunnersUsesClaimedState(t *testing.T) {
 	ctx := t.Context()
-	rt, db := newTestRuntime(t)
+	rt, db := newTestRuntime(t, configForTest())
 
 	active, err := rt.ActiveRunners(ctx)
 	if err != nil || active != 0 {
@@ -95,7 +216,7 @@ func TestActiveRunnersUsesClaimedState(t *testing.T) {
 // persisted override and zero effective capacity while draining.
 func TestHeartbeatUsesResolvedSlotSettings(t *testing.T) {
 	ctx := t.Context()
-	rt, db := newTestRuntime(t)
+	rt, db := newTestRuntime(t, configForTest())
 
 	if err := db.Change(ctx, func(tx *store.Tx) error { return tx.SetNodeCapacity(5) }); err != nil {
 		t.Fatal(err)

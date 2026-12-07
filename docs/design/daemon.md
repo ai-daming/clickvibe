@@ -97,7 +97,8 @@ apps/daemon/
     {
       "repo": "ai-daming/clickvibe",
       "base_branch": "v2",
-      "merge_policy": "manual"
+      "merge_policy": "manual",
+      "max_active_tasks": 2
     },
     {
       "repo": "ai-daming/side-project",
@@ -131,6 +132,10 @@ Go 缓存按近似最后使用时间回收。维护仅处理标准哈希分片�
 
 Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固定环境变量 `CLICKVIBE_DAEMON_TOKEN` 读取鉴权令牌。发现和反馈每 60 秒轮询，SSE 保留最近 10,000 条事件。
 
+`repos[]` 可选字段 `max_active_tasks` 接受非负整数。正数为该 Repo 的任务并发上限，设为 `0` 或省略时，该 Repo 仍受全局 `max_concurrent_tasks` 约束，且无独立上限。
+
+发送 `SIGHUP` 后，Daemon 重新读取配置文件并更新启动时已托管 Repo 的文件上限。省略该字段或从文件移除对应 Repo 条目会将其文件上限重置为 `0`。托管范围仍由启动配置决定。通过 Repo 配置 API 显式设置的上限保存在 SQLite 的 `repo_overrides` 中，优先于文件上限，重启后继续生效。API 显式设置 `0` 会取消独立上限，即使文件设有正数。API 更新省略该字段时保留已有的覆写或继承状态。
+
 独立 Caddy 或 Cloudflare Tunnel 可以通过可选的代理专用 Unix 监听器接入整个控制站点（Web、API 和 SSE）。例如，在 `daemon.json` 顶层加入 `"login_proxy": {"socket": "/run/clickvibe-proxy/control.sock", "provider": "caddy"}`。Cloudflare Tunnel 使用 `"provider": "cloudflare"`。该字段只在 Daemon 启动时生效。省略该字段时只监听 TCP。启用后，现有 TCP 地址继续服务直连和 Feishu Bridge。
 
 1. 创建专用代理组，只允许受信的代理服务账号加入。将套接字的父目录预先建为 Daemon 账号所有、代理组所属、权限 `2750`。路径必须为绝对路径且各级目录均为实际目录，由 root 或 Daemon 账号所有。确保上级目录允许代理服务遍历，且没有额外的 ACL 授权（含可继承 ACL）扩大套接字访问权限。例如，以管理员身份运行 `install -d -o clickvibe -g clickvibe-proxy -m 2750 /run/clickvibe-proxy`。如果目录位于 `/run`，安排系统在每次开机后、Daemon 启动前创建它。
@@ -139,7 +144,7 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 
 Unix 监听器的信任边界是套接字的本地访问权限。登录限流只采用所选代理头中的单个裸 IP。缺失、重复、列表或无效值使用共享计数桶。TCP（包括回环）始终按连接对端 IP 计数。代理头仅用于登录限流。
 
-升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
+从仍使用已移除配置字段的版本升级时，重启前按当前字段集更新 `daemon.json` 和 SQLite 中的 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
 
 ### 3.2 五层硬隔离与公平调度
 
@@ -147,8 +152,8 @@ Unix 监听器的信任边界是套接字的本地访问权限。登录限流只
 - **② Git 工作区隔离**。本地缓存为 `<state_dir>/worktrees/<owner>__<repo>/repo.git`，每个任务使用独立 worktree `<state_dir>/worktrees/<owner>__<repo>/worktrees/issue-<num>` 和分支 `clickvibe/issue-<num>`。
 - **③ 合并锁隔离**：按 `(repo, base_branch)` 加锁，仓库 A 合并绝不阻塞仓库 B。
 - **④ 凭据隔离**：执行 `gh`/`git` 时按 repo 注入 `GH_CONFIG_DIR`。
-- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
-- **公平调度**。`max_concurrent_tasks` 限制全局执行并发。`running`、`reviewing`、`merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。Drain 暂停全部领单。
+- **⑤ 运行时策略隔离**。`merge_policy`、`roles`、`required_label`、`github_comment_feedback`、`max_workers_per_task`、`max_active_tasks`、Worker 单轮超时和 `enabled` 支持 Repo 级 API 热覆写，保存在 `repo_overrides` 表。
+- **公平调度**。Daemon 在每次领单前读取 Repo 的生效配置，并在同一个 SQLite 领单事务中检查全局与 Repo 槽位。`running`、`reviewing`、`merging` 和带运行中 Worker 的 `needs_input` 各占一个任务槽位。调低上限后，已领任务继续执行。已读取旧配置的一次领单可继续按旧上限完成，采用新上限后，该 Repo 的占用数降到新上限以下才可领取新任务。其他符合条件的 Repo 可使用空闲的全局槽位。有空闲槽位时优先领取合并交割单，再领取普通任务。Repo 顺序按编码负载和上次编码领单时间选择，Repo 内按 `created_at ASC` 领单。`last_dispatched_at` 只跟踪编码领单。处于 Drain 中或仍有未接管的 Runner 时暂停全部领单。
 
 ### 3.3 分支策略与 `main / dev` 最佳实践
 

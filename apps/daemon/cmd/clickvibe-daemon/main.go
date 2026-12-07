@@ -416,10 +416,7 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 		UpdateRepo: func(ctx context.Context, tx *store.Tx, repo, etag string, payload []byte) (config.Repo, string, error) {
 			updated, next, err := repos.Update(ctx, tx, repo, etag, payload)
 			if errors.Is(err, service.ErrInvalidConfig) {
-				if response, ok := ctx.Value(repoConfigResponseKey{}).(*repoConfigResponse); ok {
-					response.invalidCap = errors.Is(err, config.ErrInvalidMaxActiveTasks)
-				}
-				err = fmt.Errorf("%w: %v", api.ErrInvalid, err)
+				err = fmt.Errorf("%w: %w", api.ErrInvalid, err)
 			}
 			return updated, next, err
 		},
@@ -450,38 +447,10 @@ func newControlHandler(cfg config.Config, repos service.Repos, runtime *service.
 	return controlHandler(handler)
 }
 
-type repoConfigResponseKey struct{}
-
-// repoConfigResponse adds the fixed cap validation message after the API
-// applies its usual authentication, preconditions and transaction handling.
-type repoConfigResponse struct {
-	http.ResponseWriter
-	invalidCap bool
-}
-
-func (w *repoConfigResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *repoConfigResponse) Write(body []byte) (int, error) {
-	if !w.invalidCap {
-		return w.ResponseWriter.Write(body)
-	}
-	_, err := fmt.Fprintf(w.ResponseWriter, "{\"error\":{\"code\":\"invalid_request\",\"message\":%q}}\n",
-		config.ErrInvalidMaxActiveTasks.Error())
-	if err != nil {
-		return 0, err
-	}
-	return len(body), nil
-}
-
 func controlHandler(apiHandler http.Handler) http.Handler {
 	ui := webui.New()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
-			if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/repos/") && strings.HasSuffix(r.URL.Path, "/config") {
-				response := &repoConfigResponse{ResponseWriter: w}
-				apiHandler.ServeHTTP(response, r.WithContext(context.WithValue(r.Context(), repoConfigResponseKey{}, response)))
-				return
-			}
 			apiHandler.ServeHTTP(w, r)
 			return
 		}
