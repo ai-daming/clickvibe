@@ -41,6 +41,8 @@ type OutboundPayload struct {
 	IntakeCard        *IntakeCard       `json:"intake_card,omitempty"`
 	AttentionCard     *AttentionCard    `json:"attention_card,omitempty"`
 	AttentionDelivery AttentionDelivery `json:"attention_delivery,omitempty"`
+	// IntakeCreateSkipped records local suppression before any card POST attempt.
+	IntakeCreateSkipped bool `json:"intake_create_skipped,omitempty"`
 	// AttentionNotBeforeMS also identifies the attempt that follows a confirmed throttle.
 	AttentionNotBeforeMS int64 `json:"attention_not_before_ms,omitempty"`
 	// ScanRepo marks a discovery-scan operation item for the named repo.
@@ -61,6 +63,10 @@ type OutboundPayload struct {
 // from a storage error and from "already claimed" so callers can resolve a
 // superseded row locally — never by replaying a write.
 var ErrOutboxSuperseded = errors.New("outbox card patch superseded by a newer delivered snapshot")
+
+// ErrIntakeClosureDeferred leaves an unclaimed recovery row pending while a
+// different Intake final has yet to attempt delivery.
+var ErrIntakeClosureDeferred = errors.New("Intake final delivery is pending")
 
 // PreflightProofOversized reports whether this row is a durable preflight
 // proof (exact notice or recovery key namespace) whose text exceeds the
@@ -585,6 +591,29 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 				OutboxParked, key, OutboxPending)
 			return err
 		}
+		var p OutboundPayload
+		if recognizedIntakeAnchor(key) && json.Unmarshal(item.Payload, &p) == nil &&
+			intakeProgress(p) && p.IntakeCard.Anchor == key {
+			final, err := intakeAnchorFinalExists(tx, item, p, "")
+			if err != nil {
+				return err
+			}
+			if final {
+				if !item.FirstAttemptAt.IsZero() {
+					// A prior create attempt may have landed without an ID.
+					// Preserve it for inspection and never replay it after finalization.
+					_, err := tx.Exec("UPDATE outbox SET status=? WHERE key=?", OutboxParked, key)
+					return err
+				}
+				_, err := tx.Exec("UPDATE outbox SET status=?, payload=json_set(CAST(payload AS TEXT),"+
+					" '$.intake_create_skipped', json('true')) WHERE key=?", OutboxSent, key)
+				return err
+			}
+			blocked, err := olderIntakeClosurePending(tx, item)
+			if err != nil || blocked {
+				return err
+			}
+		}
 		if item.FirstAttemptAt.IsZero() {
 			if _, err := tx.Exec(
 				"UPDATE outbox SET first_attempt_at=? WHERE key=? AND status=?",
@@ -602,6 +631,10 @@ func (s *Store) BeginOutbox(ctx context.Context, key string) (bool, error) {
 // payload's top-level JSON object. Nested values stay json.RawMessage, so
 // unknown keys and number literals from older producers survive byte-exact.
 func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
+	return stampPayloadMarkerValue(payload, executionCardPatchMarker, marker)
+}
+
+func stampPayloadMarkerValue(payload []byte, key, marker string) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &fields); err != nil {
 		return nil, err
@@ -610,7 +643,7 @@ func stampPayloadMarker(payload []byte, marker string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	fields[executionCardPatchMarker] = quoted
+	fields[key] = quoted
 	return json.Marshal(fields)
 }
 
@@ -644,11 +677,159 @@ func replacePayloadText(payload []byte, text string) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+const intakeCardKeyPrefix = "notice:intake:"
+const intakeCardClosurePhase = "intake:close"
+
+// The dedicated recovery key permits one closure opportunity per anchor.
+const (
+	intakeRecoveryCloseSuffix       = "/recovery-close"
+	intakeLegacyRecoveryCloseSuffix = "/superseded"
+)
+
+func intakeProgress(p OutboundPayload) bool {
+	card := p.IntakeCard
+	return card != nil && recognizedIntakeAnchor(card.Anchor) && card.Phase == "intake" &&
+		!card.Finished && !card.WaitingForInput
+}
+
+const intakeCardTopic = `f.key<>a.key AND f.bot=a.bot AND f.chat_id=a.chat_id AND
+	CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.reply_to')=a.root_message_id END`
+
+const intakeFinishedCard = `CASE WHEN json_valid(f.payload) THEN
+	json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+	json_extract(f.payload,'$.intake_card.finished')=1 END`
+
+// Local finalization also survives conversion to a plain text reply.
+const intakeFinalForAnchor = `(` + intakeFinishedCard + ` OR
+	CASE WHEN json_valid(f.payload) THEN
+		json_extract(f.payload,'$.intake_final_anchor')=a.key END)`
+
+const intakeFinalPending = intakeFinishedCard + ` AND f.status='pending' AND
+	CASE WHEN json_valid(f.payload) THEN
+		coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END`
+
+// A sent row with an empty receipt is local-only, even when a legacy
+// rejection left the journaled target in its payload.
+const intakeFinalConfirmed = intakeFinishedCard + ` AND f.status='sent' AND
+	a.message_id<>'' AND f.message_id=a.message_id`
+
+const intakePatchAmbiguous = `f.status IN ('pending','parked') AND
+	a.message_id<>'' AND CASE WHEN json_valid(f.payload) THEN
+		json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+		json_extract(f.payload,'$.execution_card_patch_message_id')=a.message_id END`
+
+const intakeFinalDelivery = `((` + intakeFinalPending + `) OR (` + intakeFinalConfirmed +
+	`) OR (` + intakeFinishedCard + ` AND ` + intakePatchAmbiguous + `))`
+
+// A finished recovery payload consumes the automatic closure opportunity
+// even after local completion with an empty receipt. The phase identifies
+// legacy recovery rows that share the /superseded suffix with business finals.
+const intakeRecoveryCloseRow = `CASE WHEN json_valid(f.payload) THEN
+	f.key IN (a.key||'` + intakeLegacyRecoveryCloseSuffix + `', a.key||'` + intakeRecoveryCloseSuffix + `') AND
+	json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+	json_extract(f.payload,'$.intake_card.finished')=1 AND
+	json_extract(f.payload,'$.intake_card.phase')='` + intakeCardClosurePhase + `' END`
+
+const intakeProgressAnchor = `CASE WHEN json_valid(a.payload) THEN
+	json_extract(a.payload,'$.intake_card.anchor')=a.key AND
+	json_extract(a.payload,'$.intake_card.phase')='intake' AND
+	coalesce(json_extract(a.payload,'$.intake_card.finished'),0)=0 AND
+	coalesce(json_extract(a.payload,'$.intake_card.waiting_for_input'),0)=0 AND
+	json_extract(a.payload,'$.reply_to')=a.root_message_id
+	END`
+
+// CloseIntakeCards stages an outbox final for each abandoned progress anchor.
+// An empty intakeID is the startup sweep across all sessions, even terminal
+// sessions and collecting sessions without unhandled messages. An ambiguous
+// progress PATCH does not finalize the anchor locally. The recovery row does,
+// and its dispatch gate checks the outstanding claim before any PATCH.
+func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, text string) error {
+	prefix := intakeCardKeyPrefix
+	if intakeID != "" {
+		prefix += intakeID + ":card:"
+	}
+	keep := prefix + keepThrough
+	return s.Change(ctx, func(tx *Tx) error {
+		rows, err := tx.Query("SELECT "+outboxPrefix("a.", outboxColumns)+
+			" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND "+intakeProgressAnchor+
+			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+
+			" AND ("+intakeFinalDelivery+" OR ("+intakeRecoveryCloseRow+"))) ORDER BY a.id",
+			prefix, prefix[:len(prefix)-1]+";", keep)
+		if err != nil {
+			return err
+		}
+		var anchors []Outbox
+		for rows.Next() {
+			item, err := scanOutbox(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			if recognizedIntakeAnchor(item.Key) {
+				anchors = append(anchors, item)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, anchor := range anchors {
+			payload, err := json.Marshal(OutboundPayload{
+				ReplyTo: anchor.RootMessageID, Text: text,
+				IntakeCard: &IntakeCard{Anchor: anchor.Key, Finished: true, CardOnly: true, Phase: intakeCardClosurePhase},
+			})
+			if err != nil {
+				return err
+			}
+			_, err = enqueueOutboxTx(tx, Outbox{
+				Key: anchor.Key + intakeRecoveryCloseSuffix, Bot: anchor.Bot, ChatID: anchor.ChatID,
+				ThreadID: anchor.ThreadID, RootMessageID: anchor.RootMessageID, Payload: payload,
+			}, s.now())
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func intakeAnchorFinalExists(tx *Tx, item Outbox, p OutboundPayload, condition string, args ...any) (bool, error) {
+	if condition != "" {
+		condition = " AND " + condition
+	}
+	return intakeAnchorEvidenceExists(tx, item, p, intakeFinalForAnchor+condition, args...)
+}
+
+func intakeAnchorEvidenceExists(tx *Tx, item Outbox, p OutboundPayload, evidence string, args ...any) (bool, error) {
+	query := "SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON " + intakeCardTopic +
+		" WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND " + evidence
+	scope := []any{p.IntakeCard.Anchor, item.Bot, item.ChatID, p.ReplyTo}
+	var exists bool
+	err := tx.QueryRow(query+")", append(scope, args...)...).Scan(&exists)
+	return exists, err
+}
+
+// A newer card can wait behind the older card's first closure dispatch.
+// The analysis and its substantive final remain independent of this gate.
+func olderIntakeClosurePending(tx *Tx, item Outbox) (bool, error) {
+	id, _, _ := strings.Cut(item.Key, ":card:")
+	prefix := id + ":card:"
+	var exists bool
+	err := tx.QueryRow("SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON "+intakeCardTopic+" AND "+intakeFinalForAnchor+
+		" WHERE a.key>=? AND a.key<? AND a.id<? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND "+
+		intakeProgressAnchor+" AND a.status=? AND trim(a.message_id)<>'' AND f.status=? AND"+
+		" CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.finished')=1 AND"+
+		" coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END)",
+		prefix, id+":card;", item.ID, item.Bot, item.ChatID, item.RootMessageID, OutboxSent, OutboxPending).Scan(&exists)
+	return exists, err
+}
+
 // recognizedIntakeAnchor reports whether anchor matches the production
 // Intake anchor shape notice:intake:<id>:card:<through> written by
 // intakeCardKey in internal/intake/runner.go, with non-empty components.
 func recognizedIntakeAnchor(anchor string) bool {
-	rest, ok := strings.CutPrefix(anchor, "notice:intake:")
+	rest, ok := strings.CutPrefix(anchor, intakeCardKeyPrefix)
 	if !ok {
 		return false
 	}
@@ -742,8 +923,43 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 			if err != nil {
 				return err
 			}
+			if !hit && intakeProgress(p) {
+				hit, err = intakeAnchorFinalExists(tx, item, p,
+					"(f.id<? OR CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.phase')=? END)",
+					item.ID, intakeCardClosurePhase)
+				if err != nil {
+					return err
+				}
+				evidence = "locally finalized Intake card"
+			}
+			card := p.IntakeCard
+			if !hit && card.Phase == intakeCardClosurePhase && recognizedIntakeAnchor(card.Anchor) {
+				hit, err = intakeAnchorEvidenceExists(tx, item, p,
+					"f.key<>? AND (("+intakeFinalConfirmed+") OR ("+intakePatchAmbiguous+"))", item.Key)
+				if err != nil {
+					return err
+				}
+				evidence = "Intake closure confirmed or an Intake PATCH needs verification"
+				if !hit {
+					pending, err := intakeAnchorEvidenceExists(tx, item, p,
+						"f.key<>? AND "+intakeFinalPending, item.Key)
+					if err != nil {
+						return err
+					}
+					if pending {
+						return ErrIntakeClosureDeferred
+					}
+				}
+			} else if !hit && card.Finished && recognizedIntakeAnchor(card.Anchor) {
+				hit, err = intakeAnchorEvidenceExists(tx, item, p,
+					"f.id<? AND (("+intakeFinalConfirmed+") OR ("+intakeFinishedCard+" AND "+
+						intakePatchAmbiguous+"))", item.ID)
+				if err != nil {
+					return err
+				}
+				evidence = "earlier Intake final already handled this card"
+			}
 			if hit {
-				card := p.IntakeCard
 				if card.Finished && !card.CardOnly && p.Text != "" {
 					// Persist the durable text conversion before reporting
 					// supersession, so ordinary pending text retries never
@@ -811,6 +1027,15 @@ func convertCardPatchToTextTx(tx *Tx, item Outbox, text ...string) error {
 	encoded, err := removePayloadKeys(payload, intakeCardMarker, executionCardPatchMarker)
 	if err != nil {
 		return fmt.Errorf("%w: card patch text fallback %s refused: %v", ErrConflict, item.Key, err)
+	}
+	// The text fallback keeps the batch's local finalization evidence even
+	// after the card snapshot and its rejected or superseded claim are removed.
+	var p OutboundPayload
+	if json.Unmarshal(item.Payload, &p) == nil && p.IntakeCard != nil && recognizedIntakeAnchor(p.IntakeCard.Anchor) {
+		encoded, err = stampPayloadMarkerValue(encoded, "intake_final_anchor", p.IntakeCard.Anchor)
+		if err != nil {
+			return err
+		}
 	}
 	result, err := tx.Exec("UPDATE outbox SET payload=? WHERE key=? AND status=?",
 		encoded, item.Key, OutboxPending)

@@ -111,7 +111,12 @@ func (a *App) deliver(ctx context.Context, item store.Outbox) {
 
 	eligible, err := a.Store.BeginOutbox(ctx, item.Key)
 	if err != nil {
-		a.logger().Error("begin outbox failed", "key", item.Key)
+		if p.IntakeCard != nil && p.IntakeCard.Phase == "intake" && p.IntakeCard.Anchor == item.Key {
+			a.logger().Error("begin Intake card outbox failed", "key", item.Key,
+				"phase", "intake:anchor", "cause", store.RootReactionPersistenceCause(err))
+		} else {
+			a.logger().Error("begin outbox failed", "key", item.Key)
+		}
 		return
 	}
 	if !eligible {
@@ -355,6 +360,13 @@ func (a *App) deliverIntakeCard(ctx context.Context, item store.Outbox, client *
 			p.Text = fallback
 			return false
 		}
+		if card.Phase == "intake:close" {
+			var original store.OutboundPayload
+			if json.Unmarshal(anchor.Payload, &original) != nil || !original.IntakeCreateSkipped {
+				a.logger().Warn("remote Intake card closure unconfirmed",
+					"key", item.Key, "phase", card.Phase, "cause", "no eligible anchor delivery receipt")
+			}
+		}
 		complete("")
 		return true
 	}
@@ -427,11 +439,11 @@ var errCardPatchClaimBlocked = errors.New("card patch already claimed for this t
 // immediately before the one HTTP PATCH: nothing is journaled for a write
 // that never reaches the wire, and a CAS miss returns a sentinel that blocks
 // the request. The checkpoint transaction is also authoritative for
-// supersession: a first claim is refused (ErrOutboxSuperseded) when a
-// strictly newer snapshot of the same anchored card already reached the same
-// effective recipient and durable target — supersession is distinct from
-// "already claimed" and from storage errors, and a superseded text-bearing
-// final leaves the transaction already converted to ordinary text. The
+// supersession: a first claim can be refused (ErrOutboxSuperseded) based on
+// delivery evidence for the same target or local Intake finalization. A
+// recovery closure can also defer to an unclaimed Intake final. These are
+// distinct from "already claimed" and from storage errors. A superseded
+// text-bearing final leaves the transaction converted to ordinary text. The
 // text-bearing conversions persist the exact prebuilt fallback text
 // (final text plus the card's sanitized sections) so the ordinary send now
 // and on every retry delivers that identical text. An acknowledged PATCH
@@ -457,10 +469,7 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 	err := client.PatchExecutionCard(sendCtx, messageID, content, func(dispatchCtx context.Context) error {
 		first, err := a.Store.BeginExecutionCardPatch(dispatchCtx, item.Key, messageID, fallback)
 		if err != nil {
-			if errors.Is(err, store.ErrOutboxSuperseded) {
-				// The authoritative checkpoint refused the claim before any
-				// reservation: a newer snapshot already reached this target,
-				// so no request may be sent either.
+			if errors.Is(err, store.ErrOutboxSuperseded) || errors.Is(err, store.ErrIntakeClosureDeferred) {
 				return err
 			}
 			// The raw store error can embed driver SQL, trigger messages,
@@ -483,8 +492,11 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 		// Feishu definitively processed and refused the write, so no
 		// uncertainty remains and the prior fallback rules apply unchanged.
 		// The typed cause carries the bounded status and Feishu code.
-		a.logger().Warn(phrases.rejected(),
-			"key", item.Key, "phase", card.Phase, "error", err)
+		warning := phrases.rejected()
+		if card.Phase == "intake:close" {
+			warning = "remote Intake card closure unconfirmed after PATCH rejection"
+		}
+		a.logger().Warn(warning, "key", item.Key, "phase", card.Phase, "error", err)
 		if cardPatchTextBearing(card, p) {
 			// Convert the claimed row to an ordinary text row BEFORE the
 			// fallback send: the row key (the stable Feishu client UUID) and
@@ -506,6 +518,10 @@ func (a *App) deliverCardPatch(ctx context.Context, item store.Outbox, client *f
 			return false
 		}
 		complete("")
+	case errors.Is(err, store.ErrIntakeClosureDeferred):
+		// The other final gets its first attempt before this recovery row.
+		// Keep the recovery available if that attempt definitively fails.
+		return true
 	case errors.Is(err, store.ErrOutboxSuperseded):
 		// The checkpoint refused the first claim before any reservation or
 		// request; the transaction already resolved the durable state (a
