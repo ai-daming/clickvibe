@@ -109,13 +109,14 @@ func TestRepoOverrideETagStrongTokenLifecycle(t *testing.T) {
 	}{
 		{"strong", `"legacy-v1"`, `"legacy-v1"`},
 		{"quoted empty opaque tag", `""`, `""`},
-		{"quoted UTF-8", `"旧版本"`, `"旧版本"`},
+		{"quoted non-ASCII above U+00FF", `"旧版本"`, fallback},
+		{"quoted café (non-ASCII)", `"café-v1"`, fallback},
 		{"missing", "", fallback},
 		{"unquoted", "legacy", fallback},
 		{"wildcard", "*", fallback},
 		{"weak", `W/"legacy"`, fallback},
 		{"newline", "\"line\nbreak\"", fallback},
-		{"invalid UTF-8", "\"\xff\"", fallback},
+		{"obs-text (invalid UTF-8)", "\"\xff\"", fallback},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, err := store.Open(filepath.Join(t.TempDir(), "daemon.sqlite"), 10)

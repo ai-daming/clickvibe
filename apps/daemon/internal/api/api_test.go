@@ -340,6 +340,8 @@ func TestRepoConfigETagPreconditions(t *testing.T) {
 
 	// A stale but well-formed strong tag conflicts and leaves the row intact.
 	requireCode(t, request(h, "PUT", path, legacyPayload, map[string]string{"Authorization": "Bearer test-token", "If-Match": baseTag}), 409)
+	// A quoted tag carrying the raw obs-text byte 0xe9 also reaches comparison.
+	requireCode(t, request(h, "PUT", path, legacyPayload, map[string]string{"Authorization": "Bearer test-token", "If-Match": "\"caf\xe9\""}), 409)
 	row, err := db.Override(ctx, "acme/example")
 	if err != nil || row.ETag != `W/"legacy"` || string(row.Payload) != legacyPayload {
 		t.Fatalf("conflicting PUT mutated the seeded row: %+v err=%v", row, err)

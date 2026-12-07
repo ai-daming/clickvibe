@@ -6,7 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"unicode/utf8"
+	"strings"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -70,9 +71,10 @@ func tag(payload []byte) string {
 	return fmt.Sprintf("\"%x\"", hash)
 }
 
-// IsStrongRepoETag reports whether s is one strong entity tag that can round-trip through JSON.
+// IsStrongRepoETag reports whether s is a single strong HTTP entity tag.
+// The syntax is byte-oriented and permits obs-text (0x80-0xff).
 func IsStrongRepoETag(s string) bool {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' || !utf8.ValidString(s) {
+	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
 		return false
 	}
 	for i := 1; i < len(s)-1; i++ {
@@ -93,7 +95,9 @@ func withOverride(base config.Repo, override store.Override, err error) (config.
 	}
 	repo, err := base.WithOverride(override.Payload)
 	etag := override.ETag
-	if !IsStrongRepoETag(etag) {
+	// Expose ASCII tags so clients can send the JSON value back byte-for-byte
+	// in a Fetch If-Match header.
+	if !IsStrongRepoETag(etag) || strings.IndexFunc(etag, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
 		etag = tag(override.Payload)
 	}
 	return repo, etag, err
