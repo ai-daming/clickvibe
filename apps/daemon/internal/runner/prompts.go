@@ -199,10 +199,20 @@ func reviewerPrompt(skill string, issue issue.Issue, pr merge.PullRequest, runs 
 Produce its two-layer Chinese report and structured verdict. The daemon owns the PR and merge.
 The daemon fetched the attached GitHub snapshot, including the PR title and body, for
 this exact base and HEAD. Use it for remote metadata, CI and PR description criteria.
-You are in an independent writable temporary worktree at the exact HEAD. Run the
-repository's build, typecheck, and tests directly. Temporary outputs are allowed.
-For UI acceptance, "$CLICKVIBE_BROWSER_QA" browser-qa --help describes how to reproduce
-the local scenario in this worktree and record the evidence against the candidate HEAD.
+You are in an independent writable temporary worktree at the exact HEAD, and temporary
+outputs are allowed. The daemon starts this review only after the required checks for
+this exact candidate passed, so treat the frozen base and head SHAs and the attached CI
+snapshot as the CI record. For relevant passing jobs, read the candidate workflow
+steps or available run evidence to confirm what they cover. Cite the job that covers
+each build, typecheck, or test check instead of rerunning it. A green rollup,
+a job name, or evidence for another candidate or baseline does not prove that coverage.
+Continue the independent diff, test-assertion, and acceptance review, and run targeted
+checks only for missing evidence, material risks, prior blocker reproductions, or
+explicit independent acceptance the issue requires, recording commands and actual
+results. For real browser acceptance, "$CLICKVIBE_BROWSER_QA" browser-qa --help
+describes how to reproduce the local scenario in this worktree and record the evidence
+against the candidate HEAD. Pending, failed, missing, or stale CI proves no coverage,
+and local runs never satisfy required CI gates.
 Do not commit code or make any changes on GitHub. Return the report here.
 For the code review, assess the exact candidate and report actual test evidence, failures and gaps.
 When the diff touches external CLI/API calls, error wrapping, retries, or user notifications,
