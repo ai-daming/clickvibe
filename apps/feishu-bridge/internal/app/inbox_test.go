@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -84,6 +86,128 @@ func runTestInbox(t *testing.T, a *App) (context.CancelFunc, <-chan struct{}) {
 		}
 	})
 	return stop, done
+}
+
+func TestInboxApprovalPathsUnavailableAllowsApproval(t *testing.T) {
+	ctx := t.Context()
+	const (
+		issue      = testRepo + "#7"
+		root       = "om_approval_root"
+		thread     = "omt_approval"
+		command    = "/approval-paths 7 2 23"
+		rawFailure = "upstream unavailable; password=proof-secret"
+	)
+	now := time.Now()
+	lookup := baseMessage("lookup-event", "om_lookup", testRequester, now)
+	lookup.RootID, lookup.ThreadID, lookup.Text = root, thread, command
+	approval := baseMessage("approve-event", "om_approve", testApprover, now)
+	approval.RootID, approval.ThreadID, approval.Text = root, thread, "/approve"
+	hintKey := "hint:" + issue + ":approval-paths:" + lookup.MessageID
+	task, err := json.Marshal(daemonclient.TaskDetail{
+		Task: daemonclient.Task{ID: testTaskID, IssueKey: issue, Repo: testRepo, IssueNumber: 7, State: "ready_to_merge", Revision: 7},
+		Attention: &daemonclient.Attention{
+			ID: 12, TaskID: testTaskID, Kind: "ready_to_merge", Status: "open",
+			Revision: 7, CreatedAt: now.Add(-time.Minute),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var h *harness
+	var gets, posts atomic.Int32
+	inboundStatus := func(ctx context.Context, event string) (string, error) {
+		var status string
+		err := h.db.Change(ctx, func(tx *store.Tx) error {
+			return tx.QueryRow("SELECT status FROM inbound_events WHERE bot=? AND event_id=?", testBotName, event).Scan(&status)
+		})
+		return status, err
+	}
+	h = newInboxHarness(t, inboxDaemonTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, ""
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/tasks/t1":
+			body = string(task)
+		case "GET /api/v1/tasks/t1/approval-paths/7":
+			gets.Add(1)
+			if start := r.URL.Query().Get("start"); start != "2" {
+				t.Errorf("evidence start = %q, want 2", start)
+			}
+			status, body = http.StatusServiceUnavailable, rawFailure
+		case "POST /api/v1/tasks/t1/actions/approve_merge":
+			posts.Add(1)
+			headStatus, err := inboundStatus(r.Context(), lookup.EventID)
+			if err != nil || headStatus != store.InboundComplete {
+				t.Errorf("approval POST before evidence inbox ack: status=%q error=%v", headStatus, err)
+			}
+			items, err := h.db.PendingOutbox(r.Context(), 20)
+			if err != nil || !slices.ContainsFunc(items, func(item store.Outbox) bool { return item.Key == hintKey }) {
+				t.Errorf("approval POST before durable evidence hint: error=%v", err)
+			}
+			var payload daemonclient.Command
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil ||
+				payload.AttentionID != 12 || payload.Revision != 7 || payload.Text != approval.Text {
+				t.Errorf("approval command = %+v, error=%v", payload, err)
+			}
+			if key := r.Header.Get("Idempotency-Key"); key != store.ActionKey(testBotName, approval.MessageID) {
+				t.Errorf("approval used the wrong idempotency key: %q", key)
+			}
+			status = http.StatusNoContent
+		default:
+			t.Errorf("unexpected daemon request %s %s", r.Method, r.URL.Path)
+			status = http.StatusNotFound
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}))
+	if _, err := h.db.ReserveExternalBinding(ctx, store.Binding{
+		IssueKey: issue, TaskID: testTaskID, DaemonNodeID: testNodeID,
+		Bot: testBotName, ChatID: testChatID, RootMessageID: root, ThreadID: thread, RequesterOpenID: testRequester,
+	}, store.Outbox{Key: issue}); err != nil {
+		t.Fatal(err)
+	}
+	h.admit(t, ctx, lookup)
+	h.admit(t, ctx, approval)
+	duplicate := lookup
+	duplicate.EventID = "lookup-redelivery"
+	h.admit(t, ctx, duplicate)
+	if pending := h.pendingInbound(t, ctx); len(pending) != 2 || !pending[lookup.MessageID] || !pending[approval.MessageID] {
+		t.Fatalf("unexpected durable admissions: %v", pending)
+	}
+	runTestInbox(t, h.app)
+	waitFor(t, "same-topic lookup and approval acks", func() bool { return len(h.pendingInbound(t, ctx)) == 0 })
+	if status, err := inboundStatus(ctx, approval.EventID); err != nil || status != store.InboundComplete {
+		t.Fatalf("approval ack status=%q error=%v", status, err)
+	}
+	if gets.Load() != 1 || posts.Load() != 1 {
+		t.Fatalf("evidence GETs=%d, approval POSTs=%d, want one each", gets.Load(), posts.Load())
+	}
+	items, err := h.db.PendingOutbox(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hints := 0
+	for _, item := range items {
+		if !strings.HasPrefix(item.Key, "hint:"+issue+":approval-paths:") {
+			continue
+		}
+		hints++
+		var hint store.OutboundPayload
+		if err := json.Unmarshal(item.Payload, &hint); err != nil {
+			t.Fatal(err)
+		}
+		if item.Key != hintKey || item.RootMessageID != root || item.ThreadID != thread ||
+			!slices.Equal(hint.MentionOpenIDs, []string{testRequester}) {
+			t.Fatal("diagnostic hint has the wrong key, topic, or requester")
+		}
+		if !strings.Contains(hint.Text, "HTTP 503") || !strings.HasSuffix(hint.Text, "\n"+command) ||
+			strings.Contains(hint.Text, "upstream unavailable") || strings.Contains(hint.Text, "proof-secret") ||
+			len(hint.Text) > 600 {
+			t.Fatalf("unsafe or incomplete diagnostic hint: %.200q", hint.Text)
+		}
+	}
+	if hints != 1 {
+		t.Fatalf("diagnostic hints = %d, want 1", hints)
+	}
 }
 
 func TestInboxLaterPollSlashWhileClassifierBlockedAndDrain(t *testing.T) {

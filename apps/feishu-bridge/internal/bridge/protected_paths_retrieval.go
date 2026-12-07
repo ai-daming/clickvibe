@@ -2,11 +2,15 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -17,6 +21,8 @@ const (
 	approvalPathsCommand = "/approval-paths"
 	// Leave space for range labels, the next command, and the requester mention.
 	approvalPathsPageRunes = 2200
+	// Bounds only the single evidence GET; the reply write happens after it.
+	approvalPathsReadTimeout = 2 * time.Second
 )
 
 func (s *Service) replyApprovalPaths(ctx context.Context, binding *store.Binding, msg Message,
@@ -52,18 +58,61 @@ func (s *Service) replyApprovalPaths(ctx context.Context, binding *store.Binding
 		return reply("此版本已无开放的合并审批，请查看本话题的最新审批通知。")
 	}
 
-	evidence, err := client.ApprovalPaths(ctx, detail.ID, revision, start)
+	readCtx, cancel := context.WithTimeout(ctx, approvalPathsReadTimeout)
+	evidence, err := client.ApprovalPaths(readCtx, detail.ID, revision, start)
+	cancel()
+	if parentErr := ctx.Err(); parentErr != nil {
+		return parentErr
+	}
 	if err != nil {
 		var apiErr *daemonclient.Error
 		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
 			return reply("此审批版本或页码没有可读取的受保护路径证据。旧审批可能只有通知中的摘要。")
 		}
-		return err
+		// Completing the inbox item depends on persisting the hint.
+		retry := fmt.Sprintf("%s %d", approvalPathsCommand, revision)
+		if len(args) >= 2 {
+			retry += " " + strconv.Itoa(start)
+		}
+		if offset > 0 {
+			retry += " " + strconv.Itoa(offset)
+		}
+		return reply("受保护路径证据暂时读取失败（" + approvalPathsCause(err) + "）。请稍后重新发送以下指令。\n" + retry)
 	}
 	if len(evidence.Paths) == 0 || start > evidence.Total || len(evidence.Paths)-1 > evidence.Total-start {
 		return reply("此审批版本没有可读取的受保护路径证据。")
 	}
 	return reply(s.approvalPathsPage(evidence, revision, start, offset))
+}
+
+// approvalPathsCause classifies a failed evidence read into a short fixed
+// label rendered from trusted structure only: the typed daemon status
+// number, timeouts, and coarse connection/decode categories. Daemon error
+// messages, response bodies and transport error text are never echoed.
+func approvalPathsCause(err error) string {
+	var apiErr *daemonclient.Error
+	if errors.As(err, &apiErr) {
+		return "服务返回 HTTP " + strconv.Itoa(apiErr.Status)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "读取超时"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return "读取超时"
+		}
+		return "连接守护进程失败"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return "连接中断"
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return "响应解码失败"
+	}
+	return "读取失败"
 }
 
 func (s *Service) approvalPathsPage(evidence daemonclient.ApprovalPaths, revision int64, start, offset int) string {

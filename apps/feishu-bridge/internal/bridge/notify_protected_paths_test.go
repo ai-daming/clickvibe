@@ -1,13 +1,16 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
@@ -142,6 +145,87 @@ func TestProtectedPathsCompleteFixtureOnBothFeishuWires(t *testing.T) {
 	t.Logf("protected paths browser fixture %s", fixture)
 }
 
+func TestProtectedPathsEvidenceDeadlineAndParentCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelParent bool
+	}{
+		{name: "evidence deadline"},
+		{name: "parent cancellation", cancelParent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			parentDeadline, _ := ctx.Deadline()
+			svc, st := newTestService(t, testRoute("compact"))
+			seedTaskBinding(t, st)
+			server := newMockDaemon()
+			defer server.close()
+			server.setTask(testTask(stateReadyMerge), testAttention(kindReadyToMerge, 12, 7))
+
+			gets := 0
+			svc.Owners[testRepo] = daemonclient.New(testNode, "http://in-memory", "test-token", &http.Client{
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					deadline, hasDeadline := r.Context().Deadline()
+					if r.URL.Path == "/api/v1/tasks/t1" {
+						if !hasDeadline || !deadline.Equal(parentDeadline) {
+							t.Errorf("task GET deadline = %v, want parent deadline %v", deadline, parentDeadline)
+						}
+						return server.transport(nil).RoundTrip(r)
+					}
+					if r.Method != http.MethodGet || r.URL.Path != "/api/v1/tasks/t1/approval-paths/7" {
+						t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+					}
+					gets++
+					if !hasDeadline || !deadline.Before(parentDeadline) || time.Until(deadline) > approvalPathsReadTimeout {
+						t.Errorf("evidence GET deadline = %v, want a short child deadline", deadline)
+					}
+					if tc.cancelParent {
+						cancel()
+					}
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}),
+			})
+
+			binding := attentionSenderBinding()
+			msg := Message{Bot: testBot, ChatID: testChat, RootID: "omroot_7", ThreadID: "ot_thread_7",
+				MessageID: "om_evidence_deadline", SenderOpenID: testRequester, Text: "/approval-paths 7"}
+			handled, err := svc.HandleMessage(ctx, msg)
+			if !handled || gets != 1 {
+				t.Fatalf("handled = %v, evidence GETs = %d, err = %v", handled, gets, err)
+			}
+			if tc.cancelParent {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("parent cancellation error = %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("evidence deadline should yield a durable hint, got %v", err)
+			}
+			items, err := st.PendingOutbox(t.Context(), 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range items {
+				if item.Key != outboxKey("hint", binding.IssueKey, "approval-paths", msg.MessageID) {
+					continue
+				}
+				if tc.cancelParent {
+					t.Fatal("parent cancellation produced an evidence failure hint")
+				}
+				hint := decodePayload(t, item).Text
+				if !strings.Contains(hint, "读取超时") || !strings.HasSuffix(hint, "\n"+msg.Text) {
+					t.Fatalf("unexpected timeout hint: %q", hint)
+				}
+				return
+			}
+			if !tc.cancelParent {
+				t.Fatal("no durable timeout hint")
+			}
+		})
+	}
+}
+
 func TestProtectedPathsOverflowRetrievalUsesBoundTopicWithoutAction(t *testing.T) {
 	ctx := t.Context()
 	svc, st := newTestService(t, testRoute("compact"))
@@ -255,20 +339,43 @@ func TestProtectedPathsOverflowRetrievalUsesBoundTopicWithoutAction(t *testing.T
 		}
 	}
 	before := calls
+	if notice := message(98, "/approval-paths 7 2 0"); !strings.Contains(notice, "请单独发送") {
+		t.Fatal("malformed command did not get usage guidance")
+	}
 	message(99, "/approval-paths 6")
 	if calls != before || len(server.mutations) != 0 {
-		t.Fatalf("stale command read another approval or performed a mutation")
+		t.Fatal("malformed or stale command read evidence or performed a mutation")
 	}
 	status = http.StatusNotFound
 	if notice := message(100, "/approval-paths 7"); !strings.Contains(notice, "没有可读取") {
 		t.Fatal("missing evidence did not get a read-only hint")
 	}
 	status = http.StatusServiceUnavailable
-	handled, err := svc.HandleMessage(ctx, Message{Bot: testBot, ChatID: testChat,
-		RootID: "omroot_7", ThreadID: "ot_thread_7", MessageID: "om_approval_unavailable",
-		SenderOpenID: testRequester, Text: "/approval-paths 7"})
-	if !handled || err == nil || !strings.Contains(err.Error(), "503") ||
-		strings.Contains(err.Error(), "ghp_a123") || len(err.Error()) > 600 || len(server.mutations) != 0 {
-		t.Fatalf("unavailable read err=%v handled=%t mutations=%d", err, handled, len(server.mutations))
+	before = calls
+	const retry = "/approval-paths 7 2 23"
+	hint := message(101, retry)
+	if !strings.Contains(hint, "HTTP 503") || !strings.HasSuffix(hint, "\n"+retry) ||
+		strings.Contains(hint, "upstream unavailable") || strings.Contains(hint, "ghp_a123") || len(hint) > 600 {
+		t.Fatalf("unsafe or incomplete failure hint: %.200q", hint)
+	}
+	if calls != before+1 {
+		t.Fatalf("initial failed lookup made %d GETs, want 1", calls-before)
+	}
+	if replayHint := message(101, retry); replayHint != hint || calls != before+2 || len(server.mutations) != 0 {
+		t.Fatalf("evidence replay changed the hint or made unexpected requests: GETs=%d, mutations=%d",
+			calls-before-1, len(server.mutations))
+	}
+	items, err := st.PendingOutbox(ctx, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hints := 0
+	for _, item := range items {
+		if decodePayload(t, item).Text == hint {
+			hints++
+		}
+	}
+	if hints != 1 {
+		t.Fatalf("failure hints = %d, want 1 after replay", hints)
 	}
 }
