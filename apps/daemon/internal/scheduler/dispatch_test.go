@@ -419,7 +419,7 @@ func TestDispatchExecutesParkedMergeWhileCodingSlotIsHeld(t *testing.T) {
 // the Store-owned synchronized task hold: a committed detached Reviewer CI
 // handoff whose verified teardown failed holds exactly its own task out of
 // admission — irrespective of process liveness — while unrelated tasks stay
-// claimable through DispatchOwned's ClaimExcluding loop. The hold may exist
+// claimable through DispatchOwned's ClaimReposExcluding loop. The hold may exist
 // before the dispatch starts (startup rebuild after a failed restart settle)
 // or appear while the dispatch runs (runtime deferral), and releasing it
 // after the verified cleanup restores ordinary admission without a restart.
@@ -487,7 +487,7 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 				releaseClaims = make(chan struct{})
 			}
 			var announced bool // dispatcher-local first-call guard
-			enabledRepos := func(admissionCtx context.Context) ([]string, error) {
+			enabledRepos := func(admissionCtx context.Context) ([]store.RepoAdmission, error) {
 				if enteredRepos != nil && !announced {
 					announced = true
 					close(enteredRepos)
@@ -497,7 +497,7 @@ func TestDispatchOwnedHonorsStoreTaskHold(t *testing.T) {
 						return nil, admissionCtx.Err()
 					}
 				}
-				return []string{repo}, nil
+				return []store.RepoAdmission{{Repo: repo}}, nil
 			}
 			go func() {
 				defer close(dispatchDone)

@@ -32,7 +32,18 @@ func DispatchWithWake(ctx context.Context, db *store.Store, capacity int,
 	execute func(context.Context, store.Task) error,
 	wake <-chan struct{},
 ) {
-	DispatchOwned(ctx, ctx, db, capacity, enabledRepos, execute, wake, nil)
+	repoAdmissions := func(admissionCtx context.Context) ([]store.RepoAdmission, error) {
+		repos, err := enabledRepos(admissionCtx)
+		if err != nil {
+			return nil, err
+		}
+		admissions := make([]store.RepoAdmission, len(repos))
+		for i, repo := range repos {
+			admissions[i] = store.RepoAdmission{Repo: repo}
+		}
+		return admissions, nil
+	}
+	DispatchOwned(ctx, ctx, db, capacity, repoAdmissions, execute, wake, nil)
 }
 
 type Adopted struct {
@@ -42,9 +53,10 @@ type Adopted struct {
 
 // DispatchOwned stops admitting work with admissionCtx while already-owned
 // executions retain runCtx until the daemon has settled its remote writes.
-// Adopted executions are registered before the first claim.
+// Adopted executions are registered before the first claim. repoAdmissions
+// supplies the local effective repository configuration for each pass.
 func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capacity int,
-	enabledRepos func(context.Context) ([]string, error),
+	repoAdmissions func(context.Context) ([]store.RepoAdmission, error),
 	execute func(context.Context, store.Task) error, wake <-chan struct{}, adopted []Adopted,
 ) {
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -90,13 +102,13 @@ func DispatchOwned(admissionCtx, runCtx context.Context, db *store.Store, capaci
 		track(execution.Task, func() error { return <-execution.Done })
 	}
 	for admissionCtx.Err() == nil {
-		repos, err := enabledRepos(admissionCtx)
+		repos, err := repoAdmissions(admissionCtx)
 		if err == nil {
 			for admissionCtx.Err() == nil {
 				var task store.Task
 				var claimed bool
 				sessionsMu.Lock()
-				task, claimed, err = db.ClaimExcluding(admissionCtx, capacity, repos, store.ClaimExclusion{
+				task, claimed, err = db.ClaimReposExcluding(admissionCtx, capacity, repos, store.ClaimExclusion{
 					Tracked: tracked,
 				})
 				if err != nil || !claimed {
