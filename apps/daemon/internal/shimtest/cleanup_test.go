@@ -56,26 +56,36 @@ func requireFixtureGone(t *testing.T, meta shim.Meta) {
 	}
 }
 
-func TestRegisterRuntimeCleansBeforeTempDirWithoutAClient(t *testing.T) {
-	binary, root, spec := fixture(t)
-	var meta shim.Meta
-	t.Cleanup(func() {
-		if meta.Dir == "" {
-			return
+func TestRegisterRuntimeCleansBeforeTempDirOnEarlyExit(t *testing.T) {
+	var verified bool
+	if !t.Run("producer_exits_without_client", func(t *testing.T) {
+		binary, root, spec := fixture(t)
+		var meta shim.Meta
+		t.Cleanup(func() {
+			if meta.Dir == "" {
+				return
+			}
+			if _, err := shim.ReadMeta(meta.Dir); err != nil {
+				t.Errorf("fixture runtime removed before cleanup verification: %v", err)
+			}
+			requireFixtureGone(t, meta)
+			verified = true
+		})
+		RegisterRuntime(t, root)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var err error
+		// The producer launched a shim but never obtained a control client.
+		meta, err = shim.Launch(ctx, binary, root, spec)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := shim.ReadMeta(meta.Dir); err != nil {
-			t.Errorf("fixture runtime removed before cleanup verification: %v", err)
-		}
-		requireFixtureGone(t, meta)
-	})
-	RegisterRuntime(t, root)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	var err error
-	// The producer launched a shim but never obtained a control client.
-	meta, err = shim.Launch(ctx, binary, root, spec)
-	if err != nil {
-		t.Fatal(err)
+		t.Skip("exit early through runtime.Goexit, as Fatal does")
+	}) {
+		return
+	}
+	if !verified {
+		t.Fatal("early exit did not run fixture cleanup verification")
 	}
 }
 
@@ -96,7 +106,7 @@ func TestLaunchCleansAfterStartupWaitIsCancelled(t *testing.T) {
 	}
 }
 
-func TestStopFallsBackWhenControlSocketIsMissing(t *testing.T) {
+func TestStopFallsBackOnSocketPermissions(t *testing.T) {
 	binary, root, spec := fixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -110,11 +120,16 @@ func TestStopFallsBackWhenControlSocketIsMissing(t *testing.T) {
 	if live, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime); err != nil || !live {
 		t.Fatalf("mismatched marker affected the fixture child: live=%t, err=%v", live, err)
 	}
-	if err := os.Remove(meta.SocketPath); err != nil {
+	// Keep the socket inode in place so ownership checks leave the shim
+	// running while Attach rejects the permissions.
+	if err := os.Chmod(meta.SocketPath, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Stop(meta); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("cleanup error = %v, want the missing control socket cause", err)
+	if err := Stop(meta); err == nil || !strings.Contains(err.Error(), "has permissions 644; refusing to attach (want 0600)") {
+		t.Errorf("cleanup error = %v, want the control socket permissions cause", err)
 	}
 	requireFixtureGone(t, meta)
+	if err := os.Remove(meta.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("remove fixture socket after forced shutdown: %v", err)
+	}
 }
