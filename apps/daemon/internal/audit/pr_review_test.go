@@ -1,0 +1,405 @@
+package audit
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+)
+
+func TestReviewAuditPublishesTwoCommitsWithGitHubAdapter(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	const secondHead = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	// The task points at a replacement PR by the time the first two verdicts
+	// drain. Only the PR and commits carried by the review events may be used.
+	requirePublisherOK(t, db.Change(ctx, func(tx *store.Tx) error {
+		current, err := tx.Task(task.ID)
+		if err != nil {
+			return err
+		}
+		current.PRNumber, current.ReviewedSHA = 99, secondHead
+		return tx.SaveTask(&current)
+	}))
+	before, err := db.Task(ctx, task.ID)
+	requirePublisherOK(t, err)
+	t.Setenv("REVIEW_AUDIT_FIXTURE", dir)
+	t.Setenv("REVIEW_AUDIT_HEAD", secondHead)
+	fakeGH(t, `
+[ "$#" -ge 4 ] && [ "$1" = api ] && [ "$2" = --hostname ] && [ "$3" = github.com ] || exit 21
+shift 3
+printf '%s\n' "$1" >> "$REVIEW_AUDIT_FIXTURE/calls"
+case "$1" in
+  repos/org/repo/pulls/7)
+    [ "$3" = GET ] || exit 22
+    printf '{"head":{"sha":"%s"},"base":{"sha":"cccccccccccccccccccccccccccccccccccccccc"}}' "$REVIEW_AUDIT_HEAD"
+    ;;
+  'repos/org/repo/pulls/7/files?per_page=100')
+    [ "$3" = GET ] || exit 23
+    printf '%s' '[{"filename":"src/example.go","status":"modified","patch":"@@ -4 +4 @@\n-old\n+new","additions":1,"deletions":1}]'
+    ;;
+  repos/org/repo/pulls/7/reviews)
+    [ "$2" = --method ] && [ "$3" = POST ] && [ "$7" = --input ] || exit 24
+    if [ -e "$REVIEW_AUDIT_FIXTURE/review1" ]; then
+      [ ! -e "$REVIEW_AUDIT_FIXTURE/review2" ] || exit 25
+      cat "$8" > "$REVIEW_AUDIT_FIXTURE/review2"
+      cat "$REVIEW_AUDIT_FIXTURE/response2"
+    else
+      cat "$8" > "$REVIEW_AUDIT_FIXTURE/review1"
+      cat "$REVIEW_AUDIT_FIXTURE/response1"
+    fi
+    ;;
+  repos/org/repo/issues/8/comments)
+    [ "$2" = -X ] && [ "$3" = POST ] && [ "$4" = -f ] || exit 26
+    if [ -e "$REVIEW_AUDIT_FIXTURE/issue1" ]; then
+      [ ! -e "$REVIEW_AUDIT_FIXTURE/issue2" ] || exit 27
+      printf '%s' "${5#body=}" > "$REVIEW_AUDIT_FIXTURE/issue2"
+    else
+      printf '%s' "${5#body=}" > "$REVIEW_AUDIT_FIXTURE/issue1"
+    fi
+    printf '{"id":123}'
+    ;;
+  *) exit 28 ;;
+esac
+`)
+	p := NewPublisher(db, github.New(nil), nil, nil)
+	first := review.Verdict{Decision: review.Approve, Summary: "First verdict",
+		Findings: []string{"Historical finding"}, FindingLocations: []review.FindingLocation{{Path: "src/example.go", Line: 4}}}
+	second := review.Verdict{Decision: review.ChangesRequired, Summary: "Second verdict",
+		Findings:         []string{"Check escaped <input> and @someone", "Repeated " + publisherReply},
+		FindingLocations: []review.FindingLocation{{Path: "src/example.go", Line: 4}, {Path: "src/example.go", Line: 4}},
+		Verification:     []string{"go test ./... passed", "Observed " + publisherReply}}
+	rounds := []struct {
+		head, state, action, label string
+		verdict                    review.Verdict
+	}{
+		{publisherHead, "COMMENTED", "COMMENT", "APPROVE", first},
+		{secondHead, "CHANGES_REQUESTED", "REQUEST_CHANGES", "REQUEST_CHANGES", second},
+	}
+	for i, round := range rounds {
+		number, runID := i+1, int64(41+i)
+		key := fmt.Sprintf("review/run=%d", runID)
+		marker := MarkerLine(task.ID, store.AuditReview, key)
+		response := fmt.Sprintf("HTTP/2.0 200\r\n\r\n"+`{"id":%d,"commit_id":%q,"state":%q,"body":%q,"html_url":"https://wrong.example/review"}`,
+			601+i, round.head, round.state, marker)
+		requirePublisherOK(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("response%d", number)), []byte(response), 0600))
+		requirePublisherOK(t, p.EnqueueReview(ctx, task, runID, number, 7, round.head, round.verdict))
+	}
+	for range rounds {
+		if !p.dispatchNext(ctx) {
+			t.Fatal("expected a claimed review")
+		}
+	}
+	for i, round := range rounds {
+		number, runID := i+1, int64(41+i)
+		requirePublisherOK(t, p.EnqueueReview(ctx, task, runID, number, 7, round.head, round.verdict))
+		var payload struct {
+			Commit   string `json:"commit_id"`
+			Event    string `json:"event"`
+			Body     string `json:"body"`
+			Comments []struct {
+				Path, Side, Body string
+				Line             int
+			} `json:"comments"`
+		}
+		payloadFile, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("review%d", number)))
+		requirePublisherOK(t, err)
+		requirePublisherOK(t, json.Unmarshal(payloadFile, &payload))
+		issueFile, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("issue%d", number)))
+		requirePublisherOK(t, err)
+		issue := string(issueFile)
+		if payload.Commit != round.head || payload.Event != round.action || !strings.Contains(payload.Body, round.label) ||
+			!strings.Contains(payload.Body, round.head) || !strings.Contains(payload.Body, fmt.Sprintf("round %d", number)) ||
+			!strings.HasSuffix(payload.Body, MarkerLine(task.ID, store.AuditReview, fmt.Sprintf("review/run=%d", runID))) {
+			t.Fatalf("review %d had unexpected payload %s", number, payloadFile)
+		}
+		wantReviewURL := fmt.Sprintf("https://github.com/org/repo/pull/7#pullrequestreview-%d", 601+i)
+		if !strings.Contains(issue, wantReviewURL) || !strings.Contains(issue, round.label) ||
+			!strings.Contains(issue, fmt.Sprintf("round %d", number)) {
+			t.Fatalf("issue status %d = %q", number, issue)
+		}
+		for _, private := range []string{publisherReply, round.head, "verdict", "finding", "go test", "wrong.example"} {
+			if strings.Contains(issue, private) {
+				t.Errorf("Issue carried %q: %s", private, issue)
+			}
+		}
+		if strings.Contains(string(payloadFile), publisherReply) {
+			t.Fatalf("review exposed private prose: %s", payloadFile)
+		}
+		if i == 0 {
+			if len(payload.Comments) != 0 || strings.Count(payload.Body, "Historical finding") != 1 ||
+				!strings.Contains(payload.Body, "head has changed") || strings.Contains(payload.Body, "Verification") {
+				t.Fatalf("historical Review payload = %s", payloadFile)
+			}
+		} else if len(payload.Comments) != 1 || payload.Comments[0].Path != "src/example.go" ||
+			payload.Comments[0].Line != 4 || payload.Comments[0].Side != "RIGHT" ||
+			!strings.Contains(payload.Comments[0].Body, "Check escaped &lt;input&gt; and &#64;someone") ||
+			strings.Contains(payload.Body, "Check escaped") || !strings.Contains(payload.Body, "go test ./... passed") ||
+			!strings.Contains(payload.Body, labelPrivate) {
+			t.Fatalf("anchored Review payload = %s", payloadFile)
+		}
+	}
+	if p.dispatchNext(ctx) {
+		t.Fatal("published an already-claimed reviewer run")
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	if strings.Count(string(calls), "\n") != 8 {
+		t.Fatalf("unexpected GitHub calls:\n%s", calls)
+	}
+	after, err := db.Task(ctx, task.ID)
+	requirePublisherOK(t, err)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("audit changed task state: before %+v, after %+v", before, after)
+	}
+}
+
+func TestReviewAuditPersistsOnlySafeAnchorsAndPrefersNativeFinding(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	const credentialPath = "docs/ghp_ReviewAnchorFixture"
+	normalizedPath := "docs/doubled  space"
+	overlongPath := "docs/" + strings.Repeat("x", maxAnchorPathBytes)
+	verdict := review.Verdict{
+		Decision: review.ChangesRequired,
+		Findings: []string{"Use atomic commits", "Quoted " + publisherReply, "Check the token", "Check spacing"},
+		FindingLocations: []review.FindingLocation{
+			{Path: "src/safe.go", Line: 4},
+			{Path: "src/withheld.go", Line: 6},
+			{Path: credentialPath, Line: 7},
+			{Path: normalizedPath, Line: 8},
+		},
+	}
+	verdict.StructuredFindings = append(verdict.StructuredFindings, struct {
+		Severity string `json:"severity"`
+		Summary  string `json:"summary"`
+		Blocking bool   `json:"blocking"`
+	}{Summary: "Use atomic\ncommits"})
+	var request github.PRReviewRequest
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(context.Context, config.Repo, int, string) (github.Comment, error) {
+			return github.Comment{}, nil
+		},
+		review: func(_ context.Context, _ config.Repo, _ int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+			request = req
+			return github.PRReviewResult{ID: 1}, nil
+		},
+	}, nil, nil)
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 19, 1, 7, publisherHead, verdict))
+	pending, err := db.AuditEvents(ctx, 1)
+	requirePublisherOK(t, err)
+	if len(pending) != 1 {
+		t.Fatalf("pending reviews = %+v", pending)
+	}
+	stored := pending[0].Evidence
+	for _, forbidden := range []string{publisherReply, "src/withheld.go", credentialPath, normalizedPath} {
+		if strings.Contains(stored, forbidden) {
+			t.Errorf("stored review contains %q: %s", forbidden, stored)
+		}
+	}
+	if safeReviewPath(&Privacy{}, overlongPath) {
+		t.Fatal("accepted an overlong path")
+	}
+	if !p.dispatchNext(ctx) || len(request.Findings) != 4 ||
+		request.Findings[0].Path != "src/safe.go" || request.Findings[0].Line != 4 ||
+		!strings.Contains(request.Findings[0].Body, "Use atomic commits") ||
+		!strings.Contains(request.Findings[1].Body, labelPrivate) {
+		t.Fatalf("unexpected review findings: %+v", request.Findings)
+	}
+	for _, finding := range request.Findings[1:] {
+		if finding.Path != "" || finding.Line != 0 {
+			t.Errorf("unsafe anchor survived: %+v", finding)
+		}
+	}
+}
+
+func TestReviewAuditPublishesOlderV2EvidenceAsUnanchoredReview(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	// Earlier v2 producers persisted scrubbed presentation fields without anchors or verification.
+	requirePublisherOK(t, db.EnqueueAuditEvent(ctx, store.AuditEvent{
+		TaskID: task.ID, Kind: store.AuditReview, Key: "review/run=21", Round: 21,
+		Decision: store.AuditWait, Version: 2,
+		Evidence: fmt.Sprintf(`{"round":3,"pr":7,"head":%q,"summary":"old summary","findings":["old finding"],"details":["old detail"]}`, publisherHead),
+	}))
+	var request github.PRReviewRequest
+	var issue string
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			issue = body
+			return github.Comment{}, nil
+		},
+		review: func(_ context.Context, _ config.Repo, pr int, req github.PRReviewRequest) (github.PRReviewResult, error) {
+			if pr != 7 {
+				t.Errorf("older v2 event targeted PR %d", pr)
+			}
+			request = req
+			return github.PRReviewResult{ID: 8}, nil
+		},
+	}, nil, nil)
+	if !p.dispatchNext(ctx) || p.dispatchNext(ctx) || request.Head != publisherHead || request.Event != "COMMENT" ||
+		!strings.Contains(request.Body, "old summary") || !strings.Contains(request.Body, "old detail") ||
+		strings.Contains(request.Body, "Verification") || len(request.Findings) != 1 ||
+		request.Findings[0].Path != "" || request.Findings[0].Line != 0 || !strings.Contains(request.Findings[0].Body, "old finding") ||
+		!strings.Contains(issue, "WAIT (round 3)") || !strings.Contains(issue, "/pull/7#pullrequestreview-8") ||
+		strings.Contains(issue, "old summary") || strings.Contains(issue, "old finding") {
+		t.Fatalf("older v2 review = %+v, Issue body = %q", request, issue)
+	}
+}
+
+func TestReviewAuditFailureUsesIndependentIssueBudgetAndSafeStatus(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	postErr := diagnosticFixture(t, "printf '%s\\n' 'gh: unavailable (HTTP 503): Authorization: SyntheticReviewSecret' >&2\nexit 1\n", config.Proxy{})
+	var logs bytes.Buffer
+	var issue string
+	var attempts int
+	p := NewPublisher(db, reviewEndpoint{
+		commentFunc: func(ctx context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > postTimeout || ctx.Err() != nil {
+				t.Errorf("Issue POST context deadline = %s, err = %v", deadline, ctx.Err())
+			}
+			issue = body
+			return github.Comment{}, nil
+		},
+		review: func(ctx context.Context, _ config.Repo, _ int, _ github.PRReviewRequest) (github.PRReviewResult, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) < time.Minute {
+				t.Errorf("Review deadline leaves insufficient time for reconciliation: %s", deadline)
+			}
+			attempts++
+			return github.PRReviewResult{ID: 123}, postErr
+		},
+	}, nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	verdict := review.Verdict{Decision: review.Approve, Summary: "Review-specific context"}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected a claimed event")
+	}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if p.dispatchNext(ctx) || attempts != 1 {
+		t.Fatalf("review attempts = %d, want one", attempts)
+	}
+	for _, expected := range []string{"APPROVE (round 2)", "https://github.com/org/repo/pull/7", "publication could not be confirmed"} {
+		if !strings.Contains(issue, expected) {
+			t.Errorf("Issue status missing %q: %s", expected, issue)
+		}
+	}
+	for _, forbidden := range []string{"#pullrequestreview-", "Review-specific context", "SyntheticReviewSecret", "HTTP 503"} {
+		if strings.Contains(issue, forbidden) {
+			t.Errorf("Issue status contains %q: %s", forbidden, issue)
+		}
+	}
+	diagnostic := logs.String()
+	if !strings.Contains(diagnostic, `phase="publish PR review"`) || !strings.Contains(diagnostic, "HTTP 503") ||
+		!strings.Contains(diagnostic, "[REDACTED]") || strings.Contains(diagnostic, "SyntheticReviewSecret") {
+		t.Fatalf("missing or unsafe diagnostic: %s", diagnostic)
+	}
+}
+
+func TestReviewAuditLogsUnconfirmedWriteAndReconciliationWithoutReplay(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	const secret = "fixtureReviewCredential"
+	t.Setenv("REVIEW_AUDIT_CALLS", filepath.Join(dir, "calls"))
+	t.Setenv("REVIEW_AUDIT_STDERR", "gh: Service Unavailable (HTTP 503)\nAuthorization: Bearer "+secret+"\n"+strings.Repeat("extra detail ", 40))
+	fakeGH(t, `
+printf '%s %s\n' "$6" "$4" >> "$REVIEW_AUDIT_CALLS"
+case "$4:$6" in
+  'repos/org/repo/pulls/7:GET')
+    printf '%s' '{"head":{"sha":"abcdef0123456789abcdef0123456789abcdef01"}}' ;;
+  'repos/org/repo/pulls/7/reviews:POST')
+    printf 'HTTP/2.0 503\nContent-Type: application/json\r\n\r\n%s' '{"message":"Service Unavailable"}'
+    printf '%s\n' "$REVIEW_AUDIT_STDERR" >&2
+    exit 1 ;;
+  'repos/org/repo/pulls/7/reviews?per_page=100&page=1:GET')
+    printf '%s' '[]' ;;
+  'repos/org/repo/issues/8/comments:POST')
+    printf '%s' '{"id":123}' ;;
+  *) exit 21 ;;
+esac
+`)
+	var logs bytes.Buffer
+	p := NewPublisher(db, github.New(nil), nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+	verdict := review.Verdict{Decision: review.Approve}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected a claimed review")
+	}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if p.dispatchNext(ctx) {
+		t.Fatal("dispatched an already-claimed review")
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	want := "GET repos/org/repo/pulls/7\nPOST repos/org/repo/pulls/7/reviews\n" +
+		"GET repos/org/repo/pulls/7/reviews?per_page=100&page=1\nPOST repos/org/repo/issues/8/comments\n"
+	if string(calls) != want {
+		t.Fatalf("GitHub calls = %q, want %q", calls, want)
+	}
+
+	var warning struct {
+		Level          string `json:"level"`
+		Phase          string `json:"phase"`
+		Cause          string `json:"cause"`
+		Reconciliation string `json:"reconciliation"`
+	}
+	requirePublisherOK(t, json.Unmarshal(logs.Bytes(), &warning))
+	if warning.Level != "WARN" || warning.Phase != "publish PR review" ||
+		!strings.Contains(warning.Cause, "Service Unavailable (HTTP 503)") ||
+		!strings.Contains(warning.Cause, "[REDACTED]") ||
+		!strings.Contains(warning.Reconciliation, "no submitted review matched") {
+		t.Fatalf("missing write cause or reconciliation outcome: %s", &logs)
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Fatal("audit warning exposed the write credential")
+	}
+	for _, field := range []string{warning.Cause, warning.Reconciliation} {
+		if utf8.RuneCountInString(field) > maxCauseRunes+len("...") || strings.ContainsAny(field, "\r\n\u2028\u2029") {
+			t.Fatalf("unbounded or multiline diagnostic: %q", field)
+		}
+	}
+}
+
+func TestReviewAuditWithIssueOnlyTransportPostsStatus(t *testing.T) {
+	db := openPublisherStore(t, filepath.Join(t.TempDir(), "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	var issue string
+	var logs bytes.Buffer
+	p := NewPublisher(db, commentFunc(func(_ context.Context, _ config.Repo, _ int, body string) (github.Comment, error) {
+		issue = body
+		return github.Comment{}, nil
+	}), nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	verdict := review.Verdict{Decision: review.Wait, Summary: "A reviewer explanation", Findings: []string{"A finding"}}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 31, 1, 7, publisherHead, verdict))
+	if !p.dispatchNext(ctx) || p.dispatchNext(ctx) ||
+		!strings.Contains(issue, "WAIT (round 1)") || !strings.Contains(issue, "/pull/7") ||
+		!strings.Contains(issue, "publication could not be confirmed") ||
+		strings.Contains(issue, verdict.Summary) || strings.Contains(issue, verdict.Findings[0]) ||
+		strings.Contains(issue, "#pullrequestreview-") ||
+		!strings.Contains(logs.String(), "PR review transport is unavailable") {
+		t.Fatalf("unexpected Issue status or warning: %q / %q", issue, logs.String())
+	}
+}

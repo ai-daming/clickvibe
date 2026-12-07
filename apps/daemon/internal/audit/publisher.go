@@ -23,13 +23,7 @@ const (
 	MarkerPrefix = "<!-- clickvibe:audit "
 	pollInterval = time.Second
 	postTimeout  = 5 * time.Second
-	maxFindings  = 5
-	// Fields are folded before encoding, so JSON escapes at most double
-	// their size. These bounds leave room for metadata and truncation suffixes.
-	maxSummary  = 140
-	maxFinding  = 160
-	maxDetail   = 450
-	maxEvidence = 8192
+	maxEvidence  = 8192
 )
 
 var (
@@ -40,7 +34,8 @@ var (
 	errAuditHeadChanged = errors.New("audit claim reached an unprepared event")
 )
 
-// GitHub is the issue comment write surface used by Publisher.
+// GitHub is the issue comment write surface used by Publisher. Native
+// reviews use the PR review capability of the same transport.
 type GitHub interface {
 	PostComment(context.Context, config.Repo, int, string) (github.Comment, error)
 }
@@ -62,17 +57,6 @@ func NewPublisher(db *store.Store, gh GitHub, resolve func(context.Context, stri
 	return &Publisher{store: db, github: gh, resolve: resolve, logger: logger, wake: make(chan struct{}, 1)}
 }
 
-// reviewEvidence is the v1 presentation schema. Round is the displayed
-// logical round, while AuditEvent.Round holds the actual run ID.
-type reviewEvidence struct {
-	Round    int      `json:"round"`
-	PR       int      `json:"pr"`
-	Head     string   `json:"head"`
-	Summary  string   `json:"summary,omitempty"`
-	Findings []string `json:"findings,omitempty"`
-	Details  []string `json:"details,omitempty"`
-}
-
 type reconcileEvidence struct {
 	Phase string `json:"phase"`
 	Cause string `json:"cause,omitempty"`
@@ -88,66 +72,6 @@ func validateTarget(task store.Task) error {
 		return errors.New("invalid audit task or GitHub issue identity")
 	}
 	return nil
-}
-
-// buildReviewMilestone serializes the sanitized outbound review evidence
-// shared by both enqueue entries: the durable accepted-verdict transaction
-// and the legacy replay enqueue. privacy must already be judged over the
-// latest persisted task row and its resolved reply history — inside the
-// verdict transaction for the durable entry, from one store snapshot for
-// the replay — so a stale runner snapshot can never leak steering or
-// replies the envelope did not observe. A privacy read failure fails
-// closed: both entries then carry the same unreadable envelope and only
-// the typed metadata stays available.
-func buildReviewMilestone(privacy *Privacy, task store.Task, runID int64, round, pr int,
-	head string, verdict review.Verdict) (store.AuditEvent, error) {
-	if err := validateTarget(task); err != nil {
-		return store.AuditEvent{}, err
-	}
-	if runID <= 0 || round <= 0 || pr <= 0 || !headPattern.MatchString(head) || decisionLabel(verdict.Decision) == "" {
-		return store.AuditEvent{}, errors.New("invalid audit review metadata")
-	}
-	event := store.AuditEvent{
-		TaskID: task.ID, Kind: store.AuditReview, Key: fmt.Sprintf("review/run=%d", runID),
-		Round: runID, Decision: verdict.Decision,
-	}
-	safeLine := func(text string) string {
-		return foldLine(privacy.Text(text).String())
-	}
-	summary, brief := safeLine(verdict.Summary), safeLine(verdict.DecisionBrief)
-	if brief == "" {
-		brief = summary
-	}
-	evidence := reviewEvidence{Round: round, PR: pr, Head: strings.ToLower(head), Summary: bound(brief, maxSummary)}
-	if summary != "" && summary != evidence.Summary {
-		evidence.Details = append(evidence.Details, bound(summary, maxDetail))
-	} else if brief != evidence.Summary {
-		evidence.Details = append(evidence.Details, bound(brief, maxDetail))
-	}
-	addFinding := func(text string) {
-		safe := safeLine(text)
-		if safe == "" {
-			return
-		}
-		finding := bound(safe, maxFinding)
-		evidence.Findings = append(evidence.Findings, finding)
-		if finding != safe {
-			evidence.Details = append(evidence.Details, bound(safe, maxDetail))
-		}
-	}
-	for _, finding := range verdict.StructuredFindings {
-		if len(evidence.Findings) == maxFindings {
-			break
-		}
-		addFinding(finding.Summary)
-	}
-	for _, finding := range verdict.Findings {
-		if len(evidence.Findings) == maxFindings {
-			break
-		}
-		addFinding(finding)
-	}
-	return encodeEvidence(event, evidence)
 }
 
 // EnqueueReview saves a milestone identified by the actual reviewer run.
@@ -331,7 +255,7 @@ func (p *Publisher) enqueue(ctx context.Context, event store.AuditEvent, evidenc
 }
 
 // enqueueEvent persists an already-encoded milestone and wakes the
-// dispatcher. The durable claim still limits every marker to one POST
+// dispatcher. The durable claim still limits every marker to one dispatch
 // attempt regardless of how often it was enqueued.
 func (p *Publisher) enqueueEvent(ctx context.Context, event store.AuditEvent) error {
 	if err := p.store.EnqueueAuditEvent(ctx, event); err != nil {
@@ -452,17 +376,24 @@ func (p *Publisher) prepare(ctx context.Context, event store.AuditEvent) (post f
 		p.logger.Warn("audit delivery skipped: invalid repository routing", "event", event.ID)
 		return nil, true
 	}
+	if event.Kind == store.AuditReview {
+		return p.prepareReview(ctx, event, repo, task.IssueNumber, privacy), true
+	}
 	body := renderEvent(event, task, repo.Repo)
 	if body == "" {
 		return nil, true
 	}
 	return func() {
-		postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-		defer cancel()
-		if _, err := p.github.PostComment(postCtx, repo, task.IssueNumber, body); err != nil {
-			p.warn("post comment", event.ID, privacy, err)
-		}
+		p.postIssue(ctx, event.ID, repo, task.IssueNumber, body, privacy, "post comment")
 	}, true
+}
+
+func (p *Publisher) postIssue(ctx context.Context, id int64, repo config.Repo, issue int, body string, privacy *Privacy, phase string) {
+	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
+	defer cancel()
+	if _, err := p.github.PostComment(postCtx, repo, issue, body); err != nil {
+		p.warn(phase, id, privacy, err)
+	}
 }
 
 func (p *Publisher) warn(phase string, id int64, privacy *Privacy, err error) {
@@ -491,7 +422,7 @@ func MarkerLine(taskID, kind, key string) string {
 	}
 	switch kind {
 	case store.AuditReview, store.AuditReconcile:
-		// These keys are checked against their numeric row identity by renderEvent.
+		// These keys are checked against their numeric row identity before delivery.
 		prefix := "review/run="
 		if kind == store.AuditReconcile {
 			prefix = "reconcile/rev="
@@ -671,16 +602,14 @@ func RenderReconcile(phase string, cause Safe) string {
 }
 
 func decodeEvidence(event store.AuditEvent, dst any) bool {
-	// Only the current evidence schema is parsed. Every prior version — the
-	// migrated legacy rows (version 0, from the removed dispatcher and the
-	// schema v9/v10 lineages) and the reset's own version 1 — stays
-	// metadata-only: claims, version, ordering and the archive are
-	// preserved, but stored documents are never rendered.
-	if event.Version != store.AuditEventVersion || utf8.RuneCountInString(event.Evidence) > maxEvidence ||
-		!strings.HasPrefix(strings.TrimSpace(event.Evidence), "{") || !json.Valid([]byte(event.Evidence)) {
+	// Historical rows retain their metadata, but only the current version
+	// carries evidence the publisher may interpret or use for routing.
+	raw := event.Evidence
+	if event.Version != store.AuditEventVersion || utf8.RuneCountInString(raw) > maxEvidence ||
+		!strings.HasPrefix(strings.TrimSpace(raw), "{") || !json.Valid([]byte(raw)) {
 		return false
 	}
-	decoder := json.NewDecoder(strings.NewReader(event.Evidence))
+	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	return decoder.Decode(dst) == nil
 }
@@ -692,40 +621,6 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 	}
 	var body strings.Builder
 	switch event.Kind {
-	case store.AuditReview:
-		if event.Round <= 0 || event.Key != fmt.Sprintf("review/run=%d", event.Round) {
-			return ""
-		}
-		body.WriteString("🤖 ClickVibe — independent review\n\n")
-		var evidence reviewEvidence
-		decision := decisionLabel(event.Decision)
-		if decision != "" && decodeEvidence(event, &evidence) && evidence.Round > 0 && evidence.PR > 0 &&
-			headPattern.MatchString(evidence.Head) && len(evidence.Findings) <= maxFindings && len(evidence.Details) <= maxFindings+1 {
-			fmt.Fprintf(&body, "Decision: %s (round %d)\nPR: https://github.com/%s/pull/%d\nReviewed HEAD: %s\n",
-				decision, evidence.Round, repo, evidence.PR, evidence.Head)
-			fmt.Fprintf(&body, "Reviewer run: %d\n", event.Round)
-			if evidence.Summary != "" {
-				fmt.Fprintf(&body, "\n**Summary:** %s\n", renderReviewProse(evidence.Summary))
-			}
-			if len(evidence.Findings) != 0 {
-				body.WriteString("\nFindings:\n")
-				for _, finding := range evidence.Findings {
-					fmt.Fprintf(&body, "- %s\n", renderReviewProse(finding))
-				}
-			}
-			if len(evidence.Details) != 0 {
-				body.WriteString("\n<details>\n<summary>Engineering evidence</summary>\n\n")
-				for _, detail := range evidence.Details {
-					fmt.Fprintf(&body, "- %s\n", renderReviewProse(detail))
-				}
-				body.WriteString("\n</details>\n")
-			}
-		} else {
-			if decision != "" {
-				fmt.Fprintf(&body, "Decision: %s\n", decision)
-			}
-			fmt.Fprintf(&body, "Reviewer run: %d\n", event.Round)
-		}
 	case store.AuditMerge:
 		head := event.HeadSHA
 		if head == "" {
@@ -761,9 +656,4 @@ func renderEvent(event store.AuditEvent, task store.Task, repo string) string {
 		body.WriteString("\nCheck the pending operation before resuming the task.\n")
 	}
 	return body.String() + "\n" + marker + "\n"
-}
-
-func renderReviewProse(text string) string {
-	// Also neutralize tilde fences inside Markdown list items.
-	return strings.ReplaceAll(escapeMarkdown(foldLine(text)), "~", "&#126;")
 }
