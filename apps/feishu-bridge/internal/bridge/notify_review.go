@@ -260,6 +260,17 @@ func reviewCoreFits(core string) bool {
 		feishu.AttentionCardCoreFits(reviewRoundLimitIntro+"\n\n"+core)
 }
 
+// boundReviewPauseCore measures the displayed body with the trusted intro
+// included in the card's escaped wire budget.
+func boundReviewPauseCore(intro, core string) string {
+	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
+	if core == "" {
+		return ""
+	}
+	prefix := intro + "\n\n"
+	return strings.TrimPrefix(feishu.BoundAttentionCardCore(prefix+core), prefix)
+}
+
 // reviewFairSplit splits a prose allowance evenly, giving each piece what
 // the other cannot use.
 func reviewFairSplit(firstLen, secondLen, budget int) (int, int) {
@@ -682,7 +693,9 @@ func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (st
 
 	var summaryUsed bool
 	summary, _ := s.sanitizeReviewPause(otherCore, false, true)
-	core, summaryUsed = reviewwait.Compose(core, summary, commandFiltered, feishu.AttentionMarkdown)
+	core, summaryUsed = reviewwait.Compose(core, summary, commandFiltered, feishu.AttentionMarkdown, func(brief string) string {
+		return boundReviewPauseCore(reviewWaitIntro, brief)
+	})
 	if core == "" {
 		var lines []string
 		seen := make(map[string]bool)

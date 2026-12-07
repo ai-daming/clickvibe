@@ -836,14 +836,17 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 
 	findings := reviewFindingsSection(verdict, task, mainBrief)
 	var sections []string
+	var summaryUsed bool
 	if verdict.Decision == review.Wait {
-		main, _ := reviewwait.Compose(mainBrief, mainSummary, briefCommandFiltered, boundReviewMarkdown)
+		limit := reviewBriefLimit
+		if mainBrief == "" && findings == "" {
+			limit = reviewSummaryLimit
+		}
+		visible := func(text string) string { return boundReviewMarkdown(text, limit) }
+		var main string
+		main, summaryUsed = reviewwait.Compose(mainBrief, mainSummary, briefCommandFiltered, boundReviewMarkdown, visible)
 		if main != "" {
-			limit := reviewBriefLimit
-			if mainBrief == "" && findings == "" {
-				limit = reviewSummaryLimit
-			}
-			sections = append(sections, boundReviewMarkdown(main, limit))
+			sections = append(sections, visible(main))
 		}
 	} else if mainBrief != "" {
 		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
@@ -860,7 +863,7 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 		sections = append(sections, reason+" "+reviewWaitReplyGuide)
 	}
 	core := strings.Join(sections, "\n\n")
-	if verdict.Decision == review.Wait && mainBrief != "" && !briefCommandFiltered &&
+	if verdict.Decision == review.Wait && mainBrief != "" && !briefCommandFiltered && !summaryUsed &&
 		briefEvidence == "" && summaryEvidence == "" &&
 		mainSummary == summary && !strings.Contains(mainBrief, summary) && !strings.Contains(core, summary) {
 		summaryEvidence = summary

@@ -47,14 +47,20 @@ func FilterUnsafeActions(text string) (string, bool) {
 }
 
 // Compose uses only sanitized, validated main parts. A missing or invalid brief
-// is passed as empty. Only recovery alongside a surviving brief needs a budget
-// here. The caller bounds the final core, including any other sections.
-func Compose(brief, summary string, actionFiltered bool, bound func(string, int) string) (core string, summaryUsed bool) {
+// is passed as empty. visible applies the caller's display bound to the brief.
+// Recovery alongside a surviving brief uses a smaller shared allowance.
+func Compose(brief, summary string, actionFiltered bool, bound func(string, int) string, visible func(string) string) (core string, summaryUsed bool) {
 	switch {
 	case brief == "":
 		return summary, summary != ""
-	case !actionFiltered || summary == "":
+	case summary == "":
 		return brief, false
+	}
+	if !actionFiltered {
+		shown := visible(brief)
+		if shown == brief || distinctClauses(strings.TrimSuffix(shown, "…"), summary) == "" {
+			return brief, false
+		}
 	}
 	const blankLine = "\n\n"
 	// Reserve space within the producer's brief budget. Even the largest
@@ -67,7 +73,7 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 		if summary == "" {
 			return brief, false
 		}
-		if !strings.ContainsRune(brief, '\n') {
+		if actionFiltered && !strings.ContainsRune(brief, '\n') {
 			return brief + blankLine + summary, true
 		}
 		return summary + blankLine + brief, true
@@ -77,7 +83,11 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 	// cause. A matching clause in the clipped tail cannot replace it.
 	summaryLimit := min(summaryRunes, max(available/2, available-briefRunes))
 	visibleBrief := bound(brief, available-summaryLimit)
-	summary = distinctClauses(visibleBrief, summary)
+	comparableBrief := visibleBrief
+	if visibleBrief != brief {
+		comparableBrief = strings.TrimSuffix(visibleBrief, "…")
+	}
+	summary = distinctClauses(comparableBrief, summary)
 	if summary == "" {
 		return brief, false
 	}

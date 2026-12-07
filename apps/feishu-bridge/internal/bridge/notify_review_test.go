@@ -1316,3 +1316,100 @@ func TestReviewWaitRecoversBlockerAcrossCardAndText(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewWaitCleanBriefDisplayBounds(t *testing.T) {
+	const cause = "测试服务配额不足，集成测试无法运行。"
+	const example = "恢复配额后请回复「配额已恢复」。"
+	const evidence = "额度服务回执已记录。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const secret = "review-wait-fixture-secret"
+	const credentials = "api_token: " + secret
+	const unrelated = "不相关的报告发现。"
+	const short = "已核对单元测试。\n\n" + cause + "\n" + credentials + "\n\n" + example
+	runePadding := strings.Repeat("测试通过。", 550)
+	bytePadding := strings.Repeat("&", 1750)
+	fittingLegacy := strings.Repeat("通过。", 340) + "\n\n" + short
+	summary := cause + "\n" + credentials + heading + evidence
+	legacyRunes := runePadding + "\n\n" + short
+	legacyBytes := bytePadding + "\n\n" + short
+	// The same text takes a different path through the two production caps.
+	if len([]rune(legacyRunes)) <= feishu.AttentionCoreRunes ||
+		len([]rune(legacyBytes)) >= feishu.AttentionCoreRunes ||
+		feishu.AttentionCardCoreFits(reviewWaitIntro+"\n\n"+legacyBytes) ||
+		!feishu.AttentionCardCoreFits(reviewWaitIntro+"\n\n"+fittingLegacy) {
+		t.Fatal("invalid rune/byte clipping fixtures")
+	}
+	for _, tc := range []struct {
+		name, body, reportBrief, summary, decision  string
+		current, blocker, reply, appendix, redacted bool
+	}{
+		{name: "current short", body: short + heading + evidence, reportBrief: short, summary: unrelated,
+			current: true, blocker: true, reply: true, appendix: true, redacted: true},
+		{name: "current recovered", body: cause + "\n" + credentials + "\n\n" + bytePadding + "\n\n" + example + heading + evidence,
+			reportBrief: legacyRunes, summary: unrelated, current: true, blocker: true, appendix: true, redacted: true},
+		{name: "exact legacy short", body: short, reportBrief: short, summary: summary,
+			blocker: true, reply: true, appendix: true, redacted: true},
+		{name: "exact legacy rune clipping", body: legacyRunes, reportBrief: legacyRunes, summary: summary,
+			blocker: true, appendix: true, redacted: true},
+		{name: "exact legacy byte-only clipping", body: legacyBytes, reportBrief: legacyBytes, summary: summary,
+			blocker: true, appendix: true, redacted: true},
+		{name: "visible blocker stays in place", body: short + "\n\n" + runePadding,
+			reportBrief: short + "\n\n" + runePadding, summary: summary,
+			blocker: true, reply: true, appendix: true, redacted: true},
+		{name: "legacy above daemon cap fits", body: fittingLegacy, reportBrief: fittingLegacy, summary: summary,
+			blocker: true, reply: true, appendix: true, redacted: true},
+		{name: "legacy body mismatch", body: legacyRunes, reportBrief: legacyRunes + "不同", summary: summary},
+		{name: "legacy decision mismatch", body: legacyRunes, reportBrief: legacyRunes, summary: summary, decision: "APPROVE"},
+		{name: "unusable bound summary", body: legacyRunes, reportBrief: legacyRunes,
+			summary: `{"decision":"WAIT","summary":"raw-verdict"}` + heading + evidence, appendix: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decision := tc.decision
+			if decision == "" {
+				decision = "WAIT"
+			}
+			report := wireVerdict(t, map[string]any{
+				"decision": decision, "decisionBrief": tc.reportBrief, "summary": tc.summary,
+				"findings": []string{unrelated},
+			})
+			prefix := reviewWaitPromptPrefix
+			if tc.current {
+				prefix = reviewWaitHeading + "\n \n"
+			}
+			p := renderNeedsInput(t, report, prefix+safeAttentionReport(tc.body))
+			wire := renderCardWire(t, p)
+			core, fallback := reviewWireCore(t, wire), reviewFallbackWireText(t, p)
+			count := 0
+			if tc.blocker {
+				count = 1
+			}
+			for _, surface := range []string{core, fallback} {
+				if strings.Count(surface, cause) != count || strings.Contains(surface, example) != tc.reply ||
+					strings.Contains(surface, "[REDACTED]") != tc.redacted ||
+					strings.Contains(surface, evidence) || strings.Contains(surface, unrelated) ||
+					strings.Contains(surface, "raw-verdict") {
+					t.Fatalf("unexpected visible WAIT content: %.250q", surface)
+				}
+			}
+			body := strings.TrimPrefix(core, reviewWaitIntro+"\n\n")
+			if fallback != reviewWaitIntro+"\n"+body+"\n"+reviewWaitInstructions+"\n"+prLink ||
+				!strings.Contains(wire, reviewWaitInstructions) ||
+				strings.Contains(wire+fallback, secret) || strings.Contains(wire+fallback, "/resolve-unmerged") {
+				t.Fatal("card and fallback diverged, exposed unsafe content, or lost the trusted reply instruction")
+			}
+			if tc.appendix != (p.AttentionCard.Appendix == evidence) ||
+				tc.appendix != strings.Contains(wire, `"expanded":false`) ||
+				tc.appendix != strings.Contains(wire, evidence) {
+				t.Fatalf("unexpected folded appendix: %q", p.AttentionCard.Appendix)
+			}
+			sanitized, _ := (&Service{}).sanitizeReviewPause(tc.body, false, true)
+			if tc.body == fittingLegacy && body != sanitized {
+				t.Fatal("legacy text that fits the production budget was clipped")
+			}
+			if tc.name == "visible blocker stays in place" &&
+				body != boundReviewPauseCore(reviewWaitIntro, sanitized) {
+				t.Fatal("an already visible blocker triggered recovery")
+			}
+		})
+	}
+}

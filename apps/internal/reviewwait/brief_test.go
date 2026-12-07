@@ -45,7 +45,7 @@ func TestCompose(t *testing.T) {
 		{"substring is distinct", "Quota exhausted last week.", "Quota exhausted.", "Quota exhausted last week.\n\nQuota exhausted.", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			core, used := Compose(tc.brief, tc.summary, tc.filtered, boundTestProse)
+			core, used := Compose(tc.brief, tc.summary, tc.filtered, boundTestProse, testVisibleBrief)
 			if core != tc.want || used != tc.used {
 				t.Errorf("Compose returned (%q, %t), want (%q, %t)", core, used, tc.want, tc.used)
 			}
@@ -58,7 +58,7 @@ func TestComposeReservesRecoverySpace(t *testing.T) {
 	const reply = "Reply when quota is restored."
 	brief := "No code defects.\n\n" + reply + strings.Repeat("&🙂", 1200) + "brief-tail"
 	summary := blocker + strings.Repeat("阻🙂", 1200) + "summary-tail"
-	core, used := Compose(brief, summary, true, boundTestProse)
+	core, used := Compose(brief, summary, true, boundTestProse, testVisibleBrief)
 	if !used || !strings.HasPrefix(core, blocker) || !strings.Contains(core, reply) ||
 		strings.Contains(core, "brief-tail") || strings.Contains(core, "summary-tail") ||
 		!utf8.ValidString(core) || utf8.RuneCountInString(core) != 800 {
@@ -74,11 +74,38 @@ func boundTestProse(text string, limit int) string {
 	return string(runes[:limit-1]) + "…"
 }
 
+func testVisibleBrief(text string) string {
+	return boundTestProse(text, 800)
+}
+
 func TestComposeRecoversBlockerMatchingClippedBrief(t *testing.T) {
 	const cause = "Quota exhausted."
 	brief := strings.Repeat("Oversized reviewer explanation. ", 100) + "\n\n" + cause
-	core, used := Compose(brief, cause, true, boundTestProse)
-	if !used || !strings.HasPrefix(core, cause+"\n\n") || strings.Count(core, cause) != 1 {
-		t.Fatalf("a blocker in the clipped tail suppressed recovery: %.100q", core)
+	for _, filtered := range []bool{false, true} {
+		core, used := Compose(brief, cause, filtered, boundTestProse, testVisibleBrief)
+		if !used || !strings.HasPrefix(core, cause+"\n\n") || strings.Count(core, cause) != 1 {
+			t.Fatalf("a blocker in the clipped tail suppressed recovery (filtered=%t): %.100q", filtered, core)
+		}
+	}
+}
+
+func TestComposeUsesTheCallerDisplayBound(t *testing.T) {
+	const cause = "Quota exhausted."
+	pad := strings.Repeat("OK. ", 300)
+	brief := pad + cause + " Reply when the quota is restored."
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"already visible at the clip point", len(pad+cause) + 1},
+		{"fits above the recovery allowance", 2600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			visible := func(text string) string { return boundTestProse(text, tc.limit) }
+			core, used := Compose(brief, cause, false, boundTestProse, visible)
+			if core != brief || used {
+				t.Fatal("the brief already makes the blocker visible")
+			}
+		})
 	}
 }

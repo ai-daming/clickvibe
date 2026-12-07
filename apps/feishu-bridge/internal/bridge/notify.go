@@ -271,12 +271,11 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			instructions = recoveryNotice("", route, binding, &detail, nil)
 		}
 	}
-	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
-	if reviewPause && core != "" {
-		// Clip the assembled card block once so both surfaces show the same
-		// bounded review body, then strip the prefix for the assembly below.
-		core = strings.TrimPrefix(feishu.BoundAttentionCardCore(prefix+"\n\n"+core), prefix+"\n\n")
+	if reviewPause {
+		core = boundReviewPauseCore(prefix, core)
 		appendix = dedupeReviewAppendix(core, appendix)
+	} else {
+		core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
 	}
 	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
 

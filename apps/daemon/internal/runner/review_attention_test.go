@@ -1241,3 +1241,56 @@ func TestReviewWaitPauseRecoversBlockerWithSurvivingReply(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewWaitPauseRecoversBlockerFromCleanClippedBrief(t *testing.T) {
+	const opening = "已核对单元测试。"
+	const cause = "测试服务配额不足，集成测试无法运行。"
+	const reply = "恢复配额后请回复「配额已恢复」。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const evidence = "额度服务回执已记录。"
+	const secret = "review-wait-fixture-secret"
+	const summary = cause + "\napi_token: " + secret
+	long := strings.Repeat("候选和基准的编译均通过。", 100)
+	for _, tc := range []struct {
+		name, brief, mainSummary  string
+		blocker, example, clipped bool
+	}{
+		{"clean long", opening + "\n\n" + long + "\n\n" + cause + "\n\n" + reply, summary, true, false, true},
+		{"clean short", opening + "\n\n" + cause + "\n\n" + reply, cause, true, true, false},
+		{"already visible", opening + "\n\n" + cause + "\n\n" + reply + "\n\n" + long, cause, true, true, true},
+		{"unusable summary", opening + "\n\n" + long + "\n\n" + cause, `{"decision":"WAIT","summary":"raw-verdict"}`, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStrictFixture(t, "auto-if-green")
+			s := f.playVerdicts(t, []reviewVerdictStep{{
+				decision: review.Wait, breakerState: "NORMAL", decisionBrief: tc.brief,
+				summary: tc.mainSummary + heading + evidence,
+			}})
+			final := f.dispatch()
+			if final.State != store.NeedsInput || final.ResumeState != store.Reviewing || final.ReviewReport != s.lastRaw {
+				t.Fatal("WAIT failed to preserve the pause and original verdict")
+			}
+			prompt := openPrompt(t, f, final.ID)
+			core, appendix := reviewAttentionTestLayers(t, prompt)
+			count := 0
+			if tc.blocker {
+				count = 1
+			}
+			if strings.Count(core, cause) != count || strings.Contains(core, reply) != tc.example ||
+				strings.Contains(core, "部分内容已截断。") != tc.clipped || appendix != evidence {
+				t.Fatalf("unexpected WAIT layers: core=%.250q appendix=%q", core, appendix)
+			}
+			requireCleanPrompt(t, core, []string{evidence, "raw-verdict"}, []string{opening, "处理后回复即可重新审查。"})
+			requireCleanPrompt(t, prompt, []string{secret, "/resolve-unmerged"}, nil)
+			if tc.clipped && !strings.Contains(core, reviewWaitReplyGuide) {
+				t.Fatal("clipped WAIT lost the trusted reply guidance")
+			}
+			if tc.name == "clean long" && !strings.Contains(core, "[REDACTED]") {
+				t.Fatal("recovered reason dropped its redacted context")
+			}
+			if tc.example && !strings.Contains(core, tc.brief[:strings.Index(tc.brief, reply)+len(reply)]) {
+				t.Fatal("visible brief and reply were reordered")
+			}
+		})
+	}
+}
