@@ -322,7 +322,13 @@ func (e *Engine) reviewDetached(ctx context.Context, task *store.Task, repo conf
 	// The full reviewer role (including Sandbox) keeps the detached session
 	// identical to a direct one.
 	cfg := SessionConfig{Role: repo.Roles.Reviewer, WorkDir: scratch.Dir, Prompt: prompt}
-	session := &reviewerSession{DetachableSession: e.Detached.New(ShimIdentity{TaskID: task.ID, Role: roleReview, RunID: strconv.FormatInt(run.ID, 10)})}
+	detachable := e.Detached.New(ShimIdentity{TaskID: task.ID, Role: roleReview, RunID: strconv.FormatInt(run.ID, 10)})
+	if cfg.Role.Backend == "codex" {
+		if raw, ok := detachable.(*stdioDriver); ok {
+			detachable = newCodexRetryDriver(raw)
+		}
+	}
+	session := &reviewerSession{DetachableSession: detachable}
 	// The shim handle is released unconditionally on every return path:
 	// Detach is a signal-free no-op after a successful Close and preserves
 	// the shim on hot detaches.
@@ -753,14 +759,14 @@ func (e *Engine) ResumeReviewer(ctx context.Context, task store.Task, meta shim.
 		if _, err := replayFloor(meta, turnID); err != nil {
 			return errors.Join(ErrUnverifiedReviewerAttachment, cause, err)
 		}
-		if exited, err := reviewerProcessesExited(ctx, meta); err != nil || !exited {
+		if exited, err := shimProcessesExited(ctx, meta); err != nil || !exited {
 			return errors.Join(ErrUnverifiedReviewerAttachment, cause, err)
 		}
 	} else {
 		session = &reviewerSession{DetachableSession: attached}
 		defer session.release()
 		if driver, ok := attached.(*stdioDriver); ciRouted && ok && driver.transport.client == nil {
-			if exited, err := reviewerProcessesExited(ctx, meta); err != nil || !exited {
+			if exited, err := shimProcessesExited(ctx, meta); err != nil || !exited {
 				return errors.Join(ErrUnverifiedReviewerAttachment, errors.New("runner: offline Reviewer journal has a live or unverified process"), err)
 			}
 		}

@@ -68,6 +68,9 @@ type taskAdoption struct {
 
 func eligibleRunners(ctx context.Context, db *store.Store, task store.Task, records []shim.Meta) (taskAdoption, error) {
 	plan := taskAdoption{task: task}
+	// Verified pre-turn retries leave journals for diagnostics, but an earlier
+	// launch with the same run ID is not a candidate for offline replay.
+	records = slices.DeleteFunc(slices.Clone(records), shim.IsRetiredHandshake)
 	// CI handoffs may have successors and the old run may already be
 	// terminal. Only the exact continuation can select those reviewers.
 	for _, meta := range records {

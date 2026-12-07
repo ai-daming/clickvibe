@@ -5,17 +5,79 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 )
 
 type codexProtocol struct {
 	lastTotal Usage
+
+	// initializeTimeout and threadTimeout bound the two independent
+	// handshake phases; zero selects the defaults below. Tests shrink
+	// them to keep timeout classification deterministic.
+	initializeTimeout time.Duration
+	threadTimeout     time.Duration
+}
+
+const (
+	codexInitializeTimeout = 30 * time.Second
+	codexThreadTimeout     = 45 * time.Second
+)
+
+// codexHandshakeError labels the exact handshake step that failed.
+// The cause is retained verbatim through Unwrap so callers can classify
+// with errors.Is/errors.As; timedOut marks a deadline that this phase's
+// own context exceeded while the parent was still alive.
+type codexHandshakeError struct {
+	step     string
+	cause    error
+	timedOut bool
+}
+
+func (e *codexHandshakeError) Error() string {
+	var protocolErr *driverProtocolError
+	if errors.As(e.cause, &protocolErr) {
+		// The protocol error already labels the RPC method and redacts;
+		// print only its summarized cause to avoid a duplicated step.
+		return fmt.Sprintf("Codex %s handshake failed: %s", e.step, protocolErr.cause)
+	}
+	return fmt.Sprintf("Codex %s handshake failed: %s", e.step, summarizeExecutionError(e.cause.Error()))
+}
+
+func (e *codexHandshakeError) Unwrap() error { return e.cause }
+
+// A retry requires this step's own deadline and a live parent. Pipe write
+// deadlines can fire before the step's context timer, so check the timestamp
+// for that typed error. A closed shim socket counts only after the timer.
+func handshakeStep(step string, stepCtx, parent context.Context, err error) *codexHandshakeError {
+	if cause := context.Cause(parent); cause != nil {
+		if errors.Is(err, cause) {
+			return &codexHandshakeError{step: step, cause: err}
+		}
+		return &codexHandshakeError{step: step, cause: fmt.Errorf("%w: %w", cause, err)}
+	}
+	timedOut := false
+	if phaseDeadline, ok := stepCtx.Deadline(); ok {
+		if parentDeadline, parentOK := parent.Deadline(); !parentOK || parentDeadline.After(phaseDeadline) {
+			if stepCtx.Err() == context.DeadlineExceeded {
+				timedOut = errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed)
+			}
+			if !timedOut && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(phaseDeadline) {
+				timedOut = true
+			}
+		}
+	}
+	if timedOut && !errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+	}
+	return &codexHandshakeError{step: step, cause: err, timedOut: timedOut}
 }
 
 func codexSandbox(cfg SessionConfig) string {
@@ -165,15 +227,33 @@ type codexThreadReply struct {
 	Model json.RawMessage `json:"model"`
 }
 
-func (*codexProtocol) init(ctx context.Context, d *stdioDriver) error {
-	if _, err := d.rpc(ctx, "initialize", map[string]any{"clientInfo": map[string]string{
+func (p *codexProtocol) init(ctx context.Context, d *stdioDriver) error {
+	initializeTimeout := p.initializeTimeout
+	if initializeTimeout == 0 {
+		initializeTimeout = codexInitializeTimeout
+	}
+	// Initialize and the initialized notification share one deadline;
+	// the thread call gets a fresh, independent budget from ctx.
+	initCtx, cancelInit := context.WithTimeout(ctx, initializeTimeout)
+	_, err := d.rpc(initCtx, "initialize", map[string]any{"clientInfo": map[string]string{
 		"name": "clickvibe-daemon", "title": "ClickVibe Daemon", "version": "1",
-	}}); err != nil {
-		return err
+	}})
+	if err == nil {
+		err = d.write(initCtx, rpcRequest("codex", 0, "initialized", nil))
 	}
-	if err := d.write(ctx, rpcRequest("codex", 0, "initialized", nil)); err != nil {
-		return err
+	if err != nil {
+		// Classify before canceling so an elapsed pipe deadline stays visible.
+		step := handshakeStep("initialize", initCtx, ctx, err)
+		cancelInit()
+		return step
 	}
+	cancelInit()
+	threadTimeout := p.threadTimeout
+	if threadTimeout == 0 {
+		threadTimeout = codexThreadTimeout
+	}
+	threadCtx, cancelThread := context.WithTimeout(ctx, threadTimeout)
+	defer cancelThread()
 	params := map[string]any{
 		"cwd":            d.config.WorkDir,
 		"approvalPolicy": "never",
@@ -188,16 +268,16 @@ func (*codexProtocol) init(ctx context.Context, d *stdioDriver) error {
 		params["threadId"] = d.config.SessionID
 		params["excludeTurns"] = true
 	}
-	raw, err := d.rpc(ctx, method, params)
+	raw, err := d.rpc(threadCtx, method, params)
 	if err != nil {
-		return err
+		return handshakeStep(method, threadCtx, ctx, err)
 	}
 	var result codexThreadReply
 	if err := json.Unmarshal(raw, &result); err != nil {
-		return err
+		return handshakeStep(method, threadCtx, ctx, err)
 	}
 	if err := d.setSession(result.Thread.ID); err != nil {
-		return err
+		return handshakeStep(method, threadCtx, ctx, err)
 	}
 	// Only a successful handshake carries the thread's effective model;
 	// it initializes every future turn until a newer capture replaces it.
