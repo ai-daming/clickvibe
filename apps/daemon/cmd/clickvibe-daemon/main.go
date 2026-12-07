@@ -218,7 +218,10 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	if err != nil {
 		return fmt.Errorf("resolve daemon executable for detached runners: %w", err)
 	}
-	agent := &runner.CLI{ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir}
+	agent := &runner.CLI{
+		ControlTokenEnv: config.ControlTokenEnv, Proxy: cfg.Proxy, BrowserQAExecutable: binary, StateDir: cfg.StateDir,
+		PiTurns: runner.NewPiTurns(cfg.MaxConcurrentPiTurns), PiInferenceRetry: true,
+	}
 	shimRoot := filepath.Join(cfg.StateDir, "runtime")
 	publisher := audit.NewPublisher(db, client, repos.Resolve, nil)
 	// Admission and execution stop first. Cancel any in-flight audit POST
@@ -254,6 +257,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 	runtime.Labels = &service.LabelProjector{Client: client, Repos: repos}
 	engine.DrainMode = runtime.DrainMode
 
+	resumePiAdmission := agent.PiTurns.PauseAdmission()
 	adopted, unattached, err := adoptRunners(ctx, runCtx, runtime, engine, shimRoot)
 	if err != nil {
 		stopExecutions(runner.ErrHotDetach)
@@ -262,6 +266,7 @@ func serve(cfg config.Config, configPath string, db *store.Store) error {
 		}
 		return err
 	}
+	resumePiAdmission()
 	runtime.Maintain = (service.Maintenance{
 		Repos: repos, Worktrees: worktrees,
 		CleanupRuntime: func(ctx context.Context, task store.Task) error {

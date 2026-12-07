@@ -102,6 +102,9 @@ func runMockAgent(out, in *os.File) {
 				writeLine(map[string]any{"id": req.ID, "type": "prompt_result", "success": true,
 					"data": map[string]string{"disposition": "handled"}})
 				writeLine(map[string]any{"type": "agent_settled"})
+			case strings.Contains(req.Message, "STDERR-EXIT"):
+				fmt.Fprintln(os.Stderr, `401 authentication failed {"token":"fixture-stderr-secret"}`)
+				os.Exit(3)
 			case strings.Contains(req.Message, "EXIT"):
 				writeLine(map[string]any{"id": req.ID, "type": "prompt_result", "success": true,
 					"data": map[string]string{"disposition": "queued"}})
@@ -117,7 +120,12 @@ func runMockAgent(out, in *os.File) {
 				writeLine(map[string]any{"id": req.ID, "type": "prompt_result", "success": true,
 					"data": map[string]string{"disposition": "queued"}})
 			}
-		default: // steer, follow_up, abort, clear_queue, ...
+		case "abort":
+			writeLine(map[string]any{"id": req.ID, "type": "result", "success": true})
+			if os.Getenv("CV_MOCK_PI_ABORT_SETTLES") == "1" {
+				writeLine(map[string]any{"type": "agent_settled", "aborted": true})
+			}
+		default: // steer, follow_up, clear_queue, ...
 			writeLine(map[string]any{"id": req.ID, "type": "result", "success": true})
 		}
 	}

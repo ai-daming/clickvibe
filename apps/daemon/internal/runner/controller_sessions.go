@@ -24,11 +24,14 @@ const (
 )
 
 type actorOperation struct {
-	kind   string
-	ids    []int64
-	reply  chan workerResponse
-	cancel context.CancelFunc
-	done   chan struct{}
+	kind                string
+	ids                 []int64
+	reply               chan workerResponse
+	cancel              context.CancelFunc
+	cancelAdmission     context.CancelFunc
+	initialWorkerPrompt string
+	seedLead            bool
+	done                chan struct{}
 }
 
 type actorStop struct {
@@ -322,7 +325,7 @@ func (c *TaskController) deliver(rt *controllerActor, messages []store.ActorMess
 		if rt.actor.ID == c.leadID && trigger != "system_nudge" {
 			c.noProgress = 0
 		}
-		return c.launchTurn(rt, prompt, ids)
+		return c.launchTurn(rt, prompt, ids, initial)
 	}
 	if interrupt {
 		c.stopActor(rt, actorStop{reason: "worker turn interrupted by steering", interrupted: true, reply: reply})
@@ -402,7 +405,7 @@ func (c *TaskController) hasFreshLeadReply(previous *store.ActorTurn) (bool, err
 	return true, nil
 }
 
-func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64) error {
+func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []int64, seedLead bool) error {
 	var initialize bool
 	cfg := c.sessionConfig(rt)
 	if rt.driver == nil {
@@ -420,9 +423,18 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 		c.watch(rt, driver)
 		initialize = true
 	}
+	anchor := turnAnchor(rt.turn)
+	rawDriver, raw := rt.driver.(*stdioDriver)
+	pi := raw && cfg.Role.Backend == "pi" && rawDriver.cli.PiTurns != nil
 	work := func(ctx context.Context, driver SessionDriver) error {
 		if initialize {
-			if err := driver.Start(ctx, cfg); err != nil {
+			startCtx := ctx
+			if pi {
+				var cancel context.CancelFunc
+				startCtx, cancel = context.WithTimeout(ctx, actorCommandTimeout)
+				defer cancel()
+			}
+			if err := driver.Start(startCtx, cfg); err != nil {
 				return err
 			}
 		}
@@ -430,9 +442,17 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 		// opens it, so a restarted daemon can attribute replayed frames to
 		// this exact turn.
 		if d, ok := driver.(DetachableSession); ok {
-			d.SetTurnAnchor(turnAnchor(rt.turn))
+			d.SetTurnAnchor(anchor)
 		}
 		return driver.Send(ctx, prompt, SendSteer)
+	}
+	if pi {
+		c.startOperationTimeout(rt, actorLaunch, ids, nil, 0, work)
+		rt.operation.seedLead = seedLead
+		if rt.actor.Role == "worker" && rt.turn.TriggerKind == "initial" {
+			rt.operation.initialWorkerPrompt = prompt
+		}
+		return nil
 	}
 	if initialize {
 		if _, retry := rt.driver.(*retryDriver); retry {
@@ -488,6 +508,11 @@ func (c *TaskController) startOperationTimeout(rt *controllerActor, kind string,
 		ctx, cancel = context.WithCancel(c.ctx)
 	}
 	op := &actorOperation{kind: kind, ids: ids, reply: reply, cancel: cancel, done: make(chan struct{})}
+	if kind == actorLaunch && rt.actor.Backend == "pi" {
+		var admission context.Context
+		admission, op.cancelAdmission = context.WithCancel(ctx)
+		ctx = context.WithValue(ctx, piAdmissionKey{}, admission)
+	}
 	rt.operation = op
 	id, driver := rt.actor.ID, rt.driver
 	go func() {
@@ -537,6 +562,12 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 	eventErr := c.saveDriverIdentity(c.ctx, rt)
 	switch op.kind {
 	case actorLaunch:
+		if errors.Is(operationErr, errPiAdmission) && (rt.stop != nil || c.quiescing) {
+			if rt.stop != nil {
+				return errors.Join(eventErr, c.applyStop(rt, SessionEvent{}))
+			}
+			return errors.Join(eventErr, c.finishUnsentPiTurn(rt, op))
+		}
 		if operationErr != nil {
 			rt.blocked = true
 			// Ignore exit/terminal reports from an indeterminate launch.
@@ -581,6 +612,24 @@ func (c *TaskController) finishOperation(rt *controllerActor, operationErr error
 		}
 	}
 	return eventErr
+}
+
+// The new owner can deliver the pending mailbox again because no prompt was
+// sent. A Worker spawn's assignment has no mailbox entry until this point.
+func (c *TaskController) finishUnsentPiTurn(rt *controllerActor, op *actorOperation) error {
+	action := "handoff"
+	if op.seedLead {
+		action = leadAdmissionHandoff
+	}
+	var extra func(*store.Tx) error
+	if op.initialWorkerPrompt != "" {
+		extra = func(tx *store.Tx) error {
+			return c.enqueueTx(tx, rt.actor.ID, c.leadID, "steer", false, map[string]string{"message": op.initialWorkerPrompt})
+		}
+	}
+	return c.finishTurn(c.ctx, rt, SessionEvent{
+		Aborted: true, Text: "Pi turn admission interrupted by daemon handoff",
+	}, store.ActorIdle, action, extra)
 }
 
 func (c *TaskController) markDelivered(rt *controllerActor, ids []int64) error {
@@ -776,6 +825,9 @@ func (c *TaskController) finishTurn(ctx context.Context, rt *controllerActor, ev
 
 func (c *TaskController) stopActor(rt *controllerActor, stop actorStop) {
 	rt.stop = &stop
+	if rt.operation != nil && rt.operation.cancelAdmission != nil {
+		rt.operation.cancelAdmission()
+	}
 	if rt.operation == nil {
 		c.startAbort(rt)
 	}
