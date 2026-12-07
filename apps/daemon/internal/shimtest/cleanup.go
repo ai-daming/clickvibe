@@ -145,6 +145,13 @@ type attachError struct{ err error }
 func (e *attachError) Error() string { return fmt.Sprintf("attach for cleanup: %v", e.err) }
 func (e *attachError) Unwrap() error { return e.err }
 
+// statusError identifies a post-attach status read so Stop can recognize
+// io.EOF from that operation.
+type statusError struct{ err error }
+
+func (e *statusError) Error() string { return e.err.Error() }
+func (e *statusError) Unwrap() error { return e.err }
+
 // Stop asks a test-owned shim to stop and verifies that both process identities
 // disappeared. A failed protocol operation is reconciled against the recorded
 // identities before falling back to OS signals. The protocol cause is returned
@@ -161,12 +168,14 @@ func Stop(meta shim.Meta) error {
 
 	// AckExit can close and unlink the endpoint before the shim process exits.
 	// If the child is already gone, allow for the race runtime's exit delay.
-	// A raced attach on an exiting shim can also fail with io.EOF when the
-	// shim closes the accepted handshake connection.
+	// The shim can close an accepted connection during either the attach
+	// handshake or a subsequent Status read, returning io.EOF.
 	ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
 	var attachErr *attachError
+	var statusErr *statusError
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) ||
-		(errors.As(err, &attachErr) && errors.Is(err, io.EOF)) {
+		(errors.As(err, &attachErr) && errors.Is(err, io.EOF)) ||
+		(errors.As(err, &statusErr) && errors.Is(statusErr, io.EOF)) {
 		if live, checkErr := child.live(ctx); checkErr == nil && !live {
 			cancel()
 			ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
@@ -206,7 +215,7 @@ func stopViaShim(ctx context.Context, meta shim.Meta, child, server process) err
 
 	status, err := client.Status(ctx)
 	if err != nil {
-		return fmt.Errorf("read cleanup status: %w", err)
+		return fmt.Errorf("read cleanup status: %w", &statusError{err})
 	}
 	var signalErr error
 	if childLive && !status.Exited {
@@ -223,7 +232,10 @@ func stopViaShim(ctx context.Context, meta shim.Meta, child, server process) err
 	if !status.Exited {
 		if err := poll(ctx, func() (bool, error) {
 			status, err := client.Status(ctx)
-			return status.Exited, err
+			if err != nil {
+				return false, &statusError{err}
+			}
+			return status.Exited, nil
 		}); err != nil {
 			return errors.Join(signalErr, fmt.Errorf("wait for terminal shim status: %w", err))
 		}
