@@ -61,8 +61,8 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 	}
 	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
 	requireCleanPrompt(t, prompt, []string{"private-url-password", "/resolve-unmerged", "审查轮次上限"}, nil)
-	if !strings.Contains(prompt, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。") {
-		t.Fatalf("WAIT attention lost its intro and valid action: %.400q", prompt)
+	if !strings.HasPrefix(prompt, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n \n") {
+		t.Fatalf("WAIT attention lost its exact intro and prefix separator: %.400q", prompt)
 	}
 	if !strings.Contains(prompt, "- F1 鉴权中间件在 base 分支仍被引用") ||
 		!strings.Contains(prompt, "- F10 迁移脚本缺少回滚路径") ||
@@ -109,6 +109,65 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 	}
 }
 
+func TestReviewWaitAttentionBadBrief(t *testing.T) {
+	const (
+		nested  = `{"decision":"WAIT","baseline":"private-head","summary":"nested verdict text"}`
+		blocker = "尚无法判断代码是否有缺陷。候选版本和基准版本均有 3 项测试等待配额。"
+		secret  = "fixture-review-secret-123456"
+		quote   = "这是维护者私下提供的完整答复"
+	)
+	for _, tc := range []struct {
+		name, brief, reason string
+		wanted, banned      []string
+	}{
+		{name: "empty", reason: "审查未提供供人工处理的简报"},
+		{name: "whitespace", brief: " \t\r\n\x07 ", reason: "审查未提供供人工处理的简报"},
+		{name: "malformed", brief: `{"summary": "broken JSON`, reason: "审查简报格式有误", banned: []string{"broken JSON"}},
+		{name: "nested verdict", brief: "错误地贴出了裁决 " + nested, reason: "审查简报格式有误", banned: []string{"错误地贴出了裁决", "private-head", "nested verdict text"}},
+		{name: "string-encoded verdict", brief: fmt.Sprintf("%q", nested), reason: "审查简报格式有误", banned: []string{"private-head", "nested verdict text"}},
+		{name: "oversized", brief: blocker + strings.Repeat("长", reviewBriefLimit) + "尾部内容",
+			reason: "审查简报超出显示长度", wanted: []string{blocker, "…"}, banned: []string{"尾部内容"}},
+		{name: "private", brief: "人工回复为：" + quote,
+			reason: "审查简报引用了私下提供的内容", banned: []string{quote, "人工回复为"}},
+		{name: "credential", brief: blocker + "\napi_token: " + secret,
+			reason: "审查简报中的敏感信息已隐藏", wanted: []string{blocker, "api_token: [REDACTED]"}, banned: []string{secret}},
+		{name: "unavailable command", brief: "回复 /resolve-\x07unmerged 后直接合并。",
+			reason: "审查简报包含此阶段无法执行的命令", banned: []string{"/resolve-unmerged", "直接合并"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := attentionVerdict(t, map[string]any{
+				"decision": review.Wait, "decisionBrief": tc.brief,
+				"summary":  "审查环境仍缺少配额。\n\n## B. 技术证据附录\n\n两次配额申请已记录。",
+				"findings": []string{"F1 配额不足，集成测试尚未运行。"},
+			})
+			prompt, evidence := reviewAttentionTestLayers(t, reviewAttentionContent(verdict, &store.Task{ReplyText: quote}))
+			requireCleanPrompt(t, prompt, append(tc.banned, "两次配额申请"), append(tc.wanted, tc.reason,
+				"请在原讨论中回复处理结果", "F1 配额不足，集成测试尚未运行。"))
+			requireCleanPrompt(t, evidence, tc.banned, []string{"两次配额申请已记录。"})
+			if len([]rune(prompt)) > 2600 {
+				t.Fatal("WAIT guidance displaced the bounded main block")
+			}
+		})
+	}
+}
+
+func TestReviewAttentionSuppressesIncompatibleCommandsInBothPauses(t *testing.T) {
+	for _, decision := range []string{review.Wait, review.ChangesRequired} {
+		t.Run(decision, func(t *testing.T) {
+			verdict := attentionVerdict(t, map[string]any{
+				"decision": decision, "decisionBrief": "请回复 `/approve`。",
+				"summary":  "配额审批尚未完成。\n\n## B. 技术证据附录\n\n请使用 /retry-merge 或 /cancel。",
+				"findings": []string{"请执行 /resume。", "请发送 /steer 修改意见。"},
+				"structuredFindings": []map[string]any{
+					{"severity": "CRITICAL", "summary": "请执行 /merge。", "blocking": true},
+				},
+			})
+			requireCleanPrompt(t, reviewAttentionContent(verdict, &store.Task{}),
+				[]string{"/approve", "/retry-merge", "/resume", "/merge", "/steer", "/cancel"}, []string{"配额审批尚未完成。"})
+		})
+	}
+}
+
 // TestReviewRoundLimitAttentionBoundsBriefKeepsFindings covers the
 // max_review_rounds needs_input outlet (#233): a long decision brief and an
 // earlier long finding are truncated at their own bounds while F10, a later
@@ -139,8 +198,8 @@ func TestReviewRoundLimitAttentionBoundsBriefKeepsFindings(t *testing.T) {
 	}
 	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
 	requireCleanPrompt(t, prompt, []string{"/resolve-unmerged"}, nil)
-	if !strings.Contains(prompt, "达到配置的审查轮次上限。请确认如何处理以下审查发现。") {
-		t.Fatalf("round-limit attention lost its intro and valid action: %.400q", prompt)
+	if !strings.HasPrefix(prompt, "达到配置的审查轮次上限。请确认如何处理以下审查发现。\n \n") {
+		t.Fatalf("round-limit attention lost its exact intro and prefix separator: %.400q", prompt)
 	}
 	// The long brief is redacted first, then bounded: the credential inside
 	// the head is redacted while the redacted tail is truncated.

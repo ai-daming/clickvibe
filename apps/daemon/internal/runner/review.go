@@ -305,6 +305,40 @@ const (
 // verdict carries no usable detail.
 const reviewAttentionFallback = "审查结论未提供可用的明细内容，请回复本轮审查的处理决定。"
 
+const reviewWaitReplyGuide = "请在原讨论中回复处理结果，或补充审查所需的决定或证据。"
+
+var (
+	// The Feishu bridge receives these prompts too. Its needs_input handler
+	// accepts a reply and rejects these control commands.
+	reviewPauseCommand    = regexp.MustCompile(`(?i)(^|[^a-z0-9_/.-])/(?:approve|merge|resume|steer|cancel|resolve[-_]unmerged|retry[-_]merge)($|[^a-z0-9_/-])`)
+	embeddedReviewVerdict = regexp.MustCompile(`(?i)\\*"decision\\*"\s*:\s*\\*"(?:wait|approve|changes_required)\\*"`)
+)
+
+// Use the normal attention sanitizer before inspecting text that will be
+// displayed. Keep the original verdict for the durable review report.
+func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string) {
+	normalized := attentionComparison(brief)
+	main, evidence = splitReviewAppendix(sanitized)
+	switch {
+	case normalized == "":
+		return "", "", "审查未提供供人工处理的简报。"
+	case sanitized == "":
+		return "", "", "审查简报引用了私下提供的内容，已省略。"
+	case embeddedReviewVerdict.MatchString(main) || strings.HasPrefix(strings.TrimLeft(main, `"\`), "{") ||
+		strings.HasPrefix(main, "```") || strings.HasPrefix(main, "~~~"):
+		return "", "", "审查简报格式有误，无法从中确认阻断原因。"
+	case main == "":
+		reason = "审查简报只提供了技术证据，缺少供人工处理的说明。"
+	case reviewPauseCommand.MatchString(main):
+		return "", evidence, "审查简报包含此阶段无法执行的命令，已省略。"
+	case utf8.RuneCountInString(main) > reviewBriefLimit:
+		reason = "审查简报超出显示长度，部分内容已截断。"
+	case strings.Contains(main, "[REDACTED]"):
+		reason = "审查简报中的敏感信息已隐藏。"
+	}
+	return main, evidence, reason
+}
+
 // clampMarkdownText bounds sanitized text on rune boundaries, including the ellipsis.
 func clampMarkdownText(text string, limit int) string {
 	if runes := []rune(text); len(runes) > limit {
@@ -625,7 +659,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	}
 
 	for _, finding := range verdict.StructuredFindings {
-		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" {
+		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" && !reviewPauseCommand.MatchString(text) {
 			blocking := finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL")
 			add(text, reviewFindingID(text), blocking)
 		}
@@ -635,7 +669,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	hasStructured := len(entries) > 0
 	for _, finding := range verdict.Findings {
 		text := sanitizeAttentionComponent(finding, task)
-		if text == "" {
+		if text == "" || reviewPauseCommand.MatchString(text) {
 			continue
 		}
 		id := reviewFindingID(text)
@@ -732,9 +766,27 @@ func boundFindingsList(entries []findingEntry, limit int) string {
 // reviewAttentionContent builds a bounded core for both review pauses, then
 // appends permitted evidence under the bridge's collapsible appendix heading.
 func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
-	mainBrief, briefEvidence := splitReviewAppendix(sanitizeAttentionComponent(verdict.DecisionBrief, task))
+	brief := sanitizeAttentionComponent(verdict.DecisionBrief, task)
+	var mainBrief, briefEvidence, reason string
+	if verdict.Decision == review.Wait {
+		mainBrief, briefEvidence, reason = reviewWaitBrief(verdict.DecisionBrief, brief)
+	} else {
+		mainBrief, briefEvidence = splitReviewAppendix(brief)
+		if reviewPauseCommand.MatchString(mainBrief) {
+			mainBrief = ""
+		}
+	}
 	summary := sanitizeAttentionComponent(verdict.Summary, task)
 	mainSummary, summaryEvidence := splitReviewAppendix(summary)
+	if reviewPauseCommand.MatchString(mainSummary) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(mainSummary)) {
+		mainSummary = ""
+	}
+	if reviewPauseCommand.MatchString(briefEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(briefEvidence)) {
+		briefEvidence = ""
+	}
+	if reviewPauseCommand.MatchString(summaryEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(summaryEvidence)) {
+		summaryEvidence = ""
+	}
 
 	var sections []string
 	if mainBrief != "" {
@@ -746,9 +798,12 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 	if len(sections) == 0 {
 		if mainSummary != "" {
 			sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
-		} else {
+		} else if reason == "" {
 			sections = append(sections, reviewAttentionFallback)
 		}
+	}
+	if reason != "" {
+		sections = append(sections, reason+" "+reviewWaitReplyGuide)
 	}
 	core := strings.Join(sections, "\n\n")
 	if verdict.Decision == review.Wait && mainBrief != "" && briefEvidence == "" && summaryEvidence == "" &&
