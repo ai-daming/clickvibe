@@ -56,8 +56,8 @@ Perform all 5 passes:
 1. Data-flow and roundtrip tracing
 2. Correctness, safety, state, and concurrency invariants
 3. Implementation completeness, Contract alignment, and architecture fit
-4. Compatibility, migration, tests, operations, and scope drift
-5. Adversarial second pass for boundary conditions and failure paths (when external CLI/API calls, error wrapping, retries, or user notifications change, explicitly verify: no swallowed `stderr`/root cause, no scheduling-only lookups coupled into execution hot paths, no unsafe retries on remote writes, phase-appropriate recovery instructions, and failure-path test coverage)
+4. Compatibility, migration, tests, operations, and scope drift (see the [Vacuous Test Audit](references/checklist.md#vacuous-test-audit))
+5. Adversarial second pass for boundary conditions and failure paths. When external CLI/API calls, error wrapping, retries, or user notifications change, verify that errors retain the redacted `stderr` or root cause, execution hot paths exclude scheduling-only lookups, remote writes avoid unsafe retries, and recovery instructions match the current phase.
 
 Apply the **Occam gate** to any proposed new abstraction/layer: name the acceptance criterion it closes, its real consumer, and why existing mechanisms cannot express it.
 
