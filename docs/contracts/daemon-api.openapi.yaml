@@ -931,6 +931,7 @@ components:
 
     RepoPolicyOverride:
       type: object
+      description: 只接受可热编辑的字段。protected_branches 由 daemon.json 在启动时加载，PUT 请求包含该字段时返回 400。
       additionalProperties: false
       properties:
         merge_policy: { type: string, enum: [manual, auto-if-green] }
@@ -970,6 +971,14 @@ components:
       properties:
         repo: { type: string }
         base_branch: { type: string }
+        protected_branches:
+          type: array
+          readOnly: true
+          items: { type: string }
+          description: |
+            daemon.json 启动配置中生效的受保护分支匹配规则。仓库缺省时继承 defaults，
+            显式设置的列表整体替换继承值（空列表清除规则）。无生效规则时省略。
+            规则按大小写匹配完整短分支名，支持按斜杠分段的 glob，独立的 ** 匹配零个或多个段。
         merge_policy: { type: string, enum: [manual, auto-if-green] }
         roles:
           type: object
@@ -1014,6 +1023,15 @@ components:
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         branch: { type: string }
+        base_branch:
+          type: string
+          description: Issue 声明的目标分支覆写。当前任务响应和新事件始终返回该字段，省略声明或声明格式错误时值为空字符串。已校验的目标见 effective_base_branch。
+        base_branch_error:
+          type: string
+          description: Issue 目标分支声明格式错误时的固定安全原因，省略 Issue 原文。其余情况省略。
+        effective_base_branch:
+          type: string
+          description: 已校验并持久化绑定的实际目标分支，取自 Issue 声明或仓库默认值。绑定前省略，绑定后随任务保留。
         pr_url: { type: string }
         pr_number: { type: integer }
         lead_session_id: { type: string }
@@ -1027,7 +1045,10 @@ components:
       allOf:
         - $ref: '#/components/schemas/Task'
         - type: object
-          description: human_reply 仅随有效答复恢复任务的 task.updated 发出，兼容历史事件。SSE 的 steering 省略已通过合并队列回复提交的返工原文。
+          description: |
+            事件按持久化时的内容重放。历史事件可能缺少部分或全部目标分支字段，重放时保留当时的字段。
+            human_reply 仅随有效答复恢复任务的 task.updated 发出，兼容历史事件。
+            SSE 的 steering 省略已通过合并队列回复提交的返工原文。
           properties:
             human_reply:
               type: object
@@ -1197,7 +1218,9 @@ components:
         task_id: { type: string }
         kind: { type: string, enum: [needs_input, ready_to_merge, reconcile_required] }
         revision: { type: integer, format: int64 }
-        prompt_text: { type: string }
+        prompt_text:
+          type: string
+          description: 持久化的提示。受保护分支触发 ready_to_merge 时，任务详情和 attention.changed 均携带已保存的审批原因。
         protected_paths:
           $ref: '#/components/schemas/ApprovalPaths'
           description: 任务详情中的受保护路径预览。路径条数可能少于匹配总数。
@@ -1206,6 +1229,10 @@ components:
         response_text: { type: string }
         external_refs:
           type: object
+          properties:
+            protected_branch:
+              type: string
+              description: 受保护分支审批记录中的脱敏目标分支。普通审批和历史记录可能没有该字段。
           additionalProperties: { type: string }
         created_at: { type: string, format: date-time }
         resolved_at: { type: string, format: date-time }
