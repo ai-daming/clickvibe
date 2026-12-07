@@ -98,27 +98,27 @@ func DisplayWorkerTitle(title string) string {
 // covered so clipped command text never keeps even a short value.
 var secretFragments = regexp.MustCompile(
 	`(?i)gh[pousr]_[0-9a-zA-Z]{16,}|github_pat_[0-9a-zA-Z_]{22,}|` +
-		`(\bbearer\s+)[^\s"']+|` +
+		`(\bbearer[\s\v\p{Z}\x{0085}]+)[^\s\v\p{Z}\x{0085}"']+|` +
 		`((?:authorization|access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)["':= ]{1,3})[^\s"']{8,}|` +
 		`((?i:\b(?:access[_-]?token|token|secret|password|passwd|pwd|pass|pw|auth)=))[^\s"']{1,}|` +
-		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))[^\s"']{4,}|` +
+		`((?-i:\b[A-Z][A-Z0-9_]{2,30}=))(?:(\x60*)\[REDACTED\](\x60*)|[^\s"']{4,})|` +
 		`[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@`)
 
 // workerSendPayload matches the private instruction payload behind a
 // cv-worker send: everything after the fixed verb stays hidden.
 var workerSendPayload = regexp.MustCompile(`(?is)(\bcv-worker\s+send\s+).*$`)
 
-const apiKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key`
+const executionKeyName = `(?:[a-z0-9_-]*[_-])?api[_-]?key|` + privateKeyName
 
 var (
-	apiKeyAssignment = regexp.MustCompile(`(?i)\b` + apiKeyName + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
-	quotedAPIKeyName = regexp.MustCompile(`(?i)\A` + apiKeyName + `\z`)
+	executionKeyAssignment = regexp.MustCompile(`(?i)\b(?:` + executionKeyName + `)` + "[\"'`]?" + `[\s\v\p{Z}\x{0085}]*[:=]`)
+	quotedExecutionKeyName = regexp.MustCompile(`(?i)\A(?:` + executionKeyName + `)\z`)
 )
 
 // Find keys on the original text so a credential containing a key never
 // interrupts its enclosing value. Keep the key and any balanced quotes.
-func redactAPIKeyAssignments(text string) string {
-	hits := apiKeyAssignment.FindAllStringIndex(text, -1)
+func redactExecutionKeyAssignments(text string) string {
+	hits := executionKeyAssignment.FindAllStringIndex(text, -1)
 	if len(hits) == 0 {
 		return text
 	}
@@ -128,20 +128,25 @@ func redactAPIKeyAssignments(text string) string {
 		if hit[0] < cursor {
 			continue
 		}
-		at := apiKeyValueStart(text, hit[1])
-		if at == len(text) || (i+1 < len(hits) && hits[i+1][0] == at) {
+		at := executionKeyValueStart(text, hit[1])
+		if at == len(text) || nextAuthScheme.MatchString(text[at:]) || (i+1 < len(hits) && hits[i+1][0] == at) {
 			continue
 		}
+		private := privateKeyAssignment.MatchString(text[hit[0]:hit[1]])
 		start, end := at, len(text)
-		switch quote := text[at]; quote {
-		case '\'', '"', '`':
-			if close := quotedAPIKeyValueEnd(text, at, quote); close >= 0 {
-				after := apiKeyValueStart(text, close+1)
+		switch quote := text[at]; {
+		case private && quote == '`':
+			start, end = privateKeyBacktickValue(text, at)
+		case quote == '\'' || quote == '"' || quote == '`':
+			if close := quotedExecutionKeyValueEnd(text, at, quote, private); close >= 0 {
+				after := executionKeyValueStart(text, close+1)
 				if after < len(text) && (text[after] == ':' || text[after] == '=') &&
-					quotedAPIKeyName.MatchString(text[at+1:close]) {
+					quotedExecutionKeyName.MatchString(text[at+1:close]) {
 					continue // the value slot holds the next quoted key
 				}
-				start, end = at+1, close
+				if !private || !privateKeyQuotedSuffix(text[close+1:]) {
+					start, end = at+1, close
+				}
 			}
 		default:
 			plainStart := at
@@ -152,6 +157,9 @@ func redactAPIKeyAssignments(text string) string {
 				return unicode.IsSpace(r) || strings.ContainsRune(`"'`+"`"+`,;)}]>&`, r)
 			}); size >= 0 {
 				end = plainStart + size
+			}
+			if private && ambiguousPrivateKeyValue(text, hit[1], at, end) {
+				end = len(text)
 			}
 		}
 		if start == end {
@@ -165,7 +173,7 @@ func redactAPIKeyAssignments(text string) string {
 	return result.String()
 }
 
-func apiKeyValueStart(text string, at int) int {
+func executionKeyValueStart(text string, at int) int {
 	for i, r := range text[at:] {
 		if !unicode.IsSpace(r) {
 			return at + i
@@ -174,11 +182,15 @@ func apiKeyValueStart(text string, at int) int {
 	return len(text)
 }
 
-func quotedAPIKeyValueEnd(text string, at int, quote byte) int {
+func quotedExecutionKeyValueEnd(text string, at int, quote byte, private bool) int {
 	for i := at + 1; i < len(text); i++ {
 		if text[i] == '\\' && quote != '`' {
 			i++
 		} else if text[i] == quote {
+			if private && quote == '\'' && i+1 < len(text) && text[i+1] == quote {
+				i++ // YAML single-quoted scalars escape a quote by doubling it.
+				continue
+			}
 			return i
 		}
 	}
@@ -187,12 +199,34 @@ func quotedAPIKeyValueEnd(text string, at int, quote byte) int {
 
 // RedactCredentials masks credentials while preserving the text's formatting.
 func RedactCredentials(text string) string {
-	return redactCredentialFragments(redactAPIKeyAssignments(text))
+	text = redactExecutionKeyAssignments(redactPrivatePEM(text))
+	// Legacy snapshots can still contain invisible controls inside a key.
+	// Keep their original formatting when the compact view finds no match.
+	if strings.ContainsFunc(text, invisibleExecutionControl) {
+		compact := stripExecutionControls(text)
+		if redacted := redactExecutionKeyAssignments(redactPrivatePEM(compact)); redacted != compact {
+			text = redacted
+		}
+	}
+	return redactCredentialFragments(text)
+}
+
+func invisibleExecutionControl(r rune) bool {
+	return (unicode.IsControl(r) && !unicode.IsSpace(r)) || unicode.Is(unicode.Cf, r)
+}
+
+func stripExecutionControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		if invisibleExecutionControl(r) {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 func redactCredentialFragments(text string) string {
 	return workerSendPayload.ReplaceAllString(
-		secretFragments.ReplaceAllString(text, "${1}${2}${3}${4}[REDACTED]"),
+		secretFragments.ReplaceAllString(text, "${1}${2}${3}${4}${5}[REDACTED]${6}"),
 		"${1}[REDACTED]")
 }
 
@@ -373,7 +407,7 @@ func executionSearchCommands(action string) (string, bool) {
 		if strings.ContainsFunc(command, func(r rune) bool { return unicode.IsControl(r) && !unicode.IsSpace(r) }) {
 			return "", false
 		}
-		command = redactAPIKeyAssignments(command)
+		command = redactExecutionKeyAssignments(command)
 		line := strings.Map(func(r rune) rune {
 			if unicode.IsSpace(r) {
 				return ' '
@@ -1011,13 +1045,7 @@ func executionReplyLine(reply daemonclient.HumanReply) (line, fallbackReason str
 	default:
 		return executionResumedText, "unknown_source"
 	}
-	clean := strings.Map(func(r rune) rune {
-		if (unicode.IsControl(r) && !unicode.IsSpace(r)) || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, reply.Summary)
-	redacted := intake.SanitizeSecrets(RedactCredentials(clean))
+	redacted := intake.SanitizeSecrets(stripExecutionControls(RedactCredentials(reply.Summary)))
 	summary := RedactCredentials(strings.Join(strings.Fields(redacted), " "))
 	if summary == "" {
 		return executionResumedText, "blank_summary"

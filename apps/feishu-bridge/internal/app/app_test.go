@@ -170,6 +170,8 @@ func TestExecutionReplyCardsFromSSE(t *testing.T) {
 	}{
 		{"web", "web_console", long, "收到回复（Web Console）：" + bounded, false, false},
 		{"github", "github_comment", "仅同步 API\nBearer\u00a0" + secret, "收到回复（GitHub）：仅同步 API Bearer [REDACTED]", true, false},
+		{"private-key", "github_comment", "保留配置 private_key=" + secret + " 再核验", "收到回复（GitHub）：保留配置 private_key=[REDACTED] 再核验", false, false},
+		{"private-pem", "feishu", "先核验\r\n-----BEGIN ENCRYPTED PRIVATE KEY-----\r\n" + secret + strings.Repeat("密", 145) + "\r\n-----END ENCRYPTED PRIVATE KEY-----\r\n保留原样", "收到回复（飞书）：先核验 [REDACTED] 保留原样", false, false},
 		{"feishu", "feishu", "<只读> **原样**", "收到回复（飞书）：<只读> **原样**", false, false},
 		{"missing", "web_console", " \n\u202e ", "已收到回复，继续执行", false, false},
 		{"legacy", "", "", "已收到回复，继续执行", false, false},
@@ -499,7 +501,7 @@ func TestExecutionCardTimelineTrimsExistingSnapshots(t *testing.T) {
 	}
 }
 
-func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
+func TestExecutionCardWritesRedactHistoricalCredentials(t *testing.T) {
 	const issue = testRepo + "#7"
 	const anchor = "execution-card:" + issue
 	const root = "om_root1"
@@ -530,7 +532,9 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	queue(anchor, store.IntakeCard{Timeline: []string{"Lead 已开始"}})
+	const key = "synthetic-stored-key"
+	const pem = "synthetic-stored-pem"
+	queue(anchor, store.IntakeCard{Timeline: []string{"Lead 已开始 · privateKey: '" + key + "' · 保留原文"}})
 	at := time.Date(2026, 12, 2, 15, 46, 13, 0, time.UTC)
 	queue(anchor+"/update/5", store.IntakeCard{
 		Timeline: []string{activity, "Worker #8（组件接入） 未完成 · " + reason},
@@ -538,6 +542,11 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 			{Text: "Review 未完成 · " + reason, Since: at, At: at.Add(time.Second), Count: 2},
 			{Text: "🛠️ 组件接入（第 2 轮） 已完成 · 交付完成"},
 		},
+		Groups: []store.ExecutionGroup{{
+			Role: "lead", Title: "Lead 已恢复",
+			Events: []store.ExecutionStep{{Text: "核验 · -----BEGIN RSA PRIVATE KEY-----\n" + pem +
+				strings.Repeat("密", 205) + "\n-----END RSA PRIVATE KEY-----\n完成"}},
+		}},
 		Workers: []store.ExecutionWorker{{
 			RunID: 9, ActorID: "w-1", Turn: 2, Title: "🛠️ 组件接入（第 2 轮）", Status: "completed", Activity: "交付完成",
 		}},
@@ -551,13 +560,17 @@ func TestExecutionCardPatchRedactsHistoricalBearer(t *testing.T) {
 		t.Fatal("expected a card reply and a PATCH to the same message")
 	}
 	for _, write := range writes {
-		if strings.Contains(write.content, secret) {
-			t.Fatal("Feishu card request contains the cleartext Bearer value")
+		if strings.Contains(write.content, secret) || strings.Contains(write.content, key) || strings.Contains(write.content, pem) {
+			t.Fatal("Feishu card request contains a credential from the historical snapshot")
 		}
+	}
+	if !strings.Contains(writes[0].content, "privateKey: '[REDACTED]' · 保留原文") {
+		t.Fatal("Feishu POST did not retain the safe parts of the historical line")
 	}
 	patch := writes[1].content
 	for _, want := range []string{
 		"🧑‍✈️ " + activity,
+		"核验 · [REDACTED]\\n完成",
 		"🛠️ 组件接入 未完成 · " + redactedReason,
 		"23:46:13–23:46:14 · 🔍 Review 未完成 · " + redactedReason + " ×2",
 		"本轮已派发 1 个 Worker · 执行中 0 · 已完成 1 · 未完成 0",

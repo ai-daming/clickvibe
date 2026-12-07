@@ -70,6 +70,9 @@ func TestReplyTaskUpdatedMetadata(t *testing.T) {
 		{"feishu retained slot", store.NeedsInput, ChannelControlAPI, "feishu", longReply, "feishu", "", true},
 		{"unknown marker", store.NeedsInput, ChannelControlAPI, "future", "继续验证", "web_console", "继续验证", false},
 		{"rework", store.ReadyToMerge, ChannelControlAPI, "feishu", "缩小范围\nBearer " + secret, "feishu", "缩小范围 Bearer [REDACTED]", false},
+		{"private field before clipping", store.NeedsInput, ChannelControlAPI, "", "沿用原配置 \"privateKey\":\"" + secret + strings.Repeat("密", 145) + "\", 再核验", "web_console", "沿用原配置 \"privateKey\":\"[REDACTED]\", 再核验", false},
+		{"private PEM before folding", store.NeedsInput, ChannelGitHubComment, "", "保留\r\n-----BEGIN EC PRIVATE KEY-----\r\n" + secret + "\r\n-----END EC PRIVATE KEY-----\r\n再核验", "github_comment", "保留 [REDACTED] 再核验", false},
+		{"private field with controls", store.NeedsInput, ChannelControlAPI, "", "保留 private_\x00\u202eKey\u0085=" + secret + " 再核验", "web_console", "保留 private_ Key =[REDACTED] 再核验", false},
 		{"empty display", store.NeedsInput, ChannelControlAPI, "", "\x00\x1b", "web_console", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

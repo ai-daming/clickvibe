@@ -680,6 +680,23 @@ func TestExecutionReplyLineHandlesInvalidUTF8AndMultilineCredentials(t *testing.
 	}
 }
 
+func TestExecutionReplyLineRedactsPrivateKeyBeforeFoldingAndClipping(t *testing.T) {
+	const prefix = "收到回复（Web Console）："
+	for _, tc := range []struct{ raw, safe string }{
+		{"确认\nprivate_\x00key\u0085=\"synthetic\n" + strings.Repeat("密", 150) + "\"\n继续",
+			"确认 private_key =\"[REDACTED]\" 继续"},
+		{"确认 privateKey: >-\n  synthetic\n  " + strings.Repeat("密", 150),
+			"确认 privateKey: [REDACTED]"},
+		{strings.Repeat("边", 105) + " -----BEGIN EC PRIVATE KEY----- synthetic",
+			strings.Repeat("边", 105) + " [REDACTED]"},
+	} {
+		line, reason := executionReplyLine(daemonclient.HumanReply{Source: "web_console", Summary: tc.raw})
+		if line != prefix+tc.safe || reason != "" {
+			t.Errorf("reply line = %q (%s), want %q", line, reason, prefix+tc.safe)
+		}
+	}
+}
+
 func TestSanitizeSummaryRedactsAndBounds(t *testing.T) {
 	token := "ghp_" + strings.Repeat("x", 36)
 	cases := []struct{ in, want string }{

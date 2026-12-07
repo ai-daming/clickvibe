@@ -73,7 +73,7 @@ func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 			if actions := replyProgressActions(t, ctx, db, turn.ID); len(actions) != 0 {
 				t.Fatalf("early traces were public: %v", actions)
 			}
-			fixture := recap + "\n" + strings.Repeat("字", 117) + " Bearer " + secret + strings.Repeat("s", 80) + " trailing text"
+			fixture := recap + "\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + secret + strings.Repeat("s", 180) + "\n-----END OPENSSH PRIVATE KEY-----\nBearer " + secret + " trailing text " + strings.Repeat("字", 160)
 			if err := controller.ReportReplyRecap(ctx, turn.ID, fixture); err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +161,7 @@ func TestLeadReplySeedAndPublicProgress(t *testing.T) {
 				}
 				recaps++
 				if event.RunID == nil || *event.RunID != turn.ID || progress.Role != "lead" || progress.Type != "thinking" ||
-					!strings.HasPrefix(progress.Summary, recap+" ") || !strings.Contains(progress.Summary, "[REDACTED]") ||
+					!strings.HasPrefix(progress.Summary, recap+" ") || !strings.Contains(progress.Summary, "[REDACTED] Bearer [REDACTED] trailing text") ||
 					!strings.HasSuffix(progress.Summary, "…") || utf8.RuneCountInString(progress.Summary) != 160 || strings.ContainsAny(progress.Summary, "\n\t") {
 					t.Fatalf("invalid public recap event: %s", event.Payload)
 				}
