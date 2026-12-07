@@ -64,6 +64,10 @@ type OutboundPayload struct {
 // superseded row locally — never by replaying a write.
 var ErrOutboxSuperseded = errors.New("outbox card patch superseded by a newer delivered snapshot")
 
+// ErrIntakeClosureDeferred leaves an unclaimed recovery row pending while a
+// different Intake final has yet to attempt delivery.
+var ErrIntakeClosureDeferred = errors.New("Intake final delivery is pending")
+
 // PreflightProofOversized reports whether this row is a durable preflight
 // proof (exact notice or recovery key namespace) whose text exceeds the
 // transport's no-mention budget: it can never reach the requester unclipped
@@ -682,15 +686,34 @@ func intakeProgress(p OutboundPayload) bool {
 		!card.Finished && !card.WaitingForInput
 }
 
-// Keep the JSON read scoped to the durable topic and anchor. Final notices
-// use their own keys, including preflight replies and promotion receipts.
-const intakeFinalForAnchor = `f.key<>a.key AND f.bot=a.bot AND f.chat_id=a.chat_id AND
+const intakeCardTopic = `f.key<>a.key AND f.bot=a.bot AND f.chat_id=a.chat_id AND
+	CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.reply_to')=a.root_message_id END`
+
+const intakeFinishedCard = `CASE WHEN json_valid(f.payload) THEN
+	json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+	json_extract(f.payload,'$.intake_card.finished')=1 END`
+
+// Local finalization also survives conversion to a plain text reply.
+const intakeFinalForAnchor = `(` + intakeFinishedCard + ` OR
 	CASE WHEN json_valid(f.payload) THEN
-		json_extract(f.payload,'$.reply_to')=a.root_message_id AND
-		((json_extract(f.payload,'$.intake_card.anchor')=a.key AND
-		  json_extract(f.payload,'$.intake_card.finished')=1) OR
-		 json_extract(f.payload,'$.intake_final_anchor')=a.key)
-	END`
+		json_extract(f.payload,'$.intake_final_anchor')=a.key END)`
+
+const intakeFinalPending = intakeFinishedCard + ` AND f.status='pending' AND
+	CASE WHEN json_valid(f.payload) THEN
+		coalesce(json_extract(f.payload,'$.execution_card_patch_message_id'),'')='' END`
+
+// A sent row with an empty receipt is local-only, even when a legacy
+// rejection left the journaled target in its payload.
+const intakeFinalConfirmed = intakeFinishedCard + ` AND f.status='sent' AND
+	a.message_id<>'' AND f.message_id=a.message_id`
+
+const intakePatchAmbiguous = `f.status IN ('pending','parked') AND
+	a.message_id<>'' AND CASE WHEN json_valid(f.payload) THEN
+		json_extract(f.payload,'$.intake_card.anchor')=a.key AND
+		json_extract(f.payload,'$.execution_card_patch_message_id')=a.message_id END`
+
+const intakeFinalDelivery = `((` + intakeFinalPending + `) OR (` + intakeFinalConfirmed +
+	`) OR (` + intakeFinishedCard + ` AND ` + intakePatchAmbiguous + `))`
 
 const intakeProgressAnchor = `CASE WHEN json_valid(a.payload) THEN
 	json_extract(a.payload,'$.intake_card.anchor')=a.key AND
@@ -702,7 +725,9 @@ const intakeProgressAnchor = `CASE WHEN json_valid(a.payload) THEN
 
 // CloseIntakeCards stages an outbox final for each abandoned progress anchor.
 // An empty intakeID is the startup sweep across all sessions, even terminal
-// sessions and collecting sessions without unhandled messages.
+// sessions and collecting sessions without unhandled messages. An ambiguous
+// progress PATCH does not finalize the anchor locally. The recovery row does,
+// and its dispatch gate checks the outstanding claim before any PATCH.
 func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, text string) error {
 	prefix := intakeCardKeyPrefix
 	if intakeID != "" {
@@ -712,7 +737,7 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 	return s.Change(ctx, func(tx *Tx) error {
 		rows, err := tx.Query("SELECT "+outboxPrefix("a.", outboxColumns)+
 			" FROM outbox a WHERE a.key>=? AND a.key<? AND a.key<>? AND "+intakeProgressAnchor+
-			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeFinalForAnchor+") ORDER BY a.id",
+			" AND NOT EXISTS (SELECT 1 FROM outbox f WHERE "+intakeCardTopic+" AND "+intakeFinalDelivery+") ORDER BY a.id",
 			prefix, prefix[:len(prefix)-1]+";", keep)
 		if err != nil {
 			return err
@@ -754,11 +779,15 @@ func (s *Store) CloseIntakeCards(ctx context.Context, intakeID, keepThrough, tex
 }
 
 func intakeAnchorFinalExists(tx *Tx, item Outbox, p OutboundPayload, condition string, args ...any) (bool, error) {
-	query := "SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON " + intakeFinalForAnchor +
-		" WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=?"
 	if condition != "" {
-		query += " AND " + condition
+		condition = " AND " + condition
 	}
+	return intakeAnchorEvidenceExists(tx, item, p, intakeFinalForAnchor+condition, args...)
+}
+
+func intakeAnchorEvidenceExists(tx *Tx, item Outbox, p OutboundPayload, evidence string, args ...any) (bool, error) {
+	query := "SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON " + intakeCardTopic +
+		" WHERE a.key=? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND " + evidence
 	scope := []any{p.IntakeCard.Anchor, item.Bot, item.ChatID, p.ReplyTo}
 	var exists bool
 	err := tx.QueryRow(query+")", append(scope, args...)...).Scan(&exists)
@@ -771,7 +800,7 @@ func olderIntakeClosurePending(tx *Tx, item Outbox) (bool, error) {
 	id, _, _ := strings.Cut(item.Key, ":card:")
 	prefix := id + ":card:"
 	var exists bool
-	err := tx.QueryRow("SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON "+intakeFinalForAnchor+
+	err := tx.QueryRow("SELECT EXISTS (SELECT 1 FROM outbox a JOIN outbox f ON "+intakeCardTopic+" AND "+intakeFinalForAnchor+
 		" WHERE a.key>=? AND a.key<? AND a.id<? AND a.bot=? AND a.chat_id=? AND a.root_message_id=? AND "+
 		intakeProgressAnchor+" AND a.status=? AND trim(a.message_id)<>'' AND f.status=? AND"+
 		" CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.intake_card.finished')=1 AND"+
@@ -889,17 +918,26 @@ func (s *Store) BeginExecutionCardPatch(ctx context.Context, key, messageID stri
 			}
 			card := p.IntakeCard
 			if !hit && card.Phase == intakeCardClosurePhase && recognizedIntakeAnchor(card.Anchor) {
-				hit, err = intakeAnchorFinalExists(tx, item, p, "f.key<>?", item.Key)
+				hit, err = intakeAnchorEvidenceExists(tx, item, p,
+					"f.key<>? AND (("+intakeFinalConfirmed+") OR ("+intakePatchAmbiguous+"))", item.Key)
 				if err != nil {
 					return err
 				}
-				evidence = "another Intake final is already queued"
-			}
-			if !hit && card.Finished && card.CardOnly && recognizedIntakeAnchor(card.Anchor) {
-				hit, err = intakeAnchorFinalExists(tx, item, p,
-					"f.id<? AND ((f.status=? AND f.message_id=?) OR"+
-						" CASE WHEN json_valid(f.payload) THEN json_extract(f.payload,'$.execution_card_patch_message_id')=? END)",
-					item.ID, OutboxSent, messageID, messageID)
+				evidence = "Intake closure confirmed or an Intake PATCH needs verification"
+				if !hit {
+					pending, err := intakeAnchorEvidenceExists(tx, item, p,
+						"f.key<>? AND "+intakeFinalPending, item.Key)
+					if err != nil {
+						return err
+					}
+					if pending {
+						return ErrIntakeClosureDeferred
+					}
+				}
+			} else if !hit && card.Finished && recognizedIntakeAnchor(card.Anchor) {
+				hit, err = intakeAnchorEvidenceExists(tx, item, p,
+					"f.id<? AND (("+intakeFinalConfirmed+") OR ("+intakeFinishedCard+" AND "+
+						intakePatchAmbiguous+"))", item.ID)
 				if err != nil {
 					return err
 				}
