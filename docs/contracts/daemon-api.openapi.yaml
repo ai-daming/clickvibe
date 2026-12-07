@@ -438,7 +438,12 @@ paths:
         使用当前解析到的托管仓库身份、凭据和 required_label。调用者使用 Bearer 或满足同源检查的会话 Cookie。
         写入 GitHub 前先提交 SQLite 待确认记录。相同键、方法、路径和原始请求体（及 If-Match）
         重放已存储的 201 或 502，返回 Idempotent-Replay: true。格式或字段顺序的变化也会改变原始请求体。
-        键与其他控制写端点共享，记录跨重启保留且无自动过期。仍在处理或结局未确认时返回 409。
+        已确认的精确重放优先于当前仓库配置和发现就绪检查。键与其他控制写端点共享，记录跨重启保留且无自动过期。
+        新建仅允许已启用且已初始化发现起点的托管仓库。就绪检查返回 409 时，Daemon 不保留待确认记录或调用 GitHub。
+        仓库禁用时先启用，再请求首次发现扫描。发现起点未初始化时，调用 POST /api/v1/discovery/scan 并等待扫描初始化，
+        然后用同一个 Idempotency-Key 重试。GitHub 的 created_at 精确到秒，若发现起点晚于当前 UTC 整秒，
+        则等到该起点所在秒结束后用同一个键重试。
+        仍在处理或结局未确认时返回 409。
         待确认记录会保留。远端写入仅尝试一次。收到未确认结果后，发起任何新创建前先检查 GitHub。
         结果落库无法确认时，当前响应附 Idempotency-Status: unconfirmed，保留已知的远端结果，重放时可能仍收到 409。
         确认创建且发现可用时请求一次常规扫描。信号可能被合并，扫描异步进行并遵循现有准入和 FIFO 规则。
@@ -467,7 +472,7 @@ paths:
                   title: { type: string }
                   scan_warning:
                     type: string
-                    description: 已知即时发现问题，例如扫描不可用、仓库禁用或 GitHub 响应缺少准入标签。
+                    description: 已知即时发现问题，例如扫描触发不可用或 GitHub 响应缺少准入标签。
         '400':
           description: 请求格式或字段不符合要求，或缺少合法的 Idempotency-Key（invalid_idempotency_key）。
           content:
@@ -477,13 +482,20 @@ paths:
         '403': { $ref: '#/components/responses/CSRFRejected' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 键已用于不同请求（idempotency_key_conflict），或相同请求仍待确认（idempotency_key_pending）。
+          description: |
+            键已用于不同请求（idempotency_key_conflict），或相同请求仍待确认（idempotency_key_pending）。
+            仓库禁用（discovery_repo_disabled）时先启用再扫描。
+            发现起点未初始化（discovery_not_initialized）时请求扫描。
+            发现起点晚于当前 UTC 整秒（discovery_start_floor_not_reached）时等待该起点所在秒结束。
+            就绪后可使用原键重试。
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '413': { $ref: '#/components/responses/MaintenanceBodyTooLarge' }
         '500':
-          description: 本地配置、鉴权或幂等日志错误。无法确认或提交待确认记录时返回 idempotency_journal_unavailable。
+          description: |
+            本地配置、鉴权、发现起点读取或幂等日志错误。无法确认或提交待确认记录时返回 idempotency_journal_unavailable。
+            发现起点读取出错（discovery_cursor_unavailable）时，查看 Daemon 日志并恢复本地存储后可使用原键重试。
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

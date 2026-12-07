@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -20,7 +22,16 @@ import (
 
 func maintenanceRouteFixture(t *testing.T) Options {
 	t.Helper()
-	return maintenanceRouteOptions(openStore(t, 100))
+	db := openStore(t, 100)
+	startMaintenanceDiscovery(t, db, time.Now().Add(-time.Minute))
+	return maintenanceRouteOptions(db)
+}
+
+func startMaintenanceDiscovery(t *testing.T, db *store.Store, floor time.Time) {
+	t.Helper()
+	if _, err := db.GetOrStartCursor(t.Context(), "Acme/Project", floor); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func maintenanceRouteOptions(db *store.Store) Options {
@@ -323,26 +334,17 @@ func TestMaintenanceShortFieldsPreserveGitHubFailureCause(t *testing.T) {
 }
 
 func TestMaintenanceImmediateScanWarnings(t *testing.T) {
-	db := openStore(t, 100)
 	for i, tc := range []struct {
 		name, warning string
-		enabled       bool
 		trigger       bool
 		labels        []string
 		wantScans     int
 	}{
-		{"missing configured label", "Admission is gated", true, true, nil, 1},
-		{"discovery disabled", "Discovery is disabled", false, true, []string{"queue-ready"}, 0},
-		{"trigger unavailable", "trigger is unavailable", true, false, []string{"queue-ready"}, 0},
+		{"missing configured label", "Admission is gated", true, nil, 1},
+		{"trigger unavailable", "trigger is unavailable", false, []string{"queue-ready"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			options := maintenanceRouteOptions(db)
-			resolve := options.Repo
-			options.Repo = func(ctx context.Context, slug string) (config.Repo, string, error) {
-				repo, etag, err := resolve(ctx, slug)
-				repo.Enabled = tc.enabled
-				return repo, etag, err
-			}
+			options := maintenanceRouteFixture(t)
 			options.CreateIssue = func(context.Context, config.Repo, string, string) (github.CreatedIssue, error) {
 				return github.CreatedIssue{Number: 42, URL: "https://github.com/Acme/Project/issues/42", Title: "Fixture", Labels: tc.labels}, nil
 			}
@@ -475,6 +477,7 @@ func TestMaintenancePendingSurvivesFailedFinalizationAndReopen(t *testing.T) {
 		return db
 	}
 	db := open()
+	startMaintenanceDiscovery(t, db, time.Now().Add(-time.Minute))
 	options := maintenanceRouteOptions(db)
 	err := db.Change(t.Context(), func(tx *store.Tx) error {
 		_, err := tx.Exec(`CREATE TRIGGER fail_finalize BEFORE UPDATE ON idempotency_keys
@@ -499,9 +502,131 @@ func TestMaintenancePendingSurvivesFailedFinalizationAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	options.Store = open()
+	options.Repo = func(context.Context, string) (config.Repo, string, error) {
+		t.Fatal("pending replay resolved current repository configuration")
+		return config.Repo{}, "", store.ErrNotFound
+	}
 	next := maintenanceRouteRequest(New(options), http.MethodPost, maintenanceCreateURL, maintenanceValidJSON, "reopen:fixture")
 	expectMaintenanceCode(t, next, 409, "idempotency_key_pending")
 	if !strings.Contains(next.Body.String(), "Check GitHub") || posts != 1 || scans != 1 {
 		t.Fatal("reopened journal did not prevent replay of external effects")
+	}
+}
+
+func TestMaintenanceStoreFailureDiagnostics(t *testing.T) {
+	const key = "operator-secret-key"
+	for _, tc := range []struct {
+		phase, setup, cause, code string
+		status, posts             int
+	}{
+		{
+			phase: "idempotency journal lookup",
+			setup: "DROP TABLE idempotency_keys",
+			cause: "SQLITE_ERROR", code: "idempotency_journal_unavailable",
+			status: http.StatusInternalServerError,
+		},
+		{
+			phase: "discovery start floor lookup",
+			setup: "UPDATE discovery_cursors SET started_at='PRIVATE'",
+			cause: "database operation failed", code: "discovery_cursor_unavailable",
+			status: http.StatusInternalServerError,
+		},
+		{
+			phase: "idempotency journal reservation",
+			setup: "CREATE TRIGGER fail_reservation BEFORE INSERT ON idempotency_keys BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END",
+			cause: "SQLITE_CONSTRAINT", code: "idempotency_journal_unavailable",
+			status: http.StatusInternalServerError,
+		},
+		{
+			phase: "idempotency journal finalization",
+			setup: "CREATE TRIGGER fail_finalize BEFORE UPDATE ON idempotency_keys BEGIN SELECT RAISE(ABORT, 'PRIVATE'); END",
+			cause: "SQLITE_CONSTRAINT", status: http.StatusCreated, posts: 1,
+		},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			options := maintenanceRouteFixture(t)
+			private := strings.Join([]string{"private caller content", options.Token, key, "/fixture/credentials",
+				"ghp_SECRETEXAMPLE", maintenanceValidJSON, strings.Repeat("x", 600)}, "\n\t")
+			if err := options.Store.Change(t.Context(), func(tx *store.Tx) error {
+				_, err := tx.Exec(strings.ReplaceAll(tc.setup, "PRIVATE", private))
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			posts := 0
+			options.CreateIssue = func(context.Context, config.Repo, string, string) (github.CreatedIssue, error) {
+				posts++
+				return github.CreatedIssue{Number: 23, Title: "Fixture"}, nil
+			}
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			response := maintenanceRouteRequest(New(options), http.MethodPost, maintenanceCreateURL, maintenanceValidJSON, key)
+			expectMaintenanceCode(t, response, tc.status, tc.code)
+			if posts != tc.posts {
+				t.Errorf("GitHub POST count = %d, want %d", posts, tc.posts)
+			}
+			wantStatus := ""
+			if tc.posts != 0 {
+				wantStatus = "unconfirmed"
+			}
+			if got := response.Header().Get("Idempotency-Status"); got != wantStatus {
+				t.Errorf("Idempotency-Status = %q, want %q", got, wantStatus)
+			}
+			line := strings.TrimSuffix(logs.String(), "\n")
+			if !strings.Contains(line, "maintenance issue "+tc.phase) || !strings.Contains(line, tc.cause) ||
+				len(line) > 350 || strings.ContainsAny(line, "\r\n\t") {
+				t.Errorf("expected a bounded single-line diagnostic with phase and cause for %s", tc.phase)
+			}
+			for _, protected := range []string{"private caller content", options.Token, key,
+				"/fixture/credentials", "SECRETEXAMPLE", "internal/cache", "changing the API"} {
+				if strings.Contains(line, protected) || strings.Contains(response.Body.String(), protected) {
+					t.Error("maintenance diagnostic disclosed protected content")
+				}
+			}
+		})
+	}
+}
+
+func TestMaintenanceDiscoveryWholeSecondBoundary(t *testing.T) {
+	for _, offset := range []time.Duration{0, 500 * time.Millisecond} {
+		t.Run(offset.String(), func(t *testing.T) {
+			db := openStore(t, 100)
+			second := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+			floor := second.Add(offset)
+			startMaintenanceDiscovery(t, db, floor)
+			// The mutable cursor must play no part in creation readiness.
+			if err := db.CommitDiscovery(t.Context(), "Acme/Project", floor.Add(time.Minute), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			now := floor.Add(-time.Nanosecond)
+			ready := second
+			if offset != 0 {
+				now = second.Add(time.Second - time.Nanosecond)
+				ready = second.Add(time.Second)
+			}
+			options := maintenanceRouteOptions(db)
+			options.Now = func() time.Time { return now }
+			posts := 0
+			options.CreateIssue = func(context.Context, config.Repo, string, string) (github.CreatedIssue, error) {
+				posts++
+				return github.CreatedIssue{Number: 23, Title: "Fixture"}, nil
+			}
+			handler := New(options)
+			create := func() *httptest.ResponseRecorder {
+				return maintenanceRouteRequest(handler, http.MethodPost, maintenanceCreateURL, maintenanceValidJSON, "boundary:fixture")
+			}
+			refused := create()
+			expectMaintenanceCode(t, refused, http.StatusConflict, "discovery_start_floor_not_reached")
+			if posts != 0 || !strings.Contains(refused.Body.String(), "same Idempotency-Key") {
+				t.Fatal("floor conflict sent a POST or omitted same-key recovery")
+			}
+			now = ready
+			expectMaintenanceCode(t, create(), http.StatusCreated, "")
+			if posts != 1 {
+				t.Fatalf("retry at %s sent %d POSTs, want 1", now, posts)
+			}
+		})
 	}
 }

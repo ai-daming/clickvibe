@@ -3,13 +3,19 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"modernc.org/sqlite"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -56,11 +62,14 @@ func (s *server) handleMaintenanceCreate(w http.ResponseWriter, r *http.Request)
 	// Consult the journal before checking current configuration so completed
 	// requests can still replay after their repository settings have changed.
 	identity := requestIdentityFor(r, body)
-	if result, found, err := s.lookupJournalCommitted(r.Context(), identity); s.respondMaintenanceReplay(w, result, found, err) {
+	if result, found, err := s.lookupJournalCommitted(r.Context(), identity); s.respondMaintenanceReplay(w, "idempotency journal lookup", result, found, err) {
 		return
 	}
 	repo, input, draft, ok := s.maintenanceDraft(w, r.Context(), body)
 	if !ok {
+		return
+	}
+	if !s.checkMaintenanceDiscovery(w, r.Context(), repo) {
 		return
 	}
 	if s.opts.CreateIssue == nil {
@@ -69,12 +78,13 @@ func (s *server) handleMaintenanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	// Recheck and commit the reservation before invoking GitHub. Holding a
 	// transaction across the call would block the Store's only connection.
-	if result, found, err := s.reserveJournal(r.Context(), identity); s.respondMaintenanceReplay(w, result, found, err) {
+	if result, found, err := s.reserveJournal(r.Context(), identity); s.respondMaintenanceReplay(w, "idempotency journal reservation", result, found, err) {
 		return
 	}
 	issue, err := s.opts.CreateIssue(r.Context(), repo, draft.Title, draft.Body)
 	result := s.maintenanceResult(repo, input, draft, issue, err)
 	if err := s.finalizeJournal(r.Context(), identity, result); err != nil {
+		logMaintenanceStoreError("idempotency journal finalization", err)
 		// Retain the actual remote result for this caller. A failed journal
 		// commit can leave the durable reservation pending.
 		w.Header().Set("Idempotency-Status", "unconfirmed")
@@ -82,7 +92,7 @@ func (s *server) handleMaintenanceCreate(w http.ResponseWriter, r *http.Request)
 	writeIdempotentResult(w, r.Method, result, false)
 }
 
-func (s *server) respondMaintenanceReplay(w http.ResponseWriter, result writeResult, found bool, err error) bool {
+func (s *server) respondMaintenanceReplay(w http.ResponseWriter, phase string, result writeResult, found bool, err error) bool {
 	switch {
 	case errors.Is(err, errIdempotencyPending):
 		writeError(w, http.StatusConflict, "idempotency_key_pending",
@@ -90,6 +100,7 @@ func (s *server) respondMaintenanceReplay(w http.ResponseWriter, result writeRes
 	case errors.Is(err, errIdempotencyMismatch):
 		s.mapError(w, err)
 	case err != nil:
+		logMaintenanceStoreError(phase, err)
 		writeError(w, http.StatusInternalServerError, "idempotency_journal_unavailable",
 			"Could not confirm or reserve the GitHub issue creation record. Check GitHub before attempting any new creation.")
 	case found:
@@ -98,6 +109,58 @@ func (s *server) respondMaintenanceReplay(w http.ResponseWriter, result writeRes
 		return false
 	}
 	return true
+}
+
+func (s *server) checkMaintenanceDiscovery(w http.ResponseWriter, ctx context.Context, repo config.Repo) bool {
+	if !repo.Enabled {
+		writeError(w, http.StatusConflict, "discovery_repo_disabled",
+			"Enable discovery for this repository, request a discovery scan, then retry with the same Idempotency-Key.")
+		return false
+	}
+	startedAt, err := s.store.DiscoveryStartedAt(ctx, repo.Repo)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusConflict, "discovery_not_initialized",
+			"First request a discovery scan for this repository. Once the scan initializes discovery, retry with the same Idempotency-Key.")
+	case err != nil:
+		logMaintenanceStoreError("discovery start floor lookup", err)
+		writeError(w, http.StatusInternalServerError, "discovery_cursor_unavailable",
+			"Could not read the discovery start floor. Check the daemon logs and restore local storage before retrying with the same Idempotency-Key.")
+	// GitHub reports created_at in whole seconds. A subsecond floor can
+	// exclude Issues created in the same second as the floor.
+	case startedAt.After(s.now().UTC().Truncate(time.Second)):
+		writeError(w, http.StatusConflict, "discovery_start_floor_not_reached",
+			"Wait until the UTC second containing the discovery start floor has elapsed, then retry with the same Idempotency-Key.")
+	default:
+		return true
+	}
+	return false
+}
+
+func logMaintenanceStoreError(phase string, err error) {
+	// Database error text can include values from a row or trigger. Use
+	// canonical diagnostics so request data and credentials cannot reach logs.
+	var dbErr *sqlite.Error
+	var cause string
+	switch {
+	case errors.Is(err, context.Canceled):
+		cause = context.Canceled.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		cause = context.DeadlineExceeded.Error()
+	case errors.Is(err, errReservationLost):
+		cause = errReservationLost.Error()
+	case errors.Is(err, sql.ErrTxDone):
+		cause = sql.ErrTxDone.Error()
+	case errors.As(err, &dbErr):
+		cause = sqlite.ErrorCodeString[dbErr.Code()]
+		if cause == "" {
+			cause = sqlite.ErrorCodeString[dbErr.Code()&0xff]
+		}
+		cause = fmt.Sprintf("SQLite code %d (%s)", dbErr.Code(), cause)
+	default:
+		cause = fmt.Sprintf("database operation failed (%T)", err)
+	}
+	log.Printf("maintenance issue %s: %s", phase, github.SummarizeDiagnostic(cause))
 }
 
 func readMaintenanceBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -206,8 +269,6 @@ func (s *server) maintenanceResult(repo config.Repo, input maintenance.Request, 
 
 	var warnings []string
 	switch {
-	case !repo.Enabled:
-		warnings = append(warnings, "Discovery is disabled for this repository.")
 	case s.opts.RequestScan == nil:
 		warnings = append(warnings, "The discovery scan trigger is unavailable.")
 	default:
