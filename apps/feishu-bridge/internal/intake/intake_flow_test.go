@@ -115,16 +115,27 @@ func Test311BackgroundCannotEstablishPendingPreflight(t *testing.T) {
 func Test311FreshScopeThenOwnerConfirmation(t *testing.T) {
 	fs, gh := newFakeStore(), &fakeGH{}
 	ag := &fakeAgent{results: []Result{
-		{Intent: IntentSupplement, Reply: "请核对", ScopeRestatement: "把网页控制台的 logo 换成新版，其余界面保持原样。"},
+		{Intent: IntentSupplement, Reply: "请继续说明。"},
+		{Intent: IntentSupplement, Reply: "请核对。", ScopeRestatement: "把 logo 放在 web-console 上"},
 		{Intent: IntentComplete, DecisionMessageID: "confirmed", DecisionSenderOpenID: "ou_req", Draft: pfValidDraft("更换 Logo")},
 	}}
 	s, _, _ := newTestService(t, fs, ag, gh)
 	in := pfSeedIntake(t, fs, "new-logo")
-	pfAddUser(t, fs, in.ID, "logo", in.RequesterOpenID, "把网页控制台的 logo 换成新版", false)
+	pfAddUser(t, fs, in.ID, "background", in.RequesterOpenID, "代码库里有 logo，dark/light 都有", false)
+	s.processIntake(t.Context(), in)
+	pfAddUser(t, fs, in.ID, "logo", in.RequesterOpenID, "把 logo 放在 web-console 上", false)
 	pfAddUser(t, fs, in.ID, "pace", in.RequesterOpenID, "继续", false)
 	s.processIntake(t.Context(), in)
-	if ag.callCount() != 1 || ag.calls[0].phase != phaseDiscussion || !ag.calls[0].checkRepo || len(gh.cfgDirs) != 0 {
-		t.Fatalf("pace word authorized extra work: phases=%+v GitHub=%v", ag.calls, gh.cfgDirs)
+	s.processIntake(t.Context(), in)
+	if ag.callCount() != 2 || ag.calls[0].phase != phaseDiscussion || ag.calls[0].checkRepo ||
+		ag.calls[1].phase != phaseDiscussion || ag.calls[1].checkRepo || len(gh.cfgDirs) != 0 {
+		t.Fatalf("discussion reached summary or repository work: calls=%+v GitHub=%v", ag.calls, gh.cfgDirs)
+	}
+	item, err := fs.OutboxItem(t.Context(), "notice:intake:"+in.ID+":scope:pace")
+	var payload store.OutboundPayload
+	if err != nil || item.Status != store.OutboxPending || unmarshalPayload(item.Payload, &payload) != nil ||
+		!strings.Contains(payload.Text, "把 logo 放在 web-console 上") || !strings.Contains(payload.Text, "确认建单") {
+		t.Fatalf("scope confirmation awaiting delivery = %+v, payload=%+v, err=%v", item, payload, err)
 	}
 	deliverFakeScopeByRoot(t, fs, in.RootMessageID, "pace")
 	add := time.Now().Add(-time.Second)
@@ -136,7 +147,7 @@ func Test311FreshScopeThenOwnerConfirmation(t *testing.T) {
 	}
 	s.processIntake(t.Context(), in)
 	s.processIntake(t.Context(), in)
-	if ag.callCount() != 2 || ag.calls[1].phase != phaseSummary || gh.createCount() != 1 || len(fs.completeLog) != 1 {
+	if ag.callCount() != 3 || ag.calls[2].phase != phaseSummary || gh.createCount() != 1 || len(fs.completeLog) != 1 {
 		t.Fatalf("confirmed phase sequence or replay mismatch: calls=%+v creates=%d binds=%d", ag.calls, gh.createCount(), len(fs.completeLog))
 	}
 }
@@ -183,7 +194,8 @@ func TestOpeningReceiptEnqueueFailureAndReplay(t *testing.T) {
 	var reply store.OutboundPayload
 	if len(items) != 1 || !strings.HasSuffix(items[0].Key, ":opening:first") ||
 		unmarshalPayload(items[0].Payload, &reply) != nil || reply.IntakeCard != nil || reply.ReplyTo != msg.MessageID ||
-		reply.Text == "" || len(f.msgs) != 1 || ag.callCount() != 0 {
+		reply.Text != "收到！欢迎用文字、截图或文件补充需求。补充完毕后，需求提出人可以告诉我创建 Issue。" ||
+		len(f.msgs) != 1 || ag.callCount() != 0 {
 		t.Fatalf("opening delivery/replay = %+v, payload=%+v, history=%+v, model=%d", items, reply, f.msgs, ag.callCount())
 	}
 }

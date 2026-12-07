@@ -40,6 +40,7 @@ func testLogger() *slog.Logger {
 type feishuFake struct {
 	mu            sync.Mutex
 	replies       []string // target message ids of /reply calls
+	textReplies   []string // serialized plain-text /reply content
 	reacts        [][2]string
 	creates       int
 	cards         []testCardWrite
@@ -101,6 +102,8 @@ func (f *feishuFake) handler() http.Handler {
 				if len(f.replies) > 1 {
 					messageID = fmt.Sprintf("om_sent_reply_%d", len(f.replies))
 				}
+			} else if body.Type == "text" {
+				f.textReplies = append(f.textReplies, body.Content)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"code":0,"msg":"ok","data":{"message_id":%q,"root_id":"om_root","thread_id":"om_thread"}}`, messageID)
@@ -1077,6 +1080,17 @@ func TestIntakeReceiptReactsOnceToEachAddressedMessage(t *testing.T) {
 	got := h.feishu.reactions()
 	if len(got) != 2 || got[0] != [2]string{first.MessageID, "OK"} || got[1] != [2]string{follow.MessageID, "OK"} {
 		t.Fatalf("acknowledgements = %v", got)
+	}
+	targets := h.feishu.replyTargets()
+	h.feishu.mu.Lock()
+	defer h.feishu.mu.Unlock()
+	var opening struct {
+		Text string `json:"text"`
+	}
+	if len(targets) != 1 || targets[0] != first.MessageID || len(h.feishu.textReplies) != 1 ||
+		json.Unmarshal([]byte(h.feishu.textReplies[0]), &opening) != nil ||
+		opening.Text != "收到！欢迎用文字、截图或文件补充需求。补充完毕后，需求提出人可以告诉我创建 Issue。" {
+		t.Fatalf("opening acknowledgement delivery = %v, text=%q", targets, opening.Text)
 	}
 }
 

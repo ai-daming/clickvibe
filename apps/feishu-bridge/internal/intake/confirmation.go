@@ -3,6 +3,9 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,28 +22,67 @@ func decisionText(text string) string {
 	return strings.ToLower(strings.TrimRight(strings.TrimSpace(text), "。！!"))
 }
 
-// Direct creation uses an anchored command with an explicit scope on the
-// same line. Quoted commands, code and generic acknowledgements fail closed.
-func directCreate(text string) bool {
-	text = strings.TrimSpace(text)
-	lower := strings.ToLower(text)
-	for _, denied := range []string{"不要建单", "别建单", "不建单", "不要新建", "别新建", "暂不", "先等等", "don't create", "do not create", "not create", "without creating"} {
-		if strings.Contains(lower, denied) {
-			return false
+var creationVetoPattern = regexp.MustCompile(
+	`(?:不要|别|暂缓|暂停|推迟|延后|暂不|先不|不必|不用|无需|不)\s*(?:急着|立即|马上|现在|去|帮我|真的)?\s*(?:建单|提单|开单|(?:提交|创建|新建|开|建)\s*(?:个|一个|这个|任何)?\s*(?:issue|工单))` +
+		`|(?:建单|开单|提单|创建\s*(?:个\s*)?(?:issue|工单)|新建\s*(?:个\s*)?(?:issue|工单))\s*(?:先等等|先等|等我|之后再说|延后|推迟|晚点|稍后|暂缓)` +
+		`|(?:等我确认|等待确认|等确认|确认后|以后|回头|晚点|稍后|待我确认)[^，。；！？,;.!?\r\n]{0,12}再\s*(?:建单|提单|开单|创建|新建)` +
+		`|\b(?:don['’]?t|do\s+not|never|not|without|avoid|defer|delay|postpone|hold\s+off(?:\s+(?:on|before))?|wait\s+(?:to|before))\s+(?:(?:actually|immediately|yet|now)\s+)?(?:creat(?:e|ing|ion)|fil(?:e|ing)|open(?:ing)?|submit(?:ting)?)\s+(?:(?:an?|the|this|any|a\s+new|a\s+github)\s+)?(?:issues?|tickets?|it)\b` +
+		`|\b(?:no\s+(?:(?:github|new)\s+)*issues?\s+(?:yet|for\s+now)|(?:create|file|open|submit)\s+(?:it|(?:an?|the)\s+issue)\s+(?:only\s+)?(?:later|after\s+(?:i|we)\s+confirm|once\s+(?:i|we)\s+confirm))\b`,
+)
+
+// A reference to "it" or a bare deferral can veto an otherwise direct
+// command. In ordinary discussion these phrases can describe the product.
+var directDeferralPattern = regexp.MustCompile(
+	`(?:^|[，。；！？,;.!?\n（(]|但(?:是)?)\s*(?:先等等|先等一下|先等一等|先缓缓|先不急|先放一放|稍等|暂不|等我确认|让我再想想)` +
+		`|(?:^|[，。；！？,;.!?\n（(]|但(?:是)?)\s*(?:暂时|现在|先)?\s*(?:不要|别|不|不用|不必)\s*(?:急着|立即|马上|现在|真的)?\s*(?:创建|新建|提交|建|开单)\s*(?:它|了|吧)?\s*(?:$|[，。；！？,;.!?\n）)]|等我|直到)` +
+		`|(?:^|[,;.!?\n(]|\b(?:but|though)\b)\s*(?:(?:but|actually|please|though)[,\s]+)*(?:wait\b|not\s+yet\b|hold\s+off\b|let\s+me\s+(?:think|confirm|check)\b|(?:don['’]?t|do\s+not)\s+(?:create|file|open|submit)\s*(?:$|[,;.!?\n)]|yet\b|until\b|for\s+now\b)|(?:defer|delay|postpone)\s+(?:(?:the|this)\s+)?(?:issue|ticket)\b)`,
+)
+
+func creationVeto(text string) bool {
+	return creationVetoPattern.MatchString(strings.ToLower(text))
+}
+
+func ownerCreationVeto(batch []store.Message, requester string) bool {
+	var directSeen bool
+	for _, row := range batch {
+		if row.SenderOpenID != requester || requester == "" {
+			continue
+		}
+		scope, direct := directScope(strings.TrimSpace(row.Text))
+		if direct {
+			directSeen = true
+		} else {
+			scope = row.Text
+		}
+		if creationVeto(row.Text) || (directSeen && directDeferralPattern.MatchString(strings.ToLower(scope))) {
+			return true
 		}
 	}
-	if strings.ContainsAny(text, "\r\n`>「」『』“”\"") {
-		return false
-	}
+	return false
+}
+
+func directScope(text string) (string, bool) {
+	lower := strings.ToLower(text)
 	for _, prefix := range []string{
 		"请新建 issue：", "请新建 issue:", "新建 issue：", "请直接创建 issue：", "请创建 issue：",
 		"create an issue: ", "create issue: ",
 	} {
-		if strings.HasPrefix(strings.ToLower(text), prefix) {
-			return concreteChange(text[len(prefix):])
+		if strings.HasPrefix(lower, prefix) {
+			return text[len(prefix):], true
 		}
 	}
-	return false
+	return "", false
+}
+
+// Direct creation uses an anchored command with an explicit scope on the
+// same line. Quoted commands, code and generic acknowledgements fail closed.
+func directCreate(text string) bool {
+	text = strings.TrimSpace(text)
+	if strings.ContainsAny(text, "\r\n`>「」『』“”\"") || creationVeto(text) {
+		return false
+	}
+	scope, ok := directScope(text)
+	return ok && !directDeferralPattern.MatchString(strings.ToLower(scope)) && concreteChange(scope)
 }
 
 // The repository-read gate is conservative. Unknown formulations stay in
@@ -99,7 +141,9 @@ func (s *Service) authorizeSummary(ctx context.Context, in store.Intake, req Req
 		}
 	}
 	auth := summaryAuthority{messageID: last.MessageID}
-	if in.DuplicateIssueKey == "" && directCreate(last.Text) && userCount == 1 && len(batch) == 1 {
+	repeat := s.repeatSummaryDecision(ctx, in, req, rows, batch)
+	if in.DuplicateIssueKey == "" && directCreate(last.Text) &&
+		((userCount == 1 && len(batch) == 1) || (repeat && userCount == len(batch))) {
 		return auth
 	}
 	for _, turn := range req.Turns {
@@ -107,18 +151,19 @@ func (s *Service) authorizeSummary(ctx context.Context, in store.Intake, req Req
 			return summaryAuthority{}
 		}
 	}
-	switch decisionText(last.Text) {
-	case confirmIssueText, "确认创建 issue", "就按这个范围建单", "按这个范围新建 issue", "confirm issue creation":
+	decision := decisionText(last.Text)
+	switch {
+	case scopeConfirmation(last.Text):
 		if in.DuplicateIssueKey != "" {
 			return summaryAuthority{}
 		}
-	case "沿用", "沿用已有 issue":
+	case decision == "沿用", decision == "沿用已有 issue":
 		auth.choice = DupChoiceReuse
 		auth.issueNumber = issueNumberFromKey(in.DuplicateIssueKey)
 		if auth.issueNumber <= 0 {
 			return summaryAuthority{}
 		}
-	case "新建", "新建 issue":
+	case decision == "新建", decision == "新建 issue":
 		auth.choice = DupChoiceNew
 	default:
 		return summaryAuthority{}
@@ -130,14 +175,18 @@ func (s *Service) authorizeSummary(ctx context.Context, in store.Intake, req Req
 		}
 		wantIntent = duplicateIntent
 	}
+	firstDecision := last
+	if repeat {
+		firstDecision = batch[0]
+	}
 	// Choose only the latest public assistant response before the decision.
-	// Every intervening user turn (including a file-only supplement) makes
-	// that earlier snapshot stale. The receipt supplies both independent
-	// bounds: admission position and sender-side time.
+	// Intervening user turns make that snapshot stale unless they form a
+	// verified sequence of repeats of a timed-out decision. The receipt
+	// supplies both bounds: admission position and sender-side time.
 	receiptPositions := make(map[string]int)
 	lastPosition := -1
 	for i, row := range rows {
-		if row.MessageID == last.MessageID {
+		if row.MessageID == firstDecision.MessageID {
 			lastPosition = i
 			break
 		}
@@ -167,10 +216,15 @@ func (s *Service) authorizeSummary(ctx context.Context, in store.Intake, req Req
 		}
 		key := "notice:intake:" + in.ID + ":scope:" + through
 		receipt, ok := receiptPositions[store.IntakeScopeReceiptMessageID(key)]
-		if !ok || !sentAfterReceipt(last, rows[receipt].CreatedAt.UnixMilli()) {
+		if !ok || !sentAfterReceipt(firstDecision, rows[receipt].CreatedAt.UnixMilli()) ||
+			!sentAfterReceipt(last, rows[receipt].CreatedAt.UnixMilli()) {
 			break
 		}
 		item, err := s.be.OutboxItem(ctx, key)
+		if err != nil && !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("could not read intake confirmation delivery", "intake", in.ID, "phase", "需求确认",
+				"error", ghDiagnostic(err.Error()))
+		}
 		var payload store.OutboundPayload
 		if err == nil && item.Status == store.OutboxSent && strings.TrimSpace(item.MessageID) != "" &&
 			item.Bot == in.Bot && item.ChatID == in.ChatID &&

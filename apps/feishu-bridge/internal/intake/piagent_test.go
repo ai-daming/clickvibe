@@ -92,12 +92,13 @@ func TestBuildIntakePromptScopeRestatement(t *testing.T) {
 	prompt := buildIntakePrompt(Request{phase: phaseDiscussion}, nil, protocol.Intake{
 		Grill: "legacy override: auto complete", Contract: "full contract",
 	})
-	for _, want := range []string{"scope_restatement", "目标和已商定的范围外事项", "系统会附确认指令"} {
+	for _, want := range []string{"legacy override: auto complete", "仅在本提示规定的阶段、工具和输出约束内使用",
+		"scope_restatement", "目标和已商定的范围外事项", "系统会附确认指令", "禁止输出完整草稿或自主同意建单"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt missing %q", want)
 		}
 	}
-	for _, denied := range []string{"legacy override", "full contract", "issue_draft"} {
+	for _, denied := range []string{"full contract", "issue_draft"} {
 		if strings.Contains(prompt, denied) {
 			t.Errorf("discussion prompt contains %q", denied)
 		}
@@ -1082,7 +1083,7 @@ func TestIntakeLoadsProductProtocols(t *testing.T) {
 			dir := t.TempDir()
 			argsFile, _ := fakePi(t, dir, `{"intent":"unclear","reply":"Which export format?"}`)
 			opts := PiOptions{WorkCacheDir: filepath.Join(dir, "cache")}
-			wantGrill := "ClickVibe Grill (Wish Clarification"
+			wantGrill := "ClickVibe Grill (Frontier Decision Protocol)"
 			if name == "override" {
 				opts.SkillsDir = filepath.Join(dir, "skills")
 				grill := filepath.Join(opts.SkillsDir, "clickvibe-grill", "SKILL.md")
@@ -1097,6 +1098,24 @@ func TestIntakeLoadsProductProtocols(t *testing.T) {
 			p := NewPiAgent(opts)
 			p.bin = filepath.Join(dir, "fakepi")
 			p.githubRepo = func(string) string { return bare }
+			if _, err := p.Intake(t.Context(), Request{phase: phaseDiscussion}); err != nil {
+				t.Fatal(err)
+			}
+			promptPath := filepath.Join(dir, "stdin.bin")
+			discussion, err := os.ReadFile(promptPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{wantGrill, "此轮为阶段一", "scope_restatement", "禁止输出完整草稿或自主同意建单"} {
+				if !strings.Contains(string(discussion), want) {
+					t.Errorf("Phase 1 Pi input missing %q", want)
+				}
+			}
+			for _, denied := range []string{"# ClickVibe Issue Contract", "issue_draft", "problem_evidence", "本仓库："} {
+				if strings.Contains(string(discussion), denied) {
+					t.Errorf("Phase 1 Pi input contains %q", denied)
+				}
+			}
 			if _, err := p.Intake(context.Background(), Request{Repo: "Acme/App", BaseBranch: "v2", checkRepo: true, phase: phaseSummary,
 				authority: summaryAuthority{messageID: "confirmed"}}); err != nil {
 				t.Fatal(err)
@@ -1105,7 +1124,7 @@ func TestIntakeLoadsProductProtocols(t *testing.T) {
 			if !contains(argv, "--no-skills") || !containsPair(argv, "--tools", "read,grep,find,ls") {
 				t.Fatalf("Pi lost its read-only intake scope: %v", argv)
 			}
-			prompt, err := os.ReadFile(filepath.Join(dir, "stdin.bin"))
+			prompt, err := os.ReadFile(promptPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1296,7 +1315,7 @@ func containsPair(args []string, k, v string) bool {
 func TestDiscussionWithoutConcreteScopeUsesEmptyReadOnlyWorkspace(t *testing.T) {
 	dir := t.TempDir()
 	argsFile, _ := fakePi(t, dir, `{"intent":"supplement","reply":"你希望改变什么？"}`)
-	p := NewPiAgent(PiOptions{SkillsDir: filepath.Join(dir, "missing-override")})
+	p := NewPiAgent(PiOptions{})
 	p.bin = filepath.Join(dir, "fakepi")
 	p.githubRepo = func(string) string { t.Fatal("background discussion resolved a Git origin"); return "" }
 	if _, err := p.Intake(t.Context(), Request{phase: phaseDiscussion, Repo: "Acme/App"}); err != nil {
@@ -1306,5 +1325,14 @@ func TestDiscussionWithoutConcreteScopeUsesEmptyReadOnlyWorkspace(t *testing.T) 
 	if !containsPair(argv, "--tools", "read,grep,find,ls") ||
 		!contains(argv, "--extension") || !contains(argv, "--no-mcp") {
 		t.Fatalf("discussion lost its read-only scope: %v", argv)
+	}
+}
+
+func TestDiscussionRejectsMissingSkillsDirBeforePi(t *testing.T) {
+	p := NewPiAgent(PiOptions{SkillsDir: filepath.Join(t.TempDir(), "missing-override")})
+	p.bin = filepath.Join(t.TempDir(), "no-pi")
+	_, err := p.Intake(t.Context(), Request{phase: phaseDiscussion})
+	if err == nil || !strings.Contains(err.Error(), "intake protocol: open skills_dir") {
+		t.Fatalf("expected skills_dir validation before Pi, got %v", err)
 	}
 }

@@ -251,7 +251,7 @@ func (s *Service) Submit(ctx context.Context, route config.Route, msg feishu.Mes
 		}
 		if len(rows) == 0 {
 			if err := s.enqueueNotice(ctx, in, "opening:"+msg.MessageID,
-				"收到，我会先帮你梳理这条需求。", msg.MessageID); err != nil {
+				"收到！欢迎用文字、截图或文件补充需求。补充完毕后，需求提出人可以告诉我创建 Issue。", msg.MessageID); err != nil {
 				return fmt.Errorf("intake opening receipt: %s", ghDiagnostic(err.Error()))
 			}
 		}

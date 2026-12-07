@@ -2,6 +2,7 @@ package intake
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,38 @@ func TestIntakePiFailureKeepsStderrPrivate(t *testing.T) {
 	_, err := p.runPi(t.Context(), t.TempDir(), piDedupeArgs(p.model), "p", nil, nil, nil)
 	if err == nil || !strings.HasSuffix(err.Error(), "(exit 1)") || strings.Contains(err.Error(), "provider stderr") {
 		t.Fatalf("intake/dedupe must keep the generic stderr-free reason, got %v", err)
+	}
+}
+
+func TestPiArchiveFailureRetainsBoundedRedactedCause(t *testing.T) {
+	bare := initOrigin(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	wrapper := filepath.Join(dir, "git")
+	script := `#!/bin/sh
+if [ "$3" = archive ]; then
+	printf '%s\n' 'cannot archive these objects' 'Authorization: Bearer secret-fixture' >&2
+	printf '%20000s' z >&2
+	exit 17
+fi
+	exec "${0%/*}/real-git" "$@"
+`
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(git, filepath.Join(dir, "real-git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	p := NewPiAgent(PiOptions{WorkCacheDir: filepath.Join(dir, "cache")})
+	p.githubRepo = func(string) string { return bare }
+	_, _, err = p.prepare(t.Context(), "acme/app", "v2", "")
+	if err == nil || !strings.Contains(err.Error(), "git archive failed: cannot archive these objects") ||
+		len(err.Error()) > 1024 || strings.Contains(err.Error(), "secret-fixture") || strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("unsafe or missing archive cause: %v", err)
 	}
 }
 

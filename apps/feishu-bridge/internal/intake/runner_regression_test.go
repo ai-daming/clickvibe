@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -214,7 +215,7 @@ func TestRegressionDedupeFailureKeepsBackoffAndSkipsCreateIssue(t *testing.T) {
 		DecisionMessageID: "om_done", DecisionSenderOpenID: "ou_req",
 	}}}
 	ag.dedupeFn = func(DedupeRequest) (DedupeResult, error) {
-		return DedupeResult{}, errors.New("dedupe down")
+		return DedupeResult{}, errors.New("dedupe down\nAuthorization: Bearer secret-fixture")
 	}
 	gh := &fakeGH{issues: []IssueRef{{Number: 7, Title: "similar", URL: "https://github.com/1b-coach/mr-1b/issues/7"}}}
 	svc, _, _ := newTestService(t, fs, ag, gh)
@@ -227,10 +228,15 @@ func TestRegressionDedupeFailureKeepsBackoffAndSkipsCreateIssue(t *testing.T) {
 	if _, err := fs.CreateIntake(context.Background(), in); err != nil {
 		t.Fatal(err)
 	}
+	const direct = "请新建 Issue：修复登录按钮无效"
 	if _, err := fs.AddMessage(context.Background(), store.Message{
 		IntakeID: in.ID, MessageID: "om_done", SenderOpenID: "ou_req",
-		Role: RoleUser, Text: "请新建 Issue：修复登录按钮无效", CreatedAt: time.Now().Add(-time.Second),
+		Role: RoleUser, Text: direct, CreatedAt: time.Now().Add(-time.Second),
 	}); err != nil {
+		t.Fatal(err)
+	}
+	anchor := intakeCardKey(in.ID, "om_done")
+	if err := svc.enqueueIntakeCard(t.Context(), &in, anchor, "", store.IntakeCard{Anchor: anchor}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,6 +254,18 @@ func TestRegressionDedupeFailureKeepsBackoffAndSkipsCreateIssue(t *testing.T) {
 	got, err := fs.IntakeByID(context.Background(), in.ID)
 	if err != nil || got.State != StateCollecting {
 		t.Fatalf("intake state = %v (err=%v), want collecting", got, err)
+	}
+	item, err := fs.OutboxItem(t.Context(), anchor+"/dedupe-retry")
+	var payload store.OutboundPayload
+	if err != nil || json.Unmarshal(item.Payload, &payload) != nil ||
+		!strings.Contains(payload.Text, "相似 Issue 核对未完成（dedupe down") ||
+		strings.ContainsAny(payload.Text, "\r\n") || strings.Contains(payload.Text, "secret-fixture") {
+		t.Fatalf("unsafe or missing dedupe cause: %q err=%v", payload.Text, err)
+	}
+	pfAddUser(t, fs, in.ID, "repeat", in.RequesterOpenID, direct, false)
+	svc.processIntake(t.Context(), in)
+	if ag.callCount() != 2 || ag.calls[1].phase != phaseDiscussion || gh.attempts != 0 {
+		t.Fatalf("dedupe failure authorized a summary retry: calls=%+v attempts=%d", ag.calls, gh.attempts)
 	}
 }
 

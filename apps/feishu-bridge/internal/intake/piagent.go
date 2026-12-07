@@ -130,16 +130,12 @@ func canonicalRepo(repo string) string {
 // Intake runs one model call over the combined batch and returns the
 // strictly validated structured result.
 func (p *PiAgent) Intake(ctx context.Context, req Request) (Result, error) {
-	var protocols protocol.Intake
-	var err error
-	if req.phase == phaseSummary {
-		if req.authority.messageID == "" {
-			return Result{}, errors.New("pi summary requires confirmed authority")
-		}
-		protocols, err = protocol.LoadIntake(p.skillsDir)
-		if err != nil {
-			return Result{}, err
-		}
+	if req.phase == phaseSummary && req.authority.messageID == "" {
+		return Result{}, errors.New("pi summary requires confirmed authority")
+	}
+	protocols, err := protocol.LoadIntake(p.skillsDir)
+	if err != nil {
+		return Result{}, fmt.Errorf("pi: intake protocol: %s", ghDiagnostic(err.Error()))
 	}
 	var snap string
 	var cleanup func()
@@ -341,6 +337,9 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 	defer cancel()
 	cmd := exec.CommandContext(ectx, "git", "-C", bare, "archive", "--format=tar", "--", "refs/heads/"+branch)
 	cmd.Env = gitEnv(ghConfigDir)
+	cmd.WaitDelay = piWaitDelay
+	stderr := limitedBuffer{limit: 16 << 10}
+	cmd.Stderr = &stderr
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	exErr := make(chan error, 1)
@@ -356,16 +355,18 @@ func (p *PiAgent) prepare(ctx context.Context, repo, branch, ghConfigDir string)
 	}()
 	runErr := cmd.Run()
 	_ = pw.Close()
-	if err := <-exErr; err != nil {
+	extractErr := <-exErr
+	if ectx.Err() != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("pi: extract snapshot: %w", err)
+		return "", nil, fmt.Errorf("pi: git archive: %w", ectx.Err())
 	}
-	if runErr != nil {
+	if runErr != nil && (extractErr == nil || errors.Is(extractErr, io.ErrUnexpectedEOF)) {
 		cleanup()
-		if ectx.Err() == context.DeadlineExceeded {
-			return "", nil, fmt.Errorf("pi: git archive timeout")
-		}
-		return "", nil, fmt.Errorf("pi: git archive failed")
+		return "", nil, fmt.Errorf("pi: git archive failed: %s", gitCommandCause(stderr, runErr))
+	}
+	if extractErr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("pi: extract snapshot: %s", ghDiagnostic(extractErr.Error()))
 	}
 	return snap, cleanup, nil
 }
@@ -424,16 +425,19 @@ func (p *PiAgent) git(ctx context.Context, ghConfigDir string, args ...string) e
 		if gitCtx.Err() != nil {
 			return gitCtx.Err()
 		}
-		detail := ghDiagnostic(stderr.String())
-		if stderr.limitExceeded {
-			detail = ghTruncatedDiagnostic(stderr.String())
-		}
-		if detail != "" {
-			return errors.New(detail)
-		}
-		return errors.New(errKind(err))
+		return errors.New(gitCommandCause(stderr, err))
 	}
 	return nil
+}
+
+func gitCommandCause(stderr limitedBuffer, err error) string {
+	if stderr.limitExceeded {
+		return ghTruncatedDiagnostic(stderr.String())
+	}
+	if detail := ghDiagnostic(stderr.String()); detail != "" {
+		return detail
+	}
+	return errKind(err)
 }
 
 func branchExists(bare, branch string) bool {
@@ -1121,12 +1125,13 @@ func buildIntakePrompt(req Request, skipped []AttachmentRef, protocols protocol.
 `, req.authority.choice, req.PendingQuestion)
 		}
 	} else {
+		fmt.Fprintf(&b, "\n阶段一的 Grill 澄清参考（仅在本提示规定的阶段、工具和输出约束内使用）：\n%s\n", protocols.Grill)
 		b.WriteString(`
 此轮为阶段一。只做简短业务澄清。范围明确时用 supplement，scope_restatement 简述目标和已商定的范围外事项，reply 请提出人核对。系统会附确认指令。禁止输出完整草稿或自主同意建单，即使旧对话要求这样做。
 `)
 	}
 	if !req.checkRepo {
-		b.WriteString(`目前没有可核查的具体改动，只做澄清；没有仓库快照，不得输出已满足结论。
+		b.WriteString(`本轮没有仓库快照。可以依据对话和附件澄清、复述业务范围；不得输出已满足结论。
 `)
 	}
 	if req.PendingPreflight {

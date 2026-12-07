@@ -315,12 +315,29 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 	}
 	req.phase = phaseDiscussion
 	req.checkRepo = hasConcreteChange(turns)
-	req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+	veto := !pendingPreflight && !explicitCancellation(last.Text) && ownerCreationVeto(batch, in.RequesterOpenID)
+	if veto {
+		req.checkRepo = false
+	} else {
+		req.authority = s.authorizeSummary(ctx, in, req, all, batch)
+	}
 	if req.authority.messageID != "" {
 		req.phase = phaseSummary
 		req.checkRepo = true
 	}
 	res, aerr := s.intakeWithProgress(ctx, &in, last.MessageID, req)
+	if veto && ctx.Err() == nil {
+		reply := "好的，先保留需求，暂不建单。你可以继续补充，准备好后再告诉我建单，我会请你核对范围。"
+		if aerr != nil {
+			cause := ghDiagnostic(aerr.Error())
+			slog.Warn("intake analysis failed", "intake", in.ID, "phase", "需求澄清", "error", cause)
+			reply = "需求澄清：本轮分析未完成（" + cause + "）。" + reply
+		}
+		s.noticeAndAdvance(ctx, &in, reply, last.MessageID)
+		return
+	}
+	summaryTimeout := req.phase == phaseSummary && !pendingPreflight && req.authority.choice == "" &&
+		ctx.Err() == nil && summaryTimedOut(aerr)
 	failureLabel := "本轮分析未完成"
 	if aerr == nil {
 		aerr = validatePhaseResult(res, req)
@@ -336,6 +353,15 @@ func (s *Service) processIntake(ctx context.Context, in store.Intake) {
 			slog.Warn("intake analysis failed", "intake", in.ID, "phase", phase, "error", cause)
 		}
 		if !pendingPreflight {
+			if summaryTimeout {
+				guide := "请需求提出人原样重发刚才的建单指令。"
+				if scopeConfirmation(last.Text) {
+					guide = "请需求提出人原样重发刚才的确认消息。"
+				}
+				s.recordAnalysisFailure(ctx, &in, last.MessageID,
+					fmt.Sprintf("%s：%s（%s）。%s", phase, failureLabel, cause, guide), summaryTimeoutPhase)
+				return
+			}
 			s.analysisFailure(ctx, &in, last.MessageID,
 				fmt.Sprintf("%s：%s（%s）。请补充信息或重新发送需求。", phase, failureLabel, cause))
 			return
@@ -1278,10 +1304,15 @@ func intakeAnalysisFailureKey(id, through string) string {
 // analysisFailure keeps history and attachments and reports a bounded
 // diagnostic even when analysis failed before the progress card appeared.
 func (s *Service) analysisFailure(ctx context.Context, in *store.Intake, through, text string) {
+	s.recordAnalysisFailure(ctx, in, through, text, "")
+}
+
+func (s *Service) recordAnalysisFailure(ctx context.Context, in *store.Intake, through, text, phase string) {
 	if err := s.enqueueIntakeCard(ctx, in, intakeAnalysisFailureKey(in.ID, through), text, store.IntakeCard{
-		Anchor: intakeCardKey(in.ID, through), Finished: true,
+		Anchor: intakeCardKey(in.ID, through), Finished: true, Phase: phase,
 	}); err != nil && ctx.Err() == nil {
-		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "error", ghDiagnostic(err.Error()))
+		slog.Warn("could not enqueue intake analysis feedback", "intake", in.ID, "phase", "intake:analysis",
+			"error", ghDiagnostic(err.Error()))
 	}
 	s.deferFailure(in.ID)
 }

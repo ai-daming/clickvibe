@@ -1,13 +1,90 @@
 package intake
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/feishu"
+	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
+
+const summaryTimeoutPhase = "intake-summary-timeout"
+
+func scopeConfirmation(text string) bool {
+	switch decisionText(text) {
+	case confirmIssueText, "确认创建 issue", "就按这个范围建单", "按这个范围新建 issue", "confirm issue creation":
+		return true
+	}
+	return false
+}
+
+func summaryTimedOut(err error) bool {
+	if err == nil {
+		return false
+	}
+	cause := strings.TrimPrefix(err.Error(), "pi: ")
+	return errors.Is(err, context.DeadlineExceeded) || strings.HasPrefix(cause, "timeout after ")
+}
+
+// A retry only carries forward a pre-write timeout of the preceding exact
+// decision. All the pending user messages must be copies of that decision.
+// The initial direct request may have files. A repeat cannot introduce any.
+func (s *Service) repeatSummaryDecision(ctx context.Context, in store.Intake, req Request, rows, batch []store.Message) bool {
+	if req.PendingPreflight || in.DuplicateIssueKey != "" || len(batch) < 2 {
+		return false
+	}
+	last := batch[len(batch)-1]
+	direct := directCreate(last.Text)
+	if !direct && !scopeConfirmation(last.Text) {
+		return false
+	}
+	for _, row := range batch {
+		if row.SenderOpenID != in.RequesterOpenID || row.Text != last.Text {
+			return false
+		}
+	}
+	// A public reply or handled user message after the first decision
+	// invalidates the retry, even when it is outside the pending batch.
+	started := false
+	for _, row := range rows {
+		if row.MessageID == batch[0].MessageID {
+			started = true
+		}
+		if row.MessageID == last.MessageID {
+			break
+		}
+		if started && ((row.Role == RoleUser && row.Handled) ||
+			(row.Role == RoleAssistant && row.Intent != store.IntakeScopeReceiptIntent && row.Intent != store.PreflightReceiptIntent)) {
+			return false
+		}
+	}
+	// All unhandled user turns in this request are the entries in batch.
+	for _, turn := range req.Turns {
+		if turn.Role == RoleUser && !turn.Handled && len(turn.Attachments) > 0 &&
+			(!direct || turn.MessageID != batch[0].MessageID) {
+			return false
+		}
+	}
+	previous := batch[len(batch)-2].MessageID
+	item, err := s.be.OutboxItem(ctx, intakeAnalysisFailureKey(in.ID, previous))
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && ctx.Err() == nil {
+			slog.Warn("could not read summary timeout outcome", "intake", in.ID,
+				"phase", "建单摘要", "error", ghDiagnostic(err.Error()))
+		}
+		return false
+	}
+	var payload store.OutboundPayload
+	return item.Bot == in.Bot && item.ChatID == in.ChatID &&
+		json.Unmarshal(item.Payload, &payload) == nil && payload.ReplyTo == in.RootMessageID &&
+		payload.IntakeCard != nil && payload.IntakeCard.Anchor == intakeCardKey(in.ID, previous) &&
+		payload.IntakeCard.Finished && payload.IntakeCard.Phase == summaryTimeoutPhase
+}
 
 // Discussion has its own wire format so draft and duplicate fields are
 // rejected even if Pi sends them as null or empty.
@@ -51,7 +128,7 @@ func validatePhaseResult(res Result, req Request) error {
 		if res.Intent == IntentComplete || res.Draft != nil || res.DuplicateChoice != "" || res.DuplicateIssue != 0 {
 			return errors.New("discussion cannot draft or authorize issue creation")
 		}
-		if res.ScopeRestatement != "" && (res.Intent != IntentSupplement || !req.checkRepo ||
+		if res.ScopeRestatement != "" && (res.Intent != IntentSupplement ||
 			strings.TrimSpace(res.ScopeRestatement) == "" || strings.TrimSpace(res.Reply) == "" ||
 			!feishu.FitsPlainOutgoingBudget(scopeReplyText(res))) {
 			return errors.New("invalid scope restatement")
