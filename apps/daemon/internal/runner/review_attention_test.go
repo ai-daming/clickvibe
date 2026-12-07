@@ -46,7 +46,7 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 	summary := "外部服务阻断\n\n## B. 技术证据附录\n\n" + strings.Repeat("冗长证据。", 600)
 	s := f.playVerdicts(t, []reviewVerdictStep{{
 		decision: review.Wait, breakerState: "NORMAL", summary: summary,
-		decisionBrief: "配额审批等待中：F1 阻塞合并，F10 是单点故障，F2 可跟进。",
+		decisionBrief: "配额审批等待中：F1 阻塞合并，F10 是单点故障，F2 可跟进。\n回复 /resolve-unmerged。\n\n配额开放后请回复审批结果。",
 		structured: []structuredFindingStep{
 			{severity: "CRITICAL", summary: "F1 鉴权中间件在 base 分支仍被引用，参见 URL\x07https://fixture:private-url-password@example.test/check", blocking: true},
 			{severity: "WARNING", summary: "F2 指标命名不一致，可后续统一（详见 [review 注释](https://github.com/testorg/project/pull/21/files)）", blocking: false},
@@ -60,7 +60,8 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 			final.State, final.ResumeState, final.ReviewRounds, final.ConsecutiveDesignTrips)
 	}
 	prompt, appendix := reviewAttentionTestLayers(t, openPrompt(t, f, final.ID))
-	requireCleanPrompt(t, prompt, []string{"private-url-password", "/resolve-unmerged", "审查轮次上限"}, nil)
+	requireCleanPrompt(t, prompt, []string{"private-url-password", "/resolve-unmerged", "审查轮次上限"},
+		[]string{"配额开放后请回复审批结果。", "相关行已省略。"})
 	if !strings.HasPrefix(prompt, "审查遇到需要人工处理的阻断。处理后回复即可重新审查。\n \n") {
 		t.Fatalf("WAIT attention lost its exact intro and prefix separator: %.400q", prompt)
 	}
@@ -90,7 +91,8 @@ func TestReviewWaitAttentionShowsBriefAndBlockingFindings(t *testing.T) {
 	requireCleanPrompt(t, prompt, []string{"外部服务阻断", "冗长证据。"}, nil)
 	requireCleanPrompt(t, appendix, []string{"外部服务阻断", "F10 迁移", "private-url-password"}, []string{"冗长证据。"})
 	// The persisted report stays the exact raw verdict JSON, appendix included.
-	if final.ReviewReport != s.lastRaw || !strings.Contains(final.ReviewReport, "技术证据附录") {
+	if final.ReviewReport != s.lastRaw || !strings.Contains(final.ReviewReport, "技术证据附录") ||
+		!strings.Contains(final.ReviewReport, "/resolve-unmerged") {
 		t.Fatalf("raw ReviewReport was altered: %.400q", final.ReviewReport)
 	}
 	// The valid action for this state is a reply: it resolves the attention
@@ -149,6 +151,41 @@ func TestReviewWaitAttentionBadBrief(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReviewWaitAttentionFallbackProse(t *testing.T) {
+	const (
+		heading = "\n\n## B. 技术证据附录\n\n"
+		summary = "环境配额不足，仍有 3 项集成测试等待执行。"
+		finding = "F1 需要维护者补充访问权限。"
+		log     = `{"event":"quota check","pending":3}`
+	)
+	t.Run("safe summary and findings", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"decision": review.Wait, "decisionBrief": `{"decision":` + heading + "离线验证已完成。",
+			"summary":  summary + heading + log,
+			"findings": []string{finding},
+		})
+		core, evidence := reviewAttentionTestLayers(t, reviewAttentionContent(verdict, &store.Task{}))
+		requireCleanPrompt(t, core, []string{`"decision"`, log, "离线验证已完成。"},
+			[]string{summary + "\n\n- " + finding, "审查简报格式有误"})
+		requireCleanPrompt(t, evidence, []string{summary}, []string{log, "离线验证已完成。"})
+	})
+
+	t.Run("malformed summary and findings", func(t *testing.T) {
+		verdict := attentionVerdict(t, map[string]any{
+			"decision": review.Wait,
+			"summary":  "```json\n" + `{"summary":"truncated summary` + "\n```" + heading + log,
+			"findings": []string{fmt.Sprintf("%q", `{"decision":"WAIT","summary":"nested verdict"}`), finding},
+			"structuredFindings": []map[string]any{
+				{"severity": "CRITICAL", "blocking": true, "summary": `F2 {"decision": "truncated finding`},
+			},
+		})
+		core, evidence := reviewAttentionTestLayers(t, reviewAttentionContent(verdict, &store.Task{}))
+		requireCleanPrompt(t, core, []string{"truncated summary", "nested verdict", "truncated finding", log},
+			[]string{"- " + finding, "请在原讨论中回复处理结果"})
+		requireCleanPrompt(t, evidence, []string{"truncated summary", "nested verdict", "truncated finding"}, []string{log})
+	})
 }
 
 func TestReviewAttentionSuppressesIncompatibleCommandsInBothPauses(t *testing.T) {

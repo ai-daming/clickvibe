@@ -312,7 +312,19 @@ var (
 	// accepts a reply and rejects these control commands.
 	reviewPauseCommand    = regexp.MustCompile(`(?i)(^|[^a-z0-9_/.-])/(?:approve|merge|resume|steer|cancel|resolve[-_]unmerged|retry[-_]merge)($|[^a-z0-9_/-])`)
 	embeddedReviewVerdict = regexp.MustCompile(`(?i)\\*"decision\\*"\s*:\s*\\*"(?:wait|approve|changes_required)\\*"`)
+	reviewVerdictObject   = regexp.MustCompile(`(?i)\{\s*\\*"(?:decision|baseline|breakerState|scopeAudit|decisionBrief|structuredFindings)\\*"\s*:`)
 )
+
+// A WAIT main section is prose. Reject standalone JSON objects, including
+// truncated and string-encoded ones, and embedded verdicts before bounding.
+func malformedReviewProse(text string) bool {
+	body := strings.TrimLeft(text, "\"\\`~ \t\n")
+	if header, rest, ok := strings.Cut(body, "\n"); ok && strings.EqualFold(strings.TrimSpace(header), "json") {
+		body = strings.TrimSpace(rest)
+	}
+	body = strings.TrimSpace(strings.TrimLeft(body, "["))
+	return strings.HasPrefix(body, "{") || reviewVerdictObject.MatchString(text) || embeddedReviewVerdict.MatchString(text)
+}
 
 // Use the normal attention sanitizer before inspecting text that will be
 // displayed. Keep the original verdict for the durable review report.
@@ -324,17 +336,24 @@ func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string) {
 		return "", "", "审查未提供供人工处理的简报。"
 	case sanitized == "":
 		return "", "", "审查简报引用了私下提供的内容，已省略。"
-	case embeddedReviewVerdict.MatchString(main) || strings.HasPrefix(strings.TrimLeft(main, `"\`), "{") ||
+	case malformedReviewProse(main) ||
 		strings.HasPrefix(main, "```") || strings.HasPrefix(main, "~~~"):
-		return "", "", "审查简报格式有误，无法从中确认阻断原因。"
+		return "", evidence, "审查简报格式有误，无法从中确认阻断原因。"
 	case main == "":
 		reason = "审查简报只提供了技术证据，缺少供人工处理的说明。"
-	case reviewPauseCommand.MatchString(main):
-		return "", evidence, "审查简报包含此阶段无法执行的命令，已省略。"
-	case utf8.RuneCountInString(main) > reviewBriefLimit:
-		reason = "审查简报超出显示长度，部分内容已截断。"
-	case strings.Contains(main, "[REDACTED]"):
-		reason = "审查简报中的敏感信息已隐藏。"
+	default:
+		if reviewPauseCommand.MatchString(main) {
+			lines := slices.DeleteFunc(strings.Split(main, "\n"), reviewPauseCommand.MatchString)
+			main = strings.TrimSpace(strings.Join(lines, "\n"))
+			if malformedReviewProse(main) {
+				return "", evidence, "审查简报格式有误，无法从中确认阻断原因。"
+			}
+			reason = "审查简报包含此阶段无法执行的命令，相关行已省略。"
+		} else if utf8.RuneCountInString(main) > reviewBriefLimit {
+			reason = "审查简报超出显示长度，部分内容已截断。"
+		} else if strings.Contains(main, "[REDACTED]") {
+			reason = "审查简报中的敏感信息已隐藏。"
+		}
 	}
 	return main, evidence, reason
 }
@@ -645,6 +664,10 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 
 	var entries []findingEntry
 	seen := make(map[string]bool)
+	usable := func(text string) bool {
+		return text != "" && !reviewPauseCommand.MatchString(text) &&
+			(verdict.Decision != review.Wait || !malformedReviewProse(text))
+	}
 	add := func(text, id string, blocking bool) {
 		// References take precedence, with blockers first within each group.
 		priority := 0
@@ -659,7 +682,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	}
 
 	for _, finding := range verdict.StructuredFindings {
-		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" && !reviewPauseCommand.MatchString(text) {
+		if text := sanitizeAttentionComponent(finding.Summary, task); usable(text) {
 			blocking := finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL")
 			add(text, reviewFindingID(text), blocking)
 		}
@@ -669,7 +692,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	hasStructured := len(entries) > 0
 	for _, finding := range verdict.Findings {
 		text := sanitizeAttentionComponent(finding, task)
-		if text == "" || reviewPauseCommand.MatchString(text) {
+		if !usable(text) {
 			continue
 		}
 		id := reviewFindingID(text)
@@ -778,7 +801,7 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 	}
 	summary := sanitizeAttentionComponent(verdict.Summary, task)
 	mainSummary, summaryEvidence := splitReviewAppendix(summary)
-	if reviewPauseCommand.MatchString(mainSummary) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(mainSummary)) {
+	if reviewPauseCommand.MatchString(mainSummary) || (verdict.Decision == review.Wait && malformedReviewProse(mainSummary)) {
 		mainSummary = ""
 	}
 	if reviewPauseCommand.MatchString(briefEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(briefEvidence)) {
@@ -792,15 +815,20 @@ func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
 	if mainBrief != "" {
 		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
 	}
-	if findings := reviewFindingsSection(verdict, task, mainBrief); findings != "" {
+	findings := reviewFindingsSection(verdict, task, mainBrief)
+	if mainBrief == "" && mainSummary != "" && (verdict.Decision == review.Wait || findings == "") {
+		limit := reviewSummaryLimit
+		if findings != "" {
+			// Share the same main-block budget as a brief with findings.
+			limit = reviewBriefLimit
+		}
+		sections = append(sections, boundReviewMarkdown(mainSummary, limit))
+	}
+	if findings != "" {
 		sections = append(sections, findings)
 	}
-	if len(sections) == 0 {
-		if mainSummary != "" {
-			sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
-		} else if reason == "" {
-			sections = append(sections, reviewAttentionFallback)
-		}
+	if len(sections) == 0 && reason == "" {
+		sections = append(sections, reviewAttentionFallback)
 	}
 	if reason != "" {
 		sections = append(sections, reason+" "+reviewWaitReplyGuide)
