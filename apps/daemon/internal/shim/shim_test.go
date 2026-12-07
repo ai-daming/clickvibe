@@ -822,7 +822,8 @@ func TestEndpointLossReportsJournalFailure(t *testing.T) {
 	}
 }
 
-func TestServeEndpointReturnsAcceptError(t *testing.T) {
+func endpointTestServer(t *testing.T) (*server, *net.UnixListener, ownedPath) {
+	t.Helper()
 	dir := shortTempDir(t)
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
@@ -832,7 +833,7 @@ func TestServeEndpointReturnsAcceptError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
+	t.Cleanup(func() { _ = lock.Close() })
 	lockInfo, err := lock.Stat()
 	if err != nil {
 		t.Fatal(err)
@@ -843,7 +844,7 @@ func TestServeEndpointReturnsAcceptError(t *testing.T) {
 		t.Fatal(err)
 	}
 	listener.SetUnlinkOnClose(false)
-	defer listener.Close()
+	t.Cleanup(func() { _ = listener.Close() })
 	socketInfo, err := os.Lstat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -854,16 +855,167 @@ func TestServeEndpointReturnsAcceptError(t *testing.T) {
 			dir:  ownedPath{"state directory", dir, dirInfo},
 			lock: ownedPath{"state lock", lock.Name(), lockInfo},
 		},
-		exitDone: make(chan struct{}), reaping: true,
+		exitDone: make(chan struct{}), ackCh: make(chan struct{}),
 	}
+	return s, listener, ownedPath{"control socket", path, socketInfo}
+}
+
+func TestServeEndpointReturnsAcceptError(t *testing.T) {
+	s, listener, socket := endpointTestServer(t)
+	s.reaping = true
 	close(s.exitDone)
 	if err := listener.SetDeadline(time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	err = s.serveEndpoint(listener, ownedPath{"control socket", path, socketInfo}, nil)
+	err := s.serveEndpoint(listener, socket, nil)
 	if err == nil || !strings.Contains(err.Error(), "accept control connection:") ||
-		!strings.Contains(err.Error(), os.ErrDeadlineExceeded.Error()) || strings.Contains(err.Error(), path) {
+		!strings.Contains(err.Error(), os.ErrDeadlineExceeded.Error()) || strings.Contains(err.Error(), socket.path) {
 		t.Fatalf("serve after accept deadline: %v", err)
+	}
+}
+
+type scriptedAcceptListener struct {
+	net.Listener
+	accept func() (net.Conn, error)
+}
+
+func (l scriptedAcceptListener) Accept() (net.Conn, error) { return l.accept() }
+
+func TestServeEndpointRecoversAcceptWithoutStoppingLiveChild(t *testing.T) {
+	s, listener, socket := endpointTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	j, err := openJournal(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = j.close() })
+	s.j = j
+	s.conns = make(map[net.Conn]int)
+	s.meta.ProtocolVersion = ProtocolVersion
+	s.meta.ShimPID = os.Getpid()
+	s.meta.ShimStartTime, err = sysproc.ProcessMarker(ctx, s.meta.ShimPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, stdin, stdout, stderr, err := spawnChild(launchConfig{Path: "/bin/sleep", Args: []string{"6"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin, s.stdout, s.stderr = stdin, stdout, stderr
+	s.childPID, s.childGroup, s.meta.ChildPID = child.Process.Pid, child.Process.Pid, child.Process.Pid
+	s.childMarker, err = sysproc.ProcessMarker(ctx, s.childPID)
+	s.meta.ChildStartTime = s.childMarker
+	outDone, errDone := make(chan error, 1), make(chan error, 1)
+	go pump(stdout, streamStdout, j, outDone)
+	go pump(stderr, streamStderr, j, errDone)
+	go s.awaitChild(child, outDone, errDone)
+
+	failures := []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ECONNABORTED}
+	injected := scriptedAcceptListener{listener, func() (net.Conn, error) {
+		if len(failures) == 0 {
+			return listener.Accept()
+		}
+		err := failures[0]
+		failures = failures[1:]
+		return nil, &net.OpError{Op: "accept", Net: "unix", Err: os.NewSyscallError("accept", err)}
+	}}
+	served := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		served <- s.serveEndpoint(injected, socket, child)
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			t.Error("shim did not finish after closing test listener")
+		}
+	})
+	if err != nil {
+		t.Fatalf("inspect test child: %v", err)
+	}
+
+	client, err := Attach(ctx, *s.meta)
+	if err != nil {
+		t.Fatalf("attach after injected accept failures: %v", err)
+	}
+	defer client.Close()
+	status, err := client.Status(ctx)
+	if err != nil || !status.Alive {
+		t.Fatalf("status after accept recovery: %+v, error=%v", status, err)
+	}
+	if matches, err := sysproc.ProcessMatches(ctx, s.childPID, s.childMarker); err != nil || !matches {
+		t.Fatalf("original child after accept recovery: alive=%t, error=%v", matches, err)
+	}
+	if err := client.Signal(ctx, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	exit, err := client.Subscribe(ctx, 0, func(Frame) error { return nil })
+	if err != nil || exit.Signal != "TERM" {
+		t.Fatalf("exit after explicit signal: %+v, error=%v", exit, err)
+	}
+	if err := client.AckExit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("serve after recovery and ack: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestServeEndpointShutsDownDuringAcceptBackoff(t *testing.T) {
+	for _, ack := range []bool{true, false} {
+		name := "TTL"
+		if ack {
+			name = "ack"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, listener, socket := endpointTestServer(t)
+			s.reaping = true
+			if !ack {
+				s.opts.exitTTL = 20 * time.Millisecond
+			}
+			first := true
+			stopInjection := make(chan struct{})
+			injected := scriptedAcceptListener{listener, func() (net.Conn, error) {
+				if first {
+					first = false
+					close(s.exitDone)
+					if ack {
+						close(s.ackCh)
+					}
+				}
+				select {
+				case <-stopInjection:
+					return nil, syscall.EBADF
+				default:
+					return nil, syscall.EMFILE
+				}
+			}}
+			served := make(chan error, 1)
+			go func() { served <- s.serveEndpoint(injected, socket, nil) }()
+			select {
+			case err := <-served:
+				if err != nil {
+					t.Fatalf("shutdown during recoverable accept failures: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				close(stopInjection)
+				select {
+				case err := <-served:
+					t.Fatalf("shutdown waited for a terminal accept error: %v", err)
+				case <-time.After(time.Second):
+					t.Fatal("serve did not return after a terminal accept error")
+				}
+			}
+		})
 	}
 }
 
@@ -1336,5 +1488,26 @@ func TestClientClosePermanentAndAfterFuncCancelled(t *testing.T) {
 	// Close stays permanent, also for subscribe.
 	if _, err := c.Subscribe(context.Background(), 0, func(Frame) error { return nil }); err == nil {
 		t.Fatal("post-Close Subscribe succeeded")
+	}
+}
+
+func TestDefinitiveOwnershipLossClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"wrapped ENOENT", fmt.Errorf("inspect lock: %w", &os.PathError{Op: "lstat", Path: "/x", Err: syscall.ENOENT}), true},
+		{"wrapped ENOTDIR", fmt.Errorf("inspect dir: %w", &os.PathError{Op: "lstat", Path: "/x", Err: syscall.ENOTDIR}), true},
+		{"errPathIdentityChanged", fmt.Errorf("lock: %w", errPathIdentityChanged), true},
+		{"wrapped EIO", fmt.Errorf("inspect lock: %w", &os.PathError{Op: "lstat", Path: "/x", Err: syscall.EIO}), false},
+		{"wrapped ESTALE", fmt.Errorf("inspect lock: %w", &os.PathError{Op: "lstat", Path: "/x", Err: syscall.ESTALE}), false},
+		{"wrapped EACCES", fmt.Errorf("inspect lock: %w", &os.PathError{Op: "lstat", Path: "/x", Err: syscall.EACCES}), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		if got := definitiveOwnershipLoss(tc.err); got != tc.want {
+			t.Errorf("%s: definitiveOwnershipLoss(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
 	}
 }

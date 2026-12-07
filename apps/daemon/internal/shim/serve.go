@@ -228,6 +228,12 @@ type ownedPath struct {
 	info os.FileInfo
 }
 
+var errPathIdentityChanged = errors.New("path identity changed")
+
+func definitiveOwnershipLoss(err error) bool {
+	return errors.Is(err, errPathIdentityChanged) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 func (p ownedPath) check() error {
 	info, err := os.Lstat(p.path)
 	if err != nil {
@@ -240,7 +246,7 @@ func (p ownedPath) check() error {
 		return fmt.Errorf("inspect %s: %w", p.name, err)
 	}
 	if !os.SameFile(p.info, info) {
-		return fmt.Errorf("%s identity changed", p.name)
+		return fmt.Errorf("%s: %w", p.name, errPathIdentityChanged)
 	}
 	return nil
 }
@@ -258,13 +264,34 @@ func (o stateOwnership) check() error {
 }
 
 func (o stateOwnership) checkEndpoint(socket ownedPath) error {
-	if err := o.check(); err != nil {
-		return err
+	stateErr := o.check()
+	if definitiveOwnershipLoss(stateErr) {
+		return stateErr
 	}
-	return socket.check()
+	// Inspect the independent socket path even if the state check was
+	// inconclusive, so a missing socket can still trigger shutdown.
+	socketErr := socket.check()
+	if stateErr == nil || definitiveOwnershipLoss(socketErr) {
+		return socketErr
+	}
+	return stateErr
 }
 
-func closeEndpoint(listener *net.UnixListener, state stateOwnership, socket ownedPath, unlink bool) error {
+func (o stateOwnership) checkForExit() error {
+	// Confirm ownership before writing exit.json. An inconclusive read
+	// gets two short retries, then we leave the unverified state alone.
+	err := o.check()
+	for range 2 {
+		if err == nil || definitiveOwnershipLoss(err) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+		err = o.check()
+	}
+	return err
+}
+
+func closeEndpoint(listener net.Listener, state stateOwnership, socket ownedPath, unlink bool) error {
 	var err error
 	if unlink {
 		// Check while the flock and listener still exclude a cooperating
@@ -283,9 +310,13 @@ func closeEndpoint(listener *net.UnixListener, state stateOwnership, socket owne
 	return err
 }
 
-func (s *server) serveEndpoint(listener *net.UnixListener, socket ownedPath, child *exec.Cmd) error {
+func (s *server) serveEndpoint(listener net.Listener, socket ownedPath, child *exec.Cmd) error {
+	// The accept worker is cancelled independently of the child lifecycle:
+	// only serveEndpoint shutdown or its own terminal error stops it.
+	acceptCtx, cancelAccept := context.WithCancel(context.Background())
+	defer cancelAccept()
 	acceptErr := make(chan error, 1)
-	go func() { acceptErr <- s.accept(listener) }()
+	go func() { acceptErr <- s.accept(acceptCtx, listener) }()
 	ticker := time.NewTicker(ownershipInterval)
 	defer ticker.Stop()
 
@@ -301,14 +332,17 @@ wait:
 			cause = fmt.Errorf("accept control connection: %w", err)
 			break wait
 		case <-ticker.C:
-			cause = s.ownership.checkEndpoint(socket)
-			if cause != nil {
+			// An inconclusive inspection is not grounds to stop a live
+			// job. Recheck on the next tick. Exit publication and
+			// unlink still require positive ownership checks.
+			if err := s.ownership.checkEndpoint(socket); definitiveOwnershipLoss(err) {
+				cause = err
 				unlink = false
 				break wait
 			}
 		case <-exitDone:
 			exitDone = nil
-			if s.exitStateLost {
+			if s.exitStateUnverified {
 				unlink = false
 				break wait
 			}
@@ -323,10 +357,12 @@ wait:
 			break wait
 		}
 	}
+	// Cancel any pending retry, then close to wake a blocked Accept.
+	cancelAccept()
 	closeErr := closeEndpoint(listener, s.ownership, socket, unlink)
 	s.closeAllConns()
 	if acceptErr != nil {
-		if err := <-acceptErr; !errors.Is(err, net.ErrClosed) {
+		if err := <-acceptErr; err != nil && !errors.Is(err, net.ErrClosed) {
 			closeErr = errors.Join(closeErr, fmt.Errorf("accept control connection: %w", err))
 		}
 	}
@@ -563,11 +599,11 @@ type server struct {
 	feedErrMu sync.Mutex
 	feedErr   string
 
-	exitDone      chan struct{}
-	exitErr       error // published with exitDone
-	exitStateLost bool  // published with exitDone
-	ackOnce       sync.Once
-	ackCh         chan struct{}
+	exitDone            chan struct{}
+	exitErr             error // published with exitDone
+	exitStateUnverified bool  // published with exitDone
+	ackOnce             sync.Once
+	ackCh               chan struct{}
 }
 
 func (s *server) stopChild(child *exec.Cmd, cause error) error {
@@ -692,8 +728,8 @@ exited:
 	}
 	// A replacement state directory or lock may belong to a different
 	// run. Only publish terminal state while our directory is still ours.
-	if err := s.ownership.check(); err != nil {
-		s.exitStateLost = true
+	if err := s.ownership.checkForExit(); err != nil {
+		s.exitStateUnverified = true
 		s.exitErr = fmt.Errorf("record exit state: %w", err)
 		if info.Error != "" {
 			s.exitErr = errors.Join(s.exitErr, errors.New(info.Error))
@@ -772,14 +808,66 @@ func signalNameForStatus(ws syscall.WaitStatus) string {
 	}
 }
 
-func (s *server) accept(listener *net.UnixListener) error {
-	for {
+// acceptBackoffStart and acceptBackoffMax bound the retry loop for
+// recoverable accept errors; the delay doubles from start on each
+// consecutive failure and resets on a successful accept.
+const (
+	acceptBackoffStart = 5 * time.Millisecond
+	acceptBackoffMax   = 500 * time.Millisecond
+)
+
+// recoverableAcceptErrnos are transient errno conditions under which a
+// listener may temporarily fail to accept: descriptor/table or buffer
+// exhaustion, transient connection aborts and resets, signal interrupts,
+// and non-blocking would-block. Wrapped errno values match via errors.Is.
+var recoverableAcceptErrnos = []syscall.Errno{
+	syscall.EMFILE,
+	syscall.ENFILE,
+	syscall.ENOBUFS,
+	syscall.ENOMEM,
+	syscall.ECONNABORTED,
+	syscall.ECONNRESET,
+	syscall.EINTR,
+	syscall.EAGAIN,
+}
+
+func recoverableAccept(err error) bool {
+	for _, errno := range recoverableAcceptErrnos {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
+// accept retries recoverable failures quietly. Cancellation interrupts
+// backoff, and closing the listener wakes a blocked Accept.
+func (s *server) accept(ctx context.Context, listener net.Listener) error {
+	backoff := acceptBackoffStart
+	for ctx.Err() == nil {
 		conn, err := listener.Accept()
-		if err != nil {
+		if err == nil {
+			backoff = acceptBackoffStart
+			go s.handleConn(conn)
+			continue
+		}
+		if !recoverableAccept(err) {
 			return err
 		}
-		go s.handleConn(conn)
+		// Retryable: wait out the backoff, aborting promptly on cancel.
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > acceptBackoffMax {
+			backoff = acceptBackoffMax
+		}
 	}
+	return nil
 }
 
 // closeAllConns closes every tracked control connection (used on ack
