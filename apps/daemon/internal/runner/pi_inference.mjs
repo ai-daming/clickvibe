@@ -78,7 +78,8 @@ function classify(status, body) {
     const type = scalarCode(error?.type);
     const hasCode = (pattern) => pattern.test(code) || pattern.test(type);
     // Render only local diagnostic text. Provider fields can contain credentials.
-    if (code === 'invalid_stop_sequence' || type === 'invalid_stop_sequence') {
+    if (hasCode(/^invalid_stop_sequence$/i)
+        || /^\s*(?:error:\s*)?(?:invalid stop sequence\b|(?:the )?(?:requested )?stop sequence is invalid\b)/i.test(message)) {
         return ['invalid_stop_sequence: requested stop sequence is invalid', false];
     }
     if ([401, 403].includes(status) || ['401', '403'].includes(scalarCode(error?.status)) || hasCode(/^(401|403|invalid_api_key|authentication_error|permission_denied)$/i)
@@ -93,14 +94,27 @@ function classify(status, body) {
         || /context (length|window).{0,80}(exceed|overflow|too (large|long))|maximum context|context overflow|too many tokens|prompt is too long/i.test(message)) {
         return ['context window exceeded', false];
     }
-    if (/^(1308|insufficient_quota)$/.test(code) || /insufficient quota|quota exceeded|billing/i.test(message)) {
+    if (hasCode(/^(1308|insufficient_quota|quota_exceeded|billing_error|billing_hard_limit_reached|billing_not_active)$/i)
+        || /insufficient quota|quota (?:exceeded|exhausted)|billing/i.test(message)) {
         return ['provider quota or billing limit', false];
+    }
+    if (hasCode(/^(invalid_parameter|invalid_request_parameter|unsupported_parameter|unknown_parameter)$/i)
+        || /^\s*(?:error:\s*)?(?:(?:invalid|unsupported|unknown) (?:request )?parameter\b|(?:the )?(?:request )?parameter\b[^\r\n]{0,80}\bis invalid\b)/i.test(message)) {
+        return ['invalid inference parameter', false];
     }
     if (code === '1302') return ['provider rate limit (code 1302)', true];
     if (status === 429 || hasCode(/^(rate_limit_exceeded|rate_limit_error|too_many_requests)$/i)) {
         return ['provider rate limit', true];
     }
-    // A hard HTTP client error needs an explicit limiter code to be replayed.
+    // Some providers send an uncoded limiter message with HTTP 400. Require
+    // the whole diagnostic so echoed input and appended details cannot match.
+    if (status === 400 && error?.code == null && error?.type == null) {
+        const diagnostic = message.trim();
+        if (/^(?:rate limit exceeded|too many requests|request frequency limit exceeded)(?:[,.] (?:please )?(?:retry|try again) later)?[.!]?$/i.test(diagnostic)
+            || /^(?:请求过于频繁[，,]请稍后重试|您的账户已达到速率限制[，,]请您控制请求频率)[。！.!]?$/.test(diagnostic)) {
+            return ['provider rate limit', true];
+        }
+    }
     if (status >= 500 && /^(?:error:\s*)?rate[ _-]?limit[.!]?\s*$|rate[ _-]?limit(?:ed|.{0,32}(?:exceed|reach|retry))|too many requests|request frequency limit/i.test(message)) {
         return ['provider rate limit', true];
     }

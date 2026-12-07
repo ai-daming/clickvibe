@@ -50,6 +50,7 @@ func TestPiRuntimeInference(t *testing.T) {
 	const modelRef = "zai-coding-cn/" + model
 	const secret = "fixture-private-value-732"
 	const rejected = "HTTP 400 provider rejected the inference request"
+	const rateLimit = "Rate limit exceeded, retry later"
 	for _, tc := range []struct {
 		name, body, wantCause string
 		status, count         int
@@ -59,15 +60,39 @@ func TestPiRuntimeInference(t *testing.T) {
 		{name: "1302-after-tool", status: 400, body: `{"error":{"code":"1302","message":"busy","token":"` + secret + `"}}`, count: 3, tool: true},
 		{name: "numeric-1302", status: 400, body: `{"error":{"code":1302}}`, count: 2},
 		{name: "text-rate-limit", status: 503, body: "Too many requests " + secret, count: 2},
+		{name: "text-rate-limit-http-400", status: 400, body: rateLimit, count: 2},
+		{name: "text-rate-limit-standalone", status: 400, body: "Rate limit exceeded", count: 2},
+		{name: "text-rate-limit-english-json", status: 400, count: 2,
+			body: `{"message":"Too many requests. Please try again later."}`},
+		{name: "text-rate-limit-chinese-review", status: 400, body: "请求过于频繁，请稍后重试", count: 2},
+		{name: "text-rate-limit-chinese-provider", status: 400, body: `{"error":{"message":"您的账户已达到速率限制，请您控制请求频率"}}`, count: 2},
+		{name: "ordinary-http-400", status: 400, body: "Malformed inference payload", count: 1, wantCause: rejected},
+		{name: "ambiguous-rate-limit", status: 400, body: "Rate limit", count: 1, wantCause: rejected},
+		{name: "echoed-rate-limit", status: 400, body: `Requested input: "` + rateLimit + `"`, count: 1, wantCause: rejected},
+		{name: "quoted-rate-limit", status: 400, body: `"` + rateLimit + `"`, count: 1, wantCause: rejected},
+		{name: "credential-bearing-text", status: 400, body: rateLimit + ". Authorization: Bearer " + secret, count: 1, wantCause: rejected},
+		{name: "text-rate-limit-http-422", status: 422, body: rateLimit, count: 1, wantCause: "HTTP 422 provider rejected the inference request"},
 		{name: "exhaustion", status: 429, body: secret, count: 4, wantCause: "after 4 attempts"},
-		{name: "401", status: 401, body: `{"error":{"code":1302,"message":"rate limit ` + secret + `"}}`, count: 1, wantCause: "authentication", steer: true},
-		{name: "403", status: 403, body: "rate limit 429 " + secret, count: 1, wantCause: "permission denied"},
-		{name: "missing-model", status: 429, body: `{"error":{"code":"model_not_found","message":"rate limit ` + secret + `"}}`, count: 1, wantCause: "model unavailable"},
-		{name: "overflow", status: 429, body: `{"error":{"code":"context_length_exceeded","message":"rate limit ` + secret + `"}}`, count: 1, wantCause: "context window exceeded"},
+		{name: "401", status: 401, body: `{"error":{"code":1302,"message":"` + rateLimit + `","token":"` + secret + `"}}`, count: 1, wantCause: "authentication", steer: true},
+		{name: "403", status: 403, body: rateLimit, count: 1, wantCause: "permission denied"},
+		{name: "missing-model", status: 429, body: `{"error":{"code":"model_not_found","message":"` + rateLimit + `"}}`, count: 1, wantCause: "model unavailable"},
+		{name: "overflow", status: 429, body: `{"error":{"code":"context_length_exceeded","message":"` + rateLimit + `"}}`, count: 1, wantCause: "context window exceeded"},
 		{name: "provider-root-cause", status: 400, count: 1, wantCause: "HTTP 400 invalid_stop_sequence: requested stop sequence is invalid",
 			body: `{"error":{"code":"invalid_stop_sequence","message":"requested stop sequence is invalid\nrate limit exceeded\u0000 Authorization: Bearer ` + secret + `","token":"fixture-key"}}`},
+		{name: "invalid-stop-with-limiter-code", status: 400, count: 1, wantCause: "invalid_stop_sequence: requested stop sequence is invalid",
+			body: `{"error":{"code":1302,"message":"Requested stop sequence is invalid. ` + rateLimit + `"}}`},
+		{name: "invalid-parameter-with-limiter-code", status: 400, count: 1, wantCause: "invalid inference parameter",
+			body: `{"error":{"code":1302,"type":"invalid_parameter","message":"` + rateLimit + `"}}`},
+		{name: "invalid-parameter-with-429", status: 429, count: 1, wantCause: "invalid inference parameter",
+			body: `Invalid parameter "stop": ` + rateLimit},
+		{name: "quota-with-limiter-code", status: 400, count: 1, wantCause: "provider quota or billing limit",
+			body: `{"error":{"code":1302,"type":"insufficient_quota","message":"` + rateLimit + `"}}`},
+		{name: "billing-with-429", status: 429, count: 1, wantCause: "provider quota or billing limit",
+			body: `{"error":{"code":"billing_hard_limit_reached","message":"` + rateLimit + `"}}`},
 		{name: "unknown-string-code", status: 400, count: 1, wantCause: rejected,
 			body: `{"error":{"code":"` + secret + `","message":"Too many requests\r\n\u001b password=fixture-key"}}`},
+		{name: "unknown-code-with-limiter-text", status: 400, count: 1, wantCause: rejected,
+			body: `{"error":{"code":"` + secret + `","message":"` + rateLimit + `"}}`},
 		{name: "unknown-numeric-code", status: 400, count: 1, wantCause: rejected,
 			body: `{"error":{"code":987654321,"message":"` + secret + `"}}`},
 		{name: "object-code", status: 400, count: 1, wantCause: rejected,
@@ -108,7 +133,11 @@ func TestPiRuntimeInference(t *testing.T) {
 				case tc.tool && n == 1:
 					writePiFixtureStream(w, `{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo once >> tool-count\"}"}}]}`, "tool_calls")
 				case tc.wantCause != "" || tc.cancel || n < tc.count:
-					w.Header().Set("Content-Type", "application/json")
+					contentType := "text/plain; charset=utf-8"
+					if json.Valid([]byte(tc.body)) {
+						contentType = "application/json"
+					}
+					w.Header().Set("Content-Type", contentType)
 					w.WriteHeader(tc.status)
 					fmt.Fprint(w, tc.body)
 				default:
