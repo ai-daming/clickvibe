@@ -5,6 +5,7 @@ import {
   createActionIdempotencyKey,
   createTaskActorsQueryFn,
   createTaskDetailQueryFn,
+  fetchApprovalPaths,
   fetchTaskActors,
   fetchTaskDetail,
   invalidateTaskQueries,
@@ -176,6 +177,42 @@ describe('fetchTaskActors', () => {
   it('rejects malformed envelopes', async () => {
     const { fetchImpl } = fetchOnce(jsonResponse(200, { actors: 'nope' }))
     await expect(fetchTaskActors(TOKEN, 't-abc', fetchImpl)).rejects.toMatchObject({ kind: 'malformed' })
+  })
+})
+
+describe('fetchApprovalPaths', () => {
+  it('GETs the authenticated encoded task path with the attention revision and keeps path strings byte-exact', async () => {
+    // Leading/trailing/duplicate redacted strings must survive verbatim.
+    const paths = ['  /repo/lead trailing  ', '/repo/with  spaces.ts', '/repo/with  spaces.ts']
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(200, { paths, total: paths.length }))
+    const data = await fetchApprovalPaths(TOKEN, 't/1', 7, fetchImpl)
+    expect(data).toEqual({ paths, total: paths.length })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.path).toBe('/api/v1/tasks/t%2F1/approval-paths/7')
+    expect(calls[0]?.init.method).toBe('GET')
+    const headers = new Headers(calls[0]?.init.headers)
+    expect(headers.get('Authorization')).toBe(`Bearer ${TOKEN}`)
+    expect(headers.get('Idempotency-Key')).toBeNull()
+  })
+
+  it('redacts secrets from a server failure and stays a single attempt', async () => {
+    const leak = `paths unavailable for ${TOKEN} via https://user:pass@host/x`
+    const { fetchImpl, calls } = fetchOnce(jsonResponse(500, { error: { code: 'internal_error', message: leak } }))
+    await expect(fetchApprovalPaths(TOKEN, 't-abc', 7, fetchImpl)).rejects.toMatchObject({
+      kind: 'server',
+      status: 500,
+      code: 'internal_error',
+      message: 'paths unavailable for *** via https://***@host/x',
+    })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('rejects a partial response from the unpaged endpoint', async () => {
+    const { fetchImpl } = fetchOnce(jsonResponse(200, { paths: ['deploy/first.yaml'], total: 2 }))
+    await expect(fetchApprovalPaths(TOKEN, 't-abc', 7, fetchImpl)).rejects.toMatchObject({
+      kind: 'malformed',
+      status: 200,
+    })
   })
 })
 

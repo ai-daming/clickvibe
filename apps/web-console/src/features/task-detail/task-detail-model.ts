@@ -210,6 +210,12 @@ export interface TaskSnapshot {
   review_report?: string
 }
 
+/** Saved matches, with a possibly empty prefix in the task detail preview. */
+export interface ApprovalPaths {
+  paths: string[]
+  total: number
+}
+
 /** `store.Attention` JSON projection. */
 export interface TaskAttention {
   id: number
@@ -223,6 +229,8 @@ export interface TaskAttention {
   resolved_at?: string
   resolved_by_channel?: string
   response_text?: string
+  /** Optional evidence validated separately from the approval snapshot. */
+  protected_paths?: unknown
 }
 
 /**
