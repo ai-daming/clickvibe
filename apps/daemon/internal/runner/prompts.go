@@ -84,6 +84,11 @@ worktree before closing the worker. For dependent work, integrate the prerequisi
 close its worker, and spawn a new worker from the resulting Lead HEAD.
 
 Review the complete candidate against base SHA %s and run the relevant local checks.
+Match verification to the change. For bug fixes, reproduce the bug before the fix
+and rerun the same reproduction afterward when feasible, and disclose any verification limits.
+Support performance claims with measured, reproducible before/after results under
+comparable conditions. Provide concrete evidence for claimed invariants.
+For verification, lightweight checks suffice for simple docs or copy changes.
 For UI acceptance, run "$CLICKVIBE_BROWSER_QA" browser-qa --help, then use a local
 scenario and record the revision, assertions, JSON report and screenshot path.
 For any change touching external I/O, CLI/API error handling, retries, or user-facing
@@ -94,7 +99,8 @@ phase, and cover at least one failure path in tests.
 The daemon owns GitHub writes and commits any verified edits remaining in the Lead worktree.
 End the task only after integrating the selected work, checking the candidate, and
 confirming that no worker is running. Return {"status":"done","summary":"<changes and checks>","pr_body":"<Markdown PR description>"}.
-In pr_body, include the change summary, acceptance criteria covered, tests and actual results,
+In pr_body, record reproducible commands or steps and actual evidence. Include the change
+summary, acceptance criteria covered, tests and actual results,
 and any version or compatibility notes requested by the issue. Omit the issue-closing line.
 Keep private human replies and steering out of both pr_body and summary.
 If a material decision needs a human, return {"status":"needs_input","question":"<question>","options":["<option>"]}.
