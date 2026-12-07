@@ -290,6 +290,38 @@ func TestMaintenanceGitHubFailureIsRedactedAndReplayed(t *testing.T) {
 	}
 }
 
+func TestMaintenanceShortFieldsPreserveGitHubFailureCause(t *testing.T) {
+	options := maintenanceRouteFixture(t)
+	options.CreateIssue = func(_ context.Context, _ config.Repo, title, body string) (github.CreatedIssue, error) {
+		return github.CreatedIssue{}, errors.New("connection reset (HTTP 503)\n" +
+			"session fixture: " + options.Token + "\nconfig: /fixture/credentials\nGH_TOKEN=ghp_SECRETEXAMPLE\n" +
+			"title: " + title + "\nbody: " + body + "\nconstraint: private caller constraint\nend of diagnostic")
+	}
+	const input = `{"repo":"acme/project","playbook_id":"prune-code","target_scope":"e","non_goals":["T","redacted","private caller"],"extra_constraints":["private caller constraint"]}`
+	response := maintenanceRouteRequest(New(options), http.MethodPost, maintenanceCreateURL, input, "short-fields")
+	expectMaintenanceCode(t, response, 502, "github_create_failed")
+	var failure struct {
+		Error struct{ Message string }
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &failure); err != nil {
+		t.Fatal(err)
+	}
+	message := failure.Error.Message
+	for _, expected := range []string{
+		"connection reset (HTTP 503)", "config: [redacted]", "title: [redacted]", "body: [redacted]",
+		"constraint: [redacted] end of diagnostic",
+	} {
+		if !strings.Contains(message, expected) {
+			t.Errorf("diagnostic missing %q: %s", expected, message)
+		}
+	}
+	for _, protected := range []string{options.Token, "/fixture/credentials", "SECRETEXAMPLE", "Prune redundant code", "private caller constraint"} {
+		if strings.Contains(message, protected) {
+			t.Error("diagnostic leaked protected content")
+		}
+	}
+}
+
 func TestMaintenanceImmediateScanWarnings(t *testing.T) {
 	db := openStore(t, 100)
 	for i, tc := range []struct {

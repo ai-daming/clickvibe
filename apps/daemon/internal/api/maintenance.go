@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -169,16 +170,28 @@ func (s *server) maintenanceDraft(w http.ResponseWriter, ctx context.Context, bo
 func (s *server) maintenanceResult(repo config.Repo, input maintenance.Request, draft maintenance.Draft, issue github.CreatedIssue, createErr error) writeResult {
 	if createErr != nil {
 		cause := createErr.Error()
-		for _, value := range []string{draft.Body, draft.Title, s.opts.Token, repo.GHConfigDir, strings.TrimSpace(input.TargetScope)} {
+		var needles []string
+		for _, value := range []string{draft.Body, draft.Title, s.opts.Token, repo.GHConfigDir} {
 			if value != "" {
-				cause = strings.ReplaceAll(cause, value, "[redacted]")
+				needles = append(needles, value)
 			}
 		}
-		for _, list := range [][]string{input.NonGoals, input.ExtraConstraints} {
-			for _, value := range list {
-				cause = strings.ReplaceAll(cause, strings.TrimSpace(value), "[redacted]")
+		callerFields := append([]string{input.TargetScope}, input.NonGoals...)
+		callerFields = append(callerFields, input.ExtraConstraints...)
+		// Short free-form values can match incidental fragments of the cause.
+		for _, value := range callerFields {
+			if trimmed := strings.TrimSpace(value); utf8.RuneCountInString(trimmed) >= 4 {
+				needles = append(needles, trimmed)
 			}
 		}
+		// Longest first so a shorter needle never claims a position that a
+		// longer one would mask in the single replacer pass below.
+		slices.SortFunc(needles, func(a, b string) int { return len(b) - len(a) })
+		pairs := make([]string, 2*len(needles))
+		for i, needle := range needles {
+			pairs[2*i], pairs[2*i+1] = needle, "[redacted]"
+		}
+		cause = strings.NewReplacer(pairs...).Replace(cause)
 		cause = github.SummarizeDiagnostic(cause)
 		if cause == "" {
 			cause = "GitHub returned no diagnostic"
