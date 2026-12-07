@@ -1209,7 +1209,7 @@ components:
         branch: { type: string }
         base_branch:
           type: string
-          description: Issue 声明的目标分支覆写。当前任务响应和新事件始终返回该字段，省略声明或声明格式错误时值为空字符串。已校验的目标见 effective_base_branch。
+          description: Issue 声明的目标分支覆写。当前任务响应和新事件始终返回该字段，省略声明或声明格式错误时值为空字符串。若任务因无效声明而暂停，且尚未绑定目标、开始分支相关工作或留下待核对的远端操作，可修正 Issue 后显式恢复以重新读取并校验声明。有效但缺失的远端分支需要按原分支名恢复。已校验的目标见 effective_base_branch。
         base_branch_error:
           type: string
           description: Issue 目标分支声明格式错误时的固定安全原因，省略 Issue 原文。其余情况省略。
@@ -1417,6 +1417,10 @@ components:
             protected_branch:
               type: string
               description: 受保护分支审批记录中的脱敏目标分支。普通审批和历史记录可能没有该字段。
+            issue_base_branch_correction:
+              type: string
+              enum: ['1']
+              description: 此暂停由无效的 Issue 目标分支声明触发，可在修正 Issue 后通过显式恢复重新读取声明。恢复时重新检查任务是否仍符合条件。
           additionalProperties: { type: string }
         created_at: { type: string, format: date-time }
         resolved_at: { type: string, format: date-time }

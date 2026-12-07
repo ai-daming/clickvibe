@@ -356,3 +356,51 @@ func seedV12(t *testing.T, path string) {
 		t.Fatalf("close raw: %v", err)
 	}
 }
+
+func TestBaseBranchCorrectionRejectsIneligibleCurrentRow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"branch bound", "UPDATE tasks SET effective_base_branch='main' WHERE id=?"},
+		{"work started", "UPDATE tasks SET branch='clickvibe/issue-1' WHERE id=?"},
+		{"pending effect", "UPDATE tasks SET pending_effect='push:expected-head' WHERE id=?"},
+		{"state changed", "UPDATE tasks SET state='cancelled' WHERE id=?"},
+		{"ordinary resume", "UPDATE tasks SET reconcile_action='resume' WHERE id=?"},
+		{"prior run", "INSERT INTO task_runs(task_id,stage,status,started_at) VALUES (?,'lead','failed',0)"},
+		{"prior actor", "INSERT INTO task_actors(task_id,id,role,backend,state,created_at,updated_at) VALUES (?,'a','lead','codex','closed',0,0)"},
+		{"queue record", "INSERT INTO merge_queue(task_id,lane,ref,head,state,reason) VALUES (?,'lane','ref','head','failed','')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openTestStore(t, 25)
+			ctx := t.Context()
+			task := discoverTask(t, db, "org/repo", "org/repo#1", 1, Task{BaseBranch: "bad..name"})
+			claimed, ok, err := db.Claim(ctx, 1, []string{task.Repo})
+			if err != nil || !ok {
+				t.Fatalf("claim: %t, %v", ok, err)
+			}
+			claimed, err = db.UpdateTask(ctx, claimed.ID, Running, func(current *Task) error {
+				current.ReconcileAction = ResumeBaseBranchCorrection
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Change eligibility independently of revision so the current-row
+			// guards are exercised even when the admission still matches.
+			if err := db.Change(ctx, func(tx *Tx) error {
+				_, err := tx.Exec(tc.sql, claimed.ID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.CorrectBaseBranch(ctx, claimed, "main"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("ineligible correction: %v", err)
+			}
+			stored, err := db.Task(ctx, claimed.ID)
+			if err != nil || stored.BaseBranch != "bad..name" || stored.Revision != claimed.Revision {
+				t.Fatalf("ineligible correction mutated the task: %+v, %v", stored, err)
+			}
+		})
+	}
+}

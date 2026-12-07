@@ -207,6 +207,16 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 			(input.Revision != nil && *input.Revision != attention.Revision) {
 			return store.Task{}, store.ErrConflict
 		}
+		if action == reconcile.Resume && task.ReconcileAction == reconcile.Resume &&
+			task.ResumeState == store.Running && isBaseBranchCorrectionPause(task, attention) {
+			pristine, err := tx.CanCorrectBaseBranch(task)
+			if err != nil {
+				return store.Task{}, err
+			}
+			if pristine {
+				task.ReconcileAction = store.ResumeBaseBranchCorrection
+			}
+		}
 		if text == "" {
 			text = action
 		}
@@ -237,6 +247,21 @@ func Apply(_ context.Context, tx *store.Tx, id, action, channel string, raw []by
 		return store.Task{}, err
 	}
 	return task, nil
+}
+
+func isBaseBranchCorrectionPause(task store.Task, attention store.Attention) bool {
+	if attention.ExternalRefs[store.AttentionBaseBranchCorrectionRef] == "1" {
+		return true
+	}
+	// Pauses created before the correction marker used these fixed messages.
+	const prefix = "开发执行阶段暂停，需要核对：invalid target branch"
+	if task.BaseBranchError != "" {
+		_, ok := strings.CutPrefix(attention.Prompt, prefix+" metadata: ")
+		return ok
+	}
+	return task.BaseBranch != "" &&
+		(attention.Prompt == prefix+": use a short Git branch name" ||
+			attention.Prompt == prefix+": the task source and target must differ")
 }
 
 func displayReply(channel string, marker json.RawMessage, text string) store.HumanReply {

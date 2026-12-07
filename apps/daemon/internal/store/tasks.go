@@ -231,8 +231,8 @@ func (tx *Tx) SaveTaskWithHumanReply(task *Task, reply HumanReply) error {
 }
 
 func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
-	// Reload the persisted branch fields for the task and its event. Discovery
-	// owns the declaration, and BindBaseBranch owns the effective branch.
+	// Reload branch fields for the task and its event. Only discovery and the
+	// guarded correction write the declaration, and BindBaseBranch pins it.
 	steering, err := encode(task.Steering)
 	if err != nil {
 		return err
@@ -270,6 +270,70 @@ func (tx *Tx) saveTask(task *Task, reply *HumanReply) error {
 		}
 	}
 	return tx.Event("task.updated", task.ID, taskUpdatedEvent{Task: &eventTask, HumanReply: reply})
+}
+
+const ResumeBaseBranchCorrection = "resume_base_branch_correction"
+
+// CanCorrectBaseBranch checks the task fields before reading the Issue.
+// The transaction also checks durable history before changing the declaration.
+func (task Task) CanCorrectBaseBranch() bool {
+	return task.EffectiveBaseBranch == "" && task.Branch == "" && task.PendingEffect == "" &&
+		task.PRNumber == 0 && task.PRURL == "" && task.PRBody == "" &&
+		task.LeadSessionID == "" && !task.SetupComplete && task.ReviewRounds == 0 &&
+		task.CIRepairRounds == 0 && task.ConsecutiveDesignTrips == 0 &&
+		task.ReviewedSHA == "" && task.ReviewedBaseSHA == "" && task.ApprovedSHA == "" && task.ReviewReport == ""
+}
+
+func (tx *Tx) CanCorrectBaseBranch(task Task) (bool, error) {
+	if !task.CanCorrectBaseBranch() {
+		return false, nil
+	}
+	var pristine bool
+	err := tx.QueryRow(`SELECT NOT (
+		EXISTS (SELECT 1 FROM task_runs WHERE task_id=?) OR
+		EXISTS (SELECT 1 FROM task_actors WHERE task_id=?) OR
+		EXISTS (SELECT 1 FROM merge_queue WHERE task_id=?))`, task.ID, task.ID, task.ID).Scan(&pristine)
+	return pristine, err
+}
+
+// CorrectBaseBranch replaces an invalid declaration on the admission that
+// authorized the Issue re-read. The caller has already validated the name,
+// including the repository fallback if the Issue now omits its declaration.
+func (s *Store) CorrectBaseBranch(ctx context.Context, expected Task, branch string) (Task, error) {
+	var corrected Task
+	err := s.Change(ctx, func(tx *Tx) error {
+		current, err := tx.Task(expected.ID)
+		if err != nil {
+			return err
+		}
+		if current.Revision != expected.Revision || current.State != Running ||
+			current.ReconcileAction != ResumeBaseBranchCorrection {
+			return ErrConflict
+		}
+		pristine, err := tx.CanCorrectBaseBranch(current)
+		if err != nil {
+			return err
+		}
+		if !pristine {
+			return ErrConflict
+		}
+		result, err := tx.Exec(`UPDATE tasks SET base_branch=?,base_branch_error=''
+			WHERE id=? AND revision=? AND effective_base_branch='' AND pending_effect=''`,
+			branch, current.ID, current.Revision)
+		if err != nil {
+			return err
+		}
+		if err := requireOne(result); err != nil {
+			return err
+		}
+		current.ReconcileAction = "resume"
+		if err := tx.SaveTask(&current); err != nil {
+			return err
+		}
+		corrected = current
+		return nil
+	})
+	return corrected, err
 }
 
 // BindBaseBranch pins the validated target and commits the task update event

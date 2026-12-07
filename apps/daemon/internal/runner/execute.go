@@ -266,6 +266,9 @@ func (e *Engine) fail(ctx context.Context, task store.Task, cause error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if task.ReconcileAction == store.ResumeBaseBranchCorrection && errors.Is(cause, store.ErrConflict) {
+		return cause
+	}
 	// An ErrNoChanges that reaches the generic handler still asks what
 	// changes are needed or whether the human wants to close the task.
 	if task.State == store.Running && task.PendingEffect == "" && errors.Is(cause, ErrNoChanges) {
@@ -389,9 +392,29 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 			current.ReviewedBaseSHA != task.ReviewedBaseSHA) {
 			return store.ErrConflict
 		}
+		var invalidBranch invalidIssueBaseBranch
+		var correctBaseBranch bool
+		if kind == store.AttentionReconcile && errors.As(cause, &invalidBranch) &&
+			current.State == store.Running && task.CanCorrectBaseBranch() {
+			if current.Revision != task.Revision {
+				return store.ErrConflict
+			}
+			correctBaseBranch, err = tx.CanCorrectBaseBranch(current)
+			if err != nil {
+				return err
+			}
+		}
 		current.State = state
 		if update != nil {
 			update(&current)
+		}
+		if correctBaseBranch {
+			text += " " + baseBranchCorrectionPrompt
+			current.ReconcileReason = text
+			var fresh audit.FreshCause
+			if errors.As(cause, &fresh) {
+				cause = audit.FreshCause{Detail: fresh.Detail + ". " + baseBranchCorrectionPrompt}
+			}
 		}
 		if err := tx.SaveTask(&current); err != nil {
 			return err
@@ -400,6 +423,9 @@ func (e *Engine) commitTaskTx(ctx context.Context, task *store.Task, state, kind
 		case kind == "":
 		case kind == store.AttentionReconcile:
 			refs := map[string]string{}
+			if correctBaseBranch {
+				refs[store.AttentionBaseBranchCorrectionRef] = "1"
+			}
 			if cause != nil {
 				refs[store.AttentionCauseRef] = audit.BindPauseCause(ctx, tx, current, cause)
 			}

@@ -142,17 +142,19 @@ func (tx *Tx) NewAttention(task Task, kind, prompt string) error {
 	return tx.newAttention(task, kind, prompt, map[string]string{})
 }
 
+const AttentionBaseBranchCorrectionRef = "issue_base_branch_correction"
+
 // NewReconcileAttention is the narrow constructor for a reconcile pause: it
 // fixes the kind, requires a resumable reconcile state, and accepts only the
-// reserved versioned pause-cause ref (AttentionCauseRef), which the pause
-// producer binds in this same transaction. Arbitrary external refs are never
-// accepted here.
+// reserved pause-cause and invalid Issue target refs, which the pause
+// producer binds in this same transaction.
 func (tx *Tx) NewReconcileAttention(task Task, prompt string, refs map[string]string) error {
 	if task.State != Reconcile || task.ResumeState == "" {
 		return errors.New("reconcile attention requires a resumable reconcile state")
 	}
-	for key := range refs {
-		if key != AttentionCauseRef {
+	for key, value := range refs {
+		if key != AttentionCauseRef && (key != AttentionBaseBranchCorrectionRef || value != "1" ||
+			task.ResumeState != Running || !task.CanCorrectBaseBranch()) {
 			return fmt.Errorf("reserved attention ref %q is not accepted here", key)
 		}
 	}
