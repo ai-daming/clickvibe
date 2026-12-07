@@ -112,6 +112,12 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/clickvibe-feishu
 
 本地离线测试（`go test`）只验证行为，不访问外部网络。
 
+## 查询受保护路径审批证据
+
+受保护路径审批卡片和纯文本通知在审查摘要前列出匹配路径，保留文件名中的可见空格。特殊字符以字面转义形式展示。若完整列表超出通知预算，通知会给出省略数量以及查询命令。
+
+在该审批的绑定话题中发送 `/approval-paths <revision>`，再按回复中给出的续页命令查看全部证据。续页参数是从 1 开始的文件序号，超长文件名会分段，并附加字面文本的续读偏移量。查询仅适用于当前开放的审批，仍可在 `github_comment_feedback` 关闭时使用。审批结束后，可请 Daemon 操作者按原审批 revision 从 Control API 取回 JSON。旧审批若只保存了截断的提示，会标明列表可能不完整。
+
 ## 工作时段注意力汇总（attention_reminder）
 
 `attention_reminder` 是可选的顶层配置。省略、设为 `null` 或保持 `enabled: false` 都会关闭汇总，旧配置可直接使用。下面的对象展示启用方式和各调度字段的默认值。将该字段加入现有配置。

@@ -609,7 +609,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		return fmt.Errorf("merge requires an approved review at the exact HEAD")
 	}
 	if repo.MergePolicy == "manual" && task.ApprovedSHA == "" {
-		return e.readyForApproval(ctx, task, nil, "")
+		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	if task.ApprovedSHA != "" && task.ApprovedSHA != task.ReviewedSHA {
 		return fmt.Errorf("approval does not match the candidate reviewed HEAD")
@@ -719,7 +719,7 @@ func (e *Engine) merge(ctx context.Context, task *store.Task, repo config.Repo) 
 		}
 		var approval *protectedPathsApproval
 		if errors.As(err, &approval) {
-			return e.readyForApproval(ctx, task, nil, approval.reason)
+			return e.readyForApproval(ctx, task, nil, approval)
 		}
 		var observedMerge *mergedDuringFilesRead
 		if errors.As(err, &observedMerge) {
@@ -1054,10 +1054,12 @@ func readyToMergePrompt(task *store.Task) string {
 	return "审查已通过，请确认是否合并 " + task.PRURL + "。"
 }
 
-func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task), policyReason string) error {
+func (e *Engine) readyForApproval(ctx context.Context, task *store.Task, update func(*store.Task), policy *protectedPathsApproval) error {
 	prompt := readyToMergePrompt(task)
-	if policyReason != "" {
-		prompt = hitl.ProtectedPathsApprovalPrefix + policyReason + "\n" + prompt
+	var paths []string
+	if policy != nil {
+		prompt = hitl.ProtectedPathsApprovalPrefix + policy.reason + "\n" + prompt
+		paths = policy.paths
 	}
-	return e.setAttention(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, update)
+	return e.commitTaskTx(ctx, task, store.ReadyToMerge, hitl.KindReadyToMerge, prompt, nil, update, nil, paths)
 }

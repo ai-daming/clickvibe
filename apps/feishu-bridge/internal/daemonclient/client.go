@@ -475,6 +475,27 @@ func (c *Client) Task(ctx context.Context, id string) (TaskDetail, error) {
 	return detail, nil
 }
 
+// ApprovalPaths serves GET /api/v1/tasks/{id}/approval-paths/{revision}?
+// start={start}: a contiguous page of at most 20 saved protected-path
+// literals beginning at the 1-based file index start, plus the approval's
+// total count. Read-only; errors propagate for caller-owned retry policy.
+func (c *Client) ApprovalPaths(ctx context.Context, id string, revision int64, start int) (ApprovalPaths, error) {
+	var page ApprovalPaths
+	switch {
+	case id == "":
+		return ApprovalPaths{}, fmt.Errorf("%w: empty task id", ErrInvalidArgument)
+	case revision <= 0:
+		return ApprovalPaths{}, fmt.Errorf("%w: revision %d must be positive", ErrInvalidArgument, revision)
+	case start <= 0:
+		return ApprovalPaths{}, fmt.Errorf("%w: start %d must be a positive 1-based file index", ErrInvalidArgument, start)
+	}
+	path := taskPath + url.PathEscape(id) + "/approval-paths/" + strconv.FormatInt(revision, 10) + "?start=" + strconv.Itoa(start)
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+		return ApprovalPaths{}, err
+	}
+	return page, nil
+}
+
 // Scan serves POST /api/v1/discovery/scan with the caller's stable key as
 // Idempotency-Key. An empty repo scans all configured repos (per contract).
 func (c *Client) Scan(ctx context.Context, repo, key string) error {

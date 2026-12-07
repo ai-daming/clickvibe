@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/audit"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
@@ -146,6 +147,61 @@ func attentionMarker(attention store.Attention) string {
 	return fmt.Sprintf("%sid=%d rev=%d kind=%s -->", markerPrefix, attention.ID, attention.Revision, attention.Kind)
 }
 
+// maxGitHubCommentBytes keeps a posted comment safely under GitHub's hard
+// comment size limit.
+const maxGitHubCommentBytes = 60_000
+
+const protectedApprovalPrompt = "审查已通过，请确认是否合并。"
+
+var githubPathEscapes = strings.NewReplacer("<", `\u003c`, ">", `\u003e`)
+
+// renderProtectedPathsApproval reserves the footer and retrieval notice
+// before adding full literal paths. GitHub renders indented lines as code.
+func renderProtectedPathsApproval(paths []string, attention store.Attention, task store.Task, budget int) string {
+	retrieval := fmt.Sprintf("完整列表可使用已有的 Control API 凭据查询 `GET /api/v1/tasks/%s/approval-paths/%d`。",
+		task.ID, attention.Revision)
+	summary := func(shown int) string {
+		text := fmt.Sprintf("\n共 %d 条命中路径。\n", len(paths))
+		if omitted := len(paths) - shown; omitted > 0 {
+			text += fmt.Sprintf("评论省略 %d 条。%s\n", omitted, retrieval)
+		}
+		return text + "\n" + protectedApprovalPrompt
+	}
+
+	var body strings.Builder
+	fmt.Fprintf(&body, "%s命中受保护路径\n\n", ProtectedPathsApprovalPrefix)
+	remaining := budget - body.Len() - len(summary(0))
+	shown := 0
+	for _, path := range paths {
+		line := "    " + githubPathEscapes.Replace(strconv.QuoteToGraphic(github.RedactDiagnostic(path))) + "\n"
+		if len(line) > remaining {
+			break
+		}
+		body.WriteString(line)
+		remaining -= len(line)
+		shown++
+	}
+	body.WriteString(summary(shown))
+	return body.String()
+}
+
+func renderLegacyProtectedApproval(line string) string {
+	line = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return '�'
+		}
+		return r
+	}, github.RedactDiagnostic(line))
+	if runes := []rune(line); len(runes) > 540 {
+		line = string(runes[:539]) + "…"
+	}
+	body := "    " + line + "\n\n" + protectedApprovalPrompt
+	if strings.HasPrefix(line, ProtectedPathsApprovalPrefix+"命中受保护路径") {
+		body += "\n\n历史审批的路径列表可能不完整。"
+	}
+	return body
+}
+
 func (p *Poller) Notify(ctx context.Context, attention store.Attention, task store.Task) error {
 	repo, err := p.Resolve(ctx, task.Repo)
 	if err != nil {
@@ -191,12 +247,13 @@ func (p *Poller) ask(ctx context.Context, attention store.Attention, repo config
 	case KindNeedsInput:
 		instructions = "Reply here with your answer."
 	case KindReadyToMerge:
-		if line, rest, ok := strings.Cut(body, "\n"); ok && strings.HasPrefix(line, ProtectedPathsApprovalPrefix) {
-			// Indented code presents changed filenames and CLI diagnostics as
-			// literal text, including any Markdown links or user mentions.
-			body = "    " + line + "\n\n" + rest
-		}
 		instructions = "Reply with `/approve` or `/merge` to approve, or leave feedback here to request changes."
+		if paths := attention.ProtectedPaths(); len(paths) > 0 {
+			footer := "\n\n" + link + "\n\n" + instructions + "\n\n" + attentionMarker(attention)
+			body = renderProtectedPathsApproval(paths, attention, task, maxGitHubCommentBytes-len(footer))
+		} else if line, _, _ := strings.Cut(body, "\n"); strings.HasPrefix(line, ProtectedPathsApprovalPrefix) {
+			body = renderLegacyProtectedApproval(line)
+		}
 	case KindReconcileRequired:
 		// One pre-write snapshot (after the durable claim, before the POST)
 		// judges the post warning. The prompt body renders through the single

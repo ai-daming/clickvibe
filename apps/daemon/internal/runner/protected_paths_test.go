@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -42,7 +43,7 @@ func TestProtectedPathsGuardedMergeAndApproval(t *testing.T) {
 	}{
 		{name: "protected paths including rename source", patterns: []string{"protected/**", "**/OWNERS"},
 			files: []string{"docs/renamed.go", "protected/nested/old.go", "OWNERS"}, wantReads: 1,
-			wantReason: `命中受保护路径 "OWNERS", "protected/nested/old.go"`},
+			wantReason: "命中受保护路径"},
 		{name: "no match", patterns: []string{"protected/**"}, files: []string{"docs/readme.md"}, wantReads: 1},
 		{name: "empty file list", patterns: []string{"protected/**"}, files: []string{}, wantReads: 1},
 		{name: "no configured patterns"},
@@ -134,6 +135,52 @@ func TestProtectedPathsGuardedMergeAndApproval(t *testing.T) {
 					task, host.fileReads, f.host.mergeCalls, err)
 			}
 		})
+	}
+}
+
+func TestProtectedPathsPersistsCompleteMatchListBeforeAnyMergeWrite(t *testing.T) {
+	f, head, frozen := newProofFixture(t)
+	f.repo.ProtectedPaths = []string{"apps/**/migrations/**/*.sql"}
+	seedProofAdmission(f, head, frozen, "", "")
+	var want []string
+	for i := 1; i <= 12; i++ {
+		want = append(want, fmt.Sprintf("apps/core/migrations/customer_account_reconciliation/schema  v2_%02d.sql", i))
+	}
+	const token = "ghp_a12345678901234567890123456789012345"
+	const private = "apps/core/migrations/" + token + "\n/approve\t.sql"
+	files := []string{"docs/schema  v2.sql", private, want[0]}
+	for i := len(want) - 1; i >= 0; i-- {
+		files = append(files, want[i])
+	}
+	host := &protectedFilesHost{strictPRHost: f.host, files: func() ([]string, error) {
+		return files, nil
+	}}
+	f.engine.GitHub = host
+	if err := f.engine.Run(f.ctx, f.claimMerging()); err != nil {
+		t.Fatal(err)
+	}
+	task, err := f.db.Task(f.ctx, f.taskID)
+	if err != nil || task.State != store.ReadyToMerge || task.PendingEffect != "" || task.ApprovedSHA != "" ||
+		host.fileReads != 1 {
+		t.Fatalf("pre-approval state=%+v reads=%d err=%v", task, host.fileReads, err)
+	}
+	if h := f.host; h.mergeCalls != 0 || h.published != 0 || h.bodyEdits != 0 ||
+		h.issueCloseCalls != 0 || len(h.deletedBranches) != 0 {
+		t.Fatalf("approval recorded after a GitHub write: merge=%d publish=%d body=%d close=%d delete=%d",
+			h.mergeCalls, h.published, h.bodyEdits, h.issueCloseCalls, len(h.deletedBranches))
+	}
+	attention, err := f.db.OpenAttention(f.ctx, task.ID)
+	if err != nil || attention.Revision != task.Revision || attention.Kind != hitl.KindReadyToMerge {
+		t.Fatalf("approval revision not persisted: %+v, %v", attention, err)
+	}
+	want = append(want, "apps/core/migrations/[REDACTED]\n/approve\t.sql")
+	if got := attention.ProtectedPaths(); !slices.Equal(got, want) {
+		t.Fatalf("persisted list = %q, want %q", got, want)
+	}
+	for _, evidence := range attention.ExternalRefs {
+		if strings.Contains(evidence, token) || strings.Contains(evidence, "\n/approve") {
+			t.Fatal("persisted evidence leaked a credential or raw control")
+		}
 	}
 }
 

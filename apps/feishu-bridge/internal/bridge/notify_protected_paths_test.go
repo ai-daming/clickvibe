@@ -1,6 +1,11 @@
 package bridge
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,7 +20,7 @@ func TestProtectedPathsApprovalOnFeishuWire(t *testing.T) {
 		name, reason, want string
 		approver           bool
 	}{
-		{"match", `命中受保护路径 "protected/old.go"`, "protected/old.go", true},
+		{"match", `命中受保护路径 "protected/schema  v2.sql"`, "protected/schema  v2.sql", true},
 		{"failed lookup", "无法核实 PR 变更文件。 HTTP 503 token=ghp_fixture_private " +
 			"<at id=" + fixtureRequester + "></at> " + strings.Repeat("x", 900), "HTTP 503", false},
 	} {
@@ -54,6 +59,9 @@ func TestProtectedPathsApprovalOnFeishuWire(t *testing.T) {
 				if reason < 0 || review <= reason || !strings.Contains(wire[reason:review], tt.want) {
 					t.Fatal("expected the protected paths reason before verbose reviewer content")
 				}
+				if tt.approver && !strings.Contains(wire, "历史审批的路径列表可能不完整") {
+					t.Fatal("legacy path summary was presented as complete")
+				}
 				for _, bad := range []string{"ghp_fixture_private", "<at id=" + fixtureRequester, strings.Repeat("x", 600),
 					"/resolve-unmerged", "/resume", "/retry-merge"} {
 					if strings.Contains(wire, bad) {
@@ -76,5 +84,191 @@ func TestApprovalIgnoresNonPolicyPrompt(t *testing.T) {
 		if !strings.Contains(text, detail.ReviewReport) || strings.Contains(text, "不应显示") {
 			t.Fatalf("unexpected manual approval text %q", text)
 		}
+	}
+}
+
+func TestProtectedPathsCompleteFixtureOnBothFeishuWires(t *testing.T) {
+	var paths []string
+	for i := 1; i <= 12; i++ {
+		paths = append(paths, fmt.Sprintf("apps/core/migrations/customer_account_reconciliation/schema  v2_%02d.sql", i))
+	}
+	paths = append(paths, "core/ghp_a12345678901234567890123456789012345/evil`\n/approve\n<at id=all></at>&lt;at id=all&gt;.sql")
+	detail := daemonclient.TaskDetail{Task: testTask(stateReadyMerge)}
+	detail.PRURL = prLink
+	detail.ReviewReport = strings.Repeat("reviewer prose ", 300)
+	attention := testAttention(kindReadyToMerge, 12, 2)
+	attention.PromptText = protectedPathsApprovalPrefix + "命中受保护路径\n审查已通过，请确认是否合并。"
+	raw, err := json.Marshal(map[string]any{"protected_paths": map[string]any{"paths": paths, "total": len(paths)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, attention); err != nil {
+		t.Fatal(err)
+	}
+	payload := decodePayload(t, approverService().attentionOutbox(attentionSenderBinding(), detail, *attention))
+	mock := newMockFeishu(t)
+	client := mock.client()
+	if _, err := client.SendAttentionCard(t.Context(), "oc_chat", "protected:fixture-card",
+		feishu.AttentionCardContent(*payload.AttentionCard), payload.MentionOpenIDs, nil); err != nil {
+		t.Fatal(err)
+	}
+	cardRequest := mock.createBody(t)
+	cardWire := cardElements(t, wireTextContent(t, cardRequest))
+	if _, err := client.SendAttentionText(t.Context(), "oc_chat", "protected:fixture-text",
+		payload.Text, payload.MentionOpenIDs, nil); err != nil {
+		t.Fatal(err)
+	}
+	textWire := wireTextBody(t, mock.createBody(t))
+	for _, wire := range []string{cardWire, textWire} {
+		assertApprovalWire(t, wire, []string{fixtureApprover, fixtureApproverB}, true)
+		previous := -1
+		for _, path := range paths[:12] {
+			current := strings.Index(wire, path)
+			if current <= previous {
+				t.Fatalf("missing or out-of-order path %q in %q", path, wire)
+			}
+			previous = current
+		}
+		if !strings.Contains(wire, "[REDACTED]") ||
+			strings.Contains(wire, "<at id=all>") || strings.Contains(wire, "&lt;at") ||
+			strings.Contains(wire, "\n/approve\n") || strings.Contains(wire, "ghp_a123") {
+			t.Fatalf("unsafe filename in %q", wire)
+		}
+	}
+	fixture, err := json.Marshal(map[string]any{"paths": paths[:12], "card": cardWire, "text": textWire})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("protected paths browser fixture %s", fixture)
+}
+
+func TestProtectedPathsOverflowRetrievalUsesBoundTopicWithoutAction(t *testing.T) {
+	ctx := t.Context()
+	svc, st := newTestService(t, testRoute("compact"))
+	seedTaskBinding(t, st)
+	task := testTask(stateReadyMerge)
+	task.PRURL = prLink
+	const revision = 7
+	task.Revision = revision
+	attention := testAttention(kindReadyToMerge, 12, revision)
+	attention.PromptText = protectedPathsApprovalPrefix + "命中受保护路径\n审查已通过，请确认是否合并。"
+	paths := []string{"core/schema  v2.sql", "core/巨大-" + strings.Repeat("界`<&\\", 400) + "-end.sql"}
+	for i := 3; i <= 150; i++ {
+		paths = append(paths, fmt.Sprintf("core/%03d_%s.sql", i, strings.Repeat("迁移", 30)))
+	}
+	projected, err := json.Marshal(map[string]any{"protected_paths": map[string]any{"paths": paths[:20], "total": len(paths)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(projected, attention); err != nil {
+		t.Fatal(err)
+	}
+	detail := daemonclient.TaskDetail{Task: task, Attention: attention}
+	binding := attentionSenderBinding()
+	notice := decodePayload(t, svc.attentionOutbox(binding, detail, *attention))
+	for _, wire := range []string{notice.Text, notice.AttentionCard.Core} {
+		if !strings.Contains(wire, "core/schema  v2.sql") ||
+			!strings.Contains(wire, "另有 149 条") || !strings.Contains(wire, "/approval-paths 7") ||
+			strings.Contains(wire, "-end.sql") {
+			t.Fatalf("overflow preview missing exact first path or retrieval instruction: %q", wire)
+		}
+	}
+	if _, err := feishu.RenderAttentionCard(feishu.AttentionCardContent(*notice.AttentionCard), notice.MentionOpenIDs); err != nil {
+		t.Fatal(err)
+	}
+
+	server := newMockDaemon()
+	defer server.close()
+	server.setTask(task, attention)
+	calls := 0
+	status := http.StatusOK
+	server.mux.HandleFunc("/api/v1/tasks/t1/approval-paths/7", func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("upstream unavailable ghp_a12345678901234567890123456789012345 " + strings.Repeat("x", 2000)))
+			return
+		}
+		start, err := strconv.Atoi(r.URL.Query().Get("start"))
+		if r.Method != http.MethodGet || err != nil || start < 1 || start > len(paths) {
+			t.Errorf("wrong evidence request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"paths": paths[start-1 : min(start+19, len(paths))], "total": len(paths)})
+	})
+	svc.Owners[testRepo] = server.roundTripperClient()
+	continuation := regexp.MustCompile(`/approval-paths 7 [0-9]+(?: [0-9]+)?`)
+	seen := make(map[string]bool)
+	message := func(index int, command string) string {
+		t.Helper()
+		id := fmt.Sprintf("om_approval_%d", index)
+		handled, err := svc.HandleMessage(ctx, Message{Bot: testBot, ChatID: testChat,
+			RootID: "omroot_7", ThreadID: "ot_thread_7", MessageID: id, SenderOpenID: testRequester, Text: command})
+		if !handled || err != nil {
+			t.Fatalf("command %s: handled=%v err=%v", command, handled, err)
+		}
+		items, err := st.PendingOutbox(ctx, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			if item.Key == outboxKey("hint", binding.IssueKey, "approval-paths", id) {
+				out := decodePayload(t, item)
+				if !feishu.FitsPlainOutgoingBudget(out.Text) || strings.Contains(out.Text, "<at") ||
+					strings.Contains(out.Text, "/reply") {
+					t.Fatalf("unsafe evidence response: %.200q", out.Text)
+				}
+				return out.Text
+			}
+		}
+		t.Fatalf("no durable reply for %s", command)
+		return ""
+	}
+	command := "/approval-paths 7"
+	var evidence, longLiteral strings.Builder
+	fragment := regexp.MustCompile(`(?m)^2\. (?:（从字符 [0-9]+ 续读）)?([^\n]+)$`)
+	for i := 1; command != "" && i <= 40; i++ {
+		if seen[command] {
+			t.Fatalf("continuation loop at %s", command)
+		}
+		seen[command] = true
+		body := message(i, command)
+		evidence.WriteString(body)
+		for _, match := range fragment.FindAllStringSubmatch(body, -1) {
+			longLiteral.WriteString(match[1])
+		}
+		command = continuation.FindString(body)
+	}
+	all := evidence.String()
+	if command != "" || calls < 3 || !strings.Contains(all, "core/schema  v2.sql") ||
+		!strings.Contains(all, "core/巨大-") || !strings.Contains(all, "-end.sql") {
+		t.Fatalf("retrieval lost matching filename fragments or stopped early; calls=%d next=%q", calls, command)
+	}
+	if longLiteral.String() != svc.protectedPathLiteral(paths[1]) {
+		t.Fatal("oversized filename was not fully recoverable across continuation replies")
+	}
+	for _, path := range paths[2:] {
+		if !strings.Contains(all, path) {
+			t.Fatalf("retrieval lost %q", path)
+		}
+	}
+	before := calls
+	message(99, "/approval-paths 6")
+	if calls != before || len(server.mutations) != 0 {
+		t.Fatalf("stale command read another approval or performed a mutation")
+	}
+	status = http.StatusNotFound
+	if notice := message(100, "/approval-paths 7"); !strings.Contains(notice, "没有可读取") {
+		t.Fatal("missing evidence did not get a read-only hint")
+	}
+	status = http.StatusServiceUnavailable
+	handled, err := svc.HandleMessage(ctx, Message{Bot: testBot, ChatID: testChat,
+		RootID: "omroot_7", ThreadID: "ot_thread_7", MessageID: "om_approval_unavailable",
+		SenderOpenID: testRequester, Text: "/approval-paths 7"})
+	if !handled || err == nil || !strings.Contains(err.Error(), "503") ||
+		strings.Contains(err.Error(), "ghp_a123") || len(err.Error()) > 600 || len(server.mutations) != 0 {
+		t.Fatalf("unavailable read err=%v handled=%t mutations=%d", err, handled, len(server.mutations))
 	}
 }

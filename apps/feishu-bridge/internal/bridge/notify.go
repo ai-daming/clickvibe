@@ -227,8 +227,15 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		core, appendix = reviewApprovalLayers(detail.ReviewReport)
 		line, _, _ := strings.Cut(attention.PromptText, "\n")
 		if reason, ok := strings.CutPrefix(line, protectedPathsApprovalPrefix); ok {
-			if safe := s.recoveryDiagnostic(reason, 512); safe != "" {
-				policyReason = feishu.AttentionMarkdown(protectedPathsApprovalPrefix+safe, 540)
+			if strings.HasPrefix(reason, "命中受保护路径") && attention.ProtectedPaths == nil {
+				legacy := protectedPathEscapes.Replace(s.redactRecoveryCredentials(reason))
+				// A legacy match line may already have been clipped before storage.
+				policyReason = feishu.AttentionMarkdown(protectedPathsApprovalPrefix+legacy, 540) + "\n历史审批的路径列表可能不完整。"
+			} else if attention.ProtectedPaths == nil {
+				safe := s.recoveryDiagnostic(reason, 512)
+				if safe != "" {
+					policyReason = feishu.AttentionMarkdown(protectedPathsApprovalPrefix+safe, 540)
+				}
 			}
 		}
 	case kindReconcile:
@@ -264,6 +271,11 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		if feishu.AttentionLinkKind(link) != "Issue" {
 			link = ""
 		}
+	}
+
+	if attention.Kind == kindReadyToMerge && attention.ProtectedPaths != nil && attention.ProtectedPaths.Total > 0 {
+		payload := s.protectedApprovalPayload(attention, prefix, core, appendix, strings.TrimSpace(instructions), link, mentions)
+		return s.notification(binding, detail.Task, notifyKey(detail.IssueKey, attention.Kind, strconv.FormatInt(attention.ID, 10)), payload)
 	}
 
 	body, cardCore := prefix, prefix+policyBlock

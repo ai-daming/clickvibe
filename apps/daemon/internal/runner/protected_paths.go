@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -20,7 +18,10 @@ type prChangedPathsReader interface {
 // protectedPathsApproval is a pre-write policy decision. The merge guard
 // returns it without a journal or PUT, and the caller opens approval outside
 // the lock.
-type protectedPathsApproval struct{ reason string }
+type protectedPathsApproval struct {
+	reason string
+	paths  []string
+}
 
 func (e *protectedPathsApproval) Error() string { return e.reason }
 
@@ -99,11 +100,7 @@ func (e *Engine) checkProtectedPaths(ctx context.Context, task *store.Task, repo
 	}
 	slices.Sort(matches)
 	for i, name := range matches {
-		matches[i] = strconv.QuoteToGraphic(github.RedactDiagnostic(name))
+		matches[i] = github.RedactDiagnostic(name)
 	}
-	reason := "命中受保护路径 " + strings.Join(matches, ", ")
-	if runes := []rune(reason); len(runes) > 512 {
-		reason = string(runes[:511]) + "…"
-	}
-	return &protectedPathsApproval{reason: reason}
+	return &protectedPathsApproval{reason: "命中受保护路径", paths: matches}
 }

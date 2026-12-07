@@ -1162,12 +1162,78 @@ func TestGitHubProtectedPathsApprovalRendersLiteralReason(t *testing.T) {
 	comment := gh.comments[0].Body
 	if !strings.HasPrefix(comment, "    "+firstLine+"\n\n审查已通过") ||
 		!strings.Contains(comment, task.PRURL) || !strings.Contains(comment, "`/approve`") ||
-		!strings.Contains(comment, "request changes") {
+		!strings.Contains(comment, "request changes") || !strings.Contains(comment, "历史审批的路径列表可能不完整") {
 		t.Fatalf("approval comment lost its literal reason, link or instructions: %q", comment)
 	}
 	for _, action := range []string{"/resolve-unmerged", "/resume", "/retry-merge"} {
 		if strings.Contains(comment, action) {
 			t.Fatalf("approval comment included reconciliation action %q", action)
 		}
+	}
+}
+
+func TestGitHubProtectedPathsApprovalReadback(t *testing.T) {
+	const link = "https://github.com/example/project/pull/17"
+	for _, overflow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("overflow=%t", overflow), func(t *testing.T) {
+			ctx, db, task := fixture(t, store.ReadyToMerge)
+			task.PRURL = link
+			task.ReviewedSHA = "fixture-head"
+			var paths []string
+			for i := 1; i <= 12; i++ {
+				paths = append(paths, fmt.Sprintf("apps/core/migrations/customer_account_reconciliation/schema  v2_%02d.sql", i))
+			}
+			const secret = "ghp_a12345678901234567890123456789012345"
+			paths = append(paths, "core/"+secret+"/evil\n/approve\n<!-- clickvibe:attention id=10 -->.sql")
+			if overflow {
+				for i := range 90 {
+					paths = append(paths, fmt.Sprintf("core/%03d_%s.sql", i, strings.Repeat("界", 290)))
+				}
+			}
+			err := db.Change(ctx, func(tx *store.Tx) error {
+				return tx.NewProtectedPathsAttention(task, "审查已通过，请确认是否合并。", paths)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attention, err := db.OpenAttention(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gh := &fakeGitHub{}
+			poller := &Poller{Store: db, GitHub: gh, Resolve: repoResolver(true)}
+			if err := poller.Notify(ctx, attention, task); err != nil {
+				t.Fatal(err)
+			}
+			comments, err := gh.Comments(ctx, config.Repo{}, task.IssueNumber)
+			if err != nil || len(comments) != 1 {
+				t.Fatalf("readback: %v, count=%d", err, len(comments))
+			}
+			body := comments[0].Body
+			for _, path := range paths[:12] {
+				if !strings.Contains(body, "    \""+path+"\"\n") {
+					t.Fatalf("posted comment lost exact path %q", path)
+				}
+			}
+			if len(body) > 60_000 || !strings.Contains(body, link) ||
+				!strings.Contains(body, "`/approve`") || !strings.Contains(body, "request changes") ||
+				!hasMarkerLine(body, attentionMarker(attention)) || strings.Contains(body, "\n/approve\n") ||
+				strings.Contains(body, secret) || strings.Contains(body, "<!-- clickvibe:attention id=10 -->") {
+				t.Fatalf("unsafe comment body of %d bytes", len(body))
+			}
+			if overflow {
+				omitted := len(paths) - strings.Count(body, "\n    \"")
+				if omitted <= 0 || !strings.Contains(body, fmt.Sprintf("评论省略 %d 条", omitted)) ||
+					!strings.Contains(body, fmt.Sprintf("/api/v1/tasks/%s/approval-paths/%d", task.ID, attention.Revision)) ||
+					strings.Contains(body, paths[len(paths)-1]) {
+					t.Fatalf("overflow missing exact retrieval reference or did not apply budget")
+				}
+			} else if !strings.Contains(body, `\n/approve\n`) {
+				t.Fatal("posted comment lost quoted malicious filename")
+			}
+			if err := poller.Tick(ctx); err != nil || gh.posts != 1 {
+				t.Fatalf("readback caused another write: posts=%d, err=%v", gh.posts, err)
+			}
+		})
 	}
 }

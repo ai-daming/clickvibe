@@ -267,6 +267,10 @@ stateDiagram-v2
 - **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断进入 `reconcile`。
 - **受保护路径**。当 `merge_policy` 为 `auto-if-green` 且 `protected_paths` 非空，合并守卫在持锁核对 reviewed HEAD、基线和 CI 后、写入合并意图前，通过仓库级 GitHub PR files GET 读取最多一页。重命名前后的路径均参与匹配。GitHub 该接口最多可提供 3,000 个文件，Daemon 在第一页达到 100 个文件时即要求人工确认，以免组合不同 PR 版本的分页结果。读到有效列表后再验证 PR 身份与基线。命中或无法取得完整可靠的文件证据时，任务进入 `ready_to_merge`，GitHub 和飞书展示命中的路径或经过脱敏的简短原因。人工批准仅适用于已审 HEAD，仍须通过原合并守卫。已明确授权的同一合并重放沿用记录中的意图。有效列表无命中时自动合并，空列表配置和手动仓库沿用原流程。
 
+  命中的完整列表随审批记录保存，按路径排序并先脱敏。GitHub 评论优先展示匹配证据，超出评论预算时标明省略数量。操作者可以用评论中给出的任务 ID 和审批 revision，在该任务所属 Daemon 的 Control API 查询 `GET /api/v1/tasks/{id}/approval-paths/{revision}`。该请求使用已有的 Control API 凭据，返回该次审批保存的 JSON 列表，也可读取已结束的审批。只有 GitHub 权限的审批人可以请有 Daemon 访问权限的操作者提供该 revision 的结果。飞书绑定话题提供独立的分页查询，GitHub 评论关闭时也可使用。
+
+  旧审批只保存了可能被截断的提示行。通知会标注其证据可能不完整，历史列表无法从该行还原。读取失败仍显示经过脱敏的简短原因。文件名中的可见空格按原样展示，控制字符和可能触发消息标记的字符使用转义。
+
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。
 - **连续设计熔断**由 `max_consecutive_design_trips`（默认 `2`）限制。可通过 `defaults`、仓库配置或 Repo 配置 API 的热覆写设置。设为 `0` 时关闭提前暂停，Design Reset 继续生效。配置负值会报错。已有任务迁移后从零开始计连续轮次。
