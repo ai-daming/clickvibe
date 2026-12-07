@@ -57,16 +57,28 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 		return brief, false
 	}
 	if shown := visible(brief); shown != brief {
-		if core, used := recoverClippedClauses(brief, summary, shown, visible); core != "" {
-			return core, used
+		retained, missing, context := sharedClippedClauses(brief, summary, shown)
+		if core := recoverClippedClauses(brief, retained, missing, context, visible); core != "" {
+			return core, true
 		}
-	}
-	if !actionFiltered {
+		if actionFiltered && len(retained) != 0 {
+			// Filtering can remove the entire blocker. Offer summary-only
+			// clauses while keeping any confirmed blocker already on screen.
+			fallback := summaryOnlyClauses(brief, summary)
+			if core := recoverClippedClauses(brief, retained, fallback, nil, visible); core != "" {
+				return core, true
+			}
+			return brief, false
+		}
+		if !actionFiltered && (len(retained) != 0 || len(missing) != 0) {
+			return brief, false
+		}
+	} else if !actionFiltered {
 		return brief, false
 	}
 
-	// An unavailable action can remove a blocker from the brief altogether.
-	// Use the sanitized summary as fallback within the producer's allowance.
+	// Use the bounded summary fallback after action removal or when a clean
+	// clipped brief and its summary have no shared clauses.
 	const blankLine = "\n\n"
 	// Reserve space within the producer's brief budget. Even the largest
 	// escaped representation of this block fits ahead of card truncation.
@@ -78,7 +90,7 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 		if summary == "" {
 			return brief, false
 		}
-		if !strings.ContainsRune(brief, '\n') {
+		if actionFiltered && !strings.ContainsRune(brief, '\n') {
 			return brief + blankLine + summary, true
 		}
 		return summary + blankLine + brief, true
@@ -99,12 +111,11 @@ func Compose(brief, summary string, actionFiltered bool, bound func(string, int)
 	return bound(summary, summaryLimit) + blankLine + visibleBrief, true
 }
 
-// recoverClippedClauses returns an empty core when the two sources have no
-// shared clauses. Only an actual missing match is evidence for display recovery.
-func recoverClippedClauses(brief, summary, shown string, visible func(string) string) (string, bool) {
+// sharedClippedClauses identifies matches in the original brief so a
+// truncated fragment cannot be mistaken for a visible complete clause.
+func sharedClippedClauses(brief, summary, shown string) (retained, missing, context []string) {
 	full := visibleClauseKeys(brief, len(brief))
 	shownKeys := visibleClauseKeys(brief, commonPrefixLen(brief, shown))
-	var retained, missing, context []string
 	for _, paragraph := range strings.Split(summary, "\n\n") {
 		before := len(missing)
 		for _, line := range strings.Split(paragraph, "\n") {
@@ -125,11 +136,14 @@ func recoverClippedClauses(brief, summary, shown string, visible func(string) st
 			context = append(context, paragraph)
 		}
 	}
+	return retained, missing, context
+}
+
+// recoverClippedClauses returns an empty core when nothing can be recovered
+// alongside the confirmed visible clauses.
+func recoverClippedClauses(brief string, retained, missing, context []string, visible func(string) string) string {
 	if len(missing) == 0 {
-		if len(retained) == 0 {
-			return "", false
-		}
-		return brief, false
+		return ""
 	}
 
 	// Keep the visible brief in place where possible. If introducing a
@@ -141,9 +155,9 @@ func recoverClippedClauses(brief, summary, shown string, visible func(string) st
 		}
 		return prefix
 	}
-	keepsMatches := func(candidate string) bool {
+	keepsMatches := func(candidate string, recovered []string) bool {
 		keys := visibleClauseKeys(candidate, commonPrefixLen(candidate, visible(candidate)))
-		for _, parts := range [][]string{retained, missing} {
+		for _, parts := range [][]string{retained, recovered} {
 			for _, part := range parts {
 				if keys[clauseKey(part)] == "" {
 					return false
@@ -154,7 +168,7 @@ func recoverClippedClauses(brief, summary, shown string, visible func(string) st
 	}
 	prefix := strings.Join(missing, "\n")
 	candidate := join(prefix)
-	if !keepsMatches(candidate) {
+	if !keepsMatches(candidate, missing) {
 		// Give the confirmed visible clauses first claim on a tight budget.
 		// A large missing clause need not prevent a later one from fitting.
 		promoted := append([]string(nil), retained...)
@@ -165,21 +179,38 @@ func recoverClippedClauses(brief, summary, shown string, visible func(string) st
 			}
 		}
 		if len(promoted) == len(retained) {
-			return brief, false
+			return ""
 		}
 		prefix = strings.Join(promoted, "\n")
 		candidate = join(prefix)
+		if !keepsMatches(candidate, promoted[len(retained):]) {
+			return ""
+		}
 		if len(promoted) < len(retained)+len(missing) {
-			return candidate, true
+			return candidate
 		}
 	}
 	if extra := distinctClauses(brief, strings.Join(context, "\n\n")); extra != "" {
 		withContext := join(prefix + "\n" + extra)
-		if keepsMatches(withContext) {
-			return withContext, true
+		if keepsMatches(withContext, missing) {
+			return withContext
 		}
 	}
-	return candidate, true
+	return candidate
+}
+
+func summaryOnlyClauses(brief, summary string) []string {
+	seen := visibleClauseKeys(brief, len(brief))
+	var added []string
+	for _, line := range strings.Split(summary, "\n") {
+		for _, part := range clauses(line) {
+			if key := clauseKey(part); key != "" && seen[key] == "" {
+				seen[key] = part
+				added = append(added, strings.TrimSpace(part))
+			}
+		}
+	}
+	return added
 }
 
 func clauseKey(text string) string {

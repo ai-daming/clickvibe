@@ -156,3 +156,60 @@ func TestComposeClassifiesSharedClausesAtTheDisplayEdge(t *testing.T) {
 		}
 	})
 }
+
+func TestComposeUsesSummaryForCleanOversizedBrief(t *testing.T) {
+	const cause = "Quota exhausted."
+	brief := strings.Repeat("Reviewer context. ", 50)
+	core, used := Compose(brief, cause, false, boundTestProse, testVisibleBrief)
+	shown := testVisibleBrief(core)
+	if !used || !strings.Contains(shown, cause) {
+		t.Fatalf("a clean oversized brief with no shared clauses dropped the blocker (used=%t): %.100q", used, shown)
+	}
+}
+
+func TestComposeRecoversBlockerRemovedWithAnAction(t *testing.T) {
+	const opening = "Unit tests passed."
+	const cause = "Quota exhausted."
+	const visibleBlocker = "A maintainer must grant access."
+	const unsafe = "Quota exhausted, use /resolve-unmerged."
+	padding := strings.Repeat("Baseline verification completed. ", 40)
+
+	for _, tc := range []struct {
+		name, brief, summary string
+		visible              func(string) string
+		keepBlocker          bool
+	}{
+		{"shared opening", opening + "\n\n" + padding + "\n\n" + unsafe,
+			opening + "\n\n" + cause, testVisibleBrief, false},
+		{"shared blocker at the edge", opening + "\n\n" + padding + "\n\n" + visibleBlocker + "\n\n" + padding + "\n\n" + unsafe,
+			opening + "\n\n" + visibleBlocker + "\n\n" + cause + "\n\nQuota exhausted。",
+			func(text string) string {
+				return boundTestProse(text, utf8.RuneCountInString(opening+"\n\n"+padding+"\n\n"+visibleBlocker)+1)
+			}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brief, filtered := FilterUnsafeActions(tc.brief)
+			original := tc.visible(brief)
+			if !filtered || original == brief || strings.Contains(brief, cause) ||
+				strings.Contains(original, visibleBlocker) != tc.keepBlocker {
+				t.Fatal("fixture must remove the blocker with the command and clip the surviving brief")
+			}
+			core, used := Compose(brief, tc.summary, filtered, boundTestProse, tc.visible)
+			shown := tc.visible(core)
+			if !used || strings.Count(shown, cause) != 1 || strings.Count(shown, opening) != 1 ||
+				(tc.keepBlocker && strings.Count(shown, visibleBlocker) != 1) || HasUnsafeAction(shown) {
+				t.Fatalf("recovery lost or duplicated a blocker or restored an unsafe action: %.140q", shown)
+			}
+		})
+	}
+
+	t.Run("no room beside the confirmed blocker", func(t *testing.T) {
+		blocker := strings.Repeat("authorization for ", 42) + "deployment is missing."
+		brief, filtered := FilterUnsafeActions(blocker + "\n\n" + padding + "\n\n" + unsafe)
+		visible := func(text string) string { return boundTestProse(text, utf8.RuneCountInString(blocker)+1) }
+		core, used := Compose(brief, blocker+"\n\n"+cause, filtered, boundTestProse, visible)
+		if !filtered || used || core != brief || !strings.Contains(visible(core), blocker) {
+			t.Fatal("recovery displaced the only confirmed visible blocker")
+		}
+	})
+}
