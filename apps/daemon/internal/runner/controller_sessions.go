@@ -341,11 +341,16 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 			rt.blocked = true
 			return c.finishFromEvent(rt, SessionEvent{Err: err})
 		}
+		if rt.actor.Backend == "codex" {
+			if raw, ok := driver.(*stdioDriver); ok {
+				driver = newCodexRetryDriver(raw)
+			}
+		}
 		rt.driver = driver
 		c.watch(rt, driver)
 		initialize = true
 	}
-	c.startOperation(rt, actorLaunch, ids, nil, func(ctx context.Context, driver SessionDriver) error {
+	work := func(ctx context.Context, driver SessionDriver) error {
 		if initialize {
 			if err := driver.Start(ctx, cfg); err != nil {
 				return err
@@ -358,7 +363,17 @@ func (c *TaskController) launchTurn(rt *controllerActor, prompt string, ids []in
 			d.SetTurnAnchor(turnAnchor(rt.turn))
 		}
 		return driver.Send(ctx, prompt, SendSteer)
-	})
+	}
+	if initialize {
+		if _, retry := rt.driver.(*retryDriver); retry {
+			// The retry wrapper owns its split handshake budgets; the 30s
+			// actor command window must not cut it off, so a fresh Codex
+			// launch runs without that extra cap (Send still bounds turns).
+			c.startOperationTimeout(rt, actorLaunch, ids, nil, 0, work)
+			return nil
+		}
+	}
+	c.startOperation(rt, actorLaunch, ids, nil, work)
 	return nil
 }
 
@@ -385,7 +400,23 @@ func (c *TaskController) readSessionEvents(ctx context.Context, id string, drive
 }
 
 func (c *TaskController) startOperation(rt *controllerActor, kind string, ids []int64, reply chan workerResponse, work func(context.Context, SessionDriver) error) {
-	ctx, cancel := context.WithTimeout(c.ctx, actorCommandTimeout)
+	c.startOperationTimeout(rt, kind, ids, reply, actorCommandTimeout, work)
+}
+
+// startOperationTimeout bounds the operation with the given timeout; a
+// non-positive timeout inherits the controller context uncapped, for work
+// that owns its own budgets (the fresh Codex retry wrapper's split
+// handshake windows). The Send timeout already bounds turns.
+func (c *TaskController) startOperationTimeout(rt *controllerActor, kind string, ids []int64,
+	reply chan workerResponse, timeout time.Duration, work func(context.Context, SessionDriver) error,
+) {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(c.ctx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(c.ctx)
+	}
 	op := &actorOperation{kind: kind, ids: ids, reply: reply, cancel: cancel, done: make(chan struct{})}
 	rt.operation = op
 	id, driver := rt.actor.ID, rt.driver

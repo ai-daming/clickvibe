@@ -19,7 +19,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/runlog"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
-	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 )
 
 // ErrUnverifiedReviewerAttachment leaves the runner in startup's unknown
@@ -257,36 +256,10 @@ func (e *Engine) finishCIRouteRun(ctx context.Context, writer *runlog.Writer, ru
 // The production driver Close is best-effort, so success alone does not
 // release ownership. Injected drivers own their Close contract.
 func verifyClosedReviewer(ctx context.Context, meta shim.Meta) error {
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		exited, err := reviewerProcessesExited(cctx, meta)
-		if err != nil {
-			return err
-		}
-		if exited {
-			return nil
-		}
-		select {
-		case <-cctx.Done():
-			return fmt.Errorf("wait for detached Reviewer %s to close: %w", meta.ShimID, cctx.Err())
-		case <-ticker.C:
-		}
+	if err := waitForShimExit(ctx, meta); err != nil {
+		return fmt.Errorf("wait for detached Reviewer %s to close: %w", meta.ShimID, err)
 	}
-}
-
-func reviewerProcessesExited(ctx context.Context, meta shim.Meta) (bool, error) {
-	if meta.ShimPID <= 0 || meta.ShimStartTime == "" || meta.ChildPID <= 0 || meta.ChildStartTime == "" {
-		return false, fmt.Errorf("runner: incomplete process identities for shim %s", meta.ShimID)
-	}
-	shimLive, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
-	if err != nil || shimLive {
-		return false, err
-	}
-	childLive, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime)
-	return !childLive && err == nil, err
+	return nil
 }
 
 // deferReviewerCleanup tags a committed-route settle failure with the
@@ -335,10 +308,10 @@ func (e *Engine) closeAndCleanupReviewerCIHandoff(ctx context.Context, session *
 	if hotDetach(ctx, nil) {
 		return ErrHotDetach
 	}
-	d, production := session.DetachableSession.(*stdioDriver)
+	d, production := selectedStdioDriver(session.DetachableSession)
 	var meta shim.Meta
 	if production {
-		if d.transport == nil {
+		if d == nil || d.transport == nil {
 			return errors.New("runner: committed Reviewer teardown has no shim transport identity")
 		}
 		meta = d.transport.meta

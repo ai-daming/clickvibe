@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/shim"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
 	"github.com/google/uuid"
 )
 
@@ -954,6 +955,63 @@ func (d *stdioDriver) closeDetached() {
 	default:
 	}
 	_ = t.client.Close()
+}
+
+// Each retry must prove that the old child and shim exited before
+// retiring their journal from adoption. Close already reaps direct children.
+func (d *stdioDriver) verifyHandshakeCleanup(ctx context.Context) error {
+	if d.transport == nil {
+		return nil
+	}
+	meta := d.transport.meta
+	if err := waitForShimExit(ctx, meta); err != nil {
+		return fmt.Errorf("verify %s handshake teardown: shim %s: %w", d.config.Role.Backend, meta.ShimID, err)
+	}
+	if err := shim.MarkRetiredHandshake(meta); err != nil {
+		return fmt.Errorf("verify %s handshake teardown: shim %s: %w", d.config.Role.Backend, meta.ShimID, err)
+	}
+	return nil
+}
+
+// waitForShimExit polls shimProcessesExited (which validates both process
+// identities) within the teardown budget; the parent cause always wins over the
+// poll budget's own deadline.
+func waitForShimExit(ctx context.Context, meta shim.Meta) error {
+	ctxStep, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		exited, err := shimProcessesExited(ctxStep, meta)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil {
+			return err
+		}
+		if exited {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-ctxStep.Done():
+			return context.Cause(ctxStep)
+		case <-ticker.C:
+		}
+	}
+}
+
+func shimProcessesExited(ctx context.Context, meta shim.Meta) (bool, error) {
+	if meta.ShimPID <= 0 || meta.ShimStartTime == "" || meta.ChildPID <= 0 || meta.ChildStartTime == "" {
+		return false, fmt.Errorf("runner: incomplete process identities for shim %s", meta.ShimID)
+	}
+	shimLive, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
+	if err != nil || shimLive {
+		return false, err
+	}
+	childLive, err := sysproc.ProcessMatches(ctx, meta.ChildPID, meta.ChildStartTime)
+	return !childLive && err == nil, err
 }
 
 // detachedMeta exposes the transport's published shim meta (used by
