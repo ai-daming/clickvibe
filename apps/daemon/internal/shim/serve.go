@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -38,14 +39,15 @@ const (
 	maxConns          = 64
 	maxOldLeases      = 8
 	stdinWriteTimeout = 5 * time.Second
+	ownershipInterval = time.Second
 )
 
 // Serve is the shim process entry point without a startup reporter.
 // The launch configuration arrives over input (the daemon's inherited
 // fd 3 pipe); Serve never touches fd 4 — startup failures are simply
-// returned. Serve returns only after the child exited and the shim was
-// acked (ack_exit) or its exit TTL elapsed; a live child is never torn
-// down by Serve returning.
+// returned. The shim lives through controller disconnects. It serves
+// replay until ack_exit or the exit TTL, and shuts down its child and
+// listener if it loses its state or control endpoint.
 func Serve(dir string, input io.Reader) error {
 	return serveWithOptions(dir, input, nil, defaultServeOptions)
 }
@@ -90,6 +92,21 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		return fail(err)
 	}
 	defer lock.Close()
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return fail(fmt.Errorf("shim: inspect state directory: %w", err))
+	}
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		return fail(fmt.Errorf("shim: inspect open state lock: %w", err))
+	}
+	state := stateOwnership{
+		dir:  ownedPath{"state directory", dir, dirInfo},
+		lock: ownedPath{"state lock", lock.Name(), lockInfo},
+	}
+	if err := state.check(); err != nil {
+		return fail(err)
+	}
 	j, err := openJournal(dir)
 	if err != nil {
 		return fail(err)
@@ -132,9 +149,9 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
-		killChildGroup(child.Process.Pid)
+		stopErr := killChildGroup(child)
 		_, _ = child.Process.Wait()
-		return fail(cause)
+		return fail(errors.Join(cause, stopErr))
 	}
 
 	// A fast one-shot process can already be a zombie.
@@ -151,14 +168,28 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 	if err != nil {
 		return failAfterSpawn(fmt.Errorf("shim: bind control socket: %w", err))
 	}
+	// Close's default unlink is by pathname, even if that pathname has
+	// been rebound since ListenUnix.
+	listener.SetUnlinkOnClose(false)
+	socketInfo, err := os.Lstat(cfg.SocketPath)
+	if err != nil || socketInfo.Mode()&os.ModeSocket == 0 {
+		if err == nil {
+			err = errors.New("bound path is no longer a socket")
+		}
+		_ = listener.Close()
+		return failAfterSpawn(fmt.Errorf("shim: inspect control socket: %w", err))
+	}
+	socket := ownedPath{"control socket", cfg.SocketPath, socketInfo}
 	meta.ChildPID = child.Process.Pid
 	meta.ChildStartTime = childMarker
 	meta.StartedAt = nowUTC()
+	if err := state.check(); err != nil {
+		return failAfterSpawn(errors.Join(err, closeEndpoint(listener, state, socket, false)))
+	}
 	if err := writeJSONAtomic(metaJSONPath(dir), &meta); err != nil {
 		// The control socket is already bound: an early failure here must
 		// unlink it, otherwise a stale node blocks every retry.
-		_ = listener.Close()
-		return failAfterSpawn(err)
+		return failAfterSpawn(errors.Join(err, closeEndpoint(listener, state, socket, true)))
 	}
 
 	s := &server{
@@ -166,6 +197,7 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		j:           j,
 		meta:        &meta,
 		dir:         dir,
+		ownership:   state,
 		stdin:       stdin,
 		childPID:    child.Process.Pid,
 		childGroup:  child.Process.Pid, // SetProcessGroup makes the child its own group leader
@@ -187,27 +219,141 @@ func serveWithOptions(dir string, input io.Reader, startErrFile *os.File, opts s
 		go s.feedOneshot(cfg.Input)
 	}
 
-	acceptDone := make(chan struct{})
-	go func() {
-		defer close(acceptDone)
-		s.accept(listener)
-	}()
+	return s.serveEndpoint(listener, socket, child)
+}
 
-	<-s.exitDone
-	// Exited: keep the socket and files available for explicit ack_exit
-	// or until the TTL elapses, then self-exit leaving disk for offline
-	// replay. The listener unlinks its own socket node on Close.
-	select {
-	case <-s.ackCh:
-	case <-time.After(opts.exitTTL):
+type ownedPath struct {
+	name string
+	path string
+	info os.FileInfo
+}
+
+func (p ownedPath) check() error {
+	info, err := os.Lstat(p.path)
+	if err != nil {
+		// The phase label already identifies the path. Keep the underlying
+		// OS cause without including arbitrary path contents in diagnostics.
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return fmt.Errorf("inspect %s: %w", p.name, err)
 	}
-	s.closeAllConns()
-	_ = listener.Close()
-	select {
-	case <-acceptDone:
-	case <-time.After(2 * time.Second):
+	if !os.SameFile(p.info, info) {
+		return fmt.Errorf("%s identity changed", p.name)
 	}
 	return nil
+}
+
+type stateOwnership struct {
+	dir  ownedPath
+	lock ownedPath
+}
+
+func (o stateOwnership) check() error {
+	if err := o.dir.check(); err != nil {
+		return err
+	}
+	return o.lock.check()
+}
+
+func (o stateOwnership) checkEndpoint(socket ownedPath) error {
+	if err := o.check(); err != nil {
+		return err
+	}
+	return socket.check()
+}
+
+func closeEndpoint(listener *net.UnixListener, state stateOwnership, socket ownedPath, unlink bool) error {
+	var err error
+	if unlink {
+		// Check while the flock and listener still exclude a cooperating
+		// successor. Leave an unverified path alone.
+		err = state.checkEndpoint(socket)
+		if err == nil {
+			if removeErr := os.Remove(socket.path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = fmt.Errorf("unlink control socket: %w", removeErr)
+			}
+		}
+	}
+	closeErr := listener.Close()
+	if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+		return errors.Join(err, fmt.Errorf("close control listener: %w", closeErr))
+	}
+	return err
+}
+
+func (s *server) serveEndpoint(listener *net.UnixListener, socket ownedPath, child *exec.Cmd) error {
+	acceptErr := make(chan error, 1)
+	go func() { acceptErr <- s.accept(listener) }()
+	ticker := time.NewTicker(ownershipInterval)
+	defer ticker.Stop()
+
+	exitDone := s.exitDone
+	var ttl <-chan time.Time
+	var cause error
+	unlink := true
+wait:
+	for {
+		select {
+		case err := <-acceptErr:
+			acceptErr = nil
+			cause = fmt.Errorf("accept control connection: %w", err)
+			break wait
+		case <-ticker.C:
+			cause = s.ownership.checkEndpoint(socket)
+			if cause != nil {
+				unlink = false
+				break wait
+			}
+		case <-exitDone:
+			exitDone = nil
+			if s.exitStateLost {
+				unlink = false
+				break wait
+			}
+			timer := time.NewTimer(s.opts.exitTTL)
+			defer timer.Stop()
+			ttl = timer.C
+		case <-s.ackCh:
+			// ackCh can close just before exitDone. The journal is already
+			// terminal, but wait for awaitChild below before returning.
+			break wait
+		case <-ttl:
+			break wait
+		}
+	}
+	closeErr := closeEndpoint(listener, s.ownership, socket, unlink)
+	s.closeAllConns()
+	if acceptErr != nil {
+		if err := <-acceptErr; !errors.Is(err, net.ErrClosed) {
+			closeErr = errors.Join(closeErr, fmt.Errorf("accept control connection: %w", err))
+		}
+	}
+	var signalErr error
+	if cause != nil {
+		signalErr = s.stopChild(child, cause)
+		if signalErr != nil {
+			// Report even if the child cannot be stopped and Wait is delayed.
+			fmt.Fprintln(os.Stderr, s.shutdownError(signalErr))
+		}
+	}
+	<-s.exitDone
+	return s.shutdownError(cause, signalErr, s.exitErr, closeErr)
+}
+
+func (s *server) shutdownError(causes ...error) error {
+	var notes []string
+	redact := strings.NewReplacer(s.meta.SocketPath, "<socket>", s.dir, "<state>")
+	for _, err := range causes {
+		if err != nil {
+			notes = append(notes, trimErr(redact.Replace(err.Error())))
+		}
+	}
+	if len(notes) == 0 {
+		return nil
+	}
+	return fmt.Errorf("shim: shutdown: %s", joinErrText(notes...))
 }
 
 // reportStartupError writes the single redacted startup-error record
@@ -358,17 +504,32 @@ func realStreamErr(err error) bool {
 	return err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, io.EOF)
 }
 
-// killChildGroup sends SIGKILL to the child group only when the group
-// still has the recorded identity, so a recycled pgid is never hit.
-// It must only be called while the child is unreaped (its pid is still
-// reserved) — never after Wait.
-func killChildGroup(childPID int) {
-	if childPID <= 0 {
-		return
+// killChildGroup is only called while our direct child is unreaped, so
+// its PID cannot be recycled. If the group cannot be verified or
+// stopped, fall back to the direct child without touching another group.
+func killChildGroup(child *exec.Cmd) error {
+	pid := child.Process.Pid
+	pgid, err := sysproc.ProcessGroup(pid)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("resolve child group: %w", err)
+	case pgid != pid:
+		err = fmt.Errorf("child group changed from %d to %d", pid, pgid)
+	default:
+		if err = sysproc.SignalGroup(pgid, syscall.SIGKILL); err != nil {
+			err = fmt.Errorf("terminate child group: %w", err)
+		}
 	}
-	if pgid, err := sysproc.ProcessGroup(childPID); err == nil && pgid == childPID {
-		_ = sysproc.SignalGroup(pgid, syscall.SIGKILL)
+	if err == nil {
+		return nil
 	}
+	if killErr := child.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+		return errors.Join(err, fmt.Errorf("terminate direct child: %w", killErr))
+	}
+	if errors.Is(err, sysproc.ErrProcessAbsent) {
+		return nil
+	}
+	return err
 }
 
 // server holds the shim-side control state.
@@ -377,6 +538,7 @@ type server struct {
 	j           *journal
 	meta        *Meta
 	dir         string
+	ownership   stateOwnership
 	stdin       *os.File
 	stdinMu     sync.Mutex // serializes child stdin writes
 	stdout      *os.File
@@ -387,20 +549,36 @@ type server struct {
 
 	stateMu      sync.Mutex
 	exitObserved bool // child exit observed via process markers, pre-Wait
+	reaping      bool // Wait may release the PID from this point on
+	stopCause    string
 
 	mu        sync.Mutex // guards lease/gen/conns
 	lease     string
 	oldLeases []string
 	gen       int
 	conns     map[net.Conn]int
+	closing   bool
 
 	mutMu     sync.Mutex // serializes mutating control operations
 	feedErrMu sync.Mutex
 	feedErr   string
 
-	exitDone chan struct{}
-	ackOnce  sync.Once
-	ackCh    chan struct{}
+	exitDone      chan struct{}
+	exitErr       error // published with exitDone
+	exitStateLost bool  // published with exitDone
+	ackOnce       sync.Once
+	ackCh         chan struct{}
+}
+
+func (s *server) stopChild(child *exec.Cmd, cause error) error {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.reaping {
+		return nil
+	}
+	err := killChildGroup(child)
+	s.stopCause = s.shutdownError(cause, err).Error()
+	return err
 }
 
 // awaitChild observes the child exit via process markers (the pid
@@ -448,13 +626,13 @@ func (s *server) awaitChild(child *exec.Cmd, outDone, errDone chan error) {
 		case err := <-out:
 			if realStreamErr(err) {
 				pumpErrs = append(pumpErrs, err)
-				killChildGroup(s.childPID)
+				pumpErrs = append(pumpErrs, killChildGroup(child))
 			}
 			out = nil // this pump is finished; nil-mask its channel
 		case err := <-errs:
 			if realStreamErr(err) {
 				pumpErrs = append(pumpErrs, err)
-				killChildGroup(s.childPID)
+				pumpErrs = append(pumpErrs, killChildGroup(child))
 			}
 			errs = nil
 		}
@@ -468,9 +646,7 @@ exited:
 	if !drained {
 		// Optional group kill only while the child is unreaped and the
 		// group identity still matches.
-		if pgid, err := sysproc.ProcessGroup(s.childPID); err == nil && pgid == s.childGroup {
-			_ = sysproc.SignalGroup(pgid, syscall.SIGKILL)
-		}
+		pumpErrs = append(pumpErrs, killChildGroup(child))
 		s.awaitPumps(&out, &errs, s.opts.killGrace, &pumpErrs)
 		// Force-close the pipes so any surviving reader goroutine
 		// unblocks, then join unconditionally. Channels already nil-masked
@@ -483,7 +659,9 @@ exited:
 		}
 	}
 	for _, e := range pumpErrs {
-		notes = append(notes, trimErr(e.Error()))
+		if e != nil {
+			notes = append(notes, trimErr(e.Error()))
+		}
 	}
 
 	// Synchronize any pending stdin write, then close.
@@ -491,7 +669,11 @@ exited:
 	_ = s.stdin.Close()
 	s.stdinMu.Unlock()
 
-	waitErr := child.Wait() // reaps; signalling on the pgid is forbidden after this point
+	s.stateMu.Lock()
+	s.reaping = true
+	stopCause := s.stopCause
+	s.stateMu.Unlock()
+	waitErr := child.Wait()
 	info := Exit{FinishedAt: nowUTC()}
 	if ps := child.ProcessState; ps != nil {
 		info.ExitCode = ps.ExitCode()
@@ -508,8 +690,20 @@ exited:
 	for _, n := range notes {
 		info.Error = joinErrText(info.Error, n)
 	}
-	if err := s.j.setExit(info); err != nil {
-		fmt.Fprintf(os.Stderr, "shim: record exit state in %s: %v\n", s.dir, err)
+	// A replacement state directory or lock may belong to a different
+	// run. Only publish terminal state while our directory is still ours.
+	if err := s.ownership.check(); err != nil {
+		s.exitStateLost = true
+		s.exitErr = fmt.Errorf("record exit state: %w", err)
+		if info.Error != "" {
+			s.exitErr = errors.Join(s.exitErr, errors.New(info.Error))
+		}
+	} else {
+		info.Error = joinErrText(info.Error, stopCause)
+		if err := s.j.setExit(info); err != nil {
+			s.exitErr = fmt.Errorf("record exit state: %w", err)
+			fmt.Fprintln(os.Stderr, s.shutdownError(s.exitErr))
+		}
 	}
 	close(s.exitDone)
 }
@@ -578,11 +772,11 @@ func signalNameForStatus(ws syscall.WaitStatus) string {
 	}
 }
 
-func (s *server) accept(listener *net.UnixListener) {
+func (s *server) accept(listener *net.UnixListener) error {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			return
+			return err
 		}
 		go s.handleConn(conn)
 	}
@@ -593,6 +787,7 @@ func (s *server) accept(listener *net.UnixListener) {
 func (s *server) closeAllConns() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closing = true
 	for conn := range s.conns {
 		_ = conn.Close()
 	}
@@ -602,6 +797,9 @@ func (s *server) closeAllConns() {
 func (s *server) track(conn net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
 	if _, ok := s.conns[conn]; ok {
 		return true
 	}

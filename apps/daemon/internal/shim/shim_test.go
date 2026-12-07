@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -89,42 +90,117 @@ func waitExitJSON(t *testing.T, dir string) Exit {
 	return Exit{}
 }
 
-// waitShimGone polls until the shim process is definitively gone.
 func waitShimGone(t *testing.T, ctx context.Context, meta Meta) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		matches, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
-		if err == nil && !matches {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := waitTestProcessGone(ctx, meta.ShimPID, meta.ShimStartTime); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("shim pid %d still alive after ack/TTL", meta.ShimPID)
 }
 
-// teardownShim kills a still-alive child, waits for exit, acks, and
-// waits for the shim process to leave — the inverse of a clean run.
-func teardownShim(t *testing.T, ctx context.Context, meta Meta) {
-	t.Helper()
-	// If the shim process is already gone (acked via a normal test path),
-	// nothing is stranded: return promptly without a 24h-TTL kill detour.
-	if matches, err := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime); err == nil && !matches {
-		return
-	}
-	client, err := Attach(ctx, meta)
-	if err == nil {
-		st, serr := client.Status(ctx)
-		if serr == nil && st.Alive {
-			_ = client.Signal(ctx, syscall.SIGKILL)
+func waitTestProcessGone(ctx context.Context, pid int, marker string) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var probeErr error
+	for {
+		if marker == "" {
+			_, err := sysproc.ProcessMarker(ctx, pid)
+			if errors.Is(err, sysproc.ErrProcessAbsent) {
+				return nil
+			}
+			if err == nil {
+				return fmt.Errorf("pid %d is live without a recorded identity", pid)
+			}
+			probeErr = err
+		} else {
+			matches, err := sysproc.ProcessMatches(ctx, pid, marker)
+			if err == nil && !matches {
+				return nil
+			}
+			if err != nil {
+				probeErr = err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("could not verify shutdown of pid %d: %w", pid, errors.Join(ctx.Err(), probeErr))
+		case <-ticker.C:
 		}
 	}
-	waitExitJSON(t, meta.Dir)
-	client, err = Attach(ctx, meta)
+}
+
+// Keep a TTL backstop for fixtures whose control connection breaks during
+// cleanup. Dedicated lifecycle tests can choose their own TTL.
+const fixtureExitTTL = 15 * time.Second
+
+func launchTestShim(t *testing.T, ctx context.Context, binary, runtime string, spec LaunchSpec, ttl time.Duration) (Meta, error) {
+	t.Helper()
+	meta, err := launchForTest(ctx, binary, runtime, spec, ttl)
 	if err == nil {
-		_ = client.AckExit(ctx)
+		t.Cleanup(func() { teardownShim(t, meta) })
 	}
-	waitShimGone(t, ctx, meta)
+	return meta, err
+}
+
+func launchFixture(t *testing.T, ctx context.Context, runtime string, spec LaunchSpec) Meta {
+	t.Helper()
+	meta, err := launchTestShim(t, ctx, os.Args[0], runtime, spec, fixtureExitTTL)
+	if err != nil {
+		t.Fatalf("Launch %s: %v", spec.ShimID, err)
+	}
+	return meta
+}
+
+func launchFixtureExpectingFailure(t *testing.T, ctx context.Context, binary, runtime string, spec LaunchSpec) error {
+	t.Helper()
+	meta, err := launchTestShim(t, ctx, binary, runtime, spec, fixtureExitTTL)
+	if err == nil {
+		t.Fatalf("Launch %s unexpectedly succeeded (shim pid %d, child pid %d)", spec.ShimID, meta.ShimPID, meta.ChildPID)
+	}
+	return err
+}
+
+func teardownShim(t *testing.T, meta Meta) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureExitTTL+10*time.Second)
+	defer cancel()
+	matches, inspectErr := sysproc.ProcessMatches(ctx, meta.ShimPID, meta.ShimStartTime)
+	var controlErr error
+	if matches {
+		controlCtx, cancelControl := context.WithTimeout(ctx, 3*time.Second)
+		controlErr = stopFixtureThroughShim(controlCtx, meta)
+		cancelControl()
+	}
+	shimErr := waitTestProcessGone(ctx, meta.ShimPID, meta.ShimStartTime)
+	childErr := waitTestProcessGone(ctx, meta.ChildPID, meta.ChildStartTime)
+	if err := errors.Join(shimErr, childErr); err != nil {
+		t.Errorf("teardown %s (shim %d, child %d): %v", meta.ShimID, meta.ShimPID, meta.ChildPID, errors.Join(inspectErr, controlErr, err))
+	} else if err := errors.Join(inspectErr, controlErr); err != nil {
+		t.Logf("teardown %s converged after control error: %v", meta.ShimID, err)
+	}
+}
+
+func stopFixtureThroughShim(ctx context.Context, meta Meta) error {
+	client, err := Attach(ctx, meta)
+	if err != nil {
+		return fmt.Errorf("attach for cleanup: %w", err)
+	}
+	defer client.Close()
+	st, err := client.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("read status for cleanup: %w", err)
+	}
+	var signalErr error
+	if st.Alive {
+		signalErr = client.Signal(ctx, syscall.SIGKILL)
+	}
+	if !st.Exited {
+		if _, err := client.Subscribe(ctx, st.LastSeq, func(Frame) error { return nil }); err != nil {
+			return errors.Join(signalErr, fmt.Errorf("wait for child exit: %w", err))
+		}
+	}
+	return errors.Join(signalErr, client.AckExit(ctx))
 }
 
 func collect(t *testing.T, frames []Frame, stream string) []byte {
@@ -160,11 +236,7 @@ func TestOneshotLifecycleDetachLargeOutputAckAndOfflineReplay(t *testing.T) {
 		Args: []string{"-c", fmt.Sprintf("echo small; head -c %d /dev/zero | tr '\\0' 'x'; echo oops >&2; exit 7", big)},
 		Env:  []string{"PATH=/usr/bin:/bin"},
 	}
-	meta, err := Launch(ctx, os.Args[0], runtime, spec)
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
+	meta := launchFixture(t, ctx, runtime, spec)
 
 	// Detach continuity: the shim sits in its own session/process group.
 	pgid, err := syscall.Getpgid(meta.ShimPID)
@@ -255,15 +327,11 @@ func TestOneshotLifecycleDetachLargeOutputAckAndOfflineReplay(t *testing.T) {
 func TestOneshotEnvSecretsNotInMeta(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "oneshot-secret", Kind: KindOneshot,
 		Path: "/bin/sh", Args: []string{"-c", `printf %s "$SHIM_PROBE"`},
 		Env: []string{"SHIM_PROBE=probe-secret-value"},
 	})
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	client, err := Attach(ctx, meta)
 	if err != nil {
 		t.Fatalf("Attach: %v", err)
@@ -292,38 +360,30 @@ func TestLaunchStartupFailureDiagnostic(t *testing.T) {
 	runtime := t.TempDir()
 	// Child executable does not exist: the shim records the redacted OS
 	// cause on its startup-error pipe and Launch surfaces it.
-	_, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	err := launchFixtureExpectingFailure(t, ctx, os.Args[0], runtime, LaunchSpec{
 		ShimID: "bad-child", Kind: KindOneshot, Path: "/nonexistent/child-binary-xyz",
 	})
-	if err == nil {
-		t.Fatal("Launch succeeded for a nonexistent child executable")
-	}
 	if !strings.Contains(err.Error(), "start child") || strings.Contains(err.Error(), "exit status") {
 		t.Fatalf("startup error lacks the real cause: %v", err)
 	}
 	// Shim binary that is not the shim: it exits without publishing meta.
-	_, err = Launch(ctx, "/usr/bin/true", runtime, LaunchSpec{
+	err = launchFixtureExpectingFailure(t, ctx, "/usr/bin/true", runtime, LaunchSpec{
 		ShimID: "bad-shim", Kind: KindOneshot, Path: "/usr/bin/true",
 	})
-	if err == nil || !strings.Contains(err.Error(), "before publishing meta") {
+	if !strings.Contains(err.Error(), "before publishing meta") {
 		t.Fatalf("Launch with non-shim binary: %v", err)
 	}
-	// Unsafe shim ids are rejected outright.
-	if _, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{ShimID: "../escape", Kind: KindOneshot, Path: "/usr/bin/true"}); err == nil {
-		t.Fatal("Launch accepted an unsafe shim id")
-	}
+	// Unsafe shim ids are rejected outright; an unexpected success is
+	// registered for teardown by the helper before failing the test.
+	launchFixtureExpectingFailure(t, ctx, os.Args[0], runtime, LaunchSpec{ShimID: "../escape", Kind: KindOneshot, Path: "/usr/bin/true"})
 }
 
 func TestAttachRejectsTamperedMeta(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "tampered", Kind: KindOneshot, Path: "/usr/bin/true",
 	})
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	bad := meta
 	bad.ProtocolVersion = ProtocolVersion + 1
 	if _, err := Attach(ctx, bad); err == nil || !strings.Contains(err.Error(), "protocol version") {
@@ -335,15 +395,11 @@ func TestLaunchRejectsEmptyEnvLeakAndPATHResolution(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
 	// Bare name resolved via the launcher's PATH.
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "path-resolve", Kind: KindOneshot,
 		Path: "sh", Args: []string{"-c", `printf %s "$DAEMON_ONLY_VAR"`},
 		Env: []string{"PATH=/usr/bin:/bin"},
 	})
-	if err != nil {
-		t.Fatalf("Launch with bare child name: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	client, err := Attach(ctx, meta)
 	if err != nil {
 		t.Fatalf("Attach: %v", err)
@@ -364,14 +420,10 @@ func TestLaunchRejectsEmptyEnvLeakAndPATHResolution(t *testing.T) {
 func TestDuplexStdinAnchorsCloseAndExactFrames(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "duplex-cat", TaskID: "t2", Kind: KindDuplex,
 		Path: "/bin/cat", Env: []string{"PATH=/usr/bin:/bin"},
 	})
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	client, err := Attach(ctx, meta)
 	if err != nil {
 		t.Fatalf("Attach: %v", err)
@@ -458,14 +510,10 @@ func TestDuplexStdinAnchorsCloseAndExactFrames(t *testing.T) {
 func TestSimultaneousStatusDuringLiveSubscribe(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "duplex-sleep", Kind: KindDuplex,
-		Path: "/bin/sh", Args: []string{"-c", "sleep 30"}, Env: []string{"PATH=/usr/bin:/bin"},
+		Path: "/bin/sleep", Args: []string{"30"},
 	})
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	client, err := Attach(ctx, meta)
 	if err != nil {
 		t.Fatalf("Attach: %v", err)
@@ -516,14 +564,10 @@ func TestSimultaneousStatusDuringLiveSubscribe(t *testing.T) {
 func TestAttachReplacementRejectsStaleMutations(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "duplex-replace", Kind: KindDuplex,
-		Path: "/bin/sh", Args: []string{"-c", "sleep 30"}, Env: []string{"PATH=/usr/bin:/bin"},
+		Path: "/bin/sleep", Args: []string{"30"},
 	})
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	c1, err := Attach(ctx, meta)
 	if err != nil {
 		t.Fatalf("first Attach: %v", err)
@@ -570,7 +614,7 @@ func TestFastExitTTLOfflineReplay(t *testing.T) {
 	// fast and may be refused entirely — they are tolerated but never
 	// relied upon.
 	const payload = "fast-exit-ok"
-	meta, err := launchForTest(ctx, os.Args[0], runtime, LaunchSpec{
+	meta, err := launchTestShim(t, ctx, os.Args[0], runtime, LaunchSpec{
 		ShimID: "fast-exit", Kind: KindOneshot,
 		Path: "/bin/sh", Args: []string{"-c", "printf " + payload}, Env: []string{"PATH=/usr/bin:/bin"},
 	}, 700*time.Millisecond)
@@ -611,6 +655,215 @@ func TestFastExitTTLOfflineReplay(t *testing.T) {
 	}
 	if got := stdout.String(); got != payload {
 		t.Fatalf("replayed stdout = %q, want %q", got, payload)
+	}
+}
+
+func TestOwnershipLossStopsDetachedShim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		live bool
+		loss string
+	}{
+		{"live-directory-removed", true, "directory"},
+		{"live-socket-removed", true, "socket"},
+		{"exited-directory-removed-without-ack", false, "directory"},
+		{"exited-socket-replaced-without-ack", false, "replacement socket"},
+		{"live-lock-replaced", true, "replacement lock"},
+		{"live-directory-replaced", true, "replacement directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := testTimeout(t)
+			spec := LaunchSpec{ShimID: "ownership-loss", Kind: KindDuplex, Path: "/bin/true"}
+			if tc.live {
+				spec.Path = "/bin/sleep"
+				spec.Args = []string{"9"} // self-terminates even when testing a broken shim
+			}
+			meta := launchFixture(t, ctx, shortTempDir(t), spec)
+			var err error
+			if !tc.live {
+				waitExitJSON(t, meta.Dir)
+			}
+			for _, p := range []struct {
+				pid    int
+				marker string
+				want   bool
+			}{{meta.ShimPID, meta.ShimStartTime, true}, {meta.ChildPID, meta.ChildStartTime, tc.live}} {
+				if matches, err := sysproc.ProcessMatches(ctx, p.pid, p.marker); err != nil || matches != p.want {
+					t.Fatalf("precondition pid %d: alive=%t, want %t, error=%v", p.pid, matches, p.want, err)
+				}
+			}
+
+			var replacement *net.UnixListener
+			switch tc.loss {
+			case "directory":
+				err = os.RemoveAll(meta.Dir)
+			case "socket":
+				err = os.Remove(meta.SocketPath)
+			case "replacement socket":
+				if err = os.Remove(meta.SocketPath); err == nil {
+					replacement, err = sysproc.ListenUnix(meta.SocketPath)
+					if err == nil {
+						t.Cleanup(func() { _ = replacement.Close() })
+					}
+				}
+			case "replacement lock":
+				lock := filepath.Join(meta.Dir, "shim.lock")
+				if err = os.Remove(lock); err == nil {
+					err = os.WriteFile(lock, []byte("successor"), 0600)
+				}
+			case "replacement directory":
+				if err = os.Rename(meta.Dir, meta.Dir+".old"); err == nil {
+					err = os.Mkdir(meta.Dir, 0700)
+				}
+			}
+			if err != nil {
+				t.Fatalf("induce %s loss: %v", tc.loss, err)
+			}
+
+			shutdown, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if err := waitTestProcessGone(shutdown, meta.ShimPID, meta.ShimStartTime); err != nil {
+				t.Fatalf("shim did not converge after %s loss: %v", tc.loss, err)
+			}
+			if tc.live {
+				if err := waitTestProcessGone(shutdown, meta.ChildPID, meta.ChildStartTime); err != nil {
+					t.Fatalf("child did not converge after %s loss: %v", tc.loss, err)
+				}
+			}
+			switch tc.loss {
+			case "socket":
+				exit, err := ReadExit(meta.Dir)
+				if err != nil || exit.Signal != "KILL" || !strings.Contains(exit.Error, "inspect control socket: no such file") {
+					t.Fatalf("offline exit after socket removal: %+v, error=%v", exit, err)
+				}
+			case "replacement socket":
+				conn, err := net.DialTimeout("unix", meta.SocketPath, time.Second)
+				if err != nil {
+					t.Fatalf("replacement socket became unreachable: %v", err)
+				}
+				_ = conn.Close()
+				if _, err := ReadExit(meta.Dir); err != nil {
+					t.Fatalf("offline exit after socket replacement: %v", err)
+				}
+			case "replacement lock", "replacement directory":
+				if _, err := os.Lstat(exitJSONPath(meta.Dir)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("old shim published an exit in replacement state: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestFixtureTeardownAfterLaunchContextCanceled(t *testing.T) {
+	var meta Meta
+	t.Run("live", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		meta = launchFixture(t, ctx, shortTempDir(t), LaunchSpec{
+			ShimID: "cleanup-canceled", Kind: KindDuplex, Path: "/bin/sleep", Args: []string{"6"},
+		})
+		cancel()
+	})
+	if meta.ShimPID == 0 {
+		t.Fatal("fixture did not launch")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := waitTestProcessGone(ctx, meta.ShimPID, meta.ShimStartTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitTestProcessGone(ctx, meta.ChildPID, meta.ChildStartTime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEndpointLossReportsJournalFailure(t *testing.T) {
+	ctx := testTimeout(t)
+	dir := shortTempDir(t)
+	if err := os.Mkdir(exitJSONPath(dir)+".tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "control.sock")
+	cfg := launchConfig{
+		ProtocolVersion: ProtocolVersion, Kind: KindDuplex, SocketPath: sock,
+		Path: "/bin/sleep", Args: []string{"6"}, TestExitTTL: time.Second,
+	}
+	served := make(chan error, 1)
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		served <- serveWithOptions(dir, bytes.NewReader(configLine(cfg)), nil, defaultServeOptions)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-joined:
+		case <-time.After(10 * time.Second):
+			t.Error("in-process shim did not finish after journal failure")
+		}
+	})
+	ready, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if _, err := awaitReady(ready, dir, sock, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sock); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-served:
+		if err == nil || !strings.Contains(err.Error(), "inspect control socket: no such file") ||
+			!strings.Contains(err.Error(), "record exit state:") || !strings.Contains(err.Error(), "is a directory") ||
+			strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), "\n") {
+			t.Fatalf("shutdown error lost its redacted causes: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("shim did not return after socket loss")
+	}
+}
+
+func TestServeEndpointReturnsAcceptError(t *testing.T) {
+	dir := shortTempDir(t)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquireShimLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	lockInfo, err := lock.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "control.sock")
+	listener, err := sysproc.ListenUnix(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	defer listener.Close()
+	socketInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &server{
+		opts: serveOptions{exitTTL: time.Minute}, dir: dir, meta: &Meta{SocketPath: path},
+		ownership: stateOwnership{
+			dir:  ownedPath{"state directory", dir, dirInfo},
+			lock: ownedPath{"state lock", lock.Name(), lockInfo},
+		},
+		exitDone: make(chan struct{}), reaping: true,
+	}
+	close(s.exitDone)
+	if err := listener.SetDeadline(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	err = s.serveEndpoint(listener, ownedPath{"control socket", path, socketInfo}, nil)
+	if err == nil || !strings.Contains(err.Error(), "accept control connection:") ||
+		!strings.Contains(err.Error(), os.ErrDeadlineExceeded.Error()) || strings.Contains(err.Error(), path) {
+		t.Fatalf("serve after accept deadline: %v", err)
 	}
 }
 
@@ -786,6 +1039,49 @@ func TestSubscribeFailsOnSequenceGap(t *testing.T) {
 	<-done
 }
 
+// --- killChildGroup direct-child fallback ---
+
+// killChildGroup must never signal a foreign group: a child that is
+// not its own group leader (here: /bin/sleep started directly without
+// SetProcessGroup, so it inherits the test process group) makes the
+// helper report the group mismatch, fall back to killing only the
+// direct child, and leave every other process group untouched.
+func TestKillChildGroupFallsBackToDirectChild(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start /bin/sleep: %v", err)
+	}
+	reaped := false
+	// If an assertion below fails before the verified stop, the cleanup
+	// still kills and reaps the direct child so no sleeper is stranded.
+	t.Cleanup(func() {
+		if !reaped {
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("stop test child: %v", err)
+			}
+			if err := cmd.Wait(); err != nil && cmd.ProcessState == nil {
+				t.Errorf("reap test child: %v", err)
+			}
+		}
+	})
+
+	pid := cmd.Process.Pid
+	testPgrp := syscall.Getpgrp()
+	err := killChildGroup(cmd)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("child group changed from %d to %d", pid, testPgrp)) {
+		t.Fatalf("killChildGroup = %v, want group mismatch %d -> %d", err, pid, testPgrp)
+	}
+	waitErr := cmd.Wait()
+	reaped = cmd.ProcessState != nil
+	if !reaped || waitErr == nil {
+		t.Fatalf("wait for killed child: state=%v, error=%v", cmd.ProcessState, waitErr)
+	}
+	ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("direct child state = %v, want SIGKILL", cmd.ProcessState)
+	}
+}
+
 // --- journal fatal-after-failure guard ---
 
 // After a raw-log write/fsync failure, later appends must be refused so
@@ -920,13 +1216,9 @@ func TestUnauthenticatedConnsBoundByMaxConns(t *testing.T) {
 func TestStaleLeaseCannotAckExit(t *testing.T) {
 	ctx := testTimeout(t)
 	runtime := t.TempDir()
-	meta, err := Launch(ctx, os.Args[0], runtime, LaunchSpec{
+	meta := launchFixture(t, ctx, runtime, LaunchSpec{
 		ShimID: "stale-ack", Kind: KindOneshot, Path: "/usr/bin/true", Env: []string{"PATH=/usr/bin:/bin"},
 	})
-	if err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
-	t.Cleanup(func() { teardownShim(t, ctx, meta) })
 	waitExitJSON(t, meta.Dir)
 	c1, err := Attach(ctx, meta)
 	if err != nil {
