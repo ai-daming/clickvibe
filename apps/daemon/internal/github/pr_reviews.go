@@ -118,9 +118,13 @@ func (c *Client) PublishPRReview(ctx context.Context, repo config.Repo, pr int, 
 	result, restricted, err := c.createPRReview(ctx, repo, reviewsPath, payload, request.Marker)
 	if restricted {
 		note = combinePRReviewCauses(err, note)
-		// These findings were rejected with the first review. Include all of them
-		// in the body and avoid reusing the earlier diff on the second write.
-		payload = buildPRReviewPayload(request, "COMMENT", prReviewRestricted, nil)
+		var fallbackAnchors map[string]map[int]bool
+		if len(payload.Comments) > 0 {
+			var recheckErr error
+			fallbackAnchors, recheckErr = c.recheckPRReviewAnchors(ctx, repo, prPath, snapshot, request.Findings, anchors)
+			note = combinePRReviewCauses(note, recheckErr)
+		}
+		payload = buildPRReviewPayload(request, "COMMENT", prReviewRestricted, fallbackAnchors)
 		result, _, err = c.createPRReview(ctx, repo, reviewsPath, payload, request.Marker)
 	}
 	if err != nil {
@@ -128,6 +132,31 @@ func (c *Client) PublishPRReview(ctx context.Context, repo config.Repo, pr int, 
 	}
 	result.Note = combinePRReviewCauses(result.Note, note)
 	return result, err
+}
+
+func (c *Client) recheckPRReviewAnchors(ctx context.Context, repo config.Repo, prPath string,
+	submitted prReviewSnapshot, findings []PRReviewFinding, previous map[string]map[int]bool,
+) (map[string]map[int]bool, error) {
+	before, err := c.readPRReviewSnapshot(ctx, repo, prPath)
+	if err != nil || before != submitted {
+		return nil, err
+	}
+	anchors, err := c.readPRReviewAnchors(ctx, repo, prPath, findings)
+	if err != nil {
+		return nil, err
+	}
+	after, err := c.readPRReviewSnapshot(ctx, repo, prPath)
+	if err != nil || after != before {
+		return nil, err
+	}
+	for path, lines := range anchors {
+		for line := range lines {
+			if !previous[path][line] {
+				delete(lines, line)
+			}
+		}
+	}
+	return anchors, nil
 }
 
 func (c *Client) readPRReviewSnapshot(ctx context.Context, repo config.Repo, prPath string) (prReviewSnapshot, error) {
@@ -217,7 +246,7 @@ func (c *Client) createPRReview(ctx context.Context, repo config.Repo, endpoint 
 	}
 	id, reconcileErr := c.reconcilePRReview(ctx, repo, endpoint, payload.Commit, marker)
 	if reconcileErr != nil {
-		return PRReviewResult{}, false, fmt.Errorf("PR review outcome is uncertain: %w", combinePRReviewCauses(reconcileErr, cause))
+		return PRReviewResult{}, false, &PRReviewUncertainError{write: cause, reconciliation: reconcileErr}
 	}
 	return PRReviewResult{ID: id, Note: cause}, false, nil
 }
@@ -295,7 +324,7 @@ func hasPRReviewMarker(body, marker string) bool {
 	return body[last+1:] == marker
 }
 
-func (c *Client) reconcilePRReview(ctx context.Context, repo config.Repo, endpoint, commit, marker string) (int64, error) {
+func (c *Client) reconcilePRReview(ctx context.Context, repo config.Repo, endpoint, commit, marker string) (int64, *prReviewReconciliationError) {
 	ctx, cancel := context.WithTimeout(ctx, prReviewReadTime)
 	defer cancel()
 	var id int64
@@ -303,11 +332,11 @@ func (c *Client) reconcilePRReview(ctx context.Context, repo config.Repo, endpoi
 		path := fmt.Sprintf("%s?per_page=%d&page=%d", endpoint, prReviewPageSize, page)
 		out, err := c.apiGET(ctx, repo, path)
 		if err != nil {
-			return 0, fmt.Errorf("reconcile PR review: %w", err)
+			return 0, &prReviewReconciliationError{outcome: "could not list reviews", read: err}
 		}
 		var reviews []prReviewResponse
 		if !utf8.Valid(out) || json.Unmarshal(out, &reviews) != nil || reviews == nil || len(reviews) > prReviewPageSize {
-			return 0, errors.New("reconcile PR review: invalid review page")
+			return 0, &prReviewReconciliationError{outcome: "invalid review page"}
 		}
 		for _, review := range reviews {
 			if review.Commit != commit || !hasPRReviewMarker(review.Body, marker) {
@@ -318,24 +347,60 @@ func (c *Client) reconcilePRReview(ctx context.Context, repo config.Repo, endpoi
 				continue
 			case "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED":
 			default:
-				return 0, errors.New("reconcile PR review: matching review has an unknown state")
+				return 0, &prReviewReconciliationError{outcome: "matching review has an unknown state"}
 			}
 			if review.ID <= 0 {
-				return 0, errors.New("reconcile PR review: matching review is missing an ID")
+				return 0, &prReviewReconciliationError{outcome: "matching review is missing an ID"}
 			}
 			if id != 0 {
-				return 0, errors.New("reconcile PR review: audit marker matched multiple submitted reviews")
+				return 0, &prReviewReconciliationError{outcome: "audit marker matched multiple submitted reviews"}
 			}
 			id = review.ID
 		}
 		if len(reviews) < prReviewPageSize {
 			if id == 0 {
-				return 0, errors.New("reconcile PR review: no submitted review matched the audit marker and commit")
+				return 0, &prReviewReconciliationError{outcome: "no submitted review matched the audit marker and commit"}
 			}
 			return id, nil
 		}
 	}
-	return 0, errors.New("reconcile PR review: review page limit reached")
+	return 0, &prReviewReconciliationError{outcome: "review page limit reached"}
+}
+
+type prReviewReconciliationError struct {
+	outcome string
+	read    error
+}
+
+func (e *prReviewReconciliationError) Error() string {
+	detail := "reconcile PR review: " + e.outcome
+	if e.read != nil {
+		detail += ": " + e.read.Error()
+	}
+	return detail
+}
+
+func (e *prReviewReconciliationError) Unwrap() error { return e.read }
+
+// PRReviewUncertainError preserves diagnostic provenance when reconciliation
+// cannot confirm an ambiguous submission.
+type PRReviewUncertainError struct {
+	write          error
+	reconciliation *prReviewReconciliationError
+}
+
+func (e *PRReviewUncertainError) Error() string {
+	return "PR review outcome is uncertain: " + combinePRReviewCauses(e.reconciliation, e.write).Error()
+}
+
+func (e *PRReviewUncertainError) Unwrap() []error { return []error{e.reconciliation, e.write} }
+
+func (e *PRReviewUncertainError) WriteCause() error { return e.write }
+
+// Reconciliation returns a fixed adapter outcome and any underlying read
+// error. The caller can evaluate the two sources independently.
+func (e *PRReviewUncertainError) Reconciliation() (string, error) {
+	return "reconcile PR review: " + e.reconciliation.outcome, e.reconciliation.read
 }
 
 // Keep both error identities without rendering two unbounded diagnostics.

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
@@ -312,6 +313,72 @@ func TestReviewAuditFailureUsesIndependentIssueBudgetAndSafeStatus(t *testing.T)
 	if !strings.Contains(diagnostic, `phase="publish PR review"`) || !strings.Contains(diagnostic, "HTTP 503") ||
 		!strings.Contains(diagnostic, "[REDACTED]") || strings.Contains(diagnostic, "SyntheticReviewSecret") {
 		t.Fatalf("missing or unsafe diagnostic: %s", diagnostic)
+	}
+}
+
+func TestReviewAuditLogsUnconfirmedWriteAndReconciliationWithoutReplay(t *testing.T) {
+	dir := t.TempDir()
+	db := openPublisherStore(t, filepath.Join(dir, "daemon.db"))
+	task := seedPublisherTask(t, db)
+	ctx := t.Context()
+	const secret = "fixtureReviewCredential"
+	t.Setenv("REVIEW_AUDIT_CALLS", filepath.Join(dir, "calls"))
+	t.Setenv("REVIEW_AUDIT_STDERR", "gh: Service Unavailable (HTTP 503)\nAuthorization: Bearer "+secret+"\n"+strings.Repeat("extra detail ", 40))
+	fakeGH(t, `
+printf '%s %s\n' "$6" "$4" >> "$REVIEW_AUDIT_CALLS"
+case "$4:$6" in
+  'repos/org/repo/pulls/7:GET')
+    printf '%s' '{"head":{"sha":"abcdef0123456789abcdef0123456789abcdef01"}}' ;;
+  'repos/org/repo/pulls/7/reviews:POST')
+    printf 'HTTP/2.0 503\nContent-Type: application/json\r\n\r\n%s' '{"message":"Service Unavailable"}'
+    printf '%s\n' "$REVIEW_AUDIT_STDERR" >&2
+    exit 1 ;;
+  'repos/org/repo/pulls/7/reviews?per_page=100&page=1:GET')
+    printf '%s' '[]' ;;
+  'repos/org/repo/issues/8/comments:POST')
+    printf '%s' '{"id":123}' ;;
+  *) exit 21 ;;
+esac
+`)
+	var logs bytes.Buffer
+	p := NewPublisher(db, github.New(nil), nil, slog.New(slog.NewJSONHandler(&logs, nil)))
+	verdict := review.Verdict{Decision: review.Approve}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if !p.dispatchNext(ctx) {
+		t.Fatal("expected a claimed review")
+	}
+	requirePublisherOK(t, p.EnqueueReview(ctx, task, 24, 2, 7, publisherHead, verdict))
+	if p.dispatchNext(ctx) {
+		t.Fatal("dispatched an already-claimed review")
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+	requirePublisherOK(t, err)
+	want := "GET repos/org/repo/pulls/7\nPOST repos/org/repo/pulls/7/reviews\n" +
+		"GET repos/org/repo/pulls/7/reviews?per_page=100&page=1\nPOST repos/org/repo/issues/8/comments\n"
+	if string(calls) != want {
+		t.Fatalf("GitHub calls = %q, want %q", calls, want)
+	}
+
+	var warning struct {
+		Level          string `json:"level"`
+		Phase          string `json:"phase"`
+		Cause          string `json:"cause"`
+		Reconciliation string `json:"reconciliation"`
+	}
+	requirePublisherOK(t, json.Unmarshal(logs.Bytes(), &warning))
+	if warning.Level != "WARN" || warning.Phase != "publish PR review" ||
+		!strings.Contains(warning.Cause, "Service Unavailable (HTTP 503)") ||
+		!strings.Contains(warning.Cause, "[REDACTED]") ||
+		!strings.Contains(warning.Reconciliation, "no submitted review matched") {
+		t.Fatalf("missing write cause or reconciliation outcome: %s", &logs)
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Fatal("audit warning exposed the write credential")
+	}
+	for _, field := range []string{warning.Cause, warning.Reconciliation} {
+		if utf8.RuneCountInString(field) > maxCauseRunes+len("...") || strings.ContainsAny(field, "\r\n\u2028\u2029") {
+			t.Fatalf("unbounded or multiline diagnostic: %q", field)
+		}
 	}
 }
 

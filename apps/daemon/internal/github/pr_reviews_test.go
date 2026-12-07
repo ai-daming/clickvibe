@@ -251,6 +251,60 @@ func TestPublishPRReviewDowngradesOnlySpecificDenials(t *testing.T) {
 	}
 }
 
+func TestPublishPRReviewRechecksAnchorsBeforeRestrictedFallback(t *testing.T) {
+	snapshot := reviewTestSnapshot(reviewTestHead, reviewTestBase)
+	patch := reviewTestPatch(`[{"filename":"file.go","status":"added","additions":1,"deletions":0,"patch":"@@ -0,0 +1 @@\n+new"}]`)
+	for _, tc := range []struct {
+		name, event string
+		recheck     []reviewGHStep
+		inline      bool
+	}{
+		{"stable revision and diff", "REQUEST_CHANGES", []reviewGHStep{snapshot, patch, snapshot}, true},
+		{"head moved", "REQUEST_CHANGES", []reviewGHStep{reviewTestSnapshot(reviewTestOther, reviewTestBase)}, false},
+		{"base moved during diff read", "APPROVE", []reviewGHStep{snapshot, patch, reviewTestSnapshot(reviewTestHead, reviewTestOther)}, false},
+		{"latest diff unavailable", "APPROVE", []reviewGHStep{snapshot, {args: patch.args, stderr: "gh: Forbidden (HTTP 403)"}}, false},
+		{"anchor absent in latest diff", "APPROVE", []reviewGHStep{snapshot, reviewTestPatch("[]"), snapshot}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message := "Can not request changes on your own pull request"
+			if tc.event == "APPROVE" {
+				message = "Can not approve your own pull request"
+			}
+			denial := reviewTestPost(422, fmt.Sprintf(`{"message":%q}`, message), "gh: "+message+" (HTTP 422)")
+			accepted := reviewTestPost(200, reviewTestResponse(73, reviewTestHead, "COMMENTED", reviewTestMark), "")
+			steps := []reviewGHStep{snapshot, patch, snapshot, denial}
+			steps = append(steps, tc.recheck...)
+			steps = append(steps, accepted)
+			client, payloadAt := reviewTestClient(t, steps...)
+			request := reviewTestRequest(tc.event)
+			request.Findings = []PRReviewFinding{{Path: "file.go", Line: 1, Body: "Fix this line."}, {Body: "Check the docs."}}
+			result, err := client.PublishPRReview(t.Context(), config.Repo{Repo: "acme/project"}, 17, request)
+			if err != nil || result.ID != 73 || result.Note == nil || !strings.Contains(result.Note.Error(), message) {
+				t.Fatalf("downgraded review = %+v, %v", result, err)
+			}
+			comment := prReviewComment{Path: "file.go", Line: 1, Side: "RIGHT", Body: "Fix this line."}
+			first := payloadAt(4)
+			if first.Commit != request.Head || first.Event != tc.event || len(first.Comments) != 1 || first.Comments[0] != comment {
+				t.Fatalf("initial review payload = %+v", first)
+			}
+			fallback := payloadAt(len(steps))
+			if fallback.Commit != request.Head || fallback.Event != "COMMENT" ||
+				!strings.Contains(fallback.Body, request.Body) || !strings.Contains(fallback.Body, prReviewRestricted) ||
+				!strings.Contains(fallback.Body, "Check the docs.") || !hasPRReviewMarker(fallback.Body, request.Marker) {
+				t.Fatalf("fallback review payload = %+v", fallback)
+			}
+			bodyCount := strings.Count(fallback.Body, comment.Body)
+			if tc.inline {
+				if bodyCount != 0 || len(fallback.Comments) != 1 || fallback.Comments[0] != comment {
+					t.Fatalf("fallback should retain verified inline finding: %+v", fallback)
+				}
+			} else if bodyCount != 1 || len(fallback.Comments) != 0 {
+				t.Fatalf("fallback should carry unverified finding in the body: %+v", fallback)
+			}
+		})
+	}
+}
+
 func TestPublishPRReviewPatchReadFailures(t *testing.T) {
 	snapshot := reviewTestSnapshot(reviewTestHead, reviewTestBase)
 	request := reviewTestRequest("APPROVE")

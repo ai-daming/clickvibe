@@ -195,7 +195,7 @@ func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.R
 	defer cancel()
 	result, err := transport.PublishPRReview(reviewCtx, repo, pr, request)
 	if err != nil {
-		p.warn(phase, id, privacy, err)
+		p.warnPRReview(phase, id, privacy, err)
 		return github.PRReviewResult{}
 	}
 	if result.ID <= 0 {
@@ -206,6 +206,27 @@ func (p *Publisher) publishPRReview(ctx context.Context, id int64, repo config.R
 		p.warn("publish PR review with fallback or reconciliation", id, privacy, result.Note)
 	}
 	return result
+}
+
+func (p *Publisher) warnPRReview(phase string, id int64, privacy *Privacy, err error) {
+	var uncertain *github.PRReviewUncertainError
+	if !errors.As(err, &uncertain) {
+		p.warn(phase, id, privacy, err)
+		return
+	}
+	cause := privacy.Diagnostic(uncertain.WriteCause())
+	outcome, readErr := uncertain.Reconciliation()
+	reconciliation := privacy.Diagnostic(FreshCause{Detail: outcome})
+	detail, withheld := reconciliation.String(), reconciliation.Reason()
+	if readErr != nil {
+		read := privacy.Diagnostic(readErr)
+		detail = bound(detail+": "+read.String(), maxCauseRunes)
+		if withheld == "" {
+			withheld = read.Reason()
+		}
+	}
+	p.logger.Warn("audit delivery failed", "phase", phase, "event", id, "cause", cause.String(),
+		"withheld", cause.Reason(), "reconciliation", detail, "reconciliation_withheld", withheld)
 }
 
 func (e reviewEvidence) request(runID int64, decision, marker string) github.PRReviewRequest {
