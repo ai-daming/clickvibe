@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/hitl"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/service"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
 )
 
@@ -242,6 +244,121 @@ func TestRepoConfigAndScan(t *testing.T) {
 		t.Fatalf("scan triggers = %v", scans)
 	}
 	requireCode(t, request(h, "POST", "/api/v1/discovery/scan", `{"repo":"example/missing"}`, headersWithoutKey(headers)), 404)
+}
+
+func TestRepoConfigETagPreconditions(t *testing.T) {
+	db := openStore(t, 20)
+	ctx := t.Context()
+	cfg, err := config.Parse([]byte(`{"node_id":"api-etag-test","state_dir":"state","repos":[{"repo":"acme/example"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repos := service.Repos{Config: cfg, Store: db}
+	updates := 0
+	h := New(Options{Store: db, Token: "test-token",
+		Repo: repos.Get,
+		UpdateRepo: func(ctx context.Context, tx *store.Tx, name, expected string, payload []byte) (config.Repo, string, error) {
+			updates++
+			return repos.Update(ctx, tx, name, expected, payload)
+		},
+	})
+	path := "/api/v1/repos/acme/example/config"
+	auth := map[string]string{"Authorization": "Bearer test-token"}
+	generatedTag := regexp.MustCompile(`^"[0-9a-f]{64}"$`)
+	requireRepoConfig := func(rec *httptest.ResponseRecorder, label string) string {
+		t.Helper()
+		requireCode(t, rec, http.StatusOK)
+		var doc struct {
+			Repo   string `json:"repo"`
+			ETag   string `json:"etag"`
+			Config struct {
+				RequiredLabel string `json:"required_label"`
+			} `json:"config"`
+		}
+		etag := rec.Header().Get("ETag")
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil ||
+			!generatedTag.MatchString(etag) || doc.ETag != etag ||
+			doc.Repo != "acme/example" || doc.Config.RequiredLabel != label {
+			t.Fatalf("repo config response ETag = %q, body = %s, err = %v", etag, rec.Body, err)
+		}
+		return etag
+	}
+
+	baseTag := requireRepoConfig(request(h, "GET", path, "", auth), "")
+	headers := map[string]string{"Authorization": "Bearer test-token", "Idempotency-Key": "etag-put-1", "If-Match": baseTag}
+	first := request(h, "PUT", path, `{"required_label":"ready"}`, headers)
+	putTag := requireRepoConfig(first, "ready")
+	if putTag == baseTag {
+		t.Fatalf("first PUT reused base ETag %q", baseTag)
+	}
+	replay := request(h, "PUT", path, `{"required_label":"ready"}`, headers)
+	requireCode(t, replay, 200)
+	if replay.Header().Get("Idempotent-Replay") != "true" || replay.Header().Get("ETag") != putTag ||
+		replay.Body.String() != first.Body.String() || updates != 1 {
+		t.Fatalf("idempotent replay: %v %s, applies %d", replay.Header(), replay.Body, updates)
+	}
+
+	legacyPayload := `{"required_label":"legacy"}`
+	if err := db.Change(ctx, func(tx *store.Tx) error {
+		return tx.PutOverride("acme/example", putTag, store.Override{Payload: []byte(legacyPayload), ETag: `W/"legacy"`})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repaired := requireRepoConfig(request(h, "GET", path, "", auth), "legacy")
+
+	// Preconditions that must be rejected before UpdateRepo is ever invoked.
+	const invalidIfMatch = "If-Match must be a single strong ETag"
+	for _, tc := range []struct {
+		name, value, code, message string
+		set                        bool
+	}{
+		{"missing", "", "missing_if_match", "If-Match header is required", false},
+		{"empty", "", "missing_if_match", "If-Match header is required", true},
+		{"wildcard", "*", "invalid_if_match", invalidIfMatch, true},
+		{"weak", `W/"legacy"`, "invalid_if_match", invalidIfMatch, true},
+		{"malformed", `"unclosed`, "invalid_if_match", invalidIfMatch, true},
+		{"list", repaired + `, "other"`, "invalid_if_match", invalidIfMatch, true},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			hdrs := map[string]string{"Authorization": "Bearer test-token", "Idempotency-Key": "rejected-" + tc.name}
+			if tc.set {
+				hdrs["If-Match"] = tc.value
+			}
+			requireAPIError(t, request(h, "PUT", path, legacyPayload, hdrs), 400, tc.code, tc.message)
+		})
+	}
+	dup := httptest.NewRequest(http.MethodPut, path, strings.NewReader(legacyPayload))
+	dup.Header.Set("Authorization", "Bearer test-token")
+	dup.Header.Add("If-Match", repaired)
+	dup.Header.Add("If-Match", `"other"`)
+	repeated := httptest.NewRecorder()
+	h.ServeHTTP(repeated, dup)
+	requireAPIError(t, repeated, 400, "invalid_if_match", invalidIfMatch)
+	if updates != 1 {
+		t.Fatalf("precondition rejections reached UpdateRepo: applies %d", updates)
+	}
+
+	// A stale but well-formed strong tag conflicts and leaves the row intact.
+	requireCode(t, request(h, "PUT", path, legacyPayload, map[string]string{"Authorization": "Bearer test-token", "If-Match": baseTag}), 409)
+	// A quoted tag carrying the raw obs-text byte 0xe9 also reaches comparison.
+	requireCode(t, request(h, "PUT", path, legacyPayload, map[string]string{"Authorization": "Bearer test-token", "If-Match": "\"caf\xe9\""}), 409)
+	row, err := db.Override(ctx, "acme/example")
+	if err != nil || row.ETag != `W/"legacy"` || string(row.Payload) != legacyPayload {
+		t.Fatalf("conflicting PUT mutated the seeded row: %+v err=%v", row, err)
+	}
+
+	// The key remains available because the invalid request did not reach the journal.
+	fix := request(h, "PUT", path, `{"required_label":"repaired"}`, map[string]string{
+		"Authorization": "Bearer test-token", "If-Match": repaired, "Idempotency-Key": "rejected-weak",
+	})
+	fixed := requireRepoConfig(fix, "repaired")
+	if fixed == repaired {
+		t.Fatalf("repair PUT reused fallback ETag %q", repaired)
+	}
+	if row, err = db.Override(ctx, "acme/example"); err != nil || row.ETag != fixed ||
+		!strings.Contains(string(row.Payload), "repaired") {
+		t.Fatalf("persisted override row %+v err=%v lacks the repaired tag", row, err)
+	}
 }
 
 func TestSSEReplayAndResync(t *testing.T) {

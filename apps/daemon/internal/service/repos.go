@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
 
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/config"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
@@ -78,7 +80,13 @@ func withOverride(base config.Repo, override store.Override, err error) (config.
 		return config.Repo{}, "", err
 	}
 	repo, err := base.WithOverride(override.Payload)
-	return repo, override.ETag, err
+	etag := override.ETag
+	// Expose ASCII tags so clients can send the JSON value back byte-for-byte
+	// in a Fetch If-Match header.
+	if !config.IsStrongRepoETag(etag) || strings.IndexFunc(etag, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		etag = tag(override.Payload)
+	}
+	return repo, etag, err
 }
 
 func (r Repos) Update(_ context.Context, tx *store.Tx, name, expected string, payload []byte) (config.Repo, string, error) {
@@ -103,6 +111,7 @@ func (r Repos) Update(_ context.Context, tx *store.Tx, name, expected string, pa
 		return config.Repo{}, "", err
 	}
 	next := tag(data)
+	// The store compares the raw token, which may differ from the exposed tag.
 	err = tx.PutOverride(base.Repo, overlay.ETag, store.Override{Payload: data, ETag: next})
 	return updated, next, err
 }

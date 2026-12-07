@@ -3,13 +3,13 @@ package shimtest
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -34,9 +34,9 @@ func TestMain(m *testing.M) {
 			// race-instrumented post-close exit delay in ordinary runs.
 			time.Sleep(750 * time.Millisecond)
 		}
-		if id == "attach-close-fixture" {
-			// Hold the shim alive until the test listener closes the
-			// handshake, then delay exit beyond the short cleanup wait.
+		if id == "attach-eof-fixture" {
+			// Wait until the listener delivers EOF, then stay alive
+			// past Stop's short reconciliation window.
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_ = poll(ctx, func() (bool, error) {
 				_, err := os.Lstat(filepath.Join(os.Args[3], releaseMarkerName))
@@ -53,7 +53,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-const releaseMarkerName = "stop-attach.release"
+const releaseMarkerName = "stop-attach-eof.release"
 
 func fixture(t *testing.T) (string, string, shim.LaunchSpec) {
 	t.Helper()
@@ -187,71 +187,106 @@ func TestStopWaitsForAcknowledgedShimExit(t *testing.T) {
 	requireFixtureGone(t, meta)
 }
 
-func TestStopReconcilesConnectedAttachEOFWhileShimAlive(t *testing.T) {
-	testStopReconcilesConnectedAttachClose(t, func(conn net.Conn) error {
-		// Drain the request so closing the socket delivers EOF.
-		_, err := bufio.NewReader(conn).ReadBytes('\n')
-		return err
-	})
+func TestStopReconcilesConnectedEOFWhileShimAlive(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		responses int
+	}{
+		{name: "attach_handshake"},
+		{name: "initial_status", responses: 1},
+		{name: "terminal_status", responses: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary, root, spec := fixture(t)
+			spec.ShimID = "attach-eof-fixture"
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
+
+			// Replace the endpoint while the real shim waits to exit.
+			listener, err := net.Listen("unix", meta.SocketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if err := os.Chmod(meta.SocketPath, 0600); err != nil {
+				t.Fatal(err)
+			}
+			served := make(chan error, 1)
+			go func() {
+				served <- serveCleanupEOF(listener, meta, tc.responses)
+			}()
+
+			stopErr := Stop(meta)
+			_ = listener.Close()
+			if err := <-served; err != nil {
+				t.Errorf("serve cleanup EOF: %v", err)
+			}
+			if stopErr != nil {
+				t.Fatalf("stop through cleanup EOF: %v", stopErr)
+			}
+			requireFixtureGone(t, meta)
+		})
+	}
 }
 
-func TestStopReconcilesConnectedAttachResetWhileShimAlive(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("requires Linux Unix stream reset on close with unread data")
+func serveCleanupEOF(listener net.Listener, meta shim.Meta, responses int) error {
+	const lease = "cleanup-lease"
+	response := map[string]any{
+		"ok":    true,
+		"lease": lease,
+		"status": map[string]any{
+			"protocol_version": shim.ProtocolVersion,
+			"shim_pid":         meta.ShimPID,
+			"child_pid":        meta.ChildPID,
+			"exited":           false,
+		},
 	}
-	testStopReconcilesConnectedAttachClose(t, func(conn net.Conn) error {
-		// Attach sends the entire request in one write. Read its first byte
-		// so close happens after the write and with request data still unread.
-		var firstByte [1]byte
-		_, err := io.ReadFull(conn, firstByte[:])
-		return err
-	})
-}
-
-func testStopReconcilesConnectedAttachClose(t *testing.T, readRequest func(net.Conn) error) {
-	t.Helper()
-	binary, root, spec := fixture(t)
-	spec.ShimID = "attach-close-fixture"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	meta := launchAcknowledgedExit(t, ctx, binary, root, spec)
-
-	// Replace the unlinked endpoint to make Stop connect during the shim's
-	// delayed exit.
-	listener, err := net.Listen("unix", meta.SocketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	if err := os.Chmod(meta.SocketPath, 0600); err != nil {
-		t.Fatal(err)
-	}
-	served := make(chan error, 1)
-	go func() {
+	wantLease := ""
+	for i := 0; i <= responses; i++ {
 		conn, err := listener.Accept()
 		if err != nil {
-			served <- err
-			return
+			return err
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		readErr := readRequest(conn)
-		closeErr := conn.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			served <- err
-			return
+		var reply map[string]any
+		if i < responses {
+			reply = response
 		}
-		served <- os.WriteFile(filepath.Join(meta.Dir, releaseMarkerName), nil, 0600)
-	}()
+		err = serveCleanupStatus(conn, wantLease, reply)
+		if err != nil {
+			return fmt.Errorf("serve status request %d: %w", i+1, err)
+		}
+		wantLease = lease
+	}
 
-	stopErr := Stop(meta)
-	_ = listener.Close()
-	if err := <-served; err != nil {
-		t.Errorf("serve attach without a response: %v", err)
+	// Begin the shim's delayed exit after the EOF request is consumed.
+	return os.WriteFile(filepath.Join(meta.Dir, releaseMarkerName), nil, 0600)
+}
+
+func serveCleanupStatus(conn net.Conn, wantLease string, reply map[string]any) error {
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
 	}
-	if stopErr != nil {
-		t.Fatalf("stop through the connected attach close: %v", stopErr)
+	// Consume the full request before closing so the client reads a clean EOF.
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return err
 	}
-	requireFixtureGone(t, meta)
+	var request struct {
+		Op    string `json:"op"`
+		Lease string `json:"lease"`
+	}
+	if err := json.Unmarshal(line, &request); err != nil {
+		return err
+	}
+	if request.Op != "status" || request.Lease != wantLease {
+		return fmt.Errorf("got operation %q with lease %q, want status with lease %q", request.Op, request.Lease, wantLease)
+	}
+	if reply == nil {
+		return nil
+	}
+	return json.NewEncoder(conn).Encode(reply)
 }
 
 func TestStopFallsBackOnSocketPermissions(t *testing.T) {
@@ -273,11 +308,52 @@ func TestStopFallsBackOnSocketPermissions(t *testing.T) {
 	if err := os.Chmod(meta.SocketPath, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := Stop(meta); err == nil || !strings.Contains(err.Error(), "has permissions 644; refusing to attach (want 0600)") {
-		t.Errorf("cleanup error = %v, want the control socket permissions cause", err)
+	stopErr := Stop(meta)
+	if stopErr == nil || !strings.Contains(stopErr.Error(), "has permissions 644; refusing to attach (want 0600)") {
+		t.Errorf("cleanup error = %v, want the control socket permissions cause", stopErr)
+	}
+	// The live child keeps the short reconciliation wait busy until it
+	// expires, so the fallback cause must be reported alongside it.
+	if !errors.Is(stopErr, context.DeadlineExceeded) {
+		t.Errorf("cleanup error = %v, want the expired reconciliation wait cause", stopErr)
 	}
 	requireFixtureGone(t, meta)
 	if err := os.Remove(meta.SocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("remove fixture socket after forced shutdown: %v", err)
+	}
+}
+
+// TestIsShutdownDisconnect classifies stop failures deterministically, so
+// no test depends on real socket close timing or platform behavior.
+func TestIsShutdownDisconnect(t *testing.T) {
+	resetRead := &net.OpError{Op: "read", Net: "unix", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	brokenWrite := &net.OpError{Op: "write", Net: "unix", Err: os.NewSyscallError("write", syscall.EPIPE)}
+	signalReset := fmt.Errorf("stop fixture child: %w", resetRead)
+	unrelatedStatus := fmt.Errorf("wait for terminal shim status: %w", &statusError{fmt.Errorf("status: %w", shim.ErrLeaseSuperseded)})
+	terminalStatusReset := fmt.Errorf("wait for terminal shim status: %w", &statusError{fmt.Errorf("response read: %w", resetRead)})
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"attach reset", &attachError{fmt.Errorf("response read: %w", resetRead)}, true},
+		{"attach eof", &attachError{io.EOF}, true},
+		{"initial status reset", fmt.Errorf("read cleanup status: %w", &statusError{fmt.Errorf("response read: %w", resetRead)}), true},
+		{"terminal status reset", terminalStatusReset, true},
+		{"status reset joined with signal failure", errors.Join(signalReset, terminalStatusReset), true},
+		{"unrelated status protocol error", fmt.Errorf("read cleanup status: %w", &statusError{errors.New("shim: status returned no status payload")}), false},
+		{"attach write epipe", &attachError{fmt.Errorf("request write: %w", brokenWrite)}, false},
+		{"signal reset", signalReset, false},
+		{"ack exit reset", fmt.Errorf("acknowledge fixture exit: %w", resetRead), false},
+		{"signal reset joined with unrelated status failure", errors.Join(signalReset, unrelatedStatus), false},
+		{"failed child inspection", fmt.Errorf("inspect fixture child 4242: %w", context.DeadlineExceeded), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isShutdownDisconnect(tt.err); got != tt.want {
+				t.Fatalf("isShutdownDisconnect(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
 	}
 }
