@@ -155,7 +155,7 @@
 
 ### F1
 
-- **位置**: `path:line`
+- **位置（可选）**: `path:line`。Daemon verdict 的 `findings` 对象可填写已核实的仓库相对 `path` 和被审 HEAD 上 diff 右侧的单个正整数 `line`。坐标不可用或未经核实则省略两项。
 - **契约锚点**: ...
 - **Observed fact**: ...
 - **Inference**: ...
@@ -170,6 +170,8 @@
 | ... | pass/fail/pending/not run | PR / base / unknown |
 
 CI 行以实际 check/workflow 证据为准：注明结果所属候选/base 修订、覆盖的验收标准或剩余缺口；整体绿色只是门禁状态，绿色 job 名本身既不证明可选步骤已执行，也不证明覆盖达标。
+
+Daemon verdict 的可选 `verification` 字符串数组逐项记录命令或 CI check 及其实际结果。报告继续记录证据缺口。
 
 | Claim | 真实判定公式 | 负向样例会失败 | 测量窗口 | Exact head / dirty / tool identity | 结果 |
 |---|---|---|---|---|---|

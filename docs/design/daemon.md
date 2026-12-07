@@ -365,6 +365,14 @@ clickvibe-daemon git-deliver --config config.json --repo local/example \
 - 从 `needs_input` 恢复的 Lead 回合先用一两句白话概括对答复的理解及工作边界。Codex、Pi、Claude 和 ACP 共用 `cv-worker reply-recap --turn ID --message-file PATH`，通过任务鉴权 IPC 将脱敏、单行、最多 160 个 Unicode 码点的复述发布到现有 `run.progress` 和飞书进度卡。Lead 提交后直接继续执行，失败时也继续，最终沿用严格 JSON 终态。Lead 识别邮箱答复，并在初始回合用本地 Attention 和回合历史识别没有邮箱消息的新答复。
 - 复述提交前，普通活动写入私有日志，并照常记录 shim 回放检查点。复述成为该回合首条公开进度。控制器完成复述发布尝试后即可公开后续普通活动，发布失败时同样继续工作。如果没有请求到达控制器，则普通活动保持私有，回合可以直接结束。
 
+#### GitHub 审计里程碑
+
+Daemon 在接受独立 Reviewer 结论的 SQLite 事务内保存审查事件，异步发布器按 reviewer run 持久认领后尝试投递。同一 run 只认领一次，重启后继续处理待认领事件，已认领事件和历史 Issue 评论保持原样。发布器只解析当前版本（v2）的证据，以其中的原始 PR 编号、完整 reviewed HEAD 和逻辑轮次发布 Review。早期 v2 事件可缺省位置和验证字段，发现仍可发布到 Review 正文。v0、v1 和未知版本的证据均不解析。此类事件及缺少有效 PR 或 SHA 的 v2 事件仅在源 Issue 发布状态元数据。
+
+Daemon 使用仓库配置的 GitHub 身份在事件指向的 PR 上创建原生 Review。`APPROVE`、`REQUEST_CHANGES` 映射到相应的 Review 动作，`WAIT` 用 `COMMENT`。PR HEAD 已前移时，用 `COMMENT` 记录原结论及实际审过的提交。GitHub 明确拒绝自审动作时可以降级为 `COMMENT`。超时或回执异常时按提交和事件标记查询已有 Review，避免重复写入。脱敏并限量的摘要、发现和已有验证结果进入 Review。仅当文件路径通过隐私检查且位置能匹配已审 diff 的右侧行，才创建行内评论，其余发现留在 Review 正文。
+
+源 Issue 只发布简短状态、轮次和 PR 链接，确认 Review 后附上基于返回 ID 构造的 Review 链接。发布异常记录阶段及脱敏原因，Review 和 Issue 写入各有超时预算。发布结果独立于内部审查状态、CI 检查和 ClickVibe 人工合并授权。合并待验收和异常对账继续在源 Issue 留痕，人工回复继续使用已配置的反馈通路。
+
 ### 8.2 Control HTTP API & SSE 契约
 默认监听 `127.0.0.1:7857`。控制端点（含 SSE）接受机器 `Authorization: Bearer <CLICKVIBE_DAEMON_TOKEN>` 或 Web 会话 Cookie。显式 Bearer 优先，凭据无效时继续返回 `401 unauthorized` 和 `WWW-Authenticate: Bearer`。有效的机器凭据直接通过鉴权。控制写端点支持 `Idempotency-Key`。契约见 [OpenAPI](../contracts/daemon-api.openapi.yaml)。
 

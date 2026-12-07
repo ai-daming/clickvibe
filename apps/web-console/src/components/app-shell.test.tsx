@@ -72,6 +72,8 @@ it('keeps desktop and mobile account access alongside the cockpit navigation', (
   for (const id of ['account-menu', 'account-menu-mobile', 'sidebar-nav', 'bottom-tabs', 'theme-select-sidebar']) {
     expect(html).toContain(`data-testid="${id}"`)
   }
+  expect(html.match(/href="\/maintenance"/g)).toHaveLength(2)
+  expect(html).toContain('aria-label="Maintenance Playbooks"')
   expect(html).toContain('data-testid="account-notice"')
   expect(html).toContain('Sign out failed.')
 })
