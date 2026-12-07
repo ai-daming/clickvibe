@@ -108,7 +108,7 @@ export async function saveCapacityState(cache: QueryClient, session: ControlSess
  * independently of the readback feedback.
  */
 export async function reconcileCapacityState(cache: QueryClient, session: ControlSession, signal: AbortSignal) {
-  if (!isCurrentSession(session) || session.token === null || signal.aborted) return
+  if (!isCurrentSession(session) || signal.aborted) return
   const { queryKey } = capacityEditorOptions(session.sessionId)
   const previous = cache.getQueryData<CapacityState>(queryKey)
   const requested = previous?.requested
@@ -117,7 +117,7 @@ export async function reconcileCapacityState(cache: QueryClient, session: Contro
     !signal.aborted && isCurrentSession(session) && cache.getQueryData<CapacityState>(queryKey) === previous
 
   try {
-    const info = await fetchNodeInfo(session.token, undefined, signal)
+    const info = await fetchNodeInfo(undefined, signal)
     if (!canApply()) return
     if (info.draining) {
       // Keep the block: the observation resolved nothing about the submitted value.

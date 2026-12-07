@@ -16,7 +16,6 @@ function readySession() {
   useSessionStore.setState({
     phase: 'ready',
     sessionId: SESSION_ID,
-    token: 'tok',
     notice: null,
     bootError: null,
     loginBusy: false,
@@ -40,14 +39,13 @@ describe('stats query function session guards', () => {
   })
 
   it('expires only the current session on a 401', async () => {
-    const queryFn = createStatsQueryFn('7d', 'tok', SESSION_ID, unauthorizedFetch())
+    const queryFn = createStatsQueryFn('7d', SESSION_ID, unauthorizedFetch())
     const controller = new AbortController()
     await expect(queryFn({ signal: controller.signal })).rejects.toMatchObject({ kind: 'unauthorized' })
     const session = useSessionStore.getState()
     expect(session.phase).toBe('anonymous')
     expect(session.notice?.kind).toBe('expired')
     expect(session.notice?.message).toContain('Sign in again')
-    expect(session.token).toBeNull()
     expect(session.resync).toBeNull()
     // Expiry clears the whole query cache, so no stats snapshot outlives it.
     expect(queryClient.getQueryData(statsQueryKey('7d'))).toBeUndefined()
@@ -55,28 +53,26 @@ describe('stats query function session guards', () => {
   })
 
   it('ignores a late 401 callback from a superseded session', async () => {
-    const stale = createStatsQueryFn('30d', 'tok', SESSION_ID - 1, unauthorizedFetch())
+    const stale = createStatsQueryFn('30d', SESSION_ID - 1, unauthorizedFetch())
     const controller = new AbortController()
     await expect(stale({ signal: controller.signal })).rejects.toMatchObject({ kind: 'unauthorized' })
     expect(useSessionStore.getState().phase).toBe('ready')
-    expect(useSessionStore.getState().token).toBe('tok')
   })
 
   it('treats a caller abort as deliberate cancellation, not expiry', async () => {
     const controller = new AbortController()
     controller.abort()
-    const aborted = createStatsQueryFn('7d', 'tok', SESSION_ID, unauthorizedFetch())
+    const aborted = createStatsQueryFn('7d', SESSION_ID, unauthorizedFetch())
     await expect(aborted({ signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' })
     const session = useSessionStore.getState()
     expect(session.phase).toBe('ready')
-    expect(session.token).toBe('tok')
   })
 
   it('leaves the session intact on non-401 failures', async () => {
     const failing: typeof fetch = async () => {
       throw SERVER_ERROR
     }
-    const queryFn = createStatsQueryFn('7d', 'tok', SESSION_ID, failing)
+    const queryFn = createStatsQueryFn('7d', SESSION_ID, failing)
     // getJson bounds every transport failure as a network failure.
     await expect(queryFn({ signal: new AbortController().signal })).rejects.toMatchObject({ kind: 'network' })
     const session = useSessionStore.getState()
@@ -120,7 +116,7 @@ describe('stats retry boundaries (shared app-wide policy)', () => {
     const request = vi.fn(unauthorizedFetch())
     const observer = new QueryObserver(queryClient, {
       queryKey: statsQueryKey('7d'),
-      queryFn: createStatsQueryFn('7d', 'tok', SESSION_ID, request),
+      queryFn: createStatsQueryFn('7d', SESSION_ID, request),
     })
     const unsubscribe = observer.subscribe(() => {})
     try {

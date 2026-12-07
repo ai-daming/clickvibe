@@ -18,8 +18,7 @@ const field = 'min-h-10 max-w-full rounded-md border bg-background px-3 text-sm'
 
 export function SettingsPage() {
   const sessionId = useSessionStore((state) => state.sessionId)
-  const token = useSessionStore((state) => state.token)
-  return <SessionSettings key={sessionId} session={{ sessionId, token }} />
+  return <SessionSettings key={sessionId} session={{ sessionId }} />
 }
 
 function SessionSettings({ session }: { session: ControlSession }) {
@@ -88,8 +87,8 @@ function CapacitySettings({ session, node }: { session: ControlSession; node: No
   })
   const capacity = node?.draining ? knownCapacity : node?.slots.capacity
   const value = state?.draft ?? String(capacity || '')
-  const { busy, start } = useControlMutation(session, ['node-controls'], (token, capacity: number) =>
-    saveNodeCapacity({ token }, capacity),
+  const { busy, start } = useControlMutation(session, ['node-controls'], (capacity: number) =>
+    saveNodeCapacity({}, capacity),
   )
   // Locked while the PUT is in flight, a check runs, or an unresolved write
   // outcome awaits readback; a resolved mismatch releases the deliberate save.
@@ -202,7 +201,7 @@ function CapacitySettings({ session, node }: { session: ControlSession; node: No
 }
 
 function RepoEditor({ repo, session }: { repo: string; session: ControlSession }) {
-  const { sessionId, token } = session
+  const { sessionId } = session
   const cache = useQueryClient()
   const options = repoEditorOptions(sessionId, repo)
   const { data: state } = useQuery<RepoEditorState>(options)
@@ -214,20 +213,20 @@ function RepoEditor({ repo, session }: { repo: string; session: ControlSession }
   const { busy, start } = useControlMutation(
     session,
     ['repo-config', repo],
-    (token, input: { override: Record<string, unknown>; etag: string }) =>
-      saveRepoConfig({ repo, token }, input.override, input.etag),
+    (input: { override: Record<string, unknown>; etag: string }) =>
+      saveRepoConfig({ repo }, input.override, input.etag),
   )
   const saving = busy || state?.saving
 
   useEffect(() => {
     const initial = new AbortController()
-    void readRepoEditor(cache, { sessionId, token }, repo, initial.signal)
+    void readRepoEditor(cache, { sessionId }, repo, initial.signal)
     return () => {
       initial.abort()
       read.current?.abort()
       read.current = null
     }
-  }, [cache, repo, sessionId, token])
+  }, [cache, repo, sessionId])
 
   async function refresh() {
     if (loading || saving || read.current || !isCurrentSession(session)) return

@@ -1,14 +1,21 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NODE_INFO_KEY } from '@/api/node'
+import { useSessionStore } from '@/session/store'
 import { AppShell } from './app-shell'
 import { NodeStatusCard } from './node-status-card'
 
 vi.mock('@/stream/use-event-stream', () => ({
   useEventStream: () => ({ status: { state: 'live' }, reconnect: () => {} }),
 }))
+
+const initial = useSessionStore.getInitialState()
+const originalSession = { ...initial }
+afterEach(() => {
+  Object.assign(initial, originalSession)
+})
 
 function seedNodeInfo(version: string) {
   const cache = new QueryClient()
@@ -47,6 +54,26 @@ describe('AppShell node controls', () => {
     expect(html).toContain('data-testid="node-more-actions"')
     expect(html).not.toContain('node-hard-stop-confirm')
   })
+})
+
+it('keeps desktop and mobile account access alongside the cockpit navigation', () => {
+  Object.assign(initial, {
+    phase: 'ready',
+    user: { id: 1, username: 'admin', role: 'admin' },
+    accountNotice: { kind: 'error', message: 'Sign out failed. Check the session status before trying again.' },
+  })
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={seedNodeInfo('1')}>
+      <MemoryRouter>
+        <AppShell />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  )
+  for (const id of ['account-menu', 'account-menu-mobile', 'sidebar-nav', 'bottom-tabs', 'theme-select-sidebar']) {
+    expect(html).toContain(`data-testid="${id}"`)
+  }
+  expect(html).toContain('data-testid="account-notice"')
+  expect(html).toContain('Sign out failed.')
 })
 
 describe('daemon version display', () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { fetchRepoConfig, saveRepoConfig } from './repos'
 
-const token = 'private-session-value'
+const SECRET = 'private-session-value'
 const repo = 'test owner/project#name'
 const path = '/api/v1/repos/test%20owner/project%23name/config'
 const config = { enabled: true, required_label: 'ready' }
@@ -22,7 +22,7 @@ describe('repository hot overrides', () => {
       .mockResolvedValueOnce(etagResponse({ config, etag: '"body-get"' }, '"header-get"'))
       .mockResolvedValueOnce(etagResponse({ config, etag: '"body-put"' }, '"header-put"'))
       .mockResolvedValueOnce(etagResponse({ config, etag: '"last"' }))
-    const options = { token, repo, fetchImpl }
+    const options = { repo, fetchImpl }
     const loaded = await fetchRepoConfig(options)
     const saved = await saveRepoConfig(options, { enabled: false }, loaded.etag)
     await saveRepoConfig(options, { required_label: '' }, saved.etag)
@@ -35,7 +35,11 @@ describe('repository hot overrides', () => {
     ])
     const headers = fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers))
     expect(headers.map((header) => header.get('If-Match'))).toEqual([null, '"header-get"', '"header-put"'])
-    expect(headers.map((header) => header.get('Authorization'))).toEqual(Array(3).fill(`Bearer ${token}`))
+    // Cookie transport: same-origin credentials, never a Bearer header.
+    expect(headers.map((header) => header.get('Authorization'))).toEqual([null, null, null])
+    for (const init of fetchImpl.mock.calls.map(([, init]) => init)) {
+      expect(init?.credentials).toBe('same-origin')
+    }
     expect(headers[0]?.has('Idempotency-Key')).toBe(false)
     expect(headers[1]?.get('Idempotency-Key')).toMatch(/^[\da-f-]{32,36}$/)
     expect(headers[1]?.get('Idempotency-Key')).not.toBe(headers[2]?.get('Idempotency-Key'))
@@ -52,7 +56,7 @@ describe('repository hot overrides', () => {
       .mockResolvedValueOnce(etagResponse({ config, etag: '"body-get"' }, header))
       .mockResolvedValueOnce(etagResponse({ config, etag: '"body-put"' }, header))
       .mockResolvedValueOnce(etagResponse({ config, etag: '"body-follow-up"' }, header))
-    const options = { token, repo, fetchImpl }
+    const options = { repo, fetchImpl }
     const loaded = await fetchRepoConfig(options)
     const saved = await saveRepoConfig(options, { enabled: false }, loaded.etag)
     await saveRepoConfig(options, { required_label: '' }, saved.etag)
@@ -82,12 +86,12 @@ describe('repository hot overrides', () => {
     { name: 'a strong header but an array config', body: { config: [], etag: '"body"' }, header: '"header"' },
     {
       name: 'a strong header but a primitive config',
-      body: { config: `token=${token}`, etag: '"body"' },
+      body: { config: `token=${SECRET}`, etag: '"body"' },
       header: '"header"',
     },
   ])('rejects $name on GET and PUT with the exact sanitized failure and no PUT replay', async ({ body, header }) => {
     const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(etagResponse(body, header)))
-    const options = { token, repo, fetchImpl }
+    const options = { repo, fetchImpl }
     await expect(fetchRepoConfig(options)).rejects.toEqual(malformed)
     await expect(saveRepoConfig(options, config, '"base"')).rejects.toEqual(malformed)
     expect(fetchImpl.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
@@ -109,7 +113,7 @@ describe('repository hot overrides', () => {
     ['an out-of-range code point', '"snowman\u2603"'],
   ])('rejects an outgoing If-Match with %s before any fetch', async (_kind, etag) => {
     const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(etagResponse({ config, etag: '"next"' })))
-    await expect(saveRepoConfig({ token, repo, fetchImpl }, config, etag)).rejects.toThrow(
+    await expect(saveRepoConfig({ repo, fetchImpl }, config, etag)).rejects.toThrow(
       'Load the repository configuration before saving.',
     )
     expect(fetchImpl).not.toHaveBeenCalled()
@@ -121,7 +125,7 @@ describe('repository hot overrides', () => {
     ['obs-text inside a quoted tag', '"caf\xE9"'],
   ])('accepts %s as an outgoing If-Match and sends it verbatim', async (_kind, etag) => {
     const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(etagResponse({ config, etag: '"next"' })))
-    const saved = await saveRepoConfig({ token, repo, fetchImpl }, config, etag)
+    const saved = await saveRepoConfig({ repo, fetchImpl }, config, etag)
     expect(saved.etag).toBe('"next"')
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     const [url, init] = fetchImpl.mock.calls[0] ?? []
@@ -131,11 +135,11 @@ describe('repository hot overrides', () => {
   it.each([400, 409, 500])('preserves HTTP %s and its bounded, redacted cause without a replay', async (status) => {
     const fetchImpl = vi.fn<typeof fetch>(async () =>
       Response.json(
-        { error: { code: 'save_error', message: `configuration changed\n token=${token} ${'z'.repeat(300)}` } },
+        { error: { code: 'save_error', message: `configuration changed\n token=${SECRET} ${'z'.repeat(300)}` } },
         { status },
       ),
     )
-    const outcome = await saveRepoConfig({ token, repo, fetchImpl }, config, '"base"').catch((cause) => cause)
+    const outcome = await saveRepoConfig({ repo, fetchImpl }, config, '"base"').catch((cause) => cause)
     expect(outcome).toMatchObject({
       kind: 'server',
       status,

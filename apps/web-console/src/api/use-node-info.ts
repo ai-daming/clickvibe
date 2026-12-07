@@ -35,14 +35,19 @@ export function nodeInfoRetryDelay(attempt: number, sessionId: number): number {
  * (and is not a late callback from an aborted or superseded session)
  * expires the session; other failures surface as bounded query errors.
  */
-export function createNodeInfoQueryFn(token: string, sessionId: number, fetchImpl?: typeof fetch | undefined) {
+export function createNodeInfoQueryFn(sessionId: number, fetchImpl?: typeof fetch | undefined) {
   return async ({ signal }: { signal: AbortSignal }): Promise<NodeInfo> => {
     try {
-      return await fetchNodeInfo(token, fetchImpl, signal)
+      return await fetchNodeInfo(fetchImpl, signal)
     } catch (cause) {
       const session = useSessionStore.getState()
-      const failure = asApiFailure(cause, token)
-      if (!signal.aborted && failure.kind === 'unauthorized' && session.sessionId === sessionId) {
+      const failure = asApiFailure(cause)
+      if (
+        !signal.aborted &&
+        failure.kind === 'unauthorized' &&
+        session.phase === 'ready' &&
+        session.sessionId === sessionId
+      ) {
         session.expire(describeSessionFailure(failure))
       }
       throw cause
@@ -51,11 +56,11 @@ export function createNodeInfoQueryFn(token: string, sessionId: number, fetchImp
 }
 
 export function useNodeInfo() {
-  const token = useSessionStore((state) => state.token)
+  const ready = useSessionStore((state) => state.phase === 'ready')
   const sessionId = useSessionStore((state) => state.sessionId)
   return useQuery({
     queryKey: NODE_INFO_KEY,
-    queryFn: token === null ? skipToken : createNodeInfoQueryFn(token, sessionId),
+    queryFn: ready ? createNodeInfoQueryFn(sessionId) : skipToken,
     // Recovery lifecycle mutations carry the captured sessionId so late
     // retries from a superseded session can never touch the new session's
     // recovery. Completion is owned by the session store's Query cache

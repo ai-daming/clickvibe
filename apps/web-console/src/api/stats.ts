@@ -109,12 +109,11 @@ export function isStatsSnapshot(value: unknown, range: StatsRange): value is Sta
 /** Fetch one rolling-window stats snapshot; shape/range violations are bounded failures. */
 export async function fetchStats(
   range: StatsRange,
-  token: string,
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<StatsSnapshot> {
   // `range` is a closed union, so it needs no URL encoding.
-  const snapshot = await getJson<unknown>({ token, path: `${STATS_PATH}?range=${range}`, fetchImpl, signal })
+  const snapshot = await getJson<unknown>({ path: `${STATS_PATH}?range=${range}`, fetchImpl, signal })
   if (!isStatsSnapshot(snapshot, range)) {
     throw {
       kind: 'malformed',
