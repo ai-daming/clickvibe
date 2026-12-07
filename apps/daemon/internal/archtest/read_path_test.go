@@ -69,6 +69,15 @@ func checkExecutionReads(filename string, data []byte) []string {
 	report := func(pos token.Pos, message string) {
 		violations = append(violations, fmt.Sprintf("%s: %s", fset.PositionFor(pos, false), message))
 	}
+	checkLookup := func(id *ast.Ident) {
+		if id == nil {
+			return
+		}
+		switch id.Name {
+		case "GetIssueWithDependencies", "ListIssues":
+			report(id.Pos(), "dependency-enriched lookup "+id.Name+" is reserved for discovery")
+		}
+	}
 	for _, imp := range file.Imports {
 		importPath, err := strconv.Unquote(imp.Path.Value)
 		if err != nil {
@@ -81,11 +90,10 @@ func checkExecutionReads(filename string, data []byte) []string {
 	}
 	ast.Inspect(file, func(node ast.Node) bool {
 		switch node := node.(type) {
+		case *ast.SelectorExpr:
+			checkLookup(node.Sel)
 		case *ast.CallExpr:
-			switch name := executionCallName(node.Fun); name {
-			case "GetIssueWithDependencies", "ListIssues":
-				report(node.Pos(), "dependency-enriched lookup "+name+" is reserved for discovery")
-			}
+			checkLookup(bareCallName(node.Fun))
 		case *ast.BasicLit:
 			if dependencyRoute.MatchString(routeText(node)) {
 				report(node.Pos(), "direct blocked_by endpoint reference is reserved for discovery")
@@ -101,18 +109,18 @@ func checkExecutionReads(filename string, data []byte) []string {
 	return violations
 }
 
-func executionCallName(fun ast.Expr) string {
+// bareCallName finds an unqualified callee through parentheses and index
+// wrappers. The AST walk checks selected callees at their selectors.
+func bareCallName(fun ast.Expr) *ast.Ident {
 	switch fun := ast.Unparen(fun).(type) {
-	case *ast.SelectorExpr:
-		return fun.Sel.Name
 	case *ast.Ident:
-		return fun.Name
+		return fun
 	case *ast.IndexExpr:
-		return executionCallName(fun.X)
+		return bareCallName(fun.X)
 	case *ast.IndexListExpr:
-		return executionCallName(fun.X)
+		return bareCallName(fun.X)
 	default:
-		return ""
+		return nil
 	}
 }
 
@@ -144,11 +152,18 @@ func TestExecutionReadPathFixtures(t *testing.T) {
 		{"selector lookup", `func f() { gh.GetIssueWithDependencies(ctx, repo, key) }`, "dependency-enriched lookup GetIssueWithDependencies"},
 		{"bare lookup", `func f() { (GetIssueWithDependencies)(ctx, repo, key) }`, "dependency-enriched lookup GetIssueWithDependencies"},
 		{"discovery list", `func f() { gh.ListIssues(ctx, repo, since) }`, "dependency-enriched lookup ListIssues"},
+		{"lookup method value", `var lookup = gh.GetIssueWithDependencies`, "dependency-enriched lookup GetIssueWithDependencies"},
+		{"list method value", `var list = gh.ListIssues`, "dependency-enriched lookup ListIssues"},
+		{"lookup callback", `func f() { run(gh.GetIssueWithDependencies) }`, "dependency-enriched lookup GetIssueWithDependencies"},
+		{"list callback", `func f() { run(gh.ListIssues) }`, "dependency-enriched lookup ListIssues"},
 		{"endpoint suffix", `var route = base + "/dependencies/blocked_by"`, "direct blocked_by endpoint reference"},
 		{"endpoint URL", `var route = "https://api.github.com/repos/acme/widget/issues/19/dependencies/blocked_by?per_page=100"`, "direct blocked_by endpoint reference"},
 		{"format route", `var route = fmt.Sprintf("repos/%s/issues/%d/dependencies/blocked_by", slug, number)`, "direct blocked_by endpoint reference"},
 		{"split route", `var route = base + "/dependencies/" + "blocked_" + "by"`, "direct blocked_by endpoint reference"},
 		{"ordinary reads", `func f() { gh.GetIssue(ctx, repo, key); gh.api("repos/acme/widget/issues/19") }`, ""},
+		{"ordinary method value", `var lookup = gh.GetIssue`, ""},
+		{"ordinary callback", `func f() { run(gh.GetIssue) }`, ""},
+		{"interface declaration", `type issues interface { GetIssueWithDependencies(ctx, repo, key string) error; ListIssues(ctx, repo, since int) error }`, ""},
 		{"lookalike route", `var route = "repos/acme/widget/issues/19/dependencies/blocked_by_status"`, ""},
 		{"prose", `var message = "Read /dependencies/blocked_by only when scheduling. The field is called blocked_by."`, ""},
 		{"comments", `// gh.GetIssueWithDependencies(ctx, repo, key); "/dependencies/blocked_by"`, ""},
