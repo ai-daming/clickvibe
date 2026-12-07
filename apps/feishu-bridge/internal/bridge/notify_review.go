@@ -113,6 +113,65 @@ func reviewDedupeForm(text string) string {
 	return strings.Join(strings.Fields(text), " ")
 }
 
+type reviewParagraph struct {
+	text string
+	key  string
+}
+
+func reviewParagraphs(text string) []reviewParagraph {
+	lines := strings.Split(text, "\n")
+	var paragraphs []reviewParagraph
+	var fence string
+	var start int
+	var fenced bool
+	appendParagraph := func(end int) {
+		if start == end {
+			return
+		}
+		body := strings.Join(lines[start:end], "\n")
+		key := body
+		if !fenced {
+			key = reviewDedupeForm(body)
+		}
+		paragraphs = append(paragraphs, reviewParagraph{text: body, key: key})
+	}
+	for i, line := range lines {
+		if fence == "" && strings.TrimSpace(line) == "" {
+			appendParagraph(i)
+			start, fenced = i+1, false
+			continue
+		}
+		fence = attentionFenceAfterLine(fence, line)
+		// Whitespace within fenced evidence can be significant.
+		fenced = fenced || fence != ""
+	}
+	appendParagraph(len(lines))
+	return paragraphs
+}
+
+// Compare against the bounded main text so a paragraph clipped from the
+// core can still be read in the appendix.
+func dedupeReviewAppendix(core, appendix string) string {
+	if appendix == "" {
+		return ""
+	}
+	visible := make(map[string]bool)
+	for _, paragraph := range reviewParagraphs(core) {
+		visible[paragraph.key] = true
+	}
+	paragraphs := reviewParagraphs(appendix)
+	kept := make([]string, 0, len(paragraphs))
+	for _, paragraph := range paragraphs {
+		if !visible[paragraph.key] {
+			kept = append(kept, paragraph.text)
+		}
+	}
+	if len(kept) == len(paragraphs) {
+		return appendix
+	}
+	return strings.Join(kept, "\n\n")
+}
+
 // reviewFindingEntry shapes one decoded entry into display text, a folded
 // dedup key and a priority tier. The text mirrors the daemon protocol's
 // shaped fallback (ID · Severity · Location · Impact · Fact) when the
@@ -626,8 +685,7 @@ func (s *Service) reviewNeedsInputLayers(report, prompt, phase, body string) (st
 			}
 			core = strings.Join(lines, "\n")
 		}
-	} else if briefSource && appendix == "" && otherCore != "" &&
-		!strings.Contains(reviewDedupeForm(core), reviewDedupeForm(otherCore)) {
+	} else if briefSource && appendix == "" {
 		appendix = otherCore
 	}
 	return core, appendix

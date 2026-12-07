@@ -238,9 +238,6 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 			if core == "" {
 				core = "审查结论未提供可用的明细。"
 			}
-			if appendix == core {
-				appendix = ""
-			}
 			cardPhase, reviewPause = phase, true
 		} else {
 			prefix = needsInputIntro
@@ -275,12 +272,13 @@ func (s *Service) attentionOutbox(binding *store.Binding,
 		}
 	}
 	core = feishu.AttentionMarkdown(core, feishu.AttentionCoreRunes)
-	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
 	if reviewPause && core != "" {
 		// Clip the assembled card block once so both surfaces show the same
 		// bounded review body, then strip the prefix for the assembly below.
 		core = strings.TrimPrefix(feishu.BoundAttentionCardCore(prefix+"\n\n"+core), prefix+"\n\n")
+		appendix = dedupeReviewAppendix(core, appendix)
 	}
+	appendix = feishu.AttentionMarkdown(appendix, feishu.AttentionAppendixRunes)
 
 	link := detail.PRURL
 	if feishu.AttentionLinkKind(link) != "PR" {
@@ -319,28 +317,36 @@ var (
 	attentionCodeFence       = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})(.*)$")
 )
 
+func attentionFenceAfterLine(fence, line string) string {
+	marker := attentionCodeFence.FindStringSubmatch(line)
+	if marker == nil {
+		return fence
+	}
+	if fence != "" {
+		// The closer uses the same character, at least as many markers,
+		// and no trailing content.
+		if strings.HasPrefix(marker[1], fence) && strings.Trim(marker[2], " \t") == "" {
+			return ""
+		}
+		return fence
+	}
+	// Backtick info strings cannot contain backticks.
+	if marker[1][0] == '~' || !strings.ContainsRune(marker[2], '`') {
+		return marker[1]
+	}
+	return ""
+}
+
 func splitAttentionAppendix(text string) (core, appendix string) {
 	var fence string
 	rest := text
 	for rest != "" {
 		line, next, _ := strings.Cut(rest, "\n")
 		line = strings.TrimSuffix(line, "\r")
-		marker := attentionCodeFence.FindStringSubmatch(line)
-		switch {
-		case fence != "":
-			// A closing fence must use the opener's character, have at
-			// least as many markers, and have only trailing whitespace.
-			if marker != nil && strings.HasPrefix(marker[1], fence) && strings.Trim(marker[2], " \t") == "" {
-				fence = ""
-			}
-		case marker != nil:
-			// Backtick info strings cannot contain backticks.
-			if marker[1][0] == '~' || !strings.ContainsRune(marker[2], '`') {
-				fence = marker[1]
-			}
-		case attentionAppendixHeading.MatchString(line):
+		if fence == "" && attentionAppendixHeading.MatchString(line) {
 			return strings.TrimSpace(text[:len(text)-len(rest)]), strings.TrimSpace(next)
 		}
+		fence = attentionFenceAfterLine(fence, line)
 		rest = next
 	}
 	return strings.TrimSpace(text), ""

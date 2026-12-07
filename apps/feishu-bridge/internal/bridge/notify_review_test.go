@@ -1040,6 +1040,113 @@ func TestReviewPauseOmitsAppendixEqualToMain(t *testing.T) {
 	}
 }
 
+func TestReviewPauseDeduplicatesMixedAppendix(t *testing.T) {
+	const cause = "配额不足，3 项测试无法运行。"
+	const context = "等待测试服务恢复。"
+	const core = context + "\n\n" + cause
+	const first = "额度服务回执已记录。"
+	const partial = "3 项测试无法运行。"
+	const longer = "历史回执：" + cause
+	const log = "~~~~text\n~~~\n\n" + cause + "\n\n~~~~"
+	const last = "回执编号 Q-429。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	const appendix = first + "\n\n" + cause + "\n\n" + partial + "\n\n" +
+		"配额不足，3\t项测试无法运行。\n\n" + longer + "\n\n" + log + "\n\n" + last
+	const wantAppendix = first + "\n\n" + partial + "\n\n" + longer + "\n\n" + log + "\n\n" + last
+	for _, tc := range []struct {
+		name, prompt, report, intro, instructions string
+	}{
+		{
+			"synthesized WAIT", reviewWaitHeading + "\n \n" + core + heading + appendix,
+			wireVerdict(t, map[string]any{"decision": "WAIT", "summary": "仅存储的旧报告。"}),
+			reviewWaitIntro, reviewWaitInstructions,
+		},
+		{
+			"synthesized round limit", reviewRoundLimitHeading + "\n \n" + core + heading + appendix, "",
+			reviewRoundLimitIntro, reviewRoundLimitInstructions,
+		},
+		{
+			"matched legacy WAIT", reviewWaitPromptPrefix + core,
+			wireVerdict(t, map[string]any{"decision": "WAIT", "decisionBrief": core, "summary": heading + appendix}),
+			reviewWaitIntro, reviewWaitInstructions,
+		},
+		{
+			"matched legacy WAIT with unheaded summary", reviewWaitPromptPrefix + core,
+			wireVerdict(t, map[string]any{"decision": "WAIT", "decisionBrief": core, "summary": appendix}),
+			reviewWaitIntro, reviewWaitInstructions,
+		},
+		{
+			"matched legacy round limit", reviewRoundLimitPromptPrefix + core + heading + appendix,
+			wireVerdict(t, map[string]any{"decision": "CHANGES_REQUIRED", "summary": core + heading + appendix}),
+			reviewRoundLimitIntro, reviewRoundLimitInstructions,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := renderNeedsInput(t, tc.report, tc.prompt)
+			wire := renderCardWire(t, p)
+			var card struct {
+				Body struct {
+					Elements []struct {
+						Tag      string
+						Expanded bool
+						Elements []struct{ Content string }
+					}
+				}
+			}
+			if err := json.Unmarshal([]byte(wire), &card); err != nil {
+				t.Fatal(err)
+			}
+			elements := card.Body.Elements
+			if len(elements) < 2 || elements[1].Tag != "collapsible_panel" || elements[1].Expanded ||
+				len(elements[1].Elements) != 1 {
+				t.Fatalf("expected one folded appendix: %s", wire)
+			}
+			if got := elements[1].Elements[0].Content; got != wantAppendix {
+				t.Errorf("wire appendix = %q, want %q", got, wantAppendix)
+			}
+			if got, want := reviewWireCore(t, wire), tc.intro+"\n\n"+core; got != want {
+				t.Errorf("wire core = %q, want %q", got, want)
+			}
+			if got, want := reviewFallbackWireText(t, p), tc.intro+"\n"+core+"\n"+tc.instructions+"\n"+prLink; got != want {
+				t.Errorf("wire fallback = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestReviewPausePreservesAppendixParagraphClippedFromCore(t *testing.T) {
+	const cause = "配额不足，等待人工确认。"
+	const heading = "\n\n## B. 技术证据附录\n\n"
+	p := renderNeedsInput(t, "", reviewWaitHeading+"\n \n"+
+		strings.Repeat("甲", feishu.AttentionCoreRunes)+"\n\n"+cause+heading+cause)
+	wire := renderCardWire(t, p)
+	if strings.Contains(reviewWireCore(t, wire), cause) || !strings.Contains(wire, "collapsible_panel") ||
+		strings.Count(wire, cause) != 1 || strings.Contains(reviewFallbackWireText(t, p), cause) {
+		t.Fatalf("cause clipped from the main text should remain in the folded appendix: %s", wire)
+	}
+}
+
+func TestReviewPauseLegacySameLineCommandPreservesCause(t *testing.T) {
+	const cause = "配额不足，3 项集成测试无法运行。"
+	const brief = cause + "请回复 /resolve-unmerged。"
+	const evidence = "额度服务回执已记录。"
+	report := wireVerdict(t, map[string]any{
+		"decision": "WAIT", "decisionBrief": brief, "summary": "## B. 技术证据附录\n\n" + evidence,
+	})
+	p := renderNeedsInput(t, report, reviewWaitPromptPrefix+brief)
+	wire := renderCardWire(t, p)
+	if got, want := reviewWireCore(t, wire), reviewWaitIntro+"\n\n"+cause; got != want {
+		t.Errorf("wire core = %q, want %q", got, want)
+	}
+	if !strings.Contains(wire, evidence) || !strings.Contains(wire, reviewWaitInstructions) ||
+		strings.Contains(wire, "/resolve-unmerged") {
+		t.Errorf("wire card lost evidence or phase guidance, or retained an invalid command: %s", wire)
+	}
+	if got, want := reviewFallbackWireText(t, p), reviewWaitIntro+"\n"+cause+"\n"+reviewWaitInstructions+"\n"+prLink; got != want {
+		t.Errorf("wire fallback = %q, want %q", got, want)
+	}
+}
+
 func TestReviewPauseBoundedFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, fill string
