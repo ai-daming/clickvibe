@@ -162,6 +162,7 @@ async function initial(ui, capacity, { noPrompts = false, minReconcile = 0, expe
     'initial task board and live status',
     () => visible(q('tasks-board')) && q('stream-status')?.dataset.state === 'live',
   )
+  await waitFor('initial node snapshot', () => q('header-slots'))
   const queue = q('attention-queue')
   const badges = [...queue.querySelectorAll(testId('task-state-badge'))].map((el) => el.dataset.state).sort()
   check(badges.join(',') === 'needs_input,ready_to_merge,reconcile', 'Initial attention states: ' + badges)
