@@ -380,7 +380,7 @@ func TestValidateBaseURLRejectsCredentialsQueryFragment(t *testing.T) {
 	}
 }
 
-// ---------- front_desk_report_dirs ----------
+// ---------- front_desk_report_dirs (deprecated, ignored — issue #330) ----------
 
 func TestFrontDeskReportDirsDefaultEmptyKeepsOldConfigsCompatible(t *testing.T) {
 	cfg := loadBase(t)
@@ -393,27 +393,10 @@ func TestFrontDeskReportDirsDefaultEmptyKeepsOldConfigsCompatible(t *testing.T) 
 	}
 }
 
-func TestFrontDeskReportDirsParsedAndPreserved(t *testing.T) {
+func TestFrontDeskReportDirsLegacyValueIgnored(t *testing.T) {
 	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
-	withDirs := strings.Replace(fill, `"daemons"`,
-		`"front_desk_report_dirs": ["~/pr-reports", "/var/lib/clickvibe/reports"], "daemons"`, 1)
-	cfg, err := Parse([]byte(withDirs))
-	if err != nil {
-		t.Fatalf("valid front_desk_report_dirs must parse: %v", err)
-	}
-	want := []string{"~/pr-reports", "/var/lib/clickvibe/reports"}
-	if len(cfg.FrontDeskReportDirs) != len(want) {
-		t.Fatalf("dirs = %v, want %v", cfg.FrontDeskReportDirs, want)
-	}
-	for i := range want {
-		if cfg.FrontDeskReportDirs[i] != want[i] {
-			t.Fatalf("dirs[%d] = %q, want %q", i, cfg.FrontDeskReportDirs[i], want[i])
-		}
-	}
-}
-
-func TestFrontDeskReportDirsValidation(t *testing.T) {
-	fill := strings.ReplaceAll(baseConfigJSON, "`DB`", "/tmp/x.sqlite")
+	// The deprecated key is ignored: legacy documents that carried values
+	// the old path validation rejected must still parse without error.
 	cases := map[string]string{
 		"empty entry":     `"front_desk_report_dirs": [""], "daemons"`,
 		"blank entry":     `"front_desk_report_dirs": ["   "], "daemons"`,
@@ -422,28 +405,23 @@ func TestFrontDeskReportDirsValidation(t *testing.T) {
 		"traversal abs":   `"front_desk_report_dirs": ["/var/reports/../secrets"], "daemons"`,
 		"traversal home":  `"front_desk_report_dirs": ["~/../other"], "daemons"`,
 		"traversal inner": `"front_desk_report_dirs": ["/var/reports/sub/../../secrets"], "daemons"`,
+		"duplicates":      `"front_desk_report_dirs": ["/var/reports", "/var/reports"], "daemons"`,
 	}
 	for name, injection := range cases {
 		raw := strings.Replace(fill, `"daemons"`, injection, 1)
-		if _, err := Parse([]byte(raw)); err == nil {
-			t.Fatalf("%s must be rejected", name)
+		if _, err := Parse([]byte(raw)); err != nil {
+			t.Fatalf("%s: deprecated front_desk_report_dirs must be ignored without validation, got error: %v", name, err)
 		}
 	}
-	// Valid absolute and home-relative entries still pass.
-	ok := strings.Replace(fill, `"daemons"`,
-		`"front_desk_report_dirs": ["/var/reports", "~/pr-reports"], "daemons"`, 1)
-	if _, err := Parse([]byte(ok)); err != nil {
-		t.Fatalf("absolute and ~ entries must parse: %v", err)
-	}
-	// Entries are trimmed by applyDefaults.
+	// Legacy values are preserved verbatim: no trimming normalization.
 	spaced := strings.Replace(fill, `"daemons"`,
 		`"front_desk_report_dirs": ["  /var/reports  "], "daemons"`, 1)
 	cfg, err := Parse([]byte(spaced))
 	if err != nil {
-		t.Fatalf("padded entry must parse: %v", err)
+		t.Fatalf("legacy padded entry must parse: %v", err)
 	}
-	if len(cfg.FrontDeskReportDirs) != 1 || cfg.FrontDeskReportDirs[0] != "/var/reports" {
-		t.Fatalf("entry must be trimmed, got %q", cfg.FrontDeskReportDirs)
+	if len(cfg.FrontDeskReportDirs) != 1 || cfg.FrontDeskReportDirs[0] != "  /var/reports  " {
+		t.Fatalf("deprecated entries must not be normalized, got %q", cfg.FrontDeskReportDirs)
 	}
 }
 

@@ -103,6 +103,7 @@ apps/daemon/
       "repo": "ai-daming/side-project",
       "base_branch": "dev",
       "merge_policy": "auto-if-green",
+      "protected_paths": ["AGENTS.md", "deploy/**", "apps/**/migrations/*.sql"],
       "required_label": "clickvibe:ready"
     },
     {
@@ -140,6 +141,10 @@ Control API 始终启用，`listen` 默认是 `127.0.0.1:7857`，启动时从固
 Unix 监听器的信任边界是套接字的本地访问权限。登录限流只采用所选代理头中的单个裸 IP。缺失、重复、列表或无效值使用共享计数桶。TCP（包括回环）始终按连接对端 IP 计数。代理头仅用于登录限流。
 
 升级已有节点时，重启前按新字段集重写 `daemon.json`。把要保留的仓库策略写进配置文件，备份后清空 `repo_overrides`，并确认 `<state_dir>/daemon.sqlite` 指向原数据库。
+
+可选的 `protected_paths` 可设在 `defaults` 或单个 `repos[]` 条目。仓库省略此字段时继承默认值，显式 `[]` 清空继承值。匹配从仓库根目录开始，区分大小写，使用 `/` 分隔路径段。整段 `**` 匹配零个或多个路径段，因此 `apps/**/migrations/*.sql` 也匹配 `apps/migrations/init.sql`。其余路径段使用 Go `path.Match` 的 `*`、`?`、字符类和反斜杠转义语义。空白、无效通配符、以斜杠开头或包含空段、`.`、`..` 的模式均会报错。
+
+部署后修改文件中的路径规则需重启 Daemon 生效。SIGHUP 也校验路径规则，成功时仅更新节点并发容量。仓库 API 热覆写及已保存的覆写记录继续使用现有字段，仍可独立修改 `merge_policy`。
 
 ### 3.2 五层硬隔离与公平调度
 
@@ -196,6 +201,7 @@ stateDiagram-v2
   ready_to_merge --> queued: 收到 approve_merge (排队恢复合并 · 不占槽位)
   ready_to_merge --> running: 收到人工修改意见 (注入 Steering · resume Lead 原分支返工)
   merging --> queued: 基线推进时排队恢复 Lead 同步，审查失效时排队恢复 Review
+  merging --> ready_to_merge: 命中受保护路径或无法核实变更文件 (发 HITL / 释放槽位)
   merging --> merged: 合并守卫通过并合并成功
   merged --> [*]
 
@@ -257,8 +263,31 @@ stateDiagram-v2
 
 ### 6.4 Steering、返工闭环与合并守卫
 - **Steering**：`POST /api/v1/tasks/{id}/steer` 落入 Lead Mailbox。空闲时启动轮次，运行中尝试实时投递；后端无法实时接收时保留到下一轮。
-- **`ready_to_merge` 人工返工**：在 `manual` 模式下等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
+- **`ready_to_merge` 人工返工**：等待合并审批时，若人类不是批准合并（`/approve`），而是直接提交修改意见（经 `github_comment` 回复或 `POST /tasks/{id}/reply`），系统自动将该意见追加为 Steering、关闭当前合并 Attention、并把任务打回 `running`（`resume` Lead 在原 PR 分支指挥 `cv-worker` 修复并重走独立 Review）。
 - **合并守卫（严格模式）**：获取 `(repo, base_branch)` 串行锁 → `git fetch origin <base_branch>` 核对远端 `origin/<base_branch>` HEAD == `tasks.reviewed_base_sha` 且 PR 当前 HEAD SHA == `tasks.reviewed_sha` → 核对所需 CI 全绿且无冲突 → 执行合并；若在等待窗口（如 `ready_to_merge` 人工审批期间）`origin/<base_branch>` 已推进，则释放合并锁、将任务打回 `running` 并投递 `base_branch_stale` 要求 Lead 同步后重审；合并命令超时或中断进入 `reconcile`。
+- **受保护路径**。当 `merge_policy` 为 `auto-if-green` 且 `protected_paths` 非空，合并守卫在持锁核对 reviewed HEAD、基线和 CI 后、写入合并意图前，通过仓库级 GitHub PR files GET 读取最多一页。重命名前后的路径均参与匹配。GitHub 该接口最多可提供 3,000 个文件，Daemon 在第一页达到 100 个文件时即要求人工确认，以免组合不同 PR 版本的分页结果。读到有效列表后再验证 PR 身份与基线。命中或无法取得完整可靠的文件证据时，任务进入 `ready_to_merge`，GitHub 和飞书展示命中的路径或经过脱敏的简短原因。人工批准仅适用于已审 HEAD，仍须通过原合并守卫。已明确授权的同一合并重放沿用记录中的意图。有效列表无命中时自动合并，空列表配置和手动仓库沿用原流程。
+
+  命中的完整列表随审批记录保存，按路径排序并先脱敏。GitHub 评论优先展示匹配证据，超出评论预算时标明省略数量。操作者可以用评论中给出的任务 ID 和审批 revision，在该任务所属 Daemon 的 Control API 查询 `GET /api/v1/tasks/{id}/approval-paths/{revision}`。该请求使用已有的 Control API 凭据，返回该次审批保存的 JSON 列表，也可读取已结束的审批。只有 GitHub 权限的审批人可以请有 Daemon 访问权限的操作者提供该 revision 的结果。飞书绑定话题提供独立的分页查询，GitHub 评论关闭时也可使用。
+
+  旧审批只保存了可能被截断的提示行。通知会标注其证据可能不完整，历史列表无法从该行还原。读取失败仍显示经过脱敏的简短原因。文件名中的可见空格按原样展示，控制字符和可能触发消息标记的字符使用转义。
+
+#### Git 合并队列
+
+仓库配置 `git_merge_queue` 后，Daemon 将审查通过的提交送进 ClickVibe 自己的合并队列。已有 `merge_policy` 仍控制是否需要人工批准。仓库需要能读取任务分支并更新目标分支的 Git 凭据。GitHub Issue 和 PR 仍可作为任务入口和反馈界面。
+
+- `remote` 指定 Git 远端，`check_command` 在临时集成 worktree 中执行。命令需要覆盖该仓库的集成检查，可生成构建产物。队列只发布通过检查的固定候选提交。
+- `batch_size` 默认 4，`parallel_checks` 默认 2。队列按仓库和目标分支保存通过独立审查的 Git 提交，按顺序构造候选，并提前检查叠加在队首批次之后的候选。节点级 `git_merge_queue_max_checks` 默认 4，限制并行集成检查。已进入队列的 Git 合并任务释放开发槽，继续由队列处理。
+- 队列记录目标分支的预期旧 SHA 和候选 SHA，再条件推进远端。目标分支已移动时自动重建。推送结果不明确时，先读取远端；确认候选已经合入后继续交付，旧 SHA 仍有效时重建并验证同一个候选，再做条件更新。
+- 冲突与检查失败会拆批定位。受影响的变更返回修复，其他候选继续。合批验证覆盖更新后的分支 tip；有逐个中间提交都必须通过集成检查的仓库可设 `batch_size: 1`。
+
+独立工单系统可通过本地命令提交已完成独立审查的 Git 变更。
+
+```sh
+clickvibe-daemon git-deliver --config config.json --repo local/example \
+  --task issue-123 --ref refs/heads/change-123 --head <reviewed-sha>
+```
+
+该命令走相同的 Git 队列并输出实际发布的候选 SHA，使用独立配置与状态目录，或在对应 Daemon 已停止时使用其状态目录。重复使用相同任务与审查 SHA 可以恢复先前的交付记录。
 
 ### 6.5 生产护栏与资源回收（Guardrails & GC）
 - **独立审查轮次**由 `max_review_rounds`（默认 `3`）限制。达到上限且审查仍未通过时，任务暂停等待人工处理审查发现。

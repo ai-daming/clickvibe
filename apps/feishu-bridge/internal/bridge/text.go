@@ -56,7 +56,7 @@ func normalizeCommand(text string) string {
 // isApprovalWord reports whether the message is exactly one allowlisted
 // approval word (no embedded punctuation, suffixes or extra content).
 // Question-mark forms ("合并？", "approve?") are never approval words: they
-// are questions about merging and go through read-only triage instead.
+// receive merge-phase guidance.
 func isApprovalWord(text string) bool {
 	if isQuestionForm(text) {
 		return false
@@ -67,19 +67,16 @@ func isApprovalWord(text string) bool {
 
 // isQuestionForm reports whether the message asks a question rather than
 // issuing a directive: any ? / ？ in the text marks it as a question, so a
-// bare "合并？" or "approve?" is triaged read-only and never approved
-// deterministically (defense in depth also blocks natural approvals on
-// question-shaped messages).
+// bare "合并？" or "approve?" receives guidance.
 func isQuestionForm(text string) bool {
 	return strings.ContainsAny(strings.TrimSpace(text), "?？")
 }
 
 // slashPayload parses a "<cmd> <payload>" command such as "/steer 把标题改短"
 // or "/reply 蓝色". cmd must be the exact lower-cased, whitespace-trimmed
-// prefix followed by a word boundary; the payload is the exact remaining
-// user text (never model-derived). ok=false for bare commands without a
-// payload and for look-alike prefixes ("/steered"): those are invalid or
-// misplaced commands and fall through to read-only triage, never to writes.
+// prefix followed by whitespace. The payload is the trimmed remaining
+// user text. Bare commands and look-alike prefixes ("/steered") leave
+// routing to the caller.
 func slashPayload(text, cmd string) (payload string, ok bool) {
 	t := strings.TrimSpace(text)
 	if !strings.HasPrefix(strings.ToLower(t), cmd) {
@@ -103,8 +100,7 @@ func slashPayload(text, cmd string) (payload string, ok bool) {
 // knownSlashCommands is the set of command words the bridge understands.
 // A message whose FIRST token is one of these is a slash-command attempt:
 // recognized-and-lawful attempts dispatch directly; invalid or misplaced
-// attempts get deterministic guidance (lawful commands for the state) —
-// never a model call and never a write.
+// attempts get deterministic guidance for the current phase.
 var knownSlashCommands = map[string]bool{
 	"/steer": true, "/reply": true, "/cancel": true, "/resume": true,
 	reconcile.RetryMergeCommand: true, "/resolve-unmerged": true, "/resolve_unmerged": true,
@@ -116,10 +112,8 @@ var knownSlashCommands = map[string]bool{
 // command word and the exact remaining payload. A known command carrying
 // trailing question marks ("/resume?", "/cancel?") is still an attempt at
 // that command: a malformed form reported under its raw token so exact
-// command dispatches never fire and callers answer with deterministic
-// guidance instead of a model call that could reclassify it into a
-// mutation. Unknown leading tokens are not attempts: they stay natural
-// text for read-only triage.
+// command handlers can reject it with deterministic guidance. Unknown
+// leading tokens are handled by phase routing without command priority.
 func slashAttempt(text string) (cmd, payload string, attempt bool) {
 	t := strings.TrimSpace(text)
 	if t == "" || t[0] != '/' {

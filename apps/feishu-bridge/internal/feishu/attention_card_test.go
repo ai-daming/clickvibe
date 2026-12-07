@@ -16,6 +16,8 @@ func TestRenderAttentionCardWire(t *testing.T) {
 		phase, title, color string
 	}{
 		{"needs_input", "等待补充信息", "orange"},
+		{PhaseReviewWait, "审查等待人工处理", "orange"},
+		{PhaseReviewRoundLimit, "已达到审查轮次上限", "orange"},
 		{"ready_to_merge", "等待合并审批", "orange"},
 		{"reconcile_required", "需要人工核对", "red"},
 	} {

@@ -18,7 +18,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/config"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/daemonclient"
-	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/responder"
 	"github.com/ai-daming/clickvibe/apps/feishu-bridge/internal/store"
 )
 
@@ -65,16 +64,6 @@ type Message struct {
 	CreatedAt      time.Time
 }
 
-// Responder is the minimal read-only classification seam used for natural
-// (non-command) bound-thread text. Production wires responder.New over the
-// intake Pi engine; offline tests inject fakes. A nil Responder never falls
-// back to writes: natural messages are consumed conservatively with a
-// lawful-command hint, and only explicit slash commands / exact approval
-// words (which never need the model) keep working.
-type Responder interface {
-	Respond(ctx context.Context, req responder.Request) (responder.Result, error)
-}
-
 // Service wires the bridge behaviour. All fields are required unless
 // documented otherwise: Logger and Now fall back to sane defaults when nil.
 type Service struct {
@@ -84,9 +73,6 @@ type Service struct {
 	// matching daemonclient.Discover output) -> client. RunNode refuses to
 	// run for a node that is not an owner.
 	Owners map[string]*daemonclient.Client
-	// Responder classifies natural-language messages read-only; see the
-	// Responder interface for the nil contract.
-	Responder Responder
 	// Now is injectable for tests; time.Now when nil.
 	Now    func() time.Time
 	Logger *slog.Logger

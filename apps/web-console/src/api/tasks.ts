@@ -2,6 +2,7 @@ import type { ApiFailure } from '@/lib/api-error'
 import { getJson } from '@/lib/http'
 
 export const TASKS_PATH = '/api/v1/tasks'
+const TASKS_TIMEOUT_MS = 30_000
 
 /**
  * `GET /api/v1/tasks` snapshot plus the exact stream cursor it was taken at.
@@ -241,6 +242,6 @@ export async function fetchTasks(
   fetchImpl?: typeof fetch | undefined,
   signal?: AbortSignal | undefined,
 ): Promise<TasksSnapshot> {
-  const body = await getJson<unknown>({ path: TASKS_PATH, fetchImpl, signal })
+  const body = await getJson<unknown>({ path: TASKS_PATH, fetchImpl, signal, timeoutMs: TASKS_TIMEOUT_MS })
   return parseTasksSnapshot(body)
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/merge"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/review"
 	"github.com/ai-daming/clickvibe/apps/daemon/internal/store"
+	"github.com/ai-daming/clickvibe/apps/internal/reviewwait"
 )
 
 // errDrainYield marks a stage-drain yield taken at a safe CI polling
@@ -51,7 +52,7 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 	if drifted {
 		return e.handleBaseDrift(ctx, task, repo, ws, task.ReviewedBaseSHA, frozen)
 	}
-	if pr.BaseSHA != frozen {
+	if pr.BaseSHA != frozen && repo.GitMergeQueue == nil {
 		return fmt.Errorf("PR base %s does not match the frozen review baseline %s", pr.BaseSHA, frozen)
 	}
 	if task.ReviewedSHA == head && task.ReviewReport != "" {
@@ -60,24 +61,32 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		}
 		return e.afterReview(ctx, task, repo, ws)
 	}
-	// The reviewer protocol requires live green gates at the frozen baseline.
-	// Wait for CI here so its pending status does not trigger Lead rework.
-	// Stage drain may yield only here: the verdict is not yet recorded.
-	pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
-	if err != nil {
-		switch {
-		case errors.Is(err, baseDriftHandled):
-			return nil
-		case errors.Is(err, errDrainYield):
-			return e.parkAndStop(ctx, task)
+	if repo.GitMergeQueue == nil {
+		// The reviewer protocol requires live green gates at the frozen baseline.
+		// Wait for CI here so its pending status does not trigger Lead rework.
+		// Stage drain may yield only here: the verdict is not yet recorded.
+		pr, err = e.waitForChecks(ctx, task, repo, ws, pr, head, frozen, true)
+		if err != nil {
+			switch {
+			case errors.Is(err, baseDriftHandled):
+				return nil
+			case errors.Is(err, errDrainYield):
+				return e.parkAndStop(ctx, task)
+			}
+			return err
 		}
-		return err
 	}
 	issue, err := e.GitHub.GetIssue(ctx, repo, task.IssueKey)
 	if err != nil {
 		return err
 	}
-	ws.BaseSHA = pr.BaseSHA
+	if repo.GitMergeQueue != nil {
+		// The frozen review baseline is the pinned merge-base, not the
+		// platform-reported PR base.
+		ws.BaseSHA = frozen
+	} else {
+		ws.BaseSHA = pr.BaseSHA
+	}
 	diff, err := e.Worktrees.Diff(ctx, ws)
 	if err != nil {
 		return err
@@ -106,10 +115,10 @@ func (e *Engine) review(ctx context.Context, task *store.Task, repo config.Repo)
 		// The detached path owns the scratch checkout until the post-review
 		// gates completed and the outcome is durable.
 		return e.reviewDetached(ctx, task, repo, ws, head, frozen, prDigest(pr.Title, pr.Body),
-			record, reviewerPrompt(skill, issue, pr, execution, *task, diff))
+			record, queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
 	}
 	verdict, reviewText, runID, err := e.runReviewer(ctx, task, repo, ws, head, record,
-		reviewerPrompt(skill, issue, pr, execution, *task, diff))
+		queueAwareReviewerPrompt(repo, skill, issue, pr, execution, *task, diff, frozen))
 	if err != nil || task.State != store.Reviewing {
 		return err
 	}
@@ -140,20 +149,22 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		return fmt.Errorf("candidate baseline changed while reviewing")
 	}
 	if verdict.Decision == review.Approve || latest.BaseSHA != frozen {
-		// GitHub's PR snapshot can lag origin. Every approval needs a fresh
-		// Git check even when the PR still reports the frozen base SHA.
-		latestBase, drifted, err := e.confirmBaseDrift(ctx, repo, ws, frozen)
-		if err != nil {
-			return err
-		}
-		if drifted {
-			return e.handleBaseDrift(ctx, task, repo, ws, frozen, latestBase)
-		}
-		if latest.BaseSHA != frozen {
-			return fmt.Errorf("PR base %s does not match the frozen review baseline %s", latest.BaseSHA, frozen)
+		if repo.GitMergeQueue == nil {
+			// GitHub's PR snapshot can lag origin. Every approval needs a fresh
+			// Git check even when the PR still reports the frozen base SHA.
+			latestBase, drifted, err := e.confirmBaseDrift(ctx, repo, ws, frozen)
+			if err != nil {
+				return err
+			}
+			if drifted {
+				return e.handleBaseDrift(ctx, task, repo, ws, frozen, latestBase)
+			}
+			if latest.BaseSHA != frozen {
+				return fmt.Errorf("PR base %s does not match the frozen review baseline %s", latest.BaseSHA, frozen)
+			}
 		}
 	}
-	if verdict.Decision == review.Approve {
+	if verdict.Decision == review.Approve && repo.GitMergeQueue == nil {
 		// APPROVE Gate: pass the latest PR snapshot, not the pre-review pr,
 		// so CI pending/failure observed after the reviewer turn is honored.
 		// The verdict is not durable yet, so this wait never yields to a
@@ -226,7 +237,7 @@ func (e *Engine) completeReview(ctx context.Context, task *store.Task, repo conf
 		if resume != "" {
 			t.ResumeState = resume
 		}
-	}, milestone)
+	}, milestone, nil)
 	if err != nil {
 		return err
 	}
@@ -304,6 +315,67 @@ const (
 // reviewAttentionFallback keeps the needs_input prompt informative when the
 // verdict carries no usable detail.
 const reviewAttentionFallback = "审查结论未提供可用的明细内容，请回复本轮审查的处理决定。"
+
+const reviewWaitReplyGuide = "请在原讨论中回复处理结果，或补充审查所需的决定或证据。"
+
+var (
+	// The Feishu bridge receives these prompts too. Its needs_input handler
+	// accepts a reply and rejects these control commands.
+	reviewPauseCommand    = regexp.MustCompile(`(?i)(^|[^a-z0-9_/.-])/(?:approve|merge|resume|steer|cancel|resolve[-_]unmerged|retry[-_]merge)($|[^a-z0-9_/-])`)
+	embeddedReviewVerdict = regexp.MustCompile(`(?i)\\*"decision\\*"\s*:\s*\\*"(?:wait|approve|changes_required)\\*"`)
+	reviewVerdictObject   = regexp.MustCompile(`(?i)\{\s*\\*"(?:decision|baseline|breakerState|scopeAudit|decisionBrief|structuredFindings)\\*"\s*:`)
+	reviewJSONArray       = regexp.MustCompile(`^\[\s*(?:[\[{"\]0-9-]|\\+"|true\b|false\b|null\b)`)
+)
+
+// A WAIT main section is prose. Match the bridge's JSON shape checks before
+// bounding, including truncated and string-encoded JSON.
+func malformedReviewProse(text string) bool {
+	line, rest, _ := strings.Cut(text, "\n")
+	body := text
+	if fence := attentionCodeFence.FindStringSubmatch(line); fence != nil {
+		if strings.EqualFold(strings.TrimSpace(fence[2]), "json") {
+			return true
+		}
+		body = rest
+	}
+	body = strings.TrimLeft(body, "\"\\`~ \t\r\n\uFEFF")
+	if header, rest, ok := strings.Cut(body, "\n"); ok && strings.EqualFold(strings.TrimSpace(header), "json") {
+		body = strings.TrimSpace(rest)
+	}
+	// Markdown links may have labels that start with a JSON scalar.
+	jsonArray := reviewJSONArray.MatchString(body) && !strings.Contains(line, "](")
+	return strings.HasPrefix(body, "{") || jsonArray || reviewVerdictObject.MatchString(text) || embeddedReviewVerdict.MatchString(text)
+}
+
+// Use the normal attention sanitizer before inspecting text that will be
+// displayed. Keep the original verdict for the durable review report.
+func reviewWaitBrief(brief, sanitized string) (main, evidence, reason string, commandFiltered bool) {
+	normalized := attentionComparison(brief)
+	main, evidence = splitReviewAppendix(sanitized)
+	switch {
+	case normalized == "":
+		return "", "", "审查未提供供人工处理的简报。", false
+	case sanitized == "":
+		return "", "", "审查简报引用了私下提供的内容，已省略。", false
+	case malformedReviewProse(main) ||
+		strings.HasPrefix(main, "```") || strings.HasPrefix(main, "~~~"):
+		return "", evidence, "审查简报格式有误，无法从中确认阻断原因。", false
+	case main == "":
+		reason = "审查简报只提供了技术证据，缺少供人工处理的说明。"
+	default:
+		if main, commandFiltered = reviewwait.FilterUnsafeActions(main); commandFiltered {
+			if malformedReviewProse(main) {
+				return "", evidence, "审查简报格式有误，无法从中确认阻断原因。", false
+			}
+			reason = "审查简报包含此阶段无法执行的命令，相关内容已省略。"
+		} else if utf8.RuneCountInString(main) > reviewBriefLimit {
+			reason = "审查简报超出显示长度，部分内容已截断。"
+		} else if strings.Contains(main, "[REDACTED]") {
+			reason = "审查简报中的敏感信息已隐藏。"
+		}
+	}
+	return main, evidence, reason, commandFiltered
+}
 
 // clampMarkdownText bounds sanitized text on rune boundaries, including the ellipsis.
 func clampMarkdownText(text string, limit int) string {
@@ -611,6 +683,10 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 
 	var entries []findingEntry
 	seen := make(map[string]bool)
+	usable := func(text string) bool {
+		return text != "" && !reviewPauseCommand.MatchString(text) &&
+			(verdict.Decision != review.Wait || !malformedReviewProse(text))
+	}
 	add := func(text, id string, blocking bool) {
 		// References take precedence, with blockers first within each group.
 		priority := 0
@@ -625,7 +701,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	}
 
 	for _, finding := range verdict.StructuredFindings {
-		if text := sanitizeAttentionComponent(finding.Summary, task); text != "" {
+		if text := sanitizeAttentionComponent(finding.Summary, task); usable(text) {
 			blocking := finding.Blocking || strings.EqualFold(strings.TrimSpace(finding.Severity), "CRITICAL")
 			add(text, reviewFindingID(text), blocking)
 		}
@@ -635,7 +711,7 @@ func reviewFindingsSection(verdict *review.Verdict, task *store.Task, brief stri
 	hasStructured := len(entries) > 0
 	for _, finding := range verdict.Findings {
 		text := sanitizeAttentionComponent(finding, task)
-		if text == "" {
+		if !usable(text) {
 			continue
 		}
 		id := reviewFindingID(text)
@@ -732,26 +808,73 @@ func boundFindingsList(entries []findingEntry, limit int) string {
 // reviewAttentionContent builds a bounded core for both review pauses, then
 // appends permitted evidence under the bridge's collapsible appendix heading.
 func reviewAttentionContent(verdict *review.Verdict, task *store.Task) string {
-	mainBrief, briefEvidence := splitReviewAppendix(sanitizeAttentionComponent(verdict.DecisionBrief, task))
-	summary := sanitizeAttentionComponent(verdict.Summary, task)
-	mainSummary, summaryEvidence := splitReviewAppendix(summary)
-
-	var sections []string
-	if mainBrief != "" {
-		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
-	}
-	if findings := reviewFindingsSection(verdict, task, mainBrief); findings != "" {
-		sections = append(sections, findings)
-	}
-	if len(sections) == 0 {
-		if mainSummary != "" {
-			sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
-		} else {
-			sections = append(sections, reviewAttentionFallback)
+	brief := sanitizeAttentionComponent(verdict.DecisionBrief, task)
+	var mainBrief, briefEvidence, reason string
+	var briefCommandFiltered bool
+	if verdict.Decision == review.Wait {
+		mainBrief, briefEvidence, reason, briefCommandFiltered = reviewWaitBrief(verdict.DecisionBrief, brief)
+	} else {
+		mainBrief, briefEvidence = splitReviewAppendix(brief)
+		if reviewPauseCommand.MatchString(mainBrief) {
+			mainBrief = ""
 		}
 	}
+	summary := sanitizeAttentionComponent(verdict.Summary, task)
+	mainSummary, summaryEvidence := splitReviewAppendix(summary)
+	if verdict.Decision == review.Wait {
+		if malformedReviewProse(mainSummary) {
+			mainSummary = ""
+		} else {
+			mainSummary, _ = reviewwait.FilterUnsafeActions(mainSummary)
+			if malformedReviewProse(mainSummary) {
+				mainSummary = ""
+			}
+		}
+	} else if reviewPauseCommand.MatchString(mainSummary) {
+		mainSummary = ""
+	}
+	unsafeEvidence := reviewPauseCommand.MatchString
+	if verdict.Decision == review.Wait {
+		unsafeEvidence = reviewwait.HasUnsafeAction
+	}
+	if unsafeEvidence(briefEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(briefEvidence)) {
+		briefEvidence = ""
+	}
+	if unsafeEvidence(summaryEvidence) || (verdict.Decision == review.Wait && embeddedReviewVerdict.MatchString(summaryEvidence)) {
+		summaryEvidence = ""
+	}
+
+	findings := reviewFindingsSection(verdict, task, mainBrief)
+	var sections []string
+	var summaryUsed bool
+	if verdict.Decision == review.Wait {
+		limit := reviewBriefLimit
+		if mainBrief == "" && findings == "" {
+			limit = reviewSummaryLimit
+		}
+		visible := func(text string) string { return boundReviewMarkdown(text, limit) }
+		var main string
+		main, summaryUsed = reviewwait.Compose(mainBrief, mainSummary, briefCommandFiltered, boundReviewMarkdown, visible)
+		if main != "" {
+			sections = append(sections, visible(main))
+		}
+	} else if mainBrief != "" {
+		sections = append(sections, boundReviewMarkdown(mainBrief, reviewBriefLimit))
+	} else if mainSummary != "" && findings == "" {
+		sections = append(sections, boundReviewMarkdown(mainSummary, reviewSummaryLimit))
+	}
+	if findings != "" {
+		sections = append(sections, findings)
+	}
+	if len(sections) == 0 && reason == "" {
+		sections = append(sections, reviewAttentionFallback)
+	}
+	if reason != "" {
+		sections = append(sections, reason+" "+reviewWaitReplyGuide)
+	}
 	core := strings.Join(sections, "\n\n")
-	if verdict.Decision == review.Wait && mainBrief != "" && briefEvidence == "" && summaryEvidence == "" &&
+	if verdict.Decision == review.Wait && mainBrief != "" && !briefCommandFiltered && !summaryUsed &&
+		briefEvidence == "" && summaryEvidence == "" &&
 		mainSummary == summary && !strings.Contains(mainBrief, summary) && !strings.Contains(core, summary) {
 		summaryEvidence = summary
 	}
@@ -839,7 +962,7 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 	if repo.MergePolicy == "manual" {
 		// The detached resume already proved this exact approved outcome.
 		// Persisting that verdict required green CI for its frozen candidate.
-		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 })
+		return e.readyForApproval(ctx, task, func(t *store.Task) { t.CIRepairRounds = 0 }, nil)
 	}
 	pr, err := e.GitHub.GetPR(ctx, repo, task.PRNumber)
 	if err != nil {
@@ -854,6 +977,17 @@ func (e *Engine) afterReview(ctx context.Context, task *store.Task, repo config.
 func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, repo config.Repo,
 	ws Workspace, pr merge.PullRequest,
 ) error {
+	if repo.GitMergeQueue != nil {
+		// The queue's combined CheckCommand replaces the hosted-CI baseline
+		// gate: never withhold the approved candidate on a hosted PR still
+		// waiting for a latest-base revision.
+		if repo.MergePolicy == "manual" {
+			// The repair count stays until the queue lands: an approval wait
+			// never resets accumulated repair budget.
+			return e.readyForApproval(ctx, task, nil, nil)
+		}
+		return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
+	}
 	if _, err := e.waitForChecks(ctx, task, repo, ws, pr, task.ReviewedSHA, task.ReviewedBaseSHA, true); err != nil {
 		switch {
 		case errors.Is(err, baseDriftHandled):
@@ -864,7 +998,7 @@ func (e *Engine) finishApprovedReview(ctx context.Context, task *store.Task, rep
 		return err
 	}
 	if repo.MergePolicy == "manual" {
-		return e.readyForApproval(ctx, task, nil)
+		return e.readyForApproval(ctx, task, nil, nil)
 	}
 	return e.update(ctx, task, func(t *store.Task) { t.State = store.Merging })
 }

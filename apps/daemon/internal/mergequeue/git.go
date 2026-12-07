@@ -1,0 +1,876 @@
+// Package mergequeue prepares and publishes ordered merge candidates with
+// ordinary Git mechanics: one bulk fetch of the base and the task refs into
+// a private temp repository, detached checkout of the verified base, no-ff
+// merges with a stable identity, an explicit expected-base (CAS) push, and
+// a read-only inspect for reconciliation. No GitHub API is used and no
+// remote write is ever retried; uncertain outcomes are reported for the
+// reconciler instead.
+package mergequeue
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/github"
+	"github.com/ai-daming/clickvibe/apps/daemon/internal/sysproc"
+)
+
+// Sentinel errors returned by Prepare, Publish, Inspect and Check.
+var (
+	// ErrBaseMoved reports that the destination branch no longer matches the
+	// expected base SHA: proven before a write by a read, or after a rejected
+	// write by machine-readable stale info.
+	ErrBaseMoved = errors.New("mergequeue: base branch moved")
+
+	// ErrChangeMoved reports that a task ref no longer points at the exact
+	// Head supplied by the coordinator.
+	ErrChangeMoved = errors.New("mergequeue: task ref moved")
+
+	// ErrMergeConflict reports an ordinary merge conflict (actual unmerged
+	// index entries), not any other Git failure.
+	ErrMergeConflict = errors.New("mergequeue: merge conflict")
+
+	// ErrInvalidChange identifies a permanent failure intrinsic to the
+	// submitted revision rather than the Git remote or local environment.
+	ErrInvalidChange = errors.New("mergequeue: invalid change")
+
+	// ErrPublishUnknown reports an uncertain publish outcome. The write may
+	// or may not have happened; reconcile with Inspect. Never retried.
+	ErrPublishUnknown = errors.New("mergequeue: publish outcome unknown, reconcile required")
+
+	// ErrCheckFailed reports a failed integration check, or a check that
+	// mutated tracked state or HEAD in the candidate worktree.
+	ErrCheckFailed = errors.New("mergequeue: integration check failed")
+)
+
+// ConflictError reports a merge conflict at the zero-based change index.
+// It always satisfies errors.Is(err, ErrMergeConflict). Detail carries the
+// bounded, secret-redacted single-line Git diagnostic.
+type ConflictError struct {
+	Index  int
+	Err    error
+	Detail string
+}
+
+func (e *ConflictError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("mergequeue: change %d: %v: %s", e.Index, e.Err, e.Detail)
+	}
+	return fmt.Sprintf("mergequeue: change %d: %v", e.Index, e.Err)
+}
+
+func (e *ConflictError) Unwrap() error { return e.Err }
+
+// ChangeMovedError reports a task ref whose fetched tip no longer matches
+// the coordinator's expected Head at the zero-based change index. It always
+// satisfies errors.Is(err, ErrChangeMoved).
+type ChangeMovedError struct {
+	Index    int
+	Ref      string
+	Expected string
+	Actual   string
+}
+
+func (e *ChangeMovedError) Error() string {
+	return fmt.Sprintf("mergequeue: change %d: %s now %s, expected %s", e.Index, e.Ref, e.Actual, e.Expected)
+}
+
+func (e *ChangeMovedError) Unwrap() error { return ErrChangeMoved }
+
+// Git prepares and publishes merge candidates in temp repositories rooted
+// at Root.
+type Git struct {
+	// Root is the daemon-owned directory that hosts every temp repository.
+	Root string
+}
+
+// GitChange is one queued task: a fully qualified refs/heads/... ref plus
+// the exact Head SHA the coordinator snapshotted.
+type GitChange struct {
+	Ref  string
+	Head string
+}
+
+// Candidate is a prepared merge. Close removes only the worktree that
+// Prepare created and owns.
+type Candidate struct {
+	// Dir is the candidate worktree (also its Git repository).
+	Dir string
+	// Base is the destination branch tip the candidate was prepared from.
+	Base string
+	// Head is the final merge commit produced by Prepare.
+	Head string
+
+	// bound destination recorded by Prepare; unexported so only a
+	// Prepare-produced candidate is Close/Publish-eligible.
+	remote string
+	branch string // fully qualified
+	// owned is the exact directory path Prepare created; Close removes
+	// this path even if the public Dir field was mutated by a caller.
+	owned string
+}
+
+// Close removes the worktree Prepare created and owns. It never removes
+// anything else; a candidate not produced by Prepare is refused.
+func (c *Candidate) Close() error {
+	if c == nil {
+		return nil
+	}
+	if c.remote == "" || c.branch == "" || c.owned == "" {
+		return errors.New("mergequeue: candidate not created by Prepare, refusing to remove")
+	}
+	if err := os.RemoveAll(c.owned); err != nil {
+		return fmt.Errorf("mergequeue: remove candidate worktree: %w", err)
+	}
+	return nil
+}
+
+const (
+	// Stable committer identity for every generated merge commit.
+	committerName  = "clickvibe-mergequeue"
+	committerEmail = "mergequeue@clickvibe.local"
+	// slotPrefix hosts privately fetched refs inside temp repositories.
+	slotPrefix = "refs/mergequeue/"
+)
+
+var (
+	oidPattern = regexp.MustCompile(`\A[0-9a-fA-F]{40}\z|\A[0-9a-fA-F]{64}\z`)
+	// matches the machine-readable porcelain rejection line:
+	// "!\t<old>:<new>\t[rejected] (stale info)"
+	staleInfoPattern = regexp.MustCompile(`(?m)^!\t\S+\t\[rejected\] \(stale info\)$`)
+)
+
+func validateChange(change GitChange, index int) error {
+	if !strings.HasPrefix(change.Ref, "refs/heads/") {
+		return fmt.Errorf("%w: change %d: ref %q must be a fully qualified refs/heads/... name", ErrInvalidChange, index, change.Ref)
+	}
+	if err := exec.Command("git", "check-ref-format", change.Ref).Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return fmt.Errorf("%w: change %d: invalid source ref %q", ErrInvalidChange, index, change.Ref)
+		}
+		return fmt.Errorf("validate source ref for change %d: %w", index, err)
+	}
+	if !validOID(change.Head) {
+		return fmt.Errorf("%w: change %d: head %q is not a full commit SHA", ErrInvalidChange, index, change.Head)
+	}
+	return nil
+}
+
+// Prepare fetches the current base branch and every task ref in one bulk
+// fetch into an isolated temp repository under Root, verifies each task
+// ref still points at its exact Head, and builds an ordered chain of
+// ordinary no-ff merges on top of the base. expectedBase, when non-empty,
+// must match the fetched base or Prepare returns ErrBaseMoved. Unrelated
+// histories fail without force. On any failure the temp repository is
+// removed.
+func (g Git) Prepare(ctx context.Context, remote, branch, expectedBase string, changes []GitChange) (*Candidate, error) {
+	qual, err := g.validateBranch(branch)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateRemote(remote); err != nil {
+		return nil, err
+	}
+	if expectedBase != "" && !validOID(expectedBase) {
+		return nil, fmt.Errorf("mergequeue: expectedBase %q is not a full commit SHA", expectedBase)
+	}
+	for i, c := range changes {
+		if err := validateChange(c, i); err != nil {
+			return nil, err
+		}
+	}
+
+	dir, err := g.newTempRepo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			os.RemoveAll(dir)
+		}
+	}()
+
+	// One bulk fetch: the base plus every task ref into private slots.
+	refspecs := []string{"+" + qual + ":" + slotPrefix + "base"}
+	for i, c := range changes {
+		refspecs = append(refspecs, "+"+c.Ref+":"+fmt.Sprintf("%schange%d", slotPrefix, i))
+	}
+	if _, err := g.fetch(ctx, dir, remote, refspecs); err != nil {
+		// Classify a missing or moved task ref without losing the fetch
+		// diagnostic for any other failure.
+		if verr := g.Verify(ctx, remote, changes); verr != nil {
+			var moved *ChangeMovedError
+			if errors.As(verr, &moved) {
+				return nil, verr
+			}
+		}
+		return nil, fail(err, "fetch base and changes")
+	}
+
+	base, err := g.git(ctx, dir, "rev-parse", slotPrefix+"base")
+	if err = fail(err, "resolve fetched base"); err != nil {
+		return nil, err
+	}
+	base = strings.TrimSpace(base)
+	if expectedBase != "" && !strings.EqualFold(base, expectedBase) {
+		return nil, fmt.Errorf("mergequeue: base %s moved to %s: %w", expectedBase, base, ErrBaseMoved)
+	}
+
+	for i, c := range changes {
+		actual, err := g.git(ctx, dir, "rev-parse", fmt.Sprintf("%schange%d", slotPrefix, i))
+		if err = fail(err, "resolve fetched change"); err != nil {
+			return nil, err
+		}
+		actual = strings.TrimSpace(actual)
+		if !strings.EqualFold(actual, c.Head) {
+			return nil, &ChangeMovedError{Index: i, Ref: c.Ref, Expected: c.Head, Actual: actual}
+		}
+	}
+
+	if _, err := g.git(ctx, dir, "checkout", "--quiet", "--detach", base); err != nil {
+		return nil, fail(err, "checkout base")
+	}
+
+	head := base
+	for i, c := range changes {
+		if strings.EqualFold(head, c.Head) {
+			continue
+		}
+		// Skip duplicate no-op merges: an already-merged ancestor.
+		if code, err := g.gitCode(ctx, dir, "merge-base", "--is-ancestor", c.Head, head); err == nil && code == 0 {
+			continue
+		} else if err != nil {
+			return nil, fail(err, "check ancestry of change %d", i)
+		}
+		if err := g.merge(ctx, dir, i, c); err != nil {
+			return nil, err
+		}
+		out, err := g.git(ctx, dir, "rev-parse", "HEAD")
+		if err = fail(err, "resolve merged head"); err != nil {
+			return nil, err
+		}
+		head = strings.TrimSpace(out)
+	}
+
+	ok = true
+	return &Candidate{Dir: dir, Base: base, Head: head, remote: remote, branch: qual, owned: dir}, nil
+}
+
+// Verify performs one read-only ls-remote over the exact task refs and
+// reports a *ChangeMovedError (zero-based index, Actual empty when the ref
+// is absent) for the first missing or moved ref. A nil result proves every
+// ref still points at its expected Head.
+func (g Git) Verify(ctx context.Context, remote string, changes []GitChange) error {
+	if err := validateRemote(remote); err != nil {
+		return err
+	}
+	for i, c := range changes {
+		if err := validateChange(c, i); err != nil {
+			return err
+		}
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	args := make([]string, 0, len(changes)+3)
+	args = append(args, "ls-remote", "--refs", "--", remote)
+	for _, c := range changes {
+		args = append(args, c.Ref)
+	}
+	out, err := g.git(ctx, "", args...)
+	if err != nil {
+		return fail(err, "list remote refs")
+	}
+	tips := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		sha, ref, found := strings.Cut(strings.TrimSpace(line), "\t")
+		if !found {
+			continue
+		}
+		tips[strings.TrimSpace(ref)] = strings.TrimSpace(sha)
+	}
+	for i, c := range changes {
+		actual, present := tips[c.Ref]
+		if !present || !strings.EqualFold(actual, c.Head) {
+			return &ChangeMovedError{Index: i, Ref: c.Ref, Expected: c.Head, Actual: actual}
+		}
+	}
+	return nil
+}
+
+// merge applies one change as an ordinary no-ff merge commit with a fixed
+// identity, a message derived from the source object SHA, signing and the
+// editor disabled, and both author and committer dates set deterministically
+// to one second after the newest parent commit timestamp. Conflicts are
+// classified via actual unmerged index entries only.
+func (g Git) merge(ctx context.Context, dir string, index int, c GitChange) error {
+	parentEpoch, err := g.maxParentEpoch(ctx, dir, "HEAD", c.Head)
+	if err != nil {
+		return err
+	}
+	stamp := strconv.FormatInt(parentEpoch+1, 10)
+	dateEnv := []string{
+		"GIT_AUTHOR_DATE=@" + stamp,
+		"GIT_COMMITTER_DATE=@" + stamp,
+		"GIT_AUTHOR_NAME=" + committerName,
+		"GIT_AUTHOR_EMAIL=" + committerEmail,
+		"GIT_COMMITTER_NAME=" + committerName,
+		"GIT_COMMITTER_EMAIL=" + committerEmail,
+	}
+	_, err = g.gitEnv(ctx, dir, dateEnv, []string{
+		"-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.editor=:",
+		"merge", "--no-ff", "--no-edit",
+		"-m", "Merge " + c.Head, c.Head,
+	})
+	if err == nil {
+		return nil
+	}
+	// Distinguish genuine conflicts (unmerged index entries) from unrelated
+	// Git failures such as unrelated histories.
+	if code, uerr := g.gitCode(ctx, dir, "ls-files", "--unmerged"); uerr == nil && code == 0 {
+		if entries, lerr := g.git(ctx, dir, "ls-files", "--unmerged"); lerr == nil && strings.TrimSpace(entries) != "" {
+			return &ConflictError{Index: index, Err: ErrMergeConflict, Detail: summarize(err)}
+		}
+	}
+	if code, ancestryErr := g.gitCode(ctx, dir, "merge-base", "HEAD", c.Head); ancestryErr == nil && code == 1 {
+		return fmt.Errorf("%w: change %d has no common Git ancestor with the integration candidate: %s",
+			ErrInvalidChange, index, summarize(err))
+	}
+	return fail(err, "merge change %d", index)
+}
+
+// maxParentEpoch returns the newest committer epoch among the given
+// commits, all of which exist locally.
+func (g Git) maxParentEpoch(ctx context.Context, dir string, commits ...string) (int64, error) {
+	args := append([]string{"show", "-s", "--format=%ct"}, commits...)
+	out, err := g.git(ctx, dir, args...)
+	if err = fail(err, "read parent commit timestamps"); err != nil {
+		return 0, err
+	}
+	max := int64(0)
+	for _, line := range strings.Fields(out) {
+		v, perr := strconv.ParseInt(line, 10, 64)
+		if perr != nil {
+			return 0, fmt.Errorf("mergequeue: parse commit timestamp %q: %w", line, perr)
+		}
+		if v > max {
+			max = v
+		}
+	}
+	return max, nil
+}
+
+// Publish verifies the candidate exactly, proves the expected SHA is an
+// ancestor of Candidate.Head, and performs one conditional push with the
+// expected base as the CAS lease, shipping the exact Candidate.Head. The
+// expected SHA may be the just-published verified prefix chosen by the
+// coordinator; it is proven locally, not assumed to be Candidate.Base.
+// A remote tip already equal to Candidate.Head is a safe no-op success.
+// A rejected write with proven stale info, or a read confirming the target
+// moved away from the expected SHA, reports ErrBaseMoved. Any other write
+// failure wraps ErrPublishUnknown with a bounded redacted reason. The
+// remote write is never rerun.
+func (g Git) Publish(ctx context.Context, remote, branch string, candidate *Candidate) error {
+	qual, err := g.validateBranch(branch)
+	if err != nil {
+		return err
+	}
+	if err := validateRemote(remote); err != nil {
+		return err
+	}
+	if candidate == nil || candidate.remote == "" || candidate.branch == "" {
+		return errors.New("mergequeue: candidate not created by Prepare")
+	}
+	if candidate.remote != remote || candidate.branch != qual {
+		return fmt.Errorf("mergequeue: candidate is bound to a different destination; refusing to publish to %s", qual)
+	}
+	if !validOID(candidate.Base) || !validOID(candidate.Head) {
+		return errors.New("mergequeue: candidate SHAs are not full commit SHAs")
+	}
+
+	// Guard exact candidate HEAD plus checked ancestry, all local reads.
+	actual, err := g.git(ctx, candidate.Dir, "rev-parse", "HEAD")
+	if err != nil {
+		return fail(err, "verify candidate worktree")
+	}
+	if !strings.EqualFold(strings.TrimSpace(actual), candidate.Head) {
+		return fmt.Errorf("mergequeue: candidate worktree HEAD %s differs from prepared head %s",
+			strings.TrimSpace(actual), candidate.Head)
+	}
+	if code, err := g.gitCode(ctx, candidate.Dir, "merge-base", "--is-ancestor", candidate.Base, candidate.Head); err != nil {
+		return fail(err, "prove base ancestry")
+	} else if code != 0 {
+		return fmt.Errorf("mergequeue: candidate head %s does not contain base %s", candidate.Head, candidate.Base)
+	}
+
+	// Read-only preflight: a remote tip already at Candidate.Head is a
+	// definitive already-published success (no write); a tip differing from
+	// the expected SHA is a proven move (no write). The write's CAS remains
+	// authoritative afterwards.
+	tip, err := g.remoteTip(ctx, remote, qual)
+	if err != nil {
+		return fail(err, "read remote branch")
+	}
+	if tip != "" {
+		if strings.EqualFold(tip, candidate.Head) {
+			return nil
+		}
+		if !strings.EqualFold(tip, candidate.Base) {
+			return fmt.Errorf("mergequeue: remote %s now %s, expected %s: %w", qual, tip, candidate.Base, ErrBaseMoved)
+		}
+	}
+
+	// One conditional write: explicit expected old branch SHA plus the exact
+	// candidate head; no force, so a non-ancestor update is refused remotely.
+	_, err = g.git(ctx, candidate.Dir,
+		"-c", "commit.gpgsign=false",
+		"push", "--porcelain", "--force-with-lease="+qual+":"+candidate.Base,
+		remote, candidate.Head+":"+qual)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("mergequeue: publish %s: %w: %w: %s", qual, ErrPublishUnknown, err, summarize(err))
+	}
+	var ge *gitError
+	if errors.As(err, &ge) && staleInfoPattern.MatchString(ge.stdout) {
+		return fmt.Errorf("mergequeue: remote %s rejected stale base %s: %w", qual, candidate.Base, ErrBaseMoved)
+	}
+	return fmt.Errorf("mergequeue: publish %s: %w: %s", qual, ErrPublishUnknown, summarize(err))
+}
+
+// Inspect fetches only the target branch into a fresh temp repo and reports
+// its tip plus whether the candidate head is an actual ancestor (including
+// under later tips). A candidate absent from the fetched history reports
+// contains=false; the candidate object is never fetched from the remote.
+func (g Git) Inspect(ctx context.Context, remote, branch, candidateHead string) (string, bool, error) {
+	qual, err := g.validateBranch(branch)
+	if err != nil {
+		return "", false, err
+	}
+	if err := validateRemote(remote); err != nil {
+		return "", false, err
+	}
+	if candidateHead == "" {
+		// Tip-only inspection: report the current remote branch tip.
+		tip, err := g.remoteTip(ctx, remote, qual)
+		if err != nil {
+			return "", false, fail(err, "read remote branch")
+		}
+		return tip, false, nil
+	}
+	if !validOID(candidateHead) {
+		return "", false, fmt.Errorf("mergequeue: candidateHead %q is not a full commit SHA", candidateHead)
+	}
+
+	// One cheap read first: a tip already at the candidate (or an absent
+	// branch) needs no fetch; only a differing tip justifies fetching for
+	// ancestry.
+	tip, err := g.remoteTip(ctx, remote, qual)
+	if err != nil {
+		return "", false, fail(err, "read remote branch")
+	}
+	if strings.EqualFold(tip, candidateHead) {
+		return tip, true, nil
+	}
+	if tip == "" {
+		return tip, false, nil
+	}
+
+	dir, err := g.newTempRepo(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer os.RemoveAll(dir)
+
+	if _, err := g.fetch(ctx, dir, remote, []string{"+" + qual + ":" + slotPrefix + "inspect"}); err != nil {
+		return "", false, fail(err, "fetch inspection target")
+	}
+	localTip, err := g.git(ctx, dir, "rev-parse", slotPrefix+"inspect")
+	if err = fail(err, "resolve inspected tip"); err != nil {
+		return "", false, err
+	}
+	tip = strings.TrimSpace(localTip)
+
+	// Batch-check the candidate head against the locally fetched history;
+	// a missing object means the candidate is not merged and is never
+	// fetched from the remote.
+	if present, err := g.commitPresent(ctx, dir, candidateHead); err != nil {
+		return "", false, err
+	} else if !present {
+		return tip, false, nil
+	}
+	code, err := g.gitCode(ctx, dir, "merge-base", "--is-ancestor", candidateHead, tip)
+	if err != nil {
+		return "", false, fail(err, "check candidate ancestry")
+	}
+	return tip, code == 0, nil
+}
+
+// commitPresent reports whether the exact commit object exists locally,
+// via one read-only cat-file --batch-check.
+func (g Git) commitPresent(ctx context.Context, dir, sha string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "cat-file", "--batch-check")
+	cmd.Dir = dir
+	cmd.Env = append(checkEnv(), gitIdentEnv()...)
+	cmd.Stdin = strings.NewReader(sha + "\n")
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fail(fmt.Errorf("git cat-file: %s", github.SummarizeDiagnostic(string(out))), "check candidate presence")
+	}
+	return !strings.Contains(string(out), " missing"), nil
+}
+
+// Check runs the shell command inside the candidate worktree and fails on
+// canceled checks, failed checks, tracked changes to the index or worktree,
+// or a HEAD mutation. Untracked build output is allowed. Check failures
+// wrap ErrCheckFailed; context cancellation is reported separately so a
+// coordinator splits batches only for genuine check errors.
+func (g Git) Check(ctx context.Context, c *Candidate, command string) error {
+	if c == nil || c.remote == "" || c.branch == "" || c.Dir == "" {
+		return errors.New("mergequeue: candidate not created by Prepare")
+	}
+	if !validOID(c.Head) {
+		return errors.New("mergequeue: candidate head is not a full commit SHA")
+	}
+	if strings.TrimSpace(command) == "" {
+		return errors.New("mergequeue: check command is empty")
+	}
+
+	cmd := queueCommand(ctx, "/bin/sh", "-c", command)
+	cmd.Dir = c.Dir
+	cmd.Env = append(checkEnv(), gitIdentEnv()...)
+	var out boundedBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			// Canceled shell: report the context error, not a check failure.
+			return fmt.Errorf("mergequeue: check canceled: %w", ctx.Err())
+		}
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, github.SummarizeDiagnostic(out.String()))
+	}
+
+	out2, err := g.git(ctx, c.Dir, "rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, summarize(err))
+	}
+	if !strings.EqualFold(strings.TrimSpace(out2), c.Head) {
+		return fmt.Errorf("mergequeue: check mutated HEAD from %s to %s: %w", c.Head, strings.TrimSpace(out2), ErrCheckFailed)
+	}
+	status, err := g.git(ctx, c.Dir, "status", "--porcelain", "--untracked-files=no")
+	if err != nil {
+		return fmt.Errorf("mergequeue: check failed: %w: %s", ErrCheckFailed, summarize(err))
+	}
+	if strings.TrimSpace(status) != "" {
+		first := strings.SplitN(strings.TrimRight(status, "\n"), "\n", 2)[0]
+		return fmt.Errorf("mergequeue: check modified tracked state %q: %w", first, ErrCheckFailed)
+	}
+	return nil
+}
+
+// boundedBuffer captures a command's stdout and stderr, keeping only the
+// first checkOutputLimit bytes plus a truncation marker.
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	truncated bool
+}
+
+const checkOutputLimit = 16 << 10
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if room := checkOutputLimit - b.buf.Len(); room > 0 {
+		if room < len(p) {
+			b.truncated = true
+			p = p[:room]
+		}
+		b.buf.Write(p)
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	s := b.buf.String()
+	if b.truncated {
+		s += "\n[truncated]"
+	}
+	return s
+}
+
+// internal helpers -----------------------------------------------------------
+
+// newTempRepo creates an isolated temp repository rooted at Git.Root with
+// a clean template and no local hooks; operator config and credential
+// helpers stay available.
+func (g Git) newTempRepo(ctx context.Context) (string, error) {
+	if g.Root == "" {
+		return "", errors.New("mergequeue: Git.Root must be set")
+	}
+	if err := os.MkdirAll(g.Root, 0o700); err != nil {
+		return "", fmt.Errorf("mergequeue: create root: %w", err)
+	}
+	dir, err := os.MkdirTemp(g.Root, "mergequeue-")
+	if err != nil {
+		return "", fmt.Errorf("mergequeue: create temp repo: %w", err)
+	}
+	if _, err := g.git(ctx, dir, "init", "--quiet"); err != nil {
+		os.RemoveAll(dir)
+		return "", fail(err, "init temp repo")
+	}
+	if _, err := g.git(ctx, dir, "config", "core.hooksPath", "/dev/null"); err != nil {
+		os.RemoveAll(dir)
+		return "", fail(err, "disable local hooks")
+	}
+	return dir, nil
+}
+
+// fetch runs one bulk fetch and, when the remote turns out to use a
+// SHA-256 object store, re-inits the fresh repo in that format and retries
+// once. It is only valid on freshly created temp repositories.
+func (g Git) fetch(ctx context.Context, dir, remote string, refspecs []string) (string, error) {
+	out, err := g.git(ctx, dir, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
+	if err == nil {
+		return out, nil
+	}
+	var ge *gitError
+	if errors.As(err, &ge) && strings.Contains(ge.stderr, "mismatched algorithms") {
+		if rerr := os.RemoveAll(dir); rerr != nil {
+			return "", fmt.Errorf("mergequeue: re-init for sha256: %w", rerr)
+		}
+		if merr := os.MkdirAll(dir, 0o700); merr != nil {
+			return "", fmt.Errorf("mergequeue: re-init for sha256: %w", merr)
+		}
+		if _, ierr := g.git(ctx, dir, "init", "--quiet", "--object-format=sha256"); ierr != nil {
+			return "", fail(ierr, "init temp repo as sha256")
+		}
+		if _, herr := g.git(ctx, dir, "config", "core.hooksPath", "/dev/null"); herr != nil {
+			return "", fail(herr, "disable local hooks")
+		}
+		return g.git(ctx, dir, append([]string{"fetch", "--no-tags", remote}, refspecs...)...)
+	}
+	return "", err
+}
+
+// remoteTip reads the remote branch tip via a read-only ls-remote. An
+// absent branch returns an empty tip.
+func (g Git) remoteTip(ctx context.Context, remote, qual string) (string, error) {
+	out, err := g.git(ctx, "", "ls-remote", remote, qual)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		sha, ref, found := strings.Cut(strings.TrimSpace(line), "\t")
+		if !found || ref != qual {
+			continue
+		}
+		return strings.TrimSpace(sha), nil
+	}
+	return "", nil
+}
+
+// git runs one noninteractive git command without hooks and returns stdout.
+func (g Git) git(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := g.gitEnv(ctx, dir, nil, args)
+	return out, err
+}
+
+// gitCode runs one git command and reports its exit code. Exit 1 is an
+// ordinary "false" result for plumbing such as merge-base --is-ancestor;
+// any other failure is an error.
+func (g Git) gitCode(ctx context.Context, dir string, args ...string) (int, error) {
+	code, _, err := g.gitCodeAll(ctx, dir, nil, args)
+	if err == nil {
+		return code, nil
+	}
+	var ge *gitError
+	if errors.As(err, &ge) && ge.code == 1 && ge.cancel == nil {
+		return 1, nil
+	}
+	return code, err
+}
+
+func (g Git) gitEnv(ctx context.Context, dir string, extraEnv, args []string) (string, error) {
+	_, out, err := g.gitCodeAll(ctx, dir, extraEnv, args)
+	return out, err
+}
+
+func (g Git) gitCodeAll(ctx context.Context, dir string, extraEnv, args []string) (int, string, error) {
+	full := append([]string{"-c", "gc.auto=0"}, args...)
+	cmd := queueCommand(ctx, "git", full...)
+	cmd.Dir = dir
+	cmd.Env = append(checkEnv(), gitIdentEnv()...)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if runErr == nil {
+		return 0, stdout.String(), nil
+	}
+	ge := &gitError{verb: gitVerb(args), stderr: stderr.String(), stdout: stdout.String()}
+	if ctx.Err() != nil {
+		ge.cancel = ctx.Err()
+		return ge.code, stdout.String(), ge
+	}
+	if ee, ok := runErr.(*exec.ExitError); ok {
+		ge.code = ee.ExitCode()
+	} else {
+		ge.code = -1
+	}
+	return ge.code, stdout.String(), ge
+}
+
+func queueCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	sysproc.SetProcessGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Cancel = func() error {
+		err := sysproc.SignalGroup(cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, sysproc.ErrProcessAbsent) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	return cmd
+}
+
+// gitError carries a failed git invocation: bounded redacted single-line
+// summaries are derived on demand; raw captures stay local.
+type gitError struct {
+	verb   string
+	code   int // process exit code, -1 for spawn failures
+	stdout string
+	stderr string
+	cancel error
+}
+
+func (e *gitError) Error() string {
+	if e.cancel != nil {
+		return fmt.Sprintf("git %s canceled: %v", e.verb, e.cancel)
+	}
+	if e.code < 0 {
+		return fmt.Sprintf("git %s: %s", e.verb, github.SummarizeDiagnostic(e.stderr))
+	}
+	return fmt.Sprintf("git %s exited with status %d: %s", e.verb, e.code, github.SummarizeDiagnostic(e.stderr))
+}
+
+func (e *gitError) Unwrap() error { return e.cancel }
+
+// fail wraps a command error with the operation phase, keeping the cause
+// unwrappable for context and sentinel checks.
+func fail(err error, format string, args ...any) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("mergequeue: %s: %w", fmt.Sprintf(format, args...), err)
+}
+
+// summarize renders one bounded, secret-redacted single-line diagnostic;
+// redaction runs before truncation. Proxy URL credentials fall under the
+// shared credential vocabulary in github.RedactDiagnostic.
+func summarize(err error) string {
+	return github.SummarizeDiagnostic(err.Error())
+}
+
+// gitVerb picks a bounded command name for diagnostics.
+func gitVerb(args []string) string {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return "git"
+}
+
+// validateBranch accepts a short branch name or a refs/heads/... name,
+// validates it with git check-ref-format, and returns the qualified form.
+func (g Git) validateBranch(branch string) (string, error) {
+	if strings.TrimSpace(branch) == "" {
+		return "", errors.New("mergequeue: branch must not be empty")
+	}
+	var qualified string
+	if strings.HasPrefix(branch, "refs/") {
+		if !strings.HasPrefix(branch, "refs/heads/") || !validRefName(branch) {
+			return "", fmt.Errorf("mergequeue: branch %q is not a valid refs/heads/... name", branch)
+		}
+		qualified = branch
+	} else {
+		if !validRefName("refs/heads/" + branch) {
+			return "", fmt.Errorf("mergequeue: branch %q is not a valid ref name", branch)
+		}
+		qualified = "refs/heads/" + branch
+	}
+	return qualified, nil
+}
+
+// validRefName consults git check-ref-format so ref syntax is decided by
+// Git itself, never by a local approximation.
+func validRefName(name string) bool {
+	cmd := exec.Command("git", "check-ref-format", "--allow-onelevel", name)
+	return cmd.Run() == nil
+}
+
+func validOID(s string) bool { return oidPattern.MatchString(s) }
+
+func validateRemote(remote string) error {
+	if strings.TrimSpace(remote) == "" {
+		return errors.New("mergequeue: remote must not be empty")
+	}
+	if strings.HasPrefix(remote, "-") {
+		return errors.New("mergequeue: remote must not start with a dash")
+	}
+	if strings.ContainsFunc(remote, unicode.IsControl) {
+		return errors.New("mergequeue: remote contains control characters")
+	}
+	return nil
+}
+
+// gitIdentEnv provides the stable merge identity and deterministic dates
+// are supplied per command; the base identity is fixed everywhere so no
+// ambient user config can leak in.
+func gitIdentEnv() []string {
+	return []string{
+		"GIT_AUTHOR_NAME=" + committerName,
+		"GIT_AUTHOR_EMAIL=" + committerEmail,
+		"GIT_COMMITTER_NAME=" + committerName,
+		"GIT_COMMITTER_EMAIL=" + committerEmail,
+	}
+}
+
+// checkEnv builds a noninteractive environment for git and shell
+// invocations. Operator Git config and credential helpers stay available;
+// ambient GIT_* plumbing variables are dropped so no inherited value can
+// redirect repository state. LC_ALL=C keeps porcelain parsing stable.
+func checkEnv() []string {
+	filtered := os.Environ()[:0]
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch name {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+			"GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES":
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	return append(filtered,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
+		"GIT_EDITOR=:",
+		"LC_ALL=C",
+	)
+}

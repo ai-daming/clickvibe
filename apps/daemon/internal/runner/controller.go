@@ -605,7 +605,7 @@ type mailboxInput struct {
 func mailboxPrompt(messages []store.ActorMessage, initial string) (string, string, []int64, bool) {
 	inputs := make([]mailboxInput, 0, len(messages))
 	ids := make([]int64, 0, len(messages))
-	interrupt, ciWake := false, false
+	interrupt, ciWake, queueWake := false, false, false
 	trigger := "steer"
 	for _, msg := range messages {
 		inputs = append(inputs, mailboxInput{Kind: msg.Kind, Payload: msg.Payload})
@@ -620,8 +620,9 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 				// worker wake-ups: a stale candidate cannot enter review.
 				trigger = "base_drift"
 			}
-		case store.MailboxCIChecksFailed:
-			ciWake = true
+		case store.MailboxCIChecksFailed, mailboxGitQueueRepair:
+			ciWake = ciWake || msg.Kind == store.MailboxCIChecksFailed
+			queueWake = queueWake || msg.Kind == mailboxGitQueueRepair
 			switch trigger {
 			case "human_input", "base_drift":
 			default:
@@ -660,7 +661,10 @@ func mailboxPrompt(messages []store.ActorMessage, initial string) (string, strin
 			prompt += "\n\n"
 		}
 		prompt += "Daemon mailbox events in delivery order:\n" + string(data)
-		if ciWake && initial == "" {
+		if queueWake {
+			prompt += "\n\nFetch the target branch named in the Git queue event, merge it into the task branch if needed, " +
+				"then reproduce and fix the reported integration failure. Preserve existing commits and verify the affected behavior before reporting done."
+		} else if ciWake && initial == "" {
 			prompt += "\n\n" + ciRepairBrief
 		}
 	}

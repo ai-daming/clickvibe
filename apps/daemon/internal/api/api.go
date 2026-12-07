@@ -93,6 +93,7 @@ func New(opts Options) http.Handler {
 	registerControl("POST /api/v1/maintenance/issues", s.handleMaintenanceCreate)
 	registerControl("GET /api/v1/tasks", s.handleListTasks)
 	registerControl("GET /api/v1/tasks/{id}", s.handleGetTask)
+	registerControl("GET /api/v1/tasks/{id}/approval-paths/{revision}", s.handleApprovalPaths)
 	registerControl("GET /api/v1/tasks/{id}/actors", s.handleTaskActors)
 	registerControl("GET /api/v1/tasks/{id}/runs", s.handleGetTaskRuns)
 	registerControl("GET /api/v1/tasks/{id}/runs/{run_id}/logs", s.handleRunLogs)

@@ -37,6 +37,11 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 func sanitizeConfig(cfg config.Repo) config.Repo {
 	cfg.GHConfigDir = ""
 	cfg.WorktreeSetupCmd = ""
+	if cfg.GitMergeQueue != nil {
+		queue := *cfg.GitMergeQueue
+		queue.Remote, queue.CheckCommand = "", ""
+		cfg.GitMergeQueue = &queue
+	}
 	return cfg
 }
 

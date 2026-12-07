@@ -157,12 +157,9 @@ type Config struct {
 	Bots             map[string]Bot `json:"bots"`
 	Routes           []Route        `json:"routes"`
 	IntakeAgent      IntakeAgent    `json:"intake_agent"`
-	// FrontDeskReportDirs is the optional whitelist of directories the
-	// bound-thread front-desk responder may read report files from when a
-	// task's review report references local files (e.g. pr-reports).
-	// Each entry must be an absolute or home-relative (~) path without
-	// path traversal; the default is empty, which disables report file
-	// reading entirely (inline summaries only).
+	// FrontDeskReportDirs is retained for strict decoding of legacy JSON.
+	//
+	// Deprecated: This field is ignored.
 	FrontDeskReportDirs []string `json:"front_desk_report_dirs,omitempty"`
 	// AttentionReminder is the optional scheduled attention digest policy;
 	// nil (key absent) means the digest is off. The pointer preserves the
@@ -284,9 +281,6 @@ func (c Config) RepoRoute(repo string) (Route, bool) {
 
 func (c *Config) applyDefaults() {
 	c.SkillsDir = strings.TrimSpace(c.SkillsDir)
-	for i := range c.FrontDeskReportDirs {
-		c.FrontDeskReportDirs[i] = strings.TrimSpace(c.FrontDeskReportDirs[i])
-	}
 	dbDir := ""
 	if c.Database != "" {
 		dbDir = filepath.Dir(c.Database)
@@ -483,27 +477,6 @@ func (c Config) Validate() error {
 		if err := ValidateReminder(*c.AttentionReminder); err != nil {
 			return err
 		}
-	}
-	seenReportDir := make(map[string]bool, len(c.FrontDeskReportDirs))
-	for i, dir := range c.FrontDeskReportDirs {
-		if dir == "" {
-			return fmt.Errorf("front_desk_report_dirs[%d] must not be empty", i)
-		}
-		if strings.ContainsRune(dir, 0) {
-			return fmt.Errorf("front_desk_report_dirs[%d] must not contain a NUL byte", i)
-		}
-		if !filepath.IsAbs(dir) && !strings.HasPrefix(dir, "~") {
-			return fmt.Errorf("front_desk_report_dirs[%d] %q must be an absolute or home-relative (~) path", i, dir)
-		}
-		for _, part := range strings.Split(dir, "/") {
-			if part == ".." {
-				return fmt.Errorf("front_desk_report_dirs[%d] %q must not contain path traversal", i, dir)
-			}
-		}
-		if seenReportDir[dir] {
-			return fmt.Errorf("front_desk_report_dirs[%d] %q duplicates an earlier entry", i, dir)
-		}
-		seenReportDir[dir] = true
 	}
 	if len(c.Bots) == 0 {
 		return errors.New("at least one bot must be configured")

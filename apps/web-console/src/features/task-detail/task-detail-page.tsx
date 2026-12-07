@@ -39,6 +39,7 @@ import type { SSEMessage } from '@/lib/sse'
 import { cn } from '@/lib/utils'
 import { useSessionStore } from '@/session/store'
 import { ActorPanel } from './actor-panel'
+import { ProtectedPathsEvidence } from './protected-paths'
 import { parseReviewReport } from './review-report'
 import { type ActionDrafts, type HeldResolutionView, TaskControls, updateDraft } from './task-controls'
 import { invalidateTaskQueries, taskActorsKey, taskDetailKey, useTaskActors, useTaskDetail } from './task-detail-api'
@@ -493,6 +494,9 @@ function TaskDetail({ taskId, LogPanel, Markdown, subscribeToEvents }: TaskDetai
             ) : (
               <TaskOverview
                 detail={detail}
+                protectedPaths={
+                  detail.id === taskId && <ProtectedPathsEvidence detail={detail} snapshotFresh={snapshotFresh} />
+                }
                 runs={runs}
                 selected={selected}
                 onSelectRun={selectRun}
@@ -548,6 +552,7 @@ function TaskReadError({ failure, onRetry }: { failure: ApiFailure; onRetry: () 
 
 function TaskOverview({
   detail,
+  protectedPaths,
   runs,
   selected,
   onSelectRun,
@@ -555,6 +560,7 @@ function TaskOverview({
   controls,
 }: {
   detail: TaskDetailData
+  protectedPaths: ReactNode
   runs: TaskRun[]
   selected: TaskRun | null
   onSelectRun: (runId: number) => void
@@ -620,6 +626,7 @@ function TaskOverview({
                 ? stripLegacyDiagnostic(detail.attention.prompt_text)
                 : detail.attention.prompt_text}
             </p>
+            {protectedPaths}
           </div>
         )}
         {detail.review_report !== undefined && detail.review_report !== '' && (

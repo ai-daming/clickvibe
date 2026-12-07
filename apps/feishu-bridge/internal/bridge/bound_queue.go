@@ -13,14 +13,13 @@ import (
 )
 
 // boundQueueDeadline bounds the shared read-only NodeInfo / Snapshot probes
-// behind one short deadline: the summary is a best-effort enrichment of an
-// acknowledgement (or a pre-model read-only context), never a reason to
-// delay the reply it decorates.
+// behind one short deadline for best-effort queue information in an
+// acknowledgement.
 const boundQueueDeadline = 500 * time.Millisecond
 
 // Output bounds for the summary. Identities are bounded per key and in
 // count, and the whole text is bounded once more at the end, so the result
-// stays safe to embed in Feishu texts and model context.
+// stays safe to embed in Feishu texts.
 const (
 	maxQueueSummaryRunes = 600
 	maxQueueIdentities   = 5
@@ -29,10 +28,8 @@ const (
 
 // boundQueueSummary probes the node that owns task with concurrent, bounded
 // GET NodeInfo / Snapshot reads and returns a short Chinese summary of the
-// slot and queue state around task. It is pure enrichment for (a) read-only
-// pre-model context and (b) post-action queued confirmations: it performs no
-// writes, never names other tasks beyond their bounded repo#N identity, and
-// never requires any other task's title or content.
+// slot and queue state around task for post-action queued confirmations.
+// Other tasks are identified only by their bounded repo#N identity.
 //
 // Degradation contract: each probe is optional. A failed, unsupported or
 // timed-out read silently drops its clauses; when nothing observable remains

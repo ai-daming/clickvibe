@@ -1780,7 +1780,7 @@ func TestRecoveryBroadcastScope(t *testing.T) {
 
 func TestRecoveryRunDiagnosticUsesFeishuBoundary(t *testing.T) {
 	t.Setenv("ZAI_API_KEY", "synthetic-run-config")
-	svc, st, _ := frontDeskHarness(t, stateRunning, nil)
+	svc, st, _ := boundRoutingHarness(t, stateRunning, nil)
 	binding, err := st.BindingByIssue(t.Context(), testIssue)
 	if err != nil {
 		t.Fatal(err)

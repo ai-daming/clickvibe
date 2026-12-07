@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"regexp"
 	"strings"
@@ -27,34 +28,64 @@ func taskMatchesBinding(task *daemonclient.Task, binding *store.Binding, route c
 		strings.EqualFold(task.Repo, strings.TrimSpace(route.Repo))
 }
 
-// refreshedRecoveryTask checks the exact scope used for triage, then uses
-// the new detail for all eligibility facts, including same-phase changes.
-// A failed refresh GET returns the error so the fail-closed guidance can
-// keep its bounded redacted cause; policy mismatches below fail closed
-// silently (fresh facts forbid advice, but nothing malfunctioned).
-func (s *Service) refreshedRecoveryTask(ctx context.Context, client *daemonclient.Client,
-	binding *store.Binding, route config.Route, previous daemonclient.TaskDetail) (*daemonclient.TaskDetail, error) {
+const needsInputFailurePhase = "等待答复阶段（needs_input）："
+
+func isNeedsInputPlan(plan *actionPlan) bool {
+	return plan.Kind == actReply && plan.ReplyKind == replyAnswer
+}
+
+func (s *Service) recordReplyFailure(ctx context.Context, binding *store.Binding, msg Message,
+	client *daemonclient.Client, plan *actionPlan, apiErr *daemonclient.Error, cause string) error {
+	if apiErr == nil || apiErr.Status < 400 || apiErr.Status >= 500 || apiErr.Status == http.StatusRequestTimeout {
+		s.logger().Warn("reply outcome uncertain", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
+		return s.recordActionOutcome(ctx, binding, msg, plan,
+			needsInputFailurePhase+uncertainActionHint(actReply, cause))
+	}
+	s.logger().Warn("reply refused by daemon", "task_id", plan.TaskID, "key", plan.Key, "cause", cause)
+	text := needsInputFailurePhase + "回复未被接受（" + cause + "）。请查看话题内最新进展。"
+	// Only an input rejection can lead to a corrected reply. Conflicts,
+	// including CAS and idempotency conflicts, close this path.
+	if apiErr.Status == http.StatusBadRequest || apiErr.Status == http.StatusUnprocessableEntity {
+		if route, ok := s.Config.Route(binding.Bot, binding.ChatID); ok {
+			detail, err := s.refreshReplyAttention(ctx, client, binding, route, plan)
+			if err != nil {
+				refreshCause := reconcileDiagnostic(s.recoveryDiagnostic(client.ErrorSummary(err), recoveryCauseBudget))
+				text += "任务核对失败（" + refreshCause + "）。"
+			}
+			text = recoveryNotice(text, route, binding, detail, &msg)
+		}
+	}
+	return s.recordActionOutcome(ctx, binding, msg, plan, text)
+}
+
+// refreshReplyAttention checks whether correction is still possible for
+// the same binding and attention after the daemon rejected a reply.
+func (s *Service) refreshReplyAttention(ctx context.Context, client *daemonclient.Client,
+	binding *store.Binding, route config.Route, plan *actionPlan) (*daemonclient.TaskDetail, error) {
 	ctx, cancel := context.WithTimeout(ctx, recoveryReadTimeout)
 	defer cancel()
-	current, err := client.Task(ctx, binding.TaskID)
+	current, err := client.Task(ctx, plan.TaskID)
 	if err != nil {
 		return nil, err
 	}
+	expected := daemonclient.Attention{
+		TaskID: plan.TaskID, Kind: kindNeedsInput, ID: plan.Command.AttentionID, Revision: plan.Command.Revision,
+	}
 	if !taskMatchesBinding(&current.Task, binding, route, client.ID()) ||
-		current.Revision < previous.Revision || current.State != previous.State {
+		current.State != stateNeedsInput || !sameOpenAttention(current.Attention, &expected) {
 		return nil, nil
 	}
 	live, err := s.Store.BindingByThread(ctx, binding.Bot, binding.ChatID, binding.RootMessageID, binding.ThreadID)
-	if err != nil || !taskMatchesBinding(&current.Task, live, route, client.ID()) ||
+	if isNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !taskMatchesBinding(&current.Task, live, route, client.ID()) ||
 		live.RootMessageID != binding.RootMessageID || live.ThreadID != binding.ThreadID ||
 		live.RequesterOpenID != binding.RequesterOpenID {
 		return nil, nil
-	}
-	if kind := attentionKindFor(current.State); kind != "" {
-		if !validAttention(previous.Attention, previous.ID, kind) ||
-			!sameOpenAttention(current.Attention, previous.Attention) {
-			return nil, nil
-		}
 	}
 	return &current, nil
 }
@@ -138,8 +169,7 @@ func recoveryCommands(route config.Route, binding *store.Binding, detail *daemon
 		return commands
 	}
 	// queued / waiting_deps: Feishu cancellation is disabled in these
-	// phases, so no command menu is ever offered — recovery stays read-only
-	// natural Q&A guidance only.
+	// phases, so the guidance has no command menu.
 	return nil
 }
 
@@ -184,26 +214,9 @@ func recoveryNotice(text string, route config.Route, binding *store.Binding, det
 
 const slashRejection = "该指令在当前阶段不可用或格式有误。"
 
-func triageFailure(cause string) string {
-	if cause == "" {
-		return "暂时无法处理这条消息。"
-	}
-	return "暂时无法处理这条消息（" + cause + "）。"
-}
-
 func (s *Service) enqueueRecovery(ctx context.Context, binding *store.Binding, route config.Route,
 	msg Message, detail *daemonclient.TaskDetail, text, tag string) error {
 	return s.enqueueHint(ctx, binding, msg, recoveryNotice(text, route, binding, detail, &msg), tag)
-}
-
-func (s *Service) enqueueModelRecovery(ctx context.Context, binding *store.Binding, route config.Route,
-	msg Message, client *daemonclient.Client, previous daemonclient.TaskDetail, text, tag string) error {
-	detail, refreshErr := s.refreshedRecoveryTask(ctx, client, binding, route, previous)
-	if refreshErr != nil {
-		cause := reconcileDiagnostic(s.recoveryDiagnostic(client.ErrorSummary(refreshErr), recoveryCauseBudget))
-		text += "任务核对失败（" + cause + "）。"
-	}
-	return s.enqueueRecovery(ctx, binding, route, msg, detail, text, tag)
 }
 
 var (
@@ -215,8 +228,7 @@ var (
 	recoveryAPIKey         = regexp.MustCompile(`\b(?:sk-[a-zA-Z0-9_-]{16,}|AKIA[A-Z0-9]{16}|xox[a-z]-[A-Za-z0-9-]{8,}|AIza[A-Za-z0-9_-]{30,})\b`)
 )
 
-func (s *Service) redactConfiguredRecoverySecrets(text string) string {
-	text = recoveryEscape.ReplaceAllString(text, "")
+func (s *Service) redactConfiguredSecrets(text string) string {
 	redact := func(secret string) {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "[REDACTED]")
@@ -230,32 +242,38 @@ func (s *Service) redactConfiguredRecoverySecrets(text string) string {
 			redact(bot.AppSecret)
 		}
 	}
-	for _, name := range intake.FrontDeskPassEnv {
-		upper := strings.ToUpper(name)
-		for _, credential := range []string{"KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"} {
-			if strings.Contains(upper, credential) {
-				redact(os.Getenv(name))
-				break
-			}
-		}
+	for _, name := range []string{"ZAI_API_KEY", "ZAI_CODING_CN_API_KEY"} {
+		redact(os.Getenv(name))
 	}
-	text = strings.Map(func(r rune) rune {
+	return text
+}
+
+func (s *Service) redactConfiguredRecoverySecrets(text string) string {
+	text = s.redactConfiguredSecrets(recoveryEscape.ReplaceAllString(text, ""))
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
 	}, text)
-	return text
 }
 
 // recoveryDiagnostic redacts credentials before flattening and bounding notices.
 func (s *Service) recoveryDiagnostic(text string, budget int) string {
-	text = s.redactConfiguredRecoverySecrets(text)
+	return oneLine(redactRecoveryPatterns(s.redactConfiguredRecoverySecrets(text)), budget)
+}
+
+// redactRecoveryCredentials preserves whitespace for literal evidence.
+func (s *Service) redactRecoveryCredentials(text string) string {
+	return redactRecoveryPatterns(s.redactConfiguredSecrets(text))
+}
+
+func redactRecoveryPatterns(text string) string {
 	text = recoveryURLCredentials.ReplaceAllString(text, "${1}[REDACTED]@")
 	text = recoveryAuthorization.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAssignment.ReplaceAllString(text, "[REDACTED]")
 	text = recoveryAPIKey.ReplaceAllString(text, "[REDACTED]")
-	return oneLine(intake.SanitizeSecretsKeepLinks(text), budget)
+	return intake.SanitizeSecretsKeepLinks(text)
 }
 
 // recoveryRunSummary also masks short assignments while keeping the
