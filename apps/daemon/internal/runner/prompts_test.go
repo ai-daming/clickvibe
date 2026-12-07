@@ -47,3 +47,25 @@ func TestLeadPromptDocumentsNoChangesClosure(t *testing.T) {
 		}
 	}
 }
+
+func TestLeadPromptRequiresEmpiricalVerification(t *testing.T) {
+	repo := config.Repo{Repo: "test/prompts", BaseBranch: "main"}
+	issue := discovery.Issue{Repo: repo.Repo, Number: 8, Title: "Fixture", Body: "Fix it.", State: "open"}
+	// The prompt is hard-wrapped; match guidance on normalized whitespace.
+	prompt := strings.Join(strings.Fields(leadPrompt(repo, issue, "base-sha", nil, "", "")), " ")
+	for _, want := range []string{
+		"Match verification to the change",
+		"reproduce the bug before the fix",
+		"rerun the same reproduction afterward",
+		"when feasible",
+		"disclose any verification limits",
+		"measured, reproducible before/after results under comparable conditions",
+		"concrete evidence for claimed invariants",
+		"lightweight checks suffice for simple docs or copy changes",
+		"In pr_body, record reproducible commands or steps and actual evidence",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("lead prompt is missing empirical verification guidance %q", want)
+		}
+	}
+}
